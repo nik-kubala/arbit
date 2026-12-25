@@ -61,6 +61,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - Keep the diff scoped: no drive-by refactors, never overwrite another session's work. Coordinate changes to shared
   components (Gateway, Scanner, Inspector, scheduler, config) with the thread that owns them.
 - Never commit scratch files, temporary agent plans or working notes (e.g. `docs/superpowers/...`).
+- Living docs: structure, module layout, entrypoint, API/data-contract or workflow changes update the affected docs
+  (`README.md`, `docs/ARCHITECTURE.md`, `docs/SHARED_CONTRACTS.md`, runbooks) and root/scoped `AGENTS.md` in the
+  same PR. Anti-bloat: keep docs short, accurate, punchy — edit lines in place, delete dead references, no changelogs.
 - High-impact PRs automatically get the cross-model review loop (section 5) before being declared ready to merge.
   Exempt: pure UI/styling (backend safety/contracts untouched), trivial isolated fixes, docs-only or tests-only
   edits — unless the owner asks for review.
@@ -87,15 +90,20 @@ read-only during investigation and deployed only from clean merged `main`, one a
   helpful, without asking the owner first. UI design may be delegated too.
 - `isolation: "shared"` for read-only exploration and review, `isolation: "worktree"` for parallel edits.
 - Delegated agents get no parent history: include the goal, scope, constraints and required checks in the task.
+- **Flagship fan-out:** flagship (Astra/Opus/Neon) task touching >3 files, broad repo/log inventory or repetitive
+  test/migration scaffolding → delegate read-only discovery (`shared`) and mechanical scaffolding/tests (outside the
+  hard-boundary zones below) to Mistral (fallback DeepSeek TR), both `max`; flagship keeps architecture, core logic,
+  integration and final verification.
+- **Hard write boundary:** never delegate write/code edits in `surebet/execution/`, `formal/` (Lean 4), `proxmox2`
+  production deploys or complex visual UI design to Mistral/DeepSeek TR; read-only exploration, log triage and
+  `proxmox2` diagnostics on them stay encouraged (DeepSeek TR on `proxmox2`, no Mistral Vibe there).
 
-**Light chain** (always in this order): Muse → Mistral → DeepSeek TH → DeepSeek TR. Move to the next model when the
-current one is out of quota or unavailable on the machine. Models by alias:
+**Worker chain** (always in this order): Mistral `max` → DeepSeek TR `max`. Fall back only when Mistral Flash is
+unavailable (e.g. `proxmox2`) or fails/hits a provider limit. Models by alias:
 
 | Alias | `providerInstanceId` | Model | Effort option |
 |---|---|---|---|
-| Muse | `opencode` | `tokenharbor/muse-ember` | `variant` (max. `high`) |
 | Mistral | `acpRegistry_mistral_vibe` | `mistral-5-0-flash` | `thinking` |
-| DeepSeek TH | `opencode` | `tokenharbor/deepseek-v4.1-flash:free` | `variant` |
 | DeepSeek TR | `opencode` | `tokenrouter/deepseek/deepseek-v4.1-flash-1214-free` | `variant` |
 | Astra | `opencode` | `openai/gpt-6.3-astra` | `variant` |
 | Opus | `opencode` | `anthropic/claude-opus-5-6` | `variant` |
@@ -103,16 +111,21 @@ current one is out of quota or unavailable on the machine. Models by alias:
 
 | Work | Use |
 |---|---|
-| Exploration, code reading, quick extraction | Light chain, all at `high` |
-| Routine implementation, bugfixes, unit tests, scripts | Light chain: Muse `high`, the others `max`. Never Astra, Opus or Neon. |
+| Exploration, code reading, extraction, routine implementation, bugfixes, unit tests, scripts | Worker chain: Mistral `max`, fallback DeepSeek TR `max`. Never Astra, Opus or Neon. |
 | UI design, media/video (`assets/ui`, local and gitignored), large logs/PDFs | Astra `high`/`xhigh` or Neon (fallback `gemini-4-neon`) |
 | Heavy architecture, `surebet/execution`, Lean/formal, critical bugs | Astra `high`/`xhigh`, Opus `high` or Neon |
 | Cross-model read-only review, adversarial audit (`shared`) | Astra, Opus or Neon, always a different model family than the author |
 
-**Automated cross-model PR review loop** — runs automatically before a high-impact PR is declared ready to merge.
-Trigger: branch touches `surebet/execution/`, `deploy/` (systemd, Phase B brokers/scripts, proxy probe),
-proxy/security/redaction logic, SQLite schemas/migrations, the canonical bookmaker registry, public API contracts,
-or >10 files across modules.
+**Automated cross-model PR review loop** — evaluated at most **once per complete PR** by the top-level orchestrator;
+delegated subagents never run it (they implement, test, report back). Exploratory runs, experiment branches and Draft
+PRs skip review until the owner promotes the branch to a ready-to-merge PR into `main`. Max 1 reviewer per PR:
+- **Always 1×:** touches `surebet/execution/`, `deploy/` (systemd, Phase B, proxy probe), `formal/`, proxy/security/
+  redaction, SQLite schemas/migrations, the bookmaker registry, public API contracts, or >10 files — any author.
+- **Flagship orchestrator** (Opus/Astra/Neon) + Flash/DeepSeek subagents (≤10 files, non-critical): 0 extra review
+  — orchestrator inspects child output at integration; CI covers regressions.
+- **Standalone Flash/DeepSeek PR:** 0 review for docs/`AGENTS.md`/tests/lint/fixtures/dead-code removal (CI
+  suffices); 1× read-only flagship review (`antigravity` → `gemini-pro-orchestrator-neon`, fallback `opencode` →
+  `anthropic/claude-opus-5-6` or `openai/gpt-6.3-astra` `high`) for production runtime code.
 
 1. **Dispatch:** call `orchestrator_capabilities` first, then launch a strictly read-only reviewer via
    `delegate_task` (`isolation: "shared"`, `mode: "wait"`). Author Claude (Opus/Sonnet) or GPT (Astra/Sol) →
