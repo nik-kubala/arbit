@@ -61,3 +61,20 @@ test('locking replaces private totals, also when their reply arrives late', asyn
   assert.doesNotMatch(root.text, /98.?765/);
   assert.equal(root.all('a')[0].attrs.href, 'static/preview.html#tracker');
 });
+
+test('unlock link stays on the current page pathname', async () => {
+  const prev = globalThis.location;
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => overview(1), text: async () => JSON.stringify(overview(1)) });
+  try {
+    for (const pathname of ['/', '/operator/redesign/']) {
+      globalThis.location = { pathname };
+      const root = new Element('root');
+      const view = mountAnalytics(root, { isUnlocked: () => false }, true);
+      await settle();
+      assert.equal(root.all('a')[0].attrs.href, pathname + '#tracker');
+      view.unmount();
+    }
+  } finally {
+    globalThis.location = prev;
+  }
+});

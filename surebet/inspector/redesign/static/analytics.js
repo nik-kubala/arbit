@@ -9,6 +9,7 @@ const states = {
 const note = text => h('p', { class: 'muted obs-note' }, text);
 const status = text => h('p', { class: 'muted obs-note', role: 'status' }, text);
 const metric = (label, value) => h('div', h('small', label), h('strong', value));
+const pageHref = key => ((typeof location !== 'undefined' && location?.pathname) || 'static/preview.html') + '#' + key;
 const panel = (title, ...children) => h('section', { class: 'card obs-panel' }, h('h2', title), ...children);
 
 export function automationStrip(data) {
@@ -49,7 +50,7 @@ export function mountAnalytics(root, tracker, pilotAvailable) {
   const results = h('div', { class: 'obs-results' });
   const pilot = h('div', { class: 'obs-pilot' });
   const locked = () => render(pilot, note('Súhrn je chránený kľúčom vlastníka.'),
-    h('a', { class: 'btn', href: 'static/preview.html#tracker' }, 'Odomknúť BetTracker'));
+    h('a', { class: 'btn', href: pageHref('tracker') }, 'Odomknúť BetTracker'));
   const retry = () => btn('Skúsiť znova', { icon: 'refresh', onClick: () => load(selected) });
 
   async function loadAutomation(window, id) {
