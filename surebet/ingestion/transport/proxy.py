@@ -15,7 +15,9 @@ Bezpečnostné invarianty:
 from __future__ import annotations
 
 import hashlib
+import hmac
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -47,6 +49,7 @@ _CONFIG_ERRORS = {
     "proxy_port_invalid": "Zadajte číselný port proxy.",
     "proxy_port_range": "Zadajte port od 1 do 65535.",
     "proxy_required": "Najprv nastavte a zapnite proxy.",
+    "proxy_config_changed": "Konfigurácia proxy sa zmenila. Načítajte stránku znova a skontrolujte zmeny.",
     "proxy_or_stop_changed": "Zmenila sa proxy alebo revízia STOP. Načítajte aktuálny stav.",
     "proxy_unavailable": "Konfigurácia proxy nie je dostupná.",
     "proxy_config_missing": "Chýba konfigurácia proxy.",
@@ -141,7 +144,10 @@ class ResolvedProxy:
             u = quote(self.username, safe="")
             p = quote(self.password or "", safe="")
             auth = f"{u}:{p}@"
-        return f"{scheme}://{auth}{self.host}:{self.port}"
+        host = _normalize_host(self.host)
+        if ":" in host:
+            host = f"[{host}]"
+        return f"{scheme}://{auth}{host}:{self.port}"
 
     def public_dict(self) -> dict[str, Any]:
         """Bezpečný pohľad pre API, diagnostiku a metriky – bez hesiel a používateľských mien."""
@@ -185,12 +191,24 @@ def _atomic_write_json(path: Path, data: dict[str, Any], *, mode: int | None = N
         raise
 
 
-def _validate_host_port(host: Any, port: Any) -> tuple[str, int]:
+def _normalize_host(host: Any) -> str:
     if not isinstance(host, str) or not host.strip():
         raise ProxyConfigError("proxy_host_required")
     h = host.strip()
-    if any(c in h for c in ("/", "@", " ", "\r", "\n", "\t")) or not _HOST_RE.match(h):
+    if not _HOST_RE.fullmatch(h):
         raise ProxyConfigError("proxy_host_invalid")
+    if any(c in h for c in ":[]"):
+        if h.startswith("[") and h.endswith("]"):
+            h = h[1:-1]
+        try:
+            return str(ipaddress.IPv6Address(h))
+        except ValueError:
+            raise ProxyConfigError("proxy_host_invalid") from None
+    return h
+
+
+def _validate_host_port(host: Any, port: Any) -> tuple[str, int]:
+    h = _normalize_host(host)
     if type(port) not in (int, str):
         raise ProxyConfigError("proxy_port_invalid")
     try:
@@ -290,10 +308,21 @@ class ProxyConfigStore:
         self._budgets_path = budgets_path
         self._probe_fn = probe_fn
         self._lock = threading.RLock()
+        self._form_key = os.urandom(32)
         self.monaco_stop = None
 
-    @staticmethod
-    def _revision(stop, entry):
+    def _config_revision(self, key, entry):
+        # Maskované polia nemožno kontrolovať na klientovi. História testov ani
+        # obnova nemenia konfiguráciu; po reštarte treba formulár načítať znova.
+        fields = ("enabled", "mode", "protocol", "host", "port", "credentials_ref", "updated_at")
+        data = json.dumps([key, *(entry.get(k) for k in fields)]).encode()
+        return hmac.digest(self._form_key, data, "sha256").hex()
+
+    def _check_revision(self, key, payload, entry):
+        if "config_revision" in payload and payload["config_revision"] != self._config_revision(key, entry):
+            raise ProxyConfigError("proxy_config_changed")
+
+    def _revision(self, stop, entry):
         if not stop:
             return None
         try:
@@ -302,15 +331,30 @@ class ProxyConfigStore:
             return None
         except OSError:
             return "unknown"
+        # Kolektor overuje rovnakú verziu po schválení aj po prevzatí STOP.
+        # Tajomstvo z prostredia nemá spoločnú overiteľnú verziu medzi procesmi.
+        secret_version = None
+        ref = entry.get("credentials_ref")
+        if ref:
+            ref = str(ref).strip()
+            try:
+                if ref.startswith("env:") or ref not in self._load_secrets():
+                    return "unknown"
+                sec = self.secrets_path.stat()
+            except (OSError, ProxyConfigError):
+                return "unknown"
+            secret_version = (sec.st_dev, sec.st_ino, sec.st_mtime_ns, sec.st_ctime_ns, sec.st_size)
         data = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size, entry.get("enabled"),
-                entry.get("updated_at"), entry.get("credentials_ref"),
+                entry.get("updated_at"), entry.get("credentials_ref"), secret_version,
                 entry.get("protocol"), entry.get("host"), entry.get("port"))
         return hashlib.sha256(json.dumps(data).encode()).hexdigest()
 
     def resume_requested(self, stop):
         entry = self._load_public(required=True)["bookmakers"].get("monacobet", {})
+        if not entry.get("enabled") or not entry.get("resume"):
+            return False
         revision = self._revision(stop, entry)
-        return bool(revision and revision != "unknown" and entry.get("enabled")
+        return bool(revision and revision != "unknown"
                     and entry.get("resume") == revision and 0 <= time.time() - entry.get("requested_at", 0) < 60)
 
     def request_resume(self, revision):
@@ -361,7 +405,11 @@ class ProxyConfigStore:
             port = prev.get("port")
         if enabled or host or port is not None:
             host, port = _validate_host_port(host, port)
-        changed = (host, port, proto) != (prev.get("host"), prev.get("port"), prev.get("protocol") or "http")
+        try:
+            old_host = _normalize_host(prev.get("host"))
+        except ProxyConfigError:
+            old_host = None
+        changed = (host, port, proto) != (old_host, prev.get("port"), prev.get("protocol") or "http")
         old_ref = prev.get("credentials_ref")
         clear = payload.get("clear_credentials", False)
         user, password = payload.get("username"), payload.get("password")
@@ -458,14 +506,19 @@ class ProxyConfigStore:
         key = str(bookmaker or "").strip().lower()
         with self._lock:
             doc = self._load_public()
-            secrets = self._load_secrets()
             prev = doc["bookmakers"].get(key) or {}
+            self._check_revision(key, payload, prev)
+            secrets = self._load_secrets()
             spec = self._candidate(key, payload, prev, secrets)
+            # Interné nastavenie referencie môže predchádzať dodaniu tajomstva.
+            if spec.error and ("config_revision" in payload or (spec.enabled and not payload.get("credentials_ref"))):
+                raise ProxyConfigError(spec.error)
             cred_ref = spec.credentials_ref
             if not cred_ref and spec.username:
                 # A reader holding the old registry must never send new secrets to the old host.
                 cred_ref = f"proxy:{key}:" + uuid.uuid4().hex
                 secrets[cred_ref] = {"username": spec.username, "password": spec.password}
+                _atomic_write_json(self.secrets_path, secrets, mode=0o600)
             entry = {
                 "enabled": spec.enabled,
                 "protocol": spec.protocol,
@@ -483,12 +536,11 @@ class ProxyConfigStore:
                 if payload.get("mode") == "direct" or prev.get("mode") == "direct":
                     entry["mode"] = "direct"
             doc["bookmakers"][key] = entry
-            _atomic_write_json(self.secrets_path, secrets, mode=0o600)
             _atomic_write_json(self.path, doc, mode=0o600)
             old = prev.get("credentials_ref")
             owned = old and (old == f"proxy:{key}" or str(old).startswith(f"proxy:{key}:")
                              or (key == "monacobet" and str(old).startswith("monacobet:")))
-            if owned and old != cred_ref and not any(
+            if owned and old in secrets and old != cred_ref and not any(
                     b.get("credentials_ref") == old for b in doc["bookmakers"].values()):
                 secrets.pop(old, None)
                 _atomic_write_json(self.secrets_path, secrets, mode=0o600)
@@ -498,6 +550,7 @@ class ProxyConfigStore:
         key = str(bookmaker or "").strip().lower()
         with self._lock:
             prev = self._load_public()["bookmakers"].get(key) or {}
+            self._check_revision(key, payload or {}, prev)
             if payload or (not prev.get("enabled") and prev.get("host")):
                 spec = self._candidate(key, payload or {}, prev, self._load_secrets(), testing=True)
             else:
@@ -526,6 +579,7 @@ class ProxyConfigStore:
             revision = "unknown"
         return {
             **spec.public_dict(),
+            "config_revision": self._config_revision(key, pub),
             "has_credentials": bool(pub.get("credentials_ref")),
             "has_address": bool(pub.get("host") and pub.get("port")),
             **({"protocol": pub["protocol"]} if pub.get("protocol") in VALID_PROTOCOLS else {}),
@@ -634,7 +688,7 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
             rec = store.save(bk, payload)
             return 200, {"ok": True, "bookmaker": bk, "config": rec, "all": store.view_all()}
         except ProxyConfigError as e:
-            return 400, _failure(str(e))
+            return (409 if str(e) == "proxy_config_changed" else 400), _failure(str(e))
         except OSError:
             return 503, _failure("proxy_unavailable")
 
@@ -652,7 +706,7 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
         try:
             out = store.test(bk, preview)
         except ProxyConfigError as e:
-            return 400, _failure(str(e))
+            return (409 if str(e) == "proxy_config_changed" else 400), _failure(str(e))
         except OSError:
             return 503, _failure("proxy_unavailable")
         return 200, {"ok": bool(out["test"].get("ok")), **out}

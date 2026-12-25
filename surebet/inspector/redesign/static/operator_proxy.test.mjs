@@ -53,7 +53,7 @@ test("operator tests unchecked proxy; resume confirms permission and sends only 
   const close = mountOperatorProxy(root, {
     operator: true,
     fetchGet: async () => ({ bookmakers: [
-      { bookmaker: "nike", protocol: "http", enabled: false, host: "hidden.invalid" },
+      { bookmaker: "nike", protocol: "http", enabled: false, host: "hidden.invalid", config_revision: "form" },
       { bookmaker: "monacobet", enabled: true, active_restriction: "ACCESS-STOP", resume_allowed: true, revision: "123" },
     ] }),
     fetchPost: async (url, body) => {
@@ -67,13 +67,16 @@ test("operator tests unchecked proxy; resume confirms permission and sends only 
   const buttons = root.all("button");
   await buttons.find(b => /testovať/i.test(b.text)).click();
   assert.equal(posts[0][1].enabled, true);
+  assert.equal(posts[0][1].config_revision, "form");
+  await buttons.find(b => /uložiť/i.test(b.text)).click();
+  assert.equal(posts[1][1].config_revision, "form");
   const resume = buttons.find(b => /obnoviť/i.test(b.text));
   globalThis.confirm = message => { assert.match(message, /prístup.*povolen/i); return false; };
   await resume.click();
-  assert.equal(posts.length, 1);
+  assert.equal(posts.length, 2);
   globalThis.confirm = () => true;
   await resume.click();
-  assert.deepEqual(posts[1], ["/api/proxies/resume", { bookmaker: "monacobet", confirmed: true, revision: "123" }]);
+  assert.deepEqual(posts[2], ["/api/proxies/resume", { bookmaker: "monacobet", confirmed: true, revision: "123" }]);
   assert.match(root.text, /407/);
   close();
 });

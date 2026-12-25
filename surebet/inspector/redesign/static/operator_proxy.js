@@ -26,6 +26,7 @@ export function buildProxyPayload(bookmaker, form = {}) {
     username: String(form.username ?? "").trim() || null,
   };
   if (form.password) payload.password = form.password;
+  if ("config_revision" in form) payload.config_revision = form.config_revision;
   if (form.clearCredentials) payload.clear_credentials = true;
   return payload;
 }
@@ -151,6 +152,7 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
 
     const box = h("fieldset", { style: { border: "none", margin: "0", padding: "0", minWidth: "0" } }, grid);
     const readForm = () => buildProxyPayload(bk, {
+      config_revision: b.config_revision ?? null,
       enabled: enabled.checked, protocol: protocol.value, host: host.value,
       port: port.value, username: username.value, password: password.value,
       clearCredentials: clearBox?.checked || false,

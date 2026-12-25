@@ -229,6 +229,7 @@
         const clearEl = card.querySelector('[data-f="clear_credentials"]');
         const payload = {
           bookmaker: bk,
+          config_revision: row.config_revision ?? null,
           enabled,
           protocol,
           host,

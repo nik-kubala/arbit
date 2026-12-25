@@ -23,7 +23,7 @@ test("classic proxy form tests unchecked proxy and reports saved-route resume er
       }
       return { ok: true, json: async () => ({ bookmakers: [
         { bookmaker: "monacobet", active_restriction: "ACCESS-STOP", resume_allowed: true,
-          revision: "saved", host: "hidden.invalid", username: "hidden-user" },
+          revision: "saved", config_revision: "form", host: "hidden.invalid", username: "hidden-user" },
       ] }) };
     },
   };
@@ -33,10 +33,13 @@ test("classic proxy form tests unchecked proxy and reports saved-route resume er
   assert.match(app.innerHTML, /HTTP.*nešifrovan/i);
   await controls["[data-proxy-test]"].click();
   assert.equal(posts[0][1].enabled, true);
+  assert.equal(posts[0][1].config_revision, "form");
+  await controls["[data-proxy-save]"].click();
+  assert.equal(posts[1][1].config_revision, "form");
   await controls["[data-proxy-resume]"].click();
-  assert.equal(posts.length, 1);
+  assert.equal(posts.length, 2);
   permitted = true;
   await controls["[data-proxy-resume]"].click();
-  assert.deepEqual(posts[1], ["/api/proxies/resume", { bookmaker: "monacobet", confirmed: true, revision: "saved" }]);
+  assert.deepEqual(posts[2], ["/api/proxies/resume", { bookmaker: "monacobet", confirmed: true, revision: "saved" }]);
   assert.match(controls["[data-proxy-status]"].textContent, /407/);
 });

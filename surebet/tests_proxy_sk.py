@@ -31,6 +31,97 @@ class CollectorProxyTests(unittest.TestCase):
     def post(self, action, bk="nike", **fields):
         return self.routes["/api/proxies/" + action]({"bookmaker": bk, **fields}, {}, {})
 
+    def test_masked_form_cannot_merge_after_another_save(self):
+        self.store.save("nike", self.route)
+        rows = self.routes["/api/proxies"]({}, {})[1]["bookmakers"]
+        revision = next(row for row in rows if row["bookmaker"] == "nike").get("config_revision")
+        self.assertTrue(revision)
+        other = proxy.ProxyConfigStore(self.path)
+        other.save("nike", dict(self.route, host="changed.invalid"))
+        paths = (self.path, self.store.secrets_path)
+        versions = [p.stat().st_ino for p in paths]
+        for action in ("test", "save"):
+            for stale in (revision, "", None):
+                code, result = self.post(action, config_revision=stale, host="", port=None, password="edit")
+                self.assertEqual(code, 409)
+                self.assertIn("detail", result)
+        self.assertFalse(self.calls)
+        self.assertEqual(versions, [p.stat().st_ino for p in paths])
+        current = self.store.view_one("nike")["config_revision"]
+        self.assertNotEqual(revision, current)
+        for action in ("test", "save"):
+            self.assertEqual(self.post(action, config_revision=current, password="edit")[0], 200)
+        self.assertEqual(self.calls[-1].host, "changed.invalid")
+        self.assertEqual(other.resolve("nike").password, "edit")
+
+    def test_resume_rechecks_secret_after_approval_in_collector(self):
+        self.store.save("monacobet", self.route)
+        stop = self.store.monaco_stop = self.path.with_name("STOP")
+        stop.write_text("403")
+        revision = self.store.view_one("monacobet")["revision"]
+        self.assertTrue(self.store.request_resume(revision))
+        collector = proxy.ProxyConfigStore(self.path)
+        self.assertTrue(collector.resume_requested(stop))
+        self.store.save("nike", {"enabled": False})
+        self.assertTrue(collector.resume_requested(stop))
+        secrets = json.loads(self.store.secrets_path.read_text())
+        secrets[collector.resolve("monacobet").credentials_ref]["password"] = "changed"
+        self.store.secrets_path.write_text(json.dumps(secrets))
+        self.assertFalse(collector.resume_requested(stop))
+        self.assertTrue(stop.exists())
+
+    def test_resume_cannot_approve_an_unversioned_environment_secret(self):
+        stop = self.store.monaco_stop = self.path.with_name("STOP")
+        stop.write_text("403")
+        self.store.save("monacobet", self.route)
+        doc = json.loads(self.path.read_text())
+        doc["bookmakers"]["monacobet"]["credentials_ref"] = "env:TEST_PROXY_FAKE"
+        self.path.write_text(json.dumps(doc))
+        with patch.dict("os.environ", {"TEST_PROXY_FAKE": "user:sample"}):
+            row = self.store.view_one("monacobet")
+            self.assertFalse(row["resume_allowed"])
+            self.assertFalse(self.store.request_resume(row["revision"]))
+            self.assertFalse(self.calls)
+
+    def test_missing_stored_secret_requires_replacement_or_clear(self):
+        for edit in (dict(username="replacement", password="pair"), dict(clear_credentials=True)):
+            self.store.save("nike", self.route)
+            self.store.secrets_path.unlink()
+            original = self.path.read_bytes()
+            revision = self.store.view_one("nike")["config_revision"]
+            for enabled in (True, False):
+                code, result = self.post("save", enabled=enabled, host="", port=None, config_revision=revision)
+                self.assertEqual((code, result.get("error")), (400, "missing_proxy_secret"))
+            self.assertEqual(original, self.path.read_bytes())
+            self.assertFalse(self.store.secrets_path.exists())
+            self.assertEqual(self.post("save", enabled=True, **edit)[0], 200)
+            self.assertEqual(self.store.resolve("nike").password, edit.get("password"))
+
+    def test_ipv6_is_unbracketed_for_probe_and_bracketed_once_for_requests(self):
+        for host in ("2001:db8::1", "[2001:db8::1]"):
+            route = dict(self.route, host=host)
+            self.store.save("nike", route)
+            self.assertTrue(self.post("test", host="2001:db8::1")[1]["ok"])
+            self.assertEqual(self.calls[-1].host, "2001:db8::1")
+            for spec in (self.store.resolve("nike"), proxy.ResolvedProxy("nike", True, "https", host, 3128)):
+                self.assertTrue(spec.proxy_url().endswith("[2001:db8::1]:3128"))
+        for invalid in ("[2001:db8::1", "2001:db8::1]", "name:3128"):
+            self.assertEqual(self.post("test", **dict(self.route, host=invalid))[0], 400)
+
+    def test_direct_transport_keeps_exception_class_without_message(self):
+        import requests
+        from .ingestion.transport.http import PoliteHTTP
+
+        client = PoliteHTTP("https://example.invalid", {}, "nike", proxy=proxy.ResolvedProxy("nike"),
+                            rate_wait=lambda *_: None)
+        with patch.object(client.session, "get", side_effect=requests.exceptions.SSLError("hidden.invalid")):
+            self.assertEqual(client.get("/").error, "connection")
+        self.assertEqual(client.last_error, "connection SSLError")
+        unsafe = type("hidden.invalid", (requests.RequestException,), {})
+        with patch.object(client.session, "get", side_effect=unsafe("hidden.invalid")):
+            self.assertEqual(client.get("/").error, "connection")
+        self.assertEqual(client.last_error, "connection RequestException")
+
     def test_blank_address_and_individual_credential_edits_match_save(self):
         self.store.save("nike", self.route)
         for edit, pair in [({}, ("hidden-user", "hidden-password")),
