@@ -40,6 +40,13 @@ jobs:
           python3 -m surebet.inspector.redesign.tests_bettracker_backup
           python3 -m surebet.inspector.redesign.tests_bettracker_schema
           python3 -m surebet.inspector.tests_bettracker_v2
+      - name: Jadro arbitráže a analytika
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          cd "$(mktemp -d)"
+          python3 -m surebet.arbitrage_calc_tests
+          python3 -m surebet.arbitrage_alt_tests
+          python3 -m unittest discover -s "$GITHUB_WORKSPACE/tests/analytics" -t "$GITHUB_WORKSPACE"
       - name: Register, analytika a exekúcia
         run: |
           export PYTHONPATH="$GITHUB_WORKSPACE"
