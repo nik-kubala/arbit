@@ -392,6 +392,7 @@ def test_vector_slots_are_bound_to_source_lifecycle_and_delayed_send():
         send("stop")
         clock.now += 2
         requests.get(base + "/odds/v1/sources", timeout=5).raise_for_status()
+        assert server._vector_slots == {}, server._vector_slots
         clock.now += EXPORT_GRACE + 2
         assert requests.get(base + "/odds/v1/sources", timeout=5).json() == []
         release.set()

@@ -134,7 +134,8 @@ def _source_state(store, batch):
         source = sources.get((batch.bookmaker, batch.source))
         if source is None:
             return None, None
-        return (id(source), source.base_rev, source.continuity, source.gap), source
+        return (id(source), source.base_rev, source.continuity, source.gap,
+                source.health.usable, source.health.state), source
 
 
 def send(handler, batch, reader, ack, extra_headers=None, *, slots=None, lock=None, store=None):

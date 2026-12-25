@@ -473,7 +473,14 @@ class HubExport:
             if not force and 0 <= now - self.at < 1:
                 return
             self.at = now
-            lost = [b.source for b in self.source.collect() if self.store.apply(b).resync]
+            lost = []
+            for batch in self.source.collect():
+                applied = self.store.apply(batch)
+                if applied.resync:
+                    lost.append(batch.source)
+                if not batch.health.usable:
+                    # Stop/block/expirácia ruší basis už pred grace; oneskorený send ho neobnoví.
+                    self._clear_vector_slots(batch.source)
             for name in lost:
                 self.source.resync(name)
                 self._clear_vector_slots(name)
