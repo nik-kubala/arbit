@@ -65,12 +65,10 @@ python3 "$REPO/formal/verify/run_all.py"
 | Execution routes / proxy | `python3 -m unittest surebet.execution.tests_r46_routes` |
 | One adapter | `python3 -m unittest surebet.execution.adapters.tests_<book>` where it exists, plus its `tests_r*` files |
 | Phase B brokers | `python3 -m unittest discover -s "$REPO/deploy/phase-b/pilot-broker" -p 'test_*.py'` and `python3 -m unittest surebet.execution.tests_r31c_exec_broker_resilience` |
-| Phase B units, scripts, env | `python3 -m unittest discover -s "$REPO/deploy/phase-b" -p 'test_*.py'` and `bash "$REPO/deploy/phase-b/verify-offline.sh"` |
-| Settlement | `(cd "$REPO" && python3 -m surebet.settlement_tests)` (needs the repo root) and `python3 -m surebet.settlement_rules_tests` |
+| Phase B units, scripts, env | `python3 -m unittest discover -s "$REPO/deploy/phase-b" -p 'test_*.py'` and `(cd "$REPO" && bash deploy/phase-b/verify-offline.sh)` (needs the repo root) |
+| Settlement | `python3 -m surebet.settlement_tests` and `python3 -m surebet.settlement_rules_tests` |
 | Lean models or the invariants they describe | `python3 "$REPO/formal/verify/check_lean_static.py" --lake` (runs `lake build` in `formal/lean`) |
 
-- Known failure at R46 (`225583d0`): `verify-offline.sh` rejects the `[Install]` section in
-  `surebet-phase-b-route.socket`. Remove this note once fixed; do not relax the lint to hide it.
 - `check_lean_static.py` without `--lake` is only a fast static audit; it does not check the proofs.
 - `python3 -m surebet.formal_tests --lake` combines the static audit, `lake build` and `run_all.py`.
 - If behavior covered by a Lean model changes, update the model and its Python verifier together. Never weaken a

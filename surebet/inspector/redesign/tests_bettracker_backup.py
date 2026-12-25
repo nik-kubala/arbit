@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 from ...models import CONFIRMED
 from . import bettracker_backup as bt_backup
@@ -453,6 +454,7 @@ def _test_tampering_sidecars_and_corruption(root: Path) -> None:
 
     empty_bp = work / "empty.sqlite3"
     empty_bp.write_bytes(b"")
+    empty_bp.chmod(0o600)
     vr = bt_backup.verify_backup(empty_bp, now_us=NOW_US)
     assert vr["ok"] is False and "backup_empty" in vr["error_codes"], vr
 
@@ -466,6 +468,7 @@ def _test_tampering_sidecars_and_corruption(root: Path) -> None:
         fc.commit()
     finally:
         fc.close()
+    fake_bp.chmod(0o600)
     fake_m = {
         "application_id": bt_backup.APP_ID, "user_version": 2, "schema_version": 2,
         "last_seq": 0, "seq": 0, "sha256": _sha(fake_bp),
@@ -478,6 +481,7 @@ def _test_tampering_sidecars_and_corruption(root: Path) -> None:
     # Tampered accounting parity (balance modified in SQLite + forged sha256) -> MUST FAIL ledger_continuity
     bad_ledger_bp = work / "bad_accounting.sqlite3"
     bad_ledger_bp.write_bytes(orig_bytes)
+    bad_ledger_bp.chmod(0o600)
     bc = sqlite3.connect(str(bad_ledger_bp))
     try:
         bc.execute("UPDATE balances SET balance_cents = balance_cents + 500 WHERE book = 'fortuna'")
@@ -493,6 +497,66 @@ def _test_tampering_sidecars_and_corruption(root: Path) -> None:
     bt_backup.manifest_path_for(bad_ledger_bp).write_text(_json(bl_m), encoding="utf-8")
     vr = bt_backup.verify_backup(bad_ledger_bp, now_us=NOW_US)
     assert vr["ok"] is False and "ledger_continuity_failed" in vr["error_codes"], vr
+
+
+def _test_private_permissions_and_ownership(root: Path) -> None:
+    db_path = root / "perm_src" / "tracker.sqlite3"
+    bak_dir = root / "perm_baks"
+    _make_v1_betstore(db_path)
+    bak = Path(bt_backup.create_verified_backup(db_path, bak_dir, now_us=NOW_US)["backup_path"])
+
+    def verify():
+        return bt_backup.verify_backup(bak, now_us=NOW_US)
+
+    def latest():
+        return bt_backup.verify_latest_backup(bak_dir, now_us=NOW_US)
+
+    def cli_latest_rc() -> int:
+        return subprocess.run(
+            [sys.executable, "-m", "surebet.inspector.redesign.bettracker_backup",
+             "verify-latest", "--backup-dir", str(bak_dir), "--json"],
+            cwd=REPO_ROOT, capture_output=True, text=True,
+        ).returncode
+
+    def assert_dir_rejected() -> None:
+        res = latest()
+        assert res["ok"] is False and res["error_codes"] == ["insecure_permissions"], res
+        assert not any(res["checks"].values()), res["checks"]
+        st = bt_backup.inspect_backup_readiness(bak_dir, now_us=NOW_US)
+        assert st["ready"] is False and st["backup_dir_status"] == "insecure_permissions", st
+
+    def assert_file_rejected() -> None:
+        for res in (verify(), latest()):
+            assert res["ok"] is False and res["error_codes"] == ["backup_insecure_permissions"], res
+            assert res["checks"]["path"] is False and res["sha256"] is None
+        st = bt_backup.inspect_backup_readiness(bak_dir, now_us=NOW_US)
+        assert st["ready"] is False and st["total_verified_count"] == 0, st
+        assert bt_backup._lightweight_verified_check(bak) is False
+
+    assert verify()["ok"] is True and latest()["ok"] is True and cli_latest_rc() == 0
+
+    for mode in (0o755, 0o750, 0o701, 0o500):
+        os.chmod(bak_dir, mode)
+        assert_dir_rejected()
+    os.chmod(bak_dir, 0o755)
+    assert cli_latest_rc() == 1
+    os.chmod(bak_dir, 0o700)
+
+    for mode in (0o644, 0o640, 0o620, 0o604, 0o601):
+        os.chmod(bak, mode)
+        assert_file_rejected()
+    assert cli_latest_rc() == 1
+    os.chmod(bak, 0o600)
+
+    # Cudzí vlastník: bez roota sa simuluje posunom euid, súbor a adresár zvlášť.
+    with patch.object(bt_backup.os, "geteuid", return_value=os.geteuid() + 1):
+        assert_dir_rejected()
+        res = verify()
+        assert res["ok"] is False and res["error_codes"] == ["backup_insecure_permissions"], res
+        with patch.object(bt_backup, "_is_private_dir", return_value=True):
+            assert_file_rejected()
+
+    assert verify()["ok"] is True and latest()["ok"] is True
 
 
 def _test_inspect_backup_readiness(root: Path) -> None:
@@ -808,6 +872,21 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
     assert rw_st.returncode == 0, rw_st.stderr
     assert json.loads(rw_st.stdout)["status"] == "healthy"
 
+    # Wrapper spustený cez symlink (/usr/local/sbin) musí nájsť kód vydania, nie rodiča symlinku
+    sbin = root / "sbin"
+    sbin.mkdir(mode=0o700)
+    wrapper_link = sbin / WRAPPER_SCRIPT.name
+    wrapper_link.symlink_to(WRAPPER_SCRIPT)
+    rw_link = subprocess.run(
+        [str(wrapper_link), "verify-latest", "--json"],
+        env=wrap_env,
+        cwd=root,
+        capture_output=True,
+        text=True,
+    )
+    assert rw_link.returncode == 0, rw_link.stderr
+    assert json.loads(rw_link.stdout)["ok"] is True
+
     # Wrapper env parser must NOT execute shell command substitution inside env file
     sentinel = root / "must_not_exist_shell_exec"
     bad_env_file = root / "inject.env"
@@ -844,6 +923,15 @@ def _test_deploy_templates() -> None:
     svc = SERVICE_UNIT.read_text(encoding="utf-8")
     tmr = TIMER_UNIT.read_text(encoding="utf-8")
     env_ex = ENV_EXAMPLE.read_text(encoding="utf-8")
+    release = (REPO_ROOT / "deploy" / "bin" / "surebet-release").read_text(encoding="utf-8")
+    install = (REPO_ROOT / "deploy" / "install.sh").read_text(encoding="utf-8")
+
+    assert (
+        'ln -sfn "$ROOT/current/deploy/bin/surebet-bettracker-backup" /usr/local/sbin/surebet-bettracker-backup'
+        in release
+    )
+    state_dirs = install.split("for d in ", 1)[1].split("; do", 1)[0].replace("\\\n", " ").split()
+    assert {"bettracker", "bettracker-backups"} <= set(state_dirs), state_dirs
 
     for directive in (
         "Type=oneshot",
@@ -888,6 +976,7 @@ def run() -> None:
         _test_v1_betstore_backup_and_verify(root)
         _test_v2_live_wal_and_schema_compat(root)
         _test_tampering_sidecars_and_corruption(root)
+        _test_private_permissions_and_ownership(root)
         _test_inspect_backup_readiness(root)
         _test_cli_and_prune_and_wrapper(root)
         _test_deploy_templates()

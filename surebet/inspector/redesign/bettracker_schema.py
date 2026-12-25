@@ -11,6 +11,7 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import time
 import uuid
@@ -26,6 +27,12 @@ APP_ID = _APPLICATION_ID[False]          # 0x42545452 "BTTR"
 DEMO_APP_ID = _APPLICATION_ID[True]      # 0x4254444D — nikdy nemigrovať
 LEGACY_TABLES = ("legacy_balances", "legacy_bets", "legacy_ledger_log", "legacy_migrations")
 _HASH_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+# Systémové symlinky macOS; akýkoľvek iný symlink (alebo iný cieľ) sa odmieta.
+_DARWIN_SYSTEM_SYMLINKS = (
+    {Path("/tmp"): "private/tmp", Path("/var"): "private/var"}
+    if sys.platform == "darwin"
+    else {}
+)
 
 
 def _conflict(message):
@@ -263,10 +270,20 @@ def _fsync_dir(path):
         os.close(fd)
 
 
+def _is_allowed_system_symlink(path: Path) -> bool:
+    expected = _DARWIN_SYSTEM_SYMLINKS.get(path)
+    if expected is None:
+        return False
+    try:
+        return os.readlink(path) == expected
+    except OSError:
+        return False
+
+
 def _reject_symlink_components(path: Path) -> None:
     cur = Path(path).absolute()
     while True:
-        if cur.is_symlink() and cur != Path("/tmp"):
+        if cur.is_symlink() and not _is_allowed_system_symlink(cur):
             raise _conflict(f"Komponent cesty {cur} nesmie byť symlink")
         if cur.parent == cur:
             break

@@ -1,0 +1,113 @@
+name: Offline CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+
+jobs:
+  python:
+    name: Python testy
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
+      - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Settlement a BetTracker
+        # Tieto moduly majú vlastný run(); `python3 -m unittest` by v nich spustil 0 testov.
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          cd "$(mktemp -d)"
+          python3 -m surebet.settlement_tests
+          python3 -m surebet.inspector.redesign.tests_bettracker_backup
+          python3 -m surebet.inspector.redesign.tests_bettracker_schema
+          python3 -m surebet.inspector.tests_bettracker_v2
+      - name: Register, analytika a exekúcia
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          cd "$(mktemp -d)"
+          python3 -m unittest \
+            surebet.tests_sk_registry \
+            surebet.inspector.tests_analytics_overview \
+            surebet.inspector.tests_analytics_routes \
+            surebet.execution.readers.tests_safety_ast \
+            surebet.execution.tests_pilot_exit \
+            surebet.execution.tests_pilot_safety \
+            surebet.execution.tests_state_machine
+      - name: Nasadenie
+        run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          cd "$(mktemp -d)"
+          python3 "$GITHUB_WORKSPACE/deploy/test_systemd_graph.py"
+          python3 "$GITHUB_WORKSPACE/deploy/phase-b/test_deploy_phase_b.py"
+          python3 "$GITHUB_WORKSPACE/deploy/phase-b/pilot-broker/test_pilot_broker.py"
+      - name: Testy nezapísali nič do repozitára
+        run: test -z "$(git status --porcelain | tee /dev/stderr)"
+
+  formal:
+    name: Formálne overenie
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      - run: |
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          cd "$(mktemp -d)"
+          python3 "$GITHUB_WORKSPACE/formal/verify/verify_pilot_r35.py" --strict-upstream
+          python3 "$GITHUB_WORKSPACE/formal/verify/run_all.py"
+
+  phase-b:
+    name: Phase B offline kontrola
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: "3.13"
+      - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      # Skript odovzdáva unittestu absolútnu cestu, preto musí bežať z koreňa repozitára.
+      - run: bash deploy/phase-b/verify-offline.sh
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+      - name: Testy nezapísali nič do repozitára
+        run: test -z "$(git status --porcelain | tee /dev/stderr)"
+
+  node:
+    name: Node.js UI testy
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "22"
+      - run: node --test surebet/inspector/redesign/static/*.test.mjs surebet/inspector/static/*.test.mjs

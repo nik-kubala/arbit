@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -148,6 +149,9 @@ def _pending_bet(bet_id="bt_neg", stake_f=10.0, stake_t=10.0):
 
 def run():
     with tempfile.TemporaryDirectory() as tmp:
+        # Migrácia musí prejsť aj cez systémový symlink macOS; zapisovač (store) vyžaduje skutočnú cestu.
+        _system_symlinks(Path(tmp))
+        tmp = Path(tmp).resolve()
         _empty(Path(tmp))
         _extend_accounts(Path(tmp))
         _pending_case(Path(tmp))
@@ -511,6 +515,34 @@ def _conflicts(tmp):
     link.symlink_to(real)
     _expect(lambda: schema.migrate(srcp, link, now=NOW_US), "migration_conflict", 409)
     assert real.read_bytes() == b"x"
+
+
+def _system_symlinks(tmp):
+    from unittest.mock import patch
+
+    # Povolené sú len presné systémové symlinky macOS, nie symlink používateľa ani iný cieľ.
+    for path in ("/tmp", "/var"):
+        allowed = sys.platform == "darwin" and os.path.islink(path)
+        assert schema._is_allowed_system_symlink(Path(path)) is allowed
+    if sys.platform == "darwin":
+        schema._reject_symlink_components(Path("/var/folders"))
+        schema._reject_symlink_components(Path("/tmp/bettracker.sqlite3"))
+
+    real = _priv_dir(tmp / "real-dir")
+    link = tmp / "link-dir"
+    link.symlink_to(real)
+    _expect(lambda: schema._reject_symlink_components(link / "db.sqlite3"), "migration_conflict", 409)
+    system = schema._DARWIN_SYSTEM_SYMLINKS
+    with patch.object(schema, "_DARWIN_SYSTEM_SYMLINKS", {**system, link: "private/var"}):
+        _expect(lambda: schema._reject_symlink_components(link / "db.sqlite3"), "migration_conflict", 409)
+    with patch.object(schema, "_DARWIN_SYSTEM_SYMLINKS", {**system, link: str(real)}):
+        schema._reject_symlink_components(link / "db.sqlite3")
+
+    source = tmp / "symlink-source.sqlite3"
+    _raw_v1(source, {}, [], [])
+    target = _priv_dir(tmp / "migrated") / "v2.sqlite3"
+    schema.migrate(source, target, now=NOW_US)
+    assert target.is_file()
 
 
 def _backup_restore(tmp):

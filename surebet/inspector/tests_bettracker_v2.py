@@ -1,4 +1,5 @@
 """Offline overenie ručnej knihy cez verejné rozhrania a účtovné položky."""
+import os
 import sqlite3
 import tempfile
 import uuid
@@ -94,6 +95,8 @@ if __name__ == '__main__':
         from .bettracker_test_server import serve
         serve(Path(sys.argv[2]))
         sys.exit()
+    # Zapisovač odmieta symlinky v ceste, predvolený TMPDIR na macOS však leží pod /var -> /private/var.
+    os.environ['TMPDIR'] = tempfile.tempdir = str(Path(tempfile.gettempdir()).resolve())
     pending_migration()
     writer()
     # Každá sada má vlastný __main__ a môže mať vlastnú slučku alebo potomkov.

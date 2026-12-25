@@ -40,7 +40,8 @@ id "$APP" >/dev/null 2>&1 || useradd --system --user-group --home-dir "$LIB" --n
 install -d -m 0755 -o root -g root "$ROOT" "$ROOT/releases" "$ROOT/node"
 install -d -m 0750 -o "$APP" -g "$APP" "$LIB"
 for d in x11 locks gateway fortuna tipos scanner inspector monitor receivers receivers/bet365 receivers/tipsport \
-         automat automat/bet365 automat/prematch profiles profiles/bet365 profiles/prematch profiles/tipsport-live vnc; do
+         automat automat/bet365 automat/prematch profiles profiles/bet365 profiles/prematch profiles/tipsport-live vnc \
+         bettracker bettracker-backups; do
   install -d -m 0700 -o "$APP" -g "$APP" "$LIB/$d"
 done
 install -d -m 0755 -o root -g root "$ROOT/extensions"

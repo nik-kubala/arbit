@@ -198,13 +198,21 @@ def meta_path_for(backup_path: str | Path) -> Path:
     return p.with_name(p.name + ".meta.json")
 
 
+def _is_private_dir(st: os.stat_result) -> bool:
+    return st.st_uid == os.geteuid() and stat.S_IMODE(st.st_mode) == 0o700
+
+
+def _is_private_file(st: os.stat_result) -> bool:
+    return st.st_uid == os.geteuid() and not stat.S_IMODE(st.st_mode) & 0o077
+
+
 def _ensure_private_backup_dir(backup_dir: Path, *, create: bool = True) -> Path:
     p = _reject_symlinks(backup_dir, "Adresár záloh")
     if p.exists():
         if not p.is_dir():
             raise BackupError("not_a_directory", 409, f"Cieľ záloh nie je adresár: {p}")
         st = p.lstat()
-        if st.st_uid != os.geteuid() or (stat.S_IMODE(st.st_mode) != 0o700):
+        if not _is_private_dir(st):
             raise BackupError(
                 "insecure_permissions",
                 409,
@@ -475,7 +483,15 @@ def verify_backup(
     if not bpath.is_file():
         add_error("backup_not_regular_file", f"Záloha nie je regulárny súbor: {bpath.name}")
         return result
-    actual_size = bpath.lstat().st_size
+    st = bpath.lstat()
+    if not _is_private_file(st):
+        add_error(
+            "backup_insecure_permissions",
+            f"Súbor zálohy {bpath.name} musí patriť aktuálnemu používateľovi a mať práva 0600 "
+            f"bez prístupu pre skupinu a ostatných (aktuálne {oct(stat.S_IMODE(st.st_mode))})",
+        )
+        return result
+    actual_size = st.st_size
     result["size_bytes"] = actual_size
     if actual_size <= 0:
         add_error("backup_empty", f"Súbor zálohy je prázdny: {bpath.name}")
@@ -1077,7 +1093,8 @@ def _lightweight_verified_check(backup_file: Path) -> bool:
     if m_errs or manifest is None:
         return False
     try:
-        if backup_file.lstat().st_size != manifest["size"]:
+        st = backup_file.lstat()
+        if not _is_private_file(st) or st.st_size != manifest["size"]:
             return False
     except OSError:
         return False
@@ -1258,7 +1275,7 @@ def inspect_backup_readiness(
 
     # Case 4: Permissions & ownership check (matches Ledger.daily_backup)
     st = bdir.lstat()
-    if require_private_perms and (st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700):
+    if require_private_perms and not _is_private_dir(st):
         result["status"] = "insecure_dir"
         result["backup_dir_status"] = "insecure_permissions"
         result["verify_status"] = "failed"
@@ -1520,11 +1537,11 @@ def verify_latest_backup(
     *,
     now_us: int | None = None,
 ) -> dict[str, Any]:
-    """Locate the newest backup file in `backup_dir` and run `verify_backup()` on it."""
+    """Locate the newest backup file in a private `backup_dir` and run `verify_backup()` on it."""
     checked_us = _now_us(now_us)
     bdir = Path(backup_dir)
-    bad_sym = _find_symlink_component(bdir)
-    if bad_sym is not None or not bdir.exists() or not bdir.is_dir():
+
+    def failed(code: str, msg: str, sidecars: list[str] | None = None) -> dict[str, Any]:
         return {
             "ok": False,
             "backup_path": str(bdir),
@@ -1542,10 +1559,10 @@ def verify_latest_backup(
             "last_seq": None,
             "journal_rows": None,
             "immutable_open": False,
-            "sidecars_found": [],
+            "sidecars_found": sidecars or [],
             "checks": {
                 "path": False,
-                "no_sidecars": False,
+                "no_sidecars": sidecars == [],
                 "manifest": False,
                 "size": False,
                 "sha256": False,
@@ -1555,46 +1572,27 @@ def verify_latest_backup(
                 "schema": False,
                 "ledger_continuity": False,
             },
-            "error_codes": ["backup_dir_invalid"],
-            "errors": [f"Adresár záloh nie je dostupný alebo platný: {bdir}"],
+            "error_codes": [code],
+            "errors": [msg],
             "control": None,
         }
+
+    if _find_symlink_component(bdir) is not None or not bdir.exists() or not bdir.is_dir():
+        return failed("backup_dir_invalid", f"Adresár záloh nie je dostupný alebo platný: {bdir}")
+    st = bdir.lstat()
+    if not _is_private_dir(st):
+        return failed(
+            "insecure_permissions",
+            f"Adresár záloh {bdir} musí mať práva presne 0700 a patriť aktuálnemu používateľovi "
+            f"(aktuálne {oct(stat.S_IMODE(st.st_mode))}).",
+        )
     candidates = _list_backup_candidates(bdir)
     if not candidates:
-        return {
-            "ok": False,
-            "backup_path": str(bdir),
-            "filename": None,
-            "manifest_path": None,
-            "verified_at": _iso_utc(checked_us),
-            "verified_at_us": checked_us,
-            "sha256": None,
-            "sha256_prefix": None,
-            "expected_sha256": None,
-            "size_bytes": None,
-            "schema_version": None,
-            "application_id": None,
-            "seq": None,
-            "last_seq": None,
-            "journal_rows": None,
-            "immutable_open": False,
-            "sidecars_found": _sidecars_in_dir(bdir),
-            "checks": {
-                "path": False,
-                "no_sidecars": not bool(_sidecars_in_dir(bdir)),
-                "manifest": False,
-                "size": False,
-                "sha256": False,
-                "restore_stage": False,
-                "sqlite_integrity": False,
-                "foreign_keys": False,
-                "schema": False,
-                "ledger_continuity": False,
-            },
-            "error_codes": ["no_backups_found"],
-            "errors": [f"V adresári záloh sa nenašla žiadna záloha: {bdir}"],
-            "control": None,
-        }
+        return failed(
+            "no_backups_found",
+            f"V adresári záloh sa nenašla žiadna záloha: {bdir}",
+            _sidecars_in_dir(bdir),
+        )
     _, latest_path = candidates[0]
     res = verify_backup(latest_path, now_us=checked_us)
     meta_errs = _check_meta_consistency(latest_path, res) if res["ok"] else []
