@@ -268,6 +268,23 @@ class AnalyticsTests(unittest.TestCase):
         )["collectors"]}
         self.assertEqual(unknown_by_book["FortunaSK"]["state"], "unknown")
 
+    def test_dead_source_cannot_refresh_or_stale_a_healthy_catalogue(self):
+        old = dict(bookmaker="Tipos", source="old", mode="prematch", state="off", stale=True,
+                   freshness={"market": {"newest_at": 199}}, coverage={"received": 800})
+        active = dict(bookmaker="Tipos", source="current", mode="prematch", state="ok", stale=False,
+                      freshness={"market": {"newest_at": 170}}, coverage={"received": 20})
+        book = {"sources": [{"source": "current", "available": True, "reachable": True, "prematch": 20}]}
+        for source in (book, None):
+            with self.subTest(books=bool(source)):
+                row = analytics._collector("Tipos", {"quality": {"rows": [old, active]}}, 200, source)
+                self.assertEqual((row["state"], row["events"], row["age_seconds"]), ("available", 20, 30))
+        # A healthy catalogue alone supplies no market timestamp. With only a
+        # terminal source, retain its last known age and stale status.
+        ops = {"quality": {"rows": [old]}}
+        self.assertIsNone(analytics._collector("Tipos", ops, 200, book)["age_seconds"])
+        dead = analytics._collector("Tipos", ops, 200)
+        self.assertEqual((dead["state"], dead["age_seconds"]), ("stale", 1))
+
     def test_books_runtime_error_is_contained_without_leaking_message(self):
         def boom():
             raise RuntimeError("PRIVATE_BOOM")

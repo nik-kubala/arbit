@@ -10,7 +10,10 @@ import json
 import sqlite3
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Barrier
 
 from . import match_store as MS
 from .match_store import MatchStore, evidence_snapshot
@@ -45,6 +48,33 @@ def _verify(st: MatchStore, native: str = "slovan bratislava", canonical: str = 
     kw.setdefault("author", "reviewer:test")
     st.record_verified_binding(KIND, "Fortuna", "fortuna_prematch", "soccer", native,
                                canonical, **kw)
+
+
+def test_worker_exit_closes_cached_readers(tmp: Path) -> None:
+    folder = tmp / "worker-readers"
+    folder.mkdir()
+    with closing(_store(folder)) as store:
+        path = store._file
+    ready = Barrier(4)
+
+    def read():
+        first = evidence_snapshot(path)
+        assert first.available, first
+        ready.wait(timeout=10)
+        assert evidence_snapshot(path) is first
+        return MS._EVIDENCE_READERS.reader.db
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(read) for _ in range(4)]
+        connections = [future.result() for future in futures]
+    assert len(set(connections)) == 4
+    for db in connections:
+        try:
+            db.execute("SELECT 1")
+        except sqlite3.ProgrammingError as e:
+            assert "closed" in str(e), e
+        else:
+            raise AssertionError("spojenie ukončeného vlákna ostalo otvorené")
 
 
 def test_corroboration(tmp: Path) -> None:
@@ -141,6 +171,7 @@ def test_corroboration(tmp: Path) -> None:
 def run() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="verified-registry-tests-"))
     test_corroboration(tmp)
+    test_worker_exit_closes_cached_readers(tmp)
 
     # ---------- 1. migrácia a schéma ----------
     st = _store(tmp)

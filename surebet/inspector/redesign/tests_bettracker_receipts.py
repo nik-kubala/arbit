@@ -8,6 +8,7 @@ import json
 import sqlite3
 import uuid
 
+from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
 from .bettracker_receipts import apply, effective_decisions
 from .bettracker_store import BetError, _json
 
@@ -120,7 +121,7 @@ def _ev(ref="doc-1", typ="operator_receipt"):
 
 
 def _setup(cash=10000):
-    db = sqlite3.connect(":memory:")
+    db = memory_db()
     db.row_factory = sqlite3.Row
     db.executescript(DDL)
     db.execute("INSERT INTO control VALUES(1,0,0,0)")
@@ -223,6 +224,7 @@ def _accept(db, tx, acct, op, tid, **kw):
     return apply(tx, "accept", data)
 
 
+@with_databases
 def test_accept_terms_changed():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="intent_recorded", hold=2000)
@@ -240,6 +242,7 @@ def test_accept_terms_changed():
     assert att["provider_state"] == "accepted" and att["decided_us"] == NOW + 5000
 
 
+@with_databases
 def test_reject_releases_hold_no_turnover():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -252,6 +255,7 @@ def test_reject_releases_hold_no_turnover():
     assert _ticket_row(db, tid)["submission"] == "rejected"
 
 
+@with_databases
 def test_unknown_upper_increases_hold():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -266,6 +270,7 @@ def test_unknown_upper_increases_hold():
     assert hold["amount"] == 3000
 
 
+@with_databases
 def test_unknown_without_upper_unbounded_review():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="intent_recorded", hold=0)
@@ -278,6 +283,7 @@ def test_unknown_without_upper_unbounded_review():
     assert "unknown_unbounded" in reasons, reasons
 
 
+@with_databases
 def test_submitted_after_unknown_fills_time_no_entries():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -293,6 +299,7 @@ def test_submitted_after_unknown_fills_time_no_entries():
     assert detail["submitted_us"] == NOW + 1500
 
 
+@with_databases
 def test_attestation_reject_downgraded_to_unknown():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -306,6 +313,7 @@ def test_attestation_reject_downgraded_to_unknown():
     assert "reject_unverified" in [r["reason"] for r in _reviews(db, tid)]
 
 
+@with_databases
 def test_not_submitted_before_attempt_releases():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="awaiting_manual", hold=2000)
@@ -316,6 +324,7 @@ def test_not_submitted_before_attempt_releases():
     assert _sums(db, acct)["h"] == 0
 
 
+@with_databases
 def test_incomplete_accept_becomes_unknown_hold():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -339,6 +348,7 @@ def _accepted_ticket():
     return db, tx, acct, op, tid
 
 
+@with_databases
 def test_partial_credits_and_correct_credit():
     db, tx, acct, op, tid = _accepted_ticket()
     d1 = apply(tx, "decision", {"op": op, "ticket": tid, "result": "refunded",
@@ -375,6 +385,7 @@ def _credit_seq(db, tid, cost):
     raise AssertionError("credit nenájdený")
 
 
+@with_databases
 def test_loss_auto_settles():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "lost",
@@ -388,6 +399,7 @@ def test_loss_auto_settles():
     assert pay["decision_seq"] == d["seq"]
 
 
+@with_databases
 def test_credit_pending_math():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -397,6 +409,7 @@ def test_credit_pending_math():
     assert _ticket_row(db, tid)["result"] == "won"
 
 
+@with_databases
 def test_credit_replay_and_conflicts():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -424,6 +437,7 @@ def test_credit_replay_and_conflicts():
         assert e.status == 409, e.code
 
 
+@with_databases
 def test_duplicate_accept_same_facts_noop():
     db, tx, acct, op, tid = _accepted_ticket()
     before = _sums(db, acct)
@@ -432,6 +446,7 @@ def test_duplicate_accept_same_facts_noop():
     assert _sums(db, acct) == before
 
 
+@with_databases
 def test_reopen_full_debit_then_loss():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "refunded",
@@ -454,6 +469,7 @@ def test_reopen_full_debit_then_loss():
     assert _ticket_row(db, tid)["result"] == "lost"
 
 
+@with_databases
 def test_reopen_partial_debit_disputed():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -476,6 +492,7 @@ def test_reopen_partial_debit_disputed():
     assert "reopen_partial" in [r["reason"] for r in _reviews(db, tid)]
 
 
+@with_databases
 def test_correct_accept_replays_chain():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -496,6 +513,7 @@ def test_correct_accept_replays_chain():
     assert _ticket_row(db, tid)["accepted_minor"] == 2000
 
 
+@with_databases
 def test_record_external_new_accepted():
     db, tx, acct, op = _setup()
     native = {"bookmaker": "fortuna", "outcome": "1", "description": "d1"}
@@ -515,6 +533,7 @@ def test_record_external_new_accepted():
     assert detail["ticket"] == tx.ticket
 
 
+@with_databases
 def test_record_external_attached_releases_hold():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="awaiting_manual", hold=2000,
@@ -532,6 +551,7 @@ def test_record_external_attached_releases_hold():
     assert s["h"] == 0 and s["o"] == 2000 and s["c"] == 8000, s
 
 
+@with_databases
 def test_record_external_unknown_unbounded():
     db, tx, acct, op = _setup()
     detail = apply(tx, "record_external",
@@ -544,6 +564,7 @@ def test_record_external_unknown_unbounded():
 
 
 
+@with_databases
 def test_legacy_pending_confirm():
     db, _, _, _ = _setup(cash=None)
     tx, acct, op, tid = _legacy_ticket(db, "unknown", hold=2000, hold_kind="legacy_unknown")
@@ -562,6 +583,7 @@ def test_legacy_pending_confirm():
     assert lm["status"] == "confirmed"
 
 
+@with_databases
 def test_legacy_settled_confirm_no_cash_twice():
     db, _, _, _ = _setup(cash=None)
     tx, acct, op, tid = _legacy_ticket(db, "legacy_unverified")
@@ -580,6 +602,7 @@ def test_legacy_settled_confirm_no_cash_twice():
     assert _reviews(db, tid) == []  # review vyriešené
 
 
+@with_databases
 def test_legacy_exclude_pending_releases_hold():
     db, _, _, _ = _setup(cash=None)
     tx, acct, op, tid = _legacy_ticket(db, "unknown", hold=2000, hold_kind="legacy_unknown")
@@ -591,6 +614,7 @@ def test_legacy_exclude_pending_releases_hold():
     assert lm["status"] == "excluded"
 
 
+@with_databases
 def test_invalid_transitions():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="planned", planned=2000)
@@ -613,6 +637,7 @@ def test_invalid_transitions():
             assert e.status in (404, 409, 422), (action, e.code)
 
 
+@with_databases
 def test_decision_cost_exceeds_stake_rejected():
     db, tx, acct, op, tid = _accepted_ticket()
     try:
@@ -624,6 +649,7 @@ def test_decision_cost_exceeds_stake_rejected():
         assert e.status == 422, e.code
 
 
+@with_databases
 def test_correct_cash_preserves_payment_reference():
     db, tx, acct, op = _setup()
     seq = tx.event("cash", {"account": acct, "kind": "deposit", "amount_minor": 500,
@@ -642,6 +668,7 @@ def test_correct_cash_preserves_payment_reference():
     assert pay is not None and pay["decision_seq"] is None
 
 
+@with_databases
 def test_correct_adjust_restores_payment():
     db, tx, acct, op = _setup()
     seq = tx.event("adjust", {"account": acct, "difference_minor": 300,
@@ -658,6 +685,7 @@ def test_correct_adjust_restores_payment():
     assert db.execute("SELECT COUNT(*) c FROM payments WHERE reference='adj-1'").fetchone()["c"] == 1
 
 
+@with_databases
 def test_partial_reopen_moves_cash():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -677,6 +705,7 @@ def test_partial_reopen_moves_cash():
     assert s["c"] == before["c"] - 1000 and s["o"] == before["o"] and s["p"] == before["p"], s
 
 
+@with_databases
 def test_unknown_observed_floor_and_chronology():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -697,6 +726,7 @@ def test_unknown_observed_floor_and_chronology():
         assert e.status == 422, e.code
 
 
+@with_databases
 def test_correct_accept_after_paid_decision_credit():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -728,6 +758,7 @@ def test_correct_accept_after_paid_decision_credit():
     assert new_acc["accepted_minor"] == 2000
 
 
+@with_databases
 def test_repeated_correction_of_credit():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -751,6 +782,7 @@ def test_repeated_correction_of_credit():
     assert db.execute("SELECT COUNT(*) c FROM payments WHERE reference='cred-1'").fetchone()["c"] == 1
 
 
+@with_databases
 def test_direct_accept_from_planned_rejected():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="planned", hold=2000)
@@ -761,6 +793,7 @@ def test_direct_accept_from_planned_rejected():
         assert e.status == 409, e.code
 
 
+@with_databases
 def test_partial_reopen_not_pending_effective():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -792,6 +825,7 @@ def test_partial_reopen_not_pending_effective():
         assert e.status == 409, e.code
 
 
+@with_databases
 def test_full_reopen_of_loss_decision():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "lost",
@@ -823,6 +857,7 @@ def test_full_reopen_of_loss_decision():
         assert e.status == 409, e.code
 
 
+@with_databases
 def test_correct_rejected_accept_not_created():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="unknown", hold=2000)
@@ -851,6 +886,7 @@ def _hold_row_amt(db, tid):
     return r["amount"] if r else 0
 
 
+@with_databases
 def test_correct_unknown_syncs_hold_and_no_dup_reviews():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -874,6 +910,7 @@ def test_correct_unknown_syncs_hold_and_no_dup_reviews():
     assert att["upper_minor"] == 2500, att
 
 
+@with_databases
 def test_correct_unknown_then_accept_chain_holds_agree():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000)
@@ -892,6 +929,7 @@ def test_correct_unknown_then_accept_chain_holds_agree():
     assert _ticket_row(db, tid)["submission"] == "accepted"
 
 
+@with_databases
 def test_second_reopen_after_partial_blocked():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -918,6 +956,7 @@ def test_second_reopen_after_partial_blocked():
     assert _sums(db, acct)["c"] == cash_after_credit - 1000
 
 
+@with_databases
 def test_settled_basis_full_reopen_real_cash():
     db, _, _, _ = _setup(cash=None)
     tx2, acct, op, tid = _legacy_ticket(db, "legacy_unverified")
@@ -943,6 +982,7 @@ def test_settled_basis_full_reopen_real_cash():
     assert eff and eff[0]["credited"] is True  # loss auto-kredit
 
 
+@with_databases
 def test_unreviewed_legacy_bricks_nonlegacy_verdicts():
     db, _, _, _ = _setup(cash=None)
     tx2, acct, op, tid = _legacy_ticket(db, "unknown", hold=2000, hold_kind="legacy_unknown")
@@ -963,6 +1003,7 @@ def test_unreviewed_legacy_bricks_nonlegacy_verdicts():
     assert _hold_row_amt(db, tid) == 2000
 
 
+@with_databases
 def test_correct_submitted_after_accept():
     db, tx, acct, op = _setup()
     tid = _ticket(db, tx, acct, op, submission="intent_recorded", hold=2000)
@@ -981,6 +1022,7 @@ def test_correct_submitted_after_accept():
     assert "submitted_conflict" not in [r["reason"] for r in _reviews(db, tid)]
 
 
+@with_databases
 def test_correct_cash_invalid_kind_and_adjust_effective():
     db, tx, acct, op = _setup()
     seq = tx.event("cash", {"account": acct, "kind": "deposit", "amount_minor": 500,
@@ -1013,6 +1055,7 @@ def test_correct_cash_invalid_kind_and_adjust_effective():
     assert ev["effective_us"] == NOW + 5000, ev
 
 
+@with_databases
 def test_correct_reopen_decision_and_unverified_dependent():
     db, tx, acct, op, tid = _accepted_ticket()
     d = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -1058,6 +1101,7 @@ def test_correct_reopen_decision_and_unverified_dependent():
     assert eff2 and eff2[0]["credited"] is True, eff2
 
 
+@with_databases
 def test_mixed_result_and_not_submitted_provider_state():
     db, tx, acct, op, tid = _accepted_ticket()
     d1 = apply(tx, "decision", {"op": op, "ticket": tid, "result": "won",
@@ -1082,6 +1126,7 @@ def test_mixed_result_and_not_submitted_provider_state():
     assert att["provider_state"] == "not_submitted", att
 
 
+@with_databases
 def test_unverified_decision_reopen_opens_closed_op():
     db, tx, acct, op, tid = _accepted_ticket()
     db.execute("UPDATE operations SET closed_us=? WHERE id=?", (NOW + 500, op)); db.commit()
@@ -1095,6 +1140,7 @@ def test_unverified_decision_reopen_opens_closed_op():
     assert eff == []
 
 
+@with_databases
 def test_correct_unverified_decision_with_strong_evidence():
     """Strong-evidence correct on an attestation-downgraded decision upgrades it
     to a real effective decision (creditable / auto-credited loss) instead of

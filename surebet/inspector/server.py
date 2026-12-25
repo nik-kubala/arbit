@@ -11,6 +11,8 @@ import logging
 import json
 import os
 from .. import execution_policy
+from ..bookmaker_registry import DISPLAY_NAMES
+from ..ingestion import registry
 from .arb_analytics import analytics
 from . import analytics_overview
 from .bookmaker_scorecard import (
@@ -142,7 +144,7 @@ OPERATOR_PAGE = """<!doctype html>
   <section aria-label="Ovládanie hľadania"><div id="operator-arb"></div></section>
   <section aria-label="Výpadky"><div id="operator-outage"></div></section>
   <section aria-label="Identita a Review Queue"><div id="operator-review"></div></section>
-  <section><label>Živý kanál zmien <select id="operator-stream-book"><option value="">Bez odberu</option><option value="FortunaSK">Fortuna</option><option value="NikeSK">Niké</option><option value="Tipos">Tipos</option><option value="Synottip">SYNOTtip</option><option value="Stake">Stake</option><option value="TipsportSK">Tipsport</option></select></label><div id="operator-stream"></div></section>
+  <section><label>Živý kanál zmien <select id="operator-stream-book"><option value="">Bez odberu</option>__STREAM_BOOKS__</select></label><div id="operator-stream"></div></section>
 </main>
 <script src="/api/review/ui.js"></script>
 <script src="/proxy.js"></script>
@@ -650,8 +652,13 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if not self._operator_ok():
                     return self._json(403, {"error": "operator_origin"})
                 if path == "/operator":
-                    page = OPERATOR_PAGE.replace("__OPERATOR_ORIGIN__",
-                        html.escape(operator_origin, quote=True))
+                    options = "".join(
+                        f'<option value="{html.escape(info.bookmaker, quote=True)}">'
+                        f'{html.escape(DISPLAY_NAMES.get(info.bookmaker, info.bookmaker))}</option>'
+                        for info in registry.infos().values()
+                    )
+                    page = OPERATOR_PAGE.replace("__STREAM_BOOKS__", options).replace(
+                        "__OPERATOR_ORIGIN__", html.escape(operator_origin, quote=True))
                     return self._send(200, page.encode(), "text/html; charset=utf-8", extra_headers=OPERATOR_CSP)
                 if path in ("/operator/classic", "/operator/classic/"):
                     return self._send(308, b"", extra_headers={"Location": CLASSIC_PATH})
@@ -690,18 +697,17 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 fpath, ctype = entry
                 return self._send(200, fpath.read_bytes(), ctype)
             if path == "/api/app/meta":
-                if operator_origin is None:
-                    return self._json(404, {"error": "not_found"})
-                if not self._operator_ok():
+                operator = operator_origin is not None
+                if operator and not self._operator_ok():
                     return self._json(403, {"error": "operator_origin"})
                 logos = sorted(p.stem for p in (REDESIGN_STATIC / "logos").glob("*.svg"))
-                pilot_available = bool(routes is not None and routes.get_handler("/api/pilot/status") is not None)
+                pilot_available = operator and routes is not None and routes.get_handler("/api/pilot/status") is not None
                 return self._json(200, {
-                    "mode": "operator",
-                    "upstream": True,
+                    "mode": "operator" if operator else "read_only",
+                    "upstream": operator,
                     "production": False,
-                    "preview_tracker": True,
-                    "bettracker_v2": bool(bettracker_enabled),
+                    "preview_tracker": operator,
+                    "bettracker_v2": operator and bool(bettracker_enabled),
                     "helper_proxy": False,
                     "pilot_available": pilot_available,
                     "now": time.time(),
@@ -1401,9 +1407,17 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
 
         def server_close(self) -> None:
             try:
-                _scorecard_cache.close()
-            finally:
                 super().server_close()
+            finally:
+                # A late daemon worker must not reopen the lazy store during shutdown.
+                with _feedback_lock:
+                    store = _feedback_cache.get("store")
+                    _feedback_cache["store"] = None
+                try:
+                    if store is not None:
+                        store.close()
+                finally:
+                    _scorecard_cache.close()
 
     server = _InspectorHTTPServer((host, port), Handler)
     server._scorecard_cache = _scorecard_cache  # type: ignore[attr-defined]

@@ -9,6 +9,7 @@ import sqlite3
 import tempfile
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 
 from .bettracker_store import BOOK_KEYS, BetError, BetStore, seed_demo
@@ -287,7 +288,7 @@ def _durable():
         _expect(lambda: imported.add_bet(request), "idempotency_conflict", 409)
 
         # Chyba pri druhom zápise logu musí vrátiť aj už vykonanú zmenu prvej stávkovky.
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("""CREATE TRIGGER reject_settle BEFORE INSERT ON ledger_log
                           WHEN NEW.kind = 'settle' AND NEW.book = 'tipsport'
                           BEGIN SELECT RAISE(ABORT, 'simulated failure'); END""")
@@ -298,7 +299,7 @@ def _durable():
         else:
             raise AssertionError("zápis mal zlyhať")
         assert BetStore(path, now=now).snapshot() == before
-        with sqlite3.connect(path) as db:
+        with closing(sqlite3.connect(path)) as db, db:
             db.execute("DROP TRIGGER reject_settle")
         winning = {"result": "won", "actual_payout_eur": 41.73}
         _expect(lambda: restarted.settle(bet["id"], [

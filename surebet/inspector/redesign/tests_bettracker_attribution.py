@@ -6,6 +6,7 @@ import sqlite3
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
 from . import bettracker_attribution as AT
 from .bettracker_store import BetError
 
@@ -53,7 +54,7 @@ CREATE TABLE holds(ticket TEXT PRIMARY KEY, kind TEXT NOT NULL, amount INTEGER N
 
 class AttrFx:
     def __init__(self):
-        self.db = sqlite3.connect(":memory:")
+        self.db = memory_db()
         self.db.row_factory = sqlite3.Row
         self.db.executescript(DDL)
         self.seq = 0
@@ -176,6 +177,7 @@ def _assert_reconciles(item):
         assert item["plan_expected_profit_minor"] + sum(item["buckets"].values()) == item["final_pnl_minor"]
 
 
+@with_databases
 def test_clean_settled_and_multi_factor_exact_reconciliation():
     fx = AttrFx()
     t = fx.t0
@@ -265,6 +267,7 @@ def test_clean_settled_and_multi_factor_exact_reconciliation():
     assert summ["plan_expected_profit_minor"] + summ["total_delta_vs_plan_minor"] == summ["actual_realized_pnl_minor"]
 
 
+@with_databases
 def test_unsettled_ops_never_display_final_pnl():
     fx = AttrFx()
     t = fx.t0
@@ -316,6 +319,7 @@ def test_unsettled_ops_never_display_final_pnl():
     assert all(v == 0 for v in summ["buckets"].values())
 
 
+@with_databases
 def test_pinned_as_of_seq_transitions_unsettled_to_settled():
     fx = AttrFx()
     t = fx.t0
@@ -342,6 +346,7 @@ def test_pinned_as_of_seq_transitions_unsettled_to_settled():
         assert exc.status == 400
 
 
+@with_databases
 def test_plan_fallback_extra_recovery_leg_and_missing_planned_odds():
     """P1-1 regression: fallback branch reconciles to (final_pnl - plan_expected_profit)."""
     fx = AttrFx()

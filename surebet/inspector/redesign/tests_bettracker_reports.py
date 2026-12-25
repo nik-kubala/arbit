@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
 try:
     from . import bettracker_reports as R
 except ImportError:  # pragma: no cover
@@ -56,7 +57,7 @@ CREATE TABLE holds(ticket TEXT PRIMARY KEY, kind TEXT NOT NULL, amount INTEGER N
 
 class Fx:
     def __init__(self):
-        self.db = sqlite3.connect(":memory:")
+        self.db = memory_db()
         self.db.row_factory = sqlite3.Row
         self.db.executescript(DDL)
         self.seq = 0
@@ -132,6 +133,7 @@ class Fx:
         return {"acc": s_acc, "cr1": s_cr1, "cr2": s_cr2, "dec2": s_dec2, "t_acc": t_acc, "t30": t30}
 
 
+@with_databases
 def test_boundaries_dst():
     # 29 Mar 2026: 23h day; 25 Oct 2026: 25h day (Europe/Bratislava).
     s, e = R.boundaries(local_us(2026, 3, 29, 12), "day")
@@ -157,6 +159,7 @@ def test_boundaries_dst():
     assert weeks[-1][1] == local_us(2026, 12, 14, 0)
 
 
+@with_databases
 def test_report_kpis_and_roi():
     fx = Fx()
     fx.basic()
@@ -178,6 +181,7 @@ def test_report_kpis_and_roi():
     assert rep2["buckets"][0]["from"] == "2026-03-01"
 
 
+@with_databases
 def test_report_pin_and_correction():
     fx = Fx()
     ids = fx.basic()
@@ -203,6 +207,7 @@ def test_report_pin_and_correction():
     assert row["roi"] == "-16.67"
 
 
+@with_databases
 def test_drilldown_matches_report():
     fx = Fx()
     ids = fx.basic()
@@ -231,6 +236,7 @@ def test_drilldown_matches_report():
     assert [i["id"] for i in pend["items"]] == ["t2"], pend
 
 
+@with_databases
 def test_pagination_and_filters():
     fx = Fx()
     fx.account()
@@ -256,6 +262,7 @@ def test_pagination_and_filters():
     assert none["items"] == []
 
 
+@with_databases
 def test_operations_and_audit():
     fx = Fx()
     ids = fx.basic()
@@ -273,6 +280,7 @@ def test_operations_and_audit():
     assert any(i["entries"] for i in by_ticket["items"])
 
 
+@with_databases
 def test_rejected_unknown_kpis():
     fx = Fx()
     fx.account()
@@ -293,6 +301,7 @@ def test_rejected_unknown_kpis():
     assert row["turnover"] == 0 and row["accepted"] == 0
 
 
+@with_databases
 def test_multi_currency_no_mixing():
     fx = Fx()
     fx.basic()
@@ -313,6 +322,7 @@ def test_multi_currency_no_mixing():
     assert totals["USD"]["cash"] == 4300
 
 
+@with_databases
 def test_history_30d():
     fx = Fx()
     fx.account()
@@ -348,6 +358,7 @@ def test_history_30d():
     h2 = R.history(fx2.db, [{"id": "a1", "book": "fortuna"}], {"snapshot": {"sport": "football"}}, local_us(2026, 4, 15, 12))
     assert h2["a1"]["unknown"] == 1 and h2["a1"]["attempts"] == 0 and h2["a1"]["unclicked_unknown"] == 1, h2
 
+@with_databases
 def test_reopen_full_debit():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -384,6 +395,7 @@ def test_reopen_full_debit():
 
 
 
+@with_databases
 def test_reopen_partial_and_pin():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -423,6 +435,7 @@ def test_reopen_partial_and_pin():
     assert [i["id"] for i in dec_basis["items"]] == ["t1"]
 
 
+@with_databases
 def test_arbitrary_period_alignment():
     fx = Fx(); fx.basic()
     # Explicit start is inclusive even when the week is clipped on Sunday.
@@ -443,6 +456,7 @@ def test_arbitrary_period_alignment():
 
 
 
+@with_databases
 def test_reopen_partial_debit_entry():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -474,6 +488,7 @@ def test_reopen_partial_debit_entry():
 
 
 
+@with_databases
 def test_totals_cash_capital_two_accounts_multi_bucket():
     fx = Fx()
     # a1: opening 10000 on 28 Mar; accept 1800 on 29 Mar -> cash 8200 at period end.
@@ -500,6 +515,7 @@ def test_totals_cash_capital_two_accounts_multi_bucket():
 
 
 
+@with_databases
 def test_parse_when_strict_dst_and_malformed():
     from surebet.inspector.redesign.bettracker_store import BetError
     # ISO dates allowed (local midnight).
@@ -532,6 +548,7 @@ def test_parse_when_strict_dst_and_malformed():
             assert e.status == 400
 
 
+@with_databases
 def test_unverified_and_reopen_pending_not_pending():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -554,6 +571,7 @@ def test_unverified_and_reopen_pending_not_pending():
 
 
 
+@with_databases
 def test_record_external_submissions_and_loss_decision():
     fx = Fx()
     fx.account(); fx.op()
@@ -603,6 +621,7 @@ def test_record_external_submissions_and_loss_decision():
     assert tot["pnl"] == -1800 and tot["settled_cost"] == 1800 and tot["credits_count"] >= 1, tot
 
 
+@with_databases
 def test_cash_flows_and_fees_mixed():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -633,6 +652,7 @@ def test_cash_flows_and_fees_mixed():
 
 
 
+@with_databases
 def test_partial_reopen_does_not_double_count_partial_stake():
     # Stake 1000, credit settles 600, partial reopen dispute on remainder-free stake:
     # open must be S-settled-pending = 1000-600-0 = 400, never S-2*cost.
@@ -663,6 +683,7 @@ def test_partial_reopen_does_not_double_count_partial_stake():
 
 
 
+@with_databases
 def test_totals_grouped_by_currency_scale_and_flows():
     fx = Fx()
     fx.basic()  # a1 EUR scale2: pnl -400, cash 9600, refund800, cashout1000/fee100
@@ -689,6 +710,7 @@ def test_totals_grouped_by_currency_scale_and_flows():
     assert eur["net_turnover"] == 1000, eur  # gross 1800 - refund cost 800; cashout cost stays settled (not netted)
 
 
+@with_databases
 def test_flows_net_deposits_withdrawals_cashouts_actual():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -718,6 +740,7 @@ def test_flows_net_deposits_withdrawals_cashouts_actual():
     assert tot["pnl"] == -200 and tot["fees_minor"] == 100
 
 
+@with_databases
 def test_rejected_volume_actual_attempt_not_declared():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -736,6 +759,7 @@ def test_rejected_volume_actual_attempt_not_declared():
     assert row["rejected"] == 1 and row["rejected_volume_minor"] == 1800, row
 
 
+@with_databases
 def test_operations_filters_and_pin_no_leak():
     fx = Fx()
     fx.basic()
@@ -750,6 +774,7 @@ def test_operations_filters_and_pin_no_leak():
                      local_us(2026, 4, 1))["items"] == []
 
 
+@with_databases
 def test_incomplete_accept_not_real_and_malformed_no_crash():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -782,6 +807,7 @@ def test_incomplete_accept_not_real_and_malformed_no_crash():
 
 
 
+@with_databases
 def test_audit_pagination_cursor_sql():
     fx = Fx(); fx.basic()
     p1 = R.listing(fx.db, "audit", {"limit": 2}, local_us(2026, 4, 1))
@@ -797,6 +823,7 @@ def test_audit_pagination_cursor_sql():
     assert seen == sorted(seen, reverse=True) and len(seen) == len(set(seen)), seen
 
 
+@with_databases
 def test_history_only_true_acceptances():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -821,6 +848,7 @@ def test_history_only_true_acceptances():
 
 
 
+@with_databases
 def test_history_unclicked_unknown_not_in_failure_rate():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -853,6 +881,7 @@ def test_history_unclicked_unknown_not_in_failure_rate():
     assert all(s["ticket"] != "th" for s in h["samples"]), h["samples"]
 
 
+@with_databases
 def test_full_reopen_not_double_counted_across_periods():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -892,6 +921,7 @@ def test_full_reopen_not_double_counted_across_periods():
 
 
 
+@with_databases
 def test_out_of_seq_earlier_effective_not_dropped():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -909,6 +939,7 @@ def test_out_of_seq_earlier_effective_not_dropped():
     assert rep["totals_by_currency"][0]["turnover"] == 1000
 
 
+@with_databases
 def test_reserve_hold_and_not_submitted_distinct():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -936,6 +967,7 @@ def test_reserve_hold_and_not_submitted_distinct():
     assert h["rejected"] == 0 and h["failure_rate"] in (None, 0.0), h
 
 
+@with_databases
 def test_legacy_import_hold_and_exclude():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -956,6 +988,7 @@ def test_legacy_import_hold_and_exclude():
     assert item["legacy_status"] == "excluded"
 
 
+@with_databases
 def test_reopened_lost_decision_superseded_and_mixed():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -1007,6 +1040,7 @@ def test_reopened_lost_decision_superseded_and_mixed():
 
 
 
+@with_databases
 def test_history_not_submitted_attempt_not_rejected():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -1022,6 +1056,7 @@ def test_history_not_submitted_attempt_not_rejected():
 
 
 
+@with_databases
 def test_history_preparations_separate_from_clicks():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -1063,6 +1098,7 @@ def test_history_preparations_separate_from_clicks():
     assert h2["prep_p95_us"] is None and h2["price_changes"] is None, h2
 
 
+@with_databases
 def test_history_verdict_requires_family_and_proven_timing():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -1084,6 +1120,7 @@ def test_history_verdict_requires_family_and_proven_timing():
 
 
 
+@with_databases
 def test_history_segment_missing_market_and_failed_price():
     fx = Fx()
     fx.account()
@@ -1108,6 +1145,7 @@ def test_history_segment_missing_market_and_failed_price():
 
 
 
+@with_databases
 def test_listing_op_filter_period_sums_and_day_split():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -1152,6 +1190,7 @@ def test_listing_op_filter_period_sums_and_day_split():
     assert {i["id"] for i in dec30["items"]} >= {"t1", "t2"}
 
 
+@with_databases
 def test_listing_pin_no_new_tickets_or_future_state():
     fx = Fx()
     fx.account(); fx.op(); fx.ticket()
@@ -1178,6 +1217,7 @@ def test_listing_pin_no_new_tickets_or_future_state():
     assert cur["submission"] == "preparing" and cur["prepare_id"] == "pp1", cur
 
 
+@with_databases
 def test_operations_listing_pin_no_future_leak():
     """P2: _listing_operations musí rešpektovať as_of_seq pin na operations aj tickets."""
     fx = Fx()
@@ -1257,6 +1297,7 @@ def test_operations_listing_pin_no_future_leak():
     assert texp_item["state"] == "reserved" and texp_item["closed_us"] is None, texp_item
 
 
+@with_databases
 def test_clipped_month_drilldown():
     fx = Fx(); fx.basic()
     now = local_us(2026, 4, 1, 12)

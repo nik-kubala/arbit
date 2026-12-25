@@ -1,4 +1,5 @@
 """Offline adversarial checks over the Inspector's native identity graph."""
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 
@@ -131,7 +132,7 @@ def test_review_routing_is_bounded_and_preserves_existing_items():
         assert all(p["bookmaker"] == "TipsportSK" and p["source"] == "prematch-cdp"
                    and p["status"] == "pending" and p["native_identifiers"]["pairs"] for p in first)
         import sqlite3
-        with sqlite3.connect(Path(tmp) / "queue.sqlite3") as db:
+        with closing(sqlite3.connect(Path(tmp) / "queue.sqlite3")) as db, db:
             db.execute("UPDATE review_proposal SET status='rejected',decision_revision=2 WHERE proposal_id=?",
                        (first[0]["proposal_id"],))
         inp.now += 1
