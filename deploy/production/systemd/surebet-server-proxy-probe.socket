@@ -1,0 +1,15 @@
+[Unit]
+Description=Surebet – lokálne overenie proxy pre Inspector
+
+[Socket]
+ListenStream=/run/surebet-server/proxy-probe.sock
+SocketUser=root
+SocketGroup=surebet-server
+SocketMode=0660
+DirectoryMode=0755
+Accept=yes
+MaxConnections=4
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

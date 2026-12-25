@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 from .. import config
 from ..ingestion.transport.proxy import ENV_PROXIES_FILE, ProxyConfigStore, register_proxy_routes
+from ..proxy_probe import inspector_probe
 from ..match_profiles import ProfileStore
 from ..review_queue import ReviewQueue, register_review_routes
 from .arb import ArbSearch
@@ -599,7 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     arb.overlap_producer = overlap
     hub.processing_extra = arb.resource_summary
     proxies_path = a.proxies_file or os.environ.get(ENV_PROXIES_FILE) or os.path.join(a.history_dir, "proxies.json")
-    proxy_store = ProxyConfigStore(proxies_path)
+    proxy_store = ProxyConfigStore(proxies_path, probe_fn=inspector_probe)
     if os.environ.get("SUREBET_MONACOBET_STOP_FILE"):
         proxy_store.monaco_stop = Path(os.environ["SUREBET_MONACOBET_STOP_FILE"])
     outage_mon = OutageMonitor(hub, state_path=os.path.join(a.history_dir, "outage_incidents.json"))

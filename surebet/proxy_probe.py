@@ -1,0 +1,240 @@
+"""Fixed-destination proxy check. Inspector uses only the authenticated local socket."""
+from __future__ import annotations
+
+import base64
+import ipaddress
+import json
+import re
+import socket
+import ssl
+import struct
+import time
+from contextlib import ExitStack
+from pathlib import Path
+
+SOCKET_PATH = "/run/surebet-server/proxy-probe.sock"
+TIMEOUT = 10.0
+ERRORS = {
+    "proxy_dns_error": "DNS: skontrolujte názov proxy.",
+    "proxy_tcp_unreachable": "TCP: proxy je nedostupná. Skontrolujte port a sieťové pravidlá.",
+    "proxy_tls_error": "TLS: skontrolujte certifikát a protokol proxy.",
+    "proxy_timeout": "Čas spojenia vypršal. Skontrolujte port, protokol a firewall.",
+    "proxy_auth_required_407": "Proxy odmietla prihlásenie (407). Skontrolujte meno a heslo.",
+    "proxy_denied_403": "Proxy zamietla CONNECT (403). Skontrolujte povolenia.",
+    "proxy_connect_rejected": "Proxy nepovolila tunel na neutrálny cieľ.",
+    "proxy_invalid_response": "Neplatná odpoveď proxy. Skontrolujte protokol.",
+    "proxy_address_denied": "Test povoľuje iba verejné adresy proxy.",
+    "proxy_service_unavailable": "Služba overenia proxy nie je dostupná. Skontrolujte lokálny socket.",
+    "socks5_auth_failed": "SOCKS5 odmietol prihlásenie. Skontrolujte meno a heslo.",
+    "socks5_unavailable_install_pysocks": "Chýba ovládač PySocks. Nainštalujte ho v prostredí služby.",
+    "proxy_config_error": "Skontrolujte protokol, adresu, port a prihlasovacie údaje.",
+    "enter_both_credentials_or_clear": "Pri zmene trasy zadajte meno aj heslo znova.",
+}
+
+
+class ProbeError(ValueError):
+    def __init__(self, code: str):
+        self.code = code if code in ERRORS else "proxy_config_error"
+        super().__init__(self.code)
+
+
+def _result(start, code=None):
+    return dict(ok=code is None, status="connected" if code is None else "unreachable",
+                error=code, detail=ERRORS.get(code, ""), tested_at=time.time(),
+                latency_ms=round((time.monotonic() - start) * 1000, 1))
+
+
+def _remaining(deadline):
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError
+    return left
+
+
+def _connect(host, port, deadline):
+    # Validate the whole answer before connecting. Never resolve a second time.
+    answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not answers:
+        raise socket.gaierror
+    for *_, addr in answers:
+        ip = ipaddress.ip_address(addr[0])
+        if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, "ipv4_mapped", None):
+            raise ProbeError("proxy_address_denied")
+    for family, kind, proto, _, addr in answers:
+        try:
+            with ExitStack() as stack:
+                conn = stack.enter_context(socket.socket(family, kind, proto))
+                conn.settimeout(_remaining(deadline))
+                conn.connect(addr)
+                stack.pop_all()
+                return conn
+        except TimeoutError:
+            raise
+        except OSError:
+            continue
+    raise ConnectionError
+
+
+def _tunnel(conn, scheme, user, password, deadline):
+    def send(data):
+        conn.settimeout(_remaining(deadline))
+        conn.sendall(data)
+
+    def read(n):
+        data = bytearray()
+        while len(data) < n:
+            conn.settimeout(_remaining(deadline))
+            block = conn.recv(n - len(data))
+            if not block:
+                raise ProbeError("proxy_invalid_response")
+            data.extend(block)
+        return bytes(data)
+
+    if scheme in ("http", "https"):
+        headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n"
+        if user:
+            auth = base64.b64encode((user + ":" + password).encode())
+            headers += b"Proxy-Authorization: Basic " + auth + b"\r\n"
+        send(headers + b"\r\n")
+        response = bytearray()
+        while b"\r\n\r\n" not in response:
+            conn.settimeout(_remaining(deadline))
+            block = conn.recv(4096)
+            if not block or len(response) + len(block) > 16384:
+                raise ProbeError("proxy_invalid_response")
+            response.extend(block)
+        match = re.match(rb"HTTP/1\.[01] (\d{3})(?: |\r\n)", response)
+        if not match:
+            raise ProbeError("proxy_invalid_response")
+        status = int(match[1])
+        if status != 200:
+            raise ProbeError({407: "proxy_auth_required_407", 403: "proxy_denied_403"}.get(
+                status, "proxy_connect_rejected"))
+        return
+
+    # Require RFC 1929 when credentials were supplied. A no-auth greeting alone
+    # must never count as a successful test of entered credentials.
+    method = 2 if user else 0
+    send(bytes([5, 1, method]))
+    if read(2) != bytes([5, method]):
+        raise ProbeError("socks5_auth_failed")
+    if user:
+        u, p = user.encode(), password.encode()
+        send(bytes([1, len(u)]) + u + bytes([len(p)]) + p)
+        if read(2) != b"\x01\x00":
+            raise ProbeError("socks5_auth_failed")
+    send(b"\x05\x01\x00\x03\x0bexample.com\x01\xbb")
+    ver, status, reserved, kind = read(4)
+    if ver != 5 or reserved or kind not in (1, 3, 4):
+        raise ProbeError("proxy_invalid_response")
+    if status:
+        raise ProbeError("proxy_connect_rejected")
+    read(({1: 4, 4: 16}[kind] if kind != 3 else read(1)[0]) + 2)
+
+
+def probe(route: dict, timeout: float = TIMEOUT) -> dict:
+    start = time.monotonic()
+    deadline = start + min(timeout, TIMEOUT)
+    try:
+        scheme, host, port = route["scheme"], route["host"], route["port"]
+        user, password = route.get("username") or "", route.get("password") or ""
+        if (scheme not in ("http", "https", "socks5", "socks5h")
+                or not isinstance(host, str) or not re.fullmatch(r"[a-zA-Z0-9._:\[\]-]{1,253}", host)
+                or type(port) is not int or not 1 <= port <= 65535
+                or not isinstance(user, str) or not isinstance(password, str)
+                or ":" in user or (password and not user)):
+            raise ProbeError("proxy_config_error")
+        if scheme.startswith("socks"):
+            try:
+                import socks  # noqa: F401 - required by the actual collector
+            except ImportError:
+                raise ProbeError("socks5_unavailable_install_pysocks") from None
+            if bool(user) != bool(password) or max(len(user.encode()), len(password.encode())) > 255:
+                raise ProbeError("proxy_config_error")
+        host = host.removeprefix("[").removesuffix("]")
+        with ExitStack() as stack:
+            conn = stack.enter_context(_connect(host, port, deadline))
+            if scheme == "https":
+                conn.settimeout(_remaining(deadline))
+                conn = stack.enter_context(ssl.create_default_context().wrap_socket(conn, server_hostname=host))
+            _tunnel(conn, scheme, user, password, deadline)
+        return _result(start)
+    except ProbeError as exc:
+        code = exc.code
+    except socket.gaierror:
+        code = "proxy_dns_error"
+    except ssl.SSLError:
+        code = "proxy_tls_error"
+    except TimeoutError:
+        code = "proxy_timeout"
+    except OSError:
+        code = "proxy_tcp_unreachable"
+    except (ValueError, KeyError, TypeError):
+        code = "proxy_config_error"
+    return _result(start, code)
+
+
+def _service_socket(timeout):
+    sock = socket.socket(socket.AF_UNIX)
+    try:
+        sock.settimeout(timeout)
+        sock.connect(SOCKET_PATH)
+        return sock
+    except OSError:
+        sock.close()
+        raise
+
+
+def inspector_probe(spec, timeout=TIMEOUT):
+    """No in-process network fallback, including when socket activation fails."""
+    start = time.monotonic()
+    route = dict(scheme=spec.protocol, host=spec.host, port=spec.port,
+                 username=spec.username, password=spec.password)
+    try:
+        with _service_socket(min(TIMEOUT, timeout) + 2) as sock:
+            sock.sendall(json.dumps(route, ensure_ascii=False).encode() + b"\n")
+            with sock.makefile("rb") as stream:
+                reply = stream.readline(128)
+        if reply == b"connected\n":
+            return _result(start)
+        code = reply.decode("ascii").strip()
+        if code in ERRORS:
+            return _result(start, code)
+    except TimeoutError:
+        return _result(start, "proxy_timeout")
+    except (OSError, ValueError):
+        pass
+    return _result(start, "proxy_service_unavailable")
+
+
+def _inspector_peer(sock):
+    import pwd
+    pid, uid, _ = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    return (uid == pwd.getpwnam("surebet-server").pw_uid
+            and Path(f"/proc/{pid}/cgroup").read_text().strip().endswith("/surebet-server-inspector.service"))
+
+
+def serve(sock):
+    """systemd Accept=yes: one bounded request, no filesystem access to proxy stores."""
+    try:
+        sock.settimeout(2)
+        if not _inspector_peer(sock):
+            return
+        with sock.makefile("rb") as stream:
+            raw = stream.readline(16385)
+        if not raw.endswith(b"\n") or len(raw) > 16384:
+            return
+        route = json.loads(raw)
+        if not isinstance(route, dict) or set(route) != {"scheme", "host", "port", "username", "password"}:
+            return
+        result = probe(route, TIMEOUT)
+        code = "connected" if result["ok"] else result["error"]
+        if code in ERRORS or code == "connected":
+            sock.sendall(code.encode("ascii") + b"\n")
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return
+
+
+if __name__ == "__main__":
+    with socket.socket(fileno=0) as connection:
+        serve(connection)
