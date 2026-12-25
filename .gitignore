@@ -2,8 +2,20 @@
 .env
 .env.*
 !.env.example
+# pomenované env súbory (napr. secrets.env); vzory *.env.example ostávajú v repe
+*.env
+*.env.local
+.envrc
+
+# súkromné kľúče a certifikáty
+*.pem
+*.key
+*.p12
+*.pfx
 
 # surové sieťové záznamy (HAR obsahuje cookies a session) – do repa patria len očistené surebet/tipsport_feed/fixtures/
+*.har
+*.har.gz
 /assets/
 /tipsport-*capture*.jsonl
 

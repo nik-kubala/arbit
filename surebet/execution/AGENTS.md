@@ -1,0 +1,78 @@
+# Execution, Settlement and Phase B Guide
+
+Applies to `surebet/execution/`, `surebet/settlement*.py`, `deploy/phase-b/` and `formal/`. This code can place
+real-money bets. Root rules in `AGENTS.md` also apply.
+
+## 1. Core invariants
+
+- **LIVE off by default:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0`. `PilotStore` resets `live_enabled` on boot
+  (`reset_live_on_boot=True`); a deploy or restart must never arm LIVE. Only the owner enables it.
+- **DRY-RUN never submits.** Its overrides (`allow_unverified_pilot`, diagnostic identity, durable marks) must never
+  reach LIVE, where verified identity and verified settlement are always required.
+- **`SYNOTtip` is Leg 2 only:** no online cancellation. Leg 1 must be online-cancellable (`LIVE_CAPABILITIES` in
+  `pilot_contracts.py`, `valid_pair` in `live_policy.py`).
+- **`Stake` is permanently forbidden from LIVE.** Its adapter is a simulator/preparation only. Never add it to
+  `LIVE_CAPABILITIES`, policy defaults or a LIVE toggle.
+- **Uncertain means HALT:** an unclear submit or cancel becomes `*_UNCERTAIN` and latches HALT. Never blindly resubmit
+  or blindly cancel. Leave the state only with definitive provider proof or manual intervention.
+- **Balance delta alone proves nothing.** A cancellation needs both `CancellationProof` and an independent
+  `LedgerRefundConfirmation`.
+- **Crash recovery:** a submit in flight at restart becomes uncertain, never retried.
+- **Ownership-verified clearing:** remove a betslip leg only when it is the single leg and proven ours, re-checked
+  right before the click. Otherwise leave the slip intact and quarantine the slot. LIVE never accepts a DRY-RUN mark.
+- **Fresh barrier before submit:** re-check HALT, kill switch, policy, reservation, identity, odds and limits.
+- **Proxy fails closed:** a missing or broken route never falls back silently to `DIRECT`. `DIRECT` is valid only as an
+  explicit configured mode. Never expose a clear route outside the execution broker.
+- **Redaction:** no balances, proxy data, cookies, tokens or PII in logs, audit, Telegram, screenshots or the UI. Store
+  rich diagnostics redacted, for agents only.
+- Money is integer cents and exact `Fraction`/`Decimal`, never float. Never raise a hard cap to make a test pass.
+- Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
+
+## 2. Key files
+
+| File | Role |
+|---|---|
+| `surebet/execution/state_machine.py`, `surebet/execution/journal.py` | 16-state lifecycle, crash-safe journal |
+| `surebet/execution/pilot_engine.py`, `surebet/execution/pilot_store.py` | orchestration, HALT latch, durable config |
+| `surebet/execution/pilot_contracts.py`, `surebet/execution/live_policy.py` | hard bounds, capabilities, LIVE limits |
+| `surebet/execution/storno.py`, `surebet/execution/pilot_ledger.py` | cancellation rules, ledger bridge |
+| `surebet/execution/adapters/`, `surebet/execution/chrome_routes.py` | bookmaker DOM adapters, execution routes |
+| `surebet/execution/readers/` | strictly read-only readers |
+| `deploy/phase-b/pilot-broker/` | privileged execution, session, audit and route brokers |
+
+## 3. Required checks
+
+All are offline. Never run them against production state or a real bookmaker. Setup, from the repository root:
+
+```bash
+export REPO="$PWD" PYTHONPATH="$PWD"; cd "$(mktemp -d)"
+```
+
+**Always, for any change in this scope:**
+
+```bash
+python3 -m unittest surebet.execution.readers.tests_safety_ast
+python3 -m unittest surebet.execution.tests_pilot_exit surebet.execution.tests_pilot_safety surebet.execution.tests_state_machine
+python3 "$REPO/formal/verify/verify_pilot_r35.py" --strict-upstream
+python3 "$REPO/formal/verify/run_all.py"
+```
+
+**Additionally, by area:**
+
+| Changed | Run |
+|---|---|
+| LIVE policy, submit path | `python3 -m unittest surebet.execution.tests_r45_live surebet.execution.adapters.tests_r36_submit` |
+| Execution routes / proxy | `python3 -m unittest surebet.execution.tests_r46_routes` |
+| One adapter | `python3 -m unittest surebet.execution.adapters.tests_<book>` where it exists, plus its `tests_r*` files |
+| Phase B brokers | `python3 -m unittest discover -s "$REPO/deploy/phase-b/pilot-broker" -p 'test_*.py'` and `python3 -m unittest surebet.execution.tests_r31c_exec_broker_resilience` |
+| Phase B units, scripts, env | `python3 -m unittest discover -s "$REPO/deploy/phase-b" -p 'test_*.py'` and `bash "$REPO/deploy/phase-b/verify-offline.sh"` |
+| Settlement | `(cd "$REPO" && python3 -m surebet.settlement_tests)` (needs the repo root) and `python3 -m surebet.settlement_rules_tests` |
+| Lean models or the invariants they describe | `python3 "$REPO/formal/verify/check_lean_static.py" --lake` (runs `lake build` in `formal/lean`) |
+
+- Known failure at R46 (`225583d0`): `verify-offline.sh` rejects the `[Install]` section in
+  `surebet-phase-b-route.socket`. Remove this note once fixed; do not relax the lint to hide it.
+- `check_lean_static.py` without `--lake` is only a fast static audit; it does not check the proofs.
+- `python3 -m surebet.formal_tests --lake` combines the static audit, `lake build` and `run_all.py`.
+- If behavior covered by a Lean model changes, update the model and its Python verifier together. Never weaken a
+  theorem, verifier or safety test to get a pass.
+- Before merge, a different model family must do a read-only review (root section 5).
