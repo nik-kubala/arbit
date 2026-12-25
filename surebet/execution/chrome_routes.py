@@ -1,47 +1,26 @@
 """Execution broker only. The Inspector transports sealed edits, never the clear route."""
 import base64
 import hashlib
-import http.client
-import ipaddress
 import json
 import os
 import socket
 import sqlite3
-import ssl
 import stat
 import threading
 import time
-from contextlib import closing, ExitStack
+from contextlib import closing
 from pathlib import Path
 
+from .. import proxy_probe
+from .pilot_contracts import SESSION_BOOKMAKERS
 
-def validate(route, probe):
+
+def validate(route, parser):
     if route.get('mode') == 'direct':
         return  # immutable privileged exception, no upstream to test
-    if route.get('scheme') != 'https':
-        raise ValueError('https_required')
-    host = route['host']
-    addresses = socket.getaddrinfo(host, route['port'], type=socket.SOCK_STREAM)
-    for *_, addr in addresses:
-        ip = ipaddress.ip_address(addr[0])
-        probe._verify_proxy_ip_allowed(ip, allow_loopback=False)
-        if not ip.is_global:
-            raise ValueError
-    family, kind, proto, _, addr = addresses[0]
-    with ExitStack() as stack:
-        conn = stack.enter_context(socket.socket(family, kind, proto))
-        conn.settimeout(6)
-        conn.connect(addr)
-        conn = stack.enter_context(ssl.create_default_context().wrap_socket(conn, server_hostname=host))
-        head = b'CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n'
-        if route.get('username'):
-            pair = (route['username'] + ':' + route['password']).encode()
-            head += b'Proxy-Authorization: Basic ' + base64.b64encode(pair) + b'\r\n'
-        conn.sendall(head + b'\r\n')
-        reply = stack.enter_context(http.client.HTTPResponse(conn))
-        reply.begin()
-        if reply.status != 200:
-            raise ValueError('connect_denied')
+    result = proxy_probe.probe(route)
+    if not result['ok']:
+        raise proxy_probe.ProbeError(result['error'])
 
 
 def write(expected, changes):
@@ -111,16 +90,31 @@ class Routes:
                 self._key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
         return base64.b64encode(self._key.public_key().public_bytes(Encoding.DER,PublicFormat.SubjectPublicKeyInfo)).decode()
 
-    def _open(self, sealed, revision, affected):
+    def _open(self, sealed, revision, affected, previous):
         from cryptography.hazmat.primitives.asymmetric import padding
         from cryptography.hazmat.primitives import hashes
         label = (revision + ':' + ','.join(affected)).encode()
         raw = self._key.decrypt(base64.b64decode(sealed, validate=True), padding.OAEP(
             mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=label))
-        route = self.probe._parse_proxy_entry(json.loads(raw), 'edit', allow_loopback=False)
-        if route.get('scheme') != 'https':
-            raise ValueError
-        return route
+        fields = json.loads(raw, object_pairs_hook=self.probe._unique_json_pairs)
+        if not isinstance(fields, dict) or set(fields) != {'scheme','host','port','username','password'}:
+            raise proxy_probe.ProbeError('proxy_config_error')
+        if previous and previous.get('scheme'):
+            if fields['host'] == '':
+                fields['host'] = previous['host']
+            if fields['port'] is None:
+                fields['port'] = previous['port']
+            if all(fields[k] == previous[k] for k in ('scheme','host','port')):
+                if fields['username'] == '':
+                    fields['username'] = previous['username']
+                if fields['password'] == '' and fields['username'] == previous['username']:
+                    fields['password'] = previous['password']
+        if not fields['username'] or not fields['password']:
+            raise proxy_probe.ProbeError('enter_both_credentials_or_clear')
+        try:
+            return self.probe._parse_proxy_entry(fields, 'edit', allow_loopback=False)
+        except Exception:
+            raise proxy_probe.ProbeError('proxy_config_error') from None
 
     @staticmethod
     def _group(routes, book):
@@ -132,29 +126,36 @@ class Routes:
         with closing(sqlite3.connect(self.journal)) as db:
             cutoff = dict(db.execute('SELECT book,max(at) FROM changes GROUP BY book'))
         rows = {}
-        for b, route in routes.items():
+        for b in SESSION_BOOKMAKERS:
+            route = routes.get(b)
+            if not route:
+                rows[b] = dict(alias=b, affected=[b], protocol='unconfigured', mode='unconfigured',
+                               slot='offline', observed_after=0, stopped=True, validation='unconfigured')
+                continue
             group = self._group(routes, b)
             state = states.get(b, 'existing')
-            slot = pool._slots[b]
-            ready = slot.state == 'ready' and pool.is_slot_warm_ready(b)
+            slot = pool._slots.get(b)
+            ready = slot and slot.state == 'ready' and pool.is_slot_warm_ready(b)
             rows[b] = dict(alias=group[0], affected=group, protocol=route.get('scheme','direct'),
                            mode=route.get('mode','proxy'), slot='ready' if ready else (
-                               'offline' if slot.state == 'ready' else slot.state),
+                               'offline' if not slot or slot.state == 'ready' else slot.state),
                            observed_after=cutoff.get(b, 0), stopped=state not in ('existing','approved'), validation=state)
         return dict(ok=True, revision=revision, spki=self._public(), routes=rows, history=history)
 
     def change(self, pool, action, data, reopen):
         revision, stamp, routes, names = self._snapshot()
         book = data['book']
+        if book not in SESSION_BOOKMAKERS or (book not in routes and data.get('shared')):
+            raise ValueError
         books = self._group(routes, book) if data.get('shared') is True else [book]
         if data['revision'] != revision or data['affected'] != books or action not in ('validate','save','recycle'):
             raise ValueError
-        candidate = routes[book]
+        candidate = routes.get(book)
         if 'sealed' in data:
             if action == 'recycle':
                 raise ValueError
-            candidate = self._open(data['sealed'], revision, books)
-        elif action == 'save':
+            candidate = self._open(data['sealed'], revision, books, candidate)
+        elif action == 'save' or not candidate:
             raise ValueError
         if action != 'recycle':
             validate(candidate, self.probe)
@@ -166,7 +167,7 @@ class Routes:
             if action == 'recycle':
                 validate(candidate, self.probe)
             else:
-                write(stamp, {names[b]:candidate for b in books})
+                write(stamp, {names.get(b, b):candidate for b in books})
             current, _, after, _ = self._snapshot()
             if any(after[b] != candidate for b in books) or (action == 'recycle' and current != revision):
                 raise ValueError

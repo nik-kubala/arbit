@@ -1,5 +1,6 @@
 """Local-only route transaction tests. No DNS, sockets, Chrome or operator settings."""
 import json
+import base64
 import os
 import runpy
 import stat
@@ -33,11 +34,62 @@ class RoutesTest(unittest.TestCase):
         self.pool = SimpleNamespace(_slots={b:SimpleNamespace(state='off') for b in self.handler._browsers._slots},
             close_slot=lambda b,reason:self.events.append(('close',b)))
 
-    def test_legacy_http_not_contacted(self):
-        with patch.object(cr.socket, 'getaddrinfo') as lookup:
-            with self.assertRaises(ValueError):
-                cr.validate(dict(self.old,scheme='http'), self.routes.probe)
-            lookup.assert_not_called()
+    def _seal(self, data, revision, book):
+        from cryptography.hazmat.primitives.asymmetric import padding
+        from cryptography.hazmat.primitives import hashes, serialization
+        key = serialization.load_der_public_key(base64.b64decode(self.routes._public()))
+        return base64.b64encode(key.encrypt(json.dumps(data).encode(), padding.OAEP(
+            mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(),
+            label=(revision + ':' + book).encode()))).decode()
+
+    def test_all_books_including_unconfigured_and_sealed_edit(self):
+        status = self.routes.status(self.pool)
+        expected = {'NikeSK','Tipos','Synottip','MonacoBetSK','TipsportSK','FortunaSK'}
+        self.assertTrue(expected <= status['routes'].keys())
+        self.assertTrue(status['routes']['Synottip']['stopped'])
+        self.assertEqual(status['routes']['Synottip']['protocol'], 'unconfigured')
+        rev = status['revision']
+        for scheme in ('http', 'https', 'socks5'):
+            candidate = dict(self.new, scheme=scheme)
+            data = dict(book='Synottip', affected=['Synottip'], revision=rev,
+                        sealed=self._seal(candidate, rev, 'Synottip'))
+            with patch('surebet.proxy_probe.probe', return_value=dict(ok=True)) as verify, \
+                    patch.object(cr, 'write') as write:
+                reply = self.routes.change(self.pool, 'validate', data, lambda _: False)
+                self.assertEqual(verify.call_args.args[0], candidate)
+                self.assertEqual(reply['validated'], ['Synottip'])
+                self.assertFalse(any(x in json.dumps(reply) for x in ('synthetic','invalid','username','password')))
+                write.assert_not_called()
+        with patch.object(cr, 'validate'), patch.object(cr, 'write', side_effect=lambda stamp, changes:
+                self.commit(self.path, os.getuid(), stamp, changes)):
+            reply = self.routes.change(self.pool, 'save', data, lambda _: True)
+            self.assertEqual(reply['routes']['Synottip']['protocol'], 'socks5')
+
+    def test_blank_credentials_only_on_unchanged_route(self):
+        rev = self.routes.revision(['NikeSK'])
+        def validate(fields):
+            data = dict(book='NikeSK', affected=['NikeSK'], revision=rev,
+                        sealed=self._seal(fields, rev, 'NikeSK'))
+            self.routes.change(self.pool, 'validate', data, lambda _: False)
+        with patch.object(cr, 'validate') as check:
+            validate(dict(scheme='https', host='', port=None, username='', password=''))
+            self.assertEqual(check.call_args.args[0], self.old)
+            validate(dict(self.old, password=''))
+            self.assertEqual(check.call_args.args[0], self.old)
+            for change in (dict(host='changed.invalid'), dict(port=9999), dict(scheme='http'),
+                           dict(username='different')):
+                with self.assertRaises(ValueError):
+                    validate(dict(self.old, password='', **change))
+            self.assertEqual(check.call_count, 2)
+
+    def test_broker_keeps_only_safe_error_code(self):
+        req = dict(op='chrome_proxy',action='validate',data=dict(book='NikeSK',
+                   revision=self.routes.revision(['NikeSK']),affected=['NikeSK']))
+        with patch('surebet.proxy_probe.probe', return_value=dict(ok=False, error='proxy_auth_required_407',
+                                                               detail='secret.invalid')):
+            result = self.handler.handle(req)
+        self.assertEqual(result['error'], 'proxy_auth_required_407')
+        self.assertNotIn('secret',json.dumps(result))
 
     def test_compare_swap_and_permissions(self):
         rev, stamp, _, _ = self.routes._snapshot()

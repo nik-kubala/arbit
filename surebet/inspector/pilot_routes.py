@@ -44,6 +44,7 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from ..bookmaker_registry import DISPLAY_NAMES, SK_BOOKS
+from ..proxy_probe import ERRORS as PROBE_ERRORS
 from ..execution.pilot_contracts import (
     LIVE_CAPABILITIES,
     AUTO_RELOGIN_BOOKMAKERS,
@@ -2577,6 +2578,9 @@ def register_pilot_routes(
                                or s.manual_vnc_required or s.login_active]
         response = exec_client.call({'op': 'chrome_proxy', 'action': action, 'data': data}, timeout_sec=280)
         if not response.get('ok'):
+            code = response.get('error')
+            if isinstance(code, str) and code in PROBE_ERRORS:
+                raise PilotApiError(409, code, PROBE_ERRORS[code])
             raise PilotApiError(409, 'proxy_refused', 'Operácia odmietnutá. Skontroluj stav slotu a revíziu.')
         # Only the broker sees the decrypted route. Join slot liveness with persisted session gates.
         for book, row in response['routes'].items():

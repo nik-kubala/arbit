@@ -164,6 +164,7 @@ def _ensure_repo_on_syspath() -> None:
 
 
 _ensure_repo_on_syspath()
+from surebet.proxy_probe import ERRORS as PROBE_ERRORS, ProbeError
 from surebet.execution.pilot_contracts import (  # noqa: E402
     NON_LIVE_BOOKMAKERS,
     PILOT_DRY_PAIRS,
@@ -3883,6 +3884,8 @@ class ExecBrokerHandler:
             finally:
                 with self._state_lock:
                     self._starting_attempt = False
+        except ProbeError as exc:
+            return _json_err(409, exc.code, PROBE_ERRORS[exc.code])
         except Exception:
             return _json_err(409, 'route_refused', 'Trasa nie je dostupná.')
 

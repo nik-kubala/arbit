@@ -93,3 +93,11 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(probe.call_args.args[0], self.route)
             self.assertEqual(out["error"], "proxy_timeout")
             self.redacted(out)
+
+    def test_central_config_diagnostics_are_redacted_too(self):
+        from surebet import bookmaker_config as config
+        for mode in ("http", "https", "socks5"):
+            spec = config._parse_proxy(dict(mode=mode, host=self.route["host"], port=8080,
+                                            credentials_ref="secret", telemetry_label="marker"), "fixture")
+            self.redacted([repr(spec), spec.redacted_dict()])
+            self.assertEqual(spec.redacted_dict()["mode"], mode)
