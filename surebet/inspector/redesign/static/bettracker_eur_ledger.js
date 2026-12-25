@@ -1,7 +1,7 @@
 "use strict";
 /* EUR ledger – pripravenosť kont pre bránu LIVE (R45).
-   Panel ručného BetTrackera v2 (/operator/bettracker/): pre každú zo šiestich SK
-   stávkoviek ukáže stav EUR ledger konta rovnakou logikou ako
+   Panel ručného BetTrackera v2 (/operator/bettracker/): pre každú SK
+   stávkovku ukáže stav EUR ledger konta rovnakou logikou ako
    PilotLedgerBridge.live_blockers (surebet/execution/pilot_ledger.py) a ponúkne
    ovládače na založenie konta, aktiváciu a zosúladenie výpisu.
    Sieť: výhradne existujúci autentifikovaný klient bettracker.js
@@ -13,7 +13,6 @@
   const EUR = "EUR";
   const SCALE = 2;
   const DEFAULT_MAX_AGE_US = 86_400 * 1_000_000; // 24 h – zhoda s pilot_ledger.py
-  const BOOKS_SIX = ["fortuna", "nike", "tipos", "synottip", "monacobet", "tipsport"];
 
   function maxAgeUs(a) {
     const raw = a && a.rules ? a.rules.max_balance_age_s : null;
@@ -50,7 +49,7 @@
     return { book, state: blockers.length ? blockers[0] : "ready", ambiguous: false, account: a, blockers };
   }
 
-  globalThis.BTEurLedger = { EUR, SCALE, DEFAULT_MAX_AGE_US, BOOKS_SIX, maxAgeUs, eurCandidates, accountBlockers, bookStatus };
+  globalThis.BTEurLedger = { EUR, SCALE, DEFAULT_MAX_AGE_US, maxAgeUs, eurCandidates, accountBlockers, bookStatus };
   if (typeof document === "undefined") return; // node testy: len čistá logika vyššie
 
   const PANEL_ID = "eur-ledger-panel";
@@ -67,27 +66,27 @@
     return ov && Number.isSafeInteger(ov.as_of_us) ? ov.as_of_us : Date.now() * 1000;
   }
 
-  function rowsHtml() {
+  function rowsHtml(books) {
     const accounts = [...S.accounts.values()];
     const now = nowUs();
-    return BOOKS_SIX.map((book) => {
+    return books.map(({book, label}) => {
       const st = bookStatus(accounts, book, now);
       const meta = STATE_LABEL[st.state] || [st.state, ""];
       const note = st.ambiguous ? '<div class="hint">Viac otvorených EUR kont – brána ich počíta ako chýbajúce.</div>' : "";
       const acct = st.account ? esc(acctLabel(st.account.id)) : "—";
       const rec = st.account && Number.isSafeInteger(st.account.reconciled_us) ? fmtUs(st.account.reconciled_us) : "—";
-      return '<tr><td>' + esc(bookLabel(book)) + '</td><td><span class="tag ' + meta[1] + '">' + esc(meta[0]) + '</span>' + note + '</td><td>' + acct + '</td><td>' + rec + '</td></tr>';
+      return '<tr><td>' + esc(label) + '</td><td><span class="tag ' + meta[1] + '">' + esc(meta[0]) + '</span>' + note + '</td><td>' + acct + '</td><td>' + rec + '</td></tr>';
     }).join("");
   }
 
-  function formsHtml() {
+  function formsHtml(books) {
     const accounts = [...S.accounts.values()];
     const now = nowUs();
     const out = [];
-    for (const book of BOOKS_SIX) {
+    for (const {book, label: name} of books) {
       const st = bookStatus(accounts, book, now);
       if (st.state === "ready") continue;
-      const label = esc(bookLabel(book));
+      const label = esc(name);
       const b = st.blockers;
       if (b.includes("missing")) {
         out.push(st.ambiguous
@@ -136,13 +135,20 @@
     const sec = document.createElement("section");
     sec.id = PANEL_ID;
     sec.className = "card";
+    const books = S.overview?.eur_books;
+    if (!Array.isArray(books) || !books.length ||
+        books.some(row => !row?.book || row.book === "stake" || !row.label)) {
+      sec.innerHTML = '<p role="alert">Zoznam účtov EUR nie je dostupný. Obnov prehľad.</p>';
+      view.prepend(sec);
+      return;
+    }
     sec.innerHTML = '<h2>EUR ledger – pripravenosť pre LIVE</h2>' +
       '<p class="hint">Stav podľa brány LIVE (rovnaká logika ako pilot_ledger.live_blockers): práve jedno otvorené EUR konto so škálou 2 na stávkovku, stav „aktívny“ a zosúladenie výpisu nie staršie ako limit politiky konta (inak 24 h). Sumy sa nikdy nepredfixujú – zadávaš ich podľa účtu v stávkovke. Zápis ide len do knihy BetTrackera, stávkovke sa nič neodošle.</p>' +
       '<div class="tbl-wrap"><table class="tbl">' +
       '<tr><th>Stávkovka</th><th>Stav brány</th><th>Konto</th><th>Zosúladené</th></tr>' +
-      rowsHtml() +
+      rowsHtml(books) +
       '</table></div>' +
-      formsHtml();
+      formsHtml(books);
     view.prepend(sec);
     sec.querySelectorAll("form[data-eur-form]").forEach((form) => form.addEventListener("submit", onEurForm));
   }
@@ -153,11 +159,13 @@
     const kind = form.dataset.eurForm;
     if (kind === "init") {
       const book = form.dataset.book;
+      const entry = S.overview?.eur_books?.find(row => row.book === book);
+      if (!entry) return banner("Obnov prehľad účtov EUR.", "bad");
       const alias = (document.getElementById("eur-alias-" + book)?.value || "").trim();
       if (!alias) return banner("Zadaj pseudonym konta.", "bad");
       const r = await sendCommand("account", { book, alias, currency: EUR, scale: SCALE }, {
         title: "Založiť EUR konto",
-        summaryRows: [["Stávkovka", esc(bookLabel(book))], ["Pseudonym", esc(alias)], ["Mena / škála", EUR + " / " + SCALE]],
+        summaryRows: [["Stávkovka", esc(entry.label)], ["Pseudonym", esc(alias)], ["Mena / škála", EUR + " / " + SCALE]],
       });
       if (r) await renderView(true);
       return;
