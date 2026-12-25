@@ -106,6 +106,28 @@ def _connect(host, port, deadline):
     raise ConnectionError
 
 
+def preflight_tcp(host, port, timeout, *, allow_loopback=False):
+    """Chrome startup only. The operator probe never accepts local fixtures."""
+    deadline = time.monotonic() + min(timeout, TIMEOUT)
+    if not allow_loopback or host.lower().rstrip(".") not in ("localhost", "127.0.0.1", "::1"):
+        with _connect(host, port, deadline):
+            return
+    answers = _resolve(host, port, deadline)
+    if not answers or any(not ipaddress.ip_address(sa[0]).is_loopback for *_, sa in answers):
+        raise ProbeError("proxy_address_denied")
+    for family, kind, proto, _, addr in answers:
+        try:
+            with socket.socket(family, kind, proto) as sock:
+                sock.settimeout(_remaining(deadline))
+                sock.connect(addr)
+                return
+        except TimeoutError:
+            raise
+        except OSError:
+            continue
+    raise ConnectionError
+
+
 def _tunnel(conn, scheme, user, password, deadline):
     def send(data):
         conn.settimeout(_remaining(deadline))

@@ -714,6 +714,7 @@ class PilotRoutesTest(unittest.TestCase):
                     st, _, raw = _call(port, "POST", f"/api/pilot/session/{bad_bk}/check", {}, headers=POST_CREDS)
                     self.assertEqual(st, 400, (bad_bk, st, raw))
                     self.assertEqual(json.loads(raw)["error"], "invalid_bookmaker")
+                    self.assertIn("SYNOTtip", json.loads(raw)["detail"])
                     self.assertEqual(json.loads(raw)["allowed"], ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"])
 
                 # Unknown action -> 404

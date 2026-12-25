@@ -821,6 +821,8 @@ def load_and_verify_proxy_route(
     if not isinstance(parsed_json, dict) or not parsed_json:
         raise VncLoginFailure(f"Proxy config '{proxy_config_path}' must be a non-empty JSON object.", exit_code=12)
 
+    _ensure_repo_on_syspath()
+    from surebet import bookmaker_registry, proxy_probe
     routes: dict[str, dict[str, Any]] = {}
     for raw_key, raw_val in parsed_json.items():
         if raw_key in ("default", "_default"):
@@ -829,7 +831,7 @@ def load_and_verify_proxy_route(
                 exit_code=12,
             )
         try:
-            canon_key = normalize_bookmaker(raw_key)
+            canon_key = raw_key if raw_key in bookmaker_registry.SESSION_BOOKS else normalize_bookmaker(raw_key)
         except VncLoginFailure:
             raise VncLoginFailure("Unknown bookmaker key in proxy config.", exit_code=12) from None
         if canon_key in routes:
@@ -859,45 +861,10 @@ def load_and_verify_proxy_route(
             )
         return route, {"mode": "direct", "bookmaker": bookmaker, "tcp_reachable": True}
     try:
-        addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
-    except OSError:
-        raise VncLoginFailure(
-            f"Upstream proxy for {bookmaker} is UNREACHABLE "
-            "(DNS failed) — failing closed with ZERO direct fallback.",
-            exit_code=13,
-        ) from None
-    if not addrinfos:
-        raise VncLoginFailure(
-            f"Upstream proxy for {bookmaker} is UNREACHABLE.",
-            exit_code=13,
-        )
-    local = allow_loopback_proxy and route["host"].lower().rstrip(".") in ("localhost", "127.0.0.1", "::1")
-    for _fam, _socktype, _proto, _canon, sockaddr in addrinfos:
-        ip = ipaddress.ip_address(sockaddr[0])
-        if local and ip.is_loopback:
-            continue
-        if (local or not ip.is_global or ip.is_multicast or ip.is_reserved
-                or getattr(ip, "ipv4_mapped", None) or getattr(ip, "is_site_local", False)):
-            raise VncLoginFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE (forbidden DNS answer).", exit_code=13)
-
-    connected = False
-    for fam, socktype, proto, _canon, sockaddr in addrinfos:
-        sock = socket.socket(fam, socktype, proto)
-        try:
-            sock.settimeout(tcp_timeout_sec)
-            sock.connect(sockaddr)
-            connected = True
-            break
-        except OSError:
-            pass
-        finally:
-            sock.close()
-    if not connected:
-        raise VncLoginFailure(
-            f"Upstream proxy for {bookmaker} is UNREACHABLE "
-            "(TCP failed) — failing closed with ZERO direct fallback.",
-            exit_code=13,
-        )
+        proxy_probe.preflight_tcp(route["host"], route["port"], tcp_timeout_sec,
+                                  allow_loopback=allow_loopback_proxy)
+    except (OSError, ValueError):
+        raise VncLoginFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE or forbidden.", exit_code=13) from None
 
     sanitized = {
         "mode": "proxy",
@@ -1608,12 +1575,16 @@ def _terminate_chromium_gracefully(
         pass
 
 
-def _load_prefill_relay():
+def _ensure_repo_on_syspath():
     for parent in Path(__file__).resolve().parents:
         if (parent / "tools" / "prefill_proxy.py").is_file():
             if str(parent) not in sys.path:
                 sys.path.insert(0, str(parent))
             break
+
+
+def _load_prefill_relay():
+    _ensure_repo_on_syspath()
     from tools.prefill_proxy import relay
 
     return relay

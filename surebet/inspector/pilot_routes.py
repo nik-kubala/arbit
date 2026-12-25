@@ -3054,7 +3054,7 @@ def register_pilot_routes(
                         400,
                         {
                             "error": "invalid_bookmaker",
-                            "detail": "Povolené stávkovky sú FortunaSK, NikeSK, Tipos, TipsportSK, Synottip, Stake a MonacoBetSK.",
+                            "detail": "Povolené stávkovky: " + ", ".join(DISPLAY_NAMES[b] for b in SESSION_BOOKMAKERS) + ".",
                             "allowed": list(SESSION_BOOKMAKERS),
                         },
                     )

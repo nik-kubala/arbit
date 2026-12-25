@@ -24,7 +24,6 @@ import ipaddress
 import json
 import os
 import re
-import socket
 import stat
 import sys
 import time
@@ -35,6 +34,8 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import unquote, urlsplit
 
+from ... import bookmaker_registry
+from ...proxy_probe import preflight_tcp
 from ..storno import canonical_bookmaker
 from .cdp import (
     DEFAULT_CDP_PORT,
@@ -437,8 +438,8 @@ def load_and_validate_proxy_route(
             )
         if not isinstance(raw_key, str) or not raw_key.strip():
             raise ReadOnlyProxyConfigError("Proxy config contains empty bookmaker key")
-        norm_key = canonical_bookmaker(raw_key)
-        if norm_key not in ALL_READONLY_BOOKMAKERS:
+        norm_key = raw_key if raw_key in bookmaker_registry.SESSION_BOOKS else canonical_bookmaker(raw_key)
+        if norm_key not in bookmaker_registry.SESSION_BOOKS:
             raise ReadOnlyProxyConfigError("Proxy config contains unrecognized bookmaker key")
         if norm_key in normalized_entries:
             raise ReadOnlyProxyConfigError(
@@ -461,25 +462,12 @@ def load_and_validate_proxy_route(
 
 def preflight_proxy_tcp(route: ProxyRoute, *, timeout_s: float = 5.0, allow_loopback: bool = False) -> None:
     """Verify upstream proxy TCP host:port is reachable (fail-closed, zero direct fallback)."""
-    from tools.prefill_proxy import resolve_proxy_addresses
-
     try:
-        answers = resolve_proxy_addresses(route.host, route.port, allow_loopback=allow_loopback)
+        preflight_tcp(route.host, route.port, timeout_s, allow_loopback=allow_loopback)
     except (OSError, ValueError):
         raise ReadOnlyProxyConfigError(
-            f"Upstream proxy for {route.bookmaker} has an invalid or forbidden DNS answer"
+            f"Upstream proxy for {route.bookmaker} is unreachable or forbidden; refusing direct fallback"
         ) from None
-    for family, kind, proto, _, addr in answers:
-        try:
-            with socket.socket(family, kind, proto) as sock:
-                sock.settimeout(timeout_s)
-                sock.connect(addr)
-                return
-        except OSError:
-            continue
-    raise ReadOnlyProxyConfigError(
-        f"Upstream proxy for {route.bookmaker} is unreachable; refusing direct fallback"
-    )
 
 
 def build_chrome_proxy_args(relay_port: int) -> tuple[str, ...]:

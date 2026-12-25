@@ -10,6 +10,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -208,6 +210,39 @@ commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sy
                     with self.assertRaises(failure):
                         load()
                     dial.assert_not_called()
+
+    def test_registered_config_entry_does_not_prevent_other_slots_loading(self):
+        from surebet import bookmaker_registry as registry
+        self.path.write_text(json.dumps({"FortunaSK": ROUTE, "DemoSK": ROUTE}))
+        with patch.object(registry, "SESSION_BOOKS", (*registry.SESSION_BOOKS, "DemoSK")), \
+                patch.object(socket, "getaddrinfo", return_value=[
+                    (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 3128))]), \
+                patch.object(socket.socket, "connect"):
+            self.assertEqual(self.probe["_load_and_verify_proxy_route"](str(self.path), "FortunaSK"), ROUTE)
+            self.assertEqual(self.vnc["load_and_verify_proxy_route"](str(self.path), "FortunaSK")[0], ROUTE)
+            self.assertEqual(cli.load_and_validate_proxy_route(self.path, "FortunaSK").scheme, "https")
+            with self.assertRaises(cli.ReadOnlyProxyConfigError):
+                cli.load_and_validate_proxy_route(self.path, "DemoSK")
+
+    def test_slow_dns_is_bounded_for_manual_preflights(self):
+        route = cli.load_and_validate_proxy_route(self.path, "FortunaSK")
+        for load, failure in (
+            (lambda: self.vnc["load_and_verify_proxy_route"](str(self.path), "FortunaSK", tcp_timeout_sec=.05),
+             self.vnc["VncLoginFailure"]),
+            (lambda: cli.preflight_proxy_tcp(route, timeout_s=.05), cli.ReadOnlyProxyConfigError),
+        ):
+            release = threading.Event()
+            def slow(*args, event=release, **kwargs):
+                event.wait(1.5)
+                return []
+            with self.subTest(reader=failure.__name__), patch.object(socket, "getaddrinfo", side_effect=slow):
+                try:
+                    start = time.monotonic()
+                    with self.assertRaises(failure):
+                        load()
+                    self.assertLess(time.monotonic() - start, .8)
+                finally:
+                    release.set()
 
     def test_preflights_dial_only_the_validated_numeric_address_once(self):
         self.path.write_text(json.dumps({"FortunaSK": ROUTE}))

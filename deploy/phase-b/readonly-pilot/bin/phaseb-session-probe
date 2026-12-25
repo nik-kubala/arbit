@@ -745,12 +745,14 @@ def _load_and_verify_proxy_route(
         raise SessionProbeFailure("Invalid proxy JSON.", exit_code=12) from None
     if not isinstance(parsed_json, dict) or not parsed_json:
         raise SessionProbeFailure(f"Proxy config '{proxy_config_path}' must be non-empty JSON object.", exit_code=12)
+    _ensure_repo_on_syspath()
+    from surebet import bookmaker_registry, proxy_probe
     routes: dict[str, dict[str, Any]] = {}
     for raw_key, raw_val in parsed_json.items():
         if raw_key in ("default", "_default"):
             raise SessionProbeFailure(f"Proxy config forbids wildcard key '{raw_key}'.", exit_code=12)
         try:
-            canon = normalize_bookmaker(raw_key)
+            canon = raw_key if raw_key in bookmaker_registry.SESSION_BOOKS else normalize_bookmaker(raw_key)
         except SessionProbeFailure:
             raise SessionProbeFailure("Unknown bookmaker key in proxy config.", exit_code=12) from None
         if canon in routes:
@@ -766,31 +768,11 @@ def _load_and_verify_proxy_route(
                 exit_code=12,
             )
         return route
-    _ensure_repo_on_syspath()
-    from surebet import proxy_probe
-
-    # Reopening a slot holds the broker maintenance lock. DNS and all TCP
-    # attempts must share the preflight budget, including the fixture path.
-    deadline = time.monotonic() + tcp_timeout_sec
-    local = allow_loopback and route["host"].lower().rstrip(".") in ("localhost", "127.0.0.1", "::1")
     try:
-        if not local:
-            with proxy_probe._connect(route["host"], route["port"], deadline):
-                return route
-        answers = proxy_probe._resolve(route["host"], route["port"], deadline)
-        if not answers or any(not ipaddress.ip_address(sa[0]).is_loopback for *_, sa in answers):
-            raise ValueError
-        for fam, kind, proto, _, addr in answers:
-            try:
-                with socket.socket(fam, kind, proto) as sock:
-                    sock.settimeout(proxy_probe._remaining(deadline))
-                    sock.connect(addr)
-                    return route
-            except OSError:
-                continue
-        raise ConnectionError
+        proxy_probe.preflight_tcp(route["host"], route["port"], tcp_timeout_sec, allow_loopback=allow_loopback)
     except (OSError, ValueError):
         raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE or forbidden.", exit_code=13) from None
+    return route
 
 
 def _validate_target_url(url: str, *, offline_fixture: bool) -> str:
