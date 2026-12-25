@@ -1053,6 +1053,53 @@ describe("Offline reliability: status, audit list & image decoding", () => {
   const ready = () => makeStatusPayload({ nike: { status: "logged_in", logged_in: true } });
   const pilotFor = (fetchFn) => createPilotController({ getAuthKey: () => VALID_KEY, fetchFn });
 
+  it("names the actual enabled accounts in the LIVE gate and confirmation", () => {
+    const sk = ["MonacoBetSK", "Synottip"];
+    const st = normalizePilotStatus({
+      ...ready(), sk_books: sk, book_labels: {Synottip: "SYNOTtip"}, enabled_books: sk,
+      live_policy: {min_roi_bp: 100, global_eur: 400, books: Object.fromEntries([...sk].reverse()
+        .map(book => [book, {enabled: true, daily: 5, max_eur: 25, exposure_eur: 125}]))},
+    });
+    const gate = evaluateLiveToggleGate(st);
+    assert.equal(gate.allowed, false);
+    assert.match(gate.reasonSk, /MonacoBetSK.*SYNOTtip/);
+    assert.match(buildLiveConfirmSummary(st), /MonacoBetSK: 5.*SYNOTtip: 5/);
+  });
+
+  it("uses registry order and labels for sessions, LIVE limits and EUR, even without a session snapshot", withDomAndBlobMocks(async () => {
+    const sk = ["MonacoBetSK", "Synottip", "NikeSK", "FortunaSK"];
+    const sessions = ["Stake", ...sk];
+    const books = Object.fromEntries([...sk].reverse().map(book =>
+      [book, {enabled: false, daily: 5, max_eur: 25, exposure_eur: 125}]));
+    const pilot = pilotFor(async url => jsonResponse(200, url.includes("/status") ? {
+      ...ready(), session_books: sessions, sk_books: sk, book_labels: {Synottip: "SYNOTtip"},
+      live_policy: {books, min_roi_bp: 100, global_eur: 400},
+    } : {items: []}));
+    await pilot.load();
+    const section = pilot.renderSection();
+    const ids = key => section.findAll(e => e.attrs[key]).map(e => e.attrs[key]);
+    assert.deepEqual(ids("data-session-book"), sessions);
+    assert.equal(attr(section, "data-session-book", "MonacoBetSK").attrs["data-session-status"], "inconclusive");
+    assert.deepEqual(ids("data-sync-book"), sk);
+    assert.equal(attr(section, "data-sync-book", "Synottip").textContent, "SYNOTtip");
+    assert.deepEqual(ids("data-policy-book"), sk);
+    assert.match(attr(section, "data-policy-book", "Synottip").textContent, /SYNOTtip/);
+    pilot.wipe();
+  }));
+
+  it("keeps an SK book visible without inventing limits for a missing policy entry", withDomAndBlobMocks(async () => {
+    const pilot = pilotFor(async url => jsonResponse(200, url.includes("/status") ? {
+      ...ready(), sk_books: ["Synottip"], live_policy: {books: {}, min_roi_bp: 100, global_eur: 400},
+    } : {items: []}));
+    await pilot.load();
+    const section = pilot.renderSection();
+    const row = attr(section, "data-policy-book", "Synottip");
+    assert.ok(row);
+    assert.equal(row.find(e => e.tagName === "INPUT"), null);
+    assert.notEqual(attr(section, "id", "p-pl-live-switch").getAttribute("disabled"), null);
+    pilot.wipe();
+  }));
+
   it('renders policy, prior attempts, route status and account controls immediately', withDomAndBlobMocks(async () => {
     const books = Object.fromEntries(['NikeSK','Tipos','Synottip','MonacoBetSK','TipsportSK','FortunaSK']
       .map(book=>[book,{enabled:true,daily:5,max_eur:25,exposure_eur:125}]));
