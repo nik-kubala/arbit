@@ -153,6 +153,62 @@ def _current_checks():
     print("publication: aktuálny stav zdroja, token spojitosti, cena a stav trhu OK")
 
 
+def _current_strict_confirmation():
+    from .ingestion.contract import market_confirmed_at
+
+    fixtures, evidence, _, _, sb = _case(_duo(), tokens={"AlphaSK": TOKEN, "BetaSK": TOKEN})
+    original = fixtures["AlphaSK"]
+
+    def validate(alpha):
+        def current(book, source, fid, now, *, market_id):
+            return (alpha if book == "AlphaSK" else fixtures[book]), NOW + 400, TOKEN
+        return publication.validate(sb, evidence, NOW, current=current)
+
+    # Tieto tvary už odmieta bridge; publikácia ich nesmie znovu otvoriť.
+    for changed in (
+        replace(original, confirmed_at=NOW, extra={"header_only_confirm": True}),
+        replace(original, confirmed_at=NOW, markets=(
+            replace(original.markets[0], extra={"confirmed_by_fixture": False}),)),
+        replace(original, confirmed_at=NOW, markets=(
+            replace(original.markets[0], extra={"unconfirmed": True}),)),
+    ):
+        assert validate(changed) == "native_unconfirmed"
+
+    # Explicitné a vlastné potvrdenie trhu ostáva platné aj pri neúplnej hlavičke.
+    assert validate(replace(original, confirmed_at=NOW)) is None
+    explicit = replace(original, complete=False, confirmed_at=NOW, markets=(
+        replace(original.markets[0], extra={"confirmed_by_fixture": True}),))
+    assert validate(explicit) is None
+    own = replace(original, complete=False, confirmed_at=NOW, extra={"header_only_confirm": True}, markets=(
+        replace(original.markets[0], confirmed_at=NOW),))
+    assert validate(own) is None
+
+    # LIVE má mimo PREMATCH strict politiky pôvodné správanie.
+    live_fixtures = {book: replace(fx, live=True) for book, fx in _duo().items()}
+    live_fixtures, live_evidence, _, _, live_sb = _case(
+        live_fixtures, tokens={"AlphaSK": TOKEN, "BetaSK": TOKEN})
+    live_original = live_fixtures["AlphaSK"]
+
+    def validate_live(alpha):
+        def current(book, source, fid, now, *, market_id):
+            return (alpha if book == "AlphaSK" else live_fixtures[book]), NOW + 400, TOKEN
+        return publication.validate(live_sb, live_evidence, NOW, current=current)
+
+    assert validate_live(replace(live_original, complete=False, confirmed_at=NOW)) is None
+
+    # Neúplná snímka bez explicitného dôkazu nesmie zdediť čerstvosť celej hlavičky.
+    changed = {
+        "incomplete": replace(original, complete=False, confirmed_at=NOW),
+        "partial": replace(original, complete=False, confirmed_at=NOW, observed_at=NOW,
+                           extra={"partial_overview": True}),
+    }
+    for fx in changed.values():
+        assert market_confirmed_at(fx, fx.markets[0], strict=True) == (None, "unconfirmed")
+    reasons = {label: validate(fx) for label, fx in changed.items()}
+    assert reasons == {"incomplete": "native_unconfirmed", "partial": "native_unconfirmed"}, reasons
+    print("publication: strict potvrdenie aktuálneho trhu OK")
+
+
 def _current_source_namespace():
     fixtures, evidence, _, _, sb = _case(_duo(), tokens={book: TOKEN for book in _duo()})
     # V Inspectore môže doplnkový prúd dodať trh pod rovnakým fixture ID. Jeho natívne
@@ -421,6 +477,7 @@ def run() -> None:
     _different_native_selections_have_distinct_keys()
     _swapped_member()
     _current_checks()
+    _current_strict_confirmation()
     _current_source_namespace()
     _anchorless_market_carrier()
     _disjoint_market_carriers()

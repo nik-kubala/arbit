@@ -18,7 +18,7 @@ import math
 from . import identity, matcher
 from .arbitrage import leg_market, valid_price
 from .ingestion import bridge
-from .ingestion.contract import OPEN
+from .ingestion.contract import OPEN, market_confirmed_at
 from .markets import swapped_key, swapped_outcome
 from . import consistency
 from .ingestion.freshness import PrematchFreshnessPolicy
@@ -297,7 +297,13 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
         return "native_semantics", (), None
     if selection.price is None or not valid_price(selection.price) or selection.price != q.price:
         return "native_price", (), None
-    at = market.confirmed_at or fx.confirmed_at
+    # PREMATCH vyžaduje explicitné potvrdenie; LIVE politika ostáva mimo tejto brány.
+    if fx.live:
+        at = market.confirmed_at or fx.confirmed_at
+    else:
+        at, _ = market_confirmed_at(fx, market, strict=True)
+        if at is None:
+            return "native_unconfirmed", (), None
     if not math.isfinite(at):
         return "native_invalid", (), None
     if not fx.live and at < q.updated:
