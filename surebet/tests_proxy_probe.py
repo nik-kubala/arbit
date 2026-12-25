@@ -52,6 +52,19 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(sent, b"")
             self.assertEqual(result["error"], "proxy_tls_error")
 
+    def test_collector_basic_auth_matches_requests_and_chrome_uses_utf8(self):
+        from requests.adapters import HTTPAdapter
+        from surebet.ingestion.transport import proxy
+        spec = proxy.ResolvedProxy("nike", True, "http", "marker.invalid", 8080, "á", "é")
+        expected = HTTPAdapter().proxy_headers(spec.proxy_url())["Proxy-Authorization"].encode("ascii")
+        client, peer = socket.socketpair()
+        with peer, patch.object(pp, "_connect", return_value=client), patch.object(pp, "_verify_target"):
+            peer.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+            self.assertTrue(proxy.test_proxy_connection(spec)["ok"])
+            self.assertIn(b"Proxy-Authorization: " + expected, peer.recv(4096))
+        _, request = self.exchange(b"HTTP/1.1 200 OK\r\n\r\n", username="á", password="é")
+        self.assertIn(b"Basic " + base64.b64encode("á:é".encode()), request)
+
     def test_false_connect_success_does_not_authorize_resume(self):
         for reply in (b"HTTP/1.1 200 OK\r\n\r\n<html>secret</html>",
                       b"HTTP/1.1 200 OK\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfail"):

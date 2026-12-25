@@ -301,3 +301,12 @@ class CollectorProxyTests(unittest.TestCase):
                 self.assertIn("socks", result["test"]["error"])
             self.assertFalse(self.calls)
             self.assertTrue(self.post("test", **self.route)[1]["ok"])
+
+    def test_unrepresentable_credentials_refused_before_test_or_save(self):
+        for protocol, username in (("http", "účet"), ("https", "účet"), ("socks5", "é" * 128)):
+            for action in ("test", "save"):
+                code, response = self.post(action, **dict(self.route, protocol=protocol, username=username))
+                self.assertEqual(code, 400)
+                self.assertNotIn(username, json.dumps(response, ensure_ascii=False))
+        self.assertFalse(self.calls)
+        self.assertFalse(self.path.exists())

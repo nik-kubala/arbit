@@ -33,6 +33,7 @@ ERRORS = {
     "socks5_auth_failed": "SOCKS5 odmietol prihlásenie. Skontrolujte meno a heslo.",
     "socks5_unavailable_install_pysocks": "Chýba ovládač PySocks. Nainštalujte ho v prostredí služby.",
     "proxy_config_error": "Skontrolujte protokol, adresu, port a prihlasovacie údaje.",
+    "proxy_credentials_invalid": "Skontrolujte prihlasovacie údaje. HTTP a HTTPS kolektora vyžadujú Latin-1, SOCKS5 najviac 255 bajtov UTF-8 na pole.",
     "enter_both_credentials_or_clear": "Pri zmene trasy zadajte meno aj heslo znova.",
 }
 
@@ -128,7 +129,7 @@ def preflight_tcp(host, port, timeout, *, allow_loopback=False):
     raise ConnectionError
 
 
-def _tunnel(conn, scheme, user, password, deadline):
+def _tunnel(conn, scheme, user, password, deadline, basic_encoding):
     def send(data):
         conn.settimeout(_remaining(deadline))
         conn.sendall(data)
@@ -146,7 +147,7 @@ def _tunnel(conn, scheme, user, password, deadline):
     if scheme in ("http", "https"):
         headers = b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n"
         if user:
-            auth = base64.b64encode((user + ":" + password).encode())
+            auth = base64.b64encode((user + ":" + password).encode(basic_encoding))
             headers += b"Proxy-Authorization: Basic " + auth + b"\r\n"
         send(headers + b"\r\n")
         response = bytearray()
@@ -212,7 +213,7 @@ def _verify_target(conn, deadline):
         raise ProbeError("proxy_target_tls_error") from None
 
 
-def probe(route: dict, timeout: float = TIMEOUT) -> dict:
+def probe(route: dict, timeout: float = TIMEOUT, *, collector=False) -> dict:
     start = time.monotonic()
     deadline = start + min(timeout, TIMEOUT)
     try:
@@ -237,7 +238,8 @@ def probe(route: dict, timeout: float = TIMEOUT) -> dict:
             if scheme == "https":
                 conn.settimeout(_remaining(deadline))
                 conn = stack.enter_context(ssl.create_default_context().wrap_socket(conn, server_hostname=host))
-            _tunnel(conn, scheme, user, password, deadline)
+            # requests' Basic authentication uses Latin-1; the Chrome relay uses UTF-8.
+            _tunnel(conn, scheme, user, password, deadline, "latin-1" if collector else "utf-8")
             _verify_target(conn, deadline)
         return _result(start)
     except ProbeError as exc:
@@ -313,7 +315,7 @@ def serve(sock):
             return
         if not isinstance(route, dict) or set(route) != {"scheme", "host", "port", "username", "password"}:
             return
-        result = probe(route, _remaining(deadline))
+        result = probe(route, _remaining(deadline), collector=True)
         code = "connected" if result["ok"] else result["error"]
         if code in ERRORS or code == "connected":
             sock.sendall(code.encode("ascii") + b"\n")

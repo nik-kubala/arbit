@@ -93,6 +93,22 @@ def socks_available() -> bool:
     return importlib.util.find_spec("socks") is not None
 
 
+def _credential_error(protocol, user, password):
+    if user is None and password is None:
+        return None
+    try:
+        if not user or not user.strip() or ":" in user:
+            return "proxy_credentials_invalid"
+        if protocol in ("socks5", "socks5h"):
+            if not password or max(len(user.encode()), len(password.encode())) > 255:
+                return "proxy_credentials_invalid"
+        else:
+            (user + ":" + (password or "")).encode("latin-1")
+    except UnicodeEncodeError:
+        return "proxy_credentials_invalid"
+    return None
+
+
 @dataclass(frozen=True, repr=False)
 class ResolvedProxy:
     bookmaker: str
@@ -133,6 +149,8 @@ class ResolvedProxy:
             raise ProxyConfigError(self._error_code)
         if not self.host or not self.port:
             raise ProxyConfigError("proxy_missing_host_or_port")
+        if error := _credential_error(self.protocol, self.username, self.password):
+            raise ProxyConfigError(error)
         scheme = self.protocol
         if scheme == "socks5":
             # Remote DNS cez proxy (ochrana pred DNS leakom pri SOCKS5)
@@ -254,7 +272,7 @@ def test_proxy_connection(spec: ResolvedProxy, *, timeout: float = proxy_probe.T
         else:
             route = dict(scheme=spec.protocol, host=spec.host, port=spec.port,
                          username=spec.username, password=spec.password)
-            result = proxy_probe.probe(route, timeout)
+            result = proxy_probe.probe(route, timeout, collector=True)
     except Exception:
         result = {"status": "unreachable", "error": "proxy_service_unavailable", "tested_at": time.time()}
     return _safe_test(result if isinstance(result, dict) else {})
@@ -424,6 +442,8 @@ class ProxyConfigStore:
         else:
             ref = None if clear else ref or old_ref
             user, password, error = _resolve_secret(ref, secrets)
+        if invalid := _credential_error(proto, user, password):
+            raise ProxyConfigError(invalid)
         return ResolvedProxy(key, enabled, proto, host, port, user, password, ref, "preview", error)
 
     def _load_public(self, *, required: bool = False) -> dict[str, Any]:
@@ -478,6 +498,7 @@ class ProxyConfigStore:
                                  source="proxies.json", error=str(e))
         cred_ref = pub.get("credentials_ref")
         user, pwd, err = _resolve_secret(cred_ref, secrets)
+        err = err or _credential_error(proto, user, pwd)
         if err is None and proto in ("socks5", "socks5h") and not socks_available():
             err = "socks5_unavailable_install_pysocks"
         return ResolvedProxy(
@@ -637,6 +658,7 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
         if pf:
             secrets = ProxyConfigStore(pf)._load_secrets()
         user, pwd, err = _resolve_secret(ps.credentials_ref, secrets)
+        err = err or _credential_error(ps.mode, user, pwd)
         if err is None and ps.mode in ("socks5", "socks5h") and not socks_available():
             err = "socks5_unavailable_install_pysocks"
         return ResolvedProxy(

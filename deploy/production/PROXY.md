@@ -44,15 +44,17 @@ novú trasu výhradne cez HTTPS.
    Skontrolovať aj `BindReadOnlyPaths` šablóny zapisovača. Aktualizovať
    dotknuté kolektory kvôli maskovaniu diagnostiky. Skripty VNC a relácií
    musia mať prístup k balíku `surebet` z rovnakého vydania ako broker.
-   Reštartovať iba dotknuté
-   služby postupne. Zachovať všetky STOP aj samostatné rozpočty. Nereštartovať
+   Postupne reštartovať iba dotknuté služby. Zachovať všetky STOP aj
+   samostatné rozpočty. Nereštartovať
    guard. Nepovoľovať nové LIVE oprávnenia.
 5. Test vytvorí tunel cez proxy na pevný neutrálny cieľ `example.com:443`
    a overí cezň TLS certifikát cieľa. Na stávkovku neposiela požiadavku.
-   Pri chybe sondy alebo
-   odmietnutí tunela sa nepokúsi o priame spojenie. HTTPS overuje certifikát
+   Pri chybe sondy alebo odmietnutí tunela sa nepokúsi o priame spojenie.
+   HTTPS overuje certifikát
    proxy; HTTP a SOCKS5 môžu preniesť prihlasovacie údaje bez šifrovania.
-   Pri zmene trasy zadať oba údaje znova. Test kolektora nič neaktivuje.
+   Pri zmene trasy zadať oba údaje znova. Pre HTTP Basic používa kolektor
+   kódovanie Latin-1 podľa `requests`, relé Chrome používa UTF-8. SOCKS5
+   povoľuje pre každé pole najviac 255 bajtov UTF-8. Test kolektora nič neaktivuje.
    Uloženie a reštart slotu Chrome môže otvoriť stávkovku, preto ho vykonať
    iba pri povolenom prístupe.
 6. Obnovu MonacoBetSK potvrdiť iba ak je po vyriešení odmietnutia ďalší
