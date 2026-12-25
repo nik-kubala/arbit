@@ -908,7 +908,8 @@ class TestPilotBroker(unittest.TestCase):
                     self.assertEqual([ev[0] for ev in events], ["exec_rpc"])
 
             # 4) Fail-safe when exec-broker socket is absent (exec-broker stopped) -> helper still runs!
-            missing_sock = td_p / "missing_exec_broker.sock"
+            missing_sock = Path("/tmp") / f"sb_r24_missing_{os.getpid()}.sock"
+            self.assertFalse(missing_sock.exists())
             events.clear()
             h_missing = BROKER.SessionBrokerHandler(
                 fake_vnc,

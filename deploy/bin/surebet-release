@@ -259,6 +259,7 @@ activate() {
   if [ -n "$cur" ] && [ "$cur" != "$dest" ]; then basename "$cur" > "$ROOT/previous"; fi
   ln -sfn "$ROOT/current/deploy/bin/surebetctl" /usr/local/sbin/surebetctl
   ln -sfn "$ROOT/current/deploy/bin/surebet-release" /usr/local/sbin/surebet-release
+  ln -sfn "$ROOT/current/deploy/bin/surebet-bettracker-backup" /usr/local/sbin/surebet-bettracker-backup
   # 5) reload a reštart bežiacich služieb; Xvfb/VNC nie, prehliadač len pri zmene jeho rozšírenia.
   #    Zapnuté jednotky, ktoré predošlá (zlá) verzia nechala `failed`, sa reštartujú vždy – výnimky nižšie
   #    platia len pre zdravé jednotky, inak by rollback „vzkriesil“ len tie, čo práve bežia, a prehliadač

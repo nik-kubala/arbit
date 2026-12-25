@@ -8,6 +8,3 @@ SocketMode=0600
 Accept=yes
 RemoveOnStop=yes
 MaxConnections=1
-
-[Install]
-WantedBy=sockets.target

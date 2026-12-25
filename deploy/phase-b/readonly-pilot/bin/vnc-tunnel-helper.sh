@@ -18,7 +18,6 @@ VNC_PORT="${PHASE_B_RO_VNC_PORT:-5999}"
 DISPLAY_RAW="${PHASE_B_RO_DISPLAY:-:99}"
 STATE_DIR="${PHASE_B_RO_STATE_DIR:-/var/lib/surebet-phase-b}"
 PASSWD_FILE="${PHASE_B_RO_VNC_PASSWD_FILE:-${STATE_DIR}/vnc/phase-b-ro.passwd}"
-XAUTH_FILE="${PHASE_B_RO_XAUTH_FILE:-${STATE_DIR}/x11/phase-b-ro.xauth}"
 IDLE_TIMEOUT="${PHASE_B_RO_VNC_IDLE_TIMEOUT_SEC:-300}"
 SSH_TARGET="${PHASE_B_RO_SSH_TARGET:-proxmox2}"
 OWNER_USER="${PHASE_B_RO_USER:-surebet-exec}"
@@ -46,7 +45,7 @@ Usage: vnc-tunnel-helper.sh [tunnel-cmd|validate|check-bind|init-passwd|start|st
 Options:
   --dry-run               Validate preconditions and print commands without mutating host.
   --passwd-file PATH      Path to x11vnc -rfbauth password file (must be regular file, 0600 or 0400).
-  --xauth-file PATH       Path to Xvfb MIT-MAGIC-COOKIE-1 file.
+  --xauth-file PATH       Accepted for CLI compatibility; not used by this helper.
   --listen ADDR           Listen address (ONLY 127.0.0.1 is permitted).
   --port PORT             VNC port (5900..5999; forbids production 5901-5903; default 5999).
   --display :N|N          Xvfb display (forbids production :91-:93; default :99).
@@ -78,8 +77,8 @@ while [ "$#" -gt 0 ]; do
     --passwd-file=*) PASSWD_FILE="${1#*=}"; shift ;;
     --xauth-file)
       [ "$#" -ge 2 ] || { echo "Missing value for --xauth-file." >&2; exit 2; }
-      XAUTH_FILE="$2"; shift 2 ;;
-    --xauth-file=*) XAUTH_FILE="${1#*=}"; shift ;;
+      shift 2 ;;
+    --xauth-file=*) shift ;;
     --listen)
       [ "$#" -ge 2 ] || { echo "Missing value for --listen." >&2; exit 2; }
       LISTEN_ADDR="$2"; shift 2 ;;
