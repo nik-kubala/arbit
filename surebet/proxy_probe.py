@@ -4,20 +4,25 @@ from __future__ import annotations
 import base64
 import ipaddress
 import json
+import math
+import queue
 import re
 import socket
 import ssl
 import struct
+import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
 
 SOCKET_PATH = "/run/surebet-server/proxy-probe.sock"
 TIMEOUT = 10.0
+_DNS_SLOTS = threading.BoundedSemaphore(4)
 ERRORS = {
     "proxy_dns_error": "DNS: skontrolujte názov proxy.",
     "proxy_tcp_unreachable": "TCP: proxy je nedostupná. Skontrolujte port a sieťové pravidlá.",
     "proxy_tls_error": "TLS: skontrolujte certifikát a protokol proxy.",
+    "proxy_target_tls_error": "Tunel neoveril TLS certifikát neutrálneho cieľa. Skontrolujte pravidlá proxy.",
     "proxy_timeout": "Čas spojenia vypršal. Skontrolujte port, protokol a firewall.",
     "proxy_auth_required_407": "Proxy odmietla prihlásenie (407). Skontrolujte meno a heslo.",
     "proxy_denied_403": "Proxy zamietla CONNECT (403). Skontrolujte povolenia.",
@@ -51,14 +56,40 @@ def _remaining(deadline):
     return left
 
 
+def _resolve(host, port, deadline):
+    # getaddrinfo has no timeout. A blocked resolver must not hold the broker
+    # maintenance lock or create unbounded pending threads on repeated tests.
+    result = queue.SimpleQueue()
+    def lookup():
+        try:
+            result.put(socket.getaddrinfo(host, port, type=socket.SOCK_STREAM))
+        except (OSError, UnicodeError):
+            result.put([])
+        finally:
+            _DNS_SLOTS.release()
+
+    if not _DNS_SLOTS.acquire(timeout=_remaining(deadline)):
+        raise TimeoutError
+    try:
+        threading.Thread(target=lookup, daemon=True).start()
+    except RuntimeError:
+        _DNS_SLOTS.release()
+        raise socket.gaierror from None
+    try:
+        return result.get(timeout=_remaining(deadline))
+    except queue.Empty:
+        raise TimeoutError from None
+
+
 def _connect(host, port, deadline):
     # Validate the whole answer before connecting. Never resolve a second time.
-    answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    answers = _resolve(host, port, deadline)
     if not answers:
         raise socket.gaierror
     for *_, addr in answers:
         ip = ipaddress.ip_address(addr[0])
-        if not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, "ipv4_mapped", None):
+        if (not ip.is_global or ip.is_multicast or ip.is_reserved or getattr(ip, "ipv4_mapped", None)
+                or getattr(ip, "is_site_local", False)):
             raise ProbeError("proxy_address_denied")
     for family, kind, proto, _, addr in answers:
         try:
@@ -110,6 +141,8 @@ def _tunnel(conn, scheme, user, password, deadline):
         if status != 200:
             raise ProbeError({407: "proxy_auth_required_407", 403: "proxy_denied_403"}.get(
                 status, "proxy_connect_rejected"))
+        if response.partition(b"\r\n\r\n")[2]:
+            raise ProbeError("proxy_invalid_response")
         return
 
     # Require RFC 1929 when credentials were supplied. A no-auth greeting alone
@@ -130,6 +163,31 @@ def _tunnel(conn, scheme, user, password, deadline):
     if status:
         raise ProbeError("proxy_connect_rejected")
     read(({1: 4, 4: 16}[kind] if kind != 3 else read(1)[0]) + 2)
+
+
+def _verify_target(conn, deadline):
+    """Prove that CONNECT actually carries TLS. MemoryBIO supports TLS inside HTTPS proxies."""
+    incoming, outgoing = ssl.MemoryBIO(), ssl.MemoryBIO()
+    tls = ssl.create_default_context().wrap_bio(incoming, outgoing, server_hostname="example.com")
+    try:
+        while True:
+            try:
+                tls.do_handshake()
+                complete = True
+            except ssl.SSLWantReadError:
+                complete = False
+            if outgoing.pending:
+                conn.settimeout(_remaining(deadline))
+                conn.sendall(outgoing.read())
+            if complete:
+                return
+            conn.settimeout(_remaining(deadline))
+            packet = conn.recv(16384)
+            if not packet:
+                raise ProbeError("proxy_target_tls_error")
+            incoming.write(packet)
+    except ssl.SSLError:
+        raise ProbeError("proxy_target_tls_error") from None
 
 
 def probe(route: dict, timeout: float = TIMEOUT) -> dict:
@@ -158,6 +216,7 @@ def probe(route: dict, timeout: float = TIMEOUT) -> dict:
                 conn.settimeout(_remaining(deadline))
                 conn = stack.enter_context(ssl.create_default_context().wrap_socket(conn, server_hostname=host))
             _tunnel(conn, scheme, user, password, deadline)
+            _verify_target(conn, deadline)
         return _result(start)
     except ProbeError as exc:
         code = exc.code
@@ -191,8 +250,10 @@ def inspector_probe(spec, timeout=TIMEOUT):
     route = dict(scheme=spec.protocol, host=spec.host, port=spec.port,
                  username=spec.username, password=spec.password)
     try:
-        with _service_socket(min(TIMEOUT, timeout) + 2) as sock:
-            sock.sendall(json.dumps(route, ensure_ascii=False).encode() + b"\n")
+        deadline = start + min(TIMEOUT, timeout)
+        with _service_socket(_remaining(deadline)) as sock:
+            sock.sendall(json.dumps(dict(route=route, deadline=deadline), ensure_ascii=False).encode() + b"\n")
+            sock.settimeout(_remaining(deadline))
             with sock.makefile("rb") as stream:
                 reply = stream.readline(128)
         if reply == b"connected\n":
@@ -224,10 +285,13 @@ def serve(sock):
             raw = stream.readline(16385)
         if not raw.endswith(b"\n") or len(raw) > 16384:
             return
-        route = json.loads(raw)
+        frame = json.loads(raw)
+        route, deadline = frame["route"], frame["deadline"]
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            return
         if not isinstance(route, dict) or set(route) != {"scheme", "host", "port", "username", "password"}:
             return
-        result = probe(route, TIMEOUT)
+        result = probe(route, _remaining(deadline))
         code = "connected" if result["ok"] else result["error"]
         if code in ERRORS or code == "connected":
             sock.sendall(code.encode("ascii") + b"\n")

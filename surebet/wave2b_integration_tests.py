@@ -699,10 +699,12 @@ def test_4_per_bookmaker_proxy_fail_closed_and_tipos_access_stop():
 
         # Sonda nepovoľuje loopback; protokol overíme cez lokálny pár socketov.
         client_sock, peer = socket.socketpair()
-        with client_sock, peer, patch.object(proxy_mod.proxy_probe, "_connect", return_value=client_sock):
+        with client_sock, peer, patch.object(proxy_mod.proxy_probe, "_connect", return_value=client_sock), \
+                patch.object(proxy_mod.proxy_probe, "_verify_target") as verify_target:
             peer.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
             test_res = proxy_mod.test_proxy_connection(store.resolve("fortuna"), timeout=2.0)
             assert test_res["ok"] is True and test_res["latency_ms"] is not None
+            verify_target.assert_called_once()
             assert peer.recv(1024).startswith(b"CONNECT ")
 
         # Fail-closed test 1: nedostupná proxy (uzavretý port) -> PoliteHTTP vráti proxy_error, 0 priamych volaní

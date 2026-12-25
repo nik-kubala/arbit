@@ -1,12 +1,17 @@
 """Transport tests use socket pairs only; no external DNS or upstream connections."""
 import base64
 import json
+import os
+from pathlib import Path
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import threading
+import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 from surebet import proxy_probe as pp
 
@@ -14,13 +19,14 @@ from surebet import proxy_probe as pp
 class ProbeTests(unittest.TestCase):
     route = dict(scheme="http", host="marker.invalid", port=8080, username="u@%", password="a:b /%")
 
-    def exchange(self, reply, **changes):
+    def exchange(self, reply, *, verify_target=False, **changes):
         client, server = socket.socketpair()
         with server:
             server.settimeout(1)
             server.sendall(reply)
             server.shutdown(socket.SHUT_WR)
-            with patch.object(pp, "_connect", return_value=client):
+            with patch.object(pp, "_connect", return_value=client), \
+                    patch.object(pp, "_verify_target", wraps=pp._verify_target if verify_target else None):
                 result = pp.probe(dict(self.route, **changes), 1)
             self.redacted(result)
             return result, server.recv(4096)
@@ -45,6 +51,85 @@ class ProbeTests(unittest.TestCase):
             self.assertEqual(wrap.call_args.kwargs["server_hostname"], self.route["host"])
             self.assertEqual(sent, b"")
             self.assertEqual(result["error"], "proxy_tls_error")
+
+    def test_false_connect_success_does_not_authorize_resume(self):
+        for reply in (b"HTTP/1.1 200 OK\r\n\r\n<html>secret</html>",
+                      b"HTTP/1.1 200 OK\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nfail"):
+            result, _ = self.exchange(reply, verify_target=True)
+            self.assertFalse(result["ok"])
+        with patch.object(ssl.SSLObject, "do_handshake", side_effect=ssl.SSLCertVerificationError("secret")):
+            result, _ = self.exchange(b"HTTP/1.1 200 OK\r\n\r\n", verify_target=True)
+            self.assertEqual(result["error"], "proxy_target_tls_error")
+
+    def test_local_connect_and_verified_target_handshake(self):
+        with tempfile.TemporaryDirectory() as root:
+            pem = str(Path(root) / "fixture.pem")
+            key = str(Path(root) / "fixture.key")
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                            "-subj", "/CN=example.com", "-addext", "subjectAltName=DNS:example.com",
+                            "-keyout", key, "-out", pem], capture_output=True, check=True)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.num_tickets = 0
+            ctx.load_cert_chain(pem, key)
+            client, peer = socket.socketpair()
+            peer.settimeout(2)
+            verified = threading.Event()
+            def upstream():
+                with peer:
+                    if not peer.recv(4096).startswith(b"CONNECT example.com:443 "):
+                        return
+                    peer.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+                    with ctx.wrap_socket(peer, server_side=True):
+                        verified.set()
+            task = threading.Thread(target=upstream)
+            task.start()
+            with patch.dict(os.environ, SSL_CERT_FILE=pem), patch.object(pp, "_connect", return_value=client):
+                result = pp.probe(self.route, 2)
+            task.join(3)
+            self.assertTrue(result["ok"])
+            self.assertTrue(verified.is_set())
+
+    def test_dns_deadline_and_private_answers(self):
+        release = threading.Event()
+        def delayed(*args, **kwargs):
+            release.wait(1)
+            raise socket.gaierror
+        try:
+            with patch.object(socket, "getaddrinfo", side_effect=delayed):
+                start = time.monotonic()
+                err = pp.probe(self.route, 0.05)["error"]
+                self.assertLess(time.monotonic() - start, .6)
+                self.assertEqual(err, "proxy_timeout")
+        finally:
+            release.set()
+        with patch.object(socket, "getaddrinfo", return_value=[(10, 1, 6, "", ("fec0::1", 8080))]), \
+                patch.object(socket, "socket") as dial:
+            self.assertEqual(pp.probe(self.route, 1)["error"], "proxy_address_denied")
+            dial.assert_not_called()
+
+    def test_wrong_service_identity_and_bad_frame_never_dial(self):
+        import struct
+        peer = Mock()
+        peer.getsockopt.return_value = struct.pack("3i", 123, 123, 123)
+        with patch.object(socket, "SO_PEERCRED", 17, create=True), \
+                patch("pwd.getpwnam") as user, patch("pathlib.Path.read_text") as text:
+            user.return_value.pw_uid = 124
+            self.assertFalse(pp._inspector_peer(peer))
+            user.return_value.pw_uid = 123
+            text.return_value = "0::/system.slice/other.service"
+            self.assertFalse(pp._inspector_peer(peer))
+            text.return_value = "0::/system.slice/surebet-server-inspector.service"
+            self.assertTrue(pp._inspector_peer(peer))
+            text.side_effect = PermissionError
+            with patch.object(pp, "probe") as dial:
+                pp.serve(peer)
+                dial.assert_not_called()
+        client, server = socket.socketpair()
+        with client, server, patch.object(pp, "_inspector_peer", return_value=True), \
+                patch.object(pp, "probe") as dial:
+            client.sendall(b'{"target":"secret"}\n')
+            pp.serve(server)
+            dial.assert_not_called()
 
     def test_socks_auth_and_remote_dns(self):
         reply = b"\x05\x02\x01\x00\x05\x00\x00\x01" + bytes(6)
@@ -101,3 +186,9 @@ class ProbeTests(unittest.TestCase):
                                             credentials_ref="secret", telemetry_label="marker"), "fixture")
             self.redacted([repr(spec), spec.redacted_dict()])
             self.assertEqual(spec.redacted_dict()["mode"], mode)
+        for name in ("port", "connect_timeout_sec", "pool_maxsize"):
+            raw = dict(mode="http", host=self.route["host"], port=8080)
+            raw[name] = "secret"
+            with self.assertRaises(config.ConfigError) as err:
+                config._parse_proxy(raw, "fixture")
+            self.redacted(str(err.exception))
