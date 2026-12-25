@@ -132,7 +132,12 @@ def _source_state(store, batch):
         return _UNTRACKED, None
     with lock:
         source = sources.get((batch.bookmaker, batch.source))
-        if source is None:
+        if (source is None or not source.health.usable or source.gap is not None
+                or not batch.health.usable):
+            return None, None
+        if batch.epoch == getattr(store, 'id', None) and (
+                batch.seq < source.base_rev or batch.seq < source.continuity):
+            # Odpoveď pred drop+recreate alebo resyncom nesmie vytvoriť basis nového zdroja.
             return None, None
         return (id(source), source.base_rev, source.continuity, source.gap,
                 source.health.usable, source.health.state), source
@@ -170,7 +175,7 @@ def send(handler, batch, reader, ack, extra_headers=None, *, slots=None, lock=No
             handler.wfile.write(chunk)
         with lock:
             current_state, current = _source_state(store, batch)
-            retain = (current_state is _UNTRACKED or
+            retain = ((state is _UNTRACKED and current_state is _UNTRACKED) or
                       (state is not None and state is not _UNTRACKED
                        and current_state == state and current is source))
             if retain:

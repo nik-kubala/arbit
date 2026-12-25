@@ -410,6 +410,118 @@ def test_vector_slots_are_bound_to_source_lifecycle_and_delayed_send():
         thread.join(timeout=2)
 
 
+def test_stop_delta_during_grace_does_not_recreate_vector_slot():
+    import threading
+
+    import requests
+
+    from ...ingestion import wire
+    from ...ingestion.contract import DELTA
+    from .receiver import make_server
+
+    clock, hub, send = setup()
+    confirm(send)
+    server = make_server(hub, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        rows = requests.get(base + "/odds/v1/sources", timeout=5).json()
+        source = next(row["source"] for row in rows if row["source"].endswith(":prematch"))
+        params = {"bookmaker": "Bet365", "source": source, "epoch": "", "after": "", "mc": "1"}
+        cache = {}
+        first, _ = wire.read_changes(requests, base + "/odds/v1/changes", params, {}, 5.0,
+                                     reader="scanner", cache=cache)
+        assert server._vector_slots
+        params["epoch"], params["after"] = first.epoch, first.seq
+        send("stop")
+        clock.now += 2
+        requests.get(base + "/odds/v1/sources", timeout=5).raise_for_status()
+        second, _ = wire.read_changes(requests, base + "/odds/v1/changes", params, {}, 5.0,
+                                      reader="scanner", cache=cache)
+        assert second.kind == DELTA, second.kind
+        assert not second.health.usable
+        assert server._vector_slots == {}, server._vector_slots
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_stale_response_before_send_never_seeds_vector_slot():
+    import threading
+
+    import requests
+
+    from ...ingestion import vectors, wire
+    from .receiver import make_server
+
+    def scenario(recreate):
+        clock, hub, send = setup()
+        confirm(send)
+        server = make_server(hub, port=0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        entered, release = threading.Event(), threading.Event()
+        delayed, errors = None, []
+        original_send = vectors.send
+        try:
+            rows = requests.get(base + "/odds/v1/sources", timeout=5).json()
+            source = next(row["source"] for row in rows if row["source"].endswith(":prematch"))
+            params = {"bookmaker": "Bet365", "source": source, "epoch": "", "after": "", "mc": "1"}
+            wire.read_changes(requests, base + "/odds/v1/changes", params, {}, 5.0,
+                              reader="scanner", cache={})
+            assert len(server._vector_slots) == 1
+
+            def paused_send(*args, **kwargs):
+                entered.set()
+                assert release.wait(5), "send pred prvým zámkom sa neuvolnil"
+                return original_send(*args, **kwargs)
+
+            def read_delayed():
+                try:
+                    wire.read_changes(requests, base + "/odds/v1/changes", params, {}, 5.0,
+                                      reader="scanner", cache={})
+                except Exception as exc:
+                    errors.append(exc)
+
+            vectors.send = paused_send
+            delayed = threading.Thread(target=read_delayed, daemon=True)
+            delayed.start()
+            assert entered.wait(5), "odpoveď sa nedostala pred vectors.send"
+            send("stop")
+            clock.now += 2
+            requests.get(base + "/odds/v1/sources", timeout=5).raise_for_status()
+            if recreate:
+                clock.now += EXPORT_GRACE + 2
+                assert requests.get(base + "/odds/v1/sources", timeout=5).json() == []
+                send("start")
+                send("http", path="/contentdata/matchbettingcontentapi/coupon",
+                     data=response("prematch", "/coupon")["data"], request_at=clock.now + 0.05)
+                send("socket_open", socket="s1")
+                confirm(send)
+                clock.now += 2
+                document = requests.get(base + "/odds/v1/changes", params=params, timeout=5).json()
+                assert document["health"]["usable"] is True
+            release.set()
+            delayed.join(timeout=10)
+            assert not delayed.is_alive()
+            assert errors == [], errors
+            assert server._vector_slots == {}, server._vector_slots
+        finally:
+            release.set()
+            vectors.send = original_send
+            if delayed is not None:
+                delayed.join(timeout=10)
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    scenario(False)       # stop + pump počas grace pred prvým zámkom
+    scenario(True)        # rovnaký race, ale po drop+recreate zdroja
+
+
 def test_frames_that_never_reach_a_view_are_counted_by_reason():
     """0 zápasov PREMATCH musí mať dôvod: socket bez socket_open, stará generácia, čas pred hranicou."""
     clock, hub, send = setup()
