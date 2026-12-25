@@ -20,6 +20,14 @@ NOW_US = 1_800_000_000_000_000
 
 
 class RegistryTests(unittest.TestCase):
+    def test_proxy_tab_includes_unconfigured_books_with_public_labels(self):
+        from .ingestion.transport.proxy import ProxyConfigStore
+        with tempfile.TemporaryDirectory() as root:
+            rows = ProxyConfigStore(Path(root) / "proxies.json").view_all()["bookmakers"]
+        self.assertEqual({row["bookmaker_name"] for row in rows},
+                         {"FortunaSK", "NikeSK", "Tipos", "TipsportSK", "SYNOTtip", "Stake", "MonacoBetSK"})
+        self.assertEqual(len(rows), 7)
+
     def test_empty_pilot_publishes_all_sessions_and_sk_controls_without_arming_live(self):
         with tempfile.TemporaryDirectory() as root:
             with closing(PilotStore(Path(root) / "pilot.db", env={})) as store:

@@ -29,12 +29,14 @@ from typing import Any, Callable
 from urllib.parse import quote
 
 from ... import bookmaker_config, proxy_probe
-from surebet.proxy_probe import ERRORS
+from ...bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES
+from ...proxy_probe import ERRORS
 
 SCHEMA = "surebet-proxies/1"
 ENV_PROXIES_FILE = "SUREBET_PROXIES_FILE"
 VALID_PROTOCOLS = ("http", "https", "socks5", "socks5h")
-DEFAULT_BOOKMAKERS = ("fortuna", "nike", "tipos", "stake", "monacobet")
+DEFAULT_BOOKMAKERS = tuple(BOOK_KEYS.values())
+_BOOK_NAMES = {key: DISPLAY_NAMES[book] for book, key in BOOK_KEYS.items()}
 
 _HOST_RE = re.compile(r"^[A-Za-z0-9._:\[\]-]{1,253}$")
 _CONFIG_ERRORS = {
@@ -222,7 +224,7 @@ def _resolve_secret(credentials_ref: str | None, secrets: dict[str, dict[str, st
     return None, None, "missing_proxy_secret"
 
 
-def test_proxy_connection(spec: ResolvedProxy, *, timeout: float = 5.0,
+def test_proxy_connection(spec: ResolvedProxy, *, timeout: float = proxy_probe.TIMEOUT,
                           probe_fn: Callable[[ResolvedProxy, float], dict[str, Any]] | None = None) -> dict[str, Any]:
     """Inspector dodáva klienta socketu. Zlyhanie klienta nikdy neskúša inú trasu."""
     error = spec._error_code
@@ -492,7 +494,7 @@ class ProxyConfigStore:
                 _atomic_write_json(self.secrets_path, secrets, mode=0o600)
         return self.view_one(key)
 
-    def test(self, bookmaker: str, payload: dict[str, Any] | None = None, *, timeout: float = 5.0) -> dict[str, Any]:
+    def test(self, bookmaker: str, payload: dict[str, Any] | None = None, *, timeout: float = proxy_probe.TIMEOUT) -> dict[str, Any]:
         key = str(bookmaker or "").strip().lower()
         with self._lock:
             prev = self._load_public()["bookmakers"].get(key) or {}
@@ -532,7 +534,7 @@ class ProxyConfigStore:
             **({"effective_route": "explicit-direct" if pub.get("mode") == "direct"
                                    else "blocked:explicit_route_required"}
                if key == "tipsport" and not spec.enabled else {}),
-            "bookmaker_name": auth.bookmaker if auth else key.capitalize(),
+            "bookmaker_name": _BOOK_NAMES.get(key, key.capitalize()),
             "updated_at": _safe_number(pub.get("updated_at")),
             "last_test": _safe_test(pub.get("last_test")),
             "active_restriction": ("ACCESS-STOP" if revision else None) if spec.private_route else (
@@ -543,14 +545,11 @@ class ProxyConfigStore:
         }
 
     def view_all(self, bookmakers: tuple[str, ...] = DEFAULT_BOOKMAKERS) -> dict[str, Any]:
-        with self._lock:
-            stored = list(self._load_public()["bookmakers"].keys())
-        keys = list(dict.fromkeys([*bookmakers, *stored]))
         return {
             "schema": SCHEMA,
             "config_path": str(self.path),
             "socks5_supported": socks_available(),
-            "bookmakers": [self.view_one(k) for k in keys],
+            "bookmakers": [self.view_one(k) for k in bookmakers],
         }
 
 
@@ -627,6 +626,8 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
         bk = str(payload.get("bookmaker") or q.get("bk") or "").strip().lower()
         if not bk:
             return 400, {"error": "bookmaker_required"}
+        if bk not in DEFAULT_BOOKMAKERS:
+            return 400, _failure("invalid_bookmaker_key")
         if payload.get("credentials_ref"):
             return 400, {"error": "invalid_proxy_reference"}
         try:
@@ -643,6 +644,8 @@ def register_proxy_routes(routes, store: ProxyConfigStore) -> None:
         bk = str(payload.get("bookmaker") or q.get("bk") or "").strip().lower()
         if not bk:
             return 400, {"error": "bookmaker_required"}
+        if bk not in DEFAULT_BOOKMAKERS:
+            return 400, _failure("invalid_bookmaker_key")
         if payload.get("credentials_ref"):
             return 400, {"error": "invalid_proxy_reference"}
         preview = payload if payload.keys() - {"bookmaker"} else None
