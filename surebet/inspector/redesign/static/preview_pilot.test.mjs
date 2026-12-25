@@ -1053,6 +1053,47 @@ describe("Offline reliability: status, audit list & image decoding", () => {
   const ready = () => makeStatusPayload({ nike: { status: "logged_in", logged_in: true } });
   const pilotFor = (fetchFn) => createPilotController({ getAuthKey: () => VALID_KEY, fetchFn });
 
+  it("tests HTTP and saves the same sealed SOCKS5 edit without exposing credentials", withDomAndBlobMocks(async () => {
+    const keys = await crypto.subtle.generateKey({name:'RSA-OAEP',modulusLength:2048,
+      publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['encrypt','decrypt']);
+    const spki = Buffer.from(await crypto.subtle.exportKey('spki',keys.publicKey)).toString('base64');
+    const routes = {revision:'rev',spki,routes:{NikeSK:{protocol:'http',affected:['NikeSK']}}};
+    const posts = [];
+    const pilot = pilotFor(async (url, opts) => {
+      if (url.includes('chrome-proxy')) {
+        if (opts.body) posts.push(JSON.parse(opts.body));
+        return jsonResponse(200, {...routes,validated:posts.length===1 ? ['NikeSK'] : undefined});
+      }
+      return jsonResponse(200,url.includes('/status') ? {...ready(),live_policy:{books:{
+        NikeSK:{enabled:true,daily:5,max_eur:25,exposure_eur:125}}}} : {items:[],rows:[]});
+    });
+    await pilot.load();
+    const row = () => attr(pilot.renderSection(),'data-route-book','NikeSK');
+    const button = (text) => row().find(e=>e.tagName==='BUTTON' && e.textContent===text);
+    assert.equal(button('Overiť').getAttribute('disabled'),null);
+    button('Zmeniť trasu').dispatch('click');
+    const form = row().find(e=>e.tagName==='FORM');
+    const scheme = form.find(e=>e.tagName==='SELECT');
+    assert.deepEqual(scheme.childNodes.map(o=>o.value),['https','http','socks5']);
+    scheme.value='socks5';
+    const fields = form.findAll(e=>e.tagName==='INPUT');
+    fields[0].value='fixture.invalid'; fields[1].valueAsNumber=8000;
+    fields[2].value='marker'; fields[3].value='synthetic';
+    form.reset=()=>{};
+    const [submit] = form.listeners.get('submit');
+    await submit({preventDefault(){},target:form,submitter:{dataset:{operation:'validate'}}});
+    assert.equal(posts[0].action,'validate');
+    assert.doesNotMatch(JSON.stringify(posts),/fixture\.invalid|synthetic/);
+    const decrypted = await crypto.subtle.decrypt({name:'RSA-OAEP',label:new TextEncoder().encode('rev:NikeSK')},
+      keys.privateKey,Buffer.from(posts[0].sealed,'base64'));
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(decrypted)),
+      {scheme:'socks5',host:'fixture.invalid',port:8000,username:'marker',password:'synthetic'});
+    button('Uložiť overenú trasu a reštartovať').dispatch('click');
+    await tick();
+    assert.deepEqual(posts[1], {...posts[0],action:'save'});
+    pilot.wipe();
+  }));
+
   it("names the actual enabled accounts in the LIVE gate and confirmation", () => {
     const sk = ["MonacoBetSK", "Synottip"];
     const st = normalizePilotStatus({

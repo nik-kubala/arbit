@@ -1834,7 +1834,7 @@ export function createPilotController({
 
   function wipe() {
     gen += 1;
-    historySeq++; decisions = draft = null; filters = {}; routes = editing = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
+    historySeq++; decisions = draft = null; filters = {}; routes = editing = verifiedEdit = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
     statusEpoch += 1;
     detailSeq += 1;
     abortPendingStatusRefresh();
@@ -3425,6 +3425,7 @@ export function createPilotController({
   }
 
   let routes = null, maintenance = false, syncMessage = '', routeMessage = '', editing = null;
+  let verifiedEdit = null;
 
   async function syncAccounts(book) {
     if (maintenance || !isUnlocked()) return;
@@ -3458,30 +3459,43 @@ export function createPilotController({
   async function proxyAction(body = null) {
     if (maintenance || !isUnlocked()) return;
     const epoch = gen;
-    if (body) { maintenance = true; routeMessage = 'Overujem trasu…'; notify(); }
+    if (body) { maintenance = true; verifiedEdit = null; routeMessage = 'Overujem trasu…'; notify(); }
     try {
       const data = await pilotRequest(body ? 'POST':'GET','/api/pilot/chrome-proxy',{body:body || undefined});
       if (epoch !== gen || (!body && maintenance)) return;
       routes = data;
+      if (body?.sealed && data.validated && body.revision === data.revision) {
+        verifiedEdit = {...body, action:'save'};
+      } else if (verifiedEdit?.revision !== data.revision) verifiedEdit = null;
       if (body) routeMessage = data.validated ? 'Trasa overená bez otvorenia stávkovky.' :
         body.affected.map(b=>`${b}: ${data.routes[b].ready ? 'pripravený' : 'skontroluj stav'}`).join(' · ');
-    } catch {
-      if (epoch === gen) { routes = null; routeMessage = 'Stav nepotvrdený. Obnov prehľad trás.'; }
+    } catch (error) {
+      if (epoch === gen) {
+        verifiedEdit = null;
+        if (error.status === 409 && error.data?.detail) routeMessage = error.data.detail;
+        else { routes = null; routeMessage = 'Stav nepotvrdený. Obnov prehľad trás.'; }
+      }
     } finally {
       if (epoch === gen) { if (body) maintenance = false; notify(); }
     }
   }
 
   function editor(book, affected) {
-    const input = (title,type='password')=>h('input',{type,required:true,autocomplete:'new-password','aria-label':title,placeholder:title});
+    const saved = routes.routes[book].protocol;
+    const choices = ['https','http','socks5'];
+    const protocol = h('select',{'aria-label':'Protokol'},choices.map(value=>h('option',{value},value.toUpperCase())));
+    protocol.value = choices.includes(saved) ? saved : 'https';
+    const input = (title,type='password')=>h('input',{type,required:!choices.includes(saved),autocomplete:'new-password','aria-label':title,placeholder:title});
     const host=input('Hostiteľ'), port=input('Port','number'), user=input('Používateľ'), pass=input('Heslo');
+    port.min = '1'; port.max = '65535';
     const epoch = gen, {spki,revision} = routes;
+    const current = editing;
     return h('form',{onsubmit:async e=>{
       e.preventDefault();
       const action = e.submitter?.dataset?.operation;
-      if (!action || maintenance || epoch !== gen) return;
+      if (!action || maintenance || epoch !== gen || editing !== current || routes?.revision !== revision) return;
       const bytes = new TextEncoder();
-      const plaintext = bytes.encode(JSON.stringify({scheme:'https',host:host.value.trim(),port:port.valueAsNumber,
+      const plaintext = bytes.encode(JSON.stringify({scheme:protocol.value,host:host.value.trim(),port:port.valueAsNumber,
         username:user.value,password:pass.value}));
       e.target.reset();
       try {
@@ -3489,13 +3503,15 @@ export function createPilotController({
           {name:'RSA-OAEP',hash:'SHA-256'},false,['encrypt']);
         const sealed = btoa(String.fromCharCode(...new Uint8Array(await crypto.subtle.encrypt(
           {name:'RSA-OAEP',label:bytes.encode(revision+':'+affected.join(','))},key,plaintext))));
-        if (epoch !== gen) return;
+        if (epoch !== gen || editing !== current || routes?.revision !== revision) return;
         editing = null;
         await proxyAction({action,book,revision,affected,shared:affected.length>1,sealed});
       } catch {
         if (epoch === gen) { routeMessage='Šifrovanie zlyhalo. Údaje neboli odoslané.'; notify(); }
       } finally { plaintext.fill(0); }
-    }},h('strong',`Nová HTTPS trasa · týka sa: ${affected.join(', ')}`),host,port,user,pass,
+    }},h('strong',`Úprava trasy · týka sa: ${affected.join(', ')}`),
+    h('p','Prázdne polia ponechajú uložené údaje. Pri zmene adresy, portu alebo protokolu zadajte meno aj heslo znova.'),
+    protocol,host,port,user,pass,
     h('button',{type:'submit','data-operation':'validate'},'Iba overiť'),
     h('button',{type:'submit','data-operation':'save'},'Uložiť a postupne reštartovať'),
     h('button',{type:'button',onclick:()=>{editing=null;notify();}},'Zrušiť'));
@@ -3505,22 +3521,26 @@ export function createPilotController({
     const disabled = maintenance || st.liveEnabled || !!busyAction || !!statusError;
     return h('section',{class:'p-pl-controls45','data-chrome-routes':'panel'},
       h('h3','Automatizácia · Prehliadače a proxy'),
-      h('p','Nové trasy iba cez HTTPS. DIRECT povoľuje iba správca. Neúspešný reštart zastaví slot. Prihlasovacie údaje sa nezobrazujú.'),
-      h('button',{type:'button',disabled:maintenance,onclick:()=>{editing=null;routeMessage='';proxyAction();}},'Obnoviť trasy'),
+      h('p','Odporúčame HTTPS. HTTP a SOCKS5 môžu prenášať prihlasovacie údaje bez šifrovania. DIRECT povoľuje iba správca. Neúspešný reštart zastaví slot.'),
+      h('button',{type:'button',disabled:maintenance,onclick:()=>{verifiedEdit=editing=null;routeMessage='';proxyAction();}},'Obnoviť trasy'),
       h('span',{role:'status'},routeMessage),
       routes ? h('p',`Revízia ${routes.revision}`) : null,
       ...Object.entries(routes?.routes || {}).map(([book,row])=>{
-        const legacy = row.protocol === 'http';
+        const missing = row.protocol === 'unconfigured';
+        const edit = affected=>{verifiedEdit=null;editing={book,affected};notify();};
         const run=action=>proxyAction({action,book,affected:[book],revision:routes.revision});
-        return h('div',{'data-route-book':book},h('div',{class:'p-pl-row46'},h('strong',book),
+        return h('div',{'data-route-book':book},h('div',{class:'p-pl-row46'},h('strong',bookLabel(st,book)),
           h('span',`${row.alias} · ${row.protocol.toUpperCase()} · ${row.slot} · ${row.session} · ${row.validation}`),
           h('span',{class:row.ready?'pill ok':'pill warn'},row.ready?'Pripravený':row.stopped?'STOP':'Nepripravený'),
-          legacy ? h('span','Pred overením alebo reštartom zmeň trasu na HTTPS.') : null,
-          h('button',{disabled:disabled||legacy,onclick:()=>run('validate')},'Overiť'),
-          h('button',{disabled:disabled||legacy,onclick:()=>run('recycle')},'Reštartovať slot'),
-          h('button',{disabled,onclick:()=>{editing={book,affected:[book]};notify();}},'Zmeniť trasu'),
-          row.affected.length>1 ? h('button',{disabled,onclick:()=>{editing={book,affected:row.affected};notify();}},'Upraviť zdieľaný profil') : null),
-          editing?.book===book && !disabled ? editor(book,editing.affected) : null);
+          h('button',{disabled:disabled||missing||row.mode==='direct',onclick:()=>run('validate')},'Overiť'),
+          h('button',{disabled:disabled||missing,onclick:()=>run('recycle')},'Reštartovať slot'),
+          h('button',{disabled,onclick:()=>edit([book])},'Zmeniť trasu'),
+          row.affected.length>1 ? h('button',{disabled,onclick:()=>edit(row.affected)},'Upraviť zdieľaný profil') : null),
+          verifiedEdit?.book===book && !disabled ? h('div',{},
+            h('span',`Overená zmena: ${verifiedEdit.affected.join(', ')} `),
+            h('button',{type:'button',onclick:()=>proxyAction(verifiedEdit)},'Uložiť overenú trasu a reštartovať'),
+            h('button',{type:'button',onclick:()=>{verifiedEdit=null;notify();}},'Zrušiť')) : null,
+          editing?.book===book && !disabled ? (editing.form ??= editor(book,editing.affected)) : null);
       }),
       routes?.history?.length ? h('details',{},h('summary','Revízie trás'),...routes.history.map(r=>
         h('p',`${new Date(r.at*1000).toLocaleString('sk')} · ${r.revision} · ${r.book} · ${r.state}`))) : null);
