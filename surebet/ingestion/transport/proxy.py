@@ -582,7 +582,8 @@ class ProxyConfigStore:
             "config_revision": self._config_revision(key, pub),
             "has_credentials": bool(pub.get("credentials_ref")),
             "has_address": bool(pub.get("host") and pub.get("port")),
-            **({"protocol": pub["protocol"]} if pub.get("protocol") in VALID_PROTOCOLS else {}),
+            **({"protocol": "https"} if not pub else
+               {"protocol": pub["protocol"]} if pub.get("protocol") in VALID_PROTOCOLS else {}),
             **({"revision": revision, "resume_allowed": bool(revision and revision != "unknown" and not spec.error)}
                if spec.private_route else {}),
             **({"effective_route": "explicit-direct" if pub.get("mode") == "direct"
@@ -601,7 +602,6 @@ class ProxyConfigStore:
     def view_all(self, bookmakers: tuple[str, ...] = DEFAULT_BOOKMAKERS) -> dict[str, Any]:
         return {
             "schema": SCHEMA,
-            "config_path": str(self.path),
             "socks5_supported": socks_available(),
             "bookmakers": [self.view_one(k) for k in bookmakers],
         }

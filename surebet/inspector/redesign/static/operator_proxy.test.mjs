@@ -52,7 +52,7 @@ test("operator tests unchecked proxy; resume confirms permission and sends only 
   const root = new Element("root"), posts = [];
   const close = mountOperatorProxy(root, {
     operator: true,
-    fetchGet: async () => ({ bookmakers: [
+    fetchGet: async () => ({ config_path: "/hidden/config", bookmakers: [
       { bookmaker: "nike", protocol: "http", enabled: false, host: "hidden.invalid", config_revision: "form" },
       { bookmaker: "monacobet", enabled: true, active_restriction: "ACCESS-STOP", resume_allowed: true, revision: "123" },
     ] }),
@@ -63,6 +63,8 @@ test("operator tests unchecked proxy; resume confirms permission and sends only 
   });
   await Promise.resolve();
   assert.match(root.text, /HTTP.*nešifrovan/i);
+  assert.doesNotMatch(root.text, /hidden/);
+  assert.deepEqual(root.all("select").map(s => s.value), ["http", "https"]);
   assert.ok(!root.all("input").some(i => i.value === "hidden.invalid"));
   const buttons = root.all("button");
   await buttons.find(b => /testovať/i.test(b.text)).click();

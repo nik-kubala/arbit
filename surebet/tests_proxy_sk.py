@@ -10,6 +10,13 @@ from .ingestion.transport import proxy
 
 
 class CollectorProxyTests(unittest.TestCase):
+    def test_api_hides_local_paths_and_prefers_https_for_new_routes_only(self):
+        response = self.store.view_all()
+        self.assertNotIn(str(self.path.parent), json.dumps(response))
+        self.assertEqual(self.store.view_one("monacobet")["protocol"], "https")
+        self.store.save("monacobet", dict(self.route, protocol="http"))
+        self.assertEqual(self.store.view_one("monacobet")["protocol"], "http")
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

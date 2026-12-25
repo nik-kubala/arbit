@@ -21,7 +21,7 @@ test("classic proxy form tests unchecked proxy and reports saved-route resume er
         posts.push([url, JSON.parse(opts.body)]);
         return { ok: false, json: async () => ({ detail: "Overenie zlyhalo: 407" }) };
       }
-      return { ok: true, json: async () => ({ bookmakers: [
+      return { ok: true, json: async () => ({ config_path: "/hidden/config", bookmakers: [
         { bookmaker: "monacobet", active_restriction: "ACCESS-STOP", resume_allowed: true,
           revision: "saved", config_revision: "form", host: "hidden.invalid", username: "hidden-user" },
       ] }) };
@@ -30,6 +30,7 @@ test("classic proxy form tests unchecked proxy and reports saved-route resume er
   runInNewContext(readFileSync(new URL("./proxy.js", import.meta.url), "utf8"), context);
   await context.window.renderProxyView(app);
   assert.doesNotMatch(app.innerHTML, /hidden/);
+  assert.match(app.innerHTML, /<select data-f="protocol">\s*<option value="https"/);
   assert.match(app.innerHTML, /HTTP.*nešifrovan/i);
   await controls["[data-proxy-test]"].click();
   assert.equal(posts[0][1].enabled, true);

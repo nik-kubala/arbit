@@ -8,7 +8,7 @@
 // nikdy neplní (prázdne = ponechať uložené), GET odpoveď ich neobsahuje.
 import { btn, fmt, h, isNum } from "./core.js";
 
-export const PROXY_PROTOCOLS = ["http", "https", "socks5", "socks5h"];
+export const PROXY_PROTOCOLS = ["https", "http", "socks5", "socks5h"];
 
 let closeCurrent;
 
@@ -20,7 +20,7 @@ export function buildProxyPayload(bookmaker, form = {}) {
   const payload = {
     bookmaker: bk,
     enabled: !!form.enabled,
-    protocol: form.protocol || "http",
+    protocol: form.protocol || "https",
     host: String(form.host ?? "").trim(),
     port: form.port === "" || form.port == null ? null : Number(form.port),
     username: String(form.username ?? "").trim() || null,
@@ -130,7 +130,7 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
     const enabled = h("input", { type: "checkbox", checked: required || b.enabled, disabled: required });
     const protocol = h("select", { class: "select" },
       PROXY_PROTOCOLS.map((p) => h("option", { value: p }, p)));
-    protocol.value = PROXY_PROTOCOLS.includes(b.protocol) ? b.protocol : "http";
+    protocol.value = PROXY_PROTOCOLS.includes(b.protocol) ? b.protocol : "https";
 
     const host = h("input", { class: "input", type: "password", autocomplete: "off",
       placeholder: b.has_address ? "ponechať" : "verejná adresa" });
@@ -232,9 +232,9 @@ export function mountOperatorProxy(root, { operator, inspectorOrigin, fetchGet, 
       h("p", { class: "muted" },
         "Prázdne polia ponechajú uložené hodnoty. Pri zmene hostiteľa, portu alebo protokolu zadajte uložené meno a heslo znova alebo ich vymažte."),
       h("p", { class: "muted" },
-        "Pozor: HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. HTTPS overuje certifikát proxy. SOCKS5 aj SOCKS5h používajú vzdialené DNS."),
+        "Odporúčame HTTPS s overením certifikátu proxy. HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. SOCKS5 aj SOCKS5h používajú vzdialené DNS."),
       h("p", { class: "muted" },
-        "Súbor: ", h("code", null, data.config_path || ""), " · SOCKS5 podpora: ",
+        "SOCKS5 podpora: ",
         h("span", { class: `pill ${data.socks5_supported ? "ok" : "warn"}` },
           data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)")));
   }

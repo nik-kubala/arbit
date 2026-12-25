@@ -181,7 +181,7 @@
           <label class="px-chk"><input type="checkbox" data-f="enabled" ${required ? "disabled checked" : b.enabled ? "checked" : ""}> Proxy zapnutá</label>
           <label class="px-field">Protokol
             <select data-f="protocol">
-              ${["http", "https", "socks5", "socks5h"].map((p) => `<option value="${p}"${b.protocol === p ? " selected" : ""}>${p}</option>`).join("")}
+              ${["https", "http", "socks5", "socks5h"].map((p) => `<option value="${p}"${b.protocol === p ? " selected" : ""}>${p}</option>`).join("")}
             </select>
           </label>
           <label class="px-field">Host
@@ -212,8 +212,8 @@
       <h3>Proxy konfigurácia stávkoviek</h3>
       <p class="note">Test vždy použije proxy, aj keď je vypnutá. Overí tunel na neutrálny cieľ bez kontaktovania stávkovky. Nič neuloží ani nezapne. Pri chybe sa trasa automaticky neprepne na DIRECT.</p>
       <p class="note">Prázdne polia ponechajú uložené hodnoty. Pri zmene hostiteľa, portu alebo protokolu zadajte uložené meno a heslo znova alebo ich vymažte.</p>
-      <p class="note">Pozor: HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. HTTPS overuje certifikát proxy. SOCKS5 aj SOCKS5h používajú vzdialené DNS.</p>
-      <p class="note" style="margin-bottom:0">Súbor: <span class="mono" style="overflow-wrap:anywhere">${escHtml(data.config_path || "")}</span> · SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
+      <p class="note">Odporúčame HTTPS s overením certifikátu proxy. HTTP aj SOCKS5 prenášajú prihlasovacie údaje k proxy nešifrovane. SOCKS5 aj SOCKS5h používajú vzdialené DNS.</p>
+      <p class="note" style="margin-bottom:0">SOCKS5 podpora: <span class="tag ${data.socks5_supported ? "ok" : "warn"}">${data.socks5_supported ? "dostupná (PySocks)" : "PySocks nenainštalovaný (SOCKS5 zlyhá fail-closed)"}</span></p>
     </div>${cards}</div></div>`;
 
     app.querySelectorAll("[data-proxy-book]").forEach((card) => {
