@@ -954,6 +954,8 @@ def market_confirmed_at(fx: Fixture, m: Market, *, strict: bool = False) -> tupl
       - Fallback na `fx.confirmed_at` je zakázaný pri `m.extra["confirmed_by_fixture"] is False`,
         `m.extra["unconfirmed"] is True`, alebo `fx.extra["header_only_confirm"] is True` (hlavičkový
         update alebo nesúvisiaci parciálny prehľad nesmie obnoviť čerstvosť iného trhu).
+        V strict PREMATCH režime blokuje dedenie aj `m.extra["header_only_confirm"] is True`,
+        vrátane protirečivého `confirmed_by_fixture=True`.
       - V režime `strict=True` (verifikovaná publikácia) sa fallback na `fx.confirmed_at` povolí iba pri
         explicitnom dôkaze (`m.extra["confirmed_by_fixture"] is True`, alebo úplná snímka `fx.complete=True`
         bez `partial_source` a so zhodným `observed_at`), inak vráti `(None, "unconfirmed")`.
@@ -972,6 +974,8 @@ def market_confirmed_at(fx: Fixture, m: Market, *, strict: bool = False) -> tupl
     if type(f_extra) is not dict:
         f_extra = _as_map(f_extra) or {}
     if m_extra and (m_extra.get("confirmed_by_fixture") is False or m_extra.get("unconfirmed") is True):
+        return None, "unconfirmed"
+    if strict and not fx.live and m_extra.get("header_only_confirm") is True:
         return None, "unconfirmed"
     if f_extra and f_extra.get("header_only_confirm") is True:
         return None, "unconfirmed"

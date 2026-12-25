@@ -182,6 +182,12 @@ def _current_strict_confirmation():
     own = replace(original, complete=False, confirmed_at=NOW, extra={"header_only_confirm": True}, markets=(
         replace(original.markets[0], confirmed_at=NOW),))
     assert validate(own) is None
+    own_market_header = replace(original, complete=False, confirmed_at=NOW, markets=(
+        replace(original.markets[0], confirmed_at=NOW,
+                extra={"header_only_confirm": True, "confirmed_by_fixture": True}),))
+    assert market_confirmed_at(own_market_header, own_market_header.markets[0], strict=True) == (NOW, "market")
+    assert validate(own_market_header) is None
+    assert sb.identity_verified
 
     # LIVE má mimo PREMATCH strict politiky pôvodné správanie.
     live_fixtures = {book: replace(fx, live=True) for book, fx in _duo().items()}
@@ -195,17 +201,30 @@ def _current_strict_confirmation():
         return publication.validate(live_sb, live_evidence, NOW, current=current)
 
     assert validate_live(replace(live_original, complete=False, confirmed_at=NOW)) is None
+    live_market_header = replace(live_original, complete=False, confirmed_at=NOW, markets=(
+        replace(live_original.markets[0],
+                extra={"header_only_confirm": True, "confirmed_by_fixture": True}),))
+    assert validate_live(live_market_header) is None
+    assert live_sb.identity_verified
 
-    # Neúplná snímka bez explicitného dôkazu nesmie zdediť čerstvosť celej hlavičky.
+    # Strict PREMATCH nesmie zdediť čerstvosť hlavičky bez dôveryhodného potvrdenia daného trhu.
     changed = {
         "incomplete": replace(original, complete=False, confirmed_at=NOW),
         "partial": replace(original, complete=False, confirmed_at=NOW, observed_at=NOW,
                            extra={"partial_overview": True}),
+        "market_header": replace(original, confirmed_at=NOW, markets=(
+            replace(original.markets[0], extra={"header_only_confirm": True}),)),
+        "market_header_explicit": replace(original, confirmed_at=NOW, markets=(
+            replace(original.markets[0],
+                    extra={"header_only_confirm": True, "confirmed_by_fixture": True}),)),
+        "observed_mismatch": replace(original, confirmed_at=NOW, observed_at=NOW, markets=(
+            replace(original.markets[0], observed_at=NOW - 1),)),
     }
-    for fx in changed.values():
-        assert market_confirmed_at(fx, fx.markets[0], strict=True) == (None, "unconfirmed")
-    reasons = {label: validate(fx) for label, fx in changed.items()}
-    assert reasons == {"incomplete": "native_unconfirmed", "partial": "native_unconfirmed"}, reasons
+    for label, fx in changed.items():
+        reason = validate(fx)
+        assert (reason, sb.identity_verified) == ("native_unconfirmed", False), (
+            label, reason, sb.identity_verified)
+        assert market_confirmed_at(fx, fx.markets[0], strict=True) == (None, "unconfirmed"), label
     print("publication: strict potvrdenie aktuálneho trhu OK")
 
 
