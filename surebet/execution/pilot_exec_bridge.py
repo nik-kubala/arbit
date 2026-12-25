@@ -1608,11 +1608,25 @@ class PilotArbDispatcher:
             market = str(row.get('market') or '')
         store.decision(key,since,mode,status,reason,now,match,market,legs)
 
+    def record_ended(self, row: Mapping[str, Any]) -> None:
+        """A Lane A withdrawal is an episode outcome, independent of any pilot attempt."""
+        self._decision(row, "AUTO", "ENDED", row.get("end_cause") or "closed", row["invalid_at"])
+
+    def record_revalidation(self, rv: Mapping[str, Any]) -> None:
+        legs = rv.get("legs") or ()
+        if rv.get("status") != "refreshing" and legs and not pilot_pair(
+                [leg.get("bookmaker") for leg in legs], dry_run=True):
+            return
+        record = getattr(getattr(self._engine, "store", None), "record_revalidation", None)
+        if record is not None:
+            record(rv)
+
     def notify_opportunities(self, opps: Sequence[Mapping[str, Any]], *, snapshot_seq: int | None = None,
                              is_current: Callable[[str], bool] | None = None) -> None:
         """Replace the full Lane A snapshot, including empty withdrawals, outside ArbSearch._lock."""
         fn_candidates: list[dict[str, Any]] = []
         rejected = []
+        refreshing = []
         for opp in opps:
             if not isinstance(opp, Mapping):
                 continue
@@ -1633,9 +1647,15 @@ class PilotArbDispatcher:
                         pass
             if pilot_pair(bks, dry_run=True):
                 if not _pilot_times(opp, self._clock()):
-                    status = (opp.get("revalidation") or {}).get("status")
-                    rejected.append((opp, {"refreshing": "revalidation_pending",
-                                           "invalidated": "revalidation_invalidated"}.get(status, "selection_proof_missing")))
+                    rv = opp.get("revalidation") or {}
+                    if rv.get("status") == "refreshing":
+                        # A scan during an in-flight job is not an execution decision.
+                        # Still withdraw the old proof, including during DRY_RUN cooldown.
+                        if rv.get("episode_since") == opp.get("active_since"):
+                            refreshing.append(dict(rv, opp_key=opp.get("key")))
+                    else:
+                        reason = "revalidation_invalidated" if rv.get("status") == "invalidated" else "selection_proof_missing"
+                        rejected.append((opp, reason))
                     continue  # still deliver the full withdrawal, without waking an execution worker
                 if opp.get("pilot_dispatched_at") is None:
                     opp = dict(opp, pilot_dispatched_at=float(self._clock()))
@@ -1663,6 +1683,8 @@ class PilotArbDispatcher:
                 if self._has_work:
                     self._cond.notify()
         # Neither the search lock nor the snapshot condition may be held across SQLite I/O.
+        for rv in refreshing:
+            self.record_revalidation(rv)
         for row, reason in rejected:
             self._raw_skip(row, reason)
 

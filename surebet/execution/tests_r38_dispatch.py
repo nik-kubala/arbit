@@ -156,6 +156,31 @@ class DispatchTests(unittest.TestCase):
         self.disp.process_batch([candidate("refreshing")], now_ts=NOW)
         self.assertEqual(self.engine.executed, [("refreshing", NOW)])
 
+    def test_completed_dry_run_refresh_withdraws_work_without_an_auto_skip(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        store = self.enterContext(PilotStore(root + "/pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}))
+        self.engine.store = store
+        row = candidate()
+        result = self.disp.process_batch([row], now_ts=NOW)
+        self.assertEqual(result.status.value, "DRY_RUN_COMPLETE")
+        for i in range(17):
+            self.disp.process_batch([row], now_ts=NOW + 1)
+        self.disp.notify_opportunities([row])
+        refresh = dict(row, revalidation=dict(status="refreshing", generation=2,
+                                              episode_since=row["active_since"], requested_at=NOW))
+        for i in range(13):
+            self.disp.notify_opportunities([refresh])
+        self.assertFalse(self.disp._has_work)
+        self.assertFalse(self.disp._pending)
+        self.assertEqual(len(self.engine.executed), 1)
+        self.assertEqual(store.history(reason="revalidation_pending")["rows"], [])
+        self.assertNotIn("revalidation_pending", self.reasons().values())
+        self.assertEqual(store.history(reason="dry_run_opp_cooldown")["rows"][0]["repeats"], 17)
+        self.assertEqual(store.history(reason="snapshot_superseded")["rows"][0]["repeats"], 1)
+        detected, = store.history(status="DETECTED")["rows"]
+        refresh_info, = detected["revalidations"]
+        self.assertEqual((refresh_info["generation"], refresh_info["status"]), (2, "refreshing"))
+
     def test_live_cannot_use_unpublished_or_disabled_books(self):
         self.engine.mode = "live"
         for field in ("publication_verified", "actionable_until", "actionable", "revalidation"):

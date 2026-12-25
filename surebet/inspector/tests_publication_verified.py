@@ -361,6 +361,102 @@ def test_bettracker_and_dispatch_recheck_real_proof():
         rev.close(wait=True)
 
 
+def test_tipos_synottip_callback_after_pending_or_price_change(tmp_path):
+    """Block both exact selections while Lane A sends one or two refreshing snapshots."""
+    from dataclasses import replace
+    from .tests_latency import _pilot_hub, _pilot_opp
+    from .revalidator import ArbRevalidator
+    from ..execution.pilot_exec_bridge import PilotArbDispatcher, arb_opp_to_pilot_opportunity
+    from ..execution.pilot_engine import PilotGate
+    from ..execution.pilot_store import PilotStore
+    from ..execution.tests_r27f_telegram_parity import _StubEngine
+
+    for case, books, ticks in (("gone", ("Tipos", "Synottip"), 2),
+                               ("reverse", ("Synottip", "Tipos"), 1),
+                               ("valid", ("Synottip", "Tipos"), 2)):
+        clock = _Clock()
+        now = clock.t
+        hub = _pilot_hub(clock, age=45)
+        row = dict(_row(clock), **_pilot_opp(now, age=45), settlement_status="compatible")
+        row.update(active_since=now, first_seen=now, detected_at=now)
+        row["event"].update(home="Home", away="Away", start=now + 3600)
+        for leg, book in zip(row["legs"], books):
+            fid = leg["fixture"][1:]
+            fx = hub.fixtures.pop((leg["bookmaker"], "prematch", leg["fixture"]))
+            hub.fixtures[book, "prematch", fid] = replace(fx, id=fid)
+            leg.update(bookmaker=book, fixture=fid, observed_at=now - 45, native_start=now + 3600,
+                       home="Home", away="Away", stake=50)
+        lane = _lane_with(clock, row, {})
+        search = lane.search
+        search._lock = threading.Lock()
+        search.running, search.lanes = True, {"A": lane}
+        search._reval_last, search.compare = {}, SimpleNamespace(run=None)
+        search._meta = lambda *_: {}
+        lane.last_input = {}
+        rev = search.revalidator = ArbRevalidator(hub, clock=clock)
+        rev.set_transition_hook(search._on_revalidation_transition)
+        engine = _StubEngine()
+        disp = search.pilot_dispatcher = PilotArbDispatcher(engine, clock=clock)
+        entered, release = threading.Event(), threading.Event()
+        refresh = hub.on_refresh
+
+        def delayed(req):
+            entered.set()
+            assert release.wait(5)
+            result = refresh(req)
+            if case != "valid" and req.bookmaker == "Tipos":
+                key = "Tipos", "prematch", req.fixture_id
+                fx = hub.fixtures[key]
+                market, = fx.markets
+                sel = replace(market.selections[0], price=1.33)
+                hub.fixtures[key] = replace(fx, markets=(replace(market, selections=(sel,)),))
+            return result
+
+        hub.on_refresh = delayed
+        with PilotStore(tmp_path / (case + ".sqlite3"), env={"PHASE_B_LIVE_EXECUTION": "0"}) as store:
+            engine.store = store
+            try:
+                rev.trigger(row)
+                assert entered.wait(3)
+                for _ in range(ticks):
+                    search._notify_pilot_dispatcher()
+                    assert not disp._has_work
+                clock.t += 2.12
+                if case != "valid":
+                    row.update(state="invalid", invalid_at=clock.t, end_cause="price_changed")
+                    search._notify_pilot_dispatcher()
+                clock.t += 0.1
+            finally:
+                release.set()
+                rev.close(wait=True)
+            try:
+                if case == "valid":
+                    # The callback alone must have dispatched, before the next scan.
+                    view, = disp._pending
+                    opp = arb_opp_to_pilot_opportunity(view, now_ts=clock.t)
+                    gate = PilotGate.evaluate(opp, now_ts=clock.t, dry_run=True, dry_run_all_matched=True,
+                                              allow_unverified_pilot=False, max_stake_eur=15)
+                    assert gate.allowed, gate.blocks
+                    assert (gate.leg1.bookmaker, gate.leg2.bookmaker) == ("Tipos", "Synottip")
+                    assert disp.process_batch([view], now_ts=clock.t, is_current=disp._is_current).allowed
+                    assert len(engine.executed) == 1
+                else:
+                    assert not disp._has_work and not engine.executed
+                    assert [r["reason"] for r in store.history(status="ENDED")["rows"]] == ["price_changed"]
+                assert not store.history(reason="revalidation_pending")["rows"]
+                detected, = store.history(status="DETECTED")["rows"]
+                job, = detected["revalidations"]
+                assert job["status"] == ("confirmed" if case == "valid" else "invalidated")
+                if case != "valid":
+                    assert job["reason"].startswith("profit_dropped:")
+                assert job["timings"]["requested_at"] == now
+                assert job["timings"]["completed_at"] == clock.t
+                assert job["timings"]["queue_wait_ms"] >= 0
+                assert {l["bookmaker"] for l in job["legs"] if l["collector_roundtrip_ms"] >= 0} == set(books)
+            finally:
+                disp.stop()
+
+
 def test_manual_replacement_withdraws_both_modes_without_changing_inspector():
     from dataclasses import replace
     from .tests_latency import _pilot_hub, _pilot_opp
