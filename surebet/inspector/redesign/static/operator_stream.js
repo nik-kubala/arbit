@@ -24,7 +24,7 @@ export function mountOperatorStream(root, { bookmaker, inspectorOrigin, redesign
   closeCurrent = unmount;
   window.addEventListener('pagehide', unmount);
   const authorized = location.pathname === '/operator' && inspectorOrigin === document.body.dataset.operatorOrigin
-    || redesignOperator && location.pathname === '/operator/redesign/' &&
+    || redesignOperator && ['/operator/redesign/', '/operator/legacy/'].includes(location.pathname) &&
        document.querySelector('meta[name="surebet-operator"]')?.content === "enabled";
   if (!authorized || !['https:', 'http:'].includes(location.protocol) ||
       inspectorOrigin !== location.origin ||

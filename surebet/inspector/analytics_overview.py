@@ -11,6 +11,7 @@ from urllib.parse import parse_qsl
 
 from ..bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES, SK_BOOKS
 from ..ingestion.contract import CLOCK_AHEAD_SEC
+from .quality import TERMINAL as _QUALITY_TERMINAL
 
 WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 
@@ -65,23 +66,87 @@ def _opportunities(path, start, now):
         return dict(count=total, roi_count=n, roi=_roi(mean), best_roi=_roi(best), pairs=pairs)
 
 
-def _collector(book, ops, now):
+def _book_map(hub):
+    fn = getattr(hub, "books", None)
+    if not callable(fn):
+        return {}
+    try:
+        payload = fn()
+    except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
+        return {}
+    rows = payload.get("books") if isinstance(payload, dict) else None
+    if not isinstance(rows, list):
+        return {}
+    return {
+        r["bookmaker"]: r
+        for r in rows
+        if isinstance(r, dict) and isinstance(r.get("bookmaker"), str)
+    }
+
+
+def _is_prematch_source(src):
+    if not isinstance(src, dict):
+        return False
+    name = str(src.get("source") or "")
+    if name == "live" or name.endswith(":live"):
+        return type(src.get("prematch")) is int and src["prematch"] > 0
+    return True
+
+
+def _collector(book, ops, now, book_row=None):
     key = BOOK_KEYS[book]
     state = (ops.get("bookmaker_states") or {}).get(key) or {}
     rows = [r for r in (ops.get("quality") or {}).get("rows", [])
-            if r.get("bookmaker") == book and r.get("mode") == "prematch"]
+            if isinstance(r, dict) and r.get("bookmaker") == book and r.get("mode") == "prematch"]
     timestamps = [((r.get("freshness") or {}).get("market") or {}).get("newest_at") for r in rows]
     newest = max((t for t in timestamps if type(t) in (float, int) and 0 < t <= now + CLOCK_AHEAD_SEC), default=None)
     # Sources can overlap. Use the largest observed catalogue, never their sum.
     counts = [(r.get("coverage") or {}).get("received") for r in rows]
     received = max((n for n in counts if type(n) is int and n >= 0), default=None)
-    status = state.get("state")
+    pm_sources = [s for s in (book_row.get("sources") or []) if _is_prematch_source(s)] \
+        if isinstance(book_row, dict) else []
+    active_pm = [s for s in pm_sources if s.get("available") is True and s.get("reachable") is not False]
+    active_pm_healthy = [
+        s for s in active_pm
+        if (type(s.get("prematch")) is int and s["prematch"] > 0) or s.get("state") == "ok"
+    ]
+    active_pm_counts = [s["prematch"] for s in active_pm if type(s.get("prematch")) is int and s["prematch"] >= 0]
+    pm_counts = [s["prematch"] for s in pm_sources if type(s.get("prematch")) is int and s["prematch"] >= 0]
+    if not pm_counts and isinstance(book_row, dict) and pm_sources:
+        cov_pm = (book_row.get("coverage") or {}).get("prematch")
+        if type(cov_pm) is int and cov_pm >= 0:
+            pm_counts = [cov_pm]
+    if active_pm_counts:
+        active_max = max(active_pm_counts)
+        if received is None or (active_max > 0 and (received == 0 or all(r.get("stale") is not False for r in rows))):
+            received = active_max
+    elif received is None and pm_counts:
+        received = max(pm_counts)
+    raw_state = state.get("state")
     if state.get("access_state") == "access_stop":
         status = "access_stop"
-    elif status not in ("blocked", "disabled", "stopped", "unavailable"):
-        status = "unknown"
-        if rows:
+    elif raw_state in ("blocked", "disabled", "stopped"):
+        status = raw_state
+    else:
+        has_terminal_row = any(r.get("state") in _QUALITY_TERMINAL for r in rows)
+        all_fresh_rows = bool(rows) and all(r.get("stale") is False for r in rows)
+        if not has_terminal_row and active_pm_healthy:
+            status = "available"
+        elif not has_terminal_row and all_fresh_rows:
+            status = "available"
+        elif raw_state == "unavailable":
+            status = "unavailable"
+        elif rows:
             status = "stale" if any(r.get("stale") is not False for r in rows) else "available"
+        elif isinstance(book_row, dict) and (
+            book_row.get("state") == "unreachable"
+            or (pm_sources and all(s.get("reachable") is False for s in pm_sources))
+        ):
+            status = "unavailable"
+        elif pm_sources:
+            status = "stale"
+        else:
+            status = "unknown"
     return dict(bookmaker=book, name=DISPLAY_NAMES[book], state=status, events=received,
                 age_seconds=max(0, int(now - newest)) if newest is not None else None)
 
@@ -93,9 +158,12 @@ def overview(path, hub, window, now):
         opportunities = None
     try:
         ops = hub.ops_view()
-        collectors = [_collector(book, ops, now) for book in SK_BOOKS]
+        if not isinstance(ops, dict):
+            ops = {}
     except (OSError, sqlite3.Error, AttributeError, TypeError, ValueError):
-        collectors = [_collector(book, {}, now) for book in SK_BOOKS]
+        ops = {}
+    books = _book_map(hub)
+    collectors = [_collector(book, ops, now, books.get(book)) for book in SK_BOOKS]
     return dict(window=window, opportunities=opportunities, collectors=collectors)
 
 

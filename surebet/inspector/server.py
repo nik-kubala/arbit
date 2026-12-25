@@ -50,7 +50,7 @@ from .prefill_telemetry import (
 
 log = logging.getLogger("surebet.inspector")
 STATIC = Path(__file__).with_name("static")
-FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+FILES = {"/app.js": ("app.js", "text/javascript; charset=utf-8"),
          **{f"/{name}.js": (f"{name}.js", "text/javascript; charset=utf-8")
             for name in ("freshness", "execution", "assisted", "analytics", "prep_panel")},
          "/bandwidth.js": ("bandwidth.js", "text/javascript; charset=utf-8"),
@@ -90,10 +90,29 @@ GUEST_ORIGIN = "http://127.0.0.1:18791"
 
 REDESIGN_STATIC = Path(__file__).with_name("redesign") / "static"
 REDESIGN_PATH = "/operator/redesign/"
-REDESIGN_ASSET = re.compile(r"(?:[a-z][a-z0-9_]*\.(?:js|css)|logos/[a-z][a-z0-9_-]*\.svg|ref/logos/[a-z][a-z0-9_-]*\.png)")
+LEGACY_PATH = "/operator/legacy/"
+REDESIGN_ASSET = re.compile(
+    r"(?:[a-z][a-z0-9_]*\.(?:js|css)|logos/[a-z][a-z0-9_-]*\.svg|ref/logos/[a-z][a-z0-9_-]*\.png)"
+)
+REDESIGN_SHARED_STATIC = {
+    "shared/execution.js": "execution.js",
+    "shared/assisted.js": "assisted.js",
+    "shared/freshness.js": "freshness.js",
+    "shared/proxy.js": "proxy.js",
+}
 REDESIGN_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
                   ".png": "image/png", ".svg": "image/svg+xml"}
 OPERATOR_CSP = {"Content-Security-Policy": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"}
+OBSIDIAN_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
+)
+OBSIDIAN_DOC_HEADERS = {
+    "Content-Security-Policy": OBSIDIAN_CSP,
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
 # review.js/proxy.js sa načítajú z pôvodných ciest (/api/review/ui.js, /proxy.js) –
 # žiadne aliasy pod /operator/*.
 OPERATOR_FILES = {
@@ -482,14 +501,46 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
         def _send(self, code: int, body: bytes, ctype: str = "application/json; charset=utf-8",
                   cache: str = "no-store", extra_headers: dict[str, str] | None = None) -> None:
             self.send_response(code)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(body)))
+            if code != 204:
+                self.send_header("Content-Type", ctype)
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", cache)
             self.send_header("X-Content-Type-Options", "nosniff")
             for k, v in (extra_headers or {}).items():
                 self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+            if code != 204 and body:
+                self.wfile.write(body)
+
+        def _render_obsidian_page(self, base_href: str, *, operator_meta: bool = False,
+                                  bettracker_meta: bool = False) -> bytes | None:
+            fpath = REDESIGN_STATIC / "preview.html"
+            if not fpath.is_file():
+                return None
+            body = fpath.read_bytes()
+            if base_href != "/":
+                body = body.replace(b'<base href="/">', f'<base href="{base_href}">'.encode("ascii"), 1)
+            tags = b""
+            if operator_meta:
+                tags += b'<meta name="surebet-operator" content="enabled">\n'
+            if bettracker_meta:
+                tags += b'<meta name="surebet-bettracker" content="enabled">\n'
+            if tags:
+                body = body.replace(b"</head>", tags + b"</head>", 1)
+            return body
+
+        def _serve_redesign_asset(self, name: str) -> None:
+            shared_name = REDESIGN_SHARED_STATIC.get(name)
+            if shared_name is not None:
+                fpath = STATIC / shared_name
+                if fpath.is_file():
+                    return self._send(200, fpath.read_bytes(), "text/javascript; charset=utf-8")
+                return self._json(404, {"error": "not_found"})
+            if REDESIGN_ASSET.fullmatch(name):
+                asset = (REDESIGN_STATIC / name).resolve()
+                if REDESIGN_STATIC.resolve() in asset.parents and asset.is_file():
+                    return self._send(200, asset.read_bytes(), REDESIGN_TYPES[asset.suffix])
+            return self._json(404, {"error": "not_found"})
 
         def _arb_response(self, status=200, payload=None):
             try:
@@ -531,16 +582,30 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
             url = urlsplit(self.path)
             q = {k: v[0] for k, v in parse_qs(url.query).items()}
             path = url.path
+            if path == "/favicon.ico":
+                return self._send(204, b"")
+            if path == "/":
+                body = self._render_obsidian_page(
+                    "/",
+                    operator_meta=False,
+                    bettracker_meta=bool(bettracker_enabled and self._operator_ok()),
+                )
+                if body is None:
+                    return self._json(404, {"error": "not_found"})
+                return self._send(200, body, "text/html; charset=utf-8", extra_headers=OBSIDIAN_DOC_HEADERS)
+            if path == "/static/preview.html":
+                body = self._render_obsidian_page("/", operator_meta=False, bettracker_meta=False)
+                if body is None:
+                    return self._json(404, {"error": "not_found"})
+                return self._send(200, body, "text/html; charset=utf-8", extra_headers=OBSIDIAN_DOC_HEADERS)
+            if path.startswith("/static/"):
+                return self._serve_redesign_asset(path.removeprefix("/static/"))
             if path in FILES:
                 name, ctype = FILES[path]
                 fpath = STATIC / name
                 if not fpath.is_file():
                     return self._json(404, {"error": "not_found"})
-                body = fpath.read_bytes()
-                if path == "/" and bettracker_enabled and self._operator_ok():
-                    body = body.replace(b"</head>",
-                        b'<meta name="surebet-bettracker" content="enabled">\n</head>', 1)
-                return self._send(200, body, ctype)
+                return self._send(200, fpath.read_bytes(), ctype)
             if path == "/operator" or path.startswith("/operator/"):
                 if operator_origin is None:
                     return self._json(404, {"error": "not_found"})
@@ -552,17 +617,25 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     return self._send(200, page.encode(), "text/html; charset=utf-8", extra_headers=OPERATOR_CSP)
                 if path == REDESIGN_PATH[:-1]:
                     return self._send(308, b"", extra_headers={"Location": REDESIGN_PATH})
-                if path == REDESIGN_PATH:
+                if path in (REDESIGN_PATH, REDESIGN_PATH + "static/preview.html"):
+                    body = self._render_obsidian_page(
+                        REDESIGN_PATH,
+                        operator_meta=True,
+                        bettracker_meta=bool(bettracker_enabled),
+                    )
+                    if body is None:
+                        return self._json(404, {"error": "not_found"})
+                    return self._send(200, body, "text/html; charset=utf-8", extra_headers=OBSIDIAN_DOC_HEADERS)
+                if path.startswith(REDESIGN_PATH + "static/"):
+                    return self._serve_redesign_asset(path.removeprefix(REDESIGN_PATH + "static/"))
+                if path == LEGACY_PATH[:-1]:
+                    return self._send(308, b"", extra_headers={"Location": LEGACY_PATH})
+                if path == LEGACY_PATH:
                     page = (REDESIGN_STATIC / "index.html").read_bytes().replace(
                         b"</head>", b'<meta name="surebet-operator" content="enabled">\n</head>', 1)
                     return self._send(200, page, "text/html; charset=utf-8", extra_headers=OPERATOR_CSP)
-                if path.startswith(REDESIGN_PATH + "static/"):
-                    name = path.removeprefix(REDESIGN_PATH + "static/")
-                    if REDESIGN_ASSET.fullmatch(name):
-                        asset = REDESIGN_STATIC / name
-                        if asset.is_file():
-                            return self._send(200, asset.read_bytes(), REDESIGN_TYPES[asset.suffix])
-                    return self._json(404, {"error": "not_found"})
+                if path.startswith(LEGACY_PATH + "static/"):
+                    return self._serve_redesign_asset(path.removeprefix(LEGACY_PATH + "static/"))
                 if bettracker_page is not None and path == "/operator/bettracker":
                     return self._send(308, b"", extra_headers={"Location": "/operator/bettracker/"})
                 if bettracker_page is not None and path == "/operator/bettracker/":
@@ -582,8 +655,18 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if not self._operator_ok():
                     return self._json(403, {"error": "operator_origin"})
                 logos = sorted(p.stem for p in (REDESIGN_STATIC / "logos").glob("*.svg"))
-                return self._json(200, {"mode": "operator", "upstream": True, "production": False,
-                                        "now": time.time(), "logos": logos})
+                pilot_available = bool(routes is not None and routes.get_handler("/api/pilot/status") is not None)
+                return self._json(200, {
+                    "mode": "operator",
+                    "upstream": True,
+                    "production": False,
+                    "preview_tracker": True,
+                    "bettracker_v2": True,
+                    "helper_proxy": False,
+                    "pilot_available": pilot_available,
+                    "now": time.time(),
+                    "logos": logos,
+                })
             if path == "/api/books":
                 return self._json(200, hub.books())
             if path == "/api/tree":

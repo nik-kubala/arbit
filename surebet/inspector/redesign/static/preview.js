@@ -43,7 +43,8 @@ const BT_V2_VIEW_MAP = {
   statistiky: 'attribution',
   'bt-statements': 'statements',
 };
-const href = key => 'static/preview.html#' + key;
+const pagePath = () => (typeof location !== 'undefined' && location?.pathname ? location.pathname : 'static/preview.html');
+const href = key => pagePath() + '#' + key;
 let analytics, closeProxy;
 let page, tracker, selected, shown, snapshot, arbPayload, liveSource = null;
 let rows = [], total, cursor, historyMode;
@@ -51,6 +52,8 @@ let twoLegOnly = false, realizableOnly = false, presetsLoaded = false;
 let request = 0, filterTimer, expiry, refreshTimer, reading, nextRead = 0;
 
 drawArtwork($('#orbit'), $('#spectrum'));
+const brandLink = $('.brand');
+if (brandLink) brandLink.href = href('ponuky');
 const meta = await api.get('/api/app/meta').catch(() => null);
 const trackerEnabled = meta?.preview_tracker === true;
 const bettrackerV2 = meta?.bettracker_v2 === true;
@@ -572,6 +575,7 @@ if (bettrackerV2) {
   renderWalletV2({ locked: true, availableMinor: null, currency: 'EUR', label: 'Zamknuté' });
   window.addEventListener('pagehide', () => { if (btV2Ctrl?.isUnlocked()) btV2Ctrl.lock(null); });
 } else {
+  $('#wallet').href = href('zostatky');
   function wallet({ balances }) {
     render($('#wallet'), icon('wallet'), h('span', 'BetTracker'), 'Účty');
   }

@@ -94,3 +94,108 @@ class AnalyticsTests(unittest.TestCase):
             for query in ("window=all", "window=24h&window=30d", "raw=1", "window="):
                 with self.assertRaises(ValueError):
                     validate(path + "?" + query)
+
+    def test_reconciles_active_books_while_preserving_stops_and_outages(self):
+        ops = {
+            "quality": {
+                "rows": [
+                    dict(bookmaker="Tipos", mode="prematch", state="ok", stale=True,
+                         freshness={"market": {"newest_at": 150}}, coverage={"received": 0}),
+                    dict(bookmaker="TipsportSK", mode="prematch", state="denied", stale=False,
+                         freshness={"market": {"newest_at": 195}}, coverage={"received": 50}),
+                ],
+            },
+            "bookmaker_states": {
+                "fortuna": {"state": "healthy", "access_state": None},
+                "nike": {"state": "unavailable", "access_state": None},
+                "tipos": {"state": "unavailable", "access_state": None},
+                "tipsport": {"state": "unavailable", "access_state": None},
+                "synottip": {"state": "unavailable", "access_state": None},
+                "monacobet": {"state": "blocked", "access_state": "access_stop"},
+            },
+        }
+        books = {
+            "books": [
+                {
+                    "bookmaker": "FortunaSK",
+                    "state": "ok",
+                    "sources": [{"source": "prematch", "available": True, "reachable": True, "prematch": 900, "state": "ok"}],
+                    "endpoint": "http://PRIVATE_HOST:1234",
+                    "endpoint_error": "PRIVATE_ERR",
+                },
+                {
+                    "bookmaker": "NikeSK",
+                    "state": "degraded",
+                    "sources": [{"source": "prematch", "available": False, "reachable": True, "prematch": 300, "state": "degraded"}],
+                },
+                {
+                    "bookmaker": "Tipos",
+                    "state": "ok",
+                    "sources": [
+                        {"source": "prematch", "available": True, "reachable": True, "prematch": 1200, "state": "ok"},
+                        {"source": "prematch-alt", "available": True, "reachable": True, "prematch": 400, "state": "ok"},
+                    ],
+                },
+                {
+                    "bookmaker": "TipsportSK",
+                    "state": "ok",
+                    "sources": [{"source": "prematch", "available": True, "reachable": True, "prematch": 800, "state": "ok"}],
+                },
+                {
+                    "bookmaker": "Synottip",
+                    "state": "partial",
+                    "sources": [
+                        {"source": "prematch", "available": True, "reachable": True, "prematch": 650, "state": "ok"},
+                        {"source": "live", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
+                    ],
+                },
+                {
+                    "bookmaker": "MonacoBetSK",
+                    "state": "ok",
+                    "sources": [{"source": "prematch", "available": True, "reachable": True, "prematch": 120, "state": "ok"}],
+                },
+            ]
+        }
+        hub = SimpleNamespace(ops_view=lambda: ops, books=lambda: books)
+        data = analytics.overview(self.path, hub, "24h", 200)
+        self.assertNotIn("PRIVATE", json.dumps(data))
+        by_book = {r["bookmaker"]: r for r in data["collectors"]}
+        self.assertEqual((by_book["FortunaSK"]["state"], by_book["FortunaSK"]["events"]), ("available", 900))
+        self.assertEqual((by_book["Tipos"]["state"], by_book["Tipos"]["events"], by_book["Tipos"]["age_seconds"]), ("available", 1200, 50))
+        self.assertEqual((by_book["Synottip"]["state"], by_book["Synottip"]["events"]), ("available", 650))
+        self.assertEqual(by_book["TipsportSK"]["state"], "unavailable")
+        self.assertEqual((by_book["NikeSK"]["state"], by_book["NikeSK"]["events"]), ("unavailable", 300))
+        self.assertEqual(by_book["MonacoBetSK"]["state"], "access_stop")
+
+        # Hard states (blocked/disabled/stopped) are never overridden by active books.
+        for hard in ("blocked", "disabled", "stopped"):
+            hard_ops = {"quality": {"rows": []}, "bookmaker_states": {"tipos": {"state": hard, "access_state": None}}}
+            row = analytics.overview(
+                self.path,
+                SimpleNamespace(ops_view=lambda o=hard_ops: o, books=lambda: books),
+                "24h",
+                200,
+            )["collectors"]
+            self.assertEqual({r["bookmaker"]: r["state"] for r in row}["Tipos"], hard)
+
+        # Fresh prematch quality rows reconcile "unavailable" even without hub.books(); live-only never does.
+        fresh_ops = {
+            "quality": {
+                "rows": [dict(bookmaker="TipsportSK", mode="prematch", state="ok", stale=False,
+                              freshness={"market": {"newest_at": 190}}, coverage={"received": 420})],
+            },
+            "bookmaker_states": {"tipsport": {"state": "unavailable"}, "synottip": {"state": "unavailable"}},
+        }
+        live_only_books = {
+            "books": [{"bookmaker": "Synottip", "state": "ok", "sources": [
+                {"source": "live", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
+            ]}]
+        }
+        res = {r["bookmaker"]: r for r in analytics.overview(
+            self.path,
+            SimpleNamespace(ops_view=lambda: fresh_ops, books=lambda: live_only_books),
+            "24h",
+            200,
+        )["collectors"]}
+        self.assertEqual((res["TipsportSK"]["state"], res["TipsportSK"]["events"], res["TipsportSK"]["age_seconds"]), ("available", 420, 10))
+        self.assertEqual(res["Synottip"]["state"], "unavailable")

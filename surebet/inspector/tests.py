@@ -821,7 +821,7 @@ def test_server_access() -> None:
         code, books = call("GET", "/api/books")
         assert code == 200 and [b["bookmaker"] for b in books["books"]] == ["BookA"]
         code, page = call("GET", "/")
-        assert code == 200 and b"app.js" in page
+        assert code == 200 and b"static/preview.js" in page and b"static/obsidian.css" in page
         code, ev = call("GET", "/api/event?bk=BookA&src=prematch&fid=a1")
         assert code == 200 and ev["markets"][0]["key"] == "h2h"
         assert call("GET", "/api/event?bk=BookA&src=prematch&fid=nie")[0] == 404
@@ -914,11 +914,17 @@ def test_server_access() -> None:
 
 
 def test_redesign_operator_shell() -> None:
+    from .server import RouteRegistry
+
     origin = "http://127.0.0.1:18791"
     prefix = "/operator/redesign/"
+    legacy = "/operator/legacy/"
     marker = b'<meta name="surebet-operator" content="enabled">'
-    for configured in (None, origin):
-        with make_server(None, None, port=0, operator_origin=configured) as srv:
+    for configured, with_pilot in ((None, False), (origin, False), (origin, True)):
+        routes = RouteRegistry()
+        if with_pilot:
+            routes.add_get("/api/pilot/status", lambda _q, _h: (200, {"ok": True}))
+        with make_server(None, None, port=0, routes=routes, operator_origin=configured) as srv:
             worker = threading.Thread(target=srv.serve_forever)
             worker.start()
             try:
@@ -926,26 +932,75 @@ def test_redesign_operator_shell() -> None:
                     with closing(http.client.HTTPConnection(*srv.server_address, timeout=5)) as c:
                         c.request("GET", path, headers={"Host": "127.0.0.1:18791", **headers})
                         response = c.getresponse()
-                        return response.status, response.read()
+                        hdrs = {k.lower(): v for k, v in response.getheaders()}
+                        return response.status, response.read(), hdrs
 
-                assert marker not in get("/")[1]
+                code, root_page, root_hdrs = get("/")
+                assert code == 200
+                assert b"static/preview.js" in root_page and b"static/obsidian.css" in root_page
+                assert b'<base href="/">' in root_page
+                assert marker not in root_page
+                assert "base-uri 'self'" in root_hdrs["content-security-policy"]
+                assert "img-src 'self' data: blob:" in root_hdrs["content-security-policy"]
+                assert root_hdrs["x-frame-options"] == "DENY"
+                assert get("/favicon.ico")[0] == 204
+                for ok_asset in (
+                    "/static/obsidian.css", "/static/obsidian.js", "/static/analytics.js",
+                    "/static/session_books.js", "/static/operator_proxy.js", "/static/preview_pilot.js",
+                    "/static/shared/execution.js", "/static/shared/assisted.js",
+                    "/static/shared/freshness.js", "/static/ref/logos/fortuna.png", "/static/preview.html",
+                ):
+                    assert get(ok_asset)[0] == 200, ok_asset
+                for bad_asset in (
+                    "/static/../index.html", "/static/%2e%2e/index.html",
+                    "/static/index.html", "/static/archive_model.test.mjs", "/static/shared/app.js",
+                ):
+                    assert get(bad_asset)[0] == 404, bad_asset
+
                 if configured is None:
                     assert get(prefix)[0] == get(prefix + "static/app.js")[0] == 404
+                    assert get(legacy)[0] == get(legacy + "static/app.js")[0] == 404
                     assert get("/api/app/meta")[0] == 404
                     continue
-                assert get(prefix, Origin="http://127.0.0.1:18792")[0] == 403
-                assert get("/api/app/meta", Origin="http://127.0.0.1:18792")[0] == 403
-                code, payload = get("/api/app/meta")
+
+                for guarded in (prefix, legacy, "/api/app/meta"):
+                    assert get(guarded, Origin="http://127.0.0.1:18792")[0] == 403, guarded
+                    assert get(guarded, Host="localhost:18791")[0] == 403, guarded
+                code, payload, _ = get("/api/app/meta")
                 meta = json.loads(payload)
-                assert code == 200 and meta["mode"] == "operator" and meta["production"] is False
-                assert get(prefix + "static/app.js", Host="localhost:18791")[0] == 403
-                code, page = get(prefix)
-                assert code == 200 and marker in page and b'./static/app.js' in page
-                assert get(prefix + "static/app.js")[0] == 200
+                assert code == 200 and meta["mode"] == "operator" and meta["upstream"] is True
+                assert meta["production"] is False and meta["preview_tracker"] is True
+                assert meta["bettracker_v2"] is True and meta["helper_proxy"] is False
+                assert meta["pilot_available"] is with_pilot
+
+                code, _, hdrs = get(prefix[:-1])
+                assert code == 308 and hdrs["location"] == prefix
+                code, page, hdrs = get(prefix)
+                assert code == 200 and marker in page
+                assert b"static/preview.js" in page and b"static/obsidian.css" in page
+                assert b'<base href="/operator/redesign/">' in page
+                assert b"./static/app.js" not in page
+                assert "base-uri 'self'" in hdrs["content-security-policy"]
+                assert "img-src 'self' data: blob:" in hdrs["content-security-policy"]
+                assert hdrs["x-frame-options"] == "DENY"
+                assert get(prefix + "static/obsidian.css")[0] == 200
+                assert get(prefix + "static/shared/execution.js")[0] == 200
                 assert get(prefix + "static/ref/logos/fortuna.png")[0] == 200
+                assert get(prefix + "static/preview.html")[0] == 200
                 assert get(prefix + "static/../index.html")[0] == 404
                 assert get(prefix + "static/%2e%2e/index.html")[0] == 404
+                assert get(prefix + "static/index.html")[0] == 404
                 assert get(prefix + "static/archive_model.test.mjs")[0] == 404
+
+                code, _, hdrs = get(legacy[:-1])
+                assert code == 308 and hdrs["location"] == legacy
+                code, leg_page, leg_hdrs = get(legacy)
+                assert code == 200 and marker in leg_page and b"./static/app.js" in leg_page
+                assert "base-uri 'none'" in leg_hdrs["content-security-policy"]
+                assert get(legacy + "static/app.js")[0] == 200
+                assert get(legacy + "static/../index.html")[0] == 404
+                assert get(legacy + "static/%2e%2e/index.html")[0] == 404
+                assert get(legacy + "static/archive_model.test.mjs")[0] == 404
             finally:
                 srv.shutdown()
                 worker.join()

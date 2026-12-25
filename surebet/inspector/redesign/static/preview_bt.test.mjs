@@ -1536,3 +1536,59 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
   }));
 });
 
+it("sub-view links and replaceState stay on current pathname (/ and /operator/redesign/)", async () => {
+  const dom = createMiniDom();
+  const prevNode = globalThis.Node;
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  globalThis.Node = dom.MiniNode;
+  globalThis.document = dom.document;
+  globalThis.window = dom.window;
+
+  try {
+    for (const pathname of ["/", "/operator/redesign/"]) {
+      const replaced = [];
+      dom.window.location = { pathname };
+      dom.window.history = { replaceState: (_s, _t, url) => replaced.push(url) };
+      const mockFetch = async (url) => {
+        if (url === "/api/bettracker/v2/overview") {
+          return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [] });
+        }
+        if (url === "/api/bettracker/v2/daily") {
+          return jsonResponse(200, { date: "2026-12-25", totals_by_currency: [] });
+        }
+        if (url === "/api/bettracker/v2/readiness") {
+          return jsonResponse(200, { mode_label: "MANUAL_BACKUP_VERIFIED", checks: [], remediation_steps: [] });
+        }
+        if (url.startsWith("/api/bettracker/v2/")) {
+          return jsonResponse(200, { items: [], counts: { total: 0, critical: 0 }, by_currency: [] });
+        }
+        return jsonResponse(200, { ok: false, pilot_available: false });
+      };
+      const root = dom.document.createElement("section");
+      const ctrl = createBetTrackerV2Controller({ fetchFn: mockFetch, onWalletChange() {} });
+      await ctrl.mount(root, "tracker");
+      const keyInput = root.find((e) => e.attrs.id === "p-bt-key-input");
+      keyInput.value = VALID_KEY;
+      root.find((e) => e.tagName === "FORM").dispatch("submit");
+      await new Promise((r) => setTimeout(r, 15));
+
+      const tabs = root.findAll((e) => e.attrs.role === "tab");
+      assert.ok(tabs.length >= 2);
+      for (const tab of tabs) {
+        assert.ok(tab.attrs.href.startsWith(pathname + "#"), `${tab.attrs.href} should start with ${pathname}#`);
+      }
+      tabs[1].dispatch("click");
+      await new Promise((r) => setTimeout(r, 15));
+      assert.ok(replaced.length >= 1);
+      assert.ok(replaced.every((url) => url.startsWith(pathname + "#")), JSON.stringify(replaced));
+      ctrl.lock();
+      ctrl.unmount();
+    }
+  } finally {
+    globalThis.Node = prevNode;
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+  }
+});
+
