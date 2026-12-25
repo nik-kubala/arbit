@@ -690,7 +690,8 @@ def _market_out(m: Market, compact: bool) -> dict:
     return out
 
 
-def _fixture_out(f: Fixture, *, compact: bool = False) -> dict:
+def _fixture_out(f: Fixture, *, compact: bool = False, markets: bool = True) -> dict:
+    # markets=False kľúč vynechá; delta ho hneď doplní. Chýbajúci kľúč decode odmietne namiesto prázdneho zoznamu.
     return {"id": f.id, "name": f.name, "sport_raw": f.sport_raw, "sport": f.sport, "competition": f.competition,
             "competition_id": f.competition_id, "home": f.home, "away": f.away, "start": f.start, "live": f.live,
             "status": f.status, "complete": f.complete, "declared_markets": f.declared_markets,
@@ -703,7 +704,7 @@ def _fixture_out(f: Fixture, *, compact: bool = False) -> dict:
                if f.identity_extra_refs else {}),
             **({"identity_extra_headers": [list(row) for row in f.identity_extra_headers]}
                if f.identity_extra_headers else {}),
-            "markets": [_market_out(m, compact) for m in f.markets]}
+            **({"markets": [_market_out(m, compact) for m in f.markets]} if markets else {})}
 
 
 def _batch_out(b: Batch) -> dict:
@@ -728,7 +729,7 @@ def iter_json(b: Batch, *, framed: bool = False):
     """JSON dávka po zápasoch, voliteľne s oddelenými riadkami pre čítačku."""
     import json
 
-    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
     header = encode(_batch_out(b))
     yield (header + "\n" if framed else header[:-1] + ',"fixtures":[').encode()
     sep = ""

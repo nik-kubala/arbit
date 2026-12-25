@@ -622,8 +622,12 @@ def _native_signatures(mk: SnapshotMarkets, now, max_age_sec, only_markets=None,
         meta = src._meta
         swap_map = src._swap_map() if swapped else None
         part_info.append((data, dl, slot_updates, slot_expiries, meta, swapped, swap_map))
+    check_age = bool(max_age_sec)
+    isfinite = math.isfinite
+    price_bits = _price_bits
     for m in ordered:
         outs: dict[str, list] = {}
+        outs_get = outs.get
         for data, dl, slot_updates, slot_expiries, meta, swapped, swap_map in part_info:
             orig_m = swap_map.get(m) if swapped else m
             if orig_m is None:
@@ -644,8 +648,24 @@ def _native_signatures(mk: SnapshotMarkets, now, max_age_sec, only_markets=None,
                 out_role = _swapped_outcome(orig_m, role) if swapped else role
                 at, end = slot_updates[slot], slot_expiries[slot]
                 expires = end if dl is None or end <= dl else dl
-                bits = _price_bits(price, expires, at, now, max_age_sec)
-                outs.setdefault(out_role, []).extend((book, price if bits else None, bits, token))
+                if type(price) is float and 1.0 < price < _INF:
+                    # Platný float kurz počíta inline; neplatná cena padá na _price_bits.
+                    # Guard typov `updated` je zámerne zrkadlený, aby signatúra zostala rovnaká.
+                    bits = 3 if expires is None or now <= expires else 1
+                    if check_age:
+                        if type(at) is float:
+                            if isfinite(at):
+                                bits |= 12 if now - at <= max_age_sec else 4
+                        elif not isinstance(at, bool) and isinstance(at, (int, float)) and isfinite(at):
+                            bits |= 12 if now - at <= max_age_sec else 4
+                else:
+                    bits = price_bits(price, expires, at, now, max_age_sec)
+                sig_price = price if bits else None
+                values = outs_get(out_role)
+                if values is None:
+                    outs[out_role] = [book, sig_price, bits, token]
+                else:
+                    values.extend((book, sig_price, bits, token))
         row = [m, len(outs)]
         for role, values in outs.items():
             row.extend((role, len(values) // 4))
