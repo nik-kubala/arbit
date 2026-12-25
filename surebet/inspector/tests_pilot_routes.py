@@ -373,6 +373,33 @@ class PilotRoutesTest(unittest.TestCase):
         )
         return auth_file, store, wrapper, bridge, audit_dir, routes
 
+    def test_analytics_auth_window_and_redaction(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, store, _, _, _, routes = self._make_stack(Path(root))
+        now = 1797424230.
+        for reason in ("outside_active_hours", "outside_active_hours", "PRIVATE_DETAIL"):
+            store.decision("private", now, "AUTO", "SKIP", reason, now, "PRIVATE_MATCH", "", [])
+        store.decision("older", now, "AUTO", "ENDED", "", now - 90000, "", "", [])
+        with _running_server(routes) as port:
+            url = "/api/pilot/analytics"
+            self.assertEqual(_call(port, "GET", url)[0], 403)
+            for q in ("?window=2d", "?window=", "?window=24h&window=7d", "?raw=1"):
+                self.assertEqual(_call(port, "GET", url + q, headers=GET_CREDS)[0], 400)
+            status, _, raw = _call(port, "GET", url, headers=GET_CREDS)
+            self.assertEqual(status, 200)
+            self.assertNotIn(b"PRIVATE", raw)
+            data = json.loads(raw)
+            self.assertTrue(data["available"])
+            self.assertEqual(data["skipped"], 2)
+            self.assertEqual(data["ended_before_submit"], 0)
+            self.assertEqual(json.loads(_call(port, "GET", url+"?window=7d", headers=GET_CREDS)[2])[
+                "ended_before_submit"], 1)
+            status, _, raw = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
+            roles = json.loads(raw)["leg_roles"]
+            self.assertEqual(roles["Synottip"], "LEG2_ONLY")
+            self.assertNotIn("Stake", roles)
+        self.assertFalse(store.build_status()["live_enabled"])
+
     def test_history_keeps_late_refresh_on_original_episode_without_raw_errors(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         _, store, _, _, _, routes = self._make_stack(Path(root))

@@ -212,9 +212,11 @@ export function renderArchiveSummary(el, model) {
       verSub ? `(${verSub})` : null,
       model.lowSampleWarning ? lowTip : null,
     ].filter(Boolean).join(' · ');
+    const matrix = lowPill ? null : h('span', { class: 'p-arch-matrix', 'aria-hidden': 'true' });
+    matrix?.style.setProperty('--verified', `${model.verifiedRatePct}%`);
     stats.push(statBlock('Overené', fmt.pct(model.verifiedRatePct, 1), {
       sub: verSub,
-      pill: lowPill,
+      pill: lowPill || matrix,
       title: verTip,
     }));
   }
@@ -253,7 +255,7 @@ function safeGet(get, url) {
   }
 }
 
-/** Kompaktný horizontálny súhrn archívu (rýchly cached scorecard + arb-analytics). */
+/** Súhrn archívu. Pomalá agregácia nesmie blokovať dostupné metriky. */
 export function createArchiveSummaryBar({ fetchJson } = {}) {
   const get = typeof fetchJson === 'function' ? fetchJson : api.get;
   const el = h('section', { class: 'p-arch-summary', hidden: true, 'aria-label': 'Súhrn archívu' });
@@ -264,16 +266,21 @@ export function createArchiveSummaryBar({ fetchJson } = {}) {
   async function load() {
     if (destroyed) return null;
     const id = ++reqId;
-    const [scRes, anRes] = await Promise.allSettled([
-      safeGet(get, SCORECARD_URL),
-      safeGet(get, ANALYTICS_URL),
+    el.hidden = false;
+    el.setAttribute('aria-busy', 'true');
+    render(el, h('div', { class: 'message skeleton', role: 'status' }, 'Načítavam súhrn…'));
+    let sc = null, an = null, model = null, remaining = 2;
+    function update() {
+      if (destroyed || id !== reqId) return;
+      model = buildArchiveSummaryModel(sc, an);
+      if (--remaining === 0) el.setAttribute('aria-busy', 'false');
+      if (model.available || !remaining) renderArchiveSummary(el, model);
+    }
+    await Promise.all([
+      safeGet(get, SCORECARD_URL).then(value => { sc = value; update(); }, update),
+      safeGet(get, ANALYTICS_URL).then(value => { an = value; update(); }, update),
     ]);
-    if (destroyed || id !== reqId) return null;
-    const sc = scRes.status === 'fulfilled' ? scRes.value : null;
-    const an = anRes.status === 'fulfilled' ? anRes.value : null;
-    const model = buildArchiveSummaryModel(sc, an);
-    renderArchiveSummary(el, model);
-    return model;
+    return id === reqId ? model : null;
   }
 
   function hide() {

@@ -44,6 +44,7 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from ..bookmaker_registry import DISPLAY_NAMES, SK_BOOKS
+from . import analytics_overview
 from ..proxy_probe import ERRORS as PROBE_ERRORS
 from ..execution.pilot_contracts import (
     LIVE_CAPABILITIES,
@@ -1143,6 +1144,7 @@ def _normalize_status_response(
         "session_books": list(SESSION_BOOKMAKERS),
         "sk_books": list(SK_BOOKS),
         "live_books": list(LIVE_CAPABILITIES),
+        "leg_roles": {b: caps.max_leg_order_role for b, caps in LIVE_CAPABILITIES.items()},
         "auto_relogin_books": list(AUTO_RELOGIN_BOOKMAKERS),
         "book_labels": dict(DISPLAY_NAMES),
         "timezone": "Europe/Bratislava",
@@ -2623,6 +2625,14 @@ def register_pilot_routes(
                     return _json_reply(400, {"error": "invalid_request", "detail": "Tento endpoint neprijíma parametre."})
                 status = _read_status()
                 return _json_reply(200, status)
+
+            if path == f"{PREFIX}/analytics":
+                try:
+                    window = analytics_overview.window_from_query(raw_query)
+                except ValueError:
+                    raise PilotApiError(400, "invalid_query") from None
+                return _json_reply(200, analytics_overview.automation(
+                    getattr(store, "db_path", None), window, float(clock())))
 
             if path == f'{PREFIX}/history':
                 params = _parse_strict_query(raw_query, frozenset(('bookmaker','match','reason','status','offset','include_revalidations')))

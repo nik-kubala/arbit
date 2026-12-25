@@ -10,15 +10,6 @@ const TZ = "Europe/Bratislava";
 const DEFAULT_IDLE_MS = 600_000;
 export const STATEMENT_MAX_BYTES = 3_670_016; // 3.5 * 1024 * 1024
 
-export const STATEMENT_BOOKS = [
-  ["fortuna", "Fortuna"],
-  ["nike", "Niké"],
-  ["tipos", "Tipos"],
-  ["synottip", "SYNOTtip"],
-  ["stake", "Stake"],
-  ["tipsport", "Tipsport"],
-];
-
 export const VALID_STATEMENT_ACTIONS = Object.freeze([
   "attach_external_id",
   "flag_review",
@@ -207,7 +198,7 @@ export function deriveBackupStatus(readiness, overview, daily) {
     return {
       modeLabel: "STOPPED",
       tone: "bad",
-      labelSk: "Pozastavené (STOPPED)",
+      labelSk: "Pozastavené",
       newExposureAllowed: false,
       detail: "BetTracker je v stave STOP — nová expozícia je zablokovaná.",
     };
@@ -228,7 +219,7 @@ export function deriveBackupStatus(readiness, overview, daily) {
     return {
       modeLabel: "MANUAL_BACKUP_VERIFIED",
       tone: "ok",
-      labelSk: "Záloha overená (MANUAL_BACKUP_VERIFIED)",
+      labelSk: "Záloha overená",
       newExposureAllowed: allowed,
       detail: metaBits.length
         ? `Overená denná záloha · ${metaBits.join(" · ")}`
@@ -238,7 +229,7 @@ export function deriveBackupStatus(readiness, overview, daily) {
   return {
     modeLabel: "MANUAL_FACTS_ONLY",
     tone: "warn",
-    labelSk: "Iba evidencia (MANUAL_FACTS_ONLY)",
+    labelSk: "Iba evidencia",
     newExposureAllowed: false,
     detail: backup?.verify_error
       || "Chýba overená denná záloha — povolená je iba evidencia faktov bez novej expozície.",
@@ -698,7 +689,7 @@ function formatStatementSide(obj, cur, sc) {
   if (obj.odds != null) bits.push(`@ ${obj.odds}`);
   const stLabel = obj.status || obj.canonical_status || obj.submission;
   if (stLabel) bits.push(String(stLabel));
-  if (Number.isSafeInteger(obj.balance_minor)) bits.push(`zostatok ${formatMinor(obj.balance_minor, sc, cur)}`);
+  if (Number.isSafeInteger(obj.balance_minor)) bits.push("zostatok skrytý");
   if (obj.timestamp_iso || obj.timestamp) bits.push(String(obj.timestamp_iso || obj.timestamp));
   else if (Number.isSafeInteger(obj.timestamp_us)) bits.push(fmtUsShort(obj.timestamp_us));
   return bits.join(" · ") || "–";
@@ -721,6 +712,7 @@ export function createBetTrackerV2Controller({
   onWalletChange = null,
   idleMs = DEFAULT_IDLE_MS,
   pilotAvailable = null,
+  diagnostics = false,
 } = {}) {
   // Kľúč vlastníka existuje VÝHRADNE v tejto uzatvorenej premennej v RAM.
   let authKey = null;
@@ -745,6 +737,8 @@ export function createBetTrackerV2Controller({
 
   const pilotCtrl = createPilotController({
     getAuthKey: () => authKey,
+    getOverview: () => cache.overview,
+    diagnostics,
     fetchFn,
     onChange: () => { if (mountedRoot) paint(); },
     onSynced: () => loadViewData(currentView, { force: true }),
@@ -768,7 +762,7 @@ export function createBetTrackerV2Controller({
     stmtFilter: "all",
     stmtResult: null,
     stmtError: null,
-    stmtBook: "fortuna",
+    stmtBook: "",
     stmtAccount: "",
     stmtCurrency: "EUR",
     stmtBusy: false,
@@ -857,7 +851,7 @@ export function createBetTrackerV2Controller({
     cache.stmtFilter = "all";
     cache.stmtResult = null;
     cache.stmtError = null;
-    cache.stmtBook = "fortuna";
+    cache.stmtBook = "";
     cache.stmtAccount = "";
     cache.stmtCurrency = "EUR";
     cache.stmtBusy = false;
@@ -985,7 +979,7 @@ export function createBetTrackerV2Controller({
       throw err;
     }
     if (!res.ok || (explicitToken && res.status !== 200)) {
-      const msg = (data && (data.message || data.error)) || `HTTP ${res.status}`;
+      const msg = `Požiadavka zlyhala (HTTP ${res.status}).`;
       const err = new Error(msg);
       err.status = res.status;
       err.data = data;
@@ -1021,16 +1015,18 @@ export function createBetTrackerV2Controller({
           if (!isStale() && avail) return pilotCtrl.load({ includeAudits: true });
           return null;
         });
-        const [ov, daily, readiness, ops, opsAttr] = await Promise.all([
+        const [ov, daily, readiness, ops, opsAttr, bankroll] = await Promise.all([
           !force && skipOverview && cache.overview ? Promise.resolve(cache.overview) : apiRequest("GET", "/overview"),
           safeOptionalGet("/daily"),
           safeOptionalGet("/readiness"),
           safeOptionalGet("/operations", { query: { limit: 20 } }),
           safeOptionalGet("/attribution", { query: { limit: 20 } }),
+          safeOptionalGet("/bankroll"),
           pilotTask,
         ]);
         if (isStale()) return;
         cache.overview = ov;
+        cache.bankroll = bankroll;
         if (daily !== null) cache.daily = daily;
         if (readiness !== null) cache.readiness = readiness;
         if (ops !== null) cache.operations = ops;
@@ -1127,7 +1123,7 @@ export function createBetTrackerV2Controller({
       }
     } catch (err) {
       if (isStale() || err?.status === 401 || err?.status === 403 || err?.stale) return;
-      viewError = err?.message || "Nepodarilo sa načítať dáta BetTrackera.";
+      viewError = "Nepodarilo sa načítať údaje BetTrackera.";
     } finally {
       if (!isStale()) {
         viewLoading = false;
@@ -1240,7 +1236,7 @@ export function createBetTrackerV2Controller({
         form,
         h("div", { class: "p-bt-lock-foot muted" },
           ico("shield", { size: 14 }),
-          h("span", "Ručná evidencia bez ukladania kľúča a bez automatického podávania stávok."))));
+          h("span", "Odomknutie nemení režim LIVE."))));
   }
 
   function renderReadinessDrawer(rdSum, backupStatus) {
@@ -1334,7 +1330,7 @@ export function createBetTrackerV2Controller({
             key === "bt-actions" && actionCount > 0
               ? h("span", { class: `p-bt-seg-badge ${cache.actions?.counts?.critical > 0 ? "bad" : "warn"}` }, String(actionCount))
               : null))),
-        h("span", { class: "muted p-bt-manual-note" }, "Ručná evidencia · bez auto-podávania")));
+        h("span", { class: "muted p-bt-manual-note" }, "Zostatky sú skryté")));
   }
 
   function renderOverviewView() {
@@ -1342,9 +1338,9 @@ export function createBetTrackerV2Controller({
     const walletRow = pickCurrencyRow(cache.overview?.totals_by_currency, "EUR");
     const wCur = walletRow?.currency || "EUR";
     const wSc = Number.isInteger(walletRow?.scale) ? walletRow.scale : 2;
-    const availMinor = Number.isSafeInteger(walletRow?.available) ? walletRow.available : 0;
-    const cashMinor = Number.isSafeInteger(walletRow?.cash) ? walletRow.cash : 0;
-    const heldMinor = Number.isSafeInteger(walletRow?.held) ? walletRow.held : 0;
+    const eur = cache.bankroll?.by_currency?.find(r => r.currency === "EUR");
+    const equity = eur?.betting_equity_minor;
+    const accounts = cache.overview?.accounts?.filter(a => a.currency === "EUR" && a.status === "active");
 
     const limitCardCls = dailySum.limitExceeded
       ? "p-bt-stat-exceeded"
@@ -1378,9 +1374,9 @@ export function createBetTrackerV2Controller({
         "clock",
       ),
       kpiCard(
-        "Voľné prostriedky",
-        formatMinor(availMinor, wSc, wCur),
-        `Hotovosť ${formatMinor(cashMinor, wSc, wCur)} · viazané ${formatMinor(heldMinor, wSc, wCur)}`,
+        "Bankroll · herné equity",
+        Number.isSafeInteger(equity) ? formatMinor(equity, eur.scale, eur.currency, { sign: true }) : "–",
+        `Aktívne účty EUR · ${fmt.num(accounts?.length)} · zostatky skryté`,
         "wallet",
       ),
     );
@@ -1424,7 +1420,7 @@ export function createBetTrackerV2Controller({
         : emptyState("Zatiaľ žiadne operácie", "Po zaevidovaní prvej operácie v knihe BetTrackera sa zobrazí v tomto prehľade.", "ticket"));
 
     const pilotSection = resolvedPilotAvailable ? pilotCtrl.renderSection() : null;
-    return h("div", { class: "p-bt-stack" }, kpis, opsSection, pilotSection);
+    return h("div", { class: "p-bt-stack" }, kpis, pilotSection, opsSection);
   }
 
   function renderBankrollView() {
@@ -1453,8 +1449,8 @@ export function createBetTrackerV2Controller({
       : null;
 
     const kpis = h("section", { class: "bt-cards p-bt-kpi-6", "aria-label": "Bankroll a drawdown" },
-      kpiCard("Kapitál", m(curObj.capital_minor), `Herné equity ${m(curObj.betting_equity_minor, { sign: true })}`, "wallet"),
-      kpiCard("Voľné", m(curObj.available_minor), `Hotovosť ${m(curObj.cash_minor)} · držby ${m(curObj.held_minor)}`, "check"),
+      kpiCard("Herné equity", m(curObj.betting_equity_minor, { sign: true }), "Čistý herný výsledok", "wallet"),
+      kpiCard("Bankroll", "••••", "Zostatky účtov sú skryté", "lock"),
       kpiCard("Viazané v stávkach", m(curObj.locked_open_bets_minor), `Otvorené náklady ${m(curObj.open_cost_minor ?? curObj.locked_open_bets_minor)}`, "clock"),
       kpiCard(
         "Aktuálny drawdown",
@@ -1539,13 +1535,10 @@ export function createBetTrackerV2Controller({
               ? Math.max(0, Math.min(100, rawShare / 100))
               : 0;
             const barTone = pct >= 55 ? "bad" : pct >= 35 ? "warn" : "ok";
-            const rCur = r.currency || cur;
-            const rSc = Number.isInteger(r.scale) ? r.scale : sc;
             return h("div", { class: "p-bt-conc-row" },
               h("div", { class: "p-bt-conc-top" },
                 bookBadge(r.book, { size: "sm" }),
-                h("span", { class: "p-bt-conc-nums muted num" },
-                  `Kapitál ${formatMinor(r.capital_minor, rSc, rCur)} · voľné ${formatMinor(r.available_minor, rSc, rCur)}`),
+
                 h("strong", { class: "num p-bt-conc-pct" }, fmt.pct(pct, 1))),
               h("div", { class: "p-bt-bar-track", role: "progressbar", "aria-valuenow": pct.toFixed(1), "aria-valuemin": "0", "aria-valuemax": "100" },
                 h("div", { class: `p-bt-bar-fill ${barTone}`, style: { width: `${pct.toFixed(1)}%` } })));
@@ -1864,6 +1857,9 @@ export function createBetTrackerV2Controller({
 
   function renderStatementsView() {
     const accounts = Array.isArray(cache.overview?.accounts) ? cache.overview.accounts : [];
+    const books = cache.overview?.statement_books ?? cache.overview?.eur_books ??
+      [...new Set(accounts.map(a => a.book))].map(book => ({ book, label: bookInfo(book).name }));
+    if (!books.some(b => b.book === cache.stmtBook)) cache.stmtBook = books[0]?.book || "";
     const fileInput = h("input", {
       class: "input p-bt-file-input",
       id: "p-bt-stmt-file",
@@ -1892,7 +1888,7 @@ export function createBetTrackerV2Controller({
               id: "p-bt-stmt-book",
               disabled: cache.stmtBusy,
               onchange: (e) => { cache.stmtBook = e.target.value; },
-            }, ...STATEMENT_BOOKS.map(([k, lbl]) => h("option", { value: k, selected: cache.stmtBook === k }, lbl)))),
+            }, ...books.map(({book, label}) => h("option", { value: book, selected: cache.stmtBook === book }, label)))),
           accounts.length ? h("label", { class: "field" },
             h("span", { class: "lbl" }, "Konto (voliteľné)"),
             h("select", {
@@ -1902,8 +1898,8 @@ export function createBetTrackerV2Controller({
               onchange: (e) => { cache.stmtAccount = e.target.value; },
             },
               h("option", { value: "", selected: !cache.stmtAccount }, "Podľa stávkovky"),
-              ...accounts.map((a) => h("option", { value: a.id, selected: cache.stmtAccount === a.id },
-                `${bookInfo(a.book).name} · ${a.alias || a.id} (${a.currency || "EUR"})`)))) : null,
+              ...accounts.map((a, i) => h("option", { value: a.id, selected: cache.stmtAccount === a.id },
+                `${bookInfo(a.book).name} · účet ${i + 1} (${a.currency || "EUR"})`)))) : null,
           h("label", { class: "field" },
             h("span", { class: "lbl" }, "Mena"),
             h("input", {
@@ -2234,6 +2230,7 @@ export function createBetTrackerV2Controller({
     lock,
     isUnlocked,
     getGeneration,
+    automation: pilotCtrl.automation,
     unlockWithKey,
   };
 }
