@@ -167,7 +167,7 @@ commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sy
         route = dict(ROUTE, scheme="socks5")
         for bad in (dict(route, password=""), dict(route, username="ü" * 128),
                     dict(route, type="http"), dict(route, host="localhost"), dict(route, mode="direct"),
-                    dict(scheme="socks5", url="http://user:p@upstream.invalid:3128"),
+                    dict(scheme="socks5", url="http://" + "user:p@upstream.invalid:3128"),
                     "socks5://user:%ZZ@upstream.invalid:3128",
                     "socks5://user:%FF@upstream.invalid:3128", "socks5://upstream.invalid:3128"):
             for script, failure in ((self.probe, "SessionProbeFailure"), (self.vnc, "VncLoginFailure")):

@@ -225,6 +225,12 @@ def probe(route: dict, timeout: float = TIMEOUT, *, collector=False) -> dict:
                 or not isinstance(user, str) or not isinstance(password, str)
                 or ":" in user or (password and not user)):
             raise ProbeError("proxy_config_error")
+        basic_encoding = "latin-1" if collector else "utf-8"
+        if scheme in ("http", "https"):
+            try:
+                (user + ":" + password).encode(basic_encoding)
+            except UnicodeEncodeError:
+                raise ProbeError("proxy_credentials_invalid") from None
         if scheme.startswith("socks"):
             try:
                 import socks  # noqa: F401 - required by the actual collector
@@ -239,7 +245,7 @@ def probe(route: dict, timeout: float = TIMEOUT, *, collector=False) -> dict:
                 conn.settimeout(_remaining(deadline))
                 conn = stack.enter_context(ssl.create_default_context().wrap_socket(conn, server_hostname=host))
             # requests' Basic authentication uses Latin-1; the Chrome relay uses UTF-8.
-            _tunnel(conn, scheme, user, password, deadline, "latin-1" if collector else "utf-8")
+            _tunnel(conn, scheme, user, password, deadline, basic_encoding)
             _verify_target(conn, deadline)
         return _result(start)
     except ProbeError as exc:
@@ -315,8 +321,13 @@ def serve(sock):
             return
         if not isinstance(route, dict) or set(route) != {"scheme", "host", "port", "username", "password"}:
             return
-        result = probe(route, _remaining(deadline), collector=True)
-        code = "connected" if result["ok"] else result["error"]
+        try:
+            budget = min(_remaining(deadline), TIMEOUT)
+        except TimeoutError:
+            code = "proxy_timeout"
+        else:
+            result = probe(route, budget, collector=True)
+            code = "connected" if result["ok"] else result["error"]
         if code in ERRORS or code == "connected":
             sock.sendall(code.encode("ascii") + b"\n")
     except (OSError, ValueError, KeyError, TypeError, RecursionError):

@@ -21,7 +21,7 @@ class ProbeTests(unittest.TestCase):
 
     def exchange(self, reply, *, verify_target=False, **changes):
         client, server = socket.socketpair()
-        with server:
+        with client, server:
             server.settimeout(1)
             server.sendall(reply)
             server.shutdown(socket.SHUT_WR)
@@ -64,6 +64,31 @@ class ProbeTests(unittest.TestCase):
             self.assertIn(b"Proxy-Authorization: " + expected, peer.recv(4096))
         _, request = self.exchange(b"HTTP/1.1 200 OK\r\n\r\n", username="á", password="é")
         self.assertIn(b"Basic " + base64.b64encode("á:é".encode()), request)
+
+    def test_invalid_collector_credentials_fail_before_dial(self):
+        with patch.object(pp, "_connect") as dial:
+            for scheme in ("http", "https"):
+                for field in ("username", "password"):
+                    result = pp.probe(dict(self.route, scheme=scheme, **{field: "secret€"}), collector=True)
+                    self.assertEqual(result["error"], "proxy_credentials_invalid")
+                    self.redacted(result)
+            dial.assert_not_called()
+
+    def test_service_expired_deadline_and_max_budget(self):
+        for delta in (-1, 10 * pp.TIMEOUT):
+            client, server = socket.socketpair()
+            with client, server, patch.object(pp, "_inspector_peer", return_value=True), \
+                    patch.object(pp, "probe", return_value={"ok": True}) as dial:
+                client.settimeout(1)
+                frame = {"route": self.route, "deadline": time.monotonic() + delta}
+                client.sendall(json.dumps(frame).encode() + b"\n")
+                pp.serve(server)
+                if delta < 0:
+                    dial.assert_not_called()
+                    self.assertEqual(client.recv(128), b"proxy_timeout\n")
+                else:
+                    dial.assert_called_once_with(self.route, pp.TIMEOUT, collector=True)
+                    self.assertEqual(client.recv(128), b"connected\n")
 
     def test_false_connect_success_does_not_authorize_resume(self):
         for reply in (b"HTTP/1.1 200 OK\r\n\r\n<html>secret</html>",
@@ -144,6 +169,7 @@ class ProbeTests(unittest.TestCase):
             pp.serve(server)
             dial.assert_not_called()
 
+    @patch.dict(sys.modules, {"socks": Mock()})
     def test_socks_auth_and_remote_dns(self):
         reply = b"\x05\x02\x01\x00\x05\x00\x00\x01" + bytes(6)
         result, request = self.exchange(reply, scheme="socks5")
@@ -151,6 +177,8 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(request, b"\x05\x01\x02\x01\x03u@%\x06a:b /%\x05\x01\x00\x03\x0bexample.com\x01\xbb")
         for msg in (b"\x05\x02\x01\x01", b"\x05\xff", b"\x05\x00"):
             self.assertEqual(self.exchange(msg, scheme="socks5h")[0]["error"], "socks5_auth_failed")
+
+    def test_missing_socks_driver_fails_before_dns(self):
         with patch.dict(sys.modules, {"socks": None}), patch.object(socket, "getaddrinfo") as dns:
             result = pp.probe(dict(self.route, scheme="socks5"), 1)
             self.assertEqual(result["error"], "socks5_unavailable_install_pysocks")
