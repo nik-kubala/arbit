@@ -116,6 +116,7 @@ def make_server(source: HubSource, host: str = "127.0.0.1", port: int = DEFAULT_
             self._send(200, reply)
 
     server = ThreadingHTTPServer((host, port), Handler)
+    server._vector_slots = export.vector_slots
     server.daemon_threads = True
     return server
 

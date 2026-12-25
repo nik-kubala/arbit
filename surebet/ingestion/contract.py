@@ -729,7 +729,7 @@ def iter_json(b: Batch, *, framed: bool = False):
     """JSON dávka po zápasoch, voliteľne s oddelenými riadkami pre čítačku."""
     import json
 
-    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
     header = encode(_batch_out(b))
     yield (header + "\n" if framed else header[:-1] + ',"fixtures":[').encode()
     sep = ""

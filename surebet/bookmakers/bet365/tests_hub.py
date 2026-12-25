@@ -345,6 +345,70 @@ def test_late_message_of_released_capture_cannot_resurrect_or_export_it():
     assert export.respond("/odds/v1/sources", {})[1] == [], export.respond("/odds/v1/sources", {})[1]
 
 
+def test_vector_slots_are_bound_to_source_lifecycle_and_delayed_send():
+    import threading
+
+    import requests
+
+    from ...ingestion import vectors, wire
+    from .receiver import make_server
+
+    clock, hub, send = setup()
+    confirm(send)
+    server = make_server(hub, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    entered, release = threading.Event(), threading.Event()
+    delayed, errors = None, []
+    original_encode = vectors.encode
+    try:
+        rows = requests.get(base + "/odds/v1/sources", timeout=5).json()
+        source = next(row["source"] for row in rows if row["source"].endswith(":prematch"))
+        params = {"bookmaker": "Bet365", "source": source, "epoch": "", "after": "", "mc": "1"}
+        for reader in ("scanner", "inspector"):
+            wire.read_changes(requests, base + "/odds/v1/changes", params, {}, 5.0,
+                              reader=reader, cache={})
+        slots = server._vector_slots
+        assert len(slots) == 2, slots
+        assert sum(len(value[3]) for value in slots.values()) > 0
+
+        def slow_encode(batch, basis):
+            entered.set()
+            assert release.wait(5), "oneskorená odpoveď sa neuvolnila"
+            yield from original_encode(batch, basis)
+
+        def read_delayed():
+            try:
+                wire.read_changes(requests, base + "/odds/v1/changes", params, {}, 5.0,
+                                  reader="scanner", cache={})
+            except Exception as exc:  # chyba sa má objaviť v assert-e hlavného vlákna
+                errors.append(exc)
+
+        vectors.encode = slow_encode
+        delayed = threading.Thread(target=read_delayed, daemon=True)
+        delayed.start()
+        assert entered.wait(5), "vektorová odpoveď sa nedostala do encode"
+        send("stop")
+        clock.now += 2
+        requests.get(base + "/odds/v1/sources", timeout=5).raise_for_status()
+        clock.now += EXPORT_GRACE + 2
+        assert requests.get(base + "/odds/v1/sources", timeout=5).json() == []
+        release.set()
+        delayed.join(timeout=10)
+        assert not delayed.is_alive()
+        assert errors == [], errors
+        assert server._vector_slots == {}, server._vector_slots
+    finally:
+        release.set()
+        vectors.encode = original_encode
+        if delayed is not None:
+            delayed.join(timeout=10)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_frames_that_never_reach_a_view_are_counted_by_reason():
     """0 zápasov PREMATCH musí mať dôvod: socket bez socket_open, stará generácia, čas pred hranicou."""
     clock, hub, send = setup()

@@ -464,6 +464,8 @@ class HubExport:
         self.store = OddsStore(clock=clock)
         self.lock = threading.Lock()
         self.at = -math.inf
+        # Zdieľaný so server._vector_slots; pump aj send používajú tento istý zámok.
+        self.vector_slots = {}
 
     def pump(self, *, force: bool = False) -> None:
         with self.lock:
@@ -474,6 +476,7 @@ class HubExport:
             lost = [b.source for b in self.source.collect() if self.store.apply(b).resync]
             for name in lost:
                 self.source.resync(name)
+                self._clear_vector_slots(name)
             if lost:
                 for batch in self.source.collect():
                     self.store.apply(batch)
@@ -481,6 +484,13 @@ class HubExport:
                 gone = self.source.forget_released(now)
             for name in gone:
                 self.store.drop_source(INFO.bookmaker, name)
+                self._clear_vector_slots(name)
+
+    def _clear_vector_slots(self, name: str) -> None:
+        """Volá sa s držaným `self.lock`; oneskorený send si basis už neuloží."""
+        for key in tuple(self.vector_slots):
+            if key[1:] == (INFO.bookmaker, name):
+                self.vector_slots.pop(key, None)
 
     def respond(self, path: str, query: Mapping[str, str]) -> tuple[int, object]:
         """Celý dokument v pamäti – pre volajúceho, ktorý nie je HTTP handler (testy, nástroje)."""
@@ -491,4 +501,6 @@ class HubExport:
                      extra_headers: Mapping[str, str] | None = None) -> int:
         """Prúdová odpoveď /odds/v1 priamo do HTTP odpovede; dávku so zápasmi nikdy nematerializuje."""
         self.pump()
-        return wire.respond_http(handler, self.store, path, dict(query), extra_headers)
+        return wire.respond_http(handler, self.store, path, dict(query), extra_headers,
+                                 vector_slots=self.vector_slots, vector_lock=self.lock,
+                                 vector_store=self.store)

@@ -163,7 +163,8 @@ def _write_response(handler: BaseHTTPRequestHandler, code: int, data: object,
     stream = isinstance(data, Batch) and bool(data.fixtures)
     framed = stream and handler.headers.get("Accept") == STREAM_MEDIA
     if not stream:
-        body = json.dumps(to_json(data) if isinstance(data, Batch) else data, ensure_ascii=False).encode()
+        body = json.dumps(to_json(data) if isinstance(data, Batch) else data,
+                          ensure_ascii=False, allow_nan=False).encode()
     handler.send_response(code)
     media = STREAM_MEDIA if framed else "application/json"
     handler.send_header("Content-Type", f"{media}; charset=utf-8")
@@ -182,13 +183,15 @@ def _write_response(handler: BaseHTTPRequestHandler, code: int, data: object,
                 handler.wfile.write(chunk)
         else:
             handler.wfile.write(body)
-    except ConnectionError:
+    except (OSError, ValueError, TypeError):
+        # Vrátane socket.timeout/TimeoutError a strict JSON: neúplná dávka nesmie mať platný koniec.
         handler.close_connection = True  # čitateľ skončil skôr, ďalšie zápasy netreba serializovať
     return code
 
 
 def respond_http(handler: BaseHTTPRequestHandler, store: OddsStore, path: str, query: dict[str, str],
-                 extra_headers: Mapping[str, str] | None = None) -> int:
+                 extra_headers: Mapping[str, str] | None = None, *, vector_slots=None,
+                 vector_lock=None, vector_store=None) -> int:
     """HTTP export /odds/v1; overenie prístupu rieši volajúci pred odoslaním hlavičiek.
 
     Vráti stavový kód odpovede (volajúci podľa neho loguje chyby); telo sa pri dávke so zápasmi
@@ -197,7 +200,8 @@ def respond_http(handler: BaseHTTPRequestHandler, store: OddsStore, path: str, q
     if isinstance(data, Batch) and handler.headers.get("Accept") == STREAM_MEDIA:
         reader, _, ack = handler.headers.get(vectors.HEADER, "").partition(":")
         if reader in ("inspector", "scanner"):
-            vectors.send(handler, data, reader, ack, extra_headers)
+            vectors.send(handler, data, reader, ack, extra_headers,
+                         slots=vector_slots, lock=vector_lock, store=vector_store)
             return code
     return _write_response(handler, code, data, extra_headers)
 

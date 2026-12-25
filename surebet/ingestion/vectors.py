@@ -18,7 +18,8 @@ from .store import _clone_fixture
 MEDIA = 'application/vnd.surebet.market-vector-v1+ndjson'
 HEADER = 'X-Odds-Vector'
 LOCK = threading.Lock()
-_encode = json.JSONEncoder(ensure_ascii=False, separators=(',', ':')).encode
+_UNTRACKED = object()
+_encode = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode
 
 
 def _key(row):
@@ -118,11 +119,37 @@ def encode(batch, basis):
         yield (_encode(head) + '\n').encode()
 
 
-def send(handler, batch, reader, ack, extra_headers=None):
+def _source_state(store, batch):
+    """Token inkarnácie/kontinuity a dočasná silná referencia pre jeden `send`.
+
+    Slot uchováva len token, nie `source`; ten by inak po drop držal celý zdroj v RAM.
+    """
+    if store is None:
+        return _UNTRACKED, None
+    sources = getattr(store, '_sources', None)
+    lock = getattr(store, '_lock', None)
+    if sources is None or lock is None:
+        return _UNTRACKED, None
+    with lock:
+        source = sources.get((batch.bookmaker, batch.source))
+        if source is None:
+            return None, None
+        return (id(source), source.base_rev, source.continuity, source.gap), source
+
+
+def send(handler, batch, reader, ack, extra_headers=None, *, slots=None, lock=None, store=None):
     slot = (reader, batch.bookmaker, batch.source)
-    with LOCK:
-        slots = vars(handler.server).setdefault('_vector_slots', {})
+    if lock is None:
+        lock = LOCK
+    with lock:
+        if slots is None:
+            slots = vars(handler.server).setdefault('_vector_slots', {})
+        state, source = _source_state(store, batch)
         last = slots.pop(slot, None)
+        if last is not None and state is not _UNTRACKED:
+            # Starý basis po drop/recyklácii alebo resyncu sa nesmie použiť.
+            if state is None or len(last) < 5 or last[4] != state:
+                last = None
     base = last is not None and batch.kind == c.DELTA and last[:3] == (batch.epoch, batch.after, ack)
     basis = last[3] if base else {}
     token = secrets.token_hex(16)
@@ -134,15 +161,32 @@ def send(handler, batch, reader, ack, extra_headers=None):
         handler.send_header(name, value)
     handler.send_header('Connection', 'close')
     handler.close_connection = True
+    stored = None
+    complete = False
     try:
         handler.end_headers()
         for chunk in encode(batch, basis):
             handler.wfile.write(chunk)
-        with LOCK:
-            slots[slot] = (batch.epoch, batch.seq, token, basis)
+        with lock:
+            current_state, current = _source_state(store, batch)
+            retain = (current_state is _UNTRACKED or
+                      (state is not None and state is not _UNTRACKED
+                       and current_state == state and current is source))
+            if retain:
+                stored = (batch.epoch, batch.seq, token, basis)
+                if state is not _UNTRACKED:
+                    stored += (state,)
+                slots[slot] = stored
         handler.wfile.write(b'null\n')
-    except ConnectionError:
-        pass
+        complete = True
+    except (OSError, ValueError, TypeError):
+        # Vrátane socket.timeout/TimeoutError a strict JSON: neúplná dávka nesmie mať platný koniec.
+        handler.close_connection = True
+    finally:
+        if stored is not None and not complete:
+            with lock:
+                if slots.get(slot) is stored:
+                    slots.pop(slot, None)
 
 
 def _market(row, old, texts):

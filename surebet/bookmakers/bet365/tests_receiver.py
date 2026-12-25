@@ -301,6 +301,91 @@ def test_export_stream_is_only_for_negotiated_prematch():
         thread.join(timeout=2)
 
 
+def test_export_rejects_non_finite_json_on_stream_and_vector():
+    from dataclasses import replace
+
+    from ...ingestion import contract as contract_module
+
+    state = _ExportSource()
+    fixture = state.batch.fixtures[0]
+    state.batch = replace(state.batch, fixtures=(
+        replace(fixture, extra={"bad": float("nan")}),) + state.batch.fixtures[1:])
+    for encode in (lambda: b"".join(contract_module.iter_json(state.batch, framed=True)),
+                   lambda: b"".join(vectors.encode(state.batch, {}))):
+        try:
+            encode()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("non-finite JSON nesmie byť serializovaný")
+
+    extension = "0" * 32
+    server = make_server(state, port=0, extension_ids=frozenset({extension}))
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def raw(headers):
+        try:
+            with requests.get(base + EXPORT, params=PARAMS, headers=headers,
+                              timeout=5, stream=True) as response:
+                return response.content
+        except requests.RequestException:
+            return b""
+
+    try:
+        for headers in ({"Accept": wire.STREAM_MEDIA},
+                        {"Accept": wire.STREAM_MEDIA, vectors.HEADER: "scanner:-"}):
+            body = raw(headers)
+            assert b"NaN" not in body and b"Infinity" not in body
+            assert not body.endswith(b"null\n"), body[-120:]
+        assert server._vector_slots == {}, server._vector_slots
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+def test_stream_timeout_has_no_terminal_null_or_retained_slot():
+    import socket
+
+    state = _ExportSource()
+    server = make_server(state, port=0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    original_encode, original_iter = vectors.encode, wire.iter_json
+
+    def timeout_encode(batch, basis):
+        yield next(original_encode(batch, basis))
+        raise socket.timeout()
+
+    def timeout_iter(batch, *, framed=False):
+        yield next(original_iter(batch, framed=framed))
+        raise socket.timeout()
+
+    def raw(headers):
+        try:
+            with requests.get(base + EXPORT, params=PARAMS, headers=headers,
+                              timeout=5, stream=True) as response:
+                return response.content
+        except requests.RequestException:
+            return b""
+
+    vectors.encode, wire.iter_json = timeout_encode, timeout_iter
+    try:
+        for headers in ({"Accept": wire.STREAM_MEDIA},
+                        {"Accept": wire.STREAM_MEDIA, vectors.HEADER: "scanner:-"}):
+            body = raw(headers)
+            assert not body.endswith(b"null\n"), body[-120:]
+        assert server._vector_slots == {}, server._vector_slots
+    finally:
+        vectors.encode, wire.iter_json = original_encode, original_iter
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
 def test_export_vector_delta_round_trip_advances_cursor():
     from dataclasses import replace
 
