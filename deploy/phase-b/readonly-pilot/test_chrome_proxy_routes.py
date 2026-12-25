@@ -72,6 +72,7 @@ commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sy
             {"TipsportSK": {"mode": "direct"}}, {"NikeSK": {"mode": "direct"}},
             {"TipsportSK": dict(ROUTE, mode="direct")}, {"fortuna": dict(ROUTE, scheme="direct")},
             {"fortuna": dict(ROUTE, port=True)}, {"fortuna": dict(ROUTE, host="127.0.0.1")},
+            {"fortuna": dict(ROUTE, host="fec0::1")}, {"fortuna": dict(ROUTE, host="::ffff:8.8.8.8")},
             {"fortuna": dict(ROUTE, username="")}, {"fortuna": dict(ROUTE, password=None)},
             {"fortuna": dict(ROUTE, scheme="socks5", password="é" * 128)},
         ]):
@@ -80,6 +81,69 @@ commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sy
                 with self.assertRaises(ValueError):
                     self.commit(self.path, os.getuid(), stamp, {"fortuna": dict(ROUTE, port=8080), **change})
                 self.assertEqual(self.stamp(), stamp)
+
+    def test_writer_rejects_colliding_aliases_before_atomic_replace(self):
+        for alias, book in [("fortuna", "FortunaSK"), (" Niké-SK ", "NikeSK"),
+                            ("eTipos", "Tipos"), ("synot tip SK", "Synottip"),
+                            ("Stake_com", "Stake"), ("tipsport", "TipsportSK")]:
+            with self.subTest(alias=alias):
+                entry = {"mode": "direct"} if book == "TipsportSK" else ROUTE
+                self.path.write_text(json.dumps({alias: entry}))
+                stamp = self.stamp()
+                with self.assertRaises(ValueError):
+                    self.commit(self.path, os.getuid(), stamp, {book: ROUTE})
+                self.assertEqual(self.stamp(), stamp)
+                self.assertEqual(json.loads(self.path.read_text()), {alias: entry})
+
+        for content in ('{"NikeSK": {}, "nike": {}}', '{"NikeSK": {}, "NikeSK": {}}'):
+            with self.subTest(existing=content):
+                self.path.write_text(content)
+                stamp = self.stamp()
+                with self.assertRaises(ValueError):
+                    self.commit(self.path, os.getuid(), stamp, {"NikeSK": ROUTE})
+                self.assertEqual(self.stamp(), stamp)
+
+    def test_writer_can_update_any_unambiguous_session_alias(self):
+        for alias in self.probe["BOOKMAKER_ALIASES"]:
+            with self.subTest(alias=alias):
+                self.path.write_text(json.dumps({alias: ROUTE}))
+                new = dict(ROUTE, port=3129)
+                self.commit(self.path, os.getuid(), self.stamp(), {alias: new})
+                self.assertEqual(json.loads(self.path.read_text()), {alias: new})
+
+    def test_invalid_proxy_fields_never_reach_cli_output(self):
+        root = self.path.parent
+        (root / "profiles").mkdir(mode=0o700)
+        (root / "meminfo").write_text("MemTotal: 32768000 kB\nMemAvailable: 20971520 kB\n")
+        (root / "psi").write_text("some avg10=1.20 avg60=1.10 avg300=1.00 total=100\n")
+        (root / "passwd").write_bytes(b"12345678")
+        (root / "passwd").chmod(0o600)
+        args = ["--proxy-config", str(self.path)]
+        pilot = [*args, "--profiles-root", str(root / "profiles"), "--meminfo", str(root / "meminfo"),
+                 "--cpu-psi", str(root / "psi"), "--lock-file", str(root / "lock")]
+        env = {"PHASE_B_READONLY_ONLY": "1", "PHASE_B_LIVE_EXECUTION": "0",
+               "PHASE_B_RO_ENV_FILE": str(root / "absent.env")}
+        marker = "sensitive-upstream.invalid"
+        for case, config in enumerate((
+            {"FortunaSK": dict(ROUTE, mode=marker)},
+            {"FortunaSK": {**ROUTE, marker: "unexpected"}},
+            {"FortunaSK": {"mode": "direct", marker: "unexpected"}},
+            {marker: ROUTE},
+        )):
+            self.path.write_text(json.dumps(config))
+            for name, main, argv, code in (
+                ("probe", self.probe["main"], ["--bookmaker", "FortunaSK", *pilot], 12),
+                ("vnc", self.vnc["main"], ["start", "FortunaSK", "--dry-run", "--json",
+                                           "--passwd-file", str(root / "passwd"), *pilot], 12),
+                ("cli", cli.main, ["--bookmaker", "FortunaSK", "--dry-run-preflight", *args], 2),
+            ):
+                out, err = io.StringIO(), io.StringIO()
+                with self.subTest(case=case, reader=name), patch.dict(os.environ, env, clear=True), \
+                        patch.object(socket, "getaddrinfo", side_effect=AssertionError("unexpected DNS")), \
+                        contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    self.assertEqual(main(argv), code, err.getvalue())
+                    self.assertIn("proxy", err.getvalue().lower())
+                    self.assertNotIn(marker, out.getvalue() + err.getvalue())
 
     def test_authenticated_dict_and_url_routes_in_all_readers(self):
         for scheme in ("http", "https", "socks5"):
@@ -92,7 +156,7 @@ commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sy
                     route = cli.load_and_validate_proxy_route(self.path, "FortunaSK")
                     self.assertEqual(vars(route), dict(expected, bookmaker="FortunaSK"))
                     self.assertNotIn(ROUTE["host"], repr(route))
-                    with patch.object(socket, "create_connection", side_effect=OSError(ROUTE["host"])):
+                    with patch.object(socket, "getaddrinfo", side_effect=OSError(ROUTE["host"])):
                         with self.assertRaises(cli.ReadOnlyProxyConfigError) as err:
                             cli.preflight_proxy_tcp(route)
                     self.assertNotIn(ROUTE["host"], str(err.exception))
@@ -123,6 +187,44 @@ commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sy
                         script[load](str(self.path), "FortunaSK")
                     self.assertEqual(err.exception.exit_code, 13)
                     self.assertNotIn(ROUTE["host"], str(err.exception))
+
+    def test_preflights_validate_every_dns_result_before_any_tcp(self):
+        self.path.write_text(json.dumps({"FortunaSK": ROUTE}))
+        route = cli.load_and_validate_proxy_route(self.path, "FortunaSK")
+        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 3128))
+        for ip in ("127.0.0.1", "172.16.0.1", "224.0.0.1", "fec0::1", "ff02::1", "::ffff:8.8.8.8"):
+            family = socket.AF_INET6 if ":" in ip else socket.AF_INET
+            blocked = (family, socket.SOCK_STREAM, 6, "", (ip, 3128))
+            for name, load, failure in (
+                ("probe", lambda: self.probe["_load_and_verify_proxy_route"](str(self.path), "FortunaSK"),
+                 self.probe["SessionProbeFailure"]),
+                ("vnc", lambda: self.vnc["load_and_verify_proxy_route"](str(self.path), "FortunaSK"),
+                 self.vnc["VncLoginFailure"]),
+                ("cli", lambda: cli.preflight_proxy_tcp(route), cli.ReadOnlyProxyConfigError),
+            ):
+                with self.subTest(reader=name, ip=ip), \
+                        patch.object(socket, "getaddrinfo", return_value=[public, blocked]), \
+                        patch.object(socket.socket, "connect", side_effect=OSError) as dial:
+                    with self.assertRaises(failure):
+                        load()
+                    dial.assert_not_called()
+
+    def test_preflights_dial_only_the_validated_numeric_address_once(self):
+        self.path.write_text(json.dumps({"FortunaSK": ROUTE}))
+        route = cli.load_and_validate_proxy_route(self.path, "FortunaSK")
+        address = ("8.8.8.8", 3128)
+        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", address)
+        for name, load in (
+            ("probe", lambda: self.probe["_load_and_verify_proxy_route"](str(self.path), "FortunaSK")),
+            ("vnc", lambda: self.vnc["load_and_verify_proxy_route"](str(self.path), "FortunaSK")),
+            ("cli", lambda: cli.preflight_proxy_tcp(route)),
+        ):
+            with self.subTest(reader=name), \
+                    patch.object(socket, "getaddrinfo", side_effect=[[public]]) as lookup, \
+                    patch.object(socket.socket, "connect") as dial:
+                load()
+                self.assertEqual(lookup.call_count, 1)
+                dial.assert_called_once_with(address)
 
     def test_socks5_preflight_checks_only_proxy_and_redacts_route(self):
         with socket.socket() as upstream:

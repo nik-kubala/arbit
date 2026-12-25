@@ -148,7 +148,7 @@ def _unique_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for k, v in pairs:
         if k in out:
-            raise ReadOnlyProxyConfigError(f"Duplicate JSON key in proxy config: {k!r}")
+            raise ReadOnlyProxyConfigError("Duplicate JSON key in proxy config")
         out[k] = v
     return out
 
@@ -342,12 +342,12 @@ def _parse_proxy_entry(
             f"Proxy entry for {canonical_book} must be a JSON object or HTTP, HTTPS or SOCKS5 proxy URL"
         )
 
-    mode_raw = entry.get("mode")
-    if mode_raw is not None:
+    if entry.keys() - {"mode", "type", "scheme", "host", "port", "username", "password", "url"}:
+        raise ReadOnlyProxyConfigError("Proxy entry contains disallowed keys")
+    if "mode" in entry:
+        mode_raw = entry["mode"]
         if not isinstance(mode_raw, str) or mode_raw.strip().lower() != "proxy":
-            raise ReadOnlyProxyConfigError(
-                f"Proxy entry for {canonical_book} has forbidden mode={mode_raw!r} (only 'proxy' allowed)"
-            )
+            raise ReadOnlyProxyConfigError("Invalid proxy mode (DIRECT forbidden)")
 
     if "type" in entry and "scheme" in entry and entry["type"] != entry["scheme"]:
         raise ReadOnlyProxyConfigError(f"Conflicting proxy schemes for {canonical_book}")
@@ -420,8 +420,8 @@ def load_and_validate_proxy_route(
             fd = -1
             try:
                 raw_data = json.load(handle, object_pairs_hook=_unique_json_pairs)
-            except (ValueError, RecursionError) as exc:
-                raise ReadOnlyProxyConfigError(f"Invalid proxy config JSON: {exc}") from None
+            except (ValueError, RecursionError):
+                raise ReadOnlyProxyConfigError("Invalid proxy config JSON") from None
     finally:
         if fd >= 0:
             os.close(fd)
@@ -439,9 +439,7 @@ def load_and_validate_proxy_route(
             raise ReadOnlyProxyConfigError("Proxy config contains empty bookmaker key")
         norm_key = canonical_bookmaker(raw_key)
         if norm_key not in ALL_READONLY_BOOKMAKERS:
-            raise ReadOnlyProxyConfigError(
-                f"Proxy config contains unrecognized bookmaker key: {raw_key!r}"
-            )
+            raise ReadOnlyProxyConfigError("Proxy config contains unrecognized bookmaker key")
         if norm_key in normalized_entries:
             raise ReadOnlyProxyConfigError(
                 f"Proxy config contains duplicate alias keys mapping to {norm_key!r}"
@@ -461,19 +459,27 @@ def load_and_validate_proxy_route(
     )
 
 
-def preflight_proxy_tcp(route: ProxyRoute, *, timeout_s: float = 5.0) -> None:
+def preflight_proxy_tcp(route: ProxyRoute, *, timeout_s: float = 5.0, allow_loopback: bool = False) -> None:
     """Verify upstream proxy TCP host:port is reachable (fail-closed, zero direct fallback)."""
+    from tools.prefill_proxy import resolve_proxy_addresses
+
     try:
-        sock = socket.create_connection((route.host, route.port), timeout=timeout_s)
-    except OSError as exc:
+        answers = resolve_proxy_addresses(route.host, route.port, allow_loopback=allow_loopback)
+    except (OSError, ValueError):
         raise ReadOnlyProxyConfigError(
-            f"Upstream proxy for {route.bookmaker} is unreachable "
-            f"({exc.__class__.__name__}); refusing direct fallback"
+            f"Upstream proxy for {route.bookmaker} has an invalid or forbidden DNS answer"
         ) from None
-    try:
-        sock.close()
-    except OSError:
-        pass
+    for family, kind, proto, _, addr in answers:
+        try:
+            with socket.socket(family, kind, proto) as sock:
+                sock.settimeout(timeout_s)
+                sock.connect(addr)
+                return
+        except OSError:
+            continue
+    raise ReadOnlyProxyConfigError(
+        f"Upstream proxy for {route.bookmaker} is unreachable; refusing direct fallback"
+    )
 
 
 def build_chrome_proxy_args(relay_port: int) -> tuple[str, ...]:
@@ -872,7 +878,7 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                 canonical_book,
                 _allow_local_proxy_only=bool(args.allow_loopback_proxy_for_test),
             )
-            preflight_proxy_tcp(route)
+            preflight_proxy_tcp(route, allow_loopback=bool(args.allow_loopback_proxy_for_test))
 
         if args.dry_run_preflight:
             preflight_summary: dict[str, Any] = {

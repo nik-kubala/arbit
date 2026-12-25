@@ -694,6 +694,39 @@ class RelayProxyTest(unittest.TestCase):
             close_quietly(s)
 
     # -- failures --------------------------------------------------------
+    def test_relay_rechecks_entire_dns_answer_before_each_dial(self):
+        import prefill_proxy
+
+        # A previous preflight got a public IP; the next lookup may differ.
+        r = prefill_proxy._Relay("socks5", "upstream.invalid", 1080, "u", "p")
+        self.addCleanup(r.close)
+        public = (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 1080))
+        for address in ("127.0.0.1", "10.0.0.5", "169.254.1.1", "224.0.0.1",
+                        "fec0::1", "ff02::1", "::ffff:8.8.8.8", "::1"):
+            family = socket.AF_INET6 if ":" in address else socket.AF_INET
+            blocked = (family, socket.SOCK_STREAM, 6, "", (address, 1080))
+            with self.subTest(address=address), \
+                    patch.object(socket, "getaddrinfo", return_value=[public, blocked]), \
+                    patch.object(socket.socket, "connect_ex", return_value=1) as dial:
+                with self.assertRaises(prefill_proxy._UpstreamError):
+                    r._connect_tcp(time.monotonic() + 1)
+                dial.assert_not_called()
+
+    def test_rebound_proxy_hostname_cannot_reach_loopback_with_credentials(self):
+        proxy = self.mock_proxy()
+        r = self.use_relay(host="upstream.invalid", port=proxy.port, user=self.USER, password=self.PASSWORD)
+        lookup = socket.getaddrinfo
+
+        def rebind(host, *args, **kwargs):
+            return lookup("127.0.0.1", *args, **kwargs)
+
+        with patch.object(socket, "getaddrinfo", rebind):
+            status, _, body, head = self.http_via_relay(r.port, b"GET", "/rebind")
+        self.assertEqual(status, 502)
+        self.assertTrue(r.failed.is_set())
+        self.assert_no_secrets(head + body, "upstream.invalid")
+        self.assertEqual(proxy.records, [])
+
     def test_wrong_auth_407_sanitized_and_failed_set(self):
         proxy = self.mock_proxy()
         r = self.use_relay(port=proxy.port, user=self.USER, password="wrong-pw-B")

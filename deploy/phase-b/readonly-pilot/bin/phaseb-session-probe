@@ -689,22 +689,14 @@ def _parse_proxy_entry(
         ):
             if canon_bookmaker in DIRECT_EGRESS_ALLOWED_BOOKMAKERS:
                 return {"mode": "direct", "bookmaker": canon_bookmaker}
-            raise SessionProbeFailure(
-                f"Proxy route[{label}] forbids mode={raw_entry.get('mode')!r} for '{canon_bookmaker}' (DIRECT forbidden).",
-                exit_code=12,
-            )
+            raise SessionProbeFailure("Invalid proxy route (DIRECT forbidden).", exit_code=12)
         allowed = {"mode", "type", "scheme", "host", "port", "username", "password"}
         if set(raw_entry.keys()) - allowed:
-            if isinstance(raw_entry.get("mode"), str) and raw_entry["mode"].strip().lower() == "direct":
-                raise SessionProbeFailure(
-                    f"Proxy route[{label}] has disallowed keys with mode='direct' (DIRECT forbidden).",
-                    exit_code=12,
-                )
-            raise SessionProbeFailure(f"Proxy route[{label}] has disallowed keys.", exit_code=12)
+            raise SessionProbeFailure("Proxy route has disallowed keys (DIRECT forbidden).", exit_code=12)
         if "mode" in raw_entry:
             mv = raw_entry["mode"]
             if not isinstance(mv, str) or mv.strip().lower() != "proxy":
-                raise SessionProbeFailure(f"Proxy route[{label}] forbids mode={mv!r} (DIRECT forbidden).", exit_code=12)
+                raise SessionProbeFailure("Invalid proxy mode (DIRECT forbidden).", exit_code=12)
         scheme_raw = raw_entry.get("type")
         alt_scheme = raw_entry.get("scheme")
         if scheme_raw is not None and alt_scheme is not None and scheme_raw != alt_scheme:
@@ -749,18 +741,21 @@ def _load_and_verify_proxy_route(
             os.close(fd)
     try:
         parsed_json = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=_unique_json_pairs)
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
-        raise SessionProbeFailure(f"Invalid proxy JSON '{proxy_config_path}': {exc}.", exit_code=12) from None
+    except ValueError:
+        raise SessionProbeFailure("Invalid proxy JSON.", exit_code=12) from None
     if not isinstance(parsed_json, dict) or not parsed_json:
         raise SessionProbeFailure(f"Proxy config '{proxy_config_path}' must be non-empty JSON object.", exit_code=12)
     routes: dict[str, dict[str, Any]] = {}
     for raw_key, raw_val in parsed_json.items():
         if raw_key in ("default", "_default"):
             raise SessionProbeFailure(f"Proxy config forbids wildcard key '{raw_key}'.", exit_code=12)
-        canon = normalize_bookmaker(raw_key)
+        try:
+            canon = normalize_bookmaker(raw_key)
+        except SessionProbeFailure:
+            raise SessionProbeFailure("Unknown bookmaker key in proxy config.", exit_code=12) from None
         if canon in routes:
             raise SessionProbeFailure(f"Duplicate proxy alias for '{canon}'.", exit_code=12)
-        routes[canon] = _parse_proxy_entry(raw_val, raw_key, allow_loopback=allow_loopback, canon_bookmaker=canon)
+        routes[canon] = _parse_proxy_entry(raw_val, canon, allow_loopback=allow_loopback, canon_bookmaker=canon)
     if bookmaker not in routes:
         raise SessionProbeFailure(f"Proxy config has no route for '{bookmaker}' (DIRECT forbidden).", exit_code=12)
     route = routes[bookmaker]
@@ -771,29 +766,31 @@ def _load_and_verify_proxy_route(
                 exit_code=12,
             )
         return route
+    _ensure_repo_on_syspath()
+    from surebet import proxy_probe
+
+    # Reopening a slot holds the broker maintenance lock. DNS and all TCP
+    # attempts must share the preflight budget, including the fixture path.
+    deadline = time.monotonic() + tcp_timeout_sec
+    local = allow_loopback and route["host"].lower().rstrip(".") in ("localhost", "127.0.0.1", "::1")
     try:
-        addrinfos = socket.getaddrinfo(route["host"], route["port"], type=socket.SOCK_STREAM)
-    except OSError:
-        raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE (DNS failed).", exit_code=13) from None
-    if not addrinfos:
-        raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE.", exit_code=13)
-    for _f, _t, _p, _c, sockaddr in addrinfos:
-        _verify_proxy_ip_allowed(ipaddress.ip_address(str(sockaddr[0]).split("%", 1)[0]), allow_loopback=allow_loopback)
-    connected = False
-    for fam, stype, proto, _c, sockaddr in addrinfos:
-        sock = socket.socket(fam, stype, proto)
-        try:
-            sock.settimeout(tcp_timeout_sec)
-            sock.connect(sockaddr)
-            connected = True
-            break
-        except OSError:
-            pass
-        finally:
-            sock.close()
-    if not connected:
-        raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE (TCP failed).", exit_code=13)
-    return route
+        if not local:
+            with proxy_probe._connect(route["host"], route["port"], deadline):
+                return route
+        answers = proxy_probe._resolve(route["host"], route["port"], deadline)
+        if not answers or any(not ipaddress.ip_address(sa[0]).is_loopback for *_, sa in answers):
+            raise ValueError
+        for fam, kind, proto, _, addr in answers:
+            try:
+                with socket.socket(fam, kind, proto) as sock:
+                    sock.settimeout(proxy_probe._remaining(deadline))
+                    sock.connect(addr)
+                    return route
+            except OSError:
+                continue
+        raise ConnectionError
+    except (OSError, ValueError):
+        raise SessionProbeFailure(f"Upstream proxy for {bookmaker} is UNREACHABLE or forbidden.", exit_code=13) from None
 
 
 def _validate_target_url(url: str, *, offline_fixture: bool) -> str:
@@ -2143,7 +2140,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"PHASEB-SESSION-PROBE FAIL-CLOSED: {exc}", file=sys.stderr)
         return exc.exit_code
     except Exception as exc:
-        print(f"PHASEB-SESSION-PROBE FAIL-CLOSED: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"PHASEB-SESSION-PROBE FAIL-CLOSED: {type(exc).__name__}", file=sys.stderr)
         return 12
     finally:
         _release_lock(lock_fd)

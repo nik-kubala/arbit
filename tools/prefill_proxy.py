@@ -28,7 +28,7 @@ import time
 from contextlib import contextmanager
 from urllib.parse import urlsplit
 
-__all__ = ["relay"]
+__all__ = ["relay", "resolve_proxy_addresses"]
 
 _MAX_HEAD_BYTES = 65536
 _MAX_LINE = 8192
@@ -59,6 +59,25 @@ class _ClientError(Exception):
 
 class _UpstreamError(Exception):
     pass
+
+
+def resolve_proxy_addresses(host, port, *, allow_loopback=False):
+    """Validate the entire answer before dialing any numeric sockaddr in it."""
+    answers = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not answers:
+        raise socket.gaierror("empty proxy DNS answer")
+    # The low-level relay also serves explicit local fixtures. Never grant a
+    # remote proxy name a loopback exception based on its resolved address.
+    local = allow_loopback and host.lower().rstrip(".") in ("127.0.0.1", "::1", "localhost")
+    for *_, addr in answers:
+        ip = ipaddress.ip_address(addr[0])
+        if local:
+            if not ip.is_loopback:
+                raise ValueError("non-loopback fixture address")
+        elif (not ip.is_global or ip.is_multicast or ip.is_reserved
+              or getattr(ip, "ipv4_mapped", None) or getattr(ip, "is_site_local", False)):
+            raise ValueError("non-public proxy address")
+    return answers
 
 
 def _remaining_timeout(deadline, default=None):
@@ -613,12 +632,9 @@ class _Relay:
         if self._stop.is_set():
             raise _UpstreamError("relay closed")
         try:
-            infos = socket.getaddrinfo(
-                self._host, self._up_port, 0, socket.SOCK_STREAM)
+            infos = resolve_proxy_addresses(self._host, self._up_port, allow_loopback=True)
         except Exception:
             raise _UpstreamError("upstream connect failed") from None
-        if not infos:
-            raise _UpstreamError("upstream connect failed")
         for af, socktype, proto, _, sa in infos:
             if self._stop.is_set():
                 raise _UpstreamError("relay closed")
