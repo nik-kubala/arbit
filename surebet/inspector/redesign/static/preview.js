@@ -51,7 +51,7 @@ let rows = [], total, cursor, historyMode;
 let twoLegOnly = false, realizableOnly = false, presetsLoaded = false;
 let request = 0, filterTimer, expiry, refreshTimer, reading, nextRead = 0;
 
-const CLASSIC_HASH_RE = /^#\/(?:arb|analytics|books|b|odds|quality|servers|ops|proxy|review|bettracker)(?:\/|$)/;
+const CLASSIC_HASH_RE = /^#\/(?:arb|analytics|bandwidth|books|b|odds|quality|servers|ops|proxy|review|bettracker)(?:\/|$)/;
 const classicUrl = typeof document !== 'undefined'
   ? (document.querySelector('meta[name="surebet-classic-url"]')?.content || null)
   : null;

@@ -107,8 +107,6 @@ def _collector(book, ops, now, book_row=None):
     timestamps = [((r.get("freshness") or {}).get("market") or {}).get("newest_at") for r in rows]
     newest = max((t for t in timestamps if type(t) in (float, int) and 0 < t <= now + CLOCK_AHEAD_SEC), default=None)
     # Sources can overlap. Use the largest observed catalogue, never their sum.
-    counts = [(r.get("coverage") or {}).get("received") for r in rows]
-    received = max((n for n in counts if type(n) is int and n >= 0), default=None)
     pm_sources = [s for s in (book_row.get("sources") or []) if _is_prematch_source(s)] \
         if isinstance(book_row, dict) else []
     active_pm = [s for s in pm_sources if s.get("available") is True and s.get("reachable") is not False]
@@ -121,6 +119,9 @@ def _collector(book, ops, now, book_row=None):
         s for s in active_pm_healthy
         if None not in terminal_sources and s.get("source") not in terminal_sources
     ]
+    live_rows = [r for r in rows if r.get("source") not in terminal_sources] if unblocked_active_pm else rows
+    counts = [(r.get("coverage") or {}).get("received") for r in live_rows]
+    received = max((n for n in counts if type(n) is int and n >= 0), default=None)
     unblocked_counts = [s["prematch"] for s in unblocked_active_pm]
     active_pm_counts = [s["prematch"] for s in active_pm if type(s.get("prematch")) is int and s["prematch"] >= 0]
     pm_counts = [s["prematch"] for s in pm_sources if type(s.get("prematch")) is int and s["prematch"] >= 0]
@@ -130,7 +131,7 @@ def _collector(book, ops, now, book_row=None):
             pm_counts = [cov_pm]
     if unblocked_counts:
         active_max = max(unblocked_counts)
-        if received is None or received == 0 or all(r.get("stale") is not False for r in rows):
+        if received is None or received == 0 or all(r.get("stale") is not False for r in live_rows):
             received = active_max
     elif active_pm_counts:
         active_max = max(active_pm_counts)

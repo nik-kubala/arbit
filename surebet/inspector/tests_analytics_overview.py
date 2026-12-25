@@ -209,9 +209,10 @@ class AnalyticsTests(unittest.TestCase):
                          freshness={"market": {"newest_at": None}}, coverage={"received": 0}),
                     dict(bookmaker="NikeSK", source="prematch", mode="prematch", state="degraded", stale=False,
                          freshness={"market": {"newest_at": None}}, coverage={"received": 0}),
-                    # P2-3: terminal row on an old source must NOT block a separate healthy prematch source.
+                    # P2-3: terminal row on an old source must NOT block a separate healthy prematch source
+                    # nor dominate its event count (even when the dead source had more rows).
                     dict(bookmaker="FortunaSK", source="old", mode="prematch", state="off", stale=True,
-                         freshness={"market": {"newest_at": None}}, coverage={"received": 10}),
+                         freshness={"market": {"newest_at": None}}, coverage={"received": 1000}),
                     # Terminal row on the same source still blocks reconciliation.
                     dict(bookmaker="TipsportSK", source="prematch", mode="prematch", state="denied", stale=False,
                          freshness={"market": {"newest_at": 190}}, coverage={"received": 50}),
@@ -231,7 +232,7 @@ class AnalyticsTests(unittest.TestCase):
                     {"source": "prematch", "available": True, "reachable": True, "prematch": 0, "state": "ok"},
                 ]},
                 {"bookmaker": "FortunaSK", "state": "partial", "sources": [
-                    {"source": "old", "available": False, "reachable": True, "prematch": 10, "state": "off"},
+                    {"source": "old", "available": False, "reachable": True, "prematch": 1000, "state": "off"},
                     {"source": "prematch", "available": True, "reachable": True, "prematch": 800, "state": "ok"},
                 ]},
                 {"bookmaker": "TipsportSK", "state": "ok", "sources": [
