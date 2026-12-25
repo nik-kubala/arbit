@@ -11,6 +11,10 @@ assert.deepEqual(
 assert.deepEqual(
   buildProxyPayload("nike", { enabled: false, protocol: "http", host: "", port: "", username: " u ", password: "secret", clearCredentials: true }),
   { bookmaker: "nike", enabled: false, protocol: "http", host: "", port: null, username: "u", password: "secret", clear_credentials: true });
+for (const port of ["9090o", "host:9090", "-1", "1e3"]) {
+  assert.equal(JSON.parse(JSON.stringify(buildProxyPayload("nike", { port }))).port, port);
+}
+assert.equal(buildProxyPayload("nike", { port: " " }).port, null);
 assert.throws(() => buildProxyPayload("bad key!", {}), TypeError);
 assert.throws(() => buildProxyPayload("x", {}), TypeError);
 

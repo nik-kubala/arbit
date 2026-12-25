@@ -17,12 +17,14 @@ let closeCurrent;
 export function buildProxyPayload(bookmaker, form = {}) {
   const bk = String(bookmaker ?? "").trim().toLowerCase();
   if (!/^[a-z0-9_-]{2,32}$/.test(bk)) throw new TypeError("invalid_bookmaker_key");
+  const port = String(form.port ?? "").trim();
   const payload = {
     bookmaker: bk,
     enabled: !!form.enabled,
     protocol: form.protocol || "https",
     host: String(form.host ?? "").trim(),
-    port: form.port === "" || form.port == null ? null : Number(form.port),
+    // Null keeps the saved port. Send a mistyped one as is, so that the server rejects it.
+    port: port === "" ? null : /^\d+$/.test(port) ? Number(port) : port,
     username: String(form.username ?? "").trim() || null,
   };
   if (form.password) payload.password = form.password;

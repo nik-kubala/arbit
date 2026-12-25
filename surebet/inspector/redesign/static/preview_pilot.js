@@ -1851,7 +1851,7 @@ export function createPilotController({
 
   function wipe() {
     gen += 1;
-    summarySeq++; summary = draft = null; activePanel = "accounts"; routes = editing = verifiedEdit = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
+    summarySeq++; summary = undefined; draft = null; activePanel = "accounts"; routes = editing = verifiedEdit = null; syncMessage = routeMessage = ''; maintenance = saving = false; policyMessage = '';
     statusEpoch += 1;
     detailSeq += 1;
     abortPendingStatusRefresh();
@@ -3470,6 +3470,8 @@ export function createPilotController({
     if (!isUnlocked()) return null;
     const disabled = !status?.liveBooks.length || !!statusError || maintenance || !!busyAction || status.liveEnabled;
     const overview = getOverview();
+    // The server clock can lead the browser. A fresh account must not look stale.
+    const nowUs = Math.max(Number(overview?.as_of_us) || 0, Date.now() * 1000);
     const labels = {
       missing: 'Chýba účet', not_active: 'Neaktívny', not_reconciled: 'Nezosúladený',
       stale: 'Neaktuálny', ready: 'Pripravený', unknown: 'Neoverený',
@@ -3485,7 +3487,7 @@ export function createPilotController({
         const blocked = Object.keys(labels).find(code =>
           status.enableLiveBlockers.includes(`ledger_account_${book}_${code}`));
         const state = blocked || (key && Array.isArray(overview.accounts)
-          ? globalThis.BTEurLedger.bookStatus(overview.accounts, key, Date.now() * 1000).state : 'unknown');
+          ? globalThis.BTEurLedger.bookStatus(overview.accounts, key, nowUs).state : 'unknown');
         const session = status.sessions[book];
         return h('div', {class:'obs-account'},
           h('button', { type:'button', 'data-sync-book':book, onclick:()=>syncAccounts(book),
@@ -3566,7 +3568,7 @@ export function createPilotController({
       h('p','Odporúčame HTTPS. HTTP a SOCKS5 môžu prenášať údaje bez šifrovania. Pri chybe sa prehliadač zastaví bez prechodu na DIRECT.'),
       h('button',{type:'button',disabled:maintenance,onclick:()=>{verifiedEdit=editing=null;routeMessage='';proxyAction();}},'Obnoviť trasy'),
       h('span',{role:'status'},routeMessage),
-      !routes && !routeMessage ? h('p', 'Načítavam trasy…') : null,
+      !routes && !routeMessage ? h('p', maintenance ? 'Načítavam trasy…' : 'Trasy nie sú načítané.') : null,
       ...st.skBooks.map(book=>{
         const row = routes?.routes?.[book];
         if (!row) return routes ? h('p', {class:'muted'}, bookLabel(st, book), ' · Trasa nedostupná') : null;
@@ -3590,7 +3592,7 @@ export function createPilotController({
       }));
   }
 
-  let draft = null, summary = null, summarySeq = 0, activePanel = "accounts";
+  let draft = null, summary, summarySeq = 0, activePanel = "accounts";
   let policyMessage = '', saving = false;
 
   function automation(window) {
@@ -3628,7 +3630,7 @@ export function createPilotController({
         h('h3','LIVE · stávkovky a limity'), h('p',{role:'alert'},buildLiveConfirmSummary(st)),
         ...st.skBooks.map(book => h('div',{'data-policy-book':book,'aria-disabled':'true'},bookLabel(st, book))));
     }
-    if (!st.livePolicy) return null;
+    if (!st.livePolicy) return h('p', {class:'muted'}, 'Limity nie sú dostupné.');
     const policy = draft || structuredClone(st.livePolicy);
     function change(target,key,value) { target[key] = value; draft = policy; policyMessage = ''; }
     function field(target,key,label,min,max,scale=1) {

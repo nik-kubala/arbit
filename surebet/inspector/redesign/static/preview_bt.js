@@ -1026,7 +1026,7 @@ export function createBetTrackerV2Controller({
         ]);
         if (isStale()) return;
         cache.overview = ov;
-        cache.bankroll = bankroll;
+        if (bankroll !== null) cache.bankroll = bankroll;
         if (daily !== null) cache.daily = daily;
         if (readiness !== null) cache.readiness = readiness;
         if (ops !== null) cache.operations = ops;

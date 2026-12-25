@@ -1250,6 +1250,16 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     pilot.wipe();
   }));
 
+  it('a server clock ahead of the browser does not mark a fresh account stale', withDomAndBlobMocks(async () => {
+    const as_of_us = (Date.now() + 60_000) * 1000;
+    const account = { book: 'nike', currency: 'EUR', scale: 2, status: 'active', reconciled_us: as_of_us };
+    const pilot = createPilotController({ getAuthKey: () => VALID_KEY, fetchFn: async () => jsonResponse(200, ready()),
+      getOverview: () => ({ as_of_us, accounts: [account], eur_books: [{ id: 'NikeSK', book: 'nike' }] }) });
+    await pilot.refreshStatus();
+    assert.match(pilot.renderSync().textContent, /NikeSKPripravený|NikéPripravený/);
+    pilot.wipe();
+  }));
+
   it('explains that account sync needs DRY-RUN without echoing server detail', withDomAndBlobMocks(async () => {
     const pilot = pilotFor(async url => url.endsWith('/sync-accounts')
       ? jsonResponse(409, {error:'live_armed', detail:'PRIVATE_DETAIL'}) : jsonResponse(200, ready()));

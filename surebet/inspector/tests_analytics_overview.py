@@ -50,6 +50,18 @@ class AnalyticsTests(unittest.TestCase):
         self.assertEqual((rows[0]["events"], rows[0]["age_seconds"]), (42, 20))
         self.assertEqual(rows[1]["state"], "access_stop")
         self.assertIsNone(rows[1]["age_seconds"])
+        for newest, age in ((203, 0), (300, None)):
+            sample["freshness"] = {"market": {"newest_at": newest}}
+            ops["quality"]["rows"] = [sample]
+            row = analytics.overview(self.path, SimpleNamespace(ops_view=lambda: ops), "7d", 200)["collectors"][0]
+            self.assertEqual(row["age_seconds"], age)
+
+    def test_text_profit_does_not_break_the_overview(self):
+        _seed(str(self.path))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("UPDATE episodes SET profit='broken'")
+            db.commit()
+        self.assertIsNone(analytics.overview(self.path, None, "24h", 200)["opportunities"]["best_roi"])
 
     def test_counts_only_ended_episodes_without_a_submission(self):
         with closing(sqlite3.connect(self.path)) as db:

@@ -10,6 +10,7 @@ from pathlib import Path
 from urllib.parse import parse_qsl
 
 from ..bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES, SK_BOOKS
+from ..ingestion.contract import CLOCK_AHEAD_SEC
 
 WINDOWS = {"24h": 86400, "7d": 7 * 86400, "30d": 30 * 86400}
 
@@ -38,7 +39,7 @@ def _snapshot(path):
 
 
 def _roi(value):
-    return round(value, 4) if value is not None and math.isfinite(value) else None
+    return round(value, 4) if type(value) in (int, float) and math.isfinite(value) else None
 
 
 def _opportunities(path, start, now):
@@ -70,7 +71,7 @@ def _collector(book, ops, now):
     rows = [r for r in (ops.get("quality") or {}).get("rows", [])
             if r.get("bookmaker") == book and r.get("mode") == "prematch"]
     timestamps = [((r.get("freshness") or {}).get("market") or {}).get("newest_at") for r in rows]
-    newest = max((t for t in timestamps if type(t) in (float, int) and 0 < t <= now), default=None)
+    newest = max((t for t in timestamps if type(t) in (float, int) and 0 < t <= now + CLOCK_AHEAD_SEC), default=None)
     # Sources can overlap. Use the largest observed catalogue, never their sum.
     counts = [(r.get("coverage") or {}).get("received") for r in rows]
     received = max((n for n in counts if type(n) is int and n >= 0), default=None)
@@ -82,7 +83,7 @@ def _collector(book, ops, now):
         if rows:
             status = "stale" if any(r.get("stale") is not False for r in rows) else "available"
     return dict(bookmaker=book, name=DISPLAY_NAMES[book], state=status, events=received,
-                age_seconds=int(now - newest) if newest is not None else None)
+                age_seconds=max(0, int(now - newest)) if newest is not None else None)
 
 
 def overview(path, hub, window, now):
