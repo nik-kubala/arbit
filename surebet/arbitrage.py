@@ -708,9 +708,10 @@ def _pair(ev, market, a_name, a_quotes, b_name, b_quotes, total_stake, min_profi
     if not pairs:
         return None
     qa, qb = min(pairs, key=lambda p: 1 / p[0].price + 1 / p[1].price)
-    if not (min_profit <= _quick_profit([qa.price, qb.price]) <= max_profit):
+    prices = [qa.price, qb.price]
+    if not (min_profit <= _quick_profit(prices) <= max_profit):
         return None                    # rýchla kontrola pred výpočtom vkladov (zaokrúhľovanie je drahšie)
-    profit, stakes = calc_stakes([qa.price, qb.price], total_stake, round_to)
+    profit, stakes = calc_stakes(prices, total_stake, round_to)
     if not (min_profit <= profit <= max_profit):
         return None
     legs = []

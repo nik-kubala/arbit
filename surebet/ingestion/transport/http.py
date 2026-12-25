@@ -71,7 +71,7 @@ def _where(url: str | None) -> str:
     return f"{u.netloc}{u.path}" or "-"
 
 
-def body_hint(r, body: bytes, e: Exception) -> str:
+def body_hint(r, body: bytes | bytearray, e: Exception) -> str:
     """Krátky bezpečný popis tela, ktoré nie je JSON: typ, kódovanie, presmerovanie, titulok, začiatok tela."""
     headers = getattr(r, "headers", None) or {}
     head = _TOKENISH.sub(b"~", body[:120])
@@ -637,16 +637,20 @@ class PoliteHTTP:
         self._sync_rate()
         return Result(True, 200, data, None, finished - started, started, finished, wire, body_len)
 
-    def _read_body(self, r) -> tuple[bytes | None, int, int]:
-        """Streamované čítanie so stropom veľkosti -> (telo alebo None pri prekročení, prenos, telo)."""
-        chunks: list[bytes] = []
+    def _read_body(self, r) -> tuple[bytearray | None, int, int]:
+        """Streamované čítanie so stropom veľkosti -> (telo alebo None pri prekročení, prenos, telo).
+
+        Jediný rastúci buffer (bytearray) namiesto zoznamu častí a `b"".join`: `json.loads` aj `body_hint`
+        prijímajú bajty aj bytearray, takže sa telo na konci nekopíruje a v pamäti nie sú časti aj zlepené telo.
+        """
+        body = bytearray()
         size = 0
         for chunk in r.iter_content(CHUNK):
             size += len(chunk)
             if size > self.max_bytes:
                 return None, self._wire(r, size), size
-            chunks.append(chunk)
-        return b"".join(chunks), self._wire(r, size), size
+            body += chunk
+        return body, self._wire(r, size), size
 
     @staticmethod
     def _wire(r, fallback: int) -> int:

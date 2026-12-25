@@ -483,5 +483,12 @@ class HubExport:
                 self.store.drop_source(INFO.bookmaker, name)
 
     def respond(self, path: str, query: Mapping[str, str]) -> tuple[int, object]:
+        """Celý dokument v pamäti – pre volajúceho, ktorý nie je HTTP handler (testy, nástroje)."""
         self.pump()
         return wire.respond(self.store, path, dict(query))
+
+    def respond_http(self, handler, path: str, query: Mapping[str, str],
+                     extra_headers: Mapping[str, str] | None = None) -> int:
+        """Prúdová odpoveď /odds/v1 priamo do HTTP odpovede; dávku so zápasmi nikdy nematerializuje."""
+        self.pump()
+        return wire.respond_http(handler, self.store, path, dict(query), extra_headers)

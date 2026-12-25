@@ -95,7 +95,14 @@ def encode(batch, basis):
             yield (_encode(head) + '\n').encode()
             continue
         # Na delte s hitom nevytvárame _market_out slovníky; výstup ostáva byte-for-byte rovnaký.
-        head = c._fixture_out(replace(fixture, markets=()), compact=True)
+        # Pôvodný replace() znovu normalizoval refs. Rýchla cesta je preto len pre už normalizovaný dict;
+        # inak zachováme pôvodné str(), vyraďovanie neplatných záznamov aj identity_conflict.
+        refs = fixture.refs
+        if type(refs) is dict and all(type(k) is str and k.strip() and type(v) is str and v.strip()
+                                      for k, v in refs.items()):
+            head = c._fixture_out(fixture, compact=True, markets=False)
+        else:
+            head = c._fixture_out(replace(fixture, markets=()), compact=True)
         rows = []
         index = {}
         for i, m in enumerate(fixture.markets):
@@ -111,7 +118,7 @@ def encode(batch, basis):
         yield (_encode(head) + '\n').encode()
 
 
-def send(handler, batch, reader, ack):
+def send(handler, batch, reader, ack, extra_headers=None):
     slot = (reader, batch.bookmaker, batch.source)
     with LOCK:
         slots = vars(handler.server).setdefault('_vector_slots', {})
@@ -123,6 +130,8 @@ def send(handler, batch, reader, ack):
     handler.send_header('Content-Type', MEDIA)
     handler.send_header('Cache-Control', 'no-store')
     handler.send_header(HEADER, (ack if base else '-') + ':' + token)
+    for name, value in (extra_headers or {}).items():
+        handler.send_header(name, value)
     handler.send_header('Connection', 'close')
     handler.close_connection = True
     try:

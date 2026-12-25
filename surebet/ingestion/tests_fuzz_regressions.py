@@ -628,6 +628,66 @@ class IngestionPipelineRegressionTests(unittest.TestCase):
         self.assertEqual(b"".join(ref_encode(b_rm, ref_b)), b"".join(vectors.encode(b_rm, new_b)))
         self.assertNotIn("f1", new_b)
 
+    def test_vectors_hit_header_preserves_legacy_ref_normalization(self):
+        import json
+        from dataclasses import replace
+        from . import contract as c
+
+        enc_json = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+
+        def legacy_hit_encode(batch, basis):
+            """Pôvodná hit-delta cesta: replace() znovu spustí Fixture.__post_init__."""
+            yield (enc_json(c._batch_out(batch)) + "\n").encode()
+            for fixture in batch.fixtures:
+                head = c._fixture_out(replace(fixture, markets=()), compact=True)
+                rows = []
+                index = {}
+                for i, market in enumerate(fixture.markets):
+                    key = vectors._market_key(market)
+                    pos = basis[fixture.id].get(key)
+                    if pos is not None:
+                        rows.append([pos, market.observed_at, market.confirmed_at, market.transport])
+                    else:
+                        rows.append(vectors._reorder_market_row(c._market_out(market, True)))
+                    index[key] = i
+                head["markets"] = rows
+                basis[fixture.id] = index
+                yield (enc_json(head) + "\n").encode()
+
+        def make_fixture():
+            market = c.Market(
+                "m1", "1X2",
+                (c.Selection("h", "Home", 2.0, c.OPEN, "home"),
+                 c.Selection("a", "Away", 2.0, c.OPEN, "away")),
+                semantics=c.Semantics(c.WINNER, 2), observed_at=BASE_NOW,
+                confirmed_at=BASE_NOW, max_age=60.0,
+            )
+            return c.Fixture("f1", "H - A", "soccer", BASE_NOW, 60.0, (market,), refs={"initial": "yes"})
+
+        def make_batch(seq, kind, fixture):
+            return c.Batch("BookA", "prematch", "ep", seq, kind, BASE_NOW + seq,
+                           c.Health(True, "ok", (), 60.0),
+                           after=seq - 1 if kind == c.DELTA else None, fixtures=(fixture,))
+
+        fixture = make_fixture()
+        self.assertNotIn("markets", c._fixture_out(fixture, compact=True, markets=False))
+        cases = {
+            "valid str": {"new": "2"},
+            "int value": {"new": 2},
+            "invalid entries": {"": "x", "blank": " ", "bool": True, "float": 1.5, "none": None},
+            "non-str keys": {5: "x", True: "y"},
+        }
+        for name, changes in cases.items():
+            with self.subTest(name):
+                fixture = make_fixture()
+                basis = {}
+                list(vectors.encode(make_batch(1, c.SNAPSHOT, fixture), basis))
+                fixture.refs.update(changes)       # in-place zmena po konštrukcii aj prvej snímke
+                delta = make_batch(2, c.DELTA, fixture)
+                expected = b"".join(legacy_hit_encode(delta, dict(basis)))
+                actual = b"".join(vectors.encode(delta, dict(basis)))
+                self.assertEqual(actual, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
