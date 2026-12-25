@@ -54,12 +54,13 @@ class AnalyticsTests(unittest.TestCase):
     def test_counts_only_ended_episodes_without_a_submission(self):
         with closing(sqlite3.connect(self.path)) as db:
             db.executescript("""
-                CREATE TABLE pilot_attempts(status,finished_at);
+                CREATE TABLE pilot_attempts(status,finished_at,attempt_id);
                 CREATE TABLE pilot_decisions(episode_id,attempt_id,last_at,status,reason);
                 CREATE TABLE pilot_submit_intents(attempt_id);
-                INSERT INTO pilot_attempts VALUES ('HEDGED', 120000), ('DRY_RUN_COMPLETE', 120000),
-                    ('FAILED', 119000), ('HEDGED', 1);
+                INSERT INTO pilot_attempts VALUES ('HEDGED', 120000, 'h'), ('DRY_RUN_COMPLETE', 120000, 'd'),
+                    ('FAILED', 119000, 'f'), ('HEDGED', 1, 'o');
                 INSERT INTO pilot_decisions VALUES ('old','a',1,'ATTEMPT',''),
+                    ('tested','d',119999,'ATTEMPT',''), ('tested','',120001,'ENDED',''),
                     ('old','',120000,'ENDED',''), ('new','',120000,'ENDED',''),
                     ('new','',120001,'ENDED',''), ('other','',120002,'SKIP','PRIVATE_DETAIL');
                 INSERT INTO pilot_submit_intents VALUES ('a');

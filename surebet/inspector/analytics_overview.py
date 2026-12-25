@@ -115,8 +115,8 @@ def _skip_label(reason):
 def automation(path, window, now):
     """Count successful attempts, deduplicated skip decisions and ended episodes.
 
-    An ENDED receipt also follows successful submissions. Exclude any episode
-    linked to a submit intent, even if the attempt started before the window.
+    An ENDED receipt also follows successful submissions and dry runs, which record
+    no submit intent. Exclude both, even if the attempt started before the window.
     """
     bounds = (now - WINDOWS[window], now)
     try:
@@ -124,12 +124,13 @@ def automation(path, window, now):
             completed, = db.execute("""SELECT count(*) FROM pilot_attempts
                 WHERE status IN ('HEDGED','DRY_RUN_COMPLETE') AND finished_at BETWEEN ? AND ?""",
                 bounds).fetchone()
-            ended, = db.execute("""WITH submitted AS (
-                SELECT DISTINCT d.episode_id FROM pilot_submit_intents i
-                JOIN pilot_decisions d ON d.attempt_id=i.attempt_id)
+            ended, = db.execute("""WITH reached AS (
+                SELECT attempt_id FROM pilot_submit_intents
+                UNION SELECT attempt_id FROM pilot_attempts WHERE status IN ('HEDGED','DRY_RUN_COMPLETE'))
                 SELECT count(DISTINCT episode_id) FROM pilot_decisions
                 WHERE status='ENDED' AND last_at BETWEEN ? AND ?
-                AND episode_id NOT IN (SELECT episode_id FROM submitted)""", bounds).fetchone()
+                AND episode_id NOT IN (SELECT d.episode_id FROM pilot_decisions d
+                                       JOIN reached r ON r.attempt_id=d.attempt_id)""", bounds).fetchone()
             reasons = Counter()
             for reason, count in db.execute("""SELECT reason, count(*) FROM pilot_decisions
                     WHERE status='SKIP' AND last_at BETWEEN ? AND ? GROUP BY reason ORDER BY reason""", bounds):
