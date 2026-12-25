@@ -12,7 +12,7 @@ adapter emits contract batches (`surebet-odds/1`). The shared ingestion layer (`
 continuity, staleness, export to the arbitrage engine and coverage reporting. The adapter's job is
 **collect everything, describe meaning only where proven, and make every loss visible**.
 
-Invoke: `/skill:bookmaker-integration <bookmaker name> <site URL> [paths to captures or notes]`.
+Invoke: `@bookmaker-integration <bookmaker name> <site URL> [paths to captures or notes]`.
 
 ## Iron rules
 
@@ -71,7 +71,7 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
    feed packages, fixtures) — recipe in `references/discovery.md` step 0.
 3. **Discover.** Follow `references/discovery.md`: enumeration from the catalogue root down to all
    markets of one event, identity, market structure, update transport, limits. For captures run
-   `python .omp/skills/bookmaker-integration/scripts/capture_summary.py <files…>`. Record findings as
+   `python .opencode/skills/bookmaker-integration/scripts/capture_summary.py <files…>`. Record findings as
    fact (with source) or hypothesis while you go.
 4. **Decide the strategy** using the native-first decision gate in `references/architecture.md`:
    documented native alternatives, snapshot/update sources, recovery, refresh tiers and deployment
@@ -80,8 +80,8 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
    site-specific state machines in the package.
    For polling, use the existing independent rate controller. Record the authorized hard ceiling and
    its evidence before enabling any increase; browser defaults and successful responses are not
-   authorization. See [rate policy](../../../docs/adaptive-bookmaker-rates.md).
-5. **Scaffold.** `python .omp/skills/bookmaker-integration/scripts/scaffold.py <key> --bookmaker <Id>
+   authorization. See [rate policy](../../../surebet/bookmakers/AGENTS.md#3-request-budgets-and-adaptiverate).
+5. **Scaffold.** `python .opencode/skills/bookmaker-integration/scripts/scaffold.py <key> --bookmaker <Id>
    --family <Family> --site <url>`. Put new sanitized captures into `fixtures/` (`capture_summary.py
    --strict` must pass) and describe each in `fixtures/README.md`. If sanitized captures already live in
    the repository (e.g. a feed package's `fixtures/`), point `tests.FIX` at them instead of copying.
@@ -101,7 +101,7 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
    out-of-order, dropped, reconnect), a valid arbitrage and this bookmaker's false-positive look-alikes
    through the real engine, and equivalence with a legacy source when one exists. Then prove **Odds
    Inspector compatibility** (mandatory, `references/inspector.md`):
-   `python .omp/skills/bookmaker-integration/scripts/check_inspector.py <key> [--inspector <worktree>]`.
+   `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py <key> [--inspector <worktree>]`.
    For polling, also exercise independent pacing, demand-driven increase, no increase without demand,
    backoff across restart, and terminal access restrictions with a local clock/mock.
 9. **Measure.** `python -m surebet.ingestion evidence <key>`; read the unclassified and rejection lists —
@@ -115,7 +115,7 @@ Work through the steps in order; keep a todo per step. Do not ask the user what 
     `Inspector E2E: NOT PERFORMED` with the reason. Add the adapter to the lists in `AGENTS.md`/`README.md`
     if they enumerate adapters.
 11. **Gate.** Run `python -m surebet.tests` first (fast feedback), then
-    `python .omp/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]`
+    `python .opencode/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]`
     (it re-runs `evidence`, so refresh `COVERAGE.md` after every mapping change, and runs
     `check_inspector.py`), then the suite on the second Python version (3.11 and 3.14) and the isolated demo
     from `README.md`. Exit 2 (`MIGRATION PENDING`) exists only for adapters integrated before the inspector

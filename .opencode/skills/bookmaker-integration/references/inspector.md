@@ -9,7 +9,7 @@ Compatibility is therefore proven on the contract, not by editing the dashboard.
 
 ## How it is verified
 
-`python .omp/skills/bookmaker-integration/scripts/check_inspector.py <key> [--inspector <worktree>]`
+`python .opencode/skills/bookmaker-integration/scripts/check_inspector.py <key> [--inspector <worktree>]`
 (offline, deterministic, uses `tests.recorded()`; `check_integration.py` runs it too):
 
 - **Contract part (always).** Recorded fixtures go collector `OddsStore` → `wire.respond` JSON → reader
@@ -68,7 +68,7 @@ every check — including `check_inspector.py` itself — passed; only the recor
 A failing `check_inspector.py`, or any other problem, is exit 1 for them as for everyone.
 
 1. On the adapter's own branch/worktree run
-   `python .omp/skills/bookmaker-integration/scripts/check_inspector.py <key> --inspector <feat/odds-inspector-history worktree>`.
+   `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py <key> --inspector <feat/odds-inspector-history worktree>`.
 2. Copy the section from `templates/VERIFICATION.md` to the same place in the adapter's VERIFICATION.md (after
    „Pokrytie“) and answer the checklist above with that run's output; add the command to „Spustené overenia“.
 3. Re-run `check_integration.py <key> --inspector …` → exit 0. Then delete the key from

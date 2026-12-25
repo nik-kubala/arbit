@@ -23,8 +23,8 @@ Dátum: {{DÁTUM}} · Adaptér: `surebet/bookmakers/{{KEY}}/` · Kontrakt: `sure
 | `python -m surebet.tests` | 3.11 | |
 | `python -m surebet.tests` | 3.14 | |
 | `python -m surebet.ingestion evidence {{KEY}}` | | |
-| `python .omp/skills/bookmaker-integration/scripts/check_integration.py {{KEY}}` | | |
-| `python .omp/skills/bookmaker-integration/scripts/check_inspector.py {{KEY}} [--inspector <worktree>]` | | |
+| `python .opencode/skills/bookmaker-integration/scripts/check_integration.py {{KEY}}` | | |
+| `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py {{KEY}} [--inspector <worktree>]` | | |
 | izolované demo (`README.md`) | | |
 
 ## Pokrytie

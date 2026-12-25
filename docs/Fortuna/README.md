@@ -132,7 +132,7 @@ Základ: nemenný Wave 0 commit `5b377907e7624d69e6031f7f9f26220c5308bc7f` (`fea
 
 ### Handoff a požiadavky na zmeny pre Shared Core / Matching
 
-Centrálne súbory (`ARCHITECTURE.md`, `SHARED_CONTRACTS.md`, `IMPLEMENTATION_PLAN.md`, `requirements.txt`) neboli v tejto vetve upravované. Pre integračného vlastníka (Shared Core / Matching):
+Centrálne súbory (`ARCHITECTURE.md`, `SHARED_CONTRACTS.md`, `requirements.txt`) neboli v tejto vetve upravované. Pre integračného vlastníka (Shared Core / Matching):
 
 1. **CR-SC-1 (Proxy transport C8):** `surebet/ingestion/proxy.py` zatiaľ vo Wave 0 (`5b37790`) neexistuje; `FortunaAdapter.build()` preto pri `proxy.mode != "direct"` zlyhá fail-closed (`RuntimeError`). Po doplnení `proxy.py` do `PoliteHTTP` sa kontrola nahradí odovzdaním transportu.
 2. **CR-SC-2 (`PoliteHTTP` → `AdaptiveRate` metadáta C6):** `PoliteHTTP.__init__` zatiaľ nepreposiela `authorization_kind`, `operator_desired_max_rps`, `technical_max_rps` do `AdaptiveRate`. Adaptér metadáta uchováva v `effective_config` a `status()`; po doplnení parametrov v `PoliteHTTP` ich stačí odovzdať v `adapter.build()`.

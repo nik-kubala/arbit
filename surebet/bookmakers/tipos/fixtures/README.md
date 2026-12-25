@@ -1,5 +1,5 @@
 Zaznamenané odpovede stávkovky pre offline testy. Pred pridaním súboru spusti
-`python .omp/skills/bookmaker-integration/scripts/capture_summary.py <súbor> --strict` – záznam nesmie
+`python .opencode/skills/bookmaker-integration/scripts/capture_summary.py <súbor> --strict` – záznam nesmie
 obsahovať cookies, tokeny, session ani osobné údaje. Ku každému súboru sem napíš, kedy a ako vznikol.
 
 Súbory okrem `hub_stream.json.gz` vznikli 17. 11. 2026 o 14:06 SEČ priamo z `https://tipkurz.etipos.sk/WebServices` cez

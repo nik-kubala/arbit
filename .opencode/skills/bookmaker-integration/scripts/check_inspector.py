@@ -2,7 +2,7 @@
 """Odds Inspector compatibility check for a bookmaker integration (offline, deterministic, no bookmaker traffic).
 
 Run from the repository root with the project interpreter:
-    python .omp/skills/bookmaker-integration/scripts/check_inspector.py <key> [--inspector <worktree>]
+    python .opencode/skills/bookmaker-integration/scripts/check_inspector.py <key> [--inspector <worktree>]
 
 Part 1 – contract (always): the fixtures of `tests.recorded()` travel exactly the way the inspector reads them
 (collector OddsStore -> `/odds/v1` JSON via wire.respond -> reader OddsStore) and must arrive lossless (ids,

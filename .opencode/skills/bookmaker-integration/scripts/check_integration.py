@@ -3,7 +3,7 @@
 Odds Inspector compatibility (via check_inspector.py).
 
 Run from the repository root with the project interpreter:
-    python .omp/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]
+    python .opencode/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]
 
 Exit 0 = every check passed. Exit 1 = list of failures. Exit 2 = everything passed, including the Odds Inspector
 compatibility check itself, but an adapter integrated before that gate still lacks its VERIFICATION.md section

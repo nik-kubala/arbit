@@ -84,7 +84,7 @@ and failure behavior. Research/browser consent and production architecture appro
 ```
 venv/bin/python -m surebet.bookmakers.<key>.tests
 venv/bin/python -m surebet.ingestion evidence <key>
-venv/bin/python .omp/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]   # runs check_inspector.py
+venv/bin/python .opencode/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]   # runs check_inspector.py
 venv/bin/python -m surebet.tests            # Python 3.11
 venv314/bin/python -m surebet.tests         # Python 3.14 (use whatever 3.14 venv exists)
 ```

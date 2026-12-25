@@ -34,7 +34,7 @@ Dotknuté boli výlučne súbory pridelené workstreamu Matching & Arbitrage:
 | `surebet/inspector/tests_compare.py` | upravený | aktualizácia očakávania `ack["params"]` o default `anchor_bridge: False` |
 | `surebet/wave1_matching_tests.py` | nový | komplexná offline regresná sada pokrývajúca P1–P7, C2, C3, C4, C9, C10, bezpečnosť XLSX, HTTP trasy Inspectora a C13 deep-linky |
 
-Žiadne súbory Shared Core (`surebet/ingestion/*`, `surebet/inspector/server.py`, `surebet/bookmaker_config.py`, `surebet/cdp_gateway/*`), žiadne bookmaker adaptéry (`surebet/bookmakers/*`, `surebet/fortuna/*`) ani centrálne dokumenty (`ARCHITECTURE.md`, `SHARED_CONTRACTS.md`, `IMPLEMENTATION_PLAN.md`) neboli upravené.
+Žiadne súbory Shared Core (`surebet/ingestion/*`, `surebet/inspector/server.py`, `surebet/bookmaker_config.py`, `surebet/cdp_gateway/*`), žiadne bookmaker adaptéry (`surebet/bookmakers/*`, `surebet/fortuna/*`) ani centrálne dokumenty (`ARCHITECTURE.md`, `SHARED_CONTRACTS.md`) neboli upravené.
 
 ---
 

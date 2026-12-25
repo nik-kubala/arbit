@@ -9,7 +9,7 @@ Goal: a written, evidence-backed answer to "how do I enumerate every sport → c
 - Obtain explicit consent before making requests against a real bookmaker, including via Chrome Relay.
   Stay inside the agreed scope and rate. Do not probe blocking thresholds or retry access denials.
 - Never commit cookies, tokens, session ids, account data, or raw HAR files. Run
-  `python .omp/skills/bookmaker-integration/scripts/capture_summary.py <file> --strict` before a capture
+  `python .opencode/skills/bookmaker-integration/scripts/capture_summary.py <file> --strict` before a capture
   becomes a fixture, and extract only response bodies.
 - Never state that you inspected the site when you only read a capture or code. Say which one.
 
@@ -69,7 +69,7 @@ restricted to a handful of sports and markets — never copy its sport or market
 
 ## Mode B — user-assisted (captures or notes provided)
 
-1. `python .omp/skills/bookmaker-integration/scripts/capture_summary.py <files…>` — endpoint inventory,
+1. `python .opencode/skills/bookmaker-integration/scripts/capture_summary.py <files…>` — endpoint inventory,
    WebSocket protocol classification, pagination hints, credential check.
 2. Read the actual bodies of each endpoint family once. The summary classifies; it does not understand.
 3. List what the capture cannot show and ask the user for exactly that (one batch, concrete):

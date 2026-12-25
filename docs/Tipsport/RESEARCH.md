@@ -99,7 +99,7 @@ Offline `VERIFICATION.md` balíka: **112 zápasov, 166 trhov, 95 nezaradených**
 
 ## 8. Čo preberáme zo Shared Core a čo musí dodať Tipsport
 
-[ARCHITECTURE.md §4.3](../ARCHITECTURE.md), [SHARED_CONTRACTS.md C1–C13](../SHARED_CONTRACTS.md), [IMPLEMENTATION_PLAN.md §9](../IMPLEMENTATION_PLAN.md). Existencia zdieľanej funkcie neznamená, že je dnes zapojená pre Tipsport.
+[ARCHITECTURE.md §4.3](../ARCHITECTURE.md), [SHARED_CONTRACTS.md C1–C13](../SHARED_CONTRACTS.md). Existencia zdieľanej funkcie neznamená, že je dnes zapojená pre Tipsport.
 
 | Existujúce – nekopírovať | Úloha Tipsport adaptéra |
 |---|---|

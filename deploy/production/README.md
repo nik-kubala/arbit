@@ -66,7 +66,7 @@ Ide o kód, nie o obraz servera. Zber a čítače používajú Python 3.13.5, re
 | Oblasť | Zdroj pravdy | Pravidlo |
 |---|---|---|
 | Bežiaci kód služieb | proxmox2: efektívny `PYTHONPATH`/`ExecStart` a `/proc/PID/root` | Porovnaj súbory podľa služby, nie podľa najnovšej vetvy. |
-| AGENTS.md, `.omp/`, `docs/`, ostatné `*.md` | MacBook | Na server nepatria. `.gitattributes` ich vylučuje z `git archive` (`export-ignore`). |
+| AGENTS.md, `.opencode/`, `docs/`, ostatné `*.md` | MacBook | Na server nepatria. `.gitattributes` ich vylučuje z `git archive` (`export-ignore`). |
 | Tajomstvá (`/etc/surebet-server/*.env`, proxy, cookies) | iba server | Do repa iba `*.env.example` s `<redacted>`. |
 | Runtime dáta (`/var/lib/surebet-server`) | iba server | DB, história, generácie, AdaptiveRate, Review Queue sa nesťahujú. |
 | `graphify-out/`, `__pycache__`, JSON/JSONL stav, snímok systemd | generované | Reprodukovať (`graphify`, `pull.sh`), nesynchronizovať. |
@@ -74,7 +74,7 @@ Ide o kód, nie o obraz servera. Zber a čítače používajú Python 3.13.5, re
 ## Nasadenie zmeny
 
 1. Commit na Macu, testy `uv run --no-project --python 3.11|3.14 --with-requirements requirements.txt python -m surebet.tests` v dočasnom adresári (testy zapisujú stav do cwd).
-2. `git archive` commitu → `/opt/surebet-server/releases/<rev>[-účel]` (bez `*.md`, `docs/`, `.omp/`).
+2. `git archive` commitu → `/opt/surebet-server/releases/<rev>[-účel]` (bez `*.md`, `docs/`, `.opencode/`).
 3. Pin jednou drop-in konfiguráciou (`PYTHONPATH`, prípadne `ExecStart`), záloha + `rollback.sh` v `/opt/surebet-server/backups/<účel>-<čas>/`.
 4. Reštart iba dotknutej jednotky. Po reštarte Inspectora obnov hľadanie arbitráží: loopback `POST /api/arb/start` s pôvodným vkladom (aktuálne 100).
 5. `./pull.sh` a aktualizuj `manifest.json`.

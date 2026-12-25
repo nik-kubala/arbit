@@ -2,7 +2,7 @@
 """Create surebet/bookmakers/<key>/ from the skill templates.
 
 Run from the repository root:
-    python .omp/skills/bookmaker-integration/scripts/scaffold.py nike --bookmaker NikeSK --family Nike \
+    python .opencode/skills/bookmaker-integration/scripts/scaffold.py nike --bookmaker NikeSK --family Nike \
         --site https://www.nike.sk
 
 Creates __init__.py, mapping.py, adapter.py, tests.py, INTEGRATION.md, COVERAGE.md, VERIFICATION.md and
@@ -50,7 +50,7 @@ def main() -> int:
     (target / "fixtures").mkdir()
     (target / "fixtures" / "README.md").write_text(
         "Zaznamenané odpovede stávkovky pre offline testy. Pred pridaním súboru spusti\n"
-        "`python .omp/skills/bookmaker-integration/scripts/capture_summary.py <súbor> --strict` – záznam nesmie\n"
+        "`python .opencode/skills/bookmaker-integration/scripts/capture_summary.py <súbor> --strict` – záznam nesmie\n"
         "obsahovať cookies, tokeny, session ani osobné údaje. Ku každému súboru sem napíš, kedy a ako vznikol.\n",
         encoding="utf-8")
     made = []
@@ -67,8 +67,8 @@ def main() -> int:
     print(f"\nnext: implement mapping.py -> adapter.py -> tests.py, then\n"
           f"  python -m surebet.bookmakers.{a.key}.tests\n"
           f"  python -m surebet.ingestion evidence {a.key}\n"
-          f"  python .omp/skills/bookmaker-integration/scripts/check_inspector.py {a.key} [--inspector <worktree>]\n"
-          f"  python .omp/skills/bookmaker-integration/scripts/check_integration.py {a.key} [--inspector <worktree>]")
+          f"  python .opencode/skills/bookmaker-integration/scripts/check_inspector.py {a.key} [--inspector <worktree>]\n"
+          f"  python .opencode/skills/bookmaker-integration/scripts/check_integration.py {a.key} [--inspector <worktree>]")
     return 0
 
 

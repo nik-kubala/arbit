@@ -4,7 +4,7 @@
   "branch": "release/proxmox2-r7-20261214",
   "ownership": {
     "production_runtime_code": "/proc/PID/root, PYTHONPATH a spúšťač bežiacich procesov. Kód komponentu má prednosť pred neaktívnymi kópiami iných balíkov.",
-    "instructions_and_docs": "MacBook (AGENTS.md, .omp/skills, docs/, README.md, PRODUCTION_PINS.md, ďalšie *.md). Na server sa nedostanú: .gitattributes export-ignore *.md, docs/, .omp/, graphify-out/.",
+    "instructions_and_docs": "MacBook (AGENTS.md, .opencode/skills, docs/, README.md, ďalšie *.md). Na server sa nedostanú: .gitattributes export-ignore *.md, docs/, .opencode/, graphify-out/.",
     "secrets": "Iba server (/etc/surebet-server/*.env, collection-operators.json už nepotrebný, proxy, cookies). Do repa iba *.env.example s <redacted>.",
     "generated": "graphify-out/, __pycache__, runtime JSON/JSONL stav, systemd snímok (deploy/production/pull.sh) – reprodukovať, nesynchronizovať.",
     "runtime_data": "Iba server: /var/lib/surebet-server (DB, história, generácie, AdaptiveRate, Review Queue). Nikdy na Mac."

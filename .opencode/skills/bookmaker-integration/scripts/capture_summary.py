@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Inventory of a network capture: endpoints, WebSocket protocols, pagination hints, secrets.
 
-    python .omp/skills/bookmaker-integration/scripts/capture_summary.py capture.har [more files…] [--strict]
+    python .opencode/skills/bookmaker-integration/scripts/capture_summary.py capture.har [more files…] [--strict]
 
 Accepts Chrome/Firefox HAR (.har), JSON (.json) and JSON Lines (.jsonl, one frame/message per line).
 Prints names and counts only – never header, cookie or token VALUES. `--strict` exits 1 when anything that
