@@ -873,7 +873,7 @@ function dailyHtml() {
     ${unknown}
     ${rows ? `<div class="tbl-wrap"><table class="tbl"><tr><th>Mena</th><th class="num">P/L</th><th class="num">ROI</th><th class="num">Obrat hrubý</th><th class="num">Obrat čistý</th><th class="num">Priem. vklad</th><th class="num">Prijaté</th><th class="num">Zamietnuté</th><th class="num">Storná</th><th class="num">Neznáme</th><th class="num">Otvorené</th><th class="num">Otvorená expozícia</th></tr>${rows}</table></div>` : ""}
     <p class="hint">Limity meníš v Classicu (Arbitráž → vklad / serverové nastavenia), nie tu. Položky v tabuľke sú za zvolený deň; otvorená expozícia je aktuálny stav.</p>
-    <div class="row"><a class="btn sm" href="/#/arb">Nastavenia limitu v Classicu…</a> <button type="button" class="btn sm" data-action="refresh-overview">Načítať znova</button></div>
+    <div class="row"><a class="btn sm" href="/classic#/arb">Nastavenia limitu v Classicu…</a> <button type="button" class="btn sm" data-action="refresh-overview">Načítať znova</button></div>
   </section>`;
 }
 async function renderView(force = false) {

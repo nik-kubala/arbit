@@ -388,7 +388,7 @@ export async function mount(root, ctx) {
         h("div", { class: "bar bt-personal" },
           h("div", { class: "segments" },
             [["tracker", "Stávky"], ["statistiky", "Štatistiky"], ["zostatky", "Zostatky"]].map(([key, title]) =>
-              h("a", { href: `static/preview.html#${key}`, "aria-current": ctx.personal === key ? "page" : null }, title))),
+              h("a", { href: `${(typeof location !== "undefined" && location?.pathname) || "static/preview.html"}#${key}`, "aria-current": ctx.personal === key ? "page" : null }, title))),
           h("span", { class: "muted" }, "Lokálna evidencia · bez podávania stávok")),
         h("div", { class: "bt-grid" }, cards,
           ctx.personal === "zostatky" ? balancesCard : ctx.personal === "statistiky"

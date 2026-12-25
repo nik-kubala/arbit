@@ -1175,13 +1175,15 @@ export function createBetTrackerV2Controller({
     }
   }
 
+  const btPageHref = (key) => `${(typeof window !== "undefined" && window.location?.pathname) || "static/preview.html"}#${key}`;
+
   function switchView(nextView) {
     const target = normalizeView(nextView);
     currentView = target;
     viewError = null;
     viewRequestSeq += 1;
-    if (typeof window !== "undefined" && window.location?.pathname?.endsWith("preview.html")) {
-      try { window.history?.replaceState?.(null, "", `static/preview.html#${target}`); } catch { /* ignore */ }
+    if (typeof window !== "undefined" && window.location?.pathname) {
+      try { window.history?.replaceState?.(null, "", btPageHref(target)); } catch { /* ignore */ }
     }
     if (authKey && !unlockBusy) {
       armIdle();
@@ -1319,7 +1321,7 @@ export function createBetTrackerV2Controller({
       h("div", { class: "bar p-bt-nav-row" },
         h("div", { class: "segments p-bt-segments", role: "tablist", "aria-label": "Sekcie BetTrackera" },
           ...SUB_VIEWS.map(([key, label]) => h("a", {
-            href: `static/preview.html#${key}`,
+            href: btPageHref(key),
             role: "tab",
             "aria-current": currentView === key ? "page" : null,
             "aria-selected": String(currentView === key),

@@ -118,7 +118,7 @@ class DailyUiTest(unittest.TestCase):
             expect(page.locator(".daily-card")).to_contain_text("2×")
             expect(page.locator(".daily-card")).to_contain_text("25,00")  # active_exposure = open+held, not open_stake 10,00
             # Classic link to policy settings
-            link = page.locator('.daily-card a[href="/#/arb"]')
+            link = page.locator('.daily-card a[href="/classic#/arb"]')
             expect(link).to_have_count(1)
             expect(link).to_contain_text("Nastavenia limitu v Classicu")
             self.assertTrue(any("/daily" in u for _, u in calls))
