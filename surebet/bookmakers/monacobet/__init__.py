@@ -2,7 +2,13 @@
 
 Tento modul musí ostať ľahký (žiadne sieťové ani ťažké importy): registry ho načíta pri štarte scannera.
 """
-from ...ingestion.adapter import BookmakerInfo
+from ...ingestion.registry import BookmakerInfo, SessionInfo
 
-INFO = BookmakerInfo(key="monacobet", bookmaker="MonacoBetSK", family="PERIX", site="https://kurzy.monacobet.sk/kurzy",
-                     prematch=True, live=False, replaces=())
+INFO = BookmakerInfo(
+    key="monacobet", bookmaker="MonacoBetSK", family="PERIX", site="https://kurzy.monacobet.sk/kurzy",
+    prematch=True, live=False, replaces=(),
+    session=SessionInfo(
+        top_origin_hosts=("kurzy.monacobet.sk",),
+        order=7, sk=True, adapter_approved=True, warm_order=5,
+    ),
+)

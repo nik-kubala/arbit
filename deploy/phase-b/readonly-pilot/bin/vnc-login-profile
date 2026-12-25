@@ -136,44 +136,21 @@ FORBIDDEN_PRIVATE_NETWORKS = (
     ipaddress.ip_network("fc00::/7"),
 )
 
-CANONICAL_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "Synottip",
-    "TipsportSK",
-    "Stake",
-    "MonacoBetSK",
+
+def _ensure_repo_on_syspath():
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "tools" / "prefill_proxy.py").is_file():
+            if str(parent) not in sys.path:
+                sys.path.insert(0, str(parent))
+            break
+
+_ensure_repo_on_syspath()
+from surebet.bookmaker_registry import (  # noqa: E402
+    CHROME_ALIASES as BOOKMAKER_ALIASES,
+    DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
+    SESSION_BOOKS as CANONICAL_BOOKMAKERS,
+    LOGIN_URLS as DEFAULT_BOOKMAKER_URLS,
 )
-DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
-
-BOOKMAKER_ALIASES: dict[str, str] = {
-    "fortuna": "FortunaSK",
-    "fortunask": "FortunaSK",
-    "nike": "NikeSK",
-    "nikesk": "NikeSK",
-    "tipos": "Tipos",
-    "tipossk": "Tipos",
-    "etipos": "Tipos",
-    "synottip": "Synottip",
-    "synottipsk": "Synottip",
-    "tipsport": "TipsportSK",
-    "tipsportsk": "TipsportSK",
-    "stake": "Stake",
-    "stakecom": "Stake",
-    "monacobet": "MonacoBetSK",
-    "monacobetsk": "MonacoBetSK",
-}
-
-DEFAULT_BOOKMAKER_URLS: dict[str, str] = {
-    "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
-    "NikeSK": "https://www.nike.sk/",
-    "Tipos": "https://tipkurz.etipos.sk/",
-    "Synottip": "https://sport.synottip.sk/",
-    "TipsportSK": "https://www.tipsport.sk/",
-    "Stake": "https://stake.com/",
-    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
-}
 
 SUBCOMMANDS = frozenset(
     {"start", "stop", "status", "init-passwd", "logout-profile", "check-session", "_run-session"}
@@ -1573,14 +1550,6 @@ def _terminate_chromium_gracefully(
         proc.wait(timeout=5.0)
     except subprocess.TimeoutExpired:
         pass
-
-
-def _ensure_repo_on_syspath():
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "tools" / "prefill_proxy.py").is_file():
-            if str(parent) not in sys.path:
-                sys.path.insert(0, str(parent))
-            break
 
 
 def _load_prefill_relay():

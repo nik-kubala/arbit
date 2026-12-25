@@ -22,22 +22,16 @@ from pathlib import Path
 from urllib.parse import quote
 
 from ...arbitrage import allocation_presentation
-from ...bookmaker_registry import BOOK_KEYS as REGISTRY_KEYS
+from ...bookmaker_registry import BOOK_KEYS as REGISTRY_KEYS, DISPLAY_NAMES, LEDGER_V1, LEGACY_ALIASES
 from ...models import CONFIRMED
 
 # V1 import requires exactly its original six balances, including Stake.
-BOOK_KEYS = ("fortuna", "nike", "tipos", "synottip", "stake", "tipsport")
+BOOK_KEYS = tuple(i.key for i in LEDGER_V1)
 # Keep the persisted V2 ordering append-only for CHECK migrations.
 V2_BOOK_KEYS = tuple(dict.fromkeys((*BOOK_KEYS, *REGISTRY_KEYS.values())))
 
-_BOOK_ALIASES = {
-    "fortuna": "fortuna", "fortunask": "fortuna",
-    "nike": "nike", "nikesk": "nike",
-    "tipos": "tipos", "etipos": "tipos",
-    "synottip": "synottip",
-    "stake": "stake",
-    "tipsport": "tipsport", "tipsportsk": "tipsport", "tipsportcz": "tipsport",
-}
+_BOOK_ALIASES = {alias: REGISTRY_KEYS[book] for alias, book in LEGACY_ALIASES.items()
+                 if REGISTRY_KEYS[book] in BOOK_KEYS}
 _MAX_EUR = 1_000_000_000
 _RESULTS = ("won", "lost", "void")
 
@@ -717,8 +711,8 @@ class BetStore:
 
 
 # ---------------------------------------------------------------------- demo dáta
-_BOOK_NAMES = {"fortuna": "FortunaSK", "nike": "NikéSK", "tipos": "Tipos",
-               "synottip": "SYNOTtip", "stake": "Stake", "tipsport": "TipsportSK"}
+_BOOK_NAMES = {i.key: i.session.short_name + "SK" if i.session.short_name else DISPLAY_NAMES[i.bookmaker]
+               for i in LEDGER_V1}
 _DEMO_PAIRS = [("fortuna", "tipsport"), ("nike", "fortuna"), ("tipos", "stake"),
                ("synottip", "nike"), ("stake", "tipsport"), ("fortuna", "nike"),
                ("tipsport", "tipos"), ("stake", "synottip")]

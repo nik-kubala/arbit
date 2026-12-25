@@ -15,18 +15,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable
 
 from .contract import DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Selection, _Stamp, selection_stamp
-
-
-@dataclass(frozen=True, slots=True)
-class BookmakerInfo:
-    key: str                        # názov balíka v surebet/bookmakers a hodnota v BOOKMAKERS
-    bookmaker: str                  # identita v scanneri (Quote.bookmaker), napr. FortunaSK
-    family: str                     # rovnaká rodina = tá istá stávkovka, arbitráž ich nikdy nedá proti sebe
-    site: str
-    prematch: bool = True
-    live: bool = True
-    replaces: tuple[str, ...] = ()  # staršie zdroje tej istej identity, ktoré adaptér nahrádza
-                                    # ("provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk")
+from .registry import BookmakerInfo
 
 
 class Adapter:

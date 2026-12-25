@@ -711,7 +711,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--bookmaker",
         required=True,
-        help="Target bookmaker name or alias (FortunaSK, NikeSK, Tipos, Synottip, TipsportSK, Stake, MonacoBetSK).",
+        help=f"Target bookmaker name or alias ({', '.join(bookmaker_registry.SESSION_BOOKS)}).",
     )
     parser.add_argument(
         "--url",

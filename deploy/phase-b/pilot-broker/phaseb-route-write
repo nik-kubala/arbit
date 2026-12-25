@@ -57,22 +57,19 @@ def _check_keys(config, changes):
         raise ValueError
     sys.path.insert(0, str(root))
     try:
-        from surebet.bookmaker_registry import BOOK_KEYS, SESSION_BOOKS, SK_BOOKS
+        from surebet.bookmaker_registry import CHROME_ALIASES, SESSION_BOOKS
     finally:
         sys.path.pop(0)
     if (changes.keys() - config.keys()).difference(SESSION_BOOKS):
         raise ValueError
     # Match the session readers' legacy names without importing browser code
     # into the privileged process. Only an exact existing alias may be edited.
-    aliases = {key: book for book, key in BOOK_KEYS.items()}
-    aliases.update({BOOK_KEYS[book] + 'sk': book for book in SK_BOOKS})
-    aliases.update(etipos=aliases['tipos'], stakecom=aliases['stake'])
     seen = set()
     for key in config.keys() | changes.keys():
         if not isinstance(key, str) or not re.fullmatch(r'[A-Za-zÀ-ž _-]+', key.strip()):
             raise ValueError
         folded = unicodedata.normalize('NFKD', key).lower()
-        book = aliases.get(''.join(c for c in folded if 'a' <= c <= 'z'))
+        book = CHROME_ALIASES.get(''.join(c for c in folded if 'a' <= c <= 'z'))
         if book is None or book in seen:
             raise ValueError
         seen.add(book)

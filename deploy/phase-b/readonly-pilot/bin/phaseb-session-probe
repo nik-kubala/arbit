@@ -109,44 +109,23 @@ FORBIDDEN_PRIVATE_NETWORKS = (
     ipaddress.ip_network("fc00::/7"),
 )
 
-CANONICAL_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "Synottip",
-    "TipsportSK",
-    "Stake",
-    "MonacoBetSK",
+
+def _ensure_repo_on_syspath() -> None:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "surebet").is_dir() and (parent / "tools").is_dir():
+            if str(parent) not in sys.path:
+                sys.path.insert(0, str(parent))
+            break
+
+_ensure_repo_on_syspath()
+from surebet.bookmaker_registry import (  # noqa: E402
+    CHROME_ALIASES as BOOKMAKER_ALIASES,
+    DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
+    HEADED_LINUX,
+    TOP_ORIGIN_HOSTS as BOOKMAKER_TOP_ORIGIN_HOSTS,
+    SESSION_BOOKS as CANONICAL_BOOKMAKERS,
+    PROBE_URLS as DEFAULT_SESSION_URLS,
 )
-DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
-
-BOOKMAKER_ALIASES: dict[str, str] = {
-    "fortuna": "FortunaSK",
-    "fortunask": "FortunaSK",
-    "nike": "NikeSK",
-    "nikesk": "NikeSK",
-    "tipos": "Tipos",
-    "tipossk": "Tipos",
-    "etipos": "Tipos",
-    "synottip": "Synottip",
-    "synottipsk": "Synottip",
-    "tipsport": "TipsportSK",
-    "tipsportsk": "TipsportSK",
-    "stake": "Stake",
-    "stakecom": "Stake",
-    "monacobet": "MonacoBetSK",
-    "monacobetsk": "MonacoBetSK",
-}
-
-DEFAULT_SESSION_URLS: dict[str, str] = {
-    "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
-    "NikeSK": "https://www.nike.sk/tipovanie",
-    "Tipos": "https://tipkurz.etipos.sk/",
-    "Synottip": "https://sport.synottip.sk/",
-    "TipsportSK": "https://www.tipsport.sk/",
-    "Stake": "https://stake.com/",
-    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
-}
 
 LOGIN_REDIRECT_PATH_MARKERS: tuple[str, ...] = (
     "/login",
@@ -270,15 +249,7 @@ BOOKMAKER_BALANCE_SELECTORS: dict[str, tuple[str, ...]] = {
 # login selectors exist, so authenticated proof is restricted to visible enabled
 # explicit sign-out/logout controls found by attribute selectors plus exact-label
 # verification on the control itself (never body text, odds, wallet, or absent login).
-# Verified first-party top-level origin hosts (surebet.execution.readers.selectors
-# domains; MonacoBetSK top-level only — the DualSoft iframe is never counted).
-BOOKMAKER_TOP_ORIGIN_HOSTS: dict[str, frozenset[str]] = {
-    "Tipos": frozenset({"tipkurz.etipos.sk", "www.etipos.sk"}),
-    "Synottip": frozenset({"sport.synottip.sk", "www.synottip.sk"}),
-    "TipsportSK": frozenset({"www.tipsport.sk", "tipsport.sk"}),
-    "Stake": frozenset({"stake.com"}),
-    "MonacoBetSK": frozenset({"kurzy.monacobet.sk"}),
-}
+# TOP_ORIGIN_HOSTS allows only verified top-level hosts, never the DualSoft iframe.
 
 SESSION_GUEST_CONTROLS: tuple[str, ...] = (
     'a[href*="prihlas" i]',
@@ -412,14 +383,6 @@ class SessionProbeFailure(RuntimeError):
 
 def _is_ascii_uint(raw: str) -> bool:
     return bool(raw) and raw.isascii() and raw.isdigit()
-
-
-def _ensure_repo_on_syspath() -> None:
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "surebet").is_dir() and (parent / "tools").is_dir():
-            if str(parent) not in sys.path:
-                sys.path.insert(0, str(parent))
-            break
 
 
 def normalize_bookmaker(raw: str) -> str:
@@ -2054,7 +2017,7 @@ def main(argv: list[str] | None = None) -> int:
             stack.callback(_clear_saved_session_tabs, profile_dir)
 
             use_headed = bool(args.headed)
-            if not use_headed and not args.offline_fixture and bookmaker in ("FortunaSK", "TipsportSK") and sys.platform.startswith("linux"):
+            if not use_headed and not args.offline_fixture and bookmaker in HEADED_LINUX and sys.platform.startswith("linux"):
                 # Live FortunaSK stalls on spinner and TipsportSK hits Cloudflare 403 under
                 # --headless=new; use authentic unmodified headed Chromium on an isolated
                 # ephemeral Xvfb (zero UA spoofing).

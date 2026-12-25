@@ -3,9 +3,11 @@
 // všetky snímky obrazovky načítané cez Bearer fetch -> blob: URL s okamžitým revokeObjectURL() pri zamknutí.
 import { h, render, clear, fmt, ico, btn, bookBadge } from "./core.js";
 
+import { PILOT_BOOKS, WARM_BOOK_SHORT, AUTO_RELOGIN_BOOKS, BOOK_ALIASES } from "./session_books.js";
+export { PILOT_BOOKS, AUTO_RELOGIN_BOOKS };
+
 const TZ = "Europe/Bratislava";
 
-export const PILOT_BOOKS = Object.freeze(["FortunaSK", "NikeSK"]);
 export const DEFAULT_VNC_URL = "vnc://127.0.0.1:5999";
 export const DEFAULT_DAILY_LIMIT = 3;
 export const DEFAULT_MAX_STAKE_EUR = 15;
@@ -156,18 +158,8 @@ const OUTCOME_META = Object.freeze({
 
 const WARM_POOL_STATES = Object.freeze(["off", "warming", "ready", "degraded", "tearing_down"]);
 const WARM_BROWSER_STATES = Object.freeze(["off", "warming", "ready", "busy", "error"]);
-const WARM_BOOK_SHORT = Object.freeze({
-  FortunaSK: "Fortuna",
-  NikeSK: "Niké",
-  Tipos: "Tipos",
-  TipsportSK: "Tipsport",
-  Synottip: "Synottip",
-  Stake: "Stake",
-  MonacoBetSK: "MonacoBet",
-});
 // Compatibility for older status payloads and standalone audit formatters.
 export const SESSION_BOOKS = Object.freeze(Object.keys(WARM_BOOK_SHORT));
-export const AUTO_RELOGIN_BOOKS = Object.freeze(SESSION_BOOKS.filter(book => book !== "Stake"));
 
 function bookLabel(status, book) {
   return status?.bookLabels?.[book] || book;
@@ -230,14 +222,7 @@ export function isSafeScreenshotFilename(val) {
 export function normalizeBookmakerSlug(raw) {
   if (SESSION_BOOKS.includes(raw)) return raw;
   const clean = String(raw || "").trim().toLowerCase().replace(/[^a-z]/g, "");
-  if (clean === "fortuna" || clean === "fortunask") return "FortunaSK";
-  if (clean === "nike" || clean === "nikesk") return "NikeSK";
-  if (clean === "tipos" || clean === "etipos") return "Tipos";
-  if (clean === "tipsport" || clean === "tipsportsk" || clean === "tipsportcz") return "TipsportSK";
-  if (clean === "synottip") return "Synottip";
-  if (clean === "stake") return "Stake";
-  if (clean === "monacobet" || clean === "monacobetsk") return "MonacoBetSK";
-  return null;
+  return Object.hasOwn(BOOK_ALIASES, clean) ? BOOK_ALIASES[clean] : null;
 }
 
 export function validateVncUrl(raw) {
@@ -628,8 +613,8 @@ export function normalizeLatencyWaterfall(raw) {
     || raw.arb_detected_at != null;
   if (!hasPayload) return null;
 
-  const leg1Bookmaker = normalizeBookmakerSlug(raw.leg1_bookmaker) || "FortunaSK";
-  const leg2Bookmaker = normalizeBookmakerSlug(raw.leg2_bookmaker) || "NikeSK";
+  const leg1Bookmaker = normalizeBookmakerSlug(raw.leg1_bookmaker) || PILOT_BOOKS[0];
+  const leg2Bookmaker = normalizeBookmakerSlug(raw.leg2_bookmaker) || PILOT_BOOKS[1];
   const mode = String(raw.mode || "").trim().toLowerCase() === "live" ? "live" : "dry_run";
 
   const rawLegs = raw.legs && typeof raw.legs === "object" && !Array.isArray(raw.legs) ? raw.legs : {};
@@ -1369,7 +1354,7 @@ export function normalizePilotStatus(raw) {
     if (!rawSkip || typeof rawSkip !== "object") return null;
     const match = typeof rawSkip.match === "string" && rawSkip.match.trim()
       ? rawSkip.match.trim()
-      : (typeof rawSkip.match_name === "string" && rawSkip.match_name.trim() ? rawSkip.match_name.trim() : "FortunaSK × NikeSK");
+      : (typeof rawSkip.match_name === "string" && rawSkip.match_name.trim() ? rawSkip.match_name.trim() : PILOT_BOOKS.join(" × "));
     const reasonCode = typeof rawSkip.reason_code === "string" && rawSkip.reason_code.trim()
       ? rawSkip.reason_code.trim().toLowerCase()
       : "other";
@@ -1512,7 +1497,7 @@ export function buildLiveConfirmSummary(statusModel) {
   const limit = Number.isInteger(statusModel?.dailyLimit) && statusModel.dailyLimit > 0
     ? statusModel.dailyLimit
     : DEFAULT_DAILY_LIMIT;
-  return `FortunaSK × NikeSK · max ${stakeStr} € · max ${limit}/deň · okamžitý STOP pri chybe`;
+  return `${PILOT_BOOKS.join(" × ")} · max ${stakeStr} € · max ${limit}/deň · okamžitý STOP pri chybe`;
 }
 
 export function normalizeAttemptOutcome(raw) {
@@ -3929,7 +3914,7 @@ export function createPilotController({
           class: "btn sm ghost",
           "data-pilot-action": "sessions-keepalive",
           disabled: Boolean(busyAction) || !status || anyVncActive,
-          title: "Spustiť okamžitú kontrolu a keep-alive pre FortunaSK a NikeSK (ostatné prihlásené relácie udržiava periodický keep-alive)",
+          title: `Spustiť okamžitú kontrolu a keep-alive pre ${PILOT_BOOKS.join(" a ")} (ostatné prihlásené relácie udržiava periodický keep-alive)`,
           onclick: () => triggerSessionsKeepalive(),
         },
           ico("refresh", { size: 15 }),

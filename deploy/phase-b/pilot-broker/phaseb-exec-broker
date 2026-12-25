@@ -51,33 +51,41 @@ from urllib.parse import urlsplit
 import urllib.request
 from typing import Any, Callable, Mapping
 
-ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
-DIRECT_EGRESS_ALLOWED_BOOKMAKERS: frozenset[str] = frozenset({"TipsportSK"})
-DEFAULT_PILOT_PAIR: tuple[str, str] = ("FortunaSK", "NikeSK")
-WARM_BOOKMAKER_ORDER: tuple[str, ...] = ("FortunaSK", "NikeSK", "Tipos")
-WARM_ALL_BOOKMAKER_ORDER: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "Synottip",
-    "MonacoBetSK",
-    "Stake",
-    "TipsportSK",
+
+def _ensure_repo_on_syspath() -> None:
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "surebet").is_dir() and (parent / "tools").is_dir():
+            if str(parent) not in sys.path:
+                sys.path.insert(0, str(parent))
+            break
+
+
+_ensure_repo_on_syspath()
+from surebet.proxy_probe import ERRORS as PROBE_ERRORS, ProbeError
+from surebet.execution.pilot_contracts import (  # noqa: E402
+    NON_LIVE_BOOKMAKERS,
+    PILOT_BOOKMAKERS as DEFAULT_PILOT_PAIR,
+    PILOT_BOOKMAKERS_SET as ALLOWED_BOOKMAKERS,
+    PILOT_DRY_PAIRS,
+    SESSION_BOOKMAKERS,
+    is_dry_only_pair as _is_dry_only_pair,
 )
+from surebet.bookmaker_registry import (  # noqa: E402
+    BROKER_URLS as DEFAULT_SESSION_URLS,
+    DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
+    HEADED_LINUX,
+    TOP_ORIGIN_HOSTS,
+    LOGIN_URLS,
+    WARM_SESSIONS,
+)
+
+WARM_ALL_BOOKMAKER_ORDER = tuple(i.bookmaker for i in WARM_SESSIONS)
+WARM_SHELL_URLS = {i.bookmaker: i.session.warm_shell_url for i in WARM_SESSIONS if i.session.warm_shell_url}
+WARM_BOOKMAKER_ORDER = tuple(WARM_SHELL_URLS)
+WARM_TIER23_SHELL_URLS = {b: LOGIN_URLS[b] for b in WARM_ALL_BOOKMAKER_ORDER if b not in WARM_SHELL_URLS}
 WARM_ADMIT_MIN_MEM_GIB: float = 10.2
 WARM_SLOT3_MIN_MEM_GIB: float = WARM_ADMIT_MIN_MEM_GIB
 WARM_SHED_MIN_MEM_GIB: float = 9.5
-WARM_SHELL_URLS: dict[str, str] = {
-    "FortunaSK": "https://www.ifortuna.sk/stavkovanie/vysledky",
-    "NikeSK": "https://www.nike.sk/o-nas",
-    "Tipos": "https://tipkurz.etipos.sk/sk/top-zapasy",
-}
-WARM_TIER23_SHELL_URLS: dict[str, str] = {
-    "Synottip": "https://sport.synottip.sk/",
-    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
-    "Stake": "https://stake.com/",
-    "TipsportSK": "https://www.tipsport.sk/",
-}
 WARM_ALL_SHELL_URLS: dict[str, str] = {**WARM_SHELL_URLS, **WARM_TIER23_SHELL_URLS}
 SPA_NAV_TIMEOUT_S: float = 2.0
 SPA_PARK_TIMEOUT_S: float = 2.0
@@ -107,15 +115,6 @@ DEFAULT_PROFILES_DIR: str = "/var/lib/surebet-phase-b/profiles"
 DEFAULT_PROXY_CONFIG: str = "/etc/surebet-phase-b/proxy.json"
 DEFAULT_LOCK_FILE: str = "/var/lib/surebet-phase-b/locks/phaseb-ro-probe.lock"
 DEFAULT_CHROME_BIN: str = "/usr/bin/chromium"
-DEFAULT_SESSION_URLS: dict[str, str] = {
-    "FortunaSK": "https://www.ifortuna.sk/stavkovanie",
-    "NikeSK": "https://www.nike.sk/tipovanie",
-    "Tipos": "https://tipkurz.etipos.sk/sk/top-zapasy",
-    "TipsportSK": "https://www.tipsport.sk/kurzy",
-    "Synottip": "https://sport.synottip.sk/",
-    "Stake": "https://stake.com/sports",
-    "MonacoBetSK": "https://kurzy.monacobet.sk/kurzy",
-}
 
 MAX_REQUEST_BYTES: int = 128 * 1024
 DEFAULT_READ_DEADLINE_SEC: float = 5.0
@@ -152,24 +151,6 @@ _SECRET_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
     re.compile(r"\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}", re.IGNORECASE),
     re.compile(r"(?i)\b(cookie|set-cookie|authorization|proxy-authorization)\s*:\s*[^\r\n]+"),
-)
-
-
-def _ensure_repo_on_syspath() -> None:
-    for parent in Path(__file__).resolve().parents:
-        if (parent / "surebet").is_dir() and (parent / "tools").is_dir():
-            if str(parent) not in sys.path:
-                sys.path.insert(0, str(parent))
-            break
-
-
-_ensure_repo_on_syspath()
-from surebet.proxy_probe import ERRORS as PROBE_ERRORS, ProbeError
-from surebet.execution.pilot_contracts import (  # noqa: E402
-    NON_LIVE_BOOKMAKERS,
-    PILOT_DRY_PAIRS,
-    SESSION_BOOKMAKERS,
-    is_dry_only_pair as _is_dry_only_pair,
 )
 
 
@@ -335,12 +316,7 @@ _TIPOS_MATCH_PATH_RE = re.compile(r"^/zapas/([0-9]+)(?:c[A-Za-z0-9]+)?/?$")
 _SYNOTTIP_MATCH_PATH_RE = re.compile(r"^/zapas/([0-9]+)(?:c[A-Za-z0-9]+)?/?$")
 _TIPSPORT_MATCH_PATH_RE = re.compile(r"^/kurzy/zapas/[\w-]+/([0-9]+)(?:/co-sa-tipuje)?/?$")
 _STAKE_MATCH_PATH_RE = re.compile(r"^/sports/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+){1,8}/?$")
-_TIER23_SHELL_HOSTS: dict[str, frozenset[str]] = {
-    "Synottip": frozenset({"sport.synottip.sk", "www.synottip.sk"}),
-    "MonacoBetSK": frozenset({"kurzy.monacobet.sk"}),
-    "Stake": frozenset({"stake.com"}),
-    "TipsportSK": frozenset({"www.tipsport.sk", "tipsport.sk"}),
-}
+_TIER23_SHELL_HOSTS = {b: TOP_ORIGIN_HOSTS[b] for b in WARM_TIER23_SHELL_URLS}
 
 
 def _url_origin_and_path(url: str) -> tuple[str, str, str]:
@@ -1209,7 +1185,7 @@ def _is_non_match_shell_url(bookmaker: str, url: str) -> bool:
 
 
 def _should_use_tier23_shell_health(bookmaker: str, adapter: Any, target_url: str) -> bool:
-    if bookmaker not in ("Synottip", "Stake", "TipsportSK"):
+    if bookmaker not in _TIER23_SHELL_BALANCE_SELECTORS:
         return False
     if not _is_non_match_shell_url(bookmaker, target_url):
         return False
@@ -1445,7 +1421,7 @@ def _check_tier23_shell_session_health(
         except Exception:
             return False
 
-    if bookmaker not in ("Synottip", "Stake", "TipsportSK"):
+    if bookmaker not in _TIER23_SHELL_BALANCE_SELECTORS:
         return _res(
             SessionHealthStatus.NEEDS_ATTENTION,
             needs_attention=True,
@@ -2078,7 +2054,7 @@ class _WarmBrowserPoolManager:
         slot.profile_path = prof
         try:
             child_env = dict(os.environ)
-            use_headed = bookmaker in ("FortunaSK", "TipsportSK") and sys.platform.startswith("linux")
+            use_headed = bookmaker in HEADED_LINUX and sys.platform.startswith("linux")
             if use_headed:
                 xvfb_bin = shutil.which("Xvfb") or ("/usr/bin/Xvfb" if os.path.isfile("/usr/bin/Xvfb") else "")
                 if xvfb_bin:
@@ -4446,7 +4422,7 @@ class ExecBrokerHandler:
             try:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
                 target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
-                if bookmaker in ("Tipos", "Synottip", "MonacoBetSK", "Stake", "TipsportSK"):
+                if bookmaker in NON_LIVE_BOOKMAKERS:
                     goto_params = inspect.signature(drv.goto).parameters
                     if "force_full" in goto_params or any(
                         p.kind == inspect.Parameter.VAR_KEYWORD for p in goto_params.values()

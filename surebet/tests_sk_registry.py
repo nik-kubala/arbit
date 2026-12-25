@@ -27,11 +27,9 @@ def _extended_registry(root, check, *, storno=False):
     subprocess.run([sys.executable, "-c", """
 import sys
 from pathlib import Path
-from surebet import bookmaker_registry as registry
-registry.BOOK_KEYS = dict(registry.BOOK_KEYS, DemoSK="demo")
-registry.SESSION_BOOKS += ("DemoSK",)
-registry.SK_BOOKS += ("DemoSK",)
-registry.DISPLAY_NAMES = dict(registry.DISPLAY_NAMES, DemoSK="Demo")
+from surebet.ingestion.registry import BookmakerInfo, SessionInfo, infos
+infos()["demo"] = BookmakerInfo("demo", "DemoSK", "Demo", "https://demo.invalid/",
+                                session=SessionInfo(order=99, sk=True, label="Demo"))
 if sys.argv[3] == "True":
     from surebet.execution import storno
     storno.STORNO_MATRIX["DemoSK"] = storno.get_storno_rule("DemoSK")
@@ -41,6 +39,18 @@ getattr(RegistryTests(), sys.argv[2])(Path(sys.argv[1]))
 
 
 class RegistryTests(unittest.TestCase):
+    def test_metadata_import_needs_no_runtime_dependencies(self):
+        subprocess.run([sys.executable, "-S", "-c", """
+import sys
+from surebet.bookmaker_registry import BOOK_KEYS
+assert BOOK_KEYS["MonacoBetSK"] == "monacobet"
+assert not {"surebet.ingestion.adapter", "surebet.ingestion.contract", "surebet.execution"} & sys.modules.keys()
+"""], check=True)
+
+    def test_browser_registry_matches_package_metadata(self):
+        from .inspector.redesign.generate_session_books import OUTPUT, render
+        self.assertEqual(OUTPUT.read_text(encoding="utf-8"), render())
+
     def test_new_session_preserves_existing_stop_session_and_limits(self):
         with tempfile.TemporaryDirectory() as root:
             path = Path(root) / "pilot.db"
@@ -74,6 +84,9 @@ class RegistryTests(unittest.TestCase):
     def _check_capabilities(self, root):
         status = _normalize_status_response({})
         self.assertIn("DemoSK", status["sk_books"])
+        from .ingestion.transport.proxy import DEFAULT_BOOKMAKERS
+        self.assertIn("demo", DEFAULT_BOOKMAKERS)
+        self.assertEqual(status["book_labels"]["DemoSK"], "Demo")
         self.assertEqual(status.get("live_books"), list(SK))
         self.assertNotIn("DemoSK", pilot_contracts.AUTO_RELOGIN_BOOKMAKERS)
         self.assertNotIn("DemoSK", live_policy.default_policy()["books"])

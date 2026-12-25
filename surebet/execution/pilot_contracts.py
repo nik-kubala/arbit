@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit, urlunsplit
 
-from ..bookmaker_registry import SESSION_BOOKS, SK_BOOKS
+from ..bookmaker_registry import APPROVED_ADAPTERS, SESSION_BOOKS, SK_BOOKS
 from .adapter import (
     CancelTicketRequest,
     DualProofCancellationEvidence,
@@ -61,8 +61,7 @@ NON_LIVE_BOOKMAKERS: frozenset[str] = frozenset(
     b for b in SESSION_BOOKMAKERS if b not in PILOT_BOOKMAKERS_SET
 )
 # Adding a session or a cancellation rule does not approve an execution adapter.
-_APPROVED_ADAPTERS = frozenset({"FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"})
-AUTO_RELOGIN_BOOKMAKERS: tuple[str, ...] = tuple(book for book in SK_BOOKS if book in _APPROVED_ADAPTERS)
+AUTO_RELOGIN_BOOKMAKERS: tuple[str, ...] = tuple(book for book in SK_BOOKS if book in APPROVED_ADAPTERS)
 AUTO_RELOGIN_BOOKMAKERS_SET: frozenset[str] = frozenset(AUTO_RELOGIN_BOOKMAKERS)
 
 
@@ -85,7 +84,7 @@ LIVE_CAPABILITIES = MappingProxyType({
         "EITHER" if rule.is_verified_online_cancellable else "LEG2_ONLY",
     )
     for book in SK_BOOKS
-    if book in _APPROVED_ADAPTERS and book in STORNO_MATRIX
+    if book in APPROVED_ADAPTERS and book in STORNO_MATRIX
     for rule in (STORNO_MATRIX[book],)
 })
 
