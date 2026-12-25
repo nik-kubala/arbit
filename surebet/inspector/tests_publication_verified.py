@@ -361,6 +361,24 @@ def test_bettracker_and_dispatch_recheck_real_proof():
         rev.close(wait=True)
 
 
+def test_failed_repeat_never_reports_prior_generation_as_refreshed():
+    from .tests_latency import _pilot_hub, _pilot_opp
+    from .revalidator import ArbRevalidator
+
+    clock = _Clock()
+    hub = _pilot_hub(clock)
+    rev = ArbRevalidator(hub, clock=clock)
+    row = _pilot_opp(clock.t)
+    try:
+        assert rev.revalidate_sync(row, force=True)["status"] == "confirmed"
+        with patch.object(hub, "current_fixture", side_effect=RuntimeError):
+            failed = rev.revalidate_sync(row, force=True)
+        assert failed["status"] == "invalidated" and failed["reason"] == "error:RuntimeError"
+        assert failed["legs"] == []
+    finally:
+        rev.close()
+
+
 def test_tipos_synottip_callback_after_pending_or_price_change(tmp_path):
     """Block both exact selections while Lane A sends one or two refreshing snapshots."""
     from dataclasses import replace
@@ -391,6 +409,9 @@ def test_tipos_synottip_callback_after_pending_or_price_change(tmp_path):
         search._lock = threading.Lock()
         search.running, search.lanes = True, {"A": lane}
         search._reval_last, search.compare = {}, SimpleNamespace(run=None)
+        search._stats_lock = threading.Lock()
+        search.history = None
+        search.compare.closed = lambda *_: None
         search._meta = lambda *_: {}
         lane.last_input = {}
         rev = search.revalidator = ArbRevalidator(hub, clock=clock)
@@ -424,7 +445,12 @@ def test_tipos_synottip_callback_after_pending_or_price_change(tmp_path):
                 clock.t += 2.12
                 if case != "valid":
                     row.update(state="invalid", invalid_at=clock.t, end_cause="price_changed")
-                    search._notify_pilot_dispatcher()
+                    with search._lock:
+                        search._finish([("A", row)], None)
+                    if case == "gone":
+                        lane.opps.clear()  # No next scan before shutdown.
+                    else:
+                        search._notify_pilot_dispatcher()
                 clock.t += 0.1
             finally:
                 release.set()
@@ -442,6 +468,7 @@ def test_tipos_synottip_callback_after_pending_or_price_change(tmp_path):
                     assert len(engine.executed) == 1
                 else:
                     assert not disp._has_work and not engine.executed
+                    disp.stop()
                     assert [r["reason"] for r in store.history(status="ENDED")["rows"]] == ["price_changed"]
                 assert not store.history(reason="revalidation_pending")["rows"]
                 detected, = store.history(status="DETECTED")["rows"]

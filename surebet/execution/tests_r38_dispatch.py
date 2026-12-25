@@ -180,6 +180,23 @@ class DispatchTests(unittest.TestCase):
         detected, = store.history(status="DETECTED")["rows"]
         refresh_info, = detected["revalidations"]
         self.assertEqual((refresh_info["generation"], refresh_info["status"]), (2, "refreshing"))
+        self.disp.notify_opportunities([dict(row, revalidation={"status": "invalidated"})], snapshot_seq=1)
+        self.assertEqual(store.history(status="DETECTED")["rows"][0]["repeats"], 14)
+        self.assertEqual(store.history(reason="revalidation_invalidated")["rows"], [])
+
+    def test_terminal_history_flushes_without_next_scan_or_execution(self):
+        stored = threading.Event()
+        decisions = []
+        def capture(*args):
+            decisions.append(args[2:6])
+            stored.set()
+        self.engine.store.decision = capture
+        self.disp.start()
+        self.disp.enqueue_ended(dict(candidate(), state="invalid", invalid_at=NOW, end_cause="price_changed"))
+        self.assertTrue(stored.wait(2))
+        self.disp.stop()
+        self.assertEqual(decisions, [("AUTO", "ENDED", "price_changed", NOW)])
+        self.assertFalse(self.engine.executed)
 
     def test_live_cannot_use_unpublished_or_disabled_books(self):
         self.engine.mode = "live"

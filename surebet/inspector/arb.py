@@ -2161,7 +2161,6 @@ class ArbSearch:
         self._state_rev = None
         self.pilot_dispatcher = None
         self._pilot_snapshot_seq = 0
-        self._pilot_observed: list[dict] = []
         self.lanes: dict[str, Lane] = {}
         self._sync(self.profiles.snapshot(), self._clock())
         self._hub_wake_guard()
@@ -2182,11 +2181,6 @@ class ArbSearch:
                 opps = (lane.view(True, history_ctx={}, pilot_only=True)
                         if lane and self.running and not self._archive_ram_blocked() else [])
                 owners = {o["key"]: (o, _opp_fingerprint(lane.opps[o["key"]])) for o in opps}
-                # Lane marks a withdrawn row invalid in place (including during a
-                # state read). A missing snapshot alone is not evidence of an end.
-                ended = [row for row in getattr(self, "_pilot_observed", ())
-                         if row["state"] == "invalid" and row.get("invalid_at") is not None]
-                self._pilot_observed = [lane.opps[key] for key in owners]
                 previous = getattr(self, "_pilot_present", {})
                 present = self._pilot_present = {
                     o["key"]: previous.get(o["key"], seq) for o in opps
@@ -2235,8 +2229,6 @@ class ArbSearch:
                     return lane._current_proof(row, rv, rv.get("allocation"), now=now)
 
             disp.notify_opportunities(opps, snapshot_seq=seq, is_current=is_current)
-            for row in ended:
-                disp.record_ended(row)
         except Exception as exc:  # noqa: BLE001
             log.warning("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
 
@@ -2447,7 +2439,8 @@ class ArbSearch:
         # episode only, outside _lock and off the path to a fresh pilot snapshot.
         dispatcher = getattr(self, "pilot_dispatcher", None)
         try:
-            self._apply_revalidation_transition(reval)
+            if reval.get("status") != "superseded":
+                self._apply_revalidation_transition(reval)
         finally:
             if dispatcher is not None:
                 dispatcher.record_revalidation(reval)
@@ -2630,6 +2623,12 @@ class ArbSearch:
         nové triggery/manuálne sync), nie tu a nie pre už prijaté callbacky."""
         if not changes:
             return
+        dispatcher = getattr(self, "pilot_dispatcher", None)
+        if dispatcher is not None:
+            for key, opp in changes:
+                if (key == "A" and opp["state"] == "invalid" and opp.get("invalid_at") is not None
+                        and not opp.get("preliminary") and not opp.get("live")):
+                    dispatcher.enqueue_ended(opp)
         with self._stats_lock:
             for key, opp in changes:
                 if opp["state"] != "active" and not opp.get("preliminary"):

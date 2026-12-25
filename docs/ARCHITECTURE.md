@@ -321,6 +321,7 @@ od najnovšej (`revalidations_more` označuje staršie). Všetky uložené úloh
 v `pilot_state.sqlite3` v tabuľke `pilot_revalidations` podľa `episode_id`,
 `requested_at` a `generation`. `timings` obsahuje časy požiadavky, prevzatia a
 dokončenia, čakanie vo fronte, čas zberačov a celkové trvanie. `legs` obsahuje
-stav a časovanie každého výberu, `reason` dôvod výsledku. Aj oneskorený výsledok
+stav a časovanie každého výberu, `reason` dôvod výsledku. Úloha, ktorú počas
+spracovania nahradila novšia generácia, končí ako `superseded`. Aj oneskorený výsledok
 patrí pôvodnej epizóde a sám osebe neoprávňuje vykonanie pokusu. Staršie záznamy
 `AUTO · SKIP · revalidation_pending` ostávajú bez spätnej rekonštrukcie.

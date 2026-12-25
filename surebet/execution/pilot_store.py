@@ -1976,7 +1976,7 @@ class PilotStore:
         self._conn.execute("""INSERT INTO pilot_decisions
           (episode_id,attempt_id,mode,status,reason,config_hash,first_at,last_at,repeats,match_name,market,books,legs)
           VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?) ON CONFLICT DO UPDATE SET
-          last_at=max(last_at,excluded.last_at),repeats=repeats+1""",
+          first_at=min(first_at,excluded.first_at),last_at=max(last_at,excluded.last_at),repeats=repeats+1""",
           (episode,attempt,mode,status,sanitize_pilot_text(reason),digest,now,now,
            sanitize_pilot_text(match),sanitize_pilot_text(market),
            ','.join(l['bookmaker'] for l in legs),json.dumps(legs)))
