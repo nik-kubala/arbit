@@ -86,7 +86,7 @@ def _build_pair_priority_ranking(
     leg_order_matrix: Sequence[PairLegOrderDecision],
     breakeven_10: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Rank all 15 SK pairs for micro-LIVE unlock readiness using transparent evidence criteria."""
+    """Rank approved SK pairs for micro-LIVE unlock readiness."""
     caps = get_bookmaker_capabilities()
     order_map = {d.pair: d for d in leg_order_matrix}
     items: list[dict[str, Any]] = []
@@ -94,8 +94,7 @@ def _build_pair_priority_ranking(
         ps = snapshot.pair_stats[pair]
         dec = order_map[pair]
         be_row = breakeven_10.get(pair_key_str(pair), {})
-        a, b = pair
-        dual_cancel = caps[a].online_cancel_supported and caps[b].online_cancel_supported
+        dual_cancel = not dec.hard_constraint_enforced
         pilot_comp = (
             ps.pilot_completed_n / ps.pilot_attempts_n
             if ps.pilot_attempts_n > 0
@@ -108,7 +107,9 @@ def _build_pair_priority_ranking(
         if ps.n_identity_verified == 0:
             blockers.append("0 verified-identity episodes (LIVE hard-block)")
         if not dual_cancel:
-            blockers.append("Synottip LEG2_ONLY (no online storno)")
+            restricted = dec.recommended_leg2
+            reason = "registry" if caps[restricted].online_cancel_supported else "no online storno"
+            blockers.append(f"{restricted} LEG2_ONLY ({reason})")
         if ps.pilot_attempts_n >= 5 and pilot_comp < 0.20:
             blockers.append(f"Low DRY-RUN completion ({100.0 * pilot_comp:.0f}%, {ps.pilot_completed_n}/{ps.pilot_attempts_n})")
         elif ps.pilot_attempts_n >= 5 and pilot_comp < 0.40:
@@ -181,7 +182,7 @@ def generate_live_readiness_report(
     discrete_sweep_points: Sequence[SweepPoint] = (),
 ) -> str:
     """Render the full quantitative live-readiness Markdown report with zero-PII enforcement."""
-    caps = get_bookmaker_capabilities()
+    latency_books = [b for b in SK_BOOKMAKERS if b in snapshot.bookmaker_latencies]
     funnel = snapshot.filter_funnel
     sc_x = snapshot.scanner_crosscheck
     seen_x = snapshot.seen_jsonl_crosscheck
@@ -207,7 +208,7 @@ def generate_live_readiness_report(
     )
     low_ready_books = [
         f"{b} (N={snapshot.bookmaker_latencies[b].warm_ready_prep_ms.n})"
-        for b in SK_BOOKMAKERS
+        for b in latency_books
         if snapshot.bookmaker_latencies[b].warm_ready_prep_ms.low_sample
     ]
 
@@ -224,7 +225,7 @@ def generate_live_readiness_report(
                 "> **Generated reproducibly by `surebet.analytics`** from strictly read-only, anonymized `proxmox2` telemetry (`mode=ro`, zero balances, zero credentials, zero PII).",
                 f"> - **Baseline / Branch:** `ckpt-r35-reliability-hardening-20261223-1337` (`031f2a69`) -> `feat/neon-ev-risk-quant-engine`",
                 f"> - **Snapshot Timestamp (UTC):** `{snapshot.extracted_at_utc}` | **Source Mode:** `{snapshot.source_mode}`",
-                f"> - **Scope:** 6 Slovak bookmakers (`{', '.join(SK_BOOKMAKERS)}`) — `Stake` strictly excluded",
+                f"> - **Scope:** {len(SK_BOOKMAKERS)} Slovak bookmakers (`{', '.join(SK_BOOKMAKERS)}`) — `Stake` strictly excluded",
                 f"> - **Simulation Config:** deterministic RNG seed `{seed}`, `n_paths = {mc_paths:,}`, ref ROI `{reference_roi_pct:.1f}%`, ref stake `{reference_stake_eur:.0f} EUR`, base cancel prob `{100.0 * p_cancel_base:.0f}%`, conditional-active factor `{100.0 * p_conditional_active:.0f}%`",
                 "",
                 "## Executive Summary",
@@ -236,7 +237,7 @@ def generate_live_readiness_report(
                 )
                 + ".",
                 f"- **Zero `LIVE` executions so far (`N_LIVE = 0`):** All submit, recheck-submit, and cancel durations (`1.2s / 1.5s / 1.0s` scaled by bookmaker prep ratio) are **explicitly parametric**; prep durations come from real `DRY_RUN` WARM `READY` waterfalls.",
-                f"- **Identity-verification gate (`TipsportSK`):** `TipsportSK` has **`{tipsport_id_ver}`** identity-verified strict 2-leg SK episodes across all 5 pairs — currently a hard `LIVE` blocker in `pilot_engine.py`.",
+                f"- **Identity-verification gate (`TipsportSK`):** `TipsportSK` has **`{tipsport_id_ver}`** identity-verified strict 2-leg SK episodes across all {sum('TipsportSK' in p for p in snapshot.pair_stats)} pairs — currently a hard `LIVE` blocker in `pilot_engine.py`.",
                 f"- **Low-sample latency warning (`N < 20`):** "
                 + (", ".join(low_ready_books) if low_ready_books else "none")
                 + " — treat those tail quantiles and hazard estimates with wide Wilson confidence bands.",
@@ -326,7 +327,7 @@ def generate_live_readiness_report(
     sections.append(
         "\n".join(
             [
-                "## 2. Empirical Arbitrage Telemetry — All 15 SK Pairs",
+                f"## 2. Empirical Arbitrage Telemetry — All {len(SK_PAIRS_15)} SK Pairs",
                 "",
                 "- `Counts`: `All 2-leg / Market-ended / ID-verified` (`*` indicates `N_ended < 20`).",
                 "- `Freq/day`: `All / Market-ended / ID-verified` normalized by exact pairwise overlap days.",
@@ -412,7 +413,7 @@ def generate_live_readiness_report(
         [k, _fmt_ms(v)] for k, v in sorted(snapshot.global_waterfall_ms.items())
     ]
     lat_rows: list[list[str]] = []
-    for b in SK_BOOKMAKERS:
+    for b in latency_books:
         prof = snapshot.bookmaker_latencies[b]
         st = prof.stage_medians_ms
         stage_str = (
@@ -590,7 +591,7 @@ def generate_live_readiness_report(
             [
                 "## 5. Monte Carlo EV, Tail Risk (CVaR 95%) & Break-Even ROI Floors",
                 "",
-                "### 5.1 Per-Pair Break-Even ROI Floor & Tail Risk (All 15 SK Pairs, Optimal Leg Order)",
+                f"### 5.1 Per-Pair Break-Even ROI Floor & Tail Risk (All {len(SK_PAIRS_15)} SK Pairs, Optimal Leg Order)",
                 "",
                 f"Evaluated at reference ROI `{reference_roi_pct:.1f}%`, base online cancel `{100.0 * p_cancel_base:.0f}%`, conditional-active factor `{100.0 * p_conditional_active:.0f}%`, re-hedge mean loss `10%` of Leg 1, naked-ride probability `20%` (`vig=5%`, `adverse=4%`). `BE Discrete (10 €)` reflects exact `WholeEuroAlloc` rounding step-function drag.",
                 "",
@@ -664,9 +665,9 @@ def generate_live_readiness_report(
     sections.append(
         "\n".join(
             [
-                "## 6. Optimal Leg-Ordering Matrix (All 15 SK Pairs)",
+                f"## 6. Optimal Leg-Ordering Matrix (All {len(SK_PAIRS_15)} SK Pairs)",
                 "",
-                "**Hard invariant enforced:** `Synottip` (`online_cancel_supported = False`) is **NEVER** Leg 1 in any of its 5 pairs. Counterfactual `Synottip -> Partner` EV is shown strictly as diagnostic proof of the downside cost.",
+                f"**Hard invariant enforced:** `Synottip` (`online_cancel_supported = False`) is **NEVER** Leg 1 in any of its {sum('Synottip' in p for p in SK_PAIRS_15)} pairs. Counterfactual `Synottip -> Partner` EV is shown strictly as diagnostic proof of the downside cost.",
                 "",
                 _md_table(
                     [
@@ -784,7 +785,7 @@ def generate_live_readiness_report(
     sections.append(
         "\n".join(
             [
-                "## 8. 6-Bookmaker Normalized Bankroll Allocation & Turnover",
+                f"## 8. {len(SK_BOOKMAKERS)}-Bookmaker Normalized Bankroll Allocation & Turnover",
                 "",
                 "> **Strictly abstract normalized bankroll `B` ONLY** (`500 / 1,000 / 2,000 EUR` parametric examples). Zero real account balances used anywhere.",
                 "",
@@ -836,12 +837,13 @@ def generate_live_readiness_report(
         if m.n_market_ended >= 50 and (m.survival_at_12s or 0.0) >= 0.65
     ]
 
+    hazard_example = " (`FortunaSK × Synottip`)" if ("FortunaSK", "Synottip") in SK_PAIRS_15 else ""
     sections.append(
         "\n".join(
             [
                 "## 9. Concrete Micro-`LIVE` Unlock Recommendations",
                 "",
-                "### 9.1 Ranked Pair Unlock Order (All 15 SK Pairs)",
+                f"### 9.1 Ranked Pair Unlock Order (All {len(SK_PAIRS_15)} SK Pairs)",
                 "",
                 _md_table(
                     ["#", "Readiness Tier", "Order (L1 -> L2)", "Freq/d (Mkt / Ver)", "BE Cont. (10€)", "BE Whole-€ (10€)", "Active Blockers / Notes"],
@@ -850,7 +852,7 @@ def generate_live_readiness_report(
                 "",
                 "### 9.2 Recommended Micro-`LIVE` Policy Guardrails",
                 "",
-                f"- **Minimum ROI floor:** Use **≥ 1.5%–2.0%** continuous for `10–15 EUR` stakes on Tier-1 dual-cancel pairs (higher if whole-euro rounding drag pushes `BE Whole-€` above 2.0%), and **≥ 2.5%–3.0%** if testing conditional-cancel pairs (`TipsportSK` / `MonacoBetSK`) or high-hazard pairs (`FortunaSK × Synottip`).",
+                f"- **Minimum ROI floor:** Use **≥ 1.5%–2.0%** continuous for `10–15 EUR` stakes on Tier-1 dual-cancel pairs (higher if whole-euro rounding drag pushes `BE Whole-€` above 2.0%), and **≥ 2.5%–3.0%** if testing conditional-cancel pairs (`TipsportSK` / `MonacoBetSK`) or high-hazard pairs{hazard_example}.",
                 f"- **Initial sport filter (empirical N ≥ 50, KM @12s ≥ 65%):** `{', '.join(good_sports) or 'basketball, soccer, handball, icehockey'}`.",
                 f"- **Initial market-family filter (empirical N ≥ 50, KM @12s ≥ 65%):** `{', '.join(good_mkts) or 'pts_ah, pts_totals, h2h'}`.",
                 "- **Hard safety rules:** Keep `Synottip` strictly `LEG2_ONLY`; keep `TipsportSK` blocked until verified-identity coverage > 0; apply exact whole-euro `PARTIAL_ACCEPT` cutoff table (never blind `ALWAYS_HEDGE`).",

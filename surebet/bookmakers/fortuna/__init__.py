@@ -5,6 +5,7 @@ Tento súbor musí ostať ľahký: register ho importuje pri štarte scannera le
 from ...ingestion.registry import BookmakerInfo, SessionInfo
 
 INFO = BookmakerInfo(
+    collector_mode="native",
     key="fortuna", bookmaker="FortunaSK", family="Fortuna", site="https://www.ifortuna.sk",
     replaces=("provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk"),
     session=SessionInfo(

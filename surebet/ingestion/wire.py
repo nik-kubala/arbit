@@ -656,3 +656,13 @@ class RemoteAdapter(Adapter):
             force_fresh=force_fresh,
         )
         return self.refresh_request(req).ok
+
+
+class BaseChromeAdapter(RemoteAdapter):
+    """Consumer of a browser collector's Gateway export. No browser ownership here."""
+
+    @classmethod
+    def from_config(cls, info: BookmakerInfo):
+        from .. import config
+        url = config.INGEST_REMOTE.get(info.key) or config.CDP_GATEWAY_URL
+        return cls(info, url, config.INGEST_REMOTE_TOKEN)

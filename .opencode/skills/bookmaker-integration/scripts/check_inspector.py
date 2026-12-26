@@ -33,6 +33,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.parse
 import urllib.request
 from dataclasses import asdict, replace
@@ -297,7 +298,7 @@ class Trap:
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen()
-        self.hits: list[bytes] = []
+        self.hits = 0
         threading.Thread(target=self._run, daemon=True).start()
 
     def _run(self):
@@ -306,11 +307,7 @@ class Trap:
                 c, _ = self.sock.accept()
             except OSError:
                 return
-            c.settimeout(1)
-            try:
-                self.hits.append(c.recv(200))
-            except OSError:
-                self.hits.append(b"?")
+            self.hits += 1
             c.close()
 
     @property
@@ -331,8 +328,8 @@ class Inspector:
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def start(self):
-        self.log = open(os.path.join(self.workdir, "inspector.log"), "a")
-        self.proc = subprocess.Popen(self.args, cwd=self.workdir, env=self.env, stdout=self.log, stderr=self.log)
+        self.proc = subprocess.Popen(self.args, cwd=self.workdir, env=self.env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         until(lambda: self.get("/api/books"), "inspector HTTP API", 30)
 
     def stop(self):
@@ -342,6 +339,7 @@ class Inspector:
                 self.proc.wait(15)
             except subprocess.TimeoutExpired:
                 self.proc.kill()
+                self.proc.wait()
         self.proc = None
 
     def get(self, path: str, **params):
@@ -351,7 +349,7 @@ class Inspector:
                 return json.loads(r.read())
         except OSError:
             if self.proc is not None and self.proc.poll() is not None:
-                raise Fail(f"inspector exited (rc {self.proc.returncode}), see {self.workdir}/inspector.log")
+                raise Fail(f"inspector exited (rc {self.proc.returncode})")
             return None
 
     def book(self, bk: str):
@@ -381,10 +379,14 @@ def control_fixture():
 
 
 def inspector_checks(key: str, info, state, inspector_root: Path, root: Path, notes: list[str]) -> None:
+    with tempfile.TemporaryDirectory(prefix="inspector-check-") as work:
+        _run_inspector(key, info, state, inspector_root, root, notes, work)
+
+
+def _run_inspector(key, info, state, inspector_root, root, notes, work):
     from surebet.ingestion import wire
     from surebet.ingestion.contract import Coverage, Health, OPEN, SUSPENDED
     bk = info.bookmaker
-    work = tempfile.mkdtemp(prefix="inspector-check-")
     extra = ""
     if inspector_root.resolve() != root.resolve():              # adapter lives elsewhere: expose only its package
         extra = os.path.join(work, "pkgs")
@@ -550,7 +552,7 @@ def inspector_checks(key: str, info, state, inspector_root: Path, root: Path, no
         if not diag.get("resources") or not diag["resources"]["history"]["rows"]:
             raise Fail("diagnostics do not report the bookmaker's own history")
         if trap.hits:
-            raise Fail(f"inspector attempted {len(trap.hits)} outbound connection(s): {trap.hits[0][:80]!r}")
+            raise Fail(f"inspector attempted {trap.hits} outbound connection(s)")
         notes.append(f"inspector E2E: tab/family/sources/tree/event ({len(fx.markets)} markets, {unclassified} "
                      f"unclassified) ok; price move, suspend, reopen, redefine, stale, removal, unusable, burst, "
                      f"outage, collector restart, inspector restart with history, 0 outbound connections")
@@ -565,7 +567,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("key")
     ap.add_argument("--root", type=Path, default=Path.cwd())
-    ap.add_argument("--inspector", type=Path, help="worktree with surebet/inspector (e.g. feat/odds-inspector-history)")
+    ap.add_argument("--inspector", type=Path, help="worktree with surebet/inspector")
     ap.add_argument("--contract-only", action="store_true", help="skip the inspector E2E (reported as NOT PERFORMED)")
     a = ap.parse_args()
     root = a.root.resolve()
@@ -580,18 +582,20 @@ def main() -> int:
         lanes = insp / "surebet" / "inspector" / "history.py"
         if a.inspector and not a.contract_only and not lanes.exists():
             raise Fail(f"--inspector {insp} is not a compatible Odds Inspector (no {lanes.relative_to(insp)}: "
-                       f"needs per-bookmaker lanes and persistent history, branch feat/odds-inspector-history)")
+                       f"needs per-bookmaker lanes and persistent history)")
         if a.contract_only or not lanes.exists():
             why = "--contract-only" if a.contract_only else f"no surebet/inspector with history in {insp}"
             print("\n".join(f"note: {n}" for n in notes))
             print(f"\nOK (contract only): {a.key} is compatible with /odds/v1 as the inspector reads it.\n"
-                  f"Inspector E2E: NOT PERFORMED ({why}). Run with --inspector <worktree of feat/odds-inspector-history> "
+                  f"Inspector E2E: NOT PERFORMED ({why}). Run with --inspector <compatible worktree> "
                   f"or record the reason in VERIFICATION.md.")
             return 0
         inspector_checks(a.key, info, state, insp, root, notes)
     except Exception as exc:                                      # noqa: BLE001 – any crash is a failed check
         print("\n".join(f"note: {n}" for n in notes))
-        print(f"\nFAIL: {exc if isinstance(exc, Fail) else f'{type(exc).__name__}: {exc}'}")
+        # A failed check may contain response data. Report the assertion site, never the payload.
+        site = traceback.extract_tb(exc.__traceback__)[-1]
+        print(f"\nFAIL: {type(exc).__name__} in {site.name} at line {site.lineno}")
         return 1
     print("\n".join(f"note: {n}" for n in notes))
     print(f"\nOK: {a.key} passes the Odds Inspector compatibility check (contract + inspector E2E, {insp})")

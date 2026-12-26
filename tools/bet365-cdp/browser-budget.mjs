@@ -44,8 +44,10 @@ function coopPermit(path, site) {
 
 // Zdroje so sieťovým rozpočtom. Bet365 nie je v zozname: nemá per-source rozpočet (source_budgets.json
 // reference_only, authorized/technical strop je null) a jeho karty riadia minGap plánovače kariet –
-// zákaz mu vynucuje plán brány a miestny zákaz ako doteraz.
-export const BUDGET_SITES = new Set(['nike', 'doxxbet', 'fortuna', 'tipsport', 'tipos', 'synottip', 'stake']);
+// zákaz mu vynucuje plán brány a miestny zákaz ako doteraz. Chance je v zozname od PR #13: ownTabRaw
+// z neho odvodzuje izolovaný BrowserContext aj zákaz skriptov stránky (inak by karta bežala v zdieľanom
+// profile so skriptami, mimo rozpočtu).
+export const BUDGET_SITES = new Set(['nike', 'doxxbet', 'fortuna', 'tipsport', 'tipos', 'synottip', 'stake', 'chance']);
 
 // Permit pre attachProxyAuth (proxy.mjs): vracia true = požiadavka smie odísť. Čísla idú na kolektor:
 // `admitted` = všetky admitnuté požiadavky (vlastné aj pozadie); vlastné počíta kolektor v `stat.requests`.

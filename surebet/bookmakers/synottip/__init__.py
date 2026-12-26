@@ -10,6 +10,7 @@ INFO = BookmakerInfo(
     key="synottip", bookmaker="Synottip", family="Synottip", site="https://sport.synottip.sk/",
     prematch=True, live=False, replaces=("ext:synottip",),
     session=SessionInfo(
+        leg2_only=True,
         top_origin_hosts=("sport.synottip.sk", "www.synottip.sk"),
         order=5, sk=True, adapter_approved=True, ledger_v1_order=4, warm_order=4,
         label="SYNOTtip", chrome_aliases=("synottipsk",),

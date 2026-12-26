@@ -1,4 +1,57 @@
-# Architektúra surebet-scanner — aktuálny stav a cieľový inkrementálny základ
+# Architektúra surebet-scanner
+
+## Register a rozhranie zberu
+
+`surebet/bookmakers/<key>/__init__.py` obsahuje ľahké `INFO: BookmakerInfo`.
+`surebet/ingestion/registry.py` objaví balíky bez spustenia zberačov. Neplatné
+metadáta aj kolízie identít, aliasov a `top_origin_hosts` izoluje; dôvody zobrazí
+`python -m surebet.ingestion list`. Zdieľaná rodina je dovolená, zabraňuje
+arbitráži medzi vlastnými kanálmi. `registry.build(key)` načíta `adapter.build()`
+a overí identitu, režimy a implementáciu `collect()` a `resync(source)`.
+Chýbajúci alebo poškodený adaptér sa preskočí s chybou. `serve` bez použiteľného
+adaptéra skončí s chybou. Pri zlyhaní `start()` Runner uvoľní vlastné zdroje,
+zapíše `start_failed` aj pri oneskorenej chybe a štart neopakuje. Dávku s cudzou
+identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
+
+- **HTTP:** `ingestion.adapter.BaseHttpAdapter` poskytuje oddelené `BatchBuilder`
+  a resync PREMATCH a prípadného in-play prúdu. Fortuna vlastní klienta, pravidlá
+  mapovania, plánovanie a životný cyklus vlákien.
+- **Chrome/CDP:** `ingestion.wire.BaseChromeAdapter.from_config(INFO)` číta
+  `/odds/v1` z explicitného exportu alebo Gateway. Niké pridáva deklaráciu odkazov.
+  Prehliadač vlastní oddelený kolektor. Pri explicitnom `INGEST_REMOTE`
+  použije Runner `registry.build_remote()` bez volania lokálneho `build()`.
+  Čítačom je `RemoteAdapter` alebo jeho špecializácia `REMOTE_ADAPTER` (Niké).
+  Prázdny export pre daný kľúč zablokuje aj použitie existujúceho producenta.
+- **Povolenie:** registrácia ani `BOOKMAKERS` neprebijú centrálnu konfiguráciu.
+  Explicitný `mode` v `bookmakers.json` má prednosť pred `INFO.collector_mode`.
+  Chýbajúci rozpočet, zákaz zdroja, STOP, neplatná povinná trasa a guard ostávajú
+  samostatné prekážky. V starom režime bez `bookmakers.json` môže Scanner čítať
+  explicitný vzdialený export `reference_only`; tým sa nepovoľuje producent.
+  Gateway vynechá chýbajúci alebo chybný CDP zdroj aj zdroj bez rozpočtu.
+  Neplatná globálna konfigurácia a konflikt zámkov stále zastavia štart.
+- **Relácie:** `INFO.session` určuje poradie, názvy, aliasy, politiku explicitnej
+  priamej trasy a najvyššiu povolenú rolu. Pohľady v `surebet/bookmaker_registry.py`
+  používajú proxy, relácie prehliadača, Ledger, Analytics a pilot. Nová SK relácia
+  bez schválenej exekúcie je v štatistikách s rolou `FORBIDDEN`. Rola `LEG2_ONLY`
+  vylučuje prvú nohu aj pri dostupnom storne. SYNOTtip je iba druhá noha,
+  Stake je trvalo zakázaný. `INFO.live` označuje kurzy počas zápasu.
+  LIVE exekúcia má samostatné brány a ostáva vypnutá.
+- **Analytika a exekúcia:** oba extraktory SQLite zachovajú súhrny registrovaných
+  SK relácií. Párové štatistiky, odporúčania a alokácie vychádzajú z `PILOT_DRY_PAIRS`.
+  `permits_leg()` vyžaduje na prvú nohu `EITHER` a overené online storno.
+  Ak je prípustné len opačné poradie, plán sa otočí; bez prípustného poradia
+  sa pár vyradí. Ledger po sprísnení roly odmietne nové podanie, zachová však
+  kontrolu zhody pri opakovaní zápisu, vyrovnanie, refundáciu a obnovu neistého
+  podania po páde bez opätovného podania.
+
+Kontrola `check_integration.py --all` prejde fyzické balíky aj zdroje
+s neobmedzeným záznamom rozpočtu. Porovná kontrakt, dokumenty, tabuľku
+`evidence` a správanie Inspectora nad lokálnym exportom. [Postup](../README.md#vývoj).
+
+## Historický audit a návrh inkrementálneho toku
+
+Nasledujúce snímky revízií, služieb a prahov opisujú uvedené dátumy.
+Aktuálny stav vyžaduje samostatné prevádzkové overenie.
 
 **Dátum:** 2026-12-05  
 **Stav dokumentu:** Aktualizované po dokončení **Vlny 2A (Shared Core Integration)** — všetky štyri workstreamy Vlny 1 (`Matching & Arbitrage`, `Fortuna`, `Nike`, `Tipos`) sú zlúčené, prepojené cez zdieľané kontrakty a otestované offline na jednej integračnej vetve.  
@@ -25,7 +78,7 @@ V celom dokumente rozlišujeme šesť stavov, aby lokálne integrované ani plá
 | **[ODLOŽENÉ]** | Zmysluplné zjednotenie odložené na budúci veľký refaktoring (zvyšných 6 stávkoviek, plný SDK, prepis JS↔Python). |
 ---
 
-## 2. Aktuálna architektúra (realita produkcie k 2026-12-05)
+## 2. Architektúra produkcie k 2026-12-05
 
 ### 2.1 Produkčný dátový tok a procesy (`proxmox2`)
 

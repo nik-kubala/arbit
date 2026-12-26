@@ -51,8 +51,8 @@ from ..inspector.redesign import bettracker_commands as _bt_cmd
 from ..inspector.redesign import bettracker_journal as _bt_journal
 from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
 from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
-from .pilot_contracts import LIVE_CAPABILITIES
-from .storno import canonical_bookmaker
+from .pilot_contracts import LIVE_CAPABILITIES, permits_leg
+from .storno import STORNO_MATRIX, canonical_bookmaker, get_storno_rule
 
 __all__ = [
     "LedgerWriteResult",
@@ -1161,16 +1161,25 @@ class PilotLedgerBridge:
                     if step.endswith("_submit_uncertain"):
                         return "AMBIGUOUS_SUBMIT"
                     return "PARTIAL_ACCEPT" if row["accepted_minor"] < claim["cents"] else "ACCEPTED"
-        self.record_submit_uncertain(PilotUncertainRecord(
+        self._record_submit_uncertain(PilotUncertainRecord(
             audit_attempt_id=aid, phase=phase, bookmaker=claim["bookmaker"], stake_cents=claim["cents"],
             observed_cents=claim.get("observed_cents"),
             effective_us=min(int(claim["submitted_at"] * 1_000_000), self._now_us()),
             reason="crash_recovery_uncertain", sport="other", home="Home", away="Away",
             outcome="unknown", leg1_op_id=claim["leg1_bt_op_id"] if phase == "LEG2" else None,
-        ))
+        ), recovering=True)
         return "AMBIGUOUS_SUBMIT"
 
-    def _validate_parent(self, op_id, child, attempt_id, *, complete=False):
+    def _recorded(self, attempt_id, step, *, ticket_id=None):
+        """A restricted role may replay a fact, subject to the normal semantic idempotency check."""
+        with self._ledger.locked() as db:
+            row = db.execute(
+                "SELECT ticket FROM events WHERE request_id=? AND kind='record_external'",
+                (deterministic_pilot_uuid4(attempt_id, step),),
+            ).fetchone()
+        return row is not None and (ticket_id is None or row["ticket"] == ticket_id)
+
+    def _validate_parent(self, op_id, child, attempt_id, *, step, recovering=False):
         with self._ledger.locked() as db:
             rows = db.execute(
                 "SELECT a.book, e.data FROM tickets t JOIN accounts a ON t.account=a.id "
@@ -1180,13 +1189,17 @@ class PilotLedgerBridge:
             ).fetchall()
         if len(rows) != 1:
             raise PilotLedgerError("not_found", "Missing accepted first leg", status=404)
-        if complete and json.loads(rows[0]["data"]).get("capped"):
+        if step == "leg2_placed" and json.loads(rows[0]["data"]).get("capped"):
             raise PilotLedgerError("partial_accept", "A partial first leg cannot complete a hedge")
         parent = _BT_BOOK_TO_CANON.get(rows[0][0])
         if parent == child:
             raise PilotLedgerError("invalid_leg2_bookmaker", "The hedge requires a distinct bookmaker")
-        if not parent or not LIVE_CAPABILITIES[parent].online_cancel_supported:
+        if not parent:
             raise PilotLedgerError("leg1_mismatch", "Invalid parent bookmaker")
+        # An existing claim can still need an uncertainty hold after a policy change.
+        if not recovering and not (permits_leg(parent, first=True) and permits_leg(child, first=False)):
+            if not self._recorded(attempt_id, step):
+                raise PilotLedgerError("leg1_mismatch", "New hedge outside permitted leg order")
 
     def reconcile_ticket(self, outcome: str, *, ticket_id: str, at_us: int, evidence_ref: str,
                          gross_cents: int = 0, credit_ref: str | None = None,
@@ -1585,8 +1598,8 @@ class PilotLedgerBridge:
         fill = _coerce_leg_fill(fill, now_us=int(self._now_us()))
         attempt_id = _require_strict_bt_id(fill.audit_attempt_id, "audit_attempt_id")
         canon_book, _bt_book = _normalize_bt_book(fill.bookmaker)
-        if not LIVE_CAPABILITIES[canon_book].online_cancel_supported:
-            raise PilotLedgerError("invalid_leg1_bookmaker", "First leg cannot be cancelled online")
+        if not permits_leg(canon_book, first=True) and not self._recorded(attempt_id, "leg1_placed"):
+            raise PilotLedgerError("invalid_leg1_bookmaker", "First leg not permitted")
         ticket_ext_id = _require_strict_bt_id(fill.ticket_id, "ticket_id")
         stake_cents = _require_pos_cents(fill.stake_cents, "stake_cents")
         odds_str = canonical_bt_odds(fill.odds)
@@ -1738,7 +1751,7 @@ class PilotLedgerBridge:
             "evidence_reference",
         )
 
-        self._validate_parent(arb.leg1_op_id, canon_book, attempt_id, complete=True)
+        self._validate_parent(arb.leg1_op_id, canon_book, attempt_id, step="leg2_placed")
         with self._ledger.locked() as db:
             t1 = db.execute(
                 """SELECT t.id, t.op, t.submission, t.external_id, t.accepted_minor, t.accepted_odds, a.book
@@ -1884,8 +1897,9 @@ class PilotLedgerBridge:
         _bt_cmd.check_id(storno.leg1_bt_ticket_id)
         leg1_ext_id = _require_strict_bt_id(storno.leg1_ticket_id, "leg1_ticket_id")
         canon_book, bt_book = _normalize_bt_book(storno.bookmaker)
-        if not LIVE_CAPABILITIES[canon_book].online_cancel_supported:
-            raise StornoConfirmationError("Online cancellation unsupported")
+        if not permits_leg(canon_book, first=True) and not self._recorded(
+                attempt_id, "leg1_placed", ticket_id=storno.leg1_bt_ticket_id):
+            raise StornoConfirmationError("Missing prior first leg")
         refunded_cents = _require_pos_cents(storno.refunded_cents, "refunded_cents")
         cancelled_us = _require_us(storno.cancelled_us, "cancelled_us")
         refunded_us = _require_us(storno.refunded_us, "refunded_us")
@@ -2048,17 +2062,26 @@ class PilotLedgerBridge:
 
     def record_submit_uncertain(self, rec: PilotUncertainRecord | Mapping[str, Any]) -> LedgerWriteResult:
         """Record an UNCERTAIN Leg 1 or Leg 2 submit (`submission='unknown'`, hold + critical review)."""
+        return self._record_submit_uncertain(rec, recovering=False)
+
+    def _record_submit_uncertain(self, rec, *, recovering: bool) -> LedgerWriteResult:
         rec = _coerce_uncertain_record(rec, now_us=int(self._now_us()))
         attempt_id = _require_strict_bt_id(rec.audit_attempt_id, "audit_attempt_id")
         canon_book, _bt_book = _normalize_bt_book(rec.bookmaker)
         phase = str(_unwrap_enum(rec.phase) or "").strip().upper()
         if phase not in ("LEG1", "LEG2"):
             raise PilotLedgerError("invalid_phase", f"phase must be LEG1 or LEG2, got {rec.phase!r}")
-        if phase == "LEG1" and (not LIVE_CAPABILITIES[canon_book].online_cancel_supported or rec.leg1_op_id):
+        if phase == "LEG1" and rec.leg1_op_id:
             raise PilotLedgerError("invalid_phase_bookmaker", "Invalid first leg")
+        step = f"{phase.lower()}_submit_uncertain"
+        if not permits_leg(canon_book, first=phase == "LEG1") and not self._recorded(attempt_id, step):
+            # Only recover_submit may account for a pending pre-crash dispatch claim.
+            if (not recovering or canon_book not in STORNO_MATRIX
+                    or (phase == "LEG1" and not get_storno_rule(canon_book).is_verified_online_cancellable)):
+                raise PilotLedgerError("invalid_phase_bookmaker", "Invalid submit role")
         if rec.leg1_op_id is not None:
             _bt_cmd.check_id(rec.leg1_op_id)
-            self._validate_parent(rec.leg1_op_id, canon_book, attempt_id)
+            self._validate_parent(rec.leg1_op_id, canon_book, attempt_id, step=step, recovering=recovering)
         stake_cents = _require_pos_cents(rec.stake_cents, "stake_cents")
         effective_us = _require_us(rec.effective_us, "effective_us")
         reason = _safe_bt_text(rec.reason, fallback=f"pilot_{phase.lower()}_submit_uncertain", max_len=256)
@@ -2131,7 +2154,7 @@ class PilotLedgerBridge:
             "attempted_minor": stake_cents,
         }
         reply = self._replay_or_apply(
-            request_id=deterministic_pilot_uuid4(attempt_id, f"{phase.lower()}_submit_uncertain"),
+            request_id=deterministic_pilot_uuid4(attempt_id, step),
             action="record_external",
             data=cmd_data,
             semantic_key=semantic,
@@ -2188,7 +2211,8 @@ class PilotLedgerBridge:
         _bt_cmd.check_id(req.leg1_bt_ticket_id)
         leg1_ext_id = _require_strict_bt_id(req.leg1_ticket_id, "leg1_ticket_id")
         canon_book, bt_book = _normalize_bt_book(req.bookmaker)
-        if not LIVE_CAPABILITIES[canon_book].online_cancel_supported:
+        if not permits_leg(canon_book, first=True) and not self._recorded(
+                attempt_id, "leg1_placed", ticket_id=req.leg1_bt_ticket_id):
             raise PilotLedgerError("invalid_leg1_bookmaker", "Invalid first leg")
         effective_us = _require_us(req.effective_us, "effective_us")
         due_us = _require_us(req.storno_deadline_us, "storno_deadline_us") if req.storno_deadline_us is not None else None
@@ -2328,7 +2352,7 @@ class PilotLedgerBridge:
         )
         safe_reason = _safe_bt_text(rec.reason, fallback="leg2_unhedged_manual_required", max_len=320)
 
-        self._validate_parent(rec.leg1_op_id, canon_book, attempt_id)
+        self._validate_parent(rec.leg1_op_id, canon_book, attempt_id, step="leg2_unhedged")
 
         account_id = self.resolve_account_id(canon_book)
         evidence: dict[str, Any] = {"type": ev_type, "reference": ev_ref, "at_us": accepted_us}

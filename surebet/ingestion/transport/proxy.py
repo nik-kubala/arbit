@@ -627,6 +627,11 @@ class ProxyConfigStore:
         }
 
 
+def configured_proxy_file() -> str | None:
+    """Resolve at point of use; recovery and request routing must see the same setting."""
+    return os.environ.get(ENV_PROXIES_FILE)
+
+
 def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_config.BookmakerEffectiveConfig | None = None,
                                 proxies_file: str | Path | None = None) -> ResolvedProxy:
     """Vyhodnotí proxy pre jedného bookmakera.
@@ -646,7 +651,7 @@ def resolve_proxy_for_bookmaker(bookmaker: str, *, bookmaker_cfg: bookmaker_conf
         return ResolvedProxy(bookmaker=key, enabled=True, source="source_budgets.json",
                              error="source_policy_unavailable")
     proxy_only = key == "monacobet" or bool(auth.proxy_authorization_kind)
-    pf = proxies_file or os.environ.get(ENV_PROXIES_FILE)
+    pf = proxies_file or configured_proxy_file()
     if pf:
         store = ProxyConfigStore(pf)
         try:
