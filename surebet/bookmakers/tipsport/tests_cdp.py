@@ -88,6 +88,14 @@ def _rebase(data: dict, start: float) -> dict:
             elif isinstance(node, dict):
                 if "nameFull" in node and "id" in node:
                     node["dateClosed"] = stamp
+                    # Aj existujúce dátumy buniek v2 posuň spolu s hlavičkou, rovnako ako v detaile.
+                    for row in node.get("oppRows") or ():
+                        if not isinstance(row, dict):
+                            continue
+                        for cell in row.get("oppsTab") or ():
+                            if (isinstance(cell, dict) and type(cell.get("eventId")) is int and cell["eventId"] > 0
+                                    and isinstance(cell.get("dateClosed"), str) and cell["dateClosed"]):
+                                cell["dateClosed"] = stamp
                 for value in node.values():
                     walk(value)
         walk(out)
