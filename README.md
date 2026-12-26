@@ -40,6 +40,7 @@ export PYTHONPATH="$PWD"
 cd "$(mktemp -d)"  # izolovaný pracovný adresár bez produkčnej konfigurácie
 python -m surebet.ingestion list
 python -m unittest surebet.ingestion.tests_registry surebet.ingestion.tests_adapter_parity
+python -m unittest tests.analytics.test_registry_roles surebet.execution.tests_r45_live surebet.execution.tests_pilot_ledger
 python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/test_gate.py"
 python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" --all
 python -m surebet.tests

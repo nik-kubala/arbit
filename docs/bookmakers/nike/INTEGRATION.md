@@ -27,8 +27,9 @@ Odstránenie vyžaduje ďalší úplný prechod po uplynutí platnosti.
 
 ## Prečo táto stratégia
 
-Oddelené plánovanie zoznamov a detailov umožňuje zohľadniť čas štartu a vek cien. Balík obsahuje aj klientské
-funkcie `prematch.py`, ale `adapter.build()` spája Scanner so vzdialeným exportom.
+Oddelené plánovanie zoznamov a detailov umožňuje zohľadniť čas štartu a vek cien.
+`adapter.build()` vytvorí čítač Gateway. Pri explicitnom exporte používa Runner priamo
+`REMOTE_ADAPTER = NikeAdapter`, aby zachoval odkazy na zápasy bez spustenia zberača.
 
 ## Znovupoužité spoločné komponenty
 

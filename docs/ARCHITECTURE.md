@@ -4,13 +4,14 @@
 
 `surebet/bookmakers/<key>/__init__.py` obsahuje ľahké `INFO: BookmakerInfo`.
 `surebet/ingestion/registry.py` objaví balíky bez spustenia zberačov. Neplatné
-metadáta a všetkých účastníkov nejednoznačnej identity izoluje; dôvody zobrazí
+metadáta aj kolízie identít, aliasov a `top_origin_hosts` izoluje; dôvody zobrazí
 `python -m surebet.ingestion list`. Zdieľaná rodina je dovolená, zabraňuje
 arbitráži medzi vlastnými kanálmi. `registry.build(key)` načíta `adapter.build()`
 a overí identitu, režimy a implementáciu `collect()` a `resync(source)`.
 Chýbajúci alebo poškodený adaptér sa preskočí s chybou. `serve` bez použiteľného
-adaptéra skončí s chybou. Po neúspešnom štarte Runner uvoľní vlastné zdroje
-a bez zásahu štart neopakuje.
+adaptéra skončí s chybou. Pri zlyhaní `start()` Runner uvoľní vlastné zdroje,
+zapíše `start_failed` aj pri oneskorenej chybe a štart neopakuje. Dávku s cudzou
+identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
 
 - **HTTP:** `ingestion.adapter.BaseHttpAdapter` poskytuje oddelené `BatchBuilder`
   a resync PREMATCH a prípadného in-play prúdu. Fortuna vlastní klienta, pravidlá
@@ -18,12 +19,16 @@ a bez zásahu štart neopakuje.
 - **Chrome/CDP:** `ingestion.wire.BaseChromeAdapter.from_config(INFO)` číta
   `/odds/v1` z explicitného exportu alebo Gateway. Niké pridáva deklaráciu odkazov.
   Prehliadač vlastní oddelený kolektor. Pri explicitnom `INGEST_REMOTE`
-  číta Runner priamo cez `RemoteAdapter`, bez vytvorenia lokálneho producenta.
+  použije Runner `registry.build_remote()` bez volania lokálneho `build()`.
+  Čítačom je `RemoteAdapter` alebo jeho špecializácia `REMOTE_ADAPTER` (Niké).
+  Prázdny export pre daný kľúč zablokuje aj použitie existujúceho producenta.
 - **Povolenie:** registrácia ani `BOOKMAKERS` neprebijú centrálnu konfiguráciu.
   Explicitný `mode` v `bookmakers.json` má prednosť pred `INFO.collector_mode`.
   Chýbajúci rozpočet, zákaz zdroja, STOP, neplatná povinná trasa a guard ostávajú
   samostatné prekážky. V starom režime bez `bookmakers.json` môže Scanner čítať
   explicitný vzdialený export `reference_only`; tým sa nepovoľuje producent.
+  Gateway vynechá chýbajúci alebo chybný CDP zdroj aj zdroj bez rozpočtu.
+  Neplatná globálna konfigurácia a konflikt zámkov stále zastavia štart.
 - **Relácie:** `INFO.session` určuje poradie, názvy, aliasy, politiku explicitnej
   priamej trasy a najvyššiu povolenú rolu. Pohľady v `surebet/bookmaker_registry.py`
   používajú proxy, relácie prehliadača, Ledger, Analytics a pilot. Nová SK relácia
@@ -31,6 +36,13 @@ a bez zásahu štart neopakuje.
   vylučuje prvú nohu aj pri dostupnom storne. SYNOTtip je iba druhá noha,
   Stake je trvalo zakázaný. `INFO.live` označuje kurzy počas zápasu.
   LIVE exekúcia má samostatné brány a ostáva vypnutá.
+- **Analytika a exekúcia:** oba extraktory SQLite zachovajú súhrny registrovaných
+  SK relácií. Párové štatistiky, odporúčania a alokácie vychádzajú z `PILOT_DRY_PAIRS`.
+  `permits_leg()` vyžaduje na prvú nohu `EITHER` a overené online storno.
+  Ak je prípustné len opačné poradie, plán sa otočí; bez prípustného poradia
+  sa pár vyradí. Ledger po sprísnení roly odmietne nové podanie, zachová však
+  kontrolu zhody pri opakovaní zápisu, vyrovnanie, refundáciu a obnovu neistého
+  podania po páde bez opätovného podania.
 
 Kontrola `check_integration.py --all` prejde fyzické balíky aj zdroje
 s neobmedzeným záznamom rozpočtu. Porovná kontrakt, dokumenty, tabuľku

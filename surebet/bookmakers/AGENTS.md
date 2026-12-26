@@ -21,7 +21,8 @@ Core principle: **collect all accessible native data; classify only what is suff
 - An adapter is a package `surebet/bookmakers/<key>/` with `INFO` in `__init__.py` and `build()` in `adapter.py`,
   discovered by `surebet/ingestion/registry.py`. Keep INFO import-light; `build()` performs no network I/O.
   Use `ingestion.adapter.BaseHttpAdapter` (Fortuna) or `ingestion.wire.BaseChromeAdapter` (Niké) where applicable.
-  Implement `docs/SHARED_CONTRACTS.md`. Registration alone never authorizes collection or execution.
+  Explicit `INGEST_REMOTE` skips `build()`; set `REMOTE_ADAPTER` for a specialized reader (Niké).
+  Empty exports fail closed. Implement `docs/SHARED_CONTRACTS.md`. Registration grants no permissions.
 - Never build a bookmaker-specific matcher, event identity, scheduler, AdaptiveRate, revalidation queue, OddsStore,
   Review Queue or proxy manager without proving that the shared one cannot support the need.
 - `enabled=false` blocks scheduling and collection through every startup path, including explicit start commands and

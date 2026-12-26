@@ -32,6 +32,11 @@ ani povinnú trasu nesmie prelomiť explicitný štart či uložený stav.
 | `native` | `surebet/bookmakers/fortuna/adapter.py` | `BaseHttpAdapter` v `ingestion.adapter`: `super().__init__(effective_info, clock=clock)` poskytne `_prematch`, voliteľný `_live_batches` a oddelené `resync(source)`. Adaptér riadi klienta, vlastné vlákna, pacing, zdravie a mapovanie. |
 | `cdp` | `surebet/bookmakers/nike/adapter.py`, `cdp_source.py` | `BaseChromeAdapter` v `ingestion.wire`: `build()` vráti `MyAdapter.from_config(INFO)`. Číta explicitný export alebo Gateway. Izolovaný prehliadač vlastní kolektor. Doplň jeho povolené zapojenie a preklad dávok na strane Gateway. |
 
+Pri explicitnom `INGEST_REMOTE` Runner preskočí `build()` a použije `RemoteAdapter`.
+Ak čítač potrebuje vlastné schopnosti, v `adapter.py` deklaruj triedu s pôvodným
+konštruktorom, napríklad `REMOTE_ADAPTER = NikeAdapter` pre odkazy na zápasy.
+Over schopnosti cez `runtime.runner(key)` a odmietnutie prázdneho exportu.
+
 Pri oboch režimoch zdokumentuj spôsob spustenia, prístupové predpoklady,
 alternatívy, stránkovanie, aktualizácie, kapacitu, obmedzenia, obnovu a dôvod
 voľby. Pri Chrome odlíš automatický rozsah od manuálne otvorených stránok,
@@ -41,7 +46,8 @@ Ak podporovaný prístup chýba, zdokumentuj medzeru a pozastav príslušný tok
 ## Hranica a kontinuita
 
 - `build()` je bez sieťovej prevádzky. Vráti `Adapter` s rovnakou identitou;
-  konfigurácia môže zúžiť režimy. `start()` spustí zber, `stop()` uvoľní zdroje.
+  konfigurácia môže zúžiť režimy. Zápas mimo nich zneplatní celú dávku.
+  `start()` spustí zber, `stop()` uvoľní zdroje aj po čiastočnom štarte.
 - `collect()` odovzdá pripravené dávky `surebet-odds/1`. Pre každý prúd drž
   samostatný `BatchBuilder`, `Health` a `Coverage`. Pri lokálnom zbere nečakaj
   v `collect()` na sieť. `Item.of(fx)` je vhodné pre malý stav; `Same` iba pri
