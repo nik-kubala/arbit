@@ -191,8 +191,10 @@ def test_chance_aux_legacy_preserved() -> None:
         gw = Gateway(["tipsport"], tmp, clock=clock, lock_dir="",
                      modules={"tipsport": _fake_site("tipsport", ("tipsport.sk",), "TipsportSK")})
         assert "chance" in gw.aux, "legacy aux kanál ostáva, kým Chance nie je stránka"
+        assert "chance" in gw.plan()["disabled"] and "chance" not in gw.plan()["sites"]
         reply = gw.ingest([_item(LIST_URL, {"offerSuperSports": []}, clock.t)], "prematch")
         assert reply["rejected"] == {"aux_not_exported": 1}, reply
+        assert "chance" in gw.disabled() and "tipsport" not in gw.disabled()
 
 
 def run() -> None:

@@ -1,19 +1,19 @@
 # Chance – integrácia
 
 Adaptér: `surebet/bookmakers/chance/` · identita kurzov `ChanceSK` (rodina `Tipsport`) · web https://www.chance.sk
-Stav: overené na záznamoch (offline kontrakt + live overenie 1:1 kanála) · posledné overenie 25. 12. 2026
+Stav: overené offline 26. 12. 2026 · zber vypnutý (`denied_403`)
 Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný stav ich nenahrádza).
 
 Chance.sk je druhý kanál rovnakej platformy ako Tipsport: overené naživo 25. 12. 2026 – zhoda 1043/1043 ID
-zápasov v zozname (odpovede bajtovo identické okrem kurzov pohnutých medzi fetchmi) a 923/923 buniek kurzu
-v párovom detaile fetched 5 s od seba (VERIFICATION.md). Adaptér preto zdieľa parsovanie a klasifikáciu
+zápasov v zozname (tri rozdielne kurzy pri odstupe asi 15 s) a 923/923 buniek kurzu
+v párovom detaile s odstupom 5 s (VERIFICATION.md). Adaptér preto zdieľa parsovanie a klasifikáciu
 významu s balíkom `surebet.bookmakers.tipsport`, ale má vlastnú identitu `ChanceSK` (kanonické meno z
 `surebet/source_budgets.json`; legacy PulseScore identita „Chance“ ostáva v `providers.LEGACY_FAMILIES`
 pre staré dáta): produkčný Tipsport zdroj cudzie originy zámerne odmieta (`third_party_origin`
 v `tipsport/cdp_source.py`). Engine rodinu deduplikuje (`arbitrage._top_families`, páry len z rôznych
-rodín), takže ChanceSK a TipsportSK sa nikdy nespária proti sebe a čerstvé kurzy Chance držia rodinný
-slot, keď zber Tipsportu nestíha (expirované kurzy Tipsportu vypadnú, Chance ich nahradí rovnakými
-cenami). Adaptér nahrádza starší PulseScore zdroj rovnakej identity (`replaces=("pulsescore:chance",)`
+rodín), takže ChanceSK a TipsportSK sa nikdy nespária proti sebe. Kurzy ChanceSK po prípadnej aktivácii
+zostanú pod vlastnou identitou. Zhoda cien v každom okamihu nie je preukázaná.
+Adaptér nahrádza starší PulseScore zdroj rovnakej identity (`replaces=("pulsescore:chance",)`
 – politika `registry.replaced`, rovnaká ako bet365/doxxbet/fortuna).
 
 **Publikum:** agenti/telemetria (stav zdroja, rozpočty, denied signály pre Inspector) a používatelia
@@ -23,7 +23,7 @@ Scannera cez overené kurzy (`/odds/v1` export brány). Nie je to priamy kanál 
 
 PREMATCH (INFO.live=False, LIVE sa touto cestou nezbiera). Zo zoznamu `POST /rest/offer/v2/offer` všetky
 zápasy so všetkými bunkami `oppRows[].oppsTab[]` (hlavička + čiastočné ceny; capture 25. 12. 2026: 1043
-zápasov, 24 superšportov, 1803 trhov, 4205 výberov). Z detailu `GET /rest/offer/v3/matches/<id>` plnú
+zápasov, 22 športov, 1802 trhov, 4204 výberov po vyradení výplne s nulovými ID). Z detailu `GET /rest/offer/v3/matches/<id>` plnú
 štruktúru trhov zápasu (capture: 446 trhov / 923 výberov). Trhy známe len zo zoznamu ostanú bez významu
 (`semantics=None` + note) až do detailu – zbierajú sa, neporovnávajú. Príznak `inLive` sa ukladá do `extra`,
 ale nie je dôkazom LIVE stavu (môže označovať budúci prenos). Objavovanie je automatické z plánu brány
@@ -36,8 +36,10 @@ Reťazec: superšporty (`offerSuperSports[].id.superSportId`) -> záložky (`tab
 `boxes[]` -> `cells[]`, trh = `eventId`; zoznam: bunky `oppsTab[]` grupované podľa `eventId`).
 Stránkovanie zoznamu: `pagination.nextPage` (capture 25. 12. 2026: `nextPage=false`, celá ponuka v jednej
 stránke pri limite 3000; kolektor musí `nextPage=true` dolistiť stránkou `page`). Koniec zoznamu = stránka
-bez `nextPage`. Nový zápas = nové ID v zozname; zrušený zápas = chýba v novšom úplnom zozname (prune podľa
-štartu 6 h). Nový/zrušený trh: len úplný detail s dôkazom GROUP_ALL (`complete=True`) je autorita rozsahu;
+bez `nextPage`. V oboch cestách `ended` zápas uzavrie; `postponed`, `canceled`, `cancelled` a `abandoned`
+ho pozastavia. Chýbajúci príznak pozastavenie neruší. Z plánu aj exportu také zápasy vypadnú.
+SRL sa odfiltruje pred dávkou (`filtered_srl_events`); existujúci zápas odíde cez `removed`.
+Zápasy viac než 6 h po štarte sa čistia pri `collect()`. Len úplný detail s dôkazom GROUP_ALL (`complete=True`) je autorita rozsahu;
 neúplný detail nič nemaže (staré kurzy expirujú cez `max_age`).
 
 Plán (`CaptureSource.plan`): `wanted` = nerozbehnuté zápasy, ktoré potrebujú detail – buď ho ešte žiadny
@@ -55,6 +57,9 @@ v Chrome automatu (`tools/bet365-cdp`), požiadavky `fetch()` v kontexte stránk
 zoznam `POST /rest/offer/v2/offer?limit=3000`, detail `GET /rest/offer/v3/matches/<id>?fromResults=false`.
 v3 pohľady `POST /rest/offer/v3/offer` zatiaľ nie sú zachytené vo fixtures – cesta ich neprijíma (fail closed).
 Karta je v `BUDGET_SITES` (izolovaný BrowserContext + zákaz skriptov stránky; `ownTabRaw` to z neho odvodzuje).
+Pred prvým REST dopytom sa čaká na potvrdený dokument na vlastnom origine, dokončené načítanie,
+kontrolu výzvy a platnú anonymnú reláciu. Bez potvrdenia sa zber zastaví. Pri troch chybách sa
+60-sekundová pauza kontroluje po najviac 500 ms kvôli vypnutiu a neúplnému účtovníctvu.
 Limity a STOP: tempo riadi zdieľaný AdaptiveRate s stropmi výhradne z centrálnej konfigurácie
 (`effective_ceiling_rps` AJ `technical_max_rps` musia byť kladné; žiadny legacy `chance_rps`, žiadny
 predvolený 1/3/s ani technický fallback 10 – bez platného rozpočtu kolektor nevykoná požiadavku a
@@ -64,8 +69,7 @@ predvolený 1/3/s ani technický fallback 10 – bez platného rozpočtu kolekto
 chance.sk detaile objavuje intermitentne (merané 25. 12. 2026: ~5 z 8 pokusov naprieč čerstvými reláciami;
 zoznam nebol challenge-ovaný) – challenge sa neobchádza, zber stojí. Zlyhaný discovery (503/5xx,
 malformovaný JSON, chybná štruktúra) sa neopakuje v tesnej slučke: backoff pred dispatchom
-(`listRetryAt` + adaptívna pauza z `observe`). Pasívny transport (WS/stream) pre PREMATCH ne overený –
-NEOVERENÉ.
+(`listRetryAt` + adaptívna pauza z `observe`). Pasívny transport (WS/stream) pre PREMATCH je neoverený.
 
 ## Úvodný stav a priebežné aktualizácie
 
@@ -79,7 +83,9 @@ prijatia zdrojom – oddelený od kotvy potvrdenia. Testy `test_started_at_is_co
 `test_started_at_validation_and_observed_at`. Duplicitný upload je idempotentný
 (`test_duplicate_accept_idempotent`), oneskorený requeue staršieho detailu sa zahodí
 (`test_detail_requeue_older_ignored`). Zlučovanie je po výberoch (rovnaké natívne ID): cenu/stav nesie
-novšie pozorovanie, sémantiku/role/mená štrukturálna strana (detail); výber chýbajúci v novšom pozorovaní
+novšie pozorovanie, sémantiku, roly, mená, `extra` a `note` vrátane `None` detail.
+Stav trhu určuje zdieľané `market_status` zo zlúčených výberov. Chýbajúca povinná rola
+(napr. pozastavená remíza) zablokuje celý výsledkový trh. Výber chýbajúci v novšom pozorovaní
 ostáva nedotknutý a pri čiastočnom pokrytí zostáva starší čas trhu. Detail s kotvou staršou než posledné
 pozorovanie zápasu sa celý ignoruje – pri čase na úrovni trhu sa poradie nedá bezpečne zlúčiť a starý
 detail by vrátil späť novšiu cenu (P1 out-of-order; `test_late_complete_detail_does_not_roll_back_newer_price`).
@@ -107,7 +113,7 @@ Native-first rozhodovací záznam (podľa references/architecture.md):
   automaticky otvorená karta /kurzy kolektorom (nie ručné pohľady), prevádzkové overenie zatiaľ NEOVERENÉ
   (zber je default OFF – viď Známe obmedzenia).
 - **Zdieľanie s Tipsportom:** parsovanie/klasifikácia sa znovupoužívajú z `surebet.bookmakers.tipsport`
-  (bajtovo identické payloady – dôkaz v VERIFICATION.md); site-specific ostáva routing hostu chance.sk,
+  (zhodná štruktúra záznamov – dôkaz v VERIFICATION.md); site-specific ostáva routing hostu chance.sk,
   identita `ChanceSK`, URL origin a merge politika tohto zdroja.
 
 ## Znovupoužité spoločné komponenty
@@ -125,7 +131,7 @@ ID zápasu = `match.id` (string), ID trhu = `eventId` (detail) resp. `eventId` b
 o statné sa zbierajú ako `sport_unmapped`). Čas: `dateClosed` (ISO s zónou) -> `start`; potvrdenie
 `confirmed_at` = kotva started_at/captured_at (viď vyššie), `observed_at` = lokálny príjem, `max_age=300 s`,
 na úrovni trhov. Účastníci: z `nameFull` („domáci - hostia“), fallback `participantHome/participantVisiting`.
-URL zápasu sa po mapovaní prepíše na `https://www.chance.sk` (zdieľaný fixture() prefixuje tipsport.sk).
+Posledná platná relatívna URL sa zachová pri oboch poradiach správ a dostane prefix `https://www.chance.sk`.
 Klasifikované trhy (detail, capture 8834443): 38 trhov / 11 typov so sémantikou – víťaz riadneho času
 (3-cestný, roly home/draw/away), dvojitá šanca, totals s .5 čiarami (over/under), periodové trhy 1.–3.
 tretiny, btts; dôkaz pravidiel = zdieľané overené pravidlá Tipsportu nad identickými natívnymi kódmi
@@ -145,7 +151,7 @@ AGENTS §2 – žiadny duplicitný zoznam). Chance sa registruje LEN s povolenou
 (`authoritative_source=="bookmakers.json"` + `permits("chance")` + mode `cdp`); legacy režim ju nespustí
 ani pri `--sites chance` (legacy `permits()` vracia True napriek veto). Legacy `AUX = {"chance.sk":
 ("chance", "tipsport")}` ostáva pre legacy kanály, ale pri registrovanej stránke `chance` sa aux
-neregistruje a `disabled()` ho preskočí – izolácia od Tipsportu (stav Tipsportu Chance nevypína).
+neregistruje. Bez samostatne povolenej ChanceSK zostane `chance` v `disabled` aj pri aktívnom AUX.
 Offline testy:
 
 ```sh
@@ -186,5 +192,8 @@ zber stojí (neobchádza sa).
 - Trhy len zo zoznamu nemajú význam do detailu; odchod trhu z ponuky sa aplikuje len na úplných detailoch
   (GROUP_ALL), inak kurzy expirujú cez max_age.
 - LIVE sa nezbiera; PulseScore zdroj `pulsescore:chance` sa po aktivácii adaptéra vypne (`replaces`).
-- `wanted` môže byť po prvom overview veľký (všetky nerozbehnuté zápasy čakajú na prvý detail); kolektor
-  ich obslúži oldest-first v rámci rozpočtu, hot má kratší cieľ obnovy primeraný tempu.
+- Pri trvalom dopyte v oboch skupinách nasleduje po troch `hot` jeden `wanted`. V rámci skupiny ide
+  najskôr najstarší splatný detail. Rozpočet nemusí stačiť na obnovu všetkých pred uplynutím TTL.
+- Cielená revalidácia (`createVerifyPoller`) nie je zapojená, požiadavka na obnovu môže vypršať.
+  Settlement ostáva neoverený, prepojenia na vykonanie stávky a správa relácií sú mimo integrácie.
+  Prehľad môže do dávky preniesť celý zápas vrátane detailných trhov.

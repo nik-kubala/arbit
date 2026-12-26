@@ -881,8 +881,10 @@ class Gateway:
             if self.states.state_value(name) != ENABLED:
                 out.add(name)
         for aux in (a for a, _ in AUX.values()):
-            if aux in self.sites:
-                continue        # first-class stránka má vlastný stav vyššie; legacy aux ju nesmie vypínať via rodiča
+            if aux in KNOWN_SITES or aux in self.sites:
+                # O registrovanom zdroji už rozhodol jeho vlastný stav vyššie. Legacy AUX
+                # bez samostatného zdroja zostáva v disabled aj pri povolenom rodičovi.
+                continue
             if aux not in self.aux or self.states.state_value(aux) != ENABLED \
                     or self.states.state_value(self.aux[aux].parent) != ENABLED:
                 out.add(aux)

@@ -1,5 +1,5 @@
-// Samostatný zberač Chance (prematch) – druhý kanál platformy Tipsport: chance.sk nesie bajtovo identické
-// odpovede ako tipsport.sk (overené naživo 25. 12. 2026: 1043/1043 ID zápasov v zozname, 923/923 buniek
+// Samostatný zberač ChanceSK (prematch) – druhý kanál platformy Tipsport: rovnaká štruktúra ponuky
+// ako tipsport.sk (vzorka z 25. 12. 2026: 1043/1043 ID zápasov v zozname, 923/923 buniek
 // v párovom detaile – surebet/bookmakers/chance/VERIFICATION.md). Požiadavky vykoná OTVORENÁ STRÁNKA
 // https://www.chance.sk/kurzy (fetch v jej kontexte, serverová relácia z /kurzy), plánuje ich tento program.
 // Zásady: len čítanie verejnej ponuky, žiadne prihlásenie, žiadne obchádzanie blokád ani challenge.
@@ -25,8 +25,8 @@
 //
 // Vrstvy: zoznam POST /rest/offer/v2/offer?limit=3000 (stránkovanie `page` pri pagination.nextPage),
 // detail GET /rest/offer/v3/matches/<id>?fromResults=false pre wanted/hot z plánu brány. Cieľ obnovy
-// hot je primeraný aktuálnemu tempu (dopyt hot nepresiahne ponuku), aby wanted mimo prvých 60 hot
-// nehladovali; stupne wanted sa počítajú podľa indexu vo wanted. Prevody na kontrakt surebet-odds/1
+// hot je primeraný aktuálnemu tempu; pri súbežnom dopyte sa po troch hot obslúži jeden wanted.
+// Stupne wanted sa počítajú podľa indexu vo wanted. Prevody na kontrakt surebet-odds/1
 // robí surebet/bookmakers/chance/cdp_source.py na strane brány.
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {looksHtml} from './plan.mjs';
@@ -83,6 +83,7 @@ export class ChanceCollector {
     this.deniedUntil = Number(st.blockedUntil) || 0;
     this.lastListAt = 0;
     this.listRetryAt = 0;          // backoff pred ďalším dispatchom discovery po zlyhaní
+    this.hotStreak = 0;
     this.lastDetail = new Map(); this.attempt = new Map();
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lists: 0, details: 0, lastStatus: 0,
       lastOk: 0, lastFail: 0, born: d.now(), err: ''};
@@ -174,10 +175,10 @@ export class ChanceCollector {
   }
 
   // Jeden discovery pass: stránky 1..N, kým pagination.nextPage nie je true (strop PAGE_SAFETY_LIMIT).
-  async discovery() {
+  async discovery(stopped = () => false) {
     if (this.d.now() < this.listRetryAt) return;   // backoff pred dispatchom (nie tesná slučka)
     for (let page = 1; page <= PAGE_SAFETY_LIMIT; page++) {
-      if (this.blocked() || this.d.off()) return;
+      if (stopped() || this.blocked() || this.d.off()) return;
       const body = listBody({page});
       const r = await this.fetch(LIST_PATH, body, 'discovery');
       if (!r) { this._scheduleListRetry(); return; }
@@ -195,23 +196,31 @@ export class ChanceCollector {
     this.listRetryAt = Math.max(this.listRetryAt, this.d.now() + pause);
   }
 
-  // Najdlhšie neobnovený detail z wanted/hot; hot (blízko surebetu) má kratší cieľ a prednosť.
+  // Najstarší splatný detail v každej skupine zvlášť. Spoločné poradie by pri veľkej
+  // ponuke uprednostnilo všetky prvé stiahnutia pred každou ďalšou obnovou hot.
   nextDetail() {
     const hot = new Set(this.hot());
     const wanted = this.wanted().filter(id => !hot.has(id));
     // Cieľ hot primeraný aktuálnemu tempu: dopyt hot (počet / cieľ) nepresiahne ponuku – inak by
     // pri nízkom tempe hot (pevných 15 s je nedosiahnuteľných) trvalo vytláčal wanted mimo top 60 hot.
     const hotGoal = Math.max(15, Math.ceil(hot.size / Math.max(this.rate, 0.05)) + 5);
-    const ids = [...hot, ...wanted];
-    let pick = null, oldest = Infinity;
-    ids.forEach((id, i) => {
-      const wi = i - hot.size;                     // stupeň podľa indexu vo WANTED, nie v spojenom zozname
-      const goal = hot.has(id) ? hotGoal : (wi < 15 ? 45 : wi < 60 ? 240 : 360);
-      if (!this.due(id, goal)) return;
-      const t = this.lastDetail.get(id) || 0;
-      if (t < oldest) { oldest = t; pick = id; }
-    });
-    return pick;
+    const oldest = (ids, goal) => {
+      let pick = null, oldestAt = Infinity, i = 0;
+      for (const id of ids) {
+        if (!this.due(id, goal(i++))) continue;
+        // Neúspešný pokus posunie poradie, nikdy čas potvrdenia ceny.
+        const at = Math.max(this.lastDetail.get(id) || 0, this.attempt.get(id) || 0);
+        if (at < oldestAt) { oldestAt = at; pick = id; }
+      }
+      return pick;
+    };
+    const priority = oldest(hot, () => hotGoal);
+    if (priority === null || this.hotStreak >= 3) {
+      const regular = oldest(wanted, i => i < 15 ? 45 : i < 60 ? 240 : 360);
+      if (regular !== null) { this.hotStreak = 0; return regular; }
+    }
+    if (priority !== null) this.hotStreak = Math.min(3, this.hotStreak + 1);
+    return priority;
   }
 
   async detail(id) {
@@ -230,7 +239,7 @@ export class ChanceCollector {
   }
 
   async run(stopped) {
-    let stateAt = 0;
+    let stateAt = 0, backoffUntil = 0;
     for (;;) {
       if (stopped()) { this.disposed = true; return 'stopped'; }
       if (this.wrongHost >= 3 || this.pageFail >= 8) { this.disposed = true; return 'page'; }
@@ -238,6 +247,7 @@ export class ChanceCollector {
       if (n - stateAt >= 20) {
         stateAt = n;
         try { await this.d.upload({url: CHANCE_ORIGIN + '/__surebet_state', body: null, data: this.state(), captured_at: n}); } catch (_) {}
+        if (stopped()) { this.disposed = true; return 'stopped'; }
       }
       if (!this.configured()) { await this.d.sleep(5000); continue; }   // bez rozpočtu ani fetch (fail closed)
       if (this.blocked() || this.d.off() || (this.d.paused && this.d.paused()) || this.adaptive.paused()) {
@@ -246,13 +256,18 @@ export class ChanceCollector {
       // Backoff PRED dispatchom: pri opakovaných zlyhaniach sa najprv čaká, až potom sa čokoľvek
       // odošle – discovery-due vetva nesmie preskočiť kontrolu failStreak (review P2).
       if (this.failStreak >= 3) {
-        await this.d.sleep(60_000);
+        if (!backoffUntil) backoffUntil = n + 60;
+        if (n < backoffUntil) {
+          await this.d.sleep(Math.min(500, Math.ceil((backoffUntil - n) * 1000)));
+          continue;
+        }
+        backoffUntil = 0;
         this.failStreak = 0;
         this.listRetryAt = Math.max(this.listRetryAt, this.d.now() + 60);
         continue;
       }
       if (n - this.lastListAt >= this.roundSec && n >= this.listRetryAt && !this.adaptive.paused()) {
-        await this.discovery(); continue;
+        await this.discovery(stopped); continue;
       }
       const id = this.nextDetail();
       if (id) { await this.detail(id); continue; }

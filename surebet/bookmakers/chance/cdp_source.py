@@ -1,10 +1,10 @@
 """CDP zdroj pre Chance – prevod uploadov kolektora `tools/bet365-cdp/chance.mjs` na dávky `surebet-odds/1`.
 Iba PREMATCH (zdroj `prematch`, INFO.live=False).
 
-Chance.sk je druhý kanál rovnakej platformy ako Tipsport (rodina `Tipsport`): nadvázuje na
-bajtovo identické odpovede (overené 25. 12. 2026 – VERIFICATION.md), preto parsovanie a klasifikáciu
+Chance.sk je druhý kanál rovnakej platformy ako Tipsport (rodina `Tipsport`): používa zhodnú
+štruktúru odpovedí (vzorka z 25. 12. 2026 – VERIFICATION.md), preto parsovanie a klasifikáciu
 významu zdieľa s balíkom `surebet.bookmakers.tipsport` cez `mapping.py`. Identita je vlastná
-(`Chance`), nie TipsportSK: produkčný Tipsport zdroj zámerne odmieta cudzie originy
+(`ChanceSK`): produkčný Tipsport zdroj zámerne odmieta cudzie originy
 (`third_party_origin` – „Chance je len rodina, nie nezávislý svedok“); engine rodinu deduplikuje
 (`_top_families`), takže Chance a TipsportSK sa nikdy nespária a čerstvé kurzy Chance držia
 rodinný slot, keď zber Tipsportu nestíha.
@@ -47,8 +47,9 @@ from typing import Any, Mapping
 from urllib.parse import urlparse
 
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import (CLOCK_AHEAD_SEC, Batch, Coverage, Fixture, Health, Market,
+from ...ingestion.contract import (CLOCK_AHEAD_SEC, OPEN, Batch, Coverage, Fixture, Health, Market,
                                    Selection)
+from ..tipsport.mapping import market_status
 from . import INFO, mapping
 
 SITE = "chance"
@@ -68,6 +69,8 @@ _DETAIL_MARK = "/rest/offer/v3/matches/"
 
 # Každé známe obmedzenie zberu slovne (Coverage.gaps):
 GAPS = (
+    "SRL sa filtruje v zozname aj detaile (filtered_srl_events); výplňové bunky bez kladného "
+    "natívneho ID výberu a trhu sa vynechávajú",
     "CDP cesta: zoznam POST /rest/offer/v2/offer + detaily GET /rest/offer/v3/matches/<id> len pre "
     "zápasy z plánu brány; tempo a pokrytie detailov riadi kolektor chance.mjs a centrálny rozpočet "
     "(bookmakers.json), nie tento zdroj",
@@ -124,11 +127,11 @@ def _merge_market(base: Market, over: Market, base_time: float, over_time: float
         sels.append(_merge_selection(s, o, struct_base) if o is not None else s)
     sels.extend(over_sels.values())
     src, dst = (base, over) if struct_base else (over, base)
-    return replace(base, name=src.name or dst.name, selections=tuple(sels),
+    selections = tuple(sels)
+    return replace(base, name=src.name or dst.name, selections=selections,
                    type_id=src.type_id or dst.type_id,
-                   semantics=src.semantics if src.semantics is not None else dst.semantics,
-                   note=src.note if src.note is not None else dst.note,
-                   status=over.status if full else base.status,
+                   semantics=src.semantics, note=src.note, extra={**dst.extra, **src.extra},
+                   status=market_status(src.semantics, selections),
                    observed_at=max(base.observed_at, over.observed_at),
                    source_ts=over.source_ts if over.source_ts is not None else base.source_ts,
                    confirmed_at=max(base_time, over_time) if full else min(base_time, over_time),
@@ -162,7 +165,8 @@ class CaptureSource:
         # fixture_id -> [seen_at, fixture, detail_at, detail_complete]
         self._fixtures: dict[str, list] = {}
         self._declared: dict[str, int] = {}
-        self._sports: Counter[str] = Counter()
+        self._filtered_srl = 0
+        self._srl: dict[str, float] = {}
         self._rejected: Counter[str] = Counter()
         self._accepted = 0
         self._last_accept: float | None = None
@@ -183,15 +187,26 @@ class CaptureSource:
             at, observed = anchor
             if not isinstance(data, Mapping):
                 return self._reject("not_json")
+            excluded: set[str] = set()
             if kind == "detail":
                 body_id = data.get("match", {}).get("id") if isinstance(data.get("match"), Mapping) else None
                 if path_id is not None and str(body_id) != path_id:
                     return self._reject("id_mismatch")
-                self._merge([mapping.detail(data, at, MAX_AGE, observed_at=observed)], at, observed,
-                            is_detail=True)
+                fx = mapping.detail(data, at, MAX_AGE, observed_at=observed)
+                if fx is None:
+                    excluded.add(str(body_id))
+                fixtures = [fx] if fx is not None else []
             else:
-                self._merge(mapping.overview(data, at, MAX_AGE, observed_at=observed), at, observed,
-                            is_detail=False)
+                fixtures = mapping.overview(data, at, MAX_AGE, observed_at=observed, filtered_srl=excluded)
+            # SRL môže odhaliť až detail. BatchBuilder musí stiahnuť aj už exportovaný zápas;
+            # prehľad bez názvu súťaže ani oneskorený upload ho nesmú vrátiť.
+            self._filtered_srl += len(excluded)
+            for fid in excluded:
+                old = self._fixtures.get(fid)
+                if old is None or at >= old[0]:
+                    self._fixtures.pop(fid, None)
+                    self._srl[fid] = max(at, self._srl.get(fid, 0))
+            self._merge(fixtures, at, observed, is_detail=kind == "detail")
             self._accepted += 1
             self._last_accept = at if self._last_accept is None else max(self._last_accept, at)
             return None
@@ -257,24 +272,22 @@ class CaptureSource:
     # ------------------------------------------------------------------ zlučovanie
     def _merge(self, fixtures: list[Fixture], at: float, observed: float, is_detail: bool) -> None:
         for fx in fixtures:
+            if fx.id in self._srl:
+                self._srl[fx.id] = max(at, self._srl[fx.id])
+                continue
             if fx.live:
                 continue                     # PREMATCH zdroj LIVE neexportuje (INFO.live=False)
             old = self._fixtures.get(fx.id)
             if old is None:
                 self._fixtures[fx.id] = [at, fx, at if is_detail else None, bool(fx.complete) if is_detail else False]
-                self._sports[fx.sport_raw] += 1
                 continue
             seen_at, old_fx, detail_at, detail_complete = old
+            if at <= seen_at:
+                # Čas trhu môže byť starší než čiastočná zmena konkrétneho výberu.
+                # Oneskorený detail ani prehľad preto nesmú prepísať novšiu cenu alebo stav.
+                continue
+            fx = mapping.merge_header(old_fx, fx)
             if is_detail:
-                if detail_at is not None and at <= detail_at:
-                    continue                 # oneskorený/rovnaký detail (requeue) nič nemení
-                if at <= seen_at:
-                    # Detail s kotvou staršou než posledné pozorovanie zápasu: pri čase potvrdenia
-                    # na úrovni TRHU sa poradie voči novším pozorovaniam nedá bezpečne zlúčiť –
-                    # filter podľa času trhu by zahodil novší parciálny dôkaz konkrétneho výberu
-                    # a starý detail by vrátil späť novšiu cenu/stav (P1 out-of-order, PR #13).
-                    # Celý detail sa ignoruje; štruktúru a ceny doplní ďalší detail s novšou kotvou.
-                    continue
                 if fx.complete:
                     # Autoritatívny rozsah: detail je najnovšie pozorovanie (at > seen_at), jeho
                     # trhy aj hlavička platia. Filter after=at je poistka – trhy staršieho stavu
@@ -292,12 +305,10 @@ class CaptureSource:
                                  observed_at=max(observed, old_fx.observed_at))
                     self._fixtures[fx.id] = [at, new, at, False]
             else:
-                if at <= seen_at:
-                    continue                 # starší/rovnaký zoznam nič nemení
                 # Zoznam nesie len čiastočné trhy: nesmie odobrať trhy detailu ani obnoviť ich confirmed_at.
                 # Štruktúru (ak existuje) nesie základ – struct_base=True; zoznam ju nikdy nenesie.
                 head = {n: getattr(fx, n) for n in HEAD}
-                new = replace(old_fx, markets=_merged_markets(old_fx, fx, after=seen_at, struct_base=True),
+                new = replace(old_fx, url=fx.url, markets=_merged_markets(old_fx, fx, after=seen_at, struct_base=True),
                              confirmed_at=max(at, old_fx.confirmed_at),
                              observed_at=max(observed, old_fx.observed_at), **head)
                 self._fixtures[fx.id] = [at, new, detail_at, detail_complete]
@@ -307,6 +318,7 @@ class CaptureSource:
     # ------------------------------------------------------------------ výstup
     def _prune(self) -> None:
         horizon = (self._last_accept or 0.0) - _PRUNE_AGE
+        self._srl = {fid: seen for fid, seen in self._srl.items() if seen >= horizon}
         for fid in [fid for fid, (seen, fx, _d, _c) in self._fixtures.items()
                     if fx.start is not None and fx.start < horizon]:
             del self._fixtures[fid]
@@ -334,7 +346,7 @@ class CaptureSource:
         Časy kurzov sa plánovaním nemenia (MAX_AGE/confirmed_at ostávajú)."""
         due, upcoming = [], []
         for _seen, fx, detail_at, _c in self._fixtures.values():
-            if fx.start is not None and fx.start < now:
+            if fx.status != OPEN or (fx.start is not None and fx.start <= now):
                 continue
             times = [m.confirmed_at for m in fx.markets if m.confirmed_at is not None]
             oldest = min(times) if times else fx.confirmed_at
@@ -348,6 +360,7 @@ class CaptureSource:
         return {"wanted": [f.id for f in due], "hot": [f.id for f in upcoming[:60]]}
 
     def status(self) -> dict:
+        sports = Counter(fx.sport_raw for _s, fx, _d, _c in self._fixtures.values())
         return {"accepted": self._accepted, "rejected": dict(self._rejected),
                 "last_accept_at": self._last_accept, "fixtures": len(self._fixtures),
                 "markets": sum(len(fx.markets) for _s, fx, _d, _c in self._fixtures.values()),
@@ -355,6 +368,6 @@ class CaptureSource:
                                   for m in fx.markets),
                 "detail_fixtures": sum(1 for _s, _f, d, _c in self._fixtures.values() if d is not None),
                 "complete_details": sum(1 for _s, _f, _d, c in self._fixtures.values() if c),
-                "sports": {k: v for k, v in self._sports.most_common()},
+                "sports": dict(sports.most_common()), "filtered_srl_events": self._filtered_srl,
                 "last_error": self._last_error, "site": SITE, "source": SOURCE,
                 "bookmaker": INFO.bookmaker}

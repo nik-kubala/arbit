@@ -1,6 +1,7 @@
 // Offline testy kolektora Chance (tools/bet365-cdp/chance.mjs) – žiadna sieť, syntetické odpovede.
 // Spustenie: node tools/bet365-cdp/test-chance.mjs
 import assert from 'node:assert/strict';
+import test from 'node:test';
 import {ChanceCollector, CHANCE_ORIGIN, LIST_PATH, listBody, detailPath, fetchExpression} from './chance.mjs';
 
 // --- fake prostredie kolektora -----------------------------------------------------------------
@@ -308,4 +309,55 @@ console.log('  learned state preserved: OK');
 }
 console.log('  hot/wanted interleaving: OK');
 
-console.log('chance.mjs: všetky testy OK');
+test('60 s backoff reaguje na STOP, vypnutie aj neúplný ledger', async () => {
+  for (const reason of ['stop', 'off', 'incomplete']) {
+    const w = makeWorld(() => okList(1));
+    const col = new ChanceCollector(w.d);
+    col.failStreak = 3;
+    const state = {};
+    w.d.off = () => state.off;
+    const start = w.now;
+    w.d.sleep = async ms => { w.advance(ms / 1000); state[reason] = true; };
+    const result = await col.run(() => state.stop || w.d.off() || state.incomplete);
+    assert.equal(result, 'stopped');
+    assert.ok(w.now - start <= 0.5, reason);
+    assert.equal(w.calls.length, 0);
+  }
+});
+
+test('backoff zostane plných 60 s pred odoslaním detailu', async () => {
+  const plan = {wanted: {chance: ['8834443']}};
+  const w = makeWorld(({id}) => okDetail(id), {plan});
+  const col = new ChanceCollector(w.d);
+  col.failStreak = 3;
+  const start = w.now;
+  w.d.sleep = async ms => w.advance(ms / 1000);
+  await col.run(() => w.calls.length || w.now - start > 61);
+  assert.equal(w.now - start, 60);
+  assert.equal(w.calls.length, 1);
+  assert.equal(w.calls[0].isDetail, true);
+});
+
+test('60 hot a 983 wanted pri 1/s: opakovaná obnova aj pokrok pri trvalej záťaži', () => {
+  const hot = Array.from({length: 60}, (_, i) => `H${i}`);
+  const wanted = Array.from({length: 983}, (_, i) => `W${i}`);
+  const plan = {hot: {chance: hot}, wanted: {chance: [...hot, ...wanted]}};
+  const w = makeWorld({}, {plan});
+  const col = new ChanceCollector(w.d);
+  const seen = new Map();
+  for (let t = 0; t < 4200; t++) {
+    plan.at = w.now;
+    const id = col.nextDetail();
+    assert.ok(id);
+    if (seen.has(id)) assert.ok(t - seen.get(id) >= 30);
+    col.lastDetail.set(id, w.now);
+    col.attempt.set(id, w.now);
+    seen.set(id, t);
+    if (t >= 120) {
+      assert.ok(hot.every(h => seen.has(h) && t - seen.get(h) <= 120), `hot v čase ${t}`);
+    }
+    if (t === 1199) assert.ok(wanted.filter(h => seen.has(h)).length >= 240);
+    w.advance(1);
+  }
+  assert.ok(wanted.every(id => seen.has(id)));
+});

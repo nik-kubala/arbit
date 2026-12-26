@@ -1,6 +1,6 @@
 """Chance -> kontrakt zbernej vrstvy: každý zápas, trh a výber; význam len tam, kde je doložený.
 
-Chance.sk nesie bajtovo identické odpovede ako Tipsport (overené naživo 25. 12. 2026: zhoda
+Chance.sk používa rovnakú štruktúru ponuky ako Tipsport (vzorka z 25. 12. 2026: zhoda
 1043/1043 ID zápasov v zozname, 923/923 buniek kurzu v párovom detaile fetched 5 s od seba,
 rovnaké ID súťaží/tabuliek/boxov/buniek – VERIFICATION.md). Parsovanie a klasifikácia významu sa
 preto znovupoužívajú z balíka `surebet.bookmakers.tipsport` (`native_detail.parse_detail`,
@@ -15,15 +15,52 @@ ostáva so `semantics=None` a dôvodom v `note`. Kľúče scannera sem nepatria 
 """
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from typing import Any, Mapping
 
-from ...ingestion.contract import Fixture
+from ...ingestion.contract import CLOSED, OPEN, SUSPENDED, Fixture
 from ..tipsport import mapping as _shared
 from ..tipsport.native_detail import parse_detail as _parse_detail
 
 ORIGIN = "https://www.chance.sk"
 TRANSPORT = "cdp"
+_SRL = re.compile(r"\bSRL\b|simulated\s+reality", re.I)
+_SUSPENSIONS = ("postponed", "canceled", "cancelled", "abandoned")
+
+
+def _is_srl(match: Mapping[str, Any], competition: Any = None) -> bool:
+    labels = (competition, match.get("competition"), match.get("nameFull"), match.get("superSport"),
+              match.get("participantHome"), match.get("participantVisiting"))
+    return match.get("srl") is True or any(isinstance(v, str) and _SRL.search(v) for v in labels)
+
+
+def _flags(match: Mapping[str, Any]) -> dict[str, bool]:
+    return {k: match[k] for k in ("ended", *_SUSPENSIONS) if isinstance(match.get(k), bool)}
+
+
+def _phase(match: Mapping[str, Any]) -> str:
+    if match.get("ended") is True:
+        return CLOSED
+    if any(match.get(key) is True for key in _SUSPENSIONS):
+        return SUSPENDED
+    return OPEN
+
+
+def merge_header(old: Fixture, new: Fixture) -> Fixture:
+    """Neprítomnosť príznaku v čiastočnej odpovedi neodvoláva pozastavenie."""
+    flags = {**old.extra.get("phase_flags", {}), **new.extra.get("phase_flags", {})}
+    if old.status == CLOSED:
+        flags["ended"] = True
+    extra = {**new.extra, "phase_flags": flags} if flags else new.extra
+    return replace(new, url=new.url or old.url, status=_phase(flags), extra=extra)
+
+
+def _relative_url(match: Mapping[str, Any]) -> str | None:
+    path = match.get("url")
+    if isinstance(path, str) and path.startswith("/") and not path.startswith("//") and "\\" not in path:
+        return path
+    return None
 
 
 def _num(value: Any) -> int | None:
@@ -65,20 +102,22 @@ def _complete_detail(match: Mapping[str, Any]) -> bool:
 
 
 def _stamp(fx: Fixture, at: float, max_age: float, url: str | None,
-           observed_at: float | None = None) -> Fixture:
+           observed_at: float | None, flags: dict[str, bool]) -> Fixture:
     """Potvrdenie a max. vek na úrovni trhov (odpoveď ich všetky niesla v čase `at`) + URL na Chance.
     `observed_at` je LOKÁLNY čas prijatia – oddelený od `confirmed_at` (kotvy potvrdenia); default
     `at` pre priame volania mapovania mimo zdroja."""
     obs = at if observed_at is None else observed_at
     markets = tuple(replace(m, confirmed_at=at, max_age=max_age, observed_at=obs) for m in fx.markets)
-    return replace(fx, markets=markets, url=url, observed_at=obs)
+    extra = {**fx.extra, "phase_flags": flags} if flags else fx.extra
+    return replace(fx, markets=markets, url=ORIGIN + url if url else None, observed_at=obs,
+                   status=_phase(flags), extra=extra)
 
 
 def detail(data: Mapping[str, Any], received_at: float, max_age: float,
-           observed_at: float | None = None) -> Fixture:
+           observed_at: float | None = None) -> Fixture | None:
     """Úplný detail zápasu (`GET /rest/offer/v3/matches/<id>`) -> Fixture s plnou štruktúrou trhov.
 
-    Parsovanie aj klasifikácia významu sú zdieľané s Tipsportom (bajtovo identický payload).
+    Parsovanie aj klasifikácia významu sú zdieľané s Tipsportom. Pre SRL vracia None.
     `complete=True` len s dôkazom GROUP_ALL (viď `_complete_detail`); inak sa trhy zbierajú,
     ale úplnosť rozsahu sa netvrdí."""
     if not isinstance(data, Mapping):
@@ -86,11 +125,20 @@ def detail(data: Mapping[str, Any], received_at: float, max_age: float,
     match = data.get("match")
     if not isinstance(match, Mapping):
         raise ValueError("detail musi mat objekt match")
+    if _is_srl(match):
+        return None
     _match_id, row = _parse_detail(data, received_at)
+    complete = _complete_detail(match)
+    for market in row["markets"]:
+        valid = [s for s in market["selections"] if s["opp_id"] > 0 and s["event_id"] > 0]
+        if len(valid) != len(market["selections"]):
+            complete = False
+            market["selections"] = valid
+    row["markets"] = [m for m in row["markets"] if m["selections"]]
     fx = _shared.fixture(row, live=False, confirmed_at=received_at, max_age=max_age,
-                         complete=_complete_detail(match), transport=TRANSPORT,
+                         complete=complete, transport=TRANSPORT,
                          declared_markets=_num(match.get("countEventTables")))
-    return _stamp(fx, received_at, max_age, None, observed_at)
+    return _stamp(fx, received_at, max_age, _relative_url(match), observed_at, _flags(match))
 
 
 def _cell(raw: Any, at: float) -> dict | None:
@@ -99,7 +147,7 @@ def _cell(raw: Any, at: float) -> dict | None:
     if not isinstance(raw, Mapping):
         return None
     opp_id, event_id = raw.get("id"), raw.get("eventId")
-    if opp_id is None or event_id is None:
+    if not all(_num(v) is not None and v > 0 for v in (opp_id, event_id)):
         return None
     odd = raw.get("odd")
     price = float(odd) if isinstance(odd, (int, float)) and not isinstance(odd, bool) else None
@@ -145,8 +193,7 @@ def _match_row(match: Mapping[str, Any], super_sport_id: Any, at: float) -> tupl
            "date_closed": match.get("dateClosed"),
            "declared_markets": _num(match.get("countEventTables")),
            "markets": [markets[ev] for ev in order]}
-    url = match.get("url")
-    return row, url if isinstance(url, str) and url.startswith("/") else None
+    return row, _relative_url(match)
 
 
 def _merge_row(into: dict, row: dict, rel_url: str | None, home: Any, away: Any) -> None:
@@ -169,7 +216,7 @@ def _merge_row(into: dict, row: dict, rel_url: str | None, home: Any, away: Any)
 
 
 def overview(data: Mapping[str, Any], received_at: float, max_age: float,
-             observed_at: float | None = None) -> list[Fixture]:
+             observed_at: float | None = None, *, filtered_srl: set[str] | None = None) -> list[Fixture]:
     """Zoznam ponuky (`POST /rest/offer/v2/offer`) -> Fixture pre každý zápas so všetkými bunkami.
 
     Zoznam nesie hlavičku zápasu a čiastočné ceny (bunky `oppsTab`); mená trhov ani `eventStatId`
@@ -182,6 +229,7 @@ def overview(data: Mapping[str, Any], received_at: float, max_age: float,
     if not isinstance(sports, list):
         raise ValueError("zoznam musi mat offerSuperSports")
     entries: dict[Any, dict] = {}
+    excluded = set()
     for ss in sports:
         if not isinstance(ss, Mapping):
             continue
@@ -208,20 +256,29 @@ def overview(data: Mapping[str, Any], received_at: float, max_age: float,
                     for m in matches:
                         if not isinstance(m, Mapping) or m.get("id") is None:
                             continue
+                        if _is_srl(m, ca.get("name")):
+                            excluded.add(str(m["id"]))
+                            continue
                         row, rel_url = _match_row(m, super_sport_id, received_at)
                         fid = row["match_id"]
                         entry = entries.get(fid)
                         if entry is None:
-                            entries[fid] = {"row": row, "url": rel_url,
+                            entries[fid] = {"row": row, "url": rel_url, "flags": _flags(m),
                                             "home": m.get("participantHome"),
                                             "away": m.get("participantVisiting"),
                                             "in_live": m.get("inLive")}
                         else:
+                            for key, value in _flags(m).items():
+                                entry["flags"][key] = value or entry["flags"].get(key, False)
                             _merge_row(entry, row, rel_url, m.get("participantHome"),
                                        m.get("participantVisiting"))
+    if filtered_srl is not None:
+        filtered_srl.update(excluded)
     out = []
     for entry in entries.values():
         row = entry["row"]
+        if str(row["match_id"]) in excluded:
+            continue
         fx = _shared.fixture(row, live=False, confirmed_at=received_at, max_age=max_age,
                              complete=False, transport=TRANSPORT,
                              declared_markets=_num(row.get("declared_markets")))
@@ -232,5 +289,5 @@ def overview(data: Mapping[str, Any], received_at: float, max_age: float,
         extra = dict(fx.extra)
         extra["in_live_flag"] = entry["in_live"]
         out.append(_stamp(replace(fx, extra=extra), received_at, max_age,
-                          ORIGIN + entry["url"] if entry["url"] else None, observed_at))
+                          entry["url"], observed_at, entry["flags"]))
     return out

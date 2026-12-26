@@ -1,6 +1,6 @@
 # Chance – správa o overení integrácie
 
-Dátum: 25. 12. 2026 · Adaptér: `surebet/bookmakers/chance/` · Kontrakt: `surebet-odds/1`
+Záznamy: 25. 12. 2026 · Offline overenie: 26. 12. 2026 · Adaptér: `ChanceSK` · Kontrakt: `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -23,22 +23,25 @@ curl status kódy, systemd unit list, cat gateway.service). Čo sa NEDALO presk�
 (POST /rest/offer/v3/offer) neboli capture-nuté; stránkovanie nextPage=true sa v capture nevyskytlo;
 pasívny update stream pre PREMATCH neoverený.
 
-**Overenie hypotézy 1:1 klonu – POTVRDENÉ:** zoznam chance.sk vs tipsport.sk: 1043/1043 zhodných ID zápasov
-(0 unikátnych na oboch stranách), odpovede bajtovo identické (1 649 702 vs 1 649 701 B) okrem 3 kurzov
-pohnutých medzi fetchmi (~15 s); ID výberov zhodné. Párový detail 8834443 (5 s od seba): 923/923 buniek
+**Porovnanie s Tipsportom:** zoznam chance.sk vs tipsport.sk: 1043/1043 zhodných ID zápasov
+(0 unikátnych na oboch stranách), tri rozdielne kurzy pri odstupe asi 15 s; ID výberov zhodné.
+Párový detail 8834443 (5 s od seba): 923/923 buniek
 zhodných (ID bunky + eventId + kurz), 65/65 tabuliek, zhodné nameFull. Štruktúra detailu 8834444: zhodné
 competitionId 159229, competitionAnnualId 272730, table id `t-1gp1-1`, eventStatId `WINNER_3W-1/1`,
-box id `b2312819103`. Záver: rovnaký backend, rovnaké kurzy; rozdiely v čase sú pohyb trhu, nie rozdiel kanálov.
+box id `b2312819103`. Vzorka podporuje spoločné mapovanie. Z časovo posunutých odpovedí sa nedá
+určiť príčina troch rozdielov ani zaručiť trvalá zhoda cien.
 
 ## Spustené overenia
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `python -m surebet.bookmakers.chance.tests` | 3.11 (uv, requirements) | `Chance kontrakt a arbitráž: OK – 15 testov`, rc 0 |
-| `node tools/bet365-cdp/test-chance.mjs` | Node 22 | `chance.mjs: všetky testy OK` (9 skupín), rc 0 |
+| `python -m surebet.bookmakers.chance.tests` | 3.13 | `ChanceSK kontrakt a arbitráž: OK – 30 testov`, rc 0 |
+| `python -m surebet.cdp_gateway.tests_chance` | 3.13 | `cdp_gateway chance: OK – 5 testov`, rc 0 |
+| `node tools/bet365-cdp/test-chance.mjs` | Node 22 | 14 skupín kontrol a 3 regresie vrátane 4200 krokov pri 1/s, rc 0 |
+| `node tools/bet365-cdp/test-tipsport-main-session.mjs` | Node 22 | pripravenosť relácie ChanceSK, vypnutie, zamietnutie, RPS, rc 0 |
 | `python -m surebet.tests` | 3.11 | `Všetky testy prešli`, rc 0 |
 | `python -m surebet.tests` | 3.14 | `Všetky testy prešli`, rc 0 |
-| `python -m surebet.ingestion evidence chance` | 3.11 | tabuľka 3 záznamov (1043/1/1 zápasov), rc 0 |
+| `python -m surebet.ingestion evidence chance` | 3.13 | tabuľka 3 záznamov (1043/1/1 zápasov), rc 0 |
 | `python .opencode/skills/bookmaker-integration/scripts/check_integration.py chance` | 3.11 | po doplnení tohto súboru: viď posledný beh nižšie |
 | `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py chance` | 3.11 | `OK: chance passes the Odds Inspector compatibility check (contract + inspector E2E)`, rc 0 |
 | izolované demo (`python -m surebet.main --demo --once`, mktemp + PYTHONPATH) | 3.11 | `Zápasov: 1, surebetov: 0, nových správ: 0`, rc 0 |
@@ -53,24 +56,24 @@ stale: 0; inspector: contract + E2E).
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | Natívna cesta je nedostupná: anonymný curl 403 na oboch kanáloch platformy (25. 12. 2026, proxmox2 aj MacBook); detail chance.sk intermitentne za CF challenge. Zámerne sa nepoužíva – browser výnimka nižšie. |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Kolektor `tools/bet365-cdp/chance.mjs` je implementovaný a offline otestovaný (`node tools/bet365-cdp/test-chance.mjs`: origin-check, stránkovanie, id poistka, blok 403/429/challenge/redirect/401 so STOP s Retry-After aj >30 min + `__surebet_blocked`, 200-HTML challenge, backoff pred dispatchom pri 503/malformed/štruktúre, wrongHost/pageFail fail-closed, explicitný rozpočet bez legacy fallbackov = žiadne fetche/navigácia, observe feedback, hot/wanted interleaving, beh discovery+detail zo plánu – všetko OK) a zapojený do `main.mjs` (site `chance` cez `siteLoop` s gate povolenej centrály, BUDGET_SITES izolácia, ORIGINS, SELF, telemetria). Gateway zapojenie je v tomto PR hotové a offline overené reálnym ingest→plan→export (`cdp_gateway/tests_chance.py`); živý beh zatiaľ nebežal a zber je default OFF (veto `denied_403` v `source_budgets.json`) – viď Obmedzenia. Live diagnostické fetche dokazujú dostupnosť endpointov z karty, nie prevádzku adaptéra. |
-| Offline implementačná správnosť | OVERENÉ | 15/15 testov adaptéra (routing, merge, requeue, duplicita, complete/GROUP_ALL, plan, prune, wire, arb + false positives), plná suite 3.11 aj 3.14, evidence, inspector contract + E2E, demo. Rozsah: záznamy vo fixtures + syntetické mutácie. |
+| Offline implementačná správnosť | OVERENÉ | 30/30 testov adaptéra vrátane pozastavenej remízy, stavu zápasu, SRL a odstránenia z exportu, URL, výplní a času potvrdenia. Rozsah: záznamy vo fixtures + syntetické mutácie. |
 | Reálny PREMATCH zber | NEOVERENÉ | Live fetche overili identitu kanála a tvary odpovedí (1043/1043, 923/923); adaptér v živom behu nebežal (gateway aktivácia čaká). Tempo, pokrytie detailov v čase a obnova po bloku nie sú zmerané. |
 | Reálny LIVE zber | NEPOUŽITÉ | INFO.live=False – LIVE sa touto cestou zámerne nezbiera. |
 | Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Overený je len rozsah capture (1043 zápasov v 1 stránke, nextPage=false; 2 detaily). Celá ponuka v čase, stránkovanie nextPage=true a v3 pohľady nie sú overené. Čísla: COVERAGE.md. |
 | Zostávajúce neoverené správanie | živý beh a obnova; nextPage stránkovanie; v3 pohľady; CF challenge frekvencia v čase; vyhodnotenie neklasifikovaných typov | Overiť nasadením za schválených podmienok (meranie ingest_status.json + evidence zo živého behu); settlement dôkazy od stávkovky pre neklasifikované typy. Dopad: kurzy bez sémantiky sa neporovnávajú (fail closed), challenge zastaví zber (fail closed). |
 
 Fail-closed a falošné arbitráže: test `test_valid_arbitrage_and_false_lookalikes` dokazuje platnú arbitráž,
-NEspárovanie rovnakej rodiny (TipsportSK vs Chance – žiadna arbitráž medzi kanálmi), vyradenie expirovanej
+vylúčenie páru rovnakej rodiny (TipsportSK vs ChanceSK), vyradenie expirovanej
 snímky a pozastavených trhov. Inspector E2E dokazuje stale/suspend/removal/unusable ako vlastné stavy.
 Offline testy obnovy nie sú prezentované ako reálne overenie obnovy.
 
 ## Kompatibilita s inšpektorom kurzov
 
-`check_inspector.py chance` (25. 12. 2026, 3.11): **OK – contract + inspector E2E** (inspector nájdený
-v tomto worktree; výstup: `prematch: 1043 fixtures, 2653 markets (2577 unclassified) lossless over /odds/v1`;
+`check_inspector.py chance` (26. 12. 2026, 3.13): **OK – contract + inspector E2E** (inspector nájdený
+v tomto worktree; výstup: `prematch: 1043 fixtures, 2652 markets (2576 unclassified) lossless over /odds/v1`;
 `inspector E2E: tab/family/sources/tree/event (446 markets, 408 unclassified) ok; price move, suspend,
 reopen, redefine, stale, removal, unusable, burst, outage, collector restart, inspector restart with
-history, 0 outbound connections`; poznámky: `identity Chance family=Tipsport shared with ['TipsportSK']
+history, 0 outbound connections`; poznámky: `identity ChanceSK family=Tipsport shared with ['TipsportSK']
 (never arbitraged together)`, `live not supported (INFO.live=False)`). Inspector E2E: PERFORMED.
 
 Checklist (references/inspector.md):
@@ -92,7 +95,7 @@ Checklist (references/inspector.md):
 
 ## Neoverené predpoklady
 
-- Že chance.sk zostane bajtovo identický s tipsport.sk aj v čase (overené bodovo 25. 12. 2026 a 12. 11. 2026;
+- Že sa kurzy chance.sk a tipsport.sk budú zhodovať aj v čase (bodové merania 25. 12. 2026 a 12. 11. 2026;
   priebežná zhoda by sa mala strážiť porovnaním – napr. periodickým párovým fetchom; pri rozchode by rodina
   stále bránila krížovej arbitráži, ale ceny by sa líšili).
 - Že CF challenge na detaile je len intermitentný a nie trvalý blok kanála (merané ~5/8 pokusov v jeden deň;

@@ -71,6 +71,12 @@ def _walk_matches(raw: dict):
                         yield m
 
 
+def _overview_one():
+    match = next(m for m in _walk_matches(_load("overview-prematch")) if m["id"] == 8834443)
+    tab = {"offerCompetitionAnnuals": [{"matches": [match]}]}
+    return {"offerSuperSports": [{"id": 23, "tabs": [tab]}]}, match
+
+
 def _source_with(detail: dict, at: float, clock=None) -> CaptureSource:
     src = CaptureSource(clock=clock or (lambda: at))
     assert src.accept(_item(DETAIL_PATH, detail, at=at)) is None
@@ -106,6 +112,29 @@ def test_recorded_counts_match_raw():
 def test_recorded_valid_contract():
     problems = testkit.recorded_problems(recorded())
     assert not problems, problems[:10]
+
+
+def test_cell_rejects_placeholder_and_invalid_ids():
+    overview = mapping.overview(_load("overview-prematch"), AT, MAX_AGE)
+    fx = next(f for f in overview if f.id == "8673877")
+    assert all(m.id != "0" and all(s.id != "0" for s in m.selections) for m in fx.markets)
+    assert sum(len(f.markets) for f in overview) == 1802
+    assert sum(len(m.selections) for f in overview for m in f.markets) == 4204
+    data, match = _overview_one()
+    match["oppRows"] = [{"oppsTab": [dict({"id": 1, "eventId": 2}, **{key: bad})
+                                    for key in ("id", "eventId") for bad in (0, -1, True, 2.5, "1")]}]
+    assert not mapping.overview(data, AT, MAX_AGE)[0].markets
+
+
+def test_cell_detail_excludes_zero_and_does_not_confirm_completeness():
+    raw = _load("detail-8834443")
+    for t in raw["match"]["eventTables"]:
+        t["boxes"] = [b for b in t["boxes"] if b.get("cells")]
+    cells = raw["match"]["eventTables"][0]["boxes"][0]["cells"]
+    cells.extend([{"id": 0, "eventId": 0}, {"id": 0, "eventId": cells[0]["eventId"]}])
+    fx = mapping.detail(raw, AT, MAX_AGE)
+    assert all(m.id != "0" and all(s.id != "0" for s in m.selections) for m in fx.markets)
+    assert not fx.complete
 
 
 def test_list_markets_unclassified_detail_classified():
@@ -193,6 +222,130 @@ def test_started_at_validation_and_observed_at():
 
 
 # ------------------------------------------------------------------------------------------ zlučovanie
+
+def test_merge_suspended_draw_never_exports_two_way():
+    """Výsledok s neponúkanou remízou neprejde do bridge ani po prehľade s troma bunkami."""
+    for partial in (False, True):
+        for detail_first, suspend_detail in ((True, True), (True, False), (False, True)):
+            data, match = _overview_one()
+            detail = _future_detail(now=AT)
+            match["dateClosed"] = detail["match"]["dateClosed"]
+            for row in match["oppRows"]:
+                if partial:
+                    row["oppsTab"] = [c for c in row["oppsTab"] if c and c["id"] != 2809794483]
+                for c in row["oppsTab"]:
+                    if c and c["id"] == 2809794484:
+                        c.update(bettingEnabled=False, odd=None)
+            if suspend_detail:
+                for table in detail["match"]["eventTables"]:
+                    for box in table["boxes"]:
+                        for cell in box["cells"]:
+                            if cell["id"] == 2809794484:
+                                cell["active"] = False
+            src = CaptureSource(clock=lambda: AT + 10)
+            pair = [(DETAIL_PATH, detail), (LIST_PATH, data)]
+            for i, (path, body) in enumerate(pair if detail_first else reversed(pair)):
+                assert src.accept(_item(path, body, at=AT + 10*i)) is None
+            events, _ = _export(src, AT + 10)
+            assert events and "h2h_regtime" not in events[0].markets
+            win = next(m for m in src._fixtures["8834443"][1].markets if m.id == "2312818146")
+            assert win.status == "suspended"
+            assert {s.role for s in win.selections if s.offered} == {"home", "away"}
+            assert win.confirmed_at == (AT if partial and detail_first else AT + 10)
+
+
+def test_merge_structural_evidence_and_note_both_orders():
+    detail = _load("detail-8834443")
+    data, _ = _overview_one()
+    for first, second in ((LIST_PATH, DETAIL_PATH), (DETAIL_PATH, LIST_PATH)):
+        src = CaptureSource(clock=lambda: AT + 10)
+        for i, path in enumerate((first, second)):
+            assert src.accept(_item(path, data if path == LIST_PATH else detail, at=AT + i*10)) is None
+        fx, = src.collect()[0].fixtures
+        win = next(m for m in fx.markets if m.id == "2312818146")
+        assert win.semantics and win.note is None
+        assert win.extra["event_stat_id"] == "WINNER_3W-1/1"
+        assert win.extra["table_id"] and win.extra["box_id"]
+        assert win.status == "open"
+
+
+def test_url_preserved_both_orders_and_complete_detail():
+    data, match = _overview_one()
+    url = mapping.ORIGIN + match["url"]
+    detail = _load("detail-8834443")
+    for complete in (False, True):
+        if complete:
+            for t in detail["match"]["eventTables"]:
+                t["boxes"] = [b for b in t["boxes"] if b.get("cells")]
+        for detail_first in (True, False):
+            src = CaptureSource(clock=lambda: AT + 60)
+            pair = [(DETAIL_PATH, detail), (LIST_PATH, data)]
+            for i, (path, body) in enumerate(pair if detail_first else reversed(pair)):
+                assert src.accept(_item(path, body, at=AT + i*10)) is None
+            assert src.collect()[0].fixtures[0].url == url
+            missing, m = _overview_one()
+            m["url"] = "//unrelated.invalid/"
+            assert src.accept(_item(LIST_PATH, missing, at=AT + 20)) is None
+            assert src._fixtures["8834443"][1].url == url
+            m["url"] = "/kurzy/aktualne"
+            assert src.accept(_item(LIST_PATH, missing, at=AT + 30)) is None
+            assert src._fixtures["8834443"][1].url == mapping.ORIGIN + m["url"]
+
+
+def test_phase_stops_open_export_in_both_paths():
+    for path in (LIST_PATH, DETAIL_PATH):
+        for flag in ("ended", "postponed", "canceled", "cancelled", "abandoned"):
+            src = _source_with(_future_detail(now=AT), AT, clock=lambda: AT + 10)
+            store = OddsStore(clock=lambda: AT + 10)
+            testkit.pump(src, store)
+            assert testkit.prices(store, INFO.bookmaker, False, AT + 10)
+            data, match = _overview_one()
+            if path == DETAIL_PATH:
+                data = _future_detail(now=AT)
+                match = data["match"]
+            match[flag] = True
+            assert src.accept(_item(path, data, at=AT + 10)) is None
+            testkit.pump(src, store)
+            assert not testkit.prices(store, INFO.bookmaker, False, AT + 10), (path, flag)
+            assert src._fixtures["8834443"][1].status == ("closed" if flag == "ended" else "suspended")
+            assert src.plan(AT + 200) == {"hot": [], "wanted": []}
+
+
+def test_phase_missing_flag_is_not_a_reopening():
+    src = _source_with(_future_detail(now=AT), AT, clock=lambda: AT + 40)
+    data, match = _overview_one()
+    match["postponed"] = True
+    assert src.accept(_item(LIST_PATH, data, at=AT + 10)) is None
+    assert src.accept(_item(DETAIL_PATH, _future_detail(now=AT), at=AT + 20)) is None
+    assert not _export(src, AT + 40)[0]
+    match["postponed"] = False
+    assert src.accept(_item(LIST_PATH, data, at=AT + 30)) is None
+    assert src._fixtures["8834443"][1].status == "open"
+
+
+def test_srl_filtered_and_previous_fixture_removed():
+    for path in (LIST_PATH, DETAIL_PATH):
+        for field, value in (("competition", "Simulated Reality League"), ("nameFull", "A SRL - B SRL")):
+            src = _source_with(_future_detail(now=AT), AT, clock=lambda: AT + 20)
+            store = OddsStore(clock=lambda: AT + 20)
+            testkit.pump(src, store)
+            assert testkit.prices(store, INFO.bookmaker, False, AT + 20)
+            data, match = _overview_one()
+            if path == DETAIL_PATH:
+                data = _future_detail(now=AT)
+                match = data["match"]
+            match[field] = value
+            assert src.accept(_item(path, data, at=AT + 20)) is None
+            delta, = src.collect()
+            assert not delta.fixtures and delta.removed == ("8834443",)
+            store.apply(delta)
+            assert not testkit.prices(store, INFO.bookmaker, False, AT + 20)
+            assert src.status()["filtered_srl_events"] == 1
+            assert src.status()["sports"] == {}
+            assert src.accept(_item(DETAIL_PATH, _future_detail(now=AT), at=AT + 10)) is None
+            assert not src.collect()[0].fixtures
+            assert src.plan(AT + 20) == {"wanted": [], "hot": []}
+
 
 def test_overview_then_detail_then_overview():
     """Obe poradia: overview→detail doplní štruktúru; detail→overview nesmie stratiť sémantiku,
@@ -483,6 +636,7 @@ def test_prune_old_started():
     assert "8834443" in src._fixtures
     src.collect()                             # prune beží v collect
     assert "8834443" not in src._fixtures
+    assert sum(src.status()["sports"].values()) == src.status()["fixtures"]
 
 
 def test_wire_roundtrip():

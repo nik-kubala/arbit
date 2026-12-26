@@ -1151,6 +1151,18 @@ def selection(raw: Mapping[str, Any], role: str | None) -> Selection:
                      OPEN if enabled else SUSPENDED, role, extra)
 
 
+def market_status(semantics: Semantics | None, selections: tuple[Selection, ...]) -> str:
+    """Rovnaké pravidlo pre natívny detail aj zmeny jednotlivých výberov z prehľadu."""
+    if semantics is not None and semantics.family not in INTERVAL:
+        offered_roles = {sel.role for sel in selections if sel.offered and sel.role}
+        expected_roles = (_combo_possible_roles(semantics.parts)
+                          if semantics.family == COMBO else set(semantics.roles()))
+        if offered_roles != expected_roles:
+            # Bez ponúkanej remízy sa trojcestný trh nesmie javiť ako dvojcestný.
+            return SUSPENDED
+    return OPEN if any(sel.status == OPEN for sel in selections) else SUSPENDED
+
+
 def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, observed_at: float,
            confirmed_at: float | None = None, max_age: float | None = None,
            known: Mapping[str, str | None] | None = None,
@@ -1197,18 +1209,7 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
                        for _, sel in sels_with_id)
     raw_src = raw.get("source")
     endpoint = raw_src.get("endpoint") if isinstance(raw_src, Mapping) else None
-    offered_roles = {sel.role for sel in selections if sel.offered and sel.role}
-    if semantics is not None and semantics.family not in INTERVAL:
-        expected_roles = (_combo_possible_roles(semantics.parts)
-                          if semantics.family == COMBO else set(semantics.roles()))
-        if offered_roles != expected_roles:
-            # Chýbajúci ponúknutý výsledok (napr. pozastavená remíza) robí trh neporovnateľným: engine by
-            # inak prečítal 3-cestný trh ako 2-cestný a mohol dať surebet s nekrytou remízou.
-            status = SUSPENDED
-        else:
-            status = OPEN if any(sel.status == OPEN for sel in selections) else SUSPENDED
-    else:
-        status = OPEN if any(sel.status == OPEN for sel in selections) else SUSPENDED
+    status = market_status(semantics, selections)
     extra = {"label": raw.get("label"), "long_label": raw.get("long_label")}
     extra.update({key: raw[key] for key in _NATIVE_MARKET_KEYS if key in raw})
     if soccer_total and semantics is not None:
