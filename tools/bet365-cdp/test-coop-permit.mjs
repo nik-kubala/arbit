@@ -8,11 +8,22 @@ import {join, relative} from 'node:path';
 import {afterEach, test} from 'node:test';
 import {createBudgetPermit} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
+import {trimFixture} from './stake.mjs';
 
 const original = process.env.SUREBET_COOP_SOCKET;
 afterEach(() => {
   if (original === undefined) delete process.env.SUREBET_COOP_SOCKET;
   else process.env.SUREBET_COOP_SOCKET = original;
+});
+
+test('Stake: only observed, active outcomes carry the cooperative request start', () => {
+  const row = {group: [{templates: [{markets: [{extId: 7, outcomes: [
+    {extId: 1, active: true, odds: 2.1, coop_observed_at: 300},
+    {extId: 2, active: false, odds: 2.2}, {extId: 3, active: true, odds: null},
+  ]}]}]}]};
+  const stamps = fx => fx.group[0].templates[0].markets[0].outcomes.map(o => o.coop_observed_at);
+  assert.deepEqual(stamps(trimFixture(row)), [undefined, undefined, undefined]);
+  assert.deepEqual(stamps(trimFixture(row, {requestAt: 123.5})), [123.5, undefined, undefined]);
 });
 
 async function fixture(t, reply = socket => socket.end('ok\n')) {

@@ -82,7 +82,7 @@ export const fetchExpression = (query, variables) => `(async () => { try {
 // štruktúra so všetkými natívnymi ID. Neznáme polia sa nekopíruju (žiadny bloat), ale nič z dokázanej
 // identity sa nezahodí: trh je inštancia (extId) v šablóne (extId) so špecifikátormi, výber má extId.
 const trimTeams = ts => Array.isArray(ts) ? ts.map(t => ({name: t && t.name, qualifier: t && t.qualifier})) : null;
-export function trimFixture(f) {
+export function trimFixture(f, {requestAt} = {}) {
   if (!f || typeof f !== 'object') {
     return {id: null, slug: null, name: null, status: null, provider: null, extId: null,
       data: {__typename: null, startTime: null, isOutright: null, teams: null, competitors: null}, group: []};
@@ -104,6 +104,8 @@ export function trimFixture(f) {
           extId: m.extId ?? null, status: m.status ?? null, specifiers: m.specifiers ?? null,
           outcomes: (Array.isArray(m.outcomes) ? m.outcomes : []).map(o => ({
             extId: (o && o.extId) ?? null, name: (o && o.name) ?? null, odds: (o && o.odds) ?? null, active: (o && o.active) ?? null,
+            ...(Number.isFinite(requestAt) && requestAt > 0 && o?.active === true && o.extId != null
+              && Number.isFinite(o.odds) && o.odds > 1 ? {coop_observed_at: requestAt} : {}),
           })),
         })),
       })),
@@ -770,7 +772,8 @@ export class StakeCollector {
         if (f.data.isOutright === true || f.data.__typename !== 'SportFixtureDataMatch') this.stat.outright++;
         valid.push(f);
       }
-      const fx = valid.map(trimFixture);
+      const evidence = this.networkPaced && process.env.SUREBET_COOP_SOCKET ? {requestAt: started} : undefined;
+      const fx = valid.map(f => trimFixture(f, evidence));
       fx.push(...conflicts);
       pageCount++;
       this.stat.pages++;
@@ -897,7 +900,7 @@ export class StakeCollector {
     // PREMATCH open: rovnaké pravidlo ako Python `fixture_status` – len stav `active` je prematch;
     // `live` patrí inam a `suspended`/neznámy stav nepotvrdzuje nič.
     if (String(f.status ?? '').trim().toLowerCase() !== 'active') return null;
-    const fx = trimFixture(f);
+    const fx = trimFixture(f, this.networkPaced && process.env.SUREBET_COOP_SOCKET ? {requestAt: started} : undefined);
     // Cesta sa odvodzuje z kľúča katalógu (`sport|kategória/turnaj`), aby detail vždy niesol platný
     // `path` aj keď sa medzitým turnaj z katalógu vypratal (Python cestu validuje).
     const [sport, tail] = String(found.key).split('|');

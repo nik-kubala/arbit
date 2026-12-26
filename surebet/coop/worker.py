@@ -6,6 +6,7 @@ import re
 import secrets
 import threading
 import time
+from dataclasses import replace
 from itertools import islice
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from ..bookmaker_config import load_bookmaker_config
 from ..ingestion import wire
 from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED, extract_market_confirmations
 from ..ingestion.registry import infos
+from ..ingestion.store import APPLIED, OddsStore
 from .authority import MAX_LAG_MS, PRIMARY_ADVANTAGE_MS, SEND_WINDOW
 from .health import READY, public_state
 from .markets import Catalogue, MAX_AGE, cell_key, project
@@ -81,6 +83,7 @@ class Producer:
         self.adapter = wire.RemoteAdapter(self.info, self.url, token=token, http=self.http)
         self.headers = {wire.TOKEN_HEADER: token}
         self.cursor = {}
+        self._native = OddsStore()
 
     def changes(self):
         params = dict(bookmaker=self.info.bookmaker, source=self.source, coop_health=1, **self.cursor)
@@ -91,7 +94,18 @@ class Producer:
                                          or batch.after != self.cursor.get("after")):
             self.cursor = {}
             raise ValueError("gap")
-        self.cursor = dict(epoch=batch.epoch, after=batch.seq) if batch.health.usable else {}
+        self.cursor = {}
+        if batch.health.usable:
+            # Unchanged prices arrive as exact selection receipts without a
+            # fixture. Reuse the native ID/role/price checks and merge order.
+            require(self._native.apply(batch).status == APPLIED)
+            touched = dict.fromkeys(fid for fid, *_ in batch.selection_confirmed)
+            if touched:
+                complete = {fx.id for fx in batch.fixtures}
+                extra = tuple(fx for fid in touched if fid not in complete
+                              and (fx := self._native.entry_fixture(batch.bookmaker, self.source, fid)))
+                batch = replace(batch, fixtures=batch.fixtures + extra)
+            self.cursor = dict(epoch=batch.epoch, after=batch.seq)
         return batch
 
     def refresh(self, ticket, catalogue, remaining):

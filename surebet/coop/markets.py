@@ -8,7 +8,7 @@ from dataclasses import astuple, replace
 
 from ..ingestion.contract import (
     OPEN, SUSPENDED, Batch, Fixture, Health, Market, Selection, bad_markets,
-    fixture_problems, is_srl_fixture, market_min_multiple, selection_min_multiple, selection_stamp,
+    fixture_problems, is_srl_fixture, market_confirmed_at, market_min_multiple, selection_min_multiple, selection_stamp,
 )
 from ..ingestion.registry import infos
 from ..ingestion.store import APPLIED, OddsStore
@@ -60,12 +60,18 @@ def conflicts(local, row):
 def project(fx: Fixture, m: Market) -> dict:
     require(not fx.live and not fx.identity_conflict and not is_srl_fixture(fx) and number(fx.start))
     require(not fx.extra.get("reschedule_pending"))
-    require(number(m.confirmed_at) and m.confirmed_at > 0)
+    at, provenance = market_confirmed_at(fx, m, strict=True)
+    require(number(at) and at > 0)
     opened = fx.status == m.status == OPEN and all(s.offered for s in m.selections)
     cells = [{"id": cell_key(s), "price": s.price, "at": selection_stamp(s)}
              for s in m.selections] if opened else []
+    if provenance != "market":
+        # A complete Tipos pass can omit the market clock. A header or
+        # individually retained sibling price is never a full new round.
+        require(fx.complete and m.observed_at == fx.observed_at > 0
+                and cells and all(c["at"] == at for c in cells))
     row = {"fixture": fixture_key(fx), "market": market_key(m), "start": fx.start,
-           "at": m.confirmed_at, "ttl": min(300., fx.max_age, m.max_age or fx.max_age),
+           "at": at, "ttl": min(300., fx.max_age, m.max_age or fx.max_age),
            "open": opened, "cells": cells}
     check_row(row)
     return row
