@@ -966,7 +966,7 @@ class OddsStore:
         return dropped
 
     def changes(self, bookmaker: str, source: str, epoch: str | None = None, after: int | None = None,
-                now: float | None = None, *, market_level: bool = False) -> Batch | None:
+                now: float | None = None, *, market_level: bool = False, coop_health: bool = False) -> Batch | None:
         """Dávka pre čitateľa s kurzorom (epoch, after): delta, ak sa dá nadviazať, inak snapshot.
         None = taký zdroj store nepozná.
         Odstránený a medzi dvoma odbermi znovu pridaný zápas delta nesie v `removed` aj vo `fixtures`
@@ -983,7 +983,12 @@ class OddsStore:
             # Čitateľ dostane len ZVYŠOK platnosti zdroja: čítanie exportu nesmie mlčiacemu zdroju
             # predĺžiť život o ďalšie celé ttl (inak by scanner veril dátam dlhšie než zberač).
             ttl = max(0.1, src.health.ttl - (now - src.received)) if usable else src.health.ttl
-            health = Health(usable, src.health.state if usable else "unusable", reasons, ttl)
+            if coop_health:
+                from ..coop.health import public_state
+                state = public_state(src.health, gap=bool(src.gap), silent=src.health.usable and not usable)
+                health = Health(usable, state, (), ttl)
+            else:
+                health = Health(usable, src.health.state if usable else "unusable", reasons, ttl)
             if (epoch != self.id or after is None
                     or not src.tomb_floor <= after <= self._rev or after < src.base_rev):
                 return Batch(bookmaker, source, self.id, self._rev, SNAPSHOT, now, health,

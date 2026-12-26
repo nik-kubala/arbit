@@ -755,9 +755,10 @@ def test_timeout_kwarg_and_open_failure_raises() -> None:
             f.write("x")
         try:
             ArbHistory(os.path.join(bad, "a.sqlite3"), clock=_Clock())
-            raise AssertionError("malo zlyhať otvorenie")
-        except Exception:
+        except (OSError, sqlite3.OperationalError):
             pass
+        else:
+            raise AssertionError("malo zlyhať otvorenie")
 
 
 def test_simultaneous_instances_migration_once() -> None:
