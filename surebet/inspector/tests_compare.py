@@ -423,6 +423,81 @@ def test_profile_change_never_reattributes_inflight_rows() -> None:
             _assert_profile_race(lane, moment)
 
 
+def _race_search(directory: str):
+    clock = _Clock()
+    hub, ep, dev, _left, right = _diag_hub(clock)
+    history = ArbHistory(str(Path(directory) / "arb_history.sqlite3"), clock=clock)
+    arb = ArbSearch(hub, clock, history=history, guard=_guard(clock))
+    arb.set_compare(enabled=True)
+    arb.run_once()
+    assert all(len(arb.lanes[key]._active) == 1 for key in ("A", "B"))
+    return clock, hub, ep, dev, right, history, arb
+
+
+def test_closed_lifetime_stays_in_its_run() -> None:
+    """Riadne ukončený výskyt sa započíta behu, v ktorom skončil, aj keď sa profil zmení pred zápisom."""
+    for lane in ("A", "B"):
+        with tempfile.TemporaryDirectory() as d:
+            registry = str(Path(d) / "registry.sqlite3")
+            MatchStore(registry).close()
+            with patch.object(config, "MATCH_STORE_FILE", registry):
+                clock, hub, ep, dev, right, history, arb = _race_search(d)
+                old_run = arb.compare.run["id"]
+                clock.t += 1
+                dev.publish(B, "prematch", [replace(right, markets=(_x12(1.80, 3.70, 1.85),))])
+                hub.poll(ep)
+                finish, switched = arb._finish, []
+
+                def finish_after_switch(changes, *args):
+                    if changes and changes[0][0] == lane and not switched:
+                        switched.append([o["state"] for _key, o in changes])
+                        arb.set_profile(lane, "Prísny", {"min_confidence": 90})
+                    return finish(changes, *args)
+
+                with patch.object(arb, "_finish", finish_after_switch):
+                    arb.run_once()
+                assert switched == [["invalid"]], switched
+                (record,) = [r for r in history.runs() if r["id"] == old_run]
+                stats, fresh = record["lanes"][lane]["lifetimes"], arb.compare.lanes[lane]
+                assert (stats["closed"], stats["censored"]) == (1, 0), (lane, stats)
+                assert (fresh.inputs, fresh.closed, fresh.censored) == (0, 0, 0), lane
+                (row,) = history.page(lane, run=old_run)
+                assert row["state"] == "invalid" and not row.get("censored")
+                assert history.page(lane, run=arb.compare.run["id"]) == []
+                history.close()
+
+
+def test_shadow_pause_or_error_across_run_change_is_dropped() -> None:
+    """Pauza alebo chyba tieňa zo vstupu starého behu nesmie nič pripísať novému behu."""
+    for moment in ("pause", "error"):
+        with tempfile.TemporaryDirectory() as d:
+            registry = str(Path(d) / "registry.sqlite3")
+            MatchStore(registry).close()
+            with patch.object(config, "MATCH_STORE_FILE", registry):
+                clock, hub, ep, dev, _right, history, arb = _race_search(d)
+                old_run, lane_b = arb.compare.run["id"], arb.lanes["B"]
+                _tick(clock, hub, ep, dev, 1)
+
+                def switch(*_args):
+                    arb.set_profile("A", "Prísny", {"min_confidence": 90})
+                    if moment == "error":
+                        raise RuntimeError("tieň padol")
+                    return False, "test", "pause"
+
+                with patch.object(*((arb.guard, "decide") if moment == "pause" else (lane_b, "compute")), switch):
+                    arb.run_once()
+                new_run, stats = arb.compare.run["id"], arb.compare.lanes["B"]
+                assert new_run != old_run and arb.lanes["B"] is lane_b
+                assert (stats.inputs, stats.censored, stats.closed, stats.errors) == (0, 0, 0, 0), (moment, vars(stats))
+                assert history.page("B", run=new_run) == [], moment
+                assert len(lane_b._active) == 1, "nezmenená dráha beží ďalej"
+                # Nasledujúci vstup už celý patrí novému behu.
+                _tick(clock, hub, ep, dev, 1)
+                arb.run_once()
+                assert stats.inputs == 1 and stats.errors == 0 and len(lane_b._active) == 1
+                history.close()
+
+
 def test_shadow_guard_throttle_and_recovery() -> None:
     clock = _Clock()
     hub, ep, dev, left, right = _diag_hub(clock)
@@ -569,6 +644,8 @@ def run() -> None:
     test_different_profiles_explained()
     test_history_switching_and_clearing()
     test_profile_change_never_reattributes_inflight_rows()
+    test_closed_lifetime_stays_in_its_run()
+    test_shadow_pause_or_error_across_run_change_is_dropped()
     test_shadow_guard_throttle_and_recovery()
     test_promotion_and_rollback()
     test_compare_api()

@@ -2687,8 +2687,7 @@ def _store_record(resolution, events_reg: dict | None = None) -> dict:
             ev = events_reg.get(m)
             if ev is not None:
                 evid.setdefault("sources", {})[m] = _review_source(ev)
-        _open_review(key, list(g.reasons or []), evid)
-        diag["opened"] += 1
+        diag["opened" if _open_review(key, list(g.reasons or []), evid) else "counted_only"] += 1
     for d in resolution.decisions or []:
         if not isinstance(d, dict):
             continue
@@ -2703,8 +2702,7 @@ def _store_record(resolution, events_reg: dict | None = None) -> dict:
                 ev = events_reg.get(m)
                 if ev is not None:
                     evid.setdefault("sources", {})[m] = _review_source(ev)
-            _open_review(key, reasons or ["ambiguous_event"], evid)
-            diag["opened"] += 1
+            diag["opened" if _open_review(key, reasons or ["ambiguous_event"], evid) else "counted_only"] += 1
         else:
             diag["counted_only"] += 1      # 8.8: páry bez príležitosti sa len počítajú
     return diag
@@ -2721,14 +2719,17 @@ def _store_expire(events_reg: dict, live: bool) -> None:
         log.exception("Expirácia revízií zlyhala")
 
 
-def _open_review(key: str, reasons: list[str], evidence: dict | None = None) -> None:
+def _open_review(key: str, reasons: list[str], evidence: dict | None = None) -> bool:
+    """False = revízia nie je v registri (chýba, beží bez súboru alebo zápis zlyhal)."""
     if MATCH_STORE is None or not key or "|" not in key:
-        return
+        return False
     try:
         MATCH_STORE.open_review(key, reasons=list(reasons or ["ambiguous_event"]),
                                 evidence=evidence or {}, opp={}, resolver="scanner")
+        return not MATCH_STORE.health["stateless"]
     except Exception:  # noqa: BLE001 – revízia nesmie zhodiť sken
         log.exception("Otvorenie revízie %s zlyhalo", key)
+        return False
 
 
 def _match_invalid_counts(decisions, events) -> dict:
