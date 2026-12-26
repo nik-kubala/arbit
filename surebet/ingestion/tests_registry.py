@@ -2,9 +2,12 @@
 from __future__ import annotations
 
 import importlib
+import json
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from dataclasses import replace
 from pathlib import Path
@@ -163,8 +166,50 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(runtime.refresh_local(request).status, STATUS_SOURCE_UNAVAILABLE)
             runtime.boost_local(source.info.bookmaker, ["fixture"])
 
+    def test_fetch_persists_start_failure_even_after_initial_stream_wait(self):
+        class Broken(Adapter):
+            info = registry.infos()["nike"]
+
+            def start(self):
+                release.wait(2)
+                raise RuntimeError
+
+            def stream(self):
+                raise AssertionError
+
+            def ready(self, live):
+                if runner._start_failed:
+                    raise AssertionError("ready after start failure")
+                return False
+
+        for delayed in (False, True):
+            release = threading.Event()
+            if not delayed:
+                release.set()
+            runner = runtime.Runner(Broken(), OddsStore())
+            provider = runtime.IngestProvider(runner, live=False, ready_timeout=10)
+            kick = runner.kick
+
+            def kick_then_release(wait):
+                kick(0 if delayed else wait)
+                release.set()
+
+            with self.subTest(delayed=delayed), tempfile.TemporaryDirectory() as tmp, \
+                    patch.dict(runtime._RUNNERS, {"nike": runner}, clear=True), \
+                    patch.object(runtime, "STATUS_FILE", Path(tmp, "status.json")), \
+                    patch.object(runtime, "_last_status", [0.0]), patch.object(runtime, "_written", set()), \
+                    patch.object(runner, "kick", kick_then_release):
+                runtime.write_status(time.time(), force=True)
+                with self.assertLogs("surebet.ingestion", level="ERROR"):
+                    started = time.monotonic()
+                    self.assertEqual(provider.fetch(), [])
+                    self.assertLess(time.monotonic() - started, 2)
+                status = json.loads(runtime.STATUS_FILE.read_text())["bookmakers"]["nike"]
+                self.assertEqual(status["adapter"], {"state": "start_failed"})
+                self.assertEqual(status["collect_errors"], 1)
+                self.assertEqual(status["export"], {})
+
     def test_bad_status_does_not_prevent_other_adapters_reporting(self):
-        import json
 
         class Broken(Adapter):
             info = registry.infos()["nike"]

@@ -53,6 +53,7 @@ class Runner:
         self._lock = threading.Lock()
         self._started = False
         self._start_failed = False
+        self._start_done = threading.Event()
         self._worker: threading.Thread | None = None   # prebiehajúci zber na pozadí (vzdialený adaptér)
         self._worker_lock = threading.Lock()
         self._refresh_coord = RefreshCoordinator(clock=store.now)
@@ -75,8 +76,18 @@ class Runner:
                         self.adapter.stop()
                     except (Exception, SystemExit) as cleanup:
                         log.error("%s: stop failed (%s)", self.adapter.info.key, type(cleanup).__name__)
+                    # The scan may already have returned. Publish this transition once, even
+                    # inside the status throttle window and without a first export.
+                    with _LOCK:
+                        registered = _RUNNERS.get(self.adapter.info.key) is self
+                    try:
+                        if registered:
+                            write_status(time.time(), force=True)
+                    finally:
+                        self._start_done.set()
                     return
                 self._started = True
+                self._start_done.set()
             for _ in range(2):
                 again = False
                 try:
@@ -138,6 +149,7 @@ class Runner:
             if self._started:
                 self.adapter.stop()
                 self._started = False
+                self._start_done.clear()
 
     def refreshed(self, fixture_id: str, live: bool = False):
         """Overenie pred upozornením: (úspech, čerstvý Event alebo None, ak zápas už nič neponúka).
@@ -234,12 +246,16 @@ class IngestProvider:
     def fetch(self) -> list:
         wait = LIVE_SETTLE_SEC if self.live else PREMATCH_SETTLE_SEC
         self.runner.kick(wait)
+        deadline, self._wait = time.monotonic() + self._wait, 0.0
+        if not self.runner._started:
+            self.runner._start_done.wait(max(0.0, deadline - time.monotonic()))
         if self.runner._start_failed:
             return []
-        deadline, self._wait = time.monotonic() + self._wait, 0.0
-        while not self.runner.adapter.ready(self.live) and time.monotonic() < deadline:
+        while time.monotonic() < deadline and not self.runner.adapter.ready(self.live):
             time.sleep(0.5)             # jednorazový sken: počkaj na prvý úplný prechod zberu
             self.runner.kick(wait)
+            if self.runner._start_failed:
+                return []
         now = self._clock()
         events, report = bridge.export(self.runner.store, self.runner.adapter.info.bookmaker, self.live, now,
                                        self.sports)
