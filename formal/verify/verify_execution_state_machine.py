@@ -3214,6 +3214,7 @@ _WINDOW_BOUNDARIES = (
 def verify_protected_hedge(ex: Any, stats: VerifierStats) -> None:
     """Direct runtime vs fallback; real journal transitions, no adapters."""
     from surebet.execution.pilot_contracts import is_dry_only_pair
+    from surebet.execution.pilot_engine import plan_live_legs
 
     suite = "protected_hedge"
     start, divs = stats.assertions, len(stats.divergences)
@@ -3228,8 +3229,8 @@ def verify_protected_hedge(ex: Any, stats: VerifierStats) -> None:
 
     accepted = T0 + 2
     for book, hard in (("FortunaSK", 600), ("NikeSK", 300), ("Tipos", 60)):
-        # Reversed input with unprotected second leg. Tipos first only probes
-        # expiry of its own protection; this never authorizes a pilot account.
+        # Direct journal intents probe the window in both directions. The pilot's
+        # additional manual-only reversal rule is checked separately below.
         other = "Tipos" if book != "Tipos" else "NikeSK"
         cases = [
             # elapsed, plan deadline, receipt deadline, activated, hedge, cancel a second later
@@ -3241,8 +3242,6 @@ def verify_protected_hedge(ex: Any, stats: VerifierStats) -> None:
             (3, None, 4, True, True, False),
             (3, None, 5, True, True, True),
         ]
-        if book == "Tipos":
-            cases = cases[:2]
         for elapsed, plan, receipt, active, hedge, cancel in cases:
             seqs += 1
             eid = f"deadline-{seqs}"
@@ -3278,6 +3277,21 @@ def verify_protected_hedge(ex: Any, stats: VerifierStats) -> None:
                     journal.verify_execution_integrity(eid)
 
     with _tmp_dir() as tmp, ex.ExecutionJournal(Path(tmp) / "identity.db") as journal:
+        # Expiry alone changes the time-aware plan, not the static R16 ranking.
+        # The pilot refuses that mismatch; a direct plan must abort with no intent.
+        for book, reverse in itertools.product(("FortunaSK", "NikeSK"), (False, True)):
+            seqs += 1
+            eid = f"order-{seqs}"
+            preferred, tipos = _make_arb_legs(
+                ex, book1=book, book2="Tipos", l1_kwargs={"ticket_storno_deadline_at": T0})
+            candidate = plan_live_legs((tipos, preferred) if reverse else (preferred, tipos), now_ts=T0)
+            stats.check(candidate == (tipos, preferred) and ex.select_leg_order(candidate)[0].original_index == 1,
+                        suite, eid, "expired candidate must hit the pilot order mismatch guard")
+            sm, _ = _reach_state(ex, journal, eid, "PLANNED", legs=candidate)
+            out = sm.begin_leg1_submit(eid + ":begin", T0, active_holds=())
+            transitions += 2
+            stats.check(sm.leg1.bookmaker == book and out.state == ex.ExecutionState.ABORTED
+                        and not journal.list_intents(eid), suite, eid, "expired direction opened exposure")
         for book, side, field in itertools.product(
             ("FortunaSK", "NikeSK"), (0, 1), ("fixture", "market_id", "selection_id", "outcome", "event_start_at"),
         ):

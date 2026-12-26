@@ -4015,9 +4015,9 @@ theorem off_halted_remain_rejected :
 
 /-! ## Protected hedge: planning is independent of permission to execute. -/
 
-/-- In both input orders a protected Fortuna/Niké leg precedes Tipos. A reverse
-    plan requires protection on Tipos itself and failure of the preferred leg.
-    No pair is returned when both fail. -/
+/-- Time-aware planning only, with both starts present. A protected Fortuna/Niké
+    leg precedes Tipos. A reverse plan requires protection on Tipos itself and
+    failure of the preferred leg. No pair is returned when both fail. -/
 theorem tipos_plan_exact (f t : SkLegCandidate) (now : Nat)
     (book : f.bookmaker = .fortunaSK ∨ f.bookmaker = .nikeSK) (tip : t.bookmaker = .tipos)
     (pf : f.isLive = false) (pt : t.isLive = false)
@@ -4042,6 +4042,25 @@ theorem tipos_plan_exact (f t : SkLegCandidate) (now : Nat)
   | false =>
     cases ft : skLegLe f t <;> cases tf : skLegLe t f <;>
       simp [planLiveLegs, ne, Ne.symm ne, pf, pt, sf, st, ft, tf, h]
+
+/-- Failure of time protection alone need not change R16 ranking. The pilot
+    checks that ranking again before execution; the planner does not grant a
+    fallback submit. The caller's HALT is outside `liveTwoLegStep`. -/
+theorem tipos_expired_order_mismatch (f t : SkLegCandidate) (now : Nat)
+    (book : f.bookmaker = .fortunaSK ∨ f.bookmaker = .nikeSK) (tip : t.bookmaker = .tipos)
+    (pf : f.isLive = false) (pt : t.isLive = false)
+    (sf : now < f.eventStartTs) (st : now < t.eventStartTs)
+    (verified : f.stornoVerified = true) (active : f.stornoActivated = true)
+    (expired : legCancelProtectionValid f now = false)
+    (valid : legCancelProtectionValid t now = true) :
+    planLiveLegs f t now = some (t, f) ∧ planLiveLegs t f now = some (t, f) ∧
+      skLegLe t f = false := by
+  have order := tipos_plan_exact f t now book tip pf pt sf st
+  simp [expired, valid] at order
+  refine ⟨order.1, order.2, ?_⟩
+  cases book <;> cases v : t.stornoVerified <;> cases a : t.stornoActivated <;>
+    simp_all [skLegLe, skLegPriorityGroup, skLegVerifiedOnline, skLegSortRank,
+      skLegEffectiveRank, skLiveCapability, skBookRank]
 
 /-- The hard window starts at acceptance. Neither a later receipt nor a later
     local submit time can extend it, the event, or either ticket deadline. -/
@@ -4070,6 +4089,49 @@ theorem fixed_protection_limits (c : SkLegCandidate) (accepted submitted now w d
   cases hp : c.ticketDeadlineTs <;> cases receipt <;>
     simp [resolveLeg1SubmitDeadline, resolveLeg1StornoDeadline, cap, fixed, hp] at resolved ⊢ <;>
     split at resolved <;> omega
+
+/-- The live trace itself must carry the fill through confirmation and clock
+    advancement. A successful second submit requires the prepared and receipt
+    deadlines, activation and the raw acceptance cap. `c` already incorporates
+    preparation. SQLite recovery and the later cancellation path are separate. -/
+theorem live_fill_limits_leg2 (s : LiveTwoLegState) (c : SkLegCandidate)
+    (raw submitted now w : Nat) (receipt : Option Nat) (activation : Option Bool)
+    (phase : s.phase = .leg1Submitting) (first : s.leg1 = some c)
+    (sent : s.leg1SubmittedAtTs = some submitted)
+    (fixed : (skLiveCapability c.bookmaker).cancelWindowSec = some w)
+    (time : max s.nowTs (max raw submitted) ≤ now)
+    (intent : (runLiveTwoLegOps s [.confirmLeg1 raw receipt activation,
+      .advanceClock now, .beginLiveLeg2]).phase = .leg2Submitting) :
+    s.stornoAvailable = true ∧ activation ≠ some false ∧
+    raw ≤ now ∧ submitted ≤ now ∧ now < c.eventStartTs ∧ now < raw + w ∧
+    (∀ p, c.ticketDeadlineTs = some p → now < p) ∧ (∀ r, receipt = some r → now < r) := by
+  have barrier (g : LiveTwoLegState) (confirmed : g.phase = .leg1Confirmed)
+      (step : (liveTwoLegStep g .beginLiveLeg2).phase = .leg2Submitting) :
+      leg1ProtectedForLeg2 g = true := by
+    cases h : g.leg2 <;> simp only [liveTwoLegStep, confirmed, h] at step
+    · contradiction
+    split at step
+    · rename_i checks
+      exact (Bool.and_eq_true _ _ |>.mp checks).2
+    · contradiction
+  let g := liveTwoLegStep (liveTwoLegStep s (.confirmLeg1 raw receipt activation)) (.advanceClock now)
+  have prot := barrier g (by simp [g, liveTwoLegStep, phase, sent, time]) intent
+  simp only [g, liveTwoLegStep, phase, first, sent, if_pos time, leg1ProtectedForLeg2,
+    leg1FinalAcceptedAt, Option.bind] at prot
+  let active := match activation with
+    | some a => some a
+    | none => s.leg1StornoActivated
+  cases hd : resolveLeg1SubmitDeadline c raw receipt active with
+  | none => simp [active] at hd; simp [hd] at prot
+  | some d =>
+    dsimp only [active] at hd
+    rw [hd] at prot
+    have ⟨avail, valid⟩ := (Bool.and_eq_true _ _).mp prot
+    have ⟨_, _, enabled, limits⟩ :=
+      fixed_protection_limits c raw submitted now w d receipt active fixed hd valid
+    refine ⟨avail, ?_, limits⟩
+    intro revoked
+    simp [active, revoked] at enabled
 
 /-- At exactly 60 seconds the raw Tipos window with zero margin includes
     the endpoint. No receipt, however late, can authorize an intent there. -/
@@ -4102,8 +4164,8 @@ def sameSelection (planned fresh : Option NativeSelection) : Bool :=
   | some p, some q => decide (p = q)
   | _, _ => false
 
-/-- Refinement of the `gatePassed` input of `execStep`: even if every other
-    check passes, a missing or retargeted selection cannot create an intent. -/
+/-- Caller refinement of `gatePassed`. It assumes the caller supplies the
+    planned and fresh keys; `execStep` has no native IDs or recalc quote. -/
 theorem hedge_identity_fail_closed (m : ExecMachine) (planned fresh : Option NativeSelection)
     (otherChecks : Bool) (phase : m.state = .leg2Recalc)
     (bad : planned = none ∨ planned ≠ fresh) :
@@ -4124,8 +4186,10 @@ theorem final_hedge_prerequisites (left right protectedNow : Bool) (accepted con
   simp [finalHedgeChecks, and_assoc]
   omega
 
-/-- Compose the fixed-window resolver and the last quote check with the actual
-    transition. Other barriers (HALT, settlement, limits, etc.) remain necessary. -/
+/-- Caller refinement of `gatePassed` at recalc. Here `m.leg1AcceptedAt` is the
+    resolver input. The caller uses the later of that and submit for freshness
+    (the Python journal records this later time). `execStep` alone does not
+    derive the check, persist receipt fields or prove SQLite recovery. -/
 theorem protected_hedge_intent (m m' : ExecMachine) (c : SkLegCandidate)
     (planned fresh : Option NativeSelection) (left right otherChecks : Bool)
     (submitted confirmed now kickoff w d : Nat) (receipt : Option Nat) (activation : Option Bool)
@@ -4135,10 +4199,11 @@ theorem protected_hedge_intent (m m' : ExecMachine) (c : SkLegCandidate)
     (step : execStep m (.beginLeg2Submit (sameSelection planned fresh && otherChecks &&
       finalHedgeChecks left right
         (legCancelProtectionValidResolved c (max m.leg1AcceptedAt submitted) now d activation)
-        m.leg1AcceptedAt confirmed now kickoff)) = some m')
+        (max m.leg1AcceptedAt submitted) confirmed now kickoff)) = some m')
     (intent : m'.state = .leg2Submitting) :
     (∃ k, planned = some k ∧ fresh = some k) ∧ left = true ∧ right = true ∧ otherChecks = true ∧
-    m.leg1AcceptedAt ≤ confirmed ∧ confirmed ≤ now ∧ now - confirmed < 15 ∧ now < kickoff ∧
+    m.leg1AcceptedAt ≤ confirmed ∧ submitted ≤ confirmed ∧ confirmed ≤ now ∧
+    now - confirmed < 15 ∧ now < kickoff ∧ now < c.eventStartTs ∧
     activation = some true ∧ now < m.leg1AcceptedAt + w ∧
     (∀ p, c.ticketDeadlineTs = some p → now < p) ∧ (∀ r, receipt = some r → now < r) := by
   simp only [execStep, phase] at step
@@ -4146,15 +4211,16 @@ theorem protected_hedge_intent (m m' : ExecMachine) (c : SkLegCandidate)
   · rename_i checks
     simp only [Bool.and_eq_true, final_hedge_prerequisites] at checks
     have ⟨⟨same, other⟩, l, r, valid, _, observed, age, bound, start⟩ := checks
-    have ⟨_, _, active, _, _, _, hard, plan, received⟩ :=
+    have ⟨_, _, active, _, _, firstStart, hard, plan, received⟩ :=
       fixed_protection_limits c _ submitted now w d receipt activation fixed resolved valid
-    refine ⟨?_, l, r, other, observed, age, bound, start, active, hard, plan, received⟩
+    refine ⟨?_, l, r, other, by omega, by omega, age, bound, start, firstStart, active, hard, plan, received⟩
     cases planned <;> cases fresh <;> simp_all [sameSelection]
   · cases step
     contradiction
 
-/-- In the supervised pilot a pair containing Tipos is manual-only on
-    reversal (`is_dry_only_pair`). Planning never grants a cancellation. -/
+/-- The supervised pilot supplies a manual-only reversal gate for Tipos
+    (`is_dry_only_pair`). The generic `execStep` accepts a caller-supplied
+    Boolean and does not impose this pilot policy on direct journal users. -/
 theorem tipos_manual_reversal (m : ExecMachine) (windowOpen : Bool)
     (phase : m.state = .leg2RejectedStornoNeeded)
     (tip : m.leg1Book = .tipos ∨ m.leg2Book = .tipos) :
@@ -4183,7 +4249,9 @@ end Surebet.ExecutionStateMachine
 
 #print axioms Surebet.ExecutionStateMachine.state_machine_cardinality
 #print axioms Surebet.ExecutionStateMachine.tipos_plan_exact
+#print axioms Surebet.ExecutionStateMachine.tipos_expired_order_mismatch
 #print axioms Surebet.ExecutionStateMachine.fixed_protection_limits
+#print axioms Surebet.ExecutionStateMachine.live_fill_limits_leg2
 #print axioms Surebet.ExecutionStateMachine.tipos_at_sixty
 #print axioms Surebet.ExecutionStateMachine.hedge_identity_fail_closed
 #print axioms Surebet.ExecutionStateMachine.final_hedge_prerequisites

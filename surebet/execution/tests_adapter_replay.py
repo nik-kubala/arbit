@@ -9,7 +9,7 @@ import random
 import sys
 import tempfile
 import unittest
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -638,6 +638,74 @@ class FaultModeReplayTests(unittest.TestCase):
         self.assertIn(ExecutionState.LEG2_UNCERTAIN, res5.states_visited)
         self.assertEqual(res5.final_state, ExecutionState.STORNO_CONFIRMED)
         self.assertEqual(ad5.submit_attempts_by_intent["timeout-l2-rej-storno:LEG2"], 1)
+
+    def test_early_rejection_uses_durable_plan_prepare_and_submit_evidence(self) -> None:
+        ts = _daytime_ts()
+
+        class PreparedAdapter(DeterministicMockAdapter):
+            prepare_deadline: float | None = None
+
+            def prepare_leg(self, request: PrepareLegRequest) -> PrepareLegResult:
+                result = super().prepare_leg(request)
+                if request.leg_role == LegRole.LEG1:
+                    return replace(result, ticket_storno_deadline_at=self.prepare_deadline)
+                return result
+
+        # plan, prepare, receipt offsets; activation, submit route, effective offset, cancellation intent
+        cases = (
+            (None, 2, None, None, "accepted", 2, False),
+            (None, 2, 60, True, "capped", 2, False),
+            (None, 2, None, None, "confirmed", 2, False),
+            (None, 2, None, None, "reconciled_cap", 2, False),
+            (None, 2, None, None, "lost_response", 2, False),
+            (2, 60, 90, True, "accepted", 2, False),
+            (90, 60, 2, True, "accepted", 2, False),
+            (None, None, None, False, "accepted", None, False),
+            (None, None, None, None, "accepted", None, True),
+            (None, 60, None, None, "accepted", 60, True),
+            (None, 60, None, None, "conditional", 30, False),
+        )
+        for plan, prepare, receipt, active, route, effective, allowed in cases:
+            with self.subTest(route=route, plan=plan, prepare=prepare, receipt=receipt, active=active), \
+                    tempfile.TemporaryDirectory() as tmp:
+                reconcile = route in ("confirmed", "reconciled_cap")
+                capped = route in ("capped", "reconciled_cap")
+                lost = route == "lost_response"
+                conditional = route == "conditional"
+                scenario = _make_pair_scenario(
+                    "early", now_ts=ts, anchor_euros=10, leg1_ticket_deadline_offset=plan,
+                    book1="TipsportSK" if conditional else "FortunaSK", book2="Synottip",
+                    journal_crash_point=None if reconcile or lost else (
+                        "cap_leg1" if capped else "confirm_leg1", "after_commit"),
+                )
+                faults = ExecutionFaultPlan(
+                    leg1=LegFaultSpec(
+                        prepare_storno_available=True if active is not None else None,
+                        submit_outcome="uncertain" if reconcile else ("capped" if capped else "accepted"),
+                        uncertain_underlying="capped" if capped else "confirmed",
+                        submit_cap_cents=999 if capped else None,
+                        storno_activated=active, ticket_storno_deadline_offset_sec=receipt,
+                    ),
+                    leg2=LegFaultSpec(prepare_outcome="rejected", prepare_latency_sec=31 if conditional else 4),
+                    crash_rules=(AdapterCrashRule(AdapterBoundary.AFTER_SUBMIT_LEG, leg_role=LegRole.LEG1),)
+                    if lost else (),
+                )
+                adapter = PreparedAdapter(seed=101, plans_by_execution={"early": faults}, env={})
+                adapter.prepare_deadline = None if prepare is None else ts + prepare
+                path = Path(tmp) / "early.db"
+                result = OfflineReplayDriver(adapter, env={}).run_scenario(path, scenario)
+                self.assertEqual(result.invariant_violations, ())
+                self.assertEqual(result.crash_recoveries, int(not reconcile))
+                self.assertIn(ExecutionState.LEG1_CAPPED if capped else ExecutionState.LEG1_CONFIRMED,
+                              result.states_visited)
+                self.assertEqual(result.final_state, ExecutionState.STORNO_CONFIRMED if allowed
+                                 else ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                with ExecutionJournal(path) as journal:
+                    rt = ExecutionStateMachine(journal, "early").runtime
+                    self.assertEqual(rt["leg1_storno_deadline_at"], None if effective is None else ts + effective)
+                    self.assertIs(rt["leg1_storno_activated"], active is not False)
+                    self.assertEqual(len(journal.list_intents("early")), 2 if allowed else 1)
+                    journal.verify_execution_integrity("early")
 
     def test_storno_window_expiry_and_conditional_revocation(self) -> None:
         # 1. Tipos 60s window expires during cancel latency -> MANUAL_INTERVENTION_REQUIRED

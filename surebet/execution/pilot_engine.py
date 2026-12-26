@@ -4786,6 +4786,8 @@ class PilotEngine:
                     accepted_cents=leg1_acc_cents,
                     accepted_odds=leg1_acc_odds,
                     accepted_at=leg1_acc_at,
+                    storno_activated=leg1_storno_activated,
+                    ticket_storno_deadline_at=leg1_ticket_deadline_at,
                 )
             else:
                 sm.confirm_leg1(
@@ -4795,6 +4797,8 @@ class PilotEngine:
                     accepted_cents=leg1_acc_cents,
                     accepted_odds=leg1_acc_odds,
                     accepted_at=leg1_acc_at,
+                    storno_activated=leg1_storno_activated,
+                    ticket_storno_deadline_at=leg1_ticket_deadline_at,
                 )
 
             # Real-time BetTracker v2 recording + Alert #1 IMMEDIATELY after Leg 1 fill!

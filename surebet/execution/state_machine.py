@@ -262,7 +262,7 @@ class TransitionOutcome:
 
 def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
     if isinstance(leg, LegQuote):
-        return leg
+        return replace(leg, storno_verified=leg.storno_verified is True, storno_activated=leg.storno_activated is True)
     if not isinstance(leg, Mapping):
         raise TypeError(f"Expected LegQuote or Mapping, got {type(leg).__name__}")
     raw_price = leg["price"]
@@ -309,6 +309,21 @@ def _protected_leg1(leg: LegQuote, runtime: Mapping[str, Any], activated: bool |
                           and (activated is None or activated is True)),
         ticket_storno_deadline_at=min((t for t in deadlines if t is not None), default=None),
     )
+
+
+def _receipt_evidence(activated: bool | None, deadline: float | None) -> dict[str, Any]:
+    """Bind the receipt to the command, retaining legacy hashes when evidence is absent."""
+    evidence: dict[str, Any] = {}
+    if activated is not None:
+        if type(activated) is not bool:
+            raise ValueError("storno_activated must be a bool or None")
+        evidence["storno_activated"] = activated
+    if deadline is not None:
+        if type(deadline) not in (int, float) or not _is_finite_num(deadline):
+            raise ValueError("ticket_storno_deadline_at must be a finite timestamp")
+        # Equivalent integer/float seconds must replay without rounding a deadline up.
+        evidence["ticket_storno_deadline_at"] = int(deadline) if deadline == int(deadline) else deadline
+    return evidence
 
 
 def _protection_block(leg: LegQuote, accepted_at: float, now: float, is_live: bool, margin: float) -> str | None:
@@ -693,6 +708,11 @@ class ExecutionStateMachine:
             "is_live": bool(is_live),
             "event": ev_dict,
         }
+        # Normalization can move the other book to Leg 1. A malformed flag must
+        # never grant that direction; bind the refusal to the plan's command too.
+        if any(type(getattr(leg, field) if isinstance(leg, LegQuote) else leg.get(field, True)) is not bool
+               for leg in legs for field in ("storno_verified", "storno_activated")):
+            snapshot["invalid_storno_flags"] = payload["invalid_storno_flags"] = True
         journal.create_execution(
             command_id,
             execution_id,
@@ -797,6 +817,8 @@ class ExecutionStateMachine:
         )
         w = worst_net_cents(s1, l1.price, s2, l2.price)
         issues = list(eval_res.blocks)
+        if snap.get("invalid_storno_flags"):
+            issues.append(PolicyIssue("invalid_storno_flags", "Storno evidence must use boolean flags"))
         for index, leg in enumerate((l1, l2), 1):
             if _selection_identity(leg) is None:
                 issues.append(PolicyIssue(f"leg{index}_missing_native_ids", "Incomplete native selection identity"))
@@ -806,6 +828,8 @@ class ExecutionStateMachine:
             block = _protection_block(l1, now_ts, now_ts, bool(snap["is_live"]), pol.storno_safety_margin_sec)
             if block:
                 issues.append(PolicyIssue(block, "Leg 1 protection unavailable"))
+        elif l1.event_start_at is None:
+            issues.append(PolicyIssue("missing_event_start", "Leg 1 protection requires a planned start time"))
         if issues:
             eval_res = replace(eval_res, allowed=False, blocks=tuple(issues))
         return eval_res, w
@@ -994,6 +1018,22 @@ class ExecutionStateMachine:
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
+    def _record_leg1_acceptance(
+        self, runtime: dict[str, Any], ticket_id: str, cents: int, odds: str, accepted_at: float,
+        activated: bool | None, deadline: float | None,
+    ) -> dict[str, Any]:
+        # A failed Leg 2 prepare can lead straight to cancellation, bypassing the hedge gate.
+        protected = _protected_leg1(self.leg1, runtime, activated, deadline)
+        runtime.update(
+            leg1_ticket_id=ticket_id.strip(),
+            leg1_accepted_cents=cents,
+            leg1_accepted_odds=odds,
+            leg1_accepted_at=float(accepted_at),
+            leg1_storno_activated=protected.storno_activated,
+            leg1_storno_deadline_at=protected.ticket_storno_deadline_at,
+        )
+        return runtime
+
     def confirm_leg1(
         self,
         command_id: str,
@@ -1003,6 +1043,8 @@ class ExecutionStateMachine:
         accepted_cents: int,
         accepted_odds: Any,
         accepted_at: float,
+        storno_activated: bool | None = None,
+        ticket_storno_deadline_at: float | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record full Leg 1 acceptance: LEG1_SUBMITTING -> LEG1_CONFIRMED."""
@@ -1025,6 +1067,7 @@ class ExecutionStateMachine:
             "accepted_cents": accepted_cents,
             "accepted_odds": odds_str,
             "accepted_at": float(accepted_at),
+            **_receipt_evidence(storno_activated, ticket_storno_deadline_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"LEG1_CONFIRM"}, self.execution_id, payload)
         if replay is not None:
@@ -1044,11 +1087,8 @@ class ExecutionStateMachine:
             raise ValueError("accepted_at cannot precede leg1_submitted_at")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
-            r["leg1_ticket_id"] = ticket_id.strip()
-            r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = odds_str
-            r["leg1_accepted_at"] = float(accepted_at)
-            return r
+            return self._record_leg1_acceptance(r, ticket_id, accepted_cents, odds_str, accepted_at,
+                                                storno_activated, ticket_storno_deadline_at)
 
         res = self.journal.record_transition(
             command_id,
@@ -1081,6 +1121,8 @@ class ExecutionStateMachine:
         accepted_cents: int,
         accepted_odds: Any,
         accepted_at: float,
+        storno_activated: bool | None = None,
+        ticket_storno_deadline_at: float | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record partial/capped Leg 1 acceptance, preserving exact reduced cents."""
@@ -1103,6 +1145,7 @@ class ExecutionStateMachine:
             "accepted_cents": accepted_cents,
             "accepted_odds": odds_str,
             "accepted_at": float(accepted_at),
+            **_receipt_evidence(storno_activated, ticket_storno_deadline_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"LEG1_CAP"}, self.execution_id, payload)
         if replay is not None:
@@ -1120,11 +1163,8 @@ class ExecutionStateMachine:
             raise ValueError("accepted_at cannot precede leg1_submitted_at")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
-            r["leg1_ticket_id"] = ticket_id.strip()
-            r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = odds_str
-            r["leg1_accepted_at"] = float(accepted_at)
-            return r
+            return self._record_leg1_acceptance(r, ticket_id, accepted_cents, odds_str, accepted_at,
+                                                storno_activated, ticket_storno_deadline_at)
 
         res = self.journal.record_transition(
             command_id,
@@ -1257,6 +1297,8 @@ class ExecutionStateMachine:
         accepted_cents: int | None = None,
         accepted_odds: Any = None,
         accepted_at: float | None = None,
+        storno_activated: bool | None = None,
+        ticket_storno_deadline_at: float | None = None,
         reason: str = "",
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
@@ -1265,6 +1307,8 @@ class ExecutionStateMachine:
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         if outcome not in ("confirmed", "capped", "rejected", "manual"):
             raise ValueError(f"Invalid reconcile_leg1 outcome: {outcome!r}")
+        if outcome in ("rejected", "manual") and (storno_activated is not None or ticket_storno_deadline_at is not None):
+            raise ValueError("Leg 1 protection requires a confirmed or capped fill")
         odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg1",
@@ -1274,6 +1318,7 @@ class ExecutionStateMachine:
             "accepted_odds": odds_norm,
             "accepted_at": float(accepted_at) if accepted_at is not None and _is_finite_num(accepted_at) else accepted_at,
             "reason": reason,
+            **_receipt_evidence(storno_activated, ticket_storno_deadline_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"RECONCILE_LEG1"}, self.execution_id, payload)
         if replay is not None:
@@ -1350,11 +1395,8 @@ class ExecutionStateMachine:
         odds_str = _format_exact_price(accepted_odds)
 
         def _upd_acc(r: dict[str, Any]) -> dict[str, Any]:
-            r["leg1_ticket_id"] = proof.ticket_id.strip() if proof.ticket_id else None
-            r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = odds_str
-            r["leg1_accepted_at"] = float(accepted_at)
-            return r
+            return self._record_leg1_acceptance(r, proof.ticket_id, accepted_cents, odds_str, accepted_at,
+                                                storno_activated, ticket_storno_deadline_at)
 
         res = self.journal.record_transition(
             command_id,
