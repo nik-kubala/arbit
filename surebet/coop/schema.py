@@ -71,7 +71,7 @@ def validate(op, body):
     require(type(body) is dict and registered(body.get("book")))
     if op == "lease":
         fields(body, "book", "instance", "status", "lag_ms", "ceiling")
-        require(body["status"] in ("ready", "offline", "stop") and identifier(body["instance"]))
+        require(body["status"] in ("ready", "offline", "hold", "stop") and identifier(body["instance"]))
         require(type(body["lag_ms"]) is int and 0 <= body["lag_ms"] <= 3_600_000)
         require(number(body["ceiling"]) and .05 <= body["ceiling"] <= 100)
     elif op in ("permit", "valid"):

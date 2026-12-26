@@ -119,13 +119,26 @@ class Authority(LocalView):
         self._mono = monotonic
         self._boot, self._origin = monotonic(), clock()
         self._halted = set()
+        self._holds = set()
+
+    def _held(self, book):
+        for node in (PRIMARY, BACKSTOP):
+            if (book, node) in self._holds:
+                return True
+            try:
+                (self.state / f"{book}.{node}.hold").lstat()
+                self._holds.add((book, node))
+                return True
+            except FileNotFoundError:
+                pass
+        return False
 
     def _active(self, book, now):
         cap = self.ceiling(book)
         elapsed = self._mono() - self._boot
         # Cold drain covers the smallest supported ceiling (.05/s), lease and replay TTL.
         if (elapsed < 21 or abs(now - self._origin - elapsed) > .25
-                or book in self._halted or (self.state / (book + ".stop")).exists()
+                or book in self._halted or (self.state / (book + ".stop")).exists() or self._held(book)
                 or not number(cap) or not .05 <= cap <= 100):
             self._revoke(book)
             return None
@@ -147,6 +160,19 @@ class Authority(LocalView):
             if not (self.state / (book + ".stop")).exists():
                 (self.state / (book + ".stop")).touch(exist_ok=False)
             cap = None
+        elif status == "hold":
+            # A reported veto survives a disconnect and an authority restart.
+            # Only the reporting node can attest its own inputs again.
+            self._holds.add((book, node))
+            self._revoke(book)
+            path = self.state / f"{book}.{node}.hold"
+            if not path.exists():
+                path.touch(exist_ok=False)
+            cap = None
+        elif status == "ready" and (book, node) in self._holds:
+            (self.state / f"{book}.{node}.hold").unlink(missing_ok=True)
+            self._holds.remove((book, node))
+            cap = self._active(book, now)
         if not cap:
             return {"fence": None}
         if lane.until > now and node == lane.node and instance != lane.instance:

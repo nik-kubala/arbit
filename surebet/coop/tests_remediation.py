@@ -1,6 +1,9 @@
 """Offline regressions for the two local PREMATCH views."""
+import json
+import os
 import threading
 from dataclasses import replace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from ..ingestion.contract import Batch, Health, selection_stamp
@@ -10,7 +13,164 @@ from .authority import Authority, BACKSTOP, Mirror
 from .markets import project
 from .tests import BOOK, MAC, Harness, fixture
 from .tests_pair import Loopback
-from .worker import Worker
+from .worker import Gate, Worker
+
+
+class GateBoundary(Harness):
+    def setUp(self):
+        super().setUp()
+        self.config, self.guard, self.sites, self.denials, self.stop = (
+            self.root / k for k in ("config", "guard", "sites", "denials", "native"))
+        self.guard.touch()
+        self.config.write_text(json.dumps({"schema": "surebet-bookmakers-config/1",
+                                           "bookmakers": {BOOK: {"enabled": True, "desired_max_rps": 5}}}))
+        self.sites.write_text('{"version":1,"sites":{}}')
+        self.denials.write_text("{}")
+        self.gate = Gate(self.config, self.guard, self.sites, self.denials, {BOOK: self.stop})
+        self.worker = Worker(BOOK, self.gate, lambda op, body: self.auth.call(MAC, op, body),
+                             None, clock=lambda: self.t)
+        self.worker.heartbeat()
+        self.assertTrue(self.worker.permit())
+
+    def test_missing_peer_approval_blocks_takeover_without_access_stop(self):
+        self.guard.unlink()
+        self.worker.heartbeat()
+        self.assertFalse(self.worker.permit())
+        self.assertFalse((self.root / (BOOK + ".stop")).exists())
+        self.t += 4
+        self.assertFalse(self.lease(BACKSTOP)["fence"])
+        self.guard.touch()
+        self.t += 4
+        self.worker.heartbeat()
+        self.assertTrue(self.worker.permit())
+
+    def test_remote_disabled_or_uncertain_holds_both_until_valid_policy(self):
+        for path, data in ((self.config, self.config.read_text().replace("true", "false")),
+                           (self.sites, '{"version":1,"sites":{"tipsport":{"state":"disabled"}}}'),
+                           (self.denials, "[]"), (self.sites, "{")):
+            original = path.read_text()
+            path.write_text(data)
+            self.worker.heartbeat()
+            self.assertFalse(self.worker.permit())
+            self.t += 4
+            self.assertFalse(self.lease(BACKSTOP)["fence"])
+            self.assertFalse((self.root / (BOOK + ".stop")).exists())
+            self.auth = self.reset()
+            self.t += 22
+            self.assertFalse(self.lease(BACKSTOP)["fence"])
+            path.write_text(original)
+            self.worker.heartbeat()
+            self.assertTrue(self.worker.permit())
+
+    def test_denial_wins_over_concurrent_missing_approval_or_bad_config(self):
+        self.guard.unlink()
+        self.config.write_text("{")
+        self.denials.write_text('{"tipsport":{}}')
+        self.worker.heartbeat()
+        self.assertTrue((self.root / (BOOK + ".stop")).exists())
+        self.denials.write_text("{}")
+        self.auth = self.reset()
+        self.t += 22
+        self.assertFalse(self.lease(BACKSTOP)["fence"])
+
+    def test_authority_approval_loss_blocks_both_without_permanent_access_stop(self):
+        self.auth = Authority(self.root, self.gate, clock=lambda: self.t, monotonic=lambda: self.t)
+        self.worker = Worker(BOOK, self.gate, lambda op, body: self.auth.call(MAC, op, body),
+                             None, clock=lambda: self.t)
+        back = Worker(BOOK, self.gate, lambda op, body: self.auth.call(BACKSTOP, op, body),
+                      None, clock=lambda: self.t)
+        self.t += 22
+        self.worker.heartbeat()
+        self.assertTrue(self.worker.permit())
+        self.guard.unlink()
+        back.heartbeat()
+        self.worker.heartbeat()
+        self.t += 4
+        self.assertFalse(self.lease()["fence"])
+        self.assertFalse(self.lease(BACKSTOP)["fence"])
+        self.assertFalse((self.root / (BOOK + ".stop")).exists())
+        self.guard.touch()
+        back.heartbeat()
+        self.t += 4
+        self.worker.heartbeat()
+        self.assertTrue(self.worker.permit())
+
+
+class ProducerHealth(Harness):
+    def exported(self, name, health):
+        store = OddsStore(clock=lambda: self.t)
+        store.apply(Batch(name, "prematch", "a", 1, "snapshot", self.t, health))
+        return store.changes(name, "prematch", coop_health=True).health
+
+    def test_gateway_lifecycle_never_grants_or_permanently_stops_nike(self):
+        from ..cdp_gateway.gateway import Gateway, STALE_LIFECYCLE_PHASES
+        gateway = SimpleNamespace(states=SimpleNamespace(generation=lambda _name: 1))
+        for phase in STALE_LIFECYCLE_PHASES:
+            site = SimpleNamespace(collector_state_gen=1, collector_state={"nike_lifecycle": phase})
+            state, detail = Gateway._strict_health(gateway, "nike", site, self.t)
+            health = Health(False, state, (f"{state}: {detail}",))
+            self.assertEqual(self.exported("Nike", health), Health(False, "stale", (), health.ttl))
+            denied = replace(health, reasons=(*health.reasons, "HTTP 403"))
+            self.assertEqual(self.exported("Nike", denied).state, "stopped")
+        self.assertEqual(self.exported("Nike", Health(False, "paused")).state, "stopped")
+
+    def fortuna(self, opt_in=True):
+        from ..bookmakers.fortuna.adapter import FortunaAdapter
+        from ..ingestion.transport.http import PoliteHTTP
+        env = {"SUREBET_COOP_SOCKET": str(self.root / "socket")} if opt_in else {}
+        with patch.dict(os.environ, env, clear=True):
+            http = PoliteHTTP("", {}, "fortuna", clock=lambda: self.t)
+        adapter = FortunaAdapter(SimpleNamespace(http=http), threads=False, clock=lambda: self.t)
+        adapter.start()
+        self.addCleanup(adapter.stop)
+        return adapter, http
+
+    def test_fortuna_recoverable_discovery_and_real_terminal_are_distinct(self):
+        adapter, http = self.fortuna()
+        error = {"state": "ERROR", "http": {"terminal": False}}
+        self.assertEqual(self.exported("Fortuna", adapter._prematch_health(error)).state, "stale")
+        http._pause(30, "HTTP 503")
+        health = adapter._prematch_health({"state": "PAUSED"})
+        self.assertEqual(self.exported("Fortuna", health).state, "backoff")
+        self.assertFalse(health.usable)
+        http._terminal = True
+        self.assertEqual(self.exported("Fortuna", adapter._prematch_health(error)).state, "stopped")
+        # Engine status may have been collected just before the pause expired.
+        released, _ = self.fortuna()
+        paused = {"state": "PAUSED", "http": {"terminal": False, "pause_reason": "HTTP 503"}}
+        self.assertEqual(self.exported("Fortuna", released._prematch_health(paused)).state, "backoff")
+        paused["http"]["pause_reason"] = "HTTP 403"
+        self.assertEqual(self.exported("Fortuna", released._prematch_health(paused)).state, "stopped")
+        other, normal = self.fortuna(False)
+        self.assertEqual(other._prematch_health(error).state, "error")
+        normal._pause(30, "HTTP 503")
+        self.assertEqual(other._prematch_health(error).state, "paused")
+
+    def test_backoff_blocks_failover_and_waits_for_explicit_healthy_export(self):
+        health = Health(False, "backoff")
+
+        def changes():
+            return Batch("Fortuna", "prematch", "a", 1, "snapshot", self.t, health)
+
+        self.cap["fortuna"] = 5.
+        def start():
+            return Worker("fortuna", self.cap.get, lambda op, body: self.auth.call(MAC, op, body),
+                          SimpleNamespace(changes=changes), clock=lambda: self.t, state=self.root)
+        worker = start()
+        worker.heartbeat()
+        self.assertTrue(worker.permit())
+        worker.pump()
+        self.assertFalse(worker.permit())
+        self.t += 35
+        worker = start()
+        worker.heartbeat()
+        self.assertFalse(worker.permit())
+        self.assertFalse(self.lease(BACKSTOP, "fortuna")["fence"])
+        self.assertFalse((self.root / "fortuna.stop").exists())
+        health = Health(True, "connected")
+        worker.pump()
+        worker.heartbeat()
+        self.assertTrue(worker.permit())
 
 
 class ReverseJournal(Harness):

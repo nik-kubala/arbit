@@ -38,8 +38,10 @@ a používa vlastný C4 `refresh`. Cez VPN idú len odtlačky identít, ceny, č
 
 Pri `GET /odds/v1/changes?…&coop_health=1` export `OddsStore` zachová `usable`, zvyšné `ttl` aj nezávislú voľbu `mc=1`.
 Pod rovnakým zámkom vráti prázdne `health.reasons` a obmedzený `health.state`: `ok`, `healthy`, `connected`,
-`degraded`, `syncing`, `stale`, `silent`, `disconnected`, `gap` alebo `stopped`. Expirovaný zdroj je `silent`,
-aj keď producent naposledy hlásil `ok`. Explicitný zákaz má prednosť. Len prvé štyri stavy s `usable=true`
+`degraded`, `syncing`, `stale`, `silent`, `disconnected`, `gap`, `backoff` alebo `stopped`. Expirovaný zdroj je `silent`.
+Potvrdený dočasný lifecycle Niké je `stale`. `backoff` drží pauzu na oboch uzloch, `stopped` trvalý STOP.
+Chýbajúci guard, vypnutie a nečitateľná konfigurácia blokujú oba uzly cez `hold` až do potvrdenia platných vstupov.
+Explicitný zákaz má prednosť. Len prvé štyri stavy s `usable=true`
 dovoľujú prijímať dáta. Starý export môže parameter ignorovať: neurčité `unusable` blokuje koordináciu až do
 manuálneho vyriešenia. Bez voľby sa pôvodný kontrakt nemení. Tento lokálny export sa medzi uzlami neprenáša.
 

@@ -2,7 +2,7 @@
 import re
 
 READY = frozenset(("connected", "healthy", "ok", "degraded"))
-TEMPORARY = frozenset(("syncing", "stale", "silent", "disconnected", "gap"))
+TEMPORARY = frozenset(("syncing", "stale", "silent", "disconnected", "gap", "backoff"))
 # Gateway markers, native ACCESS-STOP and HTTP denial codes can also occur
 # alongside an apparently non-terminal state. Never forward the source text.
 _DENIAL = re.compile(
@@ -18,6 +18,11 @@ def public_state(health, *, gap=False, silent=False):
             or any(type(r) is not str or _DENIAL.search(r) for r in health.reasons)):
         return "stopped"
     state = health.state.lower()
+    if (not health.usable and state in ("paused", "recovering", "reconnecting", "lost")
+            and len(health.reasons) == 1 and health.reasons[0].startswith(f"{state}: nike_lifecycle {state}:")):
+        return "stale"
+    if state == "backoff":
+        return "stopped" if health.usable else "backoff"
     if state not in TEMPORARY and (state not in READY or not health.usable):
         return "stopped"  # includes the deliberately ambiguous legacy "unusable"
     if gap:

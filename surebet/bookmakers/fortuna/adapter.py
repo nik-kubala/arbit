@@ -698,19 +698,29 @@ class FortunaAdapter(BaseHttpAdapter):
         if self._threads and self._thread is not None and not self._thread.is_alive():
             return Health(False, "stopped", ("vlákno PRE-MATCH zberu skončilo",), HEALTH_TTL)
         http = getattr(self._engine, "http", None)
-        if callable(getattr(http, "paused", None)) and http.paused():
-            reason = getattr(http, "pause_reason", None) or "HTTP pauza"
-            return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
         http_stat = status.get("http") if isinstance(status.get("http"), dict) else {}
+        cooperative = getattr(http, "_coop", None) is not None
+        raw_state = str(status.get("state") or "").upper()
+        if cooperative and (http._access_stopped() or http_stat.get("terminal")):
+            return Health(False, "stopped", (), HEALTH_TTL)
+        paused = callable(getattr(http, "paused", None)) and http.paused()
+        if paused or (cooperative and raw_state == "PAUSED"):
+            reason = (getattr(http, "pause_reason", None) if paused else http_stat.get("pause_reason")) or "HTTP pauza"
+            if cooperative and not http._access_stopped() and isinstance(reason, str) and (
+                    reason in ("uložený backoff", "adaptívne spomalenie", "HTTP 503")
+                    or reason.startswith("HTTP 503,")):
+                return Health(False, "backoff", (), HEALTH_TTL)
+            return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
         if http_stat.get("terminal"):
             reason = http_stat.get("pause_reason") or "HTTP klient je zastavený"
             return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
-        raw_state = str(status.get("state") or "").upper()
         if raw_state == "PAUSED":
             reason = http_stat.get("pause_reason") or "HTTP klient je v pauze"
             return Health(False, "paused", (reason,), HEALTH_TTL)
         if raw_state == "ERROR":
             reasons = tuple(str(r) for r in (status.get("reasons") or ()) if r)
+            if cooperative and http_stat.get("terminal") is False:
+                return Health(False, "stale", reasons, HEALTH_TTL)
             return Health(False, "error", reasons or ("chyba PRE-MATCH štruktúry",), HEALTH_TTL)
         t = self._clock() if now is None else now
         if raw_state in ("OK", "DEGRADED"):
