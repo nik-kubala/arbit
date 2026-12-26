@@ -360,9 +360,13 @@ class TestFortunaSpaStaleDomGuard(unittest.TestCase):
                     event_name="Nottingham - Everton",
                 )
                 self.assertFalse(res_stale.ready)
-                self.assertEqual(res_stale.status, AdapterPrepareStatus.SELECTION_NOT_FOUND)
                 self.assertEqual(state_stale["selection_clicks"], 0)
-                self.assertEqual(sum(drv_stale.waits), 600)
+                if stale_url.startswith("https://evil.example/"):
+                    self.assertEqual(res_stale.status, AdapterPrepareStatus.SESSION_UNHEALTHY)
+                    self.assertEqual(res_stale.session_health.attention_reason, "unexpected_origin")
+                else:
+                    self.assertEqual(res_stale.status, AdapterPrepareStatus.SELECTION_NOT_FOUND)
+                    self.assertEqual(sum(drv_stale.waits), 600)
 
         # 3. Brief SPA transition (Match A -> Shell -> Match B URL + delayed Match B button) succeeds cleanly.
         drv_b, state_b = _build_fortuna_spa_driver(
@@ -394,27 +398,32 @@ class TestFortunaSpaStaleDomGuard(unittest.TestCase):
         self.assertEqual(len(drv_b.waits), 6)
 
     def test_pick_matches_request_vetoes_url_drift_before_click(self) -> None:
-        drv, state = _build_fortuna_spa_driver(
-            url=FORTUNA_MATCH_B,
-            selection_id="ufo:opt:1yp-09l-002-00",
-            market_id="ufo:mkt:1yp-09l-002",
-            event_name="Nottingham - Everton",
-            selection="Nottingham",
-        )
-        btn = state["pick_btn"]
-        btn.assert_hit_target = lambda: setattr(drv, "_url", FORTUNA_MATCH_A)
-        res = FortunaSKAdapter(drv, poll_interval_s=0.01).prepare_leg(
-            FORTUNA_MATCH_B, "Zápas", "Nottingham", 5, Decimal("2.10"),
-            selection_id="ufo:opt:1yp-09l-002-00", market_id="ufo:mkt:1yp-09l-002",
-            event_name="Nottingham - Everton",
-        )
-        self.assertFalse(res.ready)
-        self.assertEqual(res.status, AdapterPrepareStatus.SELECTION_AMBIGUOUS)
-        self.assertEqual(state["selection_clicks"], 0)
+        foreign = FORTUNA_MATCH_B.replace("www.ifortuna.sk", "evil.example")
+        for drift in (FORTUNA_MATCH_A, foreign):
+            with self.subTest(drift=drift):
+                drv, state = _build_fortuna_spa_driver(
+                    url=FORTUNA_MATCH_B,
+                    selection_id="ufo:opt:1yp-09l-002-00",
+                    market_id="ufo:mkt:1yp-09l-002",
+                    event_name="Nottingham - Everton",
+                    selection="Nottingham",
+                )
+                btn = state["pick_btn"]
+                btn.assert_hit_target = lambda: setattr(drv, "_url", drift)
+                res = FortunaSKAdapter(drv, poll_interval_s=0.01).prepare_leg(
+                    FORTUNA_MATCH_B, "Zápas", "Nottingham", 5, Decimal("2.10"),
+                    selection_id="ufo:opt:1yp-09l-002-00", market_id="ufo:mkt:1yp-09l-002",
+                    event_name="Nottingham - Everton",
+                )
+                self.assertEqual(drv.url, drift)
+                self.assertFalse(res.ready)
+                self.assertEqual(res.status, AdapterPrepareStatus.SELECTION_AMBIGUOUS)
+                self.assertEqual(state["selection_clicks"], 0)
 
 
 class TestNikeSpaStaleDomGuard(unittest.TestCase):
     def test_url_matcher_and_title_team_checks(self) -> None:
+        self.assertFalse(_nike_url_matches(NIKE_MATCH_B, "about:blank"))
         self.assertTrue(_nike_url_matches(NIKE_MATCH_B, NIKE_MATCH_B))
         self.assertTrue(_nike_url_matches(NIKE_MATCH_B, NIKE_MATCH_B + "/?tab=all#top"))
         self.assertTrue(_nike_url_matches(NIKE_MATCH_B, NIKE_MATCH_B + "/barcelona-real"))
@@ -423,7 +432,6 @@ class TestNikeSpaStaleDomGuard(unittest.TestCase):
             NIKE_MATCH_A,
             NIKE_SHELL,
             NIKE_MATCH_B + "0",
-            "about:blank",
             "https://nike.sk/tipovanie/zapas/1018299175",
             "https://evil.example/tipovanie/zapas/1018299175",
             "http://www.nike.sk/tipovanie/zapas/1018299175",
@@ -473,8 +481,12 @@ class TestNikeSpaStaleDomGuard(unittest.TestCase):
                     market_id="969978897", selection_id="20", event_name="Barcelona - Real",
                 )
                 self.assertFalse(res_stale.ready)
-                self.assertEqual(res_stale.status, AdapterPrepareStatus.SELECTION_NOT_FOUND)
                 self.assertEqual(state_stale["clicks"], 0)
+                if stale_url == "about:blank":
+                    self.assertEqual(res_stale.status, AdapterPrepareStatus.SESSION_UNHEALTHY)
+                    self.assertEqual(res_stale.session_health.attention_reason, "unexpected_origin")
+                else:
+                    self.assertEqual(res_stale.status, AdapterPrepareStatus.SELECTION_NOT_FOUND)
 
         # 3. Match B succeeds after transition to /tipovanie/zapas/1018299175/?tab=all#top with generic title.
         drv_b, state_b = _build_nike_spa_driver(
@@ -579,8 +591,10 @@ class TestTiposSpaAndLogoutRgGuard(unittest.TestCase):
                     self.assertEqual(ad._detect_bookmaker_logged_out(""), "tipos_logout_rg")
                     health = ad.check_session_health(record_audit=False)
                 self.assertFalse(health.healthy)
-                self.assertEqual(health.status, SessionHealthStatus.LOGGED_OUT)
-                self.assertIn("tipos_logout_rg", health.detail)
+                self.assertFalse(health.logged_in)
+                self.assertEqual(health.status, SessionHealthStatus.NEEDS_ATTENTION)
+                self.assertEqual(health.attention_reason, "logout_rg")
+                self.assertEqual(health.detail, "logout_rg")
 
         # Also check TiposAdapter inherits the same hook.
         drv_mock = _SimpleTiposDriver("https://tipkurz.etipos.sk/logout-rg", {})

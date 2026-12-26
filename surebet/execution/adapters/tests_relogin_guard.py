@@ -19,6 +19,18 @@ class TestSessionStops(unittest.TestCase):
         self.visible = {relogin.NIKE_HEADER_CONTAINER, relogin.NIKE_POSITIVE_AUTH_SELECTORS[0]}
         self.driver.query_all.side_effect = lambda sel: [Mock()] if sel in self.visible else []
 
+    def test_logout_rg_never_reaches_autofill(self):
+        self.driver.url += "logout-rg"
+        self.refused("logout_rg")
+
+    def test_intermediate_logout_rg_keeps_its_reason_after_redirect(self):
+        nav = {"status": 200, "url": self.driver.url,
+               "redirect_chain": [{"status": 302, "url": self.driver.url, "location": "/logout-rg"}]}
+        result = relogin.inspect_session_dom(self.driver, "NikeSK", nav)
+        self.assertTrue(result["gate_blocked"])
+        self.assertEqual(result["reason"], "logout_rg")
+        self.assertFalse(result["logged_in"])
+
     def refused(self, reason=None):
         result = relogin.run_autofill_relogin(self.driver, 'NikeSK')
         self.assertTrue(result['manual_vnc_required'])

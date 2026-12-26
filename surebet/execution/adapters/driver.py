@@ -520,6 +520,7 @@ class NavigationResponse:
     redirect_chain: tuple[dict[str, Any], ...] = ()
     content_type: str = ""
     error_text: str = ""
+    logged_out_alert: bool = False
 
     def to_response_meta(self) -> dict[str, Any]:
         return {
@@ -529,6 +530,7 @@ class NavigationResponse:
             "redirect_chain": [dict(hop) for hop in self.redirect_chain],
             "content_type": self.content_type or self.headers.get("content-type", ""),
             "error_text": self.error_text,
+            **({"javascript_dialog": {"logged_out_alert": True}} if self.logged_out_alert else {}),
             "is_subresource": False,
         }
 
@@ -1965,6 +1967,7 @@ class ActiveCdpPageDriver:
         redirect_chain: list[dict[str, Any]] = []
         loaded = False
         dialog_blocked = False
+        logged_out_alert = False
         while time.monotonic() < deadline and not err_text:
             for ev in self._client.pump_events(duration=0.025):
                 if ev.get("sessionId") and ev.get("sessionId") != self._session_id:
@@ -1973,6 +1976,8 @@ class ActiveCdpPageDriver:
                 p = ev.get("params") or {}
                 if m == "Page.javascriptDialogOpening":
                     if str(p.get("type") or "") == "alert":
+                        if _LOGGED_OUT_JS_DIALOG_RE.search(str(p.get("message") or "")):
+                            logged_out_alert = True
                         try:
                             self._send("Page.handleJavaScriptDialog", {"accept": False}, timeout=3.0)
                         except BrowserDriverError:
@@ -2021,6 +2026,7 @@ class ActiveCdpPageDriver:
             redirect_chain=tuple(redirect_chain),
             content_type=headers.get("content-type", ""),
             error_text=err_text,
+            logged_out_alert=logged_out_alert,
         )
 
     def _read_document(self, method: str, **params: str) -> dict[str, Any]:

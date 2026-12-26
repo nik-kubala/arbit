@@ -4,10 +4,10 @@ Runs inside the unprivileged ``surebet-server`` Inspector process and preserves 
 privilege isolation:
 - NEVER touches ``/var/lib/surebet-phase-b/profiles/*``, ``Login Data``, ``Cookies``,
   or ``/etc/surebet-phase-b/proxy.json``.
-- Communicates exclusively via ``session_bridge`` (``session-broker.sock``) with
-  strictly allowlisted ``keepalive`` / ``relogin`` actions.
+- Checks the warm browser via the exec broker or uses the session broker
+  for isolated probes and guarded relogin.
 - NEVER holds SQLite locks across AF_UNIX socket or browser I/O.
-- Serializes ``FortunaSK`` -> stagger (``>= 20s``) -> ``NikeSK``.
+- Staggers browser work across due sessions, allowing manual VNC between checks.
 - Enforces strict anti-lockout circuit-breaker: max 1 autofill attempt per detected
   logout episode + durable ``>= 20 min`` cooldown persisted in ``pilot_state.sqlite3``
   + 0 retry loops + 1 clear Slovak Telegram alert + live pilot HALT if armed.
@@ -15,24 +15,37 @@ privilege isolation:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 import logging
 import math
 import re
 import threading
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
+from ..session_evidence import valid_http_status
 from .pilot_contracts import (
+    PERMANENT_SESSION_GATES as _PERMANENT_GATE_KINDS,
+    READ_ONLY_HOLDS as _READ_ONLY_HOLDS,
+    STARTUP_RECONCILE_REASONS,
     AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_BOOKMAKERS,
     PILOT_BOOKMAKERS_SET,
     PILOT_KEEPALIVE_STAGGER_SEC,
     PILOT_RELOGIN_COOLDOWN_SEC,
     SESSION_BOOKMAKERS,
+    PilotConflictError,
+    PilotUnavailableError,
     PilotSessionStatus,
     SessionHealthResult,
+    MAX_AUTO_LOGINS_PER_DAY,
+    _session_verdict,
+    effective_keepalive_interval_sec,
+    login_safe_reason,
     parse_timestamp_float,
-    sanitize_pilot_text,
+    session_blocking_reason as _blocking_reason,
+    session_observation_time,
+    session_reason_code,
     validate_auto_relogin_bookmaker,
     validate_pilot_bookmaker,
     validate_session_bookmaker,
@@ -55,25 +68,6 @@ _TRANSIENT_GATE_KINDS: frozenset[str] = frozenset(
         "probe_timeout",
     }
 )
-_PERMANENT_GATE_KINDS: frozenset[str] = frozenset(
-    {
-        "unexpected_html",
-        "unexpected_origin",
-        "captcha",
-        "2fa",
-        "challenge_2fa",
-        "challenge_2fa_captcha",
-        "cloudflare_waf",
-        "http_401_unauthorized",
-        "http_403_forbidden",
-        "http_407_proxy_auth",
-        "http_429_rate_limit",
-        "maintenance",
-        "geo_block",
-        "session_logged_out",
-        "login_required",
-    }
-)
 # The check could not decide. That is neither a logout nor an access gate, so look again, read-only.
 _INCONCLUSIVE_REASONS: frozenset[str] = frozenset(
     {
@@ -92,20 +86,8 @@ MAX_INCONCLUSIVE_CHECKS: int = 3
 SITE_DOWN_RETRY_SEC: float = 300.0
 MAX_SITE_DOWN_RETRIES: int = 12  # One hour, then the outage is reported instead of retried.
 _LOGIN_STOPS: tuple[str, ...] = ("auto_relogin_outcome_unknown", "auto_relogin_daily_limit")
-MAX_AUTO_LOGINS_PER_DAY: int = 12  # Submitted logins per bookmaker in 24 h, successful ones too.
+_STOPPED_CHECK_SEC = 3600
 MAX_PARKED_CHECKS: int = 6  # About two hours of 20 min cooldowns, then only the operator can wake it.
-_STARTUP_RECONCILE_ALLOWED_REASONS: frozenset[str] = frozenset(
-    {
-        "active_browser_lock",
-        "unexpected_html",
-        "probe_failed",
-        "main_document_load_failed",
-        "http_5xx",
-        "transport_error",
-        "cdp_transport_broken",
-        "probe_timeout",
-    }
-)
 _STARTUP_RECONCILE_FORBIDDEN_REASONS: frozenset[str] = _PERMANENT_GATE_KINDS - frozenset({"unexpected_html"})
 _FORK_BUSY_CODES: frozenset[str] = frozenset(
     {
@@ -152,8 +134,36 @@ def _parse_balance_minor(raw: Mapping[str, Any], now: float) -> int | None:
     return None
 
 
+class _Recheck(NamedTuple):
+    checks: int
+    due_at: float
+    confirm_cold: bool = False
+
+
+def vnc_receipt_time(reply: object, bookmaker: str, *, stopped: bool, start: float, end: float) -> float | None:
+    """Validate the helper's millisecond clock and whole-second UTC rendering for this call."""
+    action = "stop" if stopped else "status"
+    if (not isinstance(reply, Mapping) or reply.get("ok") is not True
+            or reply.get("schema") != f"surebet.phase_b.vnc_login_{action}.v1"
+            or reply.get("bookmaker") != bookmaker or reply.get("dry_run") is not False
+            or reply.get("status") != ("stopped" if stopped else "inactive")
+            or reply.get("active") is not False or reply.get("started_at", False) is not None
+            or reply.get("deferred", False) is not False or reply.get("error")
+            or reply.get("http_status", 200) != 200 or reply.get("stopped", True) is not True
+            or reply.get("active_units", [] if stopped else None) != []
+            or reply.get("vnc_service_active", False if stopped else None) is not False):
+        return None
+    checked = reply.get("checked_at")
+    if (type(checked) not in (int, float) or not 0 < checked <= end + 0.001
+            or not start - 0.001 <= checked or end < start):
+        return None
+    if reply.get("last_checked_at") != time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(checked)):
+        return None
+    return float(checked)
+
+
 class PilotSessionKeeper:
-    """Serialized keep-alive + safe 1-attempt autofill relogin coordinator for FortunaSK & NikeSK."""
+    """Serialized session checks with guarded autofill only for eligible bookmakers."""
 
     def __init__(
         self,
@@ -169,6 +179,7 @@ class PilotSessionKeeper:
         poll_interval_sec: float = 30.0,
         clock: Callable[[], float] | None = None,
         sleep_fn: Callable[[float], None] | None = None,
+        access_stopped: Callable[[str], bool] | None = None,
     ) -> None:
         self._store = store
         self._bridge = session_bridge
@@ -183,12 +194,11 @@ class PilotSessionKeeper:
         self._sleep_fn = sleep_fn
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self._alert_lock = threading.Lock()
-        self._alerted_episodes: set[str] = set()
+        self.access_stopped = access_stopped or getattr(session_bridge, "access_stopped", lambda _: False)
         self._startup_reconciled_non_live: set[str] = set()
         self._parked_checks: dict[str, int] = {}
         self._site_down: dict[str, tuple[int, float]] = {}  # Logged-out book: (failures so far, next try at).
-        self._inconclusive: dict[str, tuple[int, float]] = {}  # bookmaker -> (checks so far, next check at)
+        self._inconclusive: dict[str, _Recheck] = {}
         self._last_cold_probe_at: dict[str, float] = {}  # bookmaker -> last via=session probe time
 
     @property
@@ -237,8 +247,9 @@ class PilotSessionKeeper:
 
     def clear_alerted(self, bookmaker: str) -> None:
         """Clear in-memory per-episode alert suppression (e.g. after manual VNC login verified)."""
-        with self._alert_lock:
-            self._alerted_episodes.discard(bookmaker)
+        self._inconclusive.pop(bookmaker, None)
+        self._site_down.pop(bookmaker, None)
+        self._parked_checks.pop(bookmaker, None)
 
     def _notify_vnc_once(
         self,
@@ -250,44 +261,44 @@ class PilotSessionKeeper:
         prev_manual_vnc: bool,
         prev_logged_in: bool = False,
     ) -> bool:
-        """Send strictly 1 clear Slovak Telegram alert per logout/failure episode."""
-        if prev_manual_vnc:
+        """A prior episode without delivery metadata predates the durable retry queue."""
+        if prev_manual_vnc and not pilot_halted:
             return False
-        with self._alert_lock:
-            if prev_logged_in:
-                self._alerted_episodes.discard(bookmaker)
-            if bookmaker in self._alerted_episodes:
-                return False
-            self._alerted_episodes.add(bookmaker)
+        return self._send_pending_alert(bookmaker, reason=reason, attempted=auto_relogin_attempted, halted=pilot_halted)
 
+    def _send_pending_alert(self, bookmaker: str, **episode: Any) -> bool:
+        if self.access_stopped(bookmaker):
+            return False
         tg = self._telegram
         if tg is None:
             return False
+        alert = self._store.claim_session_alert(bookmaker, now=float(self._clock()), **episode)
+        if alert is None:
+            return False
+        reason = session_reason_code(alert["reason"])
         fn = getattr(tg, "notify_session_vnc_required", None)
-        if callable(fn):
-            try:
-                fn(
+        try:
+            if callable(fn):
+                result = fn(
                     bookmaker=bookmaker,
                     reason=reason,
-                    auto_relogin_attempted=auto_relogin_attempted,
-                    pilot_halted=pilot_halted,
+                    auto_relogin_attempted=bool(alert["attempted"]),
+                    pilot_halted=bool(alert["halted"]),
                     cooldown_minutes=int(math.ceil(self._relogin_cooldown_sec / 60.0)),
                 )
-                return True
-            except Exception as exc:
-                log.warning("PilotSessionKeeper telegram alert failed: %s", type(exc).__name__)
-                return False
-        fallback = getattr(tg, "notify_anomaly_stop", None)
-        if callable(fallback):
-            try:
-                fallback(
-                    anomaly_kind="LOGGED_OUT",
-                    reason=f"Vyžaduje sa ručné VNC prihlásenie pre {bookmaker}: {reason}",
+            else:
+                result = tg.notify_anomaly_stop(
+                    anomaly_kind=("ACCESS_DENIED_WAF" if _strip_gate_prefix(reason) in (
+                                  "cloudflare_waf", "waf_blocked", "access_denied_waf")
+                                  else "LOGGED_OUT"),
+                    reason=reason,
                     bookmaker=bookmaker,
                 )
+            if getattr(result, "ok", False) is True:
+                self._store.confirm_session_alert(alert["id"])
                 return True
-            except Exception:
-                return False
+        except Exception as exc:
+            log.warning("Session alert unavailable: %s", type(exc).__name__)
         return False
 
     def _try_warm_exec_keepalive(self, bookmaker: str) -> dict[str, Any] | None:
@@ -341,7 +352,7 @@ class PilotSessionKeeper:
                     "deferred": True,
                     "defer_reason": def_reason,
                     "keepalive_status": def_st,
-                    "detail": sanitize_pilot_text(def_reason)[:160],
+                    "detail": session_reason_code(def_reason),
                     "via_warm_pool": True,
                 }
             return None
@@ -360,7 +371,7 @@ class PilotSessionKeeper:
                 "deferred": True,
                 "defer_reason": err,
                 "keepalive_status": "deferred_busy" if err in ("single_flight_busy", "bookmaker_operation_busy") else "deferred_cpu_psi",
-                "detail": sanitize_pilot_text(str(resp.get("detail") or err))[:160],
+                "detail": err,
                 "via_warm_pool": True,
             }
         return None
@@ -390,7 +401,7 @@ class PilotSessionKeeper:
         if not callable(fn):
             raise RuntimeError("relogin_unsupported")
         res = fn(bm)
-        if not isinstance(res, Mapping):
+        if not isinstance(res, Mapping) or res.get("bookmaker", bm) != bm:
             raise RuntimeError("invalid_relogin_response")
         return dict(res)
 
@@ -413,6 +424,8 @@ class PilotSessionKeeper:
             or reason_tok in _PERMANENT_GATE_KINDS
             or is_http_4xx
         )
+        if _blocking_reason(raw) or raw.get("guest_detected") or raw_status_low == "logged_out":
+            return False, "", ""
         if raw.get("deferred") is True:
             defer_reason = str(raw.get("defer_reason") or raw.get("error") or "cpu_psi_high").strip().lower()
             if defer_reason in _FORK_BUSY_CODES and has_perm_or_guest:
@@ -532,14 +545,15 @@ class PilotSessionKeeper:
             sess.bookmaker in PILOT_BOOKMAKERS_SET
             or sess.logged_in
             or sess.login_active
+            or (sess.auto_login_hold and sess.auto_login_hold not in STARTUP_RECONCILE_REASONS)
             or sess.bookmaker in self._startup_reconciled_non_live
         ):
             return False
         att_tok = _strip_gate_prefix(sess.attention_reason)
-        if att_tok in _STARTUP_RECONCILE_FORBIDDEN_REASONS:
+        if att_tok in _STARTUP_RECONCILE_FORBIDDEN_REASONS or _blocking_reason({"attention_reason": att_tok}):
             return False
-        if sess.manual_vnc_required:
-            return att_tok in _STARTUP_RECONCILE_ALLOWED_REASONS
+        if sess.manual_vnc_required or sess.auto_login_hold:
+            return att_tok in STARTUP_RECONCILE_REASONS
         return True
 
     @staticmethod
@@ -559,6 +573,8 @@ class PilotSessionKeeper:
             and not sess.login_active
             and sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
             and (token in _INCONCLUSIVE_REASONS or token.startswith(_NOT_SUBMITTED_PREFIX))
+            and not sess.auto_login_hold
+            and login_safe_reason(sess.attention_reason)
             and cls._last_login_worked(sess)
         )
 
@@ -569,7 +585,7 @@ class PilotSessionKeeper:
             sess.bookmaker in AUTO_RELOGIN_BOOKMAKERS_SET
             and not sess.manual_vnc_required
             and not sess.login_active
-            and sess.detail != "logout"  # The operator logged out on purpose.
+            and not sess.auto_login_hold
             # A profile that never held a session is the operator's to log in.
             and (sess.last_keepalive_at is not None or sess.last_login_at is not None)
         )
@@ -577,16 +593,20 @@ class PilotSessionKeeper:
     def _is_due_for_periodic(self, sess: SessionHealthResult, interval_sec: int, now: float) -> bool:
         if sess.login_active or now < self._site_down.get(sess.bookmaker, (0, 0.0))[1]:
             return False
+        if sess.auto_login_hold in _READ_ONLY_HOLDS:
+            if sess.auto_login_hold == "auto_relogin_outcome_unknown" and not sess.manual_vnc_required:
+                return True
+            return sess.checked_at is None or now - sess.checked_at >= _STOPPED_CHECK_SEC
         if self._needs_startup_reconcile(sess):
             return True
+        if sess.auto_login_hold:
+            return False
         if sess.manual_vnc_required:
             return (self._is_unresolved(sess) and now >= float(sess.auto_relogin_cooldown_until or 0.0)
                     and self._parked_checks.get(sess.bookmaker, 0) < MAX_PARKED_CHECKS)
         if sess.logged_in and sess.bookmaker in self._inconclusive:
-            return now >= self._inconclusive[sess.bookmaker][1]
-        # The configured 1200 s interval exceeds the 900 s freshness gate.
-        # Leave one third for staggering, cold startup and host-pressure deferrals.
-        period = min(interval_sec, self._store.max_session_age_sec * 2 / 3)
+            return now >= self._inconclusive[sess.bookmaker].due_at
+        period = effective_keepalive_interval_sec(interval_sec, self._store.max_session_age_sec)
         if not sess.logged_in or sess.status != PilotSessionStatus.LOGGED_IN:
             if (sess.status != PilotSessionStatus.LOGGED_OUT
                     and _strip_gate_prefix(sess.attention_reason) not in _INCONCLUSIVE_REASONS):
@@ -608,6 +628,10 @@ class PilotSessionKeeper:
         return failures > MAX_SITE_DOWN_RETRIES
 
     def _can_attempt_relogin(self, cfg_relogin_enabled: bool, sess: SessionHealthResult, now: float) -> tuple[bool, str]:
+        if sess.auto_login_hold == "auto_relogin_outcome_unknown" and not sess.manual_vnc_required:
+            return False, sess.auto_login_hold
+        if sess.auto_login_hold:
+            return False, "manual_vnc_required"
         if not cfg_relogin_enabled:
             return False, "auto_relogin_disabled"
         if not callable(getattr(self._bridge, "relogin", None)):
@@ -637,7 +661,19 @@ class PilotSessionKeeper:
         Returns ``(outcome_dict, updated_session_or_None, telegram_sent)``.
         """
         # Durable before the browser can submit. Only a proven "nothing was sent" gives the attempt back.
-        self._store.reserve_auto_login(bookmaker, now_ts=now)
+        if self.access_stopped(bookmaker) or not self._store.reserve_auto_login(bookmaker, now_ts=now):
+            return (
+                {
+                    "bookmaker": bookmaker,
+                    "outcome": "manual_vnc_required",
+                    "logged_in": False,
+                    "relogin_attempted": False,
+                    "manual_vnc_required": True,
+                    "detail": "auto_login_hold",
+                },
+                None,
+                False,
+            )
         previous = prev_sess.auto_relogin_attempted_at
         try:
             rel = self._call_bridge_relogin(bookmaker)
@@ -645,6 +681,7 @@ class PilotSessionKeeper:
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
             # A process or transport failure can also hit after the submit, so it never proves a clean deferral.
             if is_def and def_reason not in _FORK_BUSY_CODES | _TRANSIENT_GATE_KINDS:
+                def_reason = session_reason_code(def_reason)
                 self._store.release_auto_login(bookmaker, reserved_at=now, previous=previous)
                 self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
                 return (
@@ -654,7 +691,7 @@ class PilotSessionKeeper:
                         "logged_in": prev_sess.logged_in,
                         "relogin_attempted": False,
                         "manual_vnc_required": prev_sess.manual_vnc_required,
-                        "detail": sanitize_pilot_text(def_reason)[:160],
+                        "detail": def_reason,
                     },
                     None,
                     False,
@@ -662,6 +699,7 @@ class PilotSessionKeeper:
             reason = str(getattr(exc, "code", "") or "relogin_error").strip() or "relogin_error"
             # The helper proves it died before the one submit click. Anything else counts as an attempt.
             attempted = not reason.startswith(_NOT_SUBMITTED_PREFIX)
+            reason = session_reason_code(reason)
             if not attempted:
                 self._store.release_auto_login(bookmaker, reserved_at=now, previous=previous)
             sess_after, halted = self._store.record_relogin_failure(
@@ -687,7 +725,7 @@ class PilotSessionKeeper:
                     "logged_in": False,
                     "relogin_attempted": attempted,
                     "manual_vnc_required": True,
-                    "detail": sanitize_pilot_text(reason)[:160],
+                    "detail": reason,
                 },
                 sess_after,
                 sent,
@@ -708,6 +746,7 @@ class PilotSessionKeeper:
             clean_defer = False
             rel = {"auto_relogin_reason": f"{_NOT_SUBMITTED_PREFIX}{def_reason}", "relogin_attempted": False}
         if clean_defer:
+            def_reason = session_reason_code(def_reason)
             self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
             return (
                 {
@@ -716,22 +755,27 @@ class PilotSessionKeeper:
                     "logged_in": prev_sess.logged_in,
                     "relogin_attempted": False,
                     "manual_vnc_required": prev_sess.manual_vnc_required,
-                    "detail": sanitize_pilot_text(def_reason)[:160],
+                    "detail": def_reason,
                 },
                 None,
                 False,
             )
 
+        blocking_reason = _blocking_reason(rel)
+        checked_ts = session_observation_time(rel, now, self._store.max_session_age_sec)
         rel_logged_in = (
             rel.get("logged_in") is True
+            and checked_ts is not None
+            and _session_verdict(rel)[0] == PilotSessionStatus.LOGGED_IN
+            and rel.get("bookmaker", bookmaker) == bookmaker
+            and rel.get("ok", True) is True and rel.get("healthy", True) is True
+            and not blocking_reason and not rel.get("gate_blocked") and not rel.get("guest_detected")
+            and rel.get("gate_kind") in (None, "", "none")
             and str(rel.get("status") or "").strip().lower() in ("logged_in", "healthy", "ok", "")
             and not bool(rel.get("needs_attention"))
             and not bool(rel.get("manual_vnc_required"))
         )
         if rel_logged_in:
-            checked_ts = parse_timestamp_float(rel.get("checked_at")) or now
-            if checked_ts > now + 60.0:
-                checked_ts = now
             sess_after, _ = self._store.update_session_state(
                 bookmaker,
                 {
@@ -771,14 +815,15 @@ class PilotSessionKeeper:
             )
 
         # Any non-logged_in result fails closed: durable cooldown + manual_vnc_required + 1 alert + halt if armed!
-        reason = str(
-            rel.get("auto_relogin_reason")
+        reason = session_reason_code(
+            blocking_reason
+            or rel.get("auto_relogin_reason")
             or rel.get("attention_reason")
             or rel.get("gate_kind")
             or rel.get("reason")
             or rel.get("error")
             or "login_failed"
-        ).strip() or "login_failed"
+        )
         sess_after, halted = self._store.record_relogin_failure(
             bookmaker,
             reason=reason,
@@ -802,7 +847,7 @@ class PilotSessionKeeper:
                 "logged_in": False,
                 "relogin_attempted": attempted,
                 "manual_vnc_required": True,
-                "detail": sanitize_pilot_text(reason)[:160],
+                "detail": reason,
             },
             sess_after,
             sent,
@@ -824,7 +869,10 @@ class PilotSessionKeeper:
         sessions = self._store.get_all_sessions()
         sess = sessions[bookmaker]
 
-        if not force and not cfg.auto_keepalive_enabled:
+        if self.access_stopped(bookmaker) or self._store.session_action_active():
+            return None, False
+        if not force and (not cfg.auto_keepalive_enabled
+                          or not self._is_due_for_periodic(sess, cfg.keepalive_interval_sec, now)):
             return None, False
 
         if cfg.active_attempt_id is not None:
@@ -865,39 +913,63 @@ class PilotSessionKeeper:
                 False,
             )
 
-        if not force and not self._is_due_for_periodic(sess, cfg.keepalive_interval_sec, now):
-            return None, False
+        if sess.auto_login_hold == "auto_relogin_outcome_unknown" and not sess.manual_vnc_required:
+            self._park_login_stop(bookmaker, sess.auto_login_hold, now, sess)
+            return {"bookmaker": bookmaker, "outcome": "manual_vnc_required", "logged_in": False,
+                    "relogin_attempted": False, "manual_vnc_required": True, "detail": sess.auto_login_hold}, False
+
+        # On repeated ambiguous MonacoBet reads, the final check is the independent
+        # read-only probe. Do not reload the warm tab just to close it in the same tick.
+        pending = self._inconclusive.get(bookmaker)
+        confirm = bool(pending and pending.confirm_cold and not force and sess.logged_in and not cfg.live_enabled)
+        if confirm and now - self._last_cold_probe_at.get(bookmaker, -math.inf) < SITE_DOWN_RETRY_SEC:
+            return {
+                "bookmaker": bookmaker, "outcome": "deferred_busy", "logged_in": sess.logged_in,
+                "relogin_attempted": False, "manual_vnc_required": False, "detail": "cold_probe_pause",
+            }, False
 
         # Call isolated broker outside any DB transaction!
+        if not force and sess.auto_login_hold in _READ_ONLY_HOLDS and not self._store.claim_stopped_probe(
+                bookmaker, hold=sess.auto_login_hold, now=now, interval=_STOPPED_CHECK_SEC):
+            return None, False
         try:
-            raw = self._call_bridge_keepalive(bookmaker)
+            if confirm or sess.auto_login_hold in _READ_ONLY_HOLDS:
+                self._last_cold_probe_at[bookmaker] = now
+                raw = dict(self._bridge.check(bookmaker))
+            else:
+                raw = self._call_bridge_keepalive(bookmaker)
         except Exception as exc:
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
+            def_reason = session_reason_code(def_reason)
             if is_def:
                 self._store.record_keepalive_defer(bookmaker, status=def_st, reason=def_reason, now_ts=now)
                 return (
                     {
                         "bookmaker": bookmaker,
                         "outcome": def_st,
-                        "logged_in": sess.logged_in,
+                        "logged_in": False,
                         "relogin_attempted": False,
                         "manual_vnc_required": sess.manual_vnc_required,
-                        "detail": sanitize_pilot_text(def_reason)[:160],
+                        "detail": def_reason,
                     },
                     True,
                 )
-            self._store.record_keepalive_defer(bookmaker, status="error", reason=def_reason, now_ts=now)
-            return (
-                {
-                    "bookmaker": bookmaker,
-                    "outcome": "error",
-                    "logged_in": sess.logged_in,
-                    "relogin_attempted": False,
-                    "manual_vnc_required": sess.manual_vnc_required,
-                    "detail": sanitize_pilot_text(def_reason)[:160],
-                },
-                True,
-            )
+            if confirm:
+                # The last independent check failed. Do not retain a stale login indefinitely.
+                raw = {"status": "needs_attention", "attention_reason": "probe_inconclusive"}
+            else:
+                self._store.record_keepalive_defer(bookmaker, status="error", reason=def_reason, now_ts=now)
+                return (
+                    {
+                        "bookmaker": bookmaker,
+                        "outcome": "error",
+                        "logged_in": False,
+                        "relogin_attempted": False,
+                        "manual_vnc_required": sess.manual_vnc_required,
+                        "detail": def_reason,
+                    },
+                    True,
+                )
 
         warm = raw.get("via_warm_pool") is True
         via = "exec" if warm else "session"
@@ -915,6 +987,7 @@ class PilotSessionKeeper:
                 and def_reason in (*_TRANSIENT_GATE_KINDS, "probe_failed")
             ):
                 self._startup_reconciled_non_live.add(bookmaker)
+            def_reason = session_reason_code(def_reason)
             if (sess.keepalive_status, sess.keepalive_reason) != (def_st, def_reason):
                 code = def_reason if def_reason in ("mem_low", "mem_guard", "cpu_psi_high", "cpu_psi_guard") else def_st
                 log.warning("keepalive %s via=%s deferred=%s", bookmaker, via, code)
@@ -923,22 +996,37 @@ class PilotSessionKeeper:
                 {
                     "bookmaker": bookmaker,
                     "outcome": def_st,
-                    "logged_in": sess.logged_in,
+                    "logged_in": False,
                     "relogin_attempted": False,
                     "manual_vnc_required": sess.manual_vnc_required,
-                    "detail": sanitize_pilot_text(def_reason)[:160],
+                    "detail": def_reason,
                 },
                 True,
             )
 
         raw_status = str(raw.get("status") or "").strip().lower()
-        gate = raw.get("gate") if warm else raw.get("gate_kind")
-        gate_blocked = bool(raw.get("gate_blocked")) or gate not in (None, "", "none")
-        needs_att = bool(raw.get("needs_attention")) or raw_status == "needs_attention" or gate_blocked
+        gate_data = raw.get("gate")
+        gate = gate_data.get("kind") if isinstance(gate_data, Mapping) else gate_data
+        if gate in (None, "", "none"):
+            gate = raw.get("gate_kind")
+        gate = _blocking_reason(raw) or (None if gate == "none" else gate)
+        gate_blocked = (bool(raw.get("gate_blocked")) or bool(gate)
+                        or (isinstance(gate_data, Mapping) and gate_data.get("blocked") is True))
+        needs_att = (bool(raw.get("needs_attention")) or raw_status == "needs_attention"
+                     or gate_blocked or raw.get("manual_vnc_required") is True)
+        verdict, _, problem = _session_verdict(raw)
         valid = raw.get("bookmaker") == bookmaker and raw.get("ok", True) is True
+        checked = session_observation_time(raw, now, self._store.max_session_age_sec)
+        if valid and not needs_att and checked is None:
+            raw = {**raw, "attention_reason": "probe_inconclusive"}
+            needs_att = True
+        if not needs_att and verdict == PilotSessionStatus.NEEDS_ATTENTION:
+            needs_att = True
+            raw = {**raw, "attention_reason": problem or "probe_inconclusive"}
         logged_in = (valid and not needs_att and raw_status == "logged_in" and raw.get("logged_in") is True
                      and not raw.get("guest_detected") and raw.get("healthy", True) is True)
-        guest = (valid and raw_status == "logged_out" and raw.get("logged_in") is False
+        # A confirmation can only restore a proven session. It never authorizes a login.
+        guest = (not confirm and valid and not needs_att and raw_status == "logged_out" and raw.get("logged_in") is False
                  and (raw.get("healthy") is False if warm else raw.get("guest_detected") is True))
         if not logged_in and not guest and not needs_att:
             needs_att = True
@@ -946,23 +1034,20 @@ class PilotSessionKeeper:
 
         if not logged_in or sess.keepalive_status.startswith("deferred_"):
             last = sess.last_keepalive_at or sess.checked_at
-            log_reason = sanitize_pilot_text(
-                str(
-                    (gate if gate_blocked else None)
-                    or raw.get("attention_reason")
-                    or raw.get("gate_reason")
-                    or raw.get("reason")
-                    or raw_status
-                    or "unknown"
-                )
-            )[:80]
+            log_reason = session_reason_code(
+                (gate if gate_blocked else None)
+                or raw.get("attention_reason")
+                or raw.get("gate_reason")
+                or raw.get("reason")
+                or raw_status
+            )
             raw_http = raw.get("http_status")
-            log_http = raw_http if isinstance(raw_http, int) and not isinstance(raw_http, bool) else "none"
+            log_http = raw_http if valid_http_status(raw_http) else "none"
             log.warning(
                 "keepalive %s via=%s outcome=%s reason=%s http_status=%s gap_sec=%s",
                 bookmaker,
                 via,
-                "needs_attention" if needs_att else raw_status,
+                "needs_attention" if needs_att else "logged_in" if logged_in else "logged_out",
                 log_reason,
                 log_http,
                 int(now - last) if last else "unknown",
@@ -971,17 +1056,16 @@ class PilotSessionKeeper:
         was_unresolved = self._is_unresolved(sess)
         if was_unresolved and not logged_in:
             self._parked_checks[bookmaker] = self._parked_checks.get(bookmaker, 0) + 1
-        elif logged_in:
-            self._parked_checks.pop(bookmaker, None)
-            self._site_down.pop(bookmaker, None)
         token = _strip_gate_prefix((gate if gate_blocked else None) or raw.get("attention_reason") or raw.get("reason"))
         if needs_att and sess.logged_in and not cfg.live_enabled and token in _INCONCLUSIVE_REASONS:
-            checks = self._inconclusive.get(bookmaker, (0, 0.0))[0] + 1
+            checks = (pending.checks if pending else 0) + 1
             if checks < MAX_INCONCLUSIVE_CHECKS:
                 # Keep the last proven state and its age: execution still expires it after 900 s.
                 # A cold probe starts a fresh Chromium; Tipsport answered a quick repeat with a WAF page.
                 pause = SITE_DOWN_RETRY_SEC if bookmaker == "TipsportSK" and not warm else 60.0 * checks
-                self._inconclusive[bookmaker] = (checks, now + pause)
+                confirm_next = (warm and not gate_blocked and bookmaker == "MonacoBetSK"
+                                and checks == MAX_INCONCLUSIVE_CHECKS - 1)
+                self._inconclusive[bookmaker] = _Recheck(checks, now + pause, confirm_next)
                 self._store.record_keepalive_defer(
                     bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
                 )
@@ -996,57 +1080,12 @@ class PilotSessionKeeper:
                     },
                     True,
                 )
-            if warm and bookmaker == "MonacoBetSK" and not gate_blocked:
-                # Before parking on unclear WARM checks, confirm once with a cold read-only probe.
-                # Only a positive proof there may report logged_in; an unclear or failed cold
-                # check parks exactly as today. The confirm respects the pause between cold probes.
-                if now - self._last_cold_probe_at.get(bookmaker, 0.0) < SITE_DOWN_RETRY_SEC:
-                    # The pause is still active: look again later, never park unconfirmed.
-                    self._inconclusive[bookmaker] = (checks, now + SITE_DOWN_RETRY_SEC)
-                    self._store.record_keepalive_defer(
-                        bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
-                    )
-                    return (
-                        {
-                            "bookmaker": bookmaker,
-                            "outcome": "deferred_busy",
-                            "logged_in": sess.logged_in,
-                            "relogin_attempted": False,
-                            "manual_vnc_required": sess.manual_vnc_required,
-                            "detail": token,
-                        },
-                        True,
-                    )
-                try:
-                    cold = self._bridge.check(bookmaker)
-                except Exception:
-                    cold = None
-                self._last_cold_probe_at[bookmaker] = now
-                if isinstance(cold, Mapping):
-                    cold_gate = cold.get("gate")
-                    cold_gate_kind = (cold_gate.get("kind") if isinstance(cold_gate, Mapping) else cold_gate)
-                    if (cold.get("ok", True) is True
-                            and cold.get("bookmaker") == bookmaker
-                            and cold.get("healthy", True) is True
-                            and cold.get("gate_kind") in (None, "", "none")
-                            and str(cold.get("status") or "").strip().lower() == "logged_in"
-                            and cold.get("logged_in") is True
-                            and not cold.get("needs_attention")
-                            and not cold.get("guest_detected")
-                            and not cold.get("gate_blocked")
-                            and cold_gate_kind in (None, "", "none")
-                            and cold.get("manual_vnc_required") is not True):
-                        raw = dict(cold)
-                        logged_in = True
-                        needs_att = False
         self._inconclusive.pop(bookmaker, None)
 
         if logged_in:
             if bookmaker not in PILOT_BOOKMAKERS_SET:
                 self._startup_reconciled_non_live.add(bookmaker)
-            checked_ts = parse_timestamp_float(raw.get("checked_at")) or now
-            if checked_ts > now + 60.0:
-                checked_ts = now
+            checked_ts = checked or now
             self._store.update_session_state(
                 bookmaker,
                 {
@@ -1101,8 +1140,10 @@ class PilotSessionKeeper:
                 self._startup_reconciled_non_live.add(bookmaker)
             if is_startup_non_live and guest and not needs_att:
                 # Only a proven login or the operator may lift the stop left by a failed login.
-                parked = sess.manual_vnc_required
-                detail = "logout" if sess.detail == "logout" else "session_logged_out"
+                owner_logout = sess.auto_login_hold == "logout"
+                held = bool(sess.auto_login_hold) and not owner_logout
+                parked = sess.manual_vnc_required or held
+                detail = "logout" if owner_logout else "session_logged_out"
                 self._store.update_session_state(
                     bookmaker,
                     {
@@ -1111,8 +1152,9 @@ class PilotSessionKeeper:
                         "needs_attention": parked,
                         "attention_reason": sess.attention_reason if parked else None,
                         "last_checked_at": now,
-                        "keepalive_status": "logged_out",
+                        "keepalive_status": "needs_attention" if held else "logged_out",
                         "keepalive_reason": "session_logged_out",
+                        "auto_relogin_reason": sess.auto_login_hold if held else sess.auto_relogin_reason,
                         "manual_vnc_required": parked,
                         "detail": detail,
                     },
@@ -1131,12 +1173,12 @@ class PilotSessionKeeper:
                 )
             if not needs_att:
                 raw = {"attention_reason": "session_logged_out"}
-            reason = str(
+            reason = session_reason_code(
                 (gate if gate_blocked else None)
                 or raw.get("attention_reason")
                 or raw.get("reason")
                 or "needs_attention"
-            ).strip() or "needs_attention"
+            )
             if is_startup_non_live:
                 self._store.update_session_state(
                     bookmaker,
@@ -1147,9 +1189,9 @@ class PilotSessionKeeper:
                         "attention_reason": reason,
                         "last_checked_at": now,
                         "keepalive_status": "needs_attention",
-                        "keepalive_reason": sanitize_pilot_text(reason)[:160],
+                        "keepalive_reason": reason,
                         "manual_vnc_required": sess.manual_vnc_required,
-                        "detail": sanitize_pilot_text(reason)[:160],
+                        "detail": reason,
                     },
                     now_ts=now,
                 )
@@ -1160,7 +1202,7 @@ class PilotSessionKeeper:
                         "logged_in": False,
                         "relogin_attempted": False,
                         "manual_vnc_required": sess.manual_vnc_required,
-                        "detail": sanitize_pilot_text(reason)[:160],
+                        "detail": reason,
                     },
                     True,
                 )
@@ -1189,7 +1231,7 @@ class PilotSessionKeeper:
                     "logged_in": False,
                     "relogin_attempted": False,
                     "manual_vnc_required": True,
-                    "detail": sanitize_pilot_text(reason)[:160],
+                    "detail": reason,
                 },
                 True,
             )
@@ -1248,30 +1290,34 @@ class PilotSessionKeeper:
             )
 
         if skip_reason in ("cooldown_active", "manual_vnc_required"):
+            owner_logout = sess_fresh.auto_login_hold == "logout"
+            held = bool(sess_fresh.auto_login_hold) and not owner_logout
+            parked = sess_fresh.manual_vnc_required or held
             self._store.update_session_state(
                 bookmaker,
                 {
-                    "status": "needs_attention" if sess_fresh.manual_vnc_required else "logged_out",
+                    "status": "needs_attention" if parked else "logged_out",
                     "logged_in": False,
-                    "needs_attention": bool(sess_fresh.manual_vnc_required),
+                    "needs_attention": parked,
                     "attention_reason": sess_fresh.attention_reason,
                     "last_checked_at": now,
-                    "keepalive_status": "logged_out",
+                    "keepalive_status": "needs_attention" if held else "logged_out",
                     "keepalive_reason": skip_reason,
-                    "auto_relogin_status": "manual_vnc_required" if sess_fresh.manual_vnc_required else "cooldown",
-                    "auto_relogin_reason": sess_fresh.auto_relogin_reason or skip_reason,
-                    "manual_vnc_required": bool(sess_fresh.manual_vnc_required),
-                    "detail": skip_reason,
+                    "auto_relogin_status": "manual_vnc_required" if parked else "cooldown",
+                    "auto_relogin_reason": ((sess_fresh.auto_login_hold if held else sess_fresh.auto_relogin_reason)
+                                            or skip_reason),
+                    "manual_vnc_required": parked,
+                    "detail": "logout" if owner_logout else skip_reason,
                 },
                 now_ts=now,
             )
             return (
                 {
                     "bookmaker": bookmaker,
-                    "outcome": "manual_vnc_required" if sess_fresh.manual_vnc_required else "logged_out",
+                    "outcome": "manual_vnc_required" if parked else "logged_out",
                     "logged_in": False,
                     "relogin_attempted": False,
-                    "manual_vnc_required": bool(sess_fresh.manual_vnc_required),
+                    "manual_vnc_required": parked,
                     "detail": skip_reason,
                 },
                 True,
@@ -1313,28 +1359,87 @@ class PilotSessionKeeper:
             True,
         )
 
-    def _reconcile_vnc(self) -> None:
-        status = getattr(self._bridge, "login_status", None)
-        if not callable(status):
-            return
+    def finish_vnc(self, bookmaker: str, *, stopped_at: float | None = None) -> SessionHealthResult | None:
+        """Under session_io, prove inactivity before checking the account or clearing a claim."""
+        if not self._store.session_io_owned():
+            raise PilotConflictError("execution_in_progress", "VNC verification requires the session lock")
+        start = float(self._clock())
+        try:
+            status_reply = self._bridge.login_status(bookmaker)
+        except Exception:
+            raise PilotUnavailableError("vnc_stop_unconfirmed") from None
+        inactive_at = vnc_receipt_time(status_reply, bookmaker, stopped=False, start=start, end=float(self._clock()))
+        if inactive_at is None or (stopped_at is not None and inactive_at < stopped_at):
+            raise PilotUnavailableError("vnc_stop_unconfirmed")
+        prev = self._store.get_session(bookmaker)
+        if not prev.login_active:
+            return None
+        now = float(self._clock())
+        raw: Mapping[str, Any] = {}
+        reason = "vnc_unverified"
+        if self.access_stopped(bookmaker):
+            reason = "access_stop"
+        elif not self._store.session_action_active() and self._store.get_config().active_attempt_id is None:
+            try:
+                reply = self._bridge.check(bookmaker)
+                if isinstance(reply, Mapping) and reply.get("bookmaker") == bookmaker:
+                    raw = reply
+            except Exception as exc:
+                reason = _blocking_reason({"reason": getattr(exc, "code", "")}) or reason
+                log.warning("VNC verification unavailable: %s", type(exc).__name__)
+        verdict, _, problem = _session_verdict(raw)
+        gate = _blocking_reason(raw)
+        checked = session_observation_time(raw, now, self._store.max_session_age_sec)
+        completed = (raw.get("ok") is True and raw.get("dry_run", False) is False
+                     and not raw.get("deferred") and not raw.get("login_active")
+                     and not raw.get("vnc_login_active") and checked is not None
+                     and raw.get("status") in ("logged_in", "logged_out", "needs_attention"))
+        valid = completed and not gate
+        confirmed = valid and verdict == PilotSessionStatus.LOGGED_IN
+        guest = valid and verdict == PilotSessionStatus.LOGGED_OUT and raw.get("guest_detected") is True
+        if gate or valid:
+            reason = gate or ("vnc_guest" if guest else problem or "vnc_unverified")
+            if reason in ("session_unconfirmed", "probe_inconclusive", "conflicting_session"):
+                reason = "vnc_unverified"
+        reason = session_reason_code(reason)
+        status = "logged_in" if confirmed else "logged_out" if guest else "needs_attention"
+        sess, halted = self._store.update_session_state(bookmaker, {
+            "status": status, "login_active": False, "logged_in": confirmed,
+            "needs_attention": status == "needs_attention", "attention_reason": reason if status == "needs_attention" else None,
+            "last_checked_at": checked if confirmed and checked else now,
+            "currency": raw.get("currency"), "balance_minor": _parse_balance_minor(raw, now) if confirmed else None,
+            "keepalive_status": "ok" if confirmed else status, "keepalive_reason": None if confirmed else reason,
+            "manual_vnc_required": not confirmed, "detail": "vnc_verified" if confirmed else reason,
+        }, now_ts=now, confirmed_vnc_stop=True)
+        if confirmed:
+            self.clear_alerted(bookmaker)
+        else:
+            self._notify_vnc_once(bookmaker, reason, auto_relogin_attempted=False, pilot_halted=halted,
+                                  prev_manual_vnc=False)
+        return sess if completed else None
+
+    def _reconcile_vnc(self) -> str | None:
         for bm, sess in self._store.get_all_sessions().items():
             if not sess.login_active:
                 continue
             try:
-                reply = status(bm)
-            except Exception as exc:
-                log.warning("VNC status %s unavailable: %s", bm, type(exc).__name__)
+                self.finish_vnc(bm)
+            except PilotUnavailableError as exc:
+                if exc.code != "vnc_stop_unconfirmed":
+                    raise
+                return None
+            return bm
+        return None
+
+    @contextmanager
+    def _try_session_io(self):
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._store.session_io())
+            except PilotConflictError:
+                yield False
                 return
-            if (isinstance(reply, Mapping) and reply.get("ok") is True
-                    and reply.get("schema") == "surebet.phase_b.vnc_login_status.v1"
-                    and reply.get("bookmaker") == bm and reply.get("dry_run") is False
-                    and reply.get("status") == "inactive" and reply.get("active") is False
-                    and reply.get("active_units") == [] and reply.get("vnc_service_active") is False):
-                self._store.update_session_state(bm, {
-                    "status": "logged_out", "login_active": False, "logged_in": False,
-                    "last_checked_at": sess.checked_at, "detail": "vnc_inactive",
-                })
-                log.warning("VNC %s confirmed inactive; session not verified", bm)
+            yield True
 
     def run_cycle(
         self,
@@ -1359,11 +1464,18 @@ class PilotSessionKeeper:
                     return {}
                 locked = True
         try:
+            if self._store.session_action_active():
+                return {}
             results: dict[str, dict[str, Any]] = {}
             ran_browser = False
             delay_between = self._manual_stagger_sec if force else self._stagger_sec
+            if not force:
+                for book in self._store.pending_session_alerts(float(self._clock())):
+                    self._send_pending_alert(book)
+                with self._try_session_io() as acquired:
+                    if not acquired or self._reconcile_vnc():
+                        return {}
             if not force and self._store.get_config().auto_keepalive_enabled:
-                self._reconcile_vnc()
                 if not bookmakers:
                     targets += tuple(
                         bm
@@ -1373,6 +1485,7 @@ class PilotSessionKeeper:
                             (s := self._store.get_session(bm)).logged_in
                             or self._needs_startup_reconcile(s)
                             or self._is_unresolved(s)
+                            or s.auto_login_hold in _READ_ONLY_HOLDS
                             or s.detail == "guest_relogin_deferred"
                             or self._login_recoverable(s)
                         )
@@ -1381,11 +1494,31 @@ class PilotSessionKeeper:
                 if self._stop_event.is_set() and not force:
                     break
                 if ran_browser and delay_between > 0:
-                    stopped = self._wait_interruptible(delay_between)
-                    if stopped and not force:
+                    if not force:
+                        cfg = self._store.get_config()
+                        at = float(self._clock()) if now_ts is None else float(now_ts)
+                        if not cfg.auto_keepalive_enabled:
+                            break
+                        if not self._is_due_for_periodic(self._store.get_session(bm), cfg.keepalive_interval_sec, at):
+                            continue
+                    # Manual VNC can take the process lock while the periodic worker sleeps.
+                    # Never release a caller-owned lock. _keepalive_one rechecks state after the wait.
+                    yield_lock = locked and not force
+                    if yield_lock:
+                        self._session_lock.release()
+                        locked = False
+                    if self._wait_interruptible(delay_between) and not force:
                         break
+                    if yield_lock:
+                        locked = self._session_lock.acquire(blocking=False)
+                        if not locked:
+                            break
+                    ran_browser = False
                 eff_now = float(self._clock()) if now_ts is None else float(now_ts)
-                res, did_run = self._keepalive_one(bm, now=eff_now, force=force)
+                with self._try_session_io() as acquired:
+                    if not acquired:
+                        break
+                    res, did_run = self._keepalive_one(bm, now=eff_now, force=force)
                 if res is not None:
                     results[bm] = res
                 if did_run:
@@ -1427,6 +1560,8 @@ class PilotSessionKeeper:
         Raises ``PilotDeferError`` if deferred by CPU PSI / MemAvailable / busy lock.
         """
         bm = validate_auto_relogin_bookmaker(bookmaker)
+        if self.access_stopped(bm) or self._store.session_action_active():
+            return None, False
         now = float(self._clock()) if now_ts is None else float(now_ts)
         cfg = self._store.get_config()
         sess = self._store.get_session(bm)
@@ -1438,14 +1573,17 @@ class PilotSessionKeeper:
             raise PilotDeferError("single_flight_busy", f"Session keeper lock busy during pre-exec relogin for {bm}")
         try:
             # Re-verify after acquiring lock
-            cfg2 = self._store.get_config()
-            sess2 = self._store.get_session(bm)
-            can2, skip2 = self._can_attempt_relogin(cfg2.auto_relogin_enabled, sess2, now)
-            if skip2 in _LOGIN_STOPS:
-                return self._park_login_stop(bm, skip2, now, sess2)
-            if not can2:
-                return None, False
-            outcome, updated_sess, tg_sent = self._execute_single_relogin(bm, now=now, prev_sess=sess2)
+            with self._try_session_io() as acquired:
+                if not acquired or self._store.session_action_active():
+                    return None, False
+                cfg2 = self._store.get_config()
+                sess2 = self._store.get_session(bm)
+                can2, skip2 = self._can_attempt_relogin(cfg2.auto_relogin_enabled, sess2, now)
+                if skip2 in _LOGIN_STOPS:
+                    return self._park_login_stop(bm, skip2, now, sess2)
+                if not can2:
+                    return None, False
+                outcome, updated_sess, tg_sent = self._execute_single_relogin(bm, now=now, prev_sess=sess2)
             if outcome["outcome"] in ("deferred_cpu_psi", "deferred_busy"):
                 defer_code = "cpu_psi_guard" if outcome["outcome"] == "deferred_cpu_psi" else "single_flight_busy"
                 raise PilotDeferError(defer_code, str(outcome.get("detail") or defer_code))

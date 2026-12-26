@@ -51,11 +51,15 @@ from ..execution.pilot_contracts import (
     AUTO_RELOGIN_BOOKMAKERS,
     AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_ACTIVE_HOURS_START_LOCAL,
+    PILOT_KEEPALIVE_STATUSES,
     PilotConflictError,
     SESSION_BOOKMAKERS,
     SESSION_BOOKMAKERS_SET,
     _session_verdict,
+    session_observation_time,
+    session_reason_code,
     active_hours_window_for_service_day,
+    effective_keepalive_interval_sec,
     compute_desired_warm,
     normalize_warm_pool,
     pilot_service_day,
@@ -80,9 +84,7 @@ ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop"
 ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = frozenset(
     ("login-start", "login-stop", "check", "logout", "keepalive", "relogin", "login-status")
 )
-KEEPALIVE_STATUSES: frozenset[str] = frozenset(
-    ("idle", "ok", "deferred_cpu_psi", "deferred_busy", "logged_out", "relogin_ok", "relogin_failed", "error")
-)
+KEEPALIVE_STATUSES = PILOT_KEEPALIVE_STATUSES
 AUTO_RELOGIN_STATUSES: frozenset[str] = frozenset(("idle", "ok", "failed", "manual_vnc_required", "cooldown"))
 DEFAULT_KEEPALIVE_INTERVAL_SEC: int = 1200
 MIN_KEEPALIVE_INTERVAL_SEC: int = 300
@@ -314,6 +316,8 @@ class PilotSessionBridge(Protocol):
     def login_start(self, bookmaker: str) -> dict[str, Any]: ...
 
     def login_stop(self, bookmaker: str) -> dict[str, Any]: ...
+
+    def login_status(self, bookmaker: str) -> dict[str, Any]: ...
 
     def check(self, bookmaker: str) -> dict[str, Any]: ...
 
@@ -723,12 +727,13 @@ def normalize_check_session_payload(
     raw: Mapping[str, Any],
     *,
     now_ts: float | None = None,
+    max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
 ) -> dict[str, Any]:
     """Normalize `check-session` CLI (`surebet.phase_b.check_session.v1`) or adapter health result fail-closed."""
     if bookmaker not in SESSION_BOOKMAKERS_SET:
         raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(SESSION_BOOKMAKERS)})
     ts_now = time.time() if now_ts is None else float(now_ts)
-    checked_at = _parse_timestamp(raw.get("checked_at")) or _parse_timestamp(raw.get("last_checked_at")) or ts_now
+    checked_at = session_observation_time(raw, ts_now, max_age_sec)
     last_login_at = _parse_timestamp(raw.get("last_login_at"))
 
     # The helper can also expose an HTTP denial outside the adapter's gate fields.
@@ -740,12 +745,14 @@ def normalize_check_session_payload(
             evidence["active_browser_lock"] = False
     verdict, _, reason = _session_verdict(evidence)
     status = verdict.value
+    if status in ("logged_in", "logged_out") and checked_at is None:
+        status, reason = "needs_attention", "probe_inconclusive"
     vnc_active = bool(evidence.get("vnc_login_active") or evidence.get("login_active"))
     needs_attention = status == "needs_attention"
     if vnc_active and not needs_attention:
         status = "login_in_progress"
     logged_in = status == "logged_in"
-    attention_reason = _redact_text(reason)[:256] if needs_attention and reason else None
+    attention_reason = session_reason_code(reason) if needs_attention and reason else None
     if logged_in:
         if last_login_at is None:
             last_login_at = checked_at
@@ -861,7 +868,7 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
             "status_label_sk": SESSION_STATUS_LABELS_SK[status],
             "logged_in": logged_in,
             "needs_attention": needs_attention,
-            "attention_reason": _redact_text(str(attn))[:256] if isinstance(attn, str) and attn.strip() else None,
+            "attention_reason": session_reason_code(attn) if attn else None,
             "balance_minor": bal_minor,
             "balance_eur": bal_eur,
             "balance_display": bal_display,
@@ -871,21 +878,14 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
             "login_active": login_active,
             "last_keepalive_at": _parse_timestamp(raw.get("last_keepalive_at")),
             "keepalive_status": ka_st,
-            "keepalive_reason": (
-                _redact_text(str(ka_reason_raw))[:256]
-                if isinstance(ka_reason_raw, str) and ka_reason_raw.strip()
-                else None
-            ),
+            "keepalive_reason": session_reason_code(ka_reason_raw) if ka_reason_raw else None,
             "auto_relogin_status": ar_st,
-            "auto_relogin_reason": (
-                _redact_text(str(ar_reason_raw))[:256]
-                if isinstance(ar_reason_raw, str) and ar_reason_raw.strip()
-                else None
-            ),
+            "auto_relogin_reason": session_reason_code(ar_reason_raw) if ar_reason_raw else None,
             "auto_relogin_attempted_at": _parse_timestamp(raw.get("auto_relogin_attempted_at")),
             "auto_relogin_cooldown_until": cooldown_until,
             "auto_relogin_cooldown_remaining_sec": cd_rem,
             "manual_vnc_required": bool(raw.get("manual_vnc_required", False)),
+            "auto_login_hold": raw.get("auto_login_hold") is True,
             "vnc": vnc,
         }
     )
@@ -1128,6 +1128,7 @@ def _normalize_status_response(
         "auto_keepalive_enabled": bool(raw.get("auto_keepalive_enabled", True)),
         "auto_relogin_enabled": bool(raw.get("auto_relogin_enabled", False)),
         "keepalive_interval_sec": keepalive_interval_sec,
+        "effective_keepalive_interval_sec": effective_keepalive_interval_sec(keepalive_interval_sec, max_age),
         "keepalive_stagger_sec": keepalive_stagger_sec,
         "relogin_cooldown_sec": relogin_cooldown_sec,
         "active_hours_enabled": active_hours_enabled,
@@ -1139,6 +1140,7 @@ def _normalize_status_response(
         "halted_attempt_id": str(raw["halted_attempt_id"]) if raw.get("halted_attempt_id") else None,
         "active_attempt_id": str(raw["active_attempt_id"]) if raw.get("active_attempt_id") else None,
         "session_action_active": bool(raw.get("session_action_active")),
+        "session_action_started_at": _parse_timestamp(raw.get("session_action_started_at")),
         "allowed_pair": list(ALLOWED_BOOKMAKERS),
         "leg_order": list(ALLOWED_BOOKMAKERS),
         "session_books": list(SESSION_BOOKMAKERS),
@@ -1198,6 +1200,9 @@ class UnconfiguredSessionBridge:
     def login_stop(self, bookmaker: str) -> dict[str, Any]:
         raise PilotApiError(503, "vnc_helper_unavailable", "VNC prihlasovací helper nie je nakonfigurovaný.")
 
+    def login_status(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "VNC prihlasovací helper nie je nakonfigurovaný.")
+
     def check(self, bookmaker: str) -> dict[str, Any]:
         raise PilotApiError(503, "vnc_helper_unavailable", "Helper na kontrolu relácie nie je nakonfigurovaný.")
 
@@ -1223,6 +1228,11 @@ class UnixSocketSessionBridge:
         self._path = str(socket_path)
         self._timeout = float(timeout_sec)
 
+    @staticmethod
+    def access_stopped(bookmaker: str) -> bool:
+        # Account access is separately stopped. Collection activity cannot release it.
+        return bookmaker == "MonacoBetSK" or bookmaker not in SESSION_BOOKMAKERS_SET
+
     def _call(
         self,
         action: str,
@@ -1242,6 +1252,8 @@ class UnixSocketSessionBridge:
                 raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(AUTO_RELOGIN_BOOKMAKERS)})
         elif bookmaker not in ALLOWED_BOOKMAKER_SET:
             raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(ALLOWED_BOOKMAKERS)})
+        if self.access_stopped(bookmaker) and action not in ("login-status", "login-stop"):
+            raise PilotApiError(409, "access_stop", "Prístup k relácii je pozastavený.")
         payload_obj: dict[str, Any] = {"action": action, "bookmaker": bookmaker}
         if extra:
             for k, v in extra.items():
@@ -2132,11 +2144,12 @@ def _validate_stop_body(payload: dict[str, Any]) -> str | None:
     return cleaned or None
 
 
-def _validate_empty_session_body(payload: dict[str, Any]) -> None:
+def _validate_empty_session_body(payload: dict[str, Any], *, include_fields: bool = True) -> None:
     if _contains_secret_key(payload):
         raise PilotApiError(400, "secret_field_disallowed", "Citlivé polia nie sú cez API povolené.")
     if payload:
-        raise PilotApiError(400, "unknown_field", "Tento endpoint neprijíma polia tela.", {"fields": sorted(payload)})
+        extra = {"fields": sorted(payload)} if include_fields else None
+        raise PilotApiError(400, "unknown_field", "Tento endpoint neprijíma polia tela.", extra)
 
 
 def _validate_keepalive_body(payload: dict[str, Any]) -> list[str]:
@@ -2214,6 +2227,10 @@ def register_pilot_routes(
     session_lock = session_lock if session_lock is not None else threading.Lock()
     store = getattr(pilot_service, "store", pilot_service)
 
+    def _access_stopped(bookmaker: str) -> bool:
+        check = getattr(session_keeper, "access_stopped", None) or getattr(bridge, "access_stopped", None)
+        return bool(check and check(bookmaker))
+
     @contextmanager
     def _manual_session(action: str, bookmaker: str):
         # The keeper shares this process lock. Only the store can exclude an engine reservation.
@@ -2222,7 +2239,9 @@ def register_pilot_routes(
         try:
             with ExitStack() as reservation:
                 owner = None
-                if action != "login-stop":
+                if action == "login-stop":
+                    reservation.enter_context(store.session_io())
+                else:
                     try:
                         owner = reservation.enter_context(store.session_action())
                     except PilotConflictError as exc:
@@ -2309,6 +2328,7 @@ def register_pilot_routes(
                     bk
                     for bk in SESSION_BOOKMAKERS
                     if isinstance(sessions_map.get(bk), Mapping) and sessions_map[bk].get("logged_in") is True
+                    and not sessions_map[bk].get("auto_login_hold") and not _access_stopped(bk)
                 ]
                 halted_now = bool(status_snap.get("halted")) or bool(store.get_config().halted)
                 if clear_holdoff:
@@ -2482,6 +2502,12 @@ def register_pilot_routes(
         with vnc_cache_lock:
             for bk in SESSION_BOOKMAKERS:
                 sess = status["sessions"][bk]
+                sess["access_stopped"] = _access_stopped(bk)
+                if sess["access_stopped"] and not sess["login_active"]:
+                    sess.update(status="needs_attention", status_label_sk="Prístup pozastavený",
+                                logged_in=False, needs_attention=True, attention_reason="access_stop",
+                                balance_minor=None, balance_eur=None, balance_display=None,
+                                auto_login_hold=True, manual_vnc_required=False)
                 if not sess["login_active"]:
                     active_vnc_cache.pop(bk, None)
                     continue
@@ -2986,6 +3012,19 @@ def register_pilot_routes(
                 log.info("pilot emergency-stop latched")
                 return _json_reply(200, {"ok": True, "halted": True, "status": status})
 
+            if path == f"{PREFIX}/sessions/recover-action":
+                try:
+                    body = _parse_json_object(raw_bytes)
+                except (ValueError, RecursionError):
+                    raise PilotApiError(400, "invalid_request") from None
+                if (body.keys() != {"expected_started_at", "operator_confirmed"}
+                        or type(body["expected_started_at"]) not in (int, float)
+                        or body["operator_confirmed"] is not True):
+                    raise PilotApiError(400, "invalid_request")
+                auth_cb()
+                store.recover_orphan_session_action(**body)
+                return _json_reply(200, {"ok": True})
+
             if path == f"{PREFIX}/sessions/keepalive":
                 try:
                     payload = _parse_json_object(bytes(raw_bytes or b"{}"))
@@ -3075,7 +3114,9 @@ def register_pilot_routes(
                     payload = _parse_json_object(bytes(raw_bytes or b"{}"))
                 except (ValueError, UnicodeDecodeError, RecursionError):
                     return _json_reply(400, {"error": "invalid_request", "detail": "Neplatný JSON objekt."})
-                _validate_empty_session_body(payload)
+                _validate_empty_session_body(payload, include_fields=action != "login-stop")
+                if _access_stopped(bookmaker) and action != "login-stop":
+                    raise PilotApiError(409, "access_stop", "Prístup k relácii je pozastavený.")
 
                 with _manual_session(action, bookmaker) as (owner, release_action):
                     auth_cb()
@@ -3116,7 +3157,6 @@ def register_pilot_routes(
                         if vnc_info["started_at"] is None:
                             vnc_info["started_at"] = now_ts
                         sess_snap = {
-                            **_default_session_obj(bookmaker),
                             "status": "login_in_progress",
                             "status_label_sk": SESSION_STATUS_LABELS_SK["login_in_progress"],
                             "logged_in": False,
@@ -3154,20 +3194,45 @@ def register_pilot_routes(
                                 },
                             )
                         auth_cb()
-                        stop_reply = bridge.login_stop(bookmaker)
+                        stop_started = float(clock())
+                        try:
+                            stop_reply = bridge.login_stop(bookmaker)
+                        except Exception as exc:
+                            status = exc.status if isinstance(exc, PilotApiError) else 503
+                            raise PilotApiError(status, "vnc_stop_unconfirmed") from None
                         stop_map = stop_reply if isinstance(stop_reply, Mapping) else {}
                         stop_reply_bookmaker = _enum_str(stop_map.get("bookmaker")).strip()
                         if stop_reply_bookmaker and stop_reply_bookmaker != bookmaker:
                             raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil odpoveď inej stávkovky.")
-                        if (
-                            stop_map.get("ok") is not True or stop_map.get("active") is True
-                            or (stop_map.get("stopped") is not True and stop_map.get("status") != "stopped")
-                        ):
+                        from ..execution.pilot_session_keeper import PilotSessionKeeper, vnc_receipt_time
+
+                        stopped_at = vnc_receipt_time(stop_map, bookmaker, stopped=True,
+                                                     start=stop_started, end=float(clock()))
+                        if stopped_at is None:
                             raise PilotApiError(503, "vnc_stop_unconfirmed", "Helper nepotvrdil ukončenie VNC.")
-                        _store_session_state(bookmaker, {"status": "logged_out", "login_active": False})
+                        # The VNC reservation remains active across the read. A crash here
+                        # leaves a recoverable inactive VNC, never a fabricated logout.
+                        keeper = session_keeper or PilotSessionKeeper(
+                            store, bridge, session_lock=session_lock, telegram_notifier=telegram_notifier, clock=clock)
+                        checked = keeper.finish_vnc(bookmaker, stopped_at=stopped_at)
                         with vnc_cache_lock:
                             active_vnc_cache.pop(bookmaker, None)
-                        fresh = _read_status()
+                        # The protected status read is separate. Never copy a session
+                        # snapshot, broker diagnostics or another book into this receipt.
+                        access_stopped = _access_stopped(bookmaker)
+                        if access_stopped:
+                            checked = None
+                        verdict = {
+                            "bookmaker": bookmaker,
+                            "status": checked.status.value if checked else "needs_attention",
+                            "logged_in": checked is not None and checked.logged_in,
+                            "login_active": False,
+                            "needs_attention": checked is None or checked.needs_attention,
+                            "auto_login_hold": checked is None or bool(checked.auto_login_hold),
+                            "manual_vnc_required": checked is not None and checked.manual_vnc_required,
+                            "access_stopped": access_stopped,
+                            "vnc": {"active": False, "started_at": None, "vnc_url": None, "ssh_tunnel_cmd": None},
+                        }
                         log.info("pilot session login-stop ok bookmaker=%s", bookmaker)
                         return _json_reply(
                             200,
@@ -3175,9 +3240,10 @@ def register_pilot_routes(
                                 "ok": True,
                                 "bookmaker": bookmaker,
                                 "action": "login-stop",
+                                "check_completed": checked is not None,
                                 "stopped": True,
-                                "session": fresh["sessions"][bookmaker],
-                                "status": fresh,
+                                "session": verdict,
+                                "status": {"vnc_active_bookmaker": None, "dry_run": store.get_config().dry_run},
                             },
                         )
 
@@ -3232,8 +3298,12 @@ def register_pilot_routes(
                                 raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil kontrolu inej stávkovky.")
                         if not isinstance(raw_check, Mapping):
                             raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná odpoveď kontroly relácie.")
-                        norm_sess = normalize_check_session_payload(bookmaker, raw_check, now_ts=now_ts)
+                        norm_sess = normalize_check_session_payload(
+                            bookmaker, raw_check, now_ts=now_ts, max_age_sec=session_max_age_sec)
                         sess_to_store = copy.deepcopy(norm_sess)
+                        if norm_sess["needs_attention"]:
+                            sess_to_store.update(keepalive_status="needs_attention",
+                                                 keepalive_reason=norm_sess["attention_reason"])
                         sess_to_store.update(_flat_vnc_fields(norm_sess["vnc"], active=bool(norm_sess["login_active"])))
                         if raw_check.get("profile_exists") is False:
                             sess_to_store["profile_exists"] = False
@@ -3245,7 +3315,7 @@ def register_pilot_routes(
                                 active_vnc_cache[bookmaker] = copy.deepcopy(norm_sess["vnc"])
                             else:
                                 active_vnc_cache.pop(bookmaker, None)
-                        if norm_sess["logged_in"] and bookmaker in ALLOWED_BOOKMAKER_SET and session_keeper is not None:
+                        if norm_sess["logged_in"] and session_keeper is not None:
                             clr_fn = getattr(session_keeper, "clear_alerted", None)
                             if callable(clr_fn):
                                 clr_fn(bookmaker)
@@ -3316,7 +3386,7 @@ def register_pilot_routes(
                     _store_session_state(bookmaker, logout_to_store)
                     with vnc_cache_lock:
                         active_vnc_cache.pop(bookmaker, None)
-                    if bookmaker in ALLOWED_BOOKMAKER_SET and session_keeper is not None:
+                    if session_keeper is not None:
                         clr_fn = getattr(session_keeper, "clear_alerted", None)
                         if callable(clr_fn):
                             clr_fn(bookmaker)

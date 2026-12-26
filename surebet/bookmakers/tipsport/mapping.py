@@ -1185,7 +1185,9 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
             continue
         seen_sids.add(sid)
         sels_with_id.append((sid, sel))
-    if dup_or_missing:
+    if raw.get("identity_issue"):
+        verdict = Verdict(None, {}, raw["identity_issue"])
+    elif dup_or_missing:
         verdict = Verdict(None, {}, "neplatné alebo duplicitné ID výberov")
     else:
         seg = raw.get("box_name") if raw.get("box_name") is not None else raw.get("label")
@@ -1227,8 +1229,43 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
                   confirmed_at=conf, max_age=max_age, extra=extra)
 
 
+def detail_side_conflict(meta: Mapping[str, Any], markets: Iterable[Mapping[str, Any]],
+                         match: Mapping[str, Any]) -> bool:
+    """Len Tipsport PREMATCH: over kódy pôvodného detailu ešte pred zlúčením s pohľadmi."""
+    home, away = _teams(meta.get("name"))
+
+    def names(field: str, side: str | None) -> set[str]:
+        if not side:
+            return set()
+        result = {side}
+        participants = _seq(match.get(field))
+        if len(participants) == 1 and isinstance(person := participants[0], Mapping):
+            name = person.get("name")
+            if isinstance(name, str) and name.strip() == side:
+                # Len výslovný alias jediného účastníka na preukázanej strane.
+                for key in ("abbreviation", "nameAbbr"):
+                    alias = person.get(key)
+                    if isinstance(alias, str) and alias.strip():
+                        result.add(alias.strip())
+        return result
+
+    hosts, guests = names("homeParticipants", home), names("visitingParticipants", away)
+    expected = {"1": hosts, "2": guests, "0": {"Remíza"}, "12": {"Nebude remíza"},
+                "10": {f"Neprehra {name}" for name in hosts}, "02": {f"Neprehra {name}" for name in guests}}
+    for market in markets:
+        fam = family(market["event_group_id"])
+        if fam not in ("WINNER_3W", "WINNER_2W") or (fam, market["name"]) not in RULES:
+            continue
+        for cell in market["selections"]:
+            number = cell["opp_number"]
+            if number in expected and (not hosts or not guests or not hosts.isdisjoint(guests)
+                                       or cell["name"].strip() not in expected[number]):
+                return True
+    return False
+
+
 def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_age: float, complete: bool,
-            transport: str, declared_markets: int | None = None,
+            transport: str, declared_markets: int | None = None, verify_detail_sides: bool = False,
             market_times: Callable[[Mapping[str, Any]], tuple[float | None, float | None]] | None = None
             ) -> Fixture:
     """`confirmed_at` = kedy zdroj naposledy potvrdil stav (čas rámca/snímky, nie čas mapovania).
@@ -1258,8 +1295,6 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
         else:
             conflict = True
 
-    teams_pair = None if conflict else (home, away)
-
     def mapped(item: Mapping[str, Any], known: Mapping[str, str | None] | None = None,
                teams_arg: tuple[str | None, str | None] | None = None) -> Market:
         at, age = market_times(item) if market_times is not None else (None, None)
@@ -1281,6 +1316,14 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
         seen_mids.add(mid)
         raw_markets.append(item)
 
+    if verify_detail_sides and not live and (
+            conflict or match.get("identity_conflict") or (side_ids and side_ids[0] == side_ids[1])):
+        # Rozpor je na úrovni zápasu. Nepreniesť ho cez known ani cez záložnú hlavičku.
+        conflict, side_ids = True, None
+        raw_markets = [dict(raw, identity_issue="rozpor identity účastníkov alebo kódov detailu")
+                       for raw in raw_markets]
+    teams_pair = None if conflict else (home, away)
+
     # 1. priechod: iba trhy s natívnymi kódmi výsledkov (`known=None, teams_arg=None`), z ktorých sa
     # vyťaží `known` (WINNER/DOUBLE_CHANCE); rozpor medzi dvoma trhmi meno zneplatní (`None`), nikdy sa nehádá.
     # 2. priechod: detailové/ponukové trhy bez kódov (NAMED, DRAW_NO_BET, WINNER_FIRST_GAME_PART) dostanú
@@ -1296,7 +1339,11 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
             sname = sel.name.strip()
             if sel.role and sname:
                 known[sname] = sel.role if known.get(sname, sel.role) == sel.role else None
-    if known or (teams_pair is not None and home and away):
+    if verify_detail_sides and not live and any(
+            side in known and known[side] != role for side, role in ((home, "home"), (away, "away"))):
+        conflict, side_ids = True, None
+        markets = [mapped(dict(raw, identity_issue="rozpor roly s účastníkom zápasu")) for raw in raw_markets]
+    elif known or (teams_pair is not None and home and away):
         markets = [m if m.semantics is not None else mapped(raw, known, teams_pair)
                    for raw, m in zip(raw_markets, markets)]
     score = match.get("score")

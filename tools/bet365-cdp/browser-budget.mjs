@@ -11,7 +11,7 @@ const TIMEOUT_MS = 150;
 const PATH_BYTES = process.platform === 'linux' ? 108 : 104;
 
 // Jedno spojenie na požiadavku. Limit zahŕňa pripojenie, celú odpoveď aj EOF.
-function coopPermit(path, site) {
+function coopPermit(path, site, op = 'permit') {
   if (!path.startsWith('/') || path.includes('\0') ||
       Buffer.byteLength(path) >= PATH_BYTES) return false;
   const deadline = performance.now() + TIMEOUT_MS;
@@ -35,7 +35,7 @@ function coopPermit(path, site) {
     socket.once('end', () => finish(received === OK.length && performance.now() < deadline));
     try {
       socket.connect({path});
-      socket.write(`permit ${site}\n`);
+      socket.write(`${op} ${site}\n`);
     } catch {
       finish(false);
     }
@@ -48,6 +48,33 @@ function coopPermit(path, site) {
 // z neho odvodzuje izolovaný BrowserContext aj zákaz skriptov stránky (inak by karta bežala v zdieľanom
 // profile so skriptami, mimo rozpočtu).
 export const BUDGET_SITES = new Set(['nike', 'doxxbet', 'fortuna', 'tipsport', 'tipos', 'synottip', 'stake', 'chance']);
+
+// Boot may wait on standby before claiming a generation or opening a tab.
+// Readiness is never a grant: Fetch must still pace and pay for every send.
+export async function coopReady(site) {
+  const path = process.env.SUREBET_COOP_SOCKET;
+  if (path === undefined) return true;
+  const key = site === 'doxx' ? 'doxxbet' : site;
+  return BUDGET_SITES.has(key) && coopPermit(path, key, 'ready');
+}
+
+export function coopBootRefused(col, ledger) {
+  return !!(col?.coopRefused && !col.admitted && ledger?.ready && !ledger.incomplete && !ledger.documentOK);
+}
+
+// Fetch is intercepted inside evaluate(). With concurrent evaluations the
+// earliest grant in the interval is a conservative lower bound on dispatch.
+// A later grant can never move an earlier request's evidence forward.
+const observing = new WeakMap();
+export function coopAttempt(col) {
+  if (!col.networkPaced || process.env.SUREBET_COOP_SOCKET === undefined) return null;
+  if (!observing.has(col)) observing.set(col, new Set());
+  const active = observing.get(col);
+  const attempt = {at: null, refused: false, close: () => active.delete(attempt),
+    get unsent() { return this.refused && this.at === null; }};
+  active.add(attempt);
+  return attempt;
+}
 
 // Permit pre attachProxyAuth (proxy.mjs): vracia true = požiadavka smie odísť. Čísla idú na kolektor:
 // `admitted` = všetky admitnuté požiadavky (vlastné aj pozadie); vlastné počíta kolektor v `stat.requests`.
@@ -71,7 +98,22 @@ export function createBudgetPermit({col, lost, cap = 256, ledger = null, site}) 
       const path = process.env.SUREBET_COOP_SOCKET;
       if (path !== undefined) {
         const key = site === 'doxx' ? 'doxxbet' : site;
-        if (!BUDGET_SITES.has(key) || !await coopPermit(path, key) || off()) return false;
+        if (!BUDGET_SITES.has(key)) return false;
+        const deadline = performance.now() + TIMEOUT_MS;
+        if (!await coopPermit(path, key)) {
+          col.coopRefused = (col.coopRefused || 0) + 1;
+          for (const attempt of observing.get(col) || []) attempt.refused = true;
+          return false;
+        }
+        const active = observing.get(col);
+        // Date.now() rounds down to milliseconds. Cross the tick before
+        // releasing Fetch, staying inside the original admission window.
+        if (active?.size) await new Promise(resolve => setTimeout(resolve, 1));
+        if (off() || performance.now() >= deadline) return false;
+        if (active?.size) {
+          const at = col.d.now();
+          for (const attempt of active) attempt.at ??= at;
+        }
       }
       col.admitted = (col.admitted || 0) + 1;
       if (ledger) ledger.grant();

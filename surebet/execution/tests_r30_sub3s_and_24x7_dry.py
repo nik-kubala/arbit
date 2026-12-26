@@ -457,6 +457,17 @@ class TestR30BaseAtomicBatching(unittest.TestCase):
         self.assertFalse(n_info["suspended"])
         self.assertEqual(len(n_el.remote_calls), 1)
 
+    def test_unknown_book_and_foreign_documents_cannot_pass_fast_prechecks(self):
+        selectors = ActiveSelectorMap(bookmaker="TestBook", logged_in_indicators=(".li-ok",))
+        for url in ("https://example.test/", "https://example.test/ok"):
+            with self.subTest(url=url):
+                drv = _MockCdpDriver(url=url)
+                drv.elements = {".li-ok": [_MockCdpEl(drv, 62, visible=True)]}
+                ad = BaseBrowserExecutionAdapter(drv, bookmaker="TestBook", selectors=selectors)
+                health = ad.check_session_health(record_audit=False)
+                self.assertFalse(health.healthy)
+                self.assertEqual(health.attention_reason, "unexpected_origin")
+
     def test_joined_css_fast_prechecks_and_check_session_health(self) -> None:
         self.assertIsNone(_join_safe_css([".only-one"]))
         self.assertIsNone(_join_safe_css([".a", 'div:has-text("x")']))
@@ -464,7 +475,7 @@ class TestR30BaseAtomicBatching(unittest.TestCase):
         self.assertEqual(_join_safe_css([".a", " .b "]), ".a,.b")
 
         selectors = ActiveSelectorMap(
-            bookmaker="TestBook",
+            bookmaker="FortunaSK",
             betslip_wrapper=(".wrap-a", ".wrap-b"),
             betslip_stake_input=('input.s1', 'input.s2'),
             submit_button=('button.sub1', 'button.sub2'),
@@ -476,8 +487,8 @@ class TestR30BaseAtomicBatching(unittest.TestCase):
             logged_in_indicators=(".li-ok",),
         )
         # Empty fast-exit paths -> 1 joined query each
-        drv = _MockCdpDriver()
-        ad = BaseBrowserExecutionAdapter(drv, bookmaker="TestBook", selectors=selectors)
+        drv = _MockCdpDriver(url="http://localhost:8765/")
+        ad = BaseBrowserExecutionAdapter(drv, bookmaker="FortunaSK", selectors=selectors)
         self.assertFalse(ad._scan_stake_cap_banner().detected)
         self.assertEqual(drv.qsa_calls, [".cap1,.cap2,.cap3"])
 
@@ -524,7 +535,7 @@ class TestR30BaseAtomicBatching(unittest.TestCase):
         # Healthy check reuses single-call memoized body & url, and joins extra_captcha/extra_waf/2fa/logged_out
         li_el = _MockCdpEl(drv, 62, visible=True)
         body_el2 = _MockCdpEl(drv, 63, text="hello logged in", visible=True)
-        drv2 = _MockCdpDriver(url="https://example.test/ok", elements={"body": [body_el2], ".li-ok": [li_el]})
+        drv2 = _MockCdpDriver(url="http://localhost:8765/ok", elements={"body": [body_el2], ".li-ok": [li_el]})
 
         def _fake_gate(ro_view, *_a, **_kw):
             _ = ro_view.url
@@ -536,7 +547,7 @@ class TestR30BaseAtomicBatching(unittest.TestCase):
                 signals=MagicMock(has_login_input=False),
             )
 
-        ad2 = BaseBrowserExecutionAdapter(drv2, bookmaker="TestBook", selectors=selectors)
+        ad2 = BaseBrowserExecutionAdapter(drv2, bookmaker="FortunaSK", selectors=selectors)
         with patch.object(adapter_base, "detect_access_gate", side_effect=_fake_gate):
             health2 = ad2.check_session_health(record_audit=False)
         self.assertTrue(health2.healthy)

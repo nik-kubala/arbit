@@ -1000,6 +1000,7 @@ class MockPilotUpstream:
             "auto_keepalive_enabled": self.auto_keepalive_enabled,
             "auto_relogin_enabled": self.auto_relogin_enabled,
             "keepalive_interval_sec": self.keepalive_interval_sec,
+            "effective_keepalive_interval_sec": min(self.keepalive_interval_sec, 600),
             "keepalive_stagger_sec": self.keepalive_stagger_sec,
             "relogin_cooldown_sec": self.relogin_cooldown_sec,
             "active_hours_enabled": self.active_hours_enabled,
@@ -1974,6 +1975,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 vnc_link = vnc_panel.locator('a[data-pilot-vnc-link="NikeSK"]')
                 expect(vnc_link).to_have_attribute("href", "vnc://127.0.0.1:5999")
                 expect(vnc_link).to_have_text("vnc://127.0.0.1:5999")
+                expect(vnc_panel).to_contain_text("BetTracker-VNC.command")
                 expect(vnc_panel.locator(".p-pl-ssh-cmd")).to_contain_text("ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2")
                 expect(pilot_sec.locator('input[type="password"]')).to_have_count(0)
                 expect(live_sw).to_be_disabled()
@@ -1990,7 +1992,8 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 else:
                     self._save_shot(page, "mobile-pilot-vnc.png")
 
-                vnc_panel.get_by_role("button", name="Kopírovať").click()
+                vnc_panel.locator("summary").click()
+                vnc_panel.get_by_role("button", name="Kopírovať", exact=True).click()
                 expect(vnc_panel.get_by_role("button", name="Skopírované")).to_be_visible()
 
                 # 2) Hotovo / Skontrolovať -> strictly sequential POST login-stop THEN POST check
@@ -2375,7 +2378,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 rl_chk = res_bar.locator("#p-pl-auto-relogin")
                 expect(ka_chk).to_be_checked()
                 expect(rl_chk).not_to_be_checked()
-                expect(res_bar.locator('[data-keepalive-interval="1200"]')).to_have_text("každých 20 min")
+                expect(res_bar.locator('[data-keepalive-interval="600"]')).to_have_text("približne každých 10 min")
 
                 # FortunaSK shows Keep-alive OK · pred 4 min; NikeSK shows idle keep-alive subline
                 fn_card = pilot_sec.locator('[data-pilot-session="FortunaSK"]')
@@ -2468,7 +2471,7 @@ class Preview18796PilotE2ETest(unittest.TestCase):
                 expect(nk_vnc.locator('[data-session-vnc-required-badge="true"].pill.bad')).to_have_text("Vyžaduje VNC")
                 alert_box = nk_vnc.locator('[data-manual-vnc-alert="true"]')
                 expect(alert_box).to_be_visible()
-                expect(alert_box).to_contain_text("Vyžaduje VNC (2FA / zlyhal auto-relogin)")
+                expect(alert_box).to_contain_text("Skontroluj účet cez VNC")
                 expect(alert_box).to_contain_text("2FA / SMS")
                 expect(alert_box).to_contain_text("cooldown ešte 18 min")
                 expect(sec_vnc.locator("#p-pl-live-switch")).to_be_disabled()

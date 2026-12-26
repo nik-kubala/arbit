@@ -22,6 +22,7 @@ export const PILOT_ENDPOINTS = Object.freeze({
   config: "/api/pilot/config",
   emergencyStop: "/api/pilot/emergency-stop",
   sessionsKeepalive: "/api/pilot/sessions/keepalive",
+  recoverSession: "/api/pilot/sessions/recover-action",
   sessionLoginStart: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/login-start`,
   sessionLoginStop: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/login-stop`,
   sessionCheck: (bookmaker) => `/api/pilot/session/${encodeURIComponent(bookmaker)}/check`,
@@ -51,8 +52,8 @@ const BLOCKER_LABELS_SK = Object.freeze({
   session_NikeSK_not_logged_in: "Účet NikeSK nie je prihlásený.",
   session_FortunaSK_stale: "Kontrola relácie FortunaSK je zastaraná — klikni na „Skontrolovať“.",
   session_NikeSK_stale: "Kontrola relácie NikeSK je zastaraná — klikni na „Skontrolovať“.",
-  session_FortunaSK_manual_vnc_required: "Účet FortunaSK vyžaduje ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).",
-  session_NikeSK_manual_vnc_required: "Účet NikeSK vyžaduje ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).",
+  session_FortunaSK_manual_vnc_required: "Účet FortunaSK vyžaduje ručnú kontrolu cez VNC.",
+  session_NikeSK_manual_vnc_required: "Účet NikeSK vyžaduje ručnú kontrolu cez VNC.",
   manual_vnc_required: "Relácia vyžaduje ručné prihlásenie cez VNC.",
   execution_in_progress: "Prebieha pokus alebo kontrola relácie. Počkaj na dokončenie.",
   vnc_login_active: "Prebieha VNC prihlásenie — najprv ho dokonči tlačidlom „Hotovo / Skontrolovať“.",
@@ -71,6 +72,7 @@ const KEEPALIVE_STATUS_LABELS_SK = Object.freeze({
   logged_out: "Zistené odhlásenie",
   relogin_ok: "Auto-relogin OK",
   relogin_failed: "Auto-relogin zlyhal",
+  needs_attention: "Reláciu treba skontrolovať",
   error: "Chyba keep-alive",
 });
 
@@ -81,10 +83,22 @@ const AUTO_RELOGIN_REASON_LABELS_SK = Object.freeze({
   autofill_empty: "Chrome autofill nevyplnil prihlasovacie údaje",
   challenge_2fa: "Vyžaduje 2FA / SMS overenie",
   captcha: "Zachytila sa CAPTCHA",
+  challenge_2fa_captcha: "Prihlásenie vyžaduje dodatočné overenie",
+  geo_block: "Stránka nie je v tejto oblasti dostupná",
+  maintenance: "Na stránke prebieha údržba",
+  transport_error: "Spojenie sa prerušilo",
+  main_document_load_failed: "Stránku sa nepodarilo načítať",
+  http_403_forbidden: "Stránka odmietla prístup",
+  http_429_rate_limit: "Stránka dočasne obmedzila počet požiadaviek",
   waf_blocked: "Blokované ochranou (WAF)",
+  logout_rg: "Stávkovka ukončila reláciu cez logout-rg. Automatické prihlásenie je pozastavené.",
+  cloudflare_waf: "Kontrolu zastavila ochrana Cloudflare. Odhlásenie sa nepotvrdilo.",
   login_failed: "Prihlásenie cez autofill zlyhalo",
   login_form_not_found: "Prihlasovací formulár sa nenašiel",
   cooldown_active: "Čaká na uplynutie cooldownu",
+  manual_vnc_required: "Účet čaká na ručnú kontrolu",
+  http_redirect_302: "Stávkovka presmerovala kontrolu na inú stránku. Odhlásenie sa nepotvrdilo.",
+  access_denied_waf: "Prístup zastavila ochrana stránky. Odhlásenie sa nepotvrdilo.",
 });
 
 const ACTION_LABELS_SK = Object.freeze({
@@ -259,14 +273,19 @@ export function resolveVncInfo(payload) {
       ? `vnc://127.0.0.1:${port}`
       : DEFAULT_VNC_URL;
   }
-  const sshTunnelCmd = typeof vncObj?.ssh_tunnel_cmd === "string" && vncObj.ssh_tunnel_cmd.trim()
-    ? vncObj.ssh_tunnel_cmd.trim()
-    : null;
+  // Construct clipboard commands from validated fields only. Never append shell code to a broker string.
+  const port = Number(VNC_LOOPBACK_RE.exec(url)?.[2]);
+  const ssh = /^ssh (?:-N )?-L (?:127\.0\.0\.1:)?(59[0-9]{2}):127\.0\.0\.1:\1 (proxmox2)$/
+    .exec(typeof vncObj?.ssh_tunnel_cmd === "string" ? vncObj.ssh_tunnel_cmd : "");
+  const target = ssh && Number(ssh[1]) === port && ![5901, 5902, 5903].includes(port) ? ssh[2] : null;
+  const forward = `127.0.0.1:${port}:127.0.0.1:${port}`;
+  const sshTunnelCmd = target ? `ssh -N -L ${forward} ${target}` : null;
   const idleRaw = Number(vncObj?.idle_timeout_sec);
   const idleTimeoutSec = Number.isFinite(idleRaw) && idleRaw > 0 ? Math.round(idleRaw) : null;
   return {
     url,
     sshTunnelCmd,
+    macShortcut: Boolean(target && url === DEFAULT_VNC_URL),
     idleTimeoutSec,
     startedAt: vncObj?.started_at ?? null,
     message: typeof payload?.message === "string" && payload.message.trim() ? payload.message.trim() : null,
@@ -353,8 +372,9 @@ export function formatAutoReloginReasonSk(reason) {
   if (typeof reason !== "string") return null;
   const trimmed = reason.trim();
   if (!trimmed) return null;
-  const key = trimmed.toLowerCase().replace(/^relogin_not_submitted:/, "");
-  return AUTO_RELOGIN_REASON_LABELS_SK[key] || trimmed;
+  const key = trimmed.toLowerCase().replace(/^(?:relogin_not_submitted:|access_gate_blocked:)+/, "");
+  return Object.hasOwn(AUTO_RELOGIN_REASON_LABELS_SK, key)
+    ? AUTO_RELOGIN_REASON_LABELS_SK[key] : "Relácia vyžaduje kontrolu";
 }
 
 export function formatPilotTimestamp(ts, { seconds = false } = {}) {
@@ -871,27 +891,26 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBook
   const vncActiveFlag = Boolean(src.login_active || src.vnc_login_active || src.vnc?.active);
   const contradictoryLoggedOut = src.logged_in === false && (rawStatus === "logged_in" || rawStatus === "active");
 
-  const hasSessionData = raw != null && typeof raw === "object" && Object.keys(raw).length > 0;
-  const hasExplicitState = rawStatus !== "" || typeof src.logged_in === "boolean";
-  let state = hasSessionData && hasExplicitState ? "logged_out" : "inconclusive";
-  if (rawStatus === "inconclusive" || rawStatus === "unknown" || rawStatus === "unverified") {
-    state = "inconclusive";
-  } else if (rawStatus === "login_in_progress" || (vncActiveFlag && !(rawStatus === "logged_in" && src.logged_in !== false))) {
+  const accessStopped = src.access_stopped === true;
+  const autoLoginHold = src.auto_login_hold === true;
+  const sessionStale = src.session_stale === true;
+  let state = rawStatus === "logged_out" && src.logged_in !== true ? "logged_out" : "inconclusive";
+  if (rawStatus === "login_in_progress" || vncActiveFlag) {
     state = "login_in_progress";
   } else if (
-    rawStatus === "needs_attention"
+    accessStopped
+    || rawStatus === "needs_attention"
     || rawStatus === "attention"
     || rawStatus === "check_required"
     || src.needs_attention === true
     || src.gate_blocked === true
   ) {
     state = "needs_attention";
-  } else if (src.logged_in !== false && (rawStatus === "logged_in" || rawStatus === "active" || (rawStatus === "" && src.logged_in === true))) {
+  } else if (!sessionStale && !autoLoginHold && src.logged_in === true && ["", "logged_in", "active"].includes(rawStatus)) {
     state = "logged_in";
   }
 
   const loggedIn = state === "logged_in" && src.logged_in !== false;
-  const sessionStale = src.session_stale === true;
   const fallbackLabel = state === "logged_in"
     ? "Prihlásený"
     : state === "needs_attention"
@@ -901,7 +920,8 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBook
         : state === "inconclusive"
           ? "Neoverené"
           : "Odhlásený";
-  const labelSk = !contradictoryLoggedOut && typeof src.status_label_sk === "string" && src.status_label_sk.trim()
+  const labelSk = accessStopped ? "Prístup pozastavený"
+    : state === rawStatus && !contradictoryLoggedOut && typeof src.status_label_sk === "string" && src.status_label_sk.trim()
     ? src.status_label_sk.trim()
     : fallbackLabel;
   const dotTone = state === "logged_in"
@@ -948,14 +968,16 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBook
       autoReloginCooldownRemainingSec = Math.max(0, Math.ceil((untilMs - nowMs) / 1000));
     }
   }
-  const manualVncRequired = src.manual_vnc_required === true
-    || (!loggedIn && autoReloginStatus === "manual_vnc_required");
+  const manualVncRequired = !accessStopped && !loggedIn && (src.manual_vnc_required === true
+    || autoReloginStatus === "manual_vnc_required");
 
   return {
     bookmaker: bk,
     state,
     loggedIn,
     sessionStale,
+    accessStopped,
+    autoLoginHold,
     labelSk,
     dotTone,
     pillTone,
@@ -963,6 +985,7 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBook
     lastCheckedText: formatPilotTimestamp(src.last_checked_at ?? src.checked_at ?? null, { seconds: true }),
     balanceText: loggedIn ? formatSessionBalance(src) : "–",
     reason,
+    reasonLabelSk: formatAutoReloginReasonSk(reason),
     gateBlocked: Boolean(src.gate_blocked),
     gateKind: typeof src.gate_kind === "string" && src.gate_kind.trim() ? src.gate_kind.trim() : null,
     vncLoginActive: vncActiveFlag,
@@ -988,6 +1011,18 @@ export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
   const sess = sessionObj && typeof sessionObj === "object" ? sessionObj : {};
   const isPilotBook = PILOT_BOOKS.includes(sess.bookmaker);
   const hasAutoRelogin = (pilotStatus?.autoReloginBooks || AUTO_RELOGIN_BOOKS).includes(sess.bookmaker);
+  if (sess.accessStopped) {
+    return { kind: "access_stop", tone: "warn", urgent: false, icon: "lock",
+      headline: "Kontroly účtu aj prihlásenie sú pozastavené.", detail: null };
+  }
+  if (sess.autoLoginHold && !sess.manualVncRequired && sess.state !== "login_in_progress") {
+    return { kind: "login_hold", tone: "warn", urgent: false, icon: "lock",
+      headline: "Automatické prihlásenie je pozastavené.", detail: null };
+  }
+  if (sess.sessionStale && !sess.manualVncRequired) {
+    return { kind: "stale", tone: "warn", urgent: false, icon: "clock",
+      headline: "Platnosť poslednej kontroly vypršala.", detail: null };
+  }
   if (!isPilotBook && sess.state === "inconclusive") {
     return {
       kind: "inconclusive",
@@ -1028,7 +1063,7 @@ export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
       detail: null,
     };
   }
-  const intervalSec = Number(pilotStatus?.keepaliveIntervalSec);
+  const intervalSec = Number(pilotStatus?.effectiveKeepaliveIntervalSec ?? pilotStatus?.keepaliveIntervalSec);
   const intervalMin = Number.isFinite(intervalSec) && intervalSec > 0
     ? Math.max(1, Math.round(intervalSec / 60))
     : Math.round(DEFAULT_KEEPALIVE_INTERVAL_SEC / 60);
@@ -1036,15 +1071,15 @@ export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
 
   if (sess.manualVncRequired) {
     const detailParts = [
-      sess.autoReloginReasonLabelSk || formatAutoReloginReasonSk(sess.autoReloginReason),
-      sess.cooldownText,
+      sess.autoReloginReasonLabelSk || formatAutoReloginReasonSk(sess.autoReloginReason || sess.reason),
+      sess.keepaliveStatus === "needs_attention" || sess.autoLoginHold ? null : sess.cooldownText,
     ].filter(Boolean);
     return {
       kind: "manual_vnc_required",
       tone: "bad",
       urgent: true,
       icon: "warn",
-      headline: "Vyžaduje VNC (2FA / zlyhal auto-relogin)",
+      headline: "Skontroluj účet cez VNC",
       detail: detailParts.length ? detailParts.join(" · ") : "Prihlás sa ručne cez VNC tlačidlom Prihlásiť.",
     };
   }
@@ -1101,6 +1136,7 @@ export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
 
   if (
     sess.keepaliveStatus === "error"
+    || sess.keepaliveStatus === "needs_attention"
     || sess.keepaliveStatus === "relogin_failed"
     || sess.keepaliveStatus === "logged_out"
   ) {
@@ -1146,7 +1182,7 @@ export function deriveSessionResilienceDisplay(sessionObj, pilotStatus = null) {
       tone: "muted",
       urgent: false,
       icon: "clock",
-      headline: keepaliveEnabled ? `Keep-alive aktívny · každých ${intervalMin} min` : "Keep-alive vypnutý",
+      headline: keepaliveEnabled ? `Kontrola približne každých ${intervalMin} min` : "Keep-alive vypnutý",
       detail: null,
     };
   }
@@ -1184,7 +1220,7 @@ export function buildKeepaliveFeedback(payload, targetBookmaker = null) {
   if (vncBooks.length) {
     return {
       tone: "bad",
-      text: `Vyžaduje ručné VNC prihlásenie (${vncBooks.join(", ")}) — 2FA / CAPTCHA alebo zlyhal auto-relogin.`,
+      text: `Skontroluj účet cez VNC (${vncBooks.join(", ")}).`,
     };
   }
   const reloggedBooks = entries
@@ -1206,7 +1242,7 @@ export function buildKeepaliveFeedback(payload, targetBookmaker = null) {
     };
   }
   const warnBooks = entries
-    .filter((r) => r.outcome === "logged_out" || r.outcome === "relogin_failed" || r.outcome === "error")
+    .filter((r) => ["logged_out", "relogin_failed", "needs_attention", "error"].includes(r.outcome))
     .map((r) => r.slug);
   if (warnBooks.length) {
     return {
@@ -1312,6 +1348,9 @@ export function normalizePilotStatus(raw) {
     ? Math.round(keepaliveIntervalRaw)
     : DEFAULT_KEEPALIVE_INTERVAL_SEC;
   const keepaliveStaggerRaw = Number(data.keepalive_stagger_sec);
+  const effectiveRaw = Number(data.effective_keepalive_interval_sec);
+  const effectiveKeepaliveIntervalSec = effectiveRaw > 0 && effectiveRaw <= keepaliveIntervalSec
+    ? Math.max(1, Math.round(effectiveRaw)) : keepaliveIntervalSec;
   const keepaliveStaggerSec = Number.isFinite(keepaliveStaggerRaw) && keepaliveStaggerRaw >= 0
     ? Math.round(keepaliveStaggerRaw)
     : DEFAULT_KEEPALIVE_STAGGER_SEC;
@@ -1392,6 +1431,8 @@ export function normalizePilotStatus(raw) {
   return {
     mode,
     liveEnabled: mode.isLive,
+    sessionActionActive: data.session_action_active === true,
+    sessionActionStartedAt: Number.isFinite(data.session_action_started_at) ? data.session_action_started_at : null,
     dryRun: mode.isDryRun,
     todayCount,
     todayDryRunCount,
@@ -1404,6 +1445,7 @@ export function normalizePilotStatus(raw) {
     autoKeepaliveEnabled,
     autoReloginEnabled,
     keepaliveIntervalSec,
+    effectiveKeepaliveIntervalSec,
     keepaliveStaggerSec,
     reloginCooldownSec,
     activeHoursEnabled,
@@ -1451,7 +1493,8 @@ export function evaluateLiveToggleGate(statusModel) {
 
   if (blockers.length > 0 || statusModel.canEnableLive === false) {
     const manualVncBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_manual_vnc_required`));
-    const missingBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_not_logged_in`));
+    const missingBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_not_logged_in`)
+      && !blockers.includes(`session_${bk}_stale`));
     const staleBooks = enabled.filter((bk) => blockers.includes(`session_${bk}_stale`));
     const names = books => books.map(b => bookLabel(statusModel, b)).join(", ");
     let reasonSk = "";
@@ -1464,7 +1507,7 @@ export function evaluateLiveToggleGate(statusModel) {
     } else if (statusModel.incompletePolicy) {
       reasonSk = "Chýbajú úplné limity SK stávkoviek. Obnov stav.";
     } else if (manualVncBooks.length) {
-      reasonSk = `${names(manualVncBooks)}: vyžaduje sa ručné prihlásenie cez VNC (2FA / zlyhal auto-relogin).`;
+      reasonSk = `${names(manualVncBooks)}: vyžaduje sa ručná kontrola cez VNC.`;
     } else if (missingBooks.length) {
       reasonSk = `Najprv prihlás ${missingBooks.length === 1 ? "účet" : "účty"} ${names(missingBooks)}.`;
     } else if (staleBooks.length) {
@@ -1726,6 +1769,7 @@ export function createPilotController({
   const isSessionActionDisabled = (bk, action) => {
     if (statusError || busyAction) return true;
     if (ownVncActive(bk)) return action !== "login-stop";
+    if (status?.sessions?.[bk]?.accessStopped || status?.sessionActionActive) return true;
     if (Object.keys(vncActive).some((k) => k !== bk) || (status?.vncActiveBookmaker && status.vncActiveBookmaker !== bk)) return true;
     return action === "login-stop";
   };
@@ -2159,11 +2203,15 @@ export function createPilotController({
   }
 
   // Odpoveď bez vlastného verdiktu (session/status) nesmie vyzerať ako úspešná kontrola.
-  function checkVerdict(bk, data) {
+  function checkVerdict(bk, data, refreshedStatus) {
     const raw = data?.session ?? extractStatusEnvelope(data)?.sessions?.[bk];
     const mismatch = (data?.bookmaker != null && data.bookmaker !== bk)
       || (raw?.bookmaker != null && raw.bookmaker !== bk);
-    const verdict = normalizeSessionEntry(bk, mismatch ? null : raw, null, status?.sessionBooks);
+    let verdict = normalizeSessionEntry(bk, mismatch ? null : raw, null, status?.sessionBooks);
+    // Po krátkej odpovedi musí prihlásenie potvrdiť aj aktuálny stav vrátane veku kontroly a blokácií.
+    if (verdict.loggedIn && refreshedStatus !== undefined) {
+      verdict = refreshedStatus?.sessions?.[bk] ?? normalizeSessionEntry(bk, null, null, status?.sessionBooks);
+    }
     if (status?.sessions) status.sessions[bk] = verdict;
     return verdict;
   }
@@ -2191,7 +2239,7 @@ export function createPilotController({
       vncActive[bk] = vncInfo;
       feedback = {
         tone: "info",
-        text: `VNC tunel pre ${bk} je aktívny (${vncInfo.url}). Prihlás sa v okne prehliadača a potom klikni na „Hotovo / Skontrolovať“.`,
+        text: `VNC pre ${bk} je pripravené na serveri. Pripoj sa podľa pokynov na karte účtu.`,
       };
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
@@ -2204,10 +2252,19 @@ export function createPilotController({
     }
   }
 
+  function unverifiedVncStop(bk, reply, wasStopped) {
+    return checkVerdict(bk, { session: {
+      status: "needs_attention", auto_login_hold: true,
+      access_stopped: Boolean(wasStopped || reply.session?.access_stopped || status?.sessions?.[bk]?.accessStopped),
+    } });
+  }
+
   async function finishLoginAndCheck(bookmaker) {
     const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
-    if (busyAction) return;
+    if (isSessionActionDisabled(bk, "login-stop")) return;
+    const wasStopped = status?.sessions?.[bk]?.accessStopped;
+    const restricted = wasStopped || status?.sessionActionActive;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -2216,24 +2273,31 @@ export function createPilotController({
     feedback = null;
     notify();
     try {
-      // Podľa v1 kontraktu: 2 sekvenčné POSTy — najprv login-stop, potom check.
       const stopRes = await pilotRequest("POST", PILOT_ENDPOINTS.sessionLoginStop(bk), { body: {} });
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       delete vncActive[bk];
       applyStatusPayload(stopRes);
 
-      const checkRes = await pilotRequest("POST", PILOT_ENDPOINTS.sessionCheck(bk), { body: {} });
+      // Only a legacy response without the field can require a second request.
+      const legacyCheck = !("check_completed" in stopRes) && !restricted
+        && !stopRes.session?.access_stopped && !status?.sessions?.[bk]?.accessStopped && !status?.sessionActionActive;
+      const checkRes = legacyCheck
+        ? await pilotRequest("POST", PILOT_ENDPOINTS.sessionCheck(bk), { body: {} }) : stopRes;
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
+      let refreshedStatus;
       if (!applyStatusPayload(checkRes)) {
-        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
+        const current = await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
+        if (checkRes === stopRes) refreshedStatus = current;
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      const sess = checkVerdict(bk, checkRes);
+      const sess = wasStopped || (!legacyCheck && stopRes.check_completed !== true)
+        ? unverifiedVncStop(bk, stopRes, wasStopped)
+        : checkVerdict(bk, checkRes, refreshedStatus);
       feedback = statusError || sess.state === "inconclusive"
         ? { tone: "warn", text: `Reláciu ${bk} sa po ukončení VNC nepodarilo overiť — neoverené ≠ prihlásené.` }
         : sess.loggedIn
         ? { tone: "ok", text: `VNC zastavené · ${bk}: ${sess.labelSk}.` }
-        : { tone: "warn", text: `VNC zastavené · ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.` };
+        : { tone: "warn", text: `VNC zastavené · ${bk}: ${sess.labelSk}${sess.reasonLabelSk ? ` (${sess.reasonLabelSk})` : ""}.` };
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Dokončenie prihlásenia ${bk} zlyhalo: ${err?.message || "chyba"}` };
@@ -2248,7 +2312,8 @@ export function createPilotController({
   async function cancelVnc(bookmaker) {
     const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
-    if (busyAction) return;
+    if (isSessionActionDisabled(bk, "login-stop")) return;
+    const wasStopped = status?.sessions?.[bk]?.accessStopped;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -2263,6 +2328,9 @@ export function createPilotController({
         await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
+      if (!vncActive[bk] && (wasStopped || stopRes.check_completed === false || stopRes.session?.access_stopped)) {
+        unverifiedVncStop(bk, stopRes, wasStopped);
+      }
       feedback = statusError || vncActive[bk]
         ? { tone: "warn", text: `Ukončenie VNC pre ${bk} nie je potvrdené. Obnov stav.` }
         : { tone: "info", text: `VNC prihlásenie pre ${bk} bolo zastavené.` };
@@ -2304,7 +2372,7 @@ export function createPilotController({
         ? { tone: "warn", text: `Reláciu ${bk} sa nepodarilo overiť — neoverené ≠ prihlásené.` }
         : {
         tone: sess.loggedIn ? "ok" : "warn",
-        text: `Kontrola ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.`,
+        text: `Kontrola ${bk}: ${sess.labelSk}${sess.reasonLabelSk ? ` (${sess.reasonLabelSk})` : ""}.`,
       };
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
@@ -2339,6 +2407,50 @@ export function createPilotController({
       confirmCls: "danger",
     };
     syncOverlays({ detail: false, confirm: true, lightbox: false });
+  }
+
+  function requestSessionRecovery(startedAt) {
+    if (!isUnlocked() || busyAction || statusError || !status?.sessionActionActive) return;
+    confirmModal = {
+      kind: "recover-session", startedAt, title: "Uvoľniť prerušenú akciu?",
+      summary: "Potvrď, že ručná akcia už nebeží. Spustená: " + formatPilotTimestamp(startedAt, { seconds: true }),
+      note: "Pilot zostane vypnutý. STOP aj blokovanie prihlásenia ostanú v platnosti.",
+      confirmLabel: "Uvoľniť akciu", confirmCls: "danger",
+    };
+    syncOverlays({ detail: false, confirm: true, lightbox: false });
+  }
+
+  async function recoverSession(startedAt) {
+    confirmModal = null;
+    syncOverlays({ detail: false, confirm: true, lightbox: false });
+    if (!isUnlocked() || busyAction || statusError || !status?.sessionActionActive ||
+        status.sessionActionStartedAt !== startedAt) return;
+    const localGen = gen;
+    const epoch = ++statusEpoch;
+    abortPendingStatusRefresh();
+    busyAction = "recover-session";
+    notify();
+    try {
+      const res = await pilotRequest("POST", PILOT_ENDPOINTS.recoverSession, {
+        body: { expected_started_at: startedAt, operator_confirmed: true },
+      });
+      if (localGen !== gen || epoch !== statusEpoch || !isUnlocked()) return;
+      const refreshed = res.ok === true && (applyStatusPayload(res)
+        || await refreshStatus({ silent: true, expectedEpoch: epoch }));
+      if (localGen !== gen || epoch !== statusEpoch || !isUnlocked()) return;
+      feedback = refreshed && !status.sessionActionActive
+        ? { tone: "ok", text: "Akcia je uvoľnená. Skontroluj stav relácie." }
+        : { tone: "warn", text: "Uvoľnenie sa nepotvrdilo. Obnov stav." };
+    } catch {
+      if (localGen === gen && epoch === statusEpoch && isUnlocked()) {
+        feedback = { tone: "warn", text: "Akciu sa nepodarilo uvoľniť. Skontroluj, či ešte beží." };
+      }
+    } finally {
+      if (localGen === gen && busyAction === "recover-session") {
+        busyAction = null;
+        notify();
+      }
+    }
   }
 
   async function executeLogout(bookmaker) {
@@ -2763,6 +2875,8 @@ export function createPilotController({
         updatePilotConfig({ live_enabled: true }, "Živý mikro-pilot je AKTÍVNY.", "live-toggle");
       } else if (cfg.kind === "logout" && cfg.bookmaker) {
         executeLogout(cfg.bookmaker);
+      } else if (cfg.kind === "recover-session") {
+        recoverSession(cfg.startedAt);
       }
     };
     const onCancel = () => {
@@ -2771,7 +2885,7 @@ export function createPilotController({
     };
     return h("div", {
       class: "p-pl-modal-back",
-      "data-pilot-modal": cfg.kind === "live-on" ? "confirm-live" : "confirm-logout",
+      "data-pilot-modal": cfg.kind === "recover-session" ? cfg.kind : cfg.kind === "live-on" ? "confirm-live" : "confirm-logout",
       onmousedown: (e) => { if (e.target === e.currentTarget) onCancel(); },
     },
       h("div", {
@@ -3359,8 +3473,8 @@ export function createPilotController({
             ? "Kontrola relácie je staršia — pri pokuse sa automaticky obnoví, alebo klikni na „Skontrolovať“."
             : "Kontrola relácie je zastaraná — over ju tlačidlom „Skontrolovať“.")
         : null,
-      sess.reason && !hideDuplicateReason
-        ? h("div", { class: "p-pl-session-reason" }, sess.reason)
+      sess.reason && !hideDuplicateReason && !sess.accessStopped
+        ? h("div", { class: "p-pl-session-reason" }, sess.reasonLabelSk)
         : null,
       // VNC login-stop (Hotovo / Skontrolovať, Zrušiť VNC) je len v paneli aktívneho VNC,
       // aby sa rovnaké názvy tlačidiel neopakovali naprieč kartami.
@@ -3387,32 +3501,36 @@ export function createPilotController({
         ? h("div", { class: "p-pl-vnc-panel", "data-pilot-vnc": bk },
           h("div", { class: "p-pl-vnc-head" },
             h("span", { class: "p-pl-vnc-title" }, `VNC prihlásenie aktívne (${bk})`),
-            h("span", { class: "pill ok" }, activeVnc.idleTimeoutSec ? `Tunel · limit ${activeVnc.idleTimeoutSec} s` : "Tunel beží")),
+            h("span", { class: "pill ok" }, activeVnc.idleTimeoutSec ? `VNC · limit ${activeVnc.idleTimeoutSec} s` : "VNC pripravené")),
           h("ol", { class: "p-pl-vnc-steps" },
-            h("li", "Otvor lokálne VNC pripojenie (alebo skopíruj adresu nižšie)."),
-            h("li", "Prihlás sa priamo v okne prehliadača stávkovky — v tomto rozhraní sa žiadne heslo nezadáva ani neukladá."),
-            h("li", "Po prihlásení klikni na „Hotovo / Skontrolovať“ (VNC sa bezpečne vypne a overí sa relácia).")),
+            h("li", activeVnc.macShortcut
+              ? "Na Macu otvor BetTracker-VNC.command z Docku. Spustí tunel a Zdieľanie obrazovky."
+              : "Pripoj sa cez SSH tunel a otvor adresu VNC."),
+            h("li", "Skontroluj účet v prehliadači stávkovky. Prihlás sa len vtedy, ak treba."),
+            h("li", "Klikni na „Hotovo / Skontrolovať“. VNC sa vypne a relácia sa overí.")),
           activeVnc.message ? h("div", { class: "p-pl-sub" }, activeVnc.message) : null,
-          h("div", { class: "p-pl-vnc-link-row" },
-            h("a", {
-              class: "p-pl-vnc-link",
-              href: activeVnc.url,
-              "data-pilot-vnc-link": bk,
-            }, activeVnc.url),
-            btn(copiedFlag[`url:${bk}`] ? "Skopírované" : "Kopírovať", {
-              cls: "sm",
-              icon: copiedFlag[`url:${bk}`] ? "check" : "copy",
-              onClick: triggerCopyFeedback(`url:${bk}`, activeVnc.url),
-            })),
-          activeVnc.sshTunnelCmd
-            ? h("div", { class: "p-pl-vnc-link-row p-pl-ssh-row" },
-              h("code", { class: "p-pl-ssh-cmd" }, activeVnc.sshTunnelCmd),
-              btn(copiedFlag[`ssh:${bk}`] ? "Skopírované" : "SSH príkaz", {
-                cls: "sm ghost",
-                icon: copiedFlag[`ssh:${bk}`] ? "check" : "copy",
-                onClick: triggerCopyFeedback(`ssh:${bk}`, activeVnc.sshTunnelCmd),
-              }))
-            : null,
+          h("details", { class: "p-pl-vnc-manual", open: activeVnc.macShortcut ? null : "" },
+            h("summary", "Ručné pripojenie cez SSH a VNC"),
+            activeVnc.sshTunnelCmd
+              ? h("div", { class: "p-pl-vnc-link-row p-pl-ssh-row" },
+                h("code", { class: "p-pl-ssh-cmd" }, activeVnc.sshTunnelCmd),
+                btn(copiedFlag[`ssh:${bk}`] ? "Skopírované" : "SSH príkaz", {
+                  cls: "sm ghost",
+                  icon: copiedFlag[`ssh:${bk}`] ? "check" : "copy",
+                  onClick: triggerCopyFeedback(`ssh:${bk}`, activeVnc.sshTunnelCmd),
+                }))
+              : null,
+            h("div", { class: "p-pl-vnc-link-row" },
+              h("a", {
+                class: "p-pl-vnc-link",
+                href: activeVnc.url,
+                "data-pilot-vnc-link": bk,
+              }, activeVnc.url),
+              btn(copiedFlag[`url:${bk}`] ? "Skopírované" : "Kopírovať", {
+                cls: "sm",
+                icon: copiedFlag[`url:${bk}`] ? "check" : "copy",
+                onClick: triggerCopyFeedback(`url:${bk}`, activeVnc.url),
+              }))),
           h("div", { class: "p-pl-vnc-actions", "data-session-vnc-actions": bk },
             btn(isBusy ? "Overujem…" : "Hotovo / Skontrolovať", {
               cls: "sm primary",
@@ -3852,7 +3970,7 @@ export function createPilotController({
           }, unverifiedTooltipText))),
       activeHoursRow);
 
-    const keepaliveIntervalMin = Math.max(1, Math.round(st.keepaliveIntervalSec / 60));
+    const keepaliveIntervalMin = Math.max(1, Math.round(st.effectiveKeepaliveIntervalSec / 60));
     const reloginCooldownMin = Math.max(1, Math.round(st.reloginCooldownSec / 60));
     const autoReloginTipId = "p-pl-auto-relogin-tip";
     const autoReloginTooltipText = `Pri zistení odhlásenia skúsi najviac 1 pokus o prihlásenie cez natívny Chrome autofill v izolovanom profile. Žiadne heslá sa nečítajú ani neukladajú. Pri 2FA, CAPTCHA alebo zlyhaní sa okamžite zastaví, zapne ${reloginCooldownMin} min cooldown a odošle upozornenie na ručné prihlásenie cez VNC.`;
@@ -3886,12 +4004,12 @@ export function createPilotController({
           h("div", { class: "p-pl-resilience-item" },
             h("label", {
               class: "p-pl-check-label",
-              title: `Udržiava prihlásené relácie nažive (každých ${keepaliveIntervalMin} min, sériovo bez prekryvu). LIVE len pre povolené SK účty.`,
+              title: `Nastavený interval je ${Math.round(st.keepaliveIntervalSec / 60)} min. Kontrola môže začať skôr, aby overenie neexpirovalo. Pri zaťažení servera sa môže odložiť.`,
             },
               keepaliveCheckbox,
               h("span", "Automatické udržiavanie relácií")),
-            h("span", { class: "p-pl-interval-tag", "data-keepalive-interval": String(st.keepaliveIntervalSec) },
-              `každých ${keepaliveIntervalMin} min`)),
+            h("span", { class: "p-pl-interval-tag", "data-keepalive-interval": String(st.effectiveKeepaliveIntervalSec) },
+              `približne každých ${keepaliveIntervalMin} min`)),
           h("div", { class: "p-pl-resilience-item" },
             h("label", { class: "p-pl-check-label", title: autoReloginTooltipText },
               autoReloginCheckbox,
@@ -4007,7 +4125,13 @@ export function createPilotController({
       h("div", {hidden:activePanel !== "accounts"}, renderSync()),
       h("div", {hidden:activePanel !== "policy"}, renderLimits(st)),
       h("div", {hidden:activePanel !== "routes"}, renderRoutes(st)),
-      h("div", {hidden:activePanel !== "sessions"}, resilienceBar, sessionsGrid),
+      h("div", {hidden:activePanel !== "sessions"}, resilienceBar,
+        st.sessionActionActive && st.sessionActionStartedAt !== null
+          ? h("div", { class: "banner warn" }, "Prebieha ručná akcia relácie. ",
+            h("button", {type: "button", class: "btn sm", "data-recover-session": "true",
+              disabled: Boolean(busyAction || statusError), onclick: () => requestSessionRecovery(st.sessionActionStartedAt)},
+              "Uvoľniť po prerušení…"))
+          : null, sessionsGrid),
       auditsBlock);
   }
 

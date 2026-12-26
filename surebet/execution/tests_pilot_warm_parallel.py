@@ -164,7 +164,7 @@ class _FakeWarmAdapter:
             logged_in=True,
             checked_at=float(self._clock()),
             balance_minor=self.balance_minor,
-            detail="warm_session_ok",
+            detail="ok",
         )
 
     def clear_betslip(self, *, audit=None, leg=None) -> bool:
@@ -584,7 +584,7 @@ def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
                 "healthy": True,
                 "checked_at": now_ts,
                 "balance_minor": 10_000,
-                "detail": "test_logged_in",
+                "detail": "ok",
             },
             now_ts=now_ts,
         )
@@ -1344,7 +1344,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             ledger, bridge = _test_ledger(root, lambda: now_ts)
             self.addCleanup(ledger.close)
 
-            with _ExecBrokerThread(sock_path, handler):
+            from unittest.mock import patch
+            with patch("time.time", return_value=now_ts), _ExecBrokerThread(sock_path, handler):
                 ec = UnixSocketExecClient(sock_path)
                 ec.warm_sync(True, reason="mode_live", blocking=True)
                 engine = PilotEngine(
@@ -1430,7 +1431,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             ledger, bridge = _test_ledger(root, lambda: now_ts)
             self.addCleanup(ledger.close)
 
-            with _ExecBrokerThread(sock_path, handler):
+            from unittest.mock import patch
+            with patch("time.time", return_value=now_ts), _ExecBrokerThread(sock_path, handler):
                 ec = UnixSocketExecClient(sock_path)
                 ec.warm_sync(True, reason="mode_live", blocking=True)
                 engine = PilotEngine(

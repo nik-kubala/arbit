@@ -715,6 +715,281 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             finally:
                 pool.close_browser()
 
+    def test_transport_failure_checks_available_gates_without_accepting_login(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from types import SimpleNamespace
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        pool, handler, _, ads, *_ = self._make_env(Path(root))
+        self.addCleanup(handler.cleanup_all, reason="test_done")
+        pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+        for book in ("FortunaSK", "Synottip"):
+            url = self.mod.DEFAULT_SESSION_URLS[book]
+            for broken in (False, True):
+                for title, headers, expected in (
+                    ("Just a moment...", {}, "cloudflare_waf"),
+                    ("", {"cf-mitigated": "challenge-boundary_canary"}, "cloudflare_waf"),
+                    ("", {}, "transport_error"),
+                ):
+                    with self.subTest(book=book, broken=broken, expected=expected, title=bool(title)):
+                        drv = _StubShellDriver(url, title=title)
+                        nav = NavigationResponse(url=url, status=200, headers=headers,
+                                                 error_text="" if broken else "boundary_canary")
+                        drv.goto = MagicMock(return_value=nav)
+                        log = StringIO()
+                        with (patch.object(handler, "_acquire_bookmaker", return_value=(ads[book], drv, "warm", 0)),
+                              patch.object(pool._slots[book], "client", SimpleNamespace(is_broken=broken)),
+                              patch.object(pool, "retire_slot") as retire,
+                              patch.object(handler, "_slot_tab_count", return_value=1), redirect_stderr(log)):
+                            reply = handler.handle({"op": "check_session_health", "bookmaker": book})
+                        self.assertTrue(reply["ok"])
+                        health = reply["health"]
+                        self.assertFalse(health["logged_in"] or health["healthy"])
+                        self.assertNotIn("boundary_canary", str(reply) + log.getvalue())
+                        self.assertEqual(health["attention_reason"], expected)
+                        self.assertEqual(health["transient"], expected == "transport_error")
+                        drv.goto.assert_called_once()
+                        retire.assert_called_once()
+            if book != "Synottip":
+                continue
+            for status, selectors, title, expected in (
+                (200, set(), "Just a moment...", "cloudflare_waf"),
+                (None, {'input[autocomplete="one-time-code"]'}, "", "challenge_2fa"),
+                (503, {'input[autocomplete="one-time-code"]'}, "", "challenge_2fa"),
+                (None, set(), "", "transport_error"),
+            ):
+                with self.subTest(shell=book, status=status, expected=expected):
+                    drv = _StubShellDriver(url, title=title, vis_selectors=selectors)
+                    health = self.mod._check_tier23_shell_session_health(
+                        book, drv, ads[book], {"status": status, "url": url, "error_text": "boundary_canary"})
+                    wire = self.mod._serialize_session_health(health)
+                    self.assertEqual(wire["attention_reason"], expected)
+                    self.assertEqual(wire["transient"], expected == "transport_error")
+                    self.assertFalse(wire["logged_in"])
+
+    def test_expiry_before_response_is_not_a_warm_transport_defer(self):
+        from .pilot_session_keeper import PilotSessionKeeper
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        pool, handler, _, ads, *_ = self._make_env(Path(root))
+        self.addCleanup(handler.cleanup_all, reason="test_done")
+        pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+        book = "TipsportSK"
+        url = self.mod.DEFAULT_SESSION_URLS[book]
+        for status, expired, title, reason, transient in (
+            (None, True, "", "session_expiry_unconfirmed", False),
+            (None, True, "Just a moment...", "cloudflare_waf", False),
+            (None, False, "", "transport_error", True),
+            (503, True, "", "http_503", True),
+        ):
+            with self.subTest(reason=reason):
+                drv = _StubShellDriver(url, title=title)
+                meta = {"url": url, "status": status, "javascript_dialog": {"logged_out_alert": expired}}
+                drv.goto = MagicMock()
+                drv.goto.return_value.to_response_meta.return_value = meta
+                with (patch.object(handler, "_acquire_bookmaker", return_value=(ads[book], drv, "warm", 0)),
+                      patch.object(pool, "retire_slot"), patch.object(handler, "_slot_tab_count", return_value=1)):
+                    reply = handler.handle({"op": "check_session_health", "bookmaker": book})
+                self.assertTrue(reply["ok"], reply.get("error"))
+                health = reply["health"]
+                self.assertEqual((health["status"], health["logged_in"]), ("needs_attention", False))
+                self.assertEqual((health["attention_reason"], health["transient"]), (reason, transient))
+                if reason == "session_expiry_unconfirmed":
+                    self.assertFalse(PilotSessionKeeper._is_deferred(health)[0])
+                    shell = self.mod._check_tier23_shell_session_health(book, drv, ads[book], meta)
+                    wire = self.mod._serialize_session_health(shell)
+                    self.assertEqual(wire["attention_reason"], reason)
+                    self.assertFalse(wire["transient"] or wire["logged_in"])
+
+    def test_r2_session_rpc_and_diagnostics_emit_only_bounded_codes(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from types import SimpleNamespace
+
+        marker, book = "boundary_canary", "FortunaSK"
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, handler, _, ads, *_ = self._make_env(Path(root))
+        self.addCleanup(handler.cleanup_all, reason="test_done")
+        driver = _FakeDriver()
+        self.enterContext(patch.object(handler, "_acquire_bookmaker", return_value=(ads[book], driver, "warm", 0)))
+        request = {"op": "check_session_health", "bookmaker": book}
+        health = SimpleNamespace(bookmaker=book, status="needs_attention", gate="captcha",
+                                 logged_in=False, healthy=False, attention_reason=marker, detail=marker,
+                                 metadata={"gate_reason": marker, "missing": marker, "transient": True})
+        log = StringIO()
+        with redirect_stderr(log), patch.object(ads[book], "check_session_health", return_value=health):
+            wire = handler.handle(request)
+        self.assertEqual(wire["health"]["gate"], "captcha")
+        self.assertFalse(wire["health"]["transient"])
+        self.assertIn("check_session_health", log.getvalue())
+        for stage, result in (("rpc", wire), ("stderr", log.getvalue())):
+            with self.subTest(stage=stage):
+                self.assertNotIn(marker, str(result))
+        for error in (RuntimeError(marker), RuntimeError("mem_guard:" + marker), ValueError(marker), None):
+            with self.subTest(error=type(error).__name__), redirect_stderr(log):
+                nav = SimpleNamespace(to_response_meta=lambda: {"error_text": marker})
+                with patch.object(driver, "goto", side_effect=error, return_value=nav):
+                    result = handler.handle(request)
+                if error is None:
+                    self.assertEqual(result["health"]["attention_reason"], "transport_error")
+                else:
+                    self.assertFalse(result["ok"])
+                self.assertNotIn(marker, str(result))
+                self.assertNotIn(marker, log.getvalue())
+
+    def test_unavailable_or_partial_adapter_evidence_cannot_report_success(self):
+        from types import SimpleNamespace
+
+        empty = self.mod._serialize_session_health(object())
+        self.assertEqual((empty["status"], empty["logged_in"]), ("needs_attention", False))
+        for source in ({"metadata": {"detail": "captcha"}}, {"error": "captcha:boundary_canary"},
+                       {"gate": {"kind": "main_document_load_failed", "reason": "captcha"}}):
+            with self.subTest(field=tuple(source)):
+                health = SimpleNamespace(status="needs_attention", transient=True,
+                                         attention_reason="transport_error", **source)
+                wire = self.mod._serialize_session_health(health)
+                self.assertEqual((wire["attention_reason"], wire["transient"]), ("captcha", False))
+                self.assertNotIn("boundary_canary", str(wire))
+
+    def test_r2_session_serialization_keeps_stop_precedence_and_rejects_false_success(self):
+        from types import SimpleNamespace
+
+        for prefix, expected in (("captcha_selector", "captcha"), ("waf_selector", "cloudflare_waf"),
+                                 ("2fa_selector", "challenge_2fa"), ("2fa_text", "challenge_2fa")):
+            with self.subTest(prefix=prefix):
+                diagnostic = prefix + ":boundary_canary"
+                raw = SimpleNamespace(bookmaker="FortunaSK", status="needs_attention", logged_in=False,
+                                      healthy=False, attention_reason=diagnostic, detail=diagnostic,
+                                      gate="none", metadata={"transient": True})
+                result = self.mod._serialize_session_health(raw)
+                self.assertEqual(result["attention_reason"], expected)
+                self.assertFalse(result["transient"])
+                self.assertNotIn("boundary_canary", str(result))
+        for delta in ({"reason": "session_expired_or_logged_out"}, {"detail": "boundary_canary"},
+                      {"metadata": {"gate_reason": "captcha", "transient": True}},
+                      {"gate": "boundary_canary"}, {"status": "boundary_canary"},
+                      {"anomaly_code": "boundary_canary"}):
+            with self.subTest(fields=tuple(delta)):
+                raw = dict(bookmaker="FortunaSK", status="logged_in", logged_in=True, healthy=True,
+                           detail="ok", gate="none", attention_reason=None)
+                result = self.mod._serialize_session_health(SimpleNamespace(**{**raw, **delta}))
+                self.assertFalse(result["logged_in"] or result["healthy"])
+                self.assertTrue(result["needs_attention"])
+                self.assertNotIn("boundary_canary", str(result))
+                if "metadata" in delta:
+                    self.assertEqual(result["attention_reason"], "captcha")
+                    self.assertFalse(result["transient"])
+
+    def test_waf_on_http_200_reports_only_rule_and_skips_parking_navigation(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, _, ads, drvs, *_ = self._make_env(Path(td))
+            self.addCleanup(handler.cleanup_all, reason="test_done")
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+            for bk, title, headers, rule in (
+                ("TipsportSK", "Just a moment...", {}, "cloudflare_title"),
+                ("Synottip", "", {"cf-mitigated": "challenge-private-value"}, "cf-mitigated"),
+            ):
+                drv = _StubShellDriver(self.mod.DEFAULT_SESSION_URLS[bk], title=title)
+                log = StringIO()
+                with redirect_stderr(log):
+                    health = self.mod._check_tier23_shell_session_health(
+                        bk, drv, ads[bk], {"status": 200, "headers": headers})
+                self.assertEqual(health.attention_reason, "cloudflare_waf")
+                self.assertIn(f"rule={rule} http_status=200", log.getvalue())
+                self.assertNotIn("private-value", log.getvalue())
+                drvs[bk].park_shell_calls.clear()
+                with patch.object(ads[bk], "check_session_health", return_value=health):
+                    res = handler.handle({"op": "check_session_health", "bookmaker": bk})
+                self.assertEqual(res["health"]["gate"], "cloudflare_waf")
+                self.assertFalse(res["health"]["logged_in"])
+                self.assertEqual(drvs[bk].park_shell_calls, [])
+                self.assertEqual(drvs[bk].url, "about:blank")
+
+    def test_waf_log_drops_invalid_http_status(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            _, handler, _, ads, *_ = self._make_env(Path(td))
+            self.addCleanup(handler.cleanup_all, reason="test_done")
+            bk = "TipsportSK"
+            drv = _StubShellDriver(self.mod.DEFAULT_SESSION_URLS[bk], title="Just a moment...")
+            log = StringIO()
+            with redirect_stderr(log):
+                health = self.mod._check_tier23_shell_session_health(bk, drv, ads[bk], {"status": 99})
+            self.assertEqual(health.attention_reason, "cloudflare_waf")
+            self.assertIn("rule=cloudflare_title http_status=none", log.getvalue())
+
+    def test_challenge_on_503_and_login_wall_versus_otp(self) -> None:
+        from surebet.execution.readers.models import AccessGateKind, AccessGateSignals, AccessGateVerdict
+
+        bk, url = "Synottip", self.mod.DEFAULT_SESSION_URLS["Synottip"]
+        ad = object.__new__(SynottipDryRunAdapter)
+        ad._wrapper = lambda: None
+        check = lambda title, status: self.mod._serialize_session_health(
+            self.mod._check_tier23_shell_session_health(bk, _StubShellDriver(url, title=title), ad, {"status": status}))
+        waf = check("Just a moment...", 503)
+        self.assertEqual((waf["gate"], waf["transient"]), ("cloudflare_waf", False))
+        outage = check("Service unavailable", 503)
+        self.assertEqual((outage["attention_reason"], outage["transient"]), ("http_503", True))
+        for reason, status in (("login_wall_dom:x", "logged_out"), ("login_url_path:/login", "logged_out"),
+                               ("otp_required", "needs_attention")):
+            gate = AccessGateVerdict(blocked=True, kind=AccessGateKind.LOGIN_REQUIRED, reason=reason,
+                                     signals=AccessGateSignals())
+            with self.subTest(reason=reason), patch(
+                    "surebet.execution.readers.waf.detect_access_gate", return_value=gate):
+                self.assertEqual(check("", 200)["status"], status)
+
+    def test_redirect_chain_separates_origin_trust_from_login_proof(self) -> None:
+        bk, url = "Synottip", self.mod.DEFAULT_SESSION_URLS["Synottip"]
+        ad = object.__new__(SynottipDryRunAdapter)
+        ad._event_id, ad._wrapper = None, lambda: None
+
+        def check(location, title="", final=url, vis=None):
+            return self.mod._serialize_session_health(self.mod._check_tier23_shell_session_health(
+                bk, _StubShellDriver(final, title=title, vis_selectors=vis or set()), ad,
+                {"status": 200, "url": final, "redirect_chain": [{"url": url, "location": location, "status": 302}]}))
+
+        waf = check("/cdn-cgi/challenge-platform/x", "Just a moment...")
+        self.assertEqual((waf["status"], waf["gate"]), ("needs_attention", "cloudflare_waf"))
+        guest = {'input[type="password"]', '[data-test-role="login"]'}
+        self.assertEqual(check("/maintenance", vis=guest)["gate"], "maintenance")
+        login = url.rstrip("/") + "/login"
+        self.assertEqual(check("/login", final=login, vis=guest)["status"], "logged_out")
+        self.assertEqual(check("/login", "Just a moment...", final=login)["gate"], "cloudflare_waf")
+        for vis in (guest | {'input[autocomplete="one-time-code"]'},
+                    guest | {'a[data-test-role="menu__toggle menu__toggle--player"]', 'a[data-test-role="header--deposit"]'}):
+            self.assertEqual(check("/login", final=login, vis=vis)["status"], "needs_attention")
+        self.assertEqual(check("/login", final=url, vis=guest)["status"], "needs_attention")
+        for final in (url, login):
+            blocked = check("/cdn-cgi/challenge-platform/x", final=final, vis=guest)
+            self.assertEqual(blocked["status"], "needs_attention")
+            self.assertNotIn(blocked["attention_reason"], (None, "http_redirect_302"))
+        host = url.split("/")[2]
+        for bad in (f"https://{host}:badport/", "https://[broken/", "https://evil.example/login",
+                    f"http://{host}/"):
+            with self.subTest(location=bad):
+                self.assertEqual(check(bad)["attention_reason"], "unexpected_origin")
+        for bad in (f"https://{host}:badport/", "https://[broken/"):
+            self.assertEqual(check("/", final=bad)["attention_reason"], "unexpected_origin")
+
+    def test_unconfirmed_blank_retires_slot_without_reloading_site(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, _, _, drvs, alive, *_ = self._make_env(Path(td))
+            self.addCleanup(handler.cleanup_all, reason="test_done")
+            bk = "TipsportSK"
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+            drvs[bk]._url = self.mod.DEFAULT_SESSION_URLS[bk]
+            drvs[bk].park_shell_calls.clear()
+            with patch.object(drvs[bk], "park_blank", return_value="about:blank"):
+                self.assertIsNone(pool.park_slot(bk, blank_only=True))
+            self.assertFalse(alive[bk])
+            self.assertEqual(drvs[bk].park_shell_calls, [])
+
     def test_tier23_shell_session_health_fail_closed(self) -> None:
         drv_syn_ok = _StubShellDriver("https://sport.synottip.sk/", vis_selectors={'a[data-test-role="menu__toggle menu__toggle--player"]', 'a[data-test-role="header--deposit"]'})
         syn_ad = object.__new__(SynottipDryRunAdapter)
