@@ -24,7 +24,7 @@ import threading
 import time
 import zlib
 
-from .arb_history import ArbHistory, group_key
+from .arb_history import ArbHistory, _LOOKUP_INDEXES, group_key
 
 
 class _Clock:
@@ -161,6 +161,52 @@ def test_memory_isolation_unchanged() -> None:
     assert a.episodes(lane="A", compact=True)["total"] == 1
     assert b.episodes(lane="A", compact=True)["total"] == 1
     a.close(); b.close()
+
+
+def test_recent_groups_work_after_analyze() -> None:
+    """The lookup indexes must not turn a narrow TTL into an archive scan."""
+    h = ArbHistory(":memory:", clock=_Clock())
+    try:
+        con = h._con
+        # 200 historical episodes, Inspector:Scanner 3:1. One key in five repeats.
+        rows = []
+        for i in range(220):
+            old = i < 200
+            scanner = old and i % 4 == 0
+            group = (i - 4 if i % 5 == 4 else i) if old else i - 200
+            rows.append(("scanner" if scanner else "inspector", "scanner" if scanner else "A",
+                         f"g{group:04}", f"k{i}", i if old else 700,
+                         "active" if not old and i % 5 == 0 else "invalid"))
+        con.executemany(
+            "INSERT INTO episodes(producer,lane,group_key,key,last,state,run,since,started,origin,first_data,latest_data)"
+            " VALUES (?,?,?,?,?,?,'r',0,0,'test',X'00',X'00')", rows)
+        expected = {f"g{i:04}" for i in range(20)}
+
+        def measure():
+            con.execute("ANALYZE")
+            ticks = 0
+
+            def progress():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            con.set_progress_handler(progress, 100)
+            try:
+                assert h.recent_groups("inspector", since_last=700) == expected
+            finally:
+                con.set_progress_handler(None, 0)
+            assert h.recent_groups("inspector", since_last=700.001) == set()
+            return ticks
+
+        indexed = measure()
+        for name in _LOOKUP_INDEXES:
+            con.execute(f"DROP INDEX {name}")
+        baseline = measure()
+        # Relative to this SQLite build's original plan; allow setup/rounding noise.
+        assert indexed <= 3 * baseline + 4, (indexed, baseline)
+    finally:
+        h.close()
 
 
 def test_active_context_work_is_bounded_by_selected_rows() -> None:
@@ -351,6 +397,7 @@ def run() -> None:
     test_page_statement_budget()
     test_writer_commits_during_reader_snapshot()
     test_memory_isolation_unchanged()
+    test_recent_groups_work_after_analyze()
     test_active_context_work_is_bounded_by_selected_rows()
     test_active_context_keeps_run_ties_and_independent_group_identity()
     test_payload_not_decoded_under_writer_lock()

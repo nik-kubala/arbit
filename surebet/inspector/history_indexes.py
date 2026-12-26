@@ -28,6 +28,14 @@ def _missing(con: sqlite3.Connection) -> list[str]:
         raise ValueError("Vyžaduje sa aktuálny archív ArbHistory vo WAL.")
 
     indexes = {r[1].lower(): r for r in con.execute("PRAGMA index_list(episodes)")}
+    # Installing the replacement alongside the prototype leaves its expensive
+    # DISTINCT plan available. Refuse even a renamed copy; never drop it here.
+    for name, row in indexes.items():
+        keys = tuple(r[0] for r in con.execute(
+            "SELECT name FROM pragma_index_info(?) ORDER BY seqno", (row[1],)))
+        if name == "episodes_group_producer_lane" or keys == ("group_key", "producer", "lane"):
+            raise ValueError("Konflikt s prototypom episodes_group_producer_lane; archív sa nemení.")
+
     missing = []
     for name, expected in _LOOKUP_INDEXES.items():
         objects = con.execute("SELECT type, tbl_name FROM sqlite_master WHERE name=? COLLATE NOCASE",

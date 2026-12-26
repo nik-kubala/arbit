@@ -6,10 +6,15 @@ podľa `key`. Obe čítania rozlišujú producenta a dráhu. Veľa výskytov toh
 kľúča v tej istej dráhe zostáva nákladných.
 
 **Nový archív.** `ArbHistory` vytvorí indexy `episodes_key_producer_lane`
-a `episodes_group_producer_lane` iba v prázdnej schéme pri dostupnej diskovej
+a `episodes_lane_group_producer` iba v prázdnej schéme pri dostupnej diskovej
 rezerve. Existujúci archív vrátane prázdnej tabuľky alebo čiastočnej inštalácie
 sa pri štarte o tieto indexy nedopĺňa. **Bez údržby existujúca databáza
 nezíska plné zrýchlenie.**
+
+Pri čítaní skupín z jednej dráhy sa využije prefix `(lane, group_key)`.
+Poradie je dôležité: pri `recent_groups()` bez filtra dráhy by index začínajúci
+skupinou mohol po `ANALYZE` vyvolať čítanie času z tabuľky pre každú starú
+epizódu producenta. Samotný filter producenta bez dráhy tento prefix nevyužíva.
 
 ## Jednorazová údržba existujúceho archívu
 
@@ -41,6 +46,32 @@ epizód a dĺžky kľúčov. Vyhni sa súbežným operáciám na disku.
 indexov, málo miesta alebo chyba SQLite ukončí údržbu s chybou. Oba nové indexy
 patria do jednej transakcie; pri zlyhaní sa zachová pôvodný stav. Pred opakovaním
 over miesto a stav archívu. Správne existujúce indexy sa ponechajú.
+
+### Ak bol na kópii vyskúšaný prototyp
+
+Kontrola aj inštalácia odmietnu pôvodný `episodes_group_producer_lane`
+alebo index s rovnakým poradím stĺpcov pod iným menom. Pridanie nového
+indexu vedľa starého by ponechalo rizikový plán dostupný. Pri štarte sa
+prototyp automaticky nemení ani neodstraňuje.
+
+1. Uprednostni čistú kópiu spred experimentu. Ak ju nemožno použiť, pokračuj
+   iba pri schválenej odstávke všetkých zapisovateľov s overenou obnoviteľnou
+   zálohou vrátane WAL. Over `PRAGMA integrity_check` a ulož schému.
+2. Skontroluj `sqlite_master`, `PRAGMA index_list(episodes)` a
+   `PRAGMA index_xinfo(episodes_group_producer_lane)`. Vyžaduj pôvodný názov,
+   tabuľku `episodes`, samostatný neunikátny index bez podmienky a presne tri
+   kľúčové stĺpce `(group_key, producer, lane)` vzostupne s koláciou `BINARY`.
+   Pri neznámom pôvode, inom mene alebo rozdieloch zastav postup.
+3. Iba po potvrdení pôvodu a definície môže správca v samostatnej transakcii
+   odstrániť presne tento prototyp (`DROP INDEX main.episodes_group_producer_lane`).
+   Over schému a integritu, potom začni štandardnou kontrolou z bodu 2 vyššie.
+   Pri chybe vráť otvorenú transakciu; pred ďalšími zásahmi prever zálohu.
+
+## Náklady a overenie
+
+Indexy zväčšujú archív a WAL pri vkladaní nových epizód. Aktualizácia
+samotného `last` nemení kľúče týchto dvoch indexov. Pri časovaní oddeľ
+tvorbu indexov počas odstávky od priebežných zápisov a čítania kariet.
 
 **Meranie bez siete.** S nainštalovanými závislosťami spusti v prázdnom dočasnom
 adresári s `PYTHONPATH` nastaveným na koreň projektu:

@@ -85,7 +85,7 @@ def _pre_migration_db(path: str) -> None:
     con.commit(); con.close()
 
 
-_LOOKUPS = {"episodes_key_producer_lane", "episodes_group_producer_lane"}
+_LOOKUPS = {"episodes_key_producer_lane", "episodes_lane_group_producer"}
 
 
 def _lookups(con):
@@ -160,6 +160,65 @@ class TestLookupMaintenance(unittest.TestCase):
         self.db = sqlite3.connect(self.path, isolation_level=None)
         self.addCleanup(self.db.close)
 
+    def test_prototype_is_rejected_before_any_index_creation(self):
+        self.db.execute("CREATE INDEX EPISODES_GROUP_PRODUCER_LANE ON episodes(group_key, producer, lane)")
+        real_connect, ddl = sqlite3.connect, []
+
+        def traced(*args, **kwargs):
+            con = real_connect(*args, **kwargs)
+            con.set_trace_callback(lambda s: ddl.append(s) if s.upper().startswith(("CREATE ", "DROP ")) else None)
+            return con
+
+        for extra in ("", "CREATE INDEX episodes_key_producer_lane ON episodes(key, producer, lane)",
+                      "CREATE INDEX episodes_lane_group_producer ON episodes(lane, group_key, producer)",
+                      "DROP INDEX episodes_key_producer_lane"):
+            if extra:
+                self.db.execute(extra)
+            self.db.execute("ANALYZE")
+            before = list(self.db.iterdump())
+            version = self.db.execute("PRAGMA schema_version").fetchone()
+            with closing(ArbHistory(str(self.path), defer_recovery=True)) as h:
+                self.assertEqual(h._con.execute("SELECT COUNT(*) FROM episodes").fetchone(), (100,))
+            for apply in (False, True):
+                with self.subTest(extra=extra, apply=apply):
+                    with patch.object(sqlite3, "connect", traced), self.assertRaisesRegex(
+                            ValueError, "episodes_group_producer_lane"):
+                        self.maintain(self.path, apply=apply)
+                    self.assertFalse(ddl)
+                    self.assertEqual(self.db.execute("PRAGMA schema_version").fetchone(), version)
+                    self.assertEqual(list(self.db.iterdump()), before)
+
+    def test_renamed_prototype_still_conflicts(self):
+        self.db.execute("CREATE INDEX other_name ON episodes(group_key, producer, lane)")
+        before = list(self.db.iterdump())
+        with self.assertRaises(ValueError):
+            self.maintain(self.path, apply=True)
+        self.assertEqual(list(self.db.iterdump()), before)
+
+    def test_recent_groups_keep_all_lanes_states_and_time_boundary(self):
+        self.db.execute("UPDATE episodes SET last=100")
+        self.db.executemany(
+            "UPDATE episodes SET producer=?, lane=?, state=?, group_key=?, last=? WHERE id=?",
+            [("inspector", "A", "active", "group", 700, 1),
+             ("inspector", "B", "invalid", "group", 700, 2),
+             ("inspector", "B", "interrupted", "Group", 701, 3),
+             ("inspector", "A", "invalid", "old", 699.999, 4),
+             ("scanner", "scanner", "active", "elsewhere", 701, 5)])
+
+        def check():
+            with closing(ArbHistory(str(self.path), defer_recovery=True)) as h:
+                self.assertEqual(h.recent_groups("inspector", since_last=700), {"group", "Group"})
+                self.assertEqual(h.recent_groups("inspector", since_last=700.001), {"Group"})
+                self.assertEqual(h.recent_groups("scanner", since_last=700), {"elsewhere"})
+
+        check()
+        self.db.execute("ANALYZE")
+        check()
+        self.maintain(self.path, apply=True)
+        check()  # old statistics, newly installed indexes
+        self.db.execute("ANALYZE")
+        check()
+
     def test_check_partial_and_repeat_preserve_data_and_existing_indexes(self):
         rows = self.db.execute("SELECT * FROM episodes ORDER BY id").fetchall()
         self.assertEqual(set(self.maintain(self.path)), _LOOKUPS)
@@ -184,14 +243,15 @@ class TestLookupMaintenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.maintain(other, apply=True)
         for spec in ("opps(key, lane)", "episodes(key, producer, lane)",
-                     "episodes(group_key DESC, producer, lane)", "episodes(group_key COLLATE NOCASE, producer, lane)",
-                     "episodes(group_key, producer, lane) WHERE state='active'"):
-            self.db.execute(f"CREATE INDEX EPISODES_GROUP_PRODUCER_LANE ON {spec}")
+                     "episodes(lane, group_key DESC, producer)", "episodes(lane, group_key COLLATE NOCASE, producer)",
+                     "episodes(lane, group_key, producer) WHERE state='active'"):
+            self.db.execute(f"CREATE INDEX EPISODES_LANE_GROUP_PRODUCER ON {spec}")
             with self.assertRaises(ValueError):
                 self.maintain(self.path, apply=True)
-            names = self.db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'episodes_%_producer_lane'")
-            self.assertEqual(names.fetchall(), [("EPISODES_GROUP_PRODUCER_LANE",)])
-            self.db.execute("DROP INDEX EPISODES_GROUP_PRODUCER_LANE")
+            names = self.db.execute("SELECT name FROM sqlite_master WHERE name COLLATE NOCASE"
+                                    " IN ('episodes_lane_group_producer', 'episodes_key_producer_lane')")
+            self.assertEqual(names.fetchall(), [("EPISODES_LANE_GROUP_PRODUCER",)])
+            self.db.execute("DROP INDEX EPISODES_LANE_GROUP_PRODUCER")
         self.db.execute("CREATE UNIQUE INDEX episodes_key_producer_lane ON episodes(key, producer, lane)")
         with self.assertRaises(ValueError):
             self.maintain(self.path, apply=True)
@@ -218,7 +278,7 @@ class TestLookupMaintenance(unittest.TestCase):
                 self.assertRaises(OSError):
             self.maintain(self.path, apply=True)
         self.assertEqual(list(self.db.iterdump()), before)
-        self.assertEqual(self.maintain(self.path, apply=True), ["episodes_group_producer_lane"])
+        self.assertEqual(self.maintain(self.path, apply=True), ["episodes_lane_group_producer"])
 
     def test_locked_or_no_room(self):
         self.db.execute("BEGIN IMMEDIATE")
