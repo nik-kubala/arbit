@@ -22,6 +22,7 @@ from . import arb as arb_module
 from . import compare
 from .arb import ArbSearch
 from .arb_history import ArbHistory
+from .archive_writer import ArchiveWriter
 from .confidence import Rules, candidates
 from .devsource import A, B, DevSource
 from .server import make_server
@@ -355,27 +356,40 @@ def test_history_switching_and_clearing() -> None:
 
 
 def _run_with_rival(arb, lane: str, state: str, rival) -> None:
-    """Jeden vstup; `rival` z iného vlákna sa pokúsi vojsť medzi zmenu dráhy a jej zápis.
-    Ak zápis nedrží zámok, `rival` pred ním celý dobehne; inak môže bežať až po ňom."""
-    finish, threads = arb._finish, []
+    """Jeden vstup; `rival` z iného vlákna vojde medzi zmenu dráhy a jej zápis do archívu.
+    Vlákno štartuje pri `_finish`. Ak ten drží _lock, dobehne po jeho uvoľnení, vždy však pred zápisom."""
+    finish, write, worker = arb._finish, arb._archive_write, threading.current_thread()
+    threads, finishing, raced = [], [], []
 
-    def finish_with_rival(changes, *args):
+    def finish_with_rival(changes, *args, **kwargs):
+        if threading.current_thread() is not worker:
+            return finish(changes, *args, **kwargs)
+        held = arb._lock.locked()
         if not threads and changes and changes[0][0] == lane and changes[0][1]["state"] == state:
-            held = arb._lock.locked()
             threads.append(threading.Thread(target=rival, daemon=True))
             threads[0].start()
             if not held:
                 threads[0].join(10)
-        return finish(changes, *args)
+        finishing.append(held)
+        try:
+            return finish(changes, *args, **kwargs)
+        finally:
+            finishing.pop()
 
-    with patch.object(arb, "_finish", finish_with_rival):
+    def write_after_rival(rows):
+        if threading.current_thread() is worker and threads and not any(finishing):
+            threads[0].join(10)
+            raced.append(not threads[0].is_alive())
+        return write(rows)
+
+    with patch.object(arb, "_finish", finish_with_rival), patch.object(arb, "_archive_write", write_after_rival):
         arb.run_once()
         assert threads, "zápis dráhy sa neuskutočnil"
         threads[0].join(10)
-        assert not threads[0].is_alive()
+    assert raced and raced[0], "zápis nesmie bežať pod _lock: súper musí skončiť pred ním"
 
 
-def _assert_profile_race(lane: str, moment: str) -> None:
+def _assert_profile_race(lane: str, moment: str, outbox: bool = False) -> None:
     """`set_profile` v okne výpočtu alebo zápisu: nový beh bez vstupov nesmie dostať cudzí riadok."""
     clock = _Clock()
     hub, ep, dev, left, right = _diag_hub(clock)
@@ -385,6 +399,8 @@ def _assert_profile_race(lane: str, moment: str) -> None:
         with patch.object(config, "MATCH_STORE_FILE", registry):
             history = ArbHistory(str(Path(d) / "arb_history.sqlite3"), clock=clock)
             arb = ArbSearch(hub, clock, history=history, guard=_guard(clock))
+            if outbox:
+                arb.archive_writer = ArchiveWriter(history, str(Path(d) / "pending.sqlite3"), clock=clock)
             arb.set_compare(enabled=True)
             arb._begin_run(arb.profiles.snapshot(), clock())
             old_run, old_lane = dict(arb.compare.run), arb.lanes[lane]
@@ -436,6 +452,7 @@ def test_profile_change_never_reattributes_inflight_rows() -> None:
     for lane in ("A", "B"):
         for moment in ("finish", "compute"):
             _assert_profile_race(lane, moment)
+        _assert_profile_race(lane, "finish", outbox=True)       # produkčný zapisovač drží vlastný zámok
 
 
 def _race_search(directory: str):
