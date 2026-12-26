@@ -222,9 +222,11 @@ const collector = (rate, {blocked = false} = {}) => ({
 
 // ---------------------------------------------------------------- zoznam zdrojov s rozpočtom
 {
-  for (const s of ['nike', 'doxxbet', 'fortuna', 'tipsport', 'tipos', 'synottip', 'stake']) assert.ok(BUDGET_SITES.has(s), s);
+  for (const s of ['nike', 'doxxbet', 'fortuna', 'tipsport', 'tipos', 'synottip', 'stake', 'chance']) assert.ok(BUDGET_SITES.has(s), s);
   assert.ok(!BUDGET_SITES.has('bet365'), 'bet365 nemá per-source rozpočet (reference_only) – nie je v zozname');
-  assert.ok(!BUDGET_SITES.has('chance'), 'Chance nie je zberaný (403 denial); bez kolektora nemá čo chrániť');
+  // Chance má vlastného kolektora (chance.mjs) – karta musí byť v BUDGET_SITES, inak by ownTabRaw
+  // otvoril zdieľaný profil so skriptami stránky (scripts = !BUDGET_SITES.has(key), isolate = BUDGET_SITES.has(key)).
+  assert.ok(BUDGET_SITES.has('chance'), 'Chance má kolektora – izolovaný kontext a zákaz skriptov cez BUDGET_SITES');
 }
 
 
