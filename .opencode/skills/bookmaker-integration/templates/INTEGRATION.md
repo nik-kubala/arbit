@@ -32,11 +32,10 @@ Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný st
 
 ## Prečo táto stratégia
 
-<!-- Povinný native-first rozhodovací záznam podľa references/architecture.md:
+<!-- Povinný záznam o voľbe transportu podľa references/architecture.md:
      preskúmané legitímne natívne cesty a dôkazy, potvrdené blokery oddelene od hypotéz,
      porovnanie pokrytia, čerstvosti, spoľahlivosti a prevádzkovej zložitosti; dôvod voľby.
-     Browser-dependent výnimka: presný rozsah (automatický vs. ručne otvorené pohľady) a dôvod,
-     prečo natívna cesta nestačí. Bez výnimky uveď natívny zber bez povinnej browser session.
+     Pri Chrome/CDP: presný rozsah (automatický vs. ručne otvorené pohľady), izolácia a obnova.
      Jeden odmietnutý klient nie je dôkaz nemožnosti všetkých natívnych ciest. -->
 
 ## Znovupoužité spoločné komponenty
@@ -53,7 +52,7 @@ Samostatné prevádzkové verdikty a ich rozsah: `VERIFICATION.md` (súhrnný st
 <!-- Presná konfigurácia a jeden štartovací príkaz BOOKMAKERS=<key> python -m surebet.ingestion serve,
      testovacie príkazy, adresa /odds/v1 a pripojenie univerzálneho Inspectora.
      Vymenuj všetky runtime závislosti; skryto spustený Chromium stále znamená browser-dependent zber.
-     Pri schválenej výnimke uveď odlišný postup a manuálne kroky, nie natívnu pripravenosť. -->
+     Pri Chrome/CDP uveď postup vrátane prípadných manuálnych krokov. -->
 
 ## Ladenie
 

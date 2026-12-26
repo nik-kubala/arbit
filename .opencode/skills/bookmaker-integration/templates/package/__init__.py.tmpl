@@ -2,9 +2,9 @@
 
 Tento modul musí ostať ľahký (žiadne sieťové ani ťažké importy): registry ho načíta pri štarte scannera.
 """
-from ...ingestion.adapter import BookmakerInfo
+from ...ingestion.registry import BookmakerInfo
 
 # prematch/live nastav podľa toho, čo adaptér naozaj dodáva; `replaces` = staršie zdroje tej istej identity
 # ("provider:<meno>", "ext:<kniha>", "pulsescore:<kniha>"), ktoré má scanner pri zapnutom adaptéri vynechať
 INFO = BookmakerInfo(key="{{KEY}}", bookmaker="{{BOOKMAKER_ID}}", family="{{FAMILY}}", site="{{SITE}}",
-                     prematch=True, live=False, replaces=())
+                     prematch=True, live=False, replaces=(), collector_mode="{{MODE}}")

@@ -1,7 +1,7 @@
 """LIVE-only limits and position identity; never change DRY-RUN sizing."""
 from fractions import Fraction
 from math import isfinite
-from .pilot_contracts import LIVE_CAPABILITIES
+from .pilot_contracts import LIVE_CAPABILITIES, permits_leg
 from .policy import OpenExposure, same_event, extract_direction, _is_swapped_orientation, _align_dir, _norm_team
 
 
@@ -22,9 +22,9 @@ def episode_id(key, since):
 
 def valid_pair(pair, mode):
     from .pilot_contracts import PILOT_DRY_PAIRS
-    return pair in PILOT_DRY_PAIRS if mode == 'DRY_RUN' else (
-        len(pair) == 2 and len(set(pair)) == 2 and set(pair) <= LIVE_CAPABILITIES.keys()
-        and LIVE_CAPABILITIES[pair[0]].online_cancel_supported)
+    return (len(pair) == 2 and pair[0] != pair[1]
+            and permits_leg(pair[0], first=True) and permits_leg(pair[1], first=False)
+            and (mode != 'DRY_RUN' or pair in PILOT_DRY_PAIRS))
 
 
 def default_policy():
