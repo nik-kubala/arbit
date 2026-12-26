@@ -2149,16 +2149,12 @@ def fill_stake_once(
         loc.fill(str(planned_eur), timeout=3000)
         page.wait_for_timeout(250)
         if denied:
-            # fill() waits for the field, so a denial can still beat the typing: take our stake back.
-            try:
-                loc.fill('', timeout=1000)
-                cleared = loc.input_value(timeout=1000) == ''
-            except (Error, BrowserTimeout):
-                cleared = False
+            # A denial during fill() cannot stop the typing. The slip may have changed since, so do
+            # not touch it again; never claim that the stake was not entered.
             return _stake_prefill_dict(
                 attempted=True, filled=False, planned_stake_eur=planned_eur,
                 observed_odds=live_price, slip_count=slip_count,
-                skipped_reason='access_denied' if cleared else 'readback_unparseable',
+                skipped_reason='readback_unparseable',
             )
 
         after = frame.evaluate(PICK, dict(inspect_leg, mode='stake_inspect'))

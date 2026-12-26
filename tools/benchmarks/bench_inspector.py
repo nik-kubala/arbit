@@ -1029,10 +1029,10 @@ class PhaseProfiler:
             finally:
                 self.add("apply", (time.perf_counter() - w0) * 1000.0, (time.process_time() - c0) * 1000.0)
 
-        def timed_finish(arb_self, changes, input_info=None, bound=None):
+        def timed_finish(arb_self, changes, input_info=None):
             w0, c0 = time.perf_counter(), time.process_time()
             try:
-                return orig_finish(arb_self, changes, input_info, bound)
+                return orig_finish(arb_self, changes, input_info)
             finally:
                 self.add("history", (time.perf_counter() - w0) * 1000.0, (time.process_time() - c0) * 1000.0)
 

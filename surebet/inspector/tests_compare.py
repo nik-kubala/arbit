@@ -354,6 +354,25 @@ def test_history_switching_and_clearing() -> None:
             reopened.close()
 
 
+def _run_with_rival(arb, lane: str, state: str, rival) -> None:
+    """Jeden vstup; `rival` z iného vlákna sa pokúsi vojsť medzi zmenu dráhy a jej zápis.
+    Bez spoločného zámku stihne skončiť pred zápisom, so zámkom čaká až za ním."""
+    finish, threads = arb._finish, []
+
+    def finish_with_rival(changes, *args):
+        if not threads and changes and changes[0][0] == lane and changes[0][1]["state"] == state:
+            threads.append(threading.Thread(target=rival, daemon=True))
+            threads[0].start()
+            threads[0].join(0.5)
+        return finish(changes, *args)
+
+    with patch.object(arb, "_finish", finish_with_rival):
+        arb.run_once()
+        assert threads, "zápis dráhy sa neuskutočnil"
+        threads[0].join(10)
+        assert not threads[0].is_alive()
+
+
 def _assert_profile_race(lane: str, moment: str) -> None:
     """`set_profile` v okne výpočtu alebo zápisu: nový beh bez vstupov nesmie dostať cudzí riadok."""
     clock = _Clock()
@@ -375,12 +394,7 @@ def _assert_profile_race(lane: str, moment: str) -> None:
                     switched.append(True)
                     arb.set_profile(lane, "Prísny", {"min_confidence": 90})
 
-            finish, compute = arb._finish, old_lane.compute
-
-            def finish_after_switch(changes, *args):
-                if changes and changes[0][0] == lane:
-                    switch()
-                return finish(changes, *args)
+            compute = old_lane.compute
 
             def compute_then_switch(inp):
                 comp = compute(inp)
@@ -388,8 +402,7 @@ def _assert_profile_race(lane: str, moment: str) -> None:
                 return comp
 
             if moment == "finish":
-                with patch.object(arb, "_finish", finish_after_switch):
-                    arb.run_once()
+                _run_with_rival(arb, lane, "active", switch)
             else:
                 old_lane.compute = compute_then_switch
                 arb.run_once()
@@ -446,17 +459,8 @@ def test_closed_lifetime_stays_in_its_run() -> None:
                 clock.t += 1
                 dev.publish(B, "prematch", [replace(right, markets=(_x12(1.80, 3.70, 1.85),))])
                 hub.poll(ep)
-                finish, switched = arb._finish, []
-
-                def finish_after_switch(changes, *args):
-                    if changes and changes[0][0] == lane and not switched:
-                        switched.append([o["state"] for _key, o in changes])
-                        arb.set_profile(lane, "Prísny", {"min_confidence": 90})
-                    return finish(changes, *args)
-
-                with patch.object(arb, "_finish", finish_after_switch):
-                    arb.run_once()
-                assert switched == [["invalid"]], switched
+                _run_with_rival(arb, lane, "invalid",
+                                lambda: arb.set_profile(lane, "Prísny", {"min_confidence": 90}))
                 (record,) = [r for r in history.runs() if r["id"] == old_run]
                 stats, fresh = record["lanes"][lane]["lifetimes"], arb.compare.lanes[lane]
                 assert (stats["closed"], stats["censored"]) == (1, 0), (lane, stats)
@@ -465,6 +469,51 @@ def test_closed_lifetime_stays_in_its_run() -> None:
                 assert row["state"] == "invalid" and not row.get("censored")
                 assert history.page(lane, run=arb.compare.run["id"]) == []
                 history.close()
+
+
+def test_close_in_next_run_does_not_rewrite_previous_run() -> None:
+    """Nezmenená dráha beží cez zmenu druhého profilu; jej neskorší koniec patrí len novému behu."""
+    for lane, other in (("A", "B"), ("B", "A")):
+        with tempfile.TemporaryDirectory() as d:
+            registry = str(Path(d) / "registry.sqlite3")
+            MatchStore(registry).close()
+            with patch.object(config, "MATCH_STORE_FILE", registry):
+                clock, hub, ep, dev, right, history, arb = _race_search(d)
+                old_run = arb.compare.run["id"]
+
+                def rival():
+                    arb.set_profile(other, "Prísny", {"min_confidence": 90})
+                    clock.t += 1
+                    dev.publish(B, "prematch", [replace(right, markets=(_x12(1.80, 3.70, 1.85),))])
+                    hub.poll(ep)
+                    arb.state()
+
+                clock.t += 1
+                dev.publish(B, "prematch", [replace(right, markets=(_x12(4.80, 3.70, 1.85),))])
+                hub.poll(ep)
+                _run_with_rival(arb, lane, "active", rival)
+                (old_row,), (new_row,) = history.page(lane, run=old_run), history.page(lane, run=arb.compare.run["id"])
+                assert (old_row["state"], new_row["state"]) == ("active", "invalid"), lane
+                assert arb.compare.lanes[lane].closed == 1, lane
+                history.close()
+
+
+def test_shadow_error_is_counted_with_its_close() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        registry = str(Path(d) / "registry.sqlite3")
+        MatchStore(registry).close()
+        with patch.object(config, "MATCH_STORE_FILE", registry):
+            clock, hub, ep, dev, _right, history, arb = _race_search(d)
+            old_run = arb.compare.run["id"]
+            _tick(clock, hub, ep, dev, 1)
+            with patch.object(arb.lanes["B"], "compute", side_effect=RuntimeError("tieň padol")):
+                _run_with_rival(arb, "B", "invalid", lambda: arb.set_profile("A", "Prísny", {"min_confidence": 90}))
+            (record,) = [r for r in history.runs() if r["id"] == old_run]
+            stats, fresh = record["lanes"]["B"], arb.compare.lanes["B"]
+            assert (stats["errors"], stats["lifetimes"]["censored"]) == (1, 1), stats
+            assert record["comparison"]["gaps"][-1]["kind"] == "error"
+            assert (fresh.errors, fresh.censored) == (0, 0)
+            history.close()
 
 
 def test_shadow_pause_or_error_across_run_change_is_dropped() -> None:
@@ -645,6 +694,8 @@ def run() -> None:
     test_history_switching_and_clearing()
     test_profile_change_never_reattributes_inflight_rows()
     test_closed_lifetime_stays_in_its_run()
+    test_close_in_next_run_does_not_rewrite_previous_run()
+    test_shadow_error_is_counted_with_its_close()
     test_shadow_pause_or_error_across_run_change_is_dropped()
     test_shadow_guard_throttle_and_recovery()
     test_promotion_and_rollback()

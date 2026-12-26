@@ -2327,30 +2327,29 @@ class PrefillTest(unittest.TestCase):
                     self.assertIs(stake['filled'], False)
                     self.assertEqual(stake['skipped_reason'], 'access_denied')
 
-    def test_access_denial_during_fill_clears_typed_stake(self):
-        """Odmietnutie môže prísť aj počas čakania vo fill(): vklad sa vymaže, inak operátor dostane výzvu."""
+    def test_access_denial_during_fill_asks_for_manual_check(self):
+        """Odmietnutie počas čakania vo fill() už zápis nezastaví: nesmie sa hlásiť ako nezadaný vklad."""
         import prefill as P
 
         now = time.time()
         target = dict(bookmaker='FortunaSK', price=2.10, stake=50.0, until=now + 60, native_start=now + 3600,
                       verified=True, execution=dict(stake=50, leg_limit=12))
         others = [dict(bookmaker='NikeSK', price=2.10, stake=50.0)]
-        inspected = dict(slip_count=1, slip_state='match', observed_odds=2.10, stake_input_found=True,
-                         stake_input_editable=True, stake_input_unsafe=False, stake_value='12', payout_value='25,20')
-        for after_clear, reason in (('', 'access_denied'), ('12', 'readback_unparseable'),
-                                    (P.Error('odpojené'), 'readback_unparseable')):
-            with self.subTest(after_clear=after_clear):
-                denied, page = [], Mock()
-                page.evaluate.return_value = inspected
-                field = page.locator.return_value
-                field.count.return_value = 1
-                field.evaluate.return_value = True
-                field.fill.side_effect = lambda value, **_kw: value and denied.append('403')
-                field.input_value.side_effect = [after_clear]
-                out = P.fill_stake_once(page, target, {'added': True}, denied, others=others, prefill_stake_input=True)
-                self.assertEqual([c.args[0] for c in field.fill.call_args_list], ['12', ''])
-                self.assertIs(out['filled'], False)
-                self.assertEqual(out['skipped_reason'], reason)
+        denied, page = [], Mock()
+        page.evaluate.return_value = dict(
+            slip_count=1, slip_state='match', observed_odds=2.10, stake_input_found=True,
+            stake_input_editable=True, stake_input_unsafe=False, stake_value='12', payout_value='25,20')
+        field = page.locator.return_value
+        field.count.return_value = 1
+        field.evaluate.return_value = True
+        field.fill.side_effect = lambda *_a, **_kw: denied.append('403')
+        out = P.fill_stake_once(page, target, {'added': True}, denied, others=others, prefill_stake_input=True)
+        field.fill.assert_called_once_with('12', timeout=3000)       # tiket sa mohol zmeniť, druhý zápis nesmie prísť
+        self.assertIs(out['filled'], False)
+        note, status = P._format_stake_prefill_notice(out)
+        self.assertEqual(status, 'aborted')
+        self.assertIn('skontroluj sumu ručne', note)
+        self.assertNotIn('nebol zadaný', note)
 
     def test_fill_stake_once_positive_and_all_negative_safety_guards(self):
         import prefill as P
