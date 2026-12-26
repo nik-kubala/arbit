@@ -2734,6 +2734,15 @@ def test_local_adapter_refusal_is_not_unsupported():
         assert (result.status, result.error) == (STATUS_ERROR, 'adapter_refresh_failed')
 
 
+def test_adapter_contracts():
+    import unittest
+    from . import tests_adapter_parity, tests_registry
+    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromModule(mod)
+                               for mod in (tests_registry, tests_adapter_parity))
+    result = unittest.TextTestRunner().run(suite)
+    assert result.wasSuccessful(), "adapter registry or reference replay regression"
+
+
 def run() -> None:
     status_file = runtime.STATUS_FILE
     with tempfile.TemporaryDirectory() as tmp:

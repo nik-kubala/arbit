@@ -66,6 +66,26 @@ class Adapter:
         return {}
 
 
+class BaseHttpAdapter(Adapter):
+    """Native collector with independent PREMATCH and optional in-play continuity.
+
+    Pass effective INFO (only modes actually produced). The source owns its HTTP
+    client, pacing, lifecycle and mapping; the builders never perform I/O.
+    """
+
+    def __init__(self, info: BookmakerInfo, *, clock: Callable[[], float] = time.time):
+        self.info = info
+        self.clock = clock
+        self._prematch = BatchBuilder(info.bookmaker, "prematch", clock)
+        self._live_batches = BatchBuilder(info.bookmaker, "live", clock) if info.live else None
+
+    def resync(self, source: str) -> None:
+        if source == "prematch":
+            self._prematch.reset()
+        elif source == "live" and self._live_batches is not None:
+            self._live_batches.reset()
+
+
 class Same:
     """Lacný token pre `Item`: rovná sa, keď sú `objects` tie isté objekty (identita, nie obsah) a `values`
     sa rovnajú. Adaptér s nemennými objektmi stavu tak nemusí pri každom collect() porovnávať tisíce trhov."""
