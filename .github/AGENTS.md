@@ -13,13 +13,15 @@ Pri zmene skupín over, že chyba v ktorejkoľvek z nich ukončí úlohu
 s nenulovým kódom. Samotné `wait` bez PID túto záruku nedáva.
 
 Lokálne spúšťaj jednotlivé príkazy z workflow s Pythonom 3.13 a Node 22.
-Napríklad kontrolu publikácie spusti z koreňa repozitára takto:
+Kontroly publikácie a overenia epizód spusti z koreňa repozitára takto:
 
 ```bash
 export PYTHONPATH="$PWD"
 (cd "$(mktemp -d)" && python3 -m surebet.inspector.tests_publication_verified)
+(cd "$(mktemp -d)" && python3 -m unittest surebet.inspector.tests_episode_verification)
 ```
 
-Tento modul má vlastné `run()`. `unittest` jeho samostatné funkcie
-nenájde. Výnimkou z dočasného pracovného adresára je
+Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
+nenájde. Testy epizód sú metódy `unittest.TestCase`.
+Výnimkou z dočasného pracovného adresára je
 `bash deploy/phase-b/verify-offline.sh`, ktorý potrebuje koreň repozitára.
