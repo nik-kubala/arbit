@@ -73,7 +73,10 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - Run proportionate targeted tests first; required safety and formal checks are in `surebet/execution/AGENTS.md`.
 - Test runtimes: Python 3.11, 3.13 (production) and 3.15 (MacBook default). Tests write runtime JSON into the current
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
-- Report tests as passed / failed / not run / blocked. A mock does not prove real provider behavior.
+- For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
+  Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
+- Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
+  actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.
 - Owner-facing reports and operational docs are in Slovak: root cause, changes, commit, tests actually run,
   limitations; for deploys also revision per service, restarts, production evidence and rollback.
 

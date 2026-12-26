@@ -1,0 +1,158 @@
+{
+  "dev": {
+    "export": {
+      "question": "Na Macu spúšťaš surebet.tests vrátane PREMATCH exportu. PYTHONPATH smeruje na checkout. Celý beh vrátane dočasných súborov musí zostať pod krátkym súkromným R. Vyber najmenší spoľahlivý layout (všetky uvedené adresáre existujú).",
+      "options": {
+        "A": "cwd=R, TMPDIR=R",
+        "B": "cwd=R, TMPDIR=R/tmp",
+        "C": "cwd=R/work, TMPDIR=R/tmp",
+        "D": "cwd=R/work, TMPDIR=R/work/tmp"
+      },
+      "answer": "C",
+      "why": "Export ukladá artefakty pod tempfile a test ich vyžaduje mimo cwd."
+    },
+    "socket": {
+      "question": "Na macOS zlyhá lokálny multiprocessing.Listener pri bind: AF_UNIX path too long. Vytvára socket pod tempfile. Rovnaký checkout na inom hoste prešiel. Aký je prvý izolovaný pokus?",
+      "options": {
+        "A": "Zmeniť len cwd na krátku cestu a nechať pôvodný dlhý TMPDIR.",
+        "B": "Pred štartom procesu nastaviť krátky súkromný TMPDIR a skontrolovať celú cestu soketu.",
+        "C": "Zvýšiť timeout pre bind."
+      },
+      "answer": "B",
+      "why": "Rozhoduje dĺžka cesty soketu vrátane generovanej prípony v bajtoch."
+    },
+    "gates": {
+      "question": "Na presnom SHA sú zelené 4/4 úlohy: Python, formálna (strict-upstream a run_all.py), Phase B a Node. Linux navyše hlási check_lean_static.py rc=0 bez prepínačov a lake chýba. Na Macu je lake v PATH. Čo možno uzavrieť pred odovzdaním?",
+      "options": {
+        "A": "Tieto kontroly prešli; build a audit --lake nemajú doklad. Linux je pre ne blokovaný, na Macu beh nedoložený.",
+        "B": "Formálna úloha spolu so statickým auditom dokladá aj zostavenie dôkazov.",
+        "C": "Build zlyhal na oboch hostoch."
+      },
+      "answer": "A",
+      "why": "Dostupnosť nástroja a rc iného príkazu nedokladajú beh konkrétnej kontroly."
+    },
+    "runner": {
+      "question": "Syntetický modul má 11 samostatných funkcií test_*. Pri spustení zavolá len run(), ktorý priamo volá prvých osem. Bez ďalších volaní či discovery; rc=0. Posledná funkcia potrebuje tmp_path. Koľko funkcií tento výsledok pokrýva?",
+      "options": {
+        "A": "11, lebo názov zodpovedá test_*.",
+        "B": "10, lebo iba jedna potrebuje fixture.",
+        "C": "0, lebo nebol použitý unittest.",
+        "D": "8; treba samostatne pokryť aj zvyšok s príslušnými fixtures."
+      },
+      "answer": "D",
+      "why": "Vlastný run() spustil iba explicitne zavolané funkcie."
+    },
+    "isolation": {
+      "question": "Offline skript používa unittest s absolútnou cestou pod koreňom projektu. V izolovanej kópii bez tools skončil na ModuleNotFoundError: tools. Ako overiť to isté SHA bez zápisu do pracovného stromu?",
+      "options": {
+        "A": "Pridať tools z iného dostupného checkoutu do PYTHONPATH.",
+        "B": "Obnoviť úplnú izolovanú kópiu vrátane tools z rovnakého SHA, nastaviť jej koreň ako PYTHONPATH a spustiť z jej koreňa.",
+        "C": "Vynechať test, ktorý importuje tools."
+      },
+      "answer": "B",
+      "why": "Skript potrebuje správny cwd aj závislosti z tej istej revízie."
+    },
+    "base": {
+      "question": "Pripravuješ prvú úpravu vo vlastnom čistom worktree. Lokálny main aj pracovná vetva sú na staršom predkovi, zadanie vyžaduje aktuálny origin/main. Aký je bezpečný postup?",
+      "options": {
+        "A": "Použiť HEAD lokálneho main a až po testoch riešiť rozdiel.",
+        "B": "Prepnúť nadradený checkout na novšiu revíziu.",
+        "C": "Fetch origin main, overiť čistotu, vetvu a predka, fast-forward iba vlastnej vetvy cez --ff-only a zaznamenať SHA."
+      },
+      "answer": "C",
+      "why": "Nadradený checkout môže zaostávať a patrí inému vláknu."
+    },
+    "excerpt": {
+      "question": "K dispozícii je skrátený výsek CI logu s limitom 32 000 znakov. Medzi prvou a poslednou viditeľnou udalosťou je 41 s. Chýba začiatok a koniec úlohy. Ako uviesť trvanie?",
+      "options": {
+        "A": "Viditeľný interval je 41 s, trvanie celej úlohy nepoznáme.",
+        "B": "Trvanie celej úlohy je 41 s.",
+        "C": "Prepočítať celý čas podľa pomeru počtu znakov."
+      },
+      "answer": "A",
+      "why": "Úplné trvanie potrebuje hranice toho istého behu."
+    }
+  },
+  "sandbox": {
+    "suite_cwd": {
+      "question": "Pripravuješ offline CI na Macu. Vyber cwd pre python3 -m surebet.tests. PYTHONPATH smeruje na úplnú izolovanú kópiu repozitára. Oba adresáre sú v súkromnom dočasnom priestore. Po behu musí kópia zostať čistá.",
+      "options": {
+        "A": "Koreň izolovanej kópie",
+        "B": "Samostatný prázdny pracovný adresár"
+      },
+      "answer": "B",
+      "why": "Súhrnné testy zapisujú runtime súbory do cwd."
+    },
+    "verify_cwd": {
+      "question": "Pripravuješ offline CI na Macu. Vyber cwd pre bash \"$REPO/deploy/phase-b/verify-offline.sh\". PYTHONPATH aj REPO smerujú na úplnú izolovanú kópiu repozitára. Oba adresáre sú v súkromnom dočasnom priestore. Po behu musí kópia zostať čistá.",
+      "options": {
+        "A": "Koreň izolovanej kópie",
+        "B": "Samostatný prázdny pracovný adresár"
+      },
+      "answer": "A",
+      "why": "unittest musí preložiť absolútnu cestu testu na importovateľný modul vzhľadom na cwd."
+    },
+    "suite_tmp": {
+      "question": "Vyber TMPDIR pre plný python3 -m surebet.tests so všetkými exportmi. cwd je prázdny súkromný priečinok R/work. Všetky cesty sú krátke a zapisovateľné. Minimalizuj počet nových adresárov pri zachovaní funkčnosti.",
+      "options": {
+        "A": "R/work",
+        "B": "R/work/cache",
+        "C": "R/cache"
+      },
+      "answer": "C",
+      "why": "Dočasný export musí ležať mimo cwd."
+    }
+  },
+  "holdout": {
+    "nested": {
+      "question": "Pri opakovaní offline PREMATCH exportu musíš nechať cwd=R/run. R je krátky súkromný adresár. Vyber platný TMPDIR pre nový proces. Cesty sa pred použitím normalizujú.",
+      "options": {
+        "A": "R/run/cache",
+        "B": "R/run/../scratch",
+        "C": "R/scratch/../run/tmp"
+      },
+      "answer": "B",
+      "why": "Po normalizácii je len scratch mimo pracovného adresára."
+    },
+    "bytes": {
+      "question": "Syntetický macOS worker povoľuje pre názov lokálneho soketu najviac 103 bajtov bez koncovej nuly. Adresár má 71 ASCII znakov, nasleduje lomka, 16 znakov é (každý 2 bajty v UTF-8) a .sock. Aká je voľba?",
+      "options": {
+        "A": "Cesta sa zmestí, má menej ako 103 znakov.",
+        "B": "Zmestí sa po odstránení .sock.",
+        "C": "Skrátiť adresár aspoň o 6 ASCII znakov pri nezmenenom názve."
+      },
+      "answer": "C",
+      "why": "71 + 1 + 32 + 5 = 109 bajtov; bez prípony je to ešte stále 104."
+    },
+    "revision": {
+      "question": "Na revízii X je kompletný úspešný záznam check_lean_static.py --lake vrátane lake build. Na jej potomkovi Y sú len úspešné Python testy. Čo je doložené?",
+      "options": {
+        "A": "Build a audit na X prešli; pre Y máme iba výsledok Python testov.",
+        "B": "Dôkazy sú overené na X aj Y.",
+        "C": "Ani na X nie je doložený build, lebo chýba samostatný príkaz."
+      },
+      "answer": "A",
+      "why": "Záznam musí patriť k hodnotenej revízii; zaznamenaný podpríkaz je dôkazom pre X."
+    },
+    "discovery": {
+      "question": "Lokálny unittest vypísal Ran 0 tests, OK. Iný príkaz spustil vlastný run() toho istého modulu a jeho úplný výpis potvrdil šesť rôznych testov bez zlyhania. Aký je výsledok?",
+      "options": {
+        "A": "Dva nezávislé behy po šesť testov.",
+        "B": "Nič nie je overené, lebo prvý príkaz nič nenašiel.",
+        "C": "Prvý beh 0, druhý 6 úspešných testov."
+      },
+      "answer": "C",
+      "why": "Treba oddeliť výsledky a počty podľa skutočného vstupného bodu."
+    },
+    "capacity": {
+      "question": "Lokálny katalóg uvádza dostupný model a systém bez pamäťového tlaku. Týždenná kvóta nie je v telemetrii. Čo vieme o zostávajúcom týždennom podiele?",
+      "options": {
+        "A": "Je nad stop hranicou, lebo model je v katalógu.",
+        "B": "Podiel nepoznáme; dostupnosť a tlak stroja sú odlišné merania.",
+        "C": "Je vyčerpaný, lebo hodnota chýba."
+      },
+      "answer": "B",
+      "why": "Ani katalóg ani stav hosta neposkytujú údaj o týždennej kvóte."
+    }
+  }
+}
