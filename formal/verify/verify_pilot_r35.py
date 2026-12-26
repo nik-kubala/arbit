@@ -573,7 +573,7 @@ def _setup_6_sk_ledger(tmp: Path, clock_fn: Any) -> tuple[Any, Any, dict[str, st
 
 
 def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
-    from surebet.execution import tests_pilot_engine as eng
+    from surebet.execution import live_policy, tests_pilot_engine as eng
     from surebet.execution.journal import StornoConfirmationError
     from surebet.execution.pilot_contracts import (
         LIVE_CAPABILITIES,
@@ -583,6 +583,7 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
         PilotConflictError,
         PilotLegInput,
         PilotSubmitStatus,
+        is_dry_only_pair,
     )
     from surebet.execution.pilot_engine import PilotGate, plan_live_legs
     from surebet.execution.pilot_ledger import (
@@ -703,6 +704,7 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
 
     # 3. Exhaustive PilotGate.evaluate(dry_run=False) across all 30 pairs x storno states
     prot_states = ("valid", "unverified", "inactive", "expired")
+    counts = {"FortunaSK": 0, "NikeSK": 0, "Tipos": 0, "denied": 0}
     for a, b in itertools.permutations(SK_BOOKS, 2):
         for sa_lbl, sb_lbl in itertools.product(prot_states, repeat=2):
             seqs += 1
@@ -729,6 +731,36 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
                      f"py={actual} lean={expected} blocks={dec.blocks}")
             if dec.allowed and dec.leg1 is not None:
                 sa.check(dec.leg1.bookmaker != "Synottip", suite, f"gate_syn:{a}/{b}", "Synottip allowed as leg1")
+            # Independent of the Lean mirror: both permutations must preserve
+            # the exact selections and prefer the protected higher-ranked leg.
+            if "Tipos" in (a, b) and {a, b} & {"FortunaSK", "NikeSK"}:
+                preferred, fallback = ((l1, sa_lbl), (l2, sb_lbl)) if b == "Tipos" else ((l2, sb_lbl), (l1, sa_lbl))
+                want = ((preferred[0], fallback[0]) if preferred[1] == "valid" else
+                        (fallback[0], preferred[0]) if fallback[1] == "valid" else None)
+                counts[actual[0] if actual else "denied"] += 1
+                sa.check(((dec.leg1, dec.leg2) if dec.allowed else None) == want,
+                         suite, f"tipos:{a}:{sa_lbl}/{b}:{sb_lbl}", "wrong protected selection")
+    sa.check(counts == {"FortunaSK": 8, "NikeSK": 8, "Tipos": 12, "denied": 36},
+             suite, "tipos:matrix", "incomplete planning matrix")
+    sa.check("Tipos" not in live_policy.enabled(live_policy.default_policy()), suite,
+             "tipos:off", "Tipos must remain disabled by default")
+    for book in ("FortunaSK", "NikeSK"):
+        pair = (book, "Tipos")
+        sa.check(live_policy.cap(live_policy.default_policy(), pair) == 0
+                 and is_dry_only_pair(pair) and is_dry_only_pair(pair[::-1]),
+                 suite, f"tipos:{book}:default", "planning must not enable execution or automatic reversal")
+        for enabled, hedge_enabled in itertools.product((False, True), repeat=2):
+            policy = live_policy.default_policy()
+            policy["books"][book]["enabled"] = enabled
+            policy["books"]["Tipos"]["enabled"] = hedge_enabled
+            sa.check((live_policy.cap(policy, pair) > 0) == (enabled and hedge_enabled),
+                     suite, f"tipos:{book}:{enabled}:{hedge_enabled}", "account choices not independent")
+    for confirmed, at, kickoff, expected in (
+        (-1, 0, 60, False), (0, 0, 60, True), (1, 0, 60, False),
+        (0, 14.999, 60, True), (0, 15, 60, False), (1, 10, 10, False),
+    ):
+        sa.check(live_policy.fresh_hedge(now, now + confirmed, now + at, now + kickoff) is expected,
+                 suite, f"hedge:{confirmed}:{at}:{kickoff}", "wrong final hedge freshness")
     # 4. Real PilotLedgerBridge Synottip-as-Leg1 rejections & Leg-2 acceptance + PilotStore locked-adapter check
     with _real_tmpdir("r35_1_led_") as td:
         tmp = Path(os.path.realpath(td))
@@ -932,6 +964,109 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
 # ---------------------------------------------------------------------------
 # Suite R35-2: pilot_ledger Exposure, Settlement, Crash/Restart & Recovery
 # ---------------------------------------------------------------------------
+
+def _suite_refund_replay(sa: _StatsAdapter) -> None:
+    """Interrupt each real SQLite commit boundary; replay only the accounting facts."""
+    from surebet.execution.journal import StornoConfirmationError
+    from surebet.execution.pilot_ledger import PilotLedgerBridge, PilotLegFill, PilotStornoConfirmed
+    from surebet.execution.tests_pilot_ledger import _db_fingerprint
+    from surebet.inspector.redesign import bettracker_journal
+    from surebet.inspector.redesign.bettracker_store import BetError, Ledger
+
+    class InterruptedWrite(Exception):
+        pass
+
+    suite = "refund_replay"
+    a0, d0 = sa.assertions, sa.div_count()
+    now = 1_800_000_000
+    accepted = now * 1_000_000 - 100
+    seqs = 0
+    for book, stage, (stake, offset) in itertools.product(
+        ("FortunaSK", "NikeSK"), ("decision", "credit"), ((413, 0), (700, 10), (1100, 20)),
+    ):
+        seqs += 1
+        label = f"{book}:{stage}:{seqs}"
+        with _real_tmpdir("refund_") as td:
+            path = Path(td).resolve()
+            ledger, bridge, ids = _setup_6_sk_ledger(path, lambda: now)
+            try:
+                fill = PilotLegFill(audit_attempt_id="pair", bookmaker=book, ticket_id="first",
+                                    stake_cents=stake, odds=Decimal("2.10"), accepted_us=accepted, home="A", away="B")
+                placed = bridge.record_leg1_placed(fill)
+                proof = PilotStornoConfirmed(
+                    audit_attempt_id="pair", bookmaker=book, leg1_op_id=placed.op_id,
+                    leg1_bt_ticket_id=placed.ticket_id, leg1_ticket_id=fill.ticket_id, refunded_cents=stake,
+                    cancellation_ref="receipt", ledger_refund_ref="credit",
+                    cancelled_us=accepted + 10, refunded_us=accepted + offset,
+                )
+                with ledger.locked() as db:
+                    before = _db_fingerprint(db)
+                for field in ("cancelled_us", "refunded_us"):
+                    try:
+                        bridge.record_leg1_storno_confirmed(replace(proof, **{field: accepted - 1}))
+                    except StornoConfirmationError:
+                        with ledger.locked() as db:
+                            sa.check(before == _db_fingerprint(db), suite, f"{label}:{field}", "early proof wrote data")
+                    else:
+                        sa.check(False, suite, f"{label}:{field}", "proof predates acceptance")
+
+                apply = ledger.apply
+
+                def interrupt(actor, command):
+                    result = apply(actor, command)
+                    if command["action"] == stage:
+                        raise InterruptedWrite
+                    return result
+
+                with patch.object(ledger, "apply", interrupt):
+                    try:
+                        bridge.record_leg1_storno_confirmed(proof)
+                    except InterruptedWrite:
+                        pass
+                    else:
+                        raise AssertionError("missed commit boundary")
+            finally:
+                ledger.close()
+
+            ledger = Ledger(path / "bettracker.sqlite3", now=lambda: now * 1_000_000)
+            try:
+                bridge = PilotLedgerBridge(ledger, account_ids=ids, now_us=lambda: now * 1_000_000)
+                expected_open = stake if stage == "decision" else 0
+                sa.check(bridge.exposure_cents()[book] == expected_open, suite, label, "incorrect restart exposure")
+                first = bridge.record_leg1_storno_confirmed(proof)
+                with ledger.locked() as db:
+                    after = _db_fingerprint(db)
+                    credit = db.execute(
+                        "SELECT e.effective_us FROM payments p JOIN events e ON p.event_seq=e.seq "
+                        "WHERE e.ticket=? AND p.account=? AND p.decision_seq=?",
+                        (placed.ticket_id, ids[book], first.decision_seq),
+                    ).fetchall()
+                    audit = db.execute("SELECT COUNT(*) FROM events WHERE ticket=? AND kind='pilot_storno_confirmed'",
+                                       (placed.ticket_id,)).fetchone()[0]
+                    net = db.execute(
+                        "SELECT SUM(cash), SUM(held), SUM(open_cost), SUM(pnl), SUM(turnover), SUM(settled_cost) "
+                        "FROM entries WHERE ticket=?", (placed.ticket_id,),
+                    ).fetchone()
+                sa.check(len(credit) == audit == 1 and credit[0][0] == max(proof.cancelled_us, proof.refunded_us),
+                         suite, label, "wrong refund timing or duplicate write")
+                sa.check(tuple(net) == (0, 0, 0, 0, stake, stake) and first.state == "fully_refunded"
+                         and not any(bridge.exposure_cents().values()), suite, label, "accounting mismatch")
+                replay = bridge.record_leg1_storno_confirmed(proof)
+                sa.check(replay.duplicate and (replay.decision_seq, replay.credit_seq, replay.meta_seq)
+                         == (first.decision_seq, first.credit_seq, first.meta_seq), suite, label, "unstable replay")
+                try:
+                    bridge.record_leg1_storno_confirmed(replace(proof, ledger_refund_ref="conflict"))
+                except BetError as exc:
+                    sa.check(exc.code == "idempotency_conflict", suite, label, "wrong replay conflict")
+                else:
+                    sa.check(False, suite, label, "accepted changed proof")
+                with ledger.locked() as db:
+                    bettracker_journal.verify(db)
+                    sa.check(after == _db_fingerprint(db), suite, label, "replay changed persisted facts")
+            finally:
+                ledger.close()
+    sa.record_suite(suite, seqs, 4 * seqs, sa.assertions - a0, d0)
+
 
 def _suite_r35_2_ledger(sa: _StatsAdapter) -> None:
     from surebet.execution import tests_pilot_engine as eng
@@ -1947,6 +2082,16 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
         sa.check(dl_val == 1000.0 + exp_win, suite, f"r34b_storno:{book}:deadline", f"dl={dl_val} exp={1000.0 + exp_win}")
         sa.check(pe._resolve_leg1_storno_deadline(book, 1000.0, ticket_deadline_at=1025.0) == 1025.0, suite, f"r34b_storno:{book}:tight_dl", "tight ticket deadline must win")
         sa.check(pe._resolve_leg1_storno_deadline(book, 1000.0, event_start_at=1015.0) == 1015.0, suite, f"r34b_storno:{book}:start_clamp", "event_start_at must clamp deadline")
+        for ticket, start in itertools.product((None, 0, exp_win - 1, exp_win + 1), (exp_win - 2, exp_win + 2)):
+            resolved = pe._resolve_leg1_storno_deadline(
+                book, 1000, event_start_at=1000 + start, storno_activated=True,
+                ticket_deadline_at=None if ticket is None else 1000 + ticket,
+            )
+            expected = 1000 + min(exp_win, start, exp_win if ticket is None else ticket)
+            remaining = pe._remaining_storno_sec(book, 1000, expected, ticket_deadline_at=resolved,
+                                                event_start_at=1000 + start, storno_activated=True)
+            sa.check(resolved == expected and remaining == 0, suite, f"resolve:{book}:{ticket}:{start}",
+                     "wrong deadline or positive remaining time at expiry")
 
     # Conditional-window (None) SK books: ZERO TypeError; explicit deadline, storno_activated=True (30s), fail-closed without proof
     for cond_bk in ("TipsportSK", "MonacoBetSK"):
@@ -2005,6 +2150,7 @@ def run_ledger_r35_suites(stats: Any) -> dict[str, Any]:
     _ensure_repo_on_path()
     sa = _StatsAdapter(stats)
     _suite_r35_2_ledger(sa)
+    _suite_refund_replay(sa)
     return dict(sa.suites)
 
 

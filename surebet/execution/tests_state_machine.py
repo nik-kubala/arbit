@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -1004,8 +1005,10 @@ class StateMachineAndJournalTests(unittest.TestCase):
 
     def _legs(self, b1: str = "Stake", b2: str = "FortunaSK", p1: str = "2.10", p2: str = "2.10") -> list[LegQuote]:
         return [
-            LegQuote(bookmaker=b1, price=p1, outcome="home", fixture="fx1", confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
-            LegQuote(bookmaker=b2, price=p2, outcome="away", fixture="fx2", confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
+            LegQuote(bookmaker=b1, price=p1, outcome="home", fixture="fx1", market_id="m1", selection_id="s1",
+                     confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
+            LegQuote(bookmaker=b2, price=p2, outcome="away", fixture="fx2", market_id="m2", selection_id="s2",
+                     confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
         ]
 
     def test_happy_path_storno_ordering_and_wal_append_only(self) -> None:
@@ -1056,7 +1059,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm.confirm_leg1("cmd-l1-acc", self.now + 1, ticket_id="T1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
             self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
 
-            sm.enter_leg2_recalc("cmd-recalc", self.now + 2, leg2_quote=LegQuote("Synottip", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm.enter_leg2_recalc("cmd-recalc", self.now + 2, leg2_quote=replace(sm.leg2, price="2.10", confirmed_at=self.now + 1.5))
             self.assertEqual(sm.state, ExecutionState.LEG2_RECALC)
 
             out2 = sm.evaluate_and_begin_leg2_submit("cmd-l2-sub", self.now + 2.5)
@@ -1084,7 +1087,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             self.assertEqual(sm.state, ExecutionState.LEG1_CAPPED)
             self.assertEqual(sm.runtime["leg1_accepted_cents"], 413)
 
-            r = sm.enter_leg2_recalc("c4", self.now + 2, leg2_quote=LegQuote("Synottip", "2.15", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            r = sm.enter_leg2_recalc("c4", self.now + 2, leg2_quote=replace(sm.leg2, price="2.15", confirmed_at=self.now + 1.5))
             self.assertEqual(r.details["leg1_accepted_cents"], 413)
             self.assertEqual(r.details["leg2_recalc_cents"], 400)
             self.assertGreater(r.details["worst_net_cents"], 0)
@@ -1101,7 +1104,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm2.begin_leg1_submit("d2", self.now)
             sm2.cap_leg1("d3", self.now + 1, ticket_id="FORT-1", accepted_cents=413, accepted_odds="2.00", accepted_at=self.now + 1)
-            sm2.enter_leg2_recalc("d4", self.now + 2, leg2_quote=LegQuote("Tipos", "1.90", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm2.enter_leg2_recalc("d4", self.now + 2, leg2_quote=replace(sm2.leg2, price="1.90", confirmed_at=self.now + 1.5))
             out_rej = sm2.evaluate_and_begin_leg2_submit("d5", self.now + 2.5)
             self.assertEqual(out_rej.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
             self.assertFalse(out_rej.external_submit_allowed)
@@ -1115,7 +1118,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm.begin_leg1_submit("s2", self.now)
             sm.cap_leg1("s3", self.now + 1, ticket_id="FORT-99", accepted_cents=413, accepted_odds="2.10", accepted_at=self.now + 1)
-            sm.enter_leg2_recalc("s4", self.now + 2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm.enter_leg2_recalc("s4", self.now + 2, leg2_quote=replace(sm.leg2, price="2.10", confirmed_at=self.now + 1.5))
             sm.evaluate_and_begin_leg2_submit("s5", self.now + 2.5)
             sm.reject_leg2("s6", self.now + 3, reason="odds_suspended")
             self.assertEqual(sm.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
@@ -1200,7 +1203,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
                 accepted_at=self.now + 1,
             )
             self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
-            sm.enter_leg2_recalc("rec-r2", self.now + 65, leg2_quote=LegQuote("TipsportSK", "2.10", confirmed_at=self.now + 64, event_start_at=self.now + 3600))
+            sm.enter_leg2_recalc("rec-r2", self.now + 65, leg2_quote=replace(sm.leg2, price="2.10", confirmed_at=self.now + 64))
             # Storno window for Tipos (60s) already expired at self.now+65 -> LEG2_REJECTED_STORNO_NEEDED -> MANUAL
             out_exp = sm.evaluate_and_begin_leg2_submit("rec-b2", self.now + 65)
             self.assertEqual(out_exp.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
@@ -1260,7 +1263,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
                 proof=ProviderOutcomeProof("FortunaSK", "Q-F1", self.now + 8, ticket_id="FORT-C1"),
                 accepted_cents=413, accepted_odds="2.10", accepted_at=self.now + 2,
             )
-            sm3_again.enter_leg2_recalc("cr-r2", self.now + 9, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 8, event_start_at=self.now + 3600))
+            sm3_again.enter_leg2_recalc("cr-r2", self.now + 9, leg2_quote=replace(sm3_again.leg2, price="2.10", confirmed_at=self.now + 8))
             with self.assertRaises(SimulatedCrash):
                 sm3_again.evaluate_and_begin_leg2_submit("cr-s2", self.now + 9, crash_hook=crash_after)
 
@@ -1349,7 +1352,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             r_rem = sm.enter_leg2_recalc(
                 "ec4",
                 self.now + 2,
-                leg2_quote=LegQuote("NikeSK", "2.20", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600),
+                leg2_quote=replace(sm.leg2, price="2.20", confirmed_at=self.now + 1.5),
                 daily_turnover_remaining_cents=350,
             )
             self.assertEqual(r_rem.details["leg2_recalc_cents"], 300)
@@ -1358,7 +1361,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             out_hi = sm.evaluate_and_begin_leg2_submit(
                 "ec5",
                 self.now + 2.5,
-                leg2_quote=LegQuote("NikeSK", "3.20", confirmed_at=self.now - 5.0, event_start_at=self.now + 3600),
+                leg2_quote=replace(sm.leg2, price="3.20", confirmed_at=self.now - 5.0),
                 detected_at=self.now - 5.0,
             )
             self.assertEqual(out_hi.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
@@ -1442,7 +1445,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm_cap.confirm_leg1("f4-3", self.now + 1, ticket_id="F4-T1", accepted_cents=1000, accepted_odds="1.80", accepted_at=self.now + 1)
             sm_cap.enter_leg2_recalc(
                 "f4-4", self.now + 2,
-                leg2_quote=LegQuote("NikeSK", "3.20", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600),
+                leg2_quote=replace(sm_cap.leg2, price="3.20", confirmed_at=self.now + 1.5),
                 daily_turnover_remaining_cents=600,
             )
             out_f4 = sm_cap.evaluate_and_begin_leg2_submit(
@@ -1459,8 +1462,10 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm_mid2 = ExecutionStateMachine.plan(
                 journal, "m2-1", "exec-midnight-2",
                 legs=[
-                    LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
-                    LegQuote("NikeSK", "2.10", outcome="away", confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
+                    LegQuote("FortunaSK", "2.10", outcome="home", fixture="fx1", market_id="m1", selection_id="s1",
+                             confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
+                    LegQuote("NikeSK", "2.10", outcome="away", fixture="fx2", market_id="m2", selection_id="s2",
+                             confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
                 ],
                 policy=ExecutionPolicy(
                     per_leg_cap_cents=1500, per_arb_cap_cents=3000, daily_turnover_cap_cents=2500,
@@ -1470,7 +1475,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm_mid2.begin_leg1_submit("m2-2", t_d1, active_holds=())
             sm_mid2.confirm_leg1("m2-3", t_d1 + 1, ticket_id="M2-1", accepted_cents=1200, accepted_odds="2.10", accepted_at=t_d1 + 1)
-            sm_mid2.enter_leg2_recalc("m2-4", t_d2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=t_d2 - 1, event_start_at=t_d1 + 3600))
+            sm_mid2.enter_leg2_recalc("m2-4", t_d2, leg2_quote=replace(sm_mid2.leg2, confirmed_at=t_d2 - 1))
             out_m2 = sm_mid2.evaluate_and_begin_leg2_submit("m2-5", t_d2 + 1, active_holds=())
             self.assertEqual(out_m2.state, ExecutionState.LEG2_SUBMITTING, out_m2.details)
             sm_mid2.confirm_leg2("m2-6", t_d2 + 2, ticket_id="M2-2", accepted_cents=1200, accepted_odds="2.10", accepted_at=t_d2 + 2)
@@ -1484,7 +1489,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm_sd.begin_leg1_submit("sd2", self.now, active_holds=())
             sm_sd.confirm_leg1("sd3", self.now + 1, ticket_id="SD-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
-            sm_sd.enter_leg2_recalc("sd4", self.now + 2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm_sd.enter_leg2_recalc("sd4", self.now + 2, leg2_quote=replace(sm_sd.leg2, price="2.10", confirmed_at=self.now + 1.5))
             out_sd = sm_sd.evaluate_and_begin_leg2_submit(
                 "sd5", self.now + 2.5,
                 accepted_tickets=[AcceptedTicketRecord("other-op", self.now - 30, 1000, "EUR")],
@@ -1502,7 +1507,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm_unav.confirm_leg1("un3", self.now + 1, ticket_id="UN-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
             out_unav = sm_unav.enter_leg2_recalc(
                 "un4", self.now + 2,
-                leg2_quote=LegQuote("NikeSK", "1.00", status="suspended", confirmed_at=self.now + 1.5),
+                leg2_quote=replace(sm_unav.leg2, price="1.00", status="suspended", confirmed_at=self.now + 1.5),
                 storno_on_unavailable=True,
             )
             self.assertEqual(out_unav.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)

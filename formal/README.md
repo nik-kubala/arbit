@@ -18,7 +18,7 @@ Machine-verified Lean 4 (`leanprover/lean4:v4.14.0`, pure `Init` only) formal pr
 | `formal/verify/verify_pilot_r35.py` | Standalone & integrated differential verifier against `surebet/execution/` and `phaseb-exec-broker`. `--strict-upstream` also fails on tracked findings; `--spec-only` tests the Python model without the runtime. Neither substitutes for checking the Lean proofs. |
 | `formal/verify/verify_arb_partition.py` | Domain 1 adversarial verifier (**103,497** checks against `surebet/arbitrage.py`, `surebet/settlement*.py`). |
 | `formal/verify/verify_whole_euro_alloc.py` | Domains 2 & 3 adversarial verifier (**51,480** cases against `surebet/inspector/allocation.py`, `execution.js`, `assisted.js`, `telegram_calc.py`, `owner_stake.py`, `arb.py`). |
-| `formal/verify/verify_ledger_invariants.py` | Domain 4 + R35-2 adversarial state-machine verifier (**5,333** invariant checks across `292` sequences / `4,514` transitions against real SQLite BetTracker v1/v2 & `pilot_ledger`). |
+| `formal/verify/verify_ledger_invariants.py` | Domain 4 + R35-2 adversarial state-machine verifier against real SQLite BetTracker v1/v2 & `pilot_ledger`, including interrupted refund replay. |
 | `formal/verify/verify_subset_identity.py` | Domain 5 adversarial subset-identity verifier (**2,662** invariant checks across 660 cases against live `surebet/matcher.py` / `surebet/match_store.py`). |
 | `formal/verify/verify_execution_state_machine.py` | Domain 6 + R35-1/3/4 adversarial Phase B & pilot verifier against `surebet/execution/` and `phaseb-exec-broker`. |
 | `formal/verify/verify_arb_partition_r19.py` | Domain 7 adversarial R19 market-partition & false-arb verifier (**17,043** exact-`Fraction` checks; `--strict-upstream` audits tracked upstream combo bugs). |
@@ -26,6 +26,15 @@ Machine-verified Lean 4 (`leanprover/lean4:v4.14.0`, pure `Init` only) formal pr
 | `surebet/formal_tests.py` | `unittest` & CLI CI gate integrating both static Lean verification and unweakened `formal/verify/run_all.py`. |
 
 All six `.lean` files use **Lean 4 core (`Init` only)**. `check_lean_static.py --lake` reports the current theorem counts, checks for forbidden constructs, builds the modules and verifies `#print axioms` output for all public theorems. Only the standard core axioms (`propext`, `Classical.choice`, `Quot.sound`) are allowed.
+
+## Ochrana prvej stávky pri dvojici s Tiposom
+
+- Plánovač v oboch poradiach uprednostní chránenú FortunaSK alebo NikeSK. Tipos môže byť prvý iba s vlastnou platnou ochranou, ak preferovaná stávka ochranu nemá. Ak chýba ochrana na oboch stranách, plán nevznikne. Každý účet potrebuje vlastné povolenie; Tipos je predvolene vypnutý. Pri zlyhaní druhej stávky pilot vyžaduje ručný zásah a automatické storno dvojice s Tiposom nepovolí.
+- Automat pred prvou stávkou kontroluje identitu oboch výberov a začiatky udalostí. Pri prepočte a pred druhou stávkou musí sedieť kancelária, udalosť, trh, výber aj výsledok. Potvrdenie kurzu musí pochádzať z intervalu od prijatia prvej stávky po aktuálny čas a musí byť mladšie ako 15 sekúnd.
+- `evaluate_storno_window` dáva prednosť termínu na tikete a zahŕňa koncový okamih. Na vytvorenie pokynu musí zostať kladný čas do najskoršieho z termínov plánu, potvrdenia, pevného limitu od prijatia a začiatku udalosti. Presne po 60 sekundách už ochrana Tiposu nestačí. Reštart nesmie obnoviť zrušenú ochranu ani predĺžiť termín.
+- BetTracker potrebuje samostatné potvrdenie storna a vrátenia prostriedkov k prijatému tiketu. Oba časy musia byť aspoň časom prijatia. Pri rozdiele hodín sa kredit účtuje v neskoršom čase. `refund_replay` overuje prerušenie po rozhodnutí aj po kredite, následné otvorenie SQLite a opakovanie bez dvojitého účtovania.
+
+Offline overenie: `python3 formal/verify/verify_execution_state_machine.py --require-python` a `python3 formal/verify/verify_pilot_r35.py --strict-upstream`. Testy používajú syntetické dáta a neoverujú správanie skutočnej kancelárie.
 
 ## 1-Command Local Lean 4 Verification
 
@@ -36,7 +45,7 @@ When Lean 4 (`elan` + `leanprover/lean4:v4.14.0`) is installed locally:
 (cd formal/lean && lake build)
 ```
 
-Or run the strict combined static + `lake build` + `lake env lean <root>.lean` axiom gate (always re-evaluates `#print axioms` even with a warm `.lake/build` cache, verifies all 295 public theorems emit an axiom report, and rejects `sorryAx` or any non-standard axiom outside `{propext, Classical.choice, Quot.sound}`):
+Or run the strict combined static + `lake build` + `lake env lean <root>.lean` axiom gate (always re-evaluates `#print axioms` even with a warm `.lake/build` cache, verifies all public theorems emit an axiom report, and rejects `sorryAx` or any non-standard axiom outside `{propext, Classical.choice, Quot.sound}`):
 
 ```bash
 python3 formal/verify/check_lean_static.py --lake

@@ -398,12 +398,14 @@ def _valid_ledger_refund(ex: Any, sm: Any, ts: float, *, entry_id: str = "LED-00
     )
 
 
-def _reach_state(ex: Any, journal: Any, exec_id: str, target_state: str, *, now_ts: float = T0) -> tuple[Any, dict[str, str]]:
+def _reach_state(ex: Any, journal: Any, exec_id: str, target_state: str, *, now_ts: float = T0,
+                 legs: tuple[Any, Any] | None = None) -> tuple[Any, dict[str, str]]:
     """Drive a genuine ExecutionStateMachine from PLANNED into any of the 16 states.
 
     Returns `(sm, recorded_cmd_ids)` where `recorded_cmd_ids` tracks original pre-submit cmd_ids.
     """
-    legs = _make_arb_legs(ex, book1="Synottip", book2="FortunaSK", now_ts=now_ts)  # reversed input order!
+    if legs is None:
+        legs = _make_arb_legs(ex, book1="Synottip", book2="FortunaSK", now_ts=now_ts)  # reversed input order!
     pol = _make_policy(ex)
     cmd_ids: dict[str, str] = {}
     cmd_ids["plan"] = f"{exec_id}:plan"
@@ -2460,18 +2462,18 @@ def _spec_window_eligible(
     rule = _spec_storno_rule(book)
     if is_live or not storno_activated or not _spec_rule_verified_online(rule):
         return False
-    if now_ts < accepted_at or now_ts >= event_start_at:
+    if now_ts < accepted_at or now_ts >= event_start_at or safety_margin < 0:
         return False
-    if rule["window_sec"] is not None:
-        deadline = accepted_at + int(rule["window_sec"])
-    elif ticket_deadline_at is not None:
+    if ticket_deadline_at is not None:
         deadline = ticket_deadline_at
+    elif rule["window_sec"] is not None:
+        deadline = accepted_at + int(rule["window_sec"])
     elif rule["min_window_sec"] is not None:
         deadline = accepted_at + int(rule["min_window_sec"])
     else:
         return False
     effective_deadline = min(deadline, event_start_at)
-    return (effective_deadline - now_ts) > safety_margin
+    return now_ts + safety_margin <= effective_deadline
 
 
 def _spec_valid_cancel_proof(m: _SpecMachine, cp: _SpecCancelProof) -> bool:
@@ -2961,9 +2963,13 @@ def _run_spec_only_verification(stats: VerifierStats) -> None:
                             stats.check(not ok, suite2, f"win_fail_closed:{b}:{elapsed}:{is_live}:{activated}:{margin}", f"got {ok}")
                         else:
                             win = rule["window_sec"] if rule["window_sec"] is not None else rule["min_window_sec"]
-                            expected = (win - elapsed) > margin
+                            expected = (win - elapsed) >= margin
                             stats.check(ok == expected, suite2, f"win_exact:{b}:{elapsed}:{margin}", f"got {ok} exp {expected}")
 
+    for book, elapsed, ticket, margin, expected in _WINDOW_BOUNDARIES:
+        s2_seqs += 1
+        ok = _spec_window_eligible(book, 0, elapsed, 5000, ticket_deadline_at=ticket, safety_margin=margin)
+        stats.check(ok == expected, suite2, f"ticket:{book}:{elapsed}:{ticket}:{margin}", "window mismatch")
     stats.record_suite(suite2, s2_seqs, s2_trans, stats.assertions - a0, div0)
 
     # --- Suite 3: Dual-proof refund attacks & valid cross-product ---
@@ -3195,6 +3201,149 @@ def _load_r35_verifier():
     return verify_pilot_r35
 
 
+# The raw R16 window includes its endpoint and uses a ticket in preference
+# to the default. Neither fact permits an intent with expired protection.
+_WINDOW_BOUNDARIES = (
+    ("Tipos", 60, None, 0, True), ("Tipos", 61, None, 0, False),
+    ("Tipos", 61, 90, 0, True), ("Tipos", 31, 30, 0, False),
+    ("NikeSK", 55, 60, 5, True), ("NikeSK", 56, 60, 5, False),
+    ("FortunaSK", 61, 60, 0, False), ("FortunaSK", 600, None, 0, True),
+)
+
+
+def verify_protected_hedge(ex: Any, stats: VerifierStats) -> None:
+    """Direct runtime vs fallback; real journal transitions, no adapters."""
+    from surebet.execution.pilot_contracts import is_dry_only_pair
+
+    suite = "protected_hedge"
+    start, divs = stats.assertions, len(stats.divergences)
+    seqs = transitions = 0
+    for book, elapsed, ticket, margin, expected in _WINDOW_BOUNDARIES:
+        seqs += 1
+        raw = ex.evaluate_storno_window(book, 0, elapsed, event_start_at=5000, storno_activated=True,
+                                        ticket_deadline_at=ticket, safety_margin_sec=margin)
+        spec = _spec_window_eligible(book, 0, elapsed, 5000, ticket_deadline_at=ticket, safety_margin=margin)
+        stats.check(spec == raw.eligible == expected, suite, f"raw:{book}:{elapsed}:{ticket}:{margin}",
+                    "raw window / fallback mismatch")
+
+    accepted = T0 + 2
+    for book, hard in (("FortunaSK", 600), ("NikeSK", 300), ("Tipos", 60)):
+        # Reversed input with unprotected second leg. Tipos first only probes
+        # expiry of its own protection; this never authorizes a pilot account.
+        other = "Tipos" if book != "Tipos" else "NikeSK"
+        cases = [
+            # elapsed, plan deadline, receipt deadline, activated, hedge, cancel a second later
+            (hard, None, None, True, False, False),
+            (hard + 1, None, hard + 30, True, False, False),
+            (3, 3, 20, True, False, False),
+            (3, 20, 3, True, False, False),
+            (3, None, None, False, False, False),
+            (3, None, 4, True, True, False),
+            (3, None, 5, True, True, True),
+        ]
+        if book == "Tipos":
+            cases = cases[:2]
+        for elapsed, plan, receipt, active, hedge, cancel in cases:
+            seqs += 1
+            eid = f"deadline-{seqs}"
+            t = accepted + elapsed
+            legs = _make_arb_legs(ex, book1=book, book2=other,
+                                  l1_kwargs={"ticket_storno_deadline_at": accepted + plan if plan else None},
+                                  l2_kwargs={"storno_verified": False})
+            with _tmp_dir() as tmp:
+                path = Path(tmp) / "window.db"
+                with ex.ExecutionJournal(path) as journal:
+                    sm, _ = _reach_state(ex, journal, eid, "LEG2_RECALC", legs=legs[::-1])
+                    result = sm.evaluate_and_begin_leg2_submit(
+                        "hedge", t, leg2_quote=_fresh_leg2_quote(ex, sm, t), storno_activated=active,
+                        ticket_storno_deadline_at=accepted + receipt if receipt else None)
+                    transitions += 5
+                    stats.check(sm.leg1.bookmaker == book and result.external_submit_allowed is hedge
+                                and result.state.value == ("LEG2_SUBMITTING" if hedge else "LEG2_REJECTED_STORNO_NEEDED"),
+                                suite, eid, "wrong protection at hedge")
+                    if result.external_submit_allowed:
+                        sm.reject_leg2("reject", t, reason="synthetic")
+                        transitions += 1
+                with ex.ExecutionJournal(path) as journal:
+                    sm = ex.ExecutionStateMachine(journal, eid)
+                    # A later override after reopening cannot restore lost protection.
+                    out = sm.begin_storno("cancel", t + 1, ticket_deadline_at=t + 30, storno_activated=True)
+                    replay = sm.begin_storno("cancel", t + 1, ticket_deadline_at=t + 30, storno_activated=True)
+                    transitions += 1
+                    stats.check(out.external_submit_allowed is cancel and out.state.value == (
+                        "STORNO_SUBMITTING" if cancel else "MANUAL_INTERVENTION_REQUIRED"),
+                        suite, f"cancel:{eid}", "lost receipt or accepted an expired window")
+                    stats.check(replay.replayed and not replay.external_submit_allowed and replay.seq == out.seq,
+                                suite, f"replay:{eid}", "replay rearmed a cancellation")
+                    journal.verify_execution_integrity(eid)
+
+    with _tmp_dir() as tmp, ex.ExecutionJournal(Path(tmp) / "identity.db") as journal:
+        for book, side, field in itertools.product(
+            ("FortunaSK", "NikeSK"), (0, 1), ("fixture", "market_id", "selection_id", "outcome", "event_start_at"),
+        ):
+            seqs += 1
+            eid = f"missing-{seqs}"
+            legs = list(_make_arb_legs(ex, book1=book, book2="Tipos"))
+            legs[side] = replace(legs[side], **{field: None if field == "event_start_at" else " "})
+            sm, _ = _reach_state(ex, journal, eid, "PLANNED", legs=tuple(legs))
+            out = sm.begin_leg1_submit(eid + ":begin", T0 + 1, active_holds=())
+            transitions += 2
+            stats.check(out.state == ex.ExecutionState.ABORTED and not journal.list_intents(eid),
+                        suite, f"{eid}:{field}", "opened exposure without a complete pair")
+        for book, bad in itertools.product(("FortunaSK", "NikeSK", "Tipos"), (
+            {"ticket_storno_deadline_at": T0 + 1}, {"storno_activated": "false"}, {"storno_verified": "false"},
+        )):
+            seqs += 1
+            eid = f"expired-{seqs}"
+            legs = _make_arb_legs(ex, book1=book, book2="Tipos" if book != "Tipos" else "NikeSK",
+                                  l1_kwargs=bad,
+                                  l2_kwargs={"storno_verified": False})
+            sm, _ = _reach_state(ex, journal, eid, "PLANNED", legs=legs)
+            out = sm.begin_leg1_submit(eid + ":begin", T0 + 1, active_holds=())
+            transitions += 2
+            stats.check(out.state == ex.ExecutionState.ABORTED and not journal.list_intents(eid),
+                        suite, eid, "opened exposure with expired or invalid protection")
+        for book, (observed, elapsed, allowed) in itertools.product(("FortunaSK", "NikeSK"), (
+            (-1, 2, False), (3, 2, False), (0, 14.999, True), (0, 15, False),
+        )):
+            seqs += 1
+            eid = f"fresh-{seqs}"
+            legs = _make_arb_legs(ex, book1=book, book2="Tipos")
+            sm, _ = _reach_state(ex, journal, eid, "LEG2_RECALC", legs=legs)
+            quote = replace(sm.leg2, confirmed_at=accepted + observed)
+            out = sm.evaluate_and_begin_leg2_submit(eid + ":begin", accepted + elapsed, leg2_quote=quote)
+            transitions += 5
+            stats.check(out.external_submit_allowed is allowed and out.state.value == (
+                "LEG2_SUBMITTING" if allowed else "LEG2_REJECTED_STORNO_NEEDED"),
+                suite, eid, "must require a fresh post-acceptance quote")
+            if out.external_submit_allowed:
+                sm.reject_leg2(eid + ":reject", accepted + elapsed, reason="synthetic")
+                # Apply the pilot's manual-only reversal rule while time remains.
+                pair = (sm.leg1.bookmaker, sm.leg2.bookmaker)
+                reversal = sm.begin_storno(eid + ":manual", accepted + elapsed,
+                                           storno_activated=not is_dry_only_pair(pair))
+                transitions += 2
+                stats.check(reversal.state == ex.ExecutionState.MANUAL_INTERVENTION_REQUIRED
+                            and not reversal.external_submit_allowed and len(journal.list_intents(eid)) == 2,
+                            suite, eid, "manual-only reversal created a cancellation intent")
+        for book, at_recalc, field, value in itertools.product(
+            ("FortunaSK", "NikeSK"), (True, False),
+            ("fixture", "market_id", "selection_id", "outcome"), ("", "other"),
+        ):
+            seqs += 1
+            eid = f"identity-{seqs}"
+            legs = _make_arb_legs(ex, book1=book, book2="Tipos")
+            sm, _ = _reach_state(ex, journal, eid, "LEG1_CONFIRMED" if at_recalc else "LEG2_RECALC", legs=legs)
+            quote = replace(_fresh_leg2_quote(ex, sm, T0 + 4), **{field: value})
+            step = sm.enter_leg2_recalc if at_recalc else sm.evaluate_and_begin_leg2_submit
+            out = step(eid + ":change", T0 + 4, leg2_quote=quote)
+            transitions += 4 if at_recalc else 5
+            stats.check(out.state == ex.ExecutionState.LEG2_REJECTED_STORNO_NEEDED
+                        and not out.external_submit_allowed and len(journal.list_intents(eid)) == 1,
+                        suite, f"{eid}:{field}", "changed or missing native identity passed")
+    stats.record_suite(suite, seqs, transitions, stats.assertions - start, divs)
+
+
 def verify_pilot_order(stats: VerifierStats) -> None:
     """Check the real pilot planner, independently of its capability registry."""
     from surebet.execution.pilot_contracts import PilotLegInput
@@ -3264,6 +3413,7 @@ def main(argv: list[str] | None = None) -> int:
             ):
                 fn(ex, stats)
             if source_label == "direct_import":
+                verify_protected_hedge(ex, stats)
                 verify_pilot_order(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():

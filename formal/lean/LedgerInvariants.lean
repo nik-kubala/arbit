@@ -675,6 +675,45 @@ theorem full_void_refund_exact_roundtrip (s : AccountLedger) (a : Int) :
   dsimp only [runTrace, step, AccountLedger.available]
   refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> omega
 
+/-- The ledger rejects either proof before acceptance. For wallet clock skew
+    after acceptance it books the credit at the later evidence timestamp. -/
+def refundCreditTime (accepted cancelled refunded : Nat) : Option Nat :=
+  if cancelled < accepted || refunded < accepted then none else some (max refunded cancelled)
+
+theorem refund_credit_time_exact (accepted cancelled refunded posted : Nat) :
+    refundCreditTime accepted cancelled refunded = some posted ↔
+      accepted ≤ cancelled ∧ accepted ≤ refunded ∧
+      cancelled ≤ posted ∧ refunded ≤ posted ∧ (posted = cancelled ∨ posted = refunded) := by
+  unfold refundCreditTime
+  split <;> simp_all <;> omega
+
+/-- Accounting after a full or capped fill. Before the credit, the cancellation
+    decision alone leaves exposure open. The first credit restores capital;
+    any number of replays after restart leave even the command table unchanged. -/
+theorem refund_after_fill_replay (s : IdempLedger) (planned accepted : Int) (key n : Nat)
+    (healthy : s.ledger.valid) (pos : 0 < accepted) (within : accepted ≤ planned)
+    (unused : hasKey key s.seenKeys = false) :
+    let pending := { s with ledger := runTrace s.ledger [.reserve planned, .accept planned accepted] }
+    let posted := applyIdempotent pending key (.credit accepted accepted 0)
+    pending.ledger.openCost = s.ledger.openCost + accepted ∧
+    posted.ledger.valid ∧ posted.ledger.cash = s.ledger.cash ∧
+    posted.ledger.held = s.ledger.held ∧ posted.ledger.openCost = s.ledger.openCost ∧
+    posted.ledger.realizedPnl = s.ledger.realizedPnl ∧
+    posted.ledger.turnover = s.ledger.turnover + accepted ∧
+    posted.ledger.settledCost = s.ledger.settledCost + accepted ∧
+    replayN n posted key (.credit accepted accepted 0) = posted := by
+  have nonneg := healthy.2.2
+  unfold AccountLedger.nonNegBalances at nonneg
+  have reserved := step_preserves_valid s.ledger (.reserve planned) (by simp [ActionValid]; omega) healthy
+  have filled := step_preserves_valid _ (.accept planned accepted)
+    (by dsimp only [ActionValid, step]; exact ⟨by omega, by omega, pos⟩) reserved
+  dsimp only
+  refine ⟨rfl, applyIdempotent_preserves_valid _ _ _ ?_ filled, ?_, ?_, ?_, ?_, ?_, ?_,
+    applyIdempotent_replayN _ _ _ _ (applyIdempotent_hasKey_after _ _ _)⟩
+  · dsimp only [ActionValid, runTrace, step]
+    exact ⟨pos, by omega, by omega, by omega⟩
+  all_goals simp [applyIdempotent, unused, runTrace, step]
+
 /-- **Partial Fill Exact Hold Release Theorem**:
     `reserve(planned) -> accept(planned, accepted)` with `0 < accepted ≤ planned`
     releases the entire `planned` hold, deducts only `accepted` from `available`,
@@ -3482,6 +3521,8 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.midnight_continuation_no_double_count
 #print axioms Surebet.LedgerInvariants.unknown_never_credits_cash_or_inflates_available
 #print axioms Surebet.LedgerInvariants.full_void_refund_exact_roundtrip
+#print axioms Surebet.LedgerInvariants.refund_credit_time_exact
+#print axioms Surebet.LedgerInvariants.refund_after_fill_replay
 #print axioms Surebet.LedgerInvariants.partial_fill_releases_excess_hold
 #print axioms Surebet.LedgerInvariants.no_double_credit_when_open_zero
 #print axioms Surebet.LedgerInvariants.ticketStep_preserves_conserved
