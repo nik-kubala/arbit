@@ -1192,6 +1192,17 @@ test("AG-PREFILL-M7: prefill_stake_input opt-in guard, MonacoBetSK 7/7 en-dash &
   assert.ok(leg0Html.includes("Iframe https://dualsoft.monacobet.sk · pripojený"), "renders origin-only iframe_target");
   assert.ok(!leg0Html.includes("supersecret") && !leg0Html.includes("/hidden/path"), "iframe_target strips path/query secrets");
 
+  // A failed check after fill does not mean the stake field is empty.
+  helperResponseExtra = {
+    stake_prefill: { attempted: true, typing_started: true, filled: false, skipped_reason: "aborted_multi_leg" },
+  };
+  ov.querySelector('button[data-pp-action="prefill"][data-pp-leg-idx="0"]').dispatch("click");
+  await new Promise((r) => setTimeout(r, 20));
+  const abortedHtml = body.querySelector("#prep-panel-overlay").innerHTML;
+  assert.ok(abortedHtml.includes("Suma môže byť v poli"));
+  assert.ok(abortedHtml.includes("nepodávaj"));
+  assert.ok(!abortedHtml.includes("Vklad nevpísaný"));
+
   // Skipped reason rendering
   helperResponseExtra = {
     stake_prefill: { attempted: true, filled: false, planned_stake_eur: 12, skipped_reason: "aborted_multi_leg" },
@@ -1201,6 +1212,7 @@ test("AG-PREFILL-M7: prefill_stake_input opt-in guard, MonacoBetSK 7/7 en-dash &
   const hudLeg1 = helperPosts.find(([u]) => u.endsWith("/hud"));
   assert.ok(!("prefill_stake_input" in hudLeg1[1]), "NikeSK unsupported -> omits prefill_stake_input");
   assert.ok(body.querySelector("#prep-panel-overlay").innerHTML.includes("zrušené — na tikete je viac nôh"));
+  assert.ok(body.querySelector("#prep-panel-overlay").innerHTML.includes("Vklad neoverený"));
 
   ov.querySelector('button[data-pp-action="attempt"][data-pp-leg-idx="0"]').dispatch("click");
   await new Promise((r) => setTimeout(r, 20));

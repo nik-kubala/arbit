@@ -44,6 +44,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 
 - **LIVE stays off:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0` on every deploy unless the owner explicitly
   changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass.
+- **Prefill:** `stake_prefill.filled=false` does not prove the field is empty. If `typing_started=true` and
+  verification fails, warn the operator to check the stake manually and avoid submission. Never clear or retry.
 - **Secrets:** never print, log, commit or show unmasked in the UI numeric account balances, proxy
   hosts/IPs/ports/credentials, cookies, session tokens, passwords, API keys, chat IDs or PII. This includes
   reports, screenshots, fixtures, diffs and delegated prompts. Raw HAR files and production state never enter Git.

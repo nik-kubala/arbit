@@ -193,6 +193,7 @@
     const num = (v) => (v != null && Number.isFinite(Number(v)) ? Number(v) : null);
     return {
       attempted: Boolean(raw.attempted),
+      typingStarted: typeof raw.typing_started === "boolean" ? raw.typing_started : null,
       filled: Boolean(raw.filled),
       plannedStakeEur: num(raw.planned_stake_eur),
       readbackStakeEur: num(raw.readback_stake_eur),
@@ -1509,20 +1510,26 @@
     const badges = [];
     const sp = att.stakePrefill;
     if (sp) {
+      // Older helpers did not distinguish a failed check before and after typing.
+      const unfilled = sp.typingStarted === false ? "Vklad nevpísaný" : "Vklad neoverený";
       if (sp.filled) {
         const rb = sp.readbackStakeEur != null ? `${fmtDecimalSk(sp.readbackStakeEur, 0)} €` : (sp.plannedStakeEur != null ? `${fmtDecimalSk(sp.plannedStakeEur, 0)} €` : "");
         const plan = sp.plannedStakeEur != null && sp.readbackStakeEur != null && sp.plannedStakeEur !== sp.readbackStakeEur
           ? ` (plán ${fmtDecimalSk(sp.plannedStakeEur, 0)} €)` : "";
         const pay = sp.payoutVerified === true ? " · výplata overená" : (sp.payoutVerified === false ? " · výplata neoverená" : "");
         badges.push(`<span class="tag ok" data-pp-stake-prefill="filled">Vklad predvyplnený${rb ? `: ${esc(rb)}` : ""}${esc(plan)}${esc(pay)}</span>`);
+      } else if (sp.typingStarted === true) {
+        const reason = sp.skippedReason === "aborted_multi_leg" ? "tiket sa zmenil alebo sa nedá overiť"
+          : stakeSkipReasonLabel(sp.skippedReason);
+        badges.push(`<span class="tag warn" data-pp-stake-prefill="aborted">${reason ? `${esc(reason)} · ` : ""}Suma môže byť v poli — skontroluj vklad ručne a tiket nepodávaj.</span>`);
       } else if (sp.skippedReason) {
         const reasonSk = stakeSkipReasonLabel(sp.skippedReason);
         const plan = sp.plannedStakeEur != null ? ` (plán ${fmtDecimalSk(sp.plannedStakeEur, 0)} €)` : "";
         const cls = sp.skippedReason === "disabled" ? "stale" : "warn";
-        badges.push(`<span class="tag ${cls}" data-pp-stake-prefill="skipped">Vklad nevpísaný: ${esc(reasonSk)}${esc(plan)}</span>`);
+        badges.push(`<span class="tag ${cls}" data-pp-stake-prefill="skipped">${unfilled}: ${esc(reasonSk)}${esc(plan)}</span>`);
       } else if (sp.attempted) {
         const plan = sp.plannedStakeEur != null ? ` (plán ${fmtDecimalSk(sp.plannedStakeEur, 0)} €)` : "";
-        badges.push(`<span class="tag stale" data-pp-stake-prefill="attempted">Vklad nevpísaný${esc(plan)}</span>`);
+        badges.push(`<span class="tag stale" data-pp-stake-prefill="attempted">${unfilled}${esc(plan)}</span>`);
       }
     }
     const ifr = att.iframeTarget;

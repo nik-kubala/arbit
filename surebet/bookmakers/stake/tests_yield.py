@@ -1020,7 +1020,8 @@ def test_cdp_source_preserves_distinct_specifier_market_ids_from_mapping():
     src = CaptureSource(clock=lambda: DETAIL_AT)
     orig_fm = mapping.fixture_markets
 
-    def multi_line_fm(fid, scanner, row, *, confirmed_at, observed_at, transport, max_age):
+    def multi_line_fm(fid, sport_scanner, fx_raw, *, confirmed_at, observed_at, transport,
+                      max_age, cooperative: bool = False):
         sel_a = (Selection("12", "Over 1.5", 1.35, status="open"), Selection("13", "Under 1.5", 3.1, status="open"))
         sel_b = (Selection("12", "Over 2.5", 1.9, status="open"), Selection("13", "Under 2.5", 1.9, status="open"))
         return (
