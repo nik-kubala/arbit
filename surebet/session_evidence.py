@@ -55,6 +55,23 @@ _STOP_PATHS = (
 )
 
 
+def failed_navigation_block(bookmaker: str, current: str, reported: str, chain: object,
+                            headers: object, *, offline: bool = False) -> str | None:
+    """Only explicit blocks count on an incomplete load. A browser error page is not a foreign origin."""
+    if isinstance(headers, Mapping) and any(
+        str(key).lower() == "cf-mitigated" and re.search("challenge|block", str(value), re.I)
+        for key, value in headers.items()
+    ):
+        return "cloudflare_waf"
+    urls = [url for url in (current, reported) if isinstance(url, str) and url and not url.lower().startswith(
+        ("about:blank", "chrome-error://", "about:neterror", "edge-error://"))]
+    if not urls and not chain:
+        return None
+    base = urls[0] if urls else PROBE_URLS[bookmaker]
+    issue, _ = check_navigation(bookmaker, base, urls[-1] if urls else base, chain, offline=offline)
+    return issue if issue not in ("session_page_changed", "invalid_redirect") else None
+
+
 def check_navigation(bookmaker: str, current: str, reported: str, chain: object,
                      *, offline: bool = False) -> tuple[str | None, bool]:
     """Validate all hops; only the trusted final page can supply login evidence."""

@@ -83,6 +83,13 @@ const AUTO_RELOGIN_REASON_LABELS_SK = Object.freeze({
   autofill_empty: "Chrome autofill nevyplnil prihlasovacie údaje",
   challenge_2fa: "Vyžaduje 2FA / SMS overenie",
   captcha: "Zachytila sa CAPTCHA",
+  challenge_2fa_captcha: "Prihlásenie vyžaduje dodatočné overenie",
+  geo_block: "Stránka nie je v tejto oblasti dostupná",
+  maintenance: "Na stránke prebieha údržba",
+  transport_error: "Spojenie sa prerušilo",
+  main_document_load_failed: "Stránku sa nepodarilo načítať",
+  http_403_forbidden: "Stránka odmietla prístup",
+  http_429_rate_limit: "Stránka dočasne obmedzila počet požiadaviek",
   waf_blocked: "Blokované ochranou (WAF)",
   logout_rg: "Stávkovka ukončila reláciu cez logout-rg. Automatické prihlásenie je pozastavené.",
   cloudflare_waf: "Kontrolu zastavila ochrana Cloudflare. Odhlásenie sa nepotvrdilo.",
@@ -366,7 +373,8 @@ export function formatAutoReloginReasonSk(reason) {
   const trimmed = reason.trim();
   if (!trimmed) return null;
   const key = trimmed.toLowerCase().replace(/^(?:relogin_not_submitted:|access_gate_blocked:)+/, "");
-  return AUTO_RELOGIN_REASON_LABELS_SK[key] || trimmed;
+  return Object.hasOwn(AUTO_RELOGIN_REASON_LABELS_SK, key)
+    ? AUTO_RELOGIN_REASON_LABELS_SK[key] : "Relácia vyžaduje kontrolu";
 }
 
 export function formatPilotTimestamp(ts, { seconds = false } = {}) {
@@ -977,6 +985,7 @@ export function normalizeSessionEntry(bookmaker, raw, nowRef = null, sessionBook
     lastCheckedText: formatPilotTimestamp(src.last_checked_at ?? src.checked_at ?? null, { seconds: true }),
     balanceText: loggedIn ? formatSessionBalance(src) : "–",
     reason,
+    reasonLabelSk: formatAutoReloginReasonSk(reason),
     gateBlocked: Boolean(src.gate_blocked),
     gateKind: typeof src.gate_kind === "string" && src.gate_kind.trim() ? src.gate_kind.trim() : null,
     vncLoginActive: vncActiveFlag,
@@ -2288,7 +2297,7 @@ export function createPilotController({
         ? { tone: "warn", text: `Reláciu ${bk} sa po ukončení VNC nepodarilo overiť — neoverené ≠ prihlásené.` }
         : sess.loggedIn
         ? { tone: "ok", text: `VNC zastavené · ${bk}: ${sess.labelSk}.` }
-        : { tone: "warn", text: `VNC zastavené · ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.` };
+        : { tone: "warn", text: `VNC zastavené · ${bk}: ${sess.labelSk}${sess.reasonLabelSk ? ` (${sess.reasonLabelSk})` : ""}.` };
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
       feedback = { tone: "bad", text: `Dokončenie prihlásenia ${bk} zlyhalo: ${err?.message || "chyba"}` };
@@ -2363,7 +2372,7 @@ export function createPilotController({
         ? { tone: "warn", text: `Reláciu ${bk} sa nepodarilo overiť — neoverené ≠ prihlásené.` }
         : {
         tone: sess.loggedIn ? "ok" : "warn",
-        text: `Kontrola ${bk}: ${sess.labelSk}${sess.reason ? ` (${sess.reason})` : ""}.`,
+        text: `Kontrola ${bk}: ${sess.labelSk}${sess.reasonLabelSk ? ` (${sess.reasonLabelSk})` : ""}.`,
       };
     } catch (err) {
       if (localGen !== gen || reqEpoch !== statusEpoch || err?.aborted || err?.stale || err?.locked || err?.status === 401 || err?.status === 403) return;
@@ -3465,7 +3474,7 @@ export function createPilotController({
             : "Kontrola relácie je zastaraná — over ju tlačidlom „Skontrolovať“.")
         : null,
       sess.reason && !hideDuplicateReason && !sess.accessStopped
-        ? h("div", { class: "p-pl-session-reason" }, sess.reason)
+        ? h("div", { class: "p-pl-session-reason" }, sess.reasonLabelSk)
         : null,
       // VNC login-stop (Hotovo / Skontrolovať, Zrušiť VNC) je len v paneli aktívneho VNC,
       // aby sa rovnaké názvy tlačidiel neopakovali naprieč kartami.

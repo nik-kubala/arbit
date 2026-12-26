@@ -715,6 +715,59 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             finally:
                 pool.close_browser()
 
+    def test_transport_failure_checks_available_gates_without_accepting_login(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from types import SimpleNamespace
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        pool, handler, _, ads, *_ = self._make_env(Path(root))
+        self.addCleanup(handler.cleanup_all, reason="test_done")
+        pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+        for book in ("FortunaSK", "Synottip"):
+            url = self.mod.DEFAULT_SESSION_URLS[book]
+            for broken in (False, True):
+                for title, headers, expected in (
+                    ("Just a moment...", {}, "cloudflare_waf"),
+                    ("", {"cf-mitigated": "challenge-boundary_canary"}, "cloudflare_waf"),
+                    ("", {}, "transport_error"),
+                ):
+                    with self.subTest(book=book, broken=broken, expected=expected, title=bool(title)):
+                        drv = _StubShellDriver(url, title=title)
+                        nav = NavigationResponse(url=url, status=200, headers=headers,
+                                                 error_text="" if broken else "boundary_canary")
+                        drv.goto = MagicMock(return_value=nav)
+                        log = StringIO()
+                        with (patch.object(handler, "_acquire_bookmaker", return_value=(ads[book], drv, "warm", 0)),
+                              patch.object(pool._slots[book], "client", SimpleNamespace(is_broken=broken)),
+                              patch.object(pool, "retire_slot") as retire,
+                              patch.object(handler, "_slot_tab_count", return_value=1), redirect_stderr(log)):
+                            reply = handler.handle({"op": "check_session_health", "bookmaker": book})
+                        self.assertTrue(reply["ok"])
+                        health = reply["health"]
+                        self.assertFalse(health["logged_in"] or health["healthy"])
+                        self.assertNotIn("boundary_canary", str(reply) + log.getvalue())
+                        self.assertEqual(health["attention_reason"], expected)
+                        self.assertEqual(health["transient"], expected == "transport_error")
+                        drv.goto.assert_called_once()
+                        retire.assert_called_once()
+            if book != "Synottip":
+                continue
+            for status, selectors, title, expected in (
+                (200, set(), "Just a moment...", "cloudflare_waf"),
+                (None, {'input[autocomplete="one-time-code"]'}, "", "challenge_2fa"),
+                (503, {'input[autocomplete="one-time-code"]'}, "", "challenge_2fa"),
+                (None, set(), "", "transport_error"),
+            ):
+                with self.subTest(shell=book, status=status, expected=expected):
+                    drv = _StubShellDriver(url, title=title, vis_selectors=selectors)
+                    health = self.mod._check_tier23_shell_session_health(
+                        book, drv, ads[book], {"status": status, "url": url, "error_text": "boundary_canary"})
+                    wire = self.mod._serialize_session_health(health)
+                    self.assertEqual(wire["attention_reason"], expected)
+                    self.assertEqual(wire["transient"], expected == "transport_error")
+                    self.assertFalse(wire["logged_in"])
+
     def test_r2_session_rpc_and_diagnostics_emit_only_bounded_codes(self):
         from contextlib import redirect_stderr
         from io import StringIO
@@ -750,6 +803,20 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                     self.assertFalse(result["ok"])
                 self.assertNotIn(marker, str(result))
                 self.assertNotIn(marker, log.getvalue())
+
+    def test_unavailable_or_partial_adapter_evidence_cannot_report_success(self):
+        from types import SimpleNamespace
+
+        empty = self.mod._serialize_session_health(object())
+        self.assertEqual((empty["status"], empty["logged_in"]), ("needs_attention", False))
+        for source in ({"metadata": {"detail": "captcha"}}, {"error": "captcha:boundary_canary"},
+                       {"gate": {"kind": "main_document_load_failed", "reason": "captcha"}}):
+            with self.subTest(field=tuple(source)):
+                health = SimpleNamespace(status="needs_attention", transient=True,
+                                         attention_reason="transport_error", **source)
+                wire = self.mod._serialize_session_health(health)
+                self.assertEqual((wire["attention_reason"], wire["transient"]), ("captcha", False))
+                self.assertNotIn("boundary_canary", str(wire))
 
     def test_r2_session_serialization_keeps_stop_precedence_and_rejects_false_success(self):
         from types import SimpleNamespace

@@ -106,6 +106,11 @@ class SessionMonitorTests(unittest.TestCase):
                     {"detail": False}, {"reason": []}, {"attention_reason": 0},
                     {"gate": {"kind": "none", "reason": "captcha"}},
                     {"metadata": {"gate_reason": "boundary_canary"}},
+                    {"session": {"detail": "captcha"}}, {"gate": {"detail": "captcha"}},
+                    {"gate": {"signals": {"detail": "captcha"}}}, {"transient": True},
+                    {"metadata": {"transient": True}}, {"error": "transport_error"},
+                    {"metadata": {"status": "logged_out"}}, {"session": {"http_status": 403}},
+                    {"session": {"anomaly_code": "waf_blocked"}}, {"loading_failed": True},
                     {"session_state": "logged_out"}, {"healthy": "true"}, {"dry_run": True}):
             raw = {**base, **bad}
             for boundary, read in (
@@ -617,6 +622,40 @@ class SessionMonitorTests(unittest.TestCase):
             self.keeper(bridge).run_cycle(bookmakers=(self.book,))
             self.assertEqual(bridge.seen, seen)
             self.assertEqual(self.store.get_session(self.book).logged_in, seen == 3)
+        self.assertEqual(bridge.relogins, 0)
+
+    def test_transport_defer_cannot_hide_a_stop_in_sibling_evidence(self):
+        from .pilot_session_keeper import _blocking_reason
+
+        transient = unclear("transport_error", transient=True)
+        for extra, expected in (
+            ({"detail": "HTTP 403 denied"}, "http_403"), ({"error": "captcha"}, "captcha"),
+            ({"detail": "captcha:boundary_canary"}, "captcha"),
+            ({"error": "cloudflare_waf:boundary_canary"}, "cloudflare_waf"),
+            ({"gate": {"kind": "main_document_load_failed", "signals": {"has_challenge": True}}}, "cloudflare_waf"),
+            ({"gate": {"http_status": 429}}, "http_429"), ({"metadata": {"detail": "geo_block"}}, "geo_block"),
+            ({"session": {"reason": "maintenance"}}, "maintenance"),
+            ({"anomaly_code": "challenge_2fa_captcha"}, "challenge_2fa_captcha"),
+            ({"status": "waf_blocked"}, "waf_blocked"),
+        ):
+            for deferred in (False, True):
+                with self.subTest(fields=tuple(extra), deferred=deferred):
+                    raw = {**transient, **extra, "deferred": deferred}
+                    self.assertFalse(PilotSessionKeeper._is_deferred(raw)[0])
+                    self.assertEqual(_blocking_reason(raw), expected)
+        for detail in ("timeout", "HTTP 503", "read failed after 4030 ms"):
+            raw = {**transient, "detail": detail}
+            self.assertTrue(PilotSessionKeeper._is_deferred(raw)[0])
+            self.assertIsNone(_blocking_reason(raw))
+        previous = self.store.get_session(self.book)
+        outcome = self.keeper(_Bridge(transient)).run_cycle(bookmakers=(self.book,), force=True)[self.book]
+        self.assertEqual((outcome["outcome"], outcome["logged_in"]), ("deferred_busy", False))
+        self.assertEqual(self.store.get_session(self.book).checked_at, previous.checked_at)
+        bridge = _Bridge({**transient, "metadata": {"detail": "captcha"}})
+        self.keeper(bridge).run_cycle(bookmakers=(self.book,), force=True)
+        sess = self.store.get_session(self.book)
+        self.assertFalse(sess.logged_in)
+        self.assertEqual(sess.auto_login_hold, "captcha")
         self.assertEqual(bridge.relogins, 0)
 
     def test_explicit_gate_survives_later_benign_outage_and_restart(self):

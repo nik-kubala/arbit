@@ -173,6 +173,25 @@ class R46VncUpstreamRedactionTests(unittest.TestCase):
             rc, result = self._import_report({"observed_at": proof["observed_at"], **fields})
             self.assertEqual((rc, result["status"]), (0, expected))
 
+    def test_import_checks_each_diagnostic_before_rewriting_session_evidence(self):
+        proof = {"observed_at": self.mod.time.time() - 1, "logged_in": True, "reason": "probe_authenticated"}
+        for path in ("root", "metadata", "session", "gate", "gate.signals"):
+            for bad in ({"detail": "captcha"}, {"detail": "session_expired_or_logged_out"},
+                        {"detail": "boundary_canary"}, {"detail": False}, {"gate_reason": "http_403"},
+                        {"attention_reason": "challenge_2fa"}, {"error": "transport_error"},
+                        {"transient": True}, {"session_state": "logged_out"}, {"anomaly_code": "waf_blocked"},
+                        {"loading_failed": True}, {"needs_attention": True}, {"healthy": False}):
+                with self.subTest(path=path, field=tuple(bad)):
+                    fields = bad
+                    if path != "root":
+                        for key in reversed(path.split(".")):
+                            fields = {key: fields}
+                    rc, result = self._import_report({**proof, **fields})
+                    self.assertEqual((rc, result["status"], result["logged_in"]), (12, "needs_attention", False))
+        rc, result = self._import_report({**proof, "detail": "probe_authenticated", "gate_reason": "ok",
+                                          "metadata": {"account_authenticated": True}})
+        self.assertEqual((rc, result["logged_in"]), (0, True))
+
     def test_r1_import_never_dates_historical_evidence_at_import_time(self):
         now = self.mod.time.time()
         observed = round(now - 10, 3)

@@ -130,7 +130,7 @@ from surebet.bookmaker_registry import (  # noqa: E402
     PROBE_URLS as DEFAULT_SESSION_URLS,
 )
 
-from surebet.session_evidence import check_navigation, http_problem, marker_problem  # noqa: E402
+from surebet.session_evidence import check_navigation, failed_navigation_block, http_problem, marker_problem  # noqa: E402
 
 # Verified live R21/R21.2 FortunaSK & NikeSK DOM selectors (proxmox2 live logged-in capture).
 FORTUNA_VISIBLE_GUEST_SELECTORS: tuple[str, ...] = (
@@ -1175,38 +1175,41 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 gate_kind=status_gate_map[http_status],
                 gate_reason=f"http_{http_status}",
             )
-        if http_status >= 500:
-            # Cloudflare also serves challenges as 503. Those must not be retried as an outage.
-            hidden_waf: list[tuple[str, str, bool | None]] = []
-            try:
-                challenge = _inspect_session_dom(
-                    page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report, hidden_waf
-                )
-            except (RuntimeError, OSError, IndexError):
-                challenge = {}
-            if (challenge.get("gate") or {}).get("kind") in ("cloudflare_waf", "captcha"):
-                return challenge
-            if hidden_waf:
-                # An error response cannot prove a login, so a hidden marker stays a hard stop.
-                reason, sel, vis = hidden_waf[0]
-                return _make_report(
-                    logged_in=False, status="needs_attention", reason="access_gate_blocked",
-                    gate_blocked=True, gate_kind="cloudflare_waf", gate_reason=reason,
-                    gate_marker=sel, gate_marker_visible=vis,
-                )
-            return _make_report(
-                logged_in=False,
-                status="needs_attention",
-                reason="transient_load_failure",
-                gate_blocked=True,
-                gate_kind="http_5xx",
-                gate_reason=f"http_{http_status}",
-                transient=True,
-            )
-    if http_status is not None and (failure := http_problem(http_status)):
+    server_error = isinstance(http_status, int) and 500 <= http_status <= 599
+    if not server_error and http_status is not None and (failure := http_problem(http_status)):
         return _make_report(
             logged_in=False, status="needs_attention", reason="access_gate_blocked",
             gate_blocked=True, gate_kind=failure, gate_reason=failure,
+        )
+    if server_error or loading_failed or http_status is None:
+        # A partial document can establish a STOP, never a guest or authenticated session.
+        hidden_waf: list[tuple[str, str, bool | None]] = []
+        problem = failed_navigation_block(bookmaker, page.url, final_url, redirect_chain,
+                                          nav_meta.get("headers"), offline=offline_fixture)
+        if problem:
+            return _make_report(
+                logged_in=False, status="needs_attention", reason="access_gate_blocked",
+                gate_blocked=True, gate_kind=problem, gate_reason=problem,
+            )
+        try:
+            challenge = _inspect_session_dom(
+                page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report, hidden_waf, gates_only=True
+            )
+        except (RuntimeError, OSError, IndexError):
+            challenge = {}
+        if challenge:
+            return challenge
+        if hidden_waf:
+            reason, sel, vis = hidden_waf[0]
+            return _make_report(
+                logged_in=False, status="needs_attention", reason="access_gate_blocked",
+                gate_blocked=True, gate_kind="cloudflare_waf", gate_reason=reason,
+                gate_marker=sel, gate_marker_visible=vis,
+            )
+        return _make_report(
+            logged_in=False, status="needs_attention", reason="transient_load_failure",
+            gate_blocked=True, gate_kind="http_5xx" if server_error else "main_document_load_failed",
+            gate_reason=f"http_{http_status}" if server_error else "main_document_load_failed", transient=True,
         )
     js_dialog = nav_meta.get("javascript_dialog")
     expired = isinstance(js_dialog, dict) and js_dialog.get("logged_out_alert") is True
@@ -1218,17 +1221,6 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             gate_blocked=False,
             gate_kind="none",
             gate_reason="javascript_dialog",
-        )
-
-    if loading_failed or http_status is None:
-        return _make_report(
-            logged_in=False,
-            status="needs_attention",
-            reason="transient_load_failure",
-            gate_blocked=True,
-            gate_kind="main_document_load_failed",
-            gate_reason="main_document_load_failed",
-            transient=True,
         )
 
     deferred_waf: list[tuple[str, str, bool | None]] = []
@@ -1271,9 +1263,12 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
 
 def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_chain: list,
                          offline_fixture: bool, _make_report: Any,
-                         deferred_waf: list[tuple[str, str, bool | None]], expired: bool = False) -> dict[str, Any]:
+                         deferred_waf: list[tuple[str, str, bool | None]], expired: bool = False,
+                         *, gates_only: bool = False) -> dict[str, Any]:
     final_url = final_url or page.url
-    problem, final_login = check_navigation(bookmaker, page.url, final_url, redirect_chain, offline=offline_fixture)
+    problem, final_login = (None, False) if gates_only else check_navigation(
+        bookmaker, page.url, final_url, redirect_chain, offline=offline_fixture
+    )
     if problem:
         return _make_report(
             logged_in=False, status="needs_attention", reason="access_gate_blocked",
@@ -1382,7 +1377,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             )
 
     # Last on purpose: any real gate on the same page wins and stops hard.
-    if any(marker in title_low for marker in SITE_ERROR_TITLE_MARKERS):
+    if not gates_only and any(marker in title_low for marker in SITE_ERROR_TITLE_MARKERS):
         return _make_report(
             logged_in=False,
             status="needs_attention",
@@ -1438,6 +1433,9 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                             gate_kind="challenge_2fa",
                             gate_reason=f"2fa_selector_in_frame:{sel}",
                         )
+
+    if gates_only:
+        return {}
 
     # A challenge on a login page is a gate, not evidence of an expired session.
 

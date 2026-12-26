@@ -648,6 +648,25 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
                 rep = _report(_Page(TIPSPORT_URL, nodes, title="Tipsport.sk | Chyba"), "TipsportSK", TIPSPORT_URL, status=200)
                 self.assertEqual((rep["gate"]["blocked"], rep["gate"]["kind"]), (True, kind))
 
+    def test_failed_navigation_can_prove_a_block_but_never_a_login(self):
+        auth = {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]}
+        self.assertTrue(_report(_Page(TIPSPORT_URL, auth), "TipsportSK", TIPSPORT_URL)["logged_in"])
+        for meta in ({"status": None}, {"status": 200, "loading_failed": True},
+                     {"status": 200, "error_text": "boundary_canary"}, {"status": 503}):
+            for nodes, expected in (({}, None), ({CAPTCHA_SEL: [_Node()]}, "captcha"),
+                                    ({MOD.TWOFA_SELECTORS[0]: [_Node()]}, "challenge_2fa"),
+                                    ({MOD.WAF_SELECTORS[0]: [_Node(visible=False)]}, "cloudflare_waf"),
+                                    ({"body": [_Node(text=MOD.MAINTENANCE_TEXT_MARKERS[0])]}, "maintenance"),
+                                    ({"body": [_Node(text=MOD.GEOBLOCK_TEXT_MARKERS[0])]}, "geo_block")):
+                with self.subTest(meta=tuple(meta), status=meta["status"], expected=expected):
+                    page = _Page(TIPSPORT_URL, {**auth, **nodes})
+                    result = MOD._inspect_live_page_session(page, "TipsportSK", {"url": TIPSPORT_URL, **meta})
+                    self.assertFalse(result["logged_in"])
+                    self.assertNotIn("boundary_canary", str(result))
+                    self.assertEqual(bool(result["gate"].get("transient")), expected is None)
+                    if expected:
+                        self.assertEqual(result["gate"]["kind"], expected)
+
     def test_transient_load_failure_and_5xx_are_distinct_from_unexpected_html(self) -> None:
         page = _Page(SYNOTTIP_URL, {})
         for http_code in (500, 502, 503, 504):

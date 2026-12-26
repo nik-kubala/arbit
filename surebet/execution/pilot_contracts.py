@@ -34,7 +34,7 @@ from .adapter import (
     TicketStatusRequest,
     coerce_exact_odds,
 )
-from ..session_evidence import http_problem, is_session_gate_code
+from ..session_evidence import http_problem, is_session_gate_code, valid_http_status
 from .journal import ExecutionState
 from .storno import CANONICAL_BOOKMAKERS, STORNO_MATRIX
 from .policy import BRATISLAVA_TZ, EventIdentity
@@ -273,6 +273,70 @@ def session_reason_code(reason: object) -> str:
     if code in _SESSION_REASON_CODES or is_session_gate_code(code):
         return reason
     return "session_unconfirmed"
+
+
+PERMANENT_SESSION_GATES: frozenset[str] = frozenset(
+    {
+        "unexpected_html",
+        "unexpected_origin",
+        "captcha",
+        "2fa",
+        "challenge_2fa",
+        "challenge_2fa_captcha",
+        "cloudflare_waf",
+        "waf_blocked",
+        "access_denied_waf",
+        "http_redirect_302",
+        "http_401_unauthorized",
+        "http_403_forbidden",
+        "http_407_proxy_auth",
+        "http_429_rate_limit",
+        "maintenance",
+        "geo_block",
+        "session_logged_out",
+        "logout_rg",
+        "login_required",
+    }
+)
+_SESSION_STOPS = (PERMANENT_SESSION_GATES - {"session_logged_out", "unexpected_html"}) | {"access_stop"}
+
+
+def session_blocking_reason(raw: Mapping[str, Any]) -> str | None:
+    """A challenge or an explicit logout outranks a conflicting success or busy signal."""
+    gate = raw.get("gate")
+    if isinstance(gate, Mapping) and isinstance(signals := gate.get("signals"), Mapping):
+        for flag, kind in (("has_challenge", "cloudflare_waf"), ("has_captcha", "captcha"),
+                           ("has_maintenance", "maintenance"), ("has_geo_block", "geo_block"),
+                           ("login_wall_blocking_content", "login_required")):
+            if signals.get(flag) is True:
+                return kind
+    for source in (raw, gate, raw.get("metadata"), raw.get("session")):
+        if not isinstance(source, Mapping):
+            continue
+        for key in ("kind", "gate", "gate_kind", "attention_reason", "reason", "auto_relogin_reason",
+                    "gate_reason", "detail", "error", "anomaly_code", "status", "defer_reason"):
+            value = source.get(key)
+            if not isinstance(value, str):
+                continue
+            text = value.strip().lower()
+            if key in ("detail", "error") and (match := re.search(r"\bhttp[ _:-]+(4[0-9]{2})\b", text)):
+                return f"http_{match[1]}"
+            # Adapter details may append a selector or text. Keep only the known category.
+            prefix, sep, _ = text.partition(":")
+            if sep and prefix in _SESSION_STOPS:
+                return prefix
+            if text == "tipos_logout_rg":
+                return "logout_rg"
+            code = session_reason_code(text)
+            kind = (code.removeprefix("relogin_not_submitted:").removeprefix("relogin_failed:")
+                    .removeprefix("access_gate_blocked:"))
+            if kind in _SESSION_STOPS or re.fullmatch(r"http_4[0-9]{2}", kind):
+                return code
+        for key in ("http_status", "upstream_http_status"):
+            status = source.get(key)
+            if valid_http_status(status) and 400 <= status < 500:
+                return f"http_{status}"
+    return None
 
 
 def login_safe_reason(reason: Any) -> bool:
@@ -1746,11 +1810,25 @@ def _coerce_access_gate_kind(val: Any) -> AccessGateKind:
 
 def _consistent_session_success(raw: Any, gate: Mapping[str, Any]) -> bool:
     """Every supplied explanation must independently agree with the positive status."""
-    meta = _attr(raw, "metadata")
-    if meta is not None and not isinstance(meta, Mapping):
+    nested = (_attr(raw, "metadata"), _attr(raw, "session"), gate, gate.get("signals"))
+    if any(obj is not None and not isinstance(obj, Mapping) for obj in nested):
         return False
-    for source in (raw, meta or {}):
-        if _attr(source, "attention_reason") not in (None, ""):
+    for source in (raw, *nested):
+        if source is None:
+            continue
+        if (_attr(source, "attention_reason") not in (None, "")
+                or any(_attr(source, key) not in (None, "") for key in ("error", "error_text", "defer_reason"))
+                or any(_attr(source, key, True) is not True for key in ("logged_in", "account_authenticated", "healthy"))
+                or any(_attr(source, key, False) is not False for key in (
+                    "needs_attention", "guest_detected", "session_expired", "deferred", "transient", "loading_failed",
+                    "has_captcha", "has_challenge", "has_maintenance", "has_geo_block", "login_wall_blocking_content"))
+                or any(_enum_str(_attr(source, key)).lower() not in ("", "logged_in", "healthy", "ok")
+                       for key in ("status", "session_state"))):
+            return False
+        if source is not raw and (
+                source.get("ok", True) is not True or source.get("anomaly_code") not in (None, "", "none")
+                or source.get("gate_kind") not in (None, "", "none") or source.get("gate_blocked", False) is not False
+                or any(key in source and http_problem(source[key]) for key in ("http_status", "upstream_http_status"))):
             return False
         for key in ("reason", "detail", "gate_reason"):
             value = _attr(source, key)
@@ -1758,7 +1836,7 @@ def _consistent_session_success(raw: Any, gate: Mapping[str, Any]) -> bool:
                 continue
             if type(value) is not str:
                 return False
-            if value in _SESSION_SUCCESS_CODES:
+            if value in _SESSION_SUCCESS_CODES or (value == "none" and (source is gate or key == "gate_reason")):
                 continue
             # Exact legacy check-session CLI detail, tied to the same probe and bookmaker.
             book = _attr(raw, "bookmaker")
@@ -1766,9 +1844,7 @@ def _consistent_session_success(raw: Any, gate: Mapping[str, Any]) -> bool:
                     and book in SESSION_BOOKMAKERS
                     and value == f"Probe verified authenticated session evidence for {book}."):
                 return False
-    return (gate.get("reason") in (None, "", "ok", "none")
-            and _enum_str(_attr(raw, "session_state")).lower() in ("", "logged_in", "healthy", "ok")
-            and _attr(raw, "healthy", True) is True)
+    return gate.get("reason") in (None, "", "ok", "none")
 
 
 def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, str | None]:
@@ -1784,7 +1860,8 @@ def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, st
     attention = PilotSessionStatus.NEEDS_ATTENTION
     if _first_attr(raw, "detail") in _EXPLICIT_LOGOUT_DETAILS:
         return attention, PilotAnomalyCode.UNCERTAIN, "logout_rg"
-    if gate:
+    stop = session_blocking_reason(raw) if isinstance(raw, Mapping) else None
+    if gate and (not stop or gate in _SESSION_STOPS):
         blocked = anomaly_from_access_gate(_coerce_access_gate_kind(gate))
         if blocked in (PilotAnomalyCode.NONE, PilotAnomalyCode.LOGGED_OUT):
             blocked = PilotAnomalyCode.UNCERTAIN
@@ -1792,7 +1869,7 @@ def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, st
     # A provider STOP may accompany an unrelated, even malformed diagnostic.
     # Never discard it just because another field was read first.
     meta = _attr(raw, "metadata")
-    for candidate in (_attr(raw, "attention_reason"), _attr(raw, "reason"), _attr(raw, "gate_reason"),
+    for candidate in (stop, _attr(raw, "attention_reason"), _attr(raw, "reason"), _attr(raw, "gate_reason"),
                       _attr(raw, "detail"), gate_data.get("reason"),
                       meta.get("gate_reason") if isinstance(meta, Mapping) else None):
         if type(candidate) is not str:
@@ -1806,7 +1883,7 @@ def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, st
                     "http_403_forbidden", "http_429_rate_limit") or (
                 code.startswith("http_4") and is_session_gate_code(code)):
             return attention, PilotAnomalyCode.ACCESS_DENIED_WAF, candidate
-        if code == "logout_rg":
+        if code == "logout_rg" or candidate == stop:
             return attention, PilotAnomalyCode.UNCERTAIN, candidate
     for key in ("http_status", "upstream_http_status"):
         code = _first_attr(raw, key)

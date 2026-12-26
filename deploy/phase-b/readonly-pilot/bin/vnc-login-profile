@@ -3299,10 +3299,9 @@ def _report_gate(report: dict[str, Any]) -> tuple[str, int | None]:
         return "invalid_probe_evidence", None
     signals = gate.get("signals", {})
     blockers = ("has_captcha", "has_challenge", "has_maintenance", "has_geo_block", "login_wall_blocking_content")
-    flags = ("has_login_input", "guest_detected", "session_expired", *blockers)
+    flags = ("has_login_input", "has_dormant_password_input", "guest_detected", "session_expired", *blockers)
     if (type(report.get("gate_blocked", False)) is not bool or type(gate.get("blocked", False)) is not bool
-            or any(key in signals for key in ("reason", "attention_reason", "logged_in", "account_authenticated"))
-            or any(type(signals.get(key, False)) is not bool for key in flags)):
+            or any(key not in flags or type(value) is not bool for key, value in signals.items())):
         return "invalid_probe_evidence", None
     kinds = [obj[key] for obj, key in ((report, "gate_kind"), (gate, "kind")) if key in obj]
     if any(kind != "none" and not is_session_gate_code(kind) for kind in kinds) or len(set(kinds)) > 1:
@@ -3334,7 +3333,8 @@ def _report_session_problem(report: dict[str, Any], gate_kind: str) -> tuple[str
     auth_flags: set[bool] = set()
     reasons: list[str] = []
     attention = claims_login = False
-    for obj in (report, report.get("metadata", {}), report.get("session", {})):
+    sources = (report, report.get("metadata", {}), report.get("session", {}))
+    for obj in sources:
         if not isinstance(obj, dict) or obj.get("ok", True) is not True or obj.get("deferred", False) is not False:
             return invalid
         if obj is not report and any(key in obj for key in (
@@ -3356,7 +3356,9 @@ def _report_session_problem(report: dict[str, Any], gate_kind: str) -> tuple[str
             return invalid
         claims_login |= status in ("logged_in", "healthy") or obj.get("healthy", False) or bool(obj.get("auth_markers"))
         attention |= status == "needs_attention" or obj.get("needs_attention", False)
-        for key in ("reason", "attention_reason"):
+        for key in ("reason", "attention_reason", "detail", "gate_reason"):
+            if key in ("detail", "gate_reason") and obj.get(key) in ("", "ok", "none"):
+                continue
             if key not in obj or obj[key] is None:
                 continue
             if not isinstance(obj[key], str) or not obj[key]:
@@ -3380,6 +3382,16 @@ def _report_session_problem(report: dict[str, Any], gate_kind: str) -> tuple[str
             ("dom_unavailable", "probe_inconclusive"), ("javascript_dialog", "javascript_dialog_blocking")
         )
     ):
+        return invalid
+    # A clear gate and positive flags cannot erase a contradictory sibling field.
+    for obj in (*sources, gate):
+        if (obj.get("transient", False) is not False or obj.get("loading_failed", False) is not False
+                or any(obj.get(key) not in (None, "") for key in ("error", "error_text", "defer_reason"))
+                or obj.get("anomaly_code") not in (None, "", "none")
+                or obj.get("session_state") not in (None, "ok", "logged_in" if authenticated else "logged_out")):
+            return invalid
+    if any(key in gate for key in ("detail", "attention_reason", "gate_reason", "logged_in", "account_authenticated",
+                                   "healthy", "guest_detected", "session_expired", "needs_attention", "status")):
         return invalid
     if authenticated:
         return invalid if any(r != "probe_authenticated" for r in reasons) else (None, False)

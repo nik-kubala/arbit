@@ -25,6 +25,7 @@ from typing import Any, NamedTuple
 
 from ..session_evidence import valid_http_status
 from .pilot_contracts import (
+    PERMANENT_SESSION_GATES as _PERMANENT_GATE_KINDS,
     READ_ONLY_HOLDS as _READ_ONLY_HOLDS,
     STARTUP_RECONCILE_REASONS,
     AUTO_RELOGIN_BOOKMAKERS_SET,
@@ -42,6 +43,7 @@ from .pilot_contracts import (
     effective_keepalive_interval_sec,
     login_safe_reason,
     parse_timestamp_float,
+    session_blocking_reason as _blocking_reason,
     session_observation_time,
     session_reason_code,
     validate_auto_relogin_bookmaker,
@@ -55,7 +57,6 @@ log = logging.getLogger("surebet.execution.pilot_session_keeper")
 
 MIN_PERIODIC_STAGGER_SEC: float = 20.0
 
-_HTTP_4XX_REASON_RE = re.compile(r"^http_4\d\d$")
 _HTTP_5XX_REASON_RE = re.compile(r"^http_5\d\d$")
 _HTTP_5XX_DETAIL_RE = re.compile(r"\b(?:500|502|503|504)\b")
 _TRANSIENT_GATE_KINDS: frozenset[str] = frozenset(
@@ -65,29 +66,6 @@ _TRANSIENT_GATE_KINDS: frozenset[str] = frozenset(
         "transport_error",
         "cdp_transport_broken",
         "probe_timeout",
-    }
-)
-_PERMANENT_GATE_KINDS: frozenset[str] = frozenset(
-    {
-        "unexpected_html",
-        "unexpected_origin",
-        "captcha",
-        "2fa",
-        "challenge_2fa",
-        "challenge_2fa_captcha",
-        "cloudflare_waf",
-        "waf_blocked",
-        "access_denied_waf",
-        "http_redirect_302",
-        "http_401_unauthorized",
-        "http_403_forbidden",
-        "http_407_proxy_auth",
-        "http_429_rate_limit",
-        "maintenance",
-        "geo_block",
-        "session_logged_out",
-        "logout_rg",
-        "login_required",
     }
 )
 # The check could not decide. That is neither a logout nor an access gate, so look again, read-only.
@@ -143,28 +121,6 @@ def _strip_gate_prefix(value: Any) -> str:
     if text.startswith("access_gate_blocked:"):
         return text.split(":", 1)[1].strip()
     return text
-
-
-def _blocking_reason(raw: Mapping[str, Any]) -> str | None:
-    """A challenge or an explicit logout outranks a conflicting success or busy signal."""
-    gate = raw.get("gate")
-    meta = raw.get("metadata")
-    for value in (gate.get("kind") if isinstance(gate, Mapping) else gate,
-                  raw.get("gate_kind"), raw.get("attention_reason"), raw.get("reason"),
-                  raw.get("auto_relogin_reason"), raw.get("gate_reason"), raw.get("detail"),
-                  gate.get("reason") if isinstance(gate, Mapping) else None,
-                  meta.get("gate_reason") if isinstance(meta, Mapping) else None):
-        value = session_reason_code(str(value or "").strip().lower())
-        kind = _strip_gate_prefix(value.removeprefix(_NOT_SUBMITTED_PREFIX))
-        if kind != "session_logged_out" and (
-                kind in _STARTUP_RECONCILE_FORBIDDEN_REASONS or _HTTP_4XX_REASON_RE.fullmatch(kind)):
-            return value
-    if raw.get("detail") in ("logout_rg", "tipos_logout_rg"):
-        return "logout_rg"
-    for http_status in (raw.get("http_status"), raw.get("upstream_http_status")):
-        if isinstance(http_status, int) and 400 <= http_status < 500:
-            return f"http_{http_status}"
-    return None
 
 
 def _parse_balance_minor(raw: Mapping[str, Any], now: float) -> int | None:
@@ -468,7 +424,7 @@ class PilotSessionKeeper:
             or reason_tok in _PERMANENT_GATE_KINDS
             or is_http_4xx
         )
-        if _blocking_reason(raw):
+        if _blocking_reason(raw) or raw.get("guest_detected") or raw_status_low == "logged_out":
             return False, "", ""
         if raw.get("deferred") is True:
             defer_reason = str(raw.get("defer_reason") or raw.get("error") or "cpu_psi_high").strip().lower()
@@ -991,7 +947,7 @@ class PilotSessionKeeper:
                     {
                         "bookmaker": bookmaker,
                         "outcome": def_st,
-                        "logged_in": sess.logged_in,
+                        "logged_in": False,
                         "relogin_attempted": False,
                         "manual_vnc_required": sess.manual_vnc_required,
                         "detail": def_reason,
@@ -1007,7 +963,7 @@ class PilotSessionKeeper:
                     {
                         "bookmaker": bookmaker,
                         "outcome": "error",
-                        "logged_in": sess.logged_in,
+                        "logged_in": False,
                         "relogin_attempted": False,
                         "manual_vnc_required": sess.manual_vnc_required,
                         "detail": def_reason,
@@ -1040,7 +996,7 @@ class PilotSessionKeeper:
                 {
                     "bookmaker": bookmaker,
                     "outcome": def_st,
-                    "logged_in": sess.logged_in,
+                    "logged_in": False,
                     "relogin_attempted": False,
                     "manual_vnc_required": sess.manual_vnc_required,
                     "detail": def_reason,

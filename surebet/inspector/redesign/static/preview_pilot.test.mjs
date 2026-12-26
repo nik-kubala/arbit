@@ -371,6 +371,18 @@ describe("preview_pilot pure validators, formatters & contract normalizers", () 
     assert.equal(resolveVncInfo(null).url, DEFAULT_VNC_URL);
   });
 
+  it("keeps internal session diagnostics out of user-facing labels", () => {
+    for (const reason of ["boundary_canary", "access_gate_blocked:boundary_canary", "constructor"]) {
+      const session = normalizeSessionEntry("NikeSK", {
+        status: "needs_attention", attention_reason: reason, auto_relogin_reason: reason,
+        keepalive_status: "needs_attention", keepalive_reason: reason,
+      });
+      assert.equal(session.reasonLabelSk, "Relácia vyžaduje kontrolu");
+      assert.equal(session.autoReloginReasonLabelSk, session.reasonLabelSk);
+      assert.doesNotMatch(deriveSessionResilienceDisplay(session).headline, /boundary_canary|constructor/);
+    }
+  });
+
   it("never displays stale, stopped, incomplete or held accounts as verified", () => {
     for (const extra of [{session_stale: true}, {access_stopped: true}, {auto_login_hold: true}]) {
       const sess = normalizeSessionEntry("Stake", {
