@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -25,6 +26,10 @@ class RegistryTests(unittest.TestCase):
             "malformed": 'INFO = BookmakerInfo("malformed", "Other", "Group", "", session=42)',
             "a": 'INFO = BookmakerInfo("a", "One", "Group", "", session=SessionInfo(order=1))',
             "b": 'INFO = BookmakerInfo("b", "Two", "Group", "", session=SessionInfo(order=1))',
+            "c": 'INFO = BookmakerInfo("c", "Three", "Group", "", session=SessionInfo('
+                 'order=2, top_origin_hosts=("Origin.invalid",)))',
+            "d": 'INFO = BookmakerInfo("d", "Four", "Group", "", session=SessionInfo('
+                 'order=3, top_origin_hosts=("origin.invalid",)))',
         }
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp, "offline_books")
@@ -48,6 +53,35 @@ class RegistryTests(unittest.TestCase):
                     for name in tuple(sys.modules):
                         if name.split(".")[0] == root.name:
                             del sys.modules[name]
+
+    def test_identity_whitespace_and_duplicate_origin_are_invalid(self):
+        session = registry.SessionInfo(order=1)
+        info = registry.BookmakerInfo("example", "Example", "Group", "", session=session)
+        for value in (" ", " padded", "padded\t"):
+            for field in ("bookmaker", "family", "aliases", "legacy_aliases", "chrome_aliases",
+                          "top_origin_hosts", "replaces"):
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    if field in ("bookmaker", "family"):
+                        bad = replace(info, **{field: value})
+                    elif field == "replaces":
+                        bad = replace(info, replaces=(value,))
+                    else:
+                        bad = replace(info, session=replace(session, **{field: (value,)}))
+                    tuple(registry._identities(info.key, bad))
+        with self.assertRaises(ValueError):
+            bad = replace(info, session=replace(session, top_origin_hosts=("A.invalid", "a.invalid")))
+            tuple(registry._identities(info.key, bad))
+
+    def test_permanent_limits_apply_to_key_or_bookmaker(self):
+        for key, name in (("stake", "Other"), ("stake_direct", "Stake"), ("other", "sTAKe")):
+            for flag in ("sk", "adapter_approved", "allow_explicit_direct"):
+                session = registry.SessionInfo(order=1, **{flag: True})
+                with self.subTest(key=key, flag=flag), self.assertRaises(ValueError):
+                    tuple(registry._identities(key, registry.BookmakerInfo(key, name, "Group", "", session=session)))
+        for key, name in (("synottip", "Other"), ("other", "SYNOTtip")):
+            session = registry.SessionInfo(order=1, sk=True, adapter_approved=True)
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                tuple(registry._identities(key, registry.BookmakerInfo(key, name, "Group", "", session=session)))
 
     def test_disabled_and_restricted_do_not_get_legacy_permission(self):
         config_set = bookmaker_config.load_bookmaker_config(env={})
@@ -177,7 +211,6 @@ class RegistryTests(unittest.TestCase):
 
     def test_only_explicit_legacy_reference_export_can_be_read(self):
         from .wire import RemoteAdapter
-        from dataclasses import replace
 
         central = bookmaker_config.load_bookmaker_config(env={})
         with patch.dict(runtime._RUNNERS, {}, clear=True), patch.object(config, "INGEST_REMOTE", {}):

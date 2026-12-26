@@ -66,29 +66,39 @@ class AdapterUnavailable(RuntimeError):
     """Redacted, per-package configuration/import failure; never a request to retry."""
 
 
+def _identity(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and value == value.strip()
+
+
 def _identities(key: str, info: BookmakerInfo):
     """Validate metadata before it can enter any global session/alias projection."""
     if (not isinstance(info, BookmakerInfo) or info.key != key
-            or not all(isinstance(s, str) and s.strip() for s in (info.bookmaker, info.family))
+            or not all(_identity(s) for s in (key, info.bookmaker, info.family))
             or not isinstance(info.site, str) or info.collector_mode not in ("native", "cdp")
             or type(info.prematch) is not bool or type(info.live) is not bool
-            or not isinstance(info.replaces, tuple) or not all(isinstance(s, str) for s in info.replaces)):
+            or not isinstance(info.replaces, tuple) or not all(map(_identity, info.replaces))):
         raise ValueError("INFO")
     yield "bookmaker", info.bookmaker.casefold()
     session = info.session
     if session is None:
         return
+    names = (key.casefold(), info.bookmaker.casefold())
     if (not isinstance(session, SessionInfo) or type(session.order) is not int
             or any(type(v) is not bool for v in (session.sk, session.adapter_approved, session.leg2_only,
                                                  session.allow_explicit_direct, session.headed_linux))
             or not all(isinstance(s, str) for s in (session.label, session.short_name, session.login_url,
                                                      session.probe_url, session.broker_url, session.warm_shell_url))
-            or not all(isinstance(seq, tuple) and all(isinstance(s, str) and s for s in seq)
+            or not all(isinstance(seq, tuple) and all(map(_identity, seq))
                        for seq in (session.aliases, session.chrome_aliases, session.legacy_aliases,
                                    session.top_origin_hosts))
-            or (info.bookmaker == "Stake" and (session.sk or session.adapter_approved))
-            or (info.bookmaker == "Synottip" and session.execution_role == "EITHER")):
+            or ("stake" in names and (session.sk or session.adapter_approved or session.allow_explicit_direct))
+            or ("synottip" in names and session.execution_role == "EITHER")):
         raise ValueError("session")
+    hosts = {host.casefold() for host in session.top_origin_hosts}
+    if len(hosts) != len(session.top_origin_hosts):
+        raise ValueError("top_origin_hosts")
+    for host in hosts:
+        yield "top_origin_hosts", host
     for field in ("order", "ledger_v1_order", "warm_order"):
         order = getattr(session, field)
         if order is not None:
