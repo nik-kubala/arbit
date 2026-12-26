@@ -3509,6 +3509,8 @@ def run() -> None:
     test_per_site_refresh_pump_concurrency()
     test_http_upload_admission_isolation_and_ram_guard()
     test_lock_order_site_lock_outer_to_source_lock()
+    from .tests_chance import run as run_chance
+    run_chance()                          # Chance: first-class stránka, default OFF, izolácia, STOP
     print("cdp_gateway: OK")
 
 
