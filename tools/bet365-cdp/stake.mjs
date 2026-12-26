@@ -19,6 +19,7 @@
 // Zásady: len čítanie ponuky, žiadne prihlásenie. Odmietnutie preberá trvalý zákaz brány.
 // Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
 import {siteOff, looksHtml, gatewayPlan, createVerifyPoller} from './plan.mjs';
+import {coopAttempt} from './browser-budget.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
 import {overlapFactor, overlapSnapshot, overlapTier, refreshPriority} from './overlap.mjs';
@@ -82,7 +83,7 @@ export const fetchExpression = (query, variables) => `(async () => { try {
 // štruktúra so všetkými natívnymi ID. Neznáme polia sa nekopíruju (žiadny bloat), ale nič z dokázanej
 // identity sa nezahodí: trh je inštancia (extId) v šablóne (extId) so špecifikátormi, výber má extId.
 const trimTeams = ts => Array.isArray(ts) ? ts.map(t => ({name: t && t.name, qualifier: t && t.qualifier})) : null;
-export function trimFixture(f) {
+export function trimFixture(f, {requestAt} = {}) {
   if (!f || typeof f !== 'object') {
     return {id: null, slug: null, name: null, status: null, provider: null, extId: null,
       data: {__typename: null, startTime: null, isOutright: null, teams: null, competitors: null}, group: []};
@@ -104,6 +105,8 @@ export function trimFixture(f) {
           extId: m.extId ?? null, status: m.status ?? null, specifiers: m.specifiers ?? null,
           outcomes: (Array.isArray(m.outcomes) ? m.outcomes : []).map(o => ({
             extId: (o && o.extId) ?? null, name: (o && o.name) ?? null, odds: (o && o.odds) ?? null, active: (o && o.active) ?? null,
+            ...(Number.isFinite(requestAt) && requestAt > 0 && o?.active === true && o.extId != null
+              && Number.isFinite(o.odds) && o.odds > 1 ? {coop_observed_at: requestAt} : {}),
           })),
         })),
       })),
@@ -317,11 +320,12 @@ export class StakeCollector {
   }
 
   // Jediná cesta požiadavky: pacing, STOP pri obmedzení, striktná validácia obálky aj tela.
-  // Výsledok: parsed GraphQL data objekt alebo null (chyba je vždy viditeľná v stat/AdaptiveRate).
-  async gql(query, variables, layer) {
+  // Lokálne odmietnutie je null + timing.unsent; nepatrí medzi chyby stránky ani turnaja.
+  async gql(query, variables, layer, timing) {
     if (this.blocked()) return null;
     if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return null;
     const started = this.d.now(), kind = layer === 'discovery' ? 'discovery' : 'refresh';
+    const attempt = coopAttempt(this);
     const observe = (outcome, retry = 0) => this.adaptive.observe(started, outcome, kind, outcome === 'ok' && this.pressure(), retry);
     let r;
     try {
@@ -329,11 +333,19 @@ export class StakeCollector {
       const frame = await this.d.evalAsync(fetchExpression(query, variables));
       r = frame.startsWith('+') ? {s: 200, t: frame.slice(1)} : JSON.parse(frame);
     } catch (e) {
+      if (attempt?.unsent) {
+        if (timing) timing.unsent = true;
+        return null;
+      }
       // Zastavený sieťový permit (429/backoff/zákaz): zlyhanie čakajúceho workera nie je strata karty ani transient chyba.
       if (this.adaptive.paused() || this.blocked()) return null;
       // CDP_NOT_SENT = požiadavka sa do stránky nedostala (zavretá karta) – nepočíta sa medzi requests stránky.
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
       this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++;
+      return null;
+    } finally { attempt?.close(); }
+    if (r.s === 0 && attempt?.unsent) {
+      if (timing) timing.unsent = true;
       return null;
     }
     this.last = this.d.now();
@@ -395,6 +407,10 @@ export class StakeCollector {
       this.stat.err = 'GraphQL: chýba ' + missing;
       return null;
     }
+    if (attempt && timing) {
+      if (!(Number.isFinite(attempt.at) && started <= attempt.at && attempt.at <= this.last)) return null;
+      timing.at = attempt.at;
+    }
     observe('ok'); this.stat.ok++; this.stat.lastOk = this.last; this.stat.err = '';
     // networkPaced (CDP): RTT kŕmi výhradne transportný pozorovateľ na meranej odpovedi (transport-timing.mjs);
     // wall stena obsahuje čakanie rozpočtu a do Littleho zákona workerov sa nikdy nemieša. Legacy si wall necháva.
@@ -420,9 +436,11 @@ export class StakeCollector {
   async probeSports() {
     // Esport slugy: jediný doložený tvar (M/A) `sportList(type:active, sportType:esport, limit:60)`.
     // Zamietnutie alebo plný zoznam = viditeľná medzera v pokrytí, nikdy nie vymazanie športu.
+    const previous = this.lastProbe, timing = {};
     this.lastProbe = this.d.now();
     if (this.blocked()) return;
-    const data = await this.gql(Q_ESPORTS, {}, 'discovery');
+    const data = await this.gql(Q_ESPORTS, {}, 'discovery', timing);
+    if (timing.unsent) this.lastProbe = previous;
     if (!data || data.errors) return;
     const list = data.sportList;
     if (!Array.isArray(list)) return;
@@ -444,7 +462,9 @@ export class StakeCollector {
     for (let page = 0; page < MAX_DISC_PAGES; page++) {
       if (this.blocked()) break;
       if (this.uploadFull()) return false;
-      const data = await this.gql(Q_DISCOVER, {sport, offset: page * DISC_LIMIT}, 'discovery');
+      const timing = {};
+      const data = await this.gql(Q_DISCOVER, {sport, offset: page * DISC_LIMIT}, 'discovery', timing);
+      if (timing.unsent) return false;
       if (!data || data.errors) break;
       const sp = data.slugSport;
       // null slugSport = neznámy/prázdny slug (M: `if (!sp) return {sport: null}`), nie chyba schémy:
@@ -737,6 +757,7 @@ export class StakeCollector {
     if (!t) return false;
     const sport = t.sport, category = t.category, tournament = t.tournament;
     const n0 = this.d.now();
+    const {passStarted, pageYield: previousYield} = t;
     t.passStarted = n0;
     t.pageYield = 0;
     const gw = this.gateway, pages = gw ? this.maxPages : 1, token = Math.round(n0 * 1000);
@@ -745,11 +766,17 @@ export class StakeCollector {
       if (this.blocked()) break;
       // Neuzavri čiastočný prechod ani neposúvaj passAt. Po odľahčení začni novým tokenom.
       if (this.uploadFull()) return false;
-      const started = this.d.now();
+      const timing = {at: this.d.now()};
       // Prvá stránka bez offsetu; pri ďalších stránkach chyba nesmie autorizovať odstránenie.
       const query = gw && i > 0 ? Q_FULL_P : Q_FULL;
-      const data = await this.gql(query, {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {})}, 'refresh');
+      const data = await this.gql(query, {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {})}, 'refresh', timing);
+      if (!pageCount && timing.unsent) {
+        t.passStarted = passStarted;
+        t.pageYield = previousYield;
+        return false;
+      }
       if (!data || data.errors) break;
+      const started = timing.at;
       const list = data.slugTournament.fixtureList;
       const valid = [], seenId = new Map(), conflicts = [];
       for (const f of list) {
@@ -770,7 +797,8 @@ export class StakeCollector {
         if (f.data.isOutright === true || f.data.__typename !== 'SportFixtureDataMatch') this.stat.outright++;
         valid.push(f);
       }
-      const fx = valid.map(trimFixture);
+      const evidence = this.networkPaced && process.env.SUREBET_COOP_SOCKET ? {requestAt: started} : undefined;
+      const fx = valid.map(f => trimFixture(f, evidence));
       fx.push(...conflicts);
       pageCount++;
       this.stat.pages++;
@@ -883,12 +911,13 @@ export class StakeCollector {
     for (const [id, fx] of this.fxIndex) if (fx.slug === fid) return {id, ...fx};
     return null;
   }
-  async execDetail(found, {waitForReceipt = false} = {}) {
-    const started = this.d.now();
+  async execDetail(found, {waitForReceipt = false, timing = {}} = {}) {
+    timing.at = this.d.now();
     const cur = this.fxIndex.get(found.id);
-    if (cur) cur.detailStarted = Math.max(cur.detailStarted || 0, started);
-    const data = await this.gql(Q_DETAIL, {f: found.slug}, 'refresh');
+    if (cur) cur.detailStarted = Math.max(cur.detailStarted || 0, timing.at);
+    const data = await this.gql(Q_DETAIL, {f: found.slug}, 'refresh', timing);
     if (!data || data.errors) return null;
+    const started = timing.at;
     const f = data.slugFixture;
     // Dôkaz presne požadovaného zápasu: musí sediať natívne id AJ slug. Chýbajúce id v odpovedi nie je
     // dôkaz (zhoda textu mena nestačí) – `slugFixture` musí vrátiť ten istý zápas, ktorý sme žiadali.
@@ -897,7 +926,7 @@ export class StakeCollector {
     // PREMATCH open: rovnaké pravidlo ako Python `fixture_status` – len stav `active` je prematch;
     // `live` patrí inam a `suspended`/neznámy stav nepotvrdzuje nič.
     if (String(f.status ?? '').trim().toLowerCase() !== 'active') return null;
-    const fx = trimFixture(f);
+    const fx = trimFixture(f, this.networkPaced && process.env.SUREBET_COOP_SOCKET ? {requestAt: started} : undefined);
     // Cesta sa odvodzuje z kľúča katalógu (`sport|kategória/turnaj`), aby detail vždy niesol platný
     // `path` aj keď sa medzitým turnaj z katalógu vypratal (Python cestu validuje).
     const [sport, tail] = String(found.key).split('|');
@@ -1091,14 +1120,15 @@ export class StakeCollector {
         if (found) this.submit('detail:' + job.id, 'refresh', 10, async () => {
           if (this.blocked()) return null;
           this.stat.fast++;
-          const r = await this.execDetail({id: job.id, ...found});
+          const timing = {};
+          const r = await this.execDetail({id: job.id, ...found}, {timing});
           // Pauza sa viaže na kanonický záznam katalógu: nepotvrdený detail (žiadne vlastné pozorovanie,
           // napr. zápas už je live) oddiali ďalší pokus; úspech pauzu zruší. Pri pauze/zákaze zdroja
           // (permit abort) nesmie detail falošne označiť zápas ako `fastFailAt`.
           const live = this.fxIndex.get(job.id);
           if (live) {
             if (r) delete live.fastFailAt;
-            else if (!this.blocked() && !this.adaptive.paused()) live.fastFailAt = this.d.now();
+            else if (!timing.unsent && !this.blocked() && !this.adaptive.paused()) live.fastFailAt = this.d.now();
           }
           return r;
         });
