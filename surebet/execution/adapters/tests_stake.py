@@ -120,6 +120,19 @@ class TestStakeChromium(unittest.TestCase):
         self.page.locator('[data-testid="bet-receipt"]').evaluate("e=>e.removeAttribute('data-ticket-id')")
         self.assertIsNone(self.adapter._inspect_receipt_modal())
 
+    def test_offline_session_requires_exact_requested_fixture_without_redirects(self):
+        self.page.goto(URL)
+        self.assertFalse(self.adapter.check_session_health(record_audit=False).healthy)
+        self.assertTrue(self.prepare().ready)
+        for meta in (dict(url=URL + '0'), dict(url='https://elsewhere.invalid/'),
+                     dict(url=URL, redirect_chain=[dict(url=URL, status=302, location=URL)])):
+            with self.subTest(meta=meta):
+                health = self.adapter.check_session_health(response_meta=dict(status=200, **meta), record_audit=False)
+                self.assertFalse(health.healthy)
+                self.assertFalse(health.logged_in)
+        self.page.evaluate("history.replaceState(null, '', '/sports/fixture-70')")
+        self.assertFalse(self.adapter.check_session_health(record_audit=False).healthy)
+
     def test_no_navigation_for_unsafe_url_or_fractional_stake(self):
         for url in ('https://elsewhere.invalid/sports/fixture-7', URL + '?x', URL + '/..',
                     URL.replace('localhost', 'localhost.invalid'), URL.replace('localhost', 'a@localhost')):

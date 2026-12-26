@@ -71,6 +71,11 @@ class StakeAdapter(BaseBrowserExecutionAdapter):
             betslip_stake_input=(','.join(R.betslip_stake_input),), betslip_payout=R.betslip_payout,
             submit_button=('button[data-testid="fixture-submit"]',), ticket_receipt=R.ticket_receipt)
 
+    def _offline_session_document(self, current: str, reported: str) -> bool:
+        # This simulator forces its dedicated context offline and accepts only
+        # the exact portless localhost fixture selected by prepare_leg.
+        return current == reported == self._url and _FIXTURE.fullmatch(current) is not None
+
     def _in_fixture(self):
         return (self._driver.url == self._url and bool(self._url)
                 and _one(self._driver, self._selectors.logged_in_indicators) is not None)

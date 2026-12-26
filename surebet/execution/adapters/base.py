@@ -2886,6 +2886,9 @@ class BaseBrowserExecutionAdapter:
         matched_sel = logged_in_sel or balance_sel
         return is_logged_in, balance_minor, balance_text, matched_sel
 
+    def _offline_session_document(self, current: str, reported: str) -> bool:
+        return current.startswith(("http://127.0.0.1:", "http://localhost:"))
+
     def check_session_health(
         self,
         *,
@@ -2932,9 +2935,10 @@ class BaseBrowserExecutionAdapter:
 
         # A redirect is historical evidence. Inspect the final document independently
         # before treating a trusted login screen as a guest.
+        reported_url = nav.get("url") or raw_url
         problem, final_login = check_navigation(
-            self._bookmaker, raw_url, nav.get("url") or raw_url, nav.get("redirect_chain", ()),
-            offline=raw_url.startswith(("http://127.0.0.1:", "http://localhost:")) and not nav.get("redirect_chain"),
+            self._bookmaker, raw_url, reported_url, nav.get("redirect_chain", ()),
+            offline=not nav.get("redirect_chain") and self._offline_session_document(raw_url, reported_url),
         )
         if gate.kind == AccessGateKind.HTTP_REDIRECT_302 and nav.get("status") == 200 and final_login and not problem:
             gate = detect_access_gate(ro_view, self._bookmaker, observed_at=now)
