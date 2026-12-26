@@ -669,6 +669,10 @@ def run() -> None:
     test_adoption_fail_closed_row_gates()
     test_transition_callback_sets_flag_and_persists()
     test_bettracker_and_dispatch_recheck_real_proof()
+    test_failed_ended_dispatch_does_not_interrupt_close_or_archive()
+    test_failed_repeat_never_reports_prior_generation_as_refreshed()
+    with tempfile.TemporaryDirectory() as td:
+        test_tipos_synottip_callback_after_pending_or_price_change(Path(td))
     test_manual_replacement_withdraws_both_modes_without_changing_inspector()
     test_retained_selection_and_future_evidence_never_turn_green()
     test_refresh_needs_exact_ack_even_if_store_advanced()
