@@ -6,14 +6,19 @@ divergentných opps riadkov z a59e858 na kanonickú epizódu."""
 from __future__ import annotations
 
 import gc
+import io
 import json
 import os
 import sqlite3
 import tempfile
 import threading
+import unittest
 import zlib
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, redirect_stderr, redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from .arb_history import ArbHistory, _fingerprint
 
@@ -139,6 +144,120 @@ def test_concurrent_new_archive_gets_both_lookup_indexes() -> None:
         with closing(sqlite3.connect(path)) as con:
             assert con.execute("PRAGMA integrity_check").fetchone() == ("ok",)
             assert _lookups(con) == _LOOKUPS
+
+
+class TestLookupMaintenance(unittest.TestCase):
+    def setUp(self):
+        from .history_indexes import maintain
+        self.maintain = maintain
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(_db(tmp.name))
+        with closing(ArbHistory(str(self.path))) as h:
+            h.write([("A", "run1", _rec(key=f"ver:{i}"), META) for i in range(100)])
+            for name in _LOOKUPS:
+                h._con.execute(f"DROP INDEX {name}")
+        self.db = sqlite3.connect(self.path, isolation_level=None)
+        self.addCleanup(self.db.close)
+
+    def test_check_partial_and_repeat_preserve_data_and_existing_indexes(self):
+        rows = self.db.execute("SELECT * FROM episodes ORDER BY id").fetchall()
+        self.assertEqual(set(self.maintain(self.path)), _LOOKUPS)
+        self.assertFalse(_lookups(self.db))
+        self.assertEqual(set(self.maintain(self.path, apply=True)), _LOOKUPS)
+        for name in _LOOKUPS:
+            self.db.execute(f"DROP INDEX {name}")
+            self.assertEqual(self.maintain(self.path, apply=True), [name])
+        version = self.db.execute("PRAGMA schema_version").fetchone()
+        self.assertEqual(self.maintain(self.path, apply=True), [])
+        self.assertEqual(self.db.execute("PRAGMA schema_version").fetchone(), version)
+        self.assertEqual(self.db.execute("SELECT * FROM episodes ORDER BY id").fetchall(), rows)
+        self.assertEqual(self.db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+
+    def test_missing_file_foreign_db_wrong_definitions(self):
+        other = self.path.with_suffix(".other")
+        with self.assertRaises((OSError, sqlite3.Error)):
+            self.maintain(other, apply=True)
+        self.assertFalse(other.exists())
+        with closing(sqlite3.connect(other)) as con:
+            con.execute("CREATE TABLE episodes (key, producer, lane, group_key)")
+        with self.assertRaises(ValueError):
+            self.maintain(other, apply=True)
+        for spec in ("opps(key, lane)", "episodes(key, producer, lane)",
+                     "episodes(group_key DESC, producer, lane)", "episodes(group_key COLLATE NOCASE, producer, lane)",
+                     "episodes(group_key, producer, lane) WHERE state='active'"):
+            self.db.execute(f"CREATE INDEX EPISODES_GROUP_PRODUCER_LANE ON {spec}")
+            with self.assertRaises(ValueError):
+                self.maintain(self.path, apply=True)
+            names = self.db.execute("SELECT name FROM sqlite_master WHERE name LIKE 'episodes_%_producer_lane'")
+            self.assertEqual(names.fetchall(), [("EPISODES_GROUP_PRODUCER_LANE",)])
+            self.db.execute("DROP INDEX EPISODES_GROUP_PRODUCER_LANE")
+        self.db.execute("CREATE UNIQUE INDEX episodes_key_producer_lane ON episodes(key, producer, lane)")
+        with self.assertRaises(ValueError):
+            self.maintain(self.path, apply=True)
+        self.assertEqual(_lookups(self.db), {"episodes_key_producer_lane"})
+
+    def test_require_complete_apply_flag_and_report_space_error(self):
+        from .history_indexes import main
+        command = ["history_indexes", str(self.path)]
+        with patch("sys.argv", command + ["--apply"]), redirect_stderr(io.StringIO()), \
+                redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as err:
+            main()
+        self.assertEqual(err.exception.code, 2)
+        with patch("sys.argv", command + ["--min-free-mb", str(10**12)]), redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(main(), 1)
+        self.assertIn("Nedostatok miesta", err.getvalue())
+        self.assertNotIn(str(self.path), err.getvalue())
+        self.assertFalse(_lookups(self.db))
+
+    def test_room_lost_before_commit_keeps_only_preexisting_index(self):
+        self.db.execute("CREATE INDEX episodes_key_producer_lane ON episodes(key, producer, lane)")
+        before = list(self.db.iterdump())
+        with patch.dict(os.environ, {"SQLITE_TMPDIR": str(self.path.parent.resolve())}), \
+                patch("shutil.disk_usage", side_effect=[SimpleNamespace(free=10**14), SimpleNamespace(free=0)]), \
+                self.assertRaises(OSError):
+            self.maintain(self.path, apply=True)
+        self.assertEqual(list(self.db.iterdump()), before)
+        self.assertEqual(self.maintain(self.path, apply=True), ["episodes_group_producer_lane"])
+
+    def test_locked_or_no_room(self):
+        self.db.execute("BEGIN IMMEDIATE")
+        with self.assertRaises(sqlite3.OperationalError) as err:
+            self.maintain(self.path, apply=True)
+        self.assertEqual(err.exception.sqlite_errorcode, sqlite3.SQLITE_BUSY)
+        self.db.execute("ROLLBACK")
+        with self.assertRaises(OSError):
+            self.maintain(self.path, apply=True, min_free_mb=10**12)
+        with patch("shutil.disk_usage", side_effect=OSError("unavailable")), self.assertRaises(OSError):
+            self.maintain(self.path, apply=True)
+        # There's enough room for the reserve itself, but not the index build.
+        with patch("shutil.disk_usage", return_value=SimpleNamespace(free=8192 * 1024**2)), self.assertRaises(OSError):
+            self.maintain(self.path, apply=True, min_free_mb=8192)
+        self.assertFalse(_lookups(self.db))
+
+    def test_second_index_full_rolls_back_first(self):
+        # Calibrate on a copy: the first tree fits, the second has no free pages.
+        self.db.execute("VACUUM")  # reclaim the pages freed by the two fixture DROPs
+        with closing(sqlite3.connect(":memory:")) as probe:
+            self.db.backup(probe)
+            probe.execute("CREATE INDEX first_lookup ON episodes(key, producer, lane)")
+            pages = probe.execute("PRAGMA page_count").fetchone()[0]
+        before = list(self.db.iterdump())
+        real_connect, started = sqlite3.connect, []
+
+        def capped(*args, **kwargs):
+            con = real_connect(*args, **kwargs)
+            con.execute(f"PRAGMA max_page_count={pages}")
+            con.set_trace_callback(lambda s: started.append(s) if s.startswith("CREATE INDEX") else None)
+            return con
+
+        with patch.object(sqlite3, "connect", capped), self.assertRaises(sqlite3.OperationalError) as err:
+            self.maintain(self.path, apply=True)
+        self.assertEqual(err.exception.sqlite_errorcode, sqlite3.SQLITE_FULL)
+        self.assertEqual(len(started), 2)
+        self.assertEqual(list(self.db.iterdump()), before)
+        self.assertEqual(self.db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
+        self.assertEqual(set(self.maintain(self.path, apply=True)), _LOOKUPS)
 
 
 def test_concurrent_alter_from_premigration_schema() -> None:
@@ -688,6 +807,7 @@ def run() -> None:
     test_existing_archive_never_builds_optional_indexes_on_open()
     test_new_archive_indexes_require_empty_schema_and_room()
     test_concurrent_new_archive_gets_both_lookup_indexes()
+    unittest.defaultTestLoader.loadTestsFromTestCase(TestLookupMaintenance).debug()
     test_concurrent_alter_from_premigration_schema()
     test_current_db_opens_under_writer_lock_and_pending_still_raises()
     test_interrupted_episode_identity_and_publication_backfill()

@@ -83,7 +83,9 @@ def measure(path, clock, current, repeats):
             warm = sorted(samples[1:])
             print(f"{name} ms: first={samples[0]:.3f} p50={statistics.median(warm):.3f} "
                   f"p95={warm[math.ceil(0.95 * repeats) - 1]:.3f}")
-        print("context sha256:", hashlib.sha256(repr(latest).encode()).hexdigest())
+        digest = hashlib.sha256(repr(latest).encode()).hexdigest()
+        print("context sha256:", digest)
+        return digest
 
 
 def main():
@@ -91,6 +93,8 @@ def main():
     parser.add_argument("--episodes", type=int, default=16000)
     parser.add_argument("--cards", type=int, default=20)
     parser.add_argument("--repeats", type=int, default=21)
+    parser.add_argument("--compare-existing", action="store_true",
+                        help="Zmerať dočasný archív pred výslovnou údržbou a po nej.")
     args = parser.parse_args()
     if min(args.episodes, args.cards) < 0 or args.repeats < 1:
         parser.error("Počty nesmú byť záporné a treba aspoň jedno opakovanie.")
@@ -98,8 +102,24 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         path = str(Path(directory) / "history.db")
         clock = _Clock(1_800_000_000.0)
+        if args.compare_existing:
+            from surebet.inspector.arb_history import _SCHEMA, _SCHEMA2
+            from surebet.inspector.history_indexes import maintain
+
+            with closing(sqlite3.connect(path)) as con:
+                con.executescript("PRAGMA auto_vacuum=INCREMENTAL; PRAGMA journal_mode=WAL;" + _SCHEMA + _SCHEMA2)
         current = seed(path, clock, args.episodes, args.cards)
-        measure(path, clock, current, args.repeats)
+        before = measure(path, clock, current, args.repeats)
+        if args.compare_existing:
+            db = Path(path)
+            size = db.stat().st_size
+            start = time.perf_counter_ns()
+            created = maintain(db, apply=True)
+            elapsed = (time.perf_counter_ns() - start) / 1e6
+            assert len(created) == 2
+            print(f"indexy: {elapsed:.3f} ms, zmena veľkosti DB: {db.stat().st_size - size} B")
+            after = measure(path, clock, current, args.repeats)
+            assert before == after
 
 
 if __name__ == "__main__":
