@@ -70,7 +70,8 @@ def check_change(change):
 def validate(op, body):
     require(type(body) is dict and registered(body.get("book")))
     if op == "lease":
-        fields(body, "book", "instance", "status", "lag_ms", "ceiling")
+        fields(body, "book", "instance", "status", "lag_ms", "ceiling", *(("handled",) if "handled" in body else ()))
+        require("handled" not in body or identifier(body["handled"]))
         require(body["status"] in ("ready", "offline", "hold", "stop") and identifier(body["instance"]))
         require(type(body["lag_ms"]) is int and 0 <= body["lag_ms"] <= 3_600_000)
         require(number(body["ceiling"]) and .05 <= body["ceiling"] <= 100)

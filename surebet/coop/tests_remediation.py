@@ -1,6 +1,7 @@
 """Offline regressions for the two local PREMATCH views."""
 import json
 import os
+import socket
 import threading
 from dataclasses import replace
 from types import SimpleNamespace
@@ -15,6 +16,74 @@ from .protocol import Channel
 from .tests import BOOK, MAC, Harness, fixture
 from .tests_pair import Loopback
 from .worker import Gate, Worker
+
+
+class OperationalBoundaries(Harness):
+    def test_tcp_listener_rebind_after_server_closes_first(self):
+        from . import protocol
+        # Exercise only the TCP base on ephemeral loopback. No VPN setup or
+        # mock of address validation, interface pinning or peer restrictions.
+        listener = protocol._TCPServer
+        with listener(("127.0.0.1", 0), None) as first:
+            address = first.server_address
+            with socket.create_connection(address, timeout=1) as client:
+                conn, _ = first.get_request()
+                with conn:
+                    conn.shutdown(socket.SHUT_WR)
+                    self.assertEqual(client.recv(1), b"")
+                client.shutdown(socket.SHUT_WR)
+            with self.assertRaises(OSError):
+                listener(address, None)
+        with listener(address, None) as restarted:
+            self.assertTrue(restarted.allow_reuse_address)
+            self.assertFalse(restarted.allow_reuse_port)
+
+    def test_clock_jump_is_visible_once_and_remains_closed(self):
+        tick = self.t
+        self.auth = Authority(self.root, self.cap.get, clock=lambda: self.t, monotonic=lambda: tick)
+        self.t += 22
+        tick += 22
+        lease = self.lease()
+        self.assertTrue(self.permit(lease))
+        self.t += .3
+        with self.assertLogs("surebet.coop.authority", level="WARNING") as log:
+            self.assertFalse(self.permit(lease))
+            self.assertFalse(self.lease()["fence"])
+            self.assertFalse(self.lease(BACKSTOP)["fence"])
+        self.assertEqual([r.getMessage() for r in log.records], ["coop: clock_drift"])
+        self.assertFalse((self.root / (BOOK + ".stop")).exists())
+
+    def test_failed_ticket_cannot_starve_the_next_or_be_retried(self):
+        fx = fixture(self.t)
+        row = project(fx, fx.markets[0])
+        self.auth.catalogue(BOOK, fx)
+        attempts = []
+
+        def changes():
+            return Batch("TipsportSK", "prematch", "a", 1, "snapshot", self.t,
+                         Health(True, "connected"), fixtures=(fx,))
+
+        def refresh(ticket, *_):
+            attempts.append(ticket["id"])
+            return None
+
+        worker = Worker(BOOK, self.cap.get, lambda op, body: self.auth.call(MAC, op, body),
+                        SimpleNamespace(changes=changes, refresh=refresh), clock=lambda: self.t)
+        worker.heartbeat()
+        self.assertTrue(worker.permit())
+        self.assertEqual(worker.pump(), 1)
+        for key in ("1"*32, "2"*32):
+            ticket = dict(id=key, fixture=row["fixture"], market=row["market"],
+                          selections=[row["cells"][0]["id"]], deadline=self.t + 5)
+            self.assertTrue(self.auth.call(MAC, "verify", dict(book=BOOK, ticket=ticket,
+                                                              fence=worker.lease["fence"]))["ok"])
+        for _ in range(5):
+            self.t += .25
+            worker.heartbeat()
+            worker.pump()
+        self.assertEqual(attempts, ["1"*32, "2"*32])
+        self.assertEqual(self.auth._lanes[BOOK].paid, 1)
+        self.assertFalse(worker.lease.get("verify"))
 
 
 class ClockBoundary(Harness):

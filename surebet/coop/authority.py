@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import secrets
 import threading
@@ -122,6 +123,7 @@ class Authority(LocalView):
         self._boot, self._origin = monotonic(), clock()
         self._halted = set()
         self._holds = set()
+        self._clock_fault = False
 
     def _held(self, book):
         for node in (PRIMARY, BACKSTOP):
@@ -138,8 +140,12 @@ class Authority(LocalView):
     def _active(self, book, now):
         cap = self.ceiling(book)
         elapsed = self._mono() - self._boot
+        drift = abs(now - self._origin - elapsed) > .25
+        if drift and not self._clock_fault:
+            logging.getLogger(__name__).warning("coop: clock_drift")
+        self._clock_fault = drift
         # Cold drain covers the smallest supported ceiling (.05/s), lease and replay TTL.
-        if (elapsed < 21 or abs(now - self._origin - elapsed) > .25
+        if (elapsed < 21 or drift
                 or book in self._halted or (self.state / (book + ".stop")).exists() or self._held(book)
                 or not number(cap) or not .05 <= cap <= 100):
             self._revoke(book)
@@ -201,8 +207,13 @@ class Authority(LocalView):
             lane.until = now + LEASE
         result = {"fence": lane.fence, "since": lane.since, "until": lane.until, "seq": lane.seq}
         if self.pending.is_set():
+            # Only the current owner gets this far. An attempted native check
+            # remains eligible to deliver proof, but must not block other jobs.
+            previous = self._tickets.get(body.get("handled"))
+            if previous and previous.fence == lane.fence:
+                previous.attempted = True
             for check in self._tickets.values():
-                if (check.fence == lane.fence and check.ticket["deadline"] > now
+                if (check.fence == lane.fence and not check.attempted and check.ticket["deadline"] > now
                         and not (check.done and check.done.is_set())):
                     result["verify"] = check.ticket
                     break

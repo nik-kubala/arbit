@@ -215,9 +215,16 @@ def client(local, peer, port, channel, *, interface=None):
     return call
 
 
+class _TCPServer(socketserver.TCPServer):
+    # Allow restart with closed connections in TIME_WAIT. Never share a
+    # live listening port or change the address/interface checks.
+    allow_reuse_address = True
+    allow_reuse_port = False
+
+
 def server(address, handler, *, peer=None, interface=None):
     """One bounded pool per listener. Reject unknown peers before starting a thread."""
-    base = socketserver.UnixStreamServer if peer is None else socketserver.TCPServer
+    base = socketserver.UnixStreamServer if peer is None else _TCPServer
     if peer is not None:
         overlay(address[0], peer)
     slots = threading.BoundedSemaphore(16)

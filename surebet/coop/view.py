@@ -20,6 +20,7 @@ class Check:
     paid: int
     done: threading.Event | None  # Remote checks have no waiting thread on the authority.
     proof: dict | None = None
+    attempted: bool = False
 
     def finish(self, row):
         if self.done and not self.done.is_set():

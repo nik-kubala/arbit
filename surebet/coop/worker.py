@@ -186,8 +186,11 @@ class Worker:
         status = "offline" if now < self._withdraw_until else "ready"
         if not cap:
             status = "stop" if self._stop.is_set() else "hold"
-        lease = self.call("lease", {"book": self.book, "instance": self.instance,
-                          "status": status, "ceiling": cap or 1., "lag_ms": min(lag, 3600000)})
+        body = {"book": self.book, "instance": self.instance, "status": status,
+                "ceiling": cap or 1., "lag_ms": min(lag, 3600000)}
+        if self._handled and self._epoch and self._epoch == self.lease.get("fence"):
+            body["handled"] = self._handled
+        lease = self.call("lease", body)
         if not lease["fence"] and lag >= PRIMARY_ADVANTAGE_MS:
             # Losing a stalled lease must not make the next idle heartbeat look healthy.
             self._withdraw_until = now + 15
@@ -247,6 +250,7 @@ class Worker:
         if self._epoch != lease.get("fence"):
             self._sent.clear()
             self._retired.clear()
+            self._handled = None
             self._epoch = lease.get("fence")
             self._seq = 0
         self._seq = max(self._seq, lease.get("seq", 0))
