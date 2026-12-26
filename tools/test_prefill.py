@@ -2265,6 +2265,101 @@ class PrefillTest(unittest.TestCase):
         self.assertEqual(body2['stake_prefill'], stake_ok)
         mock_fs2.assert_called_once()
 
+    def test_guest_prefill_never_types_stake_after_late_access_denial(self):
+        """Odmietnutie prístupu, ktoré príde až počas kontroly tiketu, musí zastaviť zápis vkladu (S5A C084)."""
+        import json as _json
+        from contextlib import nullcontext
+
+        now = time.time()
+        f_url = 'https://www.ifortuna.sk/stavkovanie/futbal/a-b?filter=all&tab=offer'
+        leg = dict(
+            bookmaker='FortunaSK', source='prematch', fixture='ufo:mtch:a1-b1',
+            market_id='ufo:mkt:a1-b1-m1', selection_id='ufo:opt:a1-b1-m1-s1',
+            price=2.10, outcome='home', until=now + 60, native_start=now + 3600, pick=True, verified=True,
+            stake=50.0, execution=dict(stake=50, leg_limit=12), deep_link=dict(event_url=f_url),
+        )
+        others = [dict(bookmaker='NikeSK', price=2.10, market_name='Zápas', selection_name='B', stake=50.0)]
+        inspected = dict(
+            slip_count=1, slip_state='match', observed_odds=2.10, stake_input_found=True,
+            stake_input_editable=True, stake_input_unsafe=False, stake_value='12', payout_value='25,20 €',
+        )
+
+        for deny_at in ('inspect', 'last_dom_check', None):
+            with self.subTest(deny_at=deny_at):
+                page = Mock(url=f_url)
+                page.context.pages = []
+
+                def deny(step):
+                    if step == deny_at:
+                        observe = page.on.call_args.args[1]
+                        response = Mock(status=403, headers={}, url='https://api.ifortuna.sk/slip')
+                        response.request.resource_type = 'fetch'
+                        observe(response)
+
+                def inspect(*_args):
+                    deny('inspect')
+                    return dict(inspected)
+
+                def safe_element(*_args):
+                    deny('last_dom_check')
+                    return True
+
+                page.evaluate.side_effect = inspect
+                field = page.locator.return_value
+                field.count.return_value = 1
+                field.evaluate.side_effect = safe_element
+                handler = self._handler(
+                    '/prefill', _json.dumps(dict(key='k', until=now + 60, prefill_stake_input=True)).encode())
+                card = (dict(leg, mode='hud', routes=[f_url]), others, 'http://127.0.0.1:18790/bt')
+                with patch('prefill.revalidate', return_value={}), \
+                     patch('prefill.checked_pick', return_value=(leg, card)), \
+                     patch('prefill.sync_playwright', return_value=nullcontext()), \
+                     patch('prefill.guest_page', return_value=nullcontext(page)), \
+                     patch('prefill.open_pick', return_value=dict(added=True, message='ok')), \
+                     patch('prefill.install_card', return_value=lambda: False):
+                    handler.do_POST()
+                stake = handler.reply.call_args.args[1]['stake_prefill']
+                if deny_at is None:
+                    field.fill.assert_called_once_with('12', timeout=3000)
+                    self.assertIs(stake['filled'], True)
+                else:
+                    field.fill.assert_not_called()
+                    self.assertIs(stake['filled'], False)
+                    self.assertEqual(stake['skipped_reason'], 'access_denied')
+
+    def test_access_denial_during_fill_asks_for_manual_check(self):
+        """Odmietnutie počas čakania vo fill() už zápis nezastaví: nesmie sa hlásiť ako nezadaný vklad."""
+        import prefill as P
+
+        now = time.time()
+        target = dict(bookmaker='FortunaSK', price=2.10, stake=50.0, until=now + 60, native_start=now + 3600,
+                      verified=True, execution=dict(stake=50, leg_limit=12))
+        others = [dict(bookmaker='NikeSK', price=2.10, stake=50.0)]
+        denied, page = [], Mock()
+        page.evaluate.return_value = dict(
+            slip_count=1, slip_state='match', observed_odds=2.10, stake_input_found=True,
+            stake_input_editable=True, stake_input_unsafe=False, stake_value='12', payout_value='25,20')
+        field = page.locator.return_value
+        field.count.return_value = 1
+        field.evaluate.return_value = True
+        for error in (None, P.BrowserTimeout('fill'), P.Error('odpojené')):
+            with self.subTest(error=error):
+                def fill(*_args, **_kw):
+                    denied.append('403')
+                    if error is not None:
+                        raise error                      # suma už v poli môže byť, zápis len nestihol potvrdenie
+
+                denied.clear()
+                field.fill.reset_mock()
+                field.fill.side_effect = fill
+                out = P.fill_stake_once(page, target, {'added': True}, denied, others=others, prefill_stake_input=True)
+                field.fill.assert_called_once_with('12', timeout=3000)   # tiket sa mohol zmeniť, druhý zápis nesmie prísť
+                self.assertIs(out['filled'], False)
+                note, status = P._format_stake_prefill_notice(out)
+                self.assertEqual(status, 'aborted')
+                self.assertIn('skontroluj sumu ručne', note)
+                self.assertNotIn('nebol zadaný', note)
+
     def test_fill_stake_once_positive_and_all_negative_safety_guards(self):
         import prefill as P
 

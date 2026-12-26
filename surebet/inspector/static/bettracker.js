@@ -99,6 +99,18 @@ function parseMinor(str, scale, { signed = false } = {}) {
   const n = Number(v);
   return neg ? -n : n;
 }
+// Prázdny nepovinný poplatok je 0. Neplatný text ostáva null a označí pole.
+function readFee(input, scale) {
+  const raw = (input?.value || "").trim();
+  const fee = raw ? parseMinor(raw, scale) : 0;
+  if (fee == null) input.setAttribute("aria-invalid", "true");
+  else input?.removeAttribute("aria-invalid");
+  return fee;
+}
+function rejectFee(input) {
+  input.focus();
+  banner("Poplatok F nie je platná suma. Oprav ho alebo nechaj pole prázdne.", "bad");
+}
 function canonOdds(str) {
   if (typeof str !== "string") return null;
   const s0 = str.trim().replace(",", ".");
@@ -2178,11 +2190,13 @@ async function onTicketForm(e) {
     const decision_seq = Number(document.getElementById("cred-seq-" + tid)?.value);
     const cost_minor = money("cred-cost-" + tid);
     const gross_minor = money("cred-gross-" + tid);
-    const fee_minor = money("cred-fee-" + tid) ?? 0;
+    const feeInput = document.getElementById("cred-fee-" + tid);
+    const fee_minor = readFee(feeInput, sc);
     const credited_us = dt("cred-at-" + tid);
     const evd = readEvidence("cred-ev-" + tid);
     if (!Number.isSafeInteger(decision_seq) || decision_seq <= 0) return banner("Vyber rozhodnutie.", "bad");
-    if (cost_minor == null || gross_minor == null || fee_minor == null || !credited_us) return banner("Vyplň K, P, F a čas pripísania.", "bad");
+    if (fee_minor == null) return rejectFee(feeInput);
+    if (cost_minor == null || gross_minor == null || !credited_us) return banner("Vyplň K, P a čas pripísania.", "bad");
     const r = await sendCommand("credit", { op: oid, ticket: tid, decision_seq, cost_minor, gross_minor, fee_minor, credited_us, evidence: evd }, {
       title: "Zapísať platbu", summaryRows: [["Tiket", esc(tid)], ["Rozhodnutie seq", String(decision_seq)], ["K / P / F", `${fmtMinor(cost_minor, cur, sc)} / ${fmtMinor(gross_minor, cur, sc)} / ${fmtMinor(fee_minor, cur, sc)}`],
         ["Pripísané", fmtUs(credited_us)], ["Doklad", evSummary(evd)]], accounts: t?.account ? [t.account] : [] });
@@ -2529,7 +2543,7 @@ function renderLegacyForms(legacyTickets) {
     const accUs = dt("lg-acc-at-" + tid);
     if (accUs) accept.accepted_us = accUs;
     accept.evidence = evd;
-    const decisions = []; const credits = [];
+    const decisions = []; const credits = []; const badFees = [];
     slot.querySelectorAll(`[data-lgd-result]`).forEach((sel) => {
       const tid2 = sel.closest("[data-form='legacy_confirm']").dataset.ticket;
       if (tid2 !== tid) return;
@@ -2541,11 +2555,15 @@ function renderLegacyForms(legacyTickets) {
       const f2 = inp.closest("[data-form='legacy_confirm']");
       if (!f2 || f2.dataset.ticket !== tid) return;
       const idx = inp.dataset.lgcCost;
+      const feeInput = form.querySelector(`[data-lgc-fee="${idx}"]`);
+      const fee_minor = readFee(feeInput, sc);
+      if (fee_minor == null) badFees.push(feeInput);
       credits.push({ decision_index: Number(form.querySelector(`[data-lgc-dec="${idx}"]`).value) - 1,
         cost_minor: parseMinor(inp.value || "", sc), gross_minor: parseMinor(form.querySelector(`[data-lgc-gross="${idx}"]`).value || "", sc),
-        fee_minor: parseMinor(form.querySelector(`[data-lgc-fee="${idx}"]`).value || "", sc) ?? 0,
+        fee_minor,
         credited_us: dt("lgc-at-" + tid + "-" + idx), evidence: readEvidence("lgc-ev-" + tid + "-" + idx) });
     });
+    if (badFees.length) return rejectFee(badFees[0]);
     const r = await sendCommand("legacy_confirm", { ticket: tid, accept, decisions, credits }, {
       title: "Potvrdiť pôvodný tiket", summaryRows: [["Tiket", esc(tid)], ["Prijatie", esc(ext)],
         ["Vklad a kurz", `${fmtMinor(minor, a.currency, sc)} @ ${esc(odds)}`],

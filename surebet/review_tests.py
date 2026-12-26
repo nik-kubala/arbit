@@ -238,6 +238,13 @@ def run() -> None:
         assert st8.health["stateless"] is True and st8.health["ok"] is False
         status = st8.status()
         assert status["stateless"] is True and status["warning"], status
+        # bez registra sa revízia neuloží, diagnostika ju preto nesmie hlásiť ako otvorenú
+        saved_store = main_mod.MATCH_STORE
+        main_mod.MATCH_STORE = st8
+        try:
+            assert main_mod._store_record(rr, {a.id: a, b.id: b}) == {"opened": 0, "counted_only": 1}
+        finally:
+            main_mod.MATCH_STORE = saved_store
         st8.close()
 
         print("review_tests: OK ✅")
