@@ -33,7 +33,7 @@ konkrétny zápas bez prechodu celého turnaja. `adapter.py` neobsahuje samostat
 ## Znovupoužité spoločné komponenty
 
 Gateway odovzdáva údaje do `CaptureSource`. Dávky skladá `BatchBuilder`, platnosť určuje
-`PrematchFreshnessPolicy` a Scanner používa `RemoteAdapter`.
+`PrematchFreshnessPolicy` a Scanner používa spoločný `BaseChromeAdapter` pre Gateway aj pre explicitný export.
 
 ## Mapovanie na kontrakt
 
@@ -42,7 +42,8 @@ Identitou zápasu je `id`; `slug` sa môže pri zmene štartu zmeniť. `mapping.
 
 ## Konfigurácia, spustenie, testy
 
-Pri povolenom zdroji číta Scanner `/odds/v1` z `INGEST_REMOTE` alebo `CDP_GATEWAY_URL`. Zber vyžaduje
+Bez `INGEST_REMOTE` pre `stake` číta Scanner `/odds/v1` z `CDP_GATEWAY_URL`. Pri explicitnom exporte
+použije register `REMOTE_ADAPTER` a Runner prázdnu adresu odmietne. Zber vyžaduje
 samostatný automat v Chrome a Gateway; `serve` ich nespustí. Offline test z dočasného adresára s `PYTHONPATH`
 nastaveným na koreň repozitára: `python -m surebet.bookmakers.stake.tests`.
 

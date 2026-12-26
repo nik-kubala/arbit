@@ -3,6 +3,7 @@ a oddelenie Histórie (`episodes(state="terminated")`) od práve aktívnych skup
 from __future__ import annotations
 
 import tempfile
+from contextlib import closing, contextmanager
 from types import SimpleNamespace as NS
 
 from .arb import ArbSearch
@@ -62,6 +63,58 @@ def _setup(tmp):
     path = _db(tmp)
     clock = _Clock(T)
     return ArbHistory(path, clock=clock, producer="scanner"), ArbHistory(path, clock=clock, producer="inspector")
+
+
+def test_pending_reads_inspector_groups_only_for_active_candidates():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        with closing(sca), closing(ins):
+            s = _search(ins, _Hub(_rec()["legs"]))
+            snapshot = ins._read_snapshot
+            statements = []
+
+            @contextmanager
+            def traced_snapshot():
+                with snapshot() as con:
+                    con.set_trace_callback(statements.append)
+                    try:
+                        yield con
+                    finally:
+                        con.set_trace_callback(None)
+
+            ins._read_snapshot = traced_snapshot
+
+            def check(keys, reads):
+                statements.clear()
+                assert [p["key"] for p in _pending(s)] == keys
+                assert len(statements) == reads, (len(statements), reads)
+
+            check([], 1)
+            _scan(sca, since=T - 900, last=T - 301)
+            check([], 1)                                  # po TTL
+            _scan(sca)
+            check(["ver:s1"], 2)
+            ins.record("inspector", "A", "run1", _rec(key="ver:a1", state="invalid", last=T - 3), META)
+            check([], 2)                                  # zamietnutie pozná iba história
+            _scan(sca, state="invalid", end_kind="rejected", last=T - 2)
+            check([], 1)                                  # Scanner epizódu ukončil
+
+
+def test_pending_read_failure_warns_and_hides_candidate():
+    import sqlite3
+    from unittest import TestCase
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        with closing(sca), closing(ins):
+            _scan(sca)
+            s = _search(ins, _Hub(_rec()["legs"]))
+            for method in ("active_records", "recent_groups"):
+                with patch.object(ins, method, side_effect=sqlite3.OperationalError("read failed")):
+                    with TestCase().assertLogs("surebet.inspector", level="WARNING"):
+                        assert _pending(s) == []
+            assert len(_pending(s)) == 1
 
 
 def test_active_unverified_candidate_is_pending_not_actionable():
@@ -249,6 +302,8 @@ def test_started_prematch_fixture_excluded_from_pending():
 
 
 def run() -> None:
+    test_pending_reads_inspector_groups_only_for_active_candidates()
+    test_pending_read_failure_warns_and_hides_candidate()
     test_active_unverified_candidate_is_pending_not_actionable()
     test_pending_view_is_read_only()
     test_transition_to_verified_and_inspector_rejection_hide_pending()

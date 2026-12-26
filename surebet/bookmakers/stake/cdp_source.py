@@ -25,6 +25,7 @@ prechod ukončený stropom strán alebo s chýbajúcou stránkou sa nespojí –
 from __future__ import annotations
 
 import math
+import os
 import re
 import threading
 import time
@@ -210,6 +211,7 @@ class CaptureSource:
     def __init__(self, clock: Callable[[], float] = time.time,
                  freshness_policy: PrematchFreshnessPolicy | None = None) -> None:
         self._clock = clock
+        self._coop = os.path.isabs(os.environ.get("SUREBET_COOP_SOCKET", ""))
         if freshness_policy is None:
             cfg = load_bookmaker_config().get(SITE)
             freshness_policy = cfg.freshness if cfg is not None else DEFAULT_PREMATCH_POLICY
@@ -431,7 +433,8 @@ class CaptureSource:
         if row["data"].get("isOutright") or row["data"].get("__typename") != "SportFixtureDataMatch":
             scanner = None
         built = mapping.fixture_markets(fid, scanner, row, confirmed_at=order, observed_at=at,
-                                        transport=entry.transport or "cdp:graphql", max_age=ttl)
+                                        transport=entry.transport or "cdp:graphql", max_age=ttl,
+                                        cooperative=self._coop)
         groups = row.get("group")
         partial = not detail and not _complete_groups(groups)
         # Starý trim menil neznáme vetvy na []. Za novšou hlavičkou dokazuje iba vrátené trhy.

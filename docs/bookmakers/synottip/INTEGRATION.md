@@ -33,16 +33,19 @@ Zoznam s viacerými `GameIds` pokryje veľa trhov jednou požiadavkou. Rozdiel m
 ## Znovupoužité spoločné komponenty
 
 Dekódovanie stromu využíva `surebet.bookmakers.tipos.api`. Vlastné `mapping.py` však určuje význam podľa
-športu SYNOTtipu. `BatchBuilder` a `PrematchFreshnessPolicy` sú spoločné.
+športu SYNOTtipu. `BatchBuilder` a `PrematchFreshnessPolicy` sú spoločné. Scanner používa
+`BaseChromeAdapter` pre Gateway aj pre explicitný export.
 
 ## Mapovanie na kontrakt
 
 V `mapping.prematch()` je udalosť `Id`, trh `Detail.ID` a výber `TipID`. Typ vychádza z `Game.ID` a šport z
-názvu v strome kategórií. Hodnoty `Rate` 0 a 1 nezakladajú ponúkaný kurz.
+názvu v strome kategórií. Hodnoty `Rate` 0 a 1 nezakladajú ponúkaný kurz. Pri `Detail.State=3` zostáva
+kladná cena v zázname, ale pozastavený trh sa do výpočtu nedostane.
 
 ## Konfigurácia, spustenie, testy
 
-Pri povolenom zdroji číta Scanner `/odds/v1` z `INGEST_REMOTE` alebo `CDP_GATEWAY_URL`. Zber vyžaduje
+Bez `INGEST_REMOTE` pre `synottip` číta Scanner `/odds/v1` z `CDP_GATEWAY_URL`. Pri explicitnom exporte
+použije register `REMOTE_ADAPTER` a Runner prázdnu adresu odmietne. Zber vyžaduje
 samostatný automat v Chrome a Gateway; `serve` ich nespustí. Offline test z dočasného adresára s `PYTHONPATH`
 nastaveným na koreň repozitára: `python -m surebet.bookmakers.synottip.tests`.
 

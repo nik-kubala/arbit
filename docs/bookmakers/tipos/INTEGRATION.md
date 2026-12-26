@@ -22,8 +22,8 @@ Voliteľný `livehub` posiela cez WebSocket snímku zápasu pri začatí odberu 
 ## Úvodný stav a priebežné aktualizácie
 
 Stránka potvrdzuje prítomné trhy. Až dokončený prechod športom so stabilným počtom umožní odstránenie
-chýbajúcich udalostí. Pri strate dávky si čitateľ vyžiada snímku cez `resync()`. Zastavený alebo zablokovaný
-zber je nepoužiteľný.
+chýbajúcich udalostí. `ready()` sleduje prvý dokončený prechod PREMATCH, `ready(live=True)` prvú odpoveď
+in-play zoznamu. Použiteľnosť každého prúdu určuje `Health`. Zastavený alebo zablokovaný zber je nepoužiteľný.
 
 ## Prečo táto stratégia
 
@@ -32,8 +32,12 @@ pôvodný čas ostatných trhov. Natívny adaptér nepotrebuje Chrome.
 
 ## Znovupoužité spoločné komponenty
 
-`PoliteHTTP` a `PacedWorkerPool` riadia tempo a súbeh. `BatchBuilder` oddeľuje dávky PREMATCH a in-play.
-Dekódovanie ponuky zostáva v `api.py`, SignalR v `signalr.py`.
+`BaseHttpAdapter` vytvára samostatný `BatchBuilder` pre `prematch` a pri `TIPOS_LIVE_SEC > 0` aj pre `live`.
+Podľa efektívneho `adapter.info` si Runner vyžiada zámky producenta iba pre tieto prúdy. Vnútri Tiposu
+chráni spoločný zámok skladanie dávok aj `resync(source)`. Ďalšiu snímku odošle iba vyžiadaný prúd;
+neznámy alebo vypnutý prúd ostatné dávky neovplyvní.
+
+`PoliteHTTP` a `PacedWorkerPool` riadia tempo a súbeh. Dekódovanie ponuky zostáva v `api.py`, SignalR v `signalr.py`.
 
 ## Mapovanie na kontrakt
 

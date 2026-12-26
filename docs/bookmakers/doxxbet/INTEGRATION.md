@@ -32,7 +32,8 @@ požiadavky, ale čakajúce detaily môžu pri veľkej ponuke zostarnúť.
 ## Znovupoužité spoločné komponenty
 
 `DoxxCollector` preberá z `NikeCollector` metódy `get()`, `wanted()` a `hot()`. Poradie požiadaviek určuje
-vlastnou metódou `next()`. `CaptureSource` skladá dávky cez `BatchBuilder`, Scanner ich číta cez `RemoteAdapter`.
+vlastnou metódou `next()`. `CaptureSource` skladá dávky cez `BatchBuilder`. Scanner používa spoločný
+`BaseChromeAdapter` pre Gateway aj pre explicitný export.
 
 ## Mapovanie na kontrakt
 
@@ -41,7 +42,8 @@ sade výsledkov má odvodený dvojtip vlastné ID s príponou `/double`.
 
 ## Konfigurácia, spustenie, testy
 
-Pri povolenom zdroji číta Scanner `/odds/v1` z `INGEST_REMOTE` alebo `CDP_GATEWAY_URL`. Zber vyžaduje
+Bez `INGEST_REMOTE` pre `doxxbet` číta Scanner `/odds/v1` z `CDP_GATEWAY_URL`. Pri explicitnom exporte
+použije register `REMOTE_ADAPTER` a Runner prázdnu adresu odmietne. Zber vyžaduje
 samostatný automat v Chrome a Gateway; `serve` ich nespustí. Offline test z dočasného adresára s `PYTHONPATH`
 nastaveným na koreň repozitára: `python -m surebet.bookmakers.doxxbet.tests`.
 
