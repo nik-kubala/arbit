@@ -190,16 +190,33 @@ def replaced(keys) -> set[str]:
     return out
 
 
-def factory(key: str):
+def _adapter_module(key: str):
     if key not in infos():
         raise AdapterUnavailable(f"{key}: missing INFO")
     try:
-        fn = importlib.import_module(f"{PACKAGE}.{key}.adapter").build
-        if not callable(fn):
+        module = importlib.import_module(f"{PACKAGE}.{key}.adapter")
+        if not callable(module.build):
             raise TypeError
-        return fn
+        return module
     except (Exception, SystemExit) as exc:
         raise AdapterUnavailable(f"{key}: adapter.build unavailable ({type(exc).__name__})") from None
+
+
+def factory(key: str):
+    return _adapter_module(key).build
+
+
+def build_remote(key: str, url: str, token: str) -> Adapter:
+    """Optional reader specialization; never call the package's producer factory."""
+    from .wire import RemoteAdapter
+    module = _adapter_module(key)
+    try:
+        reader = getattr(module, "REMOTE_ADAPTER", RemoteAdapter)
+        if not issubclass(reader, RemoteAdapter) or reader.__init__ is not RemoteAdapter.__init__:
+            raise TypeError
+        return reader(infos()[key], url, token)
+    except (Exception, SystemExit) as exc:
+        raise AdapterUnavailable(f"{key}: invalid remote adapter ({type(exc).__name__})") from None
 
 
 def build(key: str) -> Adapter:

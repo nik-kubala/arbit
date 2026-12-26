@@ -271,6 +271,56 @@ class RegistryTests(unittest.TestCase):
                 runner.pump()
                 self.assertIsNotNone(store.entry_fixture("Sample", "browser", "1"))
 
+    def test_empty_remote_never_falls_back_to_local_or_cached_runner(self):
+        import os
+        import runpy
+
+        with patch.dict(runtime._RUNNERS, {}, clear=True), \
+                patch.object(registry, "build", side_effect=AssertionError("local factory")):
+            for assignment in ("fortuna=", "fortuna=  ", "fortuna=|", "fortuna= | | ", "fortuna = "):
+                with self.subTest(assignment=assignment), patch.dict(os.environ, INGEST_REMOTE=assignment), \
+                        patch.dict(runtime._RUNNERS, {}, clear=True):
+                    remote = runpy.run_path(config.__file__)["INGEST_REMOTE"]
+                    with patch.object(config, "INGEST_REMOTE", remote):
+                        with self.assertRaises(registry.AdapterUnavailable):
+                            runtime.runner("fortuna")
+                        self.assertEqual(runtime.available_runners(["fortuna"]), [])
+            local = Adapter()
+            local.info = registry.infos()["fortuna"]
+            runtime._RUNNERS["fortuna"] = runtime.Runner(local, OddsStore())
+            for url in ("", " \t", "|", "https://export.invalid"):
+                with self.subTest(url=url), patch.object(config, "INGEST_REMOTE", {"fortuna": url}):
+                    self.assertEqual(runtime.available_runners(["fortuna"]), [])
+            with patch.object(config, "INGEST_REMOTE", {}), patch.object(config, "INGEST_REQUIRE_REMOTE", True):
+                with self.assertRaises(SystemExit):
+                    runtime.runner("fortuna")
+
+    def test_explicit_readers_preserve_nike_links_without_calling_factories(self):
+        from ..bookmakers.nike import adapter as nike
+        from ..bookmakers.fortuna import adapter as fortuna
+        from .wire import RemoteAdapter
+
+        urls = {"nike": "https://export.invalid", "fortuna": "https://one.invalid|https://two.invalid"}
+        with patch.dict(runtime._RUNNERS, {}, clear=True), patch.object(config, "INGEST_REMOTE", urls), \
+                patch.object(nike, "build", side_effect=AssertionError("factory")), \
+                patch.object(fortuna, "build", side_effect=AssertionError("factory")):
+            reader = runtime.runner("fortuna").adapter
+            self.assertIsInstance(reader, RemoteAdapter)
+            self.assertEqual(len(reader.urls), 2)
+            reader = runtime.runner("nike").adapter
+            self.assertEqual(reader.deep_link_capabilities(), nike.NIKE_DEEP_LINK_CAPABILITIES)
+            self.assertEqual(reader.url, urls["nike"])
+            with patch.dict(config.INGEST_REMOTE, {"nike": "|"}):
+                self.assertEqual(runtime.available_runners(["nike"]), [])
+
+    def test_explicit_remote_rejects_producer_as_reader(self):
+        from ..bookmakers.nike import adapter as nike
+
+        with patch.dict(runtime._RUNNERS, {}, clear=True), \
+                patch.object(config, "INGEST_REMOTE", {"nike": "https://export.invalid"}), \
+                patch.object(nike, "REMOTE_ADAPTER", Adapter):
+            self.assertEqual(runtime.available_runners(["nike"]), [])
+
     def test_missing_remote_package_does_not_construct_reader(self):
         with patch.dict(runtime._RUNNERS, {}, clear=True), patch.object(config, "INGEST_REMOTE",
                                                                        {"nike": "https://export.invalid"}):

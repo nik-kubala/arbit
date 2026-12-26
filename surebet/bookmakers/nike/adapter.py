@@ -32,5 +32,8 @@ class NikeAdapter(BaseChromeAdapter):
         return NIKE_DEEP_LINK_CAPABILITIES
 
 
+REMOTE_ADAPTER = NikeAdapter
+
+
 def build() -> NikeAdapter:
     return NikeAdapter.from_config(INFO)

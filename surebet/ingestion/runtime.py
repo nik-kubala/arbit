@@ -273,17 +273,22 @@ def runner(key: str) -> Runner:
     from .. import config
     from .wire import RemoteAdapter
     central = load_bookmaker_config()
-    url = config.INGEST_REMOTE.get(key)
-    if not central.permits_adapter(key, remote=bool(url)):
+    remote = key in config.INGEST_REMOTE
+    if not central.permits_adapter(key, remote=remote):
         raise SystemExit(f"{key}: disabled (bookmakers.json)")
+    if remote:
+        url = config.INGEST_REMOTE[key]
+        if not isinstance(url, str) or not any(part.strip().rstrip("/") for part in url.split("|")):
+            raise registry.AdapterUnavailable(f"{key}: empty INGEST_REMOTE")
     with _LOCK:
-        if (key in _RUNNERS and not central.permits_adapter(key)
-                and not isinstance(_RUNNERS[key].adapter, RemoteAdapter)):
-            raise SystemExit(f"{key}: producer disabled")
+        if key in _RUNNERS and not isinstance(_RUNNERS[key].adapter, RemoteAdapter):
+            if remote:
+                raise registry.AdapterUnavailable(f"{key}: cached producer cannot serve INGEST_REMOTE")
+            if config.INGEST_REQUIRE_REMOTE:
+                raise SystemExit(f"INGEST_REQUIRE_REMOTE=1: {key}: producer disabled")
         if key not in _RUNNERS:
-            if url:
-                registry.factory(key)  # verify the package without constructing a second producer
-                adapter = RemoteAdapter(registry.infos()[key], url, config.INGEST_REMOTE_TOKEN)
+            if remote:
+                adapter = registry.build_remote(key, url, config.INGEST_REMOTE_TOKEN)
             else:
                 adapter = registry.build(key)
                 # Čitateľ cudzieho exportu (balíky so zberom mimo procesu vracajú RemoteAdapter) nie je
@@ -307,7 +312,7 @@ def available_runners(keys) -> list[Runner]:
     out = []
     central = load_bookmaker_config()
     for key in keys:
-        if not central.permits_adapter(key, remote=bool(config.INGEST_REMOTE.get(key))):
+        if not central.permits_adapter(key, remote=key in config.INGEST_REMOTE):
             continue
         try:
             out.append(runner(key))
