@@ -1325,7 +1325,19 @@ async function main() {
   if (cfg.sites.includes('tipsport')) tipsportLoop();
   if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
   if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
-  if (cfg.sites.includes('chance')) siteLoop(chance, 'chance', 'Chance', CHANCE_HOME, ChanceCollector);
+  // Chance: karta sa otvorí LEN s výslovne schváleným rozpočtom z centrálnej konfigurácie (fail closed
+  // ako Tipsport) – bez centrály, bez enabled===true alebo s neplatnými stropmi sa neotvorí vôbec
+  // (žiadna navigácia ani fetch bez explicitného platného rozpočtu; kolektor je tiež fail closed).
+  if (cfg.sites.includes('chance')) {
+    const bc = cfg.central && cfg.central.chance;
+    if (!cfg.central || bc?.enabled !== true || bc.authoritative_source !== 'bookmakers.json'
+        || !(Number(bc.operator_desired_max_rps) > 0 && Number(bc.authorized_max_rps) > 0
+             && Number(bc.effective_ceiling_rps) > 0 && Number(bc.technical_max_rps) > 0)) {
+      say('Chance: chýba výslovne schválený rozpočet v centrálnej konfigurácii; kartu neotváram (fail closed).');
+    } else {
+      siteLoop(chance, 'chance', 'Chance', CHANCE_HOME, ChanceCollector);
+    }
+  }
   if (cfg.sites.includes('tipos')) tiposLoop();
   if (cfg.sites.includes('stake')) stakeLoop();      // 13. 11. 2026: len prematch; životný cyklus v stake-lifecycle.mjs
   // Synottip beží spolu s Tiposom (rovnaký zberač); vypnutie: "synottip": false v config.json. Samostatne: "synottip" v sites.
@@ -1383,7 +1395,7 @@ async function main() {
     // Rozpočty zdrojov v status.json: oddelene vlastné požiadavky kolektora a pozadie stránky (merané na permite),
     // čerpanie voči efektívnemu stropu a dôvod zákazu. Kolektor sa reportuje len počas behu epizódy.
     const budgets = {};
-    for (const [key, holder] of [['nike', nike], ['fortuna', fortuna], ['doxxbet', doxx], ['tipsport', tipsport], ['tipos', tipos], ['synottip', synottip], ['stake', stake]]) {
+    for (const [key, holder] of [['nike', nike], ['fortuna', fortuna], ['doxxbet', doxx], ['tipsport', tipsport], ['tipos', tipos], ['synottip', synottip], ['stake', stake], ['chance', chance]]) {
       const col = holder.collector;
       if (!BUDGET_SITES.has(key) && !col) continue;
       const rate = col && (col.adaptive || col.limiter);

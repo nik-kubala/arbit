@@ -64,13 +64,18 @@ def _complete_detail(match: Mapping[str, Any]) -> bool:
     return True
 
 
-def _stamp(fx: Fixture, at: float, max_age: float, url: str | None) -> Fixture:
-    """Potvrdenie a max. vek na úrovni trhov (odpoveď ich všetky niesla v čase `at`) + URL na Chance."""
-    markets = tuple(replace(m, confirmed_at=at, max_age=max_age) for m in fx.markets)
-    return replace(fx, markets=markets, url=url)
+def _stamp(fx: Fixture, at: float, max_age: float, url: str | None,
+           observed_at: float | None = None) -> Fixture:
+    """Potvrdenie a max. vek na úrovni trhov (odpoveď ich všetky niesla v čase `at`) + URL na Chance.
+    `observed_at` je LOKÁLNY čas prijatia – oddelený od `confirmed_at` (kotvy potvrdenia); default
+    `at` pre priame volania mapovania mimo zdroja."""
+    obs = at if observed_at is None else observed_at
+    markets = tuple(replace(m, confirmed_at=at, max_age=max_age, observed_at=obs) for m in fx.markets)
+    return replace(fx, markets=markets, url=url, observed_at=obs)
 
 
-def detail(data: Mapping[str, Any], received_at: float, max_age: float) -> Fixture:
+def detail(data: Mapping[str, Any], received_at: float, max_age: float,
+           observed_at: float | None = None) -> Fixture:
     """Úplný detail zápasu (`GET /rest/offer/v3/matches/<id>`) -> Fixture s plnou štruktúrou trhov.
 
     Parsovanie aj klasifikácia významu sú zdieľané s Tipsportom (bajtovo identický payload).
@@ -85,7 +90,7 @@ def detail(data: Mapping[str, Any], received_at: float, max_age: float) -> Fixtu
     fx = _shared.fixture(row, live=False, confirmed_at=received_at, max_age=max_age,
                          complete=_complete_detail(match), transport=TRANSPORT,
                          declared_markets=_num(match.get("countEventTables")))
-    return _stamp(fx, received_at, max_age, None)
+    return _stamp(fx, received_at, max_age, None, observed_at)
 
 
 def _cell(raw: Any, at: float) -> dict | None:
@@ -163,7 +168,8 @@ def _merge_row(into: dict, row: dict, rel_url: str | None, home: Any, away: Any)
         into["home"], into["away"] = home, away
 
 
-def overview(data: Mapping[str, Any], received_at: float, max_age: float) -> list[Fixture]:
+def overview(data: Mapping[str, Any], received_at: float, max_age: float,
+             observed_at: float | None = None) -> list[Fixture]:
     """Zoznam ponuky (`POST /rest/offer/v2/offer`) -> Fixture pre každý zápas so všetkými bunkami.
 
     Zoznam nesie hlavičku zápasu a čiastočné ceny (bunky `oppsTab`); mená trhov ani `eventStatId`
@@ -226,5 +232,5 @@ def overview(data: Mapping[str, Any], received_at: float, max_age: float) -> lis
         extra = dict(fx.extra)
         extra["in_live_flag"] = entry["in_live"]
         out.append(_stamp(replace(fx, extra=extra), received_at, max_age,
-                          ORIGIN + entry["url"] if entry["url"] else None))
+                          ORIGIN + entry["url"] if entry["url"] else None, observed_at))
     return out

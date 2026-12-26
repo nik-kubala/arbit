@@ -6,16 +6,20 @@ import {ChanceCollector, CHANCE_ORIGIN, LIST_PATH, listBody, detailPath, fetchEx
 // --- fake prostredie kolektora -----------------------------------------------------------------
 // evalAsync nerozbaluje expresiu regexmi ani scannermi (escaping), ale podľa jednoznačných podreťazcov:
 // LIST_PATH pre zoznam, '/rest/offer/v3/matches/' + ID pre detail, 'page\":2' pre druhú stránku tela.
-function makeWorld(responses, {cfg = {}, plan = {wanted: {}, hot: {}}, now0 = 1000000} = {}) {
-  const calls = [], uploads = [], says = [];
+// Predvolený cfg = platný centrálny rozpočet (inak je kolektor zámerne fail-closed a nič nevykoná).
+const VALID_CENTRAL = {enabled: true, authoritative_source: 'bookmakers.json', operator_desired_max_rps: 1,
+  authorized_max_rps: 1, effective_ceiling_rps: 1, technical_max_rps: 10};
+function makeWorld(responses, {cfg = {bookmakers_central: VALID_CENTRAL}, plan = {wanted: {}, hot: {}},
+    now0 = 1000000, loaded = null} = {}) {
+  const calls = [], uploads = [], says = [], saves = [], sleeps = [];
   let now = now0;
   const d = {
     now: () => now,
-    sleep: async () => {},
+    sleep: async ms => { sleeps.push(ms); },
     say: (...a) => says.push(a.join(' ')),
     cfg,
-    load: () => null,
-    save: () => {},
+    load: () => loaded,
+    save: patch => { saves.push(patch); },
     off: () => false,
     paused: () => false,
     networkPaced: true,
@@ -29,12 +33,12 @@ function makeWorld(responses, {cfg = {}, plan = {wanted: {}, hot: {}}, now0 = 10
       calls.push({isList, isDetail, id, page2});
       const r = typeof responses === 'function'
         ? responses({isList, isDetail, id, page2}, calls.length)
-        : (responses[isList ? 'list' : 'detail'] || {s: 0, e: 'TimeoutError'});
-      if (r === undefined) return JSON.stringify({s: 0, e: 'TimeoutError'});
+        : (responses[isList ? 'list' : 'detail'] || {s: 0});
+      if (r === undefined) return JSON.stringify({s: 0});
       return JSON.stringify(r);
     },
   };
-  return {d, calls, uploads, says, advance: s => { now += s; }, get now() { return now; }};
+  return {d, calls, uploads, says, saves, sleeps, advance: s => { now += s; }, get now() { return now; }};
 }
 
 const okList = (page, nextPage = false) => ({s: 200, t: JSON.stringify({offerSuperSports: [], pagination: {page, nextPage}})});
@@ -45,6 +49,7 @@ const okDetail = id => ({s: 200, t: JSON.stringify({match: {id: Number(id), even
   const expr = fetchExpression('/x', null);
   assert.ok(expr.includes('location.origin !== "https://www.chance.sk"'), 'origin check na chance.sk');
   assert.ok(expr.includes('cf-mitigated'), 'detekcia CF challenge');
+  assert.ok(!expr.includes('e: String'), 'raw výnimky sa neprenášajú do odpovede');
   assert.equal(detailPath(8834443), '/rest/offer/v3/matches/8834443?fromResults=false');
   assert.deepEqual(listBody({}), {results: false, highlightAnyTime: false, limit: 3000, order: 'DATESTART', matchViewFilters: [], withLive: false});
   assert.equal(listBody({page: 2}).page, 2, 'stránkovanie page=2 v tele');
@@ -91,44 +96,117 @@ const okDetail = id => ({s: 200, t: JSON.stringify({match: {id: Number(id), even
   w.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({match: {id: 999, eventTables: []}})});
   await c.detail('8834443');
   assert.equal(w.uploads.length, before, 'id mismatch sa neuploadne');
-  assert.ok(c.stat.fail >= 1);
+  assert.ok(c.stat.fail >= 1 && c.stat.err === 'bad_structure');
   console.log('  detail id poistka: OK');
 }
 
-// --- blok: 403/429/challenge -> 30 min stop + hlásenie bráne, žiadne ďalšie fetche ------------------------
+// --- blok: 403/429/challenge/redirect/401 -> STOP + hlásenie bráne, žiadne ďalšie fetche ------------------
 for (const status of [403, 429, 'challenge', 'redirect', 401]) {
   const w = makeWorld(() => ({s: status, retry: '120'}));
   const c = new ChanceCollector(w.d);
-  const r = await c.fetch(LIST_PATH, listBody({}));
+  const r = await c.fetch(LIST_PATH, listBody({}), 'discovery');
   assert.equal(r, null, 'odmietnutie -> null');
   assert.ok(c.blocked(), 'zber stojí po ' + status);
-  assert.ok(c.blockedUntil > w.now + 29 * 60, 'blok 30 min');
+  assert.ok(c.blockedUntil > w.now + 29 * 60, 'blok aspoň 30 min (' + status + ')');
   const rep = w.uploads.find(u => u.url.endsWith('/__surebet_blocked'));
   assert.ok(rep, 'hlásenie __surebet_blocked pre ' + status);
   assert.equal(String(rep.data.status), String(status));
+  const denial = w.saves.map(s => s.last_denial).find(Boolean);
+  assert.ok(denial && denial.status === String(status) && !('t' in denial), 'len bezpečná diagnostika v stave');
   const callsBefore = w.calls.length;
   await c.discovery();
   assert.equal(w.calls.length, callsBefore, 'počas bloku sa nepýta (' + status + ')');
 }
 console.log('  blok 403/429/challenge/redirect/401: OK');
 
+// --- Retry-After sa rešpektuje aj nad 30 min ---------------------------------------------------------------
+{
+  const w = makeWorld(() => ({s: 429, retry: '7200'}));
+  const c = new ChanceCollector(w.d);
+  await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  assert.ok(c.blockedUntil >= w.now + 7200, 'Retry-After 7200 s predĺži STOP nad 30 min');
+}
+{
+  const w = makeWorld(() => ({s: 503, retry: '3600'}));
+  const c = new ChanceCollector(w.d);
+  await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  assert.ok(c.adaptive.backoff >= w.now + 3600, '503 s Retry-After 3600 brzdí adaptívne tempo');
+  assert.ok(c.blocked(), 'blocked() zahŕňa adaptívny backoff');
+}
+console.log('  Retry-After aj >30 min: OK');
+
+// --- HTTP 200 s HTML telom = challenge -> bezpečne STOP ------------------------------------------------------
+{
+  const w = makeWorld(() => ({s: 200, t: '<!doctype html><html><body>Enable JavaScript</body></html>'}));
+  const c = new ChanceCollector(w.d);
+  const r = await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  assert.equal(r, null, 'HTML namiesto JSON nie je dáta');
+  assert.ok(c.blocked(), '200 + HTML -> challenge -> STOP');
+  const rep = w.uploads.find(u => u.url.endsWith('/__surebet_blocked'));
+  assert.ok(rep && String(rep.data.status) === 'challenge', 'hlásenie challenge bráne');
+}
+{
+  const w = makeWorld(() => ({s: 200, t: 'toto nie je json'}));
+  const c = new ChanceCollector(w.d);
+  const r = await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  assert.equal(r, null);
+  assert.equal(c.stat.err, 'invalid_json', 'malformovaný JSON = invalid, nie challenge');
+  assert.ok(!c.blocked(), 'malformovaný JSON nie je odmietnutie');
+}
+{
+  const w = makeWorld(() => ({s: 200, t: JSON.stringify({foo: 1})}));
+  const c = new ChanceCollector(w.d);
+  const r = await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  assert.equal(r, null);
+  assert.equal(c.stat.err, 'bad_structure', 'chybná štruktúra zoznamu sa zahodí');
+  assert.equal(w.uploads.length, 0, 'chybná štruktúra sa neuploadne');
+}
+console.log('  200-HTML challenge / invalid JSON / bad structure: OK');
+
+// --- backoff PRED dispatchom discovery pri 503 (review P2) -----------------------------------------------------
+{
+  const w = makeWorld(() => ({s: 503}));
+  const c = new ChanceCollector(w.d);
+  await c.discovery();
+  assert.equal(w.calls.length, 1);
+  assert.ok(c.listRetryAt > w.now, 'zlyhanie naplánuje backoff');
+  w.advance(30);
+  await c.discovery();
+  assert.equal(w.calls.length, 1, 'pred vypršaním backoffu sa discovery neposiela');
+  w.advance(31);
+  await c.discovery();
+  assert.equal(w.calls.length, 2, 'po backoffe sa discovery skúsi znova');
+}
+{
+  // run() so zmrazeným časom: zlyhaný discovery sa nesmie opakovať v tesnej slučke na každom kroku
+  const w = makeWorld(() => ({s: 503}));
+  const c = new ChanceCollector(w.d);
+  let steps = 0;
+  const why = await c.run(() => ++steps > 25);
+  assert.equal(why, 'stopped');
+  assert.equal(w.calls.length, 1, '25 krokov -> len 1 pokus o discovery (backoff pred dispatchom)');
+}
+console.log('  backoff pred dispatchom pri 503: OK');
+
 // --- wrong host a page fail -> run končí 'page' -----------------------------------------------------------
 {
   const w = makeWorld(() => ({s: -2, h: 'evil.example'}));
   const c = new ChanceCollector(w.d);
+  for (let i = 0; i < 3; i++) await c.fetch(LIST_PATH, listBody({}), 'discovery');
   const why = await c.run(() => false);
   assert.equal(why, 'page', 'tri cudzie hosty -> page');
   assert.ok(c.disposed);
 }
 {
-  const w = makeWorld(() => ({s: 0, e: 'TimeoutError'}));
+  const w = makeWorld(() => ({s: 0}));
   const c = new ChanceCollector(w.d);
+  for (let i = 0; i < 8; i++) await c.fetch(LIST_PATH, listBody({}), 'discovery');
   const why = await c.run(() => false);
   assert.equal(why, 'page', '8 zlyhaní stránky -> page');
 }
 console.log('  wrongHost/pageFail fail-closed: OK');
 
-// --- run: stopped() -> 'stopped'; nekonfigurovaný centrál -> žiadne fetche ---------------------------------
+// --- run: stopped() -> 'stopped'; bez platného rozpočtu žiadne fetche (fail closed) --------------------------
 {
   const w = makeWorld(() => okList(1));
   const c = new ChanceCollector(w.d);
@@ -136,17 +214,29 @@ console.log('  wrongHost/pageFail fail-closed: OK');
   assert.equal(why, 'stopped');
   assert.ok(c.disposed);
 }
-{
-  // centrála s effective_ceiling_rps=0 -> zber vypnutý (fail closed), žiadna požiadavka
-  const w = makeWorld(() => okList(1), {cfg: {bookmakers_central: {effective_ceiling_rps: 0, technical_max_rps: 10}}});
+for (const [name, cfg] of [
+  ['žiadna centrálna konfigurácia', {}],
+  ['len legacy chance_rps (žiadny explicitný rozpočet)', {chance_rps: 0.5}],
+  ['centrála bez effective_ceiling_rps', {bookmakers_central: {technical_max_rps: 10}}],
+  ['centrála bez technical_max_rps (žiadny fallback 10)', {bookmakers_central: {effective_ceiling_rps: 1}}],
+  ['nulový efektívny strop', {bookmakers_central: {effective_ceiling_rps: 0, technical_max_rps: 10}}],
+]) {
+  const w = makeWorld(() => okList(1), {cfg});
   const c = new ChanceCollector(w.d);
-  assert.equal(c.configured(), false);
+  assert.equal(c.hard, 0, name + ' -> hard 0');
+  assert.equal(c.configured(), false, name + ' -> nekonfigurované');
   let n = 0;
   const why = await c.run(() => ++n > 3);
   assert.equal(why, 'stopped');
-  assert.equal(w.calls.length, 0, 'nekonfigurovaný zber sa nepýta');
+  assert.equal(w.calls.length, 0, name + ' -> žiadna požiadavka');
 }
-console.log('  run stopped/nekonfigurovaný: OK');
+{
+  const w = makeWorld(() => okList(1), {cfg: {bookmakers_central: {...VALID_CENTRAL, effective_ceiling_rps: 0.5, technical_max_rps: 10}}});
+  const c = new ChanceCollector(w.d);
+  assert.equal(c.hard, 0.5, 'hard = min(effective, technical)');
+  assert.ok(c.configured());
+}
+console.log('  run stopped / fail-closed rozpočet: OK');
 
 // --- run: normálny beh robí discovery + detaily z plánu ------------------------------------------------------
 {
@@ -163,13 +253,59 @@ console.log('  run stopped/nekonfigurovaný: OK');
 }
 console.log('  run discovery+detail zo plánu: OK');
 
-// --- legacy tempo: chance_rps z config.json -------------------------------------------------------------------
+// --- observe feedback a žiadne dvojité počítanie admitted -------------------------------------------------------
 {
-  const w = makeWorld(() => okList(1), {cfg: {chance_rps: 0.5}});
+  const w = makeWorld(() => okList(1));
   const c = new ChanceCollector(w.d);
-  assert.equal(c.hard, 0.5);
-  assert.ok(c.configured());
+  await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  assert.ok(c.adaptive.n >= 1, 'výsledok ide do AdaptiveRate.observe');
+  assert.equal(c.admitted, undefined, 'kolektor neinkrementuje admitted (robí to sieťový permit)');
+  assert.equal(c.stat.requests, 1, 'vlastné požiadavky sa počítajú v stat.requests');
 }
-console.log('  legacy chance_rps: OK');
+{
+  const w = makeWorld(() => ({s: 503, retry: '120'}));
+  const c = new ChanceCollector(w.d);
+  await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  assert.ok(c.adaptive.paused(), 'transient s Retry-After brzdí adaptívne tempo (observe feedback)');
+}
+console.log('  observe feedback / admitted: OK');
+
+// --- learned state sa zachová (save je merge; kolektor neprepisuje adaptive_rate) --------------------------------
+{
+  const w = makeWorld(() => ({s: 403}), {loaded: {blockedUntil: 1000000 + 600, adaptive_rate: {current: 0.5, backoff: 0}}});
+  const c = new ChanceCollector(w.d);
+  assert.ok(c.blocked(), 'uložený blockedUntil sa načíta');
+  assert.equal(c.adaptive.current, 0.5, 'naučené tempo sa načíta z adaptive_rate');
+  await c.fetch(LIST_PATH, listBody({}), 'discovery');
+  const mine = w.saves.filter(s => 'last_denial' in s);
+  assert.ok(mine.length >= 1 && mine.every(s => !('adaptive_rate' in s)),
+    'vlastný save neprepisuje adaptive_rate (merge v collectorState zachová learned state)');
+}
+console.log('  learned state preserved: OK');
+
+// --- hot cieľ primeraný tempu; wanted mimo top 60 hot nehladujú ------------------------------------------------
+{
+  const hotIds = Array.from({length: 60}, (_, i) => 'H' + i);
+  const plan = {at: 1000000, wanted: {chance: ['W1']}, hot: {chance: hotIds}};
+  const w = makeWorld(() => okList(1), {plan, cfg: {bookmakers_central: {...VALID_CENTRAL, effective_ceiling_rps: 0.1}}});
+  const c = new ChanceCollector(w.d);
+  const now = w.now;
+  for (const id of hotIds) c.lastDetail.set(id, now - 20);   // hot obnovené pred 20 s
+  assert.equal(c.nextDetail(), 'W1', 'pri tempe 0,1/s je cieľ hot ~605 s – wanted W1 (45 s stupeň) má prednosť');
+  c.lastDetail.set('W1', now);
+  assert.equal(c.nextDetail(), null, 'hot s cieľom primeraným tempu nie je due po 20 s (žiadne hladovanie wanted)');
+}
+{
+  // stupeň wanted sa počíta podľa indexu VO WANTED, nie v spojenom zozname s hot
+  const hotIds = Array.from({length: 60}, (_, i) => 'H' + i);
+  const plan = {at: 1000000, wanted: {chance: ['W1']}, hot: {chance: hotIds}};
+  const w = makeWorld(() => okList(1), {plan});
+  const c = new ChanceCollector(w.d);
+  const now = w.now;
+  for (const id of hotIds) c.lastDetail.set(id, now);       // hot čerstvé
+  c.lastDetail.set('W1', now - 100);                        // W1 je prvý vo wanted -> stupeň 45 s
+  assert.equal(c.nextDetail(), 'W1', 'wanted[0] má stupeň 45 s aj pri 60 hot (nie 360 s zo spojeného indexu)');
+}
+console.log('  hot/wanted interleaving: OK');
 
 console.log('chance.mjs: všetky testy OK');

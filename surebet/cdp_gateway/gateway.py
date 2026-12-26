@@ -56,7 +56,20 @@ SCHEMA = "surebet-collector-status/1"
 ENABLED, DISABLED, SILENT = "enabled", "disabled", "silent"
 DENIALS = ("denied", "rate_limited", "auth_required", "challenge")     # zmaže ich iba `sites resume`
 STATES = (ENABLED, DISABLED) + DENIALS
-KNOWN_SITES = ("nike", "doxxbet", "tipsport", "synottip", "stake")     # stránky automatu s balíkom cdp_source
+def _known_sites() -> tuple[str, ...]:
+    """Kanonický register namiesto duplicitného zoznamu (AGENTS §2): adaptéry z registry.infos(),
+    ktoré majú balík cdp_source. Natívni producenti (fortuna, tipos), monacobet a reference_only
+    bet365 cdp_source nemajú, takže sa správanie existujúcich zdrojov nemení. Chance je first-class
+    stránka (identita ChanceSK podľa source_budgets.json); v centrálnom režime ju registruje len
+    explicitné povolenie – veto active_restriction "denied_403" enabled=true neprebije (default OFF)."""
+    from importlib.util import find_spec
+
+    from ..ingestion import registry
+    return tuple(key for key in sorted(registry.infos())
+                 if find_spec(f"surebet.bookmakers.{key}.cdp_source") is not None)
+
+
+KNOWN_SITES = _known_sites()
 # Hlásenie zberača `__surebet_blocked` {status} -> stav; čokoľvek iné = odmietnutý prístup (fail closed).
 BLOCKED = {"403": "denied", "429": "rate_limited", "401": "auth_required", "407": "auth_required",
            "login": "auth_required", "auth": "auth_required", "challenge": "challenge", "captcha": "challenge",
@@ -85,7 +98,12 @@ MAX_REVIEW_BYTES = 8192
 MAX_VERIFY_PER_SITE = 5         # strop čakajúcich revalidácií doručených zberačovi naraz (C4 §3c)
 TELEMETRY = {"bet365.com": "bet365_dom", "365365104.com": "bet365_dom"}
 TELEMETRY_SITE = "bet365"      # DOM automatu Bet365 sa neexportuje, ale jeho odmietnutie prístupu sa ukladá trvalo
-AUX = {"chance.sk": ("chance", "tipsport")}                         # pomocný kanál -> stránka, ktorej slúži
+# Pomocný kanál -> stránka, ktorej slúži (legacy mechanizmus; testy ho cvičia na „chance“). Chance.sk
+# je OD tohto PR first-class stránka v KNOWN_SITES: keď je registrovaná, aux záznam sa neregistruje
+# (inač by meno „chance“ kolidovalo so stránkou v sites.json a disabled() by via rodiča Tipsport
+# vypínal aj Chance – pozri registráciu AUX a disabled()). Kým Chance stránka nie je povolená, legacy
+# aux kanál funguje ako doteraz (data na host chance.sk odmieta aux_not_exported – fail closed).
+AUX = {"chance.sk": ("chance", "tipsport")}
 MARKERS = ("/__surebet_blocked", "/__surebet_state", "/__surebet_traffic")
 MAX_TRAFFIC_AUTOMATS = 4        # počítadlá prenosu (traffic.mjs) na stránku a automat
 MAX_AUTOMATS = 64
@@ -699,12 +717,21 @@ class Gateway:
         self._plan_gen = 0                          # zvýši ho ingest/odmietnutie: plán zložený popri ňom nie je aktuálny
         central = load_bookmaker_config()
         self._centrally_disabled = central.disabled_keys()
+        # Chance (nový zdroj) sa spustí LEN s výslovne povolenou centrálou: legacy permits() vráti
+        # True aj pre chance napriek statickému veto "denied_403" v source_budgets.json, preto
+        # legacy režim chance NIKDY neregistruje (ani pri --sites chance). Politika existujúcich
+        # zdrojov sa nemení; veto denied_403 sa neuvoľňuje.
+        chance_permitted = (central.authoritative_source == "bookmakers.json"
+                            and "chance" in central.bookmakers and central.permits("chance")
+                            and central.get("chance").mode == "cdp")
         if central.authoritative_source == "bookmakers.json":
             self._bookmakers = {name: central.get(name).bookmaker for name in KNOWN_SITES}
             sites = (name for name in KNOWN_SITES if central.permits(name) and central.get(name).mode == "cdp")
         else:
             self._bookmakers = {}
         for name in sites:
+            if name == "chance" and not chance_permitted:
+                continue                 # bez povolenej centrály sa Chance nespustí (fail closed)
             mod = (modules or {}).get(name) or importlib.import_module(f"surebet.bookmakers.{name}.cdp_source")
             if getattr(mod, "SITE", None) != name:
                 raise SystemExit(f"{name}: balík nemá cdp_source.SITE == {name!r}")
@@ -716,6 +743,11 @@ class Gateway:
             if getattr(mod, "PERSIST_STRUCTURE", False):
                 self.sites[name].gen_seen = self.states.generation(name)
         for host, (aux, parent) in AUX.items():
+            # First-class stránka s rovnakým menom má prednosť: legacy aux kanál sa neregistruje,
+            # inak by zdieľal riadok sites.json so stránkou a via rodiča by ovplyvňoval jej stav
+            # (izolácia Chance od Tipsportu). Kým stránka nie je registrovaná, aux funguje ako doteraz.
+            if aux in self.sites:
+                continue
             if parent in self.sites and aux not in self._centrally_disabled:
                 self.aux[aux] = _Aux(host, parent)
         # Per-site nezávislé C4 refresh pumpy (každá stávkovka má vlastné vlákno + per-site koalescenciu).
@@ -849,6 +881,8 @@ class Gateway:
             if self.states.state_value(name) != ENABLED:
                 out.add(name)
         for aux in (a for a, _ in AUX.values()):
+            if aux in self.sites:
+                continue        # first-class stránka má vlastný stav vyššie; legacy aux ju nesmie vypínať via rodiča
             if aux not in self.aux or self.states.state_value(aux) != ENABLED \
                     or self.states.state_value(self.aux[aux].parent) != ENABLED:
                 out.add(aux)

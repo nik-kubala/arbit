@@ -76,8 +76,9 @@ reálnym behom = NEOVERENÉ. LIVE: NEPOUŽITÉ – touto cestou sa nezbiera.
 
 ## Čerstvosť a obnova
 
-`max_age=300 s` (kandidátsky TTL PREMATCH), `confirmed_at` = started_at/captured_at na úrovni trhov;
-HEALTH_TTL=30 s. Správanie pri duplicite, requeue mimo poradia, staršom zozname a neúplnom detaile dokazujú
+`max_age=300 s` (kandidátsky TTL PREMATCH), `confirmed_at` = kotva started_at/captured_at na úrovni trhov
+(started_at len ak <= captured_at a nepredbieha hodiny o > CLOCK_AHEAD_SEC=5 s; inak odmietnutie),
+`observed_at` = lokálny čas prijatia; HEALTH_TTL=30 s. Správanie pri duplicite, requeue mimo poradia, staršom zozname a neúplnom detaile dokazujú
 testy: `test_duplicate_accept_idempotent`, `test_detail_requeue_older_ignored`,
 `test_overview_then_detail_then_overview`, `test_complete_detail_authoritative_for_market_set`.
 Namerané intervaly obnovy zo živého behu: NEOVERENÉ. Offline testy obnovy nie sú reálnym overením obnovy.
@@ -96,8 +97,10 @@ hokej, celé/štvrťové čiary s push, …) – každý s note s dôvodom; na o
 
 Živý beh (tempo, pokrytie detailov, obnova po CF challenge/bloku) NEOVERENÝ; v3 pohľady nezachytené;
 stránkovanie `nextPage=true` nevyskytlo sa v capture; pasívny update stream pre PREMATCH NEOVERENÝ;
-vyhodnotenie neklasifikovaných typov trhov NEOVERENÉ (chýba dôkaz); aktivácia site v gateway (AUX kolízia)
-je otvorená koordinovaná zmena.
+vyhodnotenie neklasifikovaných typov trhov NEOVERENÉ (chýba dôkaz). Zapojenie do gateway je v tomto PR
+Hotovo (odvodené `KNOWN_SITES`, central-only štart, izolácia od Tipsportu, offline ingest→plan→export
+v `cdp_gateway/tests_chance.py`); samotná aktivácia je blokovaná kanonickým vetom `denied_403`
+v `source_budgets.json` (default OFF) – odstránenie veta je revidovaná zmena registra mimo tohto PR.
 
 ## Ako meranie zopakovať
 

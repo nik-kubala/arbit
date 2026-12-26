@@ -60,6 +60,17 @@ def _raw_cells(data: dict) -> int:
                for b in (t.get("boxes") or []))
 
 
+def _walk_matches(raw: dict):
+    """Všetky výskyty zápasov v surovom zozname (cez záložky aj podzáložky; rovnaký zápas sa
+    môže vyskytnúť viackrát – mapovanie ich deduplikuje)."""
+    for ss in raw.get("offerSuperSports") or []:
+        for t in ss.get("tabs") or []:
+            for node in [t] + (t.get("subTabs") or []):
+                for ca in node.get("offerCompetitionAnnuals") or []:
+                    for m in ca.get("matches") or []:
+                        yield m
+
+
 def _source_with(detail: dict, at: float, clock=None) -> CaptureSource:
     src = CaptureSource(clock=clock or (lambda: at))
     assert src.accept(_item(DETAIL_PATH, detail, at=at)) is None
@@ -147,35 +158,195 @@ def test_routing_rejections():
 
 
 def test_started_at_is_confirmation_anchor():
-    """Potvrdenie sa kotví na začiatok požiadavky (started_at), nie na prijatie odpovede."""
+    """Potvrdenie sa kotví na začiatok požiadavky (started_at), nie na prijatie odpovede;
+    observed_at ostáva lokálny čas prijatia (oddelený od kotvy)."""
     src = CaptureSource(clock=lambda: AT)
     assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT, started_at=AT - 5)) is None
     fx = src._fixtures["8834443"][1]
     assert all(m.confirmed_at == AT - 5 for m in fx.markets)
+    assert all(m.observed_at == AT for m in fx.markets), "observed_at = lokálny príjem, nie kotva"
     src2 = CaptureSource(clock=lambda: AT)
     assert src2.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT)) is None
     fx2 = src2._fixtures["8834443"][1]
     assert all(m.confirmed_at == AT for m in fx2.markets)
 
 
+def test_started_at_validation_and_observed_at():
+    """started_at musí byť konzistentné s captured_at; prítomné a chybné sa ODMIETA (nie tichý
+    fallback) – inak by requeue s ľubovoľným started_at falošne obnovil čerstvosť (review PR #13).
+    Časy nesmú predbehnúť lokálne hodiny o viac než CLOCK_AHEAD_SEC."""
+    src = CaptureSource(clock=lambda: AT)
+    # started_at PO captured_at (pozorovaný prípad +559 s) -> odmietnutie
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT, started_at=AT + 559)) == "bad_capture_time"
+    # neplatné started_at (nie číslo) -> odmietnutie
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT, started_at="abc")) == "bad_capture_time"
+    # captured_at predbieha hodiny o viac než CLOCK_AHEAD_SEC (5 s) -> odmietnutie
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT + 6)) == "bad_capture_time"
+    assert "8834443" not in src._fixtures, "odmietnuté záznamy nič nevytvoria"
+    # platné started_at <= captured_at prejde; observed_at = lokálny clock, nie kotva
+    src2 = CaptureSource(clock=lambda: AT + 100)
+    assert src2.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT + 90, started_at=AT + 80)) is None
+    fx = src2._fixtures["8834443"][1]
+    assert all(m.confirmed_at == AT + 80 for m in fx.markets), "kotva = started_at"
+    assert all(m.observed_at == AT + 100 for m in fx.markets), "observed_at = lokálny čas prijatia"
+    assert fx.confirmed_at == AT + 80 and fx.observed_at == AT + 100
+
+
 # ------------------------------------------------------------------------------------------ zlučovanie
 
 def test_overview_then_detail_then_overview():
-    """Detail doplní trhy zo zoznamu; novší zoznam prepíše len ceny trhov, ktoré nesie, a nič neodoberá."""
+    """Obe poradia: overview→detail doplní štruktúru; detail→overview nesmie stratiť sémantiku,
+    role, mená ani výbery a neprítomný výber nepotvrdzuje (čas je na trhu – pri čiastočnom
+    pokrytí zostáva starší). Regression test k review vláknu PR #13 (cdp_source.py merge)."""
     src = CaptureSource(clock=lambda: AT + 100)
     assert src.accept(_item(LIST_PATH, load("overview-prematch"), at=AT)) is None
-    n_over = len(src._fixtures["8834443"][1].markets)
-    assert n_over == 2, n_over                # zoznam nesie 2 trhy (eventId 2312818146/47)
+    assert len(src._fixtures["8834443"][1].markets) == 2, "zoznam nesie 2 trhy (eventId 2312818146/47)"
+    # overview -> neúplný detail: štruktúra z detailu, nič sa nemaže
     assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT + 10)) is None
     fx = src._fixtures["8834443"][1]
-    assert len(fx.markets) == 446, len(fx.markets)   # detail doplnil plnú štruktúru
+    assert len(fx.markets) == 446, len(fx.markets)
+    win = next(m for m in fx.markets if m.id == "2312818146")
+    assert win.semantics is not None and win.semantics.family == "winner"
+    assert win.name == "Výsledok zápasu"
+    assert [s.role for s in win.selections] == ["home", "draw", "away"]
+    assert win.confirmed_at == AT + 10, "detail pokryl všetky výbery zoznamu -> novší čas trhu"
+    dc = next(m for m in fx.markets if m.id == "2312818147")
+    assert len(dc.selections) == 3 and dc.semantics is not None
+    assert dc.semantics.family == "double_chance" and dc.confirmed_at == AT + 10
+    # detail -> novší overview: len ceny nesených výberov; štruktúra a chýbajúce výbery ostávajú
     assert src.accept(_item(LIST_PATH, load("overview-prematch"), at=AT + 20)) is None
     fx2 = src._fixtures["8834443"][1]
     assert len(fx2.markets) == 446, "zoznam nesmie odobrať trhy detailu"
-    carried = {m.id: m for m in fx2.markets if m.id in ("2312818146", "2312818147")}
-    assert all(m.confirmed_at == AT + 20 for m in carried.values())
-    others = [m for m in fx2.markets if m.id not in carried]
-    assert all(m.confirmed_at == AT + 10 for m in others), "cudzie trhy sa nepotvrdzujú zoznamom"
+    win2 = next(m for m in fx2.markets if m.id == "2312818146")
+    assert win2.confirmed_at == AT + 20, "zoznam pokryl všetky 3 výbery -> plné pokrytie potvrdzuje"
+    assert win2.semantics is not None and win2.semantics.family == "winner", "sémantika sa nesmie stratiť"
+    assert win2.name == "Výsledok zápasu", "názov z detailu sa nesmie stratiť"
+    assert [s.role for s in win2.selections] == ["home", "draw", "away"], "role sa nesmú stratiť"
+    assert [s.name for s in win2.selections] == ["Česko U20", "Remíza", "Nórsko U20"]
+    dc2 = next(m for m in fx2.markets if m.id == "2312818147")
+    assert len(dc2.selections) == 3, "výber chýbajúci v zozname (2809794486) sa nesmie stratiť"
+    assert dc2.confirmed_at == AT + 10, "čiastočné pokrytie (2/3 výbery) necháva starší čas trhu"
+    assert dc2.semantics is not None and dc2.semantics.family == "double_chance"
+    assert {s.role for s in dc2.selections} == {"1X", "12", "X2"}
+    absent = next(s for s in dc2.selections if s.id == "2809794486")
+    assert absent.price is None and absent.name == "Nebude remíza", "neprítomný výber ostáva nedotknutý"
+    others = [m for m in fx2.markets if m.id not in ("2312818146", "2312818147")]
+    assert all(m.confirmed_at == AT + 10 for m in others), "cudzie trhy sa zoznamom nepotvrdzujú"
+
+
+def test_overview_updates_only_carried_selection_prices():
+    """Novší zoznam prepíše cenu len výberom, ktoré skutočne nesie (rovnaké natívne ID);
+    neprítomný výber nemení cenu ani čas."""
+    src = CaptureSource(clock=lambda: AT + 100)
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT)) is None
+    before = {m.id: {s.id: s.price for s in m.selections}
+              for m in src._fixtures["8834443"][1].markets}
+    raw = load("overview-prematch")
+    changed = {}
+    for m in _walk_matches(raw):
+        if m.get("id") != 8834443:
+            continue
+        for r in m.get("oppRows") or []:
+            for c in r.get("oppsTab") or []:
+                sid = str(c.get("id"))
+                if sid not in changed and isinstance(c.get("odd"), (int, float)):
+                    c["odd"] = round(float(c["odd"]) * 1.5, 3)
+                    changed[sid] = c["odd"]
+    assert changed, "zoznam musí niesť meniteľné kurzy zápasu 8834443"
+    assert src.accept(_item(LIST_PATH, raw, at=AT + 20)) is None
+    fx = src._fixtures["8834443"][1]
+    win = next(m for m in fx.markets if m.id == "2312818146")
+    assert win.confirmed_at == AT + 20
+    for s in win.selections:
+        assert s.price == changed[s.id] == round(before["2312818146"][s.id] * 1.5, 3), s.id
+    dc = next(m for m in fx.markets if m.id == "2312818147")
+    assert dc.confirmed_at == AT, "čiastočné pokrytie necháva starší čas"
+    carried = next(s for s in dc.selections if s.id == "2809794485")
+    assert carried.price == changed["2809794485"], "nesený výber dostane novšiu cenu"
+    absent = next(s for s in dc.selections if s.id == "2809794486")
+    assert absent.price == before["2312818147"]["2809794486"], "neprítomný výber nemení cenu"
+
+
+def test_incomplete_detail_keeps_list_only_markets():
+    """Neúplný detail nič nemaže: trh známy len zo zoznamu ostáva aj so starým časom;
+    až úplný detail (GROUP_ALL) je autorita rozsahu a môže ho odstrániť."""
+    raw = load("overview-prematch")
+    synthetic = {"id": 9999999998, "eventId": 9999999999, "odd": 2.5, "label": "X",
+                 "bettingEnabled": True}
+    for m in _walk_matches(raw):
+        if m.get("id") == 8834443:
+            m.setdefault("oppRows", []).append({"oppsTab": [dict(synthetic)]})
+            break
+    src = CaptureSource(clock=lambda: AT + 100)
+    assert src.accept(_item(LIST_PATH, raw, at=AT)) is None
+    assert any(m.id == "9999999999" for m in src._fixtures["8834443"][1].markets)
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT + 10)) is None   # neúplný
+    fx = src._fixtures["8834443"][1]
+    kept = next(m for m in fx.markets if m.id == "9999999999")
+    assert kept.confirmed_at == AT, "trh len zo zoznamu sa neúplným detailom nepotvrdzuje ani nemaže"
+    assert kept.semantics is None and kept.selections[0].price == 2.5
+    complete = load("detail-8834443")
+    for t in complete["match"]["eventTables"]:
+        if t.get("id") == "tid2315453524":
+            t["boxes"] = [b for b in t["boxes"] if b.get("cells")]
+    assert mapping.detail(complete, AT, MAX_AGE).complete is True
+    assert src.accept(_item(DETAIL_PATH, complete, at=AT + 20)) is None
+    assert not any(m.id == "9999999999" for m in src._fixtures["8834443"][1].markets), \
+        "úplný detail je autorita rozsahu – trh mimo neho sa odstráni"
+
+
+def test_late_complete_detail_does_not_roll_back_newer_price():
+    """P1 out-of-order regresia (review PR #13): oneskorený ÚPLNÝ detail s kotvou staršou než
+    posledné pozorovanie nesmie vrátiť späť novšiu cenu/stav výberu ani obnoviť chýbajúci výber.
+    Reprodukcia: detail AT -> overview AT+20 (odd 3.55 pre 2809794485, trh 2312818147, 2/3
+    pokrytie, čas trhu konzervatívne AT) -> oneskorený úplný detail AT+10. Cena 8.54 -> 3.55 -> 8.54."""
+    src = CaptureSource(clock=lambda: AT + 100)
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT)) is None
+    raw = load("overview-prematch")
+    for m in _walk_matches(raw):
+        if m.get("id") != 8834443:
+            continue
+        for r in m.get("oppRows") or []:
+            for c in r.get("oppsTab") or []:
+                if str(c.get("id")) == "2809794485":
+                    c["odd"] = 3.55
+    assert src.accept(_item(LIST_PATH, raw, at=AT + 20)) is None
+    dc = next(m for m in src._fixtures["8834443"][1].markets if m.id == "2312818147")
+    assert dc.confirmed_at == AT, "čiastočné pokrytie (2/3) necháva starší čas trhu"
+    sel = next(s for s in dc.selections if s.id == "2809794485")
+    assert sel.price == 3.55, "novšia cena z overview platí"
+    n_markets = len(src._fixtures["8834443"][1].markets)
+    # oneskorený úplný detail s kotvou AT+10 (staršou než seen_at AT+20)
+    complete = load("detail-8834443")
+    for t in complete["match"]["eventTables"]:
+        if t.get("id") == "tid2315453524":
+            t["boxes"] = [b for b in t["boxes"] if b.get("cells")]
+    assert mapping.detail(complete, AT, MAX_AGE).complete is True
+    assert src.accept(_item(DETAIL_PATH, complete, at=AT + 10)) is None   # spotrebovaný, ale ignorovaný
+    fx = src._fixtures["8834443"][1]
+    assert len(fx.markets) == n_markets, "ignorovaný detail nemení ani rozsah trhov"
+    dc2 = next(m for m in fx.markets if m.id == "2312818147")
+    sel2 = next(s for s in dc2.selections if s.id == "2809794485")
+    assert sel2.price == 3.55, "starý detail nesmie vrátiť späť novšiu cenu (3.55 -> 8.54)"
+    assert dc2.confirmed_at == AT, "starý detail neobnovuje čas trhu"
+    absent = next(s for s in dc2.selections if s.id == "2809794486")
+    assert absent.price is None, "chýbajúci výber ostáva nedotknutý"
+    # detail s NOVŠOU kotvou už prejde normálne (aj autorita rozsahu)
+    assert src.accept(_item(DETAIL_PATH, complete, at=AT + 30)) is None
+    _seen3, fx3, detail_at3, complete3 = src._fixtures["8834443"]
+    assert detail_at3 == AT + 30 and complete3 is True, "novší úplný detail sa prijal ako autorita"
+    dc3 = next(m for m in fx3.markets if m.id == "2312818147")
+    sel3 = next(s for s in dc3.selections if s.id == "2809794485")
+    assert sel3.price == 8.54, "novší detail už cenu aktualizuje"
+
+
+def test_replaces_pulsescore_policy():
+    """Nahradenie pulsescore:chance len podľa existujúcej politiky registrov; kanonická identita
+    ChanceSK (source_budgets.json) a rodina Tipsport."""
+    from ...ingestion import registry
+    assert INFO.bookmaker == "ChanceSK", "kanonické meno identity zo source_budgets.json"
+    assert registry.replaced(["chance"]) == {"pulsescore:chance"}
+    assert registry.families()["ChanceSK"] == "Tipsport"
 
 
 def test_detail_requeue_older_ignored():
@@ -242,11 +413,15 @@ def test_health_fail_closed_and_coverage():
 
 
 def test_plan_due_and_started_excluded():
-    src = CaptureSource(clock=lambda: AT)
-    assert src.accept(_item(LIST_PATH, load("overview-prematch"))) is None
+    src = CaptureSource(clock=lambda: AT + 100)
+    assert src.accept(_item(LIST_PATH, load("overview-prematch"), at=AT)) is None
     plan_now = src.plan(AT)
-    assert plan_now["hot"] and not plan_now["wanted"]   # čerstvo potvrdené kurzy ešte nie sú due
-    plan = src.plan(AT + 200)                           # o 200 s uz due (max_age 300, lead 120)
+    assert plan_now["hot"] and plan_now["wanted"], "bez detailu je wanted aj pri čerstvom prehľade"
+    assert "8834443" in plan_now["wanted"], "prvé stiahnutie detailu (sémantika/štruktúra)"
+    # čerstvý detail wanted nepotrebuje; až exspirácia (max_age 300 + lead 120) ho zaradí späť
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT + 10)) is None
+    assert "8834443" not in src.plan(AT + 100)["wanted"]
+    plan = src.plan(AT + 200)                           # oldest AT+10 + 300 <= AT+200+120 -> due
     assert plan["wanted"] and plan["hot"]
     assert "8834443" in plan["wanted"]
     # začatý zápas sa neplánuje
@@ -261,6 +436,38 @@ def test_plan_due_and_started_excluded():
     assert src2.accept(_item(LIST_PATH, raw)) is None
     assert "8834443" not in src2.plan(AT + 200)["wanted"]
     assert "8834443" not in src2.plan(AT + 200)["hot"]
+
+
+def test_plan_wants_first_detail_despite_fresh_overview():
+    """Regresia (review PR #13): 10× overview po 60 s -> ceny prehľadu sú čerstvé (každých 60 s
+    < TTL 300 s), ale zápasy bez detailu musia ostať vo wanted (prvé stiahnutie pre sémantiku) –
+    inak by wanted zostal trvalo 0 a detaily mimo top 60 hot by sa nikdy nestiahli. Časy kurzov
+    sa plánovaním nezvyšujú."""
+    src = CaptureSource(clock=lambda: AT + 600)
+    for i in range(10):
+        assert src.accept(_item(LIST_PATH, load("overview-prematch"), at=AT + i * 60)) is None
+    plan = src.plan(AT + 600)
+    assert len(plan["hot"]) == 60
+    assert plan["wanted"], "zápasy bez detailu musia byť wanted aj pri čerstvom prehľade"
+    assert "8834443" in plan["wanted"]
+    fx = src._fixtures["8834443"][1]
+    assert all(m.confirmed_at == AT + 540 for m in fx.markets), "posledný overview AT+540; plan čas nemení"
+    # po prvom detaile sa wanted riadi už len exspiráciou
+    assert src.accept(_item(DETAIL_PATH, load("detail-8834443"), at=AT + 600)) is None
+    assert "8834443" not in src.plan(AT + 600)["wanted"], "čerstvý detail wanted nepotrebuje"
+
+
+def test_parse_error_status_has_no_input_data():
+    """parse_error do statusu exportuje len stabilný TYP chyby, nie str(exc) – správa výnimky
+    môže obsahovať vstupné dáta (review PR #13)."""
+    src = CaptureSource(clock=lambda: AT)
+    bad = load("detail-8834443")
+    bad["match"]["eventTables"] = "nie-pole-CANARY-7f3a9"
+    code = src.accept(_item(DETAIL_PATH, bad, at=AT))
+    assert code == "parse_error", code
+    err = src.status()["last_error"] or ""
+    assert err and " " not in err and ":" not in err and "CANARY" not in err, \
+        f"v statuse len typ chyby, nie správa so vstupom: {err!r}"
 
 
 def test_prune_old_started():

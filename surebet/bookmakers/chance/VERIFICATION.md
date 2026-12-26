@@ -52,7 +52,7 @@ stale: 0; inspector: contract + E2E).
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | Natívna cesta je nedostupná: anonymný curl 403 na oboch kanáloch platformy (25. 12. 2026, proxmox2 aj MacBook); detail chance.sk intermitentne za CF challenge. Zámerne sa nepoužíva – browser výnimka nižšie. |
-| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Kolektor `tools/bet365-cdp/chance.mjs` je implementovaný a offline otestovaný (`node tools/bet365-cdp/test-chance.mjs`: origin-check, stránkovanie, id poistka, blok 403/429/challenge/redirect/401 so STOP 30 min + `__surebet_blocked`, wrongHost/pageFail fail-closed, nekonfigurovaný centrálny strop = žiadne fetche, beh discovery+detail zo plánu – všetko OK) a zapojený do `main.mjs` (site `chance` cez generický `siteLoop`, ORIGINS, SELF). Aktivácia site `chance` v gateway (KNOWN_SITES + AUX kolízia) a živý beh zatiaľ nebežali – viď Obmedzenia. Live diagnostické fetche dokazujú dostupnosť endpointov z karty, nie prevádzku adaptéra. |
+| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Kolektor `tools/bet365-cdp/chance.mjs` je implementovaný a offline otestovaný (`node tools/bet365-cdp/test-chance.mjs`: origin-check, stránkovanie, id poistka, blok 403/429/challenge/redirect/401 so STOP s Retry-After aj >30 min + `__surebet_blocked`, 200-HTML challenge, backoff pred dispatchom pri 503/malformed/štruktúre, wrongHost/pageFail fail-closed, explicitný rozpočet bez legacy fallbackov = žiadne fetche/navigácia, observe feedback, hot/wanted interleaving, beh discovery+detail zo plánu – všetko OK) a zapojený do `main.mjs` (site `chance` cez `siteLoop` s gate povolenej centrály, BUDGET_SITES izolácia, ORIGINS, SELF, telemetria). Gateway zapojenie je v tomto PR hotové a offline overené reálnym ingest→plan→export (`cdp_gateway/tests_chance.py`); živý beh zatiaľ nebežal a zber je default OFF (veto `denied_403` v `source_budgets.json`) – viď Obmedzenia. Live diagnostické fetche dokazujú dostupnosť endpointov z karty, nie prevádzku adaptéra. |
 | Offline implementačná správnosť | OVERENÉ | 15/15 testov adaptéra (routing, merge, requeue, duplicita, complete/GROUP_ALL, plan, prune, wire, arb + false positives), plná suite 3.11 aj 3.14, evidence, inspector contract + E2E, demo. Rozsah: záznamy vo fixtures + syntetické mutácie. |
 | Reálny PREMATCH zber | NEOVERENÉ | Live fetche overili identitu kanála a tvary odpovedí (1043/1043, 923/923); adaptér v živom behu nebežal (gateway aktivácia čaká). Tempo, pokrytie detailov v čase a obnova po bloku nie sú zmerané. |
 | Reálny LIVE zber | NEPOUŽITÉ | INFO.live=False – LIVE sa touto cestou zámerne nezbiera. |
@@ -74,7 +74,7 @@ history, 0 outbound connections`; poznámky: `identity Chance family=Tipsport sh
 (never arbitraged together)`, `live not supported (INFO.live=False)`). Inspector E2E: PERFORMED.
 
 Checklist (references/inspector.md):
-1. Tab sa objaví automaticky; `INFO.bookmaker`=`Chance` unikátne, `INFO.family`=`Tipsport` = firma – OVERENÉ (E2E tab + family; script note o zdieľanej rodine).
+1. Tab sa objaví automaticky; `INFO.bookmaker`=`ChanceSK` (kanonické meno zo `source_budgets.json`) unikátne, `INFO.family`=`Tipsport` = firma – OVERENÉ (E2E tab + family; script note o zdieľanej rodine).
 2. PREMATCH/LIVE ako samostatné zdroje; nepodporovaný režim sa hlási, nie je „prázdny-a-fajn“ – OVERENÉ (INFO.live=False + script note `live not supported`; Coverage.gaps).
 3. Športy/súťaže/zápasy/trhy/výbery/ceny/natívne ID/extra/url len zo zdroja – OVERENÉ (contract lossless + E2E tree/event; url sa prepíše na chance.sk origin).
 4. Coverage declared/pending/complete a Health per zdroj – OVERENÉ (test `test_health_fail_closed_and_coverage`; inspector Diagnostics v E2E).
@@ -106,12 +106,10 @@ Checklist (references/inspector.md):
 
 ## Obmedzenia a zostávajúca práca
 
-**Integrácia nie je pripravená na ostrú prevádzku** – chýba aktivácia v gateway a živý beh. Konkrétne kroky:
-1. Kolektor `tools/bet365-cdp/chance.mjs` je hotový a offline otestovaný (`node tools/bet365-cdp/test-chance.mjs`); v `main.mjs` je zapojený cez generický `siteLoop` (import, ORIGINS, box, SELF). Zapnutie: v centrálnom režime povoliť `chance` (mode=cdp) v bookmakers.json spolu s tipsportom (automationSites to vyžaduje), v legacy režime pridať `"chance"` do `sites` v config.json automate (+ prípadne `chance_rps`).
-2. Koordinovaná zmena gateway so správcom: pridať `chance` do `KNOWN_SITES`, vyriešiť kolíziu s legacy
-   `AUX = {"chance.sk": ("chance", "tipsport")}` (odstrániť/premenovať + upraviť testy `test_chance_aux`
-   a pod.), pridať centrálny záznam `chance` (mode=cdp) do bookmakers.json.
+**Integrácia nie je pripravená na ostrú prevádzku** – zber je default OFF (kanonické veto `denied_403`) a chýba živý beh. Konkrétne kroky:
+1. Kolektor `tools/bet365-cdp/chance.mjs` je hotový a offline otestovaný (`node tools/bet365-cdp/test-chance.mjs`); v `main.mjs` je zapojený cez `siteLoop` s explicitným gate (karta len s povolenou centrálou; bez nej ani navigácia). Gateway zapojenie je v tomto PR hotové: `KNOWN_SITES` odvodené z `registry.infos()` + existencia `cdp_source`, registrácia Chance len s povolenou centrálou (legacy režim ju nespustí ani pri `--sites chance`), legacy `AUX` zachovaný s guardmi izolácie, offline dôkaz ingest→plan→export v `cdp_gateway/tests_chance.py`.
+2. Aktivácia (mimo scope tohto PR, koordinovane so správcom gateway): odstrániť statické veto `active_restriction: "denied_403"` pre `chance` v `surebet/source_budgets.json` revidovanou zmenou registra (doložené oprávnenie) a povoliť `chance` (enabled=true, mode=cdp) v bookmakers.json. Kým veto trvá, `enabled=true` ho neprebije a legacy `permits()`/automationSites ho obchádzajú – preto sú guardy v Node aj Gateway.
 3. Nasadiť len so súhlasom majiteľa z clean merged main (proxmox2 je read-only; deploy postup
    deploy/production/README.md), potom zmerať živý beh (ingest_status.json, evidence zo živých dát)
-   a doplniť verdikty REálny PREMATCH zber / kompleksné pokrytie.
+   a doplniť verdikty REálny PREMATCH zber / komplexné pokrytie.
 4. Periodicky strážiť 1:1 zhodu kanálov (párový fetch) – pri rozchode eskalovať ako design question.

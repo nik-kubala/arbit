@@ -22,10 +22,19 @@ oprávnenie. Cloudflare challenge (`cf-mitigated: challenge`, pozorovaný interm
 
 Zlučovanie (dva druhy pozorovaní): detail je autoritatívny pre **množinu** trhov len s dôkazom
 úplnosti (`complete=True`, GROUP_ALL – viď `mapping._complete_detail`); bez neho sa trhy len
-dopĺňajú a nič nemaže. Zoznam je autoritatívny len pre **ceny** trhov, ktoré nesie – nikdy neodoberá
-trhy detailu a neobnovuje `confirmed_at` trhom, ktoré nepriniesol. Hlavičku zápasu (štart, stav)
-nesie novšie pozorovanie; oneskorený starší detail (requeue) ju nesmie vrátiť dozadu. Čas potvrdenia
-je `started_at` (začiatok požiadavky – konzervatívnejší kotva), inak `captured_at`.
+dopĺňajú a nič nemaže. Zhodné trhy (rovnaké natívne ID) sa zlučujú **po výberoch** (rovnaké natívne
+ID výberu – `opp_id` bunky je v zozname aj detaile totožné): cenu a stav nesie novšie pozorovanie,
+sémantiku/role/mená štrukturálna strana (detail) – zoznam ich nenesie, nesmú sa stratiť. Výber
+chýbajúci v novšom pozorovaní ostáva nedotknutý; čas potvrdenia je na trhu (`Market.confirmed_at`),
+preto sa pri čiastočnom pokrytí výberov zachováva starší čas – neprítomný výber sa nepotvrdzuje
+(AGENTS.md §8). Hlavičku zápasu (štart, stav) nesie novšie pozorovanie; oneskorený starší detail
+(requeue) ju nesmie vrátiť dozadu. Čas potvrdenia je `started_at` (začiatok požiadavky –
+konzervatívnejší kotva), inak `captured_at`; started_at len ak je konzistentný (<= captured_at, inak
+odmietnutie) a žiadny čas nepredbieha hodiny o > CLOCK_AHEAD_SEC (kanonická konstanta
+ingestion.contract). `observed_at` je lokálny čas prijatia – oddelený od kotvy. Detail s kotvou
+staršou než posledné pozorovanie zápasu sa celý ignoruje (poradie sa pri čase na trhu nedá bezpečne
+zlúčiť – starý detail by vrátil späť novšiu cenu). Plán (`plan`) chce detail aj pre zápasy bez detailu
+pri čerstvom prehľade (prvé stiahnutie pre sémantiku) a pri exspirácii trhov (obnova aj mimo top 60).
 """
 from __future__ import annotations
 
@@ -38,7 +47,8 @@ from typing import Any, Mapping
 from urllib.parse import urlparse
 
 from ...ingestion.adapter import BatchBuilder, Item
-from ...ingestion.contract import Batch, Coverage, Fixture, Health
+from ...ingestion.contract import (CLOCK_AHEAD_SEC, Batch, Coverage, Fixture, Health, Market,
+                                   Selection)
 from . import INFO, mapping
 
 SITE = "chance"
@@ -50,6 +60,8 @@ MAX_AGE = 300.0
 HEALTH_TTL = 30.0            # dávky chodia priebežne; po tomto čase bez potvrdenia je zdroj v store stale
 _PRUNE_AGE = 6 * 3600.0      # zápasy so štartom viac než 6 h pred posledným capture sa už nedopĺňajú
 _PLAN_LEAD_SEC = 120.0       # plánovač obnovuje skôr, než kurz prekročí max_age (nie nová platnosť)
+# CLOCK_AHEAD_SEC (5 s) je kanonická konstanta ingestion.contract – časy v položke nesmú predbehnúť
+# lokálne hodiny o viac (fail closed; rovnako ju používa brána, store aj bridge).
 
 _LIST_PATH = "/rest/offer/v2/offer"
 _DETAIL_MARK = "/rest/offer/v3/matches/"
@@ -82,16 +94,60 @@ def _finite(v: Any) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
-def _merged_markets(base: Fixture, overlay: Fixture, after: float | None = None) -> tuple:
-    """Trhy `overlay` (novšie pozorovanie) prepíšu zhodné trhy `base`; zvyšok `base` ostáva aj s
-    pôvodným `confirmed_at` (staré ceny sa nepotvrdzujú). `after` obmedzí overlay na trhy potvrdené
-    neskôr než `after`."""
+def _market_time(m: Market, fx: Fixture) -> float:
+    """Čas potvrdenia trhu; `None` na trhu znamená čas zápasu (kontrakt)."""
+    return m.confirmed_at if m.confirmed_at is not None else fx.confirmed_at
+
+
+def _merge_selection(base: Selection, over: Selection, struct_base: bool) -> Selection:
+    """Zhodný výber (rovnaké natívne ID) z dvoch pozorovaní: cenu a stav nesie novšie (`over`),
+    popis a rolu štrukturálna strana (detail) – zoznam mená ani role nenesie, nesmú sa stratiť.
+    `extra` sa zloží po kľúčoch s prednosťou novšieho pozorovania."""
+    src, dst = (base, over) if struct_base else (over, base)
+    return replace(base, name=src.name or dst.name, price=over.price, status=over.status,
+                   role=src.role if src.role is not None else dst.role,
+                   extra={**base.extra, **over.extra})
+
+
+def _merge_market(base: Market, over: Market, base_time: float, over_time: float,
+                  struct_base: bool) -> Market:
+    """Zhodný trh (rovnaké natívne ID) z dvoch pozorovaní zlúčený **po výberoch**. Výbery chýbajúce
+    v novšom pozorovaní ostanú nedotknuté (cena aj čas), nové výbery sa pridajú. Sémantika, názov,
+    typ a poznámka idú zo štrukturálnej strany (detail). Čas trhu (`confirmed_at` – jediná kotva
+    čerstvosti výberov) sa posunie na novšie pozorovanie len pri PLNOM pokrytí výberov základne;
+    pri čiastočnom ostáva starší čas (konzervatívne – neprítomný výber sa nepotvrdzuje)."""
+    over_sels = {s.id: s for s in over.selections}
+    full = all(s.id in over_sels for s in base.selections)
+    sels = []
+    for s in base.selections:
+        o = over_sels.pop(s.id, None)
+        sels.append(_merge_selection(s, o, struct_base) if o is not None else s)
+    sels.extend(over_sels.values())
+    src, dst = (base, over) if struct_base else (over, base)
+    return replace(base, name=src.name or dst.name, selections=tuple(sels),
+                   type_id=src.type_id or dst.type_id,
+                   semantics=src.semantics if src.semantics is not None else dst.semantics,
+                   note=src.note if src.note is not None else dst.note,
+                   status=over.status if full else base.status,
+                   observed_at=max(base.observed_at, over.observed_at),
+                   source_ts=over.source_ts if over.source_ts is not None else base.source_ts,
+                   confirmed_at=max(base_time, over_time) if full else min(base_time, over_time),
+                   max_age=base.max_age if base.max_age is not None else over.max_age)
+
+
+def _merged_markets(base: Fixture, overlay: Fixture, after: float | None = None,
+                    struct_base: bool = True) -> tuple:
+    """Zlúčenie trhov dvoch pozorovaní **po výberoch** (nie prepísanie celých trhov): `overlay` je
+    novšie pozorovanie (filter `after` na čas trhu), `base` starší stav. Zhodné trhy sa zlúčia cez
+    `_merge_market`; trhy len v `base` ostanú aj so starým časom, trhy len v `overlay` sa pridajú.
+    `struct_base` určuje stranu so štrukturálnymi metadátami (detail): True = `base`, False = `overlay`."""
     over = {m.id: m for m in overlay.markets
-            if after is None or (m.confirmed_at if m.confirmed_at is not None
-                                 else overlay.confirmed_at) > after}
+            if after is None or _market_time(m, overlay) > after}
     out = []
     for m in base.markets:
-        out.append(over.pop(m.id, m))
+        o = over.pop(m.id, None)
+        out.append(_merge_market(m, o, _market_time(m, base), _market_time(o, overlay), struct_base)
+                   if o is not None else m)
     return tuple(out) + tuple(over.values())
 
 
@@ -121,23 +177,28 @@ class CaptureSource:
             kind, data, path_id = route
             if item.get("via"):
                 return self._reject("third_party_origin")
-            at = self._confirmed_at(item)
-            if at is None:
+            anchor = self._confirmed_at(item)
+            if anchor is None:
                 return self._reject("bad_capture_time")
+            at, observed = anchor
             if not isinstance(data, Mapping):
                 return self._reject("not_json")
             if kind == "detail":
                 body_id = data.get("match", {}).get("id") if isinstance(data.get("match"), Mapping) else None
                 if path_id is not None and str(body_id) != path_id:
                     return self._reject("id_mismatch")
-                self._merge([mapping.detail(data, at, MAX_AGE)], at, is_detail=True)
+                self._merge([mapping.detail(data, at, MAX_AGE, observed_at=observed)], at, observed,
+                            is_detail=True)
             else:
-                self._merge(mapping.overview(data, at, MAX_AGE), at, is_detail=False)
+                self._merge(mapping.overview(data, at, MAX_AGE, observed_at=observed), at, observed,
+                            is_detail=False)
             self._accepted += 1
             self._last_accept = at if self._last_accept is None else max(self._last_accept, at)
             return None
         except Exception as exc:  # noqa: BLE001 – zlá dávka nespadne
-            return self._reject("parse_error", f"{type(exc).__name__}: {exc}"[:120])
+            # Do statusu ide len stabilný TYP chyby, nie str(exc) – správa výnimky môže obsahovať
+            # vstupné dáta (review PR #13).
+            return self._reject("parse_error", type(exc).__name__[:40])
 
     # ------------------------------------------------------------------ routing a časy
     def _route(self, item: Mapping[str, Any]):
@@ -157,16 +218,35 @@ class CaptureSource:
             return ("detail", item.get("data"), rest) if rest else None
         return None
 
-    def _confirmed_at(self, item: Mapping[str, Any]) -> float | None:
-        """Kotva potvrdenia: `started_at` (začiatok požiadavky) má prednosť pred `captured_at`."""
-        for key in ("started_at", "captured_at"):
-            v = item.get(key)
-            if _finite(v) and 0 < v < 1e15:
-                at = float(v)
-                at = at / 1000.0 if at > 1e11 else at
-                if at <= self._clock() + 300.0:
-                    return at
-        return None
+    def _time_field(self, item: Mapping[str, Any], key: str) -> float | None:
+        """Časové pole v sekundách (ms sa normalizujú); None = chýba, neplatné alebo predbehlo
+        lokálne hodiny o viac než CLOCK_AHEAD_SEC."""
+        v = item.get(key)
+        if not _finite(v) or not 0 < v < 1e15:
+            return None
+        at = float(v)
+        at = at / 1000.0 if at > 1e11 else at
+        return at if at <= self._clock() + CLOCK_AHEAD_SEC else None
+
+    def _confirmed_at(self, item: Mapping[str, Any]) -> tuple[float, float] | None:
+        """(confirmed_at, observed_at) alebo None = odmietnutie záznamu.
+
+        confirmed_at je kotva potvrdenia: `started_at` (začiatok požiadavky – konzervatívnejší) má
+        prednosť pred `captured_at`, ale LEN ak je prítomný a konzistentný (started_at <= captured_at).
+        Prítomné a chybné started_at záznam ODMIETA – žiadny tichý fallback na captured_at, inak by
+        oneskorený requeue s ľubovoľným started_at (pozorované +559 s po captured_at) falošne obnovil
+        čerstvosť. Oba časy nesmú predbehnúť lokálne hodiny o viac než CLOCK_AHEAD_SEC.
+        observed_at je LOKÁLNY čas prijatia zdrojom (self._clock()) – oddelený od kotvy potvrdenia,
+        aby sa lokálne prijatie nezamieňalo s potvrdením stavu stávkovky."""
+        captured = self._time_field(item, "captured_at")
+        if captured is None:
+            return None
+        if item.get("started_at") is not None:
+            started = self._time_field(item, "started_at")
+            if started is None or started > captured:
+                return None
+            return started, self._clock()
+        return captured, self._clock()
 
     def _reject(self, code: str, error: str | None = None) -> str:
         self._rejected[code] += 1
@@ -175,7 +255,7 @@ class CaptureSource:
         return code
 
     # ------------------------------------------------------------------ zlučovanie
-    def _merge(self, fixtures: list[Fixture], at: float, is_detail: bool) -> None:
+    def _merge(self, fixtures: list[Fixture], at: float, observed: float, is_detail: bool) -> None:
         for fx in fixtures:
             if fx.live:
                 continue                     # PREMATCH zdroj LIVE neexportuje (INFO.live=False)
@@ -188,31 +268,38 @@ class CaptureSource:
             if is_detail:
                 if detail_at is not None and at <= detail_at:
                     continue                 # oneskorený/rovnaký detail (requeue) nič nemení
-                if not fx.complete and at <= seen_at:
-                    continue                 # neúplný detail starší než posledné videnie nič nemení
+                if at <= seen_at:
+                    # Detail s kotvou staršou než posledné pozorovanie zápasu: pri čase potvrdenia
+                    # na úrovni TRHU sa poradie voči novším pozorovaniam nedá bezpečne zlúčiť –
+                    # filter podľa času trhu by zahodil novší parciálny dôkaz konkrétneho výberu
+                    # a starý detail by vrátil späť novšiu cenu/stav (P1 out-of-order, PR #13).
+                    # Celý detail sa ignoruje; štruktúru a ceny doplní ďalší detail s novšou kotvou.
+                    continue
                 if fx.complete:
-                    # Autoritatívny rozsah: nový detail je základ; trhy potvrdené NEskôr než `at`
-                    # (novší zoznam medzitým) majú prednosť v cene a neznáme novšie trhy ostávajú.
-                    head = {n: getattr(old_fx, n) for n in HEAD} if at < seen_at else {}
-                    new = replace(fx, markets=_merged_markets(fx, old_fx, after=at),
+                    # Autoritatívny rozsah: detail je najnovšie pozorovanie (at > seen_at), jeho
+                    # trhy aj hlavička platia. Filter after=at je poistka – trhy staršieho stavu
+                    # majú čas <= seen_at < at, takže sa neuplatní. Štruktúru nesie základ (detail).
+                    new = replace(fx, markets=_merged_markets(fx, old_fx, after=at, struct_base=True),
                                  confirmed_at=max(at, old_fx.confirmed_at),
-                                 observed_at=max(at, old_fx.observed_at), **head)
-                    self._fixtures[fx.id] = [max(at, seen_at), new, at, True]
+                                 observed_at=max(observed, old_fx.observed_at))
+                    self._fixtures[fx.id] = [at, new, at, True]
                 else:
                     # Detail bez dôkazu úplnosti sa len dopĺňa (at > seen_at): nič nemaže,
-                    # hlavičku nesie novšie pozorovanie (tu detail).
-                    new = replace(fx, markets=_merged_markets(old_fx, fx, after=seen_at),
+                    # hlavičku nesie novšie pozorovanie (tu detail). Štruktúru nesie overlay
+                    # (detail) – struct_base=False.
+                    new = replace(fx, markets=_merged_markets(old_fx, fx, after=seen_at, struct_base=False),
                                  confirmed_at=max(at, old_fx.confirmed_at),
-                                 observed_at=max(at, old_fx.observed_at))
+                                 observed_at=max(observed, old_fx.observed_at))
                     self._fixtures[fx.id] = [at, new, at, False]
             else:
                 if at <= seen_at:
                     continue                 # starší/rovnaký zoznam nič nemení
                 # Zoznam nesie len čiastočné trhy: nesmie odobrať trhy detailu ani obnoviť ich confirmed_at.
+                # Štruktúru (ak existuje) nesie základ – struct_base=True; zoznam ju nikdy nenesie.
                 head = {n: getattr(fx, n) for n in HEAD}
-                new = replace(old_fx, markets=_merged_markets(old_fx, fx, after=seen_at),
+                new = replace(old_fx, markets=_merged_markets(old_fx, fx, after=seen_at, struct_base=True),
                              confirmed_at=max(at, old_fx.confirmed_at),
-                             observed_at=max(at, old_fx.observed_at), **head)
+                             observed_at=max(observed, old_fx.observed_at), **head)
                 self._fixtures[fx.id] = [at, new, detail_at, detail_complete]
         if not is_detail and fixtures:
             self._declared["fixtures"] = max(self._declared.get("fixtures", 0), len(self._fixtures))
@@ -238,16 +325,21 @@ class CaptureSource:
             self._builder.reset()
 
     def plan(self, now: float, peers: Sequence[Any] = ()) -> dict[str, list]:
-        """{wanted, hot} pre kolektor: wanted = nerozbehnuté zápasy, ktorých najstaršie potvrdenie
-        trhu dojde do exspirácie v horizonte `_PLAN_LEAD_SEC` (zoradené podľa štartu); hot = prvých
-        60 podľa štartu (najbližší kandidáti surebetu). Začaté zápasy sa neplánujú."""
+        """{wanted, hot} pre kolektor. wanted = nerozbehnuté zápasy, ktoré potrebujú DETAIL:
+        buď ho ešte žiadny nemajú (prvé stiahnutie pre sémantiku/štruktúru – čerstvý prehľad
+        cien ho nenahradí, inak by po opakovanom overview wanted zostal trvalo prázdny a JS
+        plánovač by sa k zvyšku nikdy nedostal), alebo ich najstaršie potvrdenie trhu dojde do
+        exspirácie v horizonte `_PLAN_LEAD_SEC` (obnova aj mimo top 60). Zoradené podľa štartu;
+        hot = prvých 60 podľa štartu (najbližší kandidáti surebetu). Začaté zápasy sa neplánujú.
+        Časy kurzov sa plánovaním nemenia (MAX_AGE/confirmed_at ostávajú)."""
         due, upcoming = [], []
-        for _seen, fx, _d, _c in self._fixtures.values():
+        for _seen, fx, detail_at, _c in self._fixtures.values():
             if fx.start is not None and fx.start < now:
                 continue
             times = [m.confirmed_at for m in fx.markets if m.confirmed_at is not None]
             oldest = min(times) if times else fx.confirmed_at
-            if oldest is not None and oldest + MAX_AGE <= now + _PLAN_LEAD_SEC:
+            expired = oldest is not None and oldest + MAX_AGE <= now + _PLAN_LEAD_SEC
+            if detail_at is None or expired:
                 due.append(fx)
             upcoming.append(fx)
         key = lambda f: (f.start is None, f.start or 0.0, -f.confirmed_at)

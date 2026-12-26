@@ -7,9 +7,10 @@ https://www.chance.sk/kurzy, fetch v kontexte stránky); prevod na `surebet-odds
 curl dostáva 403 na oboch kanáloch platformy, detail chance.sk je intermitentne za Cloudflare
 challenge – INTEGRATION.md „Prečo táto stratégia“).
 
-Aktivácia site `chance` v bráne (KNOWN_SITES + centrálny bookmakers.json) je koordinovaná zmena
-so správcom gateway – pozor na legacy AUX kanál `chance.sk -> ("chance", "tipsport")`
-(INTEGRATION.md „Známe obmedzenia“).
+Aktivácia site `chance` v bráne je v tomto PR zapojená (odvodené `KNOWN_SITES`, registrácia len
+s povolenou centrálou, legacy AUX s guardmi izolácie – INTEGRATION.md „Konfigurácia, spustenie, testy“).
+Zber je default OFF: kanonický `source_budgets.json` nesie pre chance veto `active_restriction`
+"denied_403", ktoré enabled=true neprebije; odstránenie veta je revidovaná zmena registra mimo tohto PR.
 """
 from __future__ import annotations
 
