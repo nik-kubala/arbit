@@ -108,6 +108,37 @@ class RegistryTests(unittest.TestCase):
             self.assertTrue({"provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk",
                              "provider:tipsport-sk-live"} <= owned)
 
+    def test_disabled_missing_packages_suppress_legacy_sources_without_bookmakers(self):
+        from .. import main
+
+        base = bookmaker_config.load_bookmaker_config(env={})
+        disabled = {key: replace(base.get(key), enabled=False) for key in ("fortuna", "tipsport")}
+        central = replace(base, authoritative_source="bookmakers.json", bookmakers=disabled)
+        with patch.object(bookmaker_config, "load_bookmaker_config", return_value=central), \
+                patch.dict(registry.infos(), {}, clear=True), \
+                patch.multiple(config, BOOKMAKERS=[], PROVIDERS=["fortuna"], PULSESCORE_KEY="",
+                               HYBRID_ENABLED=False, BET365_CHROME_HYBRID=False,
+                               LIVE_ENABLED=True, TIPSPORT_SK_LIVE=True):
+            with self.subTest(mode="prematch"), self.assertRaisesRegex(SystemExit, "Žiadny zdroj"):
+                main.build_providers(False)
+            with self.subTest(mode="in-play"):
+                self.assertEqual(main.build_live_providers(), [])
+
+    def test_monacobet_direct_build_requires_unrestricted_budget(self):
+        from ..bookmakers.monacobet import adapter
+
+        base = bookmaker_config.load_bookmaker_config(env={})
+        book = base.get("monacobet")
+        restricted = replace(book, enabled=False, source_authorization=replace(
+            book.source_authorization, active_restriction="denied_403"))
+        for books in ({}, {"monacobet": restricted}):
+            central = replace(base, bookmakers=books)
+            with self.subTest(missing=not books), \
+                    patch.object(bookmaker_config, "load_bookmaker_config", return_value=central), \
+                    patch.object(adapter, "PoliteHTTP", side_effect=AssertionError("transport constructed")), \
+                    self.assertRaisesRegex(ValueError, "monacobet"):
+                adapter.build()
+
     def test_one_bad_factory_does_not_break_other_configured_adapters(self):
         from ..bookmakers.nike import adapter as nike
         class Invalid(Adapter):

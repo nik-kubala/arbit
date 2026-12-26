@@ -447,9 +447,9 @@ def build():
     from ...ingestion.transport.proxy import resolve_proxy_for_bookmaker
 
     cfg = load_bookmaker_config()
-    eff = cfg.get(INFO.key)
-    if not cfg.permits(INFO.key) or eff.mode != "native":
+    if not cfg.permits_adapter(INFO.key) or cfg.get(INFO.key).mode != "native":
         raise ValueError("monacobet: vyžaduje povolený native PREMATCH zdroj")
+    eff = cfg.get(INFO.key)
     ceiling = min(1., eff.effective_ceiling_rps or 1., eff.initial_rps or 1.)
     client = PoliteHTTP(
         BASE, {"Accept": "application/json"}, INFO.key, min_interval=1 / ceiling,
