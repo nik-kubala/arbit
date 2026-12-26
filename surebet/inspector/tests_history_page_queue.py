@@ -60,6 +60,7 @@ class HistoryPageQueue(unittest.TestCase):
         self.assertEqual(h.page(None, 10, {"price_up"}, "f1", "soccer", True, "src"), _want(7, 3))
         for filters in ({"source": "other"}, {"sport": "other"}, {"kinds": {"absent"}}, {"fixture": "other"}):
             self.assertEqual(h.page(None, 10, **filters), [])
+
         class SliceOnly:
             def __index__(self):
                 return 0

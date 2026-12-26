@@ -24,6 +24,8 @@ import time
 import uuid
 import zlib
 from contextlib import ExitStack, closing
+from itertools import chain, islice
+from sys import maxsize
 
 log = logging.getLogger("surebet.inspector")
 RETAIN_DAYS = 30.0
@@ -383,9 +385,6 @@ class History:
     def page(self, before: int | None, limit: int, kinds: set[str] | None = None, fixture: str | None = None,
              sport: str | None = None, live: bool | None = None, source: str | None = None) -> list[tuple[int, str]]:
         """Od najnovších, len záznamy so seq < before: (seq, json). Filtre sa vyhodnocujú v databáze cez indexy."""
-        from itertools import chain, islice
-        from sys import maxsize
-
         def keep(r: Row) -> bool:
             return ((before is None or r[0] < before) and (not kinds or r[2] in kinds)
                     and (fixture is None or r[4] == fixture) and (sport is None or r[5] == sport)
