@@ -26,6 +26,7 @@ SK_BOOKMAKERS_SET: frozenset[str] = frozenset(SK_BOOKMAKERS)
 SK_PAIRS_15: tuple[tuple[str, str], ...] = tuple(sorted(
     (a, b) if a < b else (b, a) for a, b in PILOT_DRY_PAIRS
 ))
+ELIGIBLE_SK_BOOKMAKERS = tuple(b for b in SK_BOOKMAKERS if any(b in pair for pair in SK_PAIRS_15))
 
 SPORT_MATCH_DURATION_HOURS: Mapping[str, float] = {
     "soccer": 2.0,
@@ -66,6 +67,14 @@ def canonical_pair(book_a: str, book_b: str) -> tuple[str, str]:
     if book_a == book_b:
         raise ValueError(f"Pair bookmakers must be distinct, got {book_a!r}")
     return (book_a, book_b) if book_a < book_b else (book_b, book_a)
+
+
+def planning_pair(book_a: str, book_b: str) -> tuple[str, str]:
+    """Canonical pair with at least one approved order, unlike a historical pair key."""
+    pair = canonical_pair(book_a, book_b)
+    if pair not in SK_PAIRS_15:
+        raise ValueError("No approved direction for this bookmaker pair")
+    return pair
 
 
 def pair_key_str(pair: tuple[str, str]) -> str:

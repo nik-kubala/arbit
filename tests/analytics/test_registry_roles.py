@@ -11,7 +11,16 @@ from pathlib import Path
 
 class TestRegisteredSessions(unittest.TestCase):
     def test_registered_history_and_approved_pairs(self):
-        subprocess.run([sys.executable, __file__], check=True)
+        subprocess.run([sys.executable, __file__, "history"], check=True)
+
+    def test_orders_and_directed_ev(self):
+        subprocess.run([sys.executable, __file__, "orders"], check=True)
+
+    def test_default_and_explicit_allocations(self):
+        subprocess.run([sys.executable, __file__, "allocations"], check=True)
+
+    def test_legacy_snapshot_retains_history_without_authorizing_new_plans(self):
+        subprocess.run([sys.executable, __file__, "legacy"], check=True)
 
 
 def _seed(root):
@@ -67,10 +76,91 @@ def _check_extractors():
     return snap
 
 
+def _check_orders(snap):
+    from surebet.analytics.ev_simulator import compute_pair_breakeven_table
+    from surebet.analytics.leg_order import optimize_pair_leg_order, build_leg_ordering_matrix
+    t = unittest.TestCase()
+    for pair in (("NewSK", "NikeSK"), ("FortunaSK", "Synottip"), ("NikeSK", "Stake")):
+        for direction in (pair, pair[::-1]):
+            with t.assertRaises(ValueError):
+                optimize_pair_leg_order(*direction, snap, n_paths=100)
+            with t.assertRaises(ValueError):
+                compute_pair_breakeven_table(snap, ordered_pairs=[direction], n_paths=100)
+    with t.assertRaises(ValueError):
+        compute_pair_breakeven_table(snap, ordered_pairs=[("FortunaSK", "NikeSK")], n_paths=100)
+    for pair in (("FortunaSK", "NikeSK"), ("NikeSK", "FortunaSK")):
+        decision = optimize_pair_leg_order(*pair, snap, n_paths=100)
+        t.assertEqual((decision.recommended_leg1, decision.recommended_leg2), ("NikeSK", "FortunaSK"))
+        t.assertNotIn("lacks online cancel", decision.rationale)
+        t.assertEqual(decision.reverse.infeasible_reason, "registry_leg2_only")
+    matrix = build_leg_ordering_matrix(snap, n_paths=100)
+    rows = compute_pair_breakeven_table(snap, stakes=(10.0,), n_paths=100)
+    t.assertEqual(len(matrix), 14)
+    t.assertEqual(len(rows), 14)
+    for row in rows:
+        t.assertNotIn(row["leg1"], ("FortunaSK", "Synottip", "NewSK"))
+        t.assertNotEqual(row["leg2"], "NewSK")
+
+
+def _check_allocations(snap):
+    from surebet.analytics import bankroll as br
+    t = unittest.TestCase()
+    report = br.build_bankroll_report(snap, {})
+    for alloc in report.allocations:
+        t.assertNotIn("NewSK", alloc.active_bookmakers)
+        t.assertEqual(alloc.weights["NewSK"], 0.0)
+        t.assertAlmostEqual(sum(alloc.weights.values()), 1)
+    for plan in report.parametric_plans:
+        t.assertEqual(plan.allocations_eur["NewSK"], 0.0)
+    rates = {("NikeSK", "FortunaSK"): 1.0}
+    for alloc in (br.optimize_bankroll_littles_law(rates, rates, min_active_weight=0.05),
+                  br.optimize_bankroll_ev_weighted(rates, rates, rates, min_active_weight=0.05)):
+        t.assertEqual(alloc.weights["NewSK"], 0.0)
+    for book in ("NewSK", "Stake"):
+        active = ("NikeSK", book)
+        with t.assertRaises(ValueError):
+            br.build_bankroll_report(snap, {}, phase1_books=active)
+        with t.assertRaises(ValueError):
+            br.optimize_bankroll_ev_weighted({}, {}, {}, active_books=active)
+        with t.assertRaises(ValueError):
+            br.optimize_bankroll_littles_law({}, {}, active_books=active)
+        with t.assertRaises(ValueError):
+            br.round_bankroll_exact_cents(1, {book: 1.0})
+        with t.assertRaises(ValueError):
+            br.project_simplex_with_floor({book: 1.0}, ("NikeSK",))
+        with t.assertRaises(ValueError):
+            br.build_parametric_plans(replace(report.allocations[0], active_bookmakers=active), {}, {}, {})
+        with t.assertRaises(ValueError):
+            br.build_bankroll_report(snap, {active: 1.0})
+    with t.assertRaises(ValueError):
+        br.optimize_bankroll_littles_law({}, {}, active_books=("FortunaSK", "Synottip"))
+
+
+def _check_legacy(snap):
+    from surebet.analytics.cli import run_pipeline
+    from surebet.analytics.schemas import TelemetrySnapshot
+    data = snap.to_dict()
+    for k in ("bookmaker_windows", "bookmaker_latencies"):
+        data[k].pop("NewSK")
+    key = "FortunaSK__Synottip"
+    data["pair_stats"][key] = dict(data["pair_stats"]["FortunaSK__NikeSK"], pair=["FortunaSK", "Synottip"])
+    result = run_pipeline(TelemetrySnapshot.from_dict(data), mc_paths=100)
+    assert key in result["bundle"]["snapshot"]["pair_stats"]
+    assert len(result["bundle"]["leg_order_matrix"]) == 14
+    assert "All 14 SK Pairs" in result["markdown"]
+    assert "FortunaSK × Synottip" not in result["markdown"]
+
+
 if __name__ == "__main__":
     from surebet.ingestion.registry import BookmakerInfo, SessionInfo, infos
     books = infos()
     books["newsk"] = BookmakerInfo("newsk", "NewSK", "New", "", session=SessionInfo(order=99, sk=True))
     f = books["fortuna"]
     books["fortuna"] = replace(f, session=replace(f.session, leg2_only=True))
-    _check_extractors()
+    snapshot = _check_extractors()
+    if sys.argv[1] == "orders":
+        _check_orders(snapshot)
+    elif sys.argv[1] == "allocations":
+        _check_allocations(snapshot)
+    elif sys.argv[1] == "legacy":
+        _check_legacy(snapshot)
