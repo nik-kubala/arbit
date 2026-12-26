@@ -202,6 +202,15 @@ def _conn(path) -> sqlite3.Connection:
     return c
 
 
+def _is_corruption(error: sqlite3.DatabaseError) -> bool:
+    """Poškodený obsah súboru, nie zámok, práva alebo disk. SQLITE_ERROR pri otvorení
+    znamená nepodporovaný formát hlavičky, hoci ho Python hlási ako OperationalError."""
+    if not isinstance(error, sqlite3.OperationalError):
+        return True
+    code = getattr(error, "sqlite_errorcode", None)
+    return code is not None and code & 0xFF == sqlite3.SQLITE_ERROR
+
+
 def identity_hash(ev: Event, v2: bool | None = None) -> str:
     """Hash identity zápasu (plán 8.5 bod 1): šport, fáza (live flag),
     normalizované mená, bucket začiatku, súťaž (ID, inak meno), súťažná trieda
@@ -2297,6 +2306,9 @@ class MatchStore:
                 return
             except sqlite3.DatabaseError as e:       # poškodený súbor: bokom + obnova
                 self._close_main()
+                if not _is_corruption(e):            # zámok alebo I/O: súbor ostáva na mieste
+                    self.health.update(ok=False, stateless=True, warning=f"register dočasne nedostupný: {e}")
+                    return
                 if err is not None:
                     self.health.update(ok=False, stateless=True, warning=f"register nedostupný: {err}")
                     return

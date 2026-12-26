@@ -2052,6 +2052,7 @@ def fill_stake_once(
     planned_price = target.get('price')
 
     bridge = None
+    typing = False
     frame = eval_target if eval_target is not None else page
     inspect_leg = dict(target)
     try:
@@ -2136,14 +2137,26 @@ def fill_stake_once(
                 skipped_reason='input_not_editable',
             )
 
-        # Fill whole-euro stake ONLY; NEVER press Enter, NEVER click any submit/place-bet button.
-        loc.fill(str(planned_eur), timeout=3000)
-        page.wait_for_timeout(250)
+        # The DOM calls above also deliver responses, so a denial can arrive after the previous check.
         if denied:
             return _stake_prefill_dict(
                 attempted=True, filled=False, planned_stake_eur=planned_eur,
                 observed_odds=live_price, slip_count=slip_count,
+                worst_net_cents=guard.get('worst_net_cents'),
                 skipped_reason='access_denied',
+            )
+
+        # Fill whole-euro stake ONLY; NEVER press Enter, NEVER click any submit/place-bet button.
+        typing = True
+        loc.fill(str(planned_eur), timeout=3000)
+        page.wait_for_timeout(250)
+        if denied:
+            # A denial during fill() cannot stop the typing. The slip may have changed since, so do
+            # not touch it again; never claim that the stake was not entered.
+            return _stake_prefill_dict(
+                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                observed_odds=live_price, slip_count=slip_count,
+                skipped_reason='readback_unparseable',
             )
 
         after = frame.evaluate(PICK, dict(inspect_leg, mode='stake_inspect'))
@@ -2208,12 +2221,13 @@ def fill_stake_once(
     except prefill_cdp.IframeTargetError as exc:
         return _stake_prefill_dict(
             attempted=True, filled=False, planned_stake_eur=planned_eur,
-            skipped_reason=exc.reason,
+            skipped_reason='readback_unparseable' if typing else exc.reason,
         )
     except (Error, BrowserTimeout, ValueError, TypeError, KeyError):
+        # Once typing has started, an error does not prove that the field stayed empty.
         return _stake_prefill_dict(
             attempted=True, filled=False, planned_stake_eur=planned_eur,
-            skipped_reason='input_not_editable',
+            skipped_reason='readback_unparseable' if typing else 'input_not_editable',
         )
     finally:
         if bridge is not None:
@@ -3042,7 +3056,7 @@ class Handler(BaseHTTPRequestHandler):
                                 page,
                                 stake_target,
                                 message,
-                                denied or [],
+                                denied,
                                 others=stake_others,
                                 policy=stake_policy,
                                 prefill_stake_input=True,

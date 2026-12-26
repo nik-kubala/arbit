@@ -2613,16 +2613,21 @@ class ArbSearch:
                 "config_revision": run["config_revision"] if run else self.profiles.state["revision"],
                 "input": input_info or {"seq": None, "digest": None, "at": None}}
 
-    def _finish(self, changes: list[tuple[str, dict]], input_info: dict | None) -> None:
+    def _finish(self, changes: list[tuple[str, dict]], input_info: dict | None, *, write: bool = True) -> list:
         """Ukončené výskyty do štatistík životnosti, všetky zmeny do histórie (obe dráhy oddelene).
         Preliminary (blocked pred active) riadky idú LEN do histórie — nikdy do `compare.closed`
         životných štatistík (neboli nikdy aktívne) a nikdy nie sú akčné.
         UŽ ODOVDENÝ batch sa enqueue vždy celý (žiadna strata objavov z
         prijatého ticku/concurrent callbacku) — RAM gate bráni odvodzovaniu
         nových zmien na vstupných cestách (worker tick, _state revalidate,
-        nové triggery/manuálne sync), nie tu a nie pre už prijaté callbacky."""
+        nové triggery/manuálne sync), nie tu a nie pre už prijaté callbacky.
+        Volať pod tým istým _lock ako zmenu: beh, profil aj živé riadky sa inak dovtedy môžu
+        vymeniť a zápis by dostal cudzí beh. `write=False` vráti nemenné riadky a volajúci ich
+        zapíše po uvoľnení _lock; oneskorený riadok potom novší stav neprepíše, lebo história
+        uzavretý výskyt ani novší `last` nemení."""
+        rows: list = []
         if not changes:
-            return
+            return rows
         dispatcher = getattr(self, "pilot_dispatcher", None)
         if dispatcher is not None:
             for key, opp in changes:
@@ -2640,7 +2645,6 @@ class ArbSearch:
                     self.compare.closed(key, opp)
             run = self.compare.run["id"] if self.compare.run else "-"
         if self.history is not None or getattr(self, "archive_writer", None) is not None:
-            rows = []
             for key, opp in changes:
                 lane = self.lanes.get(key)
                 meta = self._meta(lane, input_info if input_info is not None else lane.last_input) if lane else \
@@ -2648,7 +2652,9 @@ class ArbSearch:
                 if meta["profile"] is None:
                     meta["profile"] = {"name": None, "version": None, "digest": None}
                 rows.append((key, run, _clone_opp(opp), meta))
-            self._archive_write(rows)
+            if write:
+                self._archive_write(rows)
+        return rows
 
     def set_profile(self, lane: str, name: str, params: dict | None, preset: str | None = None) -> dict:
         if preset is not None and params is None:
@@ -3221,6 +3227,9 @@ class ArbSearch:
         except Exception:
             log.warning("Návrhy identity: zápis odložený do ďalšej minúty", exc_info=True)
 
+    def _owns_input_locked(self, lane: Lane, run_id: str | None) -> bool:
+        return self.lanes.get(lane.key) is lane and (run_id is None or self._current_run_id_locked() == run_id)
+
     def _lane_run(self, lane: Lane, inp: Input, check: Check | None, run_id: str | None, mark=None) -> tuple:
         started, cpu, rss = time.perf_counter(), time.thread_time(), current_rss_mb()
         comp = lane.compute(inp)
@@ -3230,12 +3239,20 @@ class ArbSearch:
             check = self._check(inp)
         if mark:
             mark("native_snapshot")
-        with self._lock, self.hub.snapshot(reuse=check.snapshot):
+        info = {"seq": inp.seq, "digest": inp.revision["digest"], "at": inp.now, "checked_at": check.at}
+        with self._lock:
             if mark:
                 mark("lock")
-            changes = lane.apply(comp, inp, check)
-            active = len(lane._active)
-            pending = list(getattr(lane, "_pending_triggers", []) or [])
+            # Vstup rozpracovaný cez zmenu profilu alebo behu nepatrí ani jednému z nich.
+            # Vymenená dráha je už uzavretá, apply by v nej otvoril výskyty bez konca.
+            stale = not self._owns_input_locked(lane, run_id)
+            pending, rows = [], []
+            if not stale:
+                with self.hub.snapshot(reuse=check.snapshot):
+                    changes = lane.apply(comp, inp, check)
+                active = len(lane._active)
+                pending = list(getattr(lane, "_pending_triggers", []) or [])
+                rows = self._finish([(lane.key, o) for o in changes], info, write=False)
             lane._pending_triggers = []
         if mark:
             mark("apply")
@@ -3243,8 +3260,10 @@ class ArbSearch:
         metrics = {"seconds": time.perf_counter() - started, "cpu": time.thread_time() - cpu,
                    "done_at": self._clock(), "rss": rss_after,
                    "rss_delta": round(rss_after - rss, 1) if rss_after is not None and rss is not None else None}
-        info = {"seq": inp.seq, "digest": inp.revision["digest"], "at": inp.now, "checked_at": check.at}
-        self._finish([(lane.key, o) for o in changes], info)
+        if stale:
+            return check, None, metrics
+        if rows:
+            self._archive_write(rows)
         # Až po prvom commite histórie spusti revalidácie (#3 ordering).
         if lane.key == "A" and self.revalidator is not None:
             # Auto and manual share the publication record. Never opt it into pilot refresh.
@@ -3322,7 +3341,7 @@ class ArbSearch:
         if inp.seq <= 12 or check.at - inp.now >= 5 or phases["journal"][0] + phases["ops"][0] >= 1000:
             _timing.info("Arb seq=%d check_ms=%.1f wall/cpu_ms=%s", inp.seq, (check.at - inp.now) * 1000, phases)
         lane_b = self.lanes.get("B")
-        if lane_b is None:
+        if lane_b is None or summary_a is None:
             return 0.0
         now = self._clock()
         run = self.compare.run
@@ -3330,29 +3349,36 @@ class ArbSearch:
                                           self.profiles.state["compare"]["max_cpu_share"],
                                           run["started"] if run else now)
         if not ok:
-            with self._stats_lock:
-                self.compare.gap(inp.seq, why, kind, now, run_id)
-            if kind == "pause":
-                with self._lock:
+            rows = []
+            with self._lock:
+                with self._stats_lock:
+                    self.compare.gap(inp.seq, why, kind, now, run_id)
+                if kind == "pause" and self._owns_input_locked(lane_b, run_id):
                     changes = lane_b.close_all(now, f"tieň pozastavený: {why}", censored=True)
-                self._finish([("B", o) for o in changes], None)
+                    rows = self._finish([("B", o) for o in changes], None, write=False)
+            if rows:
+                self._archive_write(rows)
             return 0.0
         try:
             _check, summary_b, metrics_b = self._lane_run(lane_b, inp, check, run_id)
         except Exception as e:  # noqa: BLE001 – chyba tieňa nesmie ovplyvniť produkčnú dráhu
             log.exception("tieňová dráha B zlyhala")
             lane_b.error = f"{type(e).__name__}: {e}"
-            now = self._clock()
+            now, rows = self._clock(), []
             with self._lock:
-                changes = lane_b.close_all(now, "chyba výpočtu tieňa", censored=True)
-            self._finish([("B", o) for o in changes], None)
-            with self._stats_lock:
-                self.compare.failed("B", lane_b.error)
-                self.compare.gap(inp.seq, f"chyba výpočtu tieňa: {lane_b.error}", "error", now, run_id)
+                if self._owns_input_locked(lane_b, run_id):
+                    with self._stats_lock:
+                        self.compare.failed("B", lane_b.error)
+                        self.compare.gap(inp.seq, f"chyba výpočtu tieňa: {lane_b.error}", "error", now, run_id)
+                    changes = lane_b.close_all(now, "chyba výpočtu tieňa", censored=True)
+                    rows = self._finish([("B", o) for o in changes], None, write=False)
+            if rows:
+                self._archive_write(rows)
             return 0.0
         self.guard.note_run(metrics_b["done_at"], metrics_b["cpu"])
-        with self._stats_lock:
-            self.compare.common(inp, summary_a, summary_b, run_id)
+        if summary_b is not None:
+            with self._stats_lock:
+                self.compare.common(inp, summary_a, summary_b, run_id)
         return metrics_b["seconds"]
 
     @staticmethod

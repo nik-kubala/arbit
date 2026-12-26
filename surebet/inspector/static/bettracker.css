@@ -220,6 +220,7 @@ input, select, textarea {
   color: var(--ink);
 }
 input::placeholder, textarea::placeholder { color: var(--dim); }
+input[aria-invalid=true] { border-color: var(--bad); }
 input[type=checkbox], input[type=radio] { width: auto; min-height: 0; accent-color: var(--accent); }
 textarea { min-height: 64px; resize: vertical; }
 .hint { color: var(--dim); font-size: 11.5px; margin: 4px 0 0; line-height: 1.4; }

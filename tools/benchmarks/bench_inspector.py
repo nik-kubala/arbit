@@ -35,6 +35,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tracemalloc
 from contextlib import ExitStack
@@ -966,6 +967,7 @@ class PhaseProfiler:
         orig_lane_compute = Lane.compute
         orig_lane_apply = Lane.apply
         orig_finish = ArbSearch._finish
+        orig_archive_write = ArbSearch._archive_write
         orig_witness_snap = confidence.witness_snapshot
         orig_stamp = confidence.stamp
 
@@ -1029,10 +1031,23 @@ class PhaseProfiler:
             finally:
                 self.add("apply", (time.perf_counter() - w0) * 1000.0, (time.process_time() - c0) * 1000.0)
 
-        def timed_finish(arb_self, changes, input_info=None):
+        finishing = threading.local()
+
+        def timed_finish(arb_self, changes, input_info=None, **kwargs):
+            w0, c0 = time.perf_counter(), time.process_time()
+            finishing.on = True
+            try:
+                return orig_finish(arb_self, changes, input_info, **kwargs)
+            finally:
+                finishing.on = False
+                self.add("history", (time.perf_counter() - w0) * 1000.0, (time.process_time() - c0) * 1000.0)
+
+        def timed_archive_write(arb_self, rows):
+            if getattr(finishing, "on", False):          # už v čase _finish
+                return orig_archive_write(arb_self, rows)
             w0, c0 = time.perf_counter(), time.process_time()
             try:
-                return orig_finish(arb_self, changes, input_info)
+                return orig_archive_write(arb_self, rows)
             finally:
                 self.add("history", (time.perf_counter() - w0) * 1000.0, (time.process_time() - c0) * 1000.0)
 
@@ -1063,6 +1078,7 @@ class PhaseProfiler:
         self._stack.enter_context(patch.object(Lane, "compute", timed_lane_compute))
         self._stack.enter_context(patch.object(Lane, "apply", timed_lane_apply))
         self._stack.enter_context(patch.object(ArbSearch, "_finish", timed_finish))
+        self._stack.enter_context(patch.object(ArbSearch, "_archive_write", timed_archive_write))
 
     def close(self) -> None:
         self._stack.close()

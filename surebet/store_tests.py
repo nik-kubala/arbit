@@ -7,6 +7,7 @@ zápis cez data_version, retencia a výkonnosť (write-behind neblokuje,
 100k liniek ≤ 2 s)."""
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sqlite3
@@ -14,6 +15,7 @@ import tempfile
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from . import match_store as MS
 from .match_store import MatchStore, SchemaTooNew, identity_hash
@@ -39,8 +41,65 @@ def _link(book: str, fid: str, phase: str = "prematch", h: str = "h1",
             "start_ts": time.time() + start}
 
 
+def _seed_registry(path: Path, fixture: str) -> None:
+    st = MatchStore(path=str(path))
+    st.record_decisions([_link("Tipsport", fixture, "prematch", "hh")])
+    assert st.flush()
+    st.close()
+    del st
+    gc.collect()                                 # spojenie zapisovacieho vlákna by súbor ďalej držalo
+
+
+def _test_locked_registry_is_not_corruption(tmp: Path) -> None:
+    """Zamknutý zdravý register sa nesmie presunúť bokom ani obnoviť zo staršej zálohy."""
+    path = tmp / "busy.sqlite3"
+    _seed_registry(path, "busy")
+    before = path.read_bytes()
+    real_conn = MS._conn
+
+    def impatient(target):
+        c = real_conn(target)
+        c.execute("PRAGMA busy_timeout=20")
+        return c
+
+    holder = sqlite3.connect(str(path), isolation_level=None)
+    try:
+        holder.execute("PRAGMA locking_mode=EXCLUSIVE")
+        holder.execute("BEGIN EXCLUSIVE")
+        with patch.object(MS, "_conn", impatient):
+            st = MatchStore(path=str(path))
+        assert st.health["ok"] is False and st.health["stateless"] is True, st.health
+        assert "locked" in st.health["warning"], st.health
+        assert st.health["moved_aside"] is None and st.health["restored_from"] is None, st.health
+        st.close()
+    finally:
+        holder.close()
+    assert not list(tmp.glob("busy.sqlite3.corrupt-*")), "zdravý register sa nesmie presunúť"
+    assert not Path(str(path) + MS.RECOVERY_MARKER_SUFFIX).exists(), "zámok nesmie spustiť karanténu"
+    assert path.read_bytes() == before
+    st = MatchStore(path=str(path))
+    st.load()
+    assert st.health["ok"] is True and st.lookup("Tipsport", "busy", "prematch", "hh"), st.health
+    st.close()
+
+
+def _test_unsupported_format_still_recovers(tmp: Path) -> None:
+    """Poškodená hlavička hlási OperationalError (SQLITE_ERROR), obnova zo zálohy však musí ostať."""
+    path = tmp / "fmt.sqlite3"
+    _seed_registry(path, "fmt")
+    with open(path, "r+b") as fh:
+        fh.seek(44)                              # číslo formátu schémy; SQLite pozná najviac 4
+        fh.write(b"\x00\x00\x00\x09")
+    st = MatchStore(path=str(path))
+    assert st.health["ok"] is True and st.health["restored_from"] is not None, st.health
+    assert list(tmp.glob("fmt.sqlite3.corrupt-*")), "poškodený súbor ostáva bokom ako dôkaz"
+    st.close()
+
+
 def run() -> None:
     tmp = Path(tempfile.mkdtemp(prefix="match-store-tests-"))
+    _test_locked_registry_is_not_corruption(tmp)
+    _test_unsupported_format_still_recovers(tmp)
 
     # ---------- 1. schéma, obmedzenia, indexy (plán 8.5) ----------
     st = MatchStore(path=str(tmp / "a.sqlite3"))
