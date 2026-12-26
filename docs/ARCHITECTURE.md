@@ -113,6 +113,10 @@ Produkcia na `proxmox2` dnes **nebeží z jedného commitu**, ale zo skladačky 
 
 ### 4.2 Cieľový tok (zdieľané kontrakty nad existujúcou infraštruktúrou)
 
+Voliteľný [kooperatívny PREMATCH](COOPERATIVE_PREMATCH.md) pridáva `surebet.coop` medzi lokálny export producenta a Scanner.
+Proxmox2 prideľuje výhradné prenájmy a spoločný rozpočet, Mac mini má prednosť. Každý Scanner číta vlastný lokálny
+OddsStore; význam trhu vyžaduje miestnu šablónu. Predvolene vypnuté, overené offline.
+
 ```mermaid
 flowchart TB
   CFG["Centralizovaná konfigurácia<br/>bookmakers.json + source_budgets.json<br/>(vrátane Tipos operator_attested_proxy_authorized)<br/>[INTEGROVANÉ VO VLNE 2A — legacy default]"]

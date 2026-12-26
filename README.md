@@ -23,6 +23,7 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) – tok dát a komponenty
 - [docs/SHARED_CONTRACTS.md](docs/SHARED_CONTRACTS.md) – spoločné kontrakty adaptérov
+- [Kooperatívny PREMATCH](docs/COOPERATIVE_PREMATCH.md) – voliteľný `surebet.coop`, Mac mini a záloha proxmox2, lokálne Scannery; predvolene vypnuté
 - per stávkovka: `docs/<Bookmaker>/README.md` (Fortuna, Nike, Stake, Synottip, Tipos, Tipsport), párovanie v `docs/Matching/`
 - prevádzka: [docs/Operations/](docs/Operations/), [deploy/production/README.md](deploy/production/README.md)
   (nasadené revízie, `pull.sh`, ovládanie zberu z panelu)
