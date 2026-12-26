@@ -12,6 +12,8 @@ import sqlite3
 import tempfile
 import threading
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 
 from .arb_history import ArbHistory, _fingerprint
 
@@ -76,6 +78,67 @@ def _pre_migration_db(path: str) -> None:
     CREATE TABLE history_replays (batch_id TEXT PRIMARY KEY, applied_at REAL NOT NULL);
     """)
     con.commit(); con.close()
+
+
+_LOOKUPS = {"episodes_key_producer_lane", "episodes_group_producer_lane"}
+
+
+def _lookups(con):
+    return {r[1] for r in con.execute("PRAGMA index_list(episodes)")} & _LOOKUPS
+
+
+def test_existing_archive_never_builds_optional_indexes_on_open() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        with closing(ArbHistory(path, defer_recovery=True)) as h:
+            h.write([("A", "run1", _rec(), META)])
+            for name in _LOOKUPS:
+                h._con.execute(f"DROP INDEX {name}")
+        with closing(sqlite3.connect(path, isolation_level=None)) as other:
+            for missing in (2, 1):
+                other.execute("BEGIN IMMEDIATE")
+                try:
+                    for producer in ("scanner", "inspector"):
+                        with closing(ArbHistory(path, producer=producer, timeout=0.1, defer_recovery=True)) as h:
+                            assert h._con.execute("PRAGMA busy_timeout").fetchone() == (100,)
+                            assert len(_lookups(h._con)) == 2 - missing
+                            assert h._con.execute("SELECT COUNT(*) FROM episodes").fetchone() == (1,)
+                finally:
+                    other.execute("ROLLBACK")
+                with closing(ArbHistory(path, min_free_mb=10**12, defer_recovery=True)) as h:
+                    assert len(_lookups(h._con)) == 2 - missing
+                if missing == 2:
+                    other.execute("CREATE INDEX episodes_key_producer_lane ON episodes(key, producer, lane)")
+
+
+def test_new_archive_indexes_require_empty_schema_and_room() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        with closing(ArbHistory(path, min_free_mb=10**12)) as h:
+            assert not _lookups(h._con)
+        with closing(ArbHistory(path)) as h:
+            assert not _lookups(h._con)  # empty episodes table is still an existing archive
+        legacy = path + ".legacy"
+        _pre_migration_db(legacy)
+        with closing(ArbHistory(legacy)) as h:
+            assert not _lookups(h._con)
+
+
+def test_concurrent_new_archive_gets_both_lookup_indexes() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        barrier = threading.Barrier(2)
+
+        def open_archive(producer):
+            barrier.wait(10)
+            with closing(ArbHistory(path, producer=producer, defer_recovery=True)) as h:
+                assert _lookups(h._con) == _LOOKUPS
+
+        with ThreadPoolExecutor(2) as pool:
+            list(pool.map(open_archive, ("inspector", "scanner")))
+        with closing(sqlite3.connect(path)) as con:
+            assert con.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert _lookups(con) == _LOOKUPS
 
 
 def test_concurrent_alter_from_premigration_schema() -> None:
@@ -622,6 +685,9 @@ def test_reconcile_preserves_divergent_evidence_when_no_safe_projection() -> Non
 
 
 def run() -> None:
+    test_existing_archive_never_builds_optional_indexes_on_open()
+    test_new_archive_indexes_require_empty_schema_and_room()
+    test_concurrent_new_archive_gets_both_lookup_indexes()
     test_concurrent_alter_from_premigration_schema()
     test_current_db_opens_under_writer_lock_and_pending_still_raises()
     test_interrupted_episode_identity_and_publication_backfill()
