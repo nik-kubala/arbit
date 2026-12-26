@@ -6,9 +6,8 @@ referenciou mapovania, ale tento adaptér je čistý RemoteAdapter (PREMATCH onl
 """
 from __future__ import annotations
 
-from ... import config
 from ...ingestion.deeplink import DeepLinkCapabilities
-from ...ingestion.wire import RemoteAdapter
+from ...ingestion.wire import BaseChromeAdapter
 from . import INFO
 
 NIKE_DEEP_LINK_CAPABILITIES = DeepLinkCapabilities(
@@ -26,13 +25,15 @@ NIKE_DEEP_LINK_CAPABILITIES = DeepLinkCapabilities(
 )
 
 
-class NikeAdapter(RemoteAdapter):
+class NikeAdapter(BaseChromeAdapter):
     """Vzdialený Niké adaptér so zdieľanou deklaráciou schopností odkazov (C13)."""
 
     def deep_link_capabilities(self) -> DeepLinkCapabilities:
         return NIKE_DEEP_LINK_CAPABILITIES
 
 
+REMOTE_ADAPTER = NikeAdapter
+
+
 def build() -> NikeAdapter:
-    url = config.INGEST_REMOTE.get(INFO.key) or config.CDP_GATEWAY_URL
-    return NikeAdapter(INFO, url, config.INGEST_REMOTE_TOKEN)
+    return NikeAdapter.from_config(INFO)

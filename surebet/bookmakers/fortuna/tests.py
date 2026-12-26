@@ -846,7 +846,7 @@ def test_mapping_combo_rules():
                          ("1/2", 22.0), ("2/0", 14.0), ("2/1", 30.0), ("2/2", 2.85)],
                         "ufo:mtyp:00-1n", group="1st_half/match")
     assert key == "x:1h_h2h&h2h" and roles["2/0"] == "away+draw"
-    # polčas/zápas a 1. polčas počet gólov 0.5: neúplná ponuka (12/18) klasifikuje, doplnené roly
+    # Polčas pod 0.5 gólu znamená 0:0; zo súčinu 18 kombinácií je možných iba 12.
     key, roles = mapped("Polčas/zápas a 1.polčas počet gólov 0.5",
                         [("1/0 a +0.5", 14.0), ("1/1 a +0.5", 5.2), ("1/2 a +0.5", 21.0),
                          ("0/0 a +0.5", 17.0), ("0/0 a -0.5", 10.0), ("0/1 a +0.5", 21.0),
@@ -854,8 +854,13 @@ def test_mapping_combo_rules():
                          ("2/0 a +0.5", 14.0), ("2/1 a +0.5", 30.0), ("2/2 a +0.5", 2.8)],
                         "ufo:mtyp:00-2v", group="1st_half/match_&_1st_half_total_goals")
     assert key == "x:1h_h2h&h2h&1h_totals_0.5" and roles["0/2 a -0.5"] == "draw+away+under"
-    # neúplný súčin arbitráž nevyhodnotí (6 kombinácií chýba)
-    assert required_outcomes("x:1h_h2h&h2h&1h_totals_0.5", {}) is None or True  # súčin je 18; trh má 12 rolí
+    sides = {"1": "home", "0": "draw", "2": "away"}
+    expected = {f"{a}/{b} a +0.5": f"{half}+{full}+over"
+                for a, half in sides.items() for b, full in sides.items()}
+    expected.update({f"0/{b} a -0.5": f"draw+{full}+under" for b, full in sides.items()})
+    assert roles == expected
+    required = required_outcomes(key, {}, sport="soccer")
+    assert len(required) == 12 and set(required) == set(expected.values())
 
     # --- negatives: fail closed ---
     # zamiešané čiary medzi výsledkami
@@ -1360,15 +1365,21 @@ def test_prematch_loop_ends_when_engine_reports_closed():
     engine = FakeEngine([hockey_view(NOW - 10)])
 
     def run_cycle(*_a, **_k):
+        engine.cycles.append(_a)
+        if len(engine.cycles) > 1:
+            raise SystemExit("closed engine called again")
         return {"stopped": "closed", "complete": False}
 
     engine.run_cycle = run_cycle
     adapter = FortunaAdapter(engine, clock=clock)
     adapter.start()
-    assert _wait(lambda: not adapter._prematch_running())                # report "closed" = koniec slučky
-    batch = adapter.collect()[0]
-    assert not batch.health.usable and batch.health.state == "stopped"
-    adapter.stop()
+    try:
+        assert _wait(lambda: not adapter._prematch_running())
+        assert len(engine.cycles) == 1
+        batch = adapter.collect()[0]
+        assert not batch.health.usable and batch.health.state == "stopped"
+    finally:
+        adapter.stop()
     assert engine.closed == 1                                            # stop() zavrie engine raz
 
 
@@ -2542,6 +2553,7 @@ def run() -> None:
     test_provider_freshness_and_partial()
     test_prematch_coverage_gaps_list_every_restriction()
     test_prematch_unusable_when_thread_dies_or_http_is_blocked()
+    test_prematch_loop_ends_when_engine_reports_closed()
     test_prematch_health_healthy_vs_degraded()
     test_prematch_ready_refresh_boost_and_removal()
     test_live_snapshot_heartbeat_and_session_loss()

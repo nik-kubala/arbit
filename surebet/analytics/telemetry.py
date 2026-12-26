@@ -604,8 +604,10 @@ def extract_from_local_sqlite(
     odds_cmp_total: Counter[str] = Counter()
     odds_cmp_down: Counter[str] = Counter()
 
-    pair_buckets: dict[tuple[str, str], dict[str, Any]] = {
-        pair: {
+    # Historical observations still count towards per-book, sport and market
+    # totals. Only SK_PAIRS_15 is projected into the pair estimates below.
+    pair_buckets: dict[tuple[str, str], dict[str, Any]] = defaultdict(
+        lambda: {
             "n_all_2leg": 0,
             "n_market_ended": 0,
             "n_right_censored": 0,
@@ -620,8 +622,7 @@ def extract_from_local_sqlite(
             "lockup_hours": [],
             "leg1_shares": [],
         }
-        for pair in SK_PAIRS_15
-    }
+    )
     sport_buckets: dict[str, dict[str, Any]] = defaultdict(
         lambda: {
             "n_all_2leg": 0,
@@ -871,7 +872,7 @@ def extract_from_local_sqlite(
     by_code: Counter[str] = Counter()
     sanitized_reason_counts: Counter[str] = Counter()
     by_bookmaker_cat: dict[str, Counter[str]] = {b: Counter() for b in SK_BOOKMAKERS}
-    by_pair_cat: dict[tuple[str, str], Counter[str]] = {p: Counter() for p in SK_PAIRS_15}
+    by_pair_cat: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     by_pair_odds_dropped: Counter[tuple[str, str]] = Counter()
     pilot_min_ts: float | None = None
     pilot_max_ts: float | None = None
@@ -1059,7 +1060,7 @@ def extract_from_local_sqlite(
             cancel_latency_sec_param=float(cancel_latency_sec),
         )
 
-    # Pair empirical stats (all 15 SK pairs)
+    # Pair empirical stats for approved pairs, including those with no samples.
     pair_stats: dict[tuple[str, str], PairEmpiricalStats] = {}
     for pair in SK_PAIRS_15:
         a, b = pair
@@ -1254,14 +1255,12 @@ import json, math, os, re, sqlite3, sys, urllib.parse, zlib
 from bisect import bisect_left, bisect_right
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
-from itertools import combinations
 from pathlib import Path
 
 CFG = json.loads(sys.argv[1])
 SK_BOOKS = tuple(CFG["sk_bookmakers"])
 SK_SET = set(SK_BOOKS)
-SK_PAIRS = [tuple(sorted(p)) for p in combinations(SK_BOOKS, 2)]
-SK_PAIRS.sort()
+SK_PAIRS = [tuple(p) for p in CFG["sk_pairs"]]
 SPORT_DUR = CFG["sport_match_duration_hours"]
 SETTLE_LAG = float(CFG["settlement_lag_hours"])
 LOW_N = int(CFG["low_sample_threshold"])
@@ -1516,7 +1515,7 @@ funnel = Counter(); by_origin = Counter(); by_end_kind = Counter(); by_state = C
 sc_tot = sc_tb = sc_2l = sc_end = sc_cen = 0; sc_durs = []; sc_rois = []
 bk_min = {}; bk_max = {}; bk_ep = Counter(); gmin = gmax = None
 od_tot = Counter(); od_dn = Counter()
-pb = {p: {"n_all": 0, "n_mkt": 0, "n_cen": 0, "n_rej": 0, "n_ver": 0, "ra": [], "rm": [], "de": [], "dl": [], "da": [], "km": [], "lk": [], "sh": []} for p in SK_PAIRS}
+pb = defaultdict(lambda: {"n_all": 0, "n_mkt": 0, "n_cen": 0, "n_rej": 0, "n_ver": 0, "ra": [], "rm": [], "de": [], "dl": [], "da": [], "km": [], "lk": [], "sh": []})
 sb = defaultdict(lambda: {"n_all": 0, "n_mkt": 0, "n_ver": 0, "rm": [], "de": [], "km": [], "lk": [], "pa": 0, "pc": 0, "po": 0, "pt": 0, "pg": 0})
 mb = defaultdict(lambda: {"n_all": 0, "n_mkt": 0, "n_ver": 0, "rm": [], "de": [], "km": [], "lk": [], "pa": 0, "pc": 0, "po": 0, "pt": 0, "pg": 0})
 
@@ -1624,7 +1623,7 @@ ws = {b: {st: [] for st in LAT_STAGES} for b in SK_BOOKS}
 wtot = Counter(); wready = Counter(); wshift = Counter(); wrej = Counter(); wunc = Counter()
 gpw, gdr, goor, gqad = [], [], [], []
 outs = []; excl = 0; by_code = Counter(); top_rs = Counter()
-by_bk_cat = {b: Counter() for b in SK_BOOKS}; by_p_cat = {p: Counter() for p in SK_PAIRS}; by_p_od = Counter()
+by_bk_cat = {b: Counter() for b in SK_BOOKS}; by_p_cat = defaultdict(Counter); by_p_od = Counter()
 pmin = pmax = None
 sk_tot = 0; sk_rs = Counter(); sk_sp = Counter(); sk_mf = Counter(); sk_md = Counter(); sk_rois = []
 
@@ -1861,6 +1860,7 @@ def _remote_config(
         "pilot_state_db": str(pilot_state_db),
         "seen_jsonl": str(seen_jsonl) if seen_jsonl else None,
         "sk_bookmakers": list(SK_BOOKMAKERS),
+        "sk_pairs": [list(pair) for pair in SK_PAIRS_15],
         "sport_match_duration_hours": dict(SPORT_MATCH_DURATION_HOURS),
         "settlement_lag_hours": float(DEFAULT_SETTLEMENT_LAG_HOURS),
         "low_sample_threshold": int(LOW_SAMPLE_THRESHOLD),

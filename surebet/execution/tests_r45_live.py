@@ -1,5 +1,7 @@
 """R45: offline, no browser or account data."""
 import tempfile
+import subprocess
+import sys
 import unittest
 from pathlib import Path
 from dataclasses import replace
@@ -7,6 +9,74 @@ from itertools import combinations
 from .pilot_contracts import LIVE_CAPABILITIES, PilotOpportunity, PilotLegInput, pilot_pair
 from .pilot_store import PilotStore
 from .live_policy import default_policy, validate_policy, match_record, risk_reason, eligible, allocation
+
+
+class RegistryRoleTests(unittest.TestCase):
+    def test_stricter_role_survives_gate_planner_and_state_machine_ordering(self):
+        # Import the projections once in a clean process, as at service startup.
+        subprocess.run([sys.executable, "-c", """
+from dataclasses import replace
+from surebet.ingestion.registry import infos
+books = infos()
+f = books["fortuna"]
+books["fortuna"] = replace(f, session=replace(f.session, leg2_only=True))
+from surebet.execution.tests_r45_live import _check_restricted_pairs
+_check_restricted_pairs()
+"""], check=True)
+
+    def test_broker_rejects_restricted_first_leg_before_transport(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from . import pilot_contracts as pc, pilot_exec_bridge as bridge
+        from .adapter import LegRole
+        book = "FortunaSK"
+        adapter = bridge.UnixSocketBookmakerAdapter(book, object())
+        cap = LIVE_CAPABILITIES[book]
+        for role, changes in (
+            (LegRole.LEG1, dict(max_leg_order_role="LEG2_ONLY")),
+            (LegRole.LEG1, dict(online_cancel_supported=False)),
+            (LegRole.LEG2, dict(max_leg_order_role="FORBIDDEN")),
+            (LegRole.LEG2, dict(live_adapter_unlocked=False)),
+        ):
+            caps = {**LIVE_CAPABILITIES, book: replace(cap, **changes)}
+            with self.subTest(role=role, changes=changes), patch.object(pc, "LIVE_CAPABILITIES", caps), \
+                    patch.object(bridge, "LIVE_CAPABILITIES", caps):
+                with self.assertRaises(bridge.PilotUnavailableError):
+                    adapter.submit_leg(SimpleNamespace(bookmaker=book, leg_role=role))
+
+
+def _check_restricted_pairs():
+    from .live_policy import valid_pair
+    from .pilot_contracts import PILOT_DRY_PAIRS
+    from .pilot_engine import PilotGate, plan_live_legs
+    from .storno import select_leg_order
+    from .tests_pilot_engine import T0, _make_opp
+
+    t = unittest.TestCase()
+    expected = ("NikeSK", "FortunaSK")
+    t.assertIn(expected, PILOT_DRY_PAIRS)
+    for pair in (expected, expected[::-1]):
+        opp = _make_opp(book1=pair[0], book2=pair[1])
+        for dry in (False, True):
+            t.assertEqual(pilot_pair(pair, dry_run=dry), expected)
+            t.assertEqual(valid_pair(pair, "DRY_RUN" if dry else "LIVE"), pair == expected)
+        t.assertEqual(tuple(l.bookmaker for l in plan_live_legs(opp.legs, now_ts=T0)), expected)
+        t.assertEqual(tuple(l.canonical_bookmaker for l in select_leg_order(opp.legs)), expected)
+        gate = PilotGate.evaluate(opp, now_ts=T0, dry_run=True, max_stake_eur=15,
+                                  allow_unverified_pilot=False)
+        t.assertTrue(gate.allowed)
+        t.assertEqual((gate.leg1.bookmaker, gate.leg2.bookmaker), expected)
+        for flag in ("storno_activated", "storno_verified"):
+            legs = tuple(replace(l, **{flag: False}) if l.bookmaker == "NikeSK" else l for l in opp.legs)
+            with t.assertRaises(ValueError):
+                plan_live_legs(legs, now_ts=T0)
+    for other in ("Synottip", "Stake", "NewSK"):
+        for pair in (("FortunaSK", other), (other, "FortunaSK")):
+            for dry in (False, True):
+                t.assertIsNone(pilot_pair(pair, dry_run=dry))
+                t.assertFalse(valid_pair(pair, "DRY_RUN" if dry else "LIVE"))
+            with t.assertRaises(ValueError):
+                plan_live_legs(_make_opp(book1=pair[0], book2=pair[1]).legs, now_ts=T0)
 
 
 class LivePolicyTests(unittest.TestCase):

@@ -1,6 +1,6 @@
 # Odds Inspector compatibility (mandatory acceptance)
 
-The universal Odds Inspector (`python -m surebet.inspector`, branch `feat/odds-inspector-history`) shows every bookmaker that appears in an `/odds/v1` export: one tab per
+The universal Odds Inspector (`python -m surebet.inspector`) shows every bookmaker that appears in an `/odds/v1` export: one tab per
 `Batch.bookmaker`, its own lane (store, change history in SQLite, cursor per source, SSE stream), the tree, event
 detail, change feed, diagnostics and the manual arbitrage. It never collects and never calls a bookmaker.
 **An adapter is compatible when the inspector needs no bookmaker-specific change to show it correctly.**
@@ -24,8 +24,8 @@ Compatibility is therefore proven on the contract, not by editing the dashboard.
   export outage (`src_unreachable`/`src_reachable`), collector restart (`src_resync`, no fake moves),
   inspector restart (same history epoch, old entries kept), control bookmaker's history untouched, and zero
   outbound connections (HTTP(S) proxy trap; localhost exempt).
-- **No inspector in this worktree** (integration branches start from `feat/bookmaker-ingestion`): pass
-  `--inspector <path to a feat/odds-inspector-history worktree>`. Do not merge branches to get one. If none is
+- **No inspector in this worktree**: pass
+  `--inspector <path to a compatible worktree>`. Do not merge branches to get one. If none is
   available, the script prints `Inspector E2E: NOT PERFORMED`; VERIFICATION.md must say so with the reason and
   the command that completes it. An explicit `--inspector` without per-bookmaker lanes and history (the first
   dashboard version) is a FAIL, never NOT PERFORMED.
@@ -56,22 +56,8 @@ For each item write *verified (by what)*, *not supported (why)* or *not verified
 | 14 | High-volume updates, interruptions, reconnects: no lost or invented changes | E2E burst/outage + `testing.md` row 7 |
 | 15 | This table and the script output are in VERIFICATION.md | `check_integration.py` |
 
-## Migrating an adapter integrated before the gate
-
-`tipsport` was integrated before this gate (`INSPECTOR_DOCS_MIGRATION` in `check_integration.py`). `bet365`, `fortuna`
-and `tipos` are migrated (18. 11. 2026: commits `26155e3` on `feat/bet365-ingestion`, `f64d4b9` on
-`feat/tipos-ingestion`, `74538e5` on `wip/fortuna-native-snapshot-20261118`); a branch without that commit fails the
-gate until it carries the section. For keys still in the set, and only while their VERIFICATION.md has no
-„Kompatibilita s inšpektorom kurzov“ section, the gate ends with `MIGRATION PENDING` and exit 2 instead of `FAIL`:
-every check — including `check_inspector.py` itself — passed; only the record of it is missing. Exit 2 is not a pass.
-A failing `check_inspector.py`, or any other problem, is exit 1 for them as for everyone.
-
-1. On the adapter's own branch/worktree run
-   `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py <key> --inspector <feat/odds-inspector-history worktree>`.
-2. Copy the section from `templates/VERIFICATION.md` to the same place in the adapter's VERIFICATION.md (after
-   „Pokrytie“) and answer the checklist above with that run's output; add the command to „Spustené overenia“.
-3. Re-run `check_integration.py <key> --inspector …` → exit 0. Then delete the key from
-   `INSPECTOR_DOCS_MIGRATION` (the gate reminds you). New adapters are never added to that set.
+Every package needs the Inspector section from `templates/VERIFICATION.md`.
+Missing documentation or a failed check always fails the gate.
 
 ## Rules
 
