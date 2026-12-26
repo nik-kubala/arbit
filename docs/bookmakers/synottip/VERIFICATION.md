@@ -1,0 +1,57 @@
+# SYNOTtip – správa o overení integrácie
+
+26. 12. 2026 · [`synottip`](../../../surebet/bookmakers/synottip/) · `surebet-odds/1` · `906539cd`
+
+## Rozsah a vstupy
+
+Vstupmi boli detaily PREMATCH z `tests.recorded()`. Kontrola zahŕňa dekódovanie stromu udalostí a vlastné
+mapovanie SYNOTtipu vrátane rolí výberov.
+
+## Spôsob objavovania
+
+Katalóg, stránkovanie a filtrované aktualizácie sú opísané podľa `tipos.mjs` a `cdp_source.py`. Pri meraní sa
+nevyžiadala žiadna stránka zo servera kancelárie.
+
+## Spustené overenia
+
+Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára.
+
+- `python -m surebet.ingestion evidence synottip`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
+- Východiskový beh `check_integration.py synottip --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
+- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 5 riadkov dôkazov pre SYNOTtip.
+
+## Pokrytie
+
+| Oblasť | Verdikt | Dôkaz, rozsah a medzery |
+|---|---|---|
+| Natívna prevádzková pripravenosť | NEPOUŽITÉ | Balík využíva vzdialený export Gateway. |
+| Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Katalóg ani stránkovanie v Chrome nebežali. |
+| Offline implementačná správnosť | OVERENÉ | Dekódovanie detailov, kontrakt a lokálny Inspector. |
+| Reálny PREMATCH zber | NEOVERENÉ | Úplný prechod kategóriami ani oneskorenie detailov sa nemerali. |
+| Reálny LIVE zber | NEPOUŽITÉ | Balík deklaruje `INFO.live=False`; in-play nie je súčasťou zberu. |
+| Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Chýba nezávislé porovnanie s ponukou v rovnakom čase. |
+| Zostávajúce neoverené správanie | — | Porovnať množinu ID a časy trhov po plnej a filtrovanej dávke. |
+
+## Kompatibilita s inšpektorom kurzov
+
+Východiskový výsledok `check_inspector.py synottip`: **OK (kontrakt + Inspector E2E)**. Overený bol PREMATCH;
+in-play zdroj balík nedeklaruje.
+
+- Kontrakt: prenos ID, názvov, `extra`, trhov aj výberov cez `/odds/v1`; neklasifikované trhy ostali mimo exportu do arbitráže. Duplicita a staršia dávka sa ignorovali, po strate dávky bola potrebná snímka.
+- Lokálny E2E: karta `Synottip`, rodina `Synottip`, strom a detail. Simulované zmeny cien, pozastavenie, obnovenie, zmena definície, expirácia a odstránenie sa overovali oddelene.
+- Test zahŕňal aj nepoužiteľný zdroj, sériu zmien, výpadok a reštarty. História ostala oddelená a zachovala sa po reštarte; Inspector nenadviazal externé spojenie. Prevádzkové počty `Coverage` ani správanie webu tým overené nie sú.
+
+## Neoverené predpoklady
+
+Úplnosť jedného zápasu nevysvetľuje rozdiely medzi `GameIds` a `AvailableGames`. Na ich posúdenie treba
+porovnať zoznam a detail v tom istom časovom okne.
+
+## Obmedzenia a zostávajúca práca
+
+Skontrolovať `test_filtered_pages_refresh_present_only_and_full_pass_still_removes` a
+`test_valid_arbitrage_and_false_lookalikes` v `tests.py`. Kontrolu integrácie možno zopakovať z dočasného
+adresára:
+
+```sh
+python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" synottip --root "$PYTHONPATH"
+```
