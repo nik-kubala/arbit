@@ -16,6 +16,7 @@ from ..ingestion import wire
 from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED
 from ..ingestion.registry import infos
 from .authority import MAX_LAG_MS, PRIMARY_ADVANTAGE_MS, SEND_WINDOW
+from .health import READY, public_state
 from .markets import Catalogue, MAX_AGE, cell_key, project
 from .schema import number, registered, require
 
@@ -82,7 +83,7 @@ class Producer:
         self.cursor = {}
 
     def changes(self):
-        params = dict(bookmaker=self.info.bookmaker, source=self.source, **self.cursor)
+        params = dict(bookmaker=self.info.bookmaker, source=self.source, coop_health=1, **self.cursor)
         batch, _ = wire.read_changes(self.http, self.url + wire.PREFIX + "changes",
                                      params, self.headers, (.25, 2.))
         require(batch.bookmaker == self.info.bookmaker and batch.source == self.source)
@@ -203,10 +204,9 @@ class Worker:
             confirmed = self.producer.refresh(ticket, self.catalogue, ticket["deadline"] - self.clock())
         batch = self.producer.changes()
         now = self.clock()
-        if not batch.health.usable:
-            temporary = {"syncing", "stale", "disconnected", "unusable", "silent"}
-            if (batch.health.state.lower() not in temporary or
-                    any(str(reason).split(":", 1)[0].lower() not in temporary for reason in batch.health.reasons)):
+        state = public_state(batch.health)
+        if state not in READY:
+            if state == "stopped":
                 self._stop.set()
                 self.heartbeat()
             return 0

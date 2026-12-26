@@ -29,6 +29,15 @@ Každé rozhranie je označené štítkom:
 - `[ROZŠÍRENIE — VLNA 2B]` — zostávajúce doplnenia pre Vlnu 2B pred nasadením vo Vlne 3.
 ---
 
+## PREMATCH – lokálny stav pre koordináciu
+
+Pri `GET /odds/v1/changes?…&coop_health=1` export `OddsStore` zachová `usable`, zvyšné `ttl` aj nezávislú voľbu `mc=1`.
+Pod rovnakým zámkom vráti prázdne `health.reasons` a obmedzený `health.state`: `ok`, `healthy`, `connected`,
+`degraded`, `syncing`, `stale`, `silent`, `disconnected`, `gap` alebo `stopped`. Expirovaný zdroj je `silent`,
+aj keď producent naposledy hlásil `ok`. Explicitný zákaz má prednosť. Len prvé štyri stavy s `usable=true`
+dovoľujú prijímať dáta. Starý export môže parameter ignorovať: neurčité `unusable` blokuje koordináciu až do
+manuálneho vyriešenia. Bez voľby sa pôvodný kontrakt nemení. Tento lokálny export sa medzi uzlami neprenáša.
+
 ## C1. Natívny dátový a životný kontrakt (`surebet-odds/1`)
 
 ### 1. Účel
