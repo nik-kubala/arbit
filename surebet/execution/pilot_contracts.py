@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit, urlunsplit
 
-from ..bookmaker_registry import APPROVED_ADAPTERS, SESSION_BOOKS, SK_BOOKS
+from ..bookmaker_registry import APPROVED_ADAPTERS, EXECUTION_ROLES, SESSION_BOOKS, SK_BOOKS
 from .adapter import (
     CancelTicketRequest,
     DualProofCancellationEvidence,
@@ -81,7 +81,7 @@ LIVE_CAPABILITIES = MappingProxyType({
         rule.window_seconds if rule.is_verified_online_cancellable else None,
         rule.online_conditional,
         True,
-        "EITHER" if rule.is_verified_online_cancellable else "LEG2_ONLY",
+        EXECUTION_ROLES[book] if rule.is_verified_online_cancellable else "LEG2_ONLY",
     )
     for book in SK_BOOKS
     if book in APPROVED_ADAPTERS and book in STORNO_MATRIX

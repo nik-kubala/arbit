@@ -200,8 +200,8 @@ def optimize_pair_leg_order(
     """Choose the EV-optimal feasible leg order for ``(book_a, book_b)`` under hard storno rules."""
     pair = canonical_pair(book_a, book_b)
     caps = get_bookmaker_capabilities()
-    feasible_ab = caps[pair[0]].online_cancel_supported
-    feasible_ba = caps[pair[1]].online_cancel_supported
+    feasible_ab = caps[pair[0]].online_cancel_supported and caps[pair[0]].max_leg_order_role == "EITHER"
+    feasible_ba = caps[pair[1]].online_cancel_supported and caps[pair[1]].max_leg_order_role == "EITHER"
     if not feasible_ab and not feasible_ba:
         raise ValueError(
             f"Neither {pair[0]!r} nor {pair[1]!r} supports online cancel; no feasible Leg 1 exists."

@@ -3,7 +3,6 @@ from collections import Counter
 from concurrent.futures import Future
 from dataclasses import replace
 from pathlib import Path
-import os
 import threading
 import time
 from urllib.parse import quote
@@ -229,9 +228,9 @@ class MonacoBet(Adapter):
             self.claim.unlink()
 
     def _serve(self):
-        from ...ingestion.transport.proxy import ENV_PROXIES_FILE, ProxyConfigError, ProxyConfigStore
+        from ...ingestion.transport.proxy import ProxyConfigError, ProxyConfigStore, configured_proxy_file
 
-        path = os.environ.get(ENV_PROXIES_FILE)
+        path = configured_proxy_file()
         while not self.done.is_set():
             try:
                 self._restore_claim()

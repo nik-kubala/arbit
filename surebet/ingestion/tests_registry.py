@@ -1,0 +1,228 @@
+"""Registry regressions: no external connections, process config or persistent store."""
+from __future__ import annotations
+
+import importlib
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from .. import bookmaker_config, config
+from . import registry, runtime
+from .adapter import Adapter
+from .store import OddsStore
+
+
+class RegistryTests(unittest.TestCase):
+    def test_discovery_quarantines_broken_packages_and_ambiguous_metadata(self):
+        packages = {
+            "ok": 'INFO = BookmakerInfo("ok", "Example", "Group", "https://example.invalid")',
+            "broken": 'raise SystemExit("do not echo")',
+            "empty": "",
+            "wrong": 'INFO = BookmakerInfo("other", "Other", "Group", "")',
+            "malformed": 'INFO = BookmakerInfo("malformed", "Other", "Group", "", session=42)',
+            "a": 'INFO = BookmakerInfo("a", "One", "Group", "", session=SessionInfo(order=1))',
+            "b": 'INFO = BookmakerInfo("b", "Two", "Group", "", session=SessionInfo(order=1))',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "offline_books")
+            root.mkdir()
+            (root / "__init__.py").touch()
+            for name, body in packages.items():
+                folder = root / name
+                folder.mkdir()
+                (folder / "__init__.py").write_text(
+                    "from surebet.ingestion.registry import BookmakerInfo, SessionInfo\n" + body)
+            with patch.object(sys, "path", [tmp, *sys.path]), patch.object(registry, "PACKAGE", root.name):
+                try:
+                    importlib.invalidate_caches()
+                    with self.assertLogs(registry.__name__, level="ERROR") as messages:
+                        self.assertEqual(set(registry.infos()), {"ok"})
+                    self.assertNotIn("do not echo", str(messages.output))
+                    self.assertEqual(set(registry.discovery_errors()), packages.keys() - {"ok"})
+                    self.assertEqual(registry.families(), {"Example": "Group"})
+                    self.assertEqual(registry.sessions(), ())
+                finally:
+                    for name in tuple(sys.modules):
+                        if name.split(".")[0] == root.name:
+                            del sys.modules[name]
+
+    def test_disabled_and_restricted_do_not_get_legacy_permission(self):
+        config_set = bookmaker_config.load_bookmaker_config(env={})
+        self.assertFalse(config_set.permits_adapter("unregistered", remote=True))
+        self.assertFalse(config_set.permits_adapter("chance", remote=True))
+        self.assertFalse(config_set.permits_adapter("chance"))
+        self.assertFalse(config_set.permits_adapter("bet365"))
+        self.assertTrue(config_set.permits_adapter("bet365", remote=True))
+        self.assertTrue(config_set.permits_adapter("nike"))
+        # A collection veto is not a request to drop passive telemetry in legacy mode.
+        self.assertNotIn("bet365", config_set.disabled_keys())
+        self.assertEqual(config_set.get("fortuna").mode, "native")
+        self.assertEqual(config_set.get("nike").mode, "cdp")
+        self.assertEqual(getattr(registry.infos()["fortuna"], "collector_mode", None), "native")
+        self.assertEqual(registry.infos()["nike"].collector_mode, "cdp")
+
+    def test_missing_package_never_reactivates_replaced_sources(self):
+        with patch.dict(registry.infos(), {}, clear=True):
+            with self.assertLogs(registry.__name__, level="ERROR"):
+                owned = registry.replaced(["fortuna", "tipsport"])
+            self.assertTrue({"provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk",
+                             "provider:tipsport-sk-live"} <= owned)
+
+    def test_one_bad_factory_does_not_break_other_configured_adapters(self):
+        from ..bookmakers.nike import adapter as nike
+        class Invalid(Adapter):
+            info = registry.infos()["nike"]
+            collect = None
+
+            def resync(self, source):
+                pass
+
+        failures = (
+            lambda: None,
+            lambda: Adapter(),
+            Invalid,
+            lambda: registry.build("stake"),
+            lambda: sys.exit("do not echo"),
+        )
+        for build in failures:
+            with self.subTest(build=build), patch.object(nike, "build", build), \
+                    patch.dict(runtime._RUNNERS, {}, clear=True), patch.object(config, "INGEST_REMOTE", {}):
+                with self.assertLogs("surebet.ingestion", level="ERROR") as messages:
+                    providers = runtime.providers(["nike", "stake"], live=False)
+                self.assertEqual([p.runner.adapter.info.key for p in providers], ["stake"])
+                self.assertNotIn("nike", runtime._RUNNERS)
+                self.assertNotIn("do not echo", str(messages.output))
+
+    def test_start_failure_releases_owned_resources_and_does_not_retry(self):
+        class Broken(Adapter):
+            info = registry.infos()["nike"]
+            starts = stops = 0
+
+            def start(self):
+                self.starts += 1
+                raise RuntimeError("do not echo")
+
+            def stop(self):
+                self.stops += 1
+
+            def refresh(self, *args, **kwargs):
+                raise AssertionError("refresh after failed startup")
+
+            def boost(self, ids):
+                raise AssertionError("boost after failed startup")
+
+        source = Broken()
+        runner = runtime.Runner(source, OddsStore())
+        with self.assertLogs("surebet.ingestion", level="ERROR") as messages:
+            runner.pump()
+            runner.pump()
+        self.assertEqual((source.starts, source.stops, runner.errors), (1, 1, 1))
+        self.assertNotIn("do not echo", str(messages.output))
+        from .refresh import RefreshRequest, STATUS_SOURCE_UNAVAILABLE
+        request = RefreshRequest(source.info.bookmaker, "fixture")
+        with patch.dict(runtime._RUNNERS, {"nike": runner}, clear=True):
+            self.assertEqual(runner.refreshed("fixture"), (False, None))
+            self.assertEqual(runner.refresh(request).status, STATUS_SOURCE_UNAVAILABLE)
+            self.assertEqual(runtime.refresh_local(request).status, STATUS_SOURCE_UNAVAILABLE)
+            runtime.boost_local(source.info.bookmaker, ["fixture"])
+
+    def test_bad_status_does_not_prevent_other_adapters_reporting(self):
+        import json
+
+        class Broken(Adapter):
+            info = registry.infos()["nike"]
+
+            def status(self):
+                raise SystemExit("do not echo")
+
+        ok = Adapter()
+        ok.info = registry.infos()["stake"]
+        runners = {a.info.key: runtime.Runner(a, OddsStore()) for a in (Broken(), ok)}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(runtime._RUNNERS, runners, clear=True), \
+                patch.object(runtime, "_last_status", [0.0]), patch.object(runtime, "_written", set()):
+            path = Path(tmp, "status.json")
+            with self.assertLogs("surebet.ingestion", level="ERROR") as messages:
+                runtime.write_status(5, path=path, force=True)
+            books = json.loads(path.read_text())["bookmakers"]
+            self.assertEqual(books["nike"]["adapter"]["state"], "status_failed")
+            self.assertIn("stake", books)
+            self.assertNotIn("do not echo", str(messages.output))
+
+    def test_bad_batch_cannot_overwrite_another_bookmaker(self):
+        from .adapter import BatchBuilder
+        from .contract import Health
+
+        class WrongIdentity(Adapter):
+            info = registry.infos()["nike"]
+
+            def collect(self):
+                return [BatchBuilder("FortunaSK", "prematch").build([], Health(True, "connected"))]
+
+        store = OddsStore()
+        runner = runtime.Runner(WrongIdentity(), store)
+        with self.assertLogs("surebet.ingestion", level="ERROR"):
+            runner.pump()
+        self.assertFalse(store.catalogue())
+        self.assertEqual(runner.errors, 1)
+
+    def test_missing_remote_package_does_not_construct_reader(self):
+        with patch.dict(runtime._RUNNERS, {}, clear=True), patch.object(config, "INGEST_REMOTE",
+                                                                       {"nike": "https://export.invalid"}):
+            with patch.dict(registry.infos(), {"stake": registry.infos()["stake"]}, clear=True):
+                self.assertEqual([r.adapter.info.key for r in runtime.available_runners(["nike", "stake"])],
+                                 ["stake"])
+
+    def test_only_explicit_legacy_reference_export_can_be_read(self):
+        from .wire import RemoteAdapter
+        from dataclasses import replace
+
+        central = bookmaker_config.load_bookmaker_config(env={})
+        with patch.dict(runtime._RUNNERS, {}, clear=True), patch.object(config, "INGEST_REMOTE", {}):
+            self.assertEqual(runtime.available_runners(["bet365", "chance"]), [])
+            with patch.dict(config.INGEST_REMOTE, {"bet365": "https://export.invalid", "chance": "https://export.invalid"}):
+                readers = runtime.available_runners(["bet365", "chance"])
+                self.assertEqual([r.adapter.info.key for r in readers], ["bet365"])
+                self.assertIsInstance(readers[0].adapter, RemoteAdapter)
+                disabled = replace(central, authoritative_source="bookmakers.json")
+                with patch.object(runtime, "load_bookmaker_config", return_value=disabled):
+                    self.assertEqual(runtime.available_runners(["bet365", "chance"]), [])
+
+    def test_default_session_grants_no_execution_and_permanent_limits_hold(self):
+        from .. import bookmaker_registry
+        from ..execution.pilot_contracts import LIVE_CAPABILITIES
+        session = registry.SessionInfo(order=99, sk=True)
+        self.assertEqual(getattr(session, "execution_role", None), "FORBIDDEN")
+        self.assertFalse(session.allow_explicit_direct)
+        self.assertEqual(bookmaker_registry.EXECUTION_ROLES["Stake"], "FORBIDDEN")
+        self.assertEqual(bookmaker_registry.EXECUTION_ROLES["Synottip"], "LEG2_ONLY")
+        self.assertNotIn("Stake", LIVE_CAPABILITIES)
+        self.assertEqual(LIVE_CAPABILITIES["Synottip"].max_leg_order_role, "LEG2_ONLY")
+
+    def test_new_sk_session_reaches_analytics_without_live_or_storno(self):
+        subprocess.run([sys.executable, "-c", """
+from dataclasses import replace
+from surebet.ingestion.registry import BookmakerInfo, SessionInfo, infos
+books = infos()
+books["new"] = BookmakerInfo("new", "NewSK", "New", "", session=SessionInfo(order=99, sk=True))
+books["fortuna"] = replace(books["fortuna"], session=replace(books["fortuna"].session, leg2_only=True))
+from surebet.analytics.schemas import get_bookmaker_capabilities
+from surebet.execution.live_policy import valid_pair
+from surebet.execution.pilot_contracts import LIVE_CAPABILITIES
+caps = get_bookmaker_capabilities()
+assert "NewSK" in caps and "NewSK" not in LIVE_CAPABILITIES
+assert not caps["NewSK"].live_adapter_unlocked and caps["NewSK"].max_leg_order_role == "FORBIDDEN"
+assert not valid_pair(("FortunaSK", "NikeSK"), "LIVE")
+assert valid_pair(("NikeSK", "FortunaSK"), "LIVE")
+assert caps["FortunaSK"].max_leg_order_role == "LEG2_ONLY"
+"""], check=True)
+
+    def test_invalid_key_or_missing_build_fails_closed(self):
+        from ..bookmakers.nike import adapter as nike
+        with patch.object(nike, "build", None):
+            with self.assertRaisesRegex(RuntimeError, "nike"):
+                registry.build("nike")
+        with self.assertRaisesRegex(RuntimeError, "missing"):
+            registry.build("missing")

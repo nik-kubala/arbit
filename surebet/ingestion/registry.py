@@ -3,10 +3,12 @@ balík má v `__init__.py` konštantu `INFO` (BookmakerInfo) a v `adapter.py` fu
 from __future__ import annotations
 
 import importlib
+import logging
 import pkgutil
+from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from .adapter import Adapter
@@ -32,6 +34,14 @@ class SessionInfo:
     broker_url: str = ""
     warm_order: int | None = None
     warm_shell_url: str = ""
+    leg2_only: bool = False
+
+    @property
+    def execution_role(self) -> str:
+        """Maximum role; verified cancellation and the execution policy can narrow it."""
+        if not (self.sk and self.adapter_approved):
+            return "FORBIDDEN"
+        return "LEG2_ONLY" if self.leg2_only else "EITHER"
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,22 +55,90 @@ class BookmakerInfo:
     replaces: tuple[str, ...] = ()  # staršie zdroje tej istej identity, ktoré adaptér nahrádza
                                     # ("provider:fortuna", "ext:fortuna", "pulsescore:fortuna-sk")
     session: SessionInfo | None = None
+    collector_mode: Literal["native", "cdp"] = "cdp"
 
 
 PACKAGE = "surebet.bookmakers"
+log = logging.getLogger(__name__)
 
 
-@lru_cache(maxsize=1)
-def infos() -> dict[str, BookmakerInfo]:
-    pkg = importlib.import_module(PACKAGE)
-    out = {}
+class AdapterUnavailable(RuntimeError):
+    """Redacted, per-package configuration/import failure; never a request to retry."""
+
+
+def _identities(key: str, info: BookmakerInfo):
+    """Validate metadata before it can enter any global session/alias projection."""
+    if (not isinstance(info, BookmakerInfo) or info.key != key
+            or not all(isinstance(s, str) and s.strip() for s in (info.bookmaker, info.family))
+            or not isinstance(info.site, str) or info.collector_mode not in ("native", "cdp")
+            or type(info.prematch) is not bool or type(info.live) is not bool
+            or not isinstance(info.replaces, tuple) or not all(isinstance(s, str) for s in info.replaces)):
+        raise ValueError("INFO")
+    yield "bookmaker", info.bookmaker.casefold()
+    session = info.session
+    if session is None:
+        return
+    if (not isinstance(session, SessionInfo) or type(session.order) is not int
+            or any(type(v) is not bool for v in (session.sk, session.adapter_approved, session.leg2_only,
+                                                 session.allow_explicit_direct, session.headed_linux))
+            or not all(isinstance(s, str) for s in (session.label, session.short_name, session.login_url,
+                                                     session.probe_url, session.broker_url, session.warm_shell_url))
+            or not all(isinstance(seq, tuple) and all(isinstance(s, str) and s for s in seq)
+                       for seq in (session.aliases, session.chrome_aliases, session.legacy_aliases,
+                                   session.top_origin_hosts))
+            or (info.bookmaker == "Stake" and (session.sk or session.adapter_approved))
+            or (info.bookmaker == "Synottip" and session.execution_role == "EITHER")):
+        raise ValueError("session")
+    for field in ("order", "ledger_v1_order", "warm_order"):
+        order = getattr(session, field)
+        if order is not None:
+            if type(order) is not int:
+                raise ValueError(field)
+            yield field, order
+    for scope, extra in (("chrome", session.chrome_aliases), ("legacy", session.legacy_aliases)):
+        for alias in (key, info.bookmaker, *session.aliases, *extra):
+            yield scope, alias.casefold()
+
+
+@lru_cache(maxsize=2)
+def _discover(package: str):
+    pkg = importlib.import_module(package)
+    out, errors = {}, {}
+    owners = defaultdict(set)
     for mod in pkgutil.iter_modules(pkg.__path__):
         if mod.ispkg and not mod.name.startswith("_"):
-            info = importlib.import_module(f"{PACKAGE}.{mod.name}").INFO
-            if info.key != mod.name:
-                raise RuntimeError(f"{PACKAGE}.{mod.name}: INFO.key musí byť {mod.name!r}, je {info.key!r}")
+            try:
+                info = importlib.import_module(f"{package}.{mod.name}").INFO
+                identities = tuple(_identities(mod.name, info))
+            except (Exception, SystemExit) as exc:
+                errors[mod.name] = type(exc).__name__
+                continue
+            for identity in identities:
+                owners[identity].add(mod.name)
             out[mod.name] = info
-    return out
+    # Never choose a winner by import order for an ambiguous identity or route.
+    for (field, _), keys in owners.items():
+        if len(keys) > 1:
+            for key in keys:
+                errors[key] = f"duplicate_{field}"
+                out.pop(key, None)
+    for key, reason in errors.items():
+        log.error("%s: INFO unavailable (%s)", key, reason)
+    return out, errors
+
+
+def infos() -> dict[str, BookmakerInfo]:
+    return _discover(PACKAGE)[0]
+
+
+def discovery_errors() -> dict[str, str]:
+    return dict(_discover(PACKAGE)[1])
+
+
+def collector_mode(key: str) -> str:
+    """Default for C7. A budget may predate its package; this grants no enablement."""
+    info = infos().get(key)
+    return info.collector_mode if info else "cdp"
 
 
 def sessions() -> tuple[BookmakerInfo, ...]:
@@ -89,18 +167,48 @@ def families() -> dict[str, str]:
 
 def replaced(keys) -> set[str]:
     """Staršie zdroje, ktoré zapnuté adaptéry nahrádzajú (main.build_providers ich preskočí)."""
-    return {r for k in keys for r in _info(k).replaces}
+    out = set()
+    for key in keys:
+        info = infos().get(key)
+        if info is not None:
+            out.update(info.replaces)
+        else:
+            # Missing INFO must not turn a configured source back on via legacy naming conventions.
+            log.error("%s: missing INFO, suppressing legacy providers", key)
+            out.update((f"ext:{key}", f"provider:{key}", f"provider:{key}-sk-live",
+                        f"pulsescore:{key}", f"pulsescore:{key}-sk"))
+    return out
 
 
-def _info(key: str) -> BookmakerInfo:
+def factory(key: str):
     if key not in infos():
-        raise SystemExit(f"BOOKMAKERS: neznámy adaptér {key!r} (dostupné: {', '.join(sorted(infos())) or 'žiadne'})")
-    return infos()[key]
+        raise AdapterUnavailable(f"{key}: missing INFO")
+    try:
+        fn = importlib.import_module(f"{PACKAGE}.{key}.adapter").build
+        if not callable(fn):
+            raise TypeError
+        return fn
+    except (Exception, SystemExit) as exc:
+        raise AdapterUnavailable(f"{key}: adapter.build unavailable ({type(exc).__name__})") from None
 
 
 def build(key: str) -> Adapter:
-    _info(key)
-    return importlib.import_module(f"{PACKAGE}.{key}.adapter").build()
+    from .adapter import Adapter
+    fn = factory(key)
+    expected = infos()[key]
+    try:
+        adapter = fn()
+        actual = adapter.info
+        if (not isinstance(adapter, Adapter) or not isinstance(actual, BookmakerInfo)
+                or (actual.key, actual.bookmaker, actual.family) != (key, expected.bookmaker, expected.family)
+                or type(actual.live) is not bool or type(actual.prematch) is not bool
+                or (actual.live and not expected.live) or (actual.prematch and not expected.prematch)
+                or not callable(adapter.collect) or not callable(adapter.resync)
+                or type(adapter).collect is Adapter.collect or type(adapter).resync is Adapter.resync):
+            raise ValueError
+        return adapter
+    except (Exception, SystemExit) as exc:
+        raise AdapterUnavailable(f"{key}: invalid adapter ({type(exc).__name__})") from None
 
 
 def test_modules() -> list[str]:

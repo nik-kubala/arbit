@@ -6,6 +6,7 @@ from ...ingestion.registry import BookmakerInfo, SessionInfo
 
 # `replaces`: zberač tools/bet365-cdp/tipos.mjs (TIPOS_FEED, providers/tipos.py) – pri BOOKMAKERS=tipos sa vynechá
 INFO = BookmakerInfo(
+    collector_mode="native",
     key="tipos", bookmaker="Tipos", family="Tipos", site="https://tipkurz.etipos.sk",
     prematch=True, live=True, replaces=("ext:tipos",),
     session=SessionInfo(

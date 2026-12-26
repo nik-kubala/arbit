@@ -24,6 +24,7 @@ def valid_pair(pair, mode):
     from .pilot_contracts import PILOT_DRY_PAIRS
     return pair in PILOT_DRY_PAIRS if mode == 'DRY_RUN' else (
         len(pair) == 2 and len(set(pair)) == 2 and set(pair) <= LIVE_CAPABILITIES.keys()
+        and LIVE_CAPABILITIES[pair[0]].max_leg_order_role == "EITHER"
         and LIVE_CAPABILITIES[pair[0]].online_cancel_supported)
 
 

@@ -1,7 +1,7 @@
 """Canonical typed contracts and frozen DTOs for ``surebet.analytics``.
 
 Pure Python stdlib + read-only references to ``surebet.execution`` contracts.
-Strict scope: the 6 Slovak bookmakers ONLY (``Stake`` is excluded everywhere).
+Scope: registered Slovak sessions only (``Stake`` is excluded everywhere).
 Zero real balances, credentials, or PII in any DTO.
 """
 from __future__ import annotations
@@ -11,27 +11,21 @@ from dataclasses import asdict, dataclass, field
 from itertools import combinations
 from typing import Any
 
+from surebet.bookmaker_registry import SK_BOOKS
 from surebet.execution.pilot_contracts import LIVE_CAPABILITIES
 from surebet.execution.storno import get_storno_rule
 
 # ---------------------------------------------------------------------------
-# Canonical 6-Bookmaker Slovak Scope (Stake strictly excluded)
+# Canonical Slovak scope (Stake strictly excluded)
 # ---------------------------------------------------------------------------
 
-SK_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "TipsportSK",
-    "Synottip",
-    "MonacoBetSK",
-)
+SK_BOOKMAKERS = SK_BOOKS
 SK_BOOKMAKERS_SET: frozenset[str] = frozenset(SK_BOOKMAKERS)
 
 SK_PAIRS_15: tuple[tuple[str, str], ...] = tuple(
     sorted(
         (a, b) if a < b else (b, a)
-        for a, b in combinations(SK_BOOKMAKERS, 2)
+        for a, b in combinations((book for book in SK_BOOKMAKERS if book in LIVE_CAPABILITIES), 2)
     )
 )
 
@@ -123,11 +117,18 @@ class BookmakerCapability:
 
 
 def get_bookmaker_capabilities() -> dict[str, BookmakerCapability]:
-    """Build capability records for all 6 SK bookmakers from repo sources of truth."""
+    """Include new SK sessions in telemetry without implying execution privileges."""
     out: dict[str, BookmakerCapability] = {}
     for book in SK_BOOKMAKERS:
-        cap = LIVE_CAPABILITIES[book]
         rule = get_storno_rule(book)
+        cap = LIVE_CAPABILITIES.get(book)
+        if cap is None:
+            out[book] = BookmakerCapability(
+                bookmaker=book, online_cancel_supported=False, cancel_window_sec=None,
+                min_cancel_window_sec=None, effective_window_sec=None, cancel_conditional=False,
+                storno_rank=int(rule.rank), live_adapter_unlocked=False, max_leg_order_role="FORBIDDEN",
+            )
+            continue
         eff_win: int | None = None
         if cap.online_cancel_supported:
             if rule.window_seconds is not None:
