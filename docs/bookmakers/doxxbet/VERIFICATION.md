@@ -1,6 +1,6 @@
 # DOXXbet – správa o overení integrácie
 
-26. 12. 2026 · [`doxxbet`](../../../surebet/bookmakers/doxxbet/) · `surebet-odds/1` · `906539cd`
+26. 12. 2026 · [`doxxbet`](../../../surebet/bookmakers/doxxbet/) · `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -17,8 +17,12 @@ sa na DOXXbet neposielali požiadavky.
 Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára.
 
 - `python -m surebet.ingestion evidence doxxbet`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
-- Východiskový beh `check_integration.py doxxbet --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
-- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre DOXXbet.
+- `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre DOXXbet.
+- `python -m surebet.bookmakers.doxxbet.tests`: 20 testov, kód 0 na Pythone 3.11, 3.13 a 3.15.
+- Parita s `df07ced7`: pri pevných hodinách a zjednotení náhodných epoch sa zhodovali všetky polia
+  1 212 zápasov, 1 313 trhov a 5 260 výberov PREMATCH. Osem súborov tvorilo päť vstupov
+  (tri dvojice menu a prehľadu, dva detaily). Oba čítače registra vrátili rovnakých 15 dávok
+  (snímka, delta, vynútená snímka). Zápasy in-play sa do PREMATCH nedostali.
 
 ## Pokrytie
 

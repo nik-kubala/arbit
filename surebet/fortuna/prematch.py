@@ -264,6 +264,7 @@ class _FetchOutcome:
     detail_result: tuple[float, str] | None = None
     side: bool = False                              # overview odoslané ako vedľajší kanál (rola pri požiadavke)
     typed: bool = False                             # overview odoslané s marketTypeIds (typovaný filter)
+    coop_refused: bool = False
 
 
 def _market_counts(markets: Iterable[Market]) -> tuple[dict[str, int], bool, bool]:
@@ -712,6 +713,8 @@ class PrematchEngine:
                         stop = "closed"
                     elif self.http.paused():
                         stop = "paused"
+                    elif report["stopped"] == "standby":
+                        stop = "standby"
                     elif now >= deadline:
                         stop = "deadline"
                 if stop is None and self._closed:
@@ -741,7 +744,7 @@ class PrematchEngine:
                         self._finish(task, fut, report)
                     except Exception:  # noqa: BLE001
                         log.exception("Fortuna PREMATCH: dokončenie úlohy zlyhalo")
-            if report["paused"]:
+            if report["paused"] or (report["stopped"] == "standby" and self.http.paused()):
                 stop = "paused"
             report["stopped"] = stop or "idle"
             t1 = self.clock()
@@ -1926,6 +1929,8 @@ class PrematchEngine:
             result = ([_FetchOutcome(fid, False, (), task.kind, now, now, "internal_error")
                        for fid in task.fixtures], [])
         outcomes, mismatch_ids = result
+        if any(o.coop_refused for o in outcomes):
+            report["stopped"] = "standby"
         if task.types and len(task.fixtures) > 50 and (mismatch_ids or any(
                 o.error in ("http_400", "http_413", "http_414", "http_431", "too_large", "invalid_payload",
                             "invalid_json", "missing_key")
@@ -2017,6 +2022,9 @@ class PrematchEngine:
 
     def _paused_result(self, res: Result, report: dict) -> bool:
         """Pauza (403/429) alebo práve začatá pauza: nič sa nemení, cyklus sa zastaví."""
+        if getattr(res, "coop_refused", False) and not self.http.paused():
+            report["stopped"] = "standby"
+            return True
         if res.error in ("paused", "blocked") or self.http.paused():
             report["stopped"] = "paused"
             report["paused"] = True
@@ -2453,12 +2461,15 @@ class PrematchEngine:
 
     @staticmethod
     def _fail_outcome(fid: str, error: str, res: Result, endpoint: str) -> _FetchOutcome:
-        return _FetchOutcome(fid, False, (), endpoint, res.started_at, res.finished_at, error)
+        return _FetchOutcome(fid, False, (), endpoint, res.started_at, res.finished_at, error,
+                             coop_refused=getattr(res, "coop_refused", False))
 
     def _apply_outcomes(self, outcomes: list[_FetchOutcome]) -> tuple[int, int, int]:
         """Aplikuje výsledky pod zámkom; vracia (applied, failed, skipped_outdated)."""
         applied = failed = skipped = 0
         for o in outcomes:
+            if o.coop_refused:
+                continue
             with self._lock:
                 st = self._fixtures.get(o.fixture_id)
                 if st is None or o.started_at < st.request_floor:

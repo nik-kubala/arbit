@@ -1,4 +1,4 @@
-# Kooperatívny PREMATCH · protokol `coop/1`
+# Kooperatívny PREMATCH · protokol `coop/2`
 
 Pre operátorov a agentov. Predvolene vypnuté. Bez parametra alebo s `enabled: false`
 sa `python -m surebet.coop` ukončí bez otvorenia portu. Kit nespúšťa zberače,
@@ -27,27 +27,55 @@ vrátane výberu stávkoviek pre automatické stávkovanie. LIVE a automatické 
   okno 1,15 s podľa monotónnych hodín). Pri výmene držiteľa počítadlá ostanú. Zamietnuté povolenie môže znížiť
   priepustnosť. Natívny klient nesleduje presmerovania a pri úspechu aj 404 znova overí pôvodný
   prenájom. Už odoslanú požiadavku nemožno vziať späť. Zákazy a backoff platia aj pri neskorej odpovedi.
-  CDP pokrýva požiadavky
-  kontrolované `createBudgetPermit`; nezaručuje zachytenie iných procesov ani WebSocketov.
+  CDP pokrýva požiadavky kontrolované `createBudgetPermit`; nezaručuje zachytenie iných
+  procesov ani WebSocketov. Lokálne `ready` pred otvorením karty iba overí držiteľa, nič
+  neúčtuje a neoprávňuje odoslať požiadavku. Jednoznačne neodoslaný pokus sa nezapočíta
+  do chýb stránky ani učenia tempa. Pri súbehu s povoleným štartom má prednosť skutočná
+  odpoveď alebo chyba. Fortuna pri `standby` dokončí rozbehnuté úlohy a počká 0,5 s.
+
+## Kedy zber stojí
+
+- `offline` označuje oneskorenie inak povoleného uzla. Druhý uzol môže prevziať prácu
+  po skončení prenájmu. Výpadok spojenia s autoritou vždy zablokuje nové štarty na Macu.
+- `hold` blokuje oboch držiteľov pri chýbajúcom schválení guardu, vypnutí alebo neplatnom
+  vstupe. Autorita uloží `state/<book>.<node>.hold`. Ani odpojenie, ani reštart ho nezruší.
+  Až ten istý uzol s platnými vstupmi môže nahlásiť `ready`. Koordinátor nevytvára schválenia.
+- `backoff` je dočasné pozastavenie transportu. Pracovník uchová `state/<book>.backoff`
+  a hlási `hold` až do čerstvého hlásenia producenta po pauze. Platí aj pre adaptívne
+  `paused` Niké a dočasnú pauzu Fortuny po 503. Dĺžku `Retry-After` určuje transport.
+  Známe fázy Niké `recovering`, `reconnecting`, `lost` sú `stale`; nepotvrdia ceny.
+- Explicitný zákaz, STOP a neznáme zdravie producenta majú prednosť: `stop` odvolá prenájom
+  a autorita uloží `state/<book>.stop`. Bez automatickej obnovy. Pri súčasnom výpadku spojenia
+  a novom zákaze na druhom stroji nemožno garantovať doručenie zákazu. Pred obnovou over oba uzly.
 
 ## Hranica siete
 
 Jeden TCP rámec v každom smere: 4 bajty dĺžky v sieťovom poradí, 32 bajtov
 HMAC-SHA256 a presné UTF-8 bajty JSON. Najviac 128 KiB vrátane podpisu,
-16 obslúh, 0,5 s na výmenu. Vstup podpisuje `coop/1/request` + JSON
-`{op,body,at,nonce}`; odpoveď `coop/1/reply` + binárny SHA-256 vstupu bez dĺžky
-+ JSON odpovede. Časy sú unixové sekundy. Čerstvý náhodný `nonce` (32 hex),
-odchýlka do 0,5 s, najviac 8192 nonce za 2 s. Neplatný rámec zavrie spojenie.
+16 obslúh, 0,5 s na výmenu. Vstup podpisuje `coop/2/request` + JSON
+`{op,body,at,nonce}` (iba `ingest` má navyše `anchor`). Podpis odpovede pokrýva
+`coop/2/reply`, binárny SHA-256 vstupu bez dĺžky a JSON `{body,at}` v tomto poradí.
+Časy sú unixové sekundy. Čerstvý náhodný `nonce` (32 hex), odchýlka do 0,5 s,
+najviac 8192 nonce za 2 s. Neplatný rámec zavrie spojenie.
 Jediný vzdialený klient je Mac; identitu neurčuje telo. Šifrovanie zabezpečuje VPN.
 
 | Operácia | Povolené polia `body` | Odpoveď |
 |---|---|---|
-| `lease` | `book, instance, status` (`ready/offline/stop`), `lag_ms, ceiling` | `fence: null` alebo `fence, since, until, seq` a prípadne `verify` |
+| `lease` | `book, instance, status` (`ready/offline/hold/stop`), `lag_ms, ceiling`, voliteľne `handled` | `fence: null` alebo `fence, since, until, seq` a prípadne `verify` |
 | `permit`, `valid` | `book, fence` | `ok` (iba `permit` spotrebuje rozpočet) |
 | `ingest` | `book, fence, seq, ticket, rows` | `ok` |
 | `withdraw` | `book, fence, seq, fixtures` (1–64 odtlačkov zápasov) | `ok` |
-| `pull` | `book, fence` (prvýkrát `null`), `after` | `fence: null` alebo `fence, since, until, seq, changes` |
+| `pull` | `book, fence` (prvýkrát `null`), `after` | `fence: null` alebo `fence, owner, since, until, seq, changes` |
 | `verify` | `book, fence, ticket` | `ok` znamená zaradenie do frontu |
+
+Mac posiela v `anchor` čas prijatia prvého plateného povolenia daného prenájmu.
+Autorita ho vzťahuje na čas udelenia; oneskorenie odpovede sa pripočíta k veku dôkazu.
+Pri `pull` z vlastného zberu Mac dostane pôvodné časy. Pri zbere zálohy prepočíta
+časy dôkazov podľa podpísaného času odpovede a začiatku volania. Expirácia sa zaokrúhli
+skôr, začiatok prenájmu neskôr. Čas zápasu sa nikdy neposúva. Vyžaduje sa stabilný
+rozdiel hodín. Ak sa čas autority od štartu rozíde s monotónnym časom o viac než 0,25 s,
+autorita odvolá prenájmy pri kontrole a raz za epizódu ohlási `coop: clock_drift`.
+Over synchronizáciu na oboch uzloch; koordinátor hodiny neopravuje.
 
 `seq` rastie po jednom pre oba druhy zmien v rámci prenájmu. Pri vyradení zápasu,
 zmene identity alebo strate otvoreného trhu sa stiahne predchádzajúci zápas bez
@@ -58,13 +86,20 @@ Názvy, URL, `extra`, surové odpovede, súkromné údaje a voľný text sa medz
 Neznámy trh zostane v samostatnom OddsStore bez klasifikácie. Použiteľný význam vyžaduje
 zhodu s lokálnou šablónou. Otvorený trh vyžaduje vlastné potvrdenie a dôkaz pre každý
 výber po povolení, vek pod 15 s a pod vlastným TTL. Čiastočný návrat nemusí stačiť.
-Tipsport používa čas začiatku požiadavky; starý záznam bez tejto kotvy nepotvrdí výber.
+Tipsport a Stake používajú najskorší možný platený štart počas volania CDP. Stake vyžaduje
+na každom aktívnom výbere s cenou vlastné natívne ID a zhodný čas (`coop_observed_at`).
+Prijímač akceptuje tieto časy len so zapojeným kooperatívnym socketom. Pri úplnom prechode
+Tiposu môže trh zdediť čas zápasu len pri zhodnom pozorovaní a rovnakom potvrdení každého
+výberu. Ak je uvedený počet trhov, musí sa zhodovať s počtom jedinečných trhov. Nezmenené ceny sa obnovia
+z presných `selection_confirmed` cez lokálny `OddsStore`. Samotná hlavička nestačí.
 
 Mac s lokálnym exportom číta každých 250 ms posledný súvislý úsek prijatých zmien
 (do 128 zmien a 120 KiB na stávkovku). `changes` obsahuje `{seq,ticket,rows}` alebo `{seq,fixtures}`.
 `since` je čas prvého povolenia a `until` platnosť zdroja pri poslednej dávke cien. Samotné
 čítanie, stiahnutie ani heartbeat platnosť nepredĺžia. Po medzere alebo zmene prenájmu Mac zahodí
-starý stav; chýbajúce trhy čakajú na nový dôkaz. Pri chybe spojenia sa lokálna kópia zneplatní.
+starý stav; chýbajúce trhy čakajú na nový dôkaz. Kurzor sa posunie po zápise celej dávky.
+Chyba spojenia alebo zápisu vynuluje kurzor aj lokálnu kópiu. Novšie lokálne pozorovanie
+vyradí prekonaný trh, ostatné trhy v dávke sa spracujú.
 Každý uzol používa vlastný katalóg a `OddsStore`. Zápas objavený iba na zálohe potrebuje na Macu
 lokálnu šablónu po jeho návrate.
 
@@ -73,7 +108,9 @@ jeden trh a konkrétne výbery. Požiadavka Macu a pokyn držiteľovi používaj
 `{id,fixture,market,selections,deadline}`: náhodné ID, odtlačky a termín. Najviac 32 čakajúcich overení.
 Držiteľ zavolá svoj lokálny refresh s `force_fresh`, načíta zmeny a vráti označený
 trh. Úspech vyžaduje nové povolenie, zhodu ceny, roly a času výberu s lokálnym potvrdením C4,
-zápis do miestneho úložiska a platný prenájom. Publikácia a vyhodnotenie pravidiel zostávajú v existujúcom toku.
+zápis do miestneho úložiska a platný prenájom. Každý lístok vráti vlastný čas potvrdenia;
+novšia cena odlišná od dôkazu ho zneplatní. `handled` označí vykonaný pokus a uvoľní
+poradie ďalšiemu lístku. Samo nepotvrdzuje výbery a nečerpá rozpočet.
 
 ## Príprava a návrat
 
@@ -91,16 +128,17 @@ zápis do miestneho úložiska a platný prenájom. Publikácia a vyhodnotenie p
    aj na Macu; `null` na Macu znamená iba zber bez miestneho kooperatívneho exportu.
 3. Použi skutočné `bookmakers_file`, `sites_file`, `denials_file` a `approval_file`
    miestneho guardu (na serveri `/run/surebet-server/live-approved`). Chýbajúci vstup
-   blokuje zber. Pre každý povolený kľúč registra nastav `sources` s portom lokálneho
+   blokuje zber. `denials_file` musí už existovať ako objekt JSON. Jeho obsah vrátane
+   prípadného prázdneho stavu musí overiť operátor; existujúce zákazy zachovaj.
+   Pre každý povolený kľúč registra nastav `sources` s portom lokálneho
    producenta, prúdom `prematch` alebo `prematch-cdp` (Tipsport) a cestou k markeru
    STOP. Oba uzly potrebujú verziu exportu s [voľbou `coop_health=1`](SHARED_CONTRACTS.md);
    neurčité `unusable` staršieho producenta blokuje zber. Over miestne povolenie revalidácie.
-   MonacoBet a Chance sú vylúčené. Hlásený STOP sa uloží do `state/<book>.stop`
-   a nevykoná sa automatická obnova. Pri súčasnom výpadku spojenia a novom zákaze
-   na vzdialenom stroji nemožno garantovať doručenie zákazu; pred obnovou skontroluj oba uzly.
-4. Kit vyžaduje úplný checkout vrátane `surebet/coop`. Po samostatnom schválení
-   aktivácie musí každý zúčastnený producent dostať `SUREBET_COOP_SOCKET` s absolútnou
+   MonacoBet a Chance sú vylúčené.
+4. Oba uzly vyžadujú úplný checkout s `coop/2`. `coop/1` nie je kompatibilný.
+   Po schválení aktivácie musí každý zúčastnený producent dostať `SUREBET_COOP_SOCKET` s absolútnou
    cestou `state/permit.sock`; natívny aj totožné `SUREBET_NATIVE_STOP_FILE`.
+   V `PoliteHTTP` sa zapája výhradne `lane="prematch"`; iné prúdy nepovažuj za pokryté.
    Vylúč paralelné nezapojené zberače. Prispôsob cesty v `tools/coop-macos/sk.arbit.prematch-coop.plist`;
    šablóna LaunchAgentu je zakázaná a bez automatického reštartu. Pred aktiváciou
    skontroluj `plutil -lint` a schválené nastavenia na oboch uzloch.
@@ -112,7 +150,8 @@ zápis do miestneho úložiska a platný prenájom. Publikácia a vyhodnotenie p
    aj presnú revalidáciu. Zber sa nesmie rozbehnúť bez platného guardu.
 6. Návrat: zastav oba zapojené zberače, potom koordináciu. Po vypršaní prenájmu obnov
    pôvodný export a odstráň voľbu socketu iba u jediného pôvodného producenta.
-   Zachovaj zákazy, guard, naučené tempo aj históriu.
+   Zachovaj zákazy, pozastavenia, guard, naučené tempo aj históriu. Verziu protokolu
+   meň na oboch uzloch pri zastavenej koordinácii.
 
-Offline z dočasného adresára s `PYTHONPATH` na koreň: `python -m unittest surebet.coop.tests surebet.coop.tests_pair`,
+Offline z dočasného adresára s `PYTHONPATH` na koreň: `python -m unittest surebet.coop.tests surebet.coop.tests_pair surebet.coop.tests_remediation`,
 `python -m surebet.coop.simulation`. Pre Node: `node --test <repo>/tools/bet365-cdp/test-coop-permit.mjs`.

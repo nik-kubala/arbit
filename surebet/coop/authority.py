@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import secrets
 import threading
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .markets import MAX_AGE
+from .markets import MAX_AGE, Catalogue, bounds, conflicts, translate
 from .schema import number, registered, require, validate
 from .view import Check, LocalView
 
@@ -20,6 +21,11 @@ LEASE = 3.0
 SEND_WINDOW = .15  # maximum from starting a permit call to transport admission
 MAX_LAG_MS = 8000
 PRIMARY_ADVANTAGE_MS = 2000
+
+
+def policy(gate, book):
+    decision = getattr(gate, "decision", None)
+    return decision(book) if callable(decision) else ("ready", gate(book))
 
 
 @dataclass
@@ -31,6 +37,7 @@ class Lane:
     until: float = 0.
     next_send: float = 0.
     first_send: float = math.inf
+    peer_anchor: float | None = None
     paid: int = 0
     grants: deque = field(default_factory=deque)
     health: dict = field(default_factory=dict)
@@ -57,7 +64,8 @@ class Lane:
     def pull(self, body):
         after = body["after"] if body["fence"] == self.fence else 0
         require(after <= self.seq)
-        return {"fence": self.fence, "since": self.first_send, "until": self.data_until,
+        return {"fence": self.fence, "since": self.peer_anchor or self.first_send, "until": self.data_until,
+                "owner": self.node,
                 "seq": self.seq, "changes": [json.loads(raw) for seq, raw in self.history if seq > after]}
 
     def discover(self, rows, catalogue, now):
@@ -119,13 +127,35 @@ class Authority(LocalView):
         self._mono = monotonic
         self._boot, self._origin = monotonic(), clock()
         self._halted = set()
+        self._holds = set()
+        self._clock_fault = False
+
+    def _held(self, book):
+        for node in (PRIMARY, BACKSTOP):
+            if (book, node) in self._holds:
+                return True
+            try:
+                (self.state / f"{book}.{node}.hold").lstat()
+                self._holds.add((book, node))
+                return True
+            except FileNotFoundError:
+                pass
+        return False
 
     def _active(self, book, now):
-        cap = self.ceiling(book)
+        status, cap = policy(self.ceiling, book)
+        if status == "stop":
+            self._stop_book(book)
+        if status != "ready":
+            cap = None
         elapsed = self._mono() - self._boot
+        drift = abs(now - self._origin - elapsed) > .25
+        if drift and not self._clock_fault:
+            logging.getLogger(__name__).warning("coop: clock_drift")
+        self._clock_fault = drift
         # Cold drain covers the smallest supported ceiling (.05/s), lease and replay TTL.
-        if (elapsed < 21 or abs(now - self._origin - elapsed) > .25
-                or book in self._halted or (self.state / (book + ".stop")).exists()
+        if (elapsed < 21 or drift
+                or book in self._halted or (self.state / (book + ".stop")).exists() or self._held(book)
                 or not number(cap) or not .05 <= cap <= 100):
             self._revoke(book)
             return None
@@ -138,15 +168,32 @@ class Authority(LocalView):
             lane.fence = ""
             self.feed.clear(book)
 
+    def _stop_book(self, book):
+        self._halted.add(book)
+        self._revoke(book)
+        path = self.state / (book + ".stop")
+        if not path.exists():
+            path.touch(exist_ok=False)
+
     def _lease(self, lane, node, body, now, cap):
         book = body["book"]
         status, lag, instance = body["status"], body["lag_ms"], body["instance"]
         if status == "stop":
-            self._halted.add(book)
-            self._revoke(book)
-            if not (self.state / (book + ".stop")).exists():
-                (self.state / (book + ".stop")).touch(exist_ok=False)
+            self._stop_book(book)
             cap = None
+        elif status == "hold":
+            # A reported veto survives a disconnect and an authority restart.
+            # Only the reporting node can attest its own inputs again.
+            self._holds.add((book, node))
+            self._revoke(book)
+            path = self.state / f"{book}.{node}.hold"
+            if not path.exists():
+                path.touch(exist_ok=False)
+            cap = None
+        elif status == "ready" and (book, node) in self._holds:
+            (self.state / f"{book}.{node}.hold").unlink(missing_ok=True)
+            self._holds.remove((book, node))
+            cap = self._active(book, now)
         if not cap:
             return {"fence": None}
         if lane.until > now and node == lane.node and instance != lane.instance:
@@ -166,20 +213,26 @@ class Authority(LocalView):
             self.feed.clear(book)
             lane.node, lane.instance, lane.fence = node, instance, secrets.token_hex(16)
             lane.first_send, lane.since, lane.seq = math.inf, now, 0
+            lane.peer_anchor = None
             lane.history.clear()
             lane.history_size = lane.data_until = 0
         if node == preferred:
             lane.until = now + LEASE
         result = {"fence": lane.fence, "since": lane.since, "until": lane.until, "seq": lane.seq}
         if self.pending.is_set():
+            # Only the current owner gets this far. An attempted native check
+            # remains eligible to deliver proof, but must not block other jobs.
+            previous = self._tickets.get(body.get("handled"))
+            if previous and previous.fence == lane.fence:
+                previous.attempted = True
             for check in self._tickets.values():
-                if (check.fence == lane.fence and check.ticket["deadline"] > now
+                if (check.fence == lane.fence and not check.attempted and check.ticket["deadline"] > now
                         and not (check.done and check.done.is_set())):
                     result["verify"] = check.ticket
                     break
         return result
 
-    def call(self, node: str, op: str, body: dict) -> dict:
+    def call(self, node: str, op: str, body: dict, *, peer_anchor=None) -> dict:
         require(node in (PRIMARY, BACKSTOP))
         validate(op, body)
         book = body["book"]
@@ -225,6 +278,13 @@ class Authority(LocalView):
                 lane.record(body)
                 return {"ok": True}
             ticket_id, rows = body["ticket"], body["rows"]
+            if peer_anchor is not None:
+                # The first paid reply can only arrive AFTER the grant. Anchoring
+                # its local receipt to that grant rounds down by the return delay.
+                require(node == PRIMARY and number(peer_anchor) and abs(peer_anchor - lane.first_send) <= .5)
+                require(lane.peer_anchor in (None, peer_anchor))
+                require(all(bounds(r)[0] >= peer_anchor for r in rows))
+                rows = [translate(r, peer_anchor, lane.first_send) for r in rows]
             if ticket_id:
                 job = self._tickets.get(ticket_id)
                 if not job or job.fence != lane.fence or len(rows) != 1 or not self.can_refresh(book):
@@ -238,7 +298,9 @@ class Authority(LocalView):
                     return {"ok": False}
             ok = self.feed.ingest(book, lane, rows, now)
             if ok:
+                lane.peer_anchor = peer_anchor
                 lane.seq += 1
+                # Journal the producer's exact stamps for its own local mirror.
                 lane.record(body)
             if ok and node == PRIMARY:
                 lane.discover(rows, self.feed.templates[book], now)
@@ -246,7 +308,7 @@ class Authority(LocalView):
                 if job.done is None:
                     self._remove(ticket_id)
                 else:
-                    job.done.set()
+                    job.finish(row)
             return {"ok": ok}
 
 
@@ -282,46 +344,65 @@ class Mirror(LocalView):
             try:
                 body = {"book": book, "fence": lane.fence or None, "after": lane.seq}
                 reply = self.call("pull", body) if self.ceiling(book) else {"fence": None}
-                with self._lock:
-                    self._apply(book, lane, reply)
             except Exception:
                 with self._lock:
-                    lane.until = 0.
-                    self.feed.clear(book)
+                    self._reset(book, lane)
                 raise
+            # Keep the exported store and pull cursor atomic for local readers.
+            with self._lock, self.store.read_lock():
+                try:
+                    self._apply(book, lane, reply)
+                except Exception:
+                    self._reset(book, lane)
+                    raise
+
+    def _reset(self, book, lane):
+        lane.fence, lane.seq, lane.until, lane.first_send = "", 0, 0., math.inf
+        self.feed.clear(book)
 
     def _apply(self, book, lane, reply):
         now = self.clock()
         if not reply["fence"] or not self.ceiling(book):
-            lane.until = 0.
-            self.feed.clear(book)
+            self._reset(book, lane)
             return
         require(reply["since"] <= now < reply["until"] <= now + LEASE + .5)
         changes = reply["changes"]
         after = reply["seq"] - len(changes)
-        if lane.fence != reply["fence"]:
-            self.feed.clear(book)
-            lane.fence, lane.seq = reply["fence"], 0
-        require(after >= lane.seq)
-        if after != lane.seq:
+        same = lane.fence == reply["fence"]
+        require(not same or after >= lane.seq)
+        if not same or after != lane.seq:
             self.feed.clear(book)  # gap: never merge a truncated suffix with old odds
-        lane.first_send, lane.until = reply["since"], reply["until"]
-        lane.seq = reply["seq"]
-        latest, retired = {}, set()
+        staged = Lane(fence=reply["fence"], first_send=reply["since"], until=reply["until"])
+        latest, retired, proofs = {}, set(), {}
         for change in changes:
             if "fixtures" in change:
                 retired.update(change["fixtures"])
                 latest = {k: v for k, v in latest.items() if k[0] not in change["fixtures"]}
+                proofs = {k: v for k, v in proofs.items() if v["fixture"] not in change["fixtures"]}
             else:
                 for row in change["rows"]:
-                    latest[row["fixture"], row["market"]] = row, change["ticket"]
-        self.feed.withdraw(book, retired, now)
-        rows = [row for row, _ in latest.values() if row["start"] > now
-                and now - min([row["at"], *(s["at"] for s in row["cells"])]) < min(MAX_AGE, row["ttl"])]
+                    latest[row["fixture"], row["market"]] = row
+                    if ticket := change["ticket"]:
+                        require(len(change["rows"]) == 1 and ticket not in proofs)
+                        proofs[ticket] = row
+        rows, superseded = [], {}
+        catalogue = self.feed.templates.setdefault(book, Catalogue())
+        for key, row in latest.items():
+            oldest, newest = bounds(row)
+            require(staged.first_send <= oldest and newest <= now)
+            if (row["start"] <= now or now - oldest >= min(MAX_AGE, row["ttl"])
+                    or conflicts(catalogue.lookup(*key)[1], row)):
+                superseded.setdefault(key[0], set()).add(key[1])
+            else:
+                rows.append(row)
+        self.feed.withdraw(book, retired, now, superseded)
         if rows:
-            require(self.feed.ingest(book, lane, rows, now))
-            for row in rows:
-                key = row["fixture"], row["market"]
-                job = self._tickets.get(latest[key][1])
-                if job and job.fence == lane.fence and key == (job.ticket["fixture"], job.ticket["market"]):
-                    job.done.set()
+            require(self.feed.ingest(book, staged, rows, now))
+        lane.fence, lane.seq = staged.fence, reply["seq"]
+        lane.first_send, lane.until = staged.first_send, staged.until
+        for ticket, row in proofs.items():
+            job = self._tickets.get(ticket)
+            key = row["fixture"], row["market"]
+            if (job and job.fence == lane.fence and key == (job.ticket["fixture"], job.ticket["market"])
+                    and key[1] not in superseded.get(key[0], ())):
+                job.finish(row)

@@ -26,20 +26,28 @@ class BrowseCapacity(Exception):
 
 # Najprv vyber reprezentanta CELEJ skupiny, až potom aplikuj používateľské filtre.
 # Staršia epizóda s vysokým ROI nesmie nahradiť novšiu, ktorá prahu nevyhovela.
-_GROUPS = """
+_GROUPS_SQL = """
 WITH grouped AS (
     SELECT id, MIN(id) OVER gr AS discovery, COUNT(*) OVER gr AS episodes_total,
            MIN(since) OVER gr AS first_seen, MAX(best) OVER gr AS best_profit,
            FIRST_VALUE(first_profit) OVER (PARTITION BY group_key ORDER BY since,id) AS initial_profit,
            MAX(ended) OVER gr AS last_ended,
            ROW_NUMBER() OVER (PARTITION BY group_key ORDER BY (state='active') DESC,last DESC,id DESC) AS rep
-    FROM episodes WINDOW gr AS (PARTITION BY group_key)
+    FROM episodes{scope} WINDOW gr AS (PARTITION BY group_key)
 )
 SELECT g.discovery,g.episodes_total,g.first_seen,g.best_profit,g.initial_profit,g.last_ended,
        e.id,e.group_key,e.key,e.sport,e.live,e.state,e.profit,e.last,e.since,e.ended,e.end_kind,e.end_cause,
        e.reason,e.identity_verified,e.publication_verified,e.latest_summary,e.producer,e.lane,e.run
 FROM grouped g JOIN episodes e ON e.id=g.id WHERE g.rep=1
 """
+_GROUPS = _GROUPS_SQL.format(scope="")
+# ID otvorených epizód možno získať priamo z indexu bez čítania veľkých riadkov.
+# Do okien patria aj uzavreté epizódy tých istých skupín (prvý výskyt, zisk, maximum a počet).
+_ACTIVE_GROUPS = _GROUPS_SQL.format(scope="""
+    WHERE group_key IN (
+        SELECT group_key FROM episodes
+        WHERE id IN (SELECT id FROM episodes WHERE state='active')
+    )""")
 
 
 def _csv(q, name):
@@ -148,7 +156,8 @@ class ArchiveBrowse:
 
     def _collect(self, history, spec, at):
         state,sort,sports,excluded,low,high,search,phase,kind,bookmaker = spec
-        sql, args = _GROUPS, []
+        sql = _ACTIVE_GROUPS if state == 'active' else _GROUPS
+        args = []
         if state == 'ended':
             sql += " AND e.state!='active'"
         elif state != 'all':

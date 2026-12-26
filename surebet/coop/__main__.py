@@ -84,7 +84,7 @@ def _serve(cfg, stack, stop):
         fields(row, "port", "stream", "stop_file")
         producer = Producer(book, row["port"], row["stream"], token)
         stack.callback(producer.close)
-        workers[book] = Worker(book, gate, call, producer, authority=view, can_refresh=gate.can_refresh)
+        workers[book] = Worker(book, gate, call, producer, authority=view, can_refresh=gate.can_refresh, state=state)
     if node == BACKSTOP:
         listen(server((local, port), lambda sock: handle(sock, channel, view), peer=peer,
                       interface=cfg["interface"]))

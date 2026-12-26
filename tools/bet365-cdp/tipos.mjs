@@ -33,6 +33,7 @@
 // Odpoveď je JSON s poľom ReturnValue (base64, protobuf) – posiela sa na server tak, ako prišla; rozbalí ju server
 // (surebet/bookmakers/tipos/api.py), takže zmena čítania trhov nevyžaduje novú verziu tohto programu.
 import {siteOff, looksHtml, createVerifyPoller} from './plan.mjs';
+import {coopAttempt} from './browser-budget.mjs';
 import {overlapFactor, overlapSnapshot, refreshPriority} from './overlap.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 export const TIPOS_ORIGIN = 'https://tipkurz.etipos.sk';
@@ -515,13 +516,22 @@ export class TiposCollector {
     if (!this.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;
     const startedAt = this.d.now();
     const admitted = this.admitted, refused = this.refused;
+    const attempt = coopAttempt(this);
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
     let r;
     try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, body, this.S.host))); }
     catch (error) {
+      if (attempt?.unsent) {
+        if (ep === INIT_API) this.bootAt = 0;
+        return null;
+      }
       // Požiadavka, ktorú CDP ani neodoslal (karta/relácia zanikla), nie je chyba zdroja – tempo sa z nej neučí.
       if (error?.code !== 'CDP_NOT_SENT') settle('transient');
       this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++;
+      return null;
+    } finally { attempt?.close(); }
+    if (r.s === 0 && attempt?.unsent) {
+      if (ep === INIT_API) this.bootAt = 0;
       return null;
     }
     // Fetch.failRequest aj strata spojenia vracajú s:0. Ak medzitým prešiel čo i len jeden
