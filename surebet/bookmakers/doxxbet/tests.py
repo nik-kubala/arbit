@@ -596,7 +596,12 @@ def test_valid_arbitrage_and_false_lookalikes():
 
 
 def test_remote_adapter_roundtrip_via_wire():
-    """cdp_source dávky prejdú wire.respond a RemoteAdapter ich prečíta (cez fake HTTP)."""
+    """Čítač z registra preberie detail z Gateway aj z explicitného exportu bez prehliadača."""
+    from unittest.mock import patch
+    from ... import config
+    from ...ingestion import registry
+    from ...ingestion.tests import Loopback
+
     now = mapping.detail(native(), 0.0, 600.0).start - 60.0     # injektované hodiny, nie reálne
     src = CaptureSource(clock=lambda: now)
     src.accept(_item("/offer/GetOfferEventDetail", NATIVES["detail_body"], native(), at=now))
@@ -607,6 +612,16 @@ def test_remote_adapter_roundtrip_via_wire():
         store, "/odds/v1/changes",
         {"bookmaker": INFO.bookmaker, "source": SOURCE, "epoch": "", "after": ""})
     assert batch_status == 200 and any(f["id"] == "1" for f in batch_payload["fixtures"])
+
+    with patch.object(config, "INGEST_REMOTE", {}), patch.object(config, "CDP_GATEWAY_URL", "https://gateway.invalid"):
+        gateway = registry.build(INFO.key)
+    remote = registry.build_remote(INFO.key, "https://export.invalid", "")
+    assert (gateway.url, remote.url) == ("https://gateway.invalid", "https://export.invalid")
+    for reader in (gateway, remote):
+        assert isinstance(reader, wire.BaseChromeAdapter)
+        reader._http, reader._clock = Loopback(store), lambda: now
+        snapshot, = reader.collect()
+        assert snapshot.health.usable and [f.id for f in snapshot.fixtures] == ["1"]
 
 
 def run() -> None:

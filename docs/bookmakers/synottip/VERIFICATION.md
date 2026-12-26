@@ -1,6 +1,6 @@
 # SYNOTtip – správa o overení integrácie
 
-26. 12. 2026 · [`synottip`](../../../surebet/bookmakers/synottip/) · `surebet-odds/1` · `906539cd`
+26. 12. 2026 · [`synottip`](../../../surebet/bookmakers/synottip/) · `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -17,8 +17,13 @@ nevyžiadala žiadna stránka zo servera kancelárie.
 Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára.
 
 - `python -m surebet.ingestion evidence synottip`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
-- Východiskový beh `check_integration.py synottip --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
-- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 5 riadkov dôkazov pre SYNOTtip.
+- `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 5 riadkov dôkazov pre SYNOTtip.
+- `python -m surebet.bookmakers.synottip.tests`: 43 testov, kód 0 na Pythone 3.11, 3.13 a 3.15.
+- Parita s `df07ced7`: pri pevných hodinách a zjednotení náhodných epoch sa zhodovali všetky polia
+  5 zápasov, 417 trhov a 1 310 výberov. Obe cesty cez register vrátili rovnakých 15 dávok
+  (snímka, delta, vynútená snímka pre každý detail).
+- `test_started_suspended_and_removed_events_are_unusable` overuje cez `OddsStore` a export do výpočtu
+  okamih štartu, `IsLive`, `Detail.State=3` s kladnými cenami a rozdiel medzi čiastkovým a úplným prechodom.
 
 ## Pokrytie
 
