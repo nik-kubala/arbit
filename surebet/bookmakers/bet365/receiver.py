@@ -10,7 +10,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
-from ...ingestion import locks
+from ...ingestion import locks, wire
 from . import INFO
 from .hub_source import HubExport, HubSource
 
@@ -44,16 +44,22 @@ def make_server(source: HubSource, host: str = "127.0.0.1", port: int = DEFAULT_
             match = _EXTENSION.fullmatch(self.headers.get("Origin", ""))
             return bool(match and (not extension_ids or match[1] in extension_ids))
 
+        def _extra_headers(self):
+            """Hlavičky každej odpovede: nosniff a CORS len pre povolený pôvod rozšírenia."""
+            headers = {"X-Content-Type-Options": "nosniff"}
+            if self._origin_ok():
+                headers["Access-Control-Allow-Origin"] = self.headers["Origin"]
+                headers["Vary"] = "Origin"
+            return headers
+
         def _send(self, status, payload):
             body = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if self._origin_ok():
-                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
-                self.send_header("Vary", "Origin")
+            for name, value in self._extra_headers().items():
+                self.send_header(name, value)
             self.end_headers()
             self.wfile.write(body)
             if status >= 400:
@@ -77,6 +83,14 @@ def make_server(source: HubSource, host: str = "127.0.0.1", port: int = DEFAULT_
                 return self._send(200, source.status())
             if parsed.path.startswith("/odds/v1/"):
                 query = {k: v[0] for k, v in parse_qs(parsed.query, keep_blank_values=True).items() if len(v) == 1}
+                source_name = query.get("source", "")
+                # Stream len pre explicitne vyjednaný PREMATCH; live a plain klienti ostávajú na pôvodnej ceste.
+                if ((source_name == "prematch" or source_name.endswith(":prematch"))
+                        and self.headers.get("Accept") == wire.STREAM_MEDIA):
+                    status = export.respond_http(self, parsed.path, query, self._extra_headers())
+                    if status >= 400:
+                        log.warning("Bet365 receiver HTTP %s", status)
+                    return
                 status, payload = export.respond(parsed.path, query)
                 return self._send(status, payload)
             self._send(404, {"error": "neznáma cesta"})
@@ -102,6 +116,7 @@ def make_server(source: HubSource, host: str = "127.0.0.1", port: int = DEFAULT_
             self._send(200, reply)
 
     server = ThreadingHTTPServer((host, port), Handler)
+    server._vector_slots = export.vector_slots
     server.daemon_threads = True
     return server
 

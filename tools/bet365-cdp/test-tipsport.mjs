@@ -207,3 +207,21 @@ for (const [t, outcome] of [['{', 'invalid'], ['<html>challenge</html>', 'denied
   assert.equal(parseStart('2026-99-99T99:99:99'), null);
   assert.equal(parseStart('2026-02-31T12:00:00'), null);
 }
+
+// Prune je drahý prechod katalógom; zdieľaný throttle platí aj pre súbežných workerov.
+{
+  const w = world(() => 503);
+  const c = new TipsportCollector(w.d);
+  c.deniedUntil = w.at + 10000;
+  const prunes = [];
+  c.matches.prune = now => prunes.push(now);
+  await c.step();
+  w.at += 30;
+  await c.step();
+  w.at += 30;
+  await c.step();
+  assert.deepEqual(prunes, [10000, 10060]);
+  w.at += 60;
+  await c.step();
+  assert.deepEqual(prunes, [10000, 10060, 10120]);
+}

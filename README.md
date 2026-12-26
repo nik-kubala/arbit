@@ -38,6 +38,9 @@ cd "$(mktemp -d)" && PYTHONPATH=/cesta/k/surebet-scanner \
 node tools/bet365-cdp/test-tipos.mjs        # testy automatu
 ```
 
+CI na každom PR spúšťa aj `surebet.arbitrage_calc_tests`, `surebet.arbitrage_alt_tests` a testy v `tests/analytics/`.
+Pri zmene výpočtov spusti tieto moduly aj lokálne z dočasného adresára.
+
 Podporované Pythony: 3.11 a 3.14. Tajomstvá (`.env`, proxy, cookies) nikdy necommituj; vzor je `.env.example`.
 
 Scanner v bežnej prevádzke nezapína `cProfile`: na Pythone 3.13 spomaľuje aj súbežné čítanie dávok.

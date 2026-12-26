@@ -80,6 +80,29 @@ def test_c1_market_confirmation_semantics():
     assert market_confirmation_trusted(fx_hdr, m_none) is False
     assert store._confirmation_current(fx_hdr, now) is False
 
+    # 2b) Market-level hlavičkový flag blokuje strict PREMATCH dedenie aj pri protirečivom explicitnom flagu.
+    m_market_hdr = _winner_market("m5", observed_at=1009.0, extra={"header_only_confirm": True})
+    m_market_hdr_explicit = _winner_market(
+        "m6", observed_at=1009.0,
+        extra={"header_only_confirm": True, "confirmed_by_fixture": True})
+    m_market_hdr_own = _winner_market(
+        "m7", confirmed_at=1008.0, observed_at=1009.0,
+        extra={"header_only_confirm": True, "confirmed_by_fixture": True})
+    fx_market_hdr = _fx("f2b", confirmed_at=1009.0, observed_at=1009.0, complete=True,
+                        markets=(m_market_hdr, m_market_hdr_explicit, m_market_hdr_own))
+    assert market_confirmed_at(fx_market_hdr, m_market_hdr, strict=True) == (None, "unconfirmed")
+    assert market_confirmed_at(fx_market_hdr, m_market_hdr_explicit, strict=True) == (None, "unconfirmed")
+    assert market_confirmation_trusted(fx_market_hdr, m_market_hdr_explicit) is False
+    assert market_confirmed_at(fx_market_hdr, m_market_hdr_own, strict=True) == (1008.0, "market")
+    assert market_confirmation_trusted(fx_market_hdr, m_market_hdr_own) is True
+
+    # 2c) Úplná snímka s rozdielnymi nenulovými observed_at nepotvrdzuje trh časom fixture.
+    m_observed_mismatch = _winner_market("m8", observed_at=1008.0)
+    fx_observed_mismatch = _fx("f2c", confirmed_at=1009.0, observed_at=1009.0, complete=True,
+                               markets=(m_observed_mismatch,))
+    assert market_confirmed_at(fx_observed_mismatch, m_observed_mismatch, strict=True) == (None, "unconfirmed")
+    assert market_confirmation_trusted(fx_observed_mismatch, m_observed_mismatch) is False
+
     # 3) Parciálny prehľad s novším fixture.confirmed_at NESMIE obnoviť starší trh bez vlastného confirmed_at
     fx_partial = _fx("f3", confirmed_at=1009.0, observed_at=1009.0, complete=False,
                      markets=(m_none, m_explicit_true), extra={"partial_overview": True})

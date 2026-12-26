@@ -484,10 +484,12 @@ export class TiposCollector {
   // Tempo smie rásť len pri materiálnom meškaní (MATERIAL_BACKLOG).
   work() {
     const n = this.d.now(), hot = this.details ? new Set(this.ids('hot')) : new Set(), wanted = this.details ? this.ids('wanted') : [];
+    // Jeden snapshot prekrytia na jedno work(): goal() ho inak alokuje pre každý zápas `wanted`.
+    const snap = wanted.length ? overlapSnapshot(this.d.plan(), this.S.site) : null;
     let overdue = 0;
     for (const id of this.sports) if (n - (this.listAt.get(id) || 0) >= this.listSec) overdue++;
     for (const id of hot) if (this.due(id, this.hotSec)) overdue++;
-    wanted.forEach((id, i) => { if (!hot.has(id) && this.due(id, this.goal(i, id))) overdue++; });
+    wanted.forEach((id, i) => { if (!hot.has(id) && this.due(id, this.goal(i, id, snap))) overdue++; });
     return {pending: this.sports.length + new Set([...hot, ...wanted]).size, overdue};
   }
   workload() { return this.work().overdue; }

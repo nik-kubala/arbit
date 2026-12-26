@@ -224,6 +224,7 @@ export class TipsportCollector {
     this.discovery = {complete: false, finishedAt: 0, passes: 0, completePasses: 0, repeats: 0, failures: 0,
       pass: null, incompletePauseUntil: 0, capped: 0, malformed: 0, partial: 0, pageExhausted: false};
     this.last = 0;
+    this.lastPruneAt = null;                     // prune katalógu najviac raz za 60 s, zdieľané workermi
     this.reqs = 0;
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, born: d.now(), err: '', codes: {}};
     this.ops = {discovery: opStat(), view: opStat(), detail: opStat(), verify: opStat()};
@@ -898,7 +899,11 @@ export class TipsportCollector {
       return false;
     } finally {
       this.stat.rounds++;
-      this.matches.prune(this.d.now());
+      const finishedAt = this.d.now();
+      if (this.lastPruneAt === null || finishedAt < this.lastPruneAt || finishedAt - this.lastPruneAt >= 60) {
+        this.lastPruneAt = finishedAt;
+        this.matches.prune(finishedAt);
+      }
       for (const m of [this.fails, this.failAt, this.notFoundAt]) while (m.size > 5000) m.delete(m.keys().next().value);
     }
   }

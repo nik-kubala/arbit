@@ -671,7 +671,52 @@ def _edges() -> None:
         assert len(ref.confirmed) == 2 and resolution_view(mm.resolve(src, v2=True)) == resolution_view(ref)
 
 
+def _native_signature_edges() -> int:
+    """Python fallback signatúr nad skutočným SnapshotMarkets == materializovaná referencia.
+
+    Jeden slot zámerne necháva zmiešané typy updated netriedené pomocným _uniq_sorted; test má pokryť
+    signatúru, nie obmedzenia buildára. Compact aj bežné riadky majú rovnakú referenčnú cestu.
+    """
+    from decimal import Decimal
+
+    from . import incremental as inc
+    from .models import SnapshotMarkets
+
+    class FloatSubclass(float):
+        pass
+
+    class IntSubclass(int):
+        pass
+
+    prices = (2.0, 2, True, Decimal("2.0"), None, "2.0", math.nan, math.inf, -math.inf,
+              FloatSubclass(2.0), IntSubclass(2))
+    updates = (NOW, NOW - 40, 123, True, Decimal("123"), None, "123", math.nan, math.inf,
+               FloatSubclass(NOW), IntSubclass(NOW))
+    cases = 0
+    for compact in (False, True):
+        for deadline in (None, NOW + 5, NOW - 20):
+            for end in (NOW + 10, NOW - 10):
+                for age in (None, 0, 30):
+                    for price in prices:
+                        for updated in updates:
+                            if compact:
+                                data = {"m": [("home", price, 0, "m", "h"), ("away", 2.0, 0, "m", "a")]}
+                                meta = ("A", None, "f", "test", "tok")
+                            else:
+                                data = {"m": [("home", "A", price, None, 0, "f", "th", "tokh"),
+                                              ("away", "B", 2.0, None, 0, "f", "ta", "toka")]}
+                                meta = None
+                            mk = SnapshotMarkets.native(data, deadline, ("r", cases), (end,), (updated,), meta)
+                            expected = {m: inc.market_signature(m, outs, NOW, age) for m, outs in mk.items()}
+                            got = inc._native_signatures(mk, NOW, age)
+                            assert got == expected, (compact, deadline, end, age, price, updated, got, expected)
+                            cases += 1
+    return cases
+
+
 def run() -> None:
+    edge_cases = _native_signature_edges()
+    print(f"incremental: SnapshotMarkets signatúry == market_signature ({edge_cases} prípadov) OK")
     world = World(11)
     engines = {False: ArbMemo(), True: ArbMemo()}
     n = _transitions(world, engines)
