@@ -25,7 +25,8 @@ Zlučovanie (dva druhy pozorovaní): detail je autoritatívny pre **množinu** t
 dopĺňajú a nič nemaže. Zhodné trhy (rovnaké natívne ID) sa zlučujú **po výberoch** (rovnaké natívne
 ID výberu – `opp_id` bunky je v zozname aj detaile totožné): cenu a stav nesie novšie pozorovanie,
 sémantiku/role/mená štrukturálna strana (detail) – zoznam ich nenesie, nesmú sa stratiť. Výber
-chýbajúci v novšom pozorovaní ostáva nedotknutý; čas potvrdenia je na trhu (`Market.confirmed_at`),
+chýbajúci v novšom detaile toho istého trhu si ponechá natívne dáta, ale stratí rolu.
+Čas potvrdenia je na trhu (`Market.confirmed_at`),
 preto sa pri čiastočnom pokrytí výberov zachováva starší čas – neprítomný výber sa nepotvrdzuje
 (AGENTS.md §8). Hlavičku zápasu (štart, stav) nesie novšie pozorovanie; oneskorený starší detail
 (requeue) ju nesmie vrátiť dozadu. Čas potvrdenia je `started_at` (začiatok požiadavky –
@@ -104,18 +105,17 @@ def _market_time(m: Market, fx: Fixture) -> float:
 
 def _merge_selection(base: Selection, over: Selection, struct_base: bool) -> Selection:
     """Zhodný výber (rovnaké natívne ID) z dvoch pozorovaní: cenu a stav nesie novšie (`over`),
-    popis a rolu štrukturálna strana (detail) – zoznam mená ani role nenesie, nesmú sa stratiť.
+    rolu určuje rovnaký detail ako význam trhu, aj keď ju zrušil (`None`).
     `extra` sa zloží po kľúčoch s prednosťou novšieho pozorovania."""
     src, dst = (base, over) if struct_base else (over, base)
-    return replace(base, name=src.name or dst.name, price=over.price, status=over.status,
-                   role=src.role if src.role is not None else dst.role,
+    return replace(base, name=src.name or dst.name, price=over.price, status=over.status, role=src.role,
                    extra={**base.extra, **over.extra})
 
 
 def _merge_market(base: Market, over: Market, base_time: float, over_time: float,
                   struct_base: bool) -> Market:
     """Zhodný trh (rovnaké natívne ID) z dvoch pozorovaní zlúčený **po výberoch**. Výbery chýbajúce
-    v novšom pozorovaní ostanú nedotknuté (cena aj čas), nové výbery sa pridajú. Sémantika, názov,
+    v novšom pozorovaní si ponechajú cenu aj čas, nové výbery sa pridajú. Sémantika, roly, názov,
     typ a poznámka idú zo štrukturálnej strany (detail). Čas trhu (`confirmed_at` – jediná kotva
     čerstvosti výberov) sa posunie na novšie pozorovanie len pri PLNOM pokrytí výberov základne;
     pri čiastočnom ostáva starší čas (konzervatívne – neprítomný výber sa nepotvrdzuje)."""
@@ -124,7 +124,11 @@ def _merge_market(base: Market, over: Market, base_time: float, over_time: float
     sels = []
     for s in base.selections:
         o = over_sels.pop(s.id, None)
-        sels.append(_merge_selection(s, o, struct_base) if o is not None else s)
+        if o is not None:
+            sels.append(_merge_selection(s, o, struct_base))
+        else:
+            # Prehľad roly nemení. Novší detail môže tú istú rolu prideliť inému ID.
+            sels.append(s if struct_base else replace(s, role=None))
     sels.extend(over_sels.values())
     src, dst = (base, over) if struct_base else (over, base)
     selections = tuple(sels)

@@ -11,11 +11,12 @@ import copy
 import gzip
 import json
 import time
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 from ...ingestion import bridge, testkit, wire
-from ...ingestion.contract import Fixture
+from ...ingestion.contract import Fixture, bad_markets
 from ...ingestion.store import OddsStore
 from . import INFO, mapping
 from .cdp_source import CaptureSource, MAX_AGE, SOURCE
@@ -223,6 +224,106 @@ def test_started_at_validation_and_observed_at():
 
 # ------------------------------------------------------------------------------------------ zlučovanie
 
+def _replay(*observations):
+    """Jeden zdroj a store aj medzi zmenami štruktúry; kontrolujeme dávku aj skutočný export."""
+    now = AT
+    src = CaptureSource(clock=lambda: now)
+    store = OddsStore(clock=lambda: now)
+    for offset, path, body in observations:
+        now = max(now, AT + offset)
+        assert src.accept(_item(path, body, at=AT + offset)) is None
+        batch, = src.collect()
+        for fx in batch.fixtures:
+            assert not fx.complete
+            assert bad_markets(fx) == {}
+        assert store.apply(batch).status == "applied"
+        view, = store.sources()
+        assert view.usable and not view.rejects and not view.counters.get("rejected_markets")
+        fx, = view.fixtures
+        events, _ = bridge.export(store, INFO.bookmaker, False, now)
+        quotes = {}
+        for event in events:
+            for outcomes in event.markets.values():
+                for role, prices in outcomes.items():
+                    for q in prices:
+                        _, mid, sid = q.trace.split("|")
+                        quotes.setdefault(mid, []).append((role, sid, q.price, q.updated))
+        yield {m.id: m for m in fx.markets}, quotes
+
+
+def _detail_box(raw, mid):
+    return next(b for t in raw["match"]["eventTables"] for b in t["boxes"]
+                if any(c["eventId"] == mid for c in b["cells"]))
+
+
+def test_merge_detail_missing_draw_clears_dependent_roles():
+    first = _future_detail(now=AT)
+    partial = copy.deepcopy(first)
+    box = _detail_box(partial, 2312818146)
+    box["cells"] = [c for c in box["cells"] if c["oppNumber"] != "0"]
+    (before, exported), (after, quotes) = _replay((0, DETAIL_PATH, first), (10, DETAIL_PATH, partial))
+    assert len(before) == 446 and before.keys() == after.keys()
+    lost = {mid for mid, m in before.items() if m.semantics and after[mid].semantics is None}
+    assert len(lost) == 25 and "2312818146" in lost and "2312818146" in exported
+    assert lost.isdisjoint(quotes)
+    for mid in lost:
+        assert after[mid].note and all(s.role is None for s in after[mid].selections)
+        assert {s.id for s in after[mid].selections} == {s.id for s in before[mid].selections}
+    win = after["2312818146"]
+    assert win.confirmed_at == AT
+    draw = next(s for s in before[win.id].selections if s.id == "2809794484")
+    assert replace(draw, role=None) in win.selections
+
+
+def test_merge_detail_quarter_line_clears_roles_on_same_ids():
+    first = _future_detail(now=AT)
+    quarter = copy.deepcopy(first)
+    _detail_box(quarter, 2314779501)["quarterLine"] = True
+    (before, exported), (after, quotes), (late, later_quotes) = _replay(
+        (0, DETAIL_PATH, first), (10, DETAIL_PATH, quarter), (5, DETAIL_PATH, first))
+    total = after["2314779501"]
+    assert total.id in exported and total.id not in quotes and total.id not in later_quotes
+    assert total.semantics is None and total.note and total.confirmed_at == AT + 10
+    assert total.selections == tuple(replace(s, role=None) for s in before[total.id].selections)
+    assert late[total.id] == total
+
+
+def test_merge_detail_replaced_id_refresh_and_suspension():
+    first = _future_detail(now=AT)
+    changed = copy.deepcopy(first)
+    over = next(c for c in _detail_box(changed, 2314779501)["cells"] if c["id"] == 2814641876)
+    over.update(id=2814649999, odd=1.91)
+    suspended = copy.deepcopy(changed)
+    next(c for c in _detail_box(suspended, 2314779501)["cells"] if c["id"] == 2814649999)["active"] = False
+    overview, match = _overview_one()
+    match["dateClosed"] = first["match"]["dateClosed"]
+    # Zoznam vie aktualizovať cenu pôvodného ID, nemôže mu vrátiť rolu ani otvoriť trh.
+    match["oppRows"] = [{"oppsTab": [{"eventId": 2314779501, "id": 2814641876,
+                                      "odd": 2.01, "bettingEnabled": True}]}]
+    (before, exported), swapped, refreshed, stopped, listed, late, reopened = _replay(
+        (0, DETAIL_PATH, first), (10, DETAIL_PATH, changed), (15, DETAIL_PATH, changed),
+        (20, DETAIL_PATH, suspended), (25, LIST_PATH, overview), (5, DETAIL_PATH, first),
+        (30, DETAIL_PATH, changed))
+    mid = "2314779501"
+    old = next(s for s in before[mid].selections if s.id == "2814641876")
+    assert old.role == "over" and old.price == 1.63 and mid in exported
+    for markets, _ in (swapped, refreshed, stopped, listed, late, reopened):
+        total = markets[mid]
+        assert total.semantics and total.confirmed_at == AT
+        sels = {s.id: s for s in total.selections}
+        assert len(markets) == 446 and len(sels) == 3
+        assert sels[old.id].role is None and sels["2814649999"].role == "over"
+    for markets, _ in (swapped, refreshed, stopped):
+        assert replace(old, role=None) in markets[mid].selections
+    for markets, _ in (listed, late, reopened):
+        assert next(s.price for s in markets[mid].selections if s.id == old.id) == 2.01
+    for markets, quotes in (stopped, listed, late):
+        assert markets[mid].status == "suspended" and mid not in quotes
+    for markets, quotes in (swapped, refreshed, reopened):
+        assert markets[mid].status == "open"
+        assert sorted(quotes[mid]) == [("over", "2814649999", 1.91, AT), ("under", "2814641875", 2.15, AT)]
+
+
 def test_merge_suspended_draw_never_exports_two_way():
     """Výsledok s neponúkanou remízou neprejde do bridge ani po prehľade s troma bunkami."""
     for partial in (False, True):
@@ -255,18 +356,19 @@ def test_merge_suspended_draw_never_exports_two_way():
 
 
 def test_merge_structural_evidence_and_note_both_orders():
-    detail = _load("detail-8834443")
-    data, _ = _overview_one()
-    for first, second in ((LIST_PATH, DETAIL_PATH), (DETAIL_PATH, LIST_PATH)):
-        src = CaptureSource(clock=lambda: AT + 10)
-        for i, path in enumerate((first, second)):
-            assert src.accept(_item(path, data if path == LIST_PATH else detail, at=AT + i*10)) is None
-        fx, = src.collect()[0].fixtures
-        win = next(m for m in fx.markets if m.id == "2312818146")
+    detail = _future_detail(now=AT)
+    data, match = _overview_one()
+    match["dateClosed"] = detail["match"]["dateClosed"]
+    pair = ((LIST_PATH, data), (DETAIL_PATH, detail))
+    for first, second in (pair, reversed(pair)):
+        _, (markets, quotes) = _replay((0, *first), (10, *second))
+        win = markets["2312818146"]
         assert win.semantics and win.note is None
         assert win.extra["event_stat_id"] == "WINNER_3W-1/1"
         assert win.extra["table_id"] and win.extra["box_id"]
         assert win.status == "open"
+        assert sorted((role, sid) for role, sid, _, _ in quotes[win.id]) == [
+            ("away", "2809794483"), ("draw", "2809794484"), ("home", "2809794482")]
 
 
 def test_url_preserved_both_orders_and_complete_detail():

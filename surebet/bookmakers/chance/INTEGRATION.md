@@ -85,10 +85,11 @@ prijatia zdrojom – oddelený od kotvy potvrdenia. Testy `test_started_at_is_co
 (`test_detail_requeue_older_ignored`). Zlučovanie je po výberoch (rovnaké natívne ID): cenu/stav nesie
 novšie pozorovanie, sémantiku, roly, mená, `extra` a `note` vrátane `None` detail.
 Stav trhu určuje zdieľané `market_status` zo zlúčených výberov. Chýbajúca povinná rola
-(napr. pozastavená remíza) zablokuje celý výsledkový trh. Výber chýbajúci v novšom pozorovaní
-ostáva nedotknutý a pri čiastočnom pokrytí zostáva starší čas trhu. Detail s kotvou staršou než posledné
-pozorovanie zápasu sa celý ignoruje – pri čase na úrovni trhu sa poradie nedá bezpečne zlúčiť a starý
-detail by vrátil späť novšiu cenu (P1 out-of-order; `test_late_complete_detail_does_not_roll_back_newer_price`).
+(napr. pozastavená remíza) zablokuje celý výsledkový trh. Pri čiastočnom pokrytí zostáva starší čas trhu.
+Ak novší detail toho istého trhu výber neobsahuje, uchovajú sa jeho natívne údaje bez roly.
+Prehľad roly nemení. Pri strate významu trhu sa zrušia všetky jeho roly a trh sa neexportuje do arbitráže.
+Detail s kotvou staršou než posledné pozorovanie zápasu sa celý ignoruje. Pri čase na úrovni trhu
+by mohol prepísať novšiu cenu (`test_late_complete_detail_does_not_roll_back_newer_price`).
 Health: `usable=False` bez spotrebovanej odpovede (`syncing`) a po HEALTH_TTL=30 s bez dávky store sám
 označí zdroj za stale; `max_age=300 s` (kandidátsky TTL PREMATCH) exspiruje kurzy v moste.
 

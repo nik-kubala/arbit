@@ -35,7 +35,7 @@ určiť príčina troch rozdielov ani zaručiť trvalá zhoda cien.
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `python -m surebet.bookmakers.chance.tests` | 3.13 | `ChanceSK kontrakt a arbitráž: OK – 30 testov`, rc 0 |
+| `python -m surebet.bookmakers.chance.tests` | 3.13 | `ChanceSK kontrakt a arbitráž: OK – 33 testov`, rc 0 |
 | `python -m surebet.cdp_gateway.tests_chance` | 3.13 | `cdp_gateway chance: OK – 5 testov`, rc 0 |
 | `node tools/bet365-cdp/test-chance.mjs` | Node 22 | 14 skupín kontrol a 3 regresie vrátane 4200 krokov pri 1/s, rc 0 |
 | `node tools/bet365-cdp/test-tipsport-main-session.mjs` | Node 22 | pripravenosť relácie ChanceSK, vypnutie, zamietnutie, RPS, rc 0 |
@@ -56,7 +56,7 @@ stale: 0; inspector: contract + E2E).
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | Natívna cesta je nedostupná: anonymný curl 403 na oboch kanáloch platformy (25. 12. 2026, proxmox2 aj MacBook); detail chance.sk intermitentne za CF challenge. Zámerne sa nepoužíva – browser výnimka nižšie. |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Kolektor `tools/bet365-cdp/chance.mjs` je implementovaný a offline otestovaný (`node tools/bet365-cdp/test-chance.mjs`: origin-check, stránkovanie, id poistka, blok 403/429/challenge/redirect/401 so STOP s Retry-After aj >30 min + `__surebet_blocked`, 200-HTML challenge, backoff pred dispatchom pri 503/malformed/štruktúre, wrongHost/pageFail fail-closed, explicitný rozpočet bez legacy fallbackov = žiadne fetche/navigácia, observe feedback, hot/wanted interleaving, beh discovery+detail zo plánu – všetko OK) a zapojený do `main.mjs` (site `chance` cez `siteLoop` s gate povolenej centrály, BUDGET_SITES izolácia, ORIGINS, SELF, telemetria). Gateway zapojenie je v tomto PR hotové a offline overené reálnym ingest→plan→export (`cdp_gateway/tests_chance.py`); živý beh zatiaľ nebežal a zber je default OFF (veto `denied_403` v `source_budgets.json`) – viď Obmedzenia. Live diagnostické fetche dokazujú dostupnosť endpointov z karty, nie prevádzku adaptéra. |
-| Offline implementačná správnosť | OVERENÉ | 30/30 testov adaptéra vrátane pozastavenej remízy, stavu zápasu, SRL a odstránenia z exportu, URL, výplní a času potvrdenia. Rozsah: záznamy vo fixtures + syntetické mutácie. |
+| Offline implementačná správnosť | OVERENÉ | 33/33 testov adaptéra vrátane pozastavenej remízy, stavu zápasu, SRL, URL, výplní a času potvrdenia. Pri chýbajúcej remíze, `quarterLine` aj náhrade ID zostávajú trhy v OddsStore bez odmietnutí; do arbitráže prechádzajú iba aktuálne roly. Rozsah: záznamy vo fixtures + syntetické mutácie. |
 | Reálny PREMATCH zber | NEOVERENÉ | Live fetche overili identitu kanála a tvary odpovedí (1043/1043, 923/923); adaptér v živom behu nebežal (gateway aktivácia čaká). Tempo, pokrytie detailov v čase a obnova po bloku nie sú zmerané. |
 | Reálny LIVE zber | NEPOUŽITÉ | INFO.live=False – LIVE sa touto cestou zámerne nezbiera. |
 | Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Overený je len rozsah capture (1043 zápasov v 1 stránke, nextPage=false; 2 detaily). Celá ponuka v čase, stránkovanie nextPage=true a v3 pohľady nie sú overené. Čísla: COVERAGE.md. |
