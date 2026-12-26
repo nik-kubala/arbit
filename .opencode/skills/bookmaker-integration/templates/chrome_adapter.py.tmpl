@@ -1,0 +1,11 @@
+"""{{BOOKMAKER_ID}}: čitateľ exportu Gateway. Zber a preklad dávok patria do cdp_source.py."""
+from ...ingestion.wire import BaseChromeAdapter
+from . import INFO
+
+
+class {{CLASS}}Adapter(BaseChromeAdapter):
+    """PREMATCH z izolovaného zberača, cez zdieľané /odds/v1."""
+
+
+def build() -> {{CLASS}}Adapter:
+    return {{CLASS}}Adapter.from_config(INFO)
