@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, NamedTuple
 
-from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times, same_selection_metadata
+from ...ingestion.adapter import BaseHttpAdapter, Item, market_times, same_selection_metadata
 from ...ingestion.contract import OPEN, Batch, Coverage, Fixture, Health, Market, market_confirmed_at
 from ...ingestion.freshness import LEGACY_MODE, PrematchFreshnessPolicy
 from ...ingestion.refresh import RefreshResult, STATUS_NOT_FOUND
@@ -350,7 +350,7 @@ class _PrematchHTTP(PoliteHTTP):
             return dict(self._stats, pending=len(self._urgent), waiting=len(self._waiting), background=len(self._pages))
 
 
-class TiposAdapter(Adapter):
+class TiposAdapter(BaseHttpAdapter):
     """`threads=False`: zber riadi volajúci cez `cycle()`, `poll()` a `hub_step()` (testy bez vlákien a siete).
     `hub` = továreň SignalR spojenia (`signalr.connect`); None = LIVE len zo zoznamu."""
 
@@ -364,8 +364,8 @@ class TiposAdapter(Adapter):
                  workers: int = DEFAULT_WORKERS,
                  max_fast_per_full: int | None = None,
                  proxy: Any = None):
-        self.info = replace(INFO, live=live_sec > 0)
-        self.client, self.clock = client, clock
+        super().__init__(replace(INFO, live=live_sec > 0), clock=clock)
+        self.client = client
         self.page = max(1, int(page))
         self.cycle_sec, self.live_sec = float(cycle_sec), float(live_sec)
         self.fast_cycle_sec = max(0.0, float(fast_cycle_sec))
@@ -388,8 +388,6 @@ class TiposAdapter(Adapter):
         self._wake = threading.Event()           # LIVE zoznam hneď (zmena počtu zápasov, výpadok SignalR)
         self._workers: list[threading.Thread] = []
         self._started = False
-        self._builders = {"prematch": BatchBuilder(self.info.bookmaker, "prematch", clock),
-                          "live": BatchBuilder(self.info.bookmaker, "live", clock)}
         self._items: dict[str, dict[str, Item]] = {"prematch": {}}
         self._prematch_state: dict[str, _PrematchState] = {}
         self._games: set[int] = set()            # známe typy trhov (GameIds) naprieč športami
@@ -1477,16 +1475,16 @@ class TiposAdapter(Adapter):
         now = self.clock()
         with self._lock:
             pre = [it for it in self._items["prematch"].values() if now <= it.confirmed_at + self.prematch_max_age]
-            out = [self._builders["prematch"].build(pre, self._prematch_health(now), self._prematch_coverage())]
-            if self.info.live:
-                out.append(self._builders["live"].build(self._live_items(now), self._live_health(now),
-                                                        self._live_coverage(now)))
+            out = [self._prematch.build(pre, self._prematch_health(now), self._prematch_coverage())]
+            if self._live_batches is not None:
+                out.append(self._live_batches.build(self._live_items(now), self._live_health(now),
+                                                    self._live_coverage(now)))
         return out
 
     def resync(self, source: str) -> None:
-        if source in self._builders:
+        if source in {"prematch", "live"}:
             with self._lock:
-                self._builders[source].reset()
+                super().resync(source)
 
     def ready(self, live: bool = False) -> bool:
         return self._polls > 0 if live else self._passes > 0
