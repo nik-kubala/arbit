@@ -476,7 +476,7 @@ class PoliteHTTP:
             self._rate_wait(f"{self.name}-{self.lane}", self.interval)
             if self._coop is not None:
                 from ...coop.protocol import local_permit
-                if self._stop_file is None or not local_permit(self._coop, self.name):
+                if self._stop_file is None or not (fence := local_permit(self._coop, self.name, op="begin")):
                     return self._paused(endpoint, self.clock())
             started = self.clock()
             if self._access_stopped():
@@ -487,7 +487,13 @@ class PoliteHTTP:
                 self.total += 1
                 self.in_flight += 1
             try:
-                return self._send(send, endpoint, started, kind, demand, enqueued=now)
+                result = self._send(send, endpoint, started, kind, demand, enqueued=now)
+                # Preserve actual denial/backoff handling, but never let a late response
+                # create or retire a fixture after another collector took ownership.
+                if self._coop is not None and (result.ok or result.not_found) and (
+                        self._access_stopped() or not local_permit(self._coop, self.name, op="valid", fence=fence)):
+                    return self._paused(endpoint, self.clock())
+                return result
             finally:
                 with self._lock:
                     self.in_flight -= 1

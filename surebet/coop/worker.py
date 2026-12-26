@@ -13,7 +13,7 @@ import requests
 
 from ..bookmaker_config import load_bookmaker_config
 from ..ingestion import wire
-from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED
+from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED, extract_market_confirmations
 from ..ingestion.registry import infos
 from .authority import MAX_LAG_MS, PRIMARY_ADVANTAGE_MS, SEND_WINDOW
 from .health import READY, public_state
@@ -104,9 +104,11 @@ class Producer:
         req = RefreshRequest(self.info.bookmaker, fx.id, market_ids=(m.id,), selection_ids=ids,
                              deadline_ms=min(30000, int(remaining * 1000)), force_fresh=True)
         receipt = self.adapter.refresh_request(req)
-        return (receipt.status == STATUS_REFRESHED and receipt.request_id == req.request_id
+        if (receipt.status == STATUS_REFRESHED and receipt.request_id == req.request_id
                 and receipt.bookmaker == req.bookmaker and receipt.fixture_id == fx.id
-                and receipt.matched_requested_markets and receipt.matched_requested_selections)
+                and receipt.matched_requested_markets and receipt.matched_requested_selections):
+            return receipt.markets.get(m.id)
+        return None
 
     def close(self):
         self.http.close()
@@ -158,6 +160,11 @@ class Worker:
         return bool(ok is True and self._allowed() and self.lease.get("fence") == lease["fence"]
                     and self.clock() < lease["until"])
 
+    def valid(self, fence):
+        return (fence == self.lease.get("fence") and self._allowed()
+                and self.clock() < self.lease["until"]
+                and self.call("valid", {"book": self.book, "fence": fence})["ok"] is True)
+
     def _upload(self, rows, ticket=None):
         if not self._allowed() or self._epoch != self.lease.get("fence"):
             return 0
@@ -198,10 +205,10 @@ class Worker:
         if not self._withdraw():
             return 0
         ticket = lease.get("verify")
-        confirmed = False
+        receipt = None
         if ticket and ticket["id"] != self._handled and self.can_refresh(self.book):
             self._handled = ticket["id"]
-            confirmed = self.producer.refresh(ticket, self.catalogue, ticket["deadline"] - self.clock())
+            receipt = self.producer.refresh(ticket, self.catalogue, ticket["deadline"] - self.clock())
         batch = self.producer.changes()
         now = self.clock()
         state = public_state(batch.health)
@@ -215,7 +222,7 @@ class Worker:
         retired = self.catalogue.update(batch)
         if self.authority:
             self.authority.local_batch(self.book, batch)
-        elif self._epoch and retired:
+        if self._epoch and retired:
             self._retired.update(retired)
             if not self._withdraw():
                 return 0
@@ -234,9 +241,14 @@ class Worker:
                         or now - min(times) >= min(MAX_AGE, row["ttl"])
                         or min(times) <= self._sent.get(key, 0)):
                     continue
-                if confirmed and key == (ticket["fixture"], ticket["market"]):
-                    count += self._upload([row], ticket["id"])
-                    continue
+                if receipt and key == (ticket["fixture"], ticket["market"]):
+                    # A concurrent bulk update cannot stand in for the native C4 receipt.
+                    ids = tuple(s.id for s in m.selections if cell_key(s) in ticket["selections"])
+                    expected, _, offered = extract_market_confirmations(fx, market_ids=(m.id,), selection_ids=ids)
+                    if (offered and receipt.get("confirmation_trusted") is True
+                            and "selection_confirmed_at" in receipt and receipt == expected[m.id]):
+                        count += self._upload([row], ticket["id"])
+                        continue
                 rows.append(row)
                 if len(rows) == 16:
                     count += self._upload(rows)
@@ -247,12 +259,19 @@ class Worker:
 def admit(conn, workers):
     deadline = time.monotonic() + SEND_WINDOW
     data = b""
-    while len(data) < 40 and not data.endswith(b"\n"):
+    while len(data) < 72 and not data.endswith(b"\n"):
         conn.settimeout(max(0., deadline - time.monotonic()))
-        part = conn.recv(40 - len(data))
+        part = conn.recv(72 - len(data))
         require(part)
         data += part
-    match = re.fullmatch(rb"permit ([a-z][a-z0-9_]{0,31})\n", data)
-    if match and (worker := workers.get(match[1].decode("ascii"))) and worker.permit():
-        conn.settimeout(max(0., deadline - time.monotonic()))
-        conn.sendall(b"ok\n")
+    match = re.fullmatch(rb"(permit|begin|valid) ([a-z][a-z0-9_]{0,31})(?: ([a-f0-9]{32}))?\n", data)
+    if not match or not (worker := workers.get(match[2].decode("ascii"))):
+        return
+    fence = worker.lease.get("fence")
+    if match[1] == b"valid":
+        if not match[3] or not worker.valid(match[3].decode("ascii")):
+            return
+    elif match[3] or not fence or not worker.permit() or fence != worker.lease.get("fence"):
+        return
+    conn.settimeout(max(0., deadline - time.monotonic()))
+    conn.sendall(fence.encode("ascii") + b"\n" if match[1] == b"begin" else b"ok\n")

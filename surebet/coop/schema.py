@@ -44,6 +44,29 @@ def check_row(row):
         seen.add(cell["id"])
 
 
+def check_ticket(ticket):
+    fields(ticket, "id", "fixture", "market", "selections", "deadline")
+    require(all(identifier(ticket[k]) for k in ("id", "fixture", "market")))
+    ids = ticket["selections"]
+    require(type(ids) is list and 1 <= len(ids) <= 64 and all(map(identifier, ids)))
+    require(len(set(ids)) == len(ids) and number(ticket["deadline"]))
+
+
+def check_change(change):
+    if "fixtures" in change:
+        fields(change, "seq", "fixtures")
+        keys = change["fixtures"]
+        require(type(keys) is list and 1 <= len(keys) <= 64 and all(map(identifier, keys)))
+        require(len(set(keys)) == len(keys))
+    else:
+        fields(change, "seq", "ticket", "rows")
+        require(change["ticket"] is None or identifier(change["ticket"]))
+        require(type(change["rows"]) is list and 1 <= len(change["rows"]) <= 64)
+        for row in change["rows"]:
+            check_row(row)
+    require(type(change["seq"]) is int and 0 < change["seq"] < 2**53)
+
+
 def validate(op, body):
     require(type(body) is dict and registered(body.get("book")))
     if op == "lease":
@@ -51,20 +74,20 @@ def validate(op, body):
         require(body["status"] in ("ready", "offline", "stop") and identifier(body["instance"]))
         require(type(body["lag_ms"]) is int and 0 <= body["lag_ms"] <= 3_600_000)
         require(number(body["ceiling"]) and .05 <= body["ceiling"] <= 100)
-    elif op == "permit":
+    elif op in ("permit", "valid"):
         fields(body, "book", "fence")
         require(identifier(body["fence"]))
+    elif op == "pull":
+        fields(body, "book", "fence", "after")
+        require(body["fence"] is None or identifier(body["fence"]))
+        require(type(body["after"]) is int and 0 <= body["after"] < 2**53)
+    elif op == "verify":
+        fields(body, "book", "fence", "ticket")
+        require(identifier(body["fence"]))
+        check_ticket(body["ticket"])
     elif op in ("withdraw", "ingest"):
         fields(body, "book", "fence", "seq", *(("fixtures",) if op == "withdraw" else ("ticket", "rows")))
-        require(identifier(body["fence"]) and type(body["seq"]) is int and 0 < body["seq"] < 2**53)
-        if op == "withdraw":
-            keys = body["fixtures"]
-            require(type(keys) is list and 1 <= len(keys) <= 64 and all(map(identifier, keys)))
-            require(len(set(keys)) == len(keys))
-            return
-        require(body["ticket"] is None or identifier(body["ticket"]))
-        require(type(body["rows"]) is list and 1 <= len(body["rows"]) <= 64)
-        for row in body["rows"]:
-            check_row(row)
+        require(identifier(body["fence"]))
+        check_change({k: v for k, v in body.items() if k not in ("book", "fence")})
     else:
         raise ValueError("invalid")

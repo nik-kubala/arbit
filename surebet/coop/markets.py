@@ -24,8 +24,9 @@ def _key(*parts):
 
 
 def fixture_key(fx):
-    return _key(fx.id, float(fx.start), fx.sport_raw, fx.competition_id, fx.home, fx.away,
-                fx.participant_ids, sorted(fx.refs.items()))
+    return _key(fx.id, float(fx.start), fx.sport_raw, fx.sport, fx.competition_id, fx.competition,
+                fx.home, fx.away, fx.participant_ids, sorted(fx.refs.items()),
+                astuple(fx.squad) if fx.squad else None)
 
 
 def market_key(m):
@@ -129,12 +130,14 @@ class PublicFeed:
         self.templates = {}
         self._seen = {}
         self._active = {}
-        self.missing = set()
 
     def clear(self, book):
         self.store.drop_source(infos()[book].bookmaker, SOURCE)
         self._seen.pop(book, None)
         self._active.pop(book, None)
+
+    def observed(self, book, fixture, market):
+        return (fixture, market) in self._seen.get(book, {})
 
     def withdraw(self, book, keys, now):
         """Invalidate both classified and unresolved copies, preserving replay and TTL fences."""
@@ -160,7 +163,6 @@ class PublicFeed:
         seen = self._seen.setdefault(book, {})
         active = self._active.setdefault(book, OrderedDict())
         changes, stamps, digests = {}, {}, {}
-        unresolved = False
         for row in rows:
             key = row["fixture"], row["market"]
             require(key not in stamps and row["start"] > now)
@@ -183,7 +185,6 @@ class PublicFeed:
             stamps[key] = max(times)
             fx, market = _materialize(row, catalogue)
             digests[fx.id] = key[0]
-            unresolved |= local is None
             old = changes.get(fx.id) or self.store.entry_fixture(name, SOURCE, fx.id)
             markets = {}
             if old and fixture_key(old) == fixture_key(fx):
@@ -210,8 +211,5 @@ class PublicFeed:
         for fid in changes:
             active[fid] = now, digests[fid]
             active.move_to_end(fid)
-        if unresolved:
-            self.missing.add(book)
         seen.update(stamps)
-        lane.seq += 1
         return True

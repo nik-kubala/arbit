@@ -14,7 +14,7 @@ from unittest.mock import patch
 from surebet.ingestion.contract import Batch, Fixture, Health, Market, Selection, Semantics, selection_stamp
 from surebet.ingestion.store import OddsStore
 from surebet.ingestion import wire
-from surebet.ingestion.refresh import RefreshRequest, RefreshResult, STATUS_REFRESHED
+from surebet.ingestion.refresh import RefreshRequest, RefreshResult, STATUS_REFRESHED, extract_market_confirmations
 from surebet.ingestion.transport.http import PoliteHTTP
 
 MAC, BACK = "mac-mini", "proxmox2"
@@ -553,7 +553,10 @@ class Integration(Harness):
             self.t += .1
             upstream.apply(Batch("TipsportSK", "prematch-cdp", "initial", 2, "delta", self.t,
                                  Health(True, "connected"), after=1, fixtures=(fixture(self.t),)))
+            markets, _, _ = extract_market_confirmations(upstream.find_fixture(req.bookmaker, req.fixture_id),
+                                                          market_ids=req.market_ids, selection_ids=req.selection_ids)
             return RefreshResult(req.request_id, None, req.bookmaker, req.fixture_id, STATUS_REFRESHED,
+                                 markets=markets,
                                  matched_requested_markets=True, matched_requested_selections=True)
 
         http = wire.serve(upstream, port=0, token=key, refresh=revalidate)

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ..ingestion import wire
 from ..server.collection_guard import APPROVAL
-from .authority import Authority, BACKSTOP, PRIMARY
+from .authority import Authority, BACKSTOP, Mirror, PRIMARY
 from .protocol import Channel, client, handle, overlay, server
 from .schema import fields, require
 from .worker import Gate, Producer, Worker, admit
@@ -69,26 +69,27 @@ def _serve(cfg, stack, stop):
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         stack.callback(srv.shutdown)
 
-    authority = None
-    if node == BACKSTOP:
-        export = cfg["export_port"]
+    export = cfg["export_port"]
+    if node == BACKSTOP or export is not None:
         require(type(export) is int and 1024 <= export <= 65535
                 and all(row["port"] != export for row in sources.values()))
-        authority = Authority(state, gate, can_refresh=gate.can_refresh)
-        call = functools.partial(authority.call, BACKSTOP)
+    if node == BACKSTOP:
+        view = Authority(state, gate, can_refresh=gate.can_refresh)
+        call = functools.partial(view.call, BACKSTOP)
     else:
-        require(cfg["export_port"] is None)
         call = client(local, peer, port, channel, interface=cfg["interface"])
+        view = Mirror(gate, call, can_refresh=gate.can_refresh) if export is not None else None
     workers = {}
     for book, row in sources.items():
         fields(row, "port", "stream", "stop_file")
         producer = Producer(book, row["port"], row["stream"], token)
         stack.callback(producer.close)
-        workers[book] = Worker(book, gate, call, producer, authority=authority, can_refresh=gate.can_refresh)
-    if authority:
-        listen(server((local, port), lambda sock: handle(sock, channel, authority), peer=peer,
+        workers[book] = Worker(book, gate, call, producer, authority=view, can_refresh=gate.can_refresh)
+    if node == BACKSTOP:
+        listen(server((local, port), lambda sock: handle(sock, channel, view), peer=peer,
                       interface=cfg["interface"]))
-        export_server = wire.serve(authority.store, port=export, token=token, refresh=authority.refresh)
+    if view:
+        export_server = wire.serve(view.store, port=export, token=token, refresh=view.refresh)
         stack.callback(export_server.server_close)
         stack.callback(export_server.shutdown)
     path = state / "permit.sock"
@@ -98,8 +99,11 @@ def _serve(cfg, stack, stop):
     stack.callback(path.unlink, missing_ok=True)
     listen(local_server)
     for w in workers.values():
-        for fn, delay in ((w.heartbeat, .25), (w.pump, .25)):
-            thread = threading.Thread(target=_loop, args=(stop, fn, delay), daemon=True)
+        tasks = [w.heartbeat, w.pump]
+        if isinstance(view, Mirror):
+            tasks.append(functools.partial(view.sync, w.book))
+        for fn in tasks:
+            thread = threading.Thread(target=_loop, args=(stop, fn, .25), daemon=True)
             thread.start()
             stack.callback(thread.join, 1)
     stack.callback(stop.set)

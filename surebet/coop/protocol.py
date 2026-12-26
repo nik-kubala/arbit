@@ -16,7 +16,7 @@ import time
 from collections import OrderedDict
 
 from .authority import PRIMARY, SEND_WINDOW
-from .schema import fields, identifier, number, registered, require, validate
+from .schema import check_change, check_ticket, fields, identifier, number, registered, require, validate
 
 MAX_FRAME = 128 * 1024
 NETWORKS = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
@@ -50,23 +50,25 @@ def _unique(items):
 
 
 def _response(op, body):
-    if op != "lease":
+    if op not in ("lease", "pull"):
         fields(body, "ok")
         require(type(body["ok"]) is bool)
     elif body.get("fence") is None:
         fields(body, "fence")
     else:
-        extra = ["verify"] if "verify" in body else []
+        extra = ["changes"] if op == "pull" else ["verify"] if "verify" in body else []
         fields(body, "fence", "since", "until", "seq", *extra)
-        require(identifier(body["fence"]) and type(body["seq"]) is int and body["seq"] >= 0)
+        require(identifier(body["fence"]) and type(body["seq"]) is int and 0 <= body["seq"] < 2**53)
         require(number(body["since"]) and number(body["until"]) and body["since"] < body["until"])
-        if extra:
-            ticket = body["verify"]
-            fields(ticket, "id", "fixture", "market", "selections", "deadline")
-            require(all(identifier(ticket[k]) for k in ("id", "fixture", "market")))
-            ids = ticket["selections"]
-            require(type(ids) is list and 1 <= len(ids) <= 64 and all(map(identifier, ids)))
-            require(number(ticket["deadline"]))
+        if op == "pull":
+            changes = body["changes"]
+            require(type(changes) is list and len(changes) <= 128)
+            for offset, change in enumerate(reversed(changes)):
+                require(type(change) is dict)
+                check_change(change)
+                require(change["seq"] == body["seq"] - offset)
+        elif extra:
+            check_ticket(body["verify"])
 
 
 class Channel:
@@ -196,18 +198,24 @@ def server(address, handler, *, peer=None, interface=None):
     return Server(address, None)
 
 
-def local_permit(path, book):
-    if not path.startswith("/") or not registered(book):
+def local_permit(path, book, *, op="permit", fence=None):
+    """Browser: boolean admission. Native: carry the original fence through completion."""
+    if (not path.startswith("/") or not registered(book) or op not in ("permit", "begin", "valid")
+            or (not identifier(fence) if op == "valid" else fence is not None)):
         return False
     deadline = time.monotonic() + SEND_WINDOW
     try:
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(SEND_WINDOW)
             sock.connect(path)
-            sock.sendall(f"permit {book}\n".encode("ascii"))
-            if _read(sock, 3, deadline) != b"ok\n":
-                return False
+            suffix = " " + fence if fence else ""
+            sock.sendall(f"{op} {book}{suffix}\n".encode("ascii"))
+            reply = _read(sock, 33 if op == "begin" else 3, deadline)
             sock.settimeout(max(0., deadline - time.monotonic()))
-            return not sock.recv(1) and time.monotonic() < deadline
+            if sock.recv(1) or time.monotonic() >= deadline:
+                return False
+            if op == "begin":
+                return reply[:-1].decode("ascii") if re.fullmatch(rb"[0-9a-f]{32}\n", reply) else False
+            return reply == b"ok\n"
     except (ValueError, OSError):
         return False
