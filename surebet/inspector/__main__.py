@@ -653,8 +653,6 @@ def main(argv: list[str] | None = None) -> int:
     # `log` je už nastavený vyššie (setup BetTrackera).
     ops.start()
     hub.start()
-    # PR2: privátna numerická telemetria pre agent monitoring (len operačný kontext:
-    # --host-status nastavený). Best-effort, max 1×/60 s, off hot paths.
     _rm_reporter = None
     if a.host_status:
         try:
@@ -663,7 +661,8 @@ def main(argv: list[str] | None = None) -> int:
             def _rm_stores():
                 return [ln.store for ln in hub.lanes()]
 
-            _rm_reporter = _rm.Reporter(_rm_stores)
+            _rm_reporter = _rm.Reporter(
+                _rm_stores, vector_caches_fn=lambda: _rm.inspector_vector_caches(hub))
             _rm_reporter.start()
         except Exception:
             log.exception("reader-memory telemetria sa nespustila")

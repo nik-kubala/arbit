@@ -3623,25 +3623,19 @@ def main():
         globals()["_LIVE_THREAD"] = live_thread
     if config.DIAG_INTERVAL_SEC:
         threading.Thread(target=diag_loop, daemon=True, name="diag").start()  # WP4.2: diagnostiky mimo skenovacieho vlákna
-    _ingest_server = None
     if config.INGEST_SERVE and config.BOOKMAKERS and not (args.demo or args.once):
         from .ingestion import runtime, wire     # ladenie (`python -m surebet.ingestion explain`) a ďalší čitatelia
-        _ingest_server = wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN,
+        wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN,
                    boost=runtime.boost_local)
-    # PR2: privátna numerická telemetria pre agent monitoring (len operačný kontext:
-    # remote-only scanner, nie --once/--demo/--live-once). Best-effort, max 1×/60 s.
     if config.INGEST_REQUIRE_REMOTE and not (args.demo or args.once or args.live_once):
         try:
-            from .ingestion import reader_memory, runtime as _rt, vectors as _vec
+            from .ingestion import reader_memory, runtime as _rt
 
             def _rm_stores():
                 return [_rt.STORE]
 
-            def _rm_vector_slots():
-                return None if _ingest_server is None else vars(_ingest_server).get("_vector_slots")
-
             _rm_reporter = reader_memory.Reporter(
-                _rm_stores, vector_slots_fn=_rm_vector_slots, vector_lock=_vec.LOCK)
+                _rm_stores, vector_caches_fn=reader_memory.scanner_vector_caches)
             _rm_reporter.start()
         except Exception:
             log.exception("reader-memory telemetria sa nespustila")

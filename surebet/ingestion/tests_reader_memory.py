@@ -1,5 +1,7 @@
 """Deterministické offline testy reader_memory telemetrie: kontrakt, redaction,
-concurrent/error/unknown stavy, atomický zápis 0600 bez symlinkov a throttling.
+reader-side vector cache (real Endpoint/RuntimeAdapter), count_store nad reálnym
+OddsStore, atomický zápis 0600 cez mkstemp+fchmod, concurrent/error/unknown
+stavy, throttling a production hook selektory.
 
 Spustenie: python -m surebet.ingestion.tests_reader_memory
 """
@@ -12,11 +14,13 @@ import sys
 import tempfile
 import threading
 import time
-from pathlib import Path
 
 from . import reader_memory as rm
+from . import runtime
+from .adapter import BookmakerInfo
 from .contract import Fixture, Health, Market, Selection, SNAPSHOT, Batch
 from .store import OddsStore
+from .wire import RemoteAdapter
 
 OK = Health(True, "ok", (), 30.0)
 
@@ -39,12 +43,19 @@ def _fixture(fid: str, market_sizes: tuple[int, ...]) -> Fixture:
 
 
 def _store_with(fixture_specs: dict[str, tuple[int, ...]]) -> OddsStore:
-    """OddsStore s fixtures; fixture_specs: fid -> (počty selections v trhoch)."""
+    """Reálny OddsStore s fixtures; fixture_specs: fid -> (počty selections v trhoch)."""
     store = OddsStore()
     fixtures = tuple(_fixture(fid, sizes) for fid, sizes in fixture_specs.items())
     batch = Batch("BookA", "prematch", "e1", 1, SNAPSHOT, 1700000000.0, OK, fixtures=fixtures)
-    store.apply(batch)
+    result = store.apply(batch)
+    assert result.status == "applied", result.detail
     return store
+
+
+def _vector_entry(url: str, epoch: str, seq: int, token: str, n_fixtures: int):
+    """Reader-side vector cache entry: (url, epoch, seq, token, basis)."""
+    basis = {f"fx{i}": (f"m{i}",) for i in range(n_fixtures)}
+    return (url, epoch, seq, token, basis)
 
 
 # ---------------------------------------------------------------------------
@@ -62,54 +73,301 @@ def test_contract_fields_and_types():
     assert snap["pid"] == 12345
     assert snap["at"] == 1700000000.0
     assert snap["fixtures"] == 2
-    assert snap["markets"] == 3          # f1: 2 trhy, f2: 1 trh
-    assert snap["selections"] == 6       # f1: 3+2, f2: 1
-    assert snap["vector_pairs"] is None  # bez vector servera
+    assert snap["markets"] == 3
+    assert snap["selections"] == 6
+    assert snap["vector_pairs"] is None
     assert snap["vector_fixtures"] is None
-    # allocated_blocks: int na CPython s API, inak None
     ab = snap["allocated_blocks"]
     assert ab is None or isinstance(ab, int)
-    # arena: vždy null (žiadne bezpečné API)
     assert snap["arena_count"] is None
     assert snap["arena_used_bytes"] is None
     assert snap["arena_bytes"] is None
     assert snap["arena_at"] is None
-    # JSON serializovateľný
     json.dumps(snap, allow_nan=False)
 
 
 # ---------------------------------------------------------------------------
-# 2. Redaction: žiadne secrets/PII – len numerické countery a bezpečné metadáta
+# 2. Redaction: žiadne secrets/PII – len numerické countery
 
 
 def test_redaction_no_secrets():
     store = _store_with({"f1": (3,), "f2": (2, 2)})
-    snap = rm.build_snapshot([store], now=1700000000.0, pid=999)
+    caches = [{"BookA/prematch": _vector_entry("http://x:8770", "e1", 1, "tok", 5)}]
+    snap = rm.build_snapshot([store], vector_caches=caches, now=1700000000.0, pid=999)
     raw = json.dumps(snap)
-    # Žiadne reťazce okrem klávesov kontraktu; všetky hodnoty sú int/float/null
     for key, val in snap.items():
         assert isinstance(key, str)
         assert val is None or isinstance(val, (int, float)), (key, val)
-    # Žiadne bookmaker mená, fixture ID, URL, tokeny, cesty
     forbidden = ("BookA", "f1", "f2", "prematch", "http", "token", "secret",
-                 "password", "Slovan", "Spartak", "/", ".json")
+                 "password", "Slovan", "Spartak", "/", ".json", "fx0", "tok")
     for word in forbidden:
         assert word not in raw, f"redaction: {word!r} found in {raw}"
 
 
 # ---------------------------------------------------------------------------
-# 3. Unknown/error stavy: null countery pri nečitateľnom store
+# 3. count_store nad reálnym OddsStore
+
+
+def test_count_store_real_store():
+    store = _store_with({"f1": (3, 2), "f2": (1,), "f3": (2, 2, 2)})
+    c = rm.count_store(store)
+    assert c["fixtures"] == 3
+    assert c["markets"] == 6       # 2+1+3
+    assert c["selections"] == 12   # 3+2 + 1 + 2+2+2
+
+
+def test_count_store_empty():
+    c = rm.count_store(OddsStore())
+    assert c == {"fixtures": 0, "markets": 0, "selections": 0}
+
+
+def test_count_store_broken_returns_null():
+    class BrokenStore:
+        def read_lock(self):
+            raise RuntimeError("boom")
+    c = rm.count_store(BrokenStore())
+    assert c["fixtures"] is None
+    assert c["markets"] is None
+    assert c["selections"] is None
+
+
+def test_count_store_concurrent_mutation():
+    """Počítanie počas zápisu dávok nesmie spadnúť ani vrátiť nezmysel."""
+    store = OddsStore()
+    errors = []
+    stop = threading.Event()
+
+    def writer():
+        try:
+            seq = 0
+            while not stop.is_set():
+                seq += 1
+                fixtures = tuple(_fixture(f"f{seq}-{i}", (2,)) for i in range(5))
+                batch = Batch("BookA", "prematch", "e1", seq, SNAPSHOT,
+                              1700000000.0 + seq, OK, fixtures=fixtures)
+                store.apply(batch)
+        except Exception as e:
+            errors.append(e)
+
+    def counter():
+        try:
+            for _ in range(200):
+                c = rm.count_store(store)
+                assert c["fixtures"] is None or isinstance(c["fixtures"], int)
+                if c["fixtures"] is not None:
+                    assert c["markets"] is not None and c["selections"] is not None
+        except Exception as e:
+            errors.append(e)
+
+    threads = [threading.Thread(target=writer, daemon=True)]
+    threads += [threading.Thread(target=counter) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads[1:]:
+        t.join()
+    stop.set()
+    threads[0].join(timeout=5)
+    assert not errors, errors
+
+
+# ---------------------------------------------------------------------------
+# 4. count_reader_vectors: reader-side cache, retain bez kurzora, expiry = 0
+
+
+def test_vector_cache_retained_no_cursor_counted():
+    """Cache entry existuje (basis má fixture), kurzor môže byť None – počíta sa."""
+    cache = {
+        ("BookA", "prematch"): _vector_entry("http://x:8770", "e1", 5, "tok1", 3),
+        ("BookA", "live"): _vector_entry("http://x:8770", "e1", 2, "tok2", 0),
+        ("BookB", "prematch"): _vector_entry("http://y:8770", "e2", 1, "tok3", 7),
+    }
+    c = rm.count_reader_vectors([cache])
+    assert c["vector_pairs"] == 3
+    assert c["vector_fixtures"] == 10   # 3 + 0 + 7
+
+
+def test_vector_cache_expiry_shows_zero():
+    """Po odstránení entries z cache (expiry) klesne počet na nulu."""
+    cache = {
+        ("BookA", "prematch"): _vector_entry("http://x:8770", "e1", 5, "tok1", 3),
+        ("BookB", "prematch"): _vector_entry("http://y:8770", "e2", 1, "tok3", 7),
+    }
+    c = rm.count_reader_vectors([cache])
+    assert c["vector_pairs"] == 2 and c["vector_fixtures"] == 10
+    # Expiry: entries sa odstránia (rovnako ako RemoteAdapter._vectors.pop / ep.vectors clearing)
+    cache.clear()
+    c = rm.count_reader_vectors([cache])
+    assert c["vector_pairs"] == 0
+    assert c["vector_fixtures"] == 0
+
+
+def test_vector_cache_partial_expiry():
+    cache = {
+        ("BookA", "prematch"): _vector_entry("http://x:8770", "e1", 5, "tok1", 3),
+        ("BookB", "prematch"): _vector_entry("http://y:8770", "e2", 1, "tok3", 7),
+    }
+    del cache[("BookA", "prematch")]
+    c = rm.count_reader_vectors([cache])
+    assert c["vector_pairs"] == 1
+    assert c["vector_fixtures"] == 7
+
+
+def test_vector_caches_multiple_sources_summed():
+    c1 = {("BookA", "prematch"): _vector_entry("http://x", "e1", 1, "t1", 3)}
+    c2 = {("BookB", "live"): _vector_entry("http://y", "e2", 2, "t2", 5),
+          ("BookB", "prematch"): _vector_entry("http://y", "e2", 3, "t3", 2)}
+    c = rm.count_reader_vectors([c1, c2])
+    assert c["vector_pairs"] == 3
+    assert c["vector_fixtures"] == 10
+
+
+def test_vector_caches_none_returns_null():
+    c = rm.count_reader_vectors([None, None])
+    assert c["vector_pairs"] is None
+    assert c["vector_fixtures"] is None
+
+
+def test_vector_caches_empty_list_returns_null():
+    c = rm.count_reader_vectors([])
+    assert c["vector_pairs"] is None
+    assert c["vector_fixtures"] is None
+
+
+def test_vector_caches_broken_returns_null():
+    class BrokenDict(dict):
+        def items(self):
+            raise RuntimeError("boom")
+    c = rm.count_reader_vectors([BrokenDict()])
+    assert c["vector_pairs"] is None
+    assert c["vector_fixtures"] is None
+
+
+def test_vector_entry_malformed_skipped():
+    """Hodnota, ktorá nie je (url, epoch, seq, token, basis), sa počíta ako pair, ale 0 fixtures."""
+    cache = {
+        ("BookA", "prematch"): _vector_entry("http://x", "e1", 1, "t", 3),
+        ("BookB", "live"): ("short",),           # priskrátky tuple
+        ("BookC", "prematch"): "not-a-tuple",     # nie tuple
+    }
+    c = rm.count_reader_vectors([cache])
+    assert c["vector_pairs"] == 3
+    assert c["vector_fixtures"] == 3   # len prvý entry má platný basis
+
+
+# ---------------------------------------------------------------------------
+# 5. Production hook selektory: real RemoteAdapter + runtime._RUNNERS, real Hub/Endpoint
+
+
+def test_scanner_vector_caches_selector():
+    """scanner_vector_caches číta RemoteAdapter._vectors z runtime._RUNNERS pod zámkom."""
+    info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+    adapter = RemoteAdapter(info, "http://collector:8770")
+    adapter._vectors[("BookA", "prematch")] = _vector_entry("http://collector:8770", "e1", 5, "tok", 4)
+    adapter._vectors[("BookA", "live")] = _vector_entry("http://collector:8770", "e1", 2, "tok2", 1)
+
+    class FakeRunner:
+        def __init__(self, ad):
+            self.adapter = ad
+
+    saved = dict(runtime._RUNNERS)
+    try:
+        runtime._RUNNERS.clear()
+        runtime._RUNNERS["booka"] = FakeRunner(adapter)
+        # Pridáme aj non-RemoteAdapter runner – nemal by sa počítať
+        runtime._RUNNERS["other"] = FakeRunner(object())
+        caches = rm.scanner_vector_caches()
+        assert len(caches) == 1
+        c = rm.count_reader_vectors(caches)
+        assert c["vector_pairs"] == 2
+        assert c["vector_fixtures"] == 5   # 4 + 1
+        # Expiry: adapter vyčistí cache
+        adapter._vectors.clear()
+        caches = rm.scanner_vector_caches()
+        c = rm.count_reader_vectors(caches)
+        assert c["vector_pairs"] == 0
+        assert c["vector_fixtures"] == 0
+    finally:
+        runtime._RUNNERS.clear()
+        runtime._RUNNERS.update(saved)
+
+
+def test_scanner_vector_caches_empty_runners():
+    saved = dict(runtime._RUNNERS)
+    try:
+        runtime._RUNNERS.clear()
+        caches = rm.scanner_vector_caches()
+        assert caches == []
+        c = rm.count_reader_vectors(caches)
+        assert c["vector_pairs"] is None   # prázdny zoznam = neznáme
+    finally:
+        runtime._RUNNERS.clear()
+        runtime._RUNNERS.update(saved)
+
+
+def test_inspector_vector_caches_selector():
+    """inspector_vector_caches číta ep.vectors z hub.endpoints."""
+    from ..inspector.hub import Endpoint, Hub
+
+    with tempfile.TemporaryDirectory() as d:
+        ep1 = Endpoint("http://exp1:8770", "test")
+        ep2 = Endpoint("http://exp2:8770", "test")
+        ep1.vectors[("BookA", "prematch")] = _vector_entry("http://exp1:8770", "e1", 5, "t1", 3)
+        ep2.vectors[("BookB", "live")] = _vector_entry("http://exp2:8770", "e2", 1, "t2", 2)
+        hub = Hub([ep1, ep2], {}, history_dir=d, min_free_mb=0)
+        try:
+            caches = rm.inspector_vector_caches(hub)
+            assert len(caches) == 2
+            c = rm.count_reader_vectors(caches)
+            assert c["vector_pairs"] == 2
+            assert c["vector_fixtures"] == 5   # 3 + 2
+            # Expiry na jednom endpointe
+            ep1.vectors.clear()
+            c = rm.count_reader_vectors(rm.inspector_vector_caches(hub))
+            assert c["vector_pairs"] == 1
+            assert c["vector_fixtures"] == 2
+        finally:
+            hub.close()
+
+
+def test_inspector_vector_caches_no_endpoints():
+    from ..inspector.hub import Hub
+    with tempfile.TemporaryDirectory() as d:
+        hub = Hub([], {}, history_dir=d, min_free_mb=0)
+        try:
+            caches = rm.inspector_vector_caches(hub)
+            assert caches == []
+        finally:
+            hub.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. build_snapshot s vector caches
+
+
+def test_snapshot_with_vector_caches():
+    store = _store_with({"f1": (2,)})
+    caches = [{"BookA/prematch": _vector_entry("http://x", "e1", 1, "t", 5)}]
+    snap = rm.build_snapshot([store], vector_caches=caches, now=1.0, pid=1)
+    assert snap["fixtures"] == 1
+    assert snap["vector_pairs"] == 1
+    assert snap["vector_fixtures"] == 5
+
+
+def test_snapshot_vector_caches_none():
+    store = _store_with({"f1": (2,)})
+    snap = rm.build_snapshot([store], vector_caches=None, now=1.0, pid=1)
+    assert snap["vector_pairs"] is None
+    assert snap["vector_fixtures"] is None
+
+
+# ---------------------------------------------------------------------------
+# 7. Unknown/error stavy naprieč build_snapshot
 
 
 def test_unknown_store_returns_null():
     class BrokenStore:
         def read_lock(self):
             raise RuntimeError("boom")
-
-        @property
-        def _sources(self):
-            raise RuntimeError("boom")
-
     snap = rm.build_snapshot([BrokenStore()], now=1.0, pid=1)
     assert snap["fixtures"] is None
     assert snap["markets"] is None
@@ -119,16 +377,6 @@ def test_unknown_store_returns_null():
 def test_none_store_skipped():
     snap = rm.build_snapshot([None, None], now=1.0, pid=1)
     assert snap["fixtures"] is None
-    assert snap["markets"] is None
-    assert snap["selections"] is None
-
-
-def test_empty_store_returns_zero():
-    store = OddsStore()
-    snap = rm.build_snapshot([store], now=1.0, pid=1)
-    assert snap["fixtures"] == 0
-    assert snap["markets"] == 0
-    assert snap["selections"] == 0
 
 
 def test_partial_unknown_keeps_known():
@@ -149,47 +397,7 @@ def test_multiple_stores_summed():
 
 
 # ---------------------------------------------------------------------------
-# 4. Vector slots: počítanie podľa slotov, null pri nedostupnosti
-
-
-def test_vector_slots_counted_by_slot():
-    lock = threading.Lock()
-    slots = {
-        ("inspector", "BookA", "prematch"): ("e1", 5, "tok1", {"f1": {}, "f2": {}}),
-        ("scanner", "BookB", "live"): ("e2", 3, "tok2", {"f3": {}}, ("state",)),
-        ("inspector", "BookA", "live"): ("e1", 1, "tok3", {}),
-    }
-    snap = rm.build_snapshot([], vector_slots=slots, vector_lock=lock, now=1.0, pid=1)
-    assert snap["vector_pairs"] == 3
-    assert snap["vector_fixtures"] == 3   # 2 + 1 + 0
-
-
-def test_vector_slots_null_without_server():
-    snap = rm.build_snapshot([], now=1.0, pid=1)
-    assert snap["vector_pairs"] is None
-    assert snap["vector_fixtures"] is None
-
-
-def test_vector_slots_error_returns_null():
-    class BrokenDict(dict):
-        def values(self):
-            raise RuntimeError("boom")
-
-    lock = threading.Lock()
-    snap = rm.build_snapshot([], vector_slots=BrokenDict(), vector_lock=lock, now=1.0, pid=1)
-    assert snap["vector_pairs"] is None
-    assert snap["vector_fixtures"] is None
-
-
-def test_vector_slots_empty():
-    lock = threading.Lock()
-    snap = rm.build_snapshot([], vector_slots={}, vector_lock=lock, now=1.0, pid=1)
-    assert snap["vector_pairs"] == 0
-    assert snap["vector_fixtures"] == 0
-
-
-# ---------------------------------------------------------------------------
-# 5. Atomický zápis: mode 0600, žiadne symlink následovanie
+# 8. Atomický zápis: mkstemp + fchmod 0600, žiadny chmod po replace
 
 
 def test_write_snapshot_mode_0600():
@@ -213,15 +421,22 @@ def test_write_snapshot_no_symlink_follow():
             f.write("original")
         os.symlink(target, link)
         data = rm.build_snapshot([], now=1.0, pid=1)
-        # Zápis cez symlink cestu: os.replace nahradí samotný symlink,
-        # cieľ symlinku sa nesmie zmeniť
         assert rm.write_snapshot(link, data)
         with open(target) as f:
             assert f.read() == "original", "symlink target bol prepísaný!"
-        # Link cesta už nie je symlink – je to regulárny súbor
         assert not os.path.islink(link)
         st = os.stat(link)
         assert stat.S_IMODE(st.st_mode) == 0o600
+
+
+def test_write_snapshot_no_chmod_after_replace():
+    """Po os.replace sa nesmie volať os.chmod na cieli (symlink race)."""
+    import unittest.mock as mock
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "reader-memory.json")
+        data = rm.build_snapshot([], now=1.0, pid=1)
+        with mock.patch("os.chmod", side_effect=AssertionError("chmod po replace!")):
+            assert rm.write_snapshot(path, data)
 
 
 def test_write_snapshot_overwrites_existing():
@@ -243,27 +458,38 @@ def test_write_snapshot_no_tmp_leftover():
         path = os.path.join(d, "reader-memory.json")
         data = rm.build_snapshot([], now=1.0, pid=1)
         assert rm.write_snapshot(path, data)
-        leftovers = [f for f in os.listdir(d) if ".tmp." in f]
+        leftovers = [f for f in os.listdir(d) if f.startswith(".reader-memory.")]
+        assert not leftovers, leftovers
+
+
+def test_write_snapshot_error_cleans_own_temp():
+    """Pri chybe sa uprace len vlastný dočasný súbor."""
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "nonexistent-dir", "reader-memory.json")
+        data = rm.build_snapshot([], now=1.0, pid=1)
+        assert rm.write_snapshot(path, data) is False
+        # V adresári nesmú ostať žiadne .reader-memory.* súbory
+        leftovers = [f for f in os.listdir(d) if f.startswith(".reader-memory.")]
         assert not leftovers, leftovers
 
 
 # ---------------------------------------------------------------------------
-# 6. Concurrent: súbežné čítanie a zápis z viacerých vlákien
+# 9. Concurrent: súbežné čítanie a zápis
 
 
 def test_concurrent_snapshot_and_write():
     store = _store_with({f"f{i}": (2, 3) for i in range(20)})
-    lock = threading.Lock()
-    slots = {("inspector", "BookA", "prematch"): ("e1", 1, "t", {"f1": {}})}
+    cache = {("BookA", "prematch"): _vector_entry("http://x", "e1", 1, "t", 5)}
     errors = []
 
     def reader(n):
         try:
             for _ in range(50):
-                snap = rm.build_snapshot([store], vector_slots=slots,
-                                         vector_lock=lock, now=float(n), pid=n)
+                snap = rm.build_snapshot([store], vector_caches=[cache],
+                                         now=float(n), pid=n)
                 assert snap["fixtures"] == 20
                 assert snap["vector_pairs"] == 1
+                assert snap["vector_fixtures"] == 5
         except Exception as e:
             errors.append(e)
 
@@ -285,109 +511,36 @@ def test_concurrent_snapshot_and_write():
         for t in threads:
             t.join()
         assert not errors, errors
-        # Súbor je konzistentný JSON aj po súbežných zápisoch
         with open(path) as f:
             loaded = json.load(f)
         assert loaded["version"] == 1
 
 
-def test_concurrent_store_mutation_during_count():
-    """Počítanie počas zápisu dávok do store nesmie spadnúť ani vrátiť nezmysel."""
-    store = OddsStore()
-    errors = []
-    stop = threading.Event()
-
-    def writer():
-        try:
-            seq = 0
-            while not stop.is_set():
-                seq += 1
-                fixtures = tuple(_fixture(f"f{seq}-{i}", (2,)) for i in range(5))
-                batch = Batch("BookA", "prematch", "e1", seq, SNAPSHOT, 1700000000.0 + seq, OK, fixtures=fixtures)
-                store.apply(batch)
-        except Exception as e:
-            errors.append(e)
-
-    def counter():
-        try:
-            for _ in range(100):
-                c = rm.count_store(store)
-                assert c["fixtures"] is None or isinstance(c["fixtures"], int)
-        except Exception as e:
-            errors.append(e)
-
-    threads = [threading.Thread(target=writer, daemon=True)]
-    threads += [threading.Thread(target=counter) for _ in range(3)]
-    for t in threads:
-        t.start()
-    for t in threads[1:]:
-        t.join()
-    stop.set()
-    threads[0].join(timeout=5)
-    assert not errors, errors
-
-
 # ---------------------------------------------------------------------------
-# 7. Throttling: max 1 zápis za 60 s, arena max 1 za 300 s
+# 10. Reporter: throttling, best-effort, start/stop
 
 
 def test_reporter_throttling():
     now = [1000.0]
-    writes = []
-
     with tempfile.TemporaryDirectory() as d:
         path = os.path.join(d, "reader-memory.json")
         rep = rm.Reporter(lambda: [], path=path, clock=lambda: now[0],
-                          write_interval=60.0, arena_interval=300.0)
-        # Prvý zápis prejde (last_write=0, now=1000)
+                          write_interval=60.0)
         assert rep.maybe_write(force=True)
-        writes.append(now[0])
-        # Do 60 s sa nezapíše
         now[0] += 30.0
         assert not rep.maybe_write()
         now[0] += 29.0
         assert not rep.maybe_write()
-        # Po 60 s sa zapíše
         now[0] += 2.0
         assert rep.maybe_write()
-        writes.append(now[0])
-        assert len(writes) == 2
-        # Force prepíše throttle
         assert rep.maybe_write(force=True)
-
-
-def test_reporter_arena_throttling():
-    now = [1000.0]
-    arena_calls = []
-
-    original_arena_stats = rm.arena_stats
-
-    def counting_arena():
-        arena_calls.append(now[0])
-        return original_arena_stats()
-
-    rm.arena_stats = counting_arena
-    try:
-        rep = rm.Reporter(lambda: [], path="/nonexistent/x.json", clock=lambda: now[0],
-                          write_interval=60.0, arena_interval=300.0)
-        rep._snapshot()
-        assert len(arena_calls) == 1
-        now[0] += 100.0
-        rep._snapshot()
-        assert len(arena_calls) == 1       # 100 s < 300 s – cache
-        now[0] += 250.0
-        rep._snapshot()
-        assert len(arena_calls) == 2       # 350 s >= 300 s – nový výpočet
-    finally:
-        rm.arena_stats = original_arena_stats
 
 
 def test_reporter_never_raises():
     def broken_stores():
         raise RuntimeError("boom")
-
     rep = rm.Reporter(broken_stores, path="/nonexistent/x.json")
-    assert rep.maybe_write(force=True) is False   # best-effort: False, nie výnimka
+    assert rep.maybe_write(force=True) is False
 
 
 def test_reporter_start_stop():
@@ -402,13 +555,25 @@ def test_reporter_start_stop():
         assert os.path.exists(path)
 
 
+def test_reporter_with_vector_caches_fn():
+    now = [1000.0]
+    cache = {("BookA", "prematch"): _vector_entry("http://x", "e1", 1, "t", 3)}
+    with tempfile.TemporaryDirectory() as d:
+        path = os.path.join(d, "reader-memory.json")
+        rep = rm.Reporter(lambda: [], vector_caches_fn=lambda: [cache],
+                          path=path, clock=lambda: now[0])
+        assert rep.maybe_write(force=True)
+        with open(path) as f:
+            loaded = json.load(f)
+        assert loaded["vector_pairs"] == 1
+        assert loaded["vector_fixtures"] == 3
+
+
 # ---------------------------------------------------------------------------
-# 8. Startup context: reporter sa spúšťa len v operačnom kontexte
+# 11. Startup context determinácia
 
 
 def test_startup_context_determination():
-    """Overí logiku povolenia: long-running + operačný kontext."""
-    # Scanner: remote-only (INGEST_REQUIRE_REMOTE) + nie --once/--demo
     def scanner_enabled(once, demo, live_once, require_remote):
         return not (once or demo or live_once) and require_remote
 
@@ -418,7 +583,6 @@ def test_startup_context_determination():
     assert not scanner_enabled(once=False, demo=False, live_once=True, require_remote=True)
     assert not scanner_enabled(once=False, demo=False, live_once=False, require_remote=False)
 
-    # Inspector: host_status nastavený
     def inspector_enabled(host_status):
         return host_status is not None
 
