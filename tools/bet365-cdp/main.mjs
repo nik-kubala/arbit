@@ -693,7 +693,7 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       const lost = () => off(key) || (isNike
         ? col.blockedUntil > now() || plan.generation?.nike > generation
         : d.paused()) || col.disposed || !tab || tab.closed || !!ledger.incomplete;
-      tab = await ownTab(key, createBudgetPermit({col, lost, ledger}), ledger, new URL(home).origin, generation);
+      tab = await ownTab(key, createBudgetPermit({col, lost, ledger, site: key}), ledger, new URL(home).origin, generation);
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(home, () => off(key) || d.paused()) === false) continue;
       if (key === 'chance') {
@@ -864,7 +864,7 @@ async function tipsportLoop() {
         return;
       }
       const lost = () => d.off() || col.disposed || !tab || tab.closed || !!ledger.incomplete;
-      tab = await ownTab('tipsport', createBudgetPermit({col, lost, ledger}), ledger, TIPSPORT_ORIGIN);
+      tab = await ownTab('tipsport', createBudgetPermit({col, lost, ledger, site: 'tipsport'}), ledger, TIPSPORT_ORIGIN);
       // zákaz/pauza prišli počas otvárania karty: continue len pri d.off()/d.paused() (line 829 potom spí 5 s);
       // neočakávané zatvorenie karty musí vyhodiť výnimku do catch -> exponenciálny backoff tipsportRetries.
       const stopBoot = () => d.off() || d.paused();
@@ -1155,7 +1155,7 @@ async function stakeLoop() {
       // Bez zásahu do URL/hlavičiek; chyba permitu = požiadavka zlyhá (fail closed). Skripty stránky sú
       // zakázané ešte pred interceptom (Stake nepotrebuje jej beh – zber robí Runtime.evaluate) a brána
       // zamietne čokoľvek mimo siete zdroja skôr, než sa minie rozpočet.
-      const permit = createBudgetPermit({col, lost, ledger});
+      const permit = createBudgetPermit({col, lost, ledger, site: 'stake'});
       await tab.prepare({scripts: false});
       const stakeGate = params => {
         try {
@@ -1248,7 +1248,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
         continue;
       }
       const lost = () => off(S.site) || d.auth401?.stopped || col.disposed || !tab || tab.closed || !!ledger.incomplete;
-      const permit = createBudgetPermit({col, lost: () => lost() || d.paused(), ledger});
+      const permit = createBudgetPermit({col, lost: () => lost() || d.paused(), ledger, site: S.site});
       tab = await ownTab(S.site, S.site !== 'synottip' ? permit : async () => {
         const granted = await permit();
         if (!granted) col.refused++;

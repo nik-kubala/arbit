@@ -217,6 +217,9 @@ class PoliteHTTP:
         self.base, self.name = base.rstrip("/"), name
         self.min_interval, self.lane, self.timeout, self.block_pause = min_interval, lane, timeout, block_pause
         self._redirects = {} if redirects else {"allow_redirects": False}   # False: 3xx = brána prístupu, fail closed
+        self._coop = os.environ.get("SUREBET_COOP_SOCKET") if lane == "prematch" else None
+        if self._coop is not None:
+            self._redirects = {"allow_redirects": False}  # one permit cannot authorize a redirect chain
         self.max_in_flight = max(1, int(max_in_flight))
         self.max_bytes, self.adaptive = max_bytes, adaptive
         self.max_interval = max(max_interval, min_interval)
@@ -471,6 +474,10 @@ class PoliteHTTP:
         kind, demand = ("discovery" if endpoint in DISCOVERY_ENDPOINTS else "refresh"), self._demand
         with self._slots:
             self._rate_wait(f"{self.name}-{self.lane}", self.interval)
+            if self._coop is not None:
+                from ...coop.protocol import local_permit
+                if self._stop_file is None or not (fence := local_permit(self._coop, self.name, op="begin")):
+                    return self._paused(endpoint, self.clock())
             started = self.clock()
             if self._access_stopped():
                 return Result(False, error="blocked", started_at=started, finished_at=started)
@@ -480,7 +487,13 @@ class PoliteHTTP:
                 self.total += 1
                 self.in_flight += 1
             try:
-                return self._send(send, endpoint, started, kind, demand, enqueued=now)
+                result = self._send(send, endpoint, started, kind, demand, enqueued=now)
+                # Preserve actual denial/backoff handling, but never let a late response
+                # create or retire a fixture after another collector took ownership.
+                if self._coop is not None and (result.ok or result.not_found) and (
+                        self._access_stopped() or not local_permit(self._coop, self.name, op="valid", fence=fence)):
+                    return self._paused(endpoint, self.clock())
+                return result
             finally:
                 with self._lock:
                     self.in_flight -= 1
@@ -562,7 +575,8 @@ class PoliteHTTP:
             return Result(False, status, None, "not_found", finished - started, started, finished)
         # API s redirects=False legitímne nepresmerováva: 3xx (offline/údržba len pre túto IP) = brána prístupu
         gate = bool(self._redirects) and 300 <= status < 400
-        where = f" presmerovanie -> {_where(headers.get('Location'))}" if gate and not self._private_proxy else ""
+        where = (f" presmerovanie -> {_where(headers.get('Location'))}"
+                 if gate and not self._private_proxy and self._coop is None else "")
         if (gate or status in (401, 403, 407, 429)) and self._stop_file is not None:
             self._stop_access(f"HTTP {status}{where}")
             self._record(endpoint, "blocked", started, finished, 0, 0, status, timing)
