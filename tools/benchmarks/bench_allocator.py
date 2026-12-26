@@ -420,10 +420,10 @@ def _process_book_cycle(
 ) -> dict[str, Any]:
     """Process one bookmaker for one cycle. Returns cycle stats.
 
-    Churn protocol (fixes finding 1):
+    Churn protocol:
     1. Drop old subset FIRST via Batch.removed
     2. Mutate only surviving fixtures
-    3. Generate additions with globally unique IDs
+    3. Generate additions with deterministic unique IDs
     4. Include additions in Batch.fixtures (not just local list)
     5. Confirm only IDs that exist in the store
     """
@@ -813,37 +813,91 @@ def run_worker(variant: str, n_per_book: int, cycles: int, warmup_cycles: int,
 # Orchestrator
 # ---------------------------------------------------------------------------
 
-def _validate_worker_result(r: dict[str, Any], expected_cycles: int,
-                            expected_total_cycles: int | None = None) -> str | None:
-    """Return error description or None if valid.
+def _validate_worker_result(r: Any, expected_cycles: int,
+                            expected_total_cycles: int | None = None,
+                            expected_variant: str | None = None) -> str | None:
+    """Validate worker JSON result. Returns error description or None.
 
-    expected_cycles: number of measured (non-warmup) cycles expected.
-    expected_total_cycles: total cycles (warmup + measured) if known.
+    Never raises – malformed input yields a clean error string.
     """
+    if not isinstance(r, dict):
+        return f"result is not a dict: {type(r).__name__}"
     if r.get("error"):
         return f"worker error: {r['error']}"
-    if "checksums" not in r or "final_combined" not in r.get("checksums", {}):
-        return "missing final_combined checksum"
-    if "cycles_data" not in r:
-        return "missing cycles_data"
-    if len(r["cycles_data"]) == 0:
+
+    # Variant check
+    if expected_variant is not None:
+        if r.get("variant") != expected_variant:
+            return (f"variant mismatch: expected {expected_variant!r}, "
+                    f"got {r.get('variant')!r}")
+
+    # Checksums
+    checksums = r.get("checksums")
+    if not isinstance(checksums, dict):
+        return "missing or invalid checksums"
+    final = checksums.get("final_combined")
+    if not isinstance(final, str) or not final:
+        return "missing or empty final_combined checksum"
+
+    # Cycles data
+    cycles_data = r.get("cycles_data")
+    if not isinstance(cycles_data, list):
+        return "missing or invalid cycles_data"
+    if len(cycles_data) == 0:
         return "zero cycles recorded"
-    measured = [d for d in r["cycles_data"] if d.get("kind") == "measured"]
-    if len(measured) == 0:
-        return "zero measured cycles"
-    if len(measured) != expected_cycles:
-        return (f"measured cycle count mismatch: expected {expected_cycles}, "
-                f"got {len(measured)}")
-    if expected_total_cycles is not None:
-        if len(r["cycles_data"]) != expected_total_cycles:
-            return (f"total cycle count mismatch: expected {expected_total_cycles}, "
-                    f"got {len(r['cycles_data'])}")
-    if "aggregate" not in r:
-        return "missing aggregate"
-    # Check inventory match at every cycle
-    for d in r["cycles_data"]:
+
+    # Validate each cycle entry
+    seen_indexes: set[int] = set()
+    last_checksum: str | None = None
+    measured_count = 0
+    for i, d in enumerate(cycles_data):
+        if not isinstance(d, dict):
+            return f"cycle entry {i} is not a dict: {type(d).__name__}"
+        ci = d.get("cycle")
+        if not isinstance(ci, int):
+            return f"cycle entry {i} has non-int cycle index: {ci!r}"
+        if ci in seen_indexes:
+            return f"duplicate cycle index: {ci}"
+        seen_indexes.add(ci)
+        cs = d.get("checksum")
+        if not isinstance(cs, str) or not cs:
+            return f"empty or missing checksum at cycle {ci}"
+        last_checksum = cs
+        if d.get("kind") == "measured":
+            measured_count += 1
         if not d.get("inventory_match", False):
-            return f"inventory mismatch at cycle {d.get('cycle')}"
+            return f"inventory mismatch at cycle {ci}"
+
+    # Cycle indexes must be sequential from 0
+    expected_indexes = set(range(len(cycles_data)))
+    if seen_indexes != expected_indexes:
+        missing = sorted(expected_indexes - seen_indexes)
+        extra = sorted(seen_indexes - expected_indexes)
+        parts = []
+        if missing:
+            parts.append(f"missing indexes {missing}")
+        if extra:
+            parts.append(f"unexpected indexes {extra}")
+        return f"non-sequential cycle indexes: {', '.join(parts)}"
+
+    if measured_count == 0:
+        return "zero measured cycles"
+    if measured_count != expected_cycles:
+        return (f"measured cycle count mismatch: expected {expected_cycles}, "
+                f"got {measured_count}")
+    if expected_total_cycles is not None:
+        if len(cycles_data) != expected_total_cycles:
+            return (f"total cycle count mismatch: expected {expected_total_cycles}, "
+                    f"got {len(cycles_data)}")
+
+    if not isinstance(r.get("aggregate"), dict):
+        return "missing or invalid aggregate"
+
+    # Final checksum must match last cycle checksum
+    if last_checksum is not None and final != last_checksum:
+        return (f"final_combined ({final[:16]}...) does not match "
+                f"last cycle checksum ({last_checksum[:16]}...)")
+
     return None
 
 
@@ -915,6 +969,7 @@ def run_orchestrator(n_per_book: int, cycles: int, warmup_cycles: int,
                 err = _validate_worker_result(
                     worker_json, cycles,
                     expected_total_cycles=warmup_cycles + cycles,
+                    expected_variant=variant,
                 )
                 if err:
                     worker_json["error"] = err
@@ -931,7 +986,7 @@ def run_orchestrator(n_per_book: int, cycles: int, warmup_cycles: int,
                     "variant": variant, "run": run_idx, "error": "timeout",
                 })
 
-    # --- Correctness gate (finding 4) ---
+    # --- Correctness gate ---
     gate_errors: list[str] = []
 
     # 1. Any worker failure invalidates the run
@@ -1067,6 +1122,29 @@ def run_orchestrator(n_per_book: int, cycles: int, warmup_cycles: int,
 # Entry point
 # ---------------------------------------------------------------------------
 
+def _validate_args(args: argparse.Namespace) -> str | None:
+    """Validate CLI arguments. Returns error message or None if valid."""
+    if args.n_per_book <= 0:
+        return f"--n-per-book must be positive, got {args.n_per_book}"
+    if args.cycles <= 0:
+        return f"--cycles must be positive, got {args.cycles}"
+    if args.warmup_cycles < 0:
+        return f"--warmup-cycles must be non-negative, got {args.warmup_cycles}"
+    if args.runs <= 0:
+        return f"--runs must be positive, got {args.runs}"
+    if args.parallel_lanes <= 0:
+        return f"--parallel-lanes must be positive, got {args.parallel_lanes}"
+    if args.expiry_cycle < 0:
+        return f"--expiry-cycle must be non-negative, got {args.expiry_cycle}"
+    if args.expiry_cycle > 0 and args.expiry_cycle >= args.warmup_cycles + args.cycles:
+        return (f"--expiry-cycle ({args.expiry_cycle}) must be within "
+                f"total cycles ({args.warmup_cycles + args.cycles})")
+    mr = args.mutation_rate
+    if not math.isfinite(mr) or mr < 0.0 or mr > 1.0:
+        return f"--mutation-rate must be finite and in [0, 1], got {mr}"
+    return None
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Offline allocator comparison for PREMATCH ingestion")
@@ -1087,6 +1165,11 @@ def main() -> int:
     ap.add_argument("--variants", nargs="*", default=None,
                     choices=list(VARIANTS.keys()))
     args = ap.parse_args()
+
+    err = _validate_args(args)
+    if err:
+        print(f"ERROR: {err}", file=sys.stderr)
+        return 1
 
     if args.worker:
         result = run_worker(

@@ -6,6 +6,7 @@ Run from a temp directory with PYTHONPATH=<repo>:
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -22,7 +23,7 @@ import bench_allocator as ba  # noqa: E402
 
 
 class TestSyntheticIdentifiers(unittest.TestCase):
-    """Finding 2: no hardcoded real bookmaker names."""
+    """Bookmaker identifiers must be synthetic, not real names."""
 
     def test_bookmakers_are_synthetic(self):
         real_names = {"FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake",
@@ -63,7 +64,7 @@ class TestDeterminism(unittest.TestCase):
 
 
 class TestChecksumIncludesSimulatedTimestamps(unittest.TestCase):
-    """Finding 4: checksum must include simulated confirmed/observed data."""
+    """Checksum must include simulated confirmed/observed data."""
 
     def test_checksum_includes_confirmed_at(self):
         from surebet.ingestion.contract import Fixture, Market, Selection, OPEN
@@ -177,7 +178,7 @@ class TestWorkerParity(unittest.TestCase):
         self.assertEqual(c1, c2)
 
     def test_inventory_match_all_cycles(self):
-        """Finding 1: store inventory must match expected at every cycle."""
+        """Store inventory must match expected at every cycle."""
         result = self._run_worker({}, n=20, cycles=8, expiry=6)
         self.assertIsNone(result.get("error"))
         for d in result["cycles_data"]:
@@ -186,7 +187,7 @@ class TestWorkerParity(unittest.TestCase):
                             f"{d['store_counts']}")
 
     def test_churn_preserves_inventory_count(self):
-        """Finding 1: churn drops and adds equal numbers, count stays stable."""
+        """Churn drops and adds equal numbers, count stays stable."""
         result = self._run_worker({}, n=50, cycles=12, expiry=0)
         self.assertIsNone(result.get("error"))
         for d in result["cycles_data"]:
@@ -195,14 +196,14 @@ class TestWorkerParity(unittest.TestCase):
                                  f"cycle {d['cycle']} {book}: expected 50, got {count}")
 
     def test_expiry_recovers_with_snapshot(self):
-        """Finding 2: after drop_source, next batch must be SNAPSHOT, not GAP."""
+        """After drop_source, next batch must be SNAPSHOT, not GAP."""
         result = self._run_worker({}, n=20, cycles=6, expiry=4)
         self.assertIsNone(result.get("error"),
                           f"Expiry caused error: {result.get('error')}")
         self.assertTrue(result["aggregate"]["all_inventory_match"])
 
     def test_parallel_lanes_deterministic(self):
-        """Finding 5: parallel lanes must produce same checksums as serial."""
+        """Parallel lanes must produce same checksums as serial."""
         r_serial = self._run_worker({}, n=10, cycles=3, parallel=None)
         r_parallel = self._run_worker({}, n=10, cycles=3, parallel=3)
         self.assertIsNone(r_serial.get("error"))
@@ -251,7 +252,7 @@ class TestWorkerParity(unittest.TestCase):
 
 
 class TestProbeClassification(unittest.TestCase):
-    """Finding 3: fail closed, no same_as_default heuristic."""
+    """Probe must fail closed and not assume build support implies default."""
 
     def test_glibc_detection_on_darwin(self):
         if sys.platform == "darwin":
@@ -280,7 +281,7 @@ class TestProbeClassification(unittest.TestCase):
         self.assertTrue(detail)
 
     def test_sanitized_env_on_probes(self):
-        """Finding 3: probes must use sanitized env, not os.environ."""
+        """Probes must use sanitized env, not os.environ."""
         env = ba._sanitized_env({"PYTHONMALLOC": "malloc"})
         dangerous = ("SUREBET_BOOKMAKERS_CONFIG", "SUREBET_OWNER_STAKE_FILE",
                      "DATABASE_URL", "SSH_KEY", "PYTHONHOME")
@@ -290,7 +291,7 @@ class TestProbeClassification(unittest.TestCase):
         self.assertEqual(env.get("PYTHONMALLOC"), "malloc")
 
     def test_fail_closed_on_unknown_libc(self):
-        """Finding 3: unknown libc must mark glibc variants not_applicable."""
+        """Unknown libc must mark glibc variants not_applicable."""
         # Save original
         orig = ba._detect_glibc
         try:
@@ -305,7 +306,7 @@ class TestProbeClassification(unittest.TestCase):
 
 
 class TestRSSMeasurement(unittest.TestCase):
-    """Finding 3: RSS returns null when unavailable, not 0 or -1."""
+    """RSS returns null when unavailable, not 0 or -1."""
 
     def test_current_rss_not_negative(self):
         rss = ba._current_rss_mib()
@@ -326,7 +327,7 @@ class TestRSSMeasurement(unittest.TestCase):
 
 
 class TestCorrectnessGate(unittest.TestCase):
-    """Finding 4: gate fails on worker errors, zero runs, any cycle mismatch."""
+    """Gate fails on worker errors, zero runs, any cycle mismatch."""
 
     def test_validate_worker_result_catches_error(self):
         err = ba._validate_worker_result({"error": "boom"}, 5)
@@ -348,7 +349,10 @@ class TestCorrectnessGate(unittest.TestCase):
     def test_validate_worker_result_catches_zero_measured(self):
         err = ba._validate_worker_result({
             "checksums": {"final_combined": "abc"},
-            "cycles_data": [{"cycle": 0, "kind": "warmup", "inventory_match": True}],
+            "cycles_data": [
+                {"cycle": 0, "kind": "warmup", "inventory_match": True,
+                 "checksum": "abc"},
+            ],
             "aggregate": {},
         }, 5)
         self.assertIsNotNone(err)
@@ -357,7 +361,7 @@ class TestCorrectnessGate(unittest.TestCase):
     def test_validate_worker_result_catches_cycle_count_mismatch(self):
         """Expected cycles must match actual measured count."""
         err = ba._validate_worker_result({
-            "checksums": {"final_combined": "abc"},
+            "checksums": {"final_combined": "y"},
             "cycles_data": [
                 {"cycle": 0, "kind": "warmup", "inventory_match": True,
                  "checksum": "x"},
@@ -372,7 +376,7 @@ class TestCorrectnessGate(unittest.TestCase):
 
     def test_validate_worker_result_catches_inventory_mismatch(self):
         err = ba._validate_worker_result({
-            "checksums": {"final_combined": "abc"},
+            "checksums": {"final_combined": "y"},
             "cycles_data": [
                 {"cycle": 0, "kind": "warmup", "inventory_match": True,
                  "checksum": "x"},
@@ -387,7 +391,7 @@ class TestCorrectnessGate(unittest.TestCase):
 
     def test_validate_worker_result_accepts_valid(self):
         err = ba._validate_worker_result({
-            "checksums": {"final_combined": "abc"},
+            "checksums": {"final_combined": "y"},
             "cycles_data": [
                 {"cycle": 0, "kind": "warmup", "inventory_match": True,
                  "checksum": "x"},
@@ -397,6 +401,206 @@ class TestCorrectnessGate(unittest.TestCase):
             "aggregate": {"wall_p95_ms": 1.0},
             "error": None,
         }, 1, expected_total_cycles=2)
+        self.assertIsNone(err)
+
+
+class TestArgValidation(unittest.TestCase):
+    """CLI argument validation rejects invalid values."""
+
+    def _make_args(self, **kwargs) -> argparse.Namespace:
+        defaults = {
+            "n_per_book": 10, "cycles": 5, "warmup_cycles": 2,
+            "runs": 1, "parallel_lanes": 1, "expiry_cycle": 0,
+            "mutation_rate": 0.1,
+        }
+        defaults.update(kwargs)
+        return argparse.Namespace(**defaults)
+
+    def test_valid_args_pass(self):
+        err = ba._validate_args(self._make_args())
+        self.assertIsNone(err)
+
+    def test_zero_n_per_book_rejected(self):
+        err = ba._validate_args(self._make_args(n_per_book=0))
+        self.assertIsNotNone(err)
+        self.assertIn("n-per-book", err)
+
+    def test_negative_n_per_book_rejected(self):
+        err = ba._validate_args(self._make_args(n_per_book=-5))
+        self.assertIsNotNone(err)
+
+    def test_zero_cycles_rejected(self):
+        err = ba._validate_args(self._make_args(cycles=0))
+        self.assertIsNotNone(err)
+        self.assertIn("cycles", err)
+
+    def test_negative_warmup_rejected(self):
+        err = ba._validate_args(self._make_args(warmup_cycles=-1))
+        self.assertIsNotNone(err)
+        self.assertIn("warmup", err)
+
+    def test_zero_runs_rejected(self):
+        err = ba._validate_args(self._make_args(runs=0))
+        self.assertIsNotNone(err)
+        self.assertIn("runs", err)
+
+    def test_zero_parallel_lanes_rejected(self):
+        err = ba._validate_args(self._make_args(parallel_lanes=0))
+        self.assertIsNotNone(err)
+        self.assertIn("parallel-lanes", err)
+
+    def test_negative_parallel_lanes_rejected(self):
+        err = ba._validate_args(self._make_args(parallel_lanes=-2))
+        self.assertIsNotNone(err)
+
+    def test_negative_expiry_rejected(self):
+        err = ba._validate_args(self._make_args(expiry_cycle=-1))
+        self.assertIsNotNone(err)
+        self.assertIn("expiry", err)
+
+    def test_expiry_beyond_total_rejected(self):
+        err = ba._validate_args(self._make_args(
+            expiry_cycle=100, warmup_cycles=2, cycles=5))
+        self.assertIsNotNone(err)
+        self.assertIn("expiry", err)
+
+    def test_nan_mutation_rate_rejected(self):
+        err = ba._validate_args(self._make_args(mutation_rate=float("nan")))
+        self.assertIsNotNone(err)
+        self.assertIn("mutation", err)
+
+    def test_inf_mutation_rate_rejected(self):
+        err = ba._validate_args(self._make_args(mutation_rate=float("inf")))
+        self.assertIsNotNone(err)
+
+    def test_negative_mutation_rate_rejected(self):
+        err = ba._validate_args(self._make_args(mutation_rate=-0.1))
+        self.assertIsNotNone(err)
+
+    def test_mutation_rate_above_one_rejected(self):
+        err = ba._validate_args(self._make_args(mutation_rate=1.5))
+        self.assertIsNotNone(err)
+
+    def test_mutation_rate_zero_ok(self):
+        err = ba._validate_args(self._make_args(mutation_rate=0.0))
+        self.assertIsNone(err)
+
+    def test_mutation_rate_one_ok(self):
+        err = ba._validate_args(self._make_args(mutation_rate=1.0))
+        self.assertIsNone(err)
+
+
+class TestValidateWorkerResultHardened(unittest.TestCase):
+    """_validate_worker_result rejects malformed input cleanly, never raises."""
+
+    def _valid_result(self) -> dict:
+        return {
+            "variant": "default",
+            "checksums": {"final_combined": "abc123"},
+            "cycles_data": [
+                {"cycle": 0, "kind": "warmup", "inventory_match": True,
+                 "checksum": "x0"},
+                {"cycle": 1, "kind": "measured", "inventory_match": True,
+                 "checksum": "abc123"},
+            ],
+            "aggregate": {"wall_p95_ms": 1.0},
+            "error": None,
+        }
+
+    def test_non_dict_rejected(self):
+        err = ba._validate_worker_result("not a dict", 1)
+        self.assertIsNotNone(err)
+        self.assertIn("not a dict", err)
+
+    def test_none_rejected(self):
+        err = ba._validate_worker_result(None, 1)
+        self.assertIsNotNone(err)
+
+    def test_list_rejected(self):
+        err = ba._validate_worker_result([1, 2, 3], 1)
+        self.assertIsNotNone(err)
+
+    def test_non_dict_cycle_entry_rejected(self):
+        r = self._valid_result()
+        r["cycles_data"][0] = "not a dict"
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+        self.assertIn("not a dict", err)
+
+    def test_non_int_cycle_index_rejected(self):
+        r = self._valid_result()
+        r["cycles_data"][0]["cycle"] = "zero"
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+        self.assertIn("non-int", err)
+
+    def test_duplicate_cycle_index_rejected(self):
+        r = self._valid_result()
+        r["cycles_data"][1]["cycle"] = 0  # duplicate of cycle 0
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+        self.assertIn("duplicate", err)
+
+    def test_missing_cycle_index_rejected(self):
+        r = self._valid_result()
+        r["cycles_data"][1]["cycle"] = 5  # gap: 0, 5 instead of 0, 1
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+        self.assertIn("sequential", err)
+
+    def test_empty_cycle_checksum_rejected(self):
+        r = self._valid_result()
+        r["cycles_data"][0]["checksum"] = ""
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+        self.assertIn("empty", err)
+
+    def test_missing_cycle_checksum_rejected(self):
+        r = self._valid_result()
+        del r["cycles_data"][0]["checksum"]
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+
+    def test_wrong_variant_rejected(self):
+        r = self._valid_result()
+        err = ba._validate_worker_result(r, 1, expected_variant="mimalloc")
+        self.assertIsNotNone(err)
+        self.assertIn("variant", err)
+
+    def test_correct_variant_accepted(self):
+        r = self._valid_result()
+        err = ba._validate_worker_result(r, 1, expected_variant="default")
+        self.assertIsNone(err)
+
+    def test_final_vs_last_checksum_mismatch_rejected(self):
+        r = self._valid_result()
+        r["checksums"]["final_combined"] = "different_from_last"
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+        self.assertIn("final_combined", err)
+
+    def test_non_dict_checksums_rejected(self):
+        r = self._valid_result()
+        r["checksums"] = "not a dict"
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+
+    def test_non_list_cycles_data_rejected(self):
+        r = self._valid_result()
+        r["cycles_data"] = "not a list"
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+
+    def test_non_dict_aggregate_rejected(self):
+        r = self._valid_result()
+        r["aggregate"] = "not a dict"
+        err = ba._validate_worker_result(r, 1)
+        self.assertIsNotNone(err)
+
+    def test_valid_result_accepted(self):
+        r = self._valid_result()
+        err = ba._validate_worker_result(r, 1, expected_total_cycles=2,
+                                          expected_variant="default")
         self.assertIsNone(err)
 
 
