@@ -326,7 +326,7 @@ def build_providers(demo: bool, once: bool = False):
     from .ingestion import registry, runtime
     from .bookmaker_config import load_bookmaker_config
     disabled = load_bookmaker_config().disabled_keys()
-    owned = registry.replaced(set(config.BOOKMAKERS) | (disabled & registry.infos().keys()))
+    owned = registry.replaced(set(config.BOOKMAKERS) | disabled)
     providers = []
     if config.BET365_CHROME_HYBRID and "pulsescore:bet365" not in owned and (
             "extension" not in config.PROVIDERS or not config.PULSESCORE_KEY
@@ -469,7 +469,7 @@ def build_live_providers(once: bool = False):
     from .ingestion import registry, runtime
     from .bookmaker_config import load_bookmaker_config
     disabled = load_bookmaker_config().disabled_keys()
-    owned = registry.replaced(set(config.BOOKMAKERS) | (disabled & registry.infos().keys()))
+    owned = registry.replaced(set(config.BOOKMAKERS) | disabled)
     providers = []
     if config.TIPSPORT_SK_LIVE and "provider:tipsport-sk-live" in owned:
         log.info("Starý zdroj Tipsport SK LIVE preskočený – stávkovku dodáva adaptér z BOOKMAKERS")

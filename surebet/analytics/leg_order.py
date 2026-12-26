@@ -1,9 +1,4 @@
-"""EV-optimal leg-ordering matrix across the 15 SK bookmaker pairs.
-
-Enforces the hard structural constraint from ``get_bookmaker_capabilities()``:
-any bookmaker with ``online_cancel_supported == False`` (``Synottip``) can
-NEVER be Leg 1, regardless of synthetic or empirical latency/odds-move stats.
-"""
+"""EV-optimal leg order within the approved roles and online cancellation limits."""
 from __future__ import annotations
 
 import math
@@ -20,9 +15,9 @@ from surebet.analytics.schemas import (
     SK_PAIRS_15,
     SimParams,
     TelemetrySnapshot,
-    canonical_pair,
-    get_bookmaker_capabilities,
+    planning_pair,
 )
+from surebet.execution.pilot_contracts import permits_leg
 from surebet.execution.storno import select_leg_order
 
 _CVAR_PENALTY_WEIGHT = 0.05
@@ -58,7 +53,10 @@ def _evaluate_direction(
     )
     res = simulate_execution(params, n_paths=n_paths, seed=seed)
     utility = res.ev_per_submitted_eur + _CVAR_PENALTY_WEIGHT * res.cvar_95_eur
-    infeasible_reason = None if feasible else "online_cancel_unsupported_leg2_only"
+    infeasible_reason = None
+    if not feasible:
+        infeasible_reason = ("registry_leg2_only" if params.leg1_online_cancel_supported
+                             else "online_cancel_unsupported_leg2_only")
     window_int = (
         int(round(params.leg1_cancel_window_sec))
         if params.leg1_cancel_window_sec is not None
@@ -137,8 +135,9 @@ def _build_rationale(
     ev_advantage_bps: float,
 ) -> str:
     if hard_constraint_enforced:
+        reason = "is restricted by the registry" if other.infeasible_reason == "registry_leg2_only" else "lacks online cancel"
         return (
-            f"Hard constraint: {other.leg1} lacks online cancel (LEG2_ONLY); "
+            f"Hard constraint: {other.leg1} {reason} (LEG2_ONLY); "
             f"{winner.leg1}->{winner.leg2} EV advantage {ev_advantage_bps:+.1f} bps vs counterfactual."
         )
     if abs(winner.ev_per_submitted_eur - other.ev_per_submitted_eur) < _EV_TIE_TOL_EUR:
@@ -198,10 +197,9 @@ def optimize_pair_leg_order(
     seed: int = 20261223,
 ) -> PairLegOrderDecision:
     """Choose the EV-optimal feasible leg order for ``(book_a, book_b)`` under hard storno rules."""
-    pair = canonical_pair(book_a, book_b)
-    caps = get_bookmaker_capabilities()
-    feasible_ab = caps[pair[0]].online_cancel_supported
-    feasible_ba = caps[pair[1]].online_cancel_supported
+    pair = planning_pair(book_a, book_b)
+    feasible_ab = permits_leg(pair[0], first=True) and permits_leg(pair[1], first=False)
+    feasible_ba = permits_leg(pair[1], first=True) and permits_leg(pair[0], first=False)
     if not feasible_ab and not feasible_ba:
         raise ValueError(
             f"Neither {pair[0]!r} nor {pair[1]!r} supports online cancel; no feasible Leg 1 exists."
@@ -318,7 +316,7 @@ def build_leg_ordering_matrix(
     n_paths: int = 8_000,
     seed: int = 20261223,
 ) -> list[PairLegOrderDecision]:
-    """Compute optimal feasible leg-ordering decisions for all 15 SK bookmaker pairs."""
+    """Compute optimal feasible leg-ordering decisions for approved SK pairs."""
     return [
         optimize_pair_leg_order(
             a,
