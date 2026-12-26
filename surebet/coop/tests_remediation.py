@@ -302,21 +302,25 @@ class NativeEvidence(Loopback):
     def test_stake_requires_each_returned_outcome_and_rejects_mixed_stamps(self):
         from ..bookmakers.stake.tests import AB, DETAIL_AT, CaptureSource, _item, _mk_rows
 
-        def capture(offsets):
+        def capture(offsets, enabled=True):
             item = _item(detail=True, fid=AB)
             raw = next(f for f in item["data"]["fx"] if str(f["id"]) == AB)
             for _, _, m in _mk_rows(raw):
                 for i, outcome in enumerate(m.get("outcomes") or ()):
                     if offsets and offsets[i % len(offsets)] is not None:
                         outcome["coop_observed_at"] = item["started_at"] + offsets[i % len(offsets)]
-            src = CaptureSource(clock=lambda: DETAIL_AT)
+            env = {"SUREBET_COOP_SOCKET": str(self.root / "perm")} if enabled else {}
+            with patch.dict(os.environ, env, clear=True):
+                src = CaptureSource(clock=lambda: DETAIL_AT)
             self.assertIsNone(src.accept(item))
             fx = next(f for f in src.collect()[0].fixtures if f.id == AB)
             m = next(m for m in fx.markets if m.semantics and m.status == "open"
                      and len(m.selections) >= 2 and all(s.offered for s in m.selections))
             return fx, m, item["started_at"]
 
-        for offsets in ((), (0, None), (0, .1), (0, -1)):
+        fx, m, _ = capture((0,), False)
+        self.assertTrue(all(selection_stamp(s) is None for s in m.selections))
+        for offsets in ((), (0, None), (0, .1), (0, -1), (0, float("nan"))):
             fx, m, _ = capture(offsets)
             self.assertIsNone(selection_stamp(m.selections[1]))
             with self.assertRaises(ValueError):
@@ -324,6 +328,38 @@ class NativeEvidence(Loopback):
         fx, m, at = capture((0,))
         self.assertEqual({selection_stamp(s) for s in m.selections}, {at})
         self.assertEqual({c["at"] for c in project(fx, m)["cells"]}, {at})
+
+    def test_stake_untrusted_time_does_not_change_default_mapping(self):
+        from ..bookmakers.stake.tests import AB, _full_rows, _mk_rows, mapping
+
+        raw = _full_rows(AB)
+        for _, _, m in _mk_rows(raw):
+            for outcome in m.get("outcomes") or ():
+                outcome["coop_observed_at"] = 100
+        for enabled, at, seen in ((False, 100, 101), (True, None, 101), (True, 100, None),
+                                  (True, float("nan"), 101), (True, 100, 99)):
+            markets = mapping.fixture_markets(AB, "soccer", raw, confirmed_at=at, observed_at=seen,
+                                              transport="cdp", max_age=300., cooperative=enabled)
+            self.assertTrue(markets)
+            self.assertTrue(all(selection_stamp(s) is None for m in markets for s in m.selections))
+
+    def test_header_delta_without_any_receipts_does_not_republish(self):
+        upstream = OddsStore(clock=lambda: self.t)
+        producer = self.endpoint(BOOK, upstream, "prematch")
+        worker = Worker(BOOK, self.cap.get, lambda op, body: self.auth.call(BACKSTOP, op, body),
+                        producer, authority=self.auth, clock=lambda: self.t)
+        worker.heartbeat()
+        self.assertTrue(worker.permit())
+        first = fixture(self.t)
+        upstream.apply(Batch("TipsportSK", "prematch", "a", 1, "snapshot", self.t,
+                             Health(True, "connected"), fixtures=(first,)))
+        self.assertEqual(worker.pump(), 1)
+        self.t += .5
+        upstream.apply(Batch("TipsportSK", "prematch", "a", 2, "delta", self.t,
+                             Health(True, "connected"), after=1, confirmed=(("1", self.t),)))
+        self.assertEqual(worker.pump(), 0)
+        stored = self.auth.store.find_fixture("TipsportSK", "1")
+        self.assertEqual(stored.markets[0].confirmed_at, first.confirmed_at)
 
     def test_tipos_full_pass_unchanged_receipts_and_forced_c4_through_wire(self):
         from ..bookmakers.tipos.tests import CAPTURE_AT, Clock, FakeClient, adapter_for
