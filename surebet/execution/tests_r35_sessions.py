@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
+import itertools
+from pathlib import Path
+import sqlite3
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -375,6 +379,64 @@ class KeeperColdProbeTests(unittest.TestCase):
         self.assertEqual(bridge.seen, 1, "a WAF is never re-probed")
         self.assertTrue(self.store.get_session("Synottip").manual_vnc_required)
 
+    def test_gate_in_autofill_response_overrides_success_even_before_submission(self):
+        self.seed("TipsportSK")
+        reason = "relogin_not_submitted:cloudflare_waf"
+        bridge = _Bridge(GUEST, relogin=[{**IN, "relogin_attempted": False, "auto_relogin_reason": reason}])
+        keeper = self.keeper(bridge)
+        keeper.run_cycle(bookmakers=("TipsportSK",))
+        sess = self.store.get_session("TipsportSK")
+        self.assertFalse(sess.logged_in)
+        self.assertTrue(sess.manual_vnc_required)
+        self.assertEqual(sess.keepalive_status, "needs_attention")
+        self.assertEqual(sess.attention_reason, reason)
+        self.now += 3600
+        self.keeper(bridge).run_cycle(bookmakers=("TipsportSK",))
+        self.assertEqual((bridge.seen, bridge.relogins), (1, 1))
+
+    def test_gate_from_manual_check_blocks_forced_and_preflight_relogin(self):
+        for reason in ("logout_rg", "access_gate_blocked:logout_rg",
+                       "relogin_not_submitted:access_gate_blocked:logout_rg",
+                       "access_gate_blocked:cloudflare_waf", "access_gate_blocked:captcha",
+                       "access_gate_blocked:challenge_2fa", "http_403_forbidden", "http_403", "http_429",
+                       "http_redirect_302", "access_denied_waf", "unexpected_html", "login_required",
+                       "relogin_not_submitted:proxy_error", "relogin_not_submitted:something_new",
+                       "never_seen_before", None):
+            with self.subTest(reason=reason):
+                self.seed("Tipos", status="needs_attention", logged_in=False, needs_attention=True,
+                          attention_reason=reason)
+                bridge = _Bridge(GUEST, relogin=[IN])
+                keeper = self.keeper(bridge)
+                keeper.run_cycle(bookmakers=("Tipos",))
+                keeper.attempt_preexec_relogin("Tipos", now_ts=self.now)
+                for _ in range(2):
+                    keeper.run_cycle(bookmakers=("Tipos",), force=True)
+                    self.now += 7200
+                    keeper.attempt_preexec_relogin("Tipos", now_ts=self.now)
+                self.assertEqual(bridge.relogins, 0)
+                self.assertTrue(self.store.get_session("Tipos").manual_vnc_required)
+
+    def test_known_harmless_reasons_still_allow_one_login(self):
+        for reason in ("probe_inconclusive", "http_503", "access_gate_blocked:main_document_load_failed",
+                       "active_browser_lock", "session_logged_out"):
+            with self.subTest(reason=reason):
+                self.setUp()
+                self.seed("Tipos", status="needs_attention", logged_in=False, needs_attention=True,
+                          attention_reason=reason)
+                bridge = _Bridge(GUEST, relogin=[IN])
+                self.keeper(bridge).run_cycle(bookmakers=("Tipos",), force=True)
+                self.assertEqual(bridge.relogins, 1)
+
+    def test_owner_logout_survives_forced_checks_without_relogin(self):
+        self.seed("Tipos", status="logged_out", logged_in=False, detail="logout")
+        bridge = _Bridge(GUEST, relogin=[IN])
+        keeper = self.keeper(bridge)
+        for _ in range(2):
+            keeper.run_cycle(bookmakers=("Tipos",), force=True)
+            self.now += 7200
+        self.assertEqual(bridge.relogins, 0)
+        self.assertFalse(self.store.get_session("Tipos").manual_vnc_required)
+
     def test_two_books_never_probed_cold_at_the_same_moment(self):
         self.seed("Synottip")
         self.seed("TipsportSK")
@@ -403,6 +465,72 @@ class KeeperColdProbeTests(unittest.TestCase):
         self.assertGreaterEqual(calls[1][1] - calls[0][1], keeper.stagger_sec)
 
 
+HOLD_TEST_EVENTS = 2
+
+
+class AutoLoginHoldTests(unittest.TestCase):
+    setUp, seed, keeper = KeeperColdProbeTests.setUp, KeeperColdProbeTests.seed, KeeperColdProbeTests.keeper
+
+    def test_no_order_of_checks_ever_lifts_a_hold(self):
+        """Every order of events after each start: only a proven login or no hold at all permits a login."""
+        gate = unclear("access_gate_blocked:cloudflare_waf", gate_blocked=True, gate_kind="cloudflare_waf")
+        events = {
+            "guest": (GUEST, False), "guest_forced": (GUEST, True),
+            "unclear": (unclear("probe_inconclusive"), False), "unclear_forced": (unclear("probe_inconclusive"), True),
+            "gate_forced": (gate, True),
+            "manual_unclear": ("probe_inconclusive", None), "manual_5xx": ("http_503", None),
+        }
+        starts = [dict(status="needs_attention", logged_in=False, needs_attention=True, attention_reason=reason, **extra)
+                  for reason in ("cloudflare_waf:cloudflare_title:x", "logout_rg", "probe_failed", "unexpected_html",
+                                 "never_seen_before", "relogin_not_submitted:relogin_error", None)
+                  for extra in ({}, {"manual_vnc_required": True})]
+        starts.append(dict(status="logged_out", logged_in=False, detail="logout"))
+        for book in ("Tipos", "FortunaSK"):
+            for start in starts:
+                for order in itertools.product(events, repeat=HOLD_TEST_EVENTS):
+                    self.now = NOW
+                    self.seed(book, status="logged_in", logged_in=True)
+                    self.seed(book, **start)
+                    bridge = _Bridge(GUEST, relogin=[IN])
+                    for name in order + ("guest", "guest_forced"):
+                        reply, force = events[name]
+                        self.now += 4000
+                        if force is None:
+                            self.store.update_session_state(book, {
+                                "status": "needs_attention", "logged_in": False, "needs_attention": True,
+                                "attention_reason": reply, "last_checked_at": self.now}, now_ts=self.now)
+                            continue
+                        bridge.checks = [reply]
+                        keeper = self.keeper(bridge)
+                        keeper.run_cycle(bookmakers=(book,), force=force)
+                        keeper.attempt_preexec_relogin(book, now_ts=self.now)
+                    self.assertEqual(bridge.relogins, 0, (book, start, order))
+                    self.assertTrue(self.store.get_session(book).auto_login_hold)
+                    self.assertFalse(self.store.reserve_auto_login(book, now_ts=self.now))
+
+    def test_hold_is_backfilled_and_only_a_proven_login_lifts_it(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "pilot.sqlite3"
+        self.store = PilotStore(path, clock=lambda: self.now)
+        self.seed("Tipos", status="needs_attention", logged_in=False, needs_attention=True, attention_reason="captcha")
+        self.store.close()
+        conn = sqlite3.connect(path)
+        conn.execute("ALTER TABLE pilot_sessions DROP COLUMN auto_login_hold")
+        conn.commit()
+        conn.close()
+        self.store = PilotStore(path, clock=lambda: self.now)
+        self.addCleanup(self.store.close)
+        self.assertEqual(self.store.get_session("Tipos").auto_login_hold, "captcha")
+        self.store.update_session_state("Tipos", {"status": "logged_out", "logged_in": False}, now_ts=NOW)
+        self.assertEqual(self.store.get_session("Tipos").auto_login_hold, "captcha")
+        self.store.update_session_state("Tipos", {**IN, "last_checked_at": NOW}, now_ts=NOW)
+        self.assertIsNone(self.store.get_session("Tipos").auto_login_hold)
+        self.assertFalse(self.store.reserve_auto_login("Tipos", now_ts=NOW))
+        self.store.update_config({"auto_relogin_enabled": True})
+        self.assertTrue(self.store.reserve_auto_login("Tipos", now_ts=NOW))
+
+
 class MonacoBetColdConfirmTests(KeeperColdProbeTests):
     def _cycle_to_parking_point(self, keeper, bridge):
         keeper.run_cycle(bookmakers=("MonacoBetSK",))
@@ -418,6 +546,8 @@ class MonacoBetColdConfirmTests(KeeperColdProbeTests):
         keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
         out = self._cycle_to_parking_point(keeper, bridge)
         self.assertEqual(bridge.seen, 1, "exactly one cold read-only confirmation")
+        self.assertEqual(keeper._exec_client.checks, ["MonacoBetSK"] * 2)
+        self.assertEqual(bridge.relogins, 0)
         self.assertEqual(out["MonacoBetSK"]["outcome"], "ok")
         sess = self.store.get_session("MonacoBetSK")
         self.assertTrue(sess.logged_in)
@@ -437,6 +567,28 @@ class MonacoBetColdConfirmTests(KeeperColdProbeTests):
                 self.assertEqual(out["MonacoBetSK"]["outcome"], "manual_vnc_required")
                 self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
 
+    def test_confirmation_exception_cannot_leave_an_expired_session_logged_in(self):
+        self.seed("MonacoBetSK")
+        bridge = _Bridge(IN)
+        keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
+        with patch.object(bridge, "check", side_effect=RuntimeError("probe failed")) as check:
+            out = self._cycle_to_parking_point(keeper, bridge)
+        check.assert_called_once_with("MonacoBetSK")
+        self.assertEqual(out["MonacoBetSK"]["outcome"], "manual_vnc_required")
+        self.assertFalse(self.store.get_session("MonacoBetSK").logged_in)
+        self.assertEqual(bridge.relogins, 0)
+
+    def test_challenge_outranks_conflicting_success_and_busy(self):
+        self.seed("TipsportSK")
+        bridge = _Bridge({**IN, "deferred": True, "gate": "none",
+                          "attention_reason": "access_gate_blocked:cloudflare_waf"})
+        keeper = self.keeper(bridge)
+        keeper.run_cycle(bookmakers=("TipsportSK",))
+        sess = self.store.get_session("TipsportSK")
+        self.assertFalse(sess.logged_in)
+        self.assertEqual(sess.attention_reason, "access_gate_blocked:cloudflare_waf")
+        self.assertEqual(bridge.relogins, 0)
+
     def test_confirmation_waits_out_the_pause_then_confirms_once(self):
         for cold_reply, parked in ((IN, False), (unclear("probe_inconclusive"), True)):
             with self.subTest(parked=parked):
@@ -455,6 +607,20 @@ class MonacoBetColdConfirmTests(KeeperColdProbeTests):
                 sess = self.store.get_session("MonacoBetSK")
                 self.assertEqual(sess.manual_vnc_required, parked)
                 self.assertEqual(sess.logged_in, not parked)
+
+    def test_cold_gate_replaces_ambiguity_and_survives_restart(self):
+        self.seed("MonacoBetSK")
+        bridge = _Bridge({**IN, "gate": {"kind": "cloudflare_waf", "blocked": True}})
+        keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
+        self._cycle_to_parking_point(keeper, bridge)
+        sess = self.store.get_session("MonacoBetSK")
+        self.assertEqual(sess.attention_reason, "cloudflare_waf")
+        self.assertEqual(sess.keepalive_status, "needs_attention")
+        self.assertIsNone(sess.auto_relogin_attempted_at)
+        self.assertFalse(sess.logged_in)
+        self.now += 3600
+        self.keeper(bridge).run_cycle(bookmakers=("MonacoBetSK",))
+        self.assertEqual((bridge.seen, bridge.relogins), (1, 0))
 
     def test_confirmation_never_happens_after_a_gate(self):
         self.seed("MonacoBetSK")

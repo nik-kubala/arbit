@@ -1,7 +1,6 @@
 // node --test surebet/inspector/redesign/static/preview_pilot.test.mjs
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import {
   PILOT_BOOKS,
   AUTO_RELOGIN_BOOKS,
@@ -351,7 +350,40 @@ describe("preview_pilot pure validators, formatters & contract normalizers", () 
     const safeFromMalicious = resolveVncInfo({ vnc: { vnc_url: "javascript:alert(1)", port: 5999, ssh_tunnel_cmd: "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2" } });
     assert.equal(safeFromMalicious.url, "vnc://127.0.0.1:5999");
     assert.match(safeFromMalicious.sshTunnelCmd, /ssh -N -L/);
+    assert.equal(safeFromMalicious.macShortcut, true);
+    assert.equal(safeFromMalicious.macCommand, undefined);
+    const alt = resolveVncInfo({ port: 5998, ssh_tunnel_cmd: "ssh -N -L 127.0.0.1:5998:127.0.0.1:5998 proxmox2" });
+    assert.equal(alt.macShortcut, false);
+    for (const bad of [alt.sshTunnelCmd + "; echo unsafe", alt.sshTunnelCmd + "\nopen foo",
+                       alt.sshTunnelCmd.replace("5998", "5999"), alt.sshTunnelCmd.replaceAll("5998", "5901"),
+                       alt.sshTunnelCmd.replace("proxmox2", "foreign.invalid")]) {
+      const vnc = resolveVncInfo({ port: 5998, ssh_tunnel_cmd: bad });
+      assert.equal(vnc.macShortcut, false);
+      assert.equal(vnc.sshTunnelCmd, null);
+    }
+    const waf = normalizeSessionEntry("TipsportSK", {
+      status: "needs_attention", auto_relogin_reason: "cloudflare_waf", manual_vnc_required: true,
+      auto_relogin_cooldown_remaining_sec: 1200, keepalive_status: "needs_attention",
+    });
+    const display = deriveSessionResilienceDisplay(waf);
+    assert.match(display.detail, /Cloudflare.*Odhlásenie sa nepotvrdilo/);
+    assert.doesNotMatch(display.headline + display.detail, /zlyhal|cooldown/);
     assert.equal(resolveVncInfo(null).url, DEFAULT_VNC_URL);
+  });
+
+  it("never displays stale, stopped, incomplete or held accounts as verified", () => {
+    for (const extra of [{session_stale: true}, {access_stopped: true}, {auto_login_hold: true}]) {
+      const sess = normalizeSessionEntry("Stake", {
+        status: "logged_in", logged_in: true, status_label_sk: "Prihlásený", ...extra,
+      });
+      assert.notEqual(sess.dotTone, "ok");
+      assert.notEqual(sess.labelSk, "Prihlásený");
+      assert.notEqual(deriveSessionResilienceDisplay(sess).tone, "ok");
+    }
+    assert.equal(normalizeSessionEntry("Stake", {status: "unexpected"}).labelSk, "Neoverené");
+    const stopped = normalizeSessionEntry("MonacoBetSK", {access_stopped: true, manual_vnc_required: true});
+    assert.equal(stopped.manualVncRequired, false);
+    assert.equal(deriveSessionResilienceDisplay(stopped).kind, "access_stop");
   });
 
   it("normalizes canonical slugs, click coordinates ({x,y} & [x,y]), and odds drift", () => {
@@ -767,6 +799,8 @@ describe("BetTracker + Pilot full lifecycle, VNC 2-step flow, E-STOP, forensic b
 
     const vncLink = root.find((e) => e.attrs["data-pilot-vnc-link"] === "NikeSK");
     assert.ok(vncLink);
+    assert.match(root.textContent, /BetTracker-VNC\.command/);
+    assert.doesNotMatch(root.textContent, /Tunel beží|VNC tunel pre/);
     assert.equal(vncLink.attrs.href, "vnc://127.0.0.1:5999");
     assert.match(root.textContent, /ssh -N -L 127\.0\.0\.1:5999/);
 
@@ -1341,6 +1375,39 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     assert.doesNotMatch(pilot.renderSection().textContent, /DRY-RUN\) zapnutý/);
   }));
 
+  it("uses the server's post-VNC verdict without a second check", withDomAndBlobMocks(async () => {
+    const posts = [];
+    const pilot = pilotFor(async (url, init) => {
+      if (init.method === "GET") return jsonResponse(200, makeStatusPayload({
+        vnc_active_bookmaker: "NikeSK", nike: {status: "login_in_progress", login_active: true},
+      }));
+      posts.push(url);
+      return jsonResponse(200, {ok: true, check_completed: true, status: ready(), session: ready().sessions.NikeSK});
+    });
+    await pilot.refreshStatus();
+    const vnc = attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK");
+    vnc.findAll(e => e.tagName === "BUTTON").find(b => b.textContent.includes("Hotovo")).dispatch("click");
+    await tick();
+    assert.deepEqual(posts, ["/api/pilot/session/NikeSK/login-stop"]);
+    assert.equal(attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK"), null);
+  }));
+
+  it("requires explicit confirmation to recover exactly the displayed abandoned action", withDomAndBlobMocks(async (dom) => {
+    const posts = [];
+    const pilot = pilotFor(async (url, init) => {
+      if (init.method === "GET") return jsonResponse(200, {...ready(), session_action_active: true, session_action_started_at: 1700000000.25});
+      posts.push([url, JSON.parse(init.body)]);
+      return jsonResponse(200, {ok: true, status: makeStatusPayload()});
+    });
+    await pilot.refreshStatus();
+    attr(pilot.renderSection(), "data-recover-session", "true").dispatch("click");
+    assert.equal(posts.length, 0);
+    const modal = attr(dom.body, "data-pilot-modal", "recover-session");
+    modal.findAll(e => e.tagName === "BUTTON").find(b => b.textContent.includes("Uvoľniť")).dispatch("click");
+    await tick();
+    assert.deepEqual(posts, [["/api/pilot/sessions/recover-action", {expected_started_at: 1700000000.25, operator_confirmed: true}]]);
+  }));
+
   it("keeps VNC visible after failed cancel, then closes it on confirmation", withDomAndBlobMocks(async () => {
     const active = makeStatusPayload({
       vnc_active_bookmaker: "NikeSK",
@@ -1461,9 +1528,9 @@ describe("AG-REVIEW NO-GO remediation regressions (P1-1..P1-3 & P2-1..P2-5)", ()
       logged_in: false,
       balance_display: "999,00 €",
     });
-    assert.equal(contra.state, "logged_out");
+    assert.equal(contra.state, "inconclusive");
     assert.equal(contra.loggedIn, false);
-    assert.equal(contra.labelSk, "Odhlásený");
+    assert.equal(contra.labelSk, "Neoverené");
     assert.equal(contra.balanceText, "–");
 
     // Missing master_env_live_allowed fails closed
@@ -1883,6 +1950,12 @@ describe("R22 Fix #2: Session keep-alive, Chrome autofill auto-relogin & manual 
     assert.equal(legacy.autoKeepaliveEnabled, true);
     assert.equal(legacy.autoReloginEnabled, false);
     assert.equal(legacy.keepaliveIntervalSec, 1200);
+    assert.equal(legacy.effectiveKeepaliveIntervalSec, 1200);
+    const capped = normalizePilotStatus({ keepalive_interval_sec: 1200, effective_keepalive_interval_sec: 600 });
+    assert.equal(capped.keepaliveIntervalSec, 1200);
+    assert.equal(capped.effectiveKeepaliveIntervalSec, 600);
+    const loggedIn = normalizeSessionEntry("FortunaSK", { status: "logged_in", logged_in: true });
+    assert.match(deriveSessionResilienceDisplay(loggedIn, capped).headline, /10 min/);
     assert.equal(legacy.keepaliveStaggerSec, 25);
     assert.equal(legacy.reloginCooldownSec, 1200);
     assert.equal(legacy.sessions.FortunaSK.manualVncRequired, false);
@@ -1939,7 +2012,7 @@ describe("R22 Fix #2: Session keep-alive, Chrome autofill auto-relogin & manual 
     assert.equal(nkDisp.kind, "manual_vnc_required");
     assert.equal(nkDisp.tone, "bad");
     assert.equal(nkDisp.urgent, true);
-    assert.equal(nkDisp.headline, "Vyžaduje VNC (2FA / zlyhal auto-relogin)");
+    assert.equal(nkDisp.headline, "Skontroluj účet cez VNC");
     assert.match(nkDisp.detail, /Vyžaduje 2FA \/ SMS overenie/);
     assert.match(nkDisp.detail, /cooldown ešte 18 min/);
 
@@ -2202,7 +2275,7 @@ describe("R22 Fix #2: Session keep-alive, Chrome autofill auto-relogin & manual 
     assert.ok(nkCard.find((e) => e.attrs["data-session-vnc-required-badge"] === "true"));
     const vncAlert = nkCard.find((e) => e.attrs["data-manual-vnc-alert"] === "true");
     assert.ok(vncAlert);
-    assert.match(vncAlert.textContent, /Vyžaduje VNC \(2FA \/ zlyhal auto-relogin\)/);
+    assert.match(vncAlert.textContent, /Skontroluj účet cez VNC/);
     assert.match(vncAlert.textContent, /cooldown ešte 20 min/);
 
     // 409 execution_in_progress handled cleanly with Slovak warning feedback
@@ -3152,3 +3225,4 @@ describe("R34c: attempt outcome categories, filters and summary metrics", () => 
     assert.match(urls.at(-1), /category=technical&bookmaker=Tipos/);
   }));
 });
+import { readFileSync } from "node:fs";

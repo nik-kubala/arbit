@@ -114,8 +114,15 @@ _ANOMALY_LABELS_SK: dict[str, str] = {
 
 _VNC_REQUIRED_REASONS_SK: dict[str, str] = {
     "auto_relogin_outcome_unknown": "Výsledok posledného automatického prihlásenia sa nepodarilo zistiť",
-    "auto_relogin_daily_limit": "Denný strop automatických prihlásení je vyčerpaný, stávkovňa opakovane ukončuje reláciu",
+    "auto_relogin_daily_limit": "Denný limit automatických prihlásení je vyčerpaný",
+    "vnc_unverified": "Po ukončení VNC sa prihlásenie nepodarilo overiť",
+    "vnc_guest": "Po ukončení VNC je účet odhlásený",
+    "conflicting_session": "Stránka zobrazuje súčasne prihlásenie aj znaky aktívneho účtu",
+    "probe_inconclusive": "Stav účtu sa nepodarilo overiť",
     "autofill_empty": "Chrome Password Manager nevyplnil prihlasovacie údaje (prázdne polia)",
+    "http_redirect_302": "Stávkovka presmerovala kontrolu na inú stránku",
+    "access_denied_waf": "Prístup zastavila ochrana stránky",
+    "logout_rg": "Stávkovka ukončila reláciu cez logout-rg. Automatické prihlásenie je pozastavené.",
     "login_form_not_found": "Prihlasovací formulár sa na stránke nenašiel",
     "login_failed": "Automatické prihlásenie zlyhalo (účet ostal odhlásený)",
     "challenge_2fa": "Vyžadované 2FA / SMS overenie",
@@ -770,22 +777,27 @@ class PilotTelegramNotifier:
         """Single Slovak alert when auto-relogin fails or 2FA/CAPTCHA/WAF requires manual VNC login."""
         bm_disp = _book_display(bookmaker)
         raw_code = str(_unwrap_enum(reason) or "session_logged_out").strip()
-        code_low = raw_code.lower().removeprefix("relogin_not_submitted:")
+        code_low = raw_code.lower().removeprefix("relogin_not_submitted:").removeprefix("access_gate_blocked:")
         reason_label = _VNC_REQUIRED_REASONS_SK.get(code_low, sanitize_telegram_text(raw_code, max_len=200))
+        blocked_check = not auto_relogin_attempted and code_low in (
+            "cloudflare_waf", "waf_blocked", "access_denied_waf", "http_redirect_302", "captcha", "http_403_forbidden", "http_403")
+        headline = "Kontrola relácie bola zastavená" if blocked_check else "Skontroluj účet cez VNC"
         lines: list[str] = [
-            f"🔐 <b>PILOT · Vyžaduje sa ručné VNC prihlásenie ({bm_disp})</b>",
+            f"🔐 <b>PILOT · {headline} ({bm_disp})</b>",
             f"<b>Stávkovka:</b> {bm_disp}",
             f"<b>Dôvod:</b> {reason_label} (<code>{sanitize_telegram_text(raw_code, max_len=64)}</code>)",
         ]
+        if blocked_check:
+            lines.append("Odhlásenie sa nepotvrdilo. Automatické prihlásenie sa neodoslalo.")
         if auto_relogin_attempted:
-            cd_txt = f" (cooldown {int(cooldown_minutes)} min)" if cooldown_minutes is not None and cooldown_minutes > 0 else ""
-            lines.append(
-                f"<b>Auto-relogin:</b> 1 pokus zlyhal — ďalšie automatické pokusy sú zablokované{cd_txt}, bez opakovania."
-            )
+            lines.append("<b>Auto-relogin:</b> Prihlásenie sa nepotvrdilo. Ďalší pokus je zablokovaný do overenia účtu.")
+            if cooldown_minutes is not None and cooldown_minutes > 0:
+                lines.append(f"Minimálny odstup pokusov je {int(cooldown_minutes)} min. Jeho uplynutie blokovanie nezruší.")
         if pilot_halted:
             lines.append("⛔ <b>Živý pilot bol automaticky zastavený (HALTED) a odzbrojený.</b>")
         lines.append(
-            f"👉 <b>Postup:</b> Otvor BetTracker → Automat → klikni <b>Prihlásiť (VNC)</b> pre {bm_disp} a prihlás sa ručne."
+            f"👉 Otvor BetTracker → Automat → Relácie → {bm_disp} → <b>Prihlásiť</b>. "
+            "Skontroluj účet cez VNC a klikni na <b>Hotovo / Skontrolovať</b>."
         )
         lines.extend(self._footer(None))
         return self._send("session_vnc_required", _clip_message(lines))

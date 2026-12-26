@@ -431,10 +431,14 @@ class TestPilotSessionKeeper(unittest.TestCase):
                 self.assertTrue(store.get_session("Tipos").login_active)
                 self.assertEqual(bridge.calls, [])
             state["active_units"] = []
+            bridge.check = lambda bm: bridge.calls.append(("check", bm)) or {"ok": True, "bookmaker": bm}
             keeper.run_cycle()
             self.assertFalse(store.get_session("Tipos").login_active)
             self.assertFalse(store.get_session("Tipos").logged_in)
-            self.assertEqual(bridge.calls, [("keepalive", "NikeSK")])
+            self.assertEqual(bridge.calls, [("check", "Tipos")])
+            self.assertTrue(store.get_session("Tipos").needs_attention)
+            keeper.run_cycle(bookmakers=("NikeSK",))
+            self.assertEqual(bridge.calls, [("check", "Tipos"), ("keepalive", "NikeSK")])
             self.assertEqual(store.get_session("NikeSK").checked_at, now)
 
     def test_tipos_periodic_probe_never_uses_warm_slot_or_retries_challenge(self) -> None:
@@ -630,14 +634,16 @@ class TestPilotSessionKeeper(unittest.TestCase):
                 }
             ]
 
+            check_time = now + 1300.0
+            bridge.relogin_replies["FortunaSK"][0]["checked_at"] = check_time
             keeper = PilotSessionKeeper(
                 store,
                 bridge,
                 telegram_notifier=notifier,
-                clock=lambda: now + 1300.0,
+                clock=lambda: check_time,
                 sleep_fn=lambda _: None,
             )
-            res = keeper.run_cycle(now_ts=now + 1300.0, force=False)
+            res = keeper.run_cycle(now_ts=check_time, force=False)
             self.assertEqual(res["FortunaSK"]["outcome"], "relogin_ok")
             self.assertTrue(res["FortunaSK"]["relogin_attempted"])
             self.assertEqual(res["NikeSK"]["outcome"], "manual_vnc_required")

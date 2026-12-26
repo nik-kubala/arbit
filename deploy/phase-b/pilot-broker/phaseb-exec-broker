@@ -47,7 +47,7 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 import urllib.request
 from typing import Any, Callable, Mapping
 
@@ -1279,7 +1279,8 @@ def _check_tier23_shell_session_health(
     _ensure_repo_on_syspath()
     from surebet.execution.adapters.base import SessionHealthResult, SessionHealthStatus
     from surebet.execution.readers.models import AccessGateKind, sanitize_text
-    from surebet.execution.readers.waf import detect_access_gate
+    from surebet.execution.readers.waf import detect_access_gate, _classify_redirect_target
+    from surebet.session_evidence import check_navigation, marker_problem
 
     now = time.time()
     meta = dict(response_meta or {})
@@ -1291,8 +1292,13 @@ def _check_tier23_shell_session_health(
     )
     err_text = str(meta.get("error_text") or "")
     cur_url = str(getattr(drv, "url", "") or meta.get("url") or "")
-    parsed = urlsplit(cur_url)
-    host = (parsed.hostname or "").lower()
+    def _host(url: str) -> str:
+        try:
+            return (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            return ""
+
+    host = _host(cur_url)
     allowed_hosts = _TIER23_SHELL_HOSTS.get(bookmaker, frozenset())
 
     def _res(
@@ -1336,6 +1342,32 @@ def _check_tier23_shell_session_health(
 
     def _gate_res_to_health(gr: Any) -> SessionHealthResult:
         gr_reason = str(getattr(gr, "reason", "") or "")
+        if gr.kind == AccessGateKind.CLOUDFLARE_WAF:
+            # Reasons may contain a request URL or header value. Only emit a fixed category.
+            rule = gr_reason.partition(":")[0].removeprefix("http_403_")
+            if rule not in {"cf-mitigated", "cloudflare_title", "cloudflare_dom", "cloudflare_body", "challenge_url_path"}:
+                rule = "other"
+            print(f"phaseb-exec-broker: session_gate bookmaker={bookmaker} rule={rule} http_status={status_int}",
+                  file=sys.stderr, flush=True)
+        # Only a positively identified login page proves a guest. An OTP prompt stays a gate.
+        if gr.kind == AccessGateKind.LOGIN_REQUIRED and login_chain and gr_reason.startswith(
+                ("login_wall_", "login_url_path:", "login_title:")):
+            return _guest("login_wall")
+        if gr.kind == AccessGateKind.HTTP_REDIRECT_302 and status_int == 200:
+            # The redirect classifier runs before DOM challenges. Require a completed
+            # navigation to a login page or positive form evidence, never a bare 3xx.
+            dom_gate = detect_access_gate(drv.readonly_page_view(), bookmaker)
+            if dom_gate.blocked and dom_gate.kind != AccessGateKind.HTTP_REDIRECT_302:
+                return _gate_res_to_health(dom_gate)
+            target = _classify_redirect_target(cur_url)
+            if (login_chain and gr.signals.login_wall_blocking_content and not dom_gate.blocked
+                    and (dom_gate.signals.has_login_input or (target and target[0] == "login"))):
+                return _guest("login_redirect")
+            for seen, kind in ((gr.signals.has_challenge, AccessGateKind.CLOUDFLARE_WAF),
+                               (gr.signals.has_maintenance, AccessGateKind.MAINTENANCE),
+                               (gr.signals.has_geo_block, AccessGateKind.GEO_BLOCK)):
+                if seen:
+                    return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=kind.value, gate=kind)
         if (
             gr.kind == AccessGateKind.UNEXPECTED_HTML
             and gr_reason.startswith(("browser_error_page_dom:neterror", "browser_error_page:", "navigation_error:"))
@@ -1365,7 +1397,47 @@ def _check_tier23_shell_session_health(
             detail=sanitize_text(err_text)[:120],
             transient=True,
         )
+
+    def _allowed_origin(url: str) -> bool:
+        try:
+            origin = urlsplit(url)
+            return (origin.scheme == "https" and (origin.hostname or "").lower() in allowed_hosts
+                    and origin.username is None and origin.port in (None, 443))
+        except ValueError:
+            return False
+
+    hops = meta.get("redirect_chain") or ()
+    trusted_chain = login_chain = isinstance(hops, (list, tuple))
+    for hop in hops if trusted_chain else ():
+        source = str(hop.get("url") or cur_url) if isinstance(hop, Mapping) else cur_url
+        location = hop.get("location") if isinstance(hop, Mapping) else hop
+        try:
+            dest = urljoin(source, str(location or ""))
+        except ValueError:
+            dest = str(location)
+        for value in (source, dest):
+            if "logout-rg" in value.lower():
+                return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="logout_rg")
+            if not location or not _allowed_origin(value):
+                trusted_chain = login_chain = False
+                continue
+            # A same-site challenge is a valid origin, but it never proves a logout.
+            target = _classify_redirect_target(value)
+            if target and target[0] != "login":
+                login_chain = False
+    if "logout-rg" in cur_url.lower() or "logout-rg" in str(meta.get("url") or "").lower():
+        return _res(SessionHealthStatus.LOGGED_OUT, detail="logout_rg")
     if status_int is not None and status_int >= 400:
+        if status_int == 403 or 500 <= status_int <= 599:
+            # Generic HTTP 5xx classification precedes DOM checks. Inspect the same
+            # response for challenges without treating a server error as login proof.
+            hints = meta if status_int == 403 else {"headers": meta.get("headers") or {}}
+            page_gate = detect_access_gate(drv.readonly_page_view(), bookmaker, response_meta=hints)
+            if page_gate.blocked and page_gate.kind in (
+                AccessGateKind.CLOUDFLARE_WAF, AccessGateKind.CAPTCHA, AccessGateKind.MAINTENANCE,
+                AccessGateKind.GEO_BLOCK, AccessGateKind.HTTP_403_FORBIDDEN,
+            ):
+                return _gate_res_to_health(page_gate)
         if 500 <= status_int <= 599:
             return _res(
                 SessionHealthStatus.NEEDS_ATTENTION,
@@ -1392,8 +1464,6 @@ def _check_tier23_shell_session_health(
             transient=False,
             http_status=status_int,
         )
-    if "logout-rg" in cur_url.lower():
-        return _res(SessionHealthStatus.LOGGED_OUT, detail="logout_rg")
     if status_int is None and (
         not cur_url
         or cur_url.lower().startswith(("about:blank", "chrome-error://", "about:neterror", "edge-error://"))
@@ -1406,20 +1476,44 @@ def _check_tier23_shell_session_health(
             detail=f"status_none:{host or 'blank'}",
             transient=True,
         )
-    if parsed.scheme != "https" or host not in allowed_hosts:
+    if not _allowed_origin(cur_url) or not trusted_chain:
         return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_origin", detail=f"host:{host}")
-
-    gate_res = detect_access_gate(drv.readonly_page_view(), bookmaker)
-    if gate_res.blocked:
-        return _gate_res_to_health(gate_res)
-    if gate_res.signals.has_login_input:
-        return _res(SessionHealthStatus.LOGGED_OUT, detail="visible_login_input")
+    issue, _ = check_navigation(bookmaker, cur_url, meta.get("url") or cur_url, hops)
+    if issue:
+        kind = next((k for k in AccessGateKind if k.value == issue), AccessGateKind.NONE)
+        return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=issue, gate=kind)
 
     def _any_vis(selector: str) -> bool:
         try:
             return any(el.is_visible() for el in drv.query_all(selector))
         except Exception:
             return False
+
+    def _authenticated() -> tuple[str | None, bool]:
+        if bookmaker == "Synottip":
+            wrapper = adapter._wrapper() if callable(getattr(adapter, "_wrapper", None)) else None
+            flag = wrapper[0] if isinstance(wrapper, (list, tuple)) and wrapper else None
+            if flag is True:
+                return "synottip_shell_ok", False
+            if (_any_vis('a[data-test-role="menu__toggle menu__toggle--player"]')
+                    and _any_vis('a[data-test-role="header--deposit"]')):
+                return "synottip_shell_account", flag is False
+            return None, flag is False
+        elif bookmaker == "Stake":
+            if _any_vis('[data-testid="user-dropdown-toggle"], [data-testid="wallet-button"]'):
+                return "stake_shell_ok", False
+        elif bookmaker == "TipsportSK" and (
+            _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]')
+            or (_any_vis('div[class*="ClientMenu-styled__Avatar"]') and _any_vis('a[href="/moj-ucet/vlozit-peniaze"]'))
+        ):
+            return "tipsport_shell_ok", False
+        return None, False
+
+    def _guest(detail: str) -> SessionHealthResult:
+        problem = marker_problem(bool(_authenticated()[0]), True)
+        if problem:
+            return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason=problem)
+        return _res(SessionHealthStatus.LOGGED_OUT, detail=detail)
 
     if bookmaker not in _TIER23_SHELL_BALANCE_SELECTORS:
         return _res(
@@ -1436,57 +1530,32 @@ def _check_tier23_shell_session_health(
     }[bookmaker]
 
     def _probe_once(*, is_poll: bool) -> SessionHealthResult | None:
+        if _any_vis('input[autocomplete="one-time-code"], [data-test*="otp"], [data-gate="2fa"], .otp-modal'):
+            return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="challenge_2fa")
         if is_poll:
             cur_now = str(getattr(drv, "url", "") or cur_url)
             if "logout-rg" in cur_now.lower():
                 return _res(SessionHealthStatus.LOGGED_OUT, detail="logout_rg")
-            parsed_now = urlsplit(cur_now)
-            host_now = (parsed_now.hostname or "").lower()
-            if parsed_now.scheme != "https" or host_now not in allowed_hosts:
+            host_now = _host(cur_now)
+            if not _allowed_origin(cur_now):
                 return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_origin", detail=f"host:{host_now}")
-            poll_gate = detect_access_gate(drv.readonly_page_view(), bookmaker)
-            if poll_gate.blocked:
-                return _gate_res_to_health(poll_gate)
-            if poll_gate.signals.has_login_input:
-                return _res(SessionHealthStatus.LOGGED_OUT, detail="visible_login_input")
+            if cur_now != cur_url:
+                return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="session_page_changed")
+        gate = detect_access_gate(drv.readonly_page_view(), bookmaker, response_meta=meta)
+        if gate.blocked:
+            return _gate_res_to_health(gate)
+        if status_int is None or not 200 <= status_int < 300:
+            return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_html")
+        if gate.signals.has_login_input:
+            return _guest("visible_login_input")
 
         if bookmaker == "Synottip":
             if _any_vis('[data-test-role="login"], [data-test-role="guest"], input[type="password"]'):
-                return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
-            wrapper = adapter._wrapper() if callable(getattr(adapter, "_wrapper", None)) else None
-            if isinstance(wrapper, (list, tuple)) and wrapper:
-                if wrapper[0] is False:
-                    return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
-                if wrapper[0] is True:
-                    return _res(
-                        SessionHealthStatus.LOGGED_IN,
-                        logged_in=True,
-                        detail="synottip_shell_ok",
-                        balance_minor=_extract_shell_balance_minor(bookmaker, drv),
-                    )
-            if (
-                _any_vis('a[data-test-role="menu__toggle menu__toggle--player"]')
-                and _any_vis('a[data-test-role="header--deposit"]')
-            ):
-                return _res(
-                    SessionHealthStatus.LOGGED_IN,
-                    logged_in=True,
-                    detail="synottip_shell_account",
-                    balance_minor=_extract_shell_balance_minor(bookmaker, drv),
-                )
-            return None
+                return _guest("synottip_guest")
 
         if bookmaker == "Stake":
             if _any_vis('[data-testid="login-link"], [data-testid="register-link"], input[type="password"]'):
-                return _res(SessionHealthStatus.LOGGED_OUT, detail="stake_logged_out")
-            if _any_vis('[data-testid="user-dropdown-toggle"], [data-testid="wallet-button"]'):
-                return _res(
-                    SessionHealthStatus.LOGGED_IN,
-                    logged_in=True,
-                    detail="stake_shell_ok",
-                    balance_minor=_extract_shell_balance_minor(bookmaker, drv),
-                )
-            return None
+                return _guest("stake_logged_out")
 
         if bookmaker == "TipsportSK":
             title = ""
@@ -1497,19 +1566,15 @@ def _check_tier23_shell_session_health(
             if "chyba" in title:
                 return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="tipsport_error_page", detail="tipsport_chyba")
             if _any_vis('button#loginBtn, a[href*="prihlasenie"], a[data-atid*="login" i], button[data-atid*="login" i], input[type="password"]'):
-                return _res(SessionHealthStatus.LOGGED_OUT, detail="tipsport_logged_out")
-            if (
-                _any_vis('a[href*="odhlas" i], [data-atid*="logout" i], [data-testid*="logout" i], [data-test-role*="logout" i]')
-                or (_any_vis('div[class*="ClientMenu-styled__Avatar"]') and _any_vis('a[href="/moj-ucet/vlozit-peniaze"]'))
-            ):
-                return _res(
-                    SessionHealthStatus.LOGGED_IN,
-                    logged_in=True,
-                    detail="tipsport_shell_ok",
-                    balance_minor=_extract_shell_balance_minor(bookmaker, drv),
-                )
-            return None
-
+                return _guest("tipsport_logged_out")
+        proof, guest = _authenticated()
+        if guest and proof:
+            return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="conflicting_session")
+        if guest:
+            return _res(SessionHealthStatus.LOGGED_OUT, detail="synottip_guest")
+        if proof:
+            return _res(SessionHealthStatus.LOGGED_IN, logged_in=True, detail=proof,
+                        balance_minor=_extract_shell_balance_minor(bookmaker, drv))
         return None
 
     first_res = _probe_once(is_poll=False)
@@ -2293,6 +2358,16 @@ class _WarmBrowserPoolManager:
             except Exception:
                 pass
 
+    @staticmethod
+    def _is_blank(slot: _ManagedBrowserSlot) -> bool:
+        if slot.client is None:
+            return getattr(slot.driver, "url", None) == "about:blank"
+        # driver.url can return a cached URL after a failed frame-tree read.
+        try:
+            return _eval_driver_js(slot.driver, "location.href === 'about:blank'") is True
+        except Exception:
+            return False
+
     def _park_after_attempt(self, bookmaker: str, *, clear_betslip: bool) -> None:
         slot = self._slots[bookmaker]
         with slot.lock:
@@ -2302,12 +2377,7 @@ class _WarmBrowserPoolManager:
                     and (not clear_betslip or slot.betslip_clean)):
                 if not self._refresh_slot_liveness_locked(slot):
                     return
-                if slot.client is None:
-                    blank = getattr(slot.driver, "url", None) == "about:blank"
-                else:
-                    # driver.url can return a cached URL after a failed frame-tree read.
-                    blank = _eval_driver_js(slot.driver, "location.href === 'about:blank'") is True
-                if blank:
+                if self._is_blank(slot):
                     self._refresh_tabs_locked(slot)
                     return
             self.park_slot(bookmaker, clear_betslip=clear_betslip)
@@ -2317,6 +2387,7 @@ class _WarmBrowserPoolManager:
         bookmaker: str,
         *,
         clear_betslip: bool = False,
+        blank_only: bool = False,
         audit: Any = None,
     ) -> str | None:
         slot = self._slots.get(bookmaker)
@@ -2333,7 +2404,7 @@ class _WarmBrowserPoolManager:
                 slot.adapter._live_bound = False
                 slot.adapter._pilot_guard = None
             parked = "about:blank"
-            use_shell = _should_use_warm_spa_shell() and bookmaker in WARM_ALL_SHELL_URLS
+            use_shell = not blank_only and _should_use_warm_spa_shell() and bookmaker in WARM_ALL_SHELL_URLS
             park_shell_fn = getattr(slot.driver, "park_shell", None) if use_shell else None
             park_blank_fn = getattr(slot.driver, "park_blank", None)
             if callable(park_shell_fn):
@@ -2350,10 +2421,13 @@ class _WarmBrowserPoolManager:
                         parked = "about:blank"
             elif callable(park_blank_fn):
                 try:
-                    parked = str(park_blank_fn() or "about:blank")
+                    parked = str(park_blank_fn() or "")
                 except Exception as exc:
                     self._close_slot_locked(slot, mark_error=f"park_failed:{type(exc).__name__}")
                     return None
+            if not use_shell and (not callable(park_blank_fn) or parked != "about:blank" or not self._is_blank(slot)):
+                self._close_slot_locked(slot, mark_error="park_blank_unconfirmed")
+                return None
             self._refresh_tabs_locked(slot)
             slot.parked_url = parked
             slot.parked_at = time.time()
@@ -2872,6 +2946,8 @@ _PERMANENT_HEALTH_GATES: frozenset[str] = frozenset(
         "challenge_2fa",
         "challenge_2fa_captcha",
         "cloudflare_waf",
+        "http_redirect_302",
+        "logout_rg",
         "http_401_unauthorized",
         "http_403_forbidden",
         "http_407_proxy_auth",
@@ -2891,6 +2967,9 @@ def _serialize_session_health(h: Any) -> dict[str, Any]:
     gate_str = _enum_str(getattr(h, "gate", "none")) or "none"
     att_reason = getattr(h, "attention_reason", None)
     detail_str = _redact(str(getattr(h, "detail", getattr(h, "reason", "")) or ""))[:240]
+    if status_str == "logged_out" and detail_str in ("logout_rg", "tipos_logout_rg"):
+        # Never turn an explicit logout-rg redirect into an ordinary expired session.
+        status_str, att_reason = "needs_attention", "logout_rg"
     raw_gate_reason = meta.get("gate_reason") or att_reason or detail_str or ""
     gate_reason = _redact(str(raw_gate_reason))[:120]
     raw_http_status = getattr(h, "http_status", None)
@@ -2930,7 +3009,7 @@ def _serialize_session_health(h: Any) -> dict[str, Any]:
         "checked_at": getattr(h, "checked_at", getattr(h, "observed_at", None)),
         "balance_minor": getattr(h, "balance_minor", None),
         "currency": getattr(h, "currency", None),
-        "needs_attention": bool(getattr(h, "needs_attention", False)),
+        "needs_attention": status_str == "needs_attention" or bool(getattr(h, "needs_attention", False)),
         "attention_reason": att_reason,
         "gate": gate_str,
         "gate_reason": gate_reason,
@@ -4409,6 +4488,7 @@ class ExecBrokerHandler:
                     return _json_err(409, "single_flight_busy", "Single-flight zámok je obsadený.")
             browser_mode = "cold_fallback"
             browser_errored = False
+            verified_session = False
 
             def _slot_client_is_broken() -> bool:
                 slots = getattr(self._browsers, "_slots", None)
@@ -4496,7 +4576,9 @@ class ExecBrokerHandler:
                         reason = "conflicting_session" if conflict else "session_page_changed"
                         result.update(status="needs_attention", logged_in=False, healthy=False, balance_minor=None,
                                       needs_attention=True, attention_reason=reason, detail=reason)
-                if not result.get("logged_in"):
+                verified_session = (result.get("logged_in") is True and result.get("healthy") is True
+                                    and not result.get("needs_attention") and result.get("gate") == "none")
+                if not verified_session:
                     diag_reason = _redact(
                         str(result.get("attention_reason") or result.get("gate_reason") or result.get("status") or "")
                     )[:80]
@@ -4538,7 +4620,11 @@ class ExecBrokerHandler:
                             if browser_errored:
                                 self._browsers.retire_slot(bookmaker, reason="session_check_timeout_or_error")
                             elif bookmaker in self._eligible_warm_bookmakers() and (browser_mode == "warm" or self._browsers.desired_warm):
-                                self._browsers.park_slot(bookmaker, clear_betslip=False)
+                                # Cleanup must not navigate back to a bookmaker after a gate or logout.
+                                if verified_session:
+                                    self._browsers.park_slot(bookmaker, clear_betslip=False)
+                                else:
+                                    self._browsers.park_slot(bookmaker, clear_betslip=False, blank_only=True)
                             else:
                                 self._browsers.close_slot(bookmaker, reason="not_eligible")
                         else:

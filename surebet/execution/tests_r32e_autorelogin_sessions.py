@@ -160,6 +160,11 @@ class TestR32eBridgeAllowlists(unittest.TestCase):
             for action in ("relogin", "keepalive"):
                 for bm in AUTO_RELOGIN_BOOKMAKERS:
                     with self.subTest(action=action, bookmaker=bm):
+                        if bm == "MonacoBetSK":
+                            with self.assertRaises(PilotApiError) as ctx:
+                                bridge._call(action, bm)
+                            self.assertEqual(ctx.exception.code, "access_stop")
+                            continue
                         res = bridge._call(action, bm)
                         self.assertTrue(res["ok"])
                         self.assertEqual(res["bookmaker"], bm)
@@ -282,20 +287,57 @@ class TestR32eTiposDryRunSessionHealth(unittest.TestCase):
         self.assertEqual(res.detail, "tipos_guest_detected")
         self.assertEqual(res.checked_at, 1_800_000_010.0)
 
-    def test_logout_rg_url_returns_logged_out_with_its_own_detail(self) -> None:
+    def test_logout_rg_url_requires_attention_with_its_own_detail(self) -> None:
         drv = _FakeTiposDriver("https://tipkurz.etipos.sk/logout-rg")
         adapter = TiposDryRunAdapter(drv)
         adapter._wrapper = lambda: None
         audit = _FakeAudit()
         res = adapter.check_session_health(record_audit=True, audit=audit, observed_at=1_800_000_020.0)
-        self.assertEqual(res.status, SessionHealthStatus.LOGGED_OUT)
-        self.assertFalse(res.needs_attention)
-        self.assertIsNone(res.attention_reason)
-        self.assertEqual(res.detail, "tipos_logout_rg")
+        self.assertEqual(res.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertTrue(res.needs_attention)
+        self.assertEqual(res.attention_reason, "logout_rg")
+        self.assertEqual(res.detail, "logout_rg")
         self.assertEqual(res.audit_step_seq, 1)
         self.assertEqual(len(audit.steps), 1)
-        self.assertEqual(audit.steps[0]["outcome"], "logged_out")
+        self.assertEqual(audit.steps[0]["outcome"], "needs_attention")
         self.assertFalse(audit.steps[0]["meta"]["balance_present"])
+
+    def test_only_a_clean_final_login_page_proves_logout(self) -> None:
+        url = "https://tipkurz.etipos.sk/"
+        for location, status in (
+            ("/prihlasenie", SessionHealthStatus.LOGGED_OUT),
+            ("/cdn-cgi/challenge-platform/x", SessionHealthStatus.NEEDS_ATTENTION),
+            ("/maintenance", SessionHealthStatus.NEEDS_ATTENTION),
+        ):
+            with self.subTest(location=location):
+                final = url.rstrip("/") + location
+                adapter = TiposDryRunAdapter(_FakeTiposDriver(final))
+                adapter._wrapper = lambda: None
+                res = adapter.check_session_health(
+                    record_audit=False,
+                    response_meta={"status": 200, "url": final,
+                                   "redirect_chain": [{"url": url, "location": location, "status": 302}]},
+                )
+                self.assertEqual(res.status, status)
+                self.assertEqual(res.needs_attention, status == SessionHealthStatus.NEEDS_ATTENTION)
+                if status == SessionHealthStatus.LOGGED_OUT:
+                    self.assertEqual(res.gate.value, "none")
+
+    def test_login_redirect_never_masks_challenge_foreign_page_or_conflict(self):
+        url = "https://tipkurz.etipos.sk/"
+        for final, markers, code in (
+            (url, {}, 200), (url + "prihlasenie", {"#challenge-form": [_FakeEl()]}, 200),
+            (url + "prihlasenie", {'input[autocomplete="one-time-code"]': [_FakeEl()]}, 200),
+            (url + "logout-rg", {}, 200), (url + "prihlasenie", {}, 418),
+            ("https://other.invalid/prihlasenie", {}, 200),
+        ):
+            adapter = TiposDryRunAdapter(_FakeTiposDriver(final, markers))
+            adapter._wrapper = lambda: None
+            res = adapter.check_session_health(record_audit=False, response_meta={
+                "status": code, "url": final, "redirect_chain": [{"url": url, "location": "/prihlasenie"}],
+            })
+            self.assertEqual(res.status, SessionHealthStatus.NEEDS_ATTENTION)
+            self.assertFalse(res.logged_in)
 
     def test_visible_guest_login_link_returns_logged_out(self) -> None:
         for sel in (
@@ -456,7 +498,7 @@ class TestR32eSessionKeeperWarmLoggedOutRelogin(unittest.TestCase):
                         },
                     }
                 )
-                bridge = Mock()
+                bridge = Mock(spec=["relogin", "check", "keepalive"])
                 bridge.relogin.side_effect = lambda bm: (
                     {
                         "ok": True,

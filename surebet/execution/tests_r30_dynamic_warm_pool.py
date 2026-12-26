@@ -715,6 +715,100 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             finally:
                 pool.close_browser()
 
+    def test_waf_on_http_200_reports_only_rule_and_skips_parking_navigation(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, _, ads, drvs, *_ = self._make_env(Path(td))
+            self.addCleanup(handler.cleanup_all, reason="test_done")
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+            for bk, title, headers, rule in (
+                ("TipsportSK", "Just a moment...", {}, "cloudflare_title"),
+                ("Synottip", "", {"cf-mitigated": "challenge-private-value"}, "cf-mitigated"),
+            ):
+                drv = _StubShellDriver(self.mod.DEFAULT_SESSION_URLS[bk], title=title)
+                log = StringIO()
+                with redirect_stderr(log):
+                    health = self.mod._check_tier23_shell_session_health(
+                        bk, drv, ads[bk], {"status": 200, "headers": headers})
+                self.assertEqual(health.attention_reason, "cloudflare_waf")
+                self.assertIn(f"rule={rule} http_status=200", log.getvalue())
+                self.assertNotIn("private-value", log.getvalue())
+                drvs[bk].park_shell_calls.clear()
+                with patch.object(ads[bk], "check_session_health", return_value=health):
+                    res = handler.handle({"op": "check_session_health", "bookmaker": bk})
+                self.assertEqual(res["health"]["gate"], "cloudflare_waf")
+                self.assertFalse(res["health"]["logged_in"])
+                self.assertEqual(drvs[bk].park_shell_calls, [])
+                self.assertEqual(drvs[bk].url, "about:blank")
+
+    def test_challenge_on_503_and_login_wall_versus_otp(self) -> None:
+        from surebet.execution.readers.models import AccessGateKind, AccessGateSignals, AccessGateVerdict
+
+        bk, url = "Synottip", self.mod.DEFAULT_SESSION_URLS["Synottip"]
+        ad = object.__new__(SynottipDryRunAdapter)
+        ad._wrapper = lambda: None
+        check = lambda title, status: self.mod._serialize_session_health(
+            self.mod._check_tier23_shell_session_health(bk, _StubShellDriver(url, title=title), ad, {"status": status}))
+        waf = check("Just a moment...", 503)
+        self.assertEqual((waf["gate"], waf["transient"]), ("cloudflare_waf", False))
+        outage = check("Service unavailable", 503)
+        self.assertEqual((outage["attention_reason"], outage["transient"]), ("http_503", True))
+        for reason, status in (("login_wall_dom:x", "logged_out"), ("login_url_path:/login", "logged_out"),
+                               ("otp_required", "needs_attention")):
+            gate = AccessGateVerdict(blocked=True, kind=AccessGateKind.LOGIN_REQUIRED, reason=reason,
+                                     signals=AccessGateSignals())
+            with self.subTest(reason=reason), patch(
+                    "surebet.execution.readers.waf.detect_access_gate", return_value=gate):
+                self.assertEqual(check("", 200)["status"], status)
+
+    def test_redirect_chain_separates_origin_trust_from_login_proof(self) -> None:
+        bk, url = "Synottip", self.mod.DEFAULT_SESSION_URLS["Synottip"]
+        ad = object.__new__(SynottipDryRunAdapter)
+        ad._event_id, ad._wrapper = None, lambda: None
+
+        def check(location, title="", final=url, vis=None):
+            return self.mod._serialize_session_health(self.mod._check_tier23_shell_session_health(
+                bk, _StubShellDriver(final, title=title, vis_selectors=vis or set()), ad,
+                {"status": 200, "url": final, "redirect_chain": [{"url": url, "location": location, "status": 302}]}))
+
+        waf = check("/cdn-cgi/challenge-platform/x", "Just a moment...")
+        self.assertEqual((waf["status"], waf["gate"]), ("needs_attention", "cloudflare_waf"))
+        guest = {'input[type="password"]', '[data-test-role="login"]'}
+        self.assertEqual(check("/maintenance", vis=guest)["gate"], "maintenance")
+        login = url.rstrip("/") + "/login"
+        self.assertEqual(check("/login", final=login, vis=guest)["status"], "logged_out")
+        self.assertEqual(check("/login", "Just a moment...", final=login)["gate"], "cloudflare_waf")
+        for vis in (guest | {'input[autocomplete="one-time-code"]'},
+                    guest | {'a[data-test-role="menu__toggle menu__toggle--player"]', 'a[data-test-role="header--deposit"]'}):
+            self.assertEqual(check("/login", final=login, vis=vis)["status"], "needs_attention")
+        self.assertEqual(check("/login", final=url, vis=guest)["status"], "needs_attention")
+        for final in (url, login):
+            blocked = check("/cdn-cgi/challenge-platform/x", final=final, vis=guest)
+            self.assertEqual(blocked["status"], "needs_attention")
+            self.assertNotIn(blocked["attention_reason"], (None, "http_redirect_302"))
+        host = url.split("/")[2]
+        for bad in (f"https://{host}:badport/", "https://[broken/", "https://evil.example/login",
+                    f"http://{host}/"):
+            with self.subTest(location=bad):
+                self.assertEqual(check(bad)["attention_reason"], "unexpected_origin")
+        for bad in (f"https://{host}:badport/", "https://[broken/"):
+            self.assertEqual(check("/", final=bad)["attention_reason"], "unexpected_origin")
+
+    def test_unconfirmed_blank_retires_slot_without_reloading_site(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, _, _, drvs, alive, *_ = self._make_env(Path(td))
+            self.addCleanup(handler.cleanup_all, reason="test_done")
+            bk = "TipsportSK"
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+            drvs[bk]._url = self.mod.DEFAULT_SESSION_URLS[bk]
+            drvs[bk].park_shell_calls.clear()
+            with patch.object(drvs[bk], "park_blank", return_value="about:blank"):
+                self.assertIsNone(pool.park_slot(bk, blank_only=True))
+            self.assertFalse(alive[bk])
+            self.assertEqual(drvs[bk].park_shell_calls, [])
+
     def test_tier23_shell_session_health_fail_closed(self) -> None:
         drv_syn_ok = _StubShellDriver("https://sport.synottip.sk/", vis_selectors={'a[data-test-role="menu__toggle menu__toggle--player"]', 'a[data-test-role="header--deposit"]'})
         syn_ad = object.__new__(SynottipDryRunAdapter)

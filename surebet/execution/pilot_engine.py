@@ -115,6 +115,7 @@ from .pilot_contracts import (
     PilotSubmitStatus,
     PilotUnavailableError,
     SessionHealthResult,
+    _session_verdict,
     _parse_eur_to_cents,
     _parse_minor_cents,
     adapt_kwarg_adapter,
@@ -1866,15 +1867,17 @@ def _build_leg_fill_payload(
     }
 
 
-def _logged_in_warm_bookmakers(status: Mapping[str, Any]) -> list[str]:
+def _logged_in_warm_bookmakers(status: Mapping[str, Any], session_keeper: Any = None) -> list[str]:
     """Return canonical session bookmakers marked ``logged_in is True`` in deterministic order."""
     sessions = status.get("sessions") if isinstance(status, Mapping) else None
     if not isinstance(sessions, Mapping):
         return []
+    stopped = getattr(session_keeper, "access_stopped", None)
     return [
         bk
         for bk in SESSION_BOOKMAKERS
         if isinstance(sessions.get(bk), Mapping) and sessions[bk].get("logged_in") is True
+        and not sessions[bk].get("auto_login_hold") and not (callable(stopped) and stopped(bk))
     ]
 
 
@@ -2031,7 +2034,7 @@ class PilotEngine:
         read_at = time.monotonic()  # Before the read: the broker orders halt states by it.
         st = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=0)
         desired, reason = compute_desired_warm(st)
-        logged_in_bks = _logged_in_warm_bookmakers(st)
+        logged_in_bks = _logged_in_warm_bookmakers(st, self.session_keeper)
         try:
             try:
                 return ec.warm_sync(
@@ -2179,7 +2182,7 @@ class PilotEngine:
             recent_audit_count=audit_cnt,
         )
         desired, reason = compute_desired_warm(status)
-        logged_in_bks = _logged_in_warm_bookmakers(status)
+        logged_in_bks = _logged_in_warm_bookmakers(status, self.session_keeper)
         self._trigger_warm_sync_async(
             desired, reason, logged_in_bookmakers=logged_in_bks, halted=bool(status.get("halted"))
         )
@@ -2434,6 +2437,9 @@ class PilotEngine:
             adapter = self.adapters.get(bm)
             if adapter is None:
                 return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, f"Missing adapter for {bm}", balances)
+            stopped = getattr(self.session_keeper, "access_stopped", None)
+            if callable(stopped) and stopped(bm):
+                return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
             try:
                 health = adapter.check_session_health()
             except PilotDeferError:
@@ -2457,6 +2463,15 @@ class PilotEngine:
                     f"{bm} session health timestamp is in the future ({health.checked_at:.1f} > {now:.1f}+60s)",
                     balances,
                 )
+            if health.bookmaker != bm:
+                return (False, PilotAnomalyCode.UNCERTAIN, bm, "wrong_bookmaker_reply", balances)
+            verdict, anomaly, reason = _session_verdict(health)
+            if (verdict != PilotSessionStatus.NEEDS_ATTENTION and health.checked_at is not None
+                    and not now - self.store.max_session_age_sec <= health.checked_at <= now + 60.0):
+                return False, PilotAnomalyCode.UNCERTAIN, bm, "stale_session_observation", balances
+            if verdict == PilotSessionStatus.NEEDS_ATTENTION:
+                health = replace(health, status=verdict, logged_in=False, balance_minor=None,
+                                 needs_attention=True, attention_reason=reason, anomaly_code=anomaly)
             # Stamp authoritative probe timestamp so live preflight freshness is accurate
             fresh_health = SessionHealthResult(
                 bookmaker=health.bookmaker,
@@ -2487,6 +2502,7 @@ class PilotEngine:
                 self.session_keeper is not None
                 and not fresh_health.logged_in
                 and fresh_health.status == PilotSessionStatus.LOGGED_OUT
+                and fresh_health.gate.value == "none"
                 and not fresh_health.needs_attention
                 and not fresh_health.login_active
                 and fresh_health.anomaly_code in (PilotAnomalyCode.NONE, PilotAnomalyCode.LOGGED_OUT)
@@ -2495,7 +2511,8 @@ class PilotEngine:
                 if recovered is not None:
                     if tg_sent:
                         self._preflight_alert_sent_ts = now
-                    if recovered.logged_in and recovered.status == PilotSessionStatus.LOGGED_IN:
+                    if (recovered.bookmaker == bm and not recovered.login_active
+                            and _session_verdict(recovered)[0] == PilotSessionStatus.LOGGED_IN):
                         balances[bm] = recovered.balance_minor
                         continue
                     anom = (

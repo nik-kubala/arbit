@@ -3612,7 +3612,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             self.assertIs(dv["needs_attention"], False)
             self.assertIs(dv["logged_in"], False)
 
-        # (b) login_required / http_redirect_302 MUST emit gate_blocked=False, gate_kind="none", guest_detected=True,
+        # A blocked redirect alone has no proof of a clean final login page.
         #     status="logged_out", and clear balance_* to None!
         for gate_k in ("login_required", "http_redirect_302"):
             rep = self.tmp_dir / f"rep_{gate_k}.json"
@@ -3629,12 +3629,12 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             r_g = run_check_session_cli(["FortunaSK", "--probe-report", str(rep)], self.base_env)
             self.assertEqual(r_g.returncode, 0, r_g.stderr)
             dg = json.loads(r_g.stdout)
-            self.assertEqual(dg["status"], "logged_out")
+            self.assertEqual(dg["status"], "needs_attention")
             self.assertIs(dg["logged_in"], False)
-            self.assertIs(dg["guest_detected"], True)
-            self.assertIs(dg["gate_blocked"], False)
-            self.assertEqual(dg["gate_kind"], "none")
-            self.assertIs(dg["needs_attention"], False)
+            self.assertIs(dg["guest_detected"], False)
+            self.assertIs(dg["gate_blocked"], True)
+            self.assertEqual(dg["gate_kind"], gate_k)
+            self.assertIs(dg["needs_attention"], True)
             self.assertIsNone(dg["balance_minor"])
             self.assertIsNone(dg["balance_eur"])
             self.assertIsNone(dg["balance_display"])

@@ -141,8 +141,8 @@ class _All7StoreContract:
         )
         return sess
 
-    def reserve_auto_login(self, bookmaker: str, **kwargs: Any) -> None:
-        self._store.reserve_auto_login(bookmaker, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self._store, name)
 
     def release_auto_login(self, bookmaker: str, **kwargs: Any) -> None:
         self._store.release_auto_login(bookmaker, **kwargs)
@@ -211,6 +211,42 @@ def _seed_logged_in(store: PilotStore, books: tuple[str, ...], ts: float) -> Non
 
 
 class TestPilotSessionKeeperAllSeven(unittest.TestCase):
+    def test_stagger_only_between_due_accounts_and_allow_vnc_while_waiting(self):
+        with PilotStore(":memory:", clock=lambda: NOW) as store:
+            _seed_logged_in(store, SESSION_BOOKMAKERS, NOW)
+            _seed_logged_in(store, ("FortunaSK", "TipsportSK"), NOW - 1300)
+            lock, sleeps, bridge = threading.Lock(), [], _FakeSessionBridge()
+
+            def login_during_pause(seconds):
+                self.assertTrue(lock.acquire(blocking=False))
+                try:
+                    sleeps.append(seconds)
+                    store.update_session_state("NikeSK", {
+                        "login_active": True, "logged_in": False, "status": "login_in_progress",
+                    })
+                finally:
+                    lock.release()
+
+            keeper = PilotSessionKeeper(store, bridge, session_lock=lock, clock=lambda: NOW,
+                                        sleep_fn=login_during_pause)
+            results = keeper.run_cycle()
+            self.assertEqual(sleeps, [25.0])
+            self.assertEqual(bridge.calls, [("keepalive", "FortunaSK")])
+            self.assertEqual(results["TipsportSK"]["detail"], "vnc_login_active")
+            self.assertFalse(lock.locked())
+            self.assertEqual(store.get_session("NikeSK").keepalive_status, "idle")
+
+    def test_no_trailing_wait_or_startup_probe_after_explicit_logout(self):
+        with PilotStore(":memory:", clock=lambda: NOW) as store:
+            _seed_logged_in(store, SESSION_BOOKMAKERS, NOW)
+            _seed_logged_in(store, ("FortunaSK",), NOW - 1300)
+            store.update_session_state("TipsportSK", {"status": "logged_out", "logged_in": False, "detail": "logout"})
+            sleeps, bridge = [], _FakeSessionBridge()
+            keeper = PilotSessionKeeper(store, bridge, clock=lambda: NOW, sleep_fn=sleeps.append)
+            keeper.run_cycle()
+            self.assertEqual(bridge.calls, [("keepalive", "FortunaSK")])
+            self.assertEqual(sleeps, [])
+
     def test_periodic_staggered_keepalive_all_7_logged_in_bookmakers(self) -> None:
         sleeps: list[float] = []
         bridge = _FakeSessionBridge()

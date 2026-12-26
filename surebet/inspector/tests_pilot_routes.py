@@ -334,6 +334,83 @@ def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float
 
 
 class PilotRoutesTest(unittest.TestCase):
+    def test_manual_check_rejects_stale_or_invalid_login_evidence(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        now = 1797424230.
+        _, store, _, bridge, _, routes = self._make_stack(Path(root), clock=lambda: now)
+        bk = "FortunaSK"
+        store.record_relogin_failure(bk, reason="captcha", auto_relogin_attempted=False)
+        with _running_server(routes) as port:
+            for timestamp in (now - 7200, "invalid"):
+                bridge.check_responses[bk] = {"ok": True, "bookmaker": bk, "status": "logged_in",
+                                              "logged_in": True, "checked_at": timestamp}
+                st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/check", {}, headers=POST_CREDS)
+                self.assertEqual(st, 200)
+                self.assertFalse(json.loads(raw)["session"]["logged_in"])
+                self.assertEqual(store.get_session(bk).auto_login_hold, "captcha")
+
+    def test_stop_confirms_session_server_side_or_leaves_it_unverified(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, store, _, bridge, _, routes = self._make_stack(Path(root))
+        bk = "FortunaSK"
+        with _running_server(routes) as port:
+            def post(action):
+                return _call(port, "POST", f"/api/pilot/session/{bk}/{action}", {}, headers=POST_CREDS)
+
+            for result, confirmed in (({"status": "logged_in", "logged_in": True}, True),
+                                      ({"status": "logged_in", "logged_in": True, "gate": "captcha"}, False),
+                                      ({"status": "logged_in", "logged_in": True, "bookmaker": "NikeSK"}, False),
+                                      ({"deferred": True}, False)):
+                bridge.check_responses[bk] = {"ok": True, "bookmaker": bk, **result}
+                self.assertEqual(post("login-start")[0], 200)
+                st, _, raw = post("login-stop")
+                self.assertEqual(st, 200)
+                body = json.loads(raw)
+                self.assertTrue(body["check_completed"])
+                self.assertEqual(body["session"]["logged_in"], confirmed)
+                self.assertEqual(body["session"]["auto_login_hold"], not confirmed)
+                self.assertEqual(bridge.calls[-2:], [("login-stop", bk), ("check", bk)])
+                self.assertFalse(store.get_config().auto_relogin_enabled or store.get_config().live_enabled)
+                self.assertFalse(store.get_session(bk).login_active)
+
+    def test_session_stop_is_independent_of_active_collection_or_previous_login(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, store, _, bridge, _, routes = self._make_stack(Path(root))
+        bk = "MonacoBetSK"
+        store.update_session_state(bk, {"status": "logged_in", "logged_in": True})
+        bridge.access_stopped = UnixSocketSessionBridge.access_stopped
+        with _running_server(routes) as port:
+            for action in ("login-start", "check"):
+                st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/{action}", {}, headers=POST_CREDS)
+                self.assertEqual((st, json.loads(raw)["error"]), (409, "access_stop"))
+            state = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])["sessions"][bk]
+            self.assertTrue(state["access_stopped"])
+            self.assertFalse(state["logged_in"])
+            self.assertFalse(bridge.calls)
+
+    def test_recovery_requires_authorized_exact_confirmed_orphan_and_preserves_stop(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, store, _, _, _, routes = self._make_stack(Path(root))
+        url = "/api/pilot/sessions/recover-action"
+        with _running_server(routes) as port:
+            with store.session_action():
+                row = store._conn.execute("SELECT * FROM pilot_session_action").fetchone()
+                store.latch_halt(code="operator_emergency_stop", reason="STOP")
+                body = {"operator_confirmed": True, "expected_started_at": row["started_at"]}
+                self.assertEqual(_call(port, "POST", url, body)[0], 403)
+                self.assertEqual(_call(port, "POST", url, body, headers=POST_CREDS)[0], 409)
+            store._conn.execute("INSERT INTO pilot_session_action VALUES (?,?,?)", tuple(row))
+            state = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
+            self.assertEqual(state["session_action_started_at"], row["started_at"])
+            for bad in ({"operator_confirmed": 1}, {"expected_started_at": row["started_at"] + 1}, {"extra": True}):
+                self.assertIn(_call(port, "POST", url, body | bad, headers=POST_CREDS)[0], (409, 400))
+                self.assertTrue(store.session_action_active())
+            self.assertEqual(_call(port, "POST", url, body, headers=POST_CREDS)[0], 200)
+            self.assertFalse(store.session_action_active())
+            cfg = store.get_config()
+            self.assertTrue(cfg.halted)
+            self.assertFalse(cfg.live_enabled or cfg.dry_run or cfg.auto_relogin_enabled)
+
     def _make_stack(
         self,
         root: Path,
@@ -1487,6 +1564,7 @@ class PilotRoutesTest(unittest.TestCase):
                 "last_checked_at": "2026-12-16T12:30:00Z",
                 "currency": "EUR", "balance_cents": 1500,
             },
+            now_ts=1797424230.0,
         )
         self.assertTrue(enum_ok["logged_in"])
         self.assertEqual(enum_ok["status"], "logged_in")
@@ -1527,6 +1605,7 @@ class PilotRoutesTest(unittest.TestCase):
                 "last_checked_at": "2026-12-16T12:30:00Z",
                 "balance_eur": "42.00",
             },
+            now_ts=1797424230.0,
         )
         self.assertEqual(cli_both_ts["last_checked_at"], 1797424211.5)
 
@@ -1534,7 +1613,7 @@ class PilotRoutesTest(unittest.TestCase):
             "FortunaSK",
             {"logged_in": True, "guest_detected": True, "balance_eur": "42.00"},
         )
-        self.assertEqual((cli_guest["status"], cli_guest["logged_in"], cli_guest["balance_minor"]), ("logged_out", False, None))
+        self.assertEqual((cli_guest["status"], cli_guest["logged_in"], cli_guest["balance_minor"]), ("needs_attention", False, None))
 
         cli_lock = normalize_check_session_payload(
             "NikeSK",
@@ -2062,8 +2141,8 @@ class PilotRoutesTest(unittest.TestCase):
                 "gate_kind": "login_required",
             },
         )
-        self.assertEqual(guest_login_gate["status"], "logged_out")
-        self.assertFalse(guest_login_gate["needs_attention"])
+        self.assertEqual(guest_login_gate["status"], "needs_attention")
+        self.assertTrue(guest_login_gate["needs_attention"])
 
         # Real captcha/WAF gate still yields needs_attention
         captcha_gate = normalize_check_session_payload(
@@ -2211,6 +2290,7 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertTrue(sd["auto_keepalive_enabled"])
                     self.assertFalse(sd["auto_relogin_enabled"])
                     self.assertEqual(sd["keepalive_interval_sec"], 1200)
+                    self.assertEqual(sd["effective_keepalive_interval_sec"], 600)
                     self.assertEqual(sd["keepalive_stagger_sec"], 25)
                     self.assertEqual(sd["relogin_cooldown_sec"], 1200)
                     for bm in ("FortunaSK", "NikeSK"):
@@ -2274,6 +2354,7 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertEqual(json.loads(raw_kb)["error"], "vnc_session_active")
 
                     # 8) Stopping VNC + verifying check logged_in clears manual_vnc_required & cooldown!
+                    bridge.check_responses["NikeSK"]["checked_at"] = t_now[0]
                     self.assertEqual(_call(port, "POST", "/api/pilot/session/NikeSK/login-stop", body={}, headers=POST_CREDS)[0], 200)
                     st_chk, _, raw_chk = _call(port, "POST", "/api/pilot/session/NikeSK/check", body={}, headers=POST_CREDS)
                     self.assertEqual(st_chk, 200)
@@ -2476,6 +2557,7 @@ class PilotRoutesTest(unittest.TestCase):
 
             events: list[tuple[str, object]] = []
             teardown_busy = [False]
+            mode_off_synced = threading.Event()
 
             class _TrackedBridge(_FakeSessionBridge):
                 def login_start(self, bookmaker: str) -> dict:
@@ -2540,6 +2622,8 @@ class PilotRoutesTest(unittest.TestCase):
                     self.warm_pool_state["desired_warm"] = desired_warm
                     self.warm_pool_state["reason"] = reason
                     self.warm_pool_state["state"] = "ready" if desired_warm else "off"
+                    if not desired_warm and reason == "mode_off":
+                        mode_off_synced.set()
                     return {"ok": True, "warm_pool": dict(self.warm_pool_state)}
 
                 def warm_teardown(
@@ -2594,6 +2678,9 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertEqual(st_ls, 200, raw_ls)
                     self.assertEqual(events[0], ("exec_warm_teardown", None, "vnc_login_start:FortunaSK"))
                     self.assertEqual(events[1], ("bridge_login_start", "FortunaSK"))
+                    # The successful start schedules an asynchronous sync. Account for it
+                    # before measuring side effects of the next, rejected request.
+                    self.assertTrue(mode_off_synced.wait(timeout=2))
 
                     # Active FortunaSK VNC rejects a cross-book logout with zero side effects...
                     events.clear()
@@ -3231,12 +3318,17 @@ class PilotRoutesTest(unittest.TestCase):
                         },
                     }
             routes = RouteRegistry()
+            cleared = []
+            from ..execution.pilot_session_keeper import PilotSessionKeeper
+            keeper = PilotSessionKeeper(store, bridge, clock=lambda: t_day)
+            keeper.clear_alerted = cleared.append
             register_pilot_routes(
                 routes,
                 store,
                 ORIGIN,
                 auth,
                 session_bridge=bridge,
+                session_keeper=keeper,
                 exec_client=_ExecFake(),
                 clock=lambda: t_day,
             )
@@ -3258,6 +3350,7 @@ class PilotRoutesTest(unittest.TestCase):
                     bridge.calls.clear()
                     st_c, _, raw_c = _call(port, "POST", f"/api/pilot/session/{bk}/check", body={}, headers=POST_CREDS)
                     self.assertEqual(st_c, 200, (bk, raw_c))
+                    self.assertEqual(cleared.pop(), bk)
                     self.assertNotIn(f"SECRET-COOKIE-{bk.upper()}".encode(), raw_c)
                     self.assertEqual(json.loads(raw_c)["session"]["balance_minor"], 5000)
                     self.assertEqual(bridge.calls, [("check", bk)])
@@ -3274,6 +3367,7 @@ class PilotRoutesTest(unittest.TestCase):
                         self.assertEqual(exec_calls, [] if act == "login-stop" else [("warm_teardown", None)], (bk, act))
                         self.assertTrue(json.loads(rawx)["status"]["dry_run"])
                         if act == "logout":
+                            self.assertEqual(cleared.pop(), bk)
                             self.assertFalse(json.loads(rawx)["pilot_disabled"])
                             self.assertTrue(json.loads(rawx)["cookies_wiped"])
 

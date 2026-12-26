@@ -138,6 +138,30 @@ def _report(page: _Page, bookmaker: str, url: str, status: int = 200) -> dict:
 
 
 class TestFiveBookSessionMarkers(unittest.TestCase):
+    def test_denial_foreign_origin_and_challenge_never_prove_guest(self):
+        for book in ("FortunaSK", "NikeSK", "Tipos"):
+            url = MOD.DEFAULT_SESSION_URLS[book]
+            for dest, code in ((url, 418), (url, 302), ("https://other.invalid/login", 200),
+                               (url + "/challenge", 200)):
+                page = _Page(dest, {PASSWORD_SEL: [_Node()]})
+                rep = _report(page, book, dest, code)
+                self.assertEqual(rep["status"], "needs_attention")
+                self.assertFalse(rep["guest_detected"] or rep["logged_in"])
+            page = _Page(url, {PASSWORD_SEL: [_Node()]})
+            rep = MOD._inspect_live_page_session(page, book, {
+                "status": 200, "url": url, "redirect_chain": [{"location": "https://other.invalid/login"}],
+            })
+            self.assertTrue(rep["gate"]["blocked"])
+
+    def test_logout_rg_redirect_beats_guest_markers(self) -> None:
+        page = _Page(TIPOS_URL, {'input[type="password"]': [_Node()]})
+        report = MOD._inspect_live_page_session(page, "Tipos", {
+            "status": 200, "url": TIPOS_URL, "redirect_chain": [{"location": "/logout-rg"}],
+        })
+        self.assertEqual(report["gate"]["kind"], "logout_rg")
+        self.assertFalse(report["guest_detected"])
+        self.assertEqual(report["status"], "needs_attention")
+
     def test_logout_control_visible_proves_logged_in_without_balance(self) -> None:
         page = _Page(TIPOS_URL, {LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")]})
         rep = _report(page, "Tipos", TIPOS_URL)
@@ -208,8 +232,8 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
                     check({'input[autocomplete="one-time-code"]': [_Node()]})):
             self.assertEqual(rep["gate"]["kind"], "challenge_2fa")
             self.assertFalse(rep["logged_in"])
-        self.assertEqual(check({PASSWORD_SEL: [_Node()]})["status"], "logged_out")
-        self.assertEqual(check({GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")]})["status"], "logged_out")
+        self.assertEqual(check({PASSWORD_SEL: [_Node()]})["reason"], "conflicting_session")
+        self.assertEqual(check({GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")]})["reason"], "conflicting_session")
         self.assertEqual(check({CAPTCHA_SEL: [_Node()]})["gate"]["kind"], "captcha")
         page = Page(TIPOS_URL, nodes, body_text=marker)
         def detached(*args):
@@ -217,7 +241,7 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         page._send = detached
         self.assertEqual(_report(page, "Tipos", TIPOS_URL)["reason"], "probe_inconclusive")
 
-    def test_prihlasenie_guest_beats_both_newsletter_and_account_logout(self) -> None:
+    def test_prihlasenie_and_real_logout_conflict_but_newsletter_is_ignored(self) -> None:
         for label in ("Prihlásenie", "Prihlásenie sa"):
             for sel, href in (('a[href*="odhlas" i]', "/newsletter/odhlasenie"), (LOGOUT_SEL, "/logout")):
                 with self.subTest(label=label, href=href):
@@ -226,8 +250,8 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
                         sel: [_Node(text="Odhlásenie", href=href)],
                     })
                     rep = _report(page, "Tipos", TIPOS_URL)
-                    self.assertEqual(rep["status"], "logged_out")
-                    self.assertTrue(rep["guest_detected"])
+                    self.assertEqual(rep["status"], "needs_attention" if sel == LOGOUT_SEL else "logged_out")
+                    self.assertEqual(rep["guest_detected"], sel != LOGOUT_SEL)
                     self.assertFalse(rep["logged_in"])
 
     def test_unrelated_or_ambiguous_logout_is_not_session_proof(self) -> None:
@@ -340,7 +364,8 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         })
         rep = _report(page, "Stake", STAKE_URL)
         self.assertFalse(rep["logged_in"])
-        self.assertEqual(rep["status"], "logged_out")
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertFalse(rep["guest_detected"])
 
     def test_visible_password_plus_logout_is_never_success(self) -> None:
         page = _Page(SYNOTTIP_URL, {
@@ -349,7 +374,8 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         })
         rep = _report(page, "Synottip", SYNOTTIP_URL)
         self.assertFalse(rep["logged_in"])
-        self.assertEqual(rep["status"], "logged_out")
+        self.assertEqual(rep["status"], "needs_attention")
+        self.assertFalse(rep["guest_detected"])
 
     def test_wrong_origin_never_counts_logout(self) -> None:
         page = _Page("https://evil.example/", {LOGOUT_SEL: [_Node(text="Log out", href="/logout")]})
@@ -494,15 +520,15 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
             self.assertFalse(rep["logged_in"])
             self.assertEqual(rep["reason"], "probe_inconclusive")
 
-    def test_synottip_guest_and_password_win(self) -> None:
+    def test_synottip_guest_and_password_conflict_with_account(self) -> None:
         acct_sel = 'a[data-test-role="menu__toggle menu__toggle--player"]'
         dep_sel = 'a[data-test-role="header--deposit"]'
         base = {acct_sel: [_Node(text="Môj účet")], dep_sel: [_Node(text="Vklad")]}
         for extra in ({GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")]}, {PASSWORD_SEL: [_Node()]}):
             rep = _report(_Page(SYNOTTIP_URL, base | extra), "Synottip", SYNOTTIP_URL)
             self.assertFalse(rep["logged_in"])
-            self.assertEqual(rep["status"], "logged_out")
-            self.assertTrue(rep["guest_detected"])
+            self.assertEqual(rep["status"], "needs_attention")
+            self.assertFalse(rep["guest_detected"])
 
     def test_monacobet_account_user_icon_proves_logged_in_without_reading_balance(self) -> None:
         acct_sel = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"]'
@@ -570,7 +596,8 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         for extra in ({GUEST_LOGIN_SEL: [_Node(text="Prihlásiť sa")]}, {PASSWORD_SEL: [_Node()]}):
             rep = _report(_Page(MONACO_URL, base | extra), "MonacoBetSK", MONACO_URL)
             self.assertFalse(rep["logged_in"])
-            self.assertEqual(rep["status"], "logged_out")
+            self.assertEqual(rep["status"], "needs_attention")
+            self.assertFalse(rep["guest_detected"])
         for chal_sel, kind in (("#challenge-form", "cloudflare_waf"), (CAPTCHA_SEL, "captcha"),
                                ('input[autocomplete="one-time-code"]', "challenge_2fa")):
             with self.subTest(gate=kind):
@@ -602,8 +629,8 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
         })
         stake_rep = _report(stake_page, "Stake", STAKE_URL, status=200)
         self.assertFalse(stake_rep["logged_in"])
-        self.assertEqual(stake_rep["status"], "logged_out")
-        self.assertTrue(stake_rep["guest_detected"])
+        self.assertEqual(stake_rep["status"], "needs_attention")
+        self.assertFalse(stake_rep["guest_detected"])
 
     def test_error_title_never_hides_a_real_gate(self) -> None:
         def body(text):
@@ -633,6 +660,22 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
                 self.assertEqual(rep["gate"]["kind"], "http_5xx")
                 self.assertEqual(rep["gate"]["reason"], f"http_{http_code}")
                 self.assertTrue(rep["gate"].get("transient"))
+
+        for nodes, title, kind in (({}, "Just a moment...", "cloudflare_waf"),
+                                   ({CAPTCHA_SEL: [_Node()]}, "", "captcha")):
+            with self.subTest(challenge_on_503=kind):
+                rep = MOD._inspect_live_page_session(
+                    _Page(SYNOTTIP_URL, nodes, title=title), "Synottip", {"status": 503, "url": SYNOTTIP_URL})
+                self.assertEqual(rep["gate"]["kind"], kind)
+                self.assertFalse(rep["gate"].get("transient"))
+        for sel in MOD.WAF_SELECTORS:
+            with self.subTest(hidden_marker_on_503=sel):
+                rep = MOD._inspect_live_page_session(
+                    _Page(SYNOTTIP_URL, {sel: [_Node(visible=False)]}), "Synottip", {"status": 503, "url": SYNOTTIP_URL})
+                self.assertEqual(rep["gate"]["kind"], "cloudflare_waf")
+        rep = MOD._inspect_live_page_session(page, "Synottip", {
+            "status": 503, "url": SYNOTTIP_URL, "redirect_chain": [{"location": "/logout-rg"}]})
+        self.assertEqual(rep["gate"]["kind"], "logout_rg")
 
         for meta in (
             {"status": None, "url": SYNOTTIP_URL},

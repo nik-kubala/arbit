@@ -116,6 +116,21 @@ def _proxy_entry(host: str, port: int) -> dict[str, object]:
 
 
 class R46VncUpstreamRedactionTests(unittest.TestCase):
+    def test_helper_preserves_gate_and_http_without_inventing_login_or_guest(self):
+        for fields in ({"logged_in": True, "guest_detected": True},
+                       {"gate": {"kind": "http_redirect_302", "blocked": True}},
+                       {"logged_in": True, "gate": {"kind": "captcha"}},
+                       {"logged_in": True, "http_status": 418},
+                       {"logged_in": True, "status": "logged_out"},
+                       {"logged_in": True, "needs_attention": True},
+                       {"open_tickets": {"tickets": [{}]}}):
+            res = self.mod._evaluate_probe_report_session(fields, "NikeSK")
+            self.assertEqual(res["status"], "needs_attention")
+            self.assertFalse(res["logged_in"] or res["guest_detected"])
+            self.assertNotIn("http_status", res)
+            if "http_status" in fields:
+                self.assertEqual(res["upstream_http_status"], 418)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.mod = _load_script_module(VNC_LOGIN_PATH, "_r46_vnc_login_profile")

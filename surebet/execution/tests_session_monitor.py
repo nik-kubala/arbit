@@ -1,0 +1,296 @@
+"""Offline session boundaries: real state, scripted read-only transport."""
+from pathlib import Path
+import tempfile
+from types import SimpleNamespace
+import unittest
+
+from .pilot_contracts import login_safe_reason
+from .pilot_session_keeper import PilotSessionKeeper
+from .pilot_store import PilotStore
+from .tests_r34c import GUEST, IN, NOW, _Bridge, unclear
+
+
+class SessionMonitorTests(unittest.TestCase):
+    def test_preflight_never_relogs_through_gate_or_accepts_conflicting_success(self):
+        from .pilot_contracts import SessionHealthResult, PilotSessionStatus
+        from .pilot_engine import PilotEngine
+        from .readers.models import AccessGateKind
+        bk = "NikeSK"
+        def unexpected(*args, **kwargs):
+            self.fail("attempted login through a gate")
+        for logged_in in (False, True):
+            health = SessionHealthResult(
+                bookmaker=bk, status=PilotSessionStatus.LOGGED_IN if logged_in else PilotSessionStatus.LOGGED_OUT,
+                logged_in=logged_in, gate=AccessGateKind.CAPTCHA, checked_at=NOW,
+            )
+            engine = SimpleNamespace(adapters={bk: SimpleNamespace(check_session_health=lambda: health)},
+                                     session_keeper=SimpleNamespace(attempt_preexec_relogin=unexpected),
+                                     store=self.store)
+            self.assertFalse(PilotEngine._preflight_live_sessions(engine, NOW, (bk,))[0])
+            self.assertFalse(self.store.get_session(bk).logged_in)
+
+    def test_disabled_during_probe_cannot_dispatch_login(self):
+        self.store.update_config({"auto_relogin_enabled": True})
+        bridge = _Bridge(GUEST)
+        original = bridge.check
+        def disable(bookmaker):
+            self.store.update_config({"auto_relogin_enabled": False})
+            return original(bookmaker)
+        bridge.check = disable
+        self.keeper(bridge).run_cycle(force=True, bookmakers=(self.book,))
+        self.assertEqual((bridge.seen, bridge.relogins), (1, 0))
+        self.assertFalse(self.store.get_config().auto_relogin_enabled)
+
+    def test_foreign_response_never_refunds_attempt_or_releases_hold(self):
+        self.store.update_config({"auto_relogin_enabled": True})
+        bridge = _Bridge(GUEST, relogin=[{"bookmaker": "NikeSK", "relogin_attempted": False, "deferred": True}])
+        self.keeper(bridge).run_cycle(force=True, bookmakers=(self.book,))
+        self.assertEqual(bridge.relogins, 1)
+        self.assertIsNotNone(self.store.get_session(self.book).auto_login_hold)
+        self.assertEqual(self.store.count_auto_logins(self.book, since=NOW - 10), 1)
+
+    def test_conflicting_rpc_fields_never_authorize_preflight_or_release_hold(self):
+        from .pilot_contracts import _session_verdict
+        from .pilot_exec_bridge import _deserialize_session_health
+        for conflict in ({"gate": {"blocked": True, "kind": "captcha"}},
+                         {"gate": "cloudflare_waf", "gate_kind": "none"},
+                         {"gate_kind": "http_403_forbidden"}, {"upstream_http_status": 418},
+                         {"guest_detected": True}, {"session_expired": True}, {"ok": False},
+                         {"gate_blocked": True}, {"status": "logged_out"}, {"logged_in": "true"},
+                         {"attention_reason": "challenge_2fa"}, {"reason": "access_gate_blocked:captcha"}):
+            raw = {**IN, "healthy": True, **conflict}
+            self.assertEqual(_session_verdict(raw)[0].value, "needs_attention")
+            self.assertEqual(_deserialize_session_health(self.book, raw).status.value, "needs_attention")
+        for bad in ({"status": "logged_out", "gate": "login_required"},
+                    {"status": "logged_out", "detail": "logout_rg"}, {}, {"logged_in": False}):
+            self.assertEqual(_deserialize_session_health(self.book, bad).status.value, "needs_attention")
+
+    def test_failed_vnc_recheck_cannot_downgrade_a_stronger_stop(self):
+        self.store.record_relogin_failure(self.book, reason="captcha", auto_relogin_attempted=False)
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        keeper = self.keeper(_Bridge({**IN, "upstream_http_status": 403}))
+        self.assertFalse(keeper.finish_vnc(self.book).logged_in)
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        self.keeper(_Bridge({})).finish_vnc(self.book)
+        self.now += 7200
+        bridge = _Bridge(IN)
+        self.keeper(bridge).run_cycle(bookmakers=(self.book,))
+        self.assertEqual(bridge.seen, 0)
+
+    def test_denial_in_failed_vnc_reply_blocks_later_reads(self):
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        denied = {"ok": False, "gate": {"kind": "captcha", "blocked": True}}
+        self.keeper(_Bridge(denied)).finish_vnc(self.book)
+        self.now += 7200
+        self.restart()
+        bridge = _Bridge(IN)
+        self.keeper(bridge).run_cycle(bookmakers=(self.book,))
+        self.assertEqual(bridge.seen, 0)
+        self.assertEqual(self.store.get_session(self.book).auto_login_hold, "captcha")
+
+    def test_stale_guest_after_vnc_is_unverified(self):
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        session = self.keeper(_Bridge({**GUEST, "checked_at": NOW - 7200})).finish_vnc(self.book)
+        self.assertTrue(session.needs_attention)
+        self.assertEqual(session.auto_login_hold, "vnc_unverified")
+
+    def test_stale_success_does_not_clear_a_possible_submit(self):
+        self.store.update_config({"auto_relogin_enabled": True})
+        bridge = _Bridge(GUEST, relogin=[{**IN, "checked_at": NOW - 7200, "relogin_attempted": True}])
+        self.keeper(bridge).run_cycle(force=True, bookmakers=(self.book,))
+        self.assertEqual(bridge.relogins, 1)
+        self.assertFalse(self.store.get_session(self.book).logged_in)
+        self.assertIsNotNone(self.store.get_session(self.book).auto_login_hold)
+
+    def test_preflight_cannot_refresh_an_old_observation(self):
+        from .pilot_contracts import PilotSessionStatus, SessionHealthResult
+        from .pilot_engine import PilotEngine
+        bk = "FortunaSK"
+        health = SessionHealthResult(bookmaker=bk, status=PilotSessionStatus.LOGGED_IN,
+                                     logged_in=True, checked_at=NOW - 7200)
+        engine = SimpleNamespace(adapters={bk: SimpleNamespace(check_session_health=lambda: health)},
+                                 session_keeper=None, store=self.store)
+        ok, _, book, reason, _ = PilotEngine._preflight_live_sessions(engine, NOW, (bk,))
+        self.assertEqual((ok, book, reason), (False, bk, "stale_session_observation"))
+        self.assertFalse(self.store.get_session(bk).logged_in)
+
+    def setUp(self):
+        self.now = NOW
+        self.book = "Synottip"
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "pilot.sqlite3"
+        self.restart()
+        self.store.update_session_state(self.book, {**IN, "last_checked_at": NOW - 8000})
+
+    def restart(self):
+        self.store = PilotStore(self.path, clock=lambda: self.now)
+        self.addCleanup(self.store.close)
+
+    def keeper(self, bridge, **kw):
+        return PilotSessionKeeper(self.store, bridge, clock=lambda: self.now, sleep_fn=lambda _: None, **kw)
+
+    def test_outage_without_submission_does_not_latch_a_permanent_hold(self):
+        for token in ("http_5xx", "http_503", "transport_error", "cdp_transport_broken", "probe_timeout",
+                      "main_document_load_failed", "fork_limit_busy", "broker_thread_exhausted"):
+            self.assertTrue(login_safe_reason("relogin_not_submitted:" + token), token)
+        for token in ("unknown", "captcha", "http_429", "logout_rg", "http_503:challenge"):
+            self.assertFalse(login_safe_reason("relogin_not_submitted:" + token), token)
+        self.store.record_relogin_failure(self.book, reason="relogin_not_submitted:http_5xx",
+                                          auto_relogin_attempted=False)
+        self.assertIsNone(self.store.get_session(self.book).auto_login_hold)
+
+    def test_crash_and_cancelled_vnc_never_refund_a_possible_submit(self):
+        self.store.update_config({"auto_relogin_enabled": True})
+        self.assertTrue(self.store.reserve_auto_login(self.book))
+        self.restart()
+        self.assertIsNotNone(self.store.get_session(self.book).auto_login_hold)
+        self.assertFalse(self.store.reserve_auto_login(self.book))
+        self.store.record_relogin_failure(self.book, reason="probe_inconclusive", auto_relogin_attempted=True)
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        self.store.update_session_state(self.book, {"status": "logged_out", "login_active": False,
+                                                   "auto_relogin_attempted_at": None, "manual_vnc_required": False})
+        self.now += 90000
+        bridge = _Bridge(GUEST)
+        self.keeper(bridge).run_cycle(force=True, bookmakers=(self.book,))
+        self.assertEqual(bridge.relogins, 0)
+        self.assertTrue(self.store.build_status()["sessions"][self.book]["auto_login_hold"])
+
+    def test_release_is_bound_to_matching_reservation(self):
+        self.store.update_config({"auto_relogin_enabled": True})
+        self.assertTrue(self.store.reserve_auto_login(self.book))
+        self.store.release_auto_login(self.book, reserved_at=NOW - 1, previous=None)
+        self.assertEqual(self.store.count_auto_logins(self.book, since=0), 1)
+        self.assertFalse(self.store.reserve_auto_login(self.book))
+        self.store.release_auto_login(self.book, reserved_at=NOW, previous=None)
+        self.assertEqual(self.store.count_auto_logins(self.book, since=0), 0)
+        self.assertIsNone(self.store.get_session(self.book).auto_login_hold)
+
+    def test_manual_action_blocks_periodic_forced_and_preflight(self):
+        self.store.update_config({"auto_relogin_enabled": True})
+        with self.store.session_action():
+            self.restart()
+            bridge = _Bridge(GUEST)
+            keeper = self.keeper(bridge)
+            for force in (False, True):
+                keeper.run_cycle(bookmakers=(self.book,), force=force)
+            keeper.attempt_preexec_relogin(self.book)
+            self.assertFalse(self.store.reserve_auto_login(self.book))
+            self.assertEqual((bridge.seen, bridge.relogins), (0, 0))
+
+    def test_stopped_read_only_cadence_survives_restart_and_recovers(self):
+        self.store.record_relogin_failure(self.book, reason="login_failed")
+        self.assertFalse(self.store.get_config().auto_relogin_enabled)
+        bridge = _Bridge(GUEST, IN)
+        for offset, seen in ((3599, 0), (3600, 1), (3601, 1), (7199, 1), (7200, 2)):
+            self.now = NOW + offset
+            self.restart()
+            self.keeper(bridge).run_cycle(bookmakers=(self.book,))
+            self.assertEqual(bridge.seen, seen, offset)
+            self.assertFalse(self.store.get_config().auto_relogin_enabled)
+            self.assertFalse(self.store.get_config().live_enabled)
+            if seen < 2:
+                self.assertTrue(self.store.get_session(self.book).auto_login_hold)
+        self.assertEqual(bridge.relogins, 0)
+        self.assertTrue(self.store.get_session(self.book).logged_in)
+        self.assertFalse(self.store.get_session(self.book).manual_vnc_required)
+        self.assertIsNone(self.store.get_session(self.book).auto_login_hold)
+
+    def test_deferred_or_stale_stopped_probe_never_bursts_or_releases_hold(self):
+        self.store.record_relogin_failure(self.book, reason="login_failed")
+        bridge = _Bridge({"deferred": True, "defer_reason": "lock_busy"},
+                         {**IN, "last_checked_at": NOW}, IN)
+        for offset, seen in ((3600, 1), (3601, 1), (7200, 2), (7201, 2), (10800, 3)):
+            self.now = NOW + offset
+            self.restart()
+            self.keeper(bridge).run_cycle(bookmakers=(self.book,))
+            self.assertEqual(bridge.seen, seen)
+            self.assertEqual(self.store.get_session(self.book).logged_in, seen == 3)
+        self.assertEqual(bridge.relogins, 0)
+
+    def test_explicit_gate_survives_later_benign_outage_and_restart(self):
+        self.store.record_relogin_failure(self.book, reason="captcha", auto_relogin_attempted=False)
+        for reason in ("main_document_load_failed", "probe_failed", "unexpected_html"):
+            self.store.update_session_state(self.book, unclear(reason))
+            self.restart()
+            bridge = _Bridge(IN)
+            self.keeper(bridge).run_cycle(bookmakers=(self.book,))
+            self.assertEqual(bridge.seen, 0)
+            self.assertEqual(self.store.get_session(self.book).auto_login_hold, "captcha")
+
+    def test_no_periodic_browser_after_provider_denial_or_operator_logout(self):
+        for reason in ("cloudflare_waf", "challenge_2fa", "captcha", "http_403", "http_429", "logout_rg", "logout"):
+            self.store.update_session_state(self.book, IN)
+            self.store.record_relogin_failure(self.book, reason=reason, auto_relogin_attempted=False)
+            self.now += 90000
+            bridge = _Bridge(IN)
+            self.keeper(bridge).run_cycle(bookmakers=(self.book,))
+            self.assertEqual(bridge.seen, 0, reason)
+
+    def test_access_stop_prevents_even_forced_warm_or_cold_work_and_alerts(self):
+        from .pilot_engine import _logged_in_warm_bookmakers
+        book = "MonacoBetSK"
+        self.store.update_session_state(book, {**IN, "last_checked_at": NOW - 8000})
+        bridge = _Bridge(unclear("logged_in_indicator_missing"))
+        notices = []
+        keeper = self.keeper(bridge, access_stopped=lambda bk: bk == book,
+                             telegram_notifier=SimpleNamespace(notify_session_vnc_required=lambda **kw: notices.append(kw)))
+        self.assertNotIn(book, _logged_in_warm_bookmakers(self.store.build_status(), keeper))
+        for _ in range(10):
+            self.now += 3600
+            keeper.run_cycle(bookmakers=(book,), force=True)
+            keeper.run_cycle(bookmakers=(book,))
+        self.assertEqual((bridge.seen, bridge.relogins, notices), (0, 0, []))
+        self.assertEqual(self.store.get_session(book).checked_at, NOW - 8000)
+
+    def test_telegram_failure_retried_after_restart_then_deduplicated(self):
+        calls = []
+
+        def send(**kwargs):
+            calls.append(kwargs["reason"])
+            return SimpleNamespace(ok=len(calls) > 1)
+
+        bridge = _Bridge(unclear("captcha", gate_kind="captcha", gate_blocked=True))
+        for offset in (0, 59, 60, 300, 3600):
+            self.now = NOW + offset
+            self.restart()
+            self.keeper(bridge, telegram_notifier=SimpleNamespace(notify_session_vnc_required=send)).run_cycle(
+                bookmakers=(self.book,))
+            self.assertEqual(len(calls), 1 if offset < 60 else 2, offset)
+        self.assertEqual((bridge.seen, bridge.relogins), (1, 0))
+        self.assertEqual(calls, ["captcha", "captcha"])
+
+    def test_failed_alert_is_bounded_and_cancelled_by_verified_recovery(self):
+        calls = []
+
+        def send(**kwargs):
+            calls.append(kwargs["bookmaker"])
+            raise TimeoutError
+
+        bridge = _Bridge(unclear("captcha", gate_kind="captcha", gate_blocked=True))
+        keeper = self.keeper(bridge, telegram_notifier=SimpleNamespace(notify_session_vnc_required=send))
+        for offset in (0, 60, 359, 360, 720, 1800):
+            self.now = NOW + offset
+            keeper.run_cycle(bookmakers=(self.book,))
+        self.assertEqual(len(calls), 3)
+        self.store.update_session_state(self.book, IN)
+        keeper.run_cycle(bookmakers=(self.book,), force=True)
+        self.store.update_session_state(self.book, IN)
+        self.now += 300
+        keeper.run_cycle(bookmakers=(self.book,))
+        self.assertEqual(len(calls), 4)
+
+    def test_vnc_expiry_runs_one_check_without_login_or_implicit_success(self):
+        self.book = "FortunaSK"
+        for reply, confirmed in ((IN, True), (GUEST, False), (unclear("cloudflare_waf"), False)):
+            self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+            bridge = _Bridge(reply)
+            bridge.login_status = lambda bk: {
+                "schema": "surebet.phase_b.vnc_login_status.v1", "ok": True, "bookmaker": bk, "dry_run": False,
+                "status": "inactive", "active": False, "active_units": [], "vnc_service_active": False,
+            }
+            self.keeper(bridge).run_cycle(bookmakers=(self.book,))
+            self.assertEqual((bridge.seen, bridge.relogins), (1, 0))
+            session = self.store.get_session(self.book)
+            self.assertEqual((session.login_active, session.logged_in), (False, confirmed))
+            self.assertFalse(self.store.get_config().auto_relogin_enabled)

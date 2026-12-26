@@ -567,7 +567,7 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
         self.assertIsNone(res_waf.balance_minor)
         self.assertEqual(drv_waf.wait_calls, [150])
 
-        # Delayed login input appearing alongside an auth marker MUST return LOGGED_OUT.
+        # A late login input alongside the account marker cannot authorize a login.
         ad_syn = object.__new__(SynottipDryRunAdapter)
         ad_syn._event_id = None
         ad_syn._wrapper = lambda: None
@@ -579,7 +579,8 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
         )
         with patch("surebet.execution.readers.waf.detect_access_gate", side_effect=[clear_gate, login_gate]):
             res_login = self.mod._check_tier23_shell_session_health("Synottip", drv_login, ad_syn, {"status": 200})
-        self.assertEqual(res_login.status, SessionHealthStatus.LOGGED_OUT)
+        self.assertEqual(res_login.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertEqual(res_login.attention_reason, "conflicting_session")
         self.assertFalse(res_login.logged_in)
         self.assertIsNone(res_login.balance_minor)
         self.assertEqual(drv_login.wait_calls, [150])

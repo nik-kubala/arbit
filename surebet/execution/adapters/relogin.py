@@ -20,7 +20,9 @@ import json
 import re
 import time
 from typing import Any
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
+
+from ...session_evidence import check_navigation, marker_problem
 
 from ..pilot_contracts import AUTO_RELOGIN_BOOKMAKERS_SET, PILOT_BOOKMAKERS_SET, sanitize_pilot_text
 from .driver import BrowserDriverError
@@ -309,13 +311,6 @@ GEOBLOCK_TEXT_MARKERS: tuple[str, ...] = (
     "nie je dostupná vo vašej krajine",
     "nie je dostupna vo vasej krajine",
     "geo-blocked",
-)
-LOGIN_REDIRECT_PATH_MARKERS: tuple[str, ...] = (
-    "/login",
-    "/prihlasenie",
-    "/auth/login",
-    "/signin",
-    "/sign-in",
 )
 LOGIN_ERROR_SELECTORS: tuple[str, ...] = (
     '[data-test*="login-error" i]',
@@ -694,6 +689,8 @@ def detect_blocking_gate(
     if err_text:
         return "unexpected_html", "main_document_load_failed"
 
+    if "logout-rg" in str(getattr(driver, "url", "")).lower():
+        return "logout_rg", "logout_rg"
     for sel in WAF_SELECTORS:
         if len(driver.query_all(sel)) > 0:
             return "waf_blocked", f"waf_selector:{sel}"
@@ -780,7 +777,7 @@ def inspect_session_dom(
             "bookmaker": bookmaker, "observed_at": observed_at, "checked_at": observed_at,
             "status": "needs_attention", "logged_in": False, "guest_detected": False,
             "needs_attention": True, "attention_reason": reason, "gate_blocked": blocked,
-            "gate_kind": reason if blocked else "none", "reason": gate_reason if blocked else reason,
+            "gate_kind": reason if blocked else "none", "reason": gate_reason if blocked and gate_kind else reason,
             "balance_minor": None, "balance_eur": None, "balance_display": None,
             "auth_markers": [], "guest_markers": [],
         }
@@ -792,28 +789,13 @@ def inspect_session_dom(
     origin = _session_origin(bookmaker, final_url)
     if not origin or _origin(driver.url) != origin:
         return attention("unexpected_origin")
-    redirect_urls = [final_url]
-    for hop in meta.get("redirect_chain") or ():
-        if not isinstance(hop, Mapping) or not hop.get("location"):
-            return attention("invalid_redirect")
-        source = hop.get("url") or final_url
-        dest = urljoin(source, hop["location"])
-        src_origin = _session_origin(bookmaker, source)
-        dst_origin = _session_origin(bookmaker, dest)
-        origin_is_loopback = urlsplit(origin).hostname in ("127.0.0.1", "localhost", "::1")
-        if (
-            not src_origin
-            or not dst_origin
-            or (not origin_is_loopback and (
-                urlsplit(src_origin).hostname in ("127.0.0.1", "localhost", "::1")
-                or urlsplit(dst_origin).hostname in ("127.0.0.1", "localhost", "::1")
-            ))
-        ):
-            return attention("unexpected_origin")
-        redirect_urls.append(dest)
+    problem, final_login = check_navigation(bookmaker, driver.url, final_url, meta.get("redirect_chain", ()),
+                                            offline=origin.startswith("http://"))
+    if problem:
+        return attention(problem, blocked=True)
     guest_markers: list[str] = []
     auth_markers: list[str] = []
-    if any(urlsplit(url).path.lower().startswith(LOGIN_REDIRECT_PATH_MARKERS) for url in redirect_urls):
+    if final_login:
         guest_markers.append("redirect:login")
     if _any_visible(driver, 'input[type="password"]', max_nodes=12):
         guest_markers.append("visible:input[type=password]")
@@ -886,10 +868,9 @@ def inspect_session_dom(
             auth_markers.append("tipsport_client_menu")
         balances = TIPSPORT_BALANCE_SELECTORS
 
-    if guest_markers and auth_markers:
-        return attention("conflicting_session")
-    if not guest_markers and not auth_markers:
-        return attention("probe_inconclusive")
+    problem = marker_problem(bool(auth_markers), bool(guest_markers))
+    if problem:
+        return attention(problem)
     logged_in = bool(auth_markers)
     minor, eur, display = _extract_balance(driver, balances) if logged_in else (None, None, None)
     return {
