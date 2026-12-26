@@ -68,8 +68,20 @@ from .policy import (
     OpenExposure,
     evaluate_policy,
 )
-from .state_machine import ExecutionStateMachine, active_holds_from_journal
+from .state_machine import ExecutionStateMachine, _conditional_deadline, active_holds_from_journal
 from .storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker
+
+
+def _receipt_deadline(leg: LegQuote, prepared: float | None, submitted: float | None,
+                      accepted_at: float | None) -> float | None:
+    """Preparation can shorten, but never extend, the plan/receipt window."""
+    deadline = min((t for t in (leg.ticket_storno_deadline_at, submitted) if t is not None), default=None)
+    if deadline is None and accepted_at is not None:
+        # A preparation estimate alone must not replace a conditional book's shorter fallback.
+        deadline = _conditional_deadline(leg.bookmaker, accepted_at)
+    if prepared is None:
+        return deadline
+    return prepared if deadline is None else min(prepared, deadline)
 
 
 class JournalSimulatedCrash(BaseException):
@@ -409,6 +421,8 @@ class OfflineReplayDriver:
         # Transient per-attempt state that is lost on crash (and safely reconstructed/defaulted on restart).
         leg1_prepare_res: PrepareLegResult | None = None
         leg2_prepare_res: PrepareLegResult | None = None
+        # Keep observed restrictions across simulated adapter faults until the fill commits.
+        leg1_prepare_deadline_at: float | None = None
         leg1_storno_activated: bool | None = None
         leg1_ticket_deadline_at: float | None = None
         cmd_counter = 0
@@ -697,6 +711,8 @@ class OfflineReplayDriver:
                             continue
 
                         # Submit Leg 1 once, bound to durable pre-submit intent_id.
+                        leg1_prepare_deadline_at = leg1_prepare_res.ticket_storno_deadline_at
+                        leg1_storno_activated = leg1_prepare_res.storno_available
                         intent_id = str(out_b1.details.get("intent_id") or f"{exec_id}:LEG1")
                         self._assert_safe(allow_engaged_kill_switch=allow_graceful_ks)
                         sub1 = self.adapter.submit_leg(
@@ -717,8 +733,12 @@ class OfflineReplayDriver:
                             )
                         )
                         clock.advance_to(sub1.observed_at)
-                        leg1_storno_activated = sub1.storno_activated
+                        if leg1_storno_activated is not False and sub1.storno_activated is not None:
+                            leg1_storno_activated = sub1.storno_activated
                         leg1_ticket_deadline_at = sub1.ticket_storno_deadline_at
+                        if sub1.status in (SubmitStatus.ACCEPTED, SubmitStatus.CAPPED):
+                            leg1_ticket_deadline_at = _receipt_deadline(
+                                l1, leg1_prepare_deadline_at, leg1_ticket_deadline_at, sub1.accepted_at)
 
                         if sub1.status == SubmitStatus.ACCEPTED:
                             assert sub1.ticket_id and sub1.accepted_cents and sub1.accepted_odds and sub1.accepted_at is not None
@@ -729,6 +749,8 @@ class OfflineReplayDriver:
                                 accepted_cents=sub1.accepted_cents,
                                 accepted_odds=sub1.accepted_odds,
                                 accepted_at=sub1.accepted_at,
+                                storno_activated=leg1_storno_activated,
+                                ticket_storno_deadline_at=leg1_ticket_deadline_at,
                                 crash_hook=self._make_journal_crash_hook(
                                     "confirm_leg1",
                                     scenario.journal_crash_point,
@@ -745,6 +767,8 @@ class OfflineReplayDriver:
                                 accepted_cents=sub1.accepted_cents,
                                 accepted_odds=sub1.accepted_odds,
                                 accepted_at=sub1.accepted_at,
+                                storno_activated=leg1_storno_activated,
+                                ticket_storno_deadline_at=leg1_ticket_deadline_at,
                                 crash_hook=self._make_journal_crash_hook(
                                     "cap_leg1",
                                     scenario.journal_crash_point,
@@ -825,6 +849,8 @@ class OfflineReplayDriver:
                                     break
                                 rec_outcome = "confirmed" if qres.accepted_cents == planned_s1 else "capped"
                                 try:
+                                    leg1_ticket_deadline_at = _receipt_deadline(
+                                        sm.leg1, leg1_prepare_deadline_at, leg1_ticket_deadline_at, qres.accepted_at)
                                     sm.reconcile_leg1(
                                         next_cmd(f"reconcile_leg1_{rec_outcome}"),
                                         clock.now,
@@ -833,6 +859,8 @@ class OfflineReplayDriver:
                                         accepted_cents=qres.accepted_cents,
                                         accepted_odds=qres.accepted_odds,
                                         accepted_at=qres.accepted_at,
+                                        storno_activated=leg1_storno_activated,
+                                        ticket_storno_deadline_at=leg1_ticket_deadline_at,
                                         reason=qres.reason,
                                     )
                                 except (ExecutionError, ValueError) as exc:

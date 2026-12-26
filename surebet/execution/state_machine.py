@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from typing import Any
@@ -56,6 +56,7 @@ from .policy import (
     LegQuote,
     OpenExposure,
     PolicyEvaluation,
+    PolicyIssue,
     evaluate_policy,
 )
 from .storno import OrderedLeg, canonical_bookmaker, evaluate_storno_window, get_storno_rule, select_leg_order
@@ -261,7 +262,7 @@ class TransitionOutcome:
 
 def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
     if isinstance(leg, LegQuote):
-        return leg
+        return replace(leg, storno_verified=leg.storno_verified is True, storno_activated=leg.storno_activated is True)
     if not isinstance(leg, Mapping):
         raise TypeError(f"Expected LegQuote or Mapping, got {type(leg).__name__}")
     raw_price = leg["price"]
@@ -269,20 +270,99 @@ def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
     return LegQuote(
         bookmaker=str(leg["bookmaker"]),
         price=parsed_frac if parsed_frac is not None else raw_price,
-        outcome=str(leg.get("outcome", "")),
-        fixture=str(leg.get("fixture", "")),
-        market_id=str(leg.get("market_id", "")),
-        selection_id=str(leg.get("selection_id", "")),
+        outcome=leg.get("outcome", ""),
+        fixture=leg.get("fixture", ""),
+        market_id=leg.get("market_id", ""),
+        selection_id=leg.get("selection_id", ""),
         confirmed_at=leg.get("confirmed_at"),
         status=str(leg.get("status", "open")),
         currency=str(leg.get("currency", "EUR")),
         semantics=leg.get("semantics"),
         event_start_at=leg.get("event_start_at"),
         is_live=bool(leg.get("is_live", False)),
-        storno_verified=bool(leg.get("storno_verified", True)),
-        storno_activated=bool(leg.get("storno_activated", True)),
+        storno_verified=leg.get("storno_verified", True) is True,
+        storno_activated=leg.get("storno_activated", True) is True,
         ticket_storno_deadline_at=leg.get("ticket_storno_deadline_at"),
     )
+
+
+def _selection_identity(leg: LegQuote) -> tuple[str, ...] | None:
+    """Bookmaker is checked separately. A price refresh cannot retarget the hedge."""
+    identity = (leg.fixture, leg.market_id, leg.selection_id, leg.outcome)
+    return identity if all(isinstance(part, str) and part.strip() for part in identity) else None
+
+
+def _same_selection(planned: LegQuote, quote: LegQuote) -> bool:
+    expected = _selection_identity(planned)
+    return expected is not None and expected == _selection_identity(quote)
+
+
+def _same_future_start(planned: Any, observed: Any, now: float) -> bool:
+    return (all(type(t) in (int, float) and _is_finite_num(t) for t in (planned, observed))
+            and observed == planned and now < observed)
+
+
+def _conditional_deadline(bookmaker: str, accepted_at: float) -> float | None:
+    seconds = get_storno_rule(bookmaker).min_window_seconds
+    if seconds is None:
+        return None
+    # Match the decimal window check without rounding the stored upper bound up.
+    bound = Decimal(str(accepted_at)) + seconds
+    deadline = min(float(bound), accepted_at + seconds)
+    return math.nextafter(deadline, -math.inf) if Decimal(str(deadline)) > bound else deadline
+
+
+def _protected_leg1(leg: LegQuote, runtime: Mapping[str, Any], activated: bool | None,
+                    deadline: float | None) -> LegQuote:
+    """A later receipt or a restart cannot extend or reactivate prior protection."""
+    prior = runtime.get("leg1_storno_deadline_at")
+    if prior is None and leg.ticket_storno_deadline_at is None and runtime.get("leg1_accepted_at") is not None:
+        # Older accepted rows may predate persistence of the conditional window.
+        prior = _conditional_deadline(leg.bookmaker, runtime["leg1_accepted_at"])
+    deadlines = (leg.ticket_storno_deadline_at, prior, deadline)
+    if any(t is not None and not _is_finite_num(t) for t in deadlines):
+        raise ValueError("Invalid Leg 1 storno deadline")
+    return replace(
+        leg,
+        storno_activated=(leg.storno_activated is True and runtime.get("leg1_storno_activated", True) is True
+                          and (activated is None or activated is True)),
+        ticket_storno_deadline_at=min((t for t in deadlines if t is not None), default=None),
+    )
+
+
+def _receipt_evidence(activated: bool | None, deadline: float | None) -> dict[str, Any]:
+    """Bind the receipt to the command, retaining legacy hashes when evidence is absent."""
+    evidence: dict[str, Any] = {}
+    if activated is not None:
+        if type(activated) is not bool:
+            raise ValueError("storno_activated must be a bool or None")
+        evidence["storno_activated"] = activated
+    if deadline is not None:
+        if type(deadline) not in (int, float) or not _is_finite_num(deadline):
+            raise ValueError("ticket_storno_deadline_at must be a finite timestamp")
+        # Equivalent integer/float seconds must replay without rounding a deadline up.
+        evidence["ticket_storno_deadline_at"] = int(deadline) if deadline == int(deadline) else deadline
+    return evidence
+
+
+def _protection_block(leg: LegQuote, accepted_at: float, now: float, is_live: bool, margin: float) -> str | None:
+    """R16 describes a ticket; an intent additionally needs positive time within the hard cap."""
+    if leg.storno_verified is not True:
+        return "storno_unverified"
+    if leg.event_start_at is None:
+        return "missing_event_start"
+    window = evaluate_storno_window(
+        leg.bookmaker, accepted_at, now, event_start_at=leg.event_start_at, is_live=is_live or leg.is_live,
+        storno_activated=leg.storno_activated, ticket_deadline_at=leg.ticket_storno_deadline_at,
+        safety_margin_sec=margin,
+    )
+    if not window.eligible or window.remaining_sec is None or window.remaining_sec <= 0:
+        return window.reason or "storno_window_expired"
+    if window.rule.window_seconds is not None:
+        remaining = Decimal(str(accepted_at)) + window.rule.window_seconds - Decimal(str(now))
+        if remaining <= 0 or remaining < Decimal(str(margin)):
+            return "storno_window_expired"
+    return None
 
 
 def _leg_to_dict(leg: LegQuote) -> dict[str, Any]:
@@ -647,6 +727,11 @@ class ExecutionStateMachine:
             "is_live": bool(is_live),
             "event": ev_dict,
         }
+        # Normalization can move the other book to Leg 1. A malformed flag must
+        # never grant that direction; bind the refusal to the plan's command too.
+        if any(type(getattr(leg, field) if isinstance(leg, LegQuote) else leg.get(field, True)) is not bool
+               for leg in legs for field in ("storno_verified", "storno_activated")):
+            snapshot["invalid_storno_flags"] = payload["invalid_storno_flags"] = True
         journal.create_execution(
             command_id,
             execution_id,
@@ -750,6 +835,22 @@ class ExecutionStateMachine:
             kill_switch_active=kill_switch_active,
         )
         w = worst_net_cents(s1, l1.price, s2, l2.price)
+        issues = list(eval_res.blocks)
+        if snap.get("invalid_storno_flags"):
+            issues.append(PolicyIssue("invalid_storno_flags", "Storno evidence must use boolean flags"))
+        for index, leg in enumerate((l1, l2), 1):
+            if _selection_identity(leg) is None:
+                issues.append(PolicyIssue(f"leg{index}_missing_native_ids", "Incomplete native selection identity"))
+        if l2.event_start_at is None:
+            issues.append(PolicyIssue("missing_event_start", "Leg 2 freshness requires a planned start time"))
+        if pol.require_online_cancellable_leg1:
+            block = _protection_block(l1, now_ts, now_ts, bool(snap["is_live"]), pol.storno_safety_margin_sec)
+            if block:
+                issues.append(PolicyIssue(block, "Leg 1 protection unavailable"))
+        elif l1.event_start_at is None:
+            issues.append(PolicyIssue("missing_event_start", "Leg 1 protection requires a planned start time"))
+        if issues:
+            eval_res = replace(eval_res, allowed=False, blocks=tuple(issues))
         return eval_res, w
 
     def abort(
@@ -936,6 +1037,25 @@ class ExecutionStateMachine:
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
+    def _record_leg1_acceptance(
+        self, runtime: dict[str, Any], ticket_id: str, cents: int, odds: str, accepted_at: float,
+        activated: bool | None, deadline: float | None,
+    ) -> dict[str, Any]:
+        # A failed Leg 2 prepare can lead straight to cancellation, bypassing the hedge gate.
+        protected = _protected_leg1(self.leg1, runtime, activated, deadline)
+        limit = protected.ticket_storno_deadline_at
+        if limit is None:
+            limit = _conditional_deadline(protected.bookmaker, float(accepted_at))
+        runtime.update(
+            leg1_ticket_id=ticket_id.strip(),
+            leg1_accepted_cents=cents,
+            leg1_accepted_odds=odds,
+            leg1_accepted_at=float(accepted_at),
+            leg1_storno_activated=protected.storno_activated,
+            leg1_storno_deadline_at=limit,
+        )
+        return runtime
+
     def confirm_leg1(
         self,
         command_id: str,
@@ -945,6 +1065,8 @@ class ExecutionStateMachine:
         accepted_cents: int,
         accepted_odds: Any,
         accepted_at: float,
+        storno_activated: bool | None = None,
+        ticket_storno_deadline_at: float | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record full Leg 1 acceptance: LEG1_SUBMITTING -> LEG1_CONFIRMED."""
@@ -967,6 +1089,7 @@ class ExecutionStateMachine:
             "accepted_cents": accepted_cents,
             "accepted_odds": odds_str,
             "accepted_at": float(accepted_at),
+            **_receipt_evidence(storno_activated, ticket_storno_deadline_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"LEG1_CONFIRM"}, self.execution_id, payload)
         if replay is not None:
@@ -986,11 +1109,8 @@ class ExecutionStateMachine:
             raise ValueError("accepted_at cannot precede leg1_submitted_at")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
-            r["leg1_ticket_id"] = ticket_id.strip()
-            r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = odds_str
-            r["leg1_accepted_at"] = float(accepted_at)
-            return r
+            return self._record_leg1_acceptance(r, ticket_id, accepted_cents, odds_str, accepted_at,
+                                                storno_activated, ticket_storno_deadline_at)
 
         res = self.journal.record_transition(
             command_id,
@@ -1023,6 +1143,8 @@ class ExecutionStateMachine:
         accepted_cents: int,
         accepted_odds: Any,
         accepted_at: float,
+        storno_activated: bool | None = None,
+        ticket_storno_deadline_at: float | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record partial/capped Leg 1 acceptance, preserving exact reduced cents."""
@@ -1045,6 +1167,7 @@ class ExecutionStateMachine:
             "accepted_cents": accepted_cents,
             "accepted_odds": odds_str,
             "accepted_at": float(accepted_at),
+            **_receipt_evidence(storno_activated, ticket_storno_deadline_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"LEG1_CAP"}, self.execution_id, payload)
         if replay is not None:
@@ -1062,11 +1185,8 @@ class ExecutionStateMachine:
             raise ValueError("accepted_at cannot precede leg1_submitted_at")
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
-            r["leg1_ticket_id"] = ticket_id.strip()
-            r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = odds_str
-            r["leg1_accepted_at"] = float(accepted_at)
-            return r
+            return self._record_leg1_acceptance(r, ticket_id, accepted_cents, odds_str, accepted_at,
+                                                storno_activated, ticket_storno_deadline_at)
 
         res = self.journal.record_transition(
             command_id,
@@ -1199,6 +1319,8 @@ class ExecutionStateMachine:
         accepted_cents: int | None = None,
         accepted_odds: Any = None,
         accepted_at: float | None = None,
+        storno_activated: bool | None = None,
+        ticket_storno_deadline_at: float | None = None,
         reason: str = "",
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
@@ -1207,6 +1329,8 @@ class ExecutionStateMachine:
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         if outcome not in ("confirmed", "capped", "rejected", "manual"):
             raise ValueError(f"Invalid reconcile_leg1 outcome: {outcome!r}")
+        if outcome in ("rejected", "manual") and (storno_activated is not None or ticket_storno_deadline_at is not None):
+            raise ValueError("Leg 1 protection requires a confirmed or capped fill")
         odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg1",
@@ -1216,6 +1340,7 @@ class ExecutionStateMachine:
             "accepted_odds": odds_norm,
             "accepted_at": float(accepted_at) if accepted_at is not None and _is_finite_num(accepted_at) else accepted_at,
             "reason": reason,
+            **_receipt_evidence(storno_activated, ticket_storno_deadline_at),
         }
         replay = self.journal.replay_if_committed(command_id, {"RECONCILE_LEG1"}, self.execution_id, payload)
         if replay is not None:
@@ -1292,11 +1417,8 @@ class ExecutionStateMachine:
         odds_str = _format_exact_price(accepted_odds)
 
         def _upd_acc(r: dict[str, Any]) -> dict[str, Any]:
-            r["leg1_ticket_id"] = proof.ticket_id.strip() if proof.ticket_id else None
-            r["leg1_accepted_cents"] = accepted_cents
-            r["leg1_accepted_odds"] = odds_str
-            r["leg1_accepted_at"] = float(accepted_at)
-            return r
+            return self._record_leg1_acceptance(r, proof.ticket_id, accepted_cents, odds_str, accepted_at,
+                                                storno_activated, ticket_storno_deadline_at)
 
         res = self.journal.record_transition(
             command_id,
@@ -1395,6 +1517,12 @@ class ExecutionStateMachine:
 
         f_l2 = parse_price_fraction(l2_q.price)
         unavail_reasons: list[str] = []
+        identity_changed = not _same_selection(self.leg2, l2_q)
+        if identity_changed:
+            unavail_reasons.append("leg2_identity_mismatch")
+        invalid_start = not _same_future_start(self.leg2.event_start_at, l2_q.event_start_at, now_ts)
+        if invalid_start:
+            unavail_reasons.append("leg2_event_start_mismatch")
         if f_l2 is None:
             unavail_reasons.append("invalid_leg2_price")
         if l2_q.status != "open":
@@ -1416,7 +1544,7 @@ class ExecutionStateMachine:
 
         self._assert_state_in({ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED}, "enter_leg2_recalc")
 
-        if unavail_reasons and storno_on_unavailable:
+        if identity_changed or invalid_start or (unavail_reasons and storno_on_unavailable):
             reason_str = ",".join(unavail_reasons)
 
             def _upd_fail(r: dict[str, Any]) -> dict[str, Any]:
@@ -1571,27 +1699,17 @@ class ExecutionStateMachine:
         leg1_odds_frac = _parse_stored_price(leg1_odds_raw)
         assert leg1_odds_frac is not None
         leg1_accepted_at = float(rt["leg1_accepted_at"])
-        l1 = LegQuote(
-            bookmaker=self.leg1.bookmaker,
+        l1 = replace(
+            _protected_leg1(self.leg1, rt, storno_activated, ticket_storno_deadline_at),
             price=leg1_odds_frac,
-            outcome=self.leg1.outcome,
-            fixture=self.leg1.fixture,
-            market_id=self.leg1.market_id,
-            selection_id=self.leg1.selection_id,
             confirmed_at=leg1_accepted_at,
             status="open",
             currency="EUR",
-            semantics=self.leg1.semantics,
-            event_start_at=self.leg1.event_start_at,
-            is_live=self.leg1.is_live,
-            storno_verified=self.leg1.storno_verified,
-            storno_activated=self.leg1.storno_activated if storno_activated is None else storno_activated,
-            ticket_storno_deadline_at=(
-                self.leg1.ticket_storno_deadline_at
-                if ticket_storno_deadline_at is None
-                else ticket_storno_deadline_at
-            ),
         )
+        protection = {
+            "leg1_storno_activated": l1.storno_activated,
+            "leg1_storno_deadline_at": l1.ticket_storno_deadline_at,
+        }
 
         # Auto-include this execution's own accepted Leg 1 ticket if caller omitted it (Finding #14),
         # so same-day daily limits are never undercounted while cross-midnight Day-1 tickets roll off cleanly.
@@ -1619,6 +1737,19 @@ class ExecutionStateMachine:
         s2 = 0
         w: int | None = None
 
+        # Local import: live_policy also imports the pilot contracts backed by this machine.
+        from .live_policy import fresh_hedge
+
+        planned_leg2 = self.leg2
+        if not _same_selection(planned_leg2, l2_q):
+            reasons.append("leg2_identity_mismatch")
+        # A replacement quote must not erase a conflicting recalc stored before restart.
+        recalc_start = (rt.get("leg2_recalc_quote") or {}).get("event_start_at")
+        if not all(_same_future_start(planned_leg2.event_start_at, start, now_ts)
+                   for start in (recalc_start, l2_q.event_start_at)):
+            reasons.append("leg2_event_start_mismatch")
+        elif not fresh_hedge(leg1_accepted_at, l2_q.confirmed_at, now_ts, l2_q.event_start_at):
+            reasons.append("leg2_hedge_not_fresh")
         if f_l2 is None:
             reasons.append("invalid_leg2_price")
         else:
@@ -1661,18 +1792,9 @@ class ExecutionStateMachine:
         )
         if check_storno:
             margin = pol.storno_safety_margin_sec if storno_safety_margin_sec is None else storno_safety_margin_sec
-            sw = evaluate_storno_window(
-                l1.bookmaker,
-                leg1_accepted_at,
-                float(now_ts),
-                event_start_at=l1.event_start_at,
-                is_live=bool(snap["is_live"]) or l1.is_live,
-                storno_activated=l1.storno_activated,
-                ticket_deadline_at=l1.ticket_storno_deadline_at,
-                safety_margin_sec=margin,
-            )
-            if not sw.eligible:
-                reasons.append(sw.reason or "storno_window_unavailable")
+            block = _protection_block(l1, leg1_accepted_at, float(now_ts), bool(snap["is_live"]), margin)
+            if block:
+                reasons.append(block)
 
         l2_price_str = _format_exact_price(l2_q.price) if f_l2 is not None else str(l2_q.price)
 
@@ -1680,6 +1802,7 @@ class ExecutionStateMachine:
             uniq = list(dict.fromkeys(reasons))
 
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
+                r.update(protection)
                 r["leg2_recalc_cents"] = s2
                 r["leg2_recalc_price"] = l2_price_str
                 r["leg2_recalc_worst_net_cents"] = w
@@ -1712,6 +1835,7 @@ class ExecutionStateMachine:
         )
 
         def _upd_sub(r: dict[str, Any]) -> dict[str, Any]:
+            r.update(protection)
             r["leg2_recalc_cents"] = s2
             r["leg2_recalc_price"] = l2_price_str
             r["leg2_recalc_confirmed_at"] = l2_q.confirmed_at
@@ -2106,18 +2230,9 @@ class ExecutionStateMachine:
         if leg1_accepted_at is None or leg1_cents is None or not leg1_ticket_id:
             raise InvalidStateTransitionError("Leg 1 acceptance details required before storno")
 
-        sw = evaluate_storno_window(
-            l1.bookmaker,
-            float(leg1_accepted_at),
-            float(now_ts),
-            event_start_at=l1.event_start_at,
-            is_live=bool(snap["is_live"]) or l1.is_live,
-            storno_activated=l1.storno_activated if storno_activated is None else storno_activated,
-            ticket_deadline_at=l1.ticket_storno_deadline_at if ticket_deadline_at is None else ticket_deadline_at,
-            safety_margin_sec=eff_margin,
-        )
-        if not sw.eligible or not l1.storno_verified:
-            reason = sw.reason or "storno_unverified"
+        protected = _protected_leg1(l1, rt, storno_activated, ticket_deadline_at)
+        reason = _protection_block(protected, float(leg1_accepted_at), float(now_ts), bool(snap["is_live"]), eff_margin)
+        if reason:
 
             def _upd_man(r: dict[str, Any]) -> dict[str, Any]:
                 r["terminal_reason"] = reason

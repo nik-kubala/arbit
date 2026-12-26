@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import decimal
+import math
 import os
 import sqlite3
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from decimal import Decimal
 from fractions import Fraction
@@ -993,6 +995,259 @@ class PolicyTests(unittest.TestCase):
             )
 
 
+class ReceiptProtectionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.now = _ts_bratislava(2026, 12, 15, 12)
+        self.legs = [
+            LegQuote(book, "2.10", outcome=side, fixture="f", market_id="m", selection_id=side,
+                     confirmed_at=self.now - 1, event_start_at=self.now + 3600)
+            for book, side in (("FortunaSK", "home"), ("Tipos", "away"))
+        ]
+
+    def _submit(self, journal, *, reconcile=False):
+        sm = ExecutionStateMachine.plan(journal, "plan", "pair", legs=self.legs, now_ts=self.now, anchor_euros=10)
+        self.assertTrue(sm.begin_leg1_submit("submit", self.now).external_submit_allowed)
+        if reconcile:
+            sm.mark_leg1_uncertain("unknown", self.now + 1)
+        return sm
+
+    def _accept(self, sm, route, **evidence):
+        args = dict(accepted_cents=1000 if route in ("confirm", "confirmed") else 999,
+                    accepted_odds="2.10", accepted_at=self.now + 1)
+        if route in ("confirmed", "capped"):
+            proof = ProviderOutcomeProof("FortunaSK", "proof", self.now + 1, ticket_id="receipt")
+            return sm.reconcile_leg1("fill", self.now + 1, outcome=route, proof=proof, **args, **evidence)
+        accept = sm.confirm_leg1 if route == "confirm" else sm.cap_leg1
+        return accept("fill", self.now + 1, ticket_id="receipt", **args, **evidence)
+
+    def test_receipt_survives_early_rejection_reopen_and_conflicting_replay(self) -> None:
+        for route in ("confirm", "cap", "confirmed", "capped"):
+            for early in ("prepare", "recalc"):
+                for active, duration in ((False, 50), (True, 3), (True, 50)):
+                    with self.subTest(route=route, early=early, active=active, duration=duration), \
+                            tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / "receipt.db"
+                        evidence = dict(storno_activated=active, ticket_storno_deadline_at=self.now + duration)
+                        with ExecutionJournal(path) as journal:
+                            sm = self._submit(journal, reconcile=route in ("confirmed", "capped"))
+                            fill = self._accept(sm, route, **evidence)
+                            if early == "prepare":
+                                sm.fail_leg2_prepare("reject", self.now + 2)
+                            else:
+                                sm.enter_leg2_recalc("reject", self.now + 2, storno_on_unavailable=True,
+                                                     leg2_quote=replace(sm.leg2, status="closed"))
+                            self.assertEqual(sm.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+                        with ExecutionJournal(path) as journal:
+                            sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 3)
+                            replay = self._accept(sm, route, **evidence)
+                            self.assertTrue(replay.replayed)
+                            self.assertFalse(replay.external_submit_allowed)
+                            self.assertEqual(replay.seq, fill.seq)
+                            same_time = dict(evidence, ticket_storno_deadline_at=int(self.now + duration))
+                            self.assertTrue(self._accept(sm, route, **same_time).replayed)
+                            for change in (dict(storno_activated=not active),
+                                           dict(ticket_storno_deadline_at=self.now + 100)):
+                                with self.assertRaises(IdempotencyConflictError):
+                                    self._accept(sm, route, **(evidence | change))
+                            out = sm.begin_storno("cancel", self.now + 3, storno_activated=True,
+                                                  ticket_deadline_at=self.now + 100)
+                            allowed = active and duration == 50
+                            self.assertIs(out.external_submit_allowed, allowed)
+                            self.assertEqual(out.state, ExecutionState.STORNO_SUBMITTING if allowed
+                                             else ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                            self.assertEqual(len(journal.list_intents("pair")), 2 if allowed else 1)
+                            journal.verify_execution_integrity("pair")
+
+    def test_acceptance_and_evidence_commit_together(self) -> None:
+        class Crash(BaseException):
+            pass
+
+        for boundary in ("before_commit", "after_commit"):
+            def crash(stage):
+                if stage == boundary:
+                    raise Crash
+
+            with self.subTest(boundary=boundary), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "atomic.db"
+                with ExecutionJournal(path) as journal:
+                    sm = self._submit(journal)
+                    with self.assertRaises(Crash):
+                        self._accept(sm, "confirm", storno_activated=False,
+                                     ticket_storno_deadline_at=self.now + 2, crash_hook=crash)
+                with ExecutionJournal(path) as journal:
+                    sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 2)
+                    if boundary == "before_commit":
+                        self.assertEqual(sm.state, ExecutionState.LEG1_UNCERTAIN)
+                        self.assertIsNone(sm.runtime["leg1_accepted_at"])
+                        self.assertIsNone(sm.runtime.get("leg1_storno_deadline_at"))
+                        with self.assertRaises(UncertainOutcomeRetryForbiddenError):
+                            sm.begin_leg1_submit("retry", self.now + 2)
+                    else:
+                        self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
+                        self.assertIs(sm.runtime["leg1_storno_activated"], False)
+                        self.assertEqual(sm.runtime["leg1_storno_deadline_at"], self.now + 2)
+                    self.assertEqual(len(journal.list_intents("pair")), 1)
+
+    def test_earlier_plan_and_revoked_receipt_block_even_a_fresh_hedge(self) -> None:
+        for active, limit in ((True, 3), (False, 50)):
+            with self.subTest(active=active), tempfile.TemporaryDirectory() as tmp, \
+                    ExecutionJournal(Path(tmp) / "hedge.db") as journal:
+                self.legs[0] = replace(self.legs[0], ticket_storno_deadline_at=self.now + limit)
+                sm = self._submit(journal)
+                self._accept(sm, "confirm", storno_activated=active, ticket_storno_deadline_at=self.now + 100)
+                self.assertEqual(sm.runtime["leg1_storno_deadline_at"], self.now + limit)
+                quote = replace(sm.leg2, confirmed_at=self.now + 2)
+                sm.enter_leg2_recalc("recalc", self.now + 2, leg2_quote=quote)
+                out = sm.evaluate_and_begin_leg2_submit("hedge", self.now + 3, leg2_quote=quote,
+                                                       storno_activated=True, ticket_storno_deadline_at=self.now + 100)
+                self.assertEqual(out.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+                self.assertFalse(out.external_submit_allowed)
+                self.assertEqual(len(journal.list_intents("pair")), 1)
+
+    def test_malformed_evidence_cannot_commit_and_legacy_command_replays(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ExecutionJournal(Path(tmp) / "legacy.db") as journal:
+            sm = self._submit(journal)
+            for evidence in (dict(storno_activated=1), dict(storno_activated="false"),
+                             dict(ticket_storno_deadline_at=True), dict(ticket_storno_deadline_at=float("nan"))):
+                with self.assertRaises(ValueError):
+                    self._accept(sm, "confirm", **evidence)
+                self.assertEqual(sm.state, ExecutionState.LEG1_SUBMITTING)
+            self._accept(sm, "confirm")
+            legacy = {"action": "confirm_leg1", "ticket_id": "receipt", "accepted_cents": 1000,
+                      "accepted_odds": "2.10", "accepted_at": self.now + 1}
+            self.assertIsNotNone(journal.replay_if_committed("fill", {"LEG1_CONFIRM"}, "pair", legacy))
+            self.assertTrue(self._accept(sm, "confirm", storno_activated=None, ticket_storno_deadline_at=None).replayed)
+
+    def test_receipt_hints_cannot_replace_provider_proof_or_clear_uncertainty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ExecutionJournal(Path(tmp) / "unknown.db") as journal:
+            sm = self._submit(journal, reconcile=True)
+            with self.assertRaises(ExecutionError):
+                sm.reconcile_leg1("fill", self.now + 1, outcome="confirmed", accepted_at=self.now + 1,
+                                  accepted_cents=1000, accepted_odds="2.10", storno_activated=True,
+                                  ticket_storno_deadline_at=self.now + 60)
+            self.assertEqual(sm.state, ExecutionState.LEG1_UNCERTAIN)
+            self.assertIsNone(sm.runtime.get("leg1_storno_deadline_at"))
+            with self.assertRaises(UncertainOutcomeRetryForbiddenError):
+                sm.begin_storno("cancel", self.now + 2, storno_activated=True)
+            self.assertEqual(len(journal.list_intents("pair")), 1)
+
+    def test_skew_does_not_extend_provider_deadline_after_restart(self) -> None:
+        from surebet.execution.pilot_engine import _resolve_leg1_storno_deadline
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "skew.db"
+            with ExecutionJournal(path) as journal:
+                sm = self._submit(journal)
+                raw = self.now - 5
+                deadline = _resolve_leg1_storno_deadline("FortunaSK", raw, storno_activated=True)
+                self.assertEqual(deadline, self.now + 595)
+                fill = dict(ticket_id="receipt", accepted_cents=1000, accepted_odds="2.10",
+                            storno_activated=True, ticket_storno_deadline_at=deadline)
+                with self.assertRaises(ValueError):
+                    sm.confirm_leg1("fill", self.now, accepted_at=raw, **fill)
+                sm.confirm_leg1("fill", self.now, accepted_at=max(raw, self.now), **fill)
+                sm.fail_leg2_prepare("reject", self.now + 1)
+            with ExecutionJournal(path) as journal:
+                sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 595)
+                self.assertEqual(sm.runtime["leg1_accepted_at"], self.now)
+                out = sm.begin_storno("cancel", self.now + 595, ticket_deadline_at=self.now + 900)
+                self.assertEqual(out.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                self.assertFalse(out.external_submit_allowed)
+
+    def test_bad_flags_neither_rank_as_protected_nor_authorize_the_reverse(self) -> None:
+        for field in ("storno_activated", "storno_verified"):
+            for value in ("false", 1, None):
+                for mapping in (False, True):
+                    with self.subTest(field=field, value=value, mapping=mapping), tempfile.TemporaryDirectory() as tmp, \
+                            ExecutionJournal(Path(tmp) / "flags.db") as journal:
+                        bad = replace(self.legs[0], **{field: value})
+                        legs = (asdict(bad) if mapping else bad, self.legs[1])
+                        sm = ExecutionStateMachine.plan(journal, "plan", "pair", legs=legs, now_ts=self.now)
+                        self.assertEqual(sm.leg1.bookmaker, "Tipos")
+                        self.assertIs(getattr(sm.leg2, field), False)
+                        self.assertIs(sm.snapshot["leg_order_meta"][1]["is_verified_online_cancellable"], False)
+                        out = sm.begin_leg1_submit("begin", self.now)
+                        self.assertEqual(out.state, ExecutionState.ABORTED)
+                        self.assertIn("invalid_storno_flags", sm.runtime["pre_submit_blocks"])
+                        self.assertFalse(journal.list_intents("pair"))
+
+    def test_missing_first_start_blocks_before_exposure_even_when_storno_optional(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ExecutionJournal(Path(tmp) / "start.db") as journal:
+            legs = (replace(self.legs[0], event_start_at=None), self.legs[1])
+            sm = ExecutionStateMachine.plan(journal, "plan", "pair", legs=legs, now_ts=self.now,
+                                            policy=ExecutionPolicy(require_online_cancellable_leg1=False))
+            out = sm.begin_leg1_submit("begin", self.now)
+            self.assertEqual(out.state, ExecutionState.ABORTED)
+            self.assertIn("missing_event_start", sm.runtime["pre_submit_blocks"])
+            self.assertFalse(journal.list_intents("pair"))
+
+    def test_non_native_clock_does_not_pass_fresh_hedge_by_rounding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ExecutionJournal(Path(tmp) / "clock.db") as journal:
+            sm = self._submit(journal)
+            self._accept(sm, "confirm")
+            quote = replace(sm.leg2, confirmed_at=self.now + 2)
+            sm.enter_leg2_recalc("recalc", self.now + 2, leg2_quote=quote)
+            out = sm.evaluate_and_begin_leg2_submit("hedge", Decimal(self.now + 3), leg2_quote=quote)
+            self.assertFalse(out.external_submit_allowed)
+            self.assertIn("leg2_hedge_not_fresh", out.details["reasons"])
+
+    def test_leg2_start_must_match_at_recalc_and_final_gate(self) -> None:
+        for at_recalc in (True, False):
+            for start in (None, True, self.now + 1, self.now + 2, self.now + 30, self.now + 7200,
+                          float("inf"), float("nan"), self.now + 3600):
+                with self.subTest(at_recalc=at_recalc, start=start), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "start.db"
+                    with ExecutionJournal(path) as journal:
+                        sm = self._submit(journal)
+                        self._accept(sm, "confirm", storno_activated=True)
+                        fresh = replace(sm.leg2, confirmed_at=self.now + 2)
+                        quote = replace(fresh, event_start_at=start)
+                        if not at_recalc:
+                            sm.enter_leg2_recalc("recalc", self.now + 2, leg2_quote=fresh)
+                    with ExecutionJournal(path) as journal:
+                        sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 2)
+                        gate = sm.enter_leg2_recalc if at_recalc else sm.evaluate_and_begin_leg2_submit
+                        valid = start == self.now + 3600
+                        if isinstance(start, float) and not math.isfinite(start):
+                            # Non-finite JSON cannot enter the command journal.
+                            with self.assertRaises(ValueError):
+                                gate("check", self.now + 2, leg2_quote=quote)
+                        else:
+                            out = gate("check", self.now + 2, leg2_quote=quote)
+                            expected = ExecutionState.LEG2_RECALC if at_recalc else ExecutionState.LEG2_SUBMITTING
+                            self.assertEqual(out.state, expected if valid else ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+                            self.assertIs(out.external_submit_allowed, valid and not at_recalc)
+                            replay = gate("check", self.now + 2, leg2_quote=quote)
+                            self.assertTrue(replay.replayed)
+                            self.assertFalse(replay.external_submit_allowed)
+                        self.assertEqual(len(journal.list_intents("pair")), 2 if valid and not at_recalc else 1)
+
+    def test_conditional_window_without_ticket_survives_reopen_and_late_override(self) -> None:
+        for book in ("TipsportSK", "MonacoBetSK"):
+            self.legs = [replace(self.legs[0], bookmaker=book), replace(self.legs[1], bookmaker="Synottip")]
+            for hedge in (True, False):
+                for elapsed in (29, 30, 31):
+                    with self.subTest(book=book, hedge=hedge, elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / "window.db"
+                        with ExecutionJournal(path) as journal:
+                            sm = self._submit(journal)
+                            self._accept(sm, "confirm", storno_activated=True)
+                        now = self.now + 1 + elapsed
+                        with ExecutionJournal(path) as journal:
+                            sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=now)
+                            if hedge:
+                                quote = replace(sm.leg2, confirmed_at=now)
+                                sm.enter_leg2_recalc("recalc", now, leg2_quote=quote)
+                                out = sm.evaluate_and_begin_leg2_submit(
+                                    "hedge", now, leg2_quote=quote, ticket_storno_deadline_at=now + 90)
+                            else:
+                                sm.fail_leg2_prepare("reject", now)
+                                out = sm.begin_storno("cancel", now, ticket_deadline_at=now + 90)
+                            self.assertIs(out.external_submit_allowed, elapsed < 30)
+                            self.assertEqual(sm.runtime["leg1_storno_deadline_at"], self.now + 31)
+                            self.assertEqual(len(journal.list_intents("pair")), 2 if elapsed < 30 else 1)
+
+
 class StateMachineAndJournalTests(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -1004,8 +1259,10 @@ class StateMachineAndJournalTests(unittest.TestCase):
 
     def _legs(self, b1: str = "Stake", b2: str = "FortunaSK", p1: str = "2.10", p2: str = "2.10") -> list[LegQuote]:
         return [
-            LegQuote(bookmaker=b1, price=p1, outcome="home", fixture="fx1", confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
-            LegQuote(bookmaker=b2, price=p2, outcome="away", fixture="fx2", confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
+            LegQuote(bookmaker=b1, price=p1, outcome="home", fixture="fx1", market_id="m1", selection_id="s1",
+                     confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
+            LegQuote(bookmaker=b2, price=p2, outcome="away", fixture="fx2", market_id="m2", selection_id="s2",
+                     confirmed_at=self.now - 1.0, event_start_at=self.now + 3600.0),
         ]
 
     def test_happy_path_storno_ordering_and_wal_append_only(self) -> None:
@@ -1056,7 +1313,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm.confirm_leg1("cmd-l1-acc", self.now + 1, ticket_id="T1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
             self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
 
-            sm.enter_leg2_recalc("cmd-recalc", self.now + 2, leg2_quote=LegQuote("Synottip", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm.enter_leg2_recalc("cmd-recalc", self.now + 2, leg2_quote=replace(sm.leg2, price="2.10", confirmed_at=self.now + 1.5))
             self.assertEqual(sm.state, ExecutionState.LEG2_RECALC)
 
             out2 = sm.evaluate_and_begin_leg2_submit("cmd-l2-sub", self.now + 2.5)
@@ -1084,7 +1341,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             self.assertEqual(sm.state, ExecutionState.LEG1_CAPPED)
             self.assertEqual(sm.runtime["leg1_accepted_cents"], 413)
 
-            r = sm.enter_leg2_recalc("c4", self.now + 2, leg2_quote=LegQuote("Synottip", "2.15", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            r = sm.enter_leg2_recalc("c4", self.now + 2, leg2_quote=replace(sm.leg2, price="2.15", confirmed_at=self.now + 1.5))
             self.assertEqual(r.details["leg1_accepted_cents"], 413)
             self.assertEqual(r.details["leg2_recalc_cents"], 400)
             self.assertGreater(r.details["worst_net_cents"], 0)
@@ -1101,7 +1358,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm2.begin_leg1_submit("d2", self.now)
             sm2.cap_leg1("d3", self.now + 1, ticket_id="FORT-1", accepted_cents=413, accepted_odds="2.00", accepted_at=self.now + 1)
-            sm2.enter_leg2_recalc("d4", self.now + 2, leg2_quote=LegQuote("Tipos", "1.90", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm2.enter_leg2_recalc("d4", self.now + 2, leg2_quote=replace(sm2.leg2, price="1.90", confirmed_at=self.now + 1.5))
             out_rej = sm2.evaluate_and_begin_leg2_submit("d5", self.now + 2.5)
             self.assertEqual(out_rej.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
             self.assertFalse(out_rej.external_submit_allowed)
@@ -1115,7 +1372,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm.begin_leg1_submit("s2", self.now)
             sm.cap_leg1("s3", self.now + 1, ticket_id="FORT-99", accepted_cents=413, accepted_odds="2.10", accepted_at=self.now + 1)
-            sm.enter_leg2_recalc("s4", self.now + 2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm.enter_leg2_recalc("s4", self.now + 2, leg2_quote=replace(sm.leg2, price="2.10", confirmed_at=self.now + 1.5))
             sm.evaluate_and_begin_leg2_submit("s5", self.now + 2.5)
             sm.reject_leg2("s6", self.now + 3, reason="odds_suspended")
             self.assertEqual(sm.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
@@ -1200,7 +1457,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
                 accepted_at=self.now + 1,
             )
             self.assertEqual(sm.state, ExecutionState.LEG1_CONFIRMED)
-            sm.enter_leg2_recalc("rec-r2", self.now + 65, leg2_quote=LegQuote("TipsportSK", "2.10", confirmed_at=self.now + 64, event_start_at=self.now + 3600))
+            sm.enter_leg2_recalc("rec-r2", self.now + 65, leg2_quote=replace(sm.leg2, price="2.10", confirmed_at=self.now + 64))
             # Storno window for Tipos (60s) already expired at self.now+65 -> LEG2_REJECTED_STORNO_NEEDED -> MANUAL
             out_exp = sm.evaluate_and_begin_leg2_submit("rec-b2", self.now + 65)
             self.assertEqual(out_exp.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
@@ -1260,7 +1517,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
                 proof=ProviderOutcomeProof("FortunaSK", "Q-F1", self.now + 8, ticket_id="FORT-C1"),
                 accepted_cents=413, accepted_odds="2.10", accepted_at=self.now + 2,
             )
-            sm3_again.enter_leg2_recalc("cr-r2", self.now + 9, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 8, event_start_at=self.now + 3600))
+            sm3_again.enter_leg2_recalc("cr-r2", self.now + 9, leg2_quote=replace(sm3_again.leg2, price="2.10", confirmed_at=self.now + 8))
             with self.assertRaises(SimulatedCrash):
                 sm3_again.evaluate_and_begin_leg2_submit("cr-s2", self.now + 9, crash_hook=crash_after)
 
@@ -1349,7 +1606,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             r_rem = sm.enter_leg2_recalc(
                 "ec4",
                 self.now + 2,
-                leg2_quote=LegQuote("NikeSK", "2.20", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600),
+                leg2_quote=replace(sm.leg2, price="2.20", confirmed_at=self.now + 1.5),
                 daily_turnover_remaining_cents=350,
             )
             self.assertEqual(r_rem.details["leg2_recalc_cents"], 300)
@@ -1358,7 +1615,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             out_hi = sm.evaluate_and_begin_leg2_submit(
                 "ec5",
                 self.now + 2.5,
-                leg2_quote=LegQuote("NikeSK", "3.20", confirmed_at=self.now - 5.0, event_start_at=self.now + 3600),
+                leg2_quote=replace(sm.leg2, price="3.20", confirmed_at=self.now - 5.0),
                 detected_at=self.now - 5.0,
             )
             self.assertEqual(out_hi.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
@@ -1442,7 +1699,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm_cap.confirm_leg1("f4-3", self.now + 1, ticket_id="F4-T1", accepted_cents=1000, accepted_odds="1.80", accepted_at=self.now + 1)
             sm_cap.enter_leg2_recalc(
                 "f4-4", self.now + 2,
-                leg2_quote=LegQuote("NikeSK", "3.20", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600),
+                leg2_quote=replace(sm_cap.leg2, price="3.20", confirmed_at=self.now + 1.5),
                 daily_turnover_remaining_cents=600,
             )
             out_f4 = sm_cap.evaluate_and_begin_leg2_submit(
@@ -1459,8 +1716,10 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm_mid2 = ExecutionStateMachine.plan(
                 journal, "m2-1", "exec-midnight-2",
                 legs=[
-                    LegQuote("FortunaSK", "2.10", outcome="home", confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
-                    LegQuote("NikeSK", "2.10", outcome="away", confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
+                    LegQuote("FortunaSK", "2.10", outcome="home", fixture="fx1", market_id="m1", selection_id="s1",
+                             confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
+                    LegQuote("NikeSK", "2.10", outcome="away", fixture="fx2", market_id="m2", selection_id="s2",
+                             confirmed_at=t_d1 - 1, event_start_at=t_d1 + 3600),
                 ],
                 policy=ExecutionPolicy(
                     per_leg_cap_cents=1500, per_arb_cap_cents=3000, daily_turnover_cap_cents=2500,
@@ -1470,7 +1729,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm_mid2.begin_leg1_submit("m2-2", t_d1, active_holds=())
             sm_mid2.confirm_leg1("m2-3", t_d1 + 1, ticket_id="M2-1", accepted_cents=1200, accepted_odds="2.10", accepted_at=t_d1 + 1)
-            sm_mid2.enter_leg2_recalc("m2-4", t_d2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=t_d2 - 1, event_start_at=t_d1 + 3600))
+            sm_mid2.enter_leg2_recalc("m2-4", t_d2, leg2_quote=replace(sm_mid2.leg2, confirmed_at=t_d2 - 1))
             out_m2 = sm_mid2.evaluate_and_begin_leg2_submit("m2-5", t_d2 + 1, active_holds=())
             self.assertEqual(out_m2.state, ExecutionState.LEG2_SUBMITTING, out_m2.details)
             sm_mid2.confirm_leg2("m2-6", t_d2 + 2, ticket_id="M2-2", accepted_cents=1200, accepted_odds="2.10", accepted_at=t_d2 + 2)
@@ -1484,7 +1743,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             )
             sm_sd.begin_leg1_submit("sd2", self.now, active_holds=())
             sm_sd.confirm_leg1("sd3", self.now + 1, ticket_id="SD-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
-            sm_sd.enter_leg2_recalc("sd4", self.now + 2, leg2_quote=LegQuote("NikeSK", "2.10", confirmed_at=self.now + 1.5, event_start_at=self.now + 3600))
+            sm_sd.enter_leg2_recalc("sd4", self.now + 2, leg2_quote=replace(sm_sd.leg2, price="2.10", confirmed_at=self.now + 1.5))
             out_sd = sm_sd.evaluate_and_begin_leg2_submit(
                 "sd5", self.now + 2.5,
                 accepted_tickets=[AcceptedTicketRecord("other-op", self.now - 30, 1000, "EUR")],
@@ -1502,7 +1761,7 @@ class StateMachineAndJournalTests(unittest.TestCase):
             sm_unav.confirm_leg1("un3", self.now + 1, ticket_id="UN-1", accepted_cents=1000, accepted_odds="2.10", accepted_at=self.now + 1)
             out_unav = sm_unav.enter_leg2_recalc(
                 "un4", self.now + 2,
-                leg2_quote=LegQuote("NikeSK", "1.00", status="suspended", confirmed_at=self.now + 1.5),
+                leg2_quote=replace(sm_unav.leg2, price="1.00", status="suspended", confirmed_at=self.now + 1.5),
                 storno_on_unavailable=True,
             )
             self.assertEqual(out_unav.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
