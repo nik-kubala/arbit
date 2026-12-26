@@ -224,11 +224,17 @@ export function mountCatalogue(root, {
 
   let seq = 0, selected = 0, oddsSeq = 0, resSeq = 0;
   let catalogue = null;
+  let facetsReady = false;
   const compLimits = new Map(); // "sport|comp" -> zobrazených riadkov
   const openSports = new Set(); // zbalené športy (default: ≤80 zápasov otvorené všetky)
 
   function resetPaging() { compLimits.clear(); }
   function syncFacetSelects() {
+    // Možnosti patria celému stromu. Zmena výberu obnoví aj atribút selected;
+    // pri písaní a stránkovaní necháme nezmenené možnosti v DOM.
+    if (facetsReady && sportSel.selectedIndex >= 0 && compSel.selectedIndex >= 0 &&
+        sportSel.value === filters.sport && compSel.value === filters.comp) return;
+    facetsReady = false;
     const rows = catalogue?.events || [];
     for (const [sel, field] of [[sportSel, "sport"], [compSel, "comp"]]) {
       const cur = sel.value, values = facetValues(rows, field);
@@ -239,6 +245,7 @@ export function mountCatalogue(root, {
       sel.value = cur && values.includes(cur) ? cur : "";
     }
     filters.sport = sportSel.value; filters.comp = compSel.value;
+    facetsReady = true;
   }
 
   function paint() {
@@ -442,6 +449,7 @@ export function mountCatalogue(root, {
       assertCatalogue(data);
       if (request !== seq) return;
       catalogue = data;
+      facetsReady = false;
       // Rovnaká inicializácia ako klasika: ≤80 zápasov otvorí všetky športy.
       const sports = [...new Set(data.events.map(sportKeyOf))];
       (data.events.length <= 80 ? sports : sports.slice(0, 1)).forEach((s) => openSports.add(s));
@@ -458,8 +466,9 @@ export function mountCatalogue(root, {
   book.addEventListener("change", () => { filters.sport = ""; filters.comp = ""; load(); });
   search.addEventListener("input", () => { resetPaging(); paint(); });
   removedChk.addEventListener("change", () => { filters.removed = removedChk.checked; resetPaging(); paint(); });
-  sportSel.addEventListener("change", () => { filters.sport = sportSel.value; resetPaging(); paint(); });
-  compSel.addEventListener("change", () => { filters.comp = compSel.value; resetPaging(); paint(); });
+  for (const sel of [sportSel, compSel]) {
+    sel.addEventListener("change", () => { resetPaging(); paint(); });
+  }
   let oddsTimer = null;
   oddsSearch.addEventListener("input", () => { clearTimeout(oddsTimer); oddsTimer = setTimeout(loadOdds, 250); });
   load();

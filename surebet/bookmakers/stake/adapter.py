@@ -7,12 +7,12 @@ prehliadanie ani požiadavky do Stake (natívna cesta neexistuje, pozri INTEGRAT
 """
 from __future__ import annotations
 
-from ... import config
-from ...ingestion.wire import RemoteAdapter
+from ...ingestion.wire import BaseChromeAdapter
 from . import INFO
 
+REMOTE_ADAPTER = BaseChromeAdapter
 
-def build() -> RemoteAdapter:
+
+def build() -> BaseChromeAdapter:
     """Adaptér z `surebet.config`. Bez siete – pripája sa až pri `collect()`."""
-    return RemoteAdapter(INFO, config.INGEST_REMOTE.get(INFO.key) or config.CDP_GATEWAY_URL,
-                         config.INGEST_REMOTE_TOKEN)
+    return BaseChromeAdapter.from_config(INFO)

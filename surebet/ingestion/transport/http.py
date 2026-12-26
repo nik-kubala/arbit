@@ -96,6 +96,7 @@ class Result:
     bytes_wire: int = 0             # prenesené bajty (po kompresii), 0 = neznáme
     bytes_body: int = 0             # dekódované telo
     challenge: bool = False         # explicitná HTTP výzva (bez tela/hlavičiek v diagnostike)
+    coop_refused: bool = False      # miestna strata prenájmu; žiadny signál o zdraví poskytovateľa
 
     @property
     def not_found(self) -> bool:
@@ -476,8 +477,10 @@ class PoliteHTTP:
             self._rate_wait(f"{self.name}-{self.lane}", self.interval)
             if self._coop is not None:
                 from ...coop.protocol import local_permit
-                if self._stop_file is None or not (fence := local_permit(self._coop, self.name, op="begin")):
+                if self._stop_file is None:
                     return self._paused(endpoint, self.clock())
+                if not (fence := local_permit(self._coop, self.name, op="begin")):
+                    return self._standby(endpoint)
             started = self.clock()
             if self._access_stopped():
                 return Result(False, error="blocked", started_at=started, finished_at=started)
@@ -492,11 +495,19 @@ class PoliteHTTP:
                 # create or retire a fixture after another collector took ownership.
                 if self._coop is not None and (result.ok or result.not_found) and (
                         self._access_stopped() or not local_permit(self._coop, self.name, op="valid", fence=fence)):
-                    return self._paused(endpoint, self.clock())
+                    return self._standby(endpoint)
                 return result
             finally:
                 with self._lock:
                     self.in_flight -= 1
+
+    def _standby(self, endpoint: str) -> Result:
+        now = self.clock()
+        if self.paused():
+            return self._paused(endpoint, now)
+        with self._lock:
+            self.counts[(endpoint, "standby")] += 1
+        return Result(False, error="paused", started_at=now, finished_at=now, coop_refused=True)
 
     def _paused(self, endpoint: str, now: float) -> Result:
         with self._lock:
@@ -603,7 +614,8 @@ class PoliteHTTP:
             self._record(endpoint, "rate_limited", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "transient", kind, demand, retry=retry or 0.0)
             self._sync_rate()
-            reason = f"HTTP {status}" if self._private_proxy else f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}"
+            reason = (f"HTTP {status}" if self._private_proxy or self._coop is not None
+                      else f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
             self._pause(max(wait, 1.0), reason)
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
         return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
@@ -707,5 +719,6 @@ class PoliteHTTP:
                         fails)
         if pause > 0:
             self._pause(pause, f"{fails} zlyhaní po sebe"
-                        if fails >= 5 and legacy_pause >= adaptive_pause else "adaptívne spomalenie")
+                        if self._coop is None and fails >= 5 and legacy_pause >= adaptive_pause
+                        else "adaptívne spomalenie")
         return Result(False, status, None, error, finished - started, started, finished, wire, body)

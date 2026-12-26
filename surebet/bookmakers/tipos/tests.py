@@ -26,6 +26,7 @@ from unittest.mock import patch
 import websocket
 
 from ...ingestion import bridge, testkit
+from ...ingestion.adapter import BaseHttpAdapter, BatchBuilder
 from ...ingestion.contract import (BTTS, CLOSED, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MARGIN, MATCH,
                                    market_problems as contract_market_problems,
                                    NOT_APPLICABLE, OPEN, OVERTIME, RANGE, REGULATION, SUSPENDED, TOTALS, WINNER,
@@ -858,6 +859,82 @@ def test_combo_price_consistency():
 
 def _pump(adapter, store) -> dict:
     return {b.source: (b, store.apply(b)) for b in adapter.collect()}
+
+
+def test_http_base_streams_and_resync():
+    """Oba prúdy používajú vlastnú kontinuitu aj po potvrdení a resyncu druhého prúdu."""
+    clock = Clock(CAPTURE_AT)
+    client = FakeClient(("31",), clock)
+    adapter = adapter_for(client, clock)
+    assert isinstance(adapter, BaseHttpAdapter)
+    assert not adapter.ready() and not adapter.ready(live=True)
+    adapter.cycle()
+    assert adapter.ready() and not adapter.ready(live=True)
+    adapter.poll()
+    assert adapter.ready(live=True)
+    pre, live = adapter.collect()
+    assert (pre.source, live.source) == ("prematch", "live")
+    assert pre.epoch == adapter._prematch.epoch != live.epoch == adapter._live_batches.epoch
+    for batch in (pre, live):
+        assert batch.bookmaker == "Tipos" and batch.kind == "snapshot" and batch.seq == 1
+        assert batch.fixtures and all(f.live == (batch.source == "live") for f in batch.fixtures)
+        assert all(f.url == f"https://tipkurz.etipos.sk/zapas/{f.id}" for f in batch.fixtures)
+
+    clock.t += 1
+    adapter.cycle()
+    adapter.poll()
+    adapter.resync("other")
+    for batch, first in zip(adapter.collect(), (pre, live), strict=True):
+        assert (batch.kind, batch.epoch, batch.seq, batch.after) == ("delta", first.epoch, 2, 1)
+        assert batch.at == clock.t and not batch.fixtures
+        assert batch.confirmed == tuple((f.id, clock.t) for f in first.fixtures)
+        assert bool(batch.selection_confirmed) == (batch.source == "prematch")
+
+    for source, expected in (("live", (("delta", 2), ("snapshot", 3))),
+                             ("prematch", (("snapshot", 3), ("delta", 3)))):
+        adapter.resync(source)
+        batches = adapter.collect()
+        assert tuple((b.kind, b.seq) for b in batches) == expected
+        for batch, first in zip(batches, (pre, live), strict=True):
+            assert batch.epoch == first.epoch
+            if batch.kind == "snapshot":
+                assert [(f.id, f.confirmed_at) for f in batch.fixtures] == [(f.id, clock.t) for f in first.fixtures]
+
+
+def test_http_base_locked_continuity():
+    """Reset nesmie prebehnúť uprostred skladania dávok; základ sám zámok nedrží."""
+    clock = Clock(CAPTURE_AT)
+    adapter = adapter_for(FakeClient((), clock, live=None), clock)
+
+    def locked(method):
+        def checked(*args, **kwargs):
+            assert adapter._lock.locked()
+            return method(*args, **kwargs)
+        return checked
+
+    with patch.object(BatchBuilder, "build", locked(BatchBuilder.build)), \
+            patch.object(BatchBuilder, "reset", locked(BatchBuilder.reset)):
+        adapter.collect()
+        adapter.resync("prematch")
+        adapter.resync("live")
+        assert [b.kind for b in adapter.collect()] == ["snapshot", "snapshot"]
+
+
+def test_http_base_disabled_live():
+    """Iba kladný interval povoľuje LIVE; resync vypnutého prúdu nenaruší PREMATCH."""
+    clock = Clock(CAPTURE_AT)
+    for interval in (0, -1, float("nan")):
+        client = FakeClient((), clock, live=None)
+        adapter = adapter_for(client, clock, live_sec=interval, hub=lambda: None)
+        assert isinstance(adapter, BaseHttpAdapter)
+        assert adapter.info.prematch and not adapter.info.live and INFO.live
+        assert adapter._live_batches is None and not adapter.capabilities().supports_live_push
+        (first,) = adapter.collect()
+        assert first.source == "prematch" and first.kind == "snapshot" and first.coverage.gaps
+        adapter.resync("live")
+        (delta,) = adapter.collect()
+        assert delta.kind == "delta" and delta.seq == first.seq and not adapter.ready(live=True)
+        assert not client.calls
 
 
 def test_snapshot_delta_removal_resync():

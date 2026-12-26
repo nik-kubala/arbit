@@ -68,7 +68,11 @@ def recorded() -> list[tuple[str, list[Fixture]]]:
 
 
 def test_recorded_statistics_ref_reaches_native_event():
+    from unittest.mock import patch
+    from ... import config
+    from ...ingestion import registry, wire
     from ...ingestion.contract import from_json, to_json
+    from ...ingestion.tests import Loopback
 
     fx = prematch_fixture()
     builder = BatchBuilder(INFO.bookmaker, SOURCE, clock=lambda: fx.confirmed_at)
@@ -76,6 +80,19 @@ def test_recorded_statistics_ref_reaches_native_event():
     (output,) = from_json(to_json(batch)).fixtures
     event = bridge.native_event(output, INFO.bookmaker, SOURCE)
     assert event is not None and event.refs == {"synottip-statistics": "74166014"}
+
+    store = OddsStore(clock=lambda: fx.confirmed_at)
+    assert store.apply(batch).status == "applied"
+    with patch.object(config, "INGEST_REMOTE", {}), patch.object(config, "CDP_GATEWAY_URL", "https://gateway.invalid"):
+        gateway = registry.build(INFO.key)
+    remote = registry.build_remote(INFO.key, "https://export.invalid", "")
+    assert (gateway.url, remote.url) == ("https://gateway.invalid", "https://export.invalid")
+    for reader in (gateway, remote):
+        assert isinstance(reader, wire.BaseChromeAdapter)
+        reader._http, reader._clock = Loopback(store), lambda: fx.confirmed_at
+        snapshot, = reader.collect()
+        restored, = snapshot.fixtures
+        assert snapshot.health.usable and restored.refs == event.refs
 
 
 def _item(url_path: str, body: dict, rv: str, host: str = "sport.synottip.sk", at: float | None = None) -> dict:
@@ -1120,8 +1137,49 @@ def test_unmapped_sports_have_no_semantics_but_are_collected():
 
 
 def test_started_suspended_and_removed_events_are_unusable():
-    """Zacaty (live) / pozastaveny (state 3) / odstraneny (complete pass bez nej) zapas je pre prematch
-    nepouzitelny: live filtra, price None Rating 0/1, odstraneny -> v delte `removed`."""
+    """Rozlíš štart podľa hodín, IsLive, pozastavenie trhu a odstránenie po úplnom prechode."""
+    now = int(_load(PREMATCH)["t"])
+    src = CaptureSource(clock=lambda: now)
+    store = OddsStore(clock=lambda: now)
+    winner = _declare(event_types({"19"}), 1)
+
+    def suspend(body, path=(6, 3, 6)):
+        # Event → GameGroup → Game → Detail.State = 3. Pôvodné kladné ceny ostanú.
+        if not path:
+            return body + _pb(9, 3)
+        return b"".join(_pb(k, suspend(v, path[1:]) if k == path[0] else v) for k, v in _fields(body))
+
+    rows = {fid: _event_at(fid, (now + 60) * 1000, winner) for fid in (102, 103, 104, 105)}
+    rows[101] = _event_at(101, (now + 1) * 1000, winner)
+    page = list_page([], 5, bodies=list(rows.values()))
+    assert src.accept(page_item(page, skip=0, top=5, at=now)) is None
+    snapshot, = src.collect()
+    assert snapshot.kind == "snapshot" and store.apply(snapshot).status == "applied"
+    prices = testkit.prices(store, INFO.bookmaker, False, now)
+    assert set(prices) == {"101", "102", "103", "104", "105"}
+    assert all("h2h" in markets for markets in prices.values())
+
+    now += 1
+    page = list_page([], 3, bodies=[rows[102] + _pb(14, 1), suspend(rows[105])])
+    assert src.accept(page_item(page, skip=0, top=2, pass_=2, at=now)) is None
+    delta, = src.collect()
+    assert delta.kind == "delta" and delta.removed == ("102",)
+    assert [f.id for f in delta.fixtures] == ["105"]
+    market, = delta.fixtures[0].markets
+    assert market.status == SUSPENDED
+    assert {s.role: s.price for s in market.selections} == prices["105"]["h2h"]
+    assert store.apply(delta).status == "applied"
+    # 101 už začal, 102 prišiel ako IsLive; 103 zatiaľ chýba len na prvej strane.
+    assert set(testkit.prices(store, INFO.bookmaker, False, now)) == {"103", "104"}
+
+    now += 1
+    page = list_page([], 3, bodies=[rows[104]])
+    assert src.accept(page_item(page, skip=2, top=2, page=1, pass_=2, at=now)) is None
+    delta, = src.collect()
+    assert delta.kind == "delta" and sorted(delta.removed) == ["101", "103"]
+    assert store.apply(delta).status == "applied"
+    assert testkit.prices(store, INFO.bookmaker, False, now) == {"104": prices["104"]}
+
 
 def test_suspended_selection_price_none_and_state_3():
     """Suspended (3) = status suspended, Rate 0/1 -> price None; Open (0,2) = price podla Rate."""
