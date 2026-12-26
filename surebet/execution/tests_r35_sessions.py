@@ -323,7 +323,7 @@ class _WarmExec:
         return {"ok": True, "browser_mode": "warm", "health": self.health}
 
 
-class KeeperColdProbeTests(unittest.TestCase):
+class _ColdProbeTestCase(unittest.TestCase):
     def setUp(self):
         self.now = NOW
         self.store = PilotStore(":memory:", clock=lambda: self.now)
@@ -340,6 +340,8 @@ class KeeperColdProbeTests(unittest.TestCase):
         return PilotSessionKeeper(self.store, bridge, clock=lambda: self.now,
                                   sleep_fn=lambda _s: None, **kw)
 
+
+class KeeperColdProbeTests(_ColdProbeTestCase):
     def test_cold_inconclusive_waits_out_the_pause(self):
         self.seed("TipsportSK")
         bridge = _Bridge(unclear("probe_inconclusive"), IN)
@@ -468,9 +470,7 @@ class KeeperColdProbeTests(unittest.TestCase):
 HOLD_TEST_EVENTS = 2
 
 
-class AutoLoginHoldTests(unittest.TestCase):
-    setUp, seed, keeper = KeeperColdProbeTests.setUp, KeeperColdProbeTests.seed, KeeperColdProbeTests.keeper
-
+class AutoLoginHoldTests(_ColdProbeTestCase):
     def test_no_order_of_checks_ever_lifts_a_hold(self):
         """Every order of events after each start: only a proven login or no hold at all permits a login."""
         gate = unclear("access_gate_blocked:cloudflare_waf", gate_blocked=True, gate_kind="cloudflare_waf")
@@ -531,7 +531,7 @@ class AutoLoginHoldTests(unittest.TestCase):
         self.assertTrue(self.store.reserve_auto_login("Tipos", now_ts=NOW))
 
 
-class MonacoBetColdConfirmTests(KeeperColdProbeTests):
+class MonacoBetColdConfirmTests(_ColdProbeTestCase):
     def _cycle_to_parking_point(self, keeper, bridge):
         keeper.run_cycle(bookmakers=("MonacoBetSK",))
         self.assertEqual(bridge.seen, 0)
