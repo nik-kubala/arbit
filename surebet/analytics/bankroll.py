@@ -1,4 +1,4 @@
-"""Parametric normalized bankroll allocation & turnover modeling (6 SK books).
+"""Parametric normalized bankroll allocation & turnover modeling for eligible SK books.
 
 Operates strictly on abstract normalized bankroll ``B`` (e.g. 500, 1000, 2000 EUR).
 Zero real balances, credentials, or PII anywhere. ``Stake`` is strictly excluded.
@@ -11,19 +11,21 @@ import math
 from collections.abc import Mapping
 
 from surebet.analytics.schemas import (
+    ELIGIBLE_SK_BOOKMAKERS,
     SK_BOOKMAKERS,
-    SK_BOOKMAKERS_SET,
     SK_PAIRS_15,
     BankrollAllocation,
     BankrollReport,
     ParametricBankrollPlan,
     TelemetrySnapshot,
-    canonical_pair,
+    planning_pair,
 )
 
 DEFAULT_BURST_Z: float = 1.6448536269514722  # Phi^{-1}(0.95)
 DEFAULT_LOCKUP_HOURS: float = 2.5
-DEFAULT_PHASE1_BOOKS: tuple[str, ...] = ("FortunaSK", "NikeSK", "Tipos", "Synottip")
+DEFAULT_PHASE1_BOOKS: tuple[str, ...] = tuple(
+    b for b in ("FortunaSK", "NikeSK", "Tipos", "Synottip") if b in ELIGIBLE_SK_BOOKMAKERS
+)
 
 
 def _normalize_active_books(active_books: tuple[str, ...]) -> tuple[str, ...]:
@@ -31,10 +33,18 @@ def _normalize_active_books(active_books: tuple[str, ...]) -> tuple[str, ...]:
         raise ValueError("active_books must be non-empty")
     seen: set[str] = set()
     for b in active_books:
-        if b not in SK_BOOKMAKERS_SET:
-            raise ValueError(f"Unsupported bookmaker {b!r}; allowed SK books: {SK_BOOKMAKERS}")
+        if b not in ELIGIBLE_SK_BOOKMAKERS:
+            raise ValueError("Bookmaker not eligible for allocation")
         seen.add(b)
-    return tuple(b for b in SK_BOOKMAKERS if b in seen)
+    if len(seen) > 1 and not any(a in seen and b in seen for a, b in SK_PAIRS_15):
+        raise ValueError("No approved pair in requested allocation")
+    return tuple(b for b in ELIGIBLE_SK_BOOKMAKERS if b in seen)
+
+
+def _validate_weights(weights: Mapping[str, float]) -> None:
+    # Full telemetry-shaped maps include zero entries for ineligible books.
+    if any(b not in ELIGIBLE_SK_BOOKMAKERS and float(w) != 0 for b, w in weights.items()):
+        raise ValueError("Weight assigned to an ineligible bookmaker")
 
 
 def _canonicalize_pair_floats(
@@ -44,7 +54,7 @@ def _canonicalize_pair_floats(
 ) -> dict[tuple[str, str], float]:
     out: dict[tuple[str, str], float] = {}
     for pair, val in mapping.items():
-        cp = canonical_pair(pair[0], pair[1])
+        cp = planning_pair(pair[0], pair[1])
         fv = float(val)
         if not math.isfinite(fv):
             raise ValueError(f"Non-finite value for pair {pair!r}: {val!r}")
@@ -62,7 +72,7 @@ def _canonicalize_leg_shares(
         return out
     for pair, shares in pair_leg_shares.items():
         a, b = pair[0], pair[1]
-        cp = canonical_pair(a, b)
+        cp = planning_pair(a, b)
         wa, wb = float(shares[0]), float(shares[1])
         if not (math.isfinite(wa) and math.isfinite(wb)) or wa < 0.0 or wb < 0.0:
             raise ValueError(f"Invalid leg shares for pair {pair!r}: {shares!r}")
@@ -82,12 +92,13 @@ def project_simplex_with_floor(
 ) -> dict[str, float]:
     """Normalize non-negative weights over ``active_books`` with per-book floor.
 
-    Returns a dict keyed by all 6 ``SK_BOOKMAKERS`` where inactive books are
+    Returns a dict keyed by all ``SK_BOOKMAKERS`` where inactive books are
     exactly ``0.0``, every active book is ``>= min_weight``, and weights sum to
     ``1.0`` within ``1e-12``. Uses proportional water-filling so relative ratios
     of unconstrained active books are preserved.
     """
     active = _normalize_active_books(active_books)
+    _validate_weights(raw_weights)
     mw = float(min_weight)
     if not math.isfinite(mw) or mw < 0.0:
         raise ValueError(f"min_weight must be finite and >= 0, got {min_weight!r}")
@@ -149,6 +160,7 @@ def round_bankroll_exact_cents(
     weights: dict[str, float],
 ) -> dict[str, float]:
     """Largest-remainder exact-cent split summing to ``round(total_bankroll_eur, 2)``."""
+    _validate_weights(weights)
     b_total = float(total_bankroll_eur)
     if not math.isfinite(b_total) or b_total < 0.0:
         raise ValueError(f"total_bankroll_eur must be finite and >= 0, got {total_bankroll_eur!r}")
@@ -308,7 +320,7 @@ def optimize_bankroll_littles_law(
     pair_rates: Mapping[tuple[str, str], float],
     pair_lockup_hours: Mapping[tuple[str, str], float],
     *,
-    active_books: tuple[str, ...] = SK_BOOKMAKERS,
+    active_books: tuple[str, ...] = ELIGIBLE_SK_BOOKMAKERS,
     pair_leg_shares: Mapping[tuple[str, str], tuple[float, float]] | None = None,
     avg_stake_eur: float = 10.0,
     burst_z: float = DEFAULT_BURST_Z,
@@ -358,7 +370,7 @@ def optimize_bankroll_ev_weighted(
     pair_ev_eur: Mapping[tuple[str, str], float],
     *,
     total_bankroll_eur: float = 1000.0,
-    active_books: tuple[str, ...] = SK_BOOKMAKERS,
+    active_books: tuple[str, ...] = ELIGIBLE_SK_BOOKMAKERS,
     pair_leg_shares: Mapping[tuple[str, str], tuple[float, float]] | None = None,
     avg_stake_eur: float = 10.0,
     burst_z: float = DEFAULT_BURST_Z,
@@ -513,7 +525,8 @@ def build_parametric_plans(
     pair_leg_shares: Mapping[tuple[str, str], tuple[float, float]] | None = None,
 ) -> list[ParametricBankrollPlan]:
     """Instantiate exact-cent EUR splits, turnover, stockout, and EV for abstract ``B``."""
-    active_set = frozenset(allocation.active_bookmakers)
+    active_set = frozenset(_normalize_active_books(allocation.active_bookmakers))
+    _validate_weights(allocation.weights)
     rates = _canonicalize_pair_floats(pair_rates, nonneg=True)
     lockups = _canonicalize_pair_floats(pair_lockup_hours, nonneg=True)
     evs = _canonicalize_pair_floats(pair_ev_eur, nonneg=False)
@@ -530,7 +543,7 @@ def build_parametric_plans(
         if not math.isfinite(b_total) or b_total < 0.0:
             raise ValueError(f"Invalid bankroll value: {b_raw!r}")
         alloc_eur = round_bankroll_exact_cents(b_total, allocation.weights)
-        weights_pct = {b: allocation.weights[b] * 100.0 for b in SK_BOOKMAKERS}
+        weights_pct = {b: allocation.weights.get(b, 0.0) * 100.0 for b in SK_BOOKMAKERS}
         max_conc: dict[str, int] = {}
         stockout_prob: dict[str, float] = {}
         for b in SK_BOOKMAKERS:
@@ -631,7 +644,7 @@ def build_bankroll_report(
     alloc_ll = optimize_bankroll_littles_law(
         scaled_rates,
         lockups,
-        active_books=SK_BOOKMAKERS,
+        active_books=ELIGIBLE_SK_BOOKMAKERS,
         pair_leg_shares=leg_shares,
         avg_stake_eur=avg_stake_eur,
         regime_name="all6_opportunity_littles_law",
@@ -641,7 +654,7 @@ def build_bankroll_report(
         lockups,
         pair_ev_eur,
         total_bankroll_eur=1000.0,
-        active_books=SK_BOOKMAKERS,
+        active_books=ELIGIBLE_SK_BOOKMAKERS,
         pair_leg_shares=leg_shares,
         avg_stake_eur=avg_stake_eur,
         regime_name="all6_ev_weighted",
@@ -674,7 +687,7 @@ def build_bankroll_report(
     excluded = tuple(b for b in SK_BOOKMAKERS if b not in phase1)
     notes = [
         "Strictly abstract parametric bankroll B only; zero real account balances used.",
-        "Scope restricted to the 6 SK bookmakers (Stake excluded everywhere).",
+        f"Scope restricted to the {len(ELIGIBLE_SK_BOOKMAKERS)} SK bookmakers (Stake excluded everywhere).",
         scaling_note,
         "expected_daily_ev_eur counts positive-EV pairs only (negative-EV opportunities skipped), "
         "weighted by joint Poisson arrival non-stockout P(X_a <= K_a - 1) * P(X_b <= K_b - 1).",

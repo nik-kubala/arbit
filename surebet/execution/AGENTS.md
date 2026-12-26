@@ -9,8 +9,9 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   (`reset_live_on_boot=True`); a deploy or restart must never arm LIVE. Only the owner enables it.
 - **DRY-RUN never submits.** Its overrides (`allow_unverified_pilot`, diagnostic identity, durable marks) must never
   reach LIVE, where verified identity and verified settlement are always required.
-- **`SYNOTtip` is Leg 2 only:** no online cancellation. Leg 1 must be online-cancellable (`LIVE_CAPABILITIES` in
-  `pilot_contracts.py`, `valid_pair` in `live_policy.py`).
+- **`SYNOTtip` is Leg 2 only:** no online cancellation. `pilot_contracts.permits_leg()` requires both `EITHER`
+  and verified online cancellation for Leg 1. Apply the ceiling to new DRY/LIVE plans, submits and ledger entries;
+  preserve idempotent replay, reconciliation, refunds and crash recovery for existing claims.
 - **`Stake` is permanently forbidden from LIVE.** Its adapter is a simulator/preparation only. Never add it to
   `LIVE_CAPABILITIES`, policy defaults or a LIVE toggle.
 - **Uncertain means HALT:** an unclear submit or cancel becomes `*_UNCERTAIN` and latches HALT. Never blindly resubmit

@@ -141,7 +141,9 @@ def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, 
         return 400, {"error": "after"}
     # `mc=1`: čitateľ rozumie `market_confirmed` (starý export parameter ignoruje a pošle celé zápasy)
     bk, src_name, ep = query.get("bookmaker", ""), query.get("source", ""), query.get("epoch")
-    if query.get("mc") == "1":
+    if query.get("coop_health") == "1" and isinstance(store, OddsStore):
+        batch = store.changes(bk, src_name, ep, after, market_level=query.get("mc") == "1", coop_health=True)
+    elif query.get("mc") == "1":
         batch = store.changes(bk, src_name, ep, after, market_level=True)
     else:
         batch = store.changes(bk, src_name, ep, after)
@@ -654,3 +656,13 @@ class RemoteAdapter(Adapter):
             force_fresh=force_fresh,
         )
         return self.refresh_request(req).ok
+
+
+class BaseChromeAdapter(RemoteAdapter):
+    """Consumer of a browser collector's Gateway export. No browser ownership here."""
+
+    @classmethod
+    def from_config(cls, info: BookmakerInfo):
+        from .. import config
+        url = config.INGEST_REMOTE.get(info.key) or config.CDP_GATEWAY_URL
+        return cls(info, url, config.INGEST_REMOTE_TOKEN)

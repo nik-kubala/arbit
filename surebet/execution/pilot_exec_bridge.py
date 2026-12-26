@@ -36,6 +36,7 @@ from .pilot_contracts import (
     PILOT_BOOKMAKERS,
     SESSION_BOOKMAKERS_SET,
     pilot_pair,
+    permits_leg,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
     AuditStepRecorder,
@@ -993,8 +994,8 @@ class UnixSocketBookmakerAdapter:
         audit: AuditStepRecorder | None = None,
     ) -> PilotSubmitResult:
         del audit
-        if (request.bookmaker != self._bookmaker or self._bookmaker not in LIVE_CAPABILITIES
-                or (request.leg_role == LegRole.LEG1 and self._bookmaker == 'Synottip')):
+        if (request.bookmaker != self._bookmaker or not isinstance(request.leg_role, LegRole)
+                or not permits_leg(self._bookmaker, first=request.leg_role == LegRole.LEG1)):
             raise PilotUnavailableError("invalid_bookmaker", "Submit mimo pilotného páru")
         resp = self._client.call(
             {

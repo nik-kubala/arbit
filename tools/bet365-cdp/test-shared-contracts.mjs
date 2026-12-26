@@ -91,6 +91,15 @@ const VECTORS_PATH = path.resolve(HERE, '../../surebet/ingestion/fixtures/adapti
     assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'tipos'], true), ['nike', 'synottip']);
     assert.equal(loaded.bookmakers.monacobet.effective_ceiling_rps, 1);
     assert.deepEqual(automationSites(loaded.bookmakers, ['stake', 'synottip', 'monacobet'], false), ['synottip']);
+    // Chance (nový zdroj) bez povolenej centrály: ani ručne zadané sites ju nespustia (legacy
+    // permits by inak vrátil True napriek denied_403); politika ostatných zdrojov sa nemení.
+    assert.deepEqual(automationSites(null, ['nike', 'chance'], true), ['nike']);
+    assert.deepEqual(automationSites(null, ['chance'], false), []);
+    // Chance je samostatný zdroj: povolenie nezávisí od Tipsportu (legacy AUX väzba odstránená),
+    // autorizačné kontroly Chance (enabled + mode cdp) ostávajú.
+    assert.deepEqual(automationSites({chance: {enabled: true, mode: 'cdp'}, tipsport: {enabled: false, mode: 'cdp'}}, [], true), ['chance']);
+    assert.deepEqual(automationSites({chance: {enabled: false, mode: 'cdp'}, tipsport: {enabled: true, mode: 'cdp'}}, [], true), ['tipsport']);
+    assert.deepEqual(automationSites({chance: {enabled: true, mode: 'native'}, tipsport: {enabled: true, mode: 'cdp'}}, [], true), ['tipsport']);
 
     // Stake: autorizovaný strop 10/s (interný rozpočtový cieľ rovný technickému); efektívny strop
     // pri želaných 10 je min(authorized 10, desired 10, technical 10) = 10. Konzervatívny initial 2 ostáva.

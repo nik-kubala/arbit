@@ -2,21 +2,23 @@
 """Gate for a bookmaker integration: structure, boundaries, docs, evidence freshness, fixture hygiene,
 Odds Inspector compatibility (via check_inspector.py).
 
-Run from the repository root with the project interpreter:
-    python .opencode/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]
+Run with the project interpreter:
+    python .opencode/skills/bookmaker-integration/scripts/check_integration.py <key>|--all [--root <repo>]
 
-Exit 0 = every check passed. Exit 1 = list of failures. Exit 2 = everything passed, including the Odds Inspector
-compatibility check itself, but an adapter integrated before that gate still lacks its VERIFICATION.md section
-(documentation migration, references/inspector.md). This does NOT run the test suites and cannot judge whether
+Exit 0 = every check passed. Exit 1 = failures. Exit 2 = invalid arguments.
+This does NOT run the test suites and cannot judge whether
 market semantics are right – it catches the mechanical ways an integration ends up incomplete or silently lossy.
 """
 from __future__ import annotations
 
 import argparse
+import gzip
 import importlib
+import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -26,26 +28,72 @@ ENGINE_KEY = re.compile(r"""["'](h2h|h2h_regtime|1h_h2h|set1_h2h|dc|dnb|btts|(rt
 SECRET = re.compile(r"(?i)\b(set-cookie|cookie|authorization|x-csrf-token|x-auth-token)\b\s*[\"':=]|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.")
 TEXT_SUFFIXES = {".json", ".jsonl", ".txt", ".har", ".md"}
 INSPECTOR_SECTION = "## Kompatibilita s inšpektorom kurzov"
-# Adapters integrated before the inspector gate (2026-11). For them only, a MISSING inspector section is a pending
-# documentation migration (exit 2), never a pass: check_inspector.py must still succeed. Delete a key once migrated.
-INSPECTOR_DOCS_MIGRATION: frozenset[str] = frozenset()
 
 
 def headings(text: str) -> list[str]:
     return [line.strip() for line in text.splitlines() if line.startswith("## ")]
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("key")
-    ap.add_argument("--root", type=Path, default=Path.cwd())
-    ap.add_argument("--inspector", type=Path, help="worktree with the Odds Inspector, passed to check_inspector.py")
-    a = ap.parse_args()
-    root = a.root.resolve()
-    pkg = root / "surebet" / "bookmakers" / a.key
+def all_keys(root, required):
+    # Do not let a failed registry import (or a missing __init__.py) silently shrink the gate.
+    packages = root / "surebet" / "bookmakers"
+    return sorted(set(required) | {
+        p.name for p in packages.iterdir() if p.is_dir() and not p.name.startswith("_")
+        and any((p / name).is_file() for name in ("__init__.py", "adapter.py", "tests.py"))
+    })
+
+
+def recordings(raw):
+    rows = [(label, list(fixtures)) for label, fixtures in raw]
+    if not rows:
+        raise ValueError("empty recorded()")
+    return rows
+
+
+def evidence_matches(actual, documented):
+    def table(text):
+        lines = iter(text.splitlines())
+        for line in lines:
+            if line.startswith("| Záznam"):
+                rows = [line]
+                for row in lines:
+                    if not row.startswith("|"):
+                        break
+                    if row.startswith("| "):
+                        rows.append(row)
+                return [re.sub(r"\s+", " ", row.strip()) for row in rows] if len(rows) > 1 else []
+        return []
+
+    expected = table(actual)
+    return bool(expected) and expected == table(documented)
+
+
+def fixture_problem(path):
+    suffixes = [s.lower() for s in path.suffixes]
+    if ".har" in suffixes:
+        return "raw HAR must not be committed"
+    if not TEXT_SUFFIXES.intersection(suffixes) and ".gz" not in suffixes:
+        return None
+    opener = gzip.open if path.suffix.lower() == ".gz" else open
+    with opener(path, "rt", encoding="utf-8", errors="replace") as stream:
+        tail = ""
+        while chunk := stream.read(1024 * 1024):
+            if SECRET.search(tail + chunk):
+                return "credential-like content"
+            tail = chunk[-4096:]
+    return None
+
+
+def check(root, key, inspector):
+    pkg = root / "surebet" / "bookmakers" / key
+    docs = root / "docs" / "bookmakers" / key
+    if not docs.is_dir():
+        docs = pkg  # packages with colocated evidence, including Chance
+    elif any((pkg / name).exists() for name in DOCS):
+        print(f"FAIL: {key}: duplicate documentation locations")
+        return 1
     fails: list[str] = []
     notes: list[str] = []
-    migrate: list[str] = []
 
     def fail(msg: str) -> None:
         fails.append(msg)
@@ -53,28 +101,29 @@ def main() -> int:
     if not (pkg / "__init__.py").exists():
         print(f"FAIL: {pkg} is not a package (run from the repository root)")
         return 1
-    sys.path.insert(0, str(root))
 
     # 1. registration and adapter boundary
     try:
         from surebet.ingestion import registry
         from surebet.ingestion.adapter import Adapter
-        info = registry.infos().get(a.key)
+        info = registry.infos().get(key)
         if info is None:
-            fail(f"__init__.py: INFO missing or INFO.key != {a.key!r} (registry does not see the adapter)")
+            fail(f"__init__.py: missing/invalid INFO ({registry.discovery_errors().get(key, 'not found')})")
         else:
             notes.append(f"INFO: {info.bookmaker} family={info.family} prematch={info.prematch} live={info.live} "
                          f"replaces={list(info.replaces)}")
-        mod = importlib.import_module(f"surebet.bookmakers.{a.key}.adapter")
-        if not callable(getattr(mod, "build", None)):
-            fail("adapter.py: no build() – registry.build(key) cannot create the adapter")
+        mod = importlib.import_module(f"surebet.bookmakers.{key}.adapter")
+        from surebet import config
+        # Explicit offline export for remote-only adapters. Never call start(), collect() or a browser.
+        config.INGEST_REMOTE = {key: "https://export.invalid"}
+        registry.build(key)
         if not any(isinstance(v, type) and issubclass(v, Adapter) and v is not Adapter for v in vars(mod).values()):
             fail("adapter.py: no subclass of surebet.ingestion.adapter.Adapter")
-    except Exception as exc:                                    # noqa: BLE001 – report any import failure
-        fail(f"import failed: {type(exc).__name__}: {exc}")
+    except (Exception, SystemExit) as exc:
+        fail(f"INFO/import/build failed: {type(exc).__name__}")
 
     # 2. source boundaries (non-test modules of the package)
-    for path in sorted(pkg.glob("*.py")):
+    for path in sorted(pkg.rglob("*.py")):
         if path.name.startswith("tests"):
             continue
         text = path.read_text(encoding="utf-8")
@@ -110,33 +159,25 @@ def main() -> int:
             fail("tests.py: no end-to-end arbitrage test (valid opportunity + false positives via "
                  "ingestion.testkit.surebets)")
         try:
-            tmod = importlib.import_module(f"surebet.bookmakers.{a.key}.tests")
-            rows = tmod.recorded()
+            tmod = importlib.import_module(f"surebet.bookmakers.{key}.tests")
+            if not callable(getattr(tmod, "run", None)):
+                fail("tests.run is not callable")
+            rows = recordings(tmod.recorded())
             from surebet.ingestion import testkit
             problems = testkit.recorded_problems(rows)
-            if not rows:
-                fail("tests.recorded() returned nothing – coverage cannot be measured")
-            for p in problems[:15]:
-                fail(f"recorded(): {p}")
-            if len(problems) > 15:
-                fail(f"recorded(): … {len(problems) - 15} more problems")
+            if problems:
+                fail(f"recorded(): {len(problems)} contract violations (inspect testkit.recorded_problems locally)")
         except Exception as exc:                                # noqa: BLE001
-            fail(f"tests.recorded() failed: {type(exc).__name__}: {exc}")
+            fail(f"tests.recorded() failed: {type(exc).__name__}")
 
     # 4. documents: exist, template headings in order, nothing left unfilled
     for name in DOCS:
-        path = pkg / name
+        path = docs / name
         if not path.exists():
             fail(f"{name} missing")
             continue
         text = path.read_text(encoding="utf-8")
         want, have = headings((TEMPLATES / name).read_text(encoding="utf-8")), headings(text)
-        if name == "VERIFICATION.md" and INSPECTOR_SECTION not in have and a.key in INSPECTOR_DOCS_MIGRATION:
-            want.remove(INSPECTOR_SECTION)
-            migrate.append(f"VERIFICATION.md: add section {INSPECTOR_SECTION[3:]!r} from the template and answer the "
-                           f"checklist of references/inspector.md with this run's check_inspector.py result")
-        elif name == "VERIFICATION.md" and a.key in INSPECTOR_DOCS_MIGRATION:
-            notes.append(f"inspector section present – remove {a.key!r} from INSPECTOR_DOCS_MIGRATION")
         missing = [h for h in want if h not in have]
         if missing:
             fail(f"{name}: missing sections {missing}")
@@ -150,46 +191,42 @@ def main() -> int:
                 fail(f"{name}: section {h!r} is empty or a stub")
 
     # 5. COVERAGE.md numbers match the current recorded data
-    cov = pkg / "COVERAGE.md"
+    cov = docs / "COVERAGE.md"
     if cov.exists() and rows:
-        res = subprocess.run([sys.executable, "-m", "surebet.ingestion", "evidence", a.key], cwd=root,
+        res = subprocess.run([sys.executable, "-m", "surebet.ingestion", "evidence", key],
                              capture_output=True, text=True, timeout=600)
         table = [line for line in res.stdout.splitlines() if line.startswith("| ") and not line.startswith("| Záznam")]
         if res.returncode != 0 or not table:
-            fail(f"`python -m surebet.ingestion evidence {a.key}` failed (rc {res.returncode}): "
-                 f"{(res.stdout + res.stderr).strip()[-300:]}")
+            fail(f"`python -m surebet.ingestion evidence {key}` failed (rc {res.returncode})")
         else:
-            norm = re.sub(r"\s+", " ", cov.read_text(encoding="utf-8"))
-            stale = [line for line in table if re.sub(r"\s+", " ", line) not in norm]
-            for line in stale[:5]:
-                fail(f"COVERAGE.md: evidence row not present / outdated: {line}")
-            notes.append(f"evidence rows: {len(table)}, stale: {len(stale)}")
+            if not evidence_matches(res.stdout, cov.read_text(encoding="utf-8")):
+                fail("COVERAGE.md: missing, extra or stale evidence rows")
+            notes.append(f"evidence rows: {len(table)}")
 
     # 6. fixtures: nothing credential-like
     fixtures = [p for p in pkg.rglob("*") if p.is_file() and "fixtures" in p.parts]
     for path in fixtures:
-        if path.suffix == ".har":
-            fail(f"{path.relative_to(pkg)}: raw HAR must not be committed (cookies/session) – extract response bodies")
-        if path.suffix in TEXT_SUFFIXES and path.stat().st_size < 64 * 2**20:
-            m = SECRET.search(path.read_text(encoding="utf-8", errors="replace"))
-            if m:
-                fail(f"{path.relative_to(pkg)}: credential-like content ({m.group(0)[:16].strip()}…)")
+        problem = fixture_problem(path)
+        if problem:
+            fail(f"{path.relative_to(pkg)}: {problem}")
     if not fixtures:
         notes.append("no fixtures/ in the package (fine only if recorded() reads captures from elsewhere in the repo)")
 
     # 7. Odds Inspector compatibility (references/inspector.md)
-    cmd = [sys.executable, str(SKILL / "scripts" / "check_inspector.py"), a.key, "--root", str(root)]
-    if a.inspector:
-        cmd += ["--inspector", str(a.inspector)]
-    res = subprocess.run(cmd, cwd=root, capture_output=True, text=True, timeout=900)
+    cmd = [sys.executable, str(SKILL / "scripts" / "check_inspector.py"), key, "--root", str(root)]
+    if inspector:
+        cmd += ["--inspector", str(inspector)]
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
     out = (res.stdout + res.stderr).strip()
     if res.returncode != 0:
-        fail(f"check_inspector.py failed (rc {res.returncode}): {out[-600:]}")
+        site = re.search(r"^FAIL: \w+ in \w+ at line \d+$", res.stdout, re.M)
+        detail = site.group(0) if site else "rerun separately in an isolated directory"
+        fail(f"check_inspector.py failed (rc {res.returncode}); {detail}")
     elif "NOT PERFORMED" in out:
-        ver = pkg / "VERIFICATION.md"
+        ver = docs / "VERIFICATION.md"
         text = ver.read_text(encoding="utf-8") if ver.exists() else ""
         section = text.split(INSPECTOR_SECTION, 1)[1].split("\n## ", 1)[0] if INSPECTOR_SECTION in text else ""
-        if not migrate and "NOT PERFORMED" not in section:
+        if "Inspector E2E: NOT PERFORMED" not in section:
             fail("Inspector E2E not performed and VERIFICATION.md „Kompatibilita s inšpektorom kurzov“ does not say "
                  "`Inspector E2E: NOT PERFORMED` with the reason (or pass --inspector <worktree>)")
         notes.append("inspector: contract only, E2E NOT PERFORMED")
@@ -199,22 +236,52 @@ def main() -> int:
     for n in notes:
         print(f"note: {n}")
     if fails:
-        print(f"\nFAIL: {len(fails)} problem(s) in surebet/bookmakers/{a.key}")
-        for f in fails + migrate:
+        print(f"\nFAIL: {len(fails)} problem(s) in surebet/bookmakers/{key}")
+        for f in fails:
             print(f"  - {f}")
         return 1
-    if migrate:
-        print(f"\nMIGRATION PENDING: surebet/bookmakers/{a.key} passes every check of this gate, including "
-              f"check_inspector.py ({'contract only' if 'NOT PERFORMED' in out else 'contract + inspector E2E'}); "
-              f"only the documentation predates the inspector gate:")
-        for m in migrate:
-            print(f"  - {m}")
-        print("Not a functional failure, not a full pass. Migration: references/inspector.md → "
-              "„Migrating an adapter integrated before the gate“.")
-        return 2
-    print(f"\nOK: surebet/bookmakers/{a.key} passes the integration gate "
-          f"(still required: python -m surebet.tests on 3.11 and 3.14, isolated demo)")
+    print(f"OK: surebet/bookmakers/{key} passes the integration gate")
     return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    target = ap.add_mutually_exclusive_group(required=True)
+    target.add_argument("key", nargs="?")
+    target.add_argument("--all", action="store_true")
+    ap.add_argument("--root", type=Path, default=SKILL.parents[2])
+    ap.add_argument("--inspector", type=Path)
+    args = ap.parse_args()
+    root = args.root.resolve()
+    inspector = args.inspector.resolve() if args.inspector else None
+    if not (root / "surebet/bookmakers/__init__.py").is_file():
+        ap.error("invalid repository root")
+    sys.path.insert(0, str(root))
+    if args.all:
+        from surebet.bookmaker_config import load_source_budgets
+        required = {key for key, budget in load_source_budgets().items() if not budget.active_restriction}
+        keys = all_keys(root, required)
+        passed = 0
+        for key in keys:
+            cmd = [sys.executable, __file__, key, "--root", str(root)]
+            if inspector:
+                cmd.extend(["--inspector", str(inspector)])
+            result = subprocess.run(cmd)
+            passed += result.returncode == 0
+        print(f"TOTAL {passed}/{len(keys)} passed")
+        return int(not keys or passed != len(keys))
+    if not re.fullmatch(r"[a-z][a-z0-9_]*", args.key):
+        ap.error("invalid package key")
+    with tempfile.TemporaryDirectory() as work:
+        os.environ.clear()
+        os.environ.update(HOME=work, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
+                          PHASE_B_LIVE_EXECUTION="0", live_enabled="0", PATH=os.defpath)
+        os.chdir(work)
+        try:
+            return check(root, args.key, inspector)
+        except (Exception, SystemExit) as exc:
+            print(f"FAIL: {args.key}: {type(exc).__name__}")
+            return 1
 
 
 if __name__ == "__main__":

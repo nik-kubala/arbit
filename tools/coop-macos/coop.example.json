@@ -1,0 +1,19 @@
+{
+  "enabled": false,
+  "node": "mac-mini",
+  "interface": "",
+  "local": "",
+  "peer": "",
+  "port": 0,
+  "export_port": null,
+  "state": "",
+  "approval_file": "",
+  "bookmakers_file": "",
+  "sites_file": "",
+  "denials_file": "",
+  "key_file": "",
+  "wire_key_file": "",
+  "sources": {
+    "tipsport": {"stream": "prematch-cdp", "port": 0, "stop_file": ""}
+  }
+}
