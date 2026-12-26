@@ -192,6 +192,32 @@ test('Stake: an unsent page cannot penalize a tournament or report an empty disc
   assert.equal(tour.passFail, 2);
 });
 
+test('Nike: refused catalogue remains due without starting a fallback pass', async t => {
+  await fixture(t, socket => socket.end());
+  const {col, sent} = simulated('nike', {s: 0}, {throwOnReject: true});
+  await col.round();
+  assert.deepEqual(sent, []);
+  assert.deepEqual([col.menuAt, col.listAt, col.passCount, col.stat.cut], [0, 0, 0, 0]);
+});
+
+test('Nike: refused page retains its cursor and detail stays due; a sent failure still counts', async t => {
+  let granted = false;
+  await fixture(t, socket => socket.end(granted ? 'ok\n' : ''));
+  const {col, sent} = simulated('nike', {s: 0});
+  const pass = col.pass = col.newPass(['sport']);
+  col.attempt.set('1', 42);
+  await col.lists();
+  await col.detail('1');
+  assert.deepEqual(sent, []);
+  assert.deepEqual([pass.cursor, col.stat.cut, col.dateFallbackUntil.size, col.attempt.get('1')], [0, 0, 0, 42]);
+  granted = true;
+  await col.lists();
+  await col.detail('1');
+  assert.deepEqual([pass.cursor, col.stat.cut, col.dateFallbackUntil.size], [1, 1, 1]);
+  assert.ok(col.attempt.get('1') > 42);
+  assert.equal(sent.length, 2);
+});
+
 test('Tipsport: genuine 429 respects a long Retry-After', async t => {
   await fixture(t);
   const {request, col} = simulated('tipsport', {s: 429, retry: '600'});

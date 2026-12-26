@@ -292,6 +292,10 @@ export class NikeCollector {
     if (this.blocked() || (stillEligible && !stillEligible())) return null;
     const startedAt = this.d.now();
     const attempt = coopAttempt(this);
+    const unsent = () => {
+      if (this.site === 'nike' && opts) opts.unsent = true;
+      return null;
+    };
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, outcome === 'ok' && (this.pressure?.() ?? false), retry);
     let r;
     try {
@@ -305,13 +309,13 @@ export class NikeCollector {
         if (r.t.length > 6e6) throw new Error('Príliš veľká odpoveď CDP');
       }
     } catch (e) {
-      if (attempt?.unsent) return null;
+      if (attempt?.unsent) return unsent();
       if (this.site === 'nike' && this.adaptive.paused()) return null;  // zastavený permit nie je strata karty
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
       this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1;
       this.pageFail = (this.pageFail || 0) + 1; return null;
     } finally { attempt?.close(); }
-    if (r.s === 0 && attempt?.unsent) return null;
+    if (r.s === 0 && attempt?.unsent) return unsent();
     this.stat.lastStatus = r.s;
     const rtt = Math.max(0, this.d.now() - startedAt);
     if (r.s === -2) { this.wrongHost++; return null; }
@@ -369,7 +373,9 @@ export class NikeCollector {
     const n = this.d.now();
     if (this.menuAt && n - this.menuAt < CATALOGUE_SEC) return this.menus;
     if (this.halted()) return [];
-    const found = menuSlugs(await this.get(cataloguePath(), undefined, () => !this.halted()));
+    const request = {};
+    const found = menuSlugs(await this.get(cataloguePath(), undefined, () => !this.halted(), request));
+    if (request.unsent) { this.listAt = 0; return []; }
     if (this.halted()) return [];
     this.menuAt = n;
     if (found.length) this.menus = found;                    // chyba/starší katalóg: ostáva posledný známy
@@ -441,6 +447,7 @@ export class NikeCollector {
   }
   async page(chain, pass) {
     let end = 'more';
+    const request = {};
     const reqPath = chain.menus && chain.menus.length > 1
       ? listMultiPath(chain.menus, chain.order, chain.day)
       : listPath(chain.day, chain.menu, chain.order);
@@ -448,8 +455,10 @@ export class NikeCollector {
     const d = await this.get(reqPath, out => {
       end = this.step(out, chain);
       return `${scopeTag}&pass=${pass.id}&pass_started_at=${pass.started}&page=${chain.page}&chains=${pass.total}` + (end === 'more' ? '' : '&end=' + end);
-    }, () => !this.halted());
+    }, () => !this.halted(), request);
     if (!d) {
+      // Bez odoslania sa kurzor neposunie a menu neprejde do náhradného režimu.
+      if (request.unsent) { this.listAt = 0; return 'stopped'; }
       if (this.halted()) return 'stopped';
       this.stat.cut++;
       if (chain.day === '') for (const m of chain.menus || [chain.menu]) this.dateFallbackUntil.set(m, this.d.now() + DATE_FALLBACK_TTL_SEC);
@@ -503,13 +512,19 @@ export class NikeCollector {
   detail(id, stillEligible, opts) {
     id = String(id);
     if (this.pending.has(id)) return this.pending.get(id);
+    const previous = this.attempt.get(id);
+    const request = {fixtureId: id, waitForReceipt: Boolean(opts?.waitForReceipt)};
     if (!stillEligible) this.attempt.set(id, this.d.now());
     const task = this.get(this.detailPath(id), undefined, stillEligible && (() => {
       if (!stillEligible()) return false;
       this.attempt.set(id, this.d.now());
       return true;
-    }), {fixtureId: id, waitForReceipt: Boolean(opts?.waitForReceipt)})
+    }), request)
       .then(data => {
+        if (request.unsent) {
+          if (previous === undefined) this.attempt.delete(id);
+          else this.attempt.set(id, previous);
+        }
         if (data) {
           this.lastDetail.set(id, this.captureTimes?.get(data) ?? this.d.now());
           this.stat.details++;
