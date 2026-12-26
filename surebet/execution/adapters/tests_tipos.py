@@ -264,6 +264,12 @@ class TiposTest(unittest.TestCase):
                             ('<input autocomplete="one-time-code">', SessionHealthStatus.NEEDS_ATTENTION),
                             ('<span data-test-role="user-balance">10 €</span>', SessionHealthStatus.NEEDS_ATTENTION)]:
             self.page.set_content('<div data-test-role="user-balance">50 €</div>' + tag)
+            if status == SessionHealthStatus.LOGGED_OUT:
+                conflict = self.adapter.check_session_health()
+                self.assertFalse(conflict.healthy or conflict.logged_in)
+                self.assertEqual(conflict.attention_reason, 'conflicting_session')
+                self.assertIsNone(conflict.balance_minor)
+                self.page.set_content(tag)
             self.assertEqual(self.adapter.check_session_health().status, status)
 
     def detail(self, *, status='accepted', ledger='', extra='', clock='00:48', tid=TID):

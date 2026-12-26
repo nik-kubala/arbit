@@ -139,16 +139,23 @@ class RestartTests(unittest.TestCase):
                 for book in ("FortunaSK", "NikeSK"):
                     self.store.update_session_state(book, {**IN, "balance_minor": 5000, "last_checked_at": NOW,
                                                            "last_keepalive_at": NOW - 70000, "last_login_at": NOW - 70000}, now_ts=NOW)
-                logins = 12 if reason == "auto_relogin_daily_limit" else 1
-                for i in range(logins):
-                    self.store.reserve_auto_login("FortunaSK", now_ts=NOW - 60000 + i)
-                if logins == 12:
+                if reason == "auto_relogin_daily_limit":
+                    for i in range(12):
+                        at = NOW - 60000 + i * 1201
+                        self.assertTrue(self.store.reserve_auto_login("FortunaSK", now_ts=at))
+                        self.store.update_session_state("FortunaSK", {**IN, "last_checked_at": at}, now_ts=at)
                     self.store.update_session_state("FortunaSK", {**IN, "last_checked_at": NOW, "last_keepalive_at": NOW}, now_ts=NOW)
                 alerts = []
-                tg = SimpleNamespace(notify_session_vnc_required=lambda **k: alerts.append((k["reason"], k["pilot_halted"])))
+                def delivered(**kwargs):
+                    alerts.append((kwargs["reason"], kwargs["pilot_halted"]))
+                    return SimpleNamespace(ok=True)
+                tg = SimpleNamespace(notify_session_vnc_required=delivered)
                 bridge = _Bridge(GUEST)
                 with patch.dict("os.environ", {"PHASE_B_LIVE_EXECUTION": "1"}):
                     self.store.update_config({"dry_run": False, "live_enabled": True}, now_ts=NOW)
+                    if reason == "auto_relogin_outcome_unknown":
+                        # The interruption happens after arming. A pending attempt blocks re-arming.
+                        self.assertTrue(self.store.reserve_auto_login("FortunaSK", now_ts=NOW))
                     keeper = PilotSessionKeeper(self.store, bridge, clock=lambda: self.now, sleep_fn=lambda _s: None, telegram_notifier=tg)
                     sess, sent = keeper.attempt_preexec_relogin("FortunaSK")
                     self.assertEqual((sess.manual_vnc_required, sess.logged_in, sess.attention_reason, sent), (True, False, reason, True))
@@ -215,6 +222,7 @@ class RestartTests(unittest.TestCase):
                 while not self.store.get_session("MonacoBetSK").manual_vnc_required:
                     keeper.run_cycle(bookmakers=("MonacoBetSK",))
                     self.now += 30
+                    self.assertLess(self.now, NOW + 2000)
                 parked = self.now
                 while not bridge.relogins:
                     keeper.run_cycle(bookmakers=("MonacoBetSK",))

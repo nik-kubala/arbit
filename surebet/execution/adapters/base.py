@@ -104,7 +104,8 @@ from ..readers.selectors import (
     TICKET_STATUS_SUBSELECTORS,
 )
 from ..readers import waf
-from ..readers.waf import detect_access_gate
+from ...session_evidence import check_navigation, http_problem, marker_problem
+from ..readers.waf import _extract_response_meta, detect_access_gate
 from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
@@ -2885,6 +2886,9 @@ class BaseBrowserExecutionAdapter:
         matched_sel = logged_in_sel or balance_sel
         return is_logged_in, balance_minor, balance_text, matched_sel
 
+    def _offline_session_document(self, current: str, reported: str) -> bool:
+        return current.startswith(("http://127.0.0.1:", "http://localhost:"))
+
     def check_session_health(
         self,
         *,
@@ -2909,10 +2913,11 @@ class BaseBrowserExecutionAdapter:
             if memo_driver is not None
             else self._driver.readonly_page_view()
         )
+        nav = _extract_response_meta(response_meta)
         gate = detect_access_gate(
             ro_view,
             self._bookmaker,
-            response_meta=response_meta,
+            response_meta=nav,
             observed_at=now,
         )
 
@@ -2928,19 +2933,33 @@ class BaseBrowserExecutionAdapter:
         detail = ""
         resolved = False
 
+        # A redirect is historical evidence. Inspect the final document independently
+        # before treating a trusted login screen as a guest.
+        reported_url = nav.get("url") or raw_url
+        problem, final_login = check_navigation(
+            self._bookmaker, raw_url, reported_url, nav.get("redirect_chain", ()),
+            offline=not nav.get("redirect_chain") and self._offline_session_document(raw_url, reported_url),
+        )
+        if gate.kind == AccessGateKind.HTTP_REDIRECT_302 and nav.get("status") == 200 and final_login and not problem:
+            gate = detect_access_gate(ro_view, self._bookmaker, observed_at=now)
+        if nav.get("status") is not None:
+            problem = problem or http_problem(nav["status"])
+        if problem and (nav.get("redirect_chain") or gate.kind == AccessGateKind.LOGIN_REQUIRED
+                        or nav.get("status") is not None or raw_url.startswith(("https://", "http://"))):
+            if gate.kind in (AccessGateKind.NONE, AccessGateKind.HTTP_REDIRECT_302, AccessGateKind.LOGIN_REQUIRED):
+                resolved = True
+                detail = attention_reason = problem
+                anomaly = AnomalyCode.ACCESS_DENIED_WAF
         ignored_dormant_pw_gate = bool(gate.blocked and self._should_ignore_dormant_password_gate(gate))
+        login_wall = (gate.kind == AccessGateKind.LOGIN_REQUIRED and not ignored_dormant_pw_gate
+                      and gate.reason.startswith(("login_wall_", "login_url_path:", "login_title:")))
         effective_gate = AccessGateKind.NONE if ignored_dormant_pw_gate else gate.kind
 
         # 1. Hard access gates (Cloudflare/WAF/CAPTCHA/login wall/HTTP 401/403/407/429/etc.)
-        if gate.blocked and not ignored_dormant_pw_gate:
+        if not resolved and gate.blocked and not ignored_dormant_pw_gate and not login_wall:
             resolved = True
             detail = f"{gate.kind.value}:{gate.reason}"
-            if gate.kind in (AccessGateKind.LOGIN_REQUIRED, AccessGateKind.HTTP_REDIRECT_302):
-                status = SessionHealthStatus.LOGGED_OUT
-                needs_attention = False
-                attention_reason = None
-                anomaly = AnomalyCode.LOGGED_OUT
-            elif gate.kind == AccessGateKind.CAPTCHA:
+            if gate.kind == AccessGateKind.CAPTCHA:
                 status = SessionHealthStatus.NEEDS_ATTENTION
                 needs_attention = True
                 attention_reason = detail
@@ -3011,18 +3030,21 @@ class BaseBrowserExecutionAdapter:
         # 4. Logged-out / guest / login form (active mode REQUIRES authenticated session!)
         if not resolved:
             logged_out_reason = self._detect_logged_out(body_raw, gate)
-            if logged_out_reason is not None:
-                resolved = True
+            if not logged_out_reason and (login_wall or final_login):
+                logged_out_reason = "login_wall"
+            is_in, bal_minor, bal_txt, sel_used = self._read_logged_in_and_balance()
+            issue = marker_problem(is_in, bool(logged_out_reason))
+            if issue == "conflicting_session":
+                detail = attention_reason = issue
+                anomaly = AnomalyCode.DOM_SELECTOR_MISSING
+            elif logged_out_reason is not None:
                 status = SessionHealthStatus.LOGGED_OUT
                 needs_attention = False
                 attention_reason = None
                 detail = logged_out_reason
                 anomaly = AnomalyCode.LOGGED_OUT
-
-        # 5. Positive logged-in proof (fail closed if absent!)
-        if not resolved:
-            is_in, bal_minor, bal_txt, sel_used = self._read_logged_in_and_balance()
-            if is_in:
+                effective_gate = AccessGateKind.NONE
+            elif is_in:
                 status = SessionHealthStatus.LOGGED_IN
                 logged_in = True
                 healthy = True

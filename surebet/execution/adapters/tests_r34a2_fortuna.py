@@ -6,7 +6,7 @@ from . import tests_fortuna_guard as guards
 from .driver import NavigationResponse
 
 
-REQUEST = dict(match_url='https://test.invalid/offline', market='Počet gólov 2.5', selection='Menej ako 2.5',
+REQUEST = dict(match_url='http://localhost:8765/match', market='Počet gólov 2.5', selection='Menej ako 2.5',
                selection_id='ufo:opt:1', market_id='ufo:m:1', event_name='Alfa - Beta',
                min_acceptable_odds='1.95', stake_eur=1)
 HEADER = '<div id="user-box-view">Menu</div>'
@@ -33,6 +33,8 @@ class FortunaCdpTests(unittest.TestCase):
         context = self.browser.new_context(offline=True, service_workers='block')
         self.addCleanup(context.close)
         self.page = context.new_page()
+        self.page.route(REQUEST['match_url'], lambda route: route.fulfill(content_type='text/html', body=''))
+        self.page.goto(REQUEST['match_url'])
         self.adapter = guards.FortunaChromiumTests._cdp_adapter(self)
         self.adapter.driver.goto = lambda url: NavigationResponse(url=url, status=200)
         self.adapter._safe_screenshot = lambda: None
@@ -43,6 +45,16 @@ class FortunaCdpTests(unittest.TestCase):
         result = self.adapter.prepare_leg(**REQUEST)
         self.assertFalse(self.page.evaluate('window.bad'))
         return result
+
+    def test_synthetic_http_success_on_blank_document_never_authorizes_a_pick(self):
+        self.page.goto('about:blank')
+        for url in ('https://test.invalid/offline', 'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta'):
+            with self.subTest(url=url):
+                self.page.set_content('<script>window.picked=0</script>' + HEADER + SLIP + CARD)
+                result = self.adapter.prepare_leg(**dict(REQUEST, match_url=url))
+                self.assertFalse(result.ready)
+                self.assertEqual(result.session_health.attention_reason, 'unexpected_origin')
+                self.assertEqual(self.page.evaluate('picked'), 0)
 
     def test_guest_and_challenge_override_positive_header(self):
         for extra, healthy in [('', True), ('<button id="login-btn" hidden>Guest</button>', True),

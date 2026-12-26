@@ -2924,6 +2924,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         rep_auth.write_text(
             json.dumps(
                 {
+                    "observed_at": time.time(),
                     "bookmaker": "FortunaSK",
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
                     "metadata": {"logged_in": True, "balance_cents": 4250},
@@ -2950,6 +2951,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "FortunaSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": True}},
                 }
             ),
@@ -2968,6 +2970,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         rep_fortuna_guest.write_text(
             json.dumps(
                 {
+                    "observed_at": time.time(),
                     "bookmaker": "FortunaSK",
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
                     "warnings": ["Toast on /user/betslips: Nie ste prihlásený."],
@@ -2989,6 +2992,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "NikeSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": False, "kind": "none"},
                     "warnings": ["Observed div[data-atid=\"tiket-header-ico-nonregistered\"] and _guestTicketsEmptyState_mhk1k_104"],
                 }
@@ -3009,6 +3013,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "NikeSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
                     "open_tickets": {"tickets": []},
                 }
@@ -3029,6 +3034,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "FortunaSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": True, "kind": "cloudflare_waf"},
                 }
             ),
@@ -3234,8 +3240,13 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                 <footer><a href="/my-account/deposit" class="footer-pay-icon">Visa</a></footer>
                 </body></html>""",
             ),
-            # 3. FortunaSK visible password modal fails closed to logged_out even if header container exists.
+            # A visible login form proves a guest only in the absence of an authenticated header.
             "/fortuna-visible-pw": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                '<form><input type="password" name="pw" style="width:180px;height:30px"></form>',
+            ),
+            "/fortuna-conflicting-pw": (
                 200,
                 {"Content-Type": "text/html; charset=utf-8"},
                 """<!doctype html><html><head><title>Fortuna</title></head><body>
@@ -3377,6 +3388,10 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             self.assertEqual(d3["status"], "logged_out")
             self.assertIs(d3["logged_in"], False)
             self.assertIs(d3["guest_detected"], True)
+
+            conflict = _run_live("FortunaSK", "/fortuna-conflicting-pw")
+            self.assertEqual((conflict["status"], conflict["reason"]), ("needs_attention", "conflicting_session"))
+            self.assertFalse(conflict["logged_in"] or conflict["guest_detected"])
             self.assertIsNone(d3["balance_minor"])
 
             # 4. NikeSK logged-in with 0 open tickets.
@@ -3612,7 +3627,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             self.assertIs(dv["needs_attention"], False)
             self.assertIs(dv["logged_in"], False)
 
-        # (b) login_required / http_redirect_302 MUST emit gate_blocked=False, gate_kind="none", guest_detected=True,
+        # A blocked redirect alone has no proof of a clean final login page.
         #     status="logged_out", and clear balance_* to None!
         for gate_k in ("login_required", "http_redirect_302"):
             rep = self.tmp_dir / f"rep_{gate_k}.json"
@@ -3620,6 +3635,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                 json.dumps(
                     {
                         "bookmaker": "FortunaSK",
+                        "observed_at": time.time(),
                         "gate": {"blocked": True, "kind": gate_k},
                         "balance_eur": "77.77",
                     }
@@ -3629,12 +3645,12 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             r_g = run_check_session_cli(["FortunaSK", "--probe-report", str(rep)], self.base_env)
             self.assertEqual(r_g.returncode, 0, r_g.stderr)
             dg = json.loads(r_g.stdout)
-            self.assertEqual(dg["status"], "logged_out")
+            self.assertEqual(dg["status"], "needs_attention")
             self.assertIs(dg["logged_in"], False)
-            self.assertIs(dg["guest_detected"], True)
-            self.assertIs(dg["gate_blocked"], False)
-            self.assertEqual(dg["gate_kind"], "none")
-            self.assertIs(dg["needs_attention"], False)
+            self.assertIs(dg["guest_detected"], False)
+            self.assertIs(dg["gate_blocked"], True)
+            self.assertEqual(dg["gate_kind"], gate_k)
+            self.assertIs(dg["needs_attention"], True)
             self.assertIsNone(dg["balance_minor"])
             self.assertIsNone(dg["balance_eur"])
             self.assertIsNone(dg["balance_display"])
@@ -3741,7 +3757,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         # Bad perms overriding an authenticated report with balance_cents MUST clear balance_* to None!
         rep_auth_bal = self.tmp_dir / "rep_auth_bal.json"
         rep_auth_bal.write_text(
-            json.dumps({"bookmaker": "FortunaSK", "logged_in": True, "metadata": {"balance_cents": 5000}}),
+            json.dumps({"observed_at": time.time(), "bookmaker": "FortunaSK", "logged_in": True, "metadata": {"balance_cents": 5000}}),
             encoding="utf-8",
         )
         os.chmod(fortuna_dir, 0o755)

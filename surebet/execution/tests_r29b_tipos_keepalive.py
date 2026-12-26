@@ -15,7 +15,6 @@ from unittest.mock import MagicMock, patch
 from surebet.execution.adapters.base import SessionHealthStatus
 from surebet.execution.adapters.driver import ActiveCdpElement, NavigationResponse
 from surebet.execution.adapters.tipos import TIPOS_ACTIVE_SELECTORS, TiposDryRunAdapter
-from surebet.execution.pilot_contracts import PilotValidationError
 from surebet.execution.pilot_session_keeper import PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
 
@@ -228,7 +227,7 @@ class TestPilotSessionKeeperWarmTipos(unittest.TestCase):
             self.assertEqual(ec.checks, [])
             self.assertEqual(bridge.calls, [("check", "Tipos")])
 
-    def test_warm_tipos_logout_never_invokes_autofill_relogin(self) -> None:
+    def test_warm_tipos_logout_rg_never_invokes_autofill_relogin(self) -> None:
         env_live = {"PHASE_B_LIVE_EXECUTION": "1"}
         tg = _FakeTg()
         bridge = _FakeKeeperBridge()
@@ -263,8 +262,10 @@ class TestPilotSessionKeeperWarmTipos(unittest.TestCase):
             self.assertTrue(store.get_config().live_enabled)
             self.assertFalse(store.get_config().halted)
             self.assertEqual(len(tg.alerts), 1)
-            with self.assertRaises(PilotValidationError):
-                keeper.attempt_preexec_relogin("Tipos", now_ts=NOW)
+            # Tipos now supports relogin for ordinary expiry. logout-rg must stay parked.
+            self.assertEqual(store.get_session("Tipos").attention_reason, "logout_rg")
+            self.assertEqual(keeper.attempt_preexec_relogin("Tipos", now_ts=NOW + 3600), (None, False))
+            self.assertEqual(bridge.calls, [])
 
 
 class TestExecBrokerTiposKeepalive(unittest.TestCase):
@@ -488,18 +489,18 @@ class TestTiposDryRunAdapterSessionHealth(unittest.TestCase):
         self.assertTrue(h.logged_in)
         self.assertTrue(h.healthy)
 
-    def test_logout_rg_and_guest_wrapper_return_logged_out(self) -> None:
+    def test_logout_rg_is_a_stop_and_guest_wrapper_returns_logged_out(self) -> None:
         ad_rg = _make_tipos_dry(_StubTiposDriver("https://tipkurz.etipos.sk/logout-rg", [True, False, []]), event_id=None)
         h_rg = ad_rg.check_session_health(record_audit=False)
-        self.assertEqual(h_rg.status, SessionHealthStatus.LOGGED_OUT)
+        self.assertEqual(h_rg.status, SessionHealthStatus.NEEDS_ATTENTION)
         self.assertFalse(h_rg.logged_in)
-        self.assertEqual(h_rg.detail, "tipos_logout_rg")
+        self.assertEqual(h_rg.detail, "logout_rg")
 
         ad_guest = _make_tipos_dry(_StubTiposDriver(TIPOS_SHELL, [False, False, []]), event_id=None)
         h_guest = ad_guest.check_session_health(record_audit=False)
         self.assertEqual(h_guest.status, SessionHealthStatus.LOGGED_OUT)
         self.assertFalse(h_guest.logged_in)
-        self.assertEqual(h_guest.detail, "tipos_guest")
+        self.assertEqual(h_guest.detail, "tipos_guest_detected")
 
     def test_rejects_foreign_and_error_urls_when_unbound(self) -> None:
         for bad_url in (

@@ -127,6 +127,61 @@ sudo -u surebet-exec env \
 
 ### Step 4 — 1-Command Owner Manual VNC Login (`vnc-login-profile <bookmaker>`)
 
+#### Bežné prihlásenie v BetTrackeri na Macu
+
+Pred prvým použitím presuň [BetTracker-VNC.command](../../../tools/BetTracker-VNC.command) z overenej kópie projektu
+do pravej časti Docku. Potrebuješ existujúci profil `ssh proxmox2` s overeným kľúčom servera, prístup bez
+interaktívnej výzvy a bez ďalších presmerovaní v SSH konfigurácii. VNC musí používať predvolený port 5999.
+
+1. V **BetTracker → Automat → Relácie** vyber účet a klikni na **Prihlásiť**. Počkaj na potvrdenie pripravenosti VNC.
+2. Klikni na skratku v Docku. Po vytvorení lokálneho tunela sa otvorí Zdieľanie obrazovky.
+3. Zadaj VNC heslo až v klientovi. Over stav účtu v otvorenom prehliadači a prihlás sa len v prípade potreby.
+   Pri výzve na dodatočné overenie pokračuj iba podporovaným postupom poskytovateľa.
+4. V BetTrackeri klikni na **Hotovo / Skontrolovať**. Server ukončí VNC a pri platnej rezervácii a povolenom prístupe
+   overí reláciu. Rovnako postupuje pri zrušení VNC alebo po potvrdení neaktívnej služby. Zatvorenie okna na Macu nestačí.
+   `login-stop` vracia stav VNC, `dry_run` a výsledok pre zvolený účet. `check_completed: false` znamená, že chýba nový
+   verdikt. BetTracker obnoví stav cez autorizovaný `GET /api/pilot/status` bez ďalšej kontroly u poskytovateľa.
+   Pri ACCESS-STOP môžeš ukončiť vlastné aktívne VNC; prístup k účtu zostáva zablokovaný.
+
+Pri obsadenom porte alebo odmietnutí SSH skratka VNC neotvorí. Bez pripojeného klienta nový tunel skončí približne po 300 sekundách.
+Pri inom porte použi **Ručné pripojenie cez SSH a VNC**. Odkaz otvor až po overení vlastného tunela.
+Heslá ani cookies sa do príkazu nevkladajú.
+
+#### Ako sa overuje prihlásenie
+
+Každý účet má vlastný trvalý profil Chromium na serveri. Kontrola používa pripravený prehliadač alebo samostatné čítanie cez session broker.
+Pri nastavených 20 minútach a platnosti overenia 15 minút je cieľový interval 10 minút (najviac dve tretiny platnosti).
+Pravidelné kontroly sú postupné, štandardne s 25-sekundovým odstupom. Zaťaženie alebo aktívne VNC môžu kontrolu odložiť.
+
+- **MonacoBetSK: ACCESS-STOP.** Zber kurzov nedáva oprávnenie na prácu s účtom. BetTracker nespustí kontrolu,
+  prihlásenie ani upozornenie pre tento účet. Ani cez CLI ho nekontroluj. ChanceSK zostáva vypnutý (`denied_403`).
+- Stav **Neoverené** alebo **Vyžaduje kontrolu** znamená, že chýba jednoznačný dôkaz. Rozporné znaky hosťa a účtu,
+  cudzia doména ani samotné presmerovanie neoprávňujú na prihlásenie.
+- Ak dialóg oznámi vypršanie relácie bez potvrdenej HTTP odpovede, kontrola vráti `session_expiry_unconfirmed`.
+  Keeper zruší stav prihlásenia, upozorní operátora a zablokuje automatické prihlásenie. Prednosť má dôkaz blokovania prístupu.
+- `check-session --probe-report` vyžaduje zhodný čas `observed_at` alebo `checked_at` v sekundách od epochy.
+  Potvrdenie účtu alebo hosťa platí najviac 15 minút. Rozporné údaje vrátane vnorených dôvodov alebo neplatný
+  čas ukončia import s kódom 12. Čas smie chýbať iba pri priamom synchrónnom čítaní.
+- Automatické prihlásenie zostáva vypnuté. Ak ho vlastník osobitne povolí, vyžaduje jednoznačne overeného hosťa bez prekážok.
+  Platí jeden pokus na udalosť, odstup aspoň 20 minút a najviac 12 odoslaní za 24 hodín na účet. Stake vyžaduje ručné prihlásenie.
+- Pri Cloudflare, CAPTCHA, 2FA, `logout-rg`, neznámom dôvode alebo ručnom odhlásení sa automatické prihlásenie trvalo pozastaví
+  (`pilot_sessions.auto_login_hold`). Blokovanie prežije reštart. Zruší ho potvrdené prihlásenie. Pri odmietnutí prístupu
+  ani po ručnom odhlásení neprebiehajú periodické kontroly. Ochranu stránky neobchádzaj.
+- Po neistom pokuse, vyčerpaní limitu, chýbajúcom automatickom vyplnení alebo neoverenom VNC môže pri zapnutých
+  kontrolách prebehnúť najviac raz za hodinu čítanie bez prihlásenia. Neúspešné doručenie upozornenia cez Telegram
+  sa zopakuje najskôr po minúte a potom po ďalších piatich minútach, aj po reštarte. Neznámy dôvod sa pri uložení
+  aj opakovanom odoslaní nahradí kódom `session_unconfirmed`. Potvrdené prihlásenie alebo odhlásenie sériu ukončí.
+
+#### Prerušená ručná akcia
+
+Aktivuj **STOP**, skontroluj vypnutie LIVE aj DRY-RUN a over zánik pôvodného procesu aj jeho pomocného procesu.
+Nesmie bežať pokus ani VNC. V **Reláciách** zvoľ **Uvoľniť po prerušení**, skontroluj čas a potvrď iba pôvodnú akciu.
+Autorizovaný `POST /api/pilot/sessions/recover-action` vyžaduje presný `expected_started_at` zo stavu
+a `operator_confirmed: true`. Pri zmene akcie alebo držanom zámku sa obnova odmietne. Zámok ani databázu nemaž.
+Úspešná obnova vráti iba `{"ok":true}`. STOP zostane zapnutý. Pred ďalšou prácou over stav účtu.
+
+#### Manuálne spustenie cez CLI pre správcu
+
 Each of the 7 bookmakers has a dedicated, persistent, isolated Chromium profile at:
 `/var/lib/surebet-phase-b/profiles/<CanonicalBookmaker>` (`0700 surebet-exec:surebet-exec`, strictly isolated from production `/var/lib/surebet-server` profiles; aliases like `tipsport` or `synottip` normalize automatically to `TipsportSK` / `Synottip`).
 
@@ -143,12 +198,11 @@ No `websockify`, `noVNC`, or `tigervnc` is used. Access is strictly owner-only o
    sudo vnc-login-profile TipsportSK
    ```
    *(Works for any of the 7 bookmakers: `FortunaSK`, `NikeSK`, `Tipos`, `Synottip`, `TipsportSK`, `Stake`, `MonacoBetSK`, or aliases like `tipsport`, `fortuna`, `synottip`. Add `--wait` to auto-stop on `Ctrl+C`.)*
-3. **1-command SSH tunnel from owner's workstation (MacBook):**
+3. **Trvalý tunel v samostatnom termináli na Macu** (ak nepoužívaš skratku)
    ```bash
    ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2
    ```
-   *(Shorthand forms: `ssh -L 5999:127.0.0.1:5999 proxmox2` or `ssh -N -L 5999:127.0.0.1:5999 proxmox2`; loopback-exact `-L 127.0.0.1:5999:...` is emitted by default so local `GatewayPorts` can never expose port 5999.)*
-4. **Connect local VNC client to `vnc://127.0.0.1:5999`, log in manually, verify the session loads, then close the VNC client.**
+4. V druhom termináli spusti `open vnc://127.0.0.1:5999`. Po kontrole účtu zatvor klienta a tunel ukonči cez Ctrl+C.
 5. **1-command clean teardown (graceful `SIGTERM` flushes cookies/SQLite cleanly -> 0 RAM / 0 processes / port 5999 closed):**
    ```bash
    sudo vnc-login-profile stop
@@ -176,6 +230,10 @@ sudo vnc-login-profile start FortunaSK --json
 vnc-login-profile status FortunaSK --json
 sudo vnc-login-profile stop FortunaSK --json
 ```
+
+Pri `check-session --probe-report` skontroluj návratový kód, `ok` aj `status`. Chybný import (napríklad duplicitné
+polia, neznámy typ prekážky alebo HTTP kód mimo 100–599) skončí s kódom 12. Platné hlásenie o zablokovaní prístupu
+môže mať `ok: true` a `status: needs_attention`; prihlásenie tým nie je potvrdené.
 
 **JSON contracts (`ZERO` cookies/tokens/passwords ever read or emitted):**
 - `check-session` (`schema: "surebet.phase_b.check_session.v1"`): `ok`, `bookmaker`, `profile_exists`, `perms_ok`, `permissions_ok`, `status` (`"logged_in" | "logged_out" | "needs_attention" | "login_in_progress"`), `logged_in` (strict `bool`), `guest_detected` (`bool`), `needs_attention` (`bool`), `attention_reason`, `balance_minor` (EUR cents, display-only; `null` whenever `logged_in` is `false`), `balance_eur`, `balance_display`, `currency: "EUR"`, `observed_at` / `checked_at` (epoch float), `last_checked_at` (UTC ISO-8601), `detail`.

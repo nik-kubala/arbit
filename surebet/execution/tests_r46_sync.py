@@ -51,8 +51,8 @@ class SyncTests(unittest.TestCase):
         for currency in (None, 'USD', 'EUR'):
             if currency:
                 raw['currency'] = currency
-            for value in (_deserialize_session_health('NikeSK', raw).balance_minor,
-                          normalize_check_session_payload('NikeSK', raw)['balance_minor']):
+            for value in (_deserialize_session_health('NikeSK', raw, now_ts=self.session.checked_at).balance_minor,
+                          normalize_check_session_payload('NikeSK', raw, now_ts=self.session.checked_at)['balance_minor']):
                 self.assertEqual(value is not None, currency == 'EUR')
 
     def test_fail_closed(self):

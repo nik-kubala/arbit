@@ -971,7 +971,7 @@ class TestSessionHealth(unittest.TestCase):
         self.assertEqual(r_f_dormant.gate, AccessGateKind.NONE)
         self.assertEqual(r_f_dormant.to_dict()["gate"], "none")
 
-        # 1b. Regression: VISIBLE <input type="password"> MUST fail closed as LOGGED_OUT even when
+        # 1b. A visible login field conflicts with the authenticated markers when
         #     div#my-account-app and #uwpLoginTimeCounter are still mounted behind it and #login-btn is absent!
         drv_f_vis_pw = FakeDriver(
             url="https://www.ifortuna.sk/stavkovanie/futbal/match-1",
@@ -986,8 +986,9 @@ class TestSessionHealth(unittest.TestCase):
         r_f_vis_pw = FortunaSKAdapter(drv_f_vis_pw).check_session_health(observed_at=1000.0)
         self.assertFalse(r_f_vis_pw.healthy)
         self.assertFalse(r_f_vis_pw.logged_in)
-        self.assertEqual(r_f_vis_pw.status, SessionHealthStatus.LOGGED_OUT)
-        self.assertEqual(r_f_vis_pw.anomaly_code, AnomalyCode.LOGGED_OUT)
+        self.assertEqual(r_f_vis_pw.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertEqual(r_f_vis_pw.attention_reason, "conflicting_session")
+        self.assertNotEqual(r_f_vis_pw.anomaly_code, AnomalyCode.LOGGED_OUT)
 
         # 2. FortunaSK logged-out expired session (/user/betslips toast "Nie ste prihlásený." + #login-btn + #registracia)
         # Note (R21.2 live logged-in capture): div#my-account-app keeps class="w-0" even when genuinely
@@ -1006,6 +1007,10 @@ class TestSessionHealth(unittest.TestCase):
                 r = FortunaSKAdapter(FakeDriver(url="https://www.ifortuna.sk/user/betslips", elements=els)).check_session_health(observed_at=1000.0)
                 self.assertFalse(r.healthy)
                 self.assertFalse(r.logged_in)
+                if label == "blocking-login-modal":
+                    self.assertEqual(r.status, SessionHealthStatus.NEEDS_ATTENTION)
+                    self.assertEqual(r.attention_reason, "conflicting_session")
+                    continue
                 self.assertEqual(r.status, SessionHealthStatus.LOGGED_OUT)
                 self.assertEqual(r.anomaly_code, AnomalyCode.LOGGED_OUT)
 
@@ -2196,7 +2201,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
                 self.assertEqual(r.gate, AccessGateKind.NONE)
 
         # Conservative box=None handling: visible password input whose bounding_box() returns None
-        # without any hidden/dormant attribute/style MUST fail closed as LOGGED_OUT!
+        # without a hidden attribute conflicts with the visible account.
         pw_none_box = FakeElement(text="", visible=True)
         pw_none_box.bbox = None  # type: ignore[assignment]
         drv_none_box = FakeDriver(
@@ -2210,7 +2215,8 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         )
         r_none_box = FortunaSKAdapter(drv_none_box).check_session_health(observed_at=1000.0)
         self.assertFalse(r_none_box.healthy)
-        self.assertEqual(r_none_box.status, SessionHealthStatus.LOGGED_OUT)
+        self.assertEqual(r_none_box.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertEqual(r_none_box.attention_reason, "conflicting_session")
 
         # NikeSK Bet ID word-boundary regex: market_id="555" must NOT falsely match "Bet ID: 5550".
         drv_bet_id, _ = _build_nike_match_driver(odds="2.05", market_id="555", selection_id="777")
@@ -2230,7 +2236,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertFalse(info["suspended"])
         self.assertEqual((info["market_id"], info["selection_id"]), ("555", "777"))
 
-        # Dormant + genuine visible interactive password input together -> STILL fails closed LOGGED_OUT!
+        # A dormant field does not cancel the conflict with a visible field.
         drv_mixed_pw = FakeDriver(
             url="https://www.ifortuna.sk/stavkovanie/futbal/match-1",
             elements={
@@ -2247,7 +2253,8 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         )
         r_mixed = FortunaSKAdapter(drv_mixed_pw).check_session_health(observed_at=1000.0)
         self.assertFalse(r_mixed.healthy)
-        self.assertEqual(r_mixed.status, SessionHealthStatus.LOGGED_OUT)
+        self.assertEqual(r_mixed.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertEqual(r_mixed.attention_reason, "conflicting_session")
 
         # 2. R21.1: FortunaSK div#notification-hub-app.hidden stays hidden even when genuinely
         # logged in on live ifortuna.sk -> MUST return LOGGED_IN when div#my-account-app is active,

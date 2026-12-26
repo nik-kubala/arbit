@@ -550,6 +550,16 @@ class PilotTelegramNotifierTests(unittest.TestCase):
         self.assertIn(DIAGNOSTIC_IDENTITY_WARNING_SK, r2.text)
         self.assertIn(UNVERIFIED_OVERRIDE_WARNING_SK, r2.text)
 
+    def test_waf_on_read_only_check_is_not_a_failed_login(self) -> None:
+        notifier = PilotTelegramNotifier(transport=lambda _: True)
+        alert = notifier.notify_session_vnc_required(
+            "TipsportSK", "cloudflare_waf", auto_relogin_attempted=False, pilot_halted=False,
+        )
+        self.assertIn("Odhlásenie sa nepotvrdilo", alert.text)
+        self.assertIn("Automatické prihlásenie sa neodoslalo", alert.text)
+        self.assertNotIn("pokus zlyhal", alert.text)
+        self.assertIn("Hotovo / Skontrolovať", alert.text)
+
     def test_r22_notify_session_vnc_required_formatting_and_redaction(self) -> None:
         sent: list[str] = []
         n = PilotTelegramNotifier(transport=lambda t: (sent.append(t) or True))

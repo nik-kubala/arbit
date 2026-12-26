@@ -60,6 +60,9 @@ from .pilot_contracts import (
     SessionHealthResult,
     TicketStatusRequest,
     _coerce_access_gate_kind,
+    _session_verdict,
+    session_reason_code,
+    session_observation_time,
     _coerce_anomaly_code,
     _coerce_cancel_status,
     _coerce_prepare_status,
@@ -318,34 +321,19 @@ def _build_dual_proof_from_dict(raw_ev: Any) -> DualProofCancellationEvidence:
 
 def _deserialize_session_health(bookmaker: str, raw: Mapping[str, Any], *, now_ts: float | None = None) -> SessionHealthResult:
     now = time.time() if now_ts is None else float(now_ts)
-    logged_in = bool(raw.get("logged_in", False))
-    healthy = raw.get("healthy")
-    raw_status = str(raw.get("status") or "logged_out").strip().lower()
-    gate = _coerce_access_gate_kind(raw.get("gate"))
-    anom = _coerce_anomaly_code(raw.get("anomaly_code"))
-    needs_att = bool(raw.get("needs_attention", False))
-    if logged_in and healthy is not False and raw_status in ("logged_in", "healthy", "") and not needs_att and anom == PilotAnomalyCode.NONE:
-        status = PilotSessionStatus.LOGGED_IN
-        eff_in = True
-    elif needs_att or raw_status == "needs_attention" or anom in (
-        PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA,
-        PilotAnomalyCode.ACCESS_DENIED_WAF,
-        PilotAnomalyCode.PROXY_ERROR,
-    ):
-        status = PilotSessionStatus.NEEDS_ATTENTION
-        eff_in = False
-        needs_att = True
-    elif raw_status == "login_in_progress":
-        status = PilotSessionStatus.LOGIN_IN_PROGRESS
-        eff_in = False
-    else:
-        status = PilotSessionStatus.LOGGED_OUT
-        eff_in = False
+    gate = _coerce_access_gate_kind(raw.get("gate_kind") or raw.get("gate"))
+    status, anom, reason = _session_verdict(raw)
+    checked_at = session_observation_time(raw, now, 900)
+    if (raw.get("bookmaker", bookmaker) != bookmaker or
+            (checked_at is None and status in (PilotSessionStatus.LOGGED_IN, PilotSessionStatus.LOGGED_OUT)) or
+            (status == PilotSessionStatus.LOGGED_OUT and (raw.get("logged_in") is not False
+                                                         or raw.get("healthy") is not False))):
+        status, anom, reason = PilotSessionStatus.NEEDS_ATTENTION, PilotAnomalyCode.UNCERTAIN, "session_unconfirmed"
+    eff_in = status == PilotSessionStatus.LOGGED_IN
+    needs_att = status == PilotSessionStatus.NEEDS_ATTENTION
     bal_minor = _parse_minor_cents(raw.get("balance_minor")) if eff_in else None
-    checked_at = _finite_float_or_none(raw.get("checked_at"))
-    if not checked_at or raw.get("currency") != "EUR":
+    if not checked_at or "checked_at" not in raw or raw.get("currency") != "EUR":
         bal_minor = None
-    checked_at = checked_at or now
     return SessionHealthResult(
         bookmaker=bookmaker,
         status=status,
@@ -354,10 +342,11 @@ def _deserialize_session_health(bookmaker: str, raw: Mapping[str, Any], *, now_t
         balance_minor=bal_minor,
         currency="EUR",
         needs_attention=needs_att,
-        attention_reason=str(raw.get("attention_reason")) if (needs_att and raw.get("attention_reason")) else None,
+        attention_reason=reason if needs_att else None,
         gate=gate,
         anomaly_code=anom,
-        detail=sanitize_pilot_text(str(raw.get("detail") or "")),
+        detail=("probe_authenticated" if eff_in and raw.get("reason") == "probe_authenticated"
+                else session_reason_code(raw["detail"]) if raw.get("detail") else ""),
     )
 
 

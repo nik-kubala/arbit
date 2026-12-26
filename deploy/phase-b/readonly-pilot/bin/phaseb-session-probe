@@ -130,17 +130,7 @@ from surebet.bookmaker_registry import (  # noqa: E402
     PROBE_URLS as DEFAULT_SESSION_URLS,
 )
 
-LOGIN_REDIRECT_PATH_MARKERS: tuple[str, ...] = (
-    "/login",
-    "/prihlasenie",
-    "/auth/login",
-    "/signin",
-    "/sign-in",
-)
-LOGIN_REDIRECT_HOST_PREFIXES: tuple[str, ...] = (
-    "login.ifortuna.sk",
-    "login.nike.sk",
-)
+from surebet.session_evidence import check_navigation, failed_navigation_block, http_problem, marker_problem  # noqa: E402
 
 # Verified live R21/R21.2 FortunaSK & NikeSK DOM selectors (proxmox2 live logged-in capture).
 FORTUNA_VISIBLE_GUEST_SELECTORS: tuple[str, ...] = (
@@ -1087,7 +1077,9 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
     final_url = str(nav_meta.get("url") or nav_meta.get("final_url") or "")
     error_text = str(nav_meta.get("error_text") or "").strip()
     loading_failed = bool(nav_meta.get("loading_failed") or error_text)
-    redirect_chain = nav_meta.get("redirect_chain") if isinstance(nav_meta.get("redirect_chain"), list) else []
+    redirect_chain = nav_meta.get("redirect_chain", [])
+    if not isinstance(redirect_chain, list):
+        redirect_chain = [None]  # invalid redirect; never silently drop it
 
     def _make_report(
         *,
@@ -1157,6 +1149,15 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             report["gate"]["markers"] = gate_markers
         return report
 
+    # An explicit logout-rg redirect outranks a generic guest dialog or login button.
+    if any("logout-rg" in str(url).lower() for url in (final_url, page.url)) or any(
+        "logout-rg" in str(hop.get(key) or "").lower()
+        for hop in redirect_chain if isinstance(hop, dict) for key in ("url", "location")
+    ):
+        return _make_report(
+            logged_in=False, status="needs_attention", reason="access_gate_blocked",
+            gate_blocked=True, gate_kind="logout_rg", gate_reason="logout_rg",
+        )
     # 1. HTTP transport / status gate check (check explicit HTTP status codes first).
     if isinstance(http_status, int):
         status_gate_map = {
@@ -1174,28 +1175,51 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 gate_kind=status_gate_map[http_status],
                 gate_reason=f"http_{http_status}",
             )
-        if http_status >= 500:
-            return _make_report(
-                logged_in=False,
-                status="needs_attention",
-                reason="transient_load_failure",
-                gate_blocked=True,
-                gate_kind="http_5xx",
-                gate_reason=f"http_{http_status}",
-                transient=True,
-            )
+    server_error = isinstance(http_status, int) and 500 <= http_status <= 599
+    if not server_error and http_status is not None and (failure := http_problem(http_status)):
+        return _make_report(
+            logged_in=False, status="needs_attention", reason="access_gate_blocked",
+            gate_blocked=True, gate_kind=failure, gate_reason=failure,
+        )
     js_dialog = nav_meta.get("javascript_dialog")
-    if isinstance(js_dialog, dict):
-        if js_dialog.get("logged_out_alert") is True:
+    expired = isinstance(js_dialog, dict) and js_dialog.get("logged_out_alert") is True
+    if server_error or loading_failed or http_status is None:
+        # A partial document can establish a STOP, never a guest or authenticated session.
+        hidden_waf: list[tuple[str, str, bool | None]] = []
+        problem = failed_navigation_block(bookmaker, page.url, final_url, redirect_chain,
+                                          nav_meta.get("headers"), offline=offline_fixture)
+        if problem:
             return _make_report(
-                logged_in=False,
-                status="logged_out",
-                reason="session_expired_or_logged_out",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="ok",
-                guest_markers=["js_alert:session_expired"],
+                logged_in=False, status="needs_attention", reason="access_gate_blocked",
+                gate_blocked=True, gate_kind=problem, gate_reason=problem,
             )
+        try:
+            challenge = _inspect_session_dom(
+                page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report, hidden_waf, gates_only=True
+            )
+        except (RuntimeError, OSError, IndexError):
+            challenge = {}
+        if challenge:
+            return challenge
+        if hidden_waf:
+            reason, sel, vis = hidden_waf[0]
+            return _make_report(
+                logged_in=False, status="needs_attention", reason="access_gate_blocked",
+                gate_blocked=True, gate_kind="cloudflare_waf", gate_reason=reason,
+                gate_marker=sel, gate_marker_visible=vis,
+            )
+        if http_status is None and expired:
+            # The alert invalidates the previous session but cannot prove a guest.
+            return _make_report(
+                logged_in=False, status="needs_attention", reason="javascript_dialog_blocking",
+                gate_blocked=True, gate_kind="session_expiry_unconfirmed", gate_reason="session_expiry_unconfirmed",
+            )
+        return _make_report(
+            logged_in=False, status="needs_attention", reason="transient_load_failure",
+            gate_blocked=True, gate_kind="http_5xx" if server_error else "main_document_load_failed",
+            gate_reason=f"http_{http_status}" if server_error else "main_document_load_failed", transient=True,
+        )
+    if isinstance(js_dialog, dict) and not expired:
         return _make_report(
             logged_in=False,
             status="needs_attention",
@@ -1205,21 +1229,10 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             gate_reason="javascript_dialog",
         )
 
-    if loading_failed or http_status is None:
-        return _make_report(
-            logged_in=False,
-            status="needs_attention",
-            reason="transient_load_failure",
-            gate_blocked=True,
-            gate_kind="main_document_load_failed",
-            gate_reason="main_document_load_failed",
-            transient=True,
-        )
-
     deferred_waf: list[tuple[str, str, bool | None]] = []
     try:
         report = _inspect_session_dom(
-            page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report, deferred_waf
+            page, bookmaker, final_url, redirect_chain, offline_fixture, _make_report, deferred_waf, expired
         )
     except (RuntimeError, OSError, IndexError):
         # CDP can lose the node/frame between reads. Never infer absence or echo exception data.
@@ -1256,26 +1269,18 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
 
 def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_chain: list,
                          offline_fixture: bool, _make_report: Any,
-                         deferred_waf: list[tuple[str, str, bool | None]]) -> dict[str, Any]:
+                         deferred_waf: list[tuple[str, str, bool | None]], expired: bool = False,
+                         *, gates_only: bool = False) -> dict[str, Any]:
     final_url = final_url or page.url
-    for url in (final_url, page.url):
-        try:
-            origin = urlsplit(url)
-            host = (origin.hostname or "").lower()
-            valid = origin.scheme in ("http", "https") and bool(host) and origin.username is None
-            if offline_fixture:
-                valid = valid and host in LOOPBACK_HOSTS
-            elif bookmaker in BOOKMAKER_TOP_ORIGIN_HOSTS:
-                valid = valid and origin.scheme == "https" and host in BOOKMAKER_TOP_ORIGIN_HOSTS[bookmaker] and origin.port in (None, 443)
-            else:
-                valid = valid and host.rstrip(".") not in LOOPBACK_HOSTS
-        except ValueError:
-            valid = False
-        if not valid:
-            return _make_report(
-                logged_in=False, status="needs_attention", reason="access_gate_blocked",
-                gate_blocked=True, gate_kind="unexpected_origin", gate_reason="unexpected_origin",
-            )
+    problem, final_login = (None, False) if gates_only else check_navigation(
+        bookmaker, page.url, final_url, redirect_chain, offline=offline_fixture
+    )
+    if problem:
+        return _make_report(
+            logged_in=False, status="needs_attention", reason="access_gate_blocked",
+            gate_blocked=True, gate_kind=problem, gate_reason=problem,
+        )
+    host = urlsplit(page.url).hostname
 
     # 2. Blocking challenge / WAF / CAPTCHA / 2FA / Maintenance / Geo-block checks.
     title_low = (page.title() or "").lower()
@@ -1378,7 +1383,7 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             )
 
     # Last on purpose: any real gate on the same page wins and stops hard.
-    if any(marker in title_low for marker in SITE_ERROR_TITLE_MARKERS):
+    if not gates_only and any(marker in title_low for marker in SITE_ERROR_TITLE_MARKERS):
         return _make_report(
             logged_in=False,
             status="needs_attention",
@@ -1435,25 +1440,10 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                             gate_reason=f"2fa_selector_in_frame:{sel}",
                         )
 
+    if gates_only:
+        return {}
+
     # A challenge on a login page is a gate, not evidence of an expired session.
-    redirect_urls = [final_url]
-    for hop in redirect_chain:
-        if isinstance(hop, dict) and isinstance(hop.get("location"), str) and hop["location"]:
-            redirect_urls.append(hop["location"])
-    for cand_url in redirect_urls:
-        parsed_cand = urlsplit(cand_url)
-        cand_host = (parsed_cand.hostname or "").lower()
-        cand_path = (parsed_cand.path or "").lower()
-        if cand_host in LOGIN_REDIRECT_HOST_PREFIXES or any(cand_path.startswith(m) for m in LOGIN_REDIRECT_PATH_MARKERS):
-            return _make_report(
-                logged_in=False,
-                status="logged_out",
-                reason="session_expired_or_logged_out",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="http_redirect_302_login",
-                guest_markers=["redirect:login"],
-            )
 
     # 3. Password input visibility audit (distinguishes FortunaSK dormant hidden password modal vs real visible login modal!).
     pw_loc = page.locator('input[type="password"]')
@@ -1468,6 +1458,10 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
     # 4. Bookmaker-specific verified live DOM session classification.
     guest_markers: list[str] = []
     auth_markers: list[str] = []
+    if final_login:
+        guest_markers.append("redirect:login")
+    if expired:
+        guest_markers.append("js_alert:session_expired")
 
     if visible_pw:
         guest_markers.append("visible:input[type=password]")
@@ -1489,19 +1483,6 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
                     guest_markers.append(".info-card__text:nie_ste_prihlaseny")
                     break
 
-        if guest_markers:
-            return _make_report(
-                logged_in=False,
-                status="logged_out",
-                reason="session_expired_or_logged_out",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="ok",
-                guest_markers=guest_markers,
-                has_login_input=visible_pw,
-                has_dormant_pw=dormant_pw_only,
-            )
-
         # Positive authenticated header evidence (FortunaSK R21/R21.1/R21.2).
         for sel in FORTUNA_POSITIVE_AUTH_SELECTORS:
             if _any_visible(page, sel):
@@ -1522,95 +1503,19 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             ncls = (notif_loc.first.get_attribute("class") or "").split()
             if "hidden" not in ncls and notif_loc.first.is_visible():
                 auth_markers.append("div#notification-hub-app")
-        # Authenticated /user/betslips MFE overview (rendered only when no guest toast/login button present).
-        if "/user/betslips" in final_url and (
-            _any_visible(page, '[data-test="betslip-history-overview_no-tickets"]')
-            or _any_visible(page, "div#betslip-history-detail-wrapper [data-ticket-id]")
-        ):
-            auth_markers.append("betslip-history-overview")
-
-        if auth_markers:
-            b_minor, b_eur, b_disp = _extract_balance_from_selectors(page, FORTUNA_BALANCE_SELECTORS)
-            return _make_report(
-                logged_in=True,
-                status="logged_in",
-                reason="probe_authenticated",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="ok",
-                auth_markers=auth_markers,
-                has_login_input=False,
-                has_dormant_pw=dormant_pw_only,
-                balance_minor=b_minor,
-                balance_eur=b_eur,
-                balance_display=b_disp,
-            )
-
-        return _make_report(
-            logged_in=False,
-            status="needs_attention",
-            reason="probe_inconclusive",
-            gate_blocked=False,
-            gate_kind="none",
-            gate_reason="ok",
-            has_login_input=False,
-            has_dormant_pw=dormant_pw_only,
-        )
-
-    if bookmaker == "NikeSK":
+        displays = FORTUNA_BALANCE_SELECTORS
+    elif bookmaker == "NikeSK":
         for sel in NIKE_VISIBLE_GUEST_SELECTORS:
             if _any_visible(page, sel):
                 guest_markers.append(sel)
-        if guest_markers:
-            return _make_report(
-                logged_in=False,
-                status="logged_out",
-                reason="session_expired_or_logged_out",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="ok",
-                guest_markers=guest_markers,
-                has_login_input=visible_pw,
-                has_dormant_pw=dormant_pw_only,
-            )
-
-        header_present = page.locator(NIKE_HEADER_CONTAINER).count() > 0
-        if header_present:
-            for sel in NIKE_POSITIVE_AUTH_SELECTORS:
-                if _any_visible(page, sel):
-                    auth_markers.append(sel)
-
-        if header_present and auth_markers:
-            b_minor, b_eur, b_disp = _extract_balance_from_selectors(page, NIKE_BALANCE_SELECTORS)
-            return _make_report(
-                logged_in=True,
-                status="logged_in",
-                reason="probe_authenticated",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="ok",
-                auth_markers=auth_markers,
-                has_login_input=False,
-                has_dormant_pw=dormant_pw_only,
-                balance_minor=b_minor,
-                balance_eur=b_eur,
-                balance_display=b_disp,
-            )
-
-        return _make_report(
-            logged_in=False,
-            status="needs_attention",
-            reason="probe_inconclusive",
-            gate_blocked=False,
-            gate_kind="none",
-            gate_reason="ok",
-            has_login_input=False,
-            has_dormant_pw=dormant_pw_only,
-        )
-
-    if bookmaker in BOOKMAKER_TOP_ORIGIN_HOSTS:
-        # Visible explicit login control (guest) outranks logout control; optional EUR
-        # balance is extracted strictly when authenticated (never raw text/PII).
+        headers = page.locator(NIKE_HEADER_CONTAINER)
+        if sum(headers.nth(i).is_visible() for i in range(headers.count())) != 1:
+            return _make_report(logged_in=False, status="needs_attention", reason="ambiguous_header",
+                                gate_blocked=False, gate_kind="none", gate_reason="ok")
+        auth_markers.extend(sel for sel in NIKE_POSITIVE_AUTH_SELECTORS if _any_visible(page, sel))
+        displays = NIKE_BALANCE_SELECTORS
+    else:
+        displays = BOOKMAKER_BALANCE_SELECTORS.get(bookmaker, ())
         login_hits = _matched_control_selectors(page, SESSION_GUEST_CONTROLS, _LOGIN_LABELS)
         for sel in login_hits:
             if sel not in guest_markers:
@@ -1619,18 +1524,6 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             for sel in _matched_control_selectors(page, TIPSPORT_REGISTRATION_CONTROLS, _REGISTRATION_LABELS):
                 if sel not in guest_markers:
                     guest_markers.append(sel)
-        if guest_markers:
-            return _make_report(
-                logged_in=False,
-                status="logged_out",
-                reason="session_expired_or_logged_out",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="ok",
-                guest_markers=guest_markers,
-                has_login_input=visible_pw,
-                has_dormant_pw=dormant_pw_only,
-            )
         auth_markers = _matched_control_selectors(page, SESSION_LOGOUT_CONTROLS, _LOGOUT_LABELS, logout=True)
         if bookmaker == "Tipos" and host == "tipkurz.etipos.sk" and _tipos_account_visible(page):
             auth_markers.append("tipos:account_and_session_timer")
@@ -1640,31 +1533,13 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             auth_markers.append("monacobet:account_user_icon")
         if bookmaker == "TipsportSK" and host in ("www.tipsport.sk", "tipsport.sk") and _tipsport_account_visible(page):
             auth_markers.append("tipsport:client_menu_account")
-        if auth_markers:
-            try:
-                b_minor, b_eur, b_disp = _extract_balance_from_selectors(
-                    page, BOOKMAKER_BALANCE_SELECTORS.get(bookmaker, ())
-                )
-            except Exception:
-                b_minor, b_eur, b_disp = None, None, None
-            return _make_report(
-                logged_in=True,
-                status="logged_in",
-                reason="probe_authenticated",
-                gate_blocked=False,
-                gate_kind="none",
-                gate_reason="ok",
-                auth_markers=auth_markers,
-                has_login_input=False,
-                has_dormant_pw=dormant_pw_only,
-                balance_minor=b_minor,
-                balance_eur=b_eur,
-                balance_display=b_disp,
-            )
+
+    problem = marker_problem(bool(auth_markers), bool(guest_markers))
+    if problem:
         return _make_report(
             logged_in=False,
             status="needs_attention",
-            reason="probe_inconclusive",
+            reason=problem,
             gate_blocked=False,
             gate_kind="none",
             gate_reason="ok",
@@ -1672,7 +1547,6 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             has_dormant_pw=dormant_pw_only,
         )
 
-    # Generic bookmaker fallback: fail closed on visible password input, else inconclusive.
     if guest_markers:
         return _make_report(
             logged_in=False,
@@ -1685,15 +1559,15 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             has_login_input=visible_pw,
             has_dormant_pw=dormant_pw_only,
         )
+    try:
+        b_minor, b_eur, b_disp = _extract_balance_from_selectors(page, displays)
+    except Exception:
+        b_minor, b_eur, b_disp = None, None, None
     return _make_report(
-        logged_in=False,
-        status="needs_attention",
-        reason="probe_inconclusive",
-        gate_blocked=False,
-        gate_kind="none",
-        gate_reason="ok",
-        has_login_input=False,
-        has_dormant_pw=dormant_pw_only,
+        logged_in=True, status="logged_in", reason="probe_authenticated",
+        gate_blocked=False, gate_kind="none", gate_reason="ok",
+        auth_markers=auth_markers, has_login_input=False, has_dormant_pw=dormant_pw_only,
+        balance_minor=b_minor, balance_eur=b_eur, balance_display=b_disp,
     )
 
 

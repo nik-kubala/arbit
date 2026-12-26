@@ -176,7 +176,7 @@ _LOGIN_PATH_RE = re.compile(
     re.IGNORECASE,
 )
 _CHALLENGE_PATH_RE = re.compile(
-    r"(?:^|/)(?:(?:sk|en|cs|cz)/)?(?:cdn-cgi/challenge|challenge|captcha|waf-block)(?:/|$|\?)",
+    r"(?:^|/)(?:(?:sk|en|cs|cz)/)?(?:cdn-cgi/challenge(?:-platform)?|challenge|captcha|waf-block)(?:/|$|\?)",
     re.IGNORECASE,
 )
 _MAINTENANCE_PATH_RE = re.compile(
