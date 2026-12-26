@@ -848,6 +848,13 @@ def _format_stake_prefill_notice(sp):
     return note, status
 
 
+def _unverified_stake_warning(sp):
+    """Notice for a stake that may be in the field but failed verification, else None."""
+    if not isinstance(sp, dict) or not sp.get('typing_started') or sp.get('filled') is True:
+        return None
+    return _format_stake_prefill_notice(sp)[0]
+
+
 def _apply_stake_notice(hud, sp):
     if not isinstance(hud, dict):
         return
@@ -2806,6 +2813,8 @@ def _card_worker(
                     if stake_prefill and stake_prefill.get('filled') is True:
                         msg = (f'{book}: výber pridaný na prázdny tiket a vklad '
                                f'{stake_prefill["planned_stake_eur"]} € predvyplnený. Podanie je ručné.')
+                    elif stake_warning := _unverified_stake_warning(stake_prefill):
+                        msg = f'{book}: {stake_warning}'
                     elif profile_click['clicked'] is True:
                         msg = f'{book}: výber pridaný na prázdny tiket v profile. Podanie aj vklad sú ručné.'
                     elif profile_click['skipped_reason']:
@@ -2968,7 +2977,8 @@ class Handler(BaseHTTPRequestHandler):
                     clicked_books = [r['bookmaker'] for r in launched if (r.get('profile_click') or {}).get('clicked') is True]
                     unconfirmed_books = [r['bookmaker'] for r in launched if (r.get('profile_click') or {}).get('clicked') is None]
                     filled_books = [r['bookmaker'] for r in launched if (r.get('stake_prefill') or {}).get('filled') is True]
-                    if launched and (clicked_books or unconfirmed_books or filled_books):
+                    unverified_books = [r['bookmaker'] for r in launched if _unverified_stake_warning(r.get('stake_prefill'))]
+                    if launched and (clicked_books or unconfirmed_books or filled_books or unverified_books):
                         parts = [f'Otvorené nohy: {", ".join(r["bookmaker"] for r in launched)}.']
                         if clicked_books:
                             parts.append(f'Pridané na prázdny tiket: {", ".join(clicked_books)}.')
@@ -2976,7 +2986,11 @@ class Handler(BaseHTTPRequestHandler):
                             parts.append(f'Predvyplnený vklad: {", ".join(filled_books)}.')
                         if unconfirmed_books:
                             parts.append(f'Nepotvrdený klik (skontroluj ručne, klik sa nezopakuje): {", ".join(unconfirmed_books)}.')
-                        parts.append('Podanie je ručné.' if filled_books else 'Vklad aj podanie sú ručné.')
+                        if unverified_books:
+                            parts.append(f'Neoverený vklad ({", ".join(unverified_books)}): Suma môže byť v poli — '
+                                         'skontroluj vklad ručne a tiket nepodávaj.')
+                        else:
+                            parts.append('Podanie je ručné.' if filled_books else 'Vklad aj podanie sú ručné.')
                         if notes:
                             parts.append(notes)
                         message = ' '.join(parts)
@@ -3036,6 +3050,8 @@ class Handler(BaseHTTPRequestHandler):
                         if stake_prefill and stake_prefill.get('filled') is True:
                             msg_text = (f'{book}: výber pridaný na prázdny tiket a vklad '
                                         f'{stake_prefill["planned_stake_eur"]} € predvyplnený. Podanie je ručné.')
+                        elif stake_warning := _unverified_stake_warning(stake_prefill):
+                            msg_text = f'{book}: {stake_warning}'
                         elif profile_click['clicked'] is True:
                             msg_text = f'{book}: výber pridaný na prázdny tiket v profile. Podanie aj vklad sú ručné.'
                         elif profile_click['skipped_reason']:
@@ -3076,6 +3092,8 @@ class Handler(BaseHTTPRequestHandler):
                                 prefill_stake_input=True,
                             )
                             message['stake_prefill'] = stake_prefill
+                            if stake_warning := _unverified_stake_warning(stake_prefill):
+                                message['message'] = f'{book}: {stake_warning}'
                             if card:
                                 _apply_stake_notice(card[0], stake_prefill)
                         # Losing a page context or an unsupported HUD cannot undo a slip click.

@@ -2265,6 +2265,78 @@ class PrefillTest(unittest.TestCase):
         self.assertEqual(body2['stake_prefill'], stake_ok)
         mock_fs2.assert_called_once()
 
+    def test_response_message_warns_when_typed_stake_is_unverified(self):
+        """Hlavná karta zobrazuje iba `message`: po zápise nesmie tvrdiť, že vklad je ručný."""
+        import json as _json
+        from contextlib import nullcontext
+        import prefill as P
+
+        now = time.time()
+        f_url = 'https://www.ifortuna.sk/stavkovanie/futbal/a-b?filter=all&tab=offer'
+        leg = dict(bookmaker='FortunaSK', until=now + 60, price=2.10, deep_link=dict(event_url=f_url))
+        clicked = {'attempted': True, 'clicked': True, 'skipped_reason': None}
+        base = dict(attempted=True, filled=False, planned_stake_eur=12)
+        typed = P._stake_prefill_dict(**base, typing_started=True, skipped_reason='aborted_multi_leg')
+        untyped = P._stake_prefill_dict(**base, skipped_reason='aborted_multi_leg')
+        filled = P._stake_prefill_dict(attempted=True, typing_started=True, filled=True, planned_stake_eur=12)
+
+        def single(path, stake):
+            page = Mock(url=f_url)
+            page.context.pages = []
+            handler = self._handler(path, _json.dumps(dict(key='k', until=now + 60, prefill_stake_input=True)).encode())
+            with patch('prefill.revalidate', return_value={}), \
+                 patch('prefill.checked_pick', return_value=(leg, (dict(leg), [], None))), \
+                 patch('prefill.sync_playwright', return_value=nullcontext()), \
+                 patch('prefill.guest_page', return_value=nullcontext(page)), \
+                 patch('prefill.private_page', return_value=nullcontext(page)), \
+                 patch('prefill.watch_access', return_value=[]), \
+                 patch('prefill.open_pick', return_value=dict(added=True, message='Tiket: A')), \
+                 patch('prefill.attempt_profile_click', return_value=clicked), \
+                 patch('prefill.fill_stake_once', return_value=stake), \
+                 patch('prefill.install_card', return_value=lambda: False):
+                handler.do_POST()
+            code, body = handler.reply.call_args.args
+            self.assertEqual(code, 200)
+            return body['message']
+
+        def pair(*stakes):
+            legs = [dict(bookmaker=book, status='launched', message=book, profile_click=clicked, stake_prefill=stake)
+                    for book, stake in zip(('FortunaSK', 'NikeSK'), stakes)]
+            handler = self._handler('/hud-pair', _json.dumps(dict(key='k', until=now + 60)).encode())
+            with patch('prefill.inspector_get', return_value={}), \
+                 patch('prefill.checked_pair', return_value={'legs': []}), \
+                 patch('prefill.open_cards', return_value=(legs, [])):
+                handler.do_POST()
+            return handler.reply.call_args.args[1]['message']
+
+        def own_window(stake):
+            page = Mock(url=f_url)
+            with patch('prefill.sync_playwright', return_value=nullcontext()), \
+                 patch('prefill.private_page', return_value=nullcontext(page)), \
+                 patch('prefill.watch_access', return_value=[]), \
+                 patch('prefill.attempt_profile_click', return_value=clicked), \
+                 patch('prefill.fill_stake_once', return_value=stake), \
+                 patch('prefill.install_card', return_value=lambda: False), \
+                 patch('prefill._watch'):
+                results, threads = P.open_cards([dict(leg=leg, card=(dict(leg), [], None), prefill_stake_input=True)])
+                for thread in threads:
+                    thread.join(5)
+            return results[0]['message']
+
+        routes = {'/prefill': lambda st: single('/prefill', st), '/hud': lambda st: single('/hud', st),
+                  'window': own_window, 'pair': lambda st: pair(st, untyped), 'pair+filled': lambda st: pair(filled, st)}
+        for name, run in routes.items():
+            with self.subTest(route=name):
+                message = run(typed)
+                for text in ('Suma môže byť v poli', 'skontroluj vklad ručne', 'nepodávaj'):
+                    self.assertIn(text, message)
+                self.assertNotIn('sú ručné', message)
+                self.assertNotIn('Podanie je ručné', message)
+                for stake in (untyped, filled):
+                    self.assertNotIn('Suma môže byť v poli', run(stake))
+        self.assertIn('Neoverený vklad (NikeSK)', pair(filled, typed))
+        self.assertIn('Podanie aj vklad sú ručné', single('/hud', untyped))
+
     def test_guest_prefill_never_types_stake_after_late_access_denial(self):
         """Odmietnutie prístupu, ktoré príde až počas kontroly tiketu, musí zastaviť zápis vkladu (S5A C084)."""
         import json as _json
