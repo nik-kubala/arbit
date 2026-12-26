@@ -159,6 +159,7 @@ class Worker:
         self.instance = secrets.token_hex(16)
         self.catalogue = Catalogue()
         self.lease = {}
+        self._admitted = (None, None)
         self._stop = threading.Event()
         self._pause_file = state / f"{book}.backoff" if state else None
         self._backoff = bool(self._pause_file and self._pause_file.exists())
@@ -200,8 +201,12 @@ class Worker:
                 or self.clock() + SEND_WINDOW >= lease["until"]):
             return False
         ok = self.call("permit", {"book": self.book, "fence": lease["fence"]})["ok"]
-        return bool(ok is True and self._allowed() and self.lease.get("fence") == lease["fence"]
-                    and self.clock() < lease["until"])
+        if (ok is not True or not self._allowed() or self.lease.get("fence") != lease["fence"]
+                or self.clock() >= lease["until"]):
+            return False
+        if self._admitted[0] != lease["fence"]:
+            self._admitted = lease["fence"], self.clock()
+        return True
 
     def valid(self, fence):
         return (fence == self.lease.get("fence") and self._allowed()
@@ -285,6 +290,9 @@ class Worker:
             if not self._withdraw():
                 return 0
         count, rows = 0, []
+        fence, admitted = self._admitted
+        if not fence or fence != self._epoch:
+            return 0
         for fx in batch.fixtures:
             if not self._epoch or not fx.start or fx.start <= now:
                 continue
@@ -295,7 +303,7 @@ class Worker:
                     continue
                 times = [row["at"], *(c["at"] for c in row["cells"])]
                 key = row["fixture"], row["market"]
-                if (min(times) < lease["since"] or max(times) > now
+                if (min(times) < max(lease["since"], admitted) or max(times) > now
                         or now - min(times) >= min(MAX_AGE, row["ttl"])
                         or min(times) <= self._sent.get(key, 0)):
                     continue

@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .markets import MAX_AGE, Catalogue, bounds, conflicts
+from .markets import MAX_AGE, Catalogue, bounds, conflicts, translate
 from .schema import number, registered, require, validate
 from .view import Check, LocalView
 
@@ -31,6 +31,7 @@ class Lane:
     until: float = 0.
     next_send: float = 0.
     first_send: float = math.inf
+    peer_anchor: float | None = None
     paid: int = 0
     grants: deque = field(default_factory=deque)
     health: dict = field(default_factory=dict)
@@ -57,7 +58,8 @@ class Lane:
     def pull(self, body):
         after = body["after"] if body["fence"] == self.fence else 0
         require(after <= self.seq)
-        return {"fence": self.fence, "since": self.first_send, "until": self.data_until,
+        return {"fence": self.fence, "since": self.peer_anchor or self.first_send, "until": self.data_until,
+                "owner": self.node,
                 "seq": self.seq, "changes": [json.loads(raw) for seq, raw in self.history if seq > after]}
 
     def discover(self, rows, catalogue, now):
@@ -192,6 +194,7 @@ class Authority(LocalView):
             self.feed.clear(book)
             lane.node, lane.instance, lane.fence = node, instance, secrets.token_hex(16)
             lane.first_send, lane.since, lane.seq = math.inf, now, 0
+            lane.peer_anchor = None
             lane.history.clear()
             lane.history_size = lane.data_until = 0
         if node == preferred:
@@ -205,7 +208,7 @@ class Authority(LocalView):
                     break
         return result
 
-    def call(self, node: str, op: str, body: dict) -> dict:
+    def call(self, node: str, op: str, body: dict, *, peer_anchor=None) -> dict:
         require(node in (PRIMARY, BACKSTOP))
         validate(op, body)
         book = body["book"]
@@ -251,6 +254,13 @@ class Authority(LocalView):
                 lane.record(body)
                 return {"ok": True}
             ticket_id, rows = body["ticket"], body["rows"]
+            if peer_anchor is not None:
+                # The first paid reply can only arrive AFTER the grant. Anchoring
+                # its local receipt to that grant rounds down by the return delay.
+                require(node == PRIMARY and number(peer_anchor) and abs(peer_anchor - lane.first_send) <= .5)
+                require(lane.peer_anchor in (None, peer_anchor))
+                require(all(bounds(r)[0] >= peer_anchor for r in rows))
+                rows = [translate(r, peer_anchor, lane.first_send) for r in rows]
             if ticket_id:
                 job = self._tickets.get(ticket_id)
                 if not job or job.fence != lane.fence or len(rows) != 1 or not self.can_refresh(book):
@@ -264,7 +274,9 @@ class Authority(LocalView):
                     return {"ok": False}
             ok = self.feed.ingest(book, lane, rows, now)
             if ok:
+                lane.peer_anchor = peer_anchor
                 lane.seq += 1
+                # Journal the producer's exact stamps for its own local mirror.
                 lane.record(body)
             if ok and node == PRIMARY:
                 lane.discover(rows, self.feed.templates[book], now)

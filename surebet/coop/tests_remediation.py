@@ -11,9 +11,113 @@ from ..ingestion.refresh import RefreshRequest
 from ..ingestion.store import OddsStore
 from .authority import Authority, BACKSTOP, Mirror
 from .markets import project
+from .protocol import Channel
 from .tests import BOOK, MAC, Harness, fixture
 from .tests_pair import Loopback
 from .worker import Gate, Worker
+
+
+class ClockBoundary(Harness):
+    def setUp(self):
+        super().setUp()
+        self.skew, self.delay = .2, .007
+        self.client_time = lambda: self.t + self.skew
+        self.sender = Channel(bytes(32), self.client_time)
+        self.receiver = Channel(bytes(32), lambda: self.t)
+        self.mirror = Mirror(self.cap.get, self.link, clock=self.client_time)
+
+    def link(self, op, body):
+        raw = self.sender.request(op, body)
+        self.t += self.delay
+        reply = self.receiver.receive(raw, self.auth)
+        self.t += self.delay
+        return self.sender.reply(raw, reply)
+
+    def roundtrip(self):
+        def changes():
+            return Batch("TipsportSK", "prematch-cdp", "initial", 1, "snapshot", self.client_time(),
+                         Health(True, "connected"), fixtures=(fx,))
+        self.auth.catalogue(BOOK, fixture(self.t - 1))
+        worker = Worker(BOOK, self.cap.get, self.link, SimpleNamespace(changes=changes),
+                        authority=self.mirror, clock=self.client_time)
+        worker.heartbeat()
+        self.assertLessEqual(worker.lease["until"], self.auth._lanes[BOOK].until + self.skew)
+        self.assertTrue(worker.permit())
+        fx = fixture(self.client_time())
+        self.assertEqual(worker.pump(), 1)
+        received = self.auth.store.find_fixture("TipsportSK", "1")
+        self.assertLessEqual(received.confirmed_at, fx.confirmed_at - self.skew + 1e-10)
+        self.assertAlmostEqual(received.confirmed_at, self.auth._lanes[BOOK].first_send)
+        self.mirror.sync(BOOK)
+        local = self.mirror.store.find_fixture("TipsportSK", "1")
+        self.assertEqual(selection_stamp(local.markets[0].selections[0]), fx.confirmed_at)
+        self.assertLessEqual(self.mirror._lanes[BOOK].until, self.auth._lanes[BOOK].data_until + self.skew)
+        self.t += 3.
+        self.assertFalse(worker.permit())
+        self.assertIsNone(self.mirror.store.find_fixture("TipsportSK", "1"))
+
+    def test_primary_ahead(self):
+        self.roundtrip()
+
+    def test_primary_behind(self):
+        self.skew = -.2
+        self.roundtrip()
+
+    def test_pre_admission_row_does_not_discard_valid_neighbour(self):
+        def changes():
+            return Batch("TipsportSK", "prematch-cdp", "initial", 1, "snapshot", self.client_time(),
+                         Health(True, "connected"), fixtures=(old, fresh))
+        worker = Worker(BOOK, self.cap.get, self.link, SimpleNamespace(changes=changes),
+                        clock=self.client_time)
+        worker.heartbeat()
+        old = fixture(self.client_time())
+        self.t += .2
+        self.assertTrue(worker.permit())
+        fresh = replace(fixture(self.client_time()), id="2")
+        self.auth.catalogue(BOOK, replace(fixture(self.t - 1), id="2"))
+        self.assertEqual(worker.pump(), 1)
+        self.assertIsNotNone(self.auth.store.find_fixture("TipsportSK", "2"))
+
+    def test_reverse_backstop_skew_never_extends_data_or_cell_life(self):
+        from ..ingestion.store import _confirmation_current
+        self.skew = -.2
+        lease = self.lease(BACKSTOP)
+        self.assertTrue(self.permit(lease, BACKSTOP))
+        fx = fixture(self.t)
+        self.mirror.catalogue(BOOK, fixture(self.client_time() - 1))
+        row = dict(project(fx, fx.markets[0]), ttl=.1)
+        self.assertTrue(self.auth.call(BACKSTOP, "ingest", dict(book=BOOK, fence=lease["fence"],
+                            seq=1, ticket=None, rows=[row]))["ok"])
+        self.mirror.sync(BOOK)
+        stored = self.mirror.store.find_fixture("TipsportSK", "1")
+        self.assertLessEqual(stored.confirmed_at, fx.confirmed_at + self.skew)
+        self.assertLessEqual(self.mirror._lanes[BOOK].until, lease["until"] + self.skew)
+        self.assertTrue(_confirmation_current(stored, self.client_time()))
+        self.t += .1
+        self.assertFalse(_confirmation_current(stored, self.client_time()))
+        self.mirror = Mirror(self.cap.get, self.link, clock=self.client_time)
+        self.mirror.catalogue(BOOK, fixture(self.client_time() - 1))
+        self.mirror.sync(BOOK)
+        self.assertIsNone(self.mirror.store.find_fixture("TipsportSK", "1"))
+
+    def test_invalid_clock_or_missing_permit_must_fail(self):
+        self.skew = .7
+        with self.assertRaises(ValueError):
+            self.mirror.sync(BOOK)
+        self.skew = .1
+        self.delay = .27
+        with self.assertRaises(ValueError):
+            self.mirror.sync(BOOK)
+        self.delay = .005
+        lease = self.link("lease", dict(book=BOOK, instance="a"*32, status="ready", lag_ms=0, ceiling=10))
+        fx = fixture(self.client_time())
+        body = dict(book=BOOK, fence=lease["fence"], seq=1, ticket=None, rows=[project(fx, fx.markets[0])])
+        with self.assertRaises(ValueError):
+            self.link("ingest", body)
+        self.assertTrue(self.link("permit", dict(book=BOOK, fence=lease["fence"]))["ok"])
+        with self.assertRaises(ValueError):
+            self.link("ingest", body)
+        self.assertEqual(self.auth._lanes[BOOK].seq, 0)
 
 
 class GateBoundary(Harness):

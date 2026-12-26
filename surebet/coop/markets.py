@@ -44,6 +44,16 @@ def bounds(row):
     return min(times), max(times)
 
 
+def translate(row, origin, target):
+    """Translate evidence clocks only. Kickoff is an absolute event identity."""
+    def at(item):
+        return target + (item["at"] - origin)
+
+    translated = dict(row, at=at(row), cells=[dict(c, at=at(c)) for c in row["cells"]])
+    check_row(translated)
+    return translated
+
+
 def conflicts(local, row):
     if local is None:
         return False
