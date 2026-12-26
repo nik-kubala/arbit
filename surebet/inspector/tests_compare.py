@@ -354,6 +354,75 @@ def test_history_switching_and_clearing() -> None:
             reopened.close()
 
 
+def _assert_profile_race(lane: str, moment: str) -> None:
+    """`set_profile` v okne výpočtu alebo zápisu: nový beh bez vstupov nesmie dostať cudzí riadok."""
+    clock = _Clock()
+    hub, ep, dev, left, right = _diag_hub(clock)
+    with tempfile.TemporaryDirectory() as d:
+        registry = str(Path(d) / "registry.sqlite3")
+        MatchStore(registry).close()
+        with patch.object(config, "MATCH_STORE_FILE", registry):
+            history = ArbHistory(str(Path(d) / "arb_history.sqlite3"), clock=clock)
+            arb = ArbSearch(hub, clock, history=history, guard=_guard(clock))
+            arb.set_compare(enabled=True)
+            arb._begin_run(arb.profiles.snapshot(), clock())
+            old_run, old_lane = dict(arb.compare.run), arb.lanes[lane]
+            old_profile = dict(old_lane.profile)
+            switched = []
+
+            def switch():
+                if not switched:
+                    switched.append(True)
+                    arb.set_profile(lane, "Prísny", {"min_confidence": 90})
+
+            finish, compute = arb._finish, old_lane.compute
+
+            def finish_after_switch(changes, *args):
+                if changes and changes[0][0] == lane:
+                    switch()
+                return finish(changes, *args)
+
+            def compute_then_switch(inp):
+                comp = compute(inp)
+                switch()
+                return comp
+
+            if moment == "finish":
+                with patch.object(arb, "_finish", finish_after_switch):
+                    arb.run_once()
+            else:
+                old_lane.compute = compute_then_switch
+                arb.run_once()
+            new_run = arb.compare.run
+            assert switched and new_run["id"] != old_run["id"] and arb.lanes[lane] is not old_lane
+            assert arb.compare.lanes[lane].inputs == 0
+            assert history.page(lane, run=new_run["id"]) == [], (lane, moment, history.page(lane))
+            assert history.page(lane, run="-") == []
+            assert arb.compare.lanes[lane].censored == 0 and arb.compare.lanes[lane].closed == 0
+            assert not any(o["state"] == "active" for o in old_lane.opps.values()), "osirelá dráha ostala aktívna"
+            old_rows = history.page(lane, run=old_run["id"])
+            assert len(old_rows) == (1 if moment == "finish" else 0), old_rows
+            for row in old_rows:
+                assert row["state"] == "invalid" and row["censored"] is True
+                assert row["meta"]["profile"]["digest"] == old_profile["digest"]
+                assert row["meta"]["config_revision"] == old_run["config_revision"]
+            # Ďalší vstup už celý patrí novému profilu aj behu.
+            clock.t += 1
+            _tick(clock, hub, ep, dev, 1)
+            arb.run_once()
+            assert arb.compare.lanes[lane].inputs == 1
+            for row in history.page(lane, run=new_run["id"]):
+                assert row["meta"]["profile"]["digest"] == arb.lanes[lane].profile["digest"]
+                assert row["meta"]["config_revision"] == new_run["config_revision"]
+            history.close()
+
+
+def test_profile_change_never_reattributes_inflight_rows() -> None:
+    for lane in ("A", "B"):
+        for moment in ("finish", "compute"):
+            _assert_profile_race(lane, moment)
+
+
 def test_shadow_guard_throttle_and_recovery() -> None:
     clock = _Clock()
     hub, ep, dev, left, right = _diag_hub(clock)
@@ -499,6 +568,7 @@ def run() -> None:
     test_identical_profiles_equivalent_and_isolated()
     test_different_profiles_explained()
     test_history_switching_and_clearing()
+    test_profile_change_never_reattributes_inflight_rows()
     test_shadow_guard_throttle_and_recovery()
     test_promotion_and_rollback()
     test_compare_api()

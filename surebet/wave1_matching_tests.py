@@ -273,6 +273,20 @@ def test_p2_sportradar_anchor_bridge_and_three_state_dt() -> None:
     res_late = matcher.resolve_verified([[e_f_late], [e_n_late]], evidence=ev_snap, anchor_bridge=True)
     assert len(_verified(res_late)) == 0
     assert any("identity_anchor_rescheduled" in (d.get("reasons") or ()) for d in res_late.decisions)
+
+
+def test_p2_anchor_bridge_rejects_differing_sports() -> None:
+    """Rovnaká externá kotva pri rôznych športoch: odmietnuť, nie spadnúť (S5A C076)."""
+    ev_snap = match_store.EvidenceSnapshot(0.0, True, {}, frozenset())
+    soccer = _ev("FortunaSK", "soccer", "Premier League", "Arsenal FC", "Chelsea FC",
+                 ext_refs={"sportradar": "74000009"})
+    basketball = _ev("NikeSK", "basketball", "Liga", "Arsenal", "Chelsea",
+                     ext_refs={"nike-betradar": "74000009"})
+    res = matcher.resolve_verified([[soccer], [basketball]], evidence=ev_snap, anchor_bridge=True)
+    assert all(len(g.members) == 1 for g in res.confirmed), res.confirmed
+    assert not any(g.identity_proof is not None and len(g.members) > 1 for g in res.confirmed)
+
+
 # ---------------------------------------------------------------------------
 # 3. P4 + P7: Persistent SQLite register v29, automatické učenie, karanténa, bootstrap
 # ---------------------------------------------------------------------------
@@ -885,6 +899,7 @@ def test_c10_review_queue_xlsx_security_and_inspector_http() -> None:
 def run() -> None:
     test_p1_p5_p6_normalization_and_fp_protections()
     test_p2_sportradar_anchor_bridge_and_three_state_dt()
+    test_p2_anchor_bridge_rejects_differing_sports()
     test_p4_p7_registry_learning_quarantine_and_bootstrap()
     test_p3_c9_price_anomalies_and_sister_feeds()
     test_c2_c4_revalidation_orchestration()

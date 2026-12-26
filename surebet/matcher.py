@@ -20,6 +20,7 @@ nezahodí. Potvrdené skupiny nesú members a canonical_id.
 from __future__ import annotations
 
 import copy
+import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
