@@ -1075,23 +1075,30 @@ def test_native_http_date_kickoff():
 def test_remote_adapter_roundtrip_via_wire():
     """Dávky prejdú `wire.respond` a /odds/v1 ich vráti tak, ako ich prečíta RemoteAdapter. Identita
     (natívne id zápasu, scoped id súťaže, prázdne participant_ids) prežije serializáciu."""
+    from unittest.mock import patch
+    from ... import config
+    from ...ingestion import registry
+    from ...ingestion.tests import Loopback
+
     src = CaptureSource(clock=lambda: DETAIL_AT)
     _feed(src, *items())
-    batches = src.collect()
-    req, resp = wire.roundtrip(batches[0]) if hasattr(wire, "roundtrip") else (None, None)
-    if req is None:
-        # fallback: serializácia tam a späť cez to_json/from_json
-        from ...ingestion.contract import from_json, to_json
-        blob = to_json(batches[0])
-        back = from_json(blob)
-        assert [f.id for f in back.fixtures] == [f.id for f in batches[0].fixtures]
+    batch, = src.collect()
+    store = OddsStore(clock=lambda: DETAIL_AT)
+    assert store.apply(batch).status == "applied"
+    with patch.object(config, "INGEST_REMOTE", {INFO.key: "https://stake-export.invalid"}):
+        gateway = registry.build(INFO.key)
+    remote = registry.build_remote(INFO.key, "https://export.invalid", "")
+    assert (gateway.url, remote.url) == ("https://stake-export.invalid", "https://export.invalid")
+    for reader in (gateway, remote):
+        assert isinstance(reader, wire.BaseChromeAdapter)
+        reader._http, reader._clock = Loopback(store), lambda: DETAIL_AT
+        back, = reader.collect()
+        assert back.health.usable and [f.id for f in back.fixtures] == [f.id for f in batch.fixtures]
         # Opaque identita (číslo v zázname, UUID naživo): prežije serializáciu bajtovo presne,
         # žiadny tvar sa nepredpokladá.
         assert {f.id: f.competition_id for f in back.fixtures} == \
-            {f.id: f.competition_id for f in batches[0].fixtures}
+            {f.id: f.competition_id for f in batch.fixtures}
         assert all(f.participant_ids is None for f in back.fixtures)
-    else:
-        assert resp
 
 
 def test_fuzz_mapping_and_cdp_regressions():

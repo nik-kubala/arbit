@@ -1,6 +1,6 @@
 # Stake – správa o overení integrácie
 
-26. 12. 2026 · [`stake`](../../../surebet/bookmakers/stake/) · `surebet-odds/1` · `906539cd`
+26. 12. 2026 · [`stake`](../../../surebet/bookmakers/stake/) · `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -17,8 +17,11 @@ hodinami. Skutočná stránka ani jej odpovede sa neoverovali.
 Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára.
 
 - `python -m surebet.ingestion evidence stake`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
-- Východiskový beh `check_integration.py stake --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
-- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre Stake.
+- `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre Stake.
+- `python -m surebet.bookmakers.stake.tests`: 62 testov, kód 0 na Pythone 3.11, 3.13 a 3.15.
+- Parita s `df07ced7`: pri pevných hodinách a zjednotení náhodných epoch sa zhodovali všetky polia
+  7 syntetických zápasov, 28 trhov a 64 výberov. Obe cesty cez register zachovali aj identitu súťaží
+  a poradie výberov. Zhodovali sa všetky tri dávky (snímka, delta, vynútená snímka).
 
 ## Pokrytie
 
