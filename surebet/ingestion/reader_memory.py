@@ -36,6 +36,35 @@ import time
 VERSION = 1
 WRITE_INTERVAL_SEC = 60.0
 DEFAULT_PATH = "reader-memory.json"
+CANONICAL_STATE_ROOT = "/var/lib/surebet-server"
+
+
+def default_output_path(role: str, state_root: str = CANONICAL_STATE_ROOT) -> str:
+    """Kanonická cesta pre reader-memory.json: <state_root>/<role>/reader-memory.json.
+
+    Role je 'scanner' alebo 'inspector'. V produkcii je state_root
+    /var/lib/surebet-server (zdieľaný s monitorom cez --disk-path).
+    V dev/test režime možno state_root prepísať env SUREBET_STATE_ROOT.
+    Nikdy nevracia cestu v source checkout – ak canonical root neexistuje
+    a nie je zapísateľný, vráti cestu v dočasnom adresári."""
+    import tempfile
+    root = os.environ.get("SUREBET_STATE_ROOT", state_root)
+    path = os.path.join(root, role, "reader-memory.json")
+    parent = os.path.dirname(path)
+    try:
+        os.makedirs(parent, exist_ok=True)
+        if os.access(parent, os.W_OK):
+            return path
+    except OSError:
+        pass
+    # Fallback: dočasný adresár (nie source checkout!)
+    fallback = os.path.join(tempfile.gettempdir(), "surebet-reader-memory",
+                            role, "reader-memory.json")
+    try:
+        os.makedirs(os.path.dirname(fallback), exist_ok=True)
+    except OSError:
+        pass
+    return fallback
 
 
 def count_store(store) -> dict:

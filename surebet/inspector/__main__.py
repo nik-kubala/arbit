@@ -662,7 +662,8 @@ def main(argv: list[str] | None = None) -> int:
                 return [ln.store for ln in hub.lanes()]
 
             _rm_reporter = _rm.Reporter(
-                _rm_stores, vector_caches_fn=lambda: _rm.inspector_vector_caches(hub))
+                _rm_stores, vector_caches_fn=lambda: _rm.inspector_vector_caches(hub),
+                path=_rm.default_output_path("inspector"))
             _rm_reporter.start()
         except Exception:
             log.exception("reader-memory telemetria sa nespustila")

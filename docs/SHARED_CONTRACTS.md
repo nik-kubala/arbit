@@ -1174,84 +1174,58 @@ class DeepLinkTarget:
 
 ---
 
-## C13. Trvalá ohraničená 14-dňová história RAM (`memory.durable` v `surebet-host-status/1`)
+## C14. Trvalá ohraničená 14-dňová história RAM (`memory.durable` v `surebet-host-status/1`)
 
 ### 1. Účel
-Nízko-latenčná `history.json` monitora sa prepisuje celá pri každom polle a rotovala po ~32 min
-(200 vzoriek / 256 KiB). C13 pridáva **append-only** trvalú históriu per-service RAM s retention
-14 dní pre trendové analýzy, reserve warning a detekciu udržaného rastu – bez zmeny nízko-latenčnej
-cesty.
+Nízko-latenčná `history.json` monitora sa prepisuje celá pri každom polle a rotovala po ~50 min
+(200 vzoriek × 15 s / 256 KiB). C14 pridáva **append-only** trvalú históriu per-service RAM
+s retention 14 dní pre trendové analýzy, reserve warning a detekciu udržaného rastu.
 
 ### 2. Producent a konzument
-- **Producent:** `surebet/server/monitor.py` (`--ram-history-dir`, predvolene `<history parent>/ram-history/`)
-  zapisuje do oddelených streamov podľa cadencie (details v §3).
-- **Konzument UI:** Inspector `admin.js`/`admin_model.js` číta `memory.durable` zo status.json
-  (ohraničené preagregované rozsahy 1h/6h/24h, reserve headroom, growth warningy).
-- **Konzument telemetry:** `ram_history.read_reader_history()` pre backend spracovanie reader counters.
+- **Producent:** `surebet/server/monitor.py` (`--ram-history-dir`, predvolene `<history parent>/ram-history/`).
+- **Konzument UI:** Inspector `admin.js`/`admin_model.js` číta `memory.durable` zo status.json.
+- **Konzument telemetry:** `ram_history.read_reader_history()` pre backend reader counters.
 
-### 3. Úložisko: streamy, cadencie a stropy
-| Stream | Cadencia | Obsah | Súbor |
-|---|---|---|---|
-| host | 5 s | `{at, av, cp, mp}` – MemAvailable MB, CPU/mem PSI some avg10 | `host-YYYY-MM-DD.ndjson` |
-| svc | 15 s | `{at, u: {unit: [mem_mb, anon_mb, main_pid]}}` – MemoryCurrent + cgroup memory.stat anon + MainPID | `svc-YYYY-MM-DD.ndjson` |
-| rss | 60 s | `{at, u: {unit: [rss_mb, pss_mb]}}` – **SUMA** cez PIDy z fresh scanu | `rss-YYYY-MM-DD.ndjson` |
-| readers | pri zmene | `{at, role, pid, ...counts}` – dedup na zápise podľa (role, at, pid) | `readers-YYYY-MM-DD.ndjson` |
+### 3. Úložisko: streamy a stropy
+| Stream | Cadencia | Obsah |
+|---|---|---|
+| host | 5 s | MemAvailable MB, CPU/mem PSI some avg10 |
+| svc | 15 s | MemoryCurrent + cgroup memory.stat anon + MainPID per služba |
+| rss | 60 s | RSS/PSS **suma** cez PIDy z fresh scanu |
+| readers | pri zmene | reader counters, dedup na zápise podľa (role, at, pid) |
 
 | Parameter | Hodnota |
 |---|---|
 | Retention | 14 dní |
-| Max veľkosť denného súboru | 16 MiB (kontrola PRED appendom) |
-| Max celková veľkosť adresára | 256 MiB (14 dní projekcia ~112 MB + rezerva) |
-| Rollup/prune interval | ~5 min (`ROLLUP_SEC = 300`) |
-| Cache preagregácií pre status | 240 s |
-| Súborový režim | 0600, `O_NOFOLLOW` (žiadny symlink) |
-| Formát | Append-only NDJSON; preagregácia streamuje riadok po riadku (nikdy celý raw do RAM) |
-| Zlyhanie disku/korupcia | Tiché preskočenie, nikdy pád monitora; durable blok v `collect_once` je v try/except |
+| Max denný súbor | 16 MiB (kontrola PRED appendom) |
+| Max adresár | 256 MiB (izolovaný 32-service workload: 15.14 MiB/deň → ~212 MiB/14 dní; závisí od dĺžky mien) |
+| Súbory | 0600, `O_NOFOLLOW`, `lstat` kontrola (žiadny symlink) |
+| Preagregácia | stream riadok po riadku, nikdy celý raw do RAM |
+| Zlyhanie | tiché preskočenie + `incomplete` flag per stream v statuse |
 
-**Sampling cadencie:** `--interval` (predvolene 15 s) riadi full collect (systemctl, status.json);
-`--host-interval` (predvolene 5 s) riadi lacné host vzorky medzi full collectmi. Na full ticku sa
-`collect_host_only` preskočí (žiadny duplicitný host zápis). `--interval 0` = one-shot.
+**Cadencie:** `--interval` (15 s) = full collect; `--host-interval` (5 s) = lacné host vzorky
+medzi full collectmi (na full ticku sa preskočí – žiadny duplicit). `--interval 0` = one-shot.
 
 ### 4. `memory.durable` v status.json
-```json
-{
-  "available": true,
-  "ranges": {
-    "1h":  [{"at": 1798311600, "available_mb": 8000.0, "units_mb": {"surebet-server-inspector.service": 200.0}}, ...],  // max 12 bodov, 5-min buckety
-    "6h":  [...],  // max 24 bodov, 15-min buckety
-    "24h": [...]   // max 24 bodov, 1-h buckety
-  },
-  "reserve": {"level": "ok|warn|critical|unknown", "headroom_mb": 1808.0, "available_mb": 10000.0,
-              "baseline_mb": 8192.0, "trend": "stable|falling|rising", "at": 1798311600, "stale": false},
-  "growth": [{"unit": "surebet-server-scanner.service", "pid": 4242, "from_mb": 100.0, "to_mb": 500.0, "since": 1798311000}],
-  "oldest_at": 1798311000,
-  "newest_at": 1798311600
-}
-```
-- **Reserve = headroom nad `collection_guard.MIN_AVAILABLE_GIB * 1024` MB** (8 GiB = 8192 MB):
-  `headroom_mb = available_mb - baseline_mb`. `critical` = headroom < 0 (pod guard prahom),
-  `warn` = headroom < 1024 MB, `ok` = inak. `falling` = pokles headroom > 512 MB za hodinu.
-  `stale: true` + `level: "unknown"` ak najnovšia vzorka > 5 min. Guard sa nemodifikuje.
-- **Growth detekcia:** per (služba, MainPID) – zmena MainPID je hranica trendu (reštart),
-  medzera > 15 min preruší rad; aspoň 1 h dát, delta ≥ 100 MB, ≥ 60 % krokov nahor;
-  posledný bod musí byť čerstvý (< 15 min).
-- **RSS/PSS:** SUMA cez všetky PIDy služby (nie priemer) – len z fresh 60 s scanu.
-- **UI:** žiadne raw machine fields ani process mená – len agregované MB série, slovenské popisy
-  („Rezerva do zastavenia zberu"), existujúce Obsidian styly. Prioritné služby: Inspector, Scanner.
+- `ranges`: preagregované 1h (max 12 bodov/5-min), 6h (max 24/15-min), 24h (max 24/1-h)
+- `reserve`: `level` (ok/warn/critical/unknown), `headroom_mb`, `available_mb`, `baseline_mb`,
+  `trend` (stable/falling/rising), `stale`. **Reserve = headroom nad `MIN_AVAILABLE_GIB × 1024` MB**
+  (8 GiB = 8192 MB). `critical` = pod prahom, `warn` = headroom < 1 GiB. Čerstvý pri každom
+  full statuse (nie 240 s cache). Guard sa nemodifikuje.
+- `growth`: udržaný rast per (služba, MainPID) – online akumulátor O(1) pamäť, reset pri
+  PID zmene/medzere/chýbajúcom PID, filter voči live MainPID. Missing data ≠ growth.
+- `incomplete`: bounded telemetry – ktorý stream má zlyhaný zápis (host/svc/rss/readers/rss_partial)
+- `oldest_at`/`newest_at`: z filtrovaného streamu
 
-### 5. reader-memory.json kontrakt (C13a)
-Monitor číta `<state_dir>/<role>/reader-memory.json` pre `role` ∈ {`inspector`, `scanner`}:
-```json
-{"version": 1, "pid": 123, "at": 1798311600,
- "fixtures": 100, "markets": 500, "selections": 2000,
- "vector_pairs": 50, "vector_fixtures": 30, "allocated_blocks": 42,
- "arena_count": 4, "arena_used_bytes": 1024000, "arena_bytes": 2048000, "arena_at": 1798311600}
-```
-- Count polia môžu byť `null` (neznáme) – **nikdy sa nekoerčujú na nulu**; záporné/bool/NaN/inf = `null`.
-- Platnosť: `at` ≤ 150 s staré, nie v budúcnosti (> 30 s tolerancia), `pid` sa musí zhodovať s `MainPID`
-  bežiacej `surebet-server-<role>.service`. **Bez platného aktívneho MainPID sa vzorka zamietne.**
-- Arena polia sa akceptujú len z čerstvej vzorky (`arena_at` ≤ 600 s); inak sa ignorujú.
-- **Deduplikácia na zápise** podľa `(role, at, pid)` – duplicitná vzorka sa nezapíše.
-  `record_reader` NEinvalidate rollup cache (reader dáta neovplyvňujú RAM preagregáciu).
-- **Žiadne raw reader metriky v UI** – len backend telemetry cez `read_reader_history()`.
-- Implementácia reader strany (zápis súboru) je separátna úloha mimo tohto PR.
+### 5. reader-memory.json (C14a)
+Monitor číta `<state_dir>/<role>/reader-memory.json` pre `role` ∈ {`inspector`, `scanner`}.
+Kanonická cesta: `/var/lib/surebet-server/<role>/reader-memory.json` (zdieľaný state root
+s monitorom). Reader strana zapisuje cez `reader_memory.default_output_path(role)`
+– nikdy do source checkout.
+
+- Count polia (`fixtures`, `markets`, `selections`, `vector_pairs`, `vector_fixtures`,
+  `allocated_blocks`) môžu byť `null` – nikdy sa nekoerčujú na nulu; bool/NaN/inf/huge int = `null`.
+- `arena_*` polia sú vždy `null` (žiadne bezpečné verejné CPython API pre arena štatistiky).
+- Platnosť: `at` ≤ 150 s, nie v budúcnosti, `pid` = `MainPID` bežiacej jednotky.
+  Bez platného aktívneho MainPID sa vzorka zamietne. Bool `version` sa zamietne.
+- Dedup na zápise podľa (role, at, pid). Žiadne raw reader metriky v UI.

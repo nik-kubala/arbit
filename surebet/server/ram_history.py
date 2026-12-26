@@ -24,6 +24,7 @@ import json
 import math
 import os
 import re
+import stat
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -100,33 +101,71 @@ def _safe_num(v: Any, ndigits: int = 1) -> float | None:
     return round(f, ndigits)
 
 
+_MAX_SAFE_INT = 2**53 - 1   # JSON-bezpečný rozsah (double precision)
+
+
 def _safe_int(v: Any) -> int | None:
+    """Nezáporný int v JSON-bezpečnom rozsahu; huge ints/bool/float = None."""
     if isinstance(v, bool) or not isinstance(v, int) or v < 0:
         return None
+    if v > _MAX_SAFE_INT:
+        return None     # huge int – mimo JSON-bezpečný rozsah
     return v
+
+
+_MAX_JSON_DEPTH = 8       # strop vnorenia JSON – zabráni nested JSON bomb
+_MAX_LINE_BYTES = 65536   # strop na jeden riadok NDJSON
+
+
+def _json_loads_bounded(text: str) -> Any:
+    """json.loads s depth limitom – nested JSON bomb sa odmietne."""
+    try:
+        result = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    # Kontrola hĺbky vnorenia
+    depth = 0
+    stack = [(result, 0)]
+    while stack:
+        obj, d = stack.pop()
+        if d > _MAX_JSON_DEPTH:
+            return None
+        if isinstance(obj, dict):
+            for v in obj.values():
+                stack.append((v, d + 1))
+        elif isinstance(obj, list):
+            for v in obj:
+                stack.append((v, d + 1))
+    return result
 
 
 # === Bezpečný append-only zápis (0600, O_NOFOLLOW, bytes PRED zápisom) ========
 
 def _append_line(path: Path, line: str, max_bytes: int) -> bool:
     """Atomický append jedného riadku so stropom kontrolovaným PRED zápisom.
-    Súbor 0600, O_NOFOLLOW (žiadny symlink). Chyba = False, nikdy výnimka."""
+    Súbor 0600, O_NOFOLLOW (žiadny symlink). Detekcia short write.
+    Chyba = False, nikdy výnimka."""
     try:
         parent = path.parent
         parent.mkdir(parents=True, exist_ok=True)
-        # Kontrola symlinku a veľkosti PRED otvorením
-        if path.is_symlink():
-            return False
+        # Kontrola symlinku a typu súboru cez lstat (nesleduje symlinky)
         try:
-            current_size = path.stat().st_size
+            st = os.lstat(path)
+            if not stat.S_ISREG(st.st_mode):
+                return False     # nie je regulárny súbor (symlink, fifo, device...)
+            current_size = st.st_size
         except OSError:
             current_size = 0
         encoded = (line + "\n").encode("utf-8")
+        if len(encoded) > _MAX_LINE_BYTES:
+            return False     # riadok príliš dlhý
         if current_size + len(encoded) > max_bytes:
             return False     # strop by sa prekročil – nezapisuj
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         try:
-            os.write(fd, encoded)
+            written = os.write(fd, encoded)
+            if written != len(encoded):
+                return False     # short write – disk full alebo iná chyba
         finally:
             os.close(fd)
         return True
@@ -208,8 +247,9 @@ def validate_reader_sample(body: Any, *, role: str, now: float,
     Vyžaduje platný active_main_pid (0/None = jednotka nebeží → None)."""
     if not isinstance(body, dict):
         return None
-    if body.get("version") != 1:
-        return None
+    version = body.get("version")
+    if isinstance(version, bool) or version != 1:
+        return None     # bool True != 1 v JSON kontrakt
     pid = body.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
@@ -251,16 +291,22 @@ def validate_reader_sample(body: Any, *, role: str, now: float,
 
 def read_reader_memory(state_dir: str | Path, role: str, *,
                        now: float, active_main_pid: int | None) -> dict[str, Any] | None:
-    """Prečíta a validuje `<state_dir>/<role>/reader-memory.json`. Bezpečne."""
+    """Prečíta a validuje `<state_dir>/<role>/reader-memory.json`. Bezpečne.
+    lstat kontrola (žiadny symlink), bounded read, bounded JSON."""
     if role not in READER_ROLES:
         return None
     path = Path(state_dir) / role / "reader-memory.json"
     try:
-        if path.is_symlink() or not path.is_file():
+        st = os.lstat(path)
+        if not stat.S_ISREG(st.st_mode):
+            return None     # symlink alebo iný typ – odmietni
+        if st.st_size > READER_FILE_MAX_BYTES:
             return None
-        if path.stat().st_size > READER_FILE_MAX_BYTES:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = f.read(READER_FILE_MAX_BYTES + 1)
+        if len(raw) > READER_FILE_MAX_BYTES:
             return None
-        body = json.loads(path.read_text(encoding="utf-8"))
+        body = _json_loads_bounded(raw)
     except (OSError, ValueError):
         return None
     return validate_reader_sample(body, role=role, now=now,
@@ -331,7 +377,8 @@ def prune(directory: str | Path, *, now: float | None = None) -> dict[str, int]:
 
 def _stream_files(directory: Path, prefix: str, since: float, until: float):
     """Generátor platných JSON záznamov z denných súborov daného streamu.
-    Streamuje riadok po riadku – nepamätá si celý obsah."""
+    Streamuje riadok po riadku – nepamätá si celý obsah.
+    Ohraničené čítanie riadkov, bounded JSON, lstat kontrola symlinkov."""
     try:
         if not directory.is_dir():
             return
@@ -342,19 +389,23 @@ def _stream_files(directory: Path, prefix: str, since: float, until: float):
             day = _day_epoch(m.group(2))
             if day is None or day > until or day + 86400.0 < since:
                 continue
-            if p.is_symlink():
+            # lstat kontrola – nesleduj symlinky, len regulárne súbory
+            try:
+                st = os.lstat(p)
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+            except OSError:
                 continue
             try:
                 with open(p, "r", encoding="utf-8", errors="replace") as f:
                     for line in f:
+                        if len(line) > _MAX_LINE_BYTES:
+                            continue     # príliš dlhý riadok – preskoč
                         line = line.strip()
                         if not line:
                             continue
-                        try:
-                            rec = json.loads(line)
-                        except ValueError:
-                            continue
-                        if not isinstance(rec, dict):
+                        rec = _json_loads_bounded(line)
+                        if rec is None or not isinstance(rec, dict):
                             continue
                         at = rec.get("at")
                         if isinstance(at, bool) or not isinstance(at, (int, float)):
@@ -370,16 +421,27 @@ def _stream_files(directory: Path, prefix: str, since: float, until: float):
 
 
 class _BucketAccumulator:
-    """Akumuluje hodnoty do pevných časových bucketa bez uloženia raw dát."""
+    """Akumuluje hodnoty do pevných časových bucketa bez uloženia raw dát.
+    idx sa clampuje na posledný platný bucket – vzorka presne na `until`
+    nepadne do extra bucketu a nedojde k strate najnovšej vzorky."""
 
     def __init__(self, since: float, bucket_sec: float, until: float):
         self.since = since
         self.bucket_sec = bucket_sec
         self.until = until
         self.buckets: dict[int, dict[str, Any]] = {}
+        # Počet platných bucketov a max index (inclusive end clamp)
+        self._num_buckets = max(1, int((until - since) / bucket_sec))
+        self._max_idx = self._num_buckets - 1
 
     def _idx(self, at: float) -> int:
-        return int((at - self.since) // self.bucket_sec)
+        idx = int((at - self.since) // self.bucket_sec)
+        # Clamp: vzorka na presne `until` (alebo mierne za) padne do posledného bucketu
+        if idx > self._max_idx:
+            idx = self._max_idx
+        if idx < 0:
+            idx = 0
+        return idx
 
     def add_host(self, at: float, av: float | None) -> None:
         idx = self._idx(at)
@@ -413,6 +475,101 @@ class _BucketAccumulator:
             step = len(out) / max_points
             out = [out[min(len(out) - 1, int(i * step))] for i in range(max_points)]
         return out
+
+
+class _GrowthTracker:
+    """Online akumulátor udržaného rastu per služba – O(1) pamäť na službu.
+
+    Namiesto ukladania všetkých (at, mem) tuples (184k+ pri 14 dňoch) sleduje
+    len aktuálny kontinuálny beh: PID, štart, posledná hodnota, počty krokov.
+    Reset pri zmene PID, medzere > GROWTH_MAX_GAP_SEC alebo chýbajúcom PID.
+    """
+
+    def __init__(self) -> None:
+        # unit -> {pid, start_at, start_mb, last_at, last_mb, ups, steps}
+        self._runs: dict[str, dict[str, Any]] = {}
+
+    def observe(self, unit: str, at: float, mem_mb: float, pid: int | None) -> None:
+        """Spracuj jednu vzorku. Reset pri PID zmene / medzere / chýbajúcom PID."""
+        if pid is None or pid <= 0:
+            self._runs.pop(unit, None)   # chýbajúci PID = reset
+            return
+        run = self._runs.get(unit)
+        if run is None or run["pid"] != pid or at - run["last_at"] > GROWTH_MAX_GAP_SEC:
+            # Nový beh: iný PID, prvá vzorka alebo medzera
+            self._runs[unit] = {"pid": pid, "start_at": at, "start_mb": mem_mb,
+                                "last_at": at, "last_mb": mem_mb, "ups": 0, "steps": 0}
+            return
+        # Pokračovanie rovnakého behu
+        if mem_mb > run["last_mb"]:
+            run["ups"] += 1
+        run["steps"] += 1
+        run["last_at"] = at
+        run["last_mb"] = mem_mb
+
+    def growth(self, unit: str, now: float, live_pid: int | None) -> dict[str, Any] | None:
+        """Vráti growth záznam ak aktuálny beh spĺňa kritériá A live_pid sedí.
+        live_pid=None = nevieme overiť → growth sa nehlási (missing data ≠ growth)."""
+        run = self._runs.get(unit)
+        if run is None:
+            return None
+        # Filter voči live MainPID – starý PID po reštarte sa nehlási
+        if live_pid is not None and run["pid"] != live_pid:
+            return None
+        if live_pid is None:
+            return None     # bez live PID nevieme potvrdiť aktuálnosť
+        if now - run["last_at"] > GROWTH_MAX_GAP_SEC:
+            return None     # dáta sú staré – služba pravdepodobne nebeží
+        span = run["last_at"] - run["start_at"]
+        delta = run["last_mb"] - run["start_mb"]
+        if span < GROWTH_MIN_SPAN_SEC or delta < GROWTH_MIN_DELTA_MB:
+            return None
+        if run["steps"] < 3:
+            return None
+        if run["ups"] / max(1, run["steps"]) < GROWTH_MIN_UP_RATIO:
+            return None
+        return {"unit": unit, "pid": run["pid"],
+                "from_mb": round(run["start_mb"], 1),
+                "to_mb": round(run["last_mb"], 1),
+                "since": round(run["start_at"], 1)}
+
+    def all_growth(self, now: float, live_pids: dict[str, int | None]) -> list[dict[str, Any]]:
+        """Growth pre všetky služby filtrovaný voči live MainPID."""
+        out = []
+        for unit in sorted(self._runs):
+            g = self.growth(unit, now, live_pids.get(unit))
+            if g is not None:
+                out.append(g)
+        return out
+
+
+def compute_reserve(available_mb: float | None, *, now: float,
+                     trend: str | None = None,
+                     trend_at: float | None = None) -> dict[str, Any]:
+    """Reserve z AKTUÁLNEJ hodnoty MemAvailable – bez disk rescanu.
+    Volá sa pri každom full statuse, takže reserve je vždy čerstvý.
+    trend sa preberá z cache (počíta sa z histórie raz za ROLLUP_CACHE_SEC)."""
+    if available_mb is None:
+        return {"level": "unknown", "headroom_mb": None, "available_mb": None,
+                "baseline_mb": RESERVE_BASELINE_MB, "trend": None, "at": None}
+    av = _safe_num(available_mb, 1)
+    if av is None:
+        return {"level": "unknown", "headroom_mb": None, "available_mb": None,
+                "baseline_mb": RESERVE_BASELINE_MB, "trend": None, "at": None}
+    headroom = av - RESERVE_BASELINE_MB
+    if headroom < 0:
+        level = "critical"
+    elif headroom < RESERVE_WARN_HEADROOM_MB:
+        level = "warn"
+    else:
+        level = "ok"
+    # Trend z cache – ak je falling a level je ok, povýš na warn
+    effective_trend = trend if trend in ("stable", "falling", "rising") else None
+    if effective_trend == "falling" and level == "ok":
+        level = "warn"
+    return {"level": level, "headroom_mb": round(headroom, 1),
+            "available_mb": av, "baseline_mb": RESERVE_BASELINE_MB,
+            "trend": effective_trend, "at": round(now, 1), "stale": False}
 
 
 def _reserve_from_stream(directory: Path, *, now: float) -> dict[str, Any]:
@@ -459,57 +616,9 @@ def _reserve_from_stream(directory: Path, *, now: float) -> dict[str, Any]:
             "trend": trend, "at": round(latest_at, 1)}
 
 
-def _detect_growth_from_stream(directory: Path, *, now: float) -> list[dict[str, Any]]:
-    """Udržaný rast per služba zo svc streamu; MainPID-aware (zmena PID = hranica).
-    Streamuje posledných 24 h, sleduje segmenty podľa (unit, main_pid)."""
-    since = now - 86400.0
-    # series[(unit, pid)] = [(at, mem_mb), ...]
-    series: dict[tuple[str, int], list[tuple[float, float]]] = {}
-    for rec in _stream_files(directory, "svc", since, now):
-        at = float(rec["at"])
-        units = rec.get("u")
-        if not isinstance(units, dict):
-            continue
-        for name, vals in units.items():
-            if not isinstance(vals, list) or len(vals) < 3:
-                continue
-            mem = _safe_num(vals[0], 1)
-            pid = vals[2] if isinstance(vals[2], int) and not isinstance(vals[2], bool) and vals[2] > 0 else None
-            if mem is None or pid is None:
-                continue
-            series.setdefault((str(name), pid), []).append((at, mem))
-    out: list[dict[str, Any]] = []
-    for (unit, pid), points in series.items():
-        points.sort()
-        # Segmenty oddelené medzerou > GROWTH_MAX_GAP_SEC
-        segments: list[list[tuple[float, float]]] = []
-        current: list[tuple[float, float]] = []
-        for pt in points:
-            if current and pt[0] - current[-1][0] > GROWTH_MAX_GAP_SEC:
-                segments.append(current)
-                current = []
-            current.append(pt)
-        if current:
-            segments.append(current)
-        seg = segments[-1] if segments else []
-        if len(seg) < 4:
-            continue
-        span = seg[-1][0] - seg[0][0]
-        delta = seg[-1][1] - seg[0][1]
-        if span < GROWTH_MIN_SPAN_SEC or delta < GROWTH_MIN_DELTA_MB:
-            continue
-        ups = sum(1 for (_, a), (_, b) in zip(seg, seg[1:]) if b > a)
-        if ups / max(1, len(seg) - 1) < GROWTH_MIN_UP_RATIO:
-            continue
-        if now - seg[-1][0] > GROWTH_MAX_GAP_SEC:
-            continue     # služba nebeží / dáta sú staré
-        out.append({"unit": unit, "pid": pid, "from_mb": round(seg[0][1], 1),
-                    "to_mb": round(seg[-1][1], 1), "since": round(seg[0][0], 1)})
-    out.sort(key=lambda r: r["unit"])
-    return out
-
-
-def read_preaggregated(directory: str | Path, *, now: float) -> dict[str, Any]:
+def read_preaggregated(directory: str | Path, *, now: float,
+                       growth_tracker: _GrowthTracker | None = None,
+                       live_pids: dict[str, int | None] | None = None) -> dict[str, Any]:
     """Ohraničený preagregovaný výstup pre status.json. Streamuje, nikdy nevyhodí.
     oldest/newest sa počítajú z filtrovaného streamu, nie z seek na súbore."""
     base = Path(directory)
@@ -553,11 +662,15 @@ def read_preaggregated(directory: str | Path, *, now: float) -> dict[str, Any]:
                              "baseline_mb": RESERVE_BASELINE_MB},
                 "growth": [], "oldest_at": None, "newest_at": None}
 
+    # Growth z online trackera (nie zo streamu – O(1) pamäť), filtrovaný voči live PID
+    growth_list = (growth_tracker.all_growth(now, live_pids or {})
+                   if growth_tracker is not None else [])
+
     return {
         "available": True,
         "ranges": ranges,
         "reserve": _reserve_from_stream(base, now=now),
-        "growth": _detect_growth_from_stream(base, now=now),
+        "growth": growth_list,
         "oldest_at": round(oldest_at, 1) if oldest_at else None,
         "newest_at": round(newest_at, 1) if newest_at else None,
     }
@@ -597,7 +710,9 @@ class DurableRamHistory:
     - `record_service()` pri full polle (~15 s, zo systemctl + cgroup)
     - `record_rss()` pri fresh process scane (~60 s)
     - `record_reader()` pri zmene reader súboru (dedup na zápise)
-    - `snapshot()` pri zostavovaní statusu (cache, prepočet max raz za 240 s)
+    - `snapshot()` pri zostavovaní statusu (cache charts/trends, 240 s)
+    - `refresh_reserve()` pri KAŽDOM full statuse – čerstvý reserve z aktuálnej
+      hodnoty MemAvailable bez disk rescanu
     """
 
     def __init__(self, directory: str | Path, *, clock: Callable[[], float] = time.time):
@@ -608,6 +723,18 @@ class DurableRamHistory:
         self._cache_at = 0.0
         # Dedup reader zápisov: role -> (at, pid) posledného zapísaného
         self._last_reader: dict[str, tuple[float, int]] = {}
+        # Online growth tracker – O(1) pamäť na službu, reset pri PID/gap
+        self._growth = _GrowthTracker()
+        # Posledný známy trend reserve (z cache) pre refresh_reserve
+        self._last_trend: str | None = None
+        # Bounded telemetry: ktorý stream má zlyhaný zápis (True = incomplete)
+        self._incomplete: dict[str, bool] = {
+            "host": False, "svc": False, "rss": False, "readers": False,
+        }
+
+    def _mark_write(self, stream: str, ok: bool) -> None:
+        """Zaznamenaj úspech/zlyhanie zápisu pre bounded telemetry."""
+        self._incomplete[stream] = not ok
 
     def _maybe_rollup(self, at: float) -> None:
         if at - self._last_rollup_at >= ROLLUP_SEC:
@@ -617,17 +744,27 @@ class DurableRamHistory:
 
     def record_host(self, at: float, available_mb: float | None,
                     cpu_psi: float | None, mem_psi: float | None) -> None:
-        append_host(self.dir, at, available_mb, cpu_psi, mem_psi)
+        ok = append_host(self.dir, at, available_mb, cpu_psi, mem_psi)
+        self._mark_write("host", ok)
         self._maybe_rollup(at)
 
     def record_service(self, at: float,
                        units: dict[str, tuple[float | None, float | None, int | None]]) -> None:
-        append_service(self.dir, at, units)
+        ok = append_service(self.dir, at, units)
+        self._mark_write("svc", ok)
+        # Online growth tracker – kŕmi sa pri každej service vzorke
+        for name, (mem_mb, _anon_mb, pid) in units.items():
+            mem = _safe_num(mem_mb, 1)
+            if mem is not None:
+                self._growth.observe(str(name), float(at), mem, pid)
+            else:
+                self._growth.observe(str(name), float(at), 0.0, None)  # reset pri missing
         self._maybe_rollup(at)
 
     def record_rss(self, at: float,
                    units: dict[str, tuple[float | None, float | None]]) -> None:
-        append_rss(self.dir, at, units)
+        ok = append_rss(self.dir, at, units)
+        self._mark_write("rss", ok)
         self._maybe_rollup(at)
 
     def record_reader(self, sample: dict[str, Any] | None) -> None:
@@ -643,15 +780,40 @@ class DurableRamHistory:
             return
         key = (float(at), pid)
         if self._last_reader.get(role) == key:
-            return     # duplicatesa – nezapisuj
-        if append_reader_sample(self.dir, sample):
+            return     # duplicita – nezapisuj
+        ok = append_reader_sample(self.dir, sample)
+        self._mark_write("readers", ok)
+        if ok:
             self._last_reader[role] = key
 
-    def snapshot(self, now: float) -> dict[str, Any]:
+    def snapshot(self, now: float,
+                 live_pids: dict[str, int | None] | None = None) -> dict[str, Any]:
+        """Cache pre charts/trends (240 s). Growth je z online trackera
+        filtrovaný voči live MainPID. Reserve je z cache – pre čerstvý
+        reserve použi refresh_reserve()."""
         if self._cache is None or now - self._cache_at >= ROLLUP_CACHE_SEC:
-            self._cache = read_preaggregated(self.dir, now=now)
+            self._cache = read_preaggregated(self.dir, now=now,
+                                             growth_tracker=self._growth,
+                                             live_pids=live_pids)
             self._cache_at = now
+            # Zapamätaj trend pre refresh_reserve
+            reserve = self._cache.get("reserve")
+            if isinstance(reserve, dict):
+                self._last_trend = reserve.get("trend")
+        else:
+            # Aj z cache aktualizuj growth voči live PID (môže sa zmeniť reštartom)
+            if live_pids is not None:
+                self._cache["growth"] = self._growth.all_growth(now, live_pids)
+        # Pripoj bounded telemetry o incomplete streamoch
+        if self._cache is not None:
+            self._cache["incomplete"] = dict(self._incomplete)
         return self._cache
+
+    def refresh_reserve(self, available_mb: float | None, *, now: float) -> dict[str, Any]:
+        """Čerstvý reserve z AKTUÁLNEJ hodnoty MemAvailable – volá sa pri
+        KAŽDOM full statuse. Trend sa preberá z cache (aktualizuje sa
+        raz za ROLLUP_CACHE_SEC). Žiadny disk rescan."""
+        return compute_reserve(available_mb, now=now, trend=self._last_trend)
 
 
 def append_reader_sample(directory: str | Path, sample: dict[str, Any] | None) -> bool:

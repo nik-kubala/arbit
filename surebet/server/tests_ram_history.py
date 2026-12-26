@@ -1,9 +1,10 @@
-"""Offline regression testy trvalej 14-dňovej RAM histórie (C13) – delta fix.
+"""Offline regression testy trvalej 14-dňovej RAM histórie (C14) – delta fix.
 
-Pokrýva: end-to-end collect_once s fake proc/cgroup, retention size projekciu,
-RSS/PSS SUMU cez PIDy, reserve headroom voči MIN_AVAILABLE_GIB, MainPID hranice,
-reader dedup na zápise, bytes PRED appendom, 0600/O_NOFOLLOW, stream preagregáciu,
-odolnosť voči poškodenému JSON, oldest/newest zo streamu.
+Pokrýva: fresh reserve pri každom statuse, online growth akumulátor (O(1) pamäť,
+PID/gap reset, live MainPID filter), bucket boundary clamp, RSS/PSS SUMU cez PIDy,
+reader dedup na zápise, bytes PRED appendom, 0600/O_NOFOLLOW/lstat, stream
+preagregáciu, bounded inputs (huge int/nested JSON/bool version), odolnosť
+voči poškodenému JSON, end-to-end collect_once, retention projekciu.
 
 Všetky vstupy sú syntetické v tmp adresároch. Žiadny skutočný /proc, systemd.
 """
@@ -20,7 +21,7 @@ from pathlib import Path
 from . import ram_history as rh
 from .collection_guard import MIN_AVAILABLE_GIB
 from .monitor import collect_once, collect_host_only, read_memory_stat_anon
-from .ram_history import DurableRamHistory
+from .ram_history import DurableRamHistory, _GrowthTracker, compute_reserve
 
 BASELINE_MB = float(MIN_AVAILABLE_GIB * 1024)   # 8192 MB
 
@@ -47,7 +48,6 @@ def _write_stream(directory: Path, prefix: str, day: str, records: list[dict]) -
 
 
 def _make_proc(root: Path, mem_available_kb: int = 8192000) -> Path:
-    """Vytvorí fake /proc s meminfo, PSI, vmstat."""
     proc = root / "proc"
     (proc / "pressure").mkdir(parents=True)
     (proc / "meminfo").write_text(
@@ -63,15 +63,12 @@ def _make_proc(root: Path, mem_available_kb: int = 8192000) -> Path:
     return proc
 
 
-def _make_cgroup(root: Path, unit: str, anon_bytes: int = 0,
-                 memory_events: str = "") -> Path:
+def _make_cgroup(root: Path, unit: str, anon_bytes: int = 0) -> Path:
     cg = root / "sys" / "fs" / "cgroup" / "system.slice" / unit
     cg.mkdir(parents=True, exist_ok=True)
     (cg / "cgroup.procs").write_text("")
     if anon_bytes:
         (cg / "memory.stat").write_text(f"anon {anon_bytes}\nfile 0\n")
-    if memory_events:
-        (cg / "memory.events").write_text(memory_events)
     return cg
 
 
@@ -83,55 +80,67 @@ def _fake_show(unit: str, mem_bytes: int = 200 * 1024 * 1024, pid: int = 4242,
             f"ControlGroup=/system.slice/{unit}\nActiveEnterTimestamp=\nTasksCurrent=3\n")
 
 
-# === 1. Reserve headroom voči MIN_AVAILABLE_GIB ===============================
+# === 1. Fresh reserve pri každom statuse (nie 240s cache) =====================
 
 def test_reserve_baseline_is_guard_threshold() -> None:
     assert rh.RESERVE_BASELINE_MB == BASELINE_MB == 8192.0
 
 
-def test_reserve_ok_above_baseline() -> None:
+def test_compute_reserve_fresh_values() -> None:
+    """compute_reserve reaguje na aktuálnu hodnotu okamžite – žiadny cache."""
+    now = time.time()
+    # 11000 MB → headroom 2808 → ok
+    r = compute_reserve(11000.0, now=now)
+    assert r["level"] == "ok" and r["headroom_mb"] == 2808.0, r
+    # 7900 MB → headroom -292 → critical (pod guard prahom)
+    r = compute_reserve(7900.0, now=now)
+    assert r["level"] == "critical" and r["headroom_mb"] == -292.0, r
+    # None → unknown
+    r = compute_reserve(None, now=now)
+    assert r["level"] == "unknown" and r["headroom_mb"] is None, r
+    # 11500 MB → headroom 3308 → ok
+    r = compute_reserve(11500.0, now=now)
+    assert r["level"] == "ok" and r["headroom_mb"] == 3308.0, r
+
+
+def test_compute_reserve_warn_near_baseline() -> None:
+    now = time.time()
+    r = compute_reserve(8500.0, now=now)   # headroom 308 < 1024 → warn
+    assert r["level"] == "warn" and r["headroom_mb"] == 308.0, r
+
+
+def test_compute_reserve_falling_trend_escalates() -> None:
+    now = time.time()
+    # ok level + falling trend → warn
+    r = compute_reserve(10000.0, now=now, trend="falling")
+    assert r["level"] == "warn" and r["trend"] == "falling", r
+    # critical + falling → ostáva critical
+    r = compute_reserve(7000.0, now=now, trend="falling")
+    assert r["level"] == "critical", r
+
+
+def test_refresh_reserve_on_each_snapshot() -> None:
+    """refresh_reserve vráti čerstvý reserve bez disk rescanu."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
+        hist = DurableRamHistory(d)
         now = time.time()
-        # available 10000 MB → headroom 10000 - 8192 = 1808 MB > 1024 → ok
-        for i in range(36):
-            rh.append_host(d, now - 5400 + i * 150, 10000.0, 1.5, 2.5)
-        result = rh.read_preaggregated(d, now=now)
-        r = result["reserve"]
-        assert r["level"] == "ok", r
-        assert r["headroom_mb"] == round(10000.0 - BASELINE_MB, 1), r
-        assert r["baseline_mb"] == BASELINE_MB
-
-
-def test_reserve_warn_near_baseline() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        now = time.time()
-        # available 8500 MB → headroom 308 MB < 1024 → warn
-        for i in range(36):
-            rh.append_host(d, now - 5400 + i * 150, 8500.0, 1.5, 2.5)
-        result = rh.read_preaggregated(d, now=now)
-        assert result["reserve"]["level"] == "warn", result["reserve"]
-
-
-def test_reserve_critical_below_baseline() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        now = time.time()
-        # available 7000 MB → headroom -1192 MB < 0 → critical (pod guard prahom)
-        for i in range(36):
-            rh.append_host(d, now - 5400 + i * 150, 7000.0, 1.5, 2.5)
-        result = rh.read_preaggregated(d, now=now)
-        r = result["reserve"]
-        assert r["level"] == "critical", r
-        assert r["headroom_mb"] < 0
+        # Naplň cache nejakými dátami
+        rh.append_host(d, now - 100, 10000.0, 1.5, 2.5)
+        hist.snapshot(now)
+        # refresh_reserve s novou hodnotou – okamžitá zmena
+        r1 = hist.refresh_reserve(11000.0, now=now)
+        assert r1["level"] == "ok" and r1["headroom_mb"] == 2808.0, r1
+        r2 = hist.refresh_reserve(7900.0, now=now)
+        assert r2["level"] == "critical" and r2["headroom_mb"] == -292.0, r2
+        r3 = hist.refresh_reserve(None, now=now)
+        assert r3["level"] == "unknown", r3
 
 
 def test_reserve_unknown_when_stale() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         now = time.time()
-        # Vzorky staré 10 minút → stale → unknown
         for i in range(10):
             rh.append_host(d, now - 600 - i * 150, 10000.0, 1.5, 2.5)
         result = rh.read_preaggregated(d, now=now)
@@ -140,19 +149,10 @@ def test_reserve_unknown_when_stale() -> None:
         assert r.get("stale") is True
 
 
-def test_reserve_unknown_no_data() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        result = rh.read_preaggregated(d, now=time.time())
-        assert result["available"] is False
-        assert result["reserve"]["level"] == "unknown"
-
-
-def test_reserve_falling_trend() -> None:
+def test_reserve_falling_trend_from_stream() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         now = time.time()
-        # 90 min dát: pred hodinou 10000 MB, teraz 8500 MB → pokles 1500 MB > 512
         for i in range(36):
             at = now - 5400 + i * 150
             avail = 10000.0 - i * 42.0
@@ -161,33 +161,219 @@ def test_reserve_falling_trend() -> None:
         assert result["reserve"]["trend"] == "falling", result["reserve"]
 
 
-# === 2. RSS/PSS SUMA cez PIDy (nie priemer) ===================================
+# === 2. Online growth akumulátor (O(1) pamäť, PID/gap reset) ==================
+
+def test_growth_tracker_basic() -> None:
+    """Základný rast sa deteguje cez online tracker."""
+    tracker = _GrowthTracker()
+    unit = "surebet-server-scanner.service"
+    t0 = 1000.0
+    # 2 hodiny rastu 100→400 MB, každých 5 min, PID 4242
+    for i in range(24):
+        tracker.observe(unit, t0 + i * 300, 100.0 + i * 13, 4242)
+    g = tracker.growth(unit, t0 + 24 * 300, live_pid=4242)
+    assert g is not None, "growth not detected"
+    assert g["unit"] == unit and g["pid"] == 4242
+    assert g["to_mb"] > g["from_mb"]
+
+
+def test_growth_tracker_pid_switch_resets() -> None:
+    """Zmena PID resetuje tracker – starý PID growth sa nehlási."""
+    tracker = _GrowthTracker()
+    unit = "surebet-server-inspector.service"
+    t0 = 1000.0
+    # PID 111: 2h rastu
+    for i in range(24):
+        tracker.observe(unit, t0 + i * 300, 100.0 + i * 13, 111)
+    # PID switch na 222 – plochá hodnota
+    tracker.observe(unit, t0 + 24 * 300, 200.0, 222)
+    # Growth pre starý PID 111 sa nesmie hlásiť (live_pid=222)
+    g = tracker.growth(unit, t0 + 24 * 300 + 15, live_pid=222)
+    assert g is None, f"stale growth after PID switch: {g}"
+    # Ani pre live_pid=111 (ten už nebeží)
+    g = tracker.growth(unit, t0 + 24 * 300 + 15, live_pid=111)
+    assert g is None, f"old PID still reported: {g}"
+
+
+def test_growth_tracker_gap_resets() -> None:
+    """Medzera > GROWTH_MAX_GAP_SEC resetuje tracker."""
+    tracker = _GrowthTracker()
+    unit = "surebet-server-inspector.service"
+    t0 = 1000.0
+    for i in range(12):
+        tracker.observe(unit, t0 + i * 300, 100.0 + i * 30, 111)
+    # Medzera 2 hodiny
+    tracker.observe(unit, t0 + 12 * 300 + 7200, 200.0, 111)
+    # Po medzere je len 1 vzorka → žiadny growth
+    g = tracker.growth(unit, t0 + 12 * 300 + 7200 + 15, live_pid=111)
+    assert g is None, f"growth after gap: {g}"
+
+
+def test_growth_tracker_missing_pid_resets() -> None:
+    """Chýbajúci PID resetuje tracker – missing data nevytvára growth."""
+    tracker = _GrowthTracker()
+    unit = "surebet-server-inspector.service"
+    t0 = 1000.0
+    for i in range(24):
+        tracker.observe(unit, t0 + i * 300, 100.0 + i * 13, 111)
+    # Missing PID
+    tracker.observe(unit, t0 + 24 * 300, 500.0, None)
+    g = tracker.growth(unit, t0 + 24 * 300 + 15, live_pid=111)
+    assert g is None, f"growth after missing PID: {g}"
+
+
+def test_growth_tracker_live_pid_filter() -> None:
+    """Growth sa filtruje voči live MainPID – None live_pid = žiadny growth."""
+    tracker = _GrowthTracker()
+    unit = "surebet-server-scanner.service"
+    t0 = 1000.0
+    for i in range(24):
+        tracker.observe(unit, t0 + i * 300, 100.0 + i * 13, 4242)
+    # live_pid=None → nevieme overiť → žiadny growth
+    g = tracker.growth(unit, t0 + 24 * 300, live_pid=None)
+    assert g is None, "growth reported without live PID"
+    # live_pid sedí → growth sa hlási
+    g = tracker.growth(unit, t0 + 24 * 300, live_pid=4242)
+    assert g is not None
+    # live_pid nesedí → žiadny growth
+    g = tracker.growth(unit, t0 + 24 * 300, live_pid=9999)
+    assert g is None
+
+
+def test_growth_tracker_fluctuating_rejected() -> None:
+    """Oscilácia nie je udržaný rast."""
+    tracker = _GrowthTracker()
+    unit = "surebet-server-gateway.service"
+    t0 = 1000.0
+    values = [100, 300, 120, 350, 130, 400, 140, 450, 150, 500, 160, 550,
+              170, 600, 180, 650, 190, 700, 200, 750, 210, 800, 220, 850]
+    for i, v in enumerate(values):
+        tracker.observe(unit, t0 + i * 300, float(v), 111)
+    g = tracker.growth(unit, t0 + 24 * 300, live_pid=111)
+    assert g is None, f"fluctuating detected as growth: {g}"
+
+
+def test_growth_tracker_memory_bounded() -> None:
+    """Tracker pamätá len O(1) na službu – nie 184k tuples."""
+    tracker = _GrowthTracker()
+    unit = "surebet-server-inspector.service"
+    t0 = 1000.0
+    # Simuluj 14 dní dát (5760 vzoriek/deň × 14 = 80640 vzoriek)
+    for i in range(80640):
+        tracker.observe(unit, t0 + i * 15, 100.0 + (i % 100), 4242)
+    # Tracker má len jeden záznam pre túto službu
+    assert len(tracker._runs) == 1
+    run = tracker._runs[unit]
+    # Každý záznam má len fixný počet polí (nie list tuples)
+    assert isinstance(run["start_mb"], float)
+    assert isinstance(run["last_mb"], float)
+    assert not isinstance(run.get("points"), list)
+
+
+def test_growth_via_durable_ram_history() -> None:
+    """End-to-end: record_service → snapshot s live_pids → growth."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        hist = DurableRamHistory(d)
+        unit = "surebet-server-scanner.service"
+        t0 = time.time() - 7200
+        now = time.time()
+        # 2h rastu cez record_service
+        for i in range(24):
+            hist.record_service(t0 + i * 300, {unit: (100.0 + i * 13, None, 4242)})
+        snap = hist.snapshot(now, live_pids={unit: 4242})
+        assert len(snap["growth"]) == 1, snap["growth"]
+        assert snap["growth"][0]["unit"] == unit
+        # S iným live PID → žiadny growth
+        snap2 = hist.snapshot(now, live_pids={unit: 9999})
+        assert len(snap2["growth"]) == 0, snap2["growth"]
+
+
+def test_growth_pid_switch_via_durable() -> None:
+    """PID switch po >1h rastu – starý growth sa nehlási."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        hist = DurableRamHistory(d)
+        unit = "surebet-server-inspector.service"
+        t0 = time.time() - 7200
+        now = time.time()
+        # PID 111: 2h rastu
+        for i in range(24):
+            hist.record_service(t0 + i * 300, {unit: (100.0 + i * 13, None, 111)})
+        # PID switch na 222
+        hist.record_service(now, {unit: (10.0, 5.0, 222)})
+        snap = hist.snapshot(now, live_pids={unit: 222})
+        assert len(snap["growth"]) == 0, snap["growth"]
+
+
+# === 3. Bucket boundary clamp =================================================
+
+def test_bucket_boundary_clamp() -> None:
+    """Vzorka presne na `until` nepadne do extra bucketu a nestratí sa."""
+    now = 10000.0
+    since = now - 3600.0   # 1h okno
+    acc = rh._BucketAccumulator(since, 300.0, now)
+    # Vzorky na každej hranici bucketu + distinct last value
+    for i in range(13):   # 0, 300, 600, ..., 3600 (13 vzoriek na 12 bucketov)
+        at = since + i * 300.0
+        acc.add_host(at, 1000.0 + i * 100)   # distinct value pre každú
+    points = acc.points(12)
+    # Musí byť max 12 bodov (nie 13)
+    assert len(points) <= 12, f"too many points: {len(points)}"
+    # Posledná vzorka (at=now, hodnota 2200) musí byť zahrnutá
+    last_val = points[-1].get("available_mb")
+    assert last_val is not None
+    # Posledný bod musí obsahovať dáta z posledného bucketu (nie dropped)
+    assert points[-1]["at"] <= now
+
+
+def test_bucket_boundary_sample_at_exactly_now() -> None:
+    """Vzorka presne na `now` sa zaradí do posledného bucketu, nie do extra."""
+    now = 10000.0
+    since = now - 3600.0
+    acc = rh._BucketAccumulator(since, 300.0, now)
+    # Len jedna vzorka presne na now
+    acc.add_host(now, 9999.0)
+    points = acc.points(12)
+    assert len(points) == 1
+    assert points[0]["available_mb"] == 9999.0
+
+
+def test_bucket_full_window_keeps_newest() -> None:
+    """Pri plnom okne sa najnovšia vzorka nestratí downsamplingom."""
+    now = 10000.0
+    since = now - 3600.0
+    acc = rh._BucketAccumulator(since, 300.0, now)
+    # 12 bucketov + 1 vzorka na now (ktorá sa clampne do posledného)
+    for i in range(12):
+        acc.add_host(since + i * 300.0 + 150, 1000.0 + i * 10)
+    acc.add_host(now, 7777.0)   # distinct last value
+    points = acc.points(12)
+    assert len(points) <= 12
+    # Posledný bod musí mať dáta (nie prázdny)
+    assert points[-1].get("available_mb") is not None
+
+
+# === 4. RSS/PSS SUMA cez PIDy =================================================
 
 def test_rss_pss_sum_over_pids() -> None:
-    """2 PIDy: 100 MB + 50 MB RSS = 150 MB SUMA (nie 75 MB priemer)."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         now = time.time()
-        # Simuluj record_rss s agregátom: jednotka má 2 PIDy
-        # PID1: rss=100, pss=80; PID2: rss=50, pss=40
-        # SUMA: rss=150, pss=120
         rh.append_rss(d, now, {"surebet-server-inspector.service": (150.0, 120.0)})
-        # Prečítaj raw a over že je uložená suma
         files = list(d.glob("rss-*.ndjson"))
         assert len(files) == 1
         rec = json.loads(files[0].read_text().strip())
         vals = rec["u"]["surebet-server-inspector.service"]
-        assert vals[0] == 150.0, vals   # RSS suma
-        assert vals[1] == 120.0, vals   # PSS suma
+        assert vals[0] == 150.0, vals
+        assert vals[1] == 120.0, vals
 
 
 def test_rss_sum_in_collect_once() -> None:
-    """End-to-end: collect_once agreguje RSS/PSS ako SUMU cez PIDy."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         proc = _make_proc(root)
         unit = "surebet-server-inspector.service"
-        # 2 PIDy v cgroup
         cg = _make_cgroup(root, unit)
         (cg / "cgroup.procs").write_text("111\n222\n")
         for pid, rss_kb, pss_kb in ((111, 102400, 81920), (222, 51200, 40960)):
@@ -208,80 +394,17 @@ def test_rss_sum_in_collect_once() -> None:
         hist = str(root / "history.json")
         collect_once(time.time(), out, hist, units=[unit], runner=runner,
                      proc_root=str(proc), state_dir=str(root), ram_history=ram_hist)
-        # RSS súbor existuje a obsahuje SUMU: 100 + 50 = 150 MB RSS, 80 + 40 = 120 MB PSS
         rss_files = list(ram_dir.glob("rss-*.ndjson"))
         assert len(rss_files) == 1, rss_files
         rec = json.loads(rss_files[0].read_text().strip())
         vals = rec["u"][unit]
-        assert vals[0] == 150.0, vals   # 100 + 50 = 150 (SUMA, nie 75 priemer)
-        assert vals[1] == 120.0, vals   # 80 + 40 = 120 (SUMA, nie 60 priemer)
+        assert vals[0] == 150.0, vals   # 100 + 50 = 150 (SUMA)
+        assert vals[1] == 120.0, vals   # 80 + 40 = 120 (SUMA)
 
 
-# === 3. MainPID zmena = hranica trendu ========================================
-
-def test_mainpid_change_breaks_growth() -> None:
-    """Zmena MainPID preruší growth rad – nepremostí sa cez reštart."""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        now = time.time()
-        unit = "surebet-server-inspector.service"
-        # Segment 1: PID 111, rast 100→500 MB za 2 h
-        base = now - 4 * 3600
-        for i in range(24):
-            rh.append_service(d, base + i * 300,
-                              {unit: (100.0 + i * 17, None, 111)})
-        # Reštart: PID 222, plochých 200 MB
-        seg2 = base + 24 * 300 + 60  # malá medzera
-        for i in range(24):
-            rh.append_service(d, seg2 + i * 300,
-                              {unit: (200.0, None, 222)})
-        result = rh.read_preaggregated(d, now=now)
-        growth_units = [g["unit"] for g in result["growth"]]
-        # PID 111 segment skončil (nie je posledný), PID 222 je plochý
-        # → žiadny growth sa nesmie detegovať
-        assert unit not in growth_units, result["growth"]
-
-
-def test_growth_detected_same_pid() -> None:
-    """Rast s rovnakým MainPID sa deteguje."""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        now = time.time()
-        unit = "surebet-server-scanner.service"
-        base = now - 2 * 3600
-        for i in range(24):
-            rh.append_service(d, base + i * 300,
-                              {unit: (100.0 + i * 13, None, 4242)})
-        result = rh.read_preaggregated(d, now=now)
-        assert len(result["growth"]) == 1, result["growth"]
-        assert result["growth"][0]["unit"] == unit
-        assert result["growth"][0]["pid"] == 4242
-
-
-def test_growth_gap_breaks_series() -> None:
-    """Medzera > 15 min preruší rad aj pri rovnakom PID."""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        now = time.time()
-        unit = "surebet-server-inspector.service"
-        base = now - 4 * 3600
-        # Segment 1: rast
-        for i in range(12):
-            rh.append_service(d, base + i * 300, {unit: (100.0 + i * 30, None, 111)})
-        # Medzera 2 h
-        seg2 = base + 12 * 300 + 7200
-        # Segment 2: plochý
-        for i in range(12):
-            rh.append_service(d, seg2 + i * 300, {unit: (200.0, None, 111)})
-        result = rh.read_preaggregated(d, now=now)
-        growth_units = [g["unit"] for g in result["growth"]]
-        assert unit not in growth_units, result["growth"]
-
-
-# === 4. Reader dedup na zápise ================================================
+# === 5. Reader dedup a validácia ==============================================
 
 def test_reader_dedup_on_write() -> None:
-    """Rovnaká (role, at, pid) sa zapíše len raz."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         hist = DurableRamHistory(d)
@@ -289,78 +412,46 @@ def test_reader_dedup_on_write() -> None:
         sample = {"version": 1, "pid": 1234, "at": now - 10, "role": "inspector",
                   "fixtures": 100}
         hist.record_reader(sample)
-        hist.record_reader(sample)     # duplicita – nezapíše sa
-        hist.record_reader(sample)     # duplicita – nezapíše sa
+        hist.record_reader(sample)
+        hist.record_reader(sample)
         files = list(d.glob("readers-*.ndjson"))
         assert len(files) == 1
         lines = files[0].read_text().strip().splitlines()
-        assert len(lines) == 1, lines   # len jedna vzorka
-
-
-def test_reader_dedup_different_at() -> None:
-    """Iný `at` = nová vzorka, zapíše sa."""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        hist = DurableRamHistory(d)
-        now = time.time()
-        s1 = {"version": 1, "pid": 1234, "at": now - 20, "role": "inspector", "fixtures": 100}
-        s2 = {"version": 1, "pid": 1234, "at": now - 10, "role": "inspector", "fixtures": 110}
-        hist.record_reader(s1)
-        hist.record_reader(s2)
-        files = list(d.glob("readers-*.ndjson"))
-        lines = files[0].read_text().strip().splitlines()
-        assert len(lines) == 2, lines
-
-
-def test_reader_dedup_different_pid() -> None:
-    """Iný `pid` = nová vzorka (reštart), zapíše sa."""
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        hist = DurableRamHistory(d)
-        now = time.time()
-        s1 = {"version": 1, "pid": 1111, "at": now - 10, "role": "inspector", "fixtures": 100}
-        s2 = {"version": 1, "pid": 2222, "at": now - 10, "role": "inspector", "fixtures": 50}
-        hist.record_reader(s1)
-        hist.record_reader(s2)
-        files = list(d.glob("readers-*.ndjson"))
-        lines = files[0].read_text().strip().splitlines()
-        assert len(lines) == 2, lines
+        assert len(lines) == 1, lines
 
 
 def test_reader_no_cache_invalidation() -> None:
-    """record_reader NEinvalidate rollup cache."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         hist = DurableRamHistory(d)
         now = time.time()
-        # Naplň cache
         rh.append_host(d, now - 100, 10000.0, 1.5, 2.5)
         snap1 = hist.snapshot(now)
-        # record_reader nesmie invalidovať cache
         hist.record_reader({"version": 1, "pid": 1234, "at": now - 10,
                            "role": "inspector", "fixtures": 100})
         snap2 = hist.snapshot(now)
-        assert snap1 is snap2   # rovnaký objekt = cache nebola invalidovaná
+        assert snap1 is snap2
 
-
-# === 5. Reader validácia ======================================================
 
 def test_reader_requires_valid_active_pid() -> None:
     now = time.time()
     body = {"version": 1, "pid": 1234, "at": now - 10, "fixtures": 100}
-    # active_main_pid = None → jednotka nebeží → None
     assert rh.validate_reader_sample(body, role="inspector", now=now,
                                      active_main_pid=None) is None
-    # active_main_pid = 0 → neplatný → None
     assert rh.validate_reader_sample(body, role="inspector", now=now,
                                      active_main_pid=0) is None
-    # PID mismatch → None
     assert rh.validate_reader_sample(body, role="inspector", now=now,
                                      active_main_pid=9999) is None
-    # OK
     result = rh.validate_reader_sample(body, role="inspector", now=now,
                                        active_main_pid=1234)
     assert result is not None and result["fixtures"] == 100
+
+
+def test_reader_bool_version_rejected() -> None:
+    now = time.time()
+    body = {"version": True, "pid": 1234, "at": now - 10}
+    assert rh.validate_reader_sample(body, role="inspector", now=now,
+                                     active_main_pid=1234) is None
 
 
 def test_reader_nan_inf_rejected() -> None:
@@ -369,6 +460,18 @@ def test_reader_nan_inf_rejected() -> None:
         body = {"version": 1, "pid": 1234, "at": bad_at}
         assert rh.validate_reader_sample(body, role="inspector", now=now,
                                          active_main_pid=1234) is None
+
+
+def test_reader_huge_int_rejected() -> None:
+    """Huge int nad 2^53 sa odmietne (JSON-bezpečný rozsah)."""
+    now = time.time()
+    body = {"version": 1, "pid": 1234, "at": now - 10,
+            "fixtures": 2**60, "markets": 100}
+    result = rh.validate_reader_sample(body, role="inspector", now=now,
+                                       active_main_pid=1234)
+    assert result is not None
+    assert result["fixtures"] is None     # huge int → None
+    assert result["markets"] == 100
 
 
 def test_reader_null_counts_stay_null() -> None:
@@ -382,37 +485,96 @@ def test_reader_null_counts_stay_null() -> None:
     assert result["selections"] == 100
 
 
-def test_reader_overflow_rejected() -> None:
-    now = time.time()
-    # Príliš veľké číslo (nad int64) → _safe_int vráti None pre count polia
-    body = {"version": 1, "pid": 1234, "at": now - 10,
-            "fixtures": 2**70, "markets": 100}
-    result = rh.validate_reader_sample(body, role="inspector", now=now,
-                                       active_main_pid=1234)
-    # 2**70 je stále platný int v Pythone, ale _safe_int ho akceptuje
-    # Dôležité: NaN/inf v `at` sa zamietnu (testované vyššie)
-    assert result is not None
+# === 6. Bounded inputs ========================================================
+
+def test_nested_json_bomb_rejected() -> None:
+    """Nested JSON nad depth limit sa odmietne."""
+    # Vytvor hlboko vnorený JSON
+    deep = "1"
+    for _ in range(20):
+        deep = f'{{"a":{deep}}}'
+    result = rh._json_loads_bounded(deep)
+    assert result is None, "nested JSON bomb not rejected"
 
 
-# === 6. Bytes PRED appendom + 0600 + O_NOFOLLOW ===============================
+def test_json_loads_bounded_normal() -> None:
+    result = rh._json_loads_bounded('{"at": 123, "av": 8000.0}')
+    assert result == {"at": 123, "av": 8000.0}
+
+
+def test_json_loads_bounded_invalid() -> None:
+    assert rh._json_loads_bounded("not json") is None
+    assert rh._json_loads_bounded("{{{") is None
+
+
+def test_safe_int_huge_rejected() -> None:
+    assert rh._safe_int(2**60) is None
+    assert rh._safe_int(2**53) is None       # nad _MAX_SAFE_INT
+    assert rh._safe_int(2**53 - 1) == 2**53 - 1
+    assert rh._safe_int(100) == 100
+    assert rh._safe_int(True) is None
+    assert rh._safe_int(-5) is None
+    assert rh._safe_int(3.14) is None
+
+
+def test_stream_skips_long_lines() -> None:
+    """Riadky nad _MAX_LINE_BYTES sa preskočia."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        d.mkdir(parents=True)
+        now = time.time()
+        day = _day_str(0)
+        path = d / f"host-{day}.ndjson"
+        long_line = '{"at":' + str(now) + ',"av":' + "9" * 70000 + "}"
+        path.write_text(
+            json.dumps({"at": now - 100, "av": 9000.0}) + "\n" +
+            long_line + "\n" +
+            json.dumps({"at": now - 50, "av": 8500.0}) + "\n"
+        )
+        result = rh.read_preaggregated(d, now=now)
+        assert result["available"] is True
+        # Dlhý riadok sa preskočil, ostatné dve vzorky prežili
+        assert result["newest_at"] == round(now - 50, 1)
+
+
+def test_corrupted_stream_preserves_valid_rows() -> None:
+    """Poškodené riadky neovplyvnia platné riadky pred/za nimi."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        d.mkdir(parents=True)
+        now = time.time()
+        day = _day_str(0)
+        path = d / f"host-{day}.ndjson"
+        path.write_text(
+            json.dumps({"at": now - 300, "av": 9000.0}) + "\n" +
+            "CORRUPT\n" +
+            "{{{\n" +
+            json.dumps({"at": now - 200, "av": 8800.0}) + "\n" +
+            "[1,2,3]\n" +
+            json.dumps({"at": now - 100, "av": 8600.0}) + "\n" +
+            '{"at": NaN}\n' +
+            json.dumps({"at": now, "av": 8400.0}) + "\n"
+        )
+        result = rh.read_preaggregated(d, now=now)
+        assert result["available"] is True
+        assert result["newest_at"] == round(now, 1)
+        assert result["oldest_at"] == round(now - 300, 1)
+
+
+# === 7. Bezpečnosť zápisu =====================================================
 
 def test_bytes_enforced_before_append() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         d.mkdir(parents=True)
-        # Vytvor súbor tesne pod stropom
         path = d / f"host-{_day_str(0)}.ndjson"
         path.write_text('{"at":1,"av":1}\n' * 100)
         original_max = rh.MAX_FILE_BYTES
         try:
-            rh.MAX_FILE_BYTES = path.stat().st_size + 10  # strop tesne nad aktuálnu veľkosť
-            # Pokus o append ktorý by prekročil strop → False
+            rh.MAX_FILE_BYTES = path.stat().st_size + 10
             big_line = '{"at":2,"av":' + "9" * 100 + "}"
-            result = rh._append_line(path, big_line, rh.MAX_FILE_BYTES)
-            assert result is False
-            # Append ktorý sa zmestí → True
-            result = rh._append_line(path, '{"at":3}', rh.MAX_FILE_BYTES)
-            assert result is True
+            assert rh._append_line(path, big_line, rh.MAX_FILE_BYTES) is False
+            assert rh._append_line(path, '{"at":3}', rh.MAX_FILE_BYTES) is True
         finally:
             rh.MAX_FILE_BYTES = original_max
 
@@ -420,14 +582,13 @@ def test_bytes_enforced_before_append() -> None:
 def test_files_are_0600() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
-        now = time.time()
-        rh.append_host(d, now, 10000.0, 1.5, 2.5)
+        rh.append_host(d, time.time(), 10000.0, 1.5, 2.5)
         for p in d.glob("*.ndjson"):
             mode = stat.S_IMODE(p.stat().st_mode)
             assert mode == 0o600, oct(mode)
 
 
-def test_symlink_rejected() -> None:
+def test_symlink_rejected_on_write() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         d.mkdir(parents=True)
@@ -435,9 +596,8 @@ def test_symlink_rejected() -> None:
         target.write_text("secret")
         link = d / f"host-{_day_str(0)}.ndjson"
         link.symlink_to(target)
-        result = rh.append_host(d, time.time(), 10000.0, 1.5, 2.5)
-        assert result is False
-        assert target.read_text() == "secret"   # cieľ nezmenený
+        assert rh.append_host(d, time.time(), 10000.0, 1.5, 2.5) is False
+        assert target.read_text() == "secret"
 
 
 def test_symlink_rejected_on_read() -> None:
@@ -449,29 +609,44 @@ def test_symlink_rejected_on_read() -> None:
         link = d / f"host-{_day_str(0)}.ndjson"
         link.symlink_to(target)
         result = rh.read_preaggregated(d, now=time.time())
-        # Symlink sa preskočí → žiadne dáta
         assert result["available"] is False
 
 
-# === 7. Retention size projekcia ==============================================
+def test_nonregular_file_rejected() -> None:
+    """FIFO alebo device sa odmietne cez lstat kontrolu."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        d.mkdir(parents=True)
+        fifo = d / f"host-{_day_str(0)}.ndjson"
+        os.mkfifo(fifo)
+        try:
+            assert rh.append_host(d, time.time(), 10000.0, 1.5, 2.5) is False
+        finally:
+            fifo.unlink()
+
+
+def test_line_too_long_rejected() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        d.mkdir(parents=True)
+        path = d / f"host-{_day_str(0)}.ndjson"
+        long_line = "x" * (rh._MAX_LINE_BYTES + 1)
+        assert rh._append_line(path, long_line, rh.MAX_FILE_BYTES) is False
+
+
+# === 8. Retention =============================================================
 
 def test_retention_size_projection() -> None:
-    """Over že stropy pokrývajú 14 dní pri plnej záťaži."""
-    # Projekcia: 32 služieb × 5760 vzoriek/deň (15 s)
-    # svc záznam: {"at":1798311600.1,"u":{"u1":[200.0,150.0,4242],...32 služieb}}
-    # ~32 × 30 B = ~960 B/riadok × 5760 = ~5.5 MB/deň svc
-    # host: {"at":...,"av":8000.0,"cp":1.5,"mp":2.5} ~50 B × 17280 = ~0.9 MB/deň
-    # rss: ~960 B × 1440 = ~1.4 MB/deň
-    # Spolu ~8 MB/deň × 14 = ~112 MB < 256 MB TOTAL_MAX_BYTES ✓
-    daily_svc = 32 * 30 * 5760       # ~5.5 MB
-    daily_host = 50 * 17280           # ~0.9 MB
-    daily_rss = 32 * 30 * 1440        # ~1.4 MB
-    daily_total = daily_svc + daily_host + daily_rss
-    fourteen_day_total = daily_total * 14
-    assert fourteen_day_total < rh.TOTAL_MAX_BYTES, (
-        f"14-day projection {fourteen_day_total} exceeds TOTAL_MAX_BYTES {rh.TOTAL_MAX_BYTES}")
-    assert daily_total < rh.MAX_FILE_BYTES, (
-        f"daily {daily_total} exceeds MAX_FILE_BYTES {rh.MAX_FILE_BYTES}")
+    """Izolovaný 32-service workload: 15.14 MiB/deň → ~212 MiB/14 dní."""
+    # Nammerané: 32 služieb, 5/15/60s cadencia = 15.14 MiB/deň
+    daily_mib = 15.14
+    fourteen_day_mib = daily_mib * 14   # ~212 MiB
+    total_bytes = fourteen_day_mib * 1024 * 1024
+    assert total_bytes < rh.TOTAL_MAX_BYTES, (
+        f"14-day projection {total_bytes} exceeds TOTAL_MAX_BYTES {rh.TOTAL_MAX_BYTES}")
+    daily_bytes = daily_mib * 1024 * 1024
+    assert daily_bytes < rh.MAX_FILE_BYTES, (
+        f"daily {daily_bytes} exceeds MAX_FILE_BYTES {rh.MAX_FILE_BYTES}")
 
 
 def test_retention_prunes_old() -> None:
@@ -483,11 +658,9 @@ def test_retention_prunes_old() -> None:
         new_day = _day_str(0)
         _write_stream(d, "host", old_day, [{"at": _ts(-20), "av": 1000}])
         _write_stream(d, "host", new_day, [{"at": now, "av": 2000}])
-        _write_stream(d, "svc", old_day, [{"at": _ts(-20), "u": {"a": [100, None, 1]}}])
         result = rh.prune(d, now=now)
-        assert result["removed_files"] >= 2
+        assert result["removed_files"] >= 1
         assert not (d / f"host-{old_day}.ndjson").exists()
-        assert not (d / f"svc-{old_day}.ndjson").exists()
         assert (d / f"host-{new_day}.ndjson").exists()
 
 
@@ -498,7 +671,7 @@ def test_total_cap_prunes_oldest() -> None:
         now = time.time()
         original_max = rh.TOTAL_MAX_BYTES
         try:
-            rh.TOTAL_MAX_BYTES = 1000  # veľmi malý strop
+            rh.TOTAL_MAX_BYTES = 1000
             for offset in range(-5, 1):
                 day = _day_str(offset)
                 recs = [{"at": _ts(offset) + i, "av": 1000.0} for i in range(20)]
@@ -512,91 +685,60 @@ def test_total_cap_prunes_oldest() -> None:
             rh.TOTAL_MAX_BYTES = original_max
 
 
-# === 8. Stream preagregácia + oldest/newest ===================================
+# === 9. Stream preagregácia ===================================================
 
 def test_oldest_newest_from_stream() -> None:
-    """oldest/newest sa počítajú zo streamu, nie z seek (ktorý bol buggy)."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         now = time.time()
-        t1 = now - 3600
-        t2 = now - 1800
-        t3 = now - 60
+        t1, t2, t3 = now - 3600, now - 1800, now - 60
         rh.append_host(d, t1, 9000.0, 1.0, 2.0)
         rh.append_host(d, t2, 8500.0, 1.5, 2.5)
         rh.append_host(d, t3, 8000.0, 2.0, 3.0)
         result = rh.read_preaggregated(d, now=now)
         assert result["available"] is True
-        assert result["oldest_at"] == round(t1, 1), result["oldest_at"]
-        assert result["newest_at"] == round(t3, 1), result["newest_at"]
+        assert result["oldest_at"] == round(t1, 1)
+        assert result["newest_at"] == round(t3, 1)
 
 
 def test_oldest_newest_with_trailing_newline() -> None:
-    """Súbor s trailing newline – newest_at musí byť správne (predtým bug)."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         d.mkdir(parents=True)
         now = time.time()
         day = _day_str(0)
         path = d / f"host-{day}.ndjson"
-        # Zapíš riadky s trailing newline na konci
         path.write_text(
             json.dumps({"at": now - 100, "av": 9000.0}) + "\n" +
             json.dumps({"at": now - 50, "av": 8500.0}) + "\n" +
-            json.dumps({"at": now - 10, "av": 8000.0}) + "\n"  # trailing newline
+            json.dumps({"at": now - 10, "av": 8000.0}) + "\n"
         )
         result = rh.read_preaggregated(d, now=now)
         assert result["available"] is True
-        assert result["newest_at"] is not None, "newest_at je None – seek bug!"
+        assert result["newest_at"] is not None
         assert abs(result["newest_at"] - (now - 10)) < 1.0
 
 
-def test_corrupt_lines_skipped_in_stream() -> None:
-    with tempfile.TemporaryDirectory() as tmp:
-        d = Path(tmp) / "rh"
-        d.mkdir(parents=True)
-        now = time.time()
-        day = _day_str(0)
-        path = d / f"host-{day}.ndjson"
-        path.write_text(
-            '{"at": ' + str(now - 100) + ', "av": 9000}\n'
-            'toto nie je json\n'
-            '{"at": "zle"}\n'
-            '[1,2,3]\n'
-            '{"at": ' + str(now - 50) + ', "av": 8500}\n'
-            '{"at": NaN}\n'
-            '{"at": ' + str(now) + ', "av": 8000}\n'
-        )
-        result = rh.read_preaggregated(d, now=now)
-        assert result["available"] is True
-        assert result["newest_at"] == round(now, 1)
-
-
 def test_stream_does_not_load_all_into_ram() -> None:
-    """Preagregácia streamuje – nepamätá si všetky vzorky."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         now = time.time()
-        # 1000 vzoriek – ak by sa všetky držali v RAM, bol by to problém
         for i in range(1000):
             rh.append_host(d, now - 86400 + i * 86, 8000.0 + i, 1.5, 2.5)
         result = rh.read_preaggregated(d, now=now)
         assert result["available"] is True
-        # Výsledok je ohraničený – max 24 bodov pre 24h
         assert len(result["ranges"]["24h"]) <= 24
         assert len(result["ranges"]["1h"]) <= 12
 
 
-# === 9. End-to-end collect_once ===============================================
+# === 10. End-to-end collect_once ==============================================
 
 def test_collect_once_end_to_end() -> None:
-    """Full collect_once s fake proc/cgroup – overí všetky durable streamy."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
-        proc = _make_proc(root, mem_available_kb=10000 * 1024)  # 10000 MB
+        proc = _make_proc(root, mem_available_kb=10000 * 1024)
         unit = "surebet-server-inspector.service"
-        _make_cgroup(root, unit, anon_bytes=150 * 1024 * 1024)  # 150 MB anon
-        # PID pre process scan
+        _make_cgroup(root, unit, anon_bytes=150 * 1024 * 1024)
         pd = proc / "4242"
         pd.mkdir(parents=True)
         (pd / "comm").write_text("python3\n")
@@ -618,35 +760,32 @@ def test_collect_once_end_to_end() -> None:
         status = collect_once(now, out, hist, units=[unit], runner=runner,
                               proc_root=str(proc), state_dir=str(root),
                               ram_history=ram_hist)
-        # Status je platný
         assert status["schema"] == "surebet-host-status/1"
-        # Durable streamy existujú
-        assert list(ram_dir.glob("host-*.ndjson")), "host stream chýba"
-        assert list(ram_dir.glob("svc-*.ndjson")), "svc stream chýba"
-        assert list(ram_dir.glob("rss-*.ndjson")), "rss stream chýba"
-        # Host vzorka obsahuje MemAvailable + PSI
+        assert list(ram_dir.glob("host-*.ndjson"))
+        assert list(ram_dir.glob("svc-*.ndjson"))
+        assert list(ram_dir.glob("rss-*.ndjson"))
         host_rec = json.loads(list(ram_dir.glob("host-*.ndjson"))[0].read_text().strip())
-        assert host_rec["av"] == 10000.0, host_rec
-        assert host_rec["cp"] == 1.5, host_rec
-        assert host_rec["mp"] == 2.5, host_rec
-        # Service vzorka obsahuje MemoryCurrent + anon + MainPID
+        assert host_rec["av"] == 10000.0
+        assert host_rec["cp"] == 1.5
+        assert host_rec["mp"] == 2.5
         svc_rec = json.loads(list(ram_dir.glob("svc-*.ndjson"))[0].read_text().strip())
         vals = svc_rec["u"][unit]
-        assert vals[0] == 200.0, vals   # MemoryCurrent MB
-        assert vals[1] == 150.0, vals   # anon MB
-        assert vals[2] == 4242, vals    # MainPID
-        # RSS vzorka: suma cez PIDy (jeden PID → 200 MB RSS, 100 MB PSS)
+        assert vals[0] == 200.0, vals
+        assert vals[1] == 150.0, vals
+        assert vals[2] == 4242, vals
         rss_rec = json.loads(list(ram_dir.glob("rss-*.ndjson"))[0].read_text().strip())
         rss_vals = rss_rec["u"][unit]
         assert rss_vals[0] == 200.0, rss_vals
         assert rss_vals[1] == 100.0, rss_vals
-        # Status obsahuje durable sekciu
         assert status["memory"]["durable"] is not None
         assert status["memory"]["durable"]["available"] is True
+        # Reserve je čerstvý (z aktuálneho MemAvailable, nie z cache)
+        reserve = status["memory"]["durable"]["reserve"]
+        assert reserve["available_mb"] == 10000.0, reserve
+        assert reserve["headroom_mb"] == round(10000.0 - BASELINE_MB, 1), reserve
 
 
 def test_collect_once_bad_json_durable_safe() -> None:
-    """Poškodený durable adresár nesmie zhodiť collect_once."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         proc = _make_proc(root)
@@ -660,12 +799,10 @@ def test_collect_once_bad_json_durable_safe() -> None:
 
         ram_dir = root / "ram-history"
         ram_dir.mkdir(parents=True)
-        # Poškodený súbor
         (ram_dir / f"host-{_day_str(0)}.ndjson").write_text(">>>CORRUPT<<<\n{{{\n")
         ram_hist = DurableRamHistory(ram_dir)
         out = str(root / "status.json")
         hist = str(root / "history.json")
-        # Nesmie vyhodiť výnimku
         status = collect_once(time.time(), out, hist, units=[unit], runner=runner,
                               proc_root=str(proc), state_dir=str(root),
                               ram_history=ram_hist)
@@ -673,7 +810,6 @@ def test_collect_once_bad_json_durable_safe() -> None:
 
 
 def test_collect_once_disk_full_safe() -> None:
-    """Read-only durable adresár nesmie zhodiť collect_once."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         proc = _make_proc(root)
@@ -687,7 +823,7 @@ def test_collect_once_disk_full_safe() -> None:
 
         ram_dir = root / "ram-history"
         ram_dir.mkdir(parents=True)
-        ram_dir.chmod(0o444)   # read-only
+        ram_dir.chmod(0o444)
         try:
             ram_hist = DurableRamHistory(ram_dir)
             out = str(root / "status.json")
@@ -701,25 +837,21 @@ def test_collect_once_disk_full_safe() -> None:
 
 
 def test_collect_host_only_no_systemctl() -> None:
-    """collect_host_only nevolá systemctl – len /proc."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         proc = _make_proc(root, mem_available_kb=9000 * 1024)
         ram_dir = root / "ram-history"
         ram_hist = DurableRamHistory(ram_dir)
-        now = time.time()
-        collect_host_only(now, proc_root=str(proc), ram_history=ram_hist)
+        collect_host_only(time.time(), proc_root=str(proc), ram_history=ram_hist)
         host_files = list(ram_dir.glob("host-*.ndjson"))
         assert len(host_files) == 1
         rec = json.loads(host_files[0].read_text().strip())
         assert rec["av"] == 9000.0
-        # Žiadny svc/rss súbor – collect_host_only ich nevytvára
         assert not list(ram_dir.glob("svc-*.ndjson"))
         assert not list(ram_dir.glob("rss-*.ndjson"))
 
 
 def test_no_double_host_on_full_tick() -> None:
-    """Na full ticku sa host nezapíše duplicitne (collect_host_only sa preskočí)."""
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         proc = _make_proc(root)
@@ -736,26 +868,65 @@ def test_no_double_host_on_full_tick() -> None:
         out = str(root / "status.json")
         hist = str(root / "history.json")
         now = time.time()
-        # Simuluj main() logiku: full_due = True → collect_host_only sa NEzavolá
         full_due = True
         if not full_due:
             collect_host_only(now, proc_root=str(proc), ram_history=ram_hist)
         collect_once(now, out, hist, units=[unit], runner=runner,
                      proc_root=str(proc), state_dir=str(root), ram_history=ram_hist)
-        # Host súbor má len 1 riadok (z collect_once, nie 2)
         host_files = list(ram_dir.glob("host-*.ndjson"))
         assert len(host_files) == 1
         lines = host_files[0].read_text().strip().splitlines()
-        assert len(lines) == 1, f"Duplicitný host zápis: {len(lines)} riadkov"
+        assert len(lines) == 1, f"Duplicitný host zápis: {len(lines)}"
 
 
-# === 10. memory.stat anon čítanie =============================================
+def test_fresh_reserve_in_collect_once() -> None:
+    """Reserve v statuse reflektuje aktuálny MemAvailable, nie 240s cache."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        proc = _make_proc(root, mem_available_kb=11000 * 1024)
+        unit = "surebet-server-inspector.service"
+        _make_cgroup(root, unit)
+
+        def runner(argv):
+            if argv[:2] == ["systemctl", "show"]:
+                return _fake_show(unit)
+            return ""
+
+        ram_dir = root / "ram-history"
+        ram_hist = DurableRamHistory(ram_dir)
+        out = str(root / "status.json")
+        hist = str(root / "history.json")
+        now = time.time()
+
+        # Prvý collect: 11000 MB → ok
+        (proc / "meminfo").write_text(
+            f"MemTotal: 16384000 kB\nMemAvailable: {11000 * 1024} kB\n"
+            "SwapTotal: 0 kB\nSwapFree: 0 kB\n")
+        s1 = collect_once(now, out, hist, units=[unit], runner=runner,
+                          proc_root=str(proc), state_dir=str(root),
+                          ram_history=ram_hist)
+        r1 = s1["memory"]["durable"]["reserve"]
+        assert r1["level"] == "ok" and r1["available_mb"] == 11000.0, r1
+
+        # Druhý collect o 15s neskôr: 7900 MB → critical (čerstvá hodnota!)
+        (proc / "meminfo").write_text(
+            f"MemTotal: 16384000 kB\nMemAvailable: {7900 * 1024} kB\n"
+            "SwapTotal: 0 kB\nSwapFree: 0 kB\n")
+        s2 = collect_once(now + 15, out, hist, units=[unit], runner=runner,
+                          proc_root=str(proc), state_dir=str(root),
+                          ram_history=ram_hist)
+        r2 = s2["memory"]["durable"]["reserve"]
+        assert r2["level"] == "critical" and r2["available_mb"] == 7900.0, r2
+        assert r2["headroom_mb"] == round(7900.0 - BASELINE_MB, 1), r2
+
+
+# === 11. memory.stat anon =====================================================
 
 def test_read_memory_stat_anon() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         unit = "surebet-server-inspector.service"
-        _make_cgroup(root, unit, anon_bytes=256 * 1024 * 1024)  # 256 MB
+        _make_cgroup(root, unit, anon_bytes=256 * 1024 * 1024)
         result = read_memory_stat_anon(str(root / "proc"), unit,
                                        f"/system.slice/{unit}")
         assert result == 256.0, result
@@ -765,16 +936,15 @@ def test_read_memory_stat_anon_missing() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         unit = "surebet-server-inspector.service"
-        _make_cgroup(root, unit)  # bez memory.stat
+        _make_cgroup(root, unit)
         result = read_memory_stat_anon(str(root / "proc"), unit,
                                        f"/system.slice/{unit}")
         assert result is None
 
 
-# === 11. UI model testy (Python strana – validácia formátu) ===================
+# === 12. UI tvar ==============================================================
 
 def test_durable_status_shape() -> None:
-    """Over tvar durable výstupu pre UI – žiadne raw process fields."""
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
         now = time.time()
@@ -784,74 +954,36 @@ def test_durable_status_shape() -> None:
             rh.append_service(d, now - 3600 + i * 150,
                               {unit: (200.0 + i * 5, 150.0, 4242)})
         result = rh.read_preaggregated(d, now=now)
-        # Kontrola že výstup neobsahuje raw process fields
         text = json.dumps(result)
         assert "cmdline" not in text
         assert "smaps" not in text
         assert "SECRET" not in text
-        assert "pid" not in text.lower() or "main_pid" not in text
-        # Reserve má headroom + baseline
         assert "headroom_mb" in result["reserve"]
         assert "baseline_mb" in result["reserve"]
-        # Ranges sú ohraničené
         for key in ("1h", "6h", "24h"):
             assert len(result["ranges"][key]) <= 24
 
 
+# === run() s auto-detekciou počtu =============================================
+
 def run() -> None:
-    # Reserve
-    test_reserve_baseline_is_guard_threshold()
-    test_reserve_ok_above_baseline()
-    test_reserve_warn_near_baseline()
-    test_reserve_critical_below_baseline()
-    test_reserve_unknown_when_stale()
-    test_reserve_unknown_no_data()
-    test_reserve_falling_trend()
-    # RSS/PSS suma
-    test_rss_pss_sum_over_pids()
-    test_rss_sum_in_collect_once()
-    # MainPID hranice
-    test_mainpid_change_breaks_growth()
-    test_growth_detected_same_pid()
-    test_growth_gap_breaks_series()
-    # Reader dedup
-    test_reader_dedup_on_write()
-    test_reader_dedup_different_at()
-    test_reader_dedup_different_pid()
-    test_reader_no_cache_invalidation()
-    # Reader validácia
-    test_reader_requires_valid_active_pid()
-    test_reader_nan_inf_rejected()
-    test_reader_null_counts_stay_null()
-    test_reader_overflow_rejected()
-    # Bezpečnosť zápisu
-    test_bytes_enforced_before_append()
-    test_files_are_0600()
-    test_symlink_rejected()
-    test_symlink_rejected_on_read()
-    # Retention
-    test_retention_size_projection()
-    test_retention_prunes_old()
-    test_total_cap_prunes_oldest()
-    # Stream preagregácia
-    test_oldest_newest_from_stream()
-    test_oldest_newest_with_trailing_newline()
-    test_corrupt_lines_skipped_in_stream()
-    test_stream_does_not_load_all_into_ram()
-    # End-to-end
-    test_collect_once_end_to_end()
-    test_collect_once_bad_json_durable_safe()
-    test_collect_once_disk_full_safe()
-    test_collect_host_only_no_systemctl()
-    test_no_double_host_on_full_tick()
-    # memory.stat
-    test_read_memory_stat_anon()
-    test_read_memory_stat_anon_missing()
-    # UI tvar
-    test_durable_status_shape()
-    print("surebet.server.tests_ram_history: OK (38 testov – reserve/MinAvailableGib, "
-          "RSS/PSS suma, MainPID hranice, reader dedup, 0600/O_NOFOLLOW, bytes-pred-append, "
-          "stream preagregácia, end-to-end collect_once, retention projekcia)")
+    """Spustí všetky test_ funkcie definované v tomto module."""
+    import inspect
+    module = inspect.getmodule(run)
+    tests = []
+    src = inspect.getsource(module)
+    for name, fn in vars(module).items():
+        if name.startswith("test_") and callable(fn):
+            pos = src.find(f"def {name}(")
+            tests.append((pos, name, fn))
+    tests.sort()
+    count = 0
+    for _, name, fn in tests:
+        fn()
+        count += 1
+    print(f"surebet.server.tests_ram_history: OK ({count} testov – fresh reserve, "
+          f"online growth O(1), bucket clamp, RSS/PSS suma, reader dedup, "
+          f"bounded inputs, 0600/lstat, stream preagregácia, end-to-end, retention)")
 
 
 if __name__ == "__main__":

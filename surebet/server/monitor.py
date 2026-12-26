@@ -647,20 +647,29 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             r_level = reserve.get("level")
             r_headroom = reserve.get("headroom_mb")
             r_avail = reserve.get("available_mb")
-            r_baseline = reserve.get("baseline_mb", RESERVE_BASELINE_MB)
+            r_baseline = reserve.get("baseline_mb")
             r_trend = reserve.get("trend")
-            if r_level == "critical" and isinstance(r_headroom, (int, float)):
-                alerts.append(f"RAM pod prahom zastavenia zberu: rezerva {r_headroom:.0f} MB "
-                              f"(voľných {r_avail:.0f} MB < prah {r_baseline:.0f} MB)")
-            elif r_level == "warn" and isinstance(r_headroom, (int, float)):
-                alerts.append(f"Malá rezerva do zastavenia zberu: {r_headroom:.0f} MB "
-                              f"nad prahom {r_baseline:.0f} MB")
+            # None-safe formátovanie – malformed reserve nesmie hodiť
+            def _fmt(v: Any) -> str:
+                return f"{v:.0f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else "?"
+            if r_level == "critical" and isinstance(r_headroom, (int, float)) and not isinstance(r_headroom, bool):
+                alerts.append(f"RAM pod prahom zastavenia zberu: rezerva {_fmt(r_headroom)} MB "
+                              f"(voľných {_fmt(r_avail)} MB < prah {_fmt(r_baseline)} MB)")
+            elif r_level == "warn" and isinstance(r_headroom, (int, float)) and not isinstance(r_headroom, bool):
+                alerts.append(f"Malá rezerva do zastavenia zberu: {_fmt(r_headroom)} MB "
+                              f"nad prahom {_fmt(r_baseline)} MB")
             elif r_trend == "falling":
                 alerts.append("Rezerva do zastavenia zberu klesá (posledná hodina)")
         for g in (durable.get("growth") or []):
             if isinstance(g, dict) and isinstance(g.get("unit"), str):
                 alerts.append(f"{g['unit']}: trvalý rast RAM "
                               f"{g.get('from_mb', '?')} → {g.get('to_mb', '?')} MB")
+        # Surface durable append failure ako bounded telemetry
+        incomplete = durable.get("incomplete")
+        if isinstance(incomplete, dict) and incomplete:
+            failed_streams = [k for k, v in incomplete.items() if v]
+            if failed_streams:
+                alerts.append(f"RAM história neúplná (zápis zlyhal): {', '.join(failed_streams)}")
     status = {
         "schema": SCHEMA,
         "at": now,
@@ -790,7 +799,23 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                 sample = read_reader_memory(effective_state_dir, role, now=float(now),
                                             active_main_pid=active_pid)
                 ram_history.record_reader(sample)
-            durable_snapshot = ram_history.snapshot(float(now))
+            # Zber live MainPID pre filtráciu growth (reštart = stará PID sa nehlási)
+            live_pids: dict[str, int | None] = {}
+            for name in names:
+                props = raw.get(name) or {}
+                mp = props.get("MainPID")
+                live_pids[name] = mp if isinstance(mp, int) and not isinstance(mp, bool) and mp > 0 else None
+            durable_snapshot = ram_history.snapshot(float(now), live_pids=live_pids)
+            # Čerstvý reserve z AKTUÁLNEJ hodnoty MemAvailable – prepíše cache
+            # (cache má charty/trendy 240 s, ale reserve musí byť vždy fresh)
+            if durable_snapshot is not None and durable_snapshot.get("available"):
+                fresh_reserve = ram_history.refresh_reserve(avail_now, now=float(now))
+                durable_snapshot = {**durable_snapshot, "reserve": fresh_reserve}
+                # RSS partial flag – fresh_trunc znamená orezaný zoznam procesov
+                if fresh_trunc:
+                    inc = dict(durable_snapshot.get("incomplete") or {})
+                    inc["rss_partial"] = True
+                    durable_snapshot = {**durable_snapshot, "incomplete": inc}
         except Exception:
             durable_snapshot = None   # durable zlyhanie nikdy nezhodí status
     status, _ = build_status(now, raw, history, disk_path=disk_path,
