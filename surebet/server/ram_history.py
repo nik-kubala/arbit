@@ -1,4 +1,4 @@
-"""Trvalá ohraničená 14-dňová história RAM na službu + reader counters (C13).
+"""Trvalá ohraničená 14-dňová história RAM na službu + reader counters (C14).
 
 Doplnok k nízko-latenčnej `history.json` (tá sa prepisuje celá pri každom polle
 a rotovala po ~32 min). Táto história je append-only NDJSON po denných súboroch

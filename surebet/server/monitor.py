@@ -640,36 +640,8 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
         history["guard_stop_reason"] = str(guard_stop_reason)[:240]
     # ---- durable 14-day RAM history: preaggregated ranges + reserve/growth warnings ----
     durable_out: dict[str, Any] | None = None
-    if isinstance(durable, dict) and durable.get("available"):
-        durable_out = durable
-        reserve = durable.get("reserve")
-        if isinstance(reserve, dict):
-            r_level = reserve.get("level")
-            r_headroom = reserve.get("headroom_mb")
-            r_avail = reserve.get("available_mb")
-            r_baseline = reserve.get("baseline_mb")
-            r_trend = reserve.get("trend")
-            # None-safe formátovanie – malformed reserve nesmie hodiť
-            def _fmt(v: Any) -> str:
-                return f"{v:.0f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else "?"
-            # Alert len pri skutočne nízkom headroome – falling trend pri vysokom
-            # headroome NESMIE vytvoriť false "Malá rezerva"
-            if r_level == "critical" and isinstance(r_headroom, (int, float)) and not isinstance(r_headroom, bool):
-                alerts.append(f"RAM pod prahom zastavenia zberu: rezerva {_fmt(r_headroom)} MB "
-                              f"(voľných {_fmt(r_avail)} MB < prah {_fmt(r_baseline)} MB)")
-            elif r_level == "warn" and isinstance(r_headroom, (int, float)) and not isinstance(r_headroom, bool):
-                alerts.append(f"Malá rezerva do zastavenia zberu: {_fmt(r_headroom)} MB "
-                              f"nad prahom {_fmt(r_baseline)} MB")
-            elif (r_trend == "falling" and isinstance(r_headroom, (int, float))
-                  and not isinstance(r_headroom, bool) and r_headroom < RESERVE_WARN_HEADROOM_MB * 2):
-                # Falling trend hlásime len ak je headroom už relatívne nízky
-                alerts.append("Rezerva do zastavenia zberu klesá (posledná hodina)")
-        for g in (durable.get("growth") or []):
-            if isinstance(g, dict) and isinstance(g.get("unit"), str):
-                alerts.append(f"{g['unit']}: trvalý rast RAM "
-                              f"{g.get('from_mb', '?')} → {g.get('to_mb', '?')} MB")
-        # Surface durable append failure ako bounded telemetry – ľudský súhrn,
-        # žiadne machine keys (rss_partial a pod.) pre používateľa
+    if isinstance(durable, dict):
+        # Incomplete flagy sa surfajjú AJ pri available=False (prvý zápis zlyhal)
         incomplete = durable.get("incomplete")
         if isinstance(incomplete, dict) and incomplete:
             _STREAM_LABELS = {
@@ -682,6 +654,40 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             failed = [_STREAM_LABELS.get(k, k) for k, v in incomplete.items() if v]
             if failed:
                 alerts.append(f"RAM história neúplná: {', '.join(failed)}")
+        if durable.get("available"):
+            durable_out = durable
+            reserve = durable.get("reserve")
+            if isinstance(reserve, dict):
+                r_level = reserve.get("level")
+                r_headroom = reserve.get("headroom_mb")
+                r_avail = reserve.get("available_mb")
+                r_baseline = reserve.get("baseline_mb")
+                r_trend = reserve.get("trend")
+                # None-safe formátovanie – malformed reserve nesmie hodiť
+                def _fmt(v: Any) -> str:
+                    return f"{v:.0f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else "?"
+                _headroom_ok = (isinstance(r_headroom, (int, float))
+                                and not isinstance(r_headroom, bool))
+                # Alert len pri skutočne nízkom headroome – falling trend pri vysokom
+                # headroome NESMIE vytvoriť false "Malá rezerva" (compute_reserve
+                # eskaluje ok→warn pri falling aj pri vysokom headroome)
+                if r_level == "critical" and _headroom_ok:
+                    alerts.append(f"RAM pod prahom zastavenia zberu: rezerva {_fmt(r_headroom)} MB "
+                                  f"(voľných {_fmt(r_avail)} MB < prah {_fmt(r_baseline)} MB)")
+                elif (r_level == "warn" and _headroom_ok
+                      and r_headroom < RESERVE_WARN_HEADROOM_MB):
+                    # "Malá rezerva" len pri SKUTOČNE nízkom headroome,
+                    # nie len preto že level==warn z falling eskalácie
+                    alerts.append(f"Malá rezerva do zastavenia zberu: {_fmt(r_headroom)} MB "
+                                  f"nad prahom {_fmt(r_baseline)} MB")
+                elif (r_trend == "falling" and _headroom_ok
+                      and r_headroom < RESERVE_WARN_HEADROOM_MB * 2):
+                    # Falling trend hlásime len ak je headroom už relatívne nízky
+                    alerts.append("Rezerva do zastavenia zberu klesá (posledná hodina)")
+            for g in (durable.get("growth") or []):
+                if isinstance(g, dict) and isinstance(g.get("unit"), str):
+                    alerts.append(f"{g['unit']}: trvalý rast RAM "
+                                  f"{g.get('from_mb', '?')} → {g.get('to_mb', '?')} MB")
     status = {
         "schema": SCHEMA,
         "at": now,
@@ -820,10 +826,12 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
             durable_snapshot = ram_history.snapshot(float(now), live_pids=live_pids)
             # Čerstvý reserve z AKTUÁLNEJ hodnoty MemAvailable – prepíše cache
             # (cache má charty/trendy 240 s, ale reserve musí byť vždy fresh)
-            if durable_snapshot is not None and durable_snapshot.get("available"):
-                fresh_reserve = ram_history.refresh_reserve(avail_now, now=float(now))
-                durable_snapshot = {**durable_snapshot, "reserve": fresh_reserve}
-                # RSS partial flag – fresh_trunc znamená orezaný zoznam procesov
+            if durable_snapshot is not None:
+                if durable_snapshot.get("available"):
+                    fresh_reserve = ram_history.refresh_reserve(avail_now, now=float(now))
+                    durable_snapshot = {**durable_snapshot, "reserve": fresh_reserve}
+                # RSS partial flag – fresh_trunc znamená orezaný zoznam procesov.
+                # Pridá sa AJ pri available=False (prvý zápis zlyhal).
                 if fresh_trunc:
                     inc = dict(durable_snapshot.get("incomplete") or {})
                     inc["rss_partial"] = True

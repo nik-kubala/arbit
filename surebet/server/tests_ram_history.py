@@ -17,11 +17,13 @@ import stat
 import tempfile
 import time
 from pathlib import Path
+from unittest import mock
 
 from . import ram_history as rh
 from .collection_guard import MIN_AVAILABLE_GIB
-from .monitor import collect_once, collect_host_only, read_memory_stat_anon
-from .ram_history import DurableRamHistory, _GrowthTracker, compute_reserve
+from .monitor import build_status, collect_once, collect_host_only, read_memory_stat_anon
+from .ram_history import (DurableRamHistory, RESERVE_BASELINE_MB,
+                          RESERVE_WARN_HEADROOM_MB, _GrowthTracker, compute_reserve)
 
 BASELINE_MB = float(MIN_AVAILABLE_GIB * 1024)   # 8192 MB
 
@@ -374,63 +376,149 @@ def test_growth_fast_restart_no_stale_alert() -> None:
         assert len(snap["growth"]) == 0, f"stale growth after fast restart: {snap['growth']}"
 
 
+def _minimal_build_status(durable: dict, *, now: float = 10000.0) -> tuple[dict, list[str]]:
+    """Zavolá reálny build_status s minimálnym syntetickým vstupom."""
+    return build_status(
+        now, {}, {"samples": []},
+        meminfo={"MemTotal": 16000, "MemAvailable": 10000, "SwapTotal": 0, "SwapFree": 0},
+        load=[0.0, 0.0, 0.0],
+        disk={"total_mb": 1000.0, "free_mb": 900.0, "used_pct": 10.0},
+        psi={"cpu": None, "memory": None},
+        swap_counters=(None, None),
+        processes=[], processes_at=None,
+        guard={"state": "unknown", "approved": None,
+               "last_stop_at": None, "last_stop_reason": None},
+        sizes=[],
+        durable=durable,
+    )
+
+
 def test_no_false_warn_at_high_headroom_falling() -> None:
-    """Falling trend pri vysokom headroome NESMIE vytvoriť false warn."""
+    """Falling trend pri vysokom headroome NESMIE vytvoriť false 'Malá rezerva'.
+
+    Používa REÁLNY compute_reserve(13192, trend="falling") výstup ako vstup
+    pre build_status – compute_reserve eskaluje ok→warn pri falling aj pri
+    vysokom headroome, ale build_status NESMIE vypísať 'Malá rezerva'."""
     now = time.time()
-    # Vysoký headroom (5000 MB nad prahom) + falling trend
-    r = compute_reserve(13192.0, now=now, trend="falling")  # 13192 - 8192 = 5000 MB headroom
-    # compute_reserve povýši ok→warn pri falling, ale build_status alert
-    # by sa nemal spustiť pri vysokom headroome
-    # Testujeme priamo logiku alertu:
-    headroom = r["headroom_mb"]
-    assert headroom == 5000.0
-    # Alert by sa mal spustiť len ak headroom < RESERVE_WARN_HEADROOM_MB * 2 = 2048
-    from .ram_history import RESERVE_WARN_HEADROOM_MB
-    should_alert = headroom < RESERVE_WARN_HEADROOM_MB * 2
-    assert not should_alert, "false warn at high headroom!"
+    # Reálny výstup compute_reserve pri vysokom headroome + falling trende
+    real_reserve = compute_reserve(13192.0, now=now, trend="falling")
+    # compute_reserve eskaluje level na "warn" aj pri 5000 MB headroome
+    assert real_reserve["level"] == "warn", real_reserve
+    assert real_reserve["headroom_mb"] == 5000.0, real_reserve
+    durable = {
+        "available": True,
+        "ranges": {},
+        "reserve": real_reserve,   # reálny výstup, nie ručne vyrobený
+        "growth": [],
+        "incomplete": {},
+        "oldest_at": now - 3600,
+        "newest_at": now,
+    }
+    _status, alerts = _minimal_build_status(durable, now=now)
+    alert_text = " ".join(alerts)
+    # Pri headroome 5000 MB NESMIE byť "Malá rezerva" ani "klesá"
+    assert "Malá rezerva" not in alert_text, f"false warn from real compute_reserve: {alerts}"
+    assert "klesá" not in alert_text, f"false falling alert at high headroom: {alerts}"
+
+
+def test_falling_alert_at_low_headroom() -> None:
+    """Falling trend pri NÍZKOM headroome SMIE vytvoriť alert (kontrola opačného prípadu).
+    Tiež používa reálny compute_reserve výstup."""
+    now = time.time()
+    # Reálny compute_reserve pri nízkom headroome: 9000 - 8192 = 808 MB
+    real_reserve = compute_reserve(9000.0, now=now, trend="falling")
+    assert real_reserve["headroom_mb"] == 808.0, real_reserve
+    durable = {
+        "available": True,
+        "ranges": {},
+        "reserve": real_reserve,
+        "growth": [],
+        "incomplete": {},
+        "oldest_at": now - 3600,
+        "newest_at": now,
+    }
+    _status, alerts = _minimal_build_status(durable, now=now)
+    alert_text = " ".join(alerts)
+    # Pri nízkom headroome (808 MB < 1024 warn prah) alert BY mal byť
+    assert "rezerva" in alert_text.lower() or "klesá" in alert_text.lower(), \
+        f"expected reserve alert at low headroom: {alerts}"
+
+
+def test_incomplete_survives_failed_first_write() -> None:
+    """Pri zlyhaní PRVÉHO zápisu (available=False) sa incomplete flagy nesmú stratiť.
+    build_status ich musí surfovať aj na prázdnom úložisku."""
+    now = time.time()
+    # Simulácia: prvý zápis zlyhal → available=False, ale incomplete flagy sú nastavené
+    durable = {
+        "available": False,
+        "ranges": {},
+        "reserve": {"level": "unknown", "headroom_mb": None,
+                     "baseline_mb": RESERVE_BASELINE_MB},
+        "growth": [],
+        "incomplete": {"host": True, "svc": True},
+        "oldest_at": None,
+        "newest_at": None,
+    }
+    _status, alerts = _minimal_build_status(durable, now=now)
+    alert_text = " ".join(alerts)
+    # Incomplete warning MUSÍ byť aj pri available=False
+    assert "neúplná" in alert_text, f"incomplete lost on first write failure: {alerts}"
+    assert "hostiteľské vzorky" in alert_text, f"missing host label: {alerts}"
+    assert "vzorky služieb" in alert_text, f"missing svc label: {alerts}"
 
 
 def test_default_output_path_none_when_not_writable() -> None:
-    """default_output_path vráti None ak adresár neexistuje/nie je zapísateľný."""
-    from ..ingestion.reader_memory import default_output_path
+    """default_output_path vráti None ak adresár neexistuje/nie je zapísateľný.
+
+    Deterministické aj pre root: read-only vetva používa mock os.access→False,
+    pretože root obchádza chmod(0444)."""
+    from ..ingestion import reader_memory as _rm
     with tempfile.TemporaryDirectory() as tmp:
-        # Neexistujúci adresár → None
-        result = default_output_path("scanner", state_root=tmp + "/nonexistent")
+        # Neexistujúci adresár → None (reálna kontrola, bez mocku)
+        result = _rm.default_output_path("scanner", state_root=tmp + "/nonexistent")
         assert result is None, f"expected None, got {result}"
-        # Existujúci ale read-only adresár → None
+        # Read-only adresár → None cez mock os.access (deterministické aj pre root)
         readonly = Path(tmp) / "readonly" / "scanner"
         readonly.mkdir(parents=True)
-        readonly.chmod(0o444)
-        try:
-            result = default_output_path("scanner", state_root=str(Path(tmp) / "readonly"))
-            assert result is None, f"expected None for read-only, got {result}"
-        finally:
-            readonly.chmod(0o755)
-        # Zapísateľný adresár → platná cesta
+        with mock.patch("os.access", return_value=False):
+            result = _rm.default_output_path("scanner", state_root=str(Path(tmp) / "readonly"))
+            assert result is None, f"expected None for read-only (mocked), got {result}"
+        # Zapísateľný adresár → platná cesta (reálna kontrola, bez mocku)
         writable = Path(tmp) / "writable" / "scanner"
         writable.mkdir(parents=True)
-        result = default_output_path("scanner", state_root=str(Path(tmp) / "writable"))
+        result = _rm.default_output_path("scanner", state_root=str(Path(tmp) / "writable"))
         assert result is not None
         assert result.endswith("scanner/reader-memory.json")
 
 
 def test_incomplete_human_slovak_labels() -> None:
-    """Incomplete flags sa zobrazia s ľudskými slovenskými labelmi, nie machine keys."""
-    # Simuluj build_status logiku pre incomplete flagy
-    _STREAM_LABELS = {
-        "host": "hostiteľské vzorky",
-        "svc": "vzorky služieb",
-        "rss": "RSS/PSS agregáty",
-        "readers": "telemetria čitateľov",
-        "rss_partial": "RSS/PSS sken (orezaný zoznam procesov)",
+    """Incomplete flags cez reálny build_status – ľudské slovenské labely,
+    žiadne machine keys, partial scan sa nehlási ako zlyhaný zápis."""
+    now = time.time()
+    durable = {
+        "available": True,
+        "ranges": {},
+        "reserve": {
+            "level": "ok", "headroom_mb": 5000.0, "available_mb": 13192.0,
+            "baseline_mb": RESERVE_BASELINE_MB, "trend": "stable",
+            "at": now, "stale": False,
+        },
+        "growth": [],
+        "incomplete": {"host": True, "rss_partial": True, "svc": False},
+        "oldest_at": now - 3600,
+        "newest_at": now,
     }
-    incomplete = {"host": True, "rss_partial": True, "svc": False}
-    failed = [_STREAM_LABELS.get(k, k) for k, v in incomplete.items() if v]
-    assert "hostiteľské vzorky" in failed
-    assert "RSS/PSS sken (orezaný zoznam procesov)" in failed
-    # Machine keys sa nesmú objaviť
-    assert "rss_partial" not in failed
-    assert "host" not in failed
+    _status, alerts = _minimal_build_status(durable, now=now)
+    alert_text = " ".join(alerts)
+    # Ľudské slovenské labely musia byť prítomné
+    assert "hostiteľské vzorky" in alert_text, f"missing human label: {alerts}"
+    assert "RSS/PSS sken" in alert_text, f"missing rss_partial human label: {alerts}"
+    # Machine keys sa NESMÚ objaviť v alerte
+    assert "rss_partial" not in alert_text, f"machine key leaked: {alerts}"
+    # Partial scan sa nehlási ako "zlyhal" (failed write)
+    assert "zlyhal" not in alert_text.lower(), f"partial misreported as failed: {alerts}"
+    # svc=False sa nehlási
+    assert "vzorky služieb" not in alert_text, f"false positive for svc: {alerts}"
 
 
 # === 3. Bucket boundary clamp =================================================
