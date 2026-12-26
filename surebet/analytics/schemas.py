@@ -1,39 +1,32 @@
 """Canonical typed contracts and frozen DTOs for ``surebet.analytics``.
 
 Pure Python stdlib + read-only references to ``surebet.execution`` contracts.
-Strict scope: the 6 Slovak bookmakers ONLY (``Stake`` is excluded everywhere).
+Scope: registered Slovak sessions only (``Stake`` is excluded everywhere).
 Zero real balances, credentials, or PII in any DTO.
 """
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from itertools import combinations
 from typing import Any
 
-from surebet.execution.pilot_contracts import LIVE_CAPABILITIES
+from surebet.bookmaker_registry import SK_BOOKS
+from surebet.execution.pilot_contracts import LIVE_CAPABILITIES, PILOT_DRY_PAIRS
 from surebet.execution.storno import get_storno_rule
 
 # ---------------------------------------------------------------------------
-# Canonical 6-Bookmaker Slovak Scope (Stake strictly excluded)
+# Canonical Slovak scope (Stake strictly excluded)
 # ---------------------------------------------------------------------------
 
-SK_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "TipsportSK",
-    "Synottip",
-    "MonacoBetSK",
-)
+SK_BOOKMAKERS = SK_BOOKS
 SK_BOOKMAKERS_SET: frozenset[str] = frozenset(SK_BOOKMAKERS)
 
-SK_PAIRS_15: tuple[tuple[str, str], ...] = tuple(
-    sorted(
-        (a, b) if a < b else (b, a)
-        for a, b in combinations(SK_BOOKMAKERS, 2)
-    )
-)
+# Keep the public name and unordered keys. Only pairs with a feasible direction
+# enter planning; per-book telemetry still covers every registered SK session.
+SK_PAIRS_15: tuple[tuple[str, str], ...] = tuple(sorted(
+    (a, b) if a < b else (b, a) for a, b in PILOT_DRY_PAIRS
+))
+ELIGIBLE_SK_BOOKMAKERS = tuple(b for b in SK_BOOKMAKERS if any(b in pair for pair in SK_PAIRS_15))
 
 SPORT_MATCH_DURATION_HOURS: Mapping[str, float] = {
     "soccer": 2.0,
@@ -74,6 +67,14 @@ def canonical_pair(book_a: str, book_b: str) -> tuple[str, str]:
     if book_a == book_b:
         raise ValueError(f"Pair bookmakers must be distinct, got {book_a!r}")
     return (book_a, book_b) if book_a < book_b else (book_b, book_a)
+
+
+def planning_pair(book_a: str, book_b: str) -> tuple[str, str]:
+    """Canonical pair with at least one approved order, unlike a historical pair key."""
+    pair = canonical_pair(book_a, book_b)
+    if pair not in SK_PAIRS_15:
+        raise ValueError("No approved direction for this bookmaker pair")
+    return pair
 
 
 def pair_key_str(pair: tuple[str, str]) -> str:
@@ -123,11 +124,18 @@ class BookmakerCapability:
 
 
 def get_bookmaker_capabilities() -> dict[str, BookmakerCapability]:
-    """Build capability records for all 6 SK bookmakers from repo sources of truth."""
+    """Include new SK sessions in telemetry without implying execution privileges."""
     out: dict[str, BookmakerCapability] = {}
     for book in SK_BOOKMAKERS:
-        cap = LIVE_CAPABILITIES[book]
         rule = get_storno_rule(book)
+        cap = LIVE_CAPABILITIES.get(book)
+        if cap is None:
+            out[book] = BookmakerCapability(
+                bookmaker=book, online_cancel_supported=False, cancel_window_sec=None,
+                min_cancel_window_sec=None, effective_window_sec=None, cancel_conditional=False,
+                storno_rank=int(rule.rank), live_adapter_unlocked=False, max_leg_order_role="FORBIDDEN",
+            )
+            continue
         eff_win: int | None = None
         if cap.online_cancel_supported:
             if rule.window_seconds is not None:

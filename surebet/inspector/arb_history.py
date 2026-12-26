@@ -528,7 +528,7 @@ CREATE INDEX IF NOT EXISTS opps_lane_last ON opps (lane, last);
 CREATE INDEX IF NOT EXISTS opps_last ON opps (last);
 """
 
-_SCHEMA2 = """
+_EPISODES_TABLE = """
 CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, producer TEXT NOT NULL, lane TEXT NOT NULL,
                                      run TEXT NOT NULL, group_key TEXT NOT NULL, key TEXT NOT NULL, since REAL NOT NULL,
                                      started REAL NOT NULL, last REAL NOT NULL, ended REAL, state TEXT NOT NULL,
@@ -537,6 +537,23 @@ CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, produ
                                      books TEXT, search TEXT, first_data BLOB NOT NULL, latest_data BLOB NOT NULL, first_summary BLOB, latest_summary BLOB, end_kind TEXT, end_cause TEXT, fingerprint TEXT, publication_verified INTEGER, identity_verified INTEGER,
                                      detected_at REAL, verified_at REAL, confirmed_at REAL, prep_started_at REAL, prep_finished_at REAL, was_verified INTEGER DEFAULT 0, valid_verification_sec REAL DEFAULT 0.0,
                                      UNIQUE (producer, lane, run, key, since));
+"""
+
+# Independent identities across runs. Repeated sightings change state and last.
+_LOOKUP_INDEXES = {
+    "episodes_key_producer_lane": ("key", "producer", "lane"),
+    # A group-first index can make recent_groups() read last from every
+    # producer row after ANALYZE. Context lookups already constrain the lane.
+    "episodes_lane_group_producer": ("lane", "group_key", "producer"),
+}
+
+
+def _create_lookup_index(con, name: str) -> None:
+    columns = _LOOKUP_INDEXES[name]
+    con.execute(f"CREATE INDEX {name} ON episodes ({', '.join(columns)})")
+
+
+_SCHEMA2 = _EPISODES_TABLE + """
 CREATE INDEX IF NOT EXISTS episodes_group_last ON episodes (group_key, last);
 CREATE INDEX IF NOT EXISTS episodes_prod_lane_state_last ON episodes (producer, lane, state, last);
 CREATE INDEX IF NOT EXISTS episodes_last ON episodes (last);
@@ -827,6 +844,15 @@ class ArbHistory:
             # Krátke ro snapshoty len pre file DB vo WAL (init vyžiadal WAL; :memory:
             # zostáva na jedinom _con pod RLock – izolované inštancie by sa inak rozdelili).
             self._use_reader = (path != ":memory:") and (cur_mode == "wal")
+            # Never build optional indexes on a running archive. Another opener
+            # can create the schema between the first read and BEGIN IMMEDIATE.
+            any_object = "SELECT 1 FROM main.sqlite_master LIMIT 1"
+            if self._con.execute(any_object).fetchone() is None:
+                with self._transaction():
+                    if self._con.execute(any_object).fetchone() is None and (path == ":memory:" or self._disk_ok()):
+                        self._con.execute(_EPISODES_TABLE)
+                        for name in _LOOKUP_INDEXES:
+                            _create_lookup_index(self._con, name)
             self._con.executescript(_SCHEMA)
             self._con.executescript(_SCHEMA2)
             def _alter(table: str, col: str, typ: str) -> bool:

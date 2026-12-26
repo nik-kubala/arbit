@@ -54,7 +54,7 @@ a demonstrated violation is NESPLNENÉ. The remaining-behavior row is a list, no
 | Verdict | Minimum evidence for the stated scope |
 |---|---|
 | Native operational readiness | Run the documented one-command collector with no browser/extension/session dependency or manual navigation. Observe automatic discovery, continuous collection, real updates, freshness and permitted recovery/fail-closed behavior; standard `/odds/v1` and the mandatory Inspector checklist. Bookmaker configuration/protocol differences are allowed; see `architecture.md` |
-| Browser-dependent operational readiness | The exception record, exact startup/manual/session dependencies and the same runtime/contract/freshness/recovery checks for its actual scope. Not native readiness; running in a browser does not prove completeness |
+| Browser-dependent operational readiness | Transport decision, exact startup/manual/session dependencies and the same runtime/contract/freshness/recovery checks for its actual scope. Running in a browser does not prove completeness |
 | Offline implementation correctness | Recorded mapping, semantics, continuity/recovery, false-arbitrage tests, evidence and mechanical/Inspector contract gate outputs. Proves only these inputs, never real operational readiness |
 | Verified real PREMATCH collection | Real catalogue discovery and event-detail collection with prices; observed refreshes, additions/removals or documented unobserved lifecycle cases; runtime coverage and freshness for a stated interval |
 | Verified real LIVE collection | Real discovery and event markets/prices with actual price/detailed availability updates reaching the contract/export, not just overview scores; continuity, freshness and observed recovery limitations for the interval |
@@ -65,8 +65,8 @@ An HTTP success, WebSocket handshake, subscription ACK or local `/odds/v1` expor
 individual step. None, nor a passing mechanical gate, establishes operational completeness.
 Offline replay of recovery is not a real recovery observation; report the two separately.
 
-For a successful **native-first integration**, all applicable target criteria in `architecture.md` must
-be evidenced: native operational readiness, real PREMATCH and LIVE collection, comprehensive accessible
+For operational acceptance, all applicable target criteria in `architecture.md` must
+be evidenced: readiness of the chosen transport, real collection in every claimed mode, comprehensive accessible
 coverage, existing semantics/fail-closed requirements and mandatory Inspector compatibility. If the
 bookmaker genuinely has no mode, cite evidence of absence, not merely an empty response. Filters,
 manual-tab-only collection, missing denominators or unobserved updates cannot be called comprehensive.
@@ -76,17 +76,19 @@ Record the exact launch command/configuration, consent scope and independent boo
 Use a stated interval; show source/contract/export prices over time, observed suspension,
 reopening/removal and recovery where available, and account for lifecycle cases not observed.
 Inspector reads only `/odds/v1` and must not generate bookmaker requests (`inspector.md`).
-For browser exceptions explicitly record automatic vs manually opened-view coverage, session renewal
+For browser collectors explicitly record automatic vs manually opened-view coverage, session renewal
 and failure behavior. Research/browser consent and production architecture approval remain separate.
 
 ## Gate before reporting
 
 ```
-venv/bin/python -m surebet.bookmakers.<key>.tests
-venv/bin/python -m surebet.ingestion evidence <key>
-venv/bin/python .opencode/skills/bookmaker-integration/scripts/check_integration.py <key> [--inspector <worktree>]   # runs check_inspector.py
-venv/bin/python -m surebet.tests            # Python 3.11
-venv314/bin/python -m surebet.tests         # Python 3.14 (use whatever 3.14 venv exists)
+export PYTHONPATH="$PWD"
+cd "$(mktemp -d)"
+python -m surebet.bookmakers.<key>.tests
+python -m surebet.ingestion evidence <key>
+python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" <key> [--inspector <worktree>]
+python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" --all
+python -m surebet.tests                    # Python 3.11, 3.13, 3.15 in separate clean environments
 ```
 
 plus the isolated demo from `README.md` (temporary working directory, blank `TELEGRAM_*`). Report the
