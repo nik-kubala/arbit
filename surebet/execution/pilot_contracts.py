@@ -88,11 +88,26 @@ LIVE_CAPABILITIES = MappingProxyType({
     for rule in (STORNO_MATRIX[book],)
 })
 
-# Stable DRY-RUN order. LIVE requires policy authorization and separately plans protection.
-# Order is leg order: Synottip has no online storno, so it is always the second leg.
-PILOT_DRY_PAIRS: tuple[tuple[str, str], ...] = tuple(
-    combinations((book for book in CANONICAL_BOOKMAKERS if book in LIVE_CAPABILITIES), 2)
-)
+def permits_leg(bookmaker: str, *, first: bool) -> bool:
+    """Static ceiling for a new attempt. LIVE still requires policy and current storno proof."""
+    cap = LIVE_CAPABILITIES.get(bookmaker)
+    if cap is None or not cap.live_adapter_unlocked:
+        return False
+    if first:
+        return cap.max_leg_order_role == "EITHER" and cap.online_cancel_supported
+    return cap.max_leg_order_role in ("EITHER", "LEG2_ONLY")
+
+
+def _dry_pairs():
+    # Keep the existing canonical order unless only the reverse direction is safe.
+    for a, b in combinations(CANONICAL_BOOKMAKERS, 2):
+        if permits_leg(a, first=True) and permits_leg(b, first=False):
+            yield a, b
+        elif permits_leg(b, first=True) and permits_leg(a, first=False):
+            yield b, a
+
+
+PILOT_DRY_PAIRS: tuple[tuple[str, str], ...] = tuple(_dry_pairs())
 
 
 def is_dry_only_pair(pair: tuple[str, str] | list[str]) -> bool:
