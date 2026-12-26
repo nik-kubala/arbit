@@ -9,7 +9,7 @@ import {
   bKey, bookStatus, qualityOf, normQuality, lastQualityPoint, seriesFor, resourceSeries, bookReasons,
   overallVerdict, bookModes, bandwidthBooks, unitRows, hostInfo,
   ingestionRows, collectorRows, rateRows, diagText, formatSince, unitStateLabel,
-  durableMemoryInfo, durableUnitSeries, durableAvailableSeries, reserveLabel,
+  durableMemoryInfo, durableUnitSeries, durableAvailableSeries, durableUnitNames, reserveLabel,
 } from "./admin_model.js";
 
 const PAGES = [
@@ -249,19 +249,19 @@ function pagePrevadzka(ctx, feed) {
   const totalReq = bw.reduce((a, b) => a + (b.requests || 0), 0);
   const failedCollectors = collectorRows(d.ops).filter((c) => !c.reachable || /fail|blocked|denied/i.test(`${c.state || ""} ${c.reason || ""} ${c.error || ""}`));
   const bars = bw.map((b) => ({ label: bookInfo(b.key || b.bookmaker).name, value: b.bytes_mb ?? 0, color: COL[b.key] || "var(--c1)" }));
-  // Trvalá 14-dňová RAM história (durable storage monitora)
+  // Trvalá RAM história (durable storage monitora) – headroom nad guard prahom
   const durable = durableMemoryInfo(d.host);
   const durableRange = feed.durableRange || "6h";
   const durableAvail = durableAvailableSeries(durable.ranges, durableRange);
-  const durableUnitNames = [...new Set(
-    (durable.ranges[durableRange] || []).flatMap((p) => Object.keys(p.units_mb || {})))];
+  const durableNames = durableUnitNames(durable.ranges, durableRange);
   const DURABLE_COLORS = ["var(--c1)", "var(--c2)", "var(--c3)", "var(--c4)", "var(--c5)", "var(--c6)"];
-  const durableUnitSeriesList = durableUnitNames.slice(0, 6).map((name, i) => ({
+  const durableUnitSeriesList = durableNames.slice(0, 6).map((name, i) => ({
     name: name.replace(/^surebet-server-/, "").replace(/\.service$/, ""),
     color: DURABLE_COLORS[i % DURABLE_COLORS.length],
     points: durableUnitSeries(durable.ranges, durableRange, name),
   })).filter((s) => s.points.length > 0);
   const reserveInfo = reserveLabel(durable.reserve);
+  const RANGE_LABELS = { "1h": "1 h", "6h": "6 h", "24h": "24 h" };
 
   const unitRowsEls = units.map((u) => {
     const bad = u.active === "failed";
@@ -318,7 +318,7 @@ function pagePrevadzka(ctx, feed) {
           : emptyState("Bez prenosu", "V tomto rozsahu neprešli žiadne dáta.", "swap"))),
     durable.available ? h("section", { class: "card card-pad" },
       h("div", { class: "ad-quality-bar" },
-        h("h3", { style: { margin: 0 } }, "Trvalá história RAM (14 dní)"),
+        h("h3", { style: { margin: 0 } }, "História RAM"),
         h("div", { class: "ad-ranges", role: "group", "aria-label": "Rozsah RAM histórie" },
           [["1h", "1 h"], ["6h", "6 h"], ["24h", "24 h"]].map(([key, label]) =>
             h("button", {
@@ -327,9 +327,11 @@ function pagePrevadzka(ctx, feed) {
             }, label))),
         reserveInfo ? stPill(reserveInfo.level) : null),
       h("p", { class: "sub" },
-        durable.oldest_at
-          ? `Dáta od ${fmt.dateTime(durable.oldest_at)} · voľná RAM ${kb(durable.reserve?.available_mb)}${durable.reserve?.trend === "falling" ? " (klesá)" : durable.reserve?.trend === "rising" ? " (stúpa)" : ""}`
-          : "Zatiaľ bez historických dát."),
+        durable.reserve && isNum(durable.reserve.headroom_mb)
+          ? `Rezerva do zastavenia zberu ${kb(durable.reserve.headroom_mb)} · voľných ${kb(durable.reserve.available_mb)} (prah ${kb(durable.reserve.baseline_mb)})${durable.reserve.trend === "falling" ? " · klesá" : durable.reserve.trend === "rising" ? " · stúpa" : ""}${durable.reserve.stale ? " · staré dáta" : ""}`
+          : durable.oldest_at
+            ? `Dáta od ${fmt.dateTime(durable.oldest_at)} · rozsah ${RANGE_LABELS[durableRange] || durableRange}`
+            : "Zatiaľ bez historických dát."),
       durable.growth.length ? h("div", { class: "banner warn ad-inline-banner" },
         ico("warn", { size: 16 }),
         h("span", durable.growth.map((g) =>
@@ -338,7 +340,7 @@ function pagePrevadzka(ctx, feed) {
         lineChart([
           ...(durableAvail.length ? [{ name: "Voľná RAM", color: "var(--success)", points: durableAvail }] : []),
           ...durableUnitSeriesList,
-        ], { height: 200, yFmt: (v) => kb(v), xFmt: (t) => fmt.time(t), label: "RAM v čase" }))
+        ], { height: 200, yFmt: (v) => kb(v), xFmt: (t) => fmt.time(t), label: `RAM – ${RANGE_LABELS[durableRange] || durableRange}` }))
         : emptyState("Bez údajov", "Pre tento rozsah nie sú dáta.", "server")) : null,
     h("section", { class: "card card-pad" },
       h("h3", "Ingestia na zdroj"),

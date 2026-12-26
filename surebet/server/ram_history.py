@@ -1,16 +1,22 @@
-"""Trvalá ohraničená 14-dňová história RAM na službu + čítače čitateľov.
+"""Trvalá ohraničená 14-dňová história RAM na službu + reader counters (C13).
 
-Doplnok k nízko-latenčnej `history.json` (Tá sa prepisuje celá pri každom polle
-a rotovala po ~32 min; táto história je append-only NDJSON po denných súboroch,
-nikdy sa neprepisuje celá, má pevný retention 14 dní a stropy veľkosti.)
+Doplnok k nízko-latenčnej `history.json` (tá sa prepisuje celá pri každom polle
+a rotovala po ~32 min). Táto história je append-only NDJSON po denných súboroch
+s oddelenými streamami podľa cadencie:
 
-Layout pod `--ram-history-dir` (predvolene `<history parent>/ram-history/`):
-    raw-YYYY-MM-DD.ndjson      – append-only vzorky {at, available_mb, units_mb}
-    readers-YYYY-MM-DD.ndjson  – append-only validné vzorky reader-memory.json
+    host-YYYY-MM-DD.ndjson    – 5 s  {at, av, cp, mp}  (MemAvailable MB, CPU/mem PSI)
+    svc-YYYY-MM-DD.ndjson     – 15 s {at, u: {unit: [mem_mb, anon_mb, main_pid]}}
+    rss-YYYY-MM-DD.ndjson     – 60 s {at, u: {unit: [rss_mb, pss_mb]}}  (agregát zo scanu)
+    readers-YYYY-MM-DD.ndjson – pri zmene {at, role, pid, ...counts}
 
-Číta len vlastný adresár; príkazový riadok procesov nikdy neotvára. Chýbajúci,
-poškodený alebo plný disk = ticho preskočiť zápis/čítanie, nikdy pád monitora.
-Len štandardná knižnica.
+Kľúčové vlastnosti:
+- Reserve = headroom nad `collection_guard.MIN_AVAILABLE_GIB * 1024` MB (nie ľubovoľný prah).
+- MainPID zmena = hranica trendu (reštart); growth sa nepremostí cez zmenu PID.
+- Reader zápisy deduplikované podľa (role, at, pid) pri zápise, nie až pri čítaní.
+- Veľkosť sa kontroluje PRED appendom; súbory 0600, bez nasledovania symlinkov (O_NOFOLLOW).
+- Preagregácia streamuje riadok po riadku – nikdy nenačíta celý raw do RAM.
+- Chýbajúci/poškodený/plný disk = tiché preskočenie, nikdy pád monitora.
+- Príkazový riadok procesov sa nikdy neotvára; len štandardná knižnica.
 """
 from __future__ import annotations
 
@@ -22,30 +28,33 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .collection_guard import MIN_AVAILABLE_GIB
+
+# --- Reserve: headroom nad guard prahom --------------------------------------
+RESERVE_BASELINE_MB = float(MIN_AVAILABLE_GIB * 1024)   # 8 GiB = 8192 MB
+RESERVE_WARN_HEADROOM_MB = 1024.0    # warn pri headroom < 1 GiB nad guard prahom
+RESERVE_FALL_SEC = 3600.0            # trend: porovnanie s hodnotou ~1 h dozadu
+RESERVE_FALL_MB = 512.0              # pokles headroom o viac = "falling"
+
 # --- Stropy a retention -------------------------------------------------------
 RETENTION_DAYS = 14
-RAW_MAX_FILE_BYTES = 2 * 1024 * 1024       # denný raw súbor; pri prekročení sa nové vzorky zahodia
-READERS_MAX_FILE_BYTES = 1 * 1024 * 1024   # denný readers súbor
-TOTAL_MAX_BYTES = 24 * 1024 * 1024         # celý adresár; pri prekročení sa mažú najstaršie dni
-ROLLUP_SEC = 300.0                          # prepočet trendov/preagregácií ~5 min
-ROLLUP_CACHE_SEC = 240.0                    # cache preagregovaného výstupu pre status
+# Projekcia: 32 služieb × 5760 vzoriek/deň (15 s) × ~70 B = ~13 MB/deň svc
+#            + host 17280 × ~50 B = ~0,9 MB/deň + rss ~0,6 MB/deň + readers
+#            → ~15 MB/deň × 14 dní = ~210 MB; stropy s rezervou:
+MAX_FILE_BYTES = 16 * 1024 * 1024       # 16 MiB na denný súbor (pred appendom)
+TOTAL_MAX_BYTES = 256 * 1024 * 1024     # 256 MiB celý adresár (14 dní + rezerva)
+ROLLUP_SEC = 300.0                       # prune + invalidácia cache ~5 min
+ROLLUP_CACHE_SEC = 240.0                 # cache preagregovaného výstupu pre status
 
 # --- Preagregačné okná pre status (ohraničený počet bodov) -------------------
 RANGES: tuple[tuple[str, float, float, int], ...] = (
-    # (kľúč, pokrytie_sec, bucket_sec, max_bodov)
     ("1h", 3600.0, 300.0, 12),     # 5-min buckety
     ("6h", 21600.0, 900.0, 24),    # 15-min buckety
     ("24h", 86400.0, 3600.0, 24),  # 1-h buckety
 )
 
-# --- Reserve warning (MemAvailable trend z durable histórie) ------------------
-RESERVE_WARN_MB = 2048.0          # pod touto hranicou voľnej RAM = warn
-RESERVE_CRITICAL_MB = 1024.0      # pod touto hranicou = critical
-RESERVE_FALL_SEC = 3600.0         # pokles za poslednú hodinu…
-RESERVE_FALL_MB = 512.0           # …o viac než toto = warn "klesá"
-
-# --- Sustained growth z durable histórie (per služba, restart-aware) ----------
-GROWTH_MIN_SPAN_SEC = 3600.0      # aspoň hodina dát
+# --- Sustained growth z durable histórie (per služba, MainPID-aware) ----------
+GROWTH_MIN_SPAN_SEC = 3600.0      # aspoň hodina dát v jednom PID segmente
 GROWTH_MIN_DELTA_MB = 100.0       # a aspoň taký nárast
 GROWTH_MIN_UP_RATIO = 0.6         # väčšina krokov nahor
 GROWTH_MAX_GAP_SEC = 900.0        # väčšia medzera = reštart/výpadok, rad sa preruší
@@ -54,14 +63,16 @@ GROWTH_MAX_GAP_SEC = 900.0        # väčšia medzera = reštart/výpadok, rad s
 READER_ROLES = ("inspector", "scanner")
 READER_MAX_AGE_SEC = 150.0        # vzorka staršia = neplatná (nie nula!)
 READER_MAX_FUTURE_SEC = 30.0      # tolerancia hodín; viac v budúcnosti = neplatná
-READER_ARENA_HOLD_SEC = 300.0     # arena polia sa držia max 5 min od poslednej platnej vzorky
-READER_ARENA_MAX_AGE_SEC = 600.0  # staršie arena polia sa ignorujú
+READER_ARENA_MAX_AGE_SEC = 600.0  # arena polia staršie = ignoruj
 READER_FILE_MAX_BYTES = 64 * 1024
 READER_COUNT_FIELDS = ("fixtures", "markets", "selections", "vector_pairs",
                        "vector_fixtures", "allocated_blocks")
-READER_ARENA_FIELDS = ("arena_count", "arena_used_bytes", "arena_bytes", "arena_at")
 
 _DATE_RE = re.compile(r"(\d{4})-(\d{2})-(\d{2})")
+_STREAM_RE = re.compile(r"(host|svc|rss|readers)-(\d{4}-\d{2}-\d{2})\.ndjson$")
+
+# Prioritné služby pre UI (zvyšok sa agreguje do "other")
+PRIORITY_UNITS = ("surebet-server-inspector.service", "surebet-server-scanner.service")
 
 
 def _day_stamp(epoch: float) -> str:
@@ -80,7 +91,7 @@ def _day_epoch(stamp: str) -> float | None:
 
 
 def _safe_num(v: Any, ndigits: int = 1) -> float | None:
-    """Konečné nezáporné číslo alebo None (nikdy vymyslená nula)."""
+    """Konečné nezáporné číslo alebo None (nikdy vymyslená nula, nikdy NaN/inf)."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     f = float(v)
@@ -95,40 +106,95 @@ def _safe_int(v: Any) -> int | None:
     return v
 
 
-# === Append-only zápis =========================================================
+# === Bezpečný append-only zápis (0600, O_NOFOLLOW, bytes PRED zápisom) ========
 
 def _append_line(path: Path, line: str, max_bytes: int) -> bool:
-    """Atomický append jedného riadku; pri prekročení stropu alebo chybe disku False."""
+    """Atomický append jedného riadku so stropom kontrolovaným PRED zápisom.
+    Súbor 0600, O_NOFOLLOW (žiadny symlink). Chyba = False, nikdy výnimka."""
     try:
-        if path.exists() and path.stat().st_size > max_bytes:
+        parent = path.parent
+        parent.mkdir(parents=True, exist_ok=True)
+        # Kontrola symlinku a veľkosti PRED otvorením
+        if path.is_symlink():
             return False
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        try:
+            current_size = path.stat().st_size
+        except OSError:
+            current_size = 0
+        encoded = (line + "\n").encode("utf-8")
+        if current_size + len(encoded) > max_bytes:
+            return False     # strop by sa prekročil – nezapisuj
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        try:
+            os.write(fd, encoded)
+        finally:
+            os.close(fd)
         return True
     except OSError:
         return False
 
 
-def append_sample(directory: str | Path, at: float,
-                  available_mb: float | None,
-                  units_mb: dict[str, float]) -> bool:
-    """Jedna vzorka per-service RAM do dnešného raw súboru. Nikdy nevyhodí."""
+# === Append funkcie pre jednotlivé streamy ====================================
+
+def append_host(directory: str | Path, at: float, available_mb: float | None,
+                cpu_psi: float | None, mem_psi: float | None) -> bool:
+    """5 s host vzorka: MemAvailable + CPU/memory PSI some avg10."""
     try:
-        day = _day_stamp(at)
         rec: dict[str, Any] = {"at": float(at)}
-        avail = _safe_num(available_mb, 1)
-        if avail is not None:
-            rec["available_mb"] = avail
-        units = {str(k): _safe_num(v, 1) for k, v in units_mb.items()
-                 if _safe_num(v, 1) is not None}
-        if units:
-            rec["units_mb"] = units
+        av = _safe_num(available_mb, 1)
+        cp = _safe_num(cpu_psi, 2)
+        mp = _safe_num(mem_psi, 2)
+        if av is not None:
+            rec["av"] = av
+        if cp is not None:
+            rec["cp"] = cp
+        if mp is not None:
+            rec["mp"] = mp
         if len(rec) == 1:
-            return False     # nič zmysluplné na uloženie
-        return _append_line(Path(directory) / f"raw-{day}.ndjson",
-                            json.dumps(rec, separators=(",", ":")),
-                            RAW_MAX_FILE_BYTES)
+            return False
+        return _append_line(Path(directory) / f"host-{_day_stamp(at)}.ndjson",
+                            json.dumps(rec, separators=(",", ":")), MAX_FILE_BYTES)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def append_service(directory: str | Path, at: float,
+                   units: dict[str, tuple[float | None, float | None, int | None]]) -> bool:
+    """15 s service vzorka: {unit: (memory_mb, anon_mb, main_pid)} z systemctl+cgroup."""
+    try:
+        u: dict[str, list[Any]] = {}
+        for name, (mem_mb, anon_mb, main_pid) in units.items():
+            m = _safe_num(mem_mb, 1)
+            a = _safe_num(anon_mb, 1)
+            p = main_pid if isinstance(main_pid, int) and not isinstance(main_pid, bool) and main_pid > 0 else None
+            if m is None and a is None and p is None:
+                continue
+            u[str(name)] = [m, a, p]
+        if not u:
+            return False
+        rec = {"at": float(at), "u": u}
+        return _append_line(Path(directory) / f"svc-{_day_stamp(at)}.ndjson",
+                            json.dumps(rec, separators=(",", ":")), MAX_FILE_BYTES)
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def append_rss(directory: str | Path, at: float,
+               units: dict[str, tuple[float | None, float | None]]) -> bool:
+    """60 s RSS/PSS agregát per služba (suma cez PIDy zo scan_processes)."""
+    try:
+        u: dict[str, list[Any]] = {}
+        for name, (rss_mb, pss_mb) in units.items():
+            r = _safe_num(rss_mb, 1)
+            p = _safe_num(pss_mb, 1)
+            if r is None and p is None:
+                continue
+            u[str(name)] = [r, p]
+        if not u:
+            return False
+        rec = {"at": float(at), "u": u}
+        return _append_line(Path(directory) / f"rss-{_day_stamp(at)}.ndjson",
+                            json.dumps(rec, separators=(",", ":")), MAX_FILE_BYTES)
     except (OSError, ValueError, TypeError):
         return False
 
@@ -137,12 +203,9 @@ def append_sample(directory: str | Path, at: float,
 
 def validate_reader_sample(body: Any, *, role: str, now: float,
                            active_main_pid: int | None) -> dict[str, Any] | None:
-    """Validácia reader-memory.json podľa kontraktu.
-
-    Vráti sanitizovaný záznam alebo None (neplatný/stale/zlý PID). Count polia
-    môžu byť null (neznáme) – nikdy sa nekoerčujú na nulu. Arena polia sa
-    akceptujú len z čerstvej vzorky.
-    """
+    """Validácia reader-memory.json. Vráti sanitizovaný záznam alebo None.
+    Count polia môžu byť null (neznáme) – nikdy sa nekoerčujú na nulu.
+    Vyžaduje platný active_main_pid (0/None = jednotka nebeží → None)."""
     if not isinstance(body, dict):
         return None
     if body.get("version") != 1:
@@ -150,7 +213,10 @@ def validate_reader_sample(body: Any, *, role: str, now: float,
     pid = body.get("pid")
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
-    if active_main_pid is not None and pid != active_main_pid:
+    # Vyžaduj platný aktívny MainPID – bez neho nevieme overiť čerstvosť
+    if active_main_pid is None or active_main_pid <= 0:
+        return None
+    if pid != active_main_pid:
         return None     # PID nesedí s bežiacou jednotkou = stale súbor po reštarte
     at = body.get("at")
     if isinstance(at, bool) or not isinstance(at, (int, float)):
@@ -159,11 +225,10 @@ def validate_reader_sample(body: Any, *, role: str, now: float,
     if not math.isfinite(at_f):
         return None
     if at_f > now + READER_MAX_FUTURE_SEC:
-        return None     # v budúcnosti = neplatné
+        return None
     if now - at_f > READER_MAX_AGE_SEC:
-        return None     # staré = neplatné (nie nula!)
-    out: dict[str, Any] = {"version": 1, "pid": pid, "at": at_f,
-                           "role": role}
+        return None
+    out: dict[str, Any] = {"version": 1, "pid": pid, "at": at_f, "role": role}
     for field in READER_COUNT_FIELDS:
         out[field] = _safe_int(body.get(field))   # null ostáva null
     arena: dict[str, Any] = {}
@@ -173,11 +238,11 @@ def validate_reader_sample(body: Any, *, role: str, now: float,
                   else None)
     arena_fresh = (arena_at_f is not None
                    and 0 <= now - arena_at_f <= READER_ARENA_MAX_AGE_SEC)
-    for field in ("arena_count", "arena_used_bytes", "arena_bytes"):
-        val = _safe_int(body.get(field))
-        if val is not None and arena_fresh:
-            arena[field] = val
-    if arena_at_f is not None and arena_fresh:
+    if arena_fresh:
+        for field in ("arena_count", "arena_used_bytes", "arena_bytes"):
+            val = _safe_int(body.get(field))
+            if val is not None:
+                arena[field] = val
         arena["arena_at"] = arena_at_f
     if arena:
         out["arena"] = arena
@@ -186,13 +251,12 @@ def validate_reader_sample(body: Any, *, role: str, now: float,
 
 def read_reader_memory(state_dir: str | Path, role: str, *,
                        now: float, active_main_pid: int | None) -> dict[str, Any] | None:
-    """Prečíta a validuje `<state_dir>/<role>/reader-memory.json`. Chýbajúci/
-    poškodený/neplatný súbor = None, nikdy výnimka."""
+    """Prečíta a validuje `<state_dir>/<role>/reader-memory.json`. Bezpečne."""
     if role not in READER_ROLES:
         return None
     path = Path(state_dir) / role / "reader-memory.json"
     try:
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             return None
         if path.stat().st_size > READER_FILE_MAX_BYTES:
             return None
@@ -203,28 +267,11 @@ def read_reader_memory(state_dir: str | Path, role: str, *,
                                   active_main_pid=active_main_pid)
 
 
-def append_reader_sample(directory: str | Path, sample: dict[str, Any] | None) -> bool:
-    """Validovaný reader záznam do dnešného readers súboru (deduplikácia podľa
-    role+at prebieha pri čítaní, tu len append)."""
-    if not isinstance(sample, dict):
-        return False
-    try:
-        at = float(sample.get("at") or 0)
-        if at <= 0:
-            return False
-        day = _day_stamp(at)
-        return _append_line(Path(directory) / f"readers-{day}.ndjson",
-                            json.dumps(sample, separators=(",", ":")),
-                            READERS_MAX_FILE_BYTES)
-    except (OSError, ValueError, TypeError):
-        return False
-
-
 # === Retention a stropy ========================================================
 
 def prune(directory: str | Path, *, now: float | None = None) -> dict[str, int]:
     """Zmaže súbory staršie než RETENTION_DAYS a pri prekročení TOTAL_MAX_BYTES
-    aj najstaršie dni navyše. Vráti {removed_files, freed_bytes}. Nikdy nevyhodí."""
+    aj najstaršie dni navyše. Nikdy nevyhodí."""
     now = now if now is not None else time.time()
     cutoff = now - RETENTION_DAYS * 86400.0
     removed = 0
@@ -235,16 +282,15 @@ def prune(directory: str | Path, *, now: float | None = None) -> dict[str, int]:
             return {"removed_files": 0, "freed_bytes": 0}
         entries: list[tuple[float, Path]] = []
         for p in base.iterdir():
-            if not p.is_file():
+            if not p.is_file() or p.is_symlink():
                 continue
-            m = re.match(r"(raw|readers)-(\d{4}-\d{2}-\d{2})\.ndjson$", p.name)
+            m = _STREAM_RE.match(p.name)
             if not m:
                 continue
             day = _day_epoch(m.group(2))
             if day is None:
                 continue
             entries.append((day, p))
-        # 1) retention podľa veku dňa
         for day, p in entries:
             if day + 86400.0 < cutoff:
                 try:
@@ -253,7 +299,6 @@ def prune(directory: str | Path, *, now: float | None = None) -> dict[str, int]:
                     removed += 1
                 except OSError:
                     pass
-        # 2) celkový strop – maž najstaršie dni
         entries = [(d, p) for d, p in entries if p.exists()]
         entries.sort(key=lambda t: t[0])
         total = 0
@@ -282,109 +327,161 @@ def prune(directory: str | Path, *, now: float | None = None) -> dict[str, int]:
     return {"removed_files": removed, "freed_bytes": freed}
 
 
-# === Čítanie a preagregácia ====================================================
+# === Stream preagregácia (riadok po riadku, nikdy celý raw do RAM) ============
 
-def _iter_raw_samples(directory: Path, since: float,
-                      until: float) -> list[dict[str, Any]]:
-    """Všetky platné raw vzorky v okne [since, until] zo všetkých denných súborov.
-    Poškodené riadky sa preskočia."""
-    out: list[dict[str, Any]] = []
+def _stream_files(directory: Path, prefix: str, since: float, until: float):
+    """Generátor platných JSON záznamov z denných súborov daného streamu.
+    Streamuje riadok po riadku – nepamätá si celý obsah."""
     try:
         if not directory.is_dir():
-            return out
-        for p in sorted(directory.glob("raw-*.ndjson")):
-            m = re.match(r"raw-(\d{4}-\d{2}-\d{2})\.ndjson$", p.name)
-            if not m:
+            return
+        for p in sorted(directory.glob(f"{prefix}-*.ndjson")):
+            m = _STREAM_RE.match(p.name)
+            if not m or m.group(1) != prefix:
                 continue
-            day = _day_epoch(m.group(1))
+            day = _day_epoch(m.group(2))
             if day is None or day > until or day + 86400.0 < since:
                 continue
+            if p.is_symlink():
+                continue
             try:
-                text = p.read_text(encoding="utf-8", errors="replace")
+                with open(p, "r", encoding="utf-8", errors="replace") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:
+                            continue
+                        if not isinstance(rec, dict):
+                            continue
+                        at = rec.get("at")
+                        if isinstance(at, bool) or not isinstance(at, (int, float)):
+                            continue
+                        at_f = float(at)
+                        if not math.isfinite(at_f) or at_f < since or at_f > until:
+                            continue
+                        yield rec
             except OSError:
                 continue
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict):
-                    continue
-                at = rec.get("at")
-                if isinstance(at, bool) or not isinstance(at, (int, float)):
-                    continue
-                at_f = float(at)
-                if not math.isfinite(at_f) or at_f < since or at_f > until:
-                    continue
-                out.append(rec)
     except OSError:
-        pass
-    out.sort(key=lambda r: float(r["at"]))
-    return out
+        return
 
 
-def _bucketize(samples: list[dict[str, Any]], *, since: float, until: float,
-               bucket_sec: float, max_points: int) -> list[dict[str, Any]]:
-    """Priemerné per-service MB + available_mb v pevných bucketoch. Prázdny
-    bucket sa vynechá (medzera = reštart/výpadok, nie nula)."""
-    buckets: dict[int, dict[str, Any]] = {}
-    for rec in samples:
-        at = float(rec["at"])
-        idx = int((at - since) // bucket_sec)
-        b = buckets.setdefault(idx, {"n": 0, "avail_sum": 0.0, "avail_n": 0,
-                                     "units": {}})
-        b["n"] += 1
-        av = _safe_num(rec.get("available_mb"), 1)
+class _BucketAccumulator:
+    """Akumuluje hodnoty do pevných časových bucketa bez uloženia raw dát."""
+
+    def __init__(self, since: float, bucket_sec: float, until: float):
+        self.since = since
+        self.bucket_sec = bucket_sec
+        self.until = until
+        self.buckets: dict[int, dict[str, Any]] = {}
+
+    def _idx(self, at: float) -> int:
+        return int((at - self.since) // self.bucket_sec)
+
+    def add_host(self, at: float, av: float | None) -> None:
+        idx = self._idx(at)
+        b = self.buckets.setdefault(idx, {"av_sum": 0.0, "av_n": 0, "units": {}})
         if av is not None:
-            b["avail_sum"] += av
-            b["avail_n"] += 1
-        units = rec.get("units_mb")
-        if isinstance(units, dict):
-            for k, v in units.items():
-                fv = _safe_num(v, 1)
-                if fv is None:
-                    continue
-                agg = b["units"].setdefault(str(k), [0.0, 0])
-                agg[0] += fv
-                agg[1] += 1
-    points: list[dict[str, Any]] = []
-    for idx in sorted(buckets):
-        b = buckets[idx]
-        at = min(since + (idx + 0.5) * bucket_sec, until)
-        point: dict[str, Any] = {"at": round(at, 1)}
-        if b["avail_n"]:
-            point["available_mb"] = round(b["avail_sum"] / b["avail_n"], 1)
-        units_out = {k: round(v[0] / v[1], 1) for k, v in sorted(b["units"].items()) if v[1]}
-        if units_out:
-            point["units_mb"] = units_out
-        points.append(point)
-    # rovnomerne preriedi na max_points (zachovaj najnovšie)
-    if len(points) > max_points:
-        step = len(points) / max_points
-        points = [points[min(len(points) - 1, int(i * step))] for i in range(max_points)]
-    return points
+            b["av_sum"] += av
+            b["av_n"] += 1
+
+    def add_service(self, at: float, unit: str, mem_mb: float | None) -> None:
+        idx = self._idx(at)
+        b = self.buckets.setdefault(idx, {"av_sum": 0.0, "av_n": 0, "units": {}})
+        if mem_mb is not None:
+            agg = b["units"].setdefault(unit, [0.0, 0])
+            agg[0] += mem_mb
+            agg[1] += 1
+
+    def points(self, max_points: int) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for idx in sorted(self.buckets):
+            b = self.buckets[idx]
+            at = min(self.since + (idx + 0.5) * self.bucket_sec, self.until)
+            pt: dict[str, Any] = {"at": round(at, 1)}
+            if b["av_n"]:
+                pt["available_mb"] = round(b["av_sum"] / b["av_n"], 1)
+            units_out = {k: round(v[0] / v[1], 1)
+                         for k, v in sorted(b["units"].items()) if v[1]}
+            if units_out:
+                pt["units_mb"] = units_out
+            out.append(pt)
+        if len(out) > max_points:
+            step = len(out) / max_points
+            out = [out[min(len(out) - 1, int(i * step))] for i in range(max_points)]
+        return out
 
 
-def _detect_growth(samples: list[dict[str, Any]], *, now: float) -> list[dict[str, Any]]:
-    """Udržaný rast per služba z durable dát; restart-aware (medzera preruší rad).
-    Kľúč je len `unit` (nie PID) – durable história sleduje službu, nie proces."""
-    series: dict[str, list[tuple[float, float]]] = {}
-    for rec in samples:
-        units = rec.get("units_mb")
+def _reserve_from_stream(directory: Path, *, now: float) -> dict[str, Any]:
+    """Reserve = headroom nad MIN_AVAILABLE_GIB*1024 MB zo streamu host vzoriek.
+    Streamuje len posledných ~2 h (na trend stačí)."""
+    since = now - 2 * 3600.0
+    samples: list[tuple[float, float]] = []
+    for rec in _stream_files(directory, "host", since, now):
+        av = _safe_num(rec.get("av"), 1)
+        if av is not None:
+            samples.append((float(rec["at"]), av))
+    if not samples:
+        return {"level": "unknown", "headroom_mb": None, "available_mb": None,
+                "baseline_mb": RESERVE_BASELINE_MB, "trend": None, "at": None}
+    samples.sort()
+    latest_at, latest_av = samples[-1]
+    headroom = latest_av - RESERVE_BASELINE_MB
+    # Level podľa headroom voči guard prahu
+    if headroom < 0:
+        level = "critical"       # pod guard prahom (guard by už STOP-ol)
+    elif headroom < RESERVE_WARN_HEADROOM_MB:
+        level = "warn"           # blízko guard prahu
+    else:
+        level = "ok"
+    # Trend: zmena headroom za ~1 h
+    trend = "stable"
+    target = latest_at - RESERVE_FALL_SEC
+    past = [av for t, av in samples if t <= target]
+    if past:
+        drop = (past[-1] - RESERVE_BASELINE_MB) - headroom
+        if drop > RESERVE_FALL_MB:
+            trend = "falling"
+            if level == "ok":
+                level = "warn"
+        elif drop < -RESERVE_FALL_MB:
+            trend = "rising"
+    # Čerstvosť: ak najnovšia vzorka je staršia než 5 min, údaj je stale
+    if now - latest_at > 300.0:
+        return {"level": "unknown", "headroom_mb": None, "available_mb": None,
+                "baseline_mb": RESERVE_BASELINE_MB, "trend": None, "at": round(latest_at, 1),
+                "stale": True}
+    return {"level": level, "headroom_mb": round(headroom, 1),
+            "available_mb": latest_av, "baseline_mb": RESERVE_BASELINE_MB,
+            "trend": trend, "at": round(latest_at, 1)}
+
+
+def _detect_growth_from_stream(directory: Path, *, now: float) -> list[dict[str, Any]]:
+    """Udržaný rast per služba zo svc streamu; MainPID-aware (zmena PID = hranica).
+    Streamuje posledných 24 h, sleduje segmenty podľa (unit, main_pid)."""
+    since = now - 86400.0
+    # series[(unit, pid)] = [(at, mem_mb), ...]
+    series: dict[tuple[str, int], list[tuple[float, float]]] = {}
+    for rec in _stream_files(directory, "svc", since, now):
+        at = float(rec["at"])
+        units = rec.get("u")
         if not isinstance(units, dict):
             continue
-        at = float(rec["at"])
-        for k, v in units.items():
-            fv = _safe_num(v, 1)
-            if fv is not None:
-                series.setdefault(str(k), []).append((at, fv))
+        for name, vals in units.items():
+            if not isinstance(vals, list) or len(vals) < 3:
+                continue
+            mem = _safe_num(vals[0], 1)
+            pid = vals[2] if isinstance(vals[2], int) and not isinstance(vals[2], bool) and vals[2] > 0 else None
+            if mem is None or pid is None:
+                continue
+            series.setdefault((str(name), pid), []).append((at, mem))
     out: list[dict[str, Any]] = []
-    for unit, points in series.items():
+    for (unit, pid), points in series.items():
         points.sort()
-        # rozdel na segmenty oddelené medzerou > GROWTH_MAX_GAP_SEC (reštart/výpadok)
+        # Segmenty oddelené medzerou > GROWTH_MAX_GAP_SEC
         segments: list[list[tuple[float, float]]] = []
         current: list[tuple[float, float]] = []
         for pt in points:
@@ -394,7 +491,6 @@ def _detect_growth(samples: list[dict[str, Any]], *, now: float) -> list[dict[st
             current.append(pt)
         if current:
             segments.append(current)
-        # vezmi len posledný segment (aktuálny beh služby)
         seg = segments[-1] if segments else []
         if len(seg) < 4:
             continue
@@ -405,115 +501,89 @@ def _detect_growth(samples: list[dict[str, Any]], *, now: float) -> list[dict[st
         ups = sum(1 for (_, a), (_, b) in zip(seg, seg[1:]) if b > a)
         if ups / max(1, len(seg) - 1) < GROWTH_MIN_UP_RATIO:
             continue
-        # posledný bod musí byť čerstvý (služba stále beží a rastie)
         if now - seg[-1][0] > GROWTH_MAX_GAP_SEC:
-            continue
-        out.append({"unit": unit, "from_mb": round(seg[0][1], 1),
+            continue     # služba nebeží / dáta sú staré
+        out.append({"unit": unit, "pid": pid, "from_mb": round(seg[0][1], 1),
                     "to_mb": round(seg[-1][1], 1), "since": round(seg[0][0], 1)})
     out.sort(key=lambda r: r["unit"])
     return out
 
 
-def _reserve_status(samples: list[dict[str, Any]], *, now: float) -> dict[str, Any]:
-    """Reserve = trend MemAvailable z durable histórie. Vráti level + detail."""
-    avail = [(float(r["at"]), _safe_num(r.get("available_mb"), 1))
-             for r in samples if _safe_num(r.get("available_mb"), 1) is not None]
-    if not avail:
-        return {"level": "unknown", "available_mb": None, "trend": None}
-    avail.sort()
-    latest_at, latest_mb = avail[-1]
-    level = "ok"
-    if latest_mb is not None:
-        if latest_mb < RESERVE_CRITICAL_MB:
-            level = "critical"
-        elif latest_mb < RESERVE_WARN_MB:
-            level = "warn"
-    # trend: porovnaj s hodnotou ~1 h dozadu
-    trend = "stable"
-    target = latest_at - RESERVE_FALL_SEC
-    past = [v for t, v in avail if t <= target and v is not None]
-    if past and latest_mb is not None:
-        drop = past[-1] - latest_mb
-        if drop > RESERVE_FALL_MB:
-            trend = "falling"
-            if level == "ok":
-                level = "warn"
-        elif drop < -RESERVE_FALL_MB:
-            trend = "rising"
-    return {"level": level, "available_mb": latest_mb, "trend": trend,
-            "at": round(latest_at, 1)}
-
-
 def read_preaggregated(directory: str | Path, *, now: float) -> dict[str, Any]:
-    """Ohraničený preagregovaný výstup pre status.json. Nikdy nevyhodí; pri
-    chýbajúcom adresári vráti {"available": False}."""
+    """Ohraničený preagregovaný výstup pre status.json. Streamuje, nikdy nevyhodí.
+    oldest/newest sa počítajú z filtrovaného streamu, nie z seek na súbore."""
     base = Path(directory)
-    oldest = now - RANGES[-1][1]     # 24 h okno
-    samples = _iter_raw_samples(base, oldest, now)
-    if not samples:
-        return {"available": False, "ranges": {}, "reserve": {"level": "unknown"},
-                "growth": [], "oldest_at": None, "newest_at": None}
+    oldest = now - RANGES[-1][1]     # 24 h okno pre status
+
+    # Preagregácia jednotlivých rozsahov streamovaním + zber oldest/newest
     ranges: dict[str, Any] = {}
+    oldest_at: float | None = None
+    newest_at: float | None = None
+
     for key, span, bucket, max_pts in RANGES:
         since = now - span
-        window = [r for r in samples if float(r["at"]) >= since]
-        ranges[key] = _bucketize(window, since=since, until=now,
-                                 bucket_sec=bucket, max_points=max_pts)
+        acc = _BucketAccumulator(since, bucket, now)
+        # Host dáta (MemAvailable) do bucketa + oldest/newest tracking
+        for rec in _stream_files(base, "host", since, now):
+            at = float(rec["at"])
+            av = _safe_num(rec.get("av"), 1)
+            acc.add_host(at, av)
+            if oldest_at is None or at < oldest_at:
+                oldest_at = at
+            if newest_at is None or at > newest_at:
+                newest_at = at
+        # Service dáta (MemoryCurrent) do bucketa + oldest/newest tracking
+        for rec in _stream_files(base, "svc", since, now):
+            at = float(rec["at"])
+            units = rec.get("u")
+            if isinstance(units, dict):
+                for name, vals in units.items():
+                    if isinstance(vals, list) and len(vals) >= 1:
+                        mem = _safe_num(vals[0], 1)
+                        acc.add_service(at, str(name), mem)
+            if oldest_at is None or at < oldest_at:
+                oldest_at = at
+            if newest_at is None or at > newest_at:
+                newest_at = at
+        ranges[key] = acc.points(max_pts)
+
+    if oldest_at is None and newest_at is None:
+        return {"available": False, "ranges": {},
+                "reserve": {"level": "unknown", "headroom_mb": None,
+                             "baseline_mb": RESERVE_BASELINE_MB},
+                "growth": [], "oldest_at": None, "newest_at": None}
+
     return {
         "available": True,
         "ranges": ranges,
-        "reserve": _reserve_status(samples, now=now),
-        "growth": _detect_growth(samples, now=now),
-        "oldest_at": round(float(samples[0]["at"]), 1),
-        "newest_at": round(float(samples[-1]["at"]), 1),
+        "reserve": _reserve_from_stream(base, now=now),
+        "growth": _detect_growth_from_stream(base, now=now),
+        "oldest_at": round(oldest_at, 1) if oldest_at else None,
+        "newest_at": round(newest_at, 1) if newest_at else None,
     }
 
 
 def read_reader_history(directory: str | Path, *, role: str, now: float,
                         since: float | None = None) -> list[dict[str, Any]]:
-    """Deduplikované validné reader vzorky za okno (pre backend telemetry).
-    Deduplikácia podľa (role, at) – rovnaká vzorka sa započíta raz."""
+    """Deduplikované validné reader vzorky za okno (pre backend telemetry)."""
     since = since if since is not None else now - 86400.0
     base = Path(directory)
-    seen: set[tuple[str, float]] = set()
+    seen: set[tuple[str, float, int]] = set()
     out: list[dict[str, Any]] = []
-    try:
-        if not base.is_dir():
-            return out
-        for p in sorted(base.glob("readers-*.ndjson")):
-            m = re.match(r"readers-(\d{4}-\d{2}-\d{2})\.ndjson$", p.name)
-            if not m:
-                continue
-            day = _day_epoch(m.group(1))
-            if day is None or day > now or day + 86400.0 < since:
-                continue
-            try:
-                text = p.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            for line in text.splitlines():
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    rec = json.loads(line)
-                except ValueError:
-                    continue
-                if not isinstance(rec, dict) or rec.get("role") != role:
-                    continue
-                at = rec.get("at")
-                if isinstance(at, bool) or not isinstance(at, (int, float)):
-                    continue
-                at_f = float(at)
-                if not math.isfinite(at_f) or at_f < since or at_f > now:
-                    continue
-                key = (role, at_f)
-                if key in seen:
-                    continue
-                seen.add(key)
-                out.append(rec)
-    except OSError:
-        pass
+    for rec in _stream_files(base, "readers", since, now):
+        if rec.get("role") != role:
+            continue
+        at = rec.get("at")
+        pid = rec.get("pid")
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            continue
+        if isinstance(pid, bool) or not isinstance(pid, int):
+            continue
+        key = (role, float(at), pid)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(rec)
     out.sort(key=lambda r: float(r["at"]))
     return out
 
@@ -521,10 +591,13 @@ def read_reader_history(directory: str | Path, *, role: str, now: float,
 # === Vysokúrovňový helper pre monitor ==========================================
 
 class DurableRamHistory:
-    """Zapuzdruje append + periodický rollup/prune + cache pre status.
+    """Zapuzdruje append + periodický prune + cache pre status.
 
-    Monitor volá `record()` pri každom polle (lacný append) a `snapshot()`
-    pri zostavovaní statusu (číta z cache, prepočet max raz za ROLLUP_CACHE_SEC).
+    - `record_host()` volá monitor pri každom cheap host polle (~5 s)
+    - `record_service()` pri full polle (~15 s, zo systemctl + cgroup)
+    - `record_rss()` pri fresh process scane (~60 s)
+    - `record_reader()` pri zmene reader súboru (dedup na zápise)
+    - `snapshot()` pri zostavovaní statusu (cache, prepočet max raz za 240 s)
     """
 
     def __init__(self, directory: str | Path, *, clock: Callable[[], float] = time.time):
@@ -533,24 +606,65 @@ class DurableRamHistory:
         self._last_rollup_at = 0.0
         self._cache: dict[str, Any] | None = None
         self._cache_at = 0.0
+        # Dedup reader zápisov: role -> (at, pid) posledného zapísaného
+        self._last_reader: dict[str, tuple[float, int]] = {}
 
-    def record(self, at: float, available_mb: float | None,
-               units_mb: dict[str, float]) -> None:
-        append_sample(self.dir, at, available_mb, units_mb)
-        # periodický prune + invalidácia cache (max raz za ROLLUP_SEC)
+    def _maybe_rollup(self, at: float) -> None:
         if at - self._last_rollup_at >= ROLLUP_SEC:
             self._last_rollup_at = at
             prune(self.dir, now=at)
             self._cache = None
 
+    def record_host(self, at: float, available_mb: float | None,
+                    cpu_psi: float | None, mem_psi: float | None) -> None:
+        append_host(self.dir, at, available_mb, cpu_psi, mem_psi)
+        self._maybe_rollup(at)
+
+    def record_service(self, at: float,
+                       units: dict[str, tuple[float | None, float | None, int | None]]) -> None:
+        append_service(self.dir, at, units)
+        self._maybe_rollup(at)
+
+    def record_rss(self, at: float,
+                   units: dict[str, tuple[float | None, float | None]]) -> None:
+        append_rss(self.dir, at, units)
+        self._maybe_rollup(at)
+
     def record_reader(self, sample: dict[str, Any] | None) -> None:
-        if sample is not None:
-            append_reader_sample(self.dir, sample)
-            self._cache = None
+        """Zapíše reader vzorku len ak sa zmenila (role, at, pid).
+        NEinvalidate rollup cache – reader dáta neovplyvňujú RAM preagregáciu."""
+        if not isinstance(sample, dict):
+            return
+        role = sample.get("role")
+        at = sample.get("at")
+        pid = sample.get("pid")
+        if not isinstance(role, str) or not isinstance(at, (int, float)) \
+                or isinstance(at, bool) or not isinstance(pid, int) or isinstance(pid, bool):
+            return
+        key = (float(at), pid)
+        if self._last_reader.get(role) == key:
+            return     # duplicatesa – nezapisuj
+        if append_reader_sample(self.dir, sample):
+            self._last_reader[role] = key
 
     def snapshot(self, now: float) -> dict[str, Any]:
-        if (self._cache is None
-                or now - self._cache_at >= ROLLUP_CACHE_SEC):
+        if self._cache is None or now - self._cache_at >= ROLLUP_CACHE_SEC:
             self._cache = read_preaggregated(self.dir, now=now)
             self._cache_at = now
         return self._cache
+
+
+def append_reader_sample(directory: str | Path, sample: dict[str, Any] | None) -> bool:
+    """Validovaný reader záznam do dnešného readers súboru."""
+    if not isinstance(sample, dict):
+        return False
+    try:
+        at = float(sample.get("at") or 0)
+        if at <= 0 or not math.isfinite(at):
+            return False
+        day = _day_stamp(at)
+        return _append_line(Path(directory) / f"readers-{day}.ndjson",
+                            json.dumps(sample, separators=(",", ":")),
+                            MAX_FILE_BYTES)
+    except (OSError, ValueError, TypeError):
+        return False

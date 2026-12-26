@@ -157,7 +157,7 @@ export function hostInfo(host) {
 }
 
 /** Trvalá 14-dňová RAM história z host monitora (memory.durable).
- *  Vráti ohraničené preagregované rozsahy, reserve status a growth warningy.
+ *  Vráti ohraničené preagregované rozsahy, reserve headroom a growth warningy.
  *  Žiadne raw machine fields – len agregované MB série a slovenské popisy. */
 export function durableMemoryInfo(host) {
   const mem = host?.host?.memory || host?.memory || {};
@@ -184,9 +184,12 @@ export function durableMemoryInfo(host) {
   }
   const reserve = d.reserve && typeof d.reserve === "object"
     ? { level: ["ok", "warn", "critical"].includes(d.reserve.level) ? d.reserve.level : "unknown",
+        headroom_mb: isNum(d.reserve.headroom_mb) ? d.reserve.headroom_mb : null,
         available_mb: isNum(d.reserve.available_mb) ? d.reserve.available_mb : null,
+        baseline_mb: isNum(d.reserve.baseline_mb) ? d.reserve.baseline_mb : null,
         trend: ["stable", "falling", "rising"].includes(d.reserve.trend) ? d.reserve.trend : null,
-        at: isNum(d.reserve.at) ? d.reserve.at : null }
+        at: isNum(d.reserve.at) ? d.reserve.at : null,
+        stale: d.reserve.stale === true }
     : null;
   const growth = Array.isArray(d.growth)
     ? d.growth.filter((g) => g && typeof g.unit === "string").map((g) => ({
@@ -229,18 +232,33 @@ export function durableAvailableSeries(ranges, rangeKey) {
   return out;
 }
 
-/** Slovenský popis reserve levelu. */
+/** Zoradené názvy služieb pre durable graf: Inspector+Scanner prvú, potom abecedne. */
+export function durableUnitNames(ranges, rangeKey) {
+  const pts = ranges?.[rangeKey];
+  if (!Array.isArray(pts)) return [];
+  const names = new Set();
+  for (const p of pts) {
+    for (const k of Object.keys(p?.units_mb || {})) names.add(k);
+  }
+  const PRIORITY = ["surebet-server-inspector.service", "surebet-server-scanner.service"];
+  const prio = PRIORITY.filter((n) => names.has(n));
+  const rest = [...names].filter((n) => !PRIORITY.includes(n)).sort();
+  return [...prio, ...rest];
+}
+
+/** Slovenský popis reserve levelu (rezerva do zastavenia zberu guardom). */
 export function reserveLabel(reserve) {
   if (!reserve) return { level: "unknown", text: "Bez údajov" };
+  if (reserve.stale) return { level: "unknown", text: "Rezerva – staré dáta" };
   const map = {
-    ok: { level: "ok", text: "Rezerva RAM v poriadku" },
-    warn: { level: "warn", text: "Nízka rezerva RAM" },
-    critical: { level: "bad", text: "Kritická rezerva RAM" },
-    unknown: { level: "unknown", text: "Rezerva RAM neznáma" },
+    ok: { level: "ok", text: "Rezerva do zastavenia zberu v poriadku" },
+    warn: { level: "warn", text: "Malá rezerva do zastavenia zberu" },
+    critical: { level: "bad", text: "Pod prahom zastavenia zberu" },
+    unknown: { level: "unknown", text: "Rezerva neznáma" },
   };
   const base = map[reserve.level] || map.unknown;
   if (reserve.trend === "falling" && reserve.level === "ok") {
-    return { level: "warn", text: "Rezerva RAM klesá" };
+    return { level: "warn", text: "Rezerva do zastavenia zberu klesá" };
   }
   return base;
 }

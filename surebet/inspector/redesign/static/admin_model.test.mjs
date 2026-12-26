@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import {
   bKey, bookStatus, qualityOf, normQuality, seriesFor, overallVerdict, bandwidthBooks,
   bandwidthSeries, unitRows, hostInfo, ingestionRows, collectorRows, rateRows, bookModes, formatSince, unitStateLabel,
-  durableMemoryInfo, durableUnitSeries, durableAvailableSeries, reserveLabel,
+  durableMemoryInfo, durableUnitSeries, durableAvailableSeries, durableUnitNames, reserveLabel,
 } from "./admin_model.js";
 
 assert.equal(bKey("FortunaSK"), "fortuna");
@@ -124,7 +124,7 @@ const durableHost = { host: { memory: { durable: {
     "6h": [{ at: 2000, available_mb: 7000, units_mb: { "surebet-server-inspector.service": 250 } }],
     "24h": [],
   },
-  reserve: { level: "warn", available_mb: 1500, trend: "falling", at: 1600 },
+  reserve: { level: "warn", headroom_mb: 308, available_mb: 8500, baseline_mb: 8192, trend: "falling", at: 1600, stale: false },
   growth: [
     { unit: "surebet-server-scanner.service", from_mb: 100, to_mb: 500, since: 500 },
     { unit: 123 },           // neplatný – bez string unit
@@ -145,7 +145,10 @@ assert.deepEqual(dinfo.ranges["1h"][2].units_mb, {});
 assert.equal(dinfo.ranges["24h"].length, 0);
 assert.equal(dinfo.reserve.level, "warn");
 assert.equal(dinfo.reserve.trend, "falling");
-assert.equal(dinfo.reserve.available_mb, 1500);
+assert.equal(dinfo.reserve.headroom_mb, 308);
+assert.equal(dinfo.reserve.available_mb, 8500);
+assert.equal(dinfo.reserve.baseline_mb, 8192);
+assert.equal(dinfo.reserve.stale, false);
 assert.equal(dinfo.growth.length, 2, JSON.stringify(dinfo.growth));  // 1 neplatný odfiltrovaný
 assert.equal(dinfo.growth[0].unit, "scanner");   // prefix surebet-server- a .service odstránené
 assert.equal(dinfo.growth[0].from_mb, 100);
@@ -171,16 +174,34 @@ assert.deepEqual(durableAvailableSeries(dinfo.ranges, "1h"), [[1000, 8000], [130
 assert.deepEqual(durableAvailableSeries(dinfo.ranges, "6h"), [[2000, 7000]]);
 assert.deepEqual(durableAvailableSeries(null, "1h"), []);
 
+// --- durableUnitNames: Inspector+Scanner prioritné, zvyšok abecedne ---
+const namesRanges = { "6h": [
+  { at: 1000, units_mb: { "surebet-server-gateway.service": 100, "surebet-server-scanner.service": 300, "surebet-server-inspector.service": 200, "surebet-server-browser@prematch.service": 50 } },
+] };
+assert.deepEqual(durableUnitNames(namesRanges, "6h"), [
+  "surebet-server-inspector.service",
+  "surebet-server-scanner.service",
+  "surebet-server-browser@prematch.service",
+  "surebet-server-gateway.service",
+]);
+assert.deepEqual(durableUnitNames(null, "6h"), []);
+assert.deepEqual(durableUnitNames({}, "6h"), []);
+assert.deepEqual(durableUnitNames({ "6h": [] }, "6h"), []);
+
 // --- reserveLabel ---
 assert.deepEqual(reserveLabel(null), { level: "unknown", text: "Bez údajov" });
 assert.equal(reserveLabel({ level: "ok", trend: "stable" }).level, "ok");
-assert.equal(reserveLabel({ level: "ok", trend: "stable" }).text, "Rezerva RAM v poriadku");
+assert.equal(reserveLabel({ level: "ok", trend: "stable" }).text, "Rezerva do zastavenia zberu v poriadku");
 assert.equal(reserveLabel({ level: "warn", trend: "stable" }).level, "warn");
+assert.equal(reserveLabel({ level: "warn", trend: "stable" }).text, "Malá rezerva do zastavenia zberu");
 assert.equal(reserveLabel({ level: "critical", trend: "falling" }).level, "bad");
-assert.equal(reserveLabel({ level: "critical", trend: "falling" }).text, "Kritická rezerva RAM");
+assert.equal(reserveLabel({ level: "critical", trend: "falling" }).text, "Pod prahom zastavenia zberu");
 // falling trend pri ok leveli povýši na warn
 assert.equal(reserveLabel({ level: "ok", trend: "falling" }).level, "warn");
-assert.equal(reserveLabel({ level: "ok", trend: "falling" }).text, "Rezerva RAM klesá");
+assert.equal(reserveLabel({ level: "ok", trend: "falling" }).text, "Rezerva do zastavenia zberu klesá");
 assert.equal(reserveLabel({ level: "unknown", trend: null }).level, "unknown");
+// stale reserve → unknown
+assert.equal(reserveLabel({ level: "ok", trend: "stable", stale: true }).level, "unknown");
+assert.equal(reserveLabel({ level: "ok", trend: "stable", stale: true }).text, "Rezerva – staré dáta");
 
 console.log("admin_model.test.mjs OK");
