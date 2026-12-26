@@ -3400,7 +3400,7 @@ def _report_session_problem(report: dict[str, Any], gate_kind: str) -> tuple[str
     if any(r not in ("probe_inconclusive", "conflicting_session", "ambiguous_header",
                      "transient_load_failure", "javascript_dialog_blocking") for r in reasons):
         return invalid
-    return "probe_inconclusive", False
+    return ("conflicting_session" if "conflicting_session" in reasons else "probe_inconclusive"), False
 
 
 def _evaluate_probe_report_session(
