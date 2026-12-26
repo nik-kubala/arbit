@@ -15,7 +15,8 @@ import threading
 import time
 from collections import OrderedDict
 
-from .authority import PRIMARY, SEND_WINDOW
+from .authority import BACKSTOP, PRIMARY, SEND_WINDOW
+from .markets import bounds, translate
 from .schema import check_change, check_ticket, fields, identifier, number, registered, require, validate
 
 MAX_FRAME = 128 * 1024
@@ -56,11 +57,13 @@ def _response(op, body):
     elif body.get("fence") is None:
         fields(body, "fence")
     else:
-        extra = ["changes"] if op == "pull" else ["verify"] if "verify" in body else []
+        extra = ["changes", "owner"] if op == "pull" else ["verify"] if "verify" in body else []
         fields(body, "fence", "since", "until", "seq", *extra)
         require(identifier(body["fence"]) and type(body["seq"]) is int and 0 <= body["seq"] < 2**53)
-        require(number(body["since"]) and number(body["until"]) and body["since"] < body["until"])
+        require(number(body["since"]) and number(body["until"]))
+        require(body["since"] < body["until"] + (.5 if op == "pull" else 0))
         if op == "pull":
+            require(body["owner"] in (PRIMARY, BACKSTOP))
             changes = body["changes"]
             require(type(changes) is list and len(changes) <= 128)
             for offset, change in enumerate(reversed(changes)):
@@ -78,6 +81,8 @@ class Channel:
         self._key, self._clock = key, clock
         self._seen = OrderedDict()
         self._lock = threading.Lock()
+        self._anchors = {}
+        self._pulls = {}
 
     def _pack(self, context, obj):
         raw = json.dumps(obj, separators=(",", ":"), allow_nan=False).encode()
@@ -93,12 +98,22 @@ class Channel:
 
     def request(self, op, body):
         validate(op, body)
-        return self._pack(b"coop/1/request", {"op": op, "body": body, "at": self._clock(),
-                                              "nonce": secrets.token_hex(16)})
+        msg = {"op": op, "body": body, "at": self._clock(), "nonce": secrets.token_hex(16)}
+        if op == "ingest":
+            with self._lock:
+                fence, anchor = self._anchors.get(body["book"], (None, None))
+            require(fence == body["fence"])
+            msg["anchor"] = anchor
+        elif op == "verify":
+            with self._lock:
+                fence, offset = self._pulls.get(body["book"], (None, None))
+            require(fence == body["fence"])
+            msg["body"] = dict(body, ticket=dict(body["ticket"], deadline=body["ticket"]["deadline"] + offset))
+        return self._pack(b"coop/2/request", msg)
 
     def receive(self, data, authority):
-        msg = self._open(b"coop/1/request", data)
-        fields(msg, "op", "body", "at", "nonce")
+        msg = self._open(b"coop/2/request", data)
+        fields(msg, "op", "body", "at", "nonce", *(("anchor",) if msg.get("op") == "ingest" else ()))
         nonce = msg["nonce"]
         require(identifier(nonce) and number(msg["at"]))
         with self._lock:
@@ -108,13 +123,46 @@ class Channel:
                 self._seen.popitem(last=False)
             require(nonce not in self._seen and len(self._seen) < 8192)
             self._seen[nonce] = now
-        result = authority.call(PRIMARY, msg["op"], msg["body"])
+        if msg["op"] == "ingest":
+            validate(msg["op"], msg["body"])
+            require(number(msg["anchor"]) and all(bounds(r)[1] <= msg["at"] for r in msg["body"]["rows"]))
+            result = authority.call(PRIMARY, "ingest", msg["body"], peer_anchor=msg["anchor"])
+        else:
+            result = authority.call(PRIMARY, msg["op"], msg["body"])
         _response(msg["op"], result)
-        return self._pack(b"coop/1/reply" + hashlib.sha256(data).digest(), result)
+        return self._pack(b"coop/2/reply" + hashlib.sha256(data).digest(), {"body": result, "at": self._clock()})
 
     def reply(self, request, data):
-        result = self._open(b"coop/1/reply" + hashlib.sha256(request).digest(), data)
-        _response(self._open(b"coop/1/request", request)["op"], result)
+        msg = self._open(b"coop/2/request", request)
+        reply = self._open(b"coop/2/reply" + hashlib.sha256(request).digest(), data)
+        fields(reply, "at", "body")
+        op, book, result = msg["op"], msg["body"]["book"], reply["body"]
+        _response(op, result)
+        sent, remote, now = msg["at"], reply["at"], self._clock()
+        require(number(remote) and 0 <= now - sent <= .5 and abs(now - remote) <= .5 and abs(sent - remote) <= .5)
+        if op == "permit" and result["ok"]:
+            fence = msg["body"]["fence"]
+            with self._lock:
+                if self._anchors.get(book, (None,))[0] != fence:
+                    self._anchors[book] = fence, now
+        if op in ("pull", "lease") and result["fence"]:
+            # Server's signed reply was emitted between our send and receive.
+            # Use the earlier bound for expiry, the later for a lease start.
+            result["until"] = sent + (result["until"] - remote)
+            if op == "lease":
+                result["since"] = now + (result["since"] - remote)
+                if ticket := result.get("verify"):
+                    ticket["deadline"] = sent + (ticket["deadline"] - remote)
+            else:
+                if result["owner"] == BACKSTOP:
+                    result["since"] = sent + (result["since"] - remote)
+                    for change in result["changes"]:
+                        if "rows" in change:
+                            require(all(bounds(r)[1] <= remote for r in change["rows"]))
+                            change["rows"] = [translate(r, remote, sent) for r in change["rows"]]
+                with self._lock:
+                    self._pulls[book] = result["fence"], remote - now
+            require(result["since"] < result["until"])
         return result
 
 
@@ -167,9 +215,16 @@ def client(local, peer, port, channel, *, interface=None):
     return call
 
 
+class _TCPServer(socketserver.TCPServer):
+    # Allow restart with closed connections in TIME_WAIT. Never share a
+    # live listening port or change the address/interface checks.
+    allow_reuse_address = True
+    allow_reuse_port = False
+
+
 def server(address, handler, *, peer=None, interface=None):
     """One bounded pool per listener. Reject unknown peers before starting a thread."""
-    base = socketserver.UnixStreamServer if peer is None else socketserver.TCPServer
+    base = socketserver.UnixStreamServer if peer is None else _TCPServer
     if peer is not None:
         overlay(address[0], peer)
     slots = threading.BoundedSemaphore(16)
@@ -200,7 +255,7 @@ def server(address, handler, *, peer=None, interface=None):
 
 def local_permit(path, book, *, op="permit", fence=None):
     """Browser: boolean admission. Native: carry the original fence through completion."""
-    if (not path.startswith("/") or not registered(book) or op not in ("permit", "begin", "valid")
+    if (not path.startswith("/") or not registered(book) or op not in ("permit", "begin", "valid", "ready")
             or (not identifier(fence) if op == "valid" else fence is not None)):
         return False
     deadline = time.monotonic() + SEND_WINDOW
