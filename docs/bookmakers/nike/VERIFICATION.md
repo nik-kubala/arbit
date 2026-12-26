@@ -18,7 +18,10 @@ Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň re
 
 - `python -m surebet.ingestion evidence nike`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
 - Východiskový beh `check_integration.py nike --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
-- Pri obnove dokumentácie sa Inspector neopakoval. Testy balíka, celá sada a izolované demo sa nespúšťali.
+- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre Niké.
+- `surebet.ingestion.tests_adapter_parity` na 3.11, 3.13 a 3.15: prechod na `BaseChromeAdapter`
+  zachoval oproti `906539cd` všetky polia 4 zápasov, 178 trhov, 575 výberov a 3 dávok PREMATCH.
+  Lokálny export má pevné hodiny, epocha producenta je konštantná, zápasy a trhy zoradené podľa ID.
 
 ## Pokrytie
 

@@ -18,7 +18,10 @@ Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň re
 
 - `python -m surebet.ingestion evidence fortuna`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
 - Východiskový beh `check_integration.py fortuna --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
-- Pri obnove dokumentácie sa Inspector neopakoval. Testy balíka, celá sada a izolované demo sa nespúšťali.
+- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 15 riadkov dôkazov pre Fortunu.
+- `surebet.ingestion.tests_adapter_parity` na 3.11, 3.13 a 3.15: prechod na `BaseHttpAdapter`
+  zachoval oproti `906539cd` všetky polia 80 zápasov, 2 486 trhov, 4 980 výberov a 30 dávok PREMATCH.
+  Hodiny sú pevné, epocha producenta nahradená konštantou, zápasy a trhy zoradené podľa ID.
 
 ## Pokrytie
 

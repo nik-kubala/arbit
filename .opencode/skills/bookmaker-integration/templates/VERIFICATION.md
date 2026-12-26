@@ -21,7 +21,8 @@ Dátum: {{DÁTUM}} · Adaptér: `surebet/bookmakers/{{KEY}}/` · Kontrakt: `sure
 |---|---|---|
 | `python -m surebet.bookmakers.{{KEY}}.tests` | | |
 | `python -m surebet.tests` | 3.11 | |
-| `python -m surebet.tests` | 3.14 | |
+| `python -m surebet.tests` | 3.13 | |
+| `python -m surebet.tests` | 3.15 | |
 | `python -m surebet.ingestion evidence {{KEY}}` | | |
 | `python .opencode/skills/bookmaker-integration/scripts/check_integration.py {{KEY}}` | | |
 | `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py {{KEY}} [--inspector <worktree>]` | | |
@@ -33,7 +34,7 @@ Dátum: {{DÁTUM}} · Adaptér: `surebet/bookmakers/{{KEY}}/` · Kontrakt: `sure
      Prvých šesť riadkov: OVERENÉ / NEOVERENÉ / NESPLNENÉ / NEPOUŽITÉ (s dôvodom); posledný je zoznam.
      Chýbajúce pozorovanie je NEOVERENÉ; preukázané porušenie je NESPLNENÉ. Ku každému zdroj dôkazu,
      dátum, trvanie, konfigurácia, rozsah a medzery; čísla odkazuj do COVERAGE.md.
-     Pri browser výnimke osobitne uveď jej rozsah a stav prevádzkového overenia.
+     Pri Chrome/CDP osobitne uveď rozsah a stav prevádzkového overenia.
      HTTP 200, handshake, subscription ACK alebo lokálny export nestačia na prevádzkovú úplnosť. -->
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
@@ -42,7 +43,7 @@ Dátum: {{DÁTUM}} · Adaptér: `surebet/bookmakers/{{KEY}}/` · Kontrakt: `sure
 | Browser-dependent prevádzková pripravenosť | {{STAV}} | {{DÔKAZ}} |
 | Offline implementačná správnosť | {{STAV}} | {{DÔKAZ}} |
 | Reálny PREMATCH zber | {{STAV}} | {{DÔKAZ}} |
-| Reálny LIVE zber | {{STAV}} | {{DÔKAZ}} |
+| Reálny zber kurzov počas zápasu | {{STAV}} | {{DÔKAZ}} |
 | Komplexné pokrytie dostupnej ponuky | {{STAV}} | {{DÔKAZ}} |
 | Zostávajúce neoverené správanie | {{ZOZNAM_A_SPÔSOB_OVERENIA}} | {{ROZSAH_A_DOPAD}} |
 

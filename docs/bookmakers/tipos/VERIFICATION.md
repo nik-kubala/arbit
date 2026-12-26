@@ -18,7 +18,7 @@ Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň re
 
 - `python -m surebet.ingestion evidence tipos`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
 - Východiskový beh `check_integration.py tipos --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
-- Pri obnove dokumentácie sa Inspector neopakoval. Testy balíka, celá sada a izolované demo sa nespúšťali.
+- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 13 riadkov dôkazov pre Tipos.
 
 ## Pokrytie
 

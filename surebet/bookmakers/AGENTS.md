@@ -19,7 +19,9 @@ Core principle: **collect all accessible native data; classify only what is suff
 
 - Flow: adapter/collector → scheduling and rate control → Gateway/ingestion → OddsStore → Inspector and Scanner.
 - An adapter is a package `surebet/bookmakers/<key>/` with `INFO` in `__init__.py` and `build()` in `adapter.py`,
-  discovered by `surebet/ingestion/registry.py`. Implement `docs/SHARED_CONTRACTS.md`.
+  discovered by `surebet/ingestion/registry.py`. Keep INFO import-light; `build()` performs no network I/O.
+  Use `ingestion.adapter.BaseHttpAdapter` (Fortuna) or `ingestion.wire.BaseChromeAdapter` (Niké) where applicable.
+  Implement `docs/SHARED_CONTRACTS.md`. Registration alone never authorizes collection or execution.
 - Never build a bookmaker-specific matcher, event identity, scheduler, AdaptiveRate, revalidation queue, OddsStore,
   Review Queue or proxy manager without proving that the shared one cannot support the need.
 - `enabled=false` blocks scheduling and collection through every startup path, including explicit start commands and
@@ -144,4 +146,6 @@ selection never confirms another. An absent, stale or unconfirmed leg blocks ver
 
 Run from a temp directory with `PYTHONPATH=<repo>`: `python3 -m surebet.bookmakers.<key>.tests` for the adapter,
 `python3 -m surebet.ingestion.tests` for shared ingestion, `python3 -m surebet.tests` for the full offline suite.
+Run `python3 "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" --all`
+with `PYTHONPATH` set to the repo root. Keep evidence in `docs/bookmakers/<key>/` or the existing package.
 Use sanitized fixtures only; live requests need explicit authorization in the task.
