@@ -515,7 +515,8 @@ def _seq(value: Any) -> Sequence[Any]:
     return value if isinstance(value, (list, tuple)) else ()
 
 
-def _selection(outcome: Mapping[str, Any], roles: Mapping[Any, str], conflicted: bool) -> Selection:
+def _selection(outcome: Mapping[str, Any], roles: Mapping[Any, str], conflicted: bool,
+               *, request_at: float | None = None) -> Selection:
     oid = ext_id(outcome.get("extId"))
     name = str(outcome.get("name") or "")
     sid = str(oid) if oid is not None else (name.strip() or "?")
@@ -538,6 +539,10 @@ def _selection(outcome: Mapping[str, Any], roles: Mapping[Any, str], conflicted:
         extra["native_odds"] = str(raw_odds)
     if conflicted:
         price = None                                    # rozporné inštancie: žiadna cena nie je dôkaz
+    stamp = outcome.get("coop_observed_at")
+    if (active and price is not None and oid is not None and type(stamp) in (float, int)
+            and stamp == request_at and stamp > 0):
+        extra["confirmed_at"] = stamp
     status = "open" if active else "suspended"
     return Selection(sid, name or sid, price, status=status,
                      role=(roles.get(oid) if roles else None), extra=extra)
@@ -545,7 +550,7 @@ def _selection(outcome: Mapping[str, Any], roles: Mapping[Any, str], conflicted:
 
 def fixture_markets(fid: str, sport_scanner: str | None, fx_raw: Mapping[str, Any], *,
                     confirmed_at: float, observed_at: float, transport: str,
-                    max_age: float) -> tuple[Market, ...]:
+                    max_age: float, cooperative: bool = False) -> tuple[Market, ...]:
     """Natívne trhy zápasu -> kontraktové trhy. Rovnaká natívna inštancia (extId) v viacerých skupinách
     sa zlúči do jedného trhu (členstvá v extra["groups"]); rozporné ceny inštancií = žiadna nie je
     dôkaz (výbery bez kurzu, trh bez významu). Poradie trhov = poradie skupín/šablón v odpovedi."""
@@ -637,7 +642,14 @@ def fixture_markets(fid: str, sport_scanner: str | None, fx_raw: Mapping[str, An
             note = UNKNOWN_TPL if scanner else UNKNOWN_SPORT
         status, status_note = market_status(mk.get("status"))
         name = str(tpl.get("name") or f"šablóna {tpl_id}")
-        selections = tuple(_selection(o, roles if sem else {}, conflicted) for o in entry["outcomes"])
+        # Only the actual outcome in this response can carry a receipt. A
+        # header, held market or ambiguous native ID cannot supply its time.
+        request_at = (confirmed_at if cooperative and status == "open" and ext_id(mk.get("extId")) is not None
+                      and None not in outcomes_ext and len(set(outcomes_ext)) == len(outcomes_ext)
+                      and type(confirmed_at) in (float, int) and type(observed_at) in (float, int)
+                      and 0 < confirmed_at <= observed_at < math.inf else None)
+        selections = tuple(_selection(o, roles if sem else {}, conflicted, request_at=request_at)
+                           for o in entry["outcomes"])
         if len({s.id for s in selections}) != len(selections):
             note = note or BAD_OUTCOMES
             sem = None
