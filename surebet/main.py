@@ -3634,10 +3634,12 @@ def main():
             def _rm_stores():
                 return [_rt.STORE]
 
-            _rm_reporter = reader_memory.Reporter(
-                _rm_stores, vector_caches_fn=reader_memory.scanner_vector_caches,
-                path=reader_memory.default_output_path("scanner"))
-            _rm_reporter.start()
+            _rm_path = reader_memory.default_output_path("scanner")
+            if _rm_path is not None:
+                _rm_reporter = reader_memory.Reporter(
+                    _rm_stores, vector_caches_fn=reader_memory.scanner_vector_caches,
+                    path=_rm_path)
+                _rm_reporter.start()
         except Exception:
             log.exception("reader-memory telemetria sa nespustila")
     global _FEED

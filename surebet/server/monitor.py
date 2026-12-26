@@ -21,7 +21,7 @@ from typing import Any, Callable
 from .memory_monitor import (GUARD_UNIT, compute_growth as _sustained_growth,
                              guard_info, read_guard_journal)
 from .ram_history import (DurableRamHistory, READER_ROLES, RESERVE_BASELINE_MB,
-                          read_reader_memory)
+                          RESERVE_WARN_HEADROOM_MB, read_reader_memory)
 
 SCHEMA = "surebet-host-status/1"
 HISTORY_MAX_BYTES = 256 * 1024
@@ -652,24 +652,36 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             # None-safe formátovanie – malformed reserve nesmie hodiť
             def _fmt(v: Any) -> str:
                 return f"{v:.0f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else "?"
+            # Alert len pri skutočne nízkom headroome – falling trend pri vysokom
+            # headroome NESMIE vytvoriť false "Malá rezerva"
             if r_level == "critical" and isinstance(r_headroom, (int, float)) and not isinstance(r_headroom, bool):
                 alerts.append(f"RAM pod prahom zastavenia zberu: rezerva {_fmt(r_headroom)} MB "
                               f"(voľných {_fmt(r_avail)} MB < prah {_fmt(r_baseline)} MB)")
             elif r_level == "warn" and isinstance(r_headroom, (int, float)) and not isinstance(r_headroom, bool):
                 alerts.append(f"Malá rezerva do zastavenia zberu: {_fmt(r_headroom)} MB "
                               f"nad prahom {_fmt(r_baseline)} MB")
-            elif r_trend == "falling":
+            elif (r_trend == "falling" and isinstance(r_headroom, (int, float))
+                  and not isinstance(r_headroom, bool) and r_headroom < RESERVE_WARN_HEADROOM_MB * 2):
+                # Falling trend hlásime len ak je headroom už relatívne nízky
                 alerts.append("Rezerva do zastavenia zberu klesá (posledná hodina)")
         for g in (durable.get("growth") or []):
             if isinstance(g, dict) and isinstance(g.get("unit"), str):
                 alerts.append(f"{g['unit']}: trvalý rast RAM "
                               f"{g.get('from_mb', '?')} → {g.get('to_mb', '?')} MB")
-        # Surface durable append failure ako bounded telemetry
+        # Surface durable append failure ako bounded telemetry – ľudský súhrn,
+        # žiadne machine keys (rss_partial a pod.) pre používateľa
         incomplete = durable.get("incomplete")
         if isinstance(incomplete, dict) and incomplete:
-            failed_streams = [k for k, v in incomplete.items() if v]
-            if failed_streams:
-                alerts.append(f"RAM história neúplná (zápis zlyhal): {', '.join(failed_streams)}")
+            _STREAM_LABELS = {
+                "host": "hostiteľské vzorky",
+                "svc": "vzorky služieb",
+                "rss": "RSS/PSS agregáty",
+                "readers": "telemetria čitateľov",
+                "rss_partial": "RSS/PSS sken (orezaný zoznam procesov)",
+            }
+            failed = [_STREAM_LABELS.get(k, k) for k, v in incomplete.items() if v]
+            if failed:
+                alerts.append(f"RAM história neúplná: {', '.join(failed)}")
     status = {
         "schema": SCHEMA,
         "at": now,

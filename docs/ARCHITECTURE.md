@@ -102,7 +102,7 @@ flowchart LR
   subgraph Consumers["Spracovanie a kontrola"]
     SCAN["surebet-server-scanner<br/>(6776d71) RemoteAdapter + OddsStore<br/>Telegram OFF, MATCH_STORE=0<br/>[NASADENÉ]"]
     INSP["surebet-server-inspector :8790/:8791<br/>(6776d71) Hub + 8× OddsStore + SQLite<br/>ArbSearch A/B + Kvalita + Prenos<br/>[NASADENÉ / AKTÍVNE]"]
-    MON["surebet-server-monitor<br/>(53342a8) cgroup + PSI -> status.json<br/>[NASADENÉ / AKTÍVNE]<br/>+ trvalá RAM história (C14, vetva t3/durable-ram-history)"]
+    MON["surebet-server-monitor<br/>(53342a8) cgroup + PSI -> status.json<br/>[NASADENÉ / AKTÍVNE]<br/>+ trvalá RAM história (C14)"]
     GUARD["collection-guard (53342a8)<br/>CPU PSI ≥20 % = STOP<br/>[FAILED 4.12. 21:57]"]
   end
 

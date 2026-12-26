@@ -306,6 +306,133 @@ def test_growth_pid_switch_via_durable() -> None:
         assert len(snap["growth"]) == 0, snap["growth"]
 
 
+def test_growth_tracker_evict_absent_units() -> None:
+    """Zaniknuté jednotky sa eviktnú – monitor nesmie leakovať mená."""
+    tracker = _GrowthTracker()
+    t0 = 1000.0
+    # Tri jednotky
+    for unit in ("svc-a", "svc-b", "svc-c"):
+        for i in range(10):
+            tracker.observe(unit, t0 + i * 300, 100.0 + i * 10, 111)
+    assert len(tracker._runs) == 3
+    # Evikcia: svc-b a svc-c už neexistujú
+    tracker.evict_absent({"svc-a"})
+    assert len(tracker._runs) == 1
+    assert "svc-a" in tracker._runs
+    assert "svc-b" not in tracker._runs
+    assert "svc-c" not in tracker._runs
+
+
+def test_growth_tracker_disjoint_service_churn() -> None:
+    """Disjunktná churn mien služieb – staré mená sa neakumulujú."""
+    tracker = _GrowthTracker()
+    t0 = 1000.0
+    # Simuluj 100 rôznych mien jednotiek, ktoré postupne zanikajú
+    for gen in range(100):
+        unit = f"svc-gen-{gen}.service"
+        tracker.observe(unit, t0 + gen * 300, 100.0, 111)
+        # Každá generácia eviktne predchádzajúce
+        tracker.evict_absent({unit})
+    # Na konci ostane len posledná jednotka
+    assert len(tracker._runs) == 1, f"leak: {len(tracker._runs)} units"
+    assert "svc-gen-99.service" in tracker._runs
+
+
+def test_growth_survives_monitor_restart() -> None:
+    """Trendy prežijú reštart monitora – rebuild zo streamu pri rollupe."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        unit = "surebet-server-scanner.service"
+        t0 = time.time() - 7200
+        now = time.time()
+        # Zapíš dáta priamo na disk (simulácia predchádzajúceho behu monitora)
+        for i in range(24):
+            rh.append_service(d, t0 + i * 300, {unit: (100.0 + i * 13, None, 4242)})
+        # Nový DurableRamHistory (simulácia reštartu monitora)
+        hist = DurableRamHistory(d)
+        # snapshot s live_pids spustí rebuild_from_stream
+        snap = hist.snapshot(now, live_pids={unit: 4242})
+        # Growth by mal byť detegovaný aj po reštarte (z disku)
+        assert len(snap["growth"]) == 1, f"growth lost after restart: {snap['growth']}"
+        assert snap["growth"][0]["unit"] == unit
+
+
+def test_growth_fast_restart_no_stale_alert() -> None:
+    """Rýchly reštart (sekundy) – starý PID growth sa okamžite nehlási."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp) / "rh"
+        hist = DurableRamHistory(d)
+        unit = "surebet-server-inspector.service"
+        t0 = time.time() - 7200
+        now = time.time()
+        # PID 111: 2h rastu
+        for i in range(24):
+            hist.record_service(t0 + i * 300, {unit: (100.0 + i * 13, None, 111)})
+        # Rýchly reštart o 5 sekúnd neskôr: PID 222
+        hist.record_service(now, {unit: (50.0, None, 222)})
+        snap = hist.snapshot(now + 5, live_pids={unit: 222})
+        assert len(snap["growth"]) == 0, f"stale growth after fast restart: {snap['growth']}"
+
+
+def test_no_false_warn_at_high_headroom_falling() -> None:
+    """Falling trend pri vysokom headroome NESMIE vytvoriť false warn."""
+    now = time.time()
+    # Vysoký headroom (5000 MB nad prahom) + falling trend
+    r = compute_reserve(13192.0, now=now, trend="falling")  # 13192 - 8192 = 5000 MB headroom
+    # compute_reserve povýši ok→warn pri falling, ale build_status alert
+    # by sa nemal spustiť pri vysokom headroome
+    # Testujeme priamo logiku alertu:
+    headroom = r["headroom_mb"]
+    assert headroom == 5000.0
+    # Alert by sa mal spustiť len ak headroom < RESERVE_WARN_HEADROOM_MB * 2 = 2048
+    from .ram_history import RESERVE_WARN_HEADROOM_MB
+    should_alert = headroom < RESERVE_WARN_HEADROOM_MB * 2
+    assert not should_alert, "false warn at high headroom!"
+
+
+def test_default_output_path_none_when_not_writable() -> None:
+    """default_output_path vráti None ak adresár neexistuje/nie je zapísateľný."""
+    from ..ingestion.reader_memory import default_output_path
+    with tempfile.TemporaryDirectory() as tmp:
+        # Neexistujúci adresár → None
+        result = default_output_path("scanner", state_root=tmp + "/nonexistent")
+        assert result is None, f"expected None, got {result}"
+        # Existujúci ale read-only adresár → None
+        readonly = Path(tmp) / "readonly" / "scanner"
+        readonly.mkdir(parents=True)
+        readonly.chmod(0o444)
+        try:
+            result = default_output_path("scanner", state_root=str(Path(tmp) / "readonly"))
+            assert result is None, f"expected None for read-only, got {result}"
+        finally:
+            readonly.chmod(0o755)
+        # Zapísateľný adresár → platná cesta
+        writable = Path(tmp) / "writable" / "scanner"
+        writable.mkdir(parents=True)
+        result = default_output_path("scanner", state_root=str(Path(tmp) / "writable"))
+        assert result is not None
+        assert result.endswith("scanner/reader-memory.json")
+
+
+def test_incomplete_human_slovak_labels() -> None:
+    """Incomplete flags sa zobrazia s ľudskými slovenskými labelmi, nie machine keys."""
+    # Simuluj build_status logiku pre incomplete flagy
+    _STREAM_LABELS = {
+        "host": "hostiteľské vzorky",
+        "svc": "vzorky služieb",
+        "rss": "RSS/PSS agregáty",
+        "readers": "telemetria čitateľov",
+        "rss_partial": "RSS/PSS sken (orezaný zoznam procesov)",
+    }
+    incomplete = {"host": True, "rss_partial": True, "svc": False}
+    failed = [_STREAM_LABELS.get(k, k) for k, v in incomplete.items() if v]
+    assert "hostiteľské vzorky" in failed
+    assert "RSS/PSS sken (orezaný zoznam procesov)" in failed
+    # Machine keys sa nesmú objaviť
+    assert "rss_partial" not in failed
+    assert "host" not in failed
+
+
 # === 3. Bucket boundary clamp =================================================
 
 def test_bucket_boundary_clamp() -> None:

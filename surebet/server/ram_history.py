@@ -480,9 +480,14 @@ class _BucketAccumulator:
 class _GrowthTracker:
     """Online akumulátor udržaného rastu per služba – O(1) pamäť na službu.
 
-    Namiesto ukladania všetkých (at, mem) tuples (184k+ pri 14 dňoch) sleduje
-    len aktuálny kontinuálny beh: PID, štart, posledná hodnota, počty krokov.
+    Namiesto ukladania všetkých (at, mem) tuples sleduje len aktuálny
+    kontinuálny beh: PID, štart, posledná hodnota, počty krokov.
     Reset pri zmene PID, medzere > GROWTH_MAX_GAP_SEC alebo chýbajúcom PID.
+
+    Evikcia: `evict_absent()` odstráni jednotky, ktoré už nie sú v zozname
+    služieb – monitor sám nesmie leakovať mená zaniknutých jednotiek.
+    Rebuild: `rebuild_from_stream()` pri 240 s rollupe obnoví stav z disku
+    (posledných 24 h) – trendy prežijú reštart monitora.
     """
 
     def __init__(self) -> None:
@@ -506,6 +511,36 @@ class _GrowthTracker:
         run["steps"] += 1
         run["last_at"] = at
         run["last_mb"] = mem_mb
+
+    def evict_absent(self, active_units: set[str]) -> None:
+        """Odstráň jednotky, ktoré už nie sú v zozname aktívnych služieb.
+        Zabráni leakovaniu mien zaniknutých systemd jednotiek v pamäti."""
+        absent = [u for u in self._runs if u not in active_units]
+        for u in absent:
+            del self._runs[u]
+
+    def rebuild_from_stream(self, directory: Path, *, now: float,
+                            active_units: set[str]) -> None:
+        """Obnov tracker z disku – stream posledných 24 h svc dát.
+        Volá sa raz za ROLLUP_CACHE_SEC (nie pri každom polle).
+        Obnoví trendy po reštarte monitora; filtrované na aktívne jednotky."""
+        self._runs.clear()
+        since = now - 86400.0
+        for rec in _stream_files(directory, "svc", since, now):
+            at = float(rec["at"])
+            units = rec.get("u")
+            if not isinstance(units, dict):
+                continue
+            for name, vals in units.items():
+                name = str(name)
+                if name not in active_units:
+                    continue
+                if not isinstance(vals, list) or len(vals) < 3:
+                    continue
+                mem = _safe_num(vals[0], 1)
+                pid = vals[2] if isinstance(vals[2], int) and not isinstance(vals[2], bool) and vals[2] > 0 else None
+                if mem is not None:
+                    self.observe(name, at, mem, pid)
 
     def growth(self, unit: str, now: float, live_pid: int | None) -> dict[str, Any] | None:
         """Vráti growth záznam ak aktuálny beh spĺňa kritériá A live_pid sedí.
@@ -752,6 +787,8 @@ class DurableRamHistory:
                        units: dict[str, tuple[float | None, float | None, int | None]]) -> None:
         ok = append_service(self.dir, at, units)
         self._mark_write("svc", ok)
+        # Evikcia zaniknutých jednotiek – monitor nesmie leakovať mená
+        self._growth.evict_absent(set(units.keys()))
         # Online growth tracker – kŕmi sa pri každej service vzorke
         for name, (mem_mb, _anon_mb, pid) in units.items():
             mem = _safe_num(mem_mb, 1)
@@ -790,8 +827,15 @@ class DurableRamHistory:
                  live_pids: dict[str, int | None] | None = None) -> dict[str, Any]:
         """Cache pre charts/trends (240 s). Growth je z online trackera
         filtrovaný voči live MainPID. Reserve je z cache – pre čerstvý
-        reserve použi refresh_reserve()."""
+        reserve použi refresh_reserve().
+
+        Pri rollupe (240 s) sa growth tracker obnoví zo streamu posledných
+        24 h – trendy prežijú reštart monitora, bez full rescanu per poll."""
         if self._cache is None or now - self._cache_at >= ROLLUP_CACHE_SEC:
+            # Rebuild growth trackera z disku (len pri rollupe, nie per poll)
+            active = set(live_pids.keys()) if live_pids else set()
+            if active:
+                self._growth.rebuild_from_stream(self.dir, now=now, active_units=active)
             self._cache = read_preaggregated(self.dir, now=now,
                                              growth_tracker=self._growth,
                                              live_pids=live_pids)
