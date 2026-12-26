@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
 
+from .ingestion.registry import collector_mode
 from .ingestion.freshness import (DEFAULT_REFRESH_TARGETS_SEC, LEGACY_MODE, PrematchFreshnessPolicy,
                                   VALID_MODES)
 
@@ -327,6 +328,20 @@ class BookmakerConfigSet:
         book = self.bookmakers.get(key)
         return self.authoritative_source == "legacy_fallback" or (book is not None and book.enabled)
 
+    def permits_adapter(self, key: str, *, remote: bool = False) -> bool:
+        """Štart adaptéra vyžaduje rozpočet aj bez centrálneho súboru.
+
+        Výnimka pre výslovne zvolený referenčný export platí iba pre čitateľa.
+        Pasívny príjem telemetrie má vlastný životný cyklus a naďalej používa permits().
+        """
+        book = self.bookmakers.get(key)
+        if book is None:
+            return False
+        restriction = book.source_authorization.active_restriction
+        if restriction:
+            return remote and self.authoritative_source == "legacy_fallback" and restriction == "reference_only"
+        return book.enabled
+
     def disabled_keys(self) -> set[str]:
         return {key for key in self.bookmakers if not self.permits(key)}
 
@@ -369,7 +384,7 @@ def load_bookmaker_config(path: str | Path | None = None, *,
                 key=key,
                 bookmaker=auth.bookmaker,
                 enabled=auth.active_restriction is None,
-                mode="native" if key in ("fortuna", "tipos", "monacobet") else "cdp",
+                mode=collector_mode(key),
                 authoritative_source="legacy_fallback",
                 source_authorization=auth,
                 operator_desired_max_rps=eff,
@@ -448,7 +463,7 @@ def load_bookmaker_config(path: str | Path | None = None, *,
         if not isinstance(explicit_enabled, bool):
             raise ConfigError(f"bookmakers.{key}.enabled musí byť boolean")
         enabled = explicit_enabled and auth.active_restriction is None
-        mode = str(entry_raw.get("mode") or ("native" if key in ("fortuna", "tipos", "monacobet") else "cdp"))
+        mode = str(entry_raw.get("mode") or collector_mode(key))
         desired = _num(entry_raw.get("desired_max_rps", auth.legacy_operating_rps),
                        f"bookmakers.{key}.desired_max_rps", allow_none=True, min_val=0.05)
         eff_ceiling = _compute_effective_ceiling(auth, desired)

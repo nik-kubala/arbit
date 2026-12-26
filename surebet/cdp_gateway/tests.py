@@ -747,6 +747,75 @@ def test_nike_gateway_applies_configured_candidate_ttl() -> None:
         assert gw.status()["sites"]["nike"]["package"]["candidate_ttl_sec"] == 300
 
 
+def test_gateway_isolates_incomplete_budgets() -> None:
+    from dataclasses import replace
+    from ..ingestion import registry
+
+    base = mod.load_bookmaker_config(env={})
+    modules = {key: _fake_module(key, info=registry.infos()[key]) for key in ("nike", "stake")}
+    for mode in ("bookmakers.json", "legacy_fallback"):
+        central = replace(base, authoritative_source=mode, bookmakers={"nike": base.get("nike")})
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mod, "load_bookmaker_config", return_value=central):
+            gw = Gateway(["stake", "nike"], tmp, clock=_Clock(), lock_dir="", modules=modules)
+            assert set(gw.sites) == {"nike"}
+            assert "stake" in gw.disabled() and "nike" not in gw.disabled()
+            assert mod.TELEMETRY_SITE not in gw.disabled()
+
+    restricted = replace(base.get("stake"), source_authorization=replace(
+        base.get("stake").source_authorization, active_restriction="reference_only"))
+    central = replace(base, bookmakers={**base.bookmakers, "stake": restricted})
+    with tempfile.TemporaryDirectory() as tmp, patch.object(mod, "load_bookmaker_config", return_value=central):
+        gw = Gateway(["stake", "nike"], tmp, clock=_Clock(), lock_dir="", modules=modules)
+        assert set(gw.sites) == {"nike"} and "stake" in gw.disabled()
+
+
+def test_gateway_accepts_standalone_partial_source() -> None:
+    partial = _fake_module()
+    del partial.HOSTS
+    del partial.CaptureSource.resync
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["fakebook"], tmp, clock=_Clock(), lock_dir="", modules={"fakebook": partial})
+        assert set(gw.sites) == {"fakebook"}
+
+
+def test_gateway_isolates_broken_cdp_sources() -> None:
+    from ..ingestion import registry
+
+    healthy = _fake_module("nike", info=registry.infos()["nike"])
+    broken = _fake_module("stake", info=registry.infos()["stake"])
+    broken.CaptureSource.collect = None
+    failed = _fake_module("stake", info=registry.infos()["stake"])
+
+    def fail(**kw):
+        raise SystemExit("do not echo")
+
+    failed.CaptureSource = fail
+    for bad in (ModuleNotFoundError("do not echo"), _fake_module("other"), broken, failed):
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(mod.importlib, "import_module", side_effect=[bad]), \
+                patch.object(mod.log, "error") as errors:
+            gw = Gateway(["stake", "nike"], tmp, clock=_Clock(), lock_dir="", modules={"nike": healthy})
+            assert set(gw.sites) == {"nike"} and "stake" in gw.disabled()
+            assert errors.called and "do not echo" not in str(errors.call_args_list)
+
+
+def test_gateway_isolates_missing_cdp_package() -> None:
+    from importlib.util import find_spec
+
+    def missing(name):
+        if name.endswith(".stake.cdp_source"):
+            raise ModuleNotFoundError
+        return find_spec(name)
+
+    with patch("importlib.util.find_spec", missing):
+        known = mod._known_sites()
+    assert "nike" in known and "stake" not in known
+    with tempfile.TemporaryDirectory() as tmp, patch.object(mod, "KNOWN_SITES", known):
+        gw = Gateway(["nike"], tmp, clock=_Clock(), lock_dir="")
+        assert "stake" in gw.disabled() and "nike" in gw.sites
+        assert mod.TELEMETRY_SITE not in gw.disabled()
+
+
 def test_central_enablement_owns_plan() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         cfg = Path(tmp) / "bookmakers.json"
@@ -3444,6 +3513,10 @@ def run() -> None:
     test_concurrent_selection_requests_exact_publication_proof()
     test_nike_gateway_applies_configured_candidate_ttl()
     test_central_enablement_owns_plan()
+    test_gateway_isolates_incomplete_budgets()
+    test_gateway_accepts_standalone_partial_source()
+    test_gateway_isolates_broken_cdp_sources()
+    test_gateway_isolates_missing_cdp_package()
     test_status_uses_observation_time()
     test_traffic_marker()
     test_blocked_persists_and_operator_wins()

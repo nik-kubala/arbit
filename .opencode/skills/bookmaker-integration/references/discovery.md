@@ -1,12 +1,13 @@
 # Discovery: finding everything a bookmaker offers
 
 Goal: a written, evidence-backed answer to "how do I enumerate every sport → competition → event → market
-→ selection, PREMATCH and LIVE, and how do I keep it current?" — before writing the adapter.
+→ selection for each authorized mode, and how do I keep it current?" — before writing the adapter.
+Here `live` means in-play data, never execution.
 
 ## Rules that are not negotiable
 
 - Read-only, public offer data only. No login, no betting, no account endpoints.
-- Obtain explicit consent before making requests against a real bookmaker, including via Chrome Relay.
+- Check that the task authorizes requests against a real bookmaker, including via Chrome Relay.
   Stay inside the agreed scope and rate. Do not probe blocking thresholds or retry access denials.
 - Never commit cookies, tokens, session ids, account data, or raw HAR files. Run
   `python .opencode/skills/bookmaker-integration/scripts/capture_summary.py <file> --strict` before a capture
@@ -35,7 +36,7 @@ Using documentation, existing captures/code and direct requests, record evidence
 For each approach use *supported by evidence*, *confirmed unavailable/blocked*, *not applicable*, or
 *unverified*, with the source and reason. An untested route is not a confirmed blocker. Do not invent
 endpoints, exhaust every protocol, pursue unavailable/unauthorized routes indefinitely or retry a
-rejected route. Hand the record to the decision/exception gate in `architecture.md` before implementation.
+rejected route. Use the transport criteria in `architecture.md` before implementation.
 
 ## Step 0 — what the repository already knows
 
@@ -127,7 +128,7 @@ Answer each item with evidence (file/frame reference) or mark it unknown. Unknow
 - [ ] Observed rate limits, `Retry-After`, block pages, required pacing for one full pass.
 - [ ] Cost of a full pass: requests × size × interval → achievable refresh interval per fixture tier.
 - [ ] Claimed browser-only dependency: what native approaches and confirmed limitations support it?
-      Record unknowns separately; apply `architecture.md`'s exception gate, never infer browser necessity.
+      Record unknowns separately; apply `architecture.md`'s transport criteria, never infer browser necessity.
 
 ## Protocol recipes
 

@@ -43,7 +43,7 @@ from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlparse
 
 from ..bookmaker_config import load_bookmaker_config
-from ..ingestion import locks, wire
+from ..ingestion import locks, registry, wire
 from ..ingestion.contract import (CLOCK_AHEAD_SEC, SNAPSHOT, Health, Market, bad_markets, batch_problems,
                                   fixture_problems, market_confirmed_at, market_confirmation_trusted)
 from ..ingestion.refresh import (RefreshCoordinator, RefreshRequest, RefreshResult,
@@ -64,9 +64,14 @@ def _known_sites() -> tuple[str, ...]:
     explicitné povolenie – veto active_restriction "denied_403" enabled=true neprebije (default OFF)."""
     from importlib.util import find_spec
 
-    from ..ingestion import registry
-    return tuple(key for key in sorted(registry.infos())
-                 if find_spec(f"surebet.bookmakers.{key}.cdp_source") is not None)
+    sites = []
+    for key in sorted(registry.infos()):
+        try:
+            if find_spec(f"surebet.bookmakers.{key}.cdp_source") is not None:
+                sites.append(key)
+        except (Exception, SystemExit) as exc:
+            log.error("%s: CDP discovery failed (%s)", key, type(exc).__name__)
+    return tuple(sites)
 
 
 KNOWN_SITES = _known_sites()
@@ -717,6 +722,12 @@ class Gateway:
         self._plan_gen = 0                          # zvýši ho ingest/odmietnutie: plán zložený popri ňom nie je aktuálny
         central = load_bookmaker_config()
         self._centrally_disabled = central.disabled_keys()
+        # A missing package also disappears from KNOWN_SITES. Keep its collector
+        # disabled in the plan; passive telemetry has no CaptureSource by design.
+        self._missing_sites = {
+            name for name, book in central.bookmakers.items()
+            if book.mode == "cdp" and name not in KNOWN_SITES and name != TELEMETRY_SITE
+        }
         # Chance (nový zdroj) sa spustí LEN s výslovne povolenou centrálou: legacy permits() vráti
         # True aj pre chance napriek statickému veto "denied_403" v source_budgets.json, preto
         # legacy režim chance NIKDY neregistruje (ani pri --sites chance). Politika existujúcich
@@ -725,21 +736,50 @@ class Gateway:
                             and "chance" in central.bookmakers and central.permits("chance")
                             and central.get("chance").mode == "cdp")
         if central.authoritative_source == "bookmakers.json":
-            self._bookmakers = {name: central.get(name).bookmaker for name in KNOWN_SITES}
-            sites = (name for name in KNOWN_SITES if central.permits(name) and central.get(name).mode == "cdp")
+            self._bookmakers = {name: central.get(name).bookmaker for name in KNOWN_SITES
+                                if name in central.bookmakers}
+            sites = KNOWN_SITES
         else:
             self._bookmakers = {}
         for name in sites:
             if name == "chance" and not chance_permitted:
                 continue                 # bez povolenej centrály sa Chance nespustí (fail closed)
-            mod = (modules or {}).get(name) or importlib.import_module(f"surebet.bookmakers.{name}.cdp_source")
-            if getattr(mod, "SITE", None) != name:
-                raise SystemExit(f"{name}: balík nemá cdp_source.SITE == {name!r}")
-            src = self._new_source(mod)
-            locks.hold(src.info.bookmaker, "prematch", lock_dir)
+            mod = (modules or {}).get(name)
+            info = registry.infos().get(name)
+            # Injected standalone sources have no registry or budget. Never let
+            # module injection override the policy for a real bookmaker.
+            standalone = (mod is not None and info is None and name not in KNOWN_SITES
+                          and name not in central.bookmakers and name not in registry.discovery_errors())
+            if not standalone:
+                if name not in KNOWN_SITES or info is None or name not in central.bookmakers:
+                    log.error("%s: missing CDP package or budget", name)
+                    continue
+                if not central.permits_adapter(name) or central.get(name).mode != "cdp":
+                    continue
+            try:
+                if mod is None:
+                    mod = importlib.import_module(f"surebet.bookmakers.{name}.cdp_source")
+                if mod.SITE != name or not isinstance(mod.SOURCE, str) or not mod.SOURCE:
+                    raise ValueError
+                src = self._new_source(mod)
+                bookmaker = src.info.bookmaker
+                if not isinstance(bookmaker, str) or not bookmaker:
+                    raise ValueError
+                if not standalone and (
+                        not isinstance(mod.HOSTS, (tuple, list)) or not mod.HOSTS
+                        or not all(isinstance(host, str) and host for host in mod.HOSTS)
+                        or not all(callable(getattr(src, method, None))
+                                   for method in ("accept", "collect", "resync", "plan", "status"))):
+                    raise ValueError
+                if name not in (modules or {}) and (src.info != info or bookmaker != central.get(name).bookmaker):
+                    raise ValueError
+            except (Exception, SystemExit) as exc:
+                log.error("%s: CDP source unavailable (%s)", name, type(exc).__name__)
+                continue
+            locks.hold(bookmaker, "prematch", lock_dir)
             self.sites[name] = _Site(name, mod, src)
             self._bookmaker_to_site[name] = name
-            self._bookmaker_to_site[src.info.bookmaker] = name
+            self._bookmaker_to_site[bookmaker] = name
             if getattr(mod, "PERSIST_STRUCTURE", False):
                 self.sites[name].gen_seen = self.states.generation(name)
         for host, (aux, parent) in AUX.items():
@@ -876,7 +916,7 @@ class Gateway:
 
     def disabled(self) -> list[str]:
         """Stránky, ktoré automat nesmie zbierať: nie povolené, nenakonfigurované alebo s natívnym producentom."""
-        out = set(NATIVE.values()) | (set(KNOWN_SITES) - set(self.sites)) | self._centrally_disabled
+        out = set(NATIVE.values()) | (set(KNOWN_SITES) - set(self.sites)) | self._centrally_disabled | self._missing_sites
         for name in self.sites:
             if self.states.state_value(name) != ENABLED:
                 out.add(name)
