@@ -168,6 +168,13 @@ STAKE_PREFILL_NOTES = {
     'iframe_origin_mismatch': 'Neoverený pôvod rámca stávkovky — vklad nebol zadaný.',
     'iframe_detached': 'Rámec stávkovky bol odpojený — vklad nebol zadaný.',
 }
+_STAKE_POST_FILL_NOTES = {
+    'aborted_multi_leg': 'Po zadaní vkladu sa tiket zmenil alebo sa výber nedá overiť.',
+    'aborted_odds_drift': 'Po zadaní vkladu sa kurz zmenil.',
+    'invalid_price': 'Po zadaní vkladu sa kurz nedá overiť.',
+    'exceeds_leg_cap': 'Po zadaní vkladu je prekročený limit na nohu.',
+    'exceeds_total_cap': 'Po zadaní vkladu je prekročený celkový limit.',
+}
 _STAKE_ABORT_REASONS = frozenset({
     'aborted_odds_drift', 'aborted_multi_leg', 'readback_mismatch', 'readback_unparseable',
     'payout_mismatch', 'pair_blocked', 'exceeds_leg_cap', 'exceeds_total_cap',
@@ -779,6 +786,7 @@ def _monacobet_frame_leg(leg, origins=None):
 def _stake_prefill_dict(
     *,
     attempted=False,
+    typing_started=False,
     filled=False,
     planned_stake_eur=None,
     readback_stake_eur=None,
@@ -791,6 +799,7 @@ def _stake_prefill_dict(
 ):
     return {
         'attempted': bool(attempted),
+        'typing_started': bool(typing_started),
         'filled': bool(filled),
         'planned_stake_eur': planned_stake_eur,
         'readback_stake_eur': readback_stake_eur,
@@ -818,6 +827,9 @@ def _format_stake_prefill_notice(sp):
         else:
             note = f'Vklad predvyplnený: {eur} € (overené čítaním). Skontroluj tiket a podaj ručne.'
         return note, 'filled'
+    if sp.get('typing_started') and reason not in ('readback_mismatch', 'readback_unparseable', 'payout_mismatch'):
+        cause = _STAKE_POST_FILL_NOTES.get(reason, 'Po zadaní vkladu sa tiket nepodarilo overiť.')
+        return f'{cause} Suma môže byť v poli — skontroluj vklad ručne a tiket nepodávaj.', 'aborted'
     if not reason:
         return None, None
     status = 'aborted' if reason in _STAKE_ABORT_REASONS else 'skipped'
@@ -831,6 +843,8 @@ def _format_stake_prefill_notice(sp):
             reason,
             'Predvyplnenie vkladu bolo preskočené — zadaj vklad ručne.',
         )
+    if sp.get('typing_started'):
+        note += ' Suma môže byť v poli. Tiket nepodávaj.'
     return note, status
 
 
@@ -2154,7 +2168,7 @@ def fill_stake_once(
             # A denial during fill() cannot stop the typing. The slip may have changed since, so do
             # not touch it again; never claim that the stake was not entered.
             return _stake_prefill_dict(
-                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                attempted=True, typing_started=typing, filled=False, planned_stake_eur=planned_eur,
                 observed_odds=live_price, slip_count=slip_count,
                 skipped_reason='readback_unparseable',
             )
@@ -2162,7 +2176,7 @@ def fill_stake_once(
         after = frame.evaluate(PICK, dict(inspect_leg, mode='stake_inspect'))
         if not isinstance(after, dict):
             return _stake_prefill_dict(
-                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                attempted=True, typing_started=typing, filled=False, planned_stake_eur=planned_eur,
                 skipped_reason='readback_unparseable',
             )
         after_count = after.get('slip_count')
@@ -2170,7 +2184,7 @@ def fill_stake_once(
         after_price = after.get('observed_odds')
         if after_count != 1 or after_state != 'match':
             return _stake_prefill_dict(
-                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                attempted=True, typing_started=typing, filled=False, planned_stake_eur=planned_eur,
                 observed_odds=after_price, slip_count=after_count,
                 skipped_reason='aborted_multi_leg',
             )
@@ -2180,7 +2194,7 @@ def fill_stake_once(
         )
         if not guard2.get('ok'):
             return _stake_prefill_dict(
-                attempted=True, filled=False, planned_stake_eur=planned_eur,
+                attempted=True, typing_started=typing, filled=False, planned_stake_eur=planned_eur,
                 observed_odds=after_price, slip_count=after_count,
                 worst_net_cents=guard2.get('worst_net_cents'),
                 skipped_reason=guard2.get('reason') or 'aborted_odds_drift',
@@ -2194,7 +2208,7 @@ def fill_stake_once(
         )
         if not rb.get('ok'):
             return _stake_prefill_dict(
-                attempted=True,
+                attempted=True, typing_started=typing,
                 filled=False,
                 planned_stake_eur=planned_eur,
                 readback_stake_eur=rb.get('readback_stake_eur'),
@@ -2207,7 +2221,7 @@ def fill_stake_once(
             )
 
         return _stake_prefill_dict(
-            attempted=True,
+            attempted=True, typing_started=typing,
             filled=True,
             planned_stake_eur=planned_eur,
             readback_stake_eur=rb.get('readback_stake_eur'),
@@ -2220,13 +2234,13 @@ def fill_stake_once(
         )
     except prefill_cdp.IframeTargetError as exc:
         return _stake_prefill_dict(
-            attempted=True, filled=False, planned_stake_eur=planned_eur,
+            attempted=True, typing_started=typing, filled=False, planned_stake_eur=planned_eur,
             skipped_reason='readback_unparseable' if typing else exc.reason,
         )
     except (Error, BrowserTimeout, ValueError, TypeError, KeyError):
         # Once typing has started, an error does not prove that the field stayed empty.
         return _stake_prefill_dict(
-            attempted=True, filled=False, planned_stake_eur=planned_eur,
+            attempted=True, typing_started=typing, filled=False, planned_stake_eur=planned_eur,
             skipped_reason='readback_unparseable' if typing else 'input_not_editable',
         )
     finally:

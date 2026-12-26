@@ -2358,7 +2358,76 @@ class PrefillTest(unittest.TestCase):
                 note, status = P._format_stake_prefill_notice(out)
                 self.assertEqual(status, 'aborted')
                 self.assertIn('skontroluj sumu ručne', note)
+                self.assertIn('nepodávaj', note)
                 self.assertNotIn('nebol zadaný', note)
+
+    def test_stake_prefill_notice_before_and_after_typing(self):
+        import prefill as P
+
+        now = time.time()
+        target = dict(bookmaker='FortunaSK', price=2.10, stake=50.0, until=now + 60,
+                      native_start=now + 3600, verified=True)
+        others = [dict(bookmaker='NikeSK', price=2.10, stake=50.0)]
+        good = dict(slip_count=1, slip_state='match', observed_odds=2.10, stake_input_found=True,
+                    stake_input_editable=True, stake_input_unsafe=False, stake_value='12', payout_value='25,20')
+
+        def run_case(*inspections, new_limits=None):
+            page = Mock()
+            page.evaluate.side_effect = inspections
+            field = page.locator.return_value
+            field.count.return_value = 1
+            field.evaluate.return_value = True
+            policy = dict(stake=50, leg_limit=12)
+            if new_limits:
+                field.fill.side_effect = lambda *_args, **_kw: policy.update(new_limits)
+            result = P.fill_stake_once(page, target, {'added': True}, [], others=others,
+                                       policy=policy, prefill_stake_input=True)
+            hud = {}
+            P._apply_stake_notice(hud, result)
+            self.assertIs(result['filled'], False)
+            return field, result, hud
+
+        changes = (
+            ('aborted_multi_leg', dict(good, slip_count=2), 'Po zadaní vkladu sa tiket zmenil'),
+            ('aborted_multi_leg', dict(good, slip_state='unknown'), 'Po zadaní vkladu sa tiket zmenil'),
+            ('aborted_odds_drift', dict(good, observed_odds=1.85), 'Po zadaní vkladu sa kurz zmenil'),
+        )
+        for reason, changed, _ in changes:
+            with self.subTest(before=reason, slip=changed['slip_state']):
+                field, result, hud = run_case(changed)
+                field.fill.assert_not_called()
+                self.assertEqual(result['skipped_reason'], reason)
+                self.assertEqual(hud['stake_prefill_status'], 'aborted')
+                self.assertIn('vklad nebol zadaný', hud['stake_prefill_note'])
+                self.assertFalse(result.get('typing_started'))
+
+        limits = {'exceeds_leg_cap': {'leg_limit': 10}, 'exceeds_total_cap': {'stake': 20}}
+        after_cases = (*changes,
+                       ('invalid_price', dict(good, observed_odds=None), 'kurz'),
+                       ('exceeds_leg_cap', good, 'limit na nohu'),
+                       ('exceeds_total_cap', good, 'celkový limit'))
+        for reason, changed, cause in after_cases:
+            with self.subTest(after=reason, slip=changed['slip_state']):
+                field, result, hud = run_case(good, changed, new_limits=limits.get(reason))
+                field.fill.assert_called_once_with('12', timeout=3000)
+                self.assertEqual(result['skipped_reason'], reason)
+                note = hud['stake_prefill_note']
+                self.assertIn(cause, note)
+                self.assertIn('Suma môže byť v poli', note)
+                self.assertIn('skontroluj vklad ručne', note)
+                self.assertIn('nepodávaj', note)
+                self.assertNotIn('nebol zadaný', note)
+                self.assertNotIn('preskočené', note)
+                self.assertEqual(hud['stake_prefill_status'], 'aborted')
+                self.assertIs(result['typing_started'], True)
+
+        # Both checks use the same validated plan. Exercise the fallback for these codes directly.
+        for reason in ('invalid_stake', 'invalid_counterpart'):
+            with self.subTest(reason=reason):
+                note, status = P._format_stake_prefill_notice(dict(typing_started=True, skipped_reason=reason))
+                self.assertEqual(status, 'aborted')
+                self.assertIn('Suma môže byť v poli', note)
+                self.assertIn('nepodávaj', note)
 
     def test_fill_stake_once_positive_and_all_negative_safety_guards(self):
         import prefill as P
