@@ -5,6 +5,7 @@ Tento modul musí ostať ľahký (žiadne sieťové ani ťažké importy): regis
 from ...ingestion.registry import BookmakerInfo, SessionInfo
 
 INFO = BookmakerInfo(
+    collector_mode="native",
     key="monacobet", bookmaker="MonacoBetSK", family="PERIX", site="https://kurzy.monacobet.sk/kurzy",
     prematch=True, live=False, replaces=(),
     session=SessionInfo(
