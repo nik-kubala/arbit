@@ -2052,6 +2052,7 @@ def fill_stake_once(
     planned_price = target.get('price')
 
     bridge = None
+    typing = False
     frame = eval_target if eval_target is not None else page
     inspect_leg = dict(target)
     try:
@@ -2146,6 +2147,7 @@ def fill_stake_once(
             )
 
         # Fill whole-euro stake ONLY; NEVER press Enter, NEVER click any submit/place-bet button.
+        typing = True
         loc.fill(str(planned_eur), timeout=3000)
         page.wait_for_timeout(250)
         if denied:
@@ -2219,12 +2221,13 @@ def fill_stake_once(
     except prefill_cdp.IframeTargetError as exc:
         return _stake_prefill_dict(
             attempted=True, filled=False, planned_stake_eur=planned_eur,
-            skipped_reason=exc.reason,
+            skipped_reason='readback_unparseable' if typing else exc.reason,
         )
     except (Error, BrowserTimeout, ValueError, TypeError, KeyError):
+        # Once typing has started, an error does not prove that the field stayed empty.
         return _stake_prefill_dict(
             attempted=True, filled=False, planned_stake_eur=planned_eur,
-            skipped_reason='input_not_editable',
+            skipped_reason='readback_unparseable' if typing else 'input_not_editable',
         )
     finally:
         if bridge is not None:

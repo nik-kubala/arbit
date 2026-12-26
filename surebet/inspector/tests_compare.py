@@ -356,14 +356,16 @@ def test_history_switching_and_clearing() -> None:
 
 def _run_with_rival(arb, lane: str, state: str, rival) -> None:
     """Jeden vstup; `rival` z iného vlákna sa pokúsi vojsť medzi zmenu dráhy a jej zápis.
-    Bez spoločného zámku stihne skončiť pred zápisom, so zámkom čaká až za ním."""
+    Ak zápis nedrží zámok, `rival` pred ním celý dobehne; inak môže bežať až po ňom."""
     finish, threads = arb._finish, []
 
     def finish_with_rival(changes, *args):
         if not threads and changes and changes[0][0] == lane and changes[0][1]["state"] == state:
+            held = arb._lock.locked()
             threads.append(threading.Thread(target=rival, daemon=True))
             threads[0].start()
-            threads[0].join(0.5)
+            if not held:
+                threads[0].join(10)
         return finish(changes, *args)
 
     with patch.object(arb, "_finish", finish_with_rival):

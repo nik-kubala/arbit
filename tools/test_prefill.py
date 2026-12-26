@@ -2342,14 +2342,23 @@ class PrefillTest(unittest.TestCase):
         field = page.locator.return_value
         field.count.return_value = 1
         field.evaluate.return_value = True
-        field.fill.side_effect = lambda *_a, **_kw: denied.append('403')
-        out = P.fill_stake_once(page, target, {'added': True}, denied, others=others, prefill_stake_input=True)
-        field.fill.assert_called_once_with('12', timeout=3000)       # tiket sa mohol zmeniť, druhý zápis nesmie prísť
-        self.assertIs(out['filled'], False)
-        note, status = P._format_stake_prefill_notice(out)
-        self.assertEqual(status, 'aborted')
-        self.assertIn('skontroluj sumu ručne', note)
-        self.assertNotIn('nebol zadaný', note)
+        for error in (None, P.BrowserTimeout('fill'), P.Error('odpojené')):
+            with self.subTest(error=error):
+                def fill(*_args, **_kw):
+                    denied.append('403')
+                    if error is not None:
+                        raise error                      # suma už v poli môže byť, zápis len nestihol potvrdenie
+
+                denied.clear()
+                field.fill.reset_mock()
+                field.fill.side_effect = fill
+                out = P.fill_stake_once(page, target, {'added': True}, denied, others=others, prefill_stake_input=True)
+                field.fill.assert_called_once_with('12', timeout=3000)   # tiket sa mohol zmeniť, druhý zápis nesmie prísť
+                self.assertIs(out['filled'], False)
+                note, status = P._format_stake_prefill_notice(out)
+                self.assertEqual(status, 'aborted')
+                self.assertIn('skontroluj sumu ručne', note)
+                self.assertNotIn('nebol zadaný', note)
 
     def test_fill_stake_once_positive_and_all_negative_safety_guards(self):
         import prefill as P
