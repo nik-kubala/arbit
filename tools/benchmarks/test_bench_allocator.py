@@ -635,6 +635,69 @@ class TestOrchestratorRunner(unittest.TestCase):
             self.assertEqual(len(summary["parity"]["successful_variants"]), 1)
             self.assertFalse(summary["parity"]["cross_allocator"])
 
+    def test_orchestrator_handles_malformed_worker_json(self):
+        """Orchestrator must handle malformed worker output without exceptions.
+
+        Table-driven: each case mocks subprocess.run to return malformed
+        JSON and asserts the orchestrator returns nonzero rc without raising.
+        """
+        from unittest.mock import patch, MagicMock
+
+        cases = [
+            ("empty_list", "[]"),
+            ("empty_dict", "{}"),
+            ("missing_variant", json.dumps({
+                "checksums": {"final_combined": "abc"},
+                "cycles_data": [
+                    {"cycle": 0, "kind": "measured", "inventory_match": True,
+                     "checksum": "abc"},
+                ],
+                "aggregate": {},
+                "error": None,
+            })),
+            ("invalid_aggregate", json.dumps({
+                "variant": "default",
+                "checksums": {"final_combined": "abc"},
+                "cycles_data": [
+                    {"cycle": 0, "kind": "measured", "inventory_match": True,
+                     "checksum": "abc"},
+                ],
+                "aggregate": "not a dict",
+                "error": None,
+            })),
+            ("non_dict_json", '"just a string"'),
+            ("list_of_lists", "[[1, 2], [3, 4]]"),
+        ]
+
+        for name, stdout in cases:
+            with self.subTest(case=name):
+                mock_result = MagicMock()
+                mock_result.returncode = 0
+                mock_result.stdout = stdout
+                mock_result.stderr = ""
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    json_path = os.path.join(tmpdir, "result.json")
+                    with patch("subprocess.run", return_value=mock_result):
+                        rc = ba.run_orchestrator(
+                            n_per_book=5, cycles=2, warmup_cycles=1, runs=1,
+                            seed=42, mutation_rate=0.1, parallel_lanes=1,
+                            expiry_cycle=0, json_out=json_path,
+                            variants_filter=["default"],
+                        )
+                    # Must return nonzero (gate failure), not raise
+                    self.assertNotEqual(rc, 0,
+                                        f"case {name}: expected nonzero rc")
+                    # JSON output must still be written
+                    self.assertTrue(os.path.exists(json_path),
+                                    f"case {name}: JSON not written")
+                    with open(json_path) as f:
+                        summary = json.load(f)
+                    self.assertFalse(summary["parity"]["all_identical"],
+                                     f"case {name}: parity should be False")
+                    self.assertTrue(len(summary["parity"]["gate_errors"]) > 0,
+                                    f"case {name}: expected gate errors")
+
 
 if __name__ == "__main__":
     unittest.main()

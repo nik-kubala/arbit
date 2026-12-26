@@ -972,8 +972,11 @@ def run_orchestrator(n_per_book: int, cycles: int, warmup_cycles: int,
                     expected_variant=variant,
                 )
                 if err:
-                    worker_json["error"] = err
                     print(f"  INVALID: {err}", file=sys.stderr)
+                    all_results.append({
+                        "variant": variant, "run": run_idx, "error": err,
+                    })
+                    continue
                 worker_json["run"] = run_idx
                 all_results.append(worker_json)
                 agg = worker_json.get("aggregate", {})
