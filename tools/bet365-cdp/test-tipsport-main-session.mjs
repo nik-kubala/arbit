@@ -117,7 +117,7 @@ async function until(fn, timeoutMs = 15000, msg = 'timed out') {
     fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({sites: ['tipsport']}));
     const script = `
       import assert from 'node:assert/strict';
-      const {hasValidJsessionCookie, waitTipsportSessionReady} = await import('./main.mjs');
+      const {hasValidJsessionCookie, waitTipsportSessionReady, sampleBudget} = await import('./main.mjs');
 
       // hasValidJsessionCookie
       const t0 = 1_800_000_000;
@@ -269,6 +269,61 @@ async function until(fn, timeoutMs = 15000, msg = 'timed out') {
           timeoutMs: 5000, pollMs: 100, settleMs: 500,
         });
         assert.equal(stopped, false, 'd.off()/d.paused() vráti false čisto');
+      }
+      // Chance používa tú istú platformu, ale dokument aj relácia musia patriť jej vlastnému originu.
+      for (const mode of ['ready', 'off', 'missing', 'wrongOrigin', 'challenge', 'denied', 'ledger']) {
+        const origin = 'https://www.chance.sk';
+        let ms = 0, checks = 0;
+        const ledger = {documentOK: false, fail(r) { this.incomplete ??= r; }};
+        const tab = {
+          evaluateAsync: async expr => {
+            if (!expr.includes('readyState')) return mode === 'challenge';
+            return expr.includes(origin) && mode !== 'wrongOrigin' && ms >= 200;
+          },
+          s: {send: async (method, args) => {
+            assert.equal(method, 'Network.getCookies');
+            assert.deepEqual(args.urls, [origin + '/']);
+            assert.ok(ledger.documentOK && ms >= 200);
+            checks++;
+            return {cookies: mode !== 'missing' && ms >= 300
+              ? [{name: 'JSESSIONID', value: '${CANARY_JSESSION}', expires: -1}] : []};
+          }},
+        };
+        const ready = () => waitTipsportSessionReady(tab, ledger, {
+          origin, timeoutMs: 1000, nowFn: () => t0 + ms / 1000,
+          stop: () => mode === 'off' && ms >= 100,
+          sleepFn: async delay => {
+            ms += delay;
+            ledger.documentOK = true;
+            if (mode === 'denied') ledger.fail('main_document_status:403');
+            if (mode === 'ledger' && ms >= 400) ledger.fail('network_reset');
+          },
+        });
+        if (mode === 'ready') {
+          assert.equal(await ready(), true);
+          assert.ok(ms >= 800 && checks >= 2);
+        } else if (mode === 'off') {
+          assert.equal(await ready(), false);
+          assert.equal(checks, 0);
+        } else {
+          await assert.rejects(ready);
+          if (mode === 'challenge') assert.equal(ledger.incomplete, 'main_document_status:challenge');
+          if (mode === 'denied') assert.equal(ledger.incomplete, 'main_document_status:403');
+          if (mode !== 'missing' && mode !== 'ledger') assert.equal(checks, 0);
+        }
+      }
+
+      // Obe rýchlosti v status.json sa odvodia z tej istej epizódy a zaniknú spolu s ňou.
+      {
+        const holder = {connected: true, collector: {networkPaced: true, admitted: 2, stat: {requests: 1}}};
+        assert.equal(sampleBudget('chance', holder, () => t0).actual_rps, null);
+        holder.collector.admitted += 10;
+        holder.collector.stat.requests += 8;
+        const sample = sampleBudget('chance', holder, () => t0 + 20);
+        assert.equal(sample.actual_rps, 0.5);
+        assert.equal(sample.background_rps, 0.1);
+        holder.collector = {admitted: 1};
+        assert.equal(sampleBudget('chance', holder, () => t0 + 40).actual_rps, null);
       }
     `;
     const child = spawn(process.execPath, ['--input-type=module', '-e', script], {

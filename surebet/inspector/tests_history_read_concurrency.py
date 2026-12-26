@@ -24,7 +24,7 @@ import threading
 import time
 import zlib
 
-from .arb_history import ArbHistory, group_key
+from .arb_history import ArbHistory, _LOOKUP_INDEXES, group_key
 
 
 class _Clock:
@@ -163,6 +163,118 @@ def test_memory_isolation_unchanged() -> None:
     a.close(); b.close()
 
 
+def test_recent_groups_work_after_analyze() -> None:
+    """The lookup indexes must not turn a narrow TTL into an archive scan."""
+    h = ArbHistory(":memory:", clock=_Clock())
+    try:
+        con = h._con
+        # 200 historical episodes, Inspector:Scanner 3:1. One key in five repeats.
+        rows = []
+        for i in range(220):
+            old = i < 200
+            scanner = old and i % 4 == 0
+            group = (i - 4 if i % 5 == 4 else i) if old else i - 200
+            rows.append(("scanner" if scanner else "inspector", "scanner" if scanner else "A",
+                         f"g{group:04}", f"k{i}", i if old else 700,
+                         "active" if not old and i % 5 == 0 else "invalid"))
+        con.executemany(
+            "INSERT INTO episodes(producer,lane,group_key,key,last,state,run,since,started,origin,first_data,latest_data)"
+            " VALUES (?,?,?,?,?,?,'r',0,0,'test',X'00',X'00')", rows)
+        expected = {f"g{i:04}" for i in range(20)}
+
+        def measure():
+            con.execute("ANALYZE")
+            ticks = 0
+
+            def progress():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            con.set_progress_handler(progress, 100)
+            try:
+                assert h.recent_groups("inspector", since_last=700) == expected
+            finally:
+                con.set_progress_handler(None, 0)
+            assert h.recent_groups("inspector", since_last=700.001) == set()
+            return ticks
+
+        indexed = measure()
+        for name in _LOOKUP_INDEXES:
+            con.execute(f"DROP INDEX {name}")
+        baseline = measure()
+        # Relative to this SQLite build's original plan; allow setup/rounding noise.
+        assert indexed <= 3 * baseline + 4, (indexed, baseline)
+    finally:
+        h.close()
+
+
+def test_active_context_work_is_bounded_by_selected_rows() -> None:
+    """A fixed poll must not scan older, unrelated episodes in the same lane."""
+    h = ArbHistory(":memory:", clock=_Clock())
+    try:
+        _seed(h, 19)
+        h.write([("A", "run1", _rec(), META)])
+        wanted = h._con.execute("SELECT group_key, key, since FROM episodes ORDER BY id").fetchall()
+
+        def poll():
+            ticks = 0
+
+            def progress():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            h._con.set_progress_handler(progress, 100)
+            try:
+                context = h.active_episode_context(wanted)
+            finally:
+                h._con.set_progress_handler(None, 0)
+            return context, ticks
+
+        before, small = poll()
+        assert len(before["active_by_key"]) == len(before["return_stats"]) == 20
+        h.write([("A", "other", _rec(key=f"other{i}", legs=[], state="invalid"), META)
+                 for i in range(2000)])
+        after, large = poll()
+        assert after == before
+        # Allow planner/setup variance, but not work proportional to the whole archive.
+        assert large <= 3 * small + 20, (small, large)
+        # A group can also be extremely common in a *different* lane.
+        h.write([("B", "shadow", _rec(key=f"shadow{i}", state="invalid"), META)
+                 for i in range(2000)])
+        after, skewed = poll()
+        assert after == before
+        assert skewed <= 3 * small + 20, (small, skewed)
+    finally:
+        h.close()
+
+
+def test_active_context_keeps_run_ties_and_independent_group_identity() -> None:
+    h = ArbHistory(":memory:", clock=_Clock())
+    try:
+        first = _rec(key="shared", since=100, last=120)
+        other = _rec(key="shared", since=100, last=120, market="other")
+        h.write([("A", "r1", first, META), ("A", "r2", other, META),
+                 ("A", "r3", _rec(key="shared", since=90, last=130, state="invalid"), META),
+                 ("B", "r4", _rec(key="shared", since=100, last=150), META),
+                 ("A", "r5", _rec(key="distinct", since=80, last=90, state="interrupted"), META)])
+        gk = group_key(first)
+        assert gk != group_key(other)
+        wanted = [(gk, "shared", 100.0)] * 2
+        ctx = h.active_episode_context(wanted)
+        # Latest active wins by (last, id), across runs, even with a different group.
+        assert ctx["active_by_key"]["shared"]["id"] == 2
+        assert list(ctx["persisted_episodes"]) == [("shared", 90.0), ("shared", 100.0)]
+        assert ctx["persisted_episodes"][("shared", 100.0)]["id"] == 2
+        assert list(ctx["return_stats"]) == [gk]
+        assert ctx["return_stats"][gk]["occurrence_count"] == 3
+        assert ctx["return_stats"][gk]["first_seen_at"] == 80
+        assert ctx["return_stats"][gk]["last_seen_at"] == 130
+    finally:
+        h.close()
+
+
 def test_payload_not_decoded_under_writer_lock() -> None:
     """Public behavior proof (no private lock internals): while a reader is
     paused inside group building (decompress/econ), a writer on the SAME
@@ -285,6 +397,9 @@ def run() -> None:
     test_page_statement_budget()
     test_writer_commits_during_reader_snapshot()
     test_memory_isolation_unchanged()
+    test_recent_groups_work_after_analyze()
+    test_active_context_work_is_bounded_by_selected_rows()
+    test_active_context_keeps_run_ties_and_independent_group_identity()
     test_payload_not_decoded_under_writer_lock()
     bench_same_instance()
     print("tests_history_read_concurrency: OK")

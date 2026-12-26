@@ -528,7 +528,7 @@ CREATE INDEX IF NOT EXISTS opps_lane_last ON opps (lane, last);
 CREATE INDEX IF NOT EXISTS opps_last ON opps (last);
 """
 
-_SCHEMA2 = """
+_EPISODES_TABLE = """
 CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, producer TEXT NOT NULL, lane TEXT NOT NULL,
                                      run TEXT NOT NULL, group_key TEXT NOT NULL, key TEXT NOT NULL, since REAL NOT NULL,
                                      started REAL NOT NULL, last REAL NOT NULL, ended REAL, state TEXT NOT NULL,
@@ -537,6 +537,23 @@ CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, produ
                                      books TEXT, search TEXT, first_data BLOB NOT NULL, latest_data BLOB NOT NULL, first_summary BLOB, latest_summary BLOB, end_kind TEXT, end_cause TEXT, fingerprint TEXT, publication_verified INTEGER, identity_verified INTEGER,
                                      detected_at REAL, verified_at REAL, confirmed_at REAL, prep_started_at REAL, prep_finished_at REAL, was_verified INTEGER DEFAULT 0, valid_verification_sec REAL DEFAULT 0.0,
                                      UNIQUE (producer, lane, run, key, since));
+"""
+
+# Independent identities across runs. Repeated sightings change state and last.
+_LOOKUP_INDEXES = {
+    "episodes_key_producer_lane": ("key", "producer", "lane"),
+    # A group-first index can make recent_groups() read last from every
+    # producer row after ANALYZE. Context lookups already constrain the lane.
+    "episodes_lane_group_producer": ("lane", "group_key", "producer"),
+}
+
+
+def _create_lookup_index(con, name: str) -> None:
+    columns = _LOOKUP_INDEXES[name]
+    con.execute(f"CREATE INDEX {name} ON episodes ({', '.join(columns)})")
+
+
+_SCHEMA2 = _EPISODES_TABLE + """
 CREATE INDEX IF NOT EXISTS episodes_group_last ON episodes (group_key, last);
 CREATE INDEX IF NOT EXISTS episodes_prod_lane_state_last ON episodes (producer, lane, state, last);
 CREATE INDEX IF NOT EXISTS episodes_last ON episodes (last);
@@ -666,59 +683,41 @@ def _compute_episode_verification(ep_state: str, ep_since: float, ep_last: float
     was_verified = 0
     first_confirmed_at: float | None = None
     intervals: list[tuple[float, float]] = []
-    n = len(transitions_rows)
-    for i, row in enumerate(transitions_rows):
+    # In reverse (at, id) order each stop belongs to a strictly later row.
+    # A row can both start an interval and stop an earlier one.
+    confirmed_stop = publication_stop = identity_stop = ep_end
+    for row in reversed(transitions_rows):
         at, kind, st, prof, _ver, rstat, rprof, rat, pver, iver = row
         at_f = _finite_ts(at)
-        if at_f is None:
-            continue
-        if rstat == "confirmed":
-            was_verified = 1
+        t_start = None
+        if at_f is not None and rstat == "confirmed":
             t_start = _finite_ts(rat) or at_f
-            if first_confirmed_at is None or t_start < first_confirmed_at:
-                first_confirmed_at = t_start
+            t_stop = confirmed_stop
             lim = _policy_valid_age(rprof if rprof is not None else (prof if prof is not None else ep_profit),
                                     live=False)
-            t_stop = ep_end
-            for j in range(i + 1, n):
-                nj_at, nj_kind, nj_st, _np, _nv, nj_rstat, *_rest = transitions_rows[j]
-                if nj_st != "active" or nj_rstat == "invalidated" or nj_kind in ("invalidated", "interrupted"):
-                    t_stop = _finite_ts(nj_at) or ep_end
-                    break
-            t_end = min(t_stop, ep_end, t_start + lim)
-            if t_end > t_start:
-                intervals.append((t_start, t_end))
-        elif pver == 1 and st == "active":
-            was_verified = 1
+        elif at_f is not None and st == "active" and (
+            pver == 1 or (bool(ep_live) and iver == 1 and settlement_verified)
+        ):
             t_start = at_f
-            if first_confirmed_at is None or t_start < first_confirmed_at:
-                first_confirmed_at = t_start
+            t_stop = publication_stop if pver == 1 else identity_stop
             lim = _policy_valid_age(prof if prof is not None else ep_profit,
                                     live=bool(ep_live), max_age=max_age)
-            t_stop = ep_end
-            for j in range(i + 1, n):
-                nj_at, nj_kind, nj_st, _np, _nv, _nr, _nrp, _nra, nj_pver, _ni = transitions_rows[j]
-                if nj_st != "active" or nj_pver == 0 or nj_kind in ("invalidated", "interrupted"):
-                    t_stop = _finite_ts(nj_at) or ep_end
-                    break
-            t_end = min(t_stop, ep_end, t_start + lim)
-            if t_end > t_start:
-                intervals.append((t_start, t_end))
-        elif bool(ep_live) and iver == 1 and st == "active" and settlement_verified:
+        if t_start is not None:
             was_verified = 1
-            t_start = at_f
             if first_confirmed_at is None or t_start < first_confirmed_at:
                 first_confirmed_at = t_start
-            lim = _policy_valid_age(prof if prof is not None else ep_profit, live=True, max_age=max_age)
-            t_stop = ep_end
-            for j in range(i + 1, n):
-                nj_at, nj_kind, nj_st, _np, _nv, _nr, _nrp, _nra, _npv, nj_iver = transitions_rows[j]
-                if nj_st != "active" or nj_iver == 0 or nj_kind in ("invalidated", "interrupted"):
-                    t_stop = _finite_ts(nj_at) or ep_end
-                    break
             t_end = min(t_stop, ep_end, t_start + lim)
             if t_end > t_start:
                 intervals.append((t_start, t_end))
+
+        # An invalid timestamp still masks any later stop, falling back to ep_end.
+        stop_all = st != "active" or kind in ("invalidated", "interrupted")
+        if stop_all or rstat == "invalidated":
+            confirmed_stop = at_f or ep_end
+        if stop_all or pver == 0:
+            publication_stop = at_f or ep_end
+        if stop_all or iver == 0:
+            identity_stop = at_f or ep_end
     return was_verified, _merge_intervals(intervals), first_confirmed_at
 
 
@@ -845,6 +844,15 @@ class ArbHistory:
             # Krátke ro snapshoty len pre file DB vo WAL (init vyžiadal WAL; :memory:
             # zostáva na jedinom _con pod RLock – izolované inštancie by sa inak rozdelili).
             self._use_reader = (path != ":memory:") and (cur_mode == "wal")
+            # Never build optional indexes on a running archive. Another opener
+            # can create the schema between the first read and BEGIN IMMEDIATE.
+            any_object = "SELECT 1 FROM main.sqlite_master LIMIT 1"
+            if self._con.execute(any_object).fetchone() is None:
+                with self._transaction():
+                    if self._con.execute(any_object).fetchone() is None and (path == ":memory:" or self._disk_ok()):
+                        self._con.execute(_EPISODES_TABLE)
+                        for name in _LOOKUP_INDEXES:
+                            _create_lookup_index(self._con, name)
             self._con.executescript(_SCHEMA)
             self._con.executescript(_SCHEMA2)
             def _alter(table: str, col: str, typ: str) -> bool:

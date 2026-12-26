@@ -85,6 +85,7 @@ from .pilot_contracts import (
     SESSION_BOOKMAKERS,
     is_dry_only_pair,
     pilot_pair,
+    permits_leg,
     PILOT_HARD_DAILY_LIMIT,
     PILOT_HARD_MAX_STAKE_EUR,
     PILOT_KICKOFF_TOO_CLOSE_SKIP_REASON,
@@ -1711,7 +1712,7 @@ def plan_live_legs(legs, *, now_ts: float) -> tuple[PilotLegInput, PilotLegInput
     if len(legs) != 2 or any(leg.is_live is not False for leg in legs):
         raise ValueError("invalid_live_pair")
     books = {canonical_bookmaker(leg.bookmaker) for leg in legs}
-    if len(books) != 2 or not books.issubset(LIVE_CAPABILITIES):
+    if len(books) != 2 or not all(permits_leg(book, first=False) for book in books):
         raise ValueError("invalid_live_pair")
     for leg in legs:
         if leg.event_start_at is not None and require_finite_ts(leg.event_start_at, "event_start_at") <= now:
@@ -1719,8 +1720,8 @@ def plan_live_legs(legs, *, now_ts: float) -> tuple[PilotLegInput, PilotLegInput
     ordered = select_leg_order(legs, require_verified_leg1=True)
     for i, item in enumerate(ordered):
         leg = item.leg
-        cap = LIVE_CAPABILITIES[item.canonical_bookmaker]
-        if not cap.online_cancel_supported or leg.storno_verified is not True or leg.storno_activated is not True:
+        if (not permits_leg(item.canonical_bookmaker, first=True)
+                or leg.storno_verified is not True or leg.storno_activated is not True):
             continue
         sw = evaluate_storno_window(item.canonical_bookmaker, now, now, event_start_at=leg.event_start_at,
                                     storno_activated=True, ticket_deadline_at=leg.ticket_storno_deadline_at)
