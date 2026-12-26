@@ -29,6 +29,20 @@ Každé rozhranie je označené štítkom:
 - `[ROZŠÍRENIE — VLNA 2B]` — zostávajúce doplnenia pre Vlnu 2B pred nasadením vo Vlne 3.
 ---
 
+## PREMATCH – lokálny stav pre koordináciu
+
+Voliteľný `python -m surebet.coop` spája lokálne exporty cez [protokol `coop/1`](COOPERATIVE_PREMATCH.md).
+Proxmox2 prideľuje prenájom po stávkovkách. Každý štart potrebuje povolenie; verejné pozorovania a stiahnutia
+majú spoločné poradie v rámci prenájmu. Mac číta prijaté zmeny cez `pull`. Každý uzol klasifikuje lokálne
+a používa vlastný C4 `refresh`. Cez VPN idú len odtlačky identít, ceny, časy, zdravie a riadenie práce.
+
+Pri `GET /odds/v1/changes?…&coop_health=1` export `OddsStore` zachová `usable`, zvyšné `ttl` aj nezávislú voľbu `mc=1`.
+Pod rovnakým zámkom vráti prázdne `health.reasons` a obmedzený `health.state`: `ok`, `healthy`, `connected`,
+`degraded`, `syncing`, `stale`, `silent`, `disconnected`, `gap` alebo `stopped`. Expirovaný zdroj je `silent`,
+aj keď producent naposledy hlásil `ok`. Explicitný zákaz má prednosť. Len prvé štyri stavy s `usable=true`
+dovoľujú prijímať dáta. Starý export môže parameter ignorovať: neurčité `unusable` blokuje koordináciu až do
+manuálneho vyriešenia. Bez voľby sa pôvodný kontrakt nemení. Tento lokálny export sa medzi uzlami neprenáša.
+
 ## C1. Natívny dátový a životný kontrakt (`surebet-odds/1`)
 
 ### 1. Účel

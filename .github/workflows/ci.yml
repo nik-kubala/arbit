@@ -27,45 +27,57 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "22"
       - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
-      - name: Settlement a BetTracker
-        # Tieto moduly majú vlastný run(); `python3 -m unittest` by v nich spustil 0 testov.
+      - name: Settlement a analytika súbežne s registrom, exekúciou a nasadením
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PYTHONPYCACHEPREFIX: ${{ runner.temp }}/python-cache
+          PYTHONDONTWRITEBYTECODE: ""
         run: |
-          export PYTHONPATH="$GITHUB_WORKSPACE"
-          cd "$(mktemp -d)"
-          python3 -m surebet.settlement_tests
-          python3 -m surebet.inspector.redesign.tests_bettracker_backup
-          python3 -m surebet.inspector.redesign.tests_bettracker_schema
-          python3 -m surebet.inspector.tests_bettracker_v2
-      - name: Jadro arbitráže a analytika
-        run: |
-          export PYTHONPATH="$GITHUB_WORKSPACE"
-          cd "$(mktemp -d)"
-          python3 -m surebet.arbitrage_calc_tests
-          python3 -m surebet.arbitrage_alt_tests
-          python3 -m unittest discover -s "$GITHUB_WORKSPACE/tests/analytics" -t "$GITHUB_WORKSPACE"
-      - name: Register, analytika a exekúcia
-        run: |
-          export PYTHONPATH="$GITHUB_WORKSPACE"
-          cd "$(mktemp -d)"
-          python3 -m unittest \
-            surebet.tests_sk_registry \
-            surebet.inspector.tests_analytics_overview \
-            surebet.inspector.tests_analytics_routes \
-            surebet.execution.readers.tests_safety_ast \
-            surebet.execution.tests_pilot_exit \
-            surebet.execution.tests_pilot_safety \
-            surebet.execution.tests_state_machine
-      - name: Nasadenie
-        run: |
-          export PYTHONPATH="$GITHUB_WORKSPACE"
-          cd "$(mktemp -d)"
-          python3 "$GITHUB_WORKSPACE/deploy/test_systemd_graph.py"
-          python3 "$GITHUB_WORKSPACE/deploy/phase-b/test_deploy_phase_b.py"
-          python3 "$GITHUB_WORKSPACE/deploy/phase-b/pilot-broker/test_pilot_broker.py"
+          (
+            cd "$(mktemp -d)"
+            # Vlastné vstupné body: unittest by tu mohol spustiť 0 testov.
+            python3 -m surebet.settlement_tests
+            python3 -m surebet.inspector.redesign.tests_bettracker_backup
+            python3 -m surebet.inspector.redesign.tests_bettracker_schema
+            python3 -m surebet.inspector.tests_bettracker_v2
+            cd "$(mktemp -d)"
+            python3 -m surebet.arbitrage_calc_tests
+            python3 -m surebet.arbitrage_alt_tests
+            python3 -m unittest discover -s "$GITHUB_WORKSPACE/tests/analytics" -t "$GITHUB_WORKSPACE"
+            cd "$(mktemp -d)"
+            python3 -m surebet.inspector.tests_publication_verified
+            cd "$(mktemp -d)"
+            python3 -m unittest surebet.inspector.tests_episode_verification
+          ) &
+          core=$!
+          (
+            cd "$(mktemp -d)"
+            python3 -m unittest \
+              surebet.tests_sk_registry \
+              surebet.inspector.tests_analytics_overview \
+              surebet.inspector.tests_analytics_routes \
+              surebet.execution.readers.tests_safety_ast \
+              surebet.execution.tests_pilot_exit \
+              surebet.execution.tests_pilot_safety \
+              surebet.execution.tests_state_machine
+            cd "$(mktemp -d)"
+            python3 "$GITHUB_WORKSPACE/deploy/test_systemd_graph.py"
+            python3 "$GITHUB_WORKSPACE/deploy/phase-b/test_deploy_phase_b.py"
+            python3 "$GITHUB_WORKSPACE/deploy/phase-b/pilot-broker/test_pilot_broker.py"
+          ) &
+          safety=$!
+          # Samotné `wait` by zahodilo návratové kódy potomkov.
+          rc=0
+          wait "$core" || rc=1
+          wait "$safety" || rc=1
+          exit "$rc"
       - name: Testy nezapísali nič do repozitára
         run: test -z "$(git status --porcelain | tee /dev/stderr)"
 
@@ -80,12 +92,28 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
-      - run: |
-          export PYTHONPATH="$GITHUB_WORKSPACE"
-          cd "$(mktemp -d)"
-          python3 "$GITHUB_WORKSPACE/formal/verify/verify_pilot_r35.py" --strict-upstream
-          python3 "$GITHUB_WORKSPACE/formal/verify/run_all.py"
+      - name: Pilot a úplné formálne overenie
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          (
+            cd "$(mktemp -d)"
+            python3 "$GITHUB_WORKSPACE/formal/verify/verify_pilot_r35.py" --strict-upstream
+          ) &
+          pilot=$!
+          (
+            cd "$(mktemp -d)"
+            python3 "$GITHUB_WORKSPACE/formal/verify/run_all.py"
+          ) &
+          formal=$!
+          rc=0
+          wait "$pilot" || rc=1
+          wait "$formal" || rc=1
+          exit "$rc"
 
   phase-b:
     name: Phase B offline kontrola
@@ -98,6 +126,8 @@ jobs:
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
           python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements.txt
       - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
       # Skript odovzdáva unittestu absolútnu cestu, preto musí bežať z koreňa repozitára.
       - run: bash deploy/phase-b/verify-offline.sh
