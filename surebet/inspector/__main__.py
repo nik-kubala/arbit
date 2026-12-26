@@ -653,6 +653,20 @@ def main(argv: list[str] | None = None) -> int:
     # `log` je už nastavený vyššie (setup BetTrackera).
     ops.start()
     hub.start()
+    # PR2: privátna numerická telemetria pre agent monitoring (len operačný kontext:
+    # --host-status nastavený). Best-effort, max 1×/60 s, off hot paths.
+    _rm_reporter = None
+    if a.host_status:
+        try:
+            from ..ingestion import reader_memory as _rm
+
+            def _rm_stores():
+                return [ln.store for ln in hub.lanes()]
+
+            _rm_reporter = _rm.Reporter(_rm_stores)
+            _rm_reporter.start()
+        except Exception:
+            log.exception("reader-memory telemetria sa nespustila")
     if tg_digest is not None:
         tg_digest.start()
     log.info("Prevádzkový monitoring: ops %s; ops-file %s; host-status %s; export timeout %gs",
@@ -687,6 +701,11 @@ def main(argv: list[str] | None = None) -> int:
         pass
     finally:
         server.server_close()            # najprv prestať prijímať príkazy (§13.1)
+        if _rm_reporter is not None:
+            try:
+                _rm_reporter.stop()
+            except Exception:
+                pass
         if tg_digest is not None:
             try:
                 tg_digest.stop(wait=True, timeout=5.0)
