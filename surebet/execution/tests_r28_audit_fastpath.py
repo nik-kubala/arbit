@@ -527,11 +527,17 @@ class TestSinglePassDomRedaction(unittest.TestCase):
 
 
 class TestMinimalPrepScreenshotsAndTightWaits(unittest.TestCase):
+    def test_untrusted_audit_document_is_not_a_healthy_prep(self):
+        adapter = _StubAdapter(_StubDriver(_make_rgb_png(16, 16)))
+        health = adapter.check_session_health(state="PREPARE", record_audit=False)
+        self.assertFalse(health.healthy)
+        self.assertEqual(health.attention_reason, "unexpected_origin")
+
     def test_minimal_prep_screenshots_skips_only_healthy_prep_steps(self) -> None:
         png = _make_rgb_png(16, 16)
         with tempfile.TemporaryDirectory() as tmp:
             store = PilotAuditStore(tmp)
-            driver = _StubDriver(png)
+            driver = _StubDriver(png, url="http://localhost:8765/match/1")
             with store.start_attempt(
                 attempt_id="20261219-180000_mpss0001",
                 started_at=1700000000.0,

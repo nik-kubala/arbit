@@ -538,12 +538,15 @@ class FortunaChromiumTests(unittest.TestCase):
 
     @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
     def test_prepare_returns_post_dismiss_gate_not_stale_healthy_session(self):
-        url = 'https://www.ifortuna.sk/stavkovanie/futbal/alpha-beta'
+        url = 'http://localhost:8765/stavkovanie/futbal/alpha-beta'
+        self.page.route(url, lambda route: route.fulfill(content_type='text/html', body=''))
+        self.page.goto(url)
         for html, code in (('<button id=login-btn>Prihlásiť</button>', 'LOGGED_OUT'),
                            ('<input autocomplete=one-time-code>', 'CHALLENGE_2FA_CAPTCHA'),
                            ('<p>Cloudflare Ray ID: offline</p>', 'ACCESS_DENIED_WAF')):
             with self.subTest(code=code):
-                close = CLOSE.replace('this.parentElement.remove()', f"this.parentElement.outerHTML='{html}'")
+                logout = "document.getElementById('user-box-view').remove();" if code == 'LOGGED_OUT' else ""
+                close = CLOSE.replace('this.parentElement.remove()', logout + f"this.parentElement.outerHTML='{html}'")
                 self.page.set_content(SLIP.split('<div data-test="betslip">')[0] + '''
                     <button class="odds-button" data-id="999" aria-label="Alpha: 2.16">Alpha
                     <span class="odds-button__value-current">2.16</span></button>
@@ -562,6 +565,21 @@ class FortunaChromiumTests(unittest.TestCase):
                 self.assertIn(result.session_health.detail, result.reason)
                 self.assertEqual(result.audit_step_seq, result.session_health.audit_step_seq)
                 self.assertEqual(audit.record_step.call_args_list[result.audit_step_seq - 1].kwargs['action'], 'check_login')
+
+    def test_post_dismiss_login_button_with_account_is_conflicting(self):
+        url = 'http://localhost:8765/stavkovanie/futbal/alpha-beta'
+        close = CLOSE.replace('this.parentElement.remove()',
+                              "this.parentElement.outerHTML='<button id=login-btn>Prihlásiť</button>'")
+        html = (SLIP.split('<div data-test="betslip">')[0] +
+                '<button class="odds-button" data-id="999" aria-label="Alpha: 2.16">Alpha'
+                '<span class="odds-button__value-current">2.16</span></button>'
+                '<div class="betslip-empty">Tiket je prázdny</div>'
+                '<div class="bonus-manager-popup-root">' + OVERLAY.format(PROMO, close) + '</div>')
+        self.page.route(url, lambda route: route.fulfill(content_type='text/html; charset=utf-8', body=html))
+        result = self.adapter.prepare_leg(url, 'Výsledok', 'Alpha', 5, '2.10', selection_id='999')
+        self.assertEqual(self.page.evaluate('events'), ['button'])
+        self.assertFalse(result.ready)
+        self.assertEqual(result.session_health.attention_reason, 'conflicting_session')
 
     @unittest.skipUnless(hasattr(PlaywrightElement, 'assert_hit_target'), 'requires guarded driver')
     def test_blocked_close_preserves_original_obstruction(self):

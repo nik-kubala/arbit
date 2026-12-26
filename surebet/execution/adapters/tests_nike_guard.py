@@ -8,7 +8,7 @@ from .base import AdapterPrepareStatus, AdapterSubmitStatus, AnomalyCode, Sessio
 from .driver import ActiveCdpPageDriver, BrowserDriverError, NavigationResponse, PlaywrightPageDriver
 from .nike import NikeSKAdapter
 
-URL = 'https://nike.invalid/game'
+URL = 'http://localhost:8765/game'  # fulfilled by the offline context
 HEADER = '''<header data-atid="header-container"><span data-atid="infobox-username">player</span>
 <span data-atid="infobox-deposit-value">60,00 €</span></header>'''
 ROW = '''<section data-game-state="PREMATCH" title="Zápas | Bet ID: 555">
@@ -58,10 +58,19 @@ class NikeGuardTest(unittest.TestCase):
         function pick(){document.querySelector('.te-empty').hidden=true;
         document.getElementById('selected').hidden=false;''' + after_pick + '}</script>' + body
 
-    def prepare(self, extra='', *, rows=ROW, after_pick='', audit=None):
-        self.document(HEADER + rows + SLIP + extra, after_pick)
+    def prepare(self, extra='', *, rows=ROW, after_pick='', audit=None, header=HEADER):
+        self.document(header + rows + SLIP + extra, after_pick)
         return self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555', selection_id='777',
                                         audit=audit)
+
+    def test_foreign_fixture_cannot_authorize_a_pick(self):
+        foreign = 'https://nike.invalid/game'
+        self.document(HEADER + ROW + SLIP)
+        self.page.route(foreign, lambda route: route.fulfill(content_type='text/html', body=self.html))
+        result = self.adapter.prepare_leg(foreign, 'Zápas', 'Trnava', 5, '1.90', market_id='555', selection_id='777')
+        self.assertFalse(result.ready)
+        self.assertEqual(result.session_health.attention_reason, 'unexpected_origin')
+        self.assertEqual(self.page.evaluate('clicks'), [])
 
     def test_six_field_title_binds_event_market_and_tip(self):
         event = 'Slovan – Trnava'
@@ -177,6 +186,7 @@ class NikeGuardTest(unittest.TestCase):
             with self.subTest(gate=gate):
                 self.document(HEADER + ROW + SLIP + COOKIE + f'<div id="gate" hidden>{gate}</div>'
                               '<script>document.addEventListener("click",()=>{gate.hidden=false;'
+                              'if(gate.querySelector("[data-atid=header-login-button]"))document.querySelector("header").remove();'
                               'if(gate.innerText.startsWith("Checking"))document.title="Just a moment..."})</script>')
                 audit = Mock(spec=['record_step'])
                 audit.record_step.return_value = None
@@ -189,6 +199,15 @@ class NikeGuardTest(unittest.TestCase):
                 self.assertEqual([(s['leg'], s['outcome']) for s in steps], [('A', 'cookie_refused')])
                 self.assertIsNotNone(steps[0]['click_xy'])
                 self.assertTrue(steps[0]['before_png'] and steps[0]['after_png'] and steps[0]['mark_click'])
+
+    def test_post_cookie_conflicting_header_cannot_authorize_a_pick(self):
+        self.document(HEADER + ROW + SLIP + COOKIE + '<button data-atid="header-login-button" hidden>Login</button>'
+                      '<script>document.addEventListener("click",()=>{'
+                      'document.querySelector("[data-atid=header-login-button]").hidden=false})</script>')
+        result = self.adapter.prepare_leg(URL, 'Zápas', 'Trnava', 5, '1.90', market_id='555', selection_id='777')
+        self.assertFalse(result.ready)
+        self.assertEqual(result.session_health.attention_reason, 'conflicting_session')
+        self.assertEqual(self.page.evaluate('clicks'), ['Len nevyhnutné'])
 
     def test_cookie_is_not_dismissed_on_submit_or_storno(self):
         prepared = self.prepare()
@@ -262,7 +281,7 @@ class NikeGuardTest(unittest.TestCase):
                 for change in ('nested', 'sibling', 'phase', 'bet', 'tip', 'clean'):
                     with self.subTest(backend=backend, stage=stage, change=change):
                         self.document(HEADER + ROW + SLIP)
-                        self.page.set_content(self.html)
+                        self.page.goto(URL)
                         self.page.evaluate("""() => {
                             window.events = [];
                             window.clickTargets = [];
@@ -453,9 +472,15 @@ class NikeGuardTest(unittest.TestCase):
         for gate, status in (('<input autocomplete="one-time-code">', SessionHealthStatus.NEEDS_ATTENTION),
                              ('<input name="otp">', SessionHealthStatus.NEEDS_ATTENTION),
                              ('<button data-atid="header-login-button">Login</button>', SessionHealthStatus.LOGGED_OUT)):
-            self.assertFalse(self.prepare(gate + COOKIE).ready)
+            header = "" if status == SessionHealthStatus.LOGGED_OUT else HEADER
+            self.assertFalse(self.prepare(gate + COOKIE, header=header).ready)
             self.assertEqual(self.adapter.check_session_health().status, status)
             self.assertEqual(self.page.evaluate('clicks'), [])
+
+        # A visible login button alongside the account is contradictory.
+        self.assertFalse(self.prepare('<button data-atid="header-login-button">Login</button>' + COOKIE).ready)
+        self.assertEqual(self.adapter.check_session_health().attention_reason, "conflicting_session")
+        self.assertEqual(self.page.evaluate('clicks'), [])
 
     def test_storno_scoped_clock_and_hit(self):
         for row, halt in ((TICKET, True), (TICKET + COVER, False), (TICKET.replace('04:30', '00:00'), False),

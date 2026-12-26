@@ -312,7 +312,12 @@ class TestExecBrokerShellBalance(unittest.TestCase):
                 '[data-test-role="login"]': [_El("Prihlásiť")],
             },
         )
-        r_syn_out = BROKER._check_tier23_shell_session_health("Synottip", syn_out, _StubWrapperAdapter((True,)), {"status": 200})
+        conflict = BROKER._check_tier23_shell_session_health(
+            "Synottip", syn_out, _StubWrapperAdapter((True,)), {"status": 200})
+        self.assertEqual(conflict.status, SessionHealthStatus.NEEDS_ATTENTION)
+        self.assertEqual(conflict.attention_reason, "conflicting_session")
+        self.assertIsNone(conflict.balance_minor)
+        r_syn_out = BROKER._check_tier23_shell_session_health("Synottip", syn_out, _StubWrapperAdapter((False,)), {"status": 200})
         self.assertEqual(r_syn_out.status, SessionHealthStatus.LOGGED_OUT)
         self.assertIsNone(r_syn_out.balance_minor)
 
