@@ -35,6 +35,7 @@ _SESSION_GATES = frozenset({
     "http_redirect_302", "http_403_forbidden", "http_401_unauthorized", "http_407_proxy_auth",
     "http_429_rate_limit", "frame_ambiguous", "frame_missing", "unexpected_html",
     "logout_rg", "challenge_2fa", "unexpected_origin", "invalid_redirect", "session_page_changed",
+    "session_expiry_unconfirmed",
     "http_5xx", "invalid_http_status", "invalid_probe_evidence", "main_document_load_failed", "site_error_page",
 })
 

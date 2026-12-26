@@ -1181,6 +1181,8 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
             logged_in=False, status="needs_attention", reason="access_gate_blocked",
             gate_blocked=True, gate_kind=failure, gate_reason=failure,
         )
+    js_dialog = nav_meta.get("javascript_dialog")
+    expired = isinstance(js_dialog, dict) and js_dialog.get("logged_out_alert") is True
     if server_error or loading_failed or http_status is None:
         # A partial document can establish a STOP, never a guest or authenticated session.
         hidden_waf: list[tuple[str, str, bool | None]] = []
@@ -1206,13 +1208,17 @@ def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, An
                 gate_blocked=True, gate_kind="cloudflare_waf", gate_reason=reason,
                 gate_marker=sel, gate_marker_visible=vis,
             )
+        if http_status is None and expired:
+            # The alert invalidates the previous session but cannot prove a guest.
+            return _make_report(
+                logged_in=False, status="needs_attention", reason="javascript_dialog_blocking",
+                gate_blocked=True, gate_kind="session_expiry_unconfirmed", gate_reason="session_expiry_unconfirmed",
+            )
         return _make_report(
             logged_in=False, status="needs_attention", reason="transient_load_failure",
             gate_blocked=True, gate_kind="http_5xx" if server_error else "main_document_load_failed",
             gate_reason=f"http_{http_status}" if server_error else "main_document_load_failed", transient=True,
         )
-    js_dialog = nav_meta.get("javascript_dialog")
-    expired = isinstance(js_dialog, dict) and js_dialog.get("logged_out_alert") is True
     if isinstance(js_dialog, dict) and not expired:
         return _make_report(
             logged_in=False,

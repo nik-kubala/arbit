@@ -768,6 +768,40 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                     self.assertEqual(wire["transient"], expected == "transport_error")
                     self.assertFalse(wire["logged_in"])
 
+    def test_expiry_before_response_is_not_a_warm_transport_defer(self):
+        from .pilot_session_keeper import PilotSessionKeeper
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        pool, handler, _, ads, *_ = self._make_env(Path(root))
+        self.addCleanup(handler.cleanup_all, reason="test_done")
+        pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
+        book = "TipsportSK"
+        url = self.mod.DEFAULT_SESSION_URLS[book]
+        for status, expired, title, reason, transient in (
+            (None, True, "", "session_expiry_unconfirmed", False),
+            (None, True, "Just a moment...", "cloudflare_waf", False),
+            (None, False, "", "transport_error", True),
+            (503, True, "", "http_503", True),
+        ):
+            with self.subTest(reason=reason):
+                drv = _StubShellDriver(url, title=title)
+                meta = {"url": url, "status": status, "javascript_dialog": {"logged_out_alert": expired}}
+                drv.goto = MagicMock()
+                drv.goto.return_value.to_response_meta.return_value = meta
+                with (patch.object(handler, "_acquire_bookmaker", return_value=(ads[book], drv, "warm", 0)),
+                      patch.object(pool, "retire_slot"), patch.object(handler, "_slot_tab_count", return_value=1)):
+                    reply = handler.handle({"op": "check_session_health", "bookmaker": book})
+                self.assertTrue(reply["ok"], reply.get("error"))
+                health = reply["health"]
+                self.assertEqual((health["status"], health["logged_in"]), ("needs_attention", False))
+                self.assertEqual((health["attention_reason"], health["transient"]), (reason, transient))
+                if reason == "session_expiry_unconfirmed":
+                    self.assertFalse(PilotSessionKeeper._is_deferred(health)[0])
+                    shell = self.mod._check_tier23_shell_session_health(book, drv, ads[book], meta)
+                    wire = self.mod._serialize_session_health(shell)
+                    self.assertEqual(wire["attention_reason"], reason)
+                    self.assertFalse(wire["transient"] or wire["logged_in"])
+
     def test_r2_session_rpc_and_diagnostics_emit_only_bounded_codes(self):
         from contextlib import redirect_stderr
         from io import StringIO

@@ -5,6 +5,7 @@ import importlib.machinery
 import importlib.util
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -209,10 +210,78 @@ class TestR31bTipsportAndJsDialogs(unittest.TestCase):
         self.assertTrue(meta["javascript_dialog"]["logged_out_alert"])
         probe = _load_script("_r31b_no_response", "deploy/phase-b/readonly-pilot/bin/phaseb-session-probe")
         result = probe._inspect_live_page_session(_FakeProbePage(url, {}), "Tipos", meta)
-        self.assertEqual((result["status"], result["reason"]), ("needs_attention", "transient_load_failure"))
+        self.assertEqual((result["status"], result["reason"]), ("needs_attention", "javascript_dialog_blocking"))
         self.assertFalse(result["logged_in"] or result["guest_detected"])
-        self.assertEqual(result["gate"]["kind"], "main_document_load_failed")
-        self.assertTrue(result["gate"]["transient"])
+        self.assertEqual(result["gate"]["kind"], "session_expiry_unconfirmed")
+        self.assertTrue(result["gate"]["blocked"])
+        self.assertFalse(result["gate"].get("transient"))
+
+    def test_expiry_preserves_stronger_stops_and_transient_controls(self):
+        probe = _load_script("_r31b_priority", "deploy/phase-b/readonly-pilot/bin/phaseb-session-probe")
+        url = "https://www.tipsport.sk/"
+        meta = {"url": url, "status": None, "javascript_dialog": {"logged_out_alert": True}}
+        for extra, nodes, expected in (
+            ({"url": "https://other.invalid/"}, {}, "unexpected_origin"),
+            ({"redirect_chain": [{"url": url, "location": "/logout-rg"}]}, {}, "logout_rg"),
+            ({"headers": {"cf-mitigated": "challenge"}}, {}, "cloudflare_waf"),
+            ({}, {".g-recaptcha": [_FakeEl()]}, "captcha"),
+            ({"status": 403}, {}, "http_403_forbidden"),
+            ({"status": 503}, {}, "http_5xx"),
+            ({"javascript_dialog": {"logged_out_alert": False}}, {}, "main_document_load_failed"),
+            ({"javascript_dialog": None}, {}, "main_document_load_failed"),
+        ):
+            with self.subTest(expected=expected):
+                result = probe._inspect_live_page_session(_FakeProbePage(url, nodes), "TipsportSK", {**meta, **extra})
+                self.assertFalse(result["logged_in"] or result["guest_detected"])
+                self.assertEqual(result["gate"]["kind"], expected)
+                self.assertEqual(bool(result["gate"].get("transient")), expected in ("main_document_load_failed", "http_5xx"))
+
+    def test_expiry_before_response_alerts_once_without_relogin(self):
+        from .pilot_session_keeper import MAX_INCONCLUSIVE_CHECKS, PilotSessionKeeper
+        from .pilot_store import PilotStore
+        from .tests_r34c import IN, NOW, _Bridge
+
+        probe = _load_script("_r31b_probe", "deploy/phase-b/readonly-pilot/bin/phaseb-session-probe")
+        vnc = _load_script("_r31b_vnc", "deploy/phase-b/readonly-pilot/bin/vnc-login-profile")
+        url, book = "https://www.tipsport.sk/", "TipsportSK"
+        client = _FakeCdpClient([[{"method": "Page.javascriptDialogOpening",
+                                   "params": {"type": "alert", "message": "Session expired"}}]])
+        meta = ReadOnlyCdpPage(client, session_id="S1", target_id="T1").goto(url, timeout_ms=3000)
+        report = probe._inspect_live_page_session(_FakeProbePage(url, {}), book, meta)
+        for via, reply in (("probe", report), ("check-session", vnc._evaluate_probe_report_session(report, book))):
+            now = NOW
+            with self.subTest(via=via), PilotStore(":memory:", clock=lambda: now) as store:
+                store.update_config({"auto_keepalive_enabled": True, "auto_relogin_enabled": True})
+                store.update_session_state(book, {**IN, "last_checked_at": now - 8000})
+                self.assertTrue(store.get_session(book).logged_in)
+                bridge, alerts = _Bridge(reply), []
+
+                def notify(**kwargs):
+                    alerts.append(kwargs["reason"])
+                    return SimpleNamespace(ok=True)
+
+                keeper = PilotSessionKeeper(store, bridge, clock=lambda: now, sleep_fn=lambda _: None,
+                                            telegram_notifier=SimpleNamespace(notify_session_vnc_required=notify))
+                for _ in range(MAX_INCONCLUSIVE_CHECKS + 2):
+                    keeper.run_cycle(bookmakers=(book,))
+                    session = store.get_session(book)
+                    self.assertEqual((session.logged_in, len(alerts), bridge.relogins), (False, 1, 0))
+                    self.assertTrue(session.needs_attention and session.manual_vnc_required)
+                    self.assertEqual(session.status.value, "needs_attention")
+                    self.assertEqual(session.auto_login_hold, "session_expiry_unconfirmed")
+                    now += 3601
+                self.assertGreaterEqual(bridge.seen, 1)
+                self.assertEqual(alerts, ["session_expiry_unconfirmed"])
+
+    def test_active_cdp_retains_only_expiry_flag_before_response(self):
+        client = _FakeCdpClient([[{"method": "Page.javascriptDialogOpening",
+                                   "params": {"type": "alert", "message": "Session expired: test_marker"}},
+                                  {"method": "Page.loadEventFired"}]])
+        meta = ActiveCdpPageDriver(client, session_id="S1").goto(
+            "https://tipkurz.etipos.sk/sk/top-zapasy", timeout_ms=3000).to_response_meta()
+        self.assertIsNone(meta["status"])
+        self.assertEqual(meta.get("javascript_dialog"), {"logged_out_alert": True})
+        self.assertNotIn("test_marker", str(meta))
 
     def test_readonly_cdp_goto_detects_logout_alert_without_get_frame_tree_or_text_leak(self) -> None:
         # Case 1: alert arrives during main loop.

@@ -157,6 +157,8 @@ Pravidelné kontroly sú postupné, štandardne s 25-sekundovým odstupom. Zaťa
   prihlásenie ani upozornenie pre tento účet. Ani cez CLI ho nekontroluj. ChanceSK zostáva vypnutý (`denied_403`).
 - Stav **Neoverené** alebo **Vyžaduje kontrolu** znamená, že chýba jednoznačný dôkaz. Rozporné znaky hosťa a účtu,
   cudzia doména ani samotné presmerovanie neoprávňujú na prihlásenie.
+- Ak dialóg oznámi vypršanie relácie bez potvrdenej HTTP odpovede, kontrola vráti `session_expiry_unconfirmed`.
+  Keeper zruší stav prihlásenia, upozorní operátora a zablokuje automatické prihlásenie. Prednosť má dôkaz blokovania prístupu.
 - `check-session --probe-report` vyžaduje zhodný čas `observed_at` alebo `checked_at` v sekundách od epochy.
   Potvrdenie účtu alebo hosťa platí najviac 15 minút. Rozporné údaje vrátane vnorených dôvodov alebo neplatný
   čas ukončia import s kódom 12. Čas smie chýbať iba pri priamom synchrónnom čítaní.

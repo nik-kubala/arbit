@@ -1317,6 +1317,9 @@ def _failed_session_gate(bookmaker: str, drv: Any, adapter: Any, meta: Mapping[s
                 return "challenge_2fa"
     except Exception:
         pass
+    dialog = meta.get("javascript_dialog")
+    if status is None and isinstance(dialog, Mapping) and dialog.get("logged_out_alert") is True:
+        return "session_expiry_unconfirmed"
     return None
 
 
