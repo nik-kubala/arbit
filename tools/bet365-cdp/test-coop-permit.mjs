@@ -150,6 +150,48 @@ test('Stake: active detail cells carry the paid request start, never completion'
   assert.ok(payload.captured_at > payload.started_at);
 });
 
+test('Stake: a refused fast detail cannot put a fixture on failure cooldown', async t => {
+  let granted = false;
+  await fixture(t, socket => socket.end(granted ? 'ok\n' : ''));
+  const {col, sent} = simulated('stake', {s: 0}, {throwOnReject: true});
+  const fx = {key: 'soccer|cup/round', slug: 'fixture'};
+  col.fxIndex.set('1', fx);
+  let task;
+  col.pickJob = () => task ? null : {kind: 'detail', id: '1'};
+  col.submit = (_key, _layer, _priority, run) => { task = run; };
+  await col.schedule();
+  await task();
+  assert.deepEqual(sent, []);
+  assert.equal(fx.fastFailAt, undefined);
+  granted = true;
+  await task();
+  assert.equal(sent.length, 1);
+  assert.equal(fx.fastFailAt, col.d.now());
+});
+
+test('Stake: an unsent page cannot penalize a tournament or report an empty discovery', async t => {
+  let granted = false;
+  await fixture(t, socket => socket.end(granted ? 'ok\n' : ''));
+  const {col, sent} = simulated('stake', {s: 0});
+  const key = 'soccer|cup/round';
+  const tour = {sport: 'soccer', category: 'cup', tournament: 'round', passFail: 1, pageYield: 8};
+  col.tours.set(key, tour);
+  const last = col.lastProbe;
+  await col.probeSports();
+  await col.discover('soccer');
+  await col.pass(key);
+  assert.deepEqual(sent, []);
+  assert.deepEqual([col.lastProbe, col.gaps.has('discover_empty:soccer'), tour.passFail, tour.pageYield],
+    [last, false, 1, 8]);
+  granted = true;
+  await col.probeSports();
+  await col.discover('soccer');
+  await col.pass(key);
+  assert.equal(sent.length, 3);
+  assert.ok(col.lastProbe && col.gaps.has('discover_empty:soccer'));
+  assert.equal(tour.passFail, 2);
+});
+
 test('Tipsport: genuine 429 respects a long Retry-After', async t => {
   await fixture(t);
   const {request, col} = simulated('tipsport', {s: 429, retry: '600'});

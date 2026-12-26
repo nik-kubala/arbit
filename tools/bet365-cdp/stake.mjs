@@ -320,7 +320,7 @@ export class StakeCollector {
   }
 
   // Jediná cesta požiadavky: pacing, STOP pri obmedzení, striktná validácia obálky aj tela.
-  // Výsledok: parsed GraphQL data objekt alebo null (chyba je vždy viditeľná v stat/AdaptiveRate).
+  // Lokálne odmietnutie je null + timing.unsent; nepatrí medzi chyby stránky ani turnaja.
   async gql(query, variables, layer, timing) {
     if (this.blocked()) return null;
     if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return null;
@@ -333,7 +333,10 @@ export class StakeCollector {
       const frame = await this.d.evalAsync(fetchExpression(query, variables));
       r = frame.startsWith('+') ? {s: 200, t: frame.slice(1)} : JSON.parse(frame);
     } catch (e) {
-      if (attempt?.unsent) return null;
+      if (attempt?.unsent) {
+        if (timing) timing.unsent = true;
+        return null;
+      }
       // Zastavený sieťový permit (429/backoff/zákaz): zlyhanie čakajúceho workera nie je strata karty ani transient chyba.
       if (this.adaptive.paused() || this.blocked()) return null;
       // CDP_NOT_SENT = požiadavka sa do stránky nedostala (zavretá karta) – nepočíta sa medzi requests stránky.
@@ -341,7 +344,10 @@ export class StakeCollector {
       this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++;
       return null;
     } finally { attempt?.close(); }
-    if (r.s === 0 && attempt?.unsent) return null;
+    if (r.s === 0 && attempt?.unsent) {
+      if (timing) timing.unsent = true;
+      return null;
+    }
     this.last = this.d.now();
     // Iný hostiteľ = stránka fetch vôbec nespustila (výraz sa vrátil skôr): nie je to požiadavka voči Stake
     // a nesmie sa počítať do vlastného tempa (inak by pozadie karty vyšlo menšie, než je).
@@ -430,9 +436,11 @@ export class StakeCollector {
   async probeSports() {
     // Esport slugy: jediný doložený tvar (M/A) `sportList(type:active, sportType:esport, limit:60)`.
     // Zamietnutie alebo plný zoznam = viditeľná medzera v pokrytí, nikdy nie vymazanie športu.
+    const previous = this.lastProbe, timing = {};
     this.lastProbe = this.d.now();
     if (this.blocked()) return;
-    const data = await this.gql(Q_ESPORTS, {}, 'discovery');
+    const data = await this.gql(Q_ESPORTS, {}, 'discovery', timing);
+    if (timing.unsent) this.lastProbe = previous;
     if (!data || data.errors) return;
     const list = data.sportList;
     if (!Array.isArray(list)) return;
@@ -454,7 +462,9 @@ export class StakeCollector {
     for (let page = 0; page < MAX_DISC_PAGES; page++) {
       if (this.blocked()) break;
       if (this.uploadFull()) return false;
-      const data = await this.gql(Q_DISCOVER, {sport, offset: page * DISC_LIMIT}, 'discovery');
+      const timing = {};
+      const data = await this.gql(Q_DISCOVER, {sport, offset: page * DISC_LIMIT}, 'discovery', timing);
+      if (timing.unsent) return false;
       if (!data || data.errors) break;
       const sp = data.slugSport;
       // null slugSport = neznámy/prázdny slug (M: `if (!sp) return {sport: null}`), nie chyba schémy:
@@ -747,6 +757,7 @@ export class StakeCollector {
     if (!t) return false;
     const sport = t.sport, category = t.category, tournament = t.tournament;
     const n0 = this.d.now();
+    const {passStarted, pageYield: previousYield} = t;
     t.passStarted = n0;
     t.pageYield = 0;
     const gw = this.gateway, pages = gw ? this.maxPages : 1, token = Math.round(n0 * 1000);
@@ -759,6 +770,11 @@ export class StakeCollector {
       // Prvá stránka bez offsetu; pri ďalších stránkach chyba nesmie autorizovať odstránenie.
       const query = gw && i > 0 ? Q_FULL_P : Q_FULL;
       const data = await this.gql(query, {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {})}, 'refresh', timing);
+      if (!pageCount && timing.unsent) {
+        t.passStarted = passStarted;
+        t.pageYield = previousYield;
+        return false;
+      }
       if (!data || data.errors) break;
       const started = timing.at;
       const list = data.slugTournament.fixtureList;
@@ -895,8 +911,8 @@ export class StakeCollector {
     for (const [id, fx] of this.fxIndex) if (fx.slug === fid) return {id, ...fx};
     return null;
   }
-  async execDetail(found, {waitForReceipt = false} = {}) {
-    const timing = {at: this.d.now()};
+  async execDetail(found, {waitForReceipt = false, timing = {}} = {}) {
+    timing.at = this.d.now();
     const cur = this.fxIndex.get(found.id);
     if (cur) cur.detailStarted = Math.max(cur.detailStarted || 0, timing.at);
     const data = await this.gql(Q_DETAIL, {f: found.slug}, 'refresh', timing);
@@ -1104,14 +1120,15 @@ export class StakeCollector {
         if (found) this.submit('detail:' + job.id, 'refresh', 10, async () => {
           if (this.blocked()) return null;
           this.stat.fast++;
-          const r = await this.execDetail({id: job.id, ...found});
+          const timing = {};
+          const r = await this.execDetail({id: job.id, ...found}, {timing});
           // Pauza sa viaže na kanonický záznam katalógu: nepotvrdený detail (žiadne vlastné pozorovanie,
           // napr. zápas už je live) oddiali ďalší pokus; úspech pauzu zruší. Pri pauze/zákaze zdroja
           // (permit abort) nesmie detail falošne označiť zápas ako `fastFailAt`.
           const live = this.fxIndex.get(job.id);
           if (live) {
             if (r) delete live.fastFailAt;
-            else if (!this.blocked() && !this.adaptive.paused()) live.fastFailAt = this.d.now();
+            else if (!timing.unsent && !this.blocked() && !this.adaptive.paused()) live.fastFailAt = this.d.now();
           }
           return r;
         });
