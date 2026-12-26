@@ -139,6 +139,8 @@ interaktívnej výzvy a bez ďalších presmerovaní v SSH konfigurácii. VNC mu
    Pri výzve na dodatočné overenie pokračuj iba podporovaným postupom poskytovateľa.
 4. V BetTrackeri klikni na **Hotovo / Skontrolovať**. Server zatvorí prihlasovacie okno, uvoľní profil a overí reláciu.
    Pri zrušení VNC alebo po potvrdení neaktívnej služby prebehne rovnaká kontrola. Samotné zatvorenie okna na Macu ju nespustí.
+   `login-stop` vráti verdikt pre zvolený účet, stav VNC a príznak `dry_run`. BetTracker načíta aktuálny stav cez
+   autorizovaný `GET /api/pilot/status` bez ďalšej kontroly u poskytovateľa.
 
 Pri obsadenom porte alebo odmietnutí SSH skratka VNC neotvorí. Bez pripojeného klienta nový tunel skončí približne po 300 sekundách.
 Pri inom porte použi **Ručné pripojenie cez SSH a VNC**. Odkaz otvor až po overení vlastného tunela.
@@ -161,7 +163,8 @@ Pravidelné kontroly sú postupné, štandardne s 25-sekundovým odstupom. Zaťa
   ani po ručnom odhlásení neprebiehajú periodické kontroly. Ochranu stránky neobchádzaj.
 - Po neistom pokuse, vyčerpaní limitu, chýbajúcom automatickom vyplnení alebo neoverenom VNC môže pri zapnutých
   kontrolách prebehnúť najviac raz za hodinu čítanie bez prihlásenia. Neúspešné doručenie upozornenia cez Telegram
-  sa zopakuje najskôr po minúte a potom po ďalších piatich minútach, aj po reštarte. Potvrdené prihlásenie alebo odhlásenie sériu ukončí.
+  sa zopakuje najskôr po minúte a potom po ďalších piatich minútach, aj po reštarte. Neznámy dôvod sa pri uložení
+  aj opakovanom odoslaní nahradí kódom `session_unconfirmed`. Potvrdené prihlásenie alebo odhlásenie sériu ukončí.
 
 #### Prerušená ručná akcia
 
@@ -169,7 +172,7 @@ Aktivuj **STOP**, skontroluj vypnutie LIVE aj DRY-RUN a over zánik pôvodného 
 Nesmie bežať pokus ani VNC. V **Reláciách** zvoľ **Uvoľniť po prerušení**, skontroluj čas a potvrď iba pôvodnú akciu.
 Autorizovaný `POST /api/pilot/sessions/recover-action` vyžaduje presný `expected_started_at` zo stavu
 a `operator_confirmed: true`. Pri zmene akcie alebo držanom zámku sa obnova odmietne. Zámok ani databázu nemaž.
-STOP zostane zapnutý. Pred ďalšou prácou over stav účtu.
+Úspešná obnova vráti iba `{"ok":true}`. STOP zostane zapnutý. Pred ďalšou prácou over stav účtu.
 
 #### Manuálne spustenie cez CLI pre správcu
 
@@ -221,6 +224,10 @@ sudo vnc-login-profile start FortunaSK --json
 vnc-login-profile status FortunaSK --json
 sudo vnc-login-profile stop FortunaSK --json
 ```
+
+Pri `check-session --probe-report` skontroluj návratový kód, `ok` aj `status`. Chybný import (napríklad duplicitné
+polia, neznámy typ prekážky alebo HTTP kód mimo 100–599) skončí s kódom 12. Platné hlásenie o zablokovaní prístupu
+môže mať `ok: true` a `status: needs_attention`; prihlásenie tým nie je potvrdené.
 
 **JSON contracts (`ZERO` cookies/tokens/passwords ever read or emitted):**
 - `check-session` (`schema: "surebet.phase_b.check_session.v1"`): `ok`, `bookmaker`, `profile_exists`, `perms_ok`, `permissions_ok`, `status` (`"logged_in" | "logged_out" | "needs_attention" | "login_in_progress"`), `logged_in` (strict `bool`), `guest_detected` (`bool`), `needs_attention` (`bool`), `attention_reason`, `balance_minor` (EUR cents, display-only; `null` whenever `logged_in` is `false`), `balance_eur`, `balance_display`, `currency: "EUR"`, `observed_at` / `checked_at` (epoch float), `last_checked_at` (UTC ISO-8601), `detail`.

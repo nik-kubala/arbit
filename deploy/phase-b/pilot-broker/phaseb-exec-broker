@@ -1280,7 +1280,7 @@ def _check_tier23_shell_session_health(
     from surebet.execution.adapters.base import SessionHealthResult, SessionHealthStatus
     from surebet.execution.readers.models import AccessGateKind, sanitize_text
     from surebet.execution.readers.waf import detect_access_gate, _classify_redirect_target
-    from surebet.session_evidence import check_navigation, marker_problem
+    from surebet.session_evidence import check_navigation, marker_problem, valid_http_status
 
     now = time.time()
     meta = dict(response_meta or {})
@@ -1347,7 +1347,8 @@ def _check_tier23_shell_session_health(
             rule = gr_reason.partition(":")[0].removeprefix("http_403_")
             if rule not in {"cf-mitigated", "cloudflare_title", "cloudflare_dom", "cloudflare_body", "challenge_url_path"}:
                 rule = "other"
-            print(f"phaseb-exec-broker: session_gate bookmaker={bookmaker} rule={rule} http_status={status_int}",
+            log_status = status_int if valid_http_status(status_int) else "none"
+            print(f"phaseb-exec-broker: session_gate bookmaker={bookmaker} rule={rule} http_status={log_status}",
                   file=sys.stderr, flush=True)
         # Only a positively identified login page proves a guest. An OTP prompt stays a gate.
         if gr.kind == AccessGateKind.LOGIN_REQUIRED and login_chain and gr_reason.startswith(

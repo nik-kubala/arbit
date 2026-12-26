@@ -76,6 +76,7 @@ from .pilot_contracts import (
     require_finite_ts,
     sanitize_pilot_payload,
     sanitize_pilot_text,
+    session_reason_code,
     validate_auto_relogin_bookmaker,
     validate_pilot_bookmaker,
     validate_session_bookmaker,
@@ -1877,7 +1878,7 @@ class PilotStore:
                     "INSERT OR REPLACE INTO pilot_session_alert(bookmaker,reason,attempted,halted,due) "
                     "SELECT ?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM pilot_session_alert "
                     "WHERE bookmaker=? AND halted>=?)",
-                    (bm, sanitize_pilot_text(reason)[:120], int(attempted), int(halted), now, bm, int(halted)),
+                    (bm, session_reason_code(reason), int(attempted), int(halted), now, bm, int(halted)),
                 )
             row = self._conn.execute(
                 "SELECT * FROM pilot_session_alert WHERE bookmaker=? AND delivered=0 AND tries<3 AND due<=?",
@@ -1885,11 +1886,12 @@ class PilotStore:
             ).fetchone()
             if not row:
                 return None
+            code = session_reason_code(row["reason"])
             self._conn.execute(
-                "UPDATE pilot_session_alert SET tries=tries+1,due=? WHERE id=?",
-                (now + (60 if row["tries"] == 0 else 300), row["id"]),
+                "UPDATE pilot_session_alert SET reason=?,tries=tries+1,due=? WHERE id=?",
+                (code, now + (60 if row["tries"] == 0 else 300), row["id"]),
             )
-            return dict(row)
+            return {**row, "reason": code}
 
     def pending_session_alerts(self, now: float) -> tuple[str, ...]:
         with self._lock:

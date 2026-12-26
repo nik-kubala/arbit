@@ -334,6 +334,66 @@ def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float
 
 
 class PilotRoutesTest(unittest.TestCase):
+    def test_vnc_stop_wire_contains_only_the_checked_session_verdict(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, store, service, bridge, _, routes = self._make_stack(Path(root))
+        bk = "FortunaSK"
+        marker = "boundary_canary"
+        original = service.get_status
+
+        def marked_status():
+            state = original()
+            state["sessions"]["NikeSK"]["attention_reason"] = marker
+            return state
+
+        service.get_status = marked_status
+        allowed = {"bookmaker", "status", "logged_in", "login_active", "auto_login_hold",
+                   "needs_attention", "manual_vnc_required", "access_stopped", "vnc"}
+        with _running_server(routes) as port:
+            for confirmed in (True, False):
+                store.update_session_state(bk, {"status": "login_in_progress", "login_active": True})
+                bridge.check_responses[bk] = {
+                    "ok": True, "bookmaker": bk, "logged_in": confirmed,
+                    "status": "logged_in" if confirmed else "needs_attention",
+                    "attention_reason": None if confirmed else marker,
+                    "detail": marker, "metadata": {"nested": marker},
+                }
+                code, _, wire = _call(port, "POST", f"/api/pilot/session/{bk}/login-stop", {}, headers=POST_CREDS)
+                self.assertEqual(code, 200)
+                self.assertFalse(marker.encode() in wire)
+                body = json.loads(wire)
+                self.assertEqual(set(body), {"ok", "bookmaker", "action", "check_completed", "stopped", "session", "status"})
+                self.assertTrue(body["stopped"] and body["check_completed"])
+                self.assertEqual(body["session"]["logged_in"], confirmed)
+                self.assertTrue(set(body["session"]) <= allowed)
+                self.assertEqual(body["status"], {"vnc_active_bookmaker": None, "dry_run": store.get_config().dry_run})
+                self.assertTrue(body["session"]["vnc"] == {
+                    "active": False, "started_at": None, "vnc_url": None, "ssh_tunnel_cmd": None,
+                })
+                self.assertEqual(store.get_session(bk).logged_in, confirmed)
+
+    def test_vnc_stop_error_does_not_forward_helper_diagnostics(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, store, _, bridge, _, routes = self._make_stack(Path(root))
+        bk = "FortunaSK"
+        store.update_session_state(bk, {"status": "login_in_progress", "login_active": True})
+        marker = "boundary_canary"
+        error = RuntimeError(marker)
+        error.http_status, error.code = 503, marker
+        error.to_error_dict = lambda: {"nested": {"note": marker}}
+        with _running_server(routes) as port:
+            path = f"/api/pilot/session/{bk}/login-stop"
+            code, _, wire = _call(port, "POST", path, {marker: {"note": marker}}, headers=POST_CREDS)
+            self.assertEqual(code, 400)
+            self.assertFalse(marker.encode() in wire)
+            self.assertFalse(bridge.calls)
+            for exc in (PilotApiError(503, marker, marker, {"nested": {"note": marker}}), error):
+                with patch.object(bridge, "login_stop", side_effect=exc):
+                    code, _, wire = _call(port, "POST", path, {}, headers=POST_CREDS)
+                self.assertEqual(code, 503)
+                self.assertFalse(marker.encode() in wire)
+                self.assertTrue(store.get_session(bk).login_active)
+
     def test_manual_check_rejects_stale_or_invalid_login_evidence(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         now = 1797424230.
@@ -402,10 +462,15 @@ class PilotRoutesTest(unittest.TestCase):
             store._conn.execute("INSERT INTO pilot_session_action VALUES (?,?,?)", tuple(row))
             state = json.loads(_call(port, "GET", "/api/pilot/status", headers=GET_CREDS)[2])
             self.assertEqual(state["session_action_started_at"], row["started_at"])
-            for bad in ({"operator_confirmed": 1}, {"expected_started_at": row["started_at"] + 1}, {"extra": True}):
-                self.assertIn(_call(port, "POST", url, body | bad, headers=POST_CREDS)[0], (409, 400))
+            for bad in ({"operator_confirmed": 1}, {"expected_started_at": row["started_at"] + 1},
+                        {"boundary_canary": {"nested": "boundary_canary"}}):
+                code, _, wire = _call(port, "POST", url, body | bad, headers=POST_CREDS)
+                self.assertIn(code, (409, 400))
+                self.assertFalse(b"boundary_canary" in wire)
                 self.assertTrue(store.session_action_active())
-            self.assertEqual(_call(port, "POST", url, body, headers=POST_CREDS)[0], 200)
+            code, _, wire = _call(port, "POST", url, body, headers=POST_CREDS)
+            self.assertEqual(code, 200)
+            self.assertTrue(json.loads(wire) == {"ok": True})
             self.assertFalse(store.session_action_active())
             cfg = store.get_config()
             self.assertTrue(cfg.halted)

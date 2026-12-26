@@ -5,9 +5,11 @@ credentials so the fail-closed loopback relay still connects upstream."""
 from __future__ import annotations
 
 import argparse
+import contextlib
 import errno
 import importlib.machinery
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -116,6 +118,87 @@ def _proxy_entry(host: str, port: int) -> dict[str, object]:
 
 
 class R46VncUpstreamRedactionTests(unittest.TestCase):
+    def test_report_import_rejects_duplicate_evidence_and_unrecognized_book_without_echo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / BOOKMAKER).mkdir(mode=0o700)
+            path = root / "report.json"
+            args = ["check-session", BOOKMAKER, "--profiles-root", str(root), "--probe-report", str(path)]
+            for raw in ('{"logged_in":true,"gate":{"kind":"boundary_canary","kind":"none"}}',
+                        '{"logged_in":true,"bookmaker":"boundary_canary"}', '{"logged_in":true,"bookmaker":false}'):
+                path.write_text(raw, encoding="utf-8")
+                out, err = io.StringIO(), io.StringIO()
+                with self.subTest(report=raw), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), \
+                        patch.object(self.mod, "_query_bookmaker_systemd_active", return_value={"login_active": False}), \
+                        patch.object(self.mod, "_load_env_file_defaults", return_value={}):
+                    rc = self.mod.main(args)
+                    self.assertFalse("boundary_canary" in out.getvalue() + err.getvalue())
+                    self.assertEqual(rc, 12)
+                    self.assertFalse(json.loads(out.getvalue())["ok"])
+
+    def test_report_import_rejects_invalid_diagnostics_without_echo(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / BOOKMAKER).mkdir(mode=0o700)
+            path = root / "report.json"
+            args = self.mod._build_parser({}).parse_args([
+                "check-session", BOOKMAKER, "--profiles-root", str(root), "--probe-report", str(path),
+            ])
+            for case, extra in enumerate((
+                {"gate_kind": "boundary_canary"}, {"gate": {"kind": "boundary_canary"}},
+                {"gate": {"kind": False}}, {"gate_kind": []}, {"gate_blocked": 0},
+                {"gate": None}, {"gate": {"signals": []}}, {"gate": {"blocked": 0}},
+                {"gate_kind": "none", "gate": {"kind": ""}},
+                {"gate": {"signals": {"has_login_input": "boundary_canary"}}},
+                {"gate": {"signals": {"has_captcha": True}}}, {"gate": {"signals": {"has_challenge": 0}}},
+                {"gate": {"kind": "none"}, "gate_kind": "captcha"},
+                {"http_status": 99}, {"http_status": 600}, {"http_status": True},
+                {"http_status": "boundary_canary"}, {"http_status": None},
+                {"http_status": 200.0}, {"upstream_http_status": 600},
+                {"http_status": 200, "upstream_http_status": 403},
+                {"gate": {"http_status": 600}}, {"gate": {"kind": "http_600"}},
+                {"metadata": {"logged_in": "boundary_canary"}}, {"guest_detected": 0},
+                {"session": {"logged_in": False}}, {"metadata": {"account_authenticated": False}},
+                {"gate": {"kind": "captcha"}, "http_status": 600},
+                {"gate": {"kind": "captcha", "blocked": 1}},
+                {"gate": {"kind": "captcha"}, "gate_blocked": "boundary_canary"},
+                {"status": "error"}, {"status": []}, {"session": {"needs_attention": True}},
+                {"metadata": {"status": "needs_attention"}}, {"attention_reason": "boundary_canary"},
+                {"gate": {"signals": {"guest_detected": "boundary_canary"}}},
+            )):
+                with self.subTest(case=case):
+                    _write_0600_json(path, {"bookmaker": BOOKMAKER, "logged_in": True, **extra})
+                    out, err = io.StringIO(), io.StringIO()
+                    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                        rc = self.mod._cmd_check_session(args, {}, unit_state_fn=lambda _: "inactive")
+                    self.assertFalse("boundary_canary" in out.getvalue() + err.getvalue())
+                    result = json.loads(out.getvalue())
+                    self.assertEqual(result["status"], "needs_attention")
+                    self.assertFalse(result["logged_in"] or result["guest_detected"])
+                    self.assertFalse("upstream_http_status" in result)
+                    self.assertNotEqual(result.get("gate_kind"), "http_600")
+                    self.assertFalse(result["ok"])
+                    self.assertEqual(rc, 12)
+
+            for fields, expected in (
+                ({"logged_in": True, "gate": {"kind": "none"}, "http_status": 200}, "logged_in"),
+                ({"logged_in": False, "guest_detected": True}, "logged_out"),
+                ({"gate": {"kind": "captcha", "blocked": True}, "http_status": 403}, "needs_attention"),
+            ):
+                _write_0600_json(path, {"bookmaker": BOOKMAKER, **fields})
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    rc = self.mod._cmd_check_session(args, {}, unit_state_fn=lambda _: "inactive")
+                result = json.loads(out.getvalue())
+                self.assertEqual((rc, result["ok"], result["status"]), (0, True, expected))
+
+    def test_import_only_accepts_proven_success_with_valid_http_evidence(self):
+        for status in (100, 199, 200, 299, 300, 599):
+            result = self.mod._evaluate_probe_report_session(
+                {"logged_in": True, "http_status": status}, BOOKMAKER)
+            self.assertEqual(result["logged_in"], 200 <= status < 300)
+            self.assertEqual(result["upstream_http_status"], status)
+
     def test_helper_preserves_gate_and_http_without_inventing_login_or_guest(self):
         for fields in ({"logged_in": True, "guest_detected": True},
                        {"gate": {"kind": "http_redirect_302", "blocked": True}},

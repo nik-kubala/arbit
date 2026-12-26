@@ -25,6 +25,7 @@ from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
 from ..inspector.telegram_alerts import BETTRACKER_URL, TelegramAlerter
+from .pilot_contracts import session_reason_code
 
 __all__ = [
     "DIAGNOSTIC_IDENTITY_WARNING_SK",
@@ -113,6 +114,7 @@ _ANOMALY_LABELS_SK: dict[str, str] = {
 }
 
 _VNC_REQUIRED_REASONS_SK: dict[str, str] = {
+    "session_unconfirmed": "Stav účtu sa nepodarilo overiť",
     "auto_relogin_outcome_unknown": "Výsledok posledného automatického prihlásenia sa nepodarilo zistiť",
     "auto_relogin_daily_limit": "Denný limit automatických prihlásení je vyčerpaný",
     "vnc_unverified": "Po ukončení VNC sa prihlásenie nepodarilo overiť",
@@ -776,16 +778,19 @@ class PilotTelegramNotifier:
     ) -> NotificationResult:
         """Single Slovak alert when auto-relogin fails or 2FA/CAPTCHA/WAF requires manual VNC login."""
         bm_disp = _book_display(bookmaker)
-        raw_code = str(_unwrap_enum(reason) or "session_logged_out").strip()
-        code_low = raw_code.lower().removeprefix("relogin_not_submitted:").removeprefix("access_gate_blocked:")
-        reason_label = _VNC_REQUIRED_REASONS_SK.get(code_low, sanitize_telegram_text(raw_code, max_len=200))
+        supplied = _unwrap_enum(reason)
+        code = session_reason_code(supplied)
+        code_low = code.removeprefix("relogin_not_submitted:").removeprefix("access_gate_blocked:")
+        reason_label = _VNC_REQUIRED_REASONS_SK.get(code_low, "Relácia vyžaduje kontrolu")
+        if code != supplied:
+            reason_label += " [REDACTED]"
         blocked_check = not auto_relogin_attempted and code_low in (
             "cloudflare_waf", "waf_blocked", "access_denied_waf", "http_redirect_302", "captcha", "http_403_forbidden", "http_403")
         headline = "Kontrola relácie bola zastavená" if blocked_check else "Skontroluj účet cez VNC"
         lines: list[str] = [
             f"🔐 <b>PILOT · {headline} ({bm_disp})</b>",
             f"<b>Stávkovka:</b> {bm_disp}",
-            f"<b>Dôvod:</b> {reason_label} (<code>{sanitize_telegram_text(raw_code, max_len=64)}</code>)",
+            f"<b>Dôvod:</b> {reason_label} (<code>{code}</code>)",
         ]
         if blocked_check:
             lines.append("Odhlásenie sa nepotvrdilo. Automatické prihlásenie sa neodoslalo.")

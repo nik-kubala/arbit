@@ -11,6 +11,103 @@ from .tests_r34c import GUEST, IN, NOW, _Bridge, unclear
 
 
 class SessionMonitorTests(unittest.TestCase):
+    def test_alert_claim_bounds_input_and_existing_rows_independently_of_keeper(self):
+        self.store.update_session_state(self.book, unclear("captcha"))
+        raw = "access_gate_blocked:boundary_canary"
+        alert = self.store.claim_session_alert(self.book, now=NOW, reason=raw)
+        self.assertEqual(alert["reason"], "session_unconfirmed")
+        with self.store._conn:
+            self.store._conn.execute("UPDATE pilot_session_alert SET reason=?", (raw,))
+        self.restart()
+        retry = self.store.claim_session_alert(self.book, now=NOW + 61)
+        self.assertEqual(retry["reason"], "session_unconfirmed")
+        self.assertEqual(retry["id"], alert["id"])
+
+    def test_expired_vnc_never_persists_or_notifies_untrusted_reason(self):
+        marker = "boundary_canary"
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        bridge = _Bridge(unclear(marker, detail=marker))
+        bridge.login_status = lambda bk: {
+            "schema": "surebet.phase_b.vnc_login_status.v1", "ok": True, "bookmaker": bk, "dry_run": False,
+            "status": "inactive", "active": False, "active_units": [], "vnc_service_active": False,
+        }
+        sent = []
+        notifier = SimpleNamespace(notify_session_vnc_required=lambda **kw: sent.append(kw["reason"]))
+        with self.assertNoLogs("surebet.execution.pilot_session_keeper", level="WARNING"):
+            self.keeper(bridge, telegram_notifier=notifier).run_cycle(bookmakers=(self.book,))
+        session = self.store.get_session(self.book)
+        self.assertTrue(session.manual_vnc_required and session.auto_login_hold)
+        self.assertFalse(session.logged_in or session.login_active)
+        self.assertFalse(marker in repr(session))
+        self.assertEqual(sent, ["session_unconfirmed"])
+
+    def test_bad_evidence_never_reaches_log_or_alert_and_old_rows_are_recoded(self):
+        marker = "boundary_canary"
+        calls = []
+
+        def send(**kw):
+            calls.append(kw["reason"])
+            return SimpleNamespace(ok=len(calls) > 1)
+
+        notifier = SimpleNamespace(notify_session_vnc_required=send)
+        bridge = _Bridge(unclear(marker, gate_kind=marker, gate_blocked=True, http_status=600))
+        with self.assertLogs("surebet.execution.pilot_session_keeper", level="WARNING") as logs:
+            self.keeper(bridge, telegram_notifier=notifier).run_cycle(bookmakers=(self.book,), force=True)
+        self.assertFalse(any(marker in line or "http_status=600" in line for line in logs.output))
+        row = self.store._conn.execute("SELECT reason FROM pilot_session_alert").fetchone()
+        self.assertEqual(row["reason"], "session_unconfirmed")
+        self.assertFalse(marker in repr(self.store.get_session(self.book)))
+        with self.store._conn:
+            self.store._conn.execute("UPDATE pilot_session_alert SET reason=?", ("access_gate_blocked:" + marker,))
+        self.restart()
+        self.now += 61
+        self.keeper(bridge, telegram_notifier=notifier).run_cycle(bookmakers=(self.book,))
+        self.assertEqual(calls, ["session_unconfirmed", "session_unconfirmed"])
+        row = self.store._conn.execute("SELECT reason,delivered FROM pilot_session_alert").fetchone()
+        self.assertEqual((row["reason"], row["delivered"]), ("session_unconfirmed", 1))
+
+    def test_notification_rejects_unknown_prefixed_codes_even_outside_keeper(self):
+        from .pilot_telegram import PilotTelegramNotifier
+
+        sent = []
+        notifier = PilotTelegramNotifier(transport=lambda text: sent.append(text) or True)
+        for reason in ("boundary_canary", "relogin_not_submitted:boundary_canary",
+                       "access_gate_blocked:boundary_canary", "http_600"):
+            result = notifier.notify_session_vnc_required(self.book, reason)
+            self.assertTrue(result.ok)
+            self.assertFalse(reason in sent[-1] or "boundary_canary" in result.text)
+            self.assertTrue("session_unconfirmed" in sent[-1])
+
+    def test_fallback_transport_rechecks_reason_after_claim(self):
+        sent = []
+        notifier = SimpleNamespace(notify_anomaly_stop=lambda **kw: sent.append(kw["reason"]))
+        keeper = self.keeper(_Bridge(IN), telegram_notifier=notifier)
+        self.store.claim_session_alert = lambda *a, **kw: {
+            "id": 1, "attempted": False, "halted": False,
+            "reason": "relogin_not_submitted:access_gate_blocked:boundary_canary",
+        }
+        keeper._send_pending_alert(self.book)
+        self.assertFalse("boundary_canary" in sent[0])
+        self.assertIn("session_unconfirmed", sent[0])
+
+    def test_deferred_and_exception_reasons_are_bounded_without_refreshing_session(self):
+        marker = "boundary_canary"
+        bridge = _Bridge({"deferred": True, "defer_reason": marker})
+        keeper = self.keeper(bridge)
+        before = self.store.get_session(self.book).checked_at
+        error = RuntimeError(marker)
+        error.code = marker
+
+        def fail(_):
+            raise error
+
+        for check in (bridge.check, fail):
+            bridge.check = check
+            result = keeper.run_cycle(bookmakers=(self.book,), force=True)
+            session = self.store.get_session(self.book)
+            self.assertFalse(marker in repr((result, session)))
+            self.assertEqual(session.checked_at, before)
+
     def test_preflight_never_relogs_through_gate_or_accepts_conflicting_success(self):
         from .pilot_contracts import SessionHealthResult, PilotSessionStatus
         from .pilot_engine import PilotEngine

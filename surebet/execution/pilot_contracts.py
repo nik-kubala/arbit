@@ -34,7 +34,7 @@ from .adapter import (
     TicketStatusRequest,
     coerce_exact_odds,
 )
-from ..session_evidence import http_problem
+from ..session_evidence import http_problem, is_session_gate_code
 from .journal import ExecutionState
 from .storno import CANONICAL_BOOKMAKERS, STORNO_MATRIX
 from .policy import BRATISLAVA_TZ, EventIdentity
@@ -211,6 +211,36 @@ _LOGIN_SAFE_NOT_SUBMITTED: frozenset[str] = frozenset(
         "chrome_exited",
     }
 )
+
+
+_SESSION_REASON_CODES = (
+    _LOGIN_SAFE_REASONS | _LOGIN_SAFE_NOT_SUBMITTED | READ_ONLY_HOLDS | STARTUP_RECONCILE_REASONS
+    | frozenset({
+        "2fa", "challenge_2fa_captcha", "access_denied_waf", "waf_blocked", "access_stop",
+        "needs_attention", "session_unconfirmed", "logged_in", "logged_out", "guest_relogin_deferred",
+        "relogin_error", "relogin_timeout", "vnc_helper_timeout", "dispatch_uncertain",
+        "profile_missing", "profile_permissions_invalid", "profile_locked", "session_conflict",
+        "host_headroom_pause", "mem_low", "mem_guard", "cpu_psi_high", "cpu_psi_guard",
+        "lock_busy", "single_flight_busy", "bookmaker_operation_busy", "warm_slot_warming",
+        "busy", "deferred_busy", "deferred_cpu_psi",
+    })
+)
+
+
+def session_reason_code(reason: object) -> str:
+    """Bound stored and delivered reasons, including retries of pre-existing rows.
+
+    Unknown reasons must still hold automatic login. This is not a login allowlist.
+    """
+    if type(reason) is not str:
+        return "session_unconfirmed"
+    code = reason
+    if code.startswith(("relogin_not_submitted:", "relogin_failed:")):
+        code = code.partition(":")[2]
+    code = code.removeprefix("access_gate_blocked:")
+    if code in _SESSION_REASON_CODES or is_session_gate_code(code):
+        return reason
+    return "session_unconfirmed"
 
 
 def login_safe_reason(reason: Any) -> bool:

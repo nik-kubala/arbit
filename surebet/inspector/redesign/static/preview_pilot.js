@@ -2194,11 +2194,15 @@ export function createPilotController({
   }
 
   // Odpoveď bez vlastného verdiktu (session/status) nesmie vyzerať ako úspešná kontrola.
-  function checkVerdict(bk, data) {
+  function checkVerdict(bk, data, refreshedStatus) {
     const raw = data?.session ?? extractStatusEnvelope(data)?.sessions?.[bk];
     const mismatch = (data?.bookmaker != null && data.bookmaker !== bk)
       || (raw?.bookmaker != null && raw.bookmaker !== bk);
-    const verdict = normalizeSessionEntry(bk, mismatch ? null : raw, null, status?.sessionBooks);
+    let verdict = normalizeSessionEntry(bk, mismatch ? null : raw, null, status?.sessionBooks);
+    // Po krátkej odpovedi musí prihlásenie potvrdiť aj aktuálny stav vrátane veku kontroly a blokácií.
+    if (verdict.loggedIn && refreshedStatus !== undefined) {
+      verdict = refreshedStatus?.sessions?.[bk] ?? normalizeSessionEntry(bk, null, null, status?.sessionBooks);
+    }
     if (status?.sessions) status.sessions[bk] = verdict;
     return verdict;
   }
@@ -2260,11 +2264,13 @@ export function createPilotController({
       const checkRes = stopRes.check_completed === true ? stopRes
         : await pilotRequest("POST", PILOT_ENDPOINTS.sessionCheck(bk), { body: {} });
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
+      let refreshedStatus;
       if (!applyStatusPayload(checkRes)) {
-        await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
+        const current = await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
+        if (checkRes === stopRes) refreshedStatus = current;
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      const sess = checkVerdict(bk, checkRes);
+      const sess = checkVerdict(bk, checkRes, refreshedStatus);
       feedback = statusError || sess.state === "inconclusive"
         ? { tone: "warn", text: `Reláciu ${bk} sa po ukončení VNC nepodarilo overiť — neoverené ≠ prihlásené.` }
         : sess.loggedIn
@@ -2403,7 +2409,10 @@ export function createPilotController({
         body: { expected_started_at: startedAt, operator_confirmed: true },
       });
       if (localGen !== gen || epoch !== statusEpoch || !isUnlocked()) return;
-      feedback = res.ok === true && applyStatusPayload(res) && !status.sessionActionActive
+      const refreshed = res.ok === true && (applyStatusPayload(res)
+        || await refreshStatus({ silent: true, expectedEpoch: epoch }));
+      if (localGen !== gen || epoch !== statusEpoch || !isUnlocked()) return;
+      feedback = refreshed && !status.sessionActionActive
         ? { tone: "ok", text: "Akcia je uvoľnená. Skontroluj stav relácie." }
         : { tone: "warn", text: "Uvoľnenie sa nepotvrdilo. Obnov stav." };
     } catch {

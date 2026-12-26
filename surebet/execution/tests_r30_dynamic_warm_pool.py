@@ -743,6 +743,21 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 self.assertEqual(drvs[bk].park_shell_calls, [])
                 self.assertEqual(drvs[bk].url, "about:blank")
 
+    def test_waf_log_drops_invalid_http_status(self) -> None:
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with tempfile.TemporaryDirectory() as td:
+            _, handler, _, ads, *_ = self._make_env(Path(td))
+            self.addCleanup(handler.cleanup_all, reason="test_done")
+            bk = "TipsportSK"
+            drv = _StubShellDriver(self.mod.DEFAULT_SESSION_URLS[bk], title="Just a moment...")
+            log = StringIO()
+            with redirect_stderr(log):
+                health = self.mod._check_tier23_shell_session_health(bk, drv, ads[bk], {"status": 99})
+            self.assertEqual(health.attention_reason, "cloudflare_waf")
+            self.assertIn("rule=cloudflare_title http_status=none", log.getvalue())
+
     def test_challenge_on_503_and_login_wall_versus_otp(self) -> None:
         from surebet.execution.readers.models import AccessGateKind, AccessGateSignals, AccessGateVerdict
 

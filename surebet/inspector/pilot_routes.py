@@ -2147,11 +2147,12 @@ def _validate_stop_body(payload: dict[str, Any]) -> str | None:
     return cleaned or None
 
 
-def _validate_empty_session_body(payload: dict[str, Any]) -> None:
+def _validate_empty_session_body(payload: dict[str, Any], *, include_fields: bool = True) -> None:
     if _contains_secret_key(payload):
         raise PilotApiError(400, "secret_field_disallowed", "Citlivé polia nie sú cez API povolené.")
     if payload:
-        raise PilotApiError(400, "unknown_field", "Tento endpoint neprijíma polia tela.", {"fields": sorted(payload)})
+        extra = {"fields": sorted(payload)} if include_fields else None
+        raise PilotApiError(400, "unknown_field", "Tento endpoint neprijíma polia tela.", extra)
 
 
 def _validate_keepalive_body(payload: dict[str, Any]) -> list[str]:
@@ -3023,7 +3024,7 @@ def register_pilot_routes(
                     raise PilotApiError(400, "invalid_request")
                 auth_cb()
                 store.recover_orphan_session_action(**body)
-                return _json_reply(200, {"ok": True, "status": _read_status()})
+                return _json_reply(200, {"ok": True})
 
             if path == f"{PREFIX}/sessions/keepalive":
                 try:
@@ -3114,7 +3115,7 @@ def register_pilot_routes(
                     payload = _parse_json_object(bytes(raw_bytes or b"{}"))
                 except (ValueError, UnicodeDecodeError, RecursionError):
                     return _json_reply(400, {"error": "invalid_request", "detail": "Neplatný JSON objekt."})
-                _validate_empty_session_body(payload)
+                _validate_empty_session_body(payload, include_fields=action != "login-stop")
                 if _access_stopped(bookmaker) and action != "login-stop":
                     raise PilotApiError(409, "access_stop", "Prístup k relácii je pozastavený.")
 
@@ -3194,7 +3195,11 @@ def register_pilot_routes(
                                 },
                             )
                         auth_cb()
-                        stop_reply = bridge.login_stop(bookmaker)
+                        try:
+                            stop_reply = bridge.login_stop(bookmaker)
+                        except Exception as exc:
+                            status = exc.status if isinstance(exc, PilotApiError) else 503
+                            raise PilotApiError(status, "vnc_stop_unconfirmed") from None
                         stop_map = stop_reply if isinstance(stop_reply, Mapping) else {}
                         stop_reply_bookmaker = _enum_str(stop_map.get("bookmaker")).strip()
                         if stop_reply_bookmaker and stop_reply_bookmaker != bookmaker:
@@ -3210,10 +3215,23 @@ def register_pilot_routes(
 
                         keeper = session_keeper or PilotSessionKeeper(
                             store, bridge, session_lock=session_lock, telegram_notifier=telegram_notifier, clock=clock)
-                        keeper.finish_vnc(bookmaker)
+                        checked = keeper.finish_vnc(bookmaker)
                         with vnc_cache_lock:
                             active_vnc_cache.pop(bookmaker, None)
-                        fresh = _read_status()
+                        # The protected status read is separate. Never copy a session
+                        # snapshot, broker diagnostics or another book into this receipt.
+                        access_stopped = _access_stopped(bookmaker)
+                        verdict = {
+                            "bookmaker": bookmaker,
+                            "status": "needs_attention" if access_stopped else checked.status.value,
+                            "logged_in": checked.logged_in and not access_stopped,
+                            "login_active": False,
+                            "needs_attention": access_stopped or checked.needs_attention,
+                            "auto_login_hold": access_stopped or bool(checked.auto_login_hold),
+                            "manual_vnc_required": checked.manual_vnc_required and not access_stopped,
+                            "access_stopped": access_stopped,
+                            "vnc": {"active": False, "started_at": None, "vnc_url": None, "ssh_tunnel_cmd": None},
+                        }
                         log.info("pilot session login-stop ok bookmaker=%s", bookmaker)
                         return _json_reply(
                             200,
@@ -3223,8 +3241,8 @@ def register_pilot_routes(
                                 "action": "login-stop",
                                 "check_completed": True,
                                 "stopped": True,
-                                "session": fresh["sessions"][bookmaker],
-                                "status": fresh,
+                                "session": verdict,
+                                "status": {"vnc_active_bookmaker": None, "dry_run": store.get_config().dry_run},
                             },
                         )
 

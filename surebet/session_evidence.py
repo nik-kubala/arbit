@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 import re
+from typing import TypeGuard
 from urllib.parse import unquote, urljoin, urlsplit
 
 from .bookmaker_registry import PROBE_URLS, TOP_ORIGIN_HOSTS
@@ -17,10 +18,31 @@ def marker_problem(authenticated: bool, guest: bool) -> str | None:
     return None
 
 
+def valid_http_status(status: object) -> TypeGuard[int]:
+    return type(status) is int and 100 <= status <= 599
+
+
 def http_problem(status: object) -> str | None:
-    if type(status) is not int or not 100 <= status <= 599:
+    if not valid_http_status(status):
         return "invalid_http_status"
     return None if 200 <= status < 300 else f"http_{status}"
+
+
+# Values emitted by read-only access gates and the session probe. A syntactically
+# plausible identifier alone is not safe to copy out of an imported report.
+_SESSION_GATES = frozenset({
+    "cloudflare_waf", "captcha", "login_required", "maintenance", "geo_block",
+    "http_redirect_302", "http_403_forbidden", "http_401_unauthorized", "http_407_proxy_auth",
+    "http_429_rate_limit", "frame_ambiguous", "frame_missing", "unexpected_html",
+    "logout_rg", "challenge_2fa", "unexpected_origin", "invalid_redirect", "session_page_changed",
+    "http_5xx", "invalid_http_status", "invalid_probe_evidence", "main_document_load_failed", "site_error_page",
+})
+
+
+def is_session_gate_code(value: object) -> bool:
+    return type(value) is str and (
+        value in _SESSION_GATES or re.fullmatch(r"http_[1-5][0-9]{2}", value) is not None
+    )
 
 
 _LOGIN = re.compile(r"/(?:login|prihlasenie|signin|sign-in)(?:/|$)", re.I)

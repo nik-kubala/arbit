@@ -1392,6 +1392,71 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     assert.equal(attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK"), null);
   }));
 
+  it("uses a minimal VNC stop receipt without a second check or stale verdict", withDomAndBlobMocks(async () => {
+    const posts = [];
+    const pilot = pilotFor(async (url, init) => {
+      if (init.method === "GET") return jsonResponse(200, posts.length ? ready() : makeStatusPayload({
+        vnc_active_bookmaker: "NikeSK", nike: {status: "login_in_progress", login_active: true},
+      }));
+      posts.push(url);
+      return jsonResponse(200, {
+        ok: true, stopped: true, check_completed: true, status: {vnc_active_bookmaker: null, dry_run: true},
+        session: {bookmaker: "NikeSK", logged_in: true, status: "logged_in"},
+      });
+    });
+    await pilot.refreshStatus();
+    const vnc = attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK");
+    vnc.findAll(e => e.tagName === "BUTTON").find(b => b.textContent.includes("Hotovo")).dispatch("click");
+    await tick();
+    assert.deepEqual(posts, ["/api/pilot/session/NikeSK/login-stop"]);
+    assert.equal(attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK"), null);
+    assert.match(pilot.renderSection().textContent, /VNC zastavené/);
+  }));
+
+  it("keeps a stale or denied session unverified after the stop receipt and refresh disagree", withDomAndBlobMocks(async () => {
+    for (const confirmed of [true, false]) {
+      let stopped = false;
+      const pilot = pilotFor(async (url, init) => {
+        if (init.method === "GET") return jsonResponse(200, stopped ? makeStatusPayload({
+          nike: {status: "logged_in", logged_in: true, session_stale: confirmed},
+        }) : makeStatusPayload({
+          vnc_active_bookmaker: "NikeSK", nike: {status: "login_in_progress", login_active: true},
+        }));
+        stopped = true;
+        return jsonResponse(200, {
+          ok: true, stopped: true, check_completed: true,
+          session: {bookmaker: "NikeSK", logged_in: confirmed, status: confirmed ? "logged_in" : "needs_attention"},
+        });
+      });
+      await pilot.refreshStatus();
+      const vnc = attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK");
+      vnc.findAll(e => e.tagName === "BUTTON").find(b => b.textContent.includes("Hotovo")).dispatch("click");
+      await tick();
+      const card = attr(pilot.renderSection(), "data-pilot-session", "NikeSK");
+      assert.equal(card.attrs["data-session-status"], confirmed ? "inconclusive" : "needs_attention");
+      assert.equal(card.attrs["data-session-stale"], String(confirmed));
+      assert.doesNotMatch(pilot.renderSection().textContent, /VNC zastavené · NikeSK: Prihlásený/);
+    }
+  }));
+
+  it("refreshes the authorized status after a minimal recovery receipt", withDomAndBlobMocks(async (dom) => {
+    let recovered = false;
+    const pilot = pilotFor(async (url, init) => {
+      if (init.method === "GET") return jsonResponse(200, {
+        ...ready(), session_action_active: !recovered, session_action_started_at: recovered ? null : 42,
+      });
+      recovered = true;
+      return jsonResponse(200, {ok: true});
+    });
+    await pilot.refreshStatus();
+    attr(pilot.renderSection(), "data-recover-session", "true").dispatch("click");
+    const modal = attr(dom.body, "data-pilot-modal", "recover-session");
+    modal.findAll(e => e.tagName === "BUTTON").find(b => b.textContent.includes("Uvoľniť")).dispatch("click");
+    await tick();
+    assert.equal(attr(pilot.renderSection(), "data-recover-session", "true"), null);
+    assert.match(pilot.renderSection().textContent, /Akcia je uvoľnená/);
+  }));
+
   it("requires explicit confirmation to recover exactly the displayed abandoned action", withDomAndBlobMocks(async (dom) => {
     const posts = [];
     const pilot = pilotFor(async (url, init) => {
