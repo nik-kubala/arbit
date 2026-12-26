@@ -392,7 +392,7 @@ class RemoteAdapter(Adapter):
         self.info, self.url, self._clock, self._http, self._timeout = info, "|".join(self.urls), clock, http, timeout
         self._headers = {TOKEN_HEADER: token} if token else {}
         self._cursor: dict[str, tuple[str, int] | None] = {}
-        self._vectors = {}
+        self._vectors = {}                            # základ vektorov patrí kurzoru – mažé sa spolu s ním
         self._known: dict[str, list[str]] = {}      # posledná úspešná ponuka /sources na endpoint
         self._owners: dict[str, tuple[str, ...]] = {}
         self._error: str | None = None
@@ -521,8 +521,10 @@ class RemoteAdapter(Adapter):
             errors.append(f"{base}: {type(e).__name__}: {e}")
             if isinstance(e, ContractError):
                 self._cursor[name] = None
+                self._vectors.pop((self.info.bookmaker, name), None)
             if dup:     # duplicita z /sources platí hneď, aj keď /changes neodpovedá: zdroj sa vyprázdni
                 self._cursor[name] = None
+                self._vectors.pop((self.info.bookmaker, name), None)
                 return Batch(self.info.bookmaker, name, "duplicate_producer", 0, SNAPSHOT, self._clock(),
                              Health(False, "duplicate_producer", dup + (f"changes: {type(e).__name__}",)))
             return None
@@ -530,6 +532,7 @@ class RemoteAdapter(Adapter):
             why = f"{base}: export pre {self.info.bookmaker}/{name} vrátil {b.bookmaker}/{b.source}"
             errors.append(why)
             self._cursor[name] = None
+            self._vectors.pop((self.info.bookmaker, name), None)
             state = "duplicate_producer" if dup else "source_mismatch"
             return Batch(self.info.bookmaker, name, state, 0, SNAPSHOT, self._clock(),
                          Health(False, state, (*dup, why)))
@@ -543,6 +546,7 @@ class RemoteAdapter(Adapter):
 
     def resync(self, source: str) -> None:
         self._cursor[source] = None
+        self._vectors.pop((self.info.bookmaker, source), None)   # základ vektorov patrí kurzoru
 
     def boost(self, fixture_ids) -> None:
         """Spätná väzba producentom (best-effort, na pozadí – sken na doručenie nečaká): chyba, visiaci producent
