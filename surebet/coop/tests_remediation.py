@@ -121,6 +121,83 @@ class ClockBoundary(Harness):
 
 
 class Standby(Harness):
+    def native(self):
+        from ..bookmakers.fortuna.adapter import _PriorityFortunaHTTP
+        from ..fortuna.prematch import PrematchConfig, PrematchEngine
+        env = {"SUREBET_COOP_SOCKET": str(self.root / "perm"),
+               "SUREBET_NATIVE_STOP_FILE": str(self.root / "native-stop")}
+        with patch.dict(os.environ, env, clear=True):
+            http = _PriorityFortunaHTTP(base="", clock=lambda: self.t, min_interval=0.,
+                                        rate_wait=lambda *a: None)
+        self.addCleanup(http.session.close)
+        engine = PrematchEngine(http, PrematchConfig(workers=1), clock=lambda: self.t)
+        self.addCleanup(engine.close)
+        return engine
+
+    def test_native_standby_does_not_spoil_discovery_or_pay(self):
+        from ..ingestion.transport.http import Result
+        engine = self.native()
+        http = engine.http
+
+        def refuse(*args, **kwargs):
+            self.t += .25  # a pre-fix retry must reach the bounded test deadline
+            return False
+
+        with patch("surebet.coop.protocol.local_permit", side_effect=refuse) as permit, \
+                patch.object(http, "_send") as send:
+            report = engine.run_cycle(self.t + .5, until_idle=False)
+            send.assert_not_called()
+            self.assertEqual(report["stopped"], "standby")
+            self.assertFalse(report["paused"])
+            self.assertEqual(permit.call_count, 1)
+            self.assertEqual(http.total, 0)
+            self.assertFalse(http.paused())
+            self.assertIsNone(engine._sports_attempt_at)
+            self.assertEqual(report["structure"]["failures"], 0)
+            self.assertFalse(engine._inflight_structure)
+            self.assertEqual(http._active, 0)
+        # Discovery is still due on the very next turn.
+        with patch("surebet.coop.protocol.local_permit", side_effect=["a"*32, True]) as permit, \
+                patch.object(http, "_send", return_value=Result(True, 200, [], started_at=self.t,
+                                                                 finished_at=self.t)) as send:
+            engine.run_cycle(self.t + 1)
+            send.assert_called_once()
+            self.assertEqual([call.kwargs["op"] for call in permit.call_args_list], ["begin", "valid"])
+
+    def test_native_market_standby_and_late_handoff(self):
+        from ..fortuna.prematch import _Task
+        from ..ingestion.transport.http import Result
+        engine = self.native()
+        for kind in ("detail", "overview"):
+            task = _Task(kind, fixtures=("1",))
+            with patch.object(engine, "_take_tasks", side_effect=[[task], []]), \
+                    patch.object(engine.http, "_send") as send:
+                report = engine.run_cycle(self.t + 1)
+                send.assert_not_called()
+                self.assertEqual(report["stopped"], "standby")
+                self.assertEqual(report["markets"]["failed"], 0)
+                self.assertFalse(engine._inflight_fx)
+        with patch("surebet.coop.protocol.local_permit", side_effect=["b"*32, False]), \
+                patch.object(engine.http, "_send", return_value=Result(True, 200, [])):
+            report = engine.run_cycle(self.t + 1)
+            self.assertEqual(report["stopped"], "standby")
+            self.assertIsNone(engine._sports_attempt_at)
+            self.assertEqual(engine.http.total, 1)
+
+    def test_native_wait_separates_standby_from_transport_pause(self):
+        from ..bookmakers.fortuna.adapter import FortunaAdapter, PAUSED_PAUSE_SEC
+        engine = self.native()
+        adapter = FortunaAdapter(engine, threads=False, clock=lambda: self.t)
+        for outcome, expected in (("standby", .5), ("paused", PAUSED_PAUSE_SEC)):
+            with patch.object(engine, "run_cycle", side_effect=[{"stopped": outcome}, {"stopped": "closed"}]), \
+                    patch.object(adapter._stop, "wait", return_value=True) as wait:
+                adapter._prematch_loop()
+                wait.assert_called_once_with(expected)
+        engine.http._pause(1800, "HTTP 503")
+        report = engine.run_cycle(self.t + .5)
+        self.assertEqual(report["stopped"], "paused")
+        self.assertGreaterEqual(engine.http.paused_until, self.t + 1800)
+
     def test_unix_preflight_is_never_permission_to_send(self):
         from .protocol import local_permit, server
         from .worker import admit

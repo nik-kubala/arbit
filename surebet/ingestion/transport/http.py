@@ -96,6 +96,7 @@ class Result:
     bytes_wire: int = 0             # prenesené bajty (po kompresii), 0 = neznáme
     bytes_body: int = 0             # dekódované telo
     challenge: bool = False         # explicitná HTTP výzva (bez tela/hlavičiek v diagnostike)
+    coop_refused: bool = False      # miestna strata prenájmu; žiadny signál o zdraví poskytovateľa
 
     @property
     def not_found(self) -> bool:
@@ -476,8 +477,10 @@ class PoliteHTTP:
             self._rate_wait(f"{self.name}-{self.lane}", self.interval)
             if self._coop is not None:
                 from ...coop.protocol import local_permit
-                if self._stop_file is None or not (fence := local_permit(self._coop, self.name, op="begin")):
+                if self._stop_file is None:
                     return self._paused(endpoint, self.clock())
+                if not (fence := local_permit(self._coop, self.name, op="begin")):
+                    return self._standby(endpoint)
             started = self.clock()
             if self._access_stopped():
                 return Result(False, error="blocked", started_at=started, finished_at=started)
@@ -492,11 +495,19 @@ class PoliteHTTP:
                 # create or retire a fixture after another collector took ownership.
                 if self._coop is not None and (result.ok or result.not_found) and (
                         self._access_stopped() or not local_permit(self._coop, self.name, op="valid", fence=fence)):
-                    return self._paused(endpoint, self.clock())
+                    return self._standby(endpoint)
                 return result
             finally:
                 with self._lock:
                     self.in_flight -= 1
+
+    def _standby(self, endpoint: str) -> Result:
+        now = self.clock()
+        if self.paused():
+            return self._paused(endpoint, now)
+        with self._lock:
+            self.counts[(endpoint, "standby")] += 1
+        return Result(False, error="paused", started_at=now, finished_at=now, coop_refused=True)
 
     def _paused(self, endpoint: str, now: float) -> Result:
         with self._lock:
