@@ -43,7 +43,11 @@ Benchmark nikdy neoznačí nepodporovaný variant ako otestovaný:
 
 - **RSS working set**: aktuálna hodnota z `/proc/self/statm` (Linux) alebo
   `ps` (Darwin); `null` ak zdroj nie je dostupný (nikdy 0 alebo -1)
-- **RSS peak**: high-water mark z `rusage.ru_maxrss`; reportovaný separátne
+- **RSS peak**: `max(working, ru_maxrss)` – kernel counter `ru_maxrss` je
+  dávkovaný a môže zaostávať za aktuálnym working RSS, preto peak nikdy
+  neklesne pod working. `null` ak žiadny zdroj nie je dostupný.
+- **RSS after drop**: `rss_after_drop_mib` sampled po vyčistení inventára,
+  zdrojov a vector bases, ale pred repopuláciou (len pri expiry cykle)
 - **CPU**: `process_time()` per cyklus
 - **Wall čas**: p50 / p95 / p99 / mean (len merané cykly)
 - **Korektnosť**: streaming SHA-256 per fixture; zahŕňa simulované
@@ -59,8 +63,11 @@ Deterministická syntetická inventúra so syntetickými ID bookmakerov
 - **Warmup**: initial SNAPSHOT
 - **Staggered refresh**: DELTA s mutáciou cien + heartbeat potvrdenia
 - **Churn** (každých 5 cyklov): drop old subset cez `Batch.removed` → mutácia
-  len preživších → pridanie nových s globálne unikátnymi ID → additions
-  sú v `Batch.fixtures`
+  len preživších (novo pridané ID sú vylúčené zo changed/confirmed loop
+  v danom cykle) → pridanie nových s deterministickými unikátnymi ID
+  (`churn:{book}:{cycle}:{index}`) → additions sú v `Batch.fixtures`
+- **Inventory assert**: porovnanie množín ID (nie len počtov) medzi store
+  a očakávaným stavom pri každom cykle
 - **Expiry** (`--expiry-cycle N`): sim clock skočí past `max_age` →
   `drop_source` → vyčistenie vector bases → fresh SNAPSHOT
 - **Parallel lanes** (`--parallel-lanes N`): nezávislé store lanes v

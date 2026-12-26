@@ -370,16 +370,21 @@ def _current_rss_mib() -> float | None:
     return None
 
 
-def _peak_rss_mib() -> float | None:
-    """Peak RSS high-water mark from rusage. None if unavailable."""
+def _peak_rss_mib(working_mib: float | None = None) -> float | None:
+    """Peak RSS high-water mark. Uses max(working, ru_maxrss) because kernel
+    counters are batched and ru_maxrss can lag behind current working RSS.
+    Returns None if no source is available."""
+    rusage_peak: float | None = None
     try:
         r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        if r <= 0:
-            return None
-        divisor = (1024 * 1024) if sys.platform == "darwin" else 1024
-        return round(r / divisor, 2)
+        if r > 0:
+            divisor = (1024 * 1024) if sys.platform == "darwin" else 1024
+            rusage_peak = round(r / divisor, 2)
     except Exception:
-        return None
+        pass
+    if working_mib is not None and rusage_peak is not None:
+        return max(working_mib, rusage_peak)
+    return working_mib if working_mib is not None else rusage_peak
 
 
 def _percentile(values: list[float], p: float) -> float:
@@ -446,6 +451,7 @@ def _process_book_cycle(
     else:
         removed_ids: list[str] = []
         added_fxs: list[Any] = []
+        added_ids: set[str] = set()
 
         # --- Churn: drop old subset FIRST (every 5th measured cycle) ---
         if cycle % 5 == 0 and not is_warmup and len(current_ids) > 10:
@@ -465,12 +471,16 @@ def _process_book_cycle(
                 fixture_by_id[fx.id] = fx
                 current_ids.append(fx.id)
                 added_fxs.append(fx)
+                added_ids.add(fx.id)
             stats["added"] = len(added_fxs)
 
-        # --- Staggered refresh: mutate ONLY survivors ---
+        # --- Staggered refresh: mutate ONLY pre-existing survivors ---
+        # Newly added IDs are EXCLUDED from changed/confirmed this cycle.
         changed_fxs: list[Any] = []
         confirmed: list[tuple[str, float]] = []
         for fid in current_ids:
+            if fid in added_ids:
+                continue  # Skip newly added – they go only into Batch.fixtures
             fx = fixture_by_id.get(fid)
             if fx is None:
                 continue
@@ -560,12 +570,16 @@ def _process_book_cycle(
         # Update reader cursor to the real position
         reader_cursor[book] = (changes_batch.epoch, changes_batch.seq)
 
-    # --- Assert actual store inventory matches expected ---
+    # --- Assert actual store inventory matches expected (ID sets, not just sizes) ---
     src = store._sources.get((book, "prematch"))
-    actual_count = len(src.entries) if src else 0
-    stats["store_count"] = actual_count
-    stats["expected_count"] = len(current_ids)
-    stats["inventory_match"] = actual_count == len(current_ids)
+    actual_ids = set(src.entries.keys()) if src else set()
+    expected_ids = set(current_ids)
+    stats["store_count"] = len(actual_ids)
+    stats["expected_count"] = len(expected_ids)
+    stats["inventory_match"] = actual_ids == expected_ids
+    if actual_ids != expected_ids:
+        stats["missing_in_store"] = sorted(expected_ids - actual_ids)[:10]
+        stats["extra_in_store"] = sorted(actual_ids - expected_ids)[:10]
 
     return stats
 
@@ -632,48 +646,63 @@ def run_worker(variant: str, n_per_book: int, cycles: int, warmup_cycles: int,
         total_cycles = warmup_cycles + cycles
         rss_working_series: list[float | None] = []
         rss_peak_series: list[float | None] = []
+        rss_after_drop: float | None = None
 
-        for c in range(total_cycles):
-            is_warmup = c < warmup_cycles
-            if c > 0:
-                clock_t += CYCLE_STEP_SEC
+        # Reuse one ThreadPoolExecutor for the whole run (no per-cycle startup)
+        pool: ThreadPoolExecutor | None = None
+        if parallel_lanes > 1:
+            pool = ThreadPoolExecutor(max_workers=parallel_lanes)
 
-            # --- Real expiry: advance sim clock past max_age, drop source ---
-            if c == expiry_cycle and c > 0:
-                clock_t += FIXTURE_MAX_AGE_SEC + 10.0  # push past expiry
-                for book in BOOKMAKERS:
-                    stores[book].drop_source(book, "prematch")
-                    # Clear all vector bases – old epoch is gone
+        try:
+            for c in range(total_cycles):
+                is_warmup = c < warmup_cycles
+                if c > 0:
+                    clock_t += CYCLE_STEP_SEC
+
+                # --- Real expiry: advance sim clock past max_age, drop source ---
+                if c == expiry_cycle and c > 0:
+                    clock_t += FIXTURE_MAX_AGE_SEC + 10.0  # push past expiry
+
+                    # Clear ALL references before sampling RSS after drop
+                    for book in BOOKMAKERS:
+                        stores[book].drop_source(book, "prematch")
+                    stores.clear()
                     for key in list(vector_basises.keys()):
-                        if key[0] == book:
-                            vector_basises.pop(key, None)
-                    reader_cursor.pop(book, None)
-                # Re-create stores with fresh state
-                stores = {b: OddsStore(clock=clock) for b in BOOKMAKERS}
-                # Re-generate inventory at new time
-                for book in BOOKMAKERS:
-                    rng = random.Random(f"{seed}:book:{book}:exp")
-                    ids = []
-                    fbd: dict[str, Any] = {}
-                    for i in range(n_per_book):
-                        fx = _gen_fixture(rng, book, f"exp:{i:06d}", clock_t)
-                        ids.append(fx.id)
-                        fbd[fx.id] = fx
-                    current_ids[book] = ids
-                    fixture_by_id[book] = fbd
-                # Force snapshot on next cycle
-                for book in BOOKMAKERS:
-                    reader_cursor[book] = (stores[book].id, None)
+                        vector_basises.pop(key, None)
+                    reader_cursor.clear()
+                    # Explicitly release fixture references
+                    for book in BOOKMAKERS:
+                        fixture_by_id[book].clear()
+                        current_ids[book].clear()
 
-            cycle_w0 = time.perf_counter()
-            cycle_c0 = time.process_time()
+                    # Sample RSS after drop, BEFORE repopulation
+                    rss_after_drop = _current_rss_mib()
 
-            cycle_stats: list[dict[str, Any]] = []
+                    # Re-create stores with fresh state
+                    stores = {b: OddsStore(clock=clock) for b in BOOKMAKERS}
+                    # Re-generate inventory at new time
+                    for book in BOOKMAKERS:
+                        rng = random.Random(f"{seed}:book:{book}:exp")
+                        ids = []
+                        fbd: dict[str, Any] = {}
+                        for i in range(n_per_book):
+                            fx = _gen_fixture(rng, book, f"exp:{i:06d}", clock_t)
+                            ids.append(fx.id)
+                            fbd[fx.id] = fx
+                        current_ids[book] = ids
+                        fixture_by_id[book] = fbd
+                    # Force snapshot on next cycle
+                    for book in BOOKMAKERS:
+                        reader_cursor[book] = (stores[book].id, None)
 
-            if parallel_lanes > 1:
-                # Independent lanes in threads – each store has its own lock.
-                # Results collected in deterministic BOOKMAKERS order.
-                with ThreadPoolExecutor(max_workers=parallel_lanes) as pool:
+                cycle_w0 = time.perf_counter()
+                cycle_c0 = time.process_time()
+
+                cycle_stats: list[dict[str, Any]] = []
+
+                if pool is not None:
+                    # Independent lanes in threads – each store has its own lock.
+                    # Results collected in deterministic BOOKMAKERS order.
                     futures = []
                     for book in BOOKMAKERS:
                         futures.append(pool.submit(
@@ -685,51 +714,53 @@ def run_worker(variant: str, n_per_book: int, cycles: int, warmup_cycles: int,
                         ))
                     for f in futures:
                         cycle_stats.append(f.result())
-            else:
-                for book in BOOKMAKERS:
-                    cycle_stats.append(_process_book_cycle(
-                        book, stores[book], current_ids[book],
-                        fixture_by_id[book], mut_rngs[book], clock_t,
-                        c, is_warmup, mutation_rate, seed,
-                        vector_basises, reader_cursor,
-                    ))
+                else:
+                    for book in BOOKMAKERS:
+                        cycle_stats.append(_process_book_cycle(
+                            book, stores[book], current_ids[book],
+                            fixture_by_id[book], mut_rngs[book], clock_t,
+                            c, is_warmup, mutation_rate, seed,
+                            vector_basises, reader_cursor,
+                        ))
 
-            # Update current_ids from processing results
-            # (additions/removals were applied inside _process_book_cycle
-            #  via fixture_by_id and current_ids mutation)
+                cycle_wall_ms = (time.perf_counter() - cycle_w0) * 1000.0
+                cycle_cpu_ms = (time.process_time() - cycle_c0) * 1000.0
 
-            cycle_wall_ms = (time.perf_counter() - cycle_w0) * 1000.0
-            cycle_cpu_ms = (time.process_time() - cycle_c0) * 1000.0
+                rss_working = _current_rss_mib()
+                rss_peak = _peak_rss_mib(rss_working)
+                rss_working_series.append(rss_working)
+                rss_peak_series.append(rss_peak)
 
-            rss_working = _current_rss_mib()
-            rss_peak = _peak_rss_mib()
-            rss_working_series.append(rss_working)
-            rss_peak_series.append(rss_peak)
+                # Per-cycle checksum across all stores
+                cycle_checksums = {
+                    b: store_checksum(stores[b], b, "prematch") for b in BOOKMAKERS
+                }
+                h = hashlib.sha256()
+                for b in sorted(cycle_checksums.keys()):
+                    h.update(b.encode())
+                    h.update(cycle_checksums[b].encode())
+                combined = h.hexdigest()
 
-            # Per-cycle checksum across all stores
-            cycle_checksums = {
-                b: store_checksum(stores[b], b, "prematch") for b in BOOKMAKERS
-            }
-            h = hashlib.sha256()
-            for b in sorted(cycle_checksums.keys()):
-                h.update(b.encode())
-                h.update(cycle_checksums[b].encode())
-            combined = h.hexdigest()
+                all_match = all(s.get("inventory_match", False) for s in cycle_stats)
 
-            all_match = all(s.get("inventory_match", False) for s in cycle_stats)
-
-            result["cycles_data"].append({
-                "cycle": c,
-                "kind": "warmup" if is_warmup else "measured",
-                "wall_ms": round(cycle_wall_ms, 3),
-                "cpu_ms": round(cycle_cpu_ms, 3),
-                "rss_working_mib": rss_working,
-                "rss_peak_mib": rss_peak,
-                "checksum": combined,
-                "inventory_match": all_match,
-                "store_counts": {s["book"]: s.get("store_count", -1)
-                                 for s in cycle_stats},
-            })
+                entry: dict[str, Any] = {
+                    "cycle": c,
+                    "kind": "warmup" if is_warmup else "measured",
+                    "wall_ms": round(cycle_wall_ms, 3),
+                    "cpu_ms": round(cycle_cpu_ms, 3),
+                    "rss_working_mib": rss_working,
+                    "rss_peak_mib": rss_peak,
+                    "checksum": combined,
+                    "inventory_match": all_match,
+                    "store_counts": {s["book"]: s.get("store_count", -1)
+                                     for s in cycle_stats},
+                }
+                if c == expiry_cycle and rss_after_drop is not None:
+                    entry["rss_after_drop_mib"] = rss_after_drop
+                result["cycles_data"].append(entry)
+        finally:
+            if pool is not None:
+                pool.shutdown(wait=True)
 
         # Final checksums
         result["checksums"]["final_stores"] = {
@@ -769,6 +800,8 @@ def run_worker(variant: str, n_per_book: int, cycles: int, warmup_cycles: int,
             }
         result["rss_working_series"] = rss_working_series
         result["rss_peak_series"] = rss_peak_series
+        if rss_after_drop is not None:
+            result["rss_after_drop_mib"] = rss_after_drop
 
     except Exception as e:
         result["error"] = f"{type(e).__name__}: {e}"
@@ -780,8 +813,13 @@ def run_worker(variant: str, n_per_book: int, cycles: int, warmup_cycles: int,
 # Orchestrator
 # ---------------------------------------------------------------------------
 
-def _validate_worker_result(r: dict[str, Any], expected_cycles: int) -> str | None:
-    """Return error description or None if valid."""
+def _validate_worker_result(r: dict[str, Any], expected_cycles: int,
+                            expected_total_cycles: int | None = None) -> str | None:
+    """Return error description or None if valid.
+
+    expected_cycles: number of measured (non-warmup) cycles expected.
+    expected_total_cycles: total cycles (warmup + measured) if known.
+    """
     if r.get("error"):
         return f"worker error: {r['error']}"
     if "checksums" not in r or "final_combined" not in r.get("checksums", {}):
@@ -793,6 +831,13 @@ def _validate_worker_result(r: dict[str, Any], expected_cycles: int) -> str | No
     measured = [d for d in r["cycles_data"] if d.get("kind") == "measured"]
     if len(measured) == 0:
         return "zero measured cycles"
+    if len(measured) != expected_cycles:
+        return (f"measured cycle count mismatch: expected {expected_cycles}, "
+                f"got {len(measured)}")
+    if expected_total_cycles is not None:
+        if len(r["cycles_data"]) != expected_total_cycles:
+            return (f"total cycle count mismatch: expected {expected_total_cycles}, "
+                    f"got {len(r['cycles_data'])}")
     if "aggregate" not in r:
         return "missing aggregate"
     # Check inventory match at every cycle
@@ -867,7 +912,10 @@ def run_orchestrator(n_per_book: int, cycles: int, warmup_cycles: int,
                         "error": "no JSON output",
                     })
                     continue
-                err = _validate_worker_result(worker_json, cycles)
+                err = _validate_worker_result(
+                    worker_json, cycles,
+                    expected_total_cycles=warmup_cycles + cycles,
+                )
                 if err:
                     worker_json["error"] = err
                     print(f"  INVALID: {err}", file=sys.stderr)
@@ -891,13 +939,16 @@ def run_orchestrator(n_per_book: int, cycles: int, warmup_cycles: int,
         if r.get("error"):
             gate_errors.append(f"{r['variant']} run {r.get('run')}: {r['error']}")
 
-    # 2. Zero successful runs per applicable variant
+    # 2. Missing runs: each applicable variant must have exactly `runs` successes
     for probe in runnable:
         v = probe["variant"]
         ok_runs = [r for r in all_results
                    if r.get("variant") == v and not r.get("error")]
         if not ok_runs:
             gate_errors.append(f"{v}: zero successful runs")
+        elif len(ok_runs) < runs:
+            gate_errors.append(
+                f"{v}: missing runs – expected {runs}, got {len(ok_runs)}")
 
     # 3. Parity at EVERY cycle across all successful runs
     # Collect per-cycle checksums from all successful results

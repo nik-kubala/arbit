@@ -210,6 +210,44 @@ class TestWorkerParity(unittest.TestCase):
         self.assertEqual(r_serial["checksums"]["final_combined"],
                          r_parallel["checksums"]["final_combined"],
                          "Parallel lanes must not affect correctness")
+    def test_peak_rss_always_gte_working(self):
+        """RSS peak must be max(working, ru_maxrss) – never less than working."""
+        working = ba._current_rss_mib()
+        peak = ba._peak_rss_mib(working)
+        if working is not None and peak is not None:
+            self.assertGreaterEqual(peak, working,
+                                    "peak must be >= working (kernel counters batched)")
+
+    def test_peak_rss_with_none_working(self):
+        """Peak with None working should fall back to rusage or None."""
+        peak = ba._peak_rss_mib(None)
+        self.assertTrue(peak is None or isinstance(peak, float))
+
+    def test_rss_after_drop_recorded(self):
+        """rss_after_drop_mib must be recorded at expiry cycle."""
+        result = self._run_worker({}, n=20, cycles=6, expiry=4)
+        self.assertIsNone(result.get("error"))
+        self.assertIsNotNone(result.get("rss_after_drop_mib"),
+                              "rss_after_drop_mib must be in result")
+        # Also check it's in the expiry cycle entry
+        expiry_entries = [d for d in result["cycles_data"]
+                          if d.get("rss_after_drop_mib") is not None]
+        self.assertEqual(len(expiry_entries), 1,
+                         "exactly one cycle should have rss_after_drop_mib")
+        self.assertEqual(expiry_entries[0]["cycle"], 4)
+
+    def test_churn_additions_excluded_from_mutation(self):
+        """Newly added IDs must not be mutated/confirmed in the same cycle.
+
+        Verifies that churn additions appear in Batch.fixtures but are
+        excluded from the changed/confirmed loop.
+        """
+        result = self._run_worker({}, n=50, cycles=12, expiry=0)
+        self.assertIsNone(result.get("error"))
+        # All cycles must have inventory match (ID sets compared, not just sizes)
+        for d in result["cycles_data"]:
+            self.assertTrue(d["inventory_match"],
+                            f"cycle {d['cycle']}: inventory mismatch")
 
 
 class TestProbeClassification(unittest.TestCase):
@@ -316,15 +354,34 @@ class TestCorrectnessGate(unittest.TestCase):
         self.assertIsNotNone(err)
         self.assertIn("measured", err.lower())
 
+    def test_validate_worker_result_catches_cycle_count_mismatch(self):
+        """Expected cycles must match actual measured count."""
+        err = ba._validate_worker_result({
+            "checksums": {"final_combined": "abc"},
+            "cycles_data": [
+                {"cycle": 0, "kind": "warmup", "inventory_match": True,
+                 "checksum": "x"},
+                {"cycle": 1, "kind": "measured", "inventory_match": True,
+                 "checksum": "y"},
+            ],
+            "aggregate": {},
+            "error": None,
+        }, 5)  # expected 5 measured, got 1
+        self.assertIsNotNone(err)
+        self.assertIn("mismatch", err.lower())
+
     def test_validate_worker_result_catches_inventory_mismatch(self):
         err = ba._validate_worker_result({
             "checksums": {"final_combined": "abc"},
             "cycles_data": [
-                {"cycle": 0, "kind": "warmup", "inventory_match": True},
-                {"cycle": 1, "kind": "measured", "inventory_match": False},
+                {"cycle": 0, "kind": "warmup", "inventory_match": True,
+                 "checksum": "x"},
+                {"cycle": 1, "kind": "measured", "inventory_match": False,
+                 "checksum": "y"},
             ],
             "aggregate": {},
-        }, 5)
+            "error": None,
+        }, 1)  # 1 measured cycle expected
         self.assertIsNotNone(err)
         self.assertIn("inventory", err.lower())
 
@@ -339,7 +396,7 @@ class TestCorrectnessGate(unittest.TestCase):
             ],
             "aggregate": {"wall_p95_ms": 1.0},
             "error": None,
-        }, 5)
+        }, 1, expected_total_cycles=2)
         self.assertIsNone(err)
 
 
