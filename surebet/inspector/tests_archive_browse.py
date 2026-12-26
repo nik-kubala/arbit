@@ -1,5 +1,6 @@
 """Filtrovanie uložených skupín ešte pred prvou stranou a stabilita pri súbežnom zápise."""
 import tempfile
+from contextlib import closing
 
 from .tests_arb_history import ArbHistory, META, _Clock, _db, _rec
 
@@ -61,6 +62,60 @@ def run():
     test_unknown_numbers_and_missing_archive()
     test_search_across_episodes_before_pagination()
     test_phase_end_kind_and_bookmaker()
+    test_active_groups_keep_history_and_skip_closed_groups()
+
+
+def test_active_groups_keep_history_and_skip_closed_groups():
+    from .archive_browse import ArchiveBrowse
+    with closing(ArbHistory(':memory:')) as db:
+        rows = [
+            _rec(key='old', market='A', state='invalid', since=10, last=12, profit=50),
+            _rec(key='other', market='B', profit=3),
+            _rec(key='tie', market='A', last=110, profit=7),
+            _rec(key='current', market='A', last=110, profit=3),
+            _rec(key='later', market='A', state='invalid', since=120, last=130, profit=80),
+        ]
+        rows[0]['event']['league'] = 'Zimný pohár'
+        rows[1]['event']['sport'] = 'tennis'
+        rows.extend(_rec(key=f'old{i}', market=f'm{i}', state='invalid') for i in range(128))
+        assert db.write([('A', 'r', r, META) for r in rows])
+        browse = ArchiveBrowse(clock=lambda: 200)
+
+        # Relatívna práca SQLite na rovnakom archíve, bez závislosti od rýchlosti stroja.
+        def measured(q):
+            ticks = 0
+
+            def progress():
+                nonlocal ticks
+                ticks += 1
+                return 0
+
+            db._con.set_progress_handler(progress, 100)
+            try:
+                return browse.page(db, q), ticks
+            finally:
+                db._con.set_progress_handler(None, 0)
+
+        all_groups, all_steps = measured({'limit': '1'})
+        assert all_groups['total'] == 130
+        q = {'state': 'active', 'limit': '1'}
+        page, active_steps = measured(q)
+        assert page['total'] == 2 and page['sports'] == {'soccer': 1, 'tennis': 1}
+        card, = page['rows']
+        assert (card['key'], card['profit'], card['episodes_total']) == ('current', 3, 4)
+        assert (card['since'], card['first_profit'], card['best_profit']) == (10, 50, 80)
+        second = browse.page(db, {**q, 'cursor': page['next_cursor']})
+        assert [r['key'] for r in second['rows']] == ['other'] and second['next_cursor'] is None
+        assert browse.page(db, {**q, 'q': 'zimný'})['rows'] == [card]
+        assert browse.page(db, {**q, 'min_profit': '5'})['total'] == 0
+        assert browse.page(db, {**q, 'end_kind': 'interrupted'})['total'] == 0
+        tennis = browse.page(db, {**q, 'sports': 'tennis'})
+        assert tennis['rows'] == second['rows'] and tennis['sports'] == page['sports']
+        # Rovnaké karty aj poradie športov ako pri filtrovaní až po výbere reprezentanta.
+        reference = browse.page(db, {'end_kind': 'active'})
+        assert reference['rows'] == [card, *second['rows']]
+        assert list(reference['sports'].items()) == list(page['sports'].items())
+        assert 0 < active_steps * 3 < all_steps, (active_steps, all_steps)
 
 
 def test_search_across_episodes_before_pagination():
