@@ -68,7 +68,7 @@ def conflicts(local, row):
 
 
 def project(fx: Fixture, m: Market) -> dict:
-    require(not fx.live and not fx.identity_conflict and not is_srl_fixture(fx) and number(fx.start))
+    require(fx.live is False and not fx.identity_conflict and not is_srl_fixture(fx) and number(fx.start))
     require(not fx.extra.get("reschedule_pending"))
     at, provenance = market_confirmed_at(fx, m, strict=True)
     require(number(at) and at > 0)
@@ -78,8 +78,12 @@ def project(fx: Fixture, m: Market) -> dict:
     if provenance != "market":
         # A complete Tipos pass can omit the market clock. A header or
         # individually retained sibling price is never a full new round.
-        require(fx.complete and m.observed_at == fx.observed_at > 0
+        require(fx.complete is True and number(m.observed_at) and number(fx.observed_at)
+                and m.observed_at == fx.observed_at > 0
                 and cells and all(c["at"] == at for c in cells))
+        if fx.declared_markets is not None:
+            require(type(fx.declared_markets) is int
+                    and fx.declared_markets == len(fx.markets) == len({x.id for x in fx.markets}))
     row = {"fixture": fixture_key(fx), "market": market_key(m), "start": fx.start,
            "at": at, "ttl": min(300., fx.max_age, m.max_age or fx.max_age),
            "open": opened, "cells": cells}
@@ -98,7 +102,7 @@ class Catalogue:
         prior = self._native.get(fx.id)
         old = self._by_key[prior][1] if prior else {}
         self.remove(fx.id)
-        if (fx.live or fx.status != OPEN or fx.identity_conflict or is_srl_fixture(fx)
+        if (fx.live is not False or fx.status != OPEN or fx.identity_conflict or is_srl_fixture(fx)
                 or fx.extra.get("reschedule_pending") or not fx.start
                 or fixture_problems(fx) or bad_markets(fx)):
             return {prior} if prior else retired

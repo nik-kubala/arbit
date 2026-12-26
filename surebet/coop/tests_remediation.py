@@ -473,7 +473,8 @@ class NativeEvidence(Loopback):
         cap = {"tipos": 5.}.get
         auth = Authority(self.root, cap, clock=clock, monotonic=clock)
         clock.t += 22
-        adapter = adapter_for(FakeClient(("31",), clock, live=None), clock, live_sec=0)
+        client = FakeClient(("31",), clock, live=None)
+        adapter = adapter_for(client, clock, live_sec=0)
         self.addCleanup(adapter.stop)
         upstream = OddsStore(clock=clock)
         runner = Runner(adapter, upstream)
@@ -522,11 +523,42 @@ class NativeEvidence(Loopback):
         self.assertTrue(out[0].ok, out[0].status)
         self.assertEqual(out[0].markets[m.id]["selection_confirmed_at"], {sid: clock()})
         self.assertEqual(out[0].markets[m.id]["prices"], {sid: m.selections[0].price})
+        # A targeted response can still claim completeness after omitting
+        # the requested market. Nothing else in this detail can fulfil C4.
+        partial, _ = client.event(fx.id)
+        from ..bookmakers.tipos import api
+        (_, event), = api.walk(partial["Event"]["EventTree"])
+        removed = 0
+        for group in event["GameGroups"]:
+            for game in group["Games"]:
+                old = game["Details"]
+                game["Details"] = [d for d in old if str(d["ID"]) != m.id]
+                removed += len(old) - len(game["Details"])
+        self.assertGreater(removed, 0)
+        client.details[fx.id] = partial
+        clock.t += .25
+        out = []
+        job = threading.Thread(target=lambda: out.append(auth.refresh(replace(req, deadline_ms=400))))
+        job.start()
+        self.addCleanup(job.join, 1)
+        self.assertTrue(auth.pending.wait(.25))
+        worker.heartbeat()
+        worker.pump()
+        job.join(1)
+        self.assertFalse(out[0].ok)
+        self.assertNotIn(m.id, out[0].markets)
+        current = auth.store.find_fixture("Tipos", fx.id)
+        self.assertFalse(current and any(market.id == m.id for market in current.markets))
 
     def test_complete_market_needs_all_matching_native_cell_receipts(self):
         fx = replace(fixture(self.t), observed_at=self.t)
         m = replace(fx.markets[0], confirmed_at=None)
         self.assertEqual(project(fx, m)["at"], self.t)
+        for bad in (replace(fx, complete="false"), replace(fx, complete=1), replace(fx, live=0),
+                    replace(fx, live=None), replace(fx, declared_markets=2)):
+            with self.subTest(complete=bad.complete, live=bad.live, declared=bad.declared_markets):
+                with self.assertRaises(ValueError):
+                    project(bad, m)
         for bad in (replace(fx, complete=False), replace(fx, extra={"header_only_confirm": True}),
                     replace(fx, confirmed_at=self.t + 1), replace(fx, observed_at=self.t - 1)):
             with self.assertRaises(ValueError):
