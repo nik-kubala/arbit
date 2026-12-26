@@ -1229,19 +1229,37 @@ def market(raw: Mapping[str, Any], *, sport_name: str | None, transport: str, ob
                   confirmed_at=conf, max_age=max_age, extra=extra)
 
 
-def detail_side_conflict(row: Mapping[str, Any]) -> bool:
+def detail_side_conflict(meta: Mapping[str, Any], markets: Iterable[Mapping[str, Any]],
+                         match: Mapping[str, Any]) -> bool:
     """Len Tipsport PREMATCH: over kódy pôvodného detailu ešte pred zlúčením s pohľadmi."""
-    home, away = _teams(row.get("name"))
-    expected = {"1": home, "2": away, "0": "Remíza",
-                "10": f"Neprehra {home}", "02": f"Neprehra {away}", "12": "Nebude remíza"}
-    for market in row["markets"]:
+    home, away = _teams(meta.get("name"))
+
+    def names(field: str, side: str | None) -> set[str]:
+        if not side:
+            return set()
+        result = {side}
+        participants = _seq(match.get(field))
+        if len(participants) == 1 and isinstance(person := participants[0], Mapping):
+            name = person.get("name")
+            if isinstance(name, str) and name.strip() == side:
+                # Len výslovný alias jediného účastníka na preukázanej strane.
+                for key in ("abbreviation", "nameAbbr"):
+                    alias = person.get(key)
+                    if isinstance(alias, str) and alias.strip():
+                        result.add(alias.strip())
+        return result
+
+    hosts, guests = names("homeParticipants", home), names("visitingParticipants", away)
+    expected = {"1": hosts, "2": guests, "0": {"Remíza"}, "12": {"Nebude remíza"},
+                "10": {f"Neprehra {name}" for name in hosts}, "02": {f"Neprehra {name}" for name in guests}}
+    for market in markets:
         fam = family(market["event_group_id"])
         if fam not in ("WINNER_3W", "WINNER_2W") or (fam, market["name"]) not in RULES:
             continue
         for cell in market["selections"]:
             number = cell["opp_number"]
-            if number in expected and (not home or not away or home == away
-                                       or cell["name"].strip() != expected[number]):
+            if number in expected and (not hosts or not guests or not hosts.isdisjoint(guests)
+                                       or cell["name"].strip() not in expected[number]):
                 return True
     return False
 
@@ -1321,7 +1339,11 @@ def fixture(match: Mapping[str, Any], *, live: bool, confirmed_at: float, max_ag
             sname = sel.name.strip()
             if sel.role and sname:
                 known[sname] = sel.role if known.get(sname, sel.role) == sel.role else None
-    if known or (teams_pair is not None and home and away):
+    if verify_detail_sides and not live and any(
+            side in known and known[side] != role for side, role in ((home, "home"), (away, "away"))):
+        conflict, side_ids = True, None
+        markets = [mapped(dict(raw, identity_issue="rozpor roly s účastníkom zápasu")) for raw in raw_markets]
+    elif known or (teams_pair is not None and home and away):
         markets = [m if m.semantics is not None else mapped(raw, known, teams_pair)
                    for raw, m in zip(raw_markets, markets)]
     score = match.get("score")

@@ -102,6 +102,17 @@ def _detail(at: float, *, started: float | None = None, start: float | None = No
             "data": data, "captured_at": at, "via": None}
 
 
+def _detail_for_bulk(at, *, started, start):
+    """Časové testy používajú syntetický pohľad ASIAN_TOTAL_25; v archíve je prvá čiara 59.5."""
+    def align(data):
+        for table in data["match"]["eventTables"]:
+            for box in table["boxes"]:
+                for cell in box["cells"]:
+                    if cell["eventId"] == TOTAL_EVENT:
+                        cell["name"] = cell["name"].replace("59.5", "2.5")
+    return _detail(at, started=started, start=start, mutate=align)
+
+
 def _list(at: float, *, started: float | None = None, start: float | None = None, name="supersport_20.json") -> dict:
     data = _load("prematch", "offers", name)
     if start is not None:
@@ -124,10 +135,11 @@ def _bulk(at: float, *, started: float | None = None, view: str = "ASIAN_TOTAL_2
     from datetime import datetime, timedelta, timezone
     when = (datetime.fromtimestamp(start, tz=timezone(timedelta(hours=1))).strftime("%Y-%m-%dT%H:%M:%S.000+01:00")
             if start is not None else "2026-11-05T20:00:00.000+01:00")
-    cells = [{"id": opp_over, "eventId": event, "type": "o", "label": "Viac ako 59.5", "odd": odd_over,
+    line = "2.5" if event == TOTAL_EVENT else "59.5"
+    cells = [{"id": opp_over, "eventId": event, "type": "o", "label": f"Viac ako {line}", "odd": odd_over,
               "bettingEnabled": enabled_over, "dateClosed": when}]
     if include_under:
-        cells.append({"id": opp_under, "eventId": event, "type": "u", "label": "Menej ako 59.5",
+        cells.append({"id": opp_under, "eventId": event, "type": "u", "label": f"Menej ako {line}",
                       "odd": odd_under, "bettingEnabled": enabled_under, "dateClosed": when})
     data = {"offerSuperSports": [{"id": {"superSportId": 20}, "name": "Hádzaná", "tabs": [{
         "matchView": view, "offerCompetitionAnnuals": [{"name": "Liga", "oppHeaders": ["viac", "menej"],
@@ -182,7 +194,7 @@ def test_envelope_started_governs_race_against_capture_order():
     # Detail: pomalý request (started 100, captured 130). Bulk: rýchly (started 110, captured 112),
     # ale nahraný neskôr. Podľa capture poradia by bulk vyzeral novší; podľa started nie je jednoznačne
     # novší – pre bunku, ktorú obaja nesú, vyhráva dôkaz s neskorším started.
-    assert src.accept(_detail(130.0 + CAPTURE_AT - CAPTURE_AT, started=100.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(130.0, started=100.0, start=start)) is None
     detail_fx = _fx(src)
     total = _market(detail_fx, TOTAL_EVENT)
     assert total is not None, "detail musí dať trh totals"
@@ -224,7 +236,7 @@ def test_legacy_upload_has_weaker_authority_but_is_accepted():
     now = CAPTURE_AT + 4000.0
     src = CaptureSource(clock=_clock(now))
     start = now + 7200.0
-    assert src.accept(_detail(200.0, started=200.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(200.0, started=200.0, start=start)) is None
     assert src.accept(_bulk(210.0, started=210.0, odd_over=2.5, start=start)) is None
     fx = _fx(src)
     assert _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 2.5
@@ -270,7 +282,7 @@ def test_partial_row_never_confirms_missing_peer():
     now = CAPTURE_AT + 4000.0
     src = CaptureSource(clock=_clock(now))
     start = now + 7200.0
-    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(1000.0, started=1000.0, start=start)) is None
     # Čiastočný bulk (bez under) o 200 s neskôr.
     assert src.accept(_bulk(1200.0, started=1200.0, include_under=False, odd_over=2.9, start=start)) is None
     fx = _fx(src)
@@ -287,7 +299,7 @@ def test_full_row_refreshes_whole_market():
     now = CAPTURE_AT + 4000.0
     src = CaptureSource(clock=_clock(now))
     start = now + 7200.0
-    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(1000.0, started=1000.0, start=start)) is None
     assert src.accept(_bulk(1200.0, started=1200.0, odd_over=2.9, odd_under=2.1, start=start)) is None
     fx = _fx(src)
     at, _ = market_confirmed_at(fx, _market(fx, TOTAL_EVENT))
@@ -325,7 +337,7 @@ def test_newer_partial_reply_without_row_never_deletes_market():
     now = CAPTURE_AT + 4000.0
     src = CaptureSource(clock=_clock(now))
     start = now + 7200.0
-    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(1000.0, started=1000.0, start=start)) is None
     assert src.accept(_bulk(1100.0, started=1100.0, start=start)) is None
     fx = _fx(src)
     assert _market(fx, TOTAL_EVENT) is not None
@@ -388,7 +400,7 @@ def test_late_detail_started_before_newer_view_preserves_view_cells():
     start = now + 7200.0
     assert src.accept(_bulk(1100.0, started=1100.0, odd_over=2.9, include_under=False, start=start)) is None
     # Detail oneskorený: started 1000 < bulk started 1100, captured až 1200.
-    assert src.accept(_detail(1200.0, started=1000.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(1200.0, started=1000.0, start=start)) is None
     fx = _fx(src)
     over = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"])
     assert over.price == 2.9, "novšie potvrdený čiastkový prehľad sa zachováva"
@@ -396,6 +408,25 @@ def test_late_detail_started_before_newer_view_preserves_view_cells():
     # Cena v detaile (1.68) prehrala, ale druhá bunka z detailu, ktorú bulk nemal, ostáva z detailu.
     under = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["under"])
     assert under.price == 2.06 and _evidence(under)["confirmed_at"] == 1000.0
+
+
+def test_bulk_fixed_total_view_cannot_confirm_different_detail_line():
+    n = CAPTURE_AT
+    detail = _detail(n, started=n-3, start=n+7200)
+    view = _bulk(n-1, started=n-2, start=n+7200, view="ASIAN_TOTAL_25")
+    tab = view["data"]["offerSuperSports"][0]["tabs"][0]
+    cells = tab["offerCompetitionAnnuals"][0]["matches"][0]["oppRows"][0]["oppsTab"]
+    # Aj pri úplnej zhode ID a textu s detailom je pohľad 2.5 v rozpore s čiarou 59.5.
+    cells[0]["label"], cells[1]["label"] = "Viac ako 59.5", "Menej ako 59.5"
+    for order in ((detail, view), (view, detail)):
+        src = CaptureSource(clock=_clock(n))
+        for item in order:
+            assert src.accept(item) is None
+        fx = _fx(src)
+        market = _market(fx, TOTAL_EVENT)
+        assert market.status == SUSPENDED and market.semantics is None and market.confirmed_at is None
+        assert all(not s.offered and _evidence(s)["confirmed_at"] is None for s in market.selections)
+        assert _market(fx, WIN_EVENT).status == OPEN
 
 
 def test_failed_or_unsupported_never_deletes():
@@ -422,7 +453,7 @@ def test_explicit_suspension_is_exact_not_padded():
     now = CAPTURE_AT + 4000.0
     src = CaptureSource(clock=_clock(now))
     start = now + 7200.0
-    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(1000.0, started=1000.0, start=start)) is None
     assert src.accept(_bulk(1100.0, started=1100.0, enabled_over=False, odd_over=None, start=start)) is None
     fx = _fx(src)
     total = _market(fx, TOTAL_EVENT)
@@ -437,7 +468,7 @@ def test_roles_and_timestamps_stable_across_old_detail_and_fresh_bulk():
     now = CAPTURE_AT + 4000.0
     src = CaptureSource(clock=_clock(now))
     start = now + 7200.0
-    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(1000.0, started=1000.0, start=start)) is None
     fx0 = _fx(src)
     win0 = _market(fx0, WIN_EVENT)
     roles0 = {s.id: s.role for s in win0.selections}
@@ -459,7 +490,7 @@ def test_cell_evidence_in_selection_extra_for_shared_validator():
     now = CAPTURE_AT + 4000.0
     src = CaptureSource(clock=_clock(now))
     start = now + 7200.0
-    assert src.accept(_detail(1000.0, started=1000.0, start=start)) is None
+    assert src.accept(_detail_for_bulk(1000.0, started=1000.0, start=start)) is None
     assert src.accept(_bulk(1100.0, started=1100.0, odd_over=2.9, include_under=False, start=start)) is None
     fx = _fx(src)
     over = _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"])
@@ -944,6 +975,86 @@ def test_replay_opposite_winner_never_assigns_team_totals_or_handicaps():
         assert fx.identity_conflict and not prices, change
 
 
+def _proofs(fx):
+    from dataclasses import asdict
+    from ...settlement_tiers import _proof
+
+    return {(m.id, s.id) for m in fx.markets if m.semantics for s in m.selections if s.role
+            and _proof(fx.sport, dict(bookmaker="TipsportSK", family="Tipsport", source="prematch-cdp",
+                       fixture=fx.id, market_id=m.id, selection_id=s.id, event_name=fx.name,
+                       market_name=m.name, selection_name=s.name, type_id=m.type_id, outcome=s.role,
+                       tipsport_total_pair=m.extra.get("tipsport_total_pair"),
+                       semantics=asdict(m.semantics))) is not None}
+
+
+def _partial(at, *types):
+    item = _replay_upload(_EARLY, at, at + 1)
+    match = item["data"]["match"]
+    match.pop("eventTableGroups")
+    match["eventTables"] = [t for t in match["eventTables"] if t["eventStatId"] in types]
+    assert match["eventTables"]
+    return item
+
+
+def _older_after_partial(change):
+    n = _REPLAY_AT
+    partial = _partial(n + 5, "TOTAL_PARTICIPANT-1/1", "ASIAN_HANDICAP_2W_HOME-1/1", "DRAW_NO_BET-1/1")
+    late = _replay_upload(_EARLY, n, n + 7)
+    match = late["data"]["match"]
+    win = next(t for t in match["eventTables"] if t["eventStatId"] == "WINNER_3W-1/1")
+    cells = {s["oppNumber"]: s for b in win["boxes"] for s in b["cells"]}
+    if change in ("name", "oppNumber"):
+        cells["1"][change], cells["2"][change] = cells["2"][change], cells["1"][change]
+    elif change == "competition":
+        match["competitionId"] += 1
+    elif change == "phase":
+        match["inLive"] = True
+    elif change == "team":
+        match["homeParticipants"][0]["entityTeamId"] += 1
+    return partial, late, _replay_upload(_LIST, n + 6, n + 8)
+
+
+def test_replay_older_conflicting_detail_after_partial_cannot_seed_roles():
+    n = _REPLAY_AT
+    for change in ("name", "oppNumber", "competition", "phase", "team"):
+        partial, late, view = _older_after_partial(change)
+        repair = _replay_upload(_EARLY, n + 10, n + 11)
+        first, stale, final, fixed = _replay_steps(partial, late, view, repair)
+        assert not first[0].complete and "h2h" not in first[1]
+        for fx, prices, src in (final, stale):
+            assert not prices and not _proofs(fx) and fx.identity_conflict, change
+            assert not any(m.status == OPEN or m.confirmed_at for m in fx.markets)
+            assert all(not s.offered and _evidence(s)["confirmed_at"] is None
+                       for m in fx.markets for s in m.selections)
+        assert not fixed[0].identity_conflict and len(_proofs(fixed[0])) == 55
+        assert "home_totals_0.5" in fixed[1]
+
+
+def test_replay_superseded_detail_cannot_lend_names_to_view_only_market():
+    n = _REPLAY_AT
+    partial, late, view = _older_after_partial("valid")
+    _, _, (fx, prices, _) = _replay_steps(partial, late, view)
+    assert not fx.identity_conflict and "h2h" in prices
+    assert "home_totals_0.5" not in prices
+    winner = next(m for m in fx.markets if m.type_id == "WINNER_WHOLE_MATCH" and m.semantics)
+    assert {s.name for s in winner.selections} == {"1", "0", "2"}
+    # Naopak už prijatý novší úplný detail je hranicou aj pre starší rozpor.
+    latest = _replay_upload(_EARLY, n + 4, n + 5)
+    _, _, (fx, prices, _) = _replay_steps(latest, partial, _older_after_partial("name")[1])
+    assert not fx.identity_conflict and "home_totals_0.5" in prices and len(_proofs(fx)) == 55
+
+
+def test_mapping_rejects_reversed_first_pass_witness():
+    from . import mapping, native_detail
+
+    n = _REPLAY_AT
+    _, row = native_detail.parse_detail(_older_after_partial("name")[1]["data"], n)
+    fx = mapping.fixture(row, live=False, confirmed_at=n, max_age=30, complete=True,
+                         transport="CDP", verify_detail_sides=True)
+    assert fx.identity_conflict and fx.participant_ids is None
+    assert not _proofs(fx) and not any(m.semantics for m in fx.markets)
+
+
 def test_replay_conflicting_native_team_ids_in_either_order():
     n = _REPLAY_AT
     detail = _replay_upload(_EARLY, n, n + 3)
@@ -1228,6 +1339,363 @@ def test_replay_detail_id_collision_is_not_a_winner_witness():
         assert all(m.semantics is None for m in fx.markets if int(m.id) in (pick["eventId"], other["eventId"]))
 
 
+def _blocked_market(fx, pick):
+    market = _market(fx, pick["eventId"])
+    assert market and market.semantics is None and market.status == SUSPENDED
+    assert market.confirmed_at is None and market.extra["unconfirmed"]
+    assert all(s.price is None and s.status == SUSPENDED and _evidence(s)["confirmed_at"] is None
+               for s in market.selections)
+    _assert_unconfirmed(fx, pick)
+
+
+def test_replay_partial_never_repairs_extra_or_inconsistent_selection():
+    n = _REPLAY_AT
+    winner, total = "WINNER_3W-1/1", "ASIAN_TOTAL-1/1"
+    for stem, family, unrelated, key in ((_LIST, winner, total, "h2h"), (_TOTAL, total, winner, "totals_2.5")):
+        for change in ("extra", "type"):
+            detail = _replay_upload(_EARLY, n, n + 3)
+            view = _replay_upload(stem, n + 1, n + 2)
+            cells = _replay_row(view)["oppRows"][0]["oppsTab"]
+            pick = cells[0]
+            if change == "extra":
+                cells.append(dict(pick, id=pick["id"] + 1000000))
+            else:
+                pick["type"] = "invalid"
+            for order in ((detail, view), (view, detail)):
+                steps = _replay_steps(*order, _partial(n + 4, unrelated), _partial(n + 6, family),
+                                      _replay_upload(stem, n + 8, n + 9), _replay_upload(_EARLY, n + 10, n + 11))
+                next(steps)
+                for _ in range(4):
+                    fx, prices, src = next(steps)
+                    assert key not in prices and (stem != _LIST or "home_totals_0.5" not in prices)
+                    _blocked_market(fx, pick)
+                    if change == "extra":
+                        assert _sel(_market(fx, pick["eventId"]), cells[-1]["id"])
+                    assert pick["eventId"] not in src._manifest.fixtures.get(fx.id, {}).get("markets", {})
+                fx, prices, _ = next(steps)
+                assert key in prices and fx.complete and len(_proofs(fx)) == 55
+                assert sum(len(m.selections) for m in fx.markets) == 413
+
+
+def test_replay_collision_blocks_entire_view_and_recovers_on_first_newer_detail():
+    n = _REPLAY_AT
+    for stem, key in ((_LIST, "h2h"), (_TOTAL, "totals_2.5")):
+        detail = _replay_upload(_EARLY, n, n + 3)
+        moved = _replay_upload(stem, n + 1, n + 2)
+        cells = _replay_row(moved)["oppRows"][0]["oppsTab"]
+        pick = cells[0].copy()
+        for cell in cells:
+            if cell and cell["eventId"] == pick["eventId"]:
+                cell["eventId"] += 1000000
+        for order, survivor in (((moved, detail), cells[0]), ((detail, moved), pick)):
+            steps = _replay_steps(*order, _replay_upload(stem, n + 3, n + 4),
+                                  _partial(n + 5, "TOTAL_PARTICIPANT-1/1"),
+                                  _replay_upload(_EARLY, n + 7, n + 8), moved)
+            next(steps)
+            for _ in range(3):
+                fx, prices, _ = next(steps)
+                assert key not in prices and (stem != _LIST or "home_totals_0.5" not in prices)
+                _blocked_market(fx, survivor)
+                assert sum(s.id == str(pick["id"]) for m in fx.markets for s in m.selections) == 1
+            for fx, prices, src in steps:
+                assert key in prices and len(_proofs(fx)) == 55 and fx.complete
+                assert len(fx.markets) == 131 and sum(len(m.selections) for m in fx.markets) == 413
+                assert _market(fx, cells[0]["eventId"]) is None
+                assert _evidence(_sel(_market(fx, pick["eventId"]), pick["id"]))["confirmed_at"] == n + 7
+                assert src._sparse_export(fx.id, src._fixtures[fx.id]) is not None
+
+
+def test_replay_duplicate_native_id_blocks_nonwinner_price_and_confirmation():
+    n = _REPLAY_AT
+    for across in (False, True):
+        detail = _replay_upload(_EARLY, n, n + 1)
+        match = detail["data"]["match"]
+        table = next(t for t in match["eventTables"] if t["eventStatId"] == "TOTAL_PARTICIPANT-1/1")
+        cells = [s for b in table["boxes"] for s in b["cells"]]
+        first = cells[0]
+        other = next(s for s in cells[1:] if (s["eventId"] != first["eventId"]) == across)
+        other["id"] = first["id"]
+        bad, partial, fixed = _replay_steps(detail, _partial(n + 2, "TOTAL_PARTICIPANT-1/1"),
+                                            _replay_upload(_EARLY, n + 4, n + 5))
+        for fx, prices, _ in (bad, partial):
+            _blocked_market(fx, first)
+            assert "h2h" in prices and "totals_2.5" in prices
+        assert len(_proofs(fixed[0])) == 55 and "home_totals_0.5" in fixed[1]
+
+
+def _two_way(sport, *, abbreviated=False):
+    """Syntetický dvojcestný detail i zodpovedajúci pohľad; bez odhadovania mien."""
+    n = _REPLAY_AT
+    detail = _partial(n, "WINNER_3W-1/1")
+    match = detail["data"]["match"]
+    table, = match["eventTables"]
+    table.update(eventStatId="WINNER_2W-1/1", name="Víťaz zápasu", countActiveOpp=2)
+    home, away = "Alpha One", "Beta Two"
+    match.update(superSportId=sport, nameFull=f"{home} - {away}", participantHome=home, participantVisiting=away,
+                 homeParticipants=[{"name": home, "abbreviation": "A.One"}],
+                 visitingParticipants=[{"name": away, "abbreviation": "Two"}],
+                 eventTableGroups=[{"groupId": "GROUP_ALL", "tableIds": [table["id"]]}], countEventTables=1)
+    cells = {s["oppNumber"]: s for b in table["boxes"] for s in b["cells"]}
+    cells["1"]["name"], cells["2"]["name"] = ("A.One", "Two") if abbreviated else (home, away)
+    table["boxes"] = [dict(table["boxes"][0], cells=[cells["1"], cells["2"]])]
+    view = _replay_upload(_LIST, n + 1, n + 2)
+    row = _replay_row(view)
+    row.update(superSportId=sport, nameFull=match["nameFull"], participantHome=home, participantVisiting=away)
+    picks = [s for s in row["oppRows"][0]["oppsTab"] if s and s["label"] in ("1", "2")]
+    picks[0]["odd"] = 2.71
+    _single_view(view, row, picks, "WINNER_WHOLE_MATCH")
+    return detail, view, picks[0]
+
+
+def _single_view(item, row, picks, view, *, bulk=False):
+    sport = row["superSportId"]
+    row["oppRows"] = [{"oppsTab": picks}]
+    tab = {"matchView": view, "offerCompetitionAnnuals": [{"matches": [row]}]}
+    item["data"] = {"offerSuperSports": [{"id": {"superSportId": sport}, "tabs": [tab]}]}
+    if bulk:
+        row.pop("competitionId", None)
+        row.pop("competitionAnnualId", None)
+        item["url"] = BULK_URL
+        envelope = json.loads(item["body"])
+        envelope.update(kind="view", scope={"op": "v3/offer", "match_view": view, "super_sport_ids": [sport]})
+        item["body"] = json.dumps(envelope)
+
+
+def test_native_abbreviations_require_exact_unambiguous_participants():
+    for sport in (43, 40):
+        for change in ("abbreviation", "fallback", "nameAbbr", "swapped", "shared", "missing", "guess", "cross"):
+            detail, _, pick = _two_way(sport, abbreviated=True)
+            match = detail["data"]["match"]
+            home, away = match["homeParticipants"][0], match["visitingParticipants"][0]
+            cells = match["eventTables"][0]["boxes"][0]["cells"]
+            if change == "fallback":
+                match.pop("nameFull")
+            elif change == "nameAbbr":
+                for side in (home, away):
+                    side["nameAbbr"] = side.pop("abbreviation")
+            elif change == "swapped":
+                cells[0]["name"], cells[1]["name"] = cells[1]["name"], cells[0]["name"]
+            elif change == "shared":
+                away["nameAbbr"] = home["abbreviation"]
+            elif change == "missing":
+                match.pop("visitingParticipants")
+            elif change == "guess":
+                cells[0]["name"] = "One"
+            elif change == "cross":
+                home["nameAbbr"] = away["name"]
+            (fx, prices, _), = _replay_steps(detail)
+            if change in ("abbreviation", "fallback", "nameAbbr"):
+                assert fx.complete and not fx.identity_conflict and "h2h" in prices
+                assert {s.name: s.role for s in fx.markets[0].selections} == {"A.One": "home", "Two": "away"}
+            else:
+                assert fx.identity_conflict and not prices
+                _blocked_market(fx, pick)
+
+
+def test_two_way_winner_overlap_requires_exact_codes_in_both_orders():
+    for sport in (43, 40, 47, 188):
+        for change in ("valid", "label", "type", "date", "view"):
+            detail, view, pick = _two_way(sport)
+            if change in ("label", "type"):
+                pick[change] = "2"
+            elif change == "date":
+                pick.pop("dateClosed")
+            elif change == "view":
+                view["data"]["offerSuperSports"][0]["tabs"][0]["matchView"] = "WINNER_FIRST_GAME_PART"
+            for order in ((detail, view), (view, detail)):
+                _, (fx, prices, _) = _replay_steps(*order)
+                if change == "valid":
+                    assert fx.complete and not fx.identity_conflict and prices["h2h"]["home"] == 2.71
+                    sel = _sel(_market(fx, pick["eventId"]), pick["id"])
+                    assert sel.name == "Alpha One" and _evidence(sel)["confirmed_at"] == _REPLAY_AT + 1
+                else:
+                    assert "h2h" not in prices
+                    _blocked_market(fx, pick)
+
+
+def test_bulk_winner_cannot_change_view_or_selection_identity():
+    n = _REPLAY_AT
+    for two_way in (False, True):
+        for change in ("view", "type", "label", "date", "valid"):
+            if two_way:
+                detail, view, pick = _two_way(43, abbreviated=True)
+            else:
+                detail = _replay_upload(_EARLY, n, n + 3)
+                view = _replay_upload(_LIST, n + 1, n + 2)
+                pick = _replay_row(view)["oppRows"][0]["oppsTab"][0]
+            pick["odd"] = 2.71
+            if change in ("label", "type"):
+                pick[change] = "2"
+            elif change == "date":
+                pick["dateClosed"] = "2026-12-01T20:00:00+01:00"
+            code = "DRAW_NO_BET" if change == "view" else "WINNER_WHOLE_MATCH"
+            _single_view(view, _replay_row(view), [pick], code, bulk=True)
+            for order in ((view, detail), (detail, view)):
+                _, (fx, prices, _) = _replay_steps(*order)
+                if change == "valid":
+                    assert prices["h2h"]["home"] == 2.71
+                    sel = _sel(_market(fx, pick["eventId"]), pick["id"])
+                    assert _evidence(sel)["channel"] == "v3/offer" and _evidence(sel)["confirmed_at"] == n + 1
+                else:
+                    assert "h2h" not in prices and "home_totals_0.5" not in prices
+                    _blocked_market(fx, pick)
+
+
+def test_double_chance_suspension_is_local_and_preserves_manifest():
+    n = _REPLAY_AT
+    for label in ("10", "02"):
+        detail = _replay_upload(_EARLY, n, n + 3)
+        view = _replay_upload(_LIST, n + 1, n + 2)
+        row = _replay_row(view)
+        pick = next(s for s in row["oppRows"][0]["oppsTab"] if s and s["label"] == label)
+        pick.update(bettingEnabled=False, odd=1.0)
+        _single_view(view, row, [pick], "WINNER_WHOLE_MATCH")
+        for order in ((detail, view), (view, detail)):
+            steps = _replay_steps(*order, _replay_upload(_LIST, n + 5, n + 6))
+            next(steps)
+            fx, prices, src = next(steps)
+            market = _market(fx, pick["eventId"])
+            assert fx.id in src._manifest.fixtures and "h2h" in prices and "home_totals_0.5" in prices
+            assert market.semantics and market.status == SUSPENDED and market.confirmed_at == n
+            for sel in market.selections:
+                if sel.id == str(pick["id"]):
+                    assert not sel.offered and sel.status == SUSPENDED and sel.price is None
+                    assert _evidence(sel)["confirmed_at"] == n + 1
+                else:
+                    assert sel.offered and _evidence(sel)["confirmed_at"] == n
+            fx, _, _ = next(steps)
+            assert _market(fx, pick["eventId"]).status == OPEN
+
+
+def test_bulk_named_and_total_overlap_checks_label_type_date_and_view():
+    n = _REPLAY_AT
+    for stat, code in (("DRAW_NO_BET-1/1", "DRAW_NO_BET"), ("ASIAN_TOTAL-1/1", "ASIAN_TOTAL_25")):
+        for change in ("type", "label", "view", "date", "valid"):
+            detail = _replay_upload(_EARLY, n, n + 3)
+            table = next(t for t in detail["data"]["match"]["eventTables"] if t["eventStatId"] == stat)
+            view = _replay_upload(_TOTAL, n + 1, n + 2)
+            row = _replay_row(view)
+            pick = row["oppRows"][0]["oppsTab"][0]
+            if code == "DRAW_NO_BET":
+                cell = table["boxes"][0]["cells"][0]
+                pick.update(id=cell["id"], eventId=cell["eventId"], label=cell["name"], type="1")
+            pick["odd"] = 2.71
+            if change == "type":
+                pick["type"] = "2" if code == "DRAW_NO_BET" else "o"
+            elif change == "label":
+                pick["label"] = "other"
+            elif change == "date":
+                pick.pop("dateClosed")
+            _single_view(view, row, [pick], "WINNER_WHOLE_MATCH" if change == "view" else code, bulk=True)
+            for order in ((detail, view), (view, detail)):
+                _, (fx, prices, _) = _replay_steps(*order)
+                assert "home_totals_0.5" in prices
+                if change == "valid":
+                    market = _market(fx, pick["eventId"])
+                    assert market.semantics and market.status == OPEN
+                    sel = _sel(market, pick["id"])
+                    assert sel.price == 2.71 and _evidence(sel)["confirmed_at"] == n + 1
+                else:
+                    _blocked_market(fx, pick)
+
+
+def test_replay_conflict_before_delayed_detail_survives_clean_view():
+    n = _REPLAY_AT
+    for change in ("type", "view", "collision", "duplicate"):
+        first = _replay_upload(_LIST, n + 1, n + 2)
+        row = _replay_row(first)
+        cells = row["oppRows"][0]["oppsTab"]
+        pick = cells[0]
+        delayed = _replay_upload(_EARLY, n, n + 7)
+        clean = _replay_upload(_LIST, n + 3, n + 4)
+        partial = _partial(n + 5, "TOTAL_PARTICIPANT-1/1")
+        if change == "type":
+            pick["type"] = "2"
+            order = (first, clean, delayed)
+        elif change == "view":
+            _single_view(clean, _replay_row(clean), [pick.copy()], "DRAW_NO_BET", bulk=True)
+            order = (first, clean, delayed)
+        elif change == "collision":
+            for cell in cells:
+                if cell and cell["label"] in ("1", "0", "2"):
+                    cell["eventId"] += 1000000
+            order = (first, partial, delayed)
+        else:
+            copy = _replay_upload(_EARLY, n, n + 7)
+            table = next(x for x in copy["data"]["match"]["eventTables"] if x["eventStatId"] == "WINNER_3W-1/1")
+            next(s for b in table["boxes"] for s in b["cells"] if s["oppNumber"] == "1")["active"] = False
+            order = (delayed, copy)
+        steps = _replay_steps(*order, _replay_upload(_EARLY, n + 8, n + 9))
+        for i in range(len(order)):
+            fx, prices, _ = next(steps)
+            if change == "type" or i == len(order) - 1:
+                assert "h2h" not in prices and "home_totals_0.5" not in prices
+                _blocked_market(fx, pick)
+        fx, prices, _ = next(steps)
+        assert "home_totals_0.5" in prices and len(_proofs(fx)) == 55
+
+
+def test_replay_locked_native_and_view_double_chance_keep_siblings():
+    n = _REPLAY_AT
+    detail = _replay_upload(_EARLY, n, n + 3)
+    view = _replay_upload(_LIST, n + 1, n + 2)
+    picks = [s for s in _replay_row(view)["oppRows"][0]["oppsTab"] if s and s["label"] in ("10", "02")]
+    for pick in picks:
+        pick.update(bettingEnabled=False, odd=1.0)
+    table = next(t for t in detail["data"]["match"]["eventTables"] if t["eventStatId"] == "WINNER_3W-1/1")
+    for box in table["boxes"]:
+        for cell in box["cells"]:
+            if cell["oppNumber"] in ("10", "02"):
+                cell.update(active=False, odd=1.0)
+    for order in ((detail, view), (view, detail)):
+        _, (fx, prices, src) = _replay_steps(*order)
+        market = _market(fx, picks[0]["eventId"])
+        assert "h2h" in prices and market.semantics and market.status == SUSPENDED
+        assert not src._fixtures[fx.id]["market_conflicts"]
+        sibling, = (s for s in market.selections if s.offered)
+        assert _evidence(sibling)["confirmed_at"] == n
+
+
+def test_replay_legacy_overlap_cannot_swap_ids_or_view():
+    n = _REPLAY_AT
+    for change in ("ids", "view", "date", "missing", "valid"):
+        detail = _replay_upload(_EARLY, n, n + 1)
+        view = _replay_upload(_LIST, n + 1, n + 2)
+        detail["body"] = view["body"] = None
+        row = _replay_row(view)
+        cells = row["oppRows"][0]["oppsTab"]
+        if change == "ids":
+            cells[0]["id"], cells[-1]["id"] = cells[-1]["id"], cells[0]["id"]
+        elif change == "view":
+            _single_view(view, row, cells, "DRAW_NO_BET")
+        elif change == "missing":
+            cells[0].pop("dateClosed")
+        elif change == "date":
+            cells[0]["dateClosed"] = "2026-12-01T20:00:00+01:00"
+        for order in ((view, detail), (detail, view)):
+            _, (fx, prices, _) = _replay_steps(*order)
+            if change == "valid":
+                assert "h2h" in prices
+                assert _evidence(_sel(_market(fx, cells[0]["eventId"]), cells[0]["id"]))["legacy"]
+            else:
+                assert "h2h" not in prices and "home_totals_0.5" not in prices
+                _blocked_market(fx, cells[0])
+
+
+def test_replay_equal_start_details_cannot_reverse_id_roles():
+    n = _REPLAY_AT
+    first = _replay_upload(_EARLY, n, n + 1)
+    other = _replay_upload(_EARLY, n, n + 3)
+    win = next(t for t in other["data"]["match"]["eventTables"] if t["eventStatId"] == "WINNER_3W-1/1")
+    cells = win["boxes"][0]["cells"]
+    cells[0]["id"], cells[-1]["id"] = cells[-1]["id"], cells[0]["id"]
+    for order in ((first, other), (other, first)):
+        _, bad, fixed = _replay_steps(*order, _replay_upload(_EARLY, n + 4, n + 5))
+        assert "h2h" not in bad[1] and "home_totals_0.5" not in bad[1]
+        _blocked_market(bad[0], cells[0])
+        assert len(_proofs(fixed[0])) == 55 and "home_totals_0.5" in fixed[1]
+
+
 def test_soccer_total_requires_one_unconditional_detail_box():
     from . import mapping, native_detail
     for change in (
@@ -1312,32 +1780,45 @@ def test_scheduling_uses_returned_cells_not_requested_view_or_fixture_time():
     n = CAPTURE_AT
     src = CaptureSource(clock=_clock(n))
     src.accept(_detail(n-210, started=n-210, start=n+3600))
-    view = _bulk(n-1, started=n-1, start=n+3600, event=2295367321, opp_over=2766116577,
-                 opp_under=2766116578, odd_over=7.1, odd_under=12.3, view="WIN")
-    assert src.accept(view) is None
+    code = "WINNER_WHOLE_MATCH"
+
+    def winner(at, *, full):
+        item = _bulk(at, started=at, start=n+3600, event=WIN_EVENT, opp_over=WIN_OPPS["1"],
+                     opp_under=WIN_OPPS["0"], odd_over=7.1, odd_under=12.3, view=code)
+        tab = item["data"]["offerSuperSports"][0]["tabs"][0]
+        cells = tab["offerCompetitionAnnuals"][0]["matches"][0]["oppRows"][0]["oppsTab"]
+        cells[0].update(label="1", type="1")
+        cells[1].update(label="0", type="x")
+        if full:
+            cells.append(dict(cells[0], id=WIN_OPPS["2"], label="2", type="2", odd=1.15))
+        return item
+
+    assert src.accept(winner(n-1, full=False)) is None
     sched = src.plan(n)["scheduling"]
     assert sched["rows"][EID] == [12, 12, 0, n+90, 12, 0]
-    assert sched["views"]["WIN"] == [.67, .67, 0]
+    assert sched["views"][code] == [.67, .67, 0]
     # Rovnaké ceny; tretí výber práve umožnil kompaktné potvrdenie celého trhu.
-    full = _bulk(n, started=n, start=n+3600, event=2295367321, opp_over=2766116577,
-                 opp_under=2766116578, odd_over=7.1, odd_under=12.3, view="WIN")
-    cells = full["data"]["offerSuperSports"][0]["tabs"][0]["offerCompetitionAnnuals"][0]["matches"][0]["oppRows"][0]["oppsTab"]
-    cells.append(dict(cells[0], id=2766116579, odd=1.15))
-    assert src.accept(full) is None
+    assert src.accept(winner(n, full=True)) is None
     sched = src.plan(n)["scheduling"]
     assert sched["rows"][EID] == [12, 11, 0, n+90, 11, 0]
-    assert sched["views"]["WIN"] == [1, 0, 0]
+    assert sched["views"][code] == [1, 0, 0]
     assert src.plan(n+200)["scheduling"]["rows"][EID][2] == 1
     assert EID not in sched["native_due"]
     oldest, selections = src.plan(n+200)["scheduling"]["native_due"][EID]
     assert oldest == n-210 and selections > 0
+    # Samotné ID víťaza nestačia: typy a štítky totalu nesmú potvrdiť tento trh.
+    wrong = _bulk(n+1, started=n+1, start=n+3600, event=WIN_EVENT, opp_over=WIN_OPPS["1"],
+                  opp_under=WIN_OPPS["0"], odd_over=7.1, odd_under=12.3, view="WIN")
+    assert src.accept(wrong) is None
+    assert "WIN" not in src.plan(n+1)["scheduling"]["views"]
+    assert _market(_fx(src), WIN_EVENT).confirmed_at is None
 
 
 def test_sparse_rebuild_preserves_untouched_markets_and_refreshes_cell_evidence():
     now = CAPTURE_AT
     src = CaptureSource(clock=_clock(now))
     start = now + 3600
-    assert src.accept(_detail(now-100, started=now-101, start=start)) is None
+    assert src.accept(_detail_for_bulk(now-100, started=now-101, start=start)) is None
     before = _fx(src)
     assert src.accept(_bulk(now-30, started=now-31, start=start, odd_over=2.8)) is None
     after = _fx(src)
@@ -1357,10 +1838,10 @@ def test_detail_rebuild_rechecks_phase_and_intervening_prices():
     now = CAPTURE_AT
     clock = [now]
     src = CaptureSource(clock=lambda: clock[0])
-    assert src.accept(_detail(now-1, started=now-2, start=now+5)) is None
+    assert src.accept(_detail_for_bulk(now-1, started=now-2, start=now+5)) is None
     clock[0] += 10
     assert _fx(src).status == "closed"
-    assert src.accept(_detail(now+10, started=now+9, start=now+500)) is None
+    assert src.accept(_detail_for_bulk(now+10, started=now+9, start=now+500)) is None
     assert src.accept(_bulk(now+10, started=now+10, start=now+500, odd_over=3.1)) is None
     fx = _fx(src)
     assert fx.status == OPEN and _sel(_market(fx, TOTAL_EVENT), TOTAL_OPPS["over"]).price == 3.1

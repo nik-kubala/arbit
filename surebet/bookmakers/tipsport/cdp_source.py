@@ -301,18 +301,46 @@ def _current_binding(state: dict) -> _Binding:
     return _binding({**state["meta"], "native_teams": state.get("native_teams")})
 
 
-def _same_selection(detail: dict, view: dict, entry: dict) -> bool:
-    """Doložené prekryvy z replay: výsledkové kódy alebo presný text čiary v pohľade."""
-    if (view["enabled"] is not True or view["price"] is None or not detail["date_closed"]
-            or detail["date_closed"] != view["date_closed"]):
+_WINNERS = ("WINNER_3W-1/1", "WINNER_2W-1/1")
+_WIN_TYPES = {"1": "1", "0": "x", "2": "2", "10": "1x", "02": "x2", "12": "12"}
+
+
+def _winner_state_valid(cell: dict) -> bool:
+    # Zámok dvojitej šance je lokálny. Pri základnom víťazovi potrebujeme
+    # aj použiteľného svedka pre orientáciu závislých trhov.
+    return (cell["enabled"] is True and cell["price"] is not None
+            or cell["label"] in ("10", "02", "12") and cell["enabled"] is False)
+
+
+def _same_selection(detail: dict, view: dict, entry: dict, binding: _Binding) -> bool:
+    """Tá istá kontrola v oboch poradiach. V3 môže vynechať súťaž a ročník."""
+    offered = view["binding"]
+    sport, _, _, name, start = offered.fixture
+    if (not binding.prematch or not all(binding.fixture) or binding.differs(offered)
+            or not sport or not name or not start
+            or (view["channel"] == _CH_V2 and not all(offered.fixture))
+            or not detail["date_closed"] or detail["date_closed"] != view["date_closed"]):
         return False
-    if view["view"] == "WINNER_WHOLE_MATCH" and entry["event_stat_id"] == "WINNER_3W-1/1":
-        types = {"1": "1", "0": "x", "2": "2", "10": "1x", "02": "x2", "12": "12"}
-        return (view["label"] == detail["label"] and view["label"] in types
-                and view["type"] == types[view["label"]])
-    if view["view"] == "ASIAN_TOTAL_25" and entry.get("detail_total_pair"):
-        return (view["label"] == detail["name"] and
-                (view["label"], view["type"]) in (("Menej ako 2.5", "u"), ("Viac ako 2.5", "o")))
+    stat, code = entry["event_stat_id"], view["view"]
+    label, kind = view["label"], view["type"]
+    if stat in _WINNERS:
+        if (code != "WINNER_WHOLE_MATCH" or label != detail["label"] or label not in _WIN_TYPES
+                or kind != _WIN_TYPES[label] or (stat == "WINNER_2W-1/1" and label not in ("1", "2"))):
+            return False
+        return _winner_state_valid(view)
+    if (not label or label != detail["name"] or not kind or view["enabled"] is None
+            or (view["enabled"] and view["price"] is None)):
+        return False
+    if stat in ("ASIAN_TOTAL-1/1", "ASIAN_TOTAL-1/2"):
+        spec = mapping._OFFER_TOTAL_VIEWS.get(code)
+        if (not spec or spec[0] != (mapping.MATCH if stat == "ASIAN_TOTAL-1/1" else "half1")
+                or mapping.sport(sport)[0] not in spec[2]):
+            return False
+        return (label, kind) in ((f"Menej ako {spec[1]}", "u"), (f"Viac ako {spec[1]}", "o"))
+    if (stat, code) in (("DRAW_NO_BET-1/1", "DRAW_NO_BET"), ("WINNER_3W-1/2", "WINNER_FIRST_GAME_PART")):
+        home, away = mapping._teams(name)
+        return (kind == "1" and label == home or kind == "2" and label == away
+                or code == "WINNER_FIRST_GAME_PART" and kind == "x" and label == "Remíza")
     return False
 
 
@@ -327,18 +355,18 @@ def _late_identity(state: dict, entry: dict, cells: dict, binding: _Binding, com
                 or not native or native.get("ambiguous") or native["event_id"] != entry["event_id"]):
             entry["identity_issue"] = "chýbajúca bunka alebo konflikt eventId výberu"
             return
-        if current["channel"] == _CH_DETAIL or (started is None and current["started"] is None):
-            # Staré obálky bez kotvy ponechajú pôvodné kódy pohľadu, nič nedopĺňajú.
+        if current["channel"] == _CH_DETAIL:
             continue
-        if (not complete or started is None or current["started"] is None
-                or not binding.prematch or not all(binding.fixture)
-                or binding.fixture != current["binding"].fixture or binding.differs(current["binding"])
-                or binding.fixture != _binding(state["meta"]).fixture
-                or native["enabled"] is not True or native["price"] is None
-                or not _same_selection(native, current, entry)):
+        legacy = started is None and current["started"] is None
+        available = (_winner_state_valid(native) if entry["event_stat_id"] in _WINNERS
+                     else native["enabled"] is True and native["price"] is not None)
+        if (not complete or (started is None) != (current["started"] is None) or not available
+                or binding.differs(_current_binding(state))
+                or not _same_selection(native, current, entry, binding)):
             entry["identity_issue"] = "nepotvrdená zhoda oneskoreného detailu s pohľadom"
             return
-        upgrades[oid] = _identity(native, started, 2)
+        if not legacy:  # Bez kotvy sa mená z oneskoreného detailu nedopĺňajú.
+            upgrades[oid] = _identity(native, started, 2)
     # Ceny, časy, dostupnosť aj pôvod ostávajú výhradne v state["cells"].
     state["identity"].update(upgrades)
 
@@ -348,12 +376,29 @@ def _identity(cell: dict, key: float, rank: int) -> dict:
             "date_closed": cell["date_closed"], "key": key, "rank": rank}
 
 
-def _invalidate_market(state: dict, event_id: int) -> None:
+def _invalidate_market(state: dict, event_id: int, key: float) -> None:
+    """Rozpor patrí trhu aj bez detailu. Odvolať ho môže až novší úplný detail."""
+    conflicts = state["market_conflicts"]
+    conflicts[event_id] = max(key, conflicts.get(event_id, -math.inf))
     state["touched"] = None
     state["dirty"] = state["urgent"] = True
-    detail = state["detail"]
-    if detail and event_id in detail["structure"]:
-        detail["structure"][event_id]["identity_issue"] = "rozpor natívnej identity výberu"
+
+
+def _check_detail_overlap(state: dict, cells: dict, key: float, captured: float) -> bool:
+    """Starší alebo súbežný detail môže odhaliť kolíziu aj bez zápisu buniek."""
+    conflict = False
+    for oid, cell in cells.items():
+        old = state["cells"].get(oid)
+        if not old:
+            continue
+        same_start = old["channel"] == _CH_DETAIL and _order_key(old) == key
+        if (old["event_id"] != cell["event_id"] or cell.get("ambiguous")
+                or (same_start and any(old[k] != cell[k] for k in _IDENTITY_FIELDS + ("date_closed",)))
+                or (same_start and old["captured"] == captured and any(old[k] != cell[k] for k in _PRICE_FIELDS))):
+            conflict = True
+            for event_id in (old["event_id"], cell["event_id"]):
+                _invalidate_market(state, event_id, max(key, _order_key(old)))
+    return conflict
 
 
 def _detail_evidence(match: Mapping[str, Any]) -> dict[int, dict]:
@@ -485,7 +530,7 @@ def _evidence(cell: Mapping[str, Any], *, started: float | None, captured: float
             "enabled": cell["enabled"], "label": cell.get("label") or "", "name": cell.get("name") or "",
             "type": cell.get("type"), "winning": cell.get("winning"), "date_closed": cell.get("date_closed"),
             "started": started, "captured": captured, "channel": channel, "view": view,
-            "changed_at": captured}
+            "changed_at": captured, "ambiguous": bool(cell.get("ambiguous"))}
 
 
 def _start_ts(meta: Mapping[str, Any]) -> float | None:
@@ -651,7 +696,7 @@ class CaptureSource:
                      "cells": {}, "v3_seen": {}, "identity": {},
                      "events": {}, "detail": None, "tombstones": {}, "dirty": True, "urgent": True,
                      "content": False, "export": None, "built_at": None, "token": None, "opps": None,
-                     "mtimes": None, "identity_conflicts": 0}
+                     "mtimes": None, "identity_conflicts": 0, "market_conflicts": {}}
             self._fixtures[eid] = state
         return state
 
@@ -716,13 +761,14 @@ class CaptureSource:
                 return
         if old is not None:
             if old["event_id"] != ev["event_id"]:
-                # Natívny konflikt identity: tá istá bunka pod iným eventId. Neprehadzujeme –
-                # prvé viazanie ostáva, konflikt sa počíta (žiaden dôkaz sa nedomýšľa).
+                if key < state.get("last_complete", (-math.inf, 0))[0]:
+                    return
+                # Obe väzby sú podozrivé aj pri opačnom poradí doručenia.
                 state["identity_conflicts"] += 1
-                if key >= _order_key(old):
-                    old["ambiguous"] = True
-                    _invalidate_market(state, old["event_id"])
-                    _invalidate_market(state, ev["event_id"])
+                old["ambiguous"] = True
+                for event_id in (old["event_id"], ev["event_id"]):
+                    _invalidate_market(state, event_id, max(key, _order_key(old)))
+                self._manifest.drop_fixture(eid)
                 return
             if channel == _CH_BULK and view:
                 vmap = state["v3_seen"].setdefault(opp_id, {})
@@ -730,9 +776,10 @@ class CaptureSource:
                     vmap[view] = key
             if not _newer(ev, old):
                 if ((key, captured, channel) == (_order_key(old), old["captured"], old["channel"])
-                        and any(old[k] != ev[k] for k in _IDENTITY_FIELDS + _PRICE_FIELDS)):
+                        and any(old[k] != ev[k] for k in _IDENTITY_FIELDS + _PRICE_FIELDS + ("view",))):
                     old["ambiguous"] = True
-                    _invalidate_market(state, old["event_id"])
+                    _invalidate_market(state, old["event_id"], key)
+                    self._manifest.drop_fixture(eid)
                 return                                     # starší alebo rovnocenný dôkaz: nič nemení
         elif channel == _CH_BULK and view:
             vmap = state["v3_seen"].setdefault(opp_id, {})
@@ -752,24 +799,27 @@ class CaptureSource:
         event = state["events"].setdefault(ev["event_id"], {"view_opps": set(), "extra_opps": set()})
         event["view_opps"].add(opp_id)
         detail = state["detail"]
-        if detail and channel != _CH_DETAIL:
-            entry = detail["structure"].get(ev["event_id"])
-            if entry and key > _order_key(detail) and opp_id not in entry["opps"]:
+        if channel != _CH_DETAIL:
+            entry = detail["structure"].get(ev["event_id"]) if detail else None
+            if not entry:
+                # Pred príchodom detailu nesmie protirečivý kód potvrdiť ani
+                # samostatný pohľad. Ďalší pohľad rozpor neodvoláva.
+                if ((view == "WINNER_WHOLE_MATCH" and
+                     (ev["label"] not in _WIN_TYPES or ev["type"] != _WIN_TYPES[ev["label"]]))
+                        or (old and old["channel"] != _CH_DETAIL and
+                            any(old[k] != ev[k] for k in ("view", "label", "type", "date_closed")))):
+                    _invalidate_market(state, ev["event_id"], key)
+                    self._manifest.drop_fixture(eid)
+            elif opp_id not in entry["opps"]:
                 event["extra_opps"].add(opp_id)
-                state["touched"] = None
-                urgent = True
-            elif entry and old_id and old_id["rank"] == 2 and started is not None:
-                # Kontrolujeme prekrývajúce sa pohľady v2 a ich ďalšie aktualizácie.
-                # Samostatné bulk pohľady bez takéhoto prekryvu nemenia autoritu detailu.
-                winner = (entry["event_stat_id"] == "WINNER_3W-1/1" and
-                          (channel == _CH_V2 or view == "WINNER_WHOLE_MATCH"
-                           or old["view"] == "WINNER_WHOLE_MATCH"))
-                total = entry.get("detail_total_pair") and old_id["name"] in ("Menej ako 2.5", "Viac ako 2.5")
-                # V2 nesie aj súťaž a ročník; samostatný v3 bulk ich nemusí poslať.
-                unbound = channel == _CH_V2 and (not all(ev["binding"].fixture)
-                                                 or ev["binding"].fixture != detail["binding"].fixture)
-                if (winner or total) and (unbound or not _same_selection(old_id, ev, entry)):
-                    _invalidate_market(state, ev["event_id"])
+                _invalidate_market(state, ev["event_id"], key)
+            elif old_id and old_id["rank"] == 2:
+                # Pri starých obálkach bez časovej kotvy ani dátumu máme len presné meno.
+                legacy = (started is None and detail["started"] is None and not ev["date_closed"]
+                          and ev["label"] and ev["label"] == old_id["name"]
+                          and (ev["price"], ev["enabled"]) == (old["price"], old["enabled"]))
+                if not legacy and not _same_selection(old_id, ev, entry, detail["binding"]):
+                    _invalidate_market(state, ev["event_id"], key)
                     # Od víťaza závisia aj roly iných trhov. Manifest kódy nepozná.
                     self._manifest.drop_fixture(eid)
         # Od posledného úplného mapovania vrátane kompaktných potvrdení (_patch nemení extra).
@@ -835,44 +885,70 @@ class CaptureSource:
                 entry["detail_total_pair"] = tuple((s["opp_id"], s["label"], s["name"]) for s in market["selections"])
             structure[entry["event_id"]] = entry
         complete, reason = _detail_completeness(match, len(structure))
-        side_conflict = mapping.detail_side_conflict(row)
+        side_conflict = mapping.detail_side_conflict(meta, row["markets"], match)
         binding = _binding(meta)
         key = started if started is not None else at
         with self._lock:
             state = self._fx(eid)
             old_detail = state["detail"]
-            if old_detail is None or key >= _order_key(old_detail):
-                # Skontrolovať aj pôvodné hlavičky buniek, kým ich detail pri zhode času
-                # môže nahradiť. Najnovšia hlavička mohla prísť z celkom iného trhu.
-                if (complete and started is not None and key > state.get("conflict_at", math.inf)
-                        and binding.prematch and all(binding.fixture) and not side_conflict and not binding.conflict):
-                    state.pop("conflict_at")
-                if (side_conflict or binding.conflict
-                        or (not complete and old_detail and binding.differs(old_detail["binding"]))
-                        or (key <= state["meta_key"] and binding.differs(_current_binding(state)))):
-                    self._conflict(eid, state, key)
-                for current in state["cells"].values():
-                    if ("binding" in current and _order_key(current) >= key
-                            and binding.differs(current["binding"])):
-                        self._conflict(eid, state, _order_key(current))
+            if (old_detail and state.get("last_complete", (-math.inf, 0))[0] <= key <= _order_key(old_detail)
+                    and _check_detail_overlap(state, cells, key, at)):
+                self._manifest.drop_fixture(eid)
+            if old_detail and (key, at) <= (_order_key(old_detail), old_detail["captured"]):
+                # Odmietnutá verzia štruktúry nesmie zapísať ani jednu bunku alebo meno
+                # do pohľadového trhu. Neúplný detail však starší rozpor nevyvracia.
+                if key >= state.get("last_complete", (-math.inf, 0))[0]:
+                    if (side_conflict or not binding.prematch or binding.differs(old_detail["binding"])
+                            or binding.differs(_current_binding(state))):
+                        self._conflict(eid, state, _order_key(old_detail))
+                self._accepted_at(at)
+                return None
+            # Skontrolovať aj pôvodné hlavičky buniek pred ich nahradením.
+            if (complete and started is not None and key > state.get("conflict_at", math.inf)
+                    and binding.prematch and all(binding.fixture) and not side_conflict and not binding.conflict):
+                state.pop("conflict_at")
+            if (side_conflict or binding.conflict
+                    or (not complete and old_detail and binding.differs(old_detail["binding"]))
+                    or (key <= state["meta_key"] and binding.differs(_current_binding(state)))):
+                self._conflict(eid, state, key)
+            for current in state["cells"].values():
+                if ("binding" in current and _order_key(current) >= key
+                        and binding.differs(current["binding"])):
+                    self._conflict(eid, state, _order_key(current))
+            if (complete and started is not None and binding.prematch and all(binding.fixture)
+                    and "conflict_at" not in state):
+                # Autoritatívna oprava pred zápisom cien. Pôvodný trh nesmie pri neskoršom
+                # čistení odstrániť už opravený výber, ani mu požičať atribúciu pohľadu.
+                pending = state["market_conflicts"]
+                for event_id, since in list(pending.items()):
+                    if key > since:
+                        del pending[event_id]
+                for oid, cell in cells.items():
+                    old = state["cells"].get(oid)
+                    if (old and old["event_id"] != cell["event_id"] and key > _order_key(old)
+                            and old["event_id"] not in pending and cell["event_id"] not in pending
+                            and not cell.get("ambiguous")):
+                        state["events"][old["event_id"]]["view_opps"].discard(oid)
+                        del state["cells"][oid], state["identity"][oid]
+                        state["v3_seen"].pop(oid, None)
             for cell in cells.values():
                 self._apply_cell(state, cell, started=started, captured=at, channel=_CH_DETAIL,
                                  view=None, eid=eid)
             self._apply_meta(state, meta, key, 3, eid)
-            if old_detail is None or (key, at) > (_order_key(old_detail), old_detail["captured"]):
-                if complete:
-                    state["last_complete"] = (key, at)
-                for entry in structure.values():
-                    _late_identity(state, entry, cells, binding, complete and "conflict_at" not in state, started)
-                # Zloženie čerstvého detailu pred union-merge so staršími bunkami: učenie manifestu
-                # smie vidieť len zloženie, ktoré tento detail skutočne dosvedčil.
-                fresh_opps = {event_id: list(entry["opps"]) for event_id, entry in structure.items()}
-                # Autorita rozsahu len pri prísne novšej (alebo prvej) štruktúre. Či už je detail
-                # úplný, alebo nie – jeho bunky sa zlúčili vyššie; tu sa rozhoduje len náhrada rozsahu.
-                self._replace_structure(state, structure, started=started, captured=at,
-                                        complete=complete, reason=reason)
-                state["detail"]["binding"] = binding
-                self._learn_structure(eid, state, meta, fresh_opps, key, complete)
+            if complete:
+                state["last_complete"] = (key, at)
+            for entry in structure.values():
+                _late_identity(state, entry, cells, binding, complete and "conflict_at" not in state, started)
+                if entry.get("identity_issue"):
+                    latest = max((_order_key(state["cells"][oid]) for oid in entry["opps"]
+                                  if oid in state["cells"]), default=key)
+                    _invalidate_market(state, entry["event_id"], max(key, latest))
+            # Manifest smie vidieť len zloženie, ktoré tento detail skutočne dosvedčil.
+            fresh_opps = {event_id: list(entry["opps"]) for event_id, entry in structure.items()}
+            self._replace_structure(state, structure, started=started, captured=at,
+                                    complete=complete, reason=reason)
+            state["detail"]["binding"] = binding
+            self._learn_structure(eid, state, meta, fresh_opps, key, complete)
             self._scopes[_CH_DETAIL] = {"op": _CH_DETAIL, "match_id": eid, "at": at}
             # Detail slúži aj aktívnej revalidácii: ide von hneď, aj keď len potvrdil ceny.
             state["dirty"] = state["urgent"] = True
@@ -924,7 +1000,9 @@ class CaptureSource:
                     structure[event_id] = old
                 else:
                     entry = structure[event_id]
-                    if not set(old["opps"]).issubset(entry["opps"]):
+                    if old.get("identity_issue"):
+                        entry["identity_issue"] = old["identity_issue"]
+                    elif not set(old["opps"]).issubset(entry["opps"]):
                         entry["identity_issue"] = "neúplný detail nepotvrdil celú zostavu výberov"
                     entry["opps"] = list(dict.fromkeys((*entry["opps"], *old["opps"])))
         dropped = []
@@ -953,17 +1031,14 @@ class CaptureSource:
         for event_id in list(state["tombstones"]):
             if event_id in structure:
                 del state["tombstones"][event_id]          # trh sa v novšej štruktúre vrátil
-        # Členstvo: bunky detailu + externé bunky prísne novšie než detail (napr. nová čiara z pohľadu).
+        # Iba úplný detail vyššie odstránil staršie externé bunky. Čas neúplného
+        # detailu nič nevypovedá o členstve v iných trhoch.
         for event_id, entry in structure.items():
             event = state["events"].setdefault(event_id, {"view_opps": set(), "extra_opps": set()})
-            extras = set()
-            for opp in event["view_opps"]:
-                if opp in entry["opps"]:
-                    continue
-                cell = state["cells"].get(opp)
-                if cell is not None and cell["channel"] != _CH_DETAIL and _order_key(cell) > key:
-                    extras.add(opp)
+            extras = event["view_opps"].difference(entry["opps"])
             event["extra_opps"] = extras
+            if extras and (complete or entry["event_stat_id"] in _WINNERS or entry.get("detail_total_pair")):
+                _invalidate_market(state, event_id, max(_order_key(state["cells"][oid]) for oid in extras))
         state["dirty"] = True
 
     # ------------------------------------------------------------------------ zoznam / pohľad
@@ -1090,7 +1165,7 @@ class CaptureSource:
                    "source": {"endpoint": _CH_DETAIL}}
             if structured.get("identity_issue") or extras or len(cells) != len(members):
                 raw["identity_issue"] = structured.get("identity_issue") or "zmenená zostava výberov"
-                raw["identity_conflict"] = (structured["event_stat_id"] == "WINNER_3W-1/1"
+                raw["identity_conflict"] = (structured["event_stat_id"] in _WINNERS
                                             or bool(structured.get("detail_total_pair")))
             elif "detail_total_pair" in structured and len(members) == len(cells) == 2:
                 raw["detail_total_pair"] = all(
@@ -1114,8 +1189,6 @@ class CaptureSource:
                      for ev in cells]
         raw = {"event_id": event_id, "name": view, "label": None, "event_group_id": view,
                "selections": raw_cells, "source": {"endpoint": newest["channel"]}}
-        if any(ev.get("ambiguous") for ev in cells):
-            raw["identity_issue"] = "rozpor natívnej identity výberu"
         return raw, {ev["opp_id"]: ev for ev in cells}
 
     def _export_fixture(self, eid: str, state: dict, opps: list | None = None,
@@ -1130,6 +1203,9 @@ class CaptureSource:
             if built is None:
                 continue
             raw, cells = built
+            if event_id in state["market_conflicts"] or any(ev["ambiguous"] for ev in cells.values()):
+                raw["identity_issue"] = "rozpor natívnej identity výberu"
+                raw["identity_conflict"] = True
             raws.append(raw)
             evidence[event_id] = cells
         row = dict(meta)
@@ -1160,8 +1236,7 @@ class CaptureSource:
                           and all(ev["started"] is None and not ev["binding"].conflict
                                   and ev["binding"].prematch for ev in cells.values()))
             unconfirmed = (fixture.identity_conflict and not standalone) or bool(raw.get("identity_issue"))
-            blocked = fixture.identity_conflict or raw.get("identity_conflict") or any(
-                ev.get("ambiguous") for ev in cells.values())
+            blocked = fixture.identity_conflict or raw.get("identity_conflict")
             if opps is not None:
                 opps.append(tuple(cells))
             confirms = [(ev["started"] if ev["started"] is not None else ev["captured"])
@@ -1218,7 +1293,7 @@ class CaptureSource:
     def _sparse_export(self, eid: str, state: dict) -> Fixture | None:
         """Len ceny/dostupnosť pri stabilnej klasifikácii. Hlavičku a fázu vždy načítaj nanovo."""
         touched = state.get("touched")
-        if touched is None or state["identity_conflicts"]:
+        if touched is None or state["market_conflicts"]:
             return None
         base, groups = state.get("probe", (state["export"], state["opps"]))
         if base is None or base.identity_conflict or len(touched) >= len(base.markets):
