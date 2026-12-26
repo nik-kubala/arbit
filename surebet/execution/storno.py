@@ -12,6 +12,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Any
 
+from ..bookmaker_registry import EXECUTION_ROLES
+
 CANONICAL_BOOKMAKERS: tuple[str, ...] = (
     "FortunaSK",
     "NikeSK",
@@ -346,7 +348,10 @@ def select_leg_order(
         sort_rank = rule.rank if (priority_group == 1 and effective_rank == 50) else effective_rank
         candidates.append((priority_group, sort_rank, canonical, idx, raw_book.strip(), leg, rule, verified_online))
 
-    candidates.sort(key=lambda item: (item[0], item[1], item[2], item[3]))
+    # Keep cancellation evidence intact. The pilot and the state machine must both
+    # prefer an eligible first leg even if the other book has a better storno rank.
+    candidates.sort(key=lambda item: (item[0], item[7] and EXECUTION_ROLES.get(item[2]) != "EITHER",
+                                      item[1], item[2], item[3]))
 
     if require_verified_leg1 and not candidates[0][7]:
         raise ValueError(

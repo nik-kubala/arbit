@@ -56,7 +56,7 @@ while any problem exists. An adapter that reports no `declared` gets the standin
 
 ### Scope of a comprehensive claim
 
-Report PREMATCH and LIVE separately, with the acquisition shape (native or browser exception),
+Report PREMATCH and in-play separately, with the acquisition shape (native, Chrome/CDP or hybrid),
 date, run duration and configuration. Compare independently declared vs collected sports, competitions,
 events, markets, selections and prices wherever a reference exists; a missing denominator remains
 unverified, never inferred from the collected set. Explain differing catalogue/detail timestamps.

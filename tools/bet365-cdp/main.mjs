@@ -12,6 +12,7 @@ import {NikeCollector, NIKE_HOME, NIKE_ORIGIN} from './nike.mjs';
 import {DoxxCollector, DOXX_HOME, DOXX_ORIGIN} from './doxx.mjs';
 import {FortunaCollector, FORTUNA_HOME, FORTUNA_ORIGIN} from './fortuna.mjs';
 import {TipsportCollector, TIPSPORT_ORIGIN, TIPSPORT_HOME} from './tipsport.mjs';
+import {ChanceCollector, CHANCE_ORIGIN, CHANCE_HOME} from './chance.mjs';
 import {assertTipsportRoute, gatewayVerification, tipsportRetries} from './tipsport-gateway.mjs';
 import {TiposCollector, SITES as TIPOS_SITES} from './tipos.mjs';
 import {SynottipAuth401} from './synottip-auth401.mjs';
@@ -218,7 +219,7 @@ const router = createSiteQueueRouter({
 // Meranie prenosu vlastných kariet (traffic.mjs): jedno počítadlo na stránku, prežije výmenu karty, nový proces = nová epocha.
 const METERS = new Map();
 const ORIGINS = {bet365: 'https://www.bet365.com', nike: NIKE_ORIGIN, doxxbet: DOXX_ORIGIN, fortuna: FORTUNA_ORIGIN, tipsport: TIPSPORT_ORIGIN,
-  stake: STAKE_ORIGIN, tipos: TIPOS_SITES.tipos.origin, synottip: TIPOS_SITES.synottip.origin};
+  stake: STAKE_ORIGIN, tipos: TIPOS_SITES.tipos.origin, synottip: TIPOS_SITES.synottip.origin, chance: CHANCE_ORIGIN};
 const BET365_TABS = new Set(['fast', 'lists', 'detail3', 'detail4']);
 async function metered(name, tab, generation) {
   const site = BET365_TABS.has(name) ? 'bet365' : name;
@@ -630,7 +631,8 @@ function collectorState(key, requireExisting = false) {
 // pozadie stránky tak nemá žiadnu nechránenú medzeru. Kolektor musí networkPaced potvrdiť, inak sa karta neotvorí
 // (bez potvrdenia by čakal dvakrát: sám aj cez permit). Na konci epizódy sa karta zavrie – zatvorená stránka
 // neposiela nič, preto medzi epizódami nikdy nebeží pozadie bez interceptu.
-const nike = {collector: null, connected: false}, fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false};
+const nike = {collector: null, connected: false}, fortuna = {collector: null, connected: false}, doxx = {collector: null, connected: false},
+  chance = {collector: null, connected: false};
 // Číslo prideľuje brána pred prvou navigáciou. Oneskorený upload nesmie prevziať číslo novej karty.
 async function claimNikeEpisode({previous, claim}) {
   const response = await api('/api/ingest-nike-generation', {method: 'POST',
@@ -694,7 +696,17 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       tab = await ownTab(key, createBudgetPermit({col, lost, ledger}), ledger, new URL(home).origin, generation);
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(home, () => off(key) || d.paused()) === false) continue;
-      await checkLanding(tab, ledger);
+      if (key === 'chance') {
+        try {
+          if (!await waitOfferSessionReady(tab, ledger, {origin: CHANCE_ORIGIN, stop: () => off(key) || d.paused()})) continue;
+        } catch {
+          // Nespúšťať REST ani slučku nových navigácií s nepotvrdenou reláciou.
+          if (!accountingStop(key, label, ledger, report)) stopSite(key, label, 'nepotvrdená relácia');
+          continue;
+        }
+      } else {
+        await checkLanding(tab, ledger);
+      }
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       box.collector = col; box.connected = true; box.ledger = ledger;
       say(label + ': karta pripravená, zber beží (tempo najviac ' + col.rate.toFixed(1) + '/s, zoznamy každých ' + col.roundSec + ' s).');
@@ -744,10 +756,11 @@ function hasValidJsessionCookie(cookies, nowSec = now()) {
     return true;
   });
 }
-// Po navigácii na /kurzy počká na dokončenie hlavného dokumentu (readyState === 'complete' na origin Tipsportu),
+// Po navigácii na /kurzy počká na dokončenie hlavného dokumentu na vlastnom origine,
 // overí pristátie bez výzvy (checkLanding), prítomnosť platného cookie JSESSIONID a krátke usadenie serverovej
 // relácie pred prvým REST dopytom. Zlyhanie ledgera (401/403/429/302/challenge/unconfirmed) vyhodí okamžite.
-async function waitTipsportSessionReady(tab, ledger, {
+async function waitOfferSessionReady(tab, ledger, {
+  origin = TIPSPORT_ORIGIN,
   stop = () => false,
   nowFn = now,
   sleepFn = sleep,
@@ -759,23 +772,22 @@ async function waitTipsportSessionReady(tab, ledger, {
   let waitedMs = 0;
   const stepMs = Math.max(1, pollMs);
   const expired = () => waitedMs >= timeoutMs || (nowFn() - started) * 1000 >= timeoutMs;
-  const checkLedger = () => {
-    if (!ledger.incomplete && !ledger.documentOK) ledger.fail('unconfirmed_main_document');
+  const checkLedger = (pending = false) => {
+    if (!pending && !ledger.incomplete && !ledger.documentOK) ledger.fail('unconfirmed_main_document');
     if (ledger.incomplete) throw new Error(ledger.incomplete);
   };
   const checkTab = () => {
     if (!tab || tab.closed) throw new Error('karta sa zatvorila počas inicializácie');
   };
-  checkLedger();
-  if (stop()) return false;
-  checkTab();
   let loaded = false;
   for (;;) {
-    checkLedger();
+    // Po commite navigácie ešte nemuselo prísť potvrdenie hlavného dokumentu.
+    // Chance naň čaká len do deadline; neúplné účtovníctvo končí okamžite.
+    checkLedger(origin === CHANCE_ORIGIN && !expired());
     if (stop()) return false;
     checkTab();
-    loaded = await tab.evaluateAsync(
-      `location.origin === ${JSON.stringify(TIPSPORT_ORIGIN)} && document.readyState === 'complete'`,
+    loaded = ledger.documentOK && await tab.evaluateAsync(
+      `location.origin === ${JSON.stringify(origin)} && document.readyState === 'complete'`,
       5000,
     ) === true;
     if (loaded || expired()) break;
@@ -792,7 +804,8 @@ async function waitTipsportSessionReady(tab, ledger, {
     checkLedger();
     if (stop()) return false;
     checkTab();
-    const {cookies = []} = await tab.s.send('Network.getCookies', {urls: [TIPSPORT_ORIGIN + '/']});
+    const {cookies = []} = await tab.s.send('Network.getCookies', {urls: [origin + '/']},
+      origin === CHANCE_ORIGIN ? timeoutMs : undefined);
     hasCookie = hasValidJsessionCookie(cookies, nowFn());
     if (hasCookie || expired()) break;
     await sleepFn(stepMs);
@@ -856,7 +869,7 @@ async function tipsportLoop() {
       // neočakávané zatvorenie karty musí vyhodiť výnimku do catch -> exponenciálny backoff tipsportRetries.
       const stopBoot = () => d.off() || d.paused();
       if (await tab.navigate(TIPSPORT_HOME, stopBoot) === false) continue;
-      if (await waitTipsportSessionReady(tab, ledger, {stop: stopBoot}) === false) continue;
+      if (await waitOfferSessionReady(tab, ledger, {stop: stopBoot}) === false) continue;
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       ready = now();
       tipsport.collector = col; tipsport.connected = true; tipsport.ledger = ledger;
@@ -1278,7 +1291,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
 
 // Samoobnova: keď sa zmení súbor programu (nahrá sa nová verzia), program skončí s kódom 75 a spúšťací súbor ho hneď
 // spustí znova – nikto nemusí nič zatvárať. Okno Chrome zostáva otvorené.
-const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
+const SELF = ['main.mjs', 'core.mjs', 'cdp.mjs', 'plan.mjs', 'queue.mjs', 'traffic.mjs', 'adaptive-rate.mjs', 'nike.mjs', 'tipsport.mjs', 'fortuna.mjs', 'doxx.mjs', 'chance.mjs', 'tipos.mjs', 'tipsport-gateway.mjs', 'tipsport-cells.mjs', 'tipsport-plan.mjs', 'tipsport-verify.mjs', 'stake.mjs', 'stake-lifecycle.mjs', 'target-resources.mjs', 'browser-budget.mjs', 'resource-ledger.mjs', 'transport-timing.mjs', 'bookmaker-config.mjs', 'proxy.mjs', 'blocked.mjs', 'overlap.mjs', 'pool.mjs'].map(f => path.join(HERE, f));
 SELF.push(path.join(HERE, 'synottip-auth401.mjs'), path.join(HERE, 'synottip-document.mjs'));
 // Samoobnova sleduje všetky importované moduly (aj tranzitívne: proxy/blocked/overlap/pool/tipsport-* zdroje
 // ovplyvňujú rozpočet a trasy, takže ich zmena musí reštartovať program rovnako) plus centrálne konfigurácie –
@@ -1296,6 +1309,27 @@ const mtimePollTimer = setInterval(() => { if (mtimes() !== startMtimes) { shutd
 if (process.env.SUREBET_MAIN_NO_AUTOSTART === '1') {
   stopPollTimer.unref();
   mtimePollTimer.unref();
+}
+
+// Meranie a zápis používajú tých istých držiteľov kariet. Permit už započítal aj
+// pozadie, ide len o telemetriu bez ďalšieho zásahu do regulácie tempa.
+export function sampleBudget(key, holder, nowFn = now) {
+  const col = holder.collector;
+  feedBackground(holder, col, nowFn);
+  const rate = col && (col.adaptive || col.limiter);
+  return {
+    connected: !!holder.connected,
+    off: off(key) || null,
+    network_paced: col ? col.networkPaced === true : null,
+    admitted: col ? col.admitted || 0 : 0,
+    own_requests: col && col.stat ? col.stat.requests ?? null : null,
+    actual_rps: col && Number.isFinite(col.actualRps) ? Math.round(col.actualRps * 100) / 100 : null,
+    background_rps: col && Number.isFinite(col.backgroundRps) ? Math.round(col.backgroundRps * 100) / 100 : null,
+    current_rps: rate && Number.isFinite(rate.current) ? Math.round(rate.current * 100) / 100 : null,
+    hard_rps: rate && Number.isFinite(rate.hard) ? rate.hard : null,
+    accounting: holder.ledger ? holder.ledger.snapshot() : null,
+    upload: router.siteSummary(key),
+  };
 }
 
 async function main() {
@@ -1323,6 +1357,19 @@ async function main() {
   if (cfg.sites.includes('tipsport')) tipsportLoop();
   if (cfg.sites.includes('fortuna')) siteLoop(fortuna, 'fortuna', 'Fortuna', FORTUNA_HOME, FortunaCollector);
   if (cfg.sites.includes('doxxbet')) siteLoop(doxx, 'doxxbet', 'DOXXbet', DOXX_HOME, DoxxCollector);
+  // Chance: karta sa otvorí LEN s výslovne schváleným rozpočtom z centrálnej konfigurácie (fail closed
+  // ako Tipsport) – bez centrály, bez enabled===true alebo s neplatnými stropmi sa neotvorí vôbec
+  // (žiadna navigácia ani fetch bez explicitného platného rozpočtu; kolektor je tiež fail closed).
+  if (cfg.sites.includes('chance')) {
+    const bc = cfg.central && cfg.central.chance;
+    if (!cfg.central || bc?.enabled !== true || bc.authoritative_source !== 'bookmakers.json'
+        || !(Number(bc.operator_desired_max_rps) > 0 && Number(bc.authorized_max_rps) > 0
+             && Number(bc.effective_ceiling_rps) > 0 && Number(bc.technical_max_rps) > 0)) {
+      say('Chance: chýba výslovne schválený rozpočet v centrálnej konfigurácii; kartu neotváram (fail closed).');
+    } else {
+      siteLoop(chance, 'chance', 'Chance', CHANCE_HOME, ChanceCollector);
+    }
+  }
   if (cfg.sites.includes('tipos')) tiposLoop();
   if (cfg.sites.includes('stake')) stakeLoop();      // 13. 11. 2026: len prematch; životný cyklus v stake-lifecycle.mjs
   // Synottip beží spolu s Tiposom (rovnaký zberač); vypnutie: "synottip": false v config.json. Samostatne: "synottip" v sites.
@@ -1342,9 +1389,10 @@ async function main() {
   setInterval(() => {
     const l = stats.lanes, c = nike.collector, tc = tipsport.collector, s = cfg.standalone && b365 ? planner.stats() : null;
     const fc = fortuna.collector;
-    // Oddelené meranie vlastných požiadaviek a pozadia stránky (browser-budget.mjs): permit už pozadie
-    // admittuje cez ten istý regulátor, preto ide o čistú telemetriu – žiadny druhý odhad v rozpočte.
-    for (const holder of [nike, fortuna, doxx, tipsport, tipos, synottip, stake]) if (holder.collector) feedBackground(holder, holder.collector, now);
+    const budgets = {};
+    for (const [key, holder] of Object.entries({nike, fortuna, doxxbet: doxx, tipsport, tipos, synottip, stake, chance})) {
+      if (BUDGET_SITES.has(key) || holder.collector) budgets[key] = sampleBudget(key, holder);
+    }
     const bg = x => Number.isFinite(x && x.backgroundRps) ? ' · pozadie ' + x.backgroundRps.toFixed(2) + '/s' + (Number.isFinite(x.actualRps) ? ' z ' + x.actualRps.toFixed(2) + '/s' : '') : '';
     const oc = tipos.collector;
     if (oc) say(`${oc.S.label}: požiadaviek ${oc.stat.ok} (zoznamy ${oc.stat.lists}, detaily ${oc.stat.details}) · zápasov v zoznamoch ${oc.events} · chyby ${oc.stat.fail + oc.stat.timeout}` +
@@ -1377,30 +1425,6 @@ async function main() {
       (s ? ` · ligy a turnaje: ${s.ok} so zápasmi (tenis ${s.tennis}), ${s.empty} prázdnych, ${s.fresh} nových · futbalové zápasy: ${s.fixtures} (do 24 h ${s.soon}) · obsah Bet365: ${s.content}` : '') +
       ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (l.detail3 ? ` · karta 3: ${l.detail3.reason}` : '') + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
     // Stav pre kontrolu bez čierneho okna (žiadne tajné údaje): čo program robí a či server dáta prijíma.
-    // Rozpočty zdrojov v status.json: oddelene vlastné požiadavky kolektora a pozadie stránky (merané na permite),
-    // čerpanie voči efektívnemu stropu a dôvod zákazu. Kolektor sa reportuje len počas behu epizódy.
-    const budgets = {};
-    for (const [key, holder] of [['nike', nike], ['fortuna', fortuna], ['doxxbet', doxx], ['tipsport', tipsport], ['tipos', tipos], ['synottip', synottip], ['stake', stake]]) {
-      const col = holder.collector;
-      if (!BUDGET_SITES.has(key) && !col) continue;
-      const rate = col && (col.adaptive || col.limiter);
-      budgets[key] = {
-        connected: !!holder.connected,
-        off: off(key) || null,
-        network_paced: col ? col.networkPaced === true : null,
-        admitted: col ? col.admitted || 0 : 0,
-        own_requests: col && col.stat ? col.stat.requests ?? null : null,
-        actual_rps: col && Number.isFinite(col.actualRps) ? Math.round(col.actualRps * 100) / 100 : null,
-        background_rps: col && Number.isFinite(col.backgroundRps) ? Math.round(col.backgroundRps * 100) / 100 : null,
-        current_rps: rate && Number.isFinite(rate.current) ? Math.round(rate.current * 100) / 100 : null,
-        hard_rps: rate && Number.isFinite(rate.hard) ? rate.hard : null,
-        // Spoločné účtovníctvo kontextov karty (resource-ledger.mjs): `http.granted` = povolenia permitom,
-        // `http.attempted`/`completed` = skutočné požiadavky z CDP, `ws.*` oddelené (Fetch upgrade nevidí).
-        accounting: holder.ledger ? holder.ledger.snapshot() : null,
-        // Izolovaná fronta odosielania tejto stávkovky (queue.mjs router).
-        upload: router.siteSummary(key),
-      };
-    }
     const uploadAgg = router.summary();
     try { fs.writeFileSync(path.join(DATA, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
       plan_mode: GATE.state().mode, plan_valid: GATE.state().valid, plan_error: GATE.state().error, denied: DENY.all(), marker_pending: POSTER.pending(),
@@ -1446,7 +1470,7 @@ async function main() {
     await sleep(5000);
   }
 }
-export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget, wantReceipt, upload, stakeUpload, router, purgeStakeQueue, writeEpisodeRecord, hasValidJsessionCookie, waitTipsportSessionReady};
+export {ownTab, ownTabRaw, metered, METERS, closeOwnTarget, wantReceipt, upload, stakeUpload, router, purgeStakeQueue, writeEpisodeRecord, hasValidJsessionCookie, waitOfferSessionReady as waitTipsportSessionReady};
 if (process.env.SUREBET_MAIN_NO_AUTOSTART !== '1') {
   main().catch(e => { console.error(e.message || e); process.exit(1); });
 }
