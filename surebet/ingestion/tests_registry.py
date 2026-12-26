@@ -247,6 +247,30 @@ class RegistryTests(unittest.TestCase):
         self.assertFalse(store.catalogue())
         self.assertEqual(runner.errors, 1)
 
+    def test_undeclared_fixture_mode_rejects_whole_batch_before_store(self):
+        from .contract import Batch, Fixture, Health, SNAPSHOT
+
+        for live in (False, True):
+            with self.subTest(live=live):
+                adapter = Adapter()
+                adapter.info = registry.BookmakerInfo("sample", "Sample", "Sample", "",
+                                                      prematch=not live, live=live)
+                store = OddsStore()
+                runner = runtime.Runner(adapter, store)
+                valid = Fixture("1", "Event", "sport", store.now(), 30, live=live)
+                invalid = replace(valid, id="2", live=not live)
+                health = Health(True, "connected")
+                batch = Batch("Sample", "browser", "epoch", 1, SNAPSHOT, store.now(), health,
+                              fixtures=(valid, invalid))
+                adapter.collect = lambda b=batch: [b]
+                with self.assertLogs("surebet.ingestion", level="ERROR"):
+                    runner.pump()
+                self.assertEqual(runner.errors, 1)
+                self.assertFalse(store.catalogue())
+                adapter.collect = lambda b=replace(batch, fixtures=(valid,)): [b]
+                runner.pump()
+                self.assertIsNotNone(store.entry_fixture("Sample", "browser", "1"))
+
     def test_missing_remote_package_does_not_construct_reader(self):
         with patch.dict(runtime._RUNNERS, {}, clear=True), patch.object(config, "INGEST_REMOTE",
                                                                        {"nike": "https://export.invalid"}):

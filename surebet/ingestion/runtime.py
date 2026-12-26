@@ -93,8 +93,12 @@ class Runner:
                 try:
                     stream = getattr(self.adapter, "stream", None)
                     for b in (stream() if stream else self.adapter.collect()):
-                        if b.bookmaker != self.adapter.info.bookmaker:
+                        info = self.adapter.info
+                        if b.bookmaker != info.bookmaker:
                             raise ValueError("batch identity mismatch")
+                        if not (info.live and info.prematch) and any(
+                                not (info.live if fx.live else info.prematch) for fx in b.fixtures):
+                            raise ValueError("undeclared fixture mode")
                         res = self.store.apply(b)   # vzdialený adaptér dávky vydáva priebežne, ako prúdy dorazia
                         if am01.active(b.bookmaker, b.source):
                             am01.emit('apply', b.epoch, b.seq, b.at, end=time.time(), accepted=res.status == APPLIED,
