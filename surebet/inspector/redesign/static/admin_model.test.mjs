@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   bKey, bookStatus, qualityOf, normQuality, seriesFor, overallVerdict, bandwidthBooks,
   bandwidthSeries, unitRows, hostInfo, ingestionRows, collectorRows, rateRows, bookModes, formatSince, unitStateLabel,
+  durableMemoryInfo, durableUnitSeries, durableAvailableSeries, reserveLabel,
 } from "./admin_model.js";
 
 assert.equal(bKey("FortunaSK"), "fortuna");
@@ -101,5 +102,85 @@ assert.equal(formatSince(null), null);
 assert.equal(formatSince("hotovo"), "hotovo");
 assert.equal(unitStateLabel({ active: "active", sub: "running" }), "aktívna · beží");
 assert.equal(unitStateLabel({ active: "failed", sub: "failed" }), "zlyhaná · zlyhala");
+
+// --- durableMemoryInfo: trvalá 14-dňová RAM história ---
+// chýbajúce/neplatné dáta = available:false, žiadna výnimka
+assert.equal(durableMemoryInfo(null).available, false);
+assert.equal(durableMemoryInfo({}).available, false);
+assert.equal(durableMemoryInfo({ host: { memory: { durable: { available: false } } } }).available, false);
+assert.equal(durableMemoryInfo({ host: { memory: {} } }).available, false);
+
+// platné durable dáta
+const durableHost = { host: { memory: { durable: {
+  available: true,
+  ranges: {
+    "1h": [
+      { at: 1000, available_mb: 8000, units_mb: { "surebet-server-inspector.service": 200, "surebet-server-scanner.service": 300 } },
+      { at: 1300, available_mb: 7500, units_mb: { "surebet-server-inspector.service": 220 } },
+      { at: 1600, available_mb: null, units_mb: {} },
+      "neplatný záznam",
+      { at: "zle", available_mb: 1 },
+    ],
+    "6h": [{ at: 2000, available_mb: 7000, units_mb: { "surebet-server-inspector.service": 250 } }],
+    "24h": [],
+  },
+  reserve: { level: "warn", available_mb: 1500, trend: "falling", at: 1600 },
+  growth: [
+    { unit: "surebet-server-scanner.service", from_mb: 100, to_mb: 500, since: 500 },
+    { unit: 123 },           // neplatný – bez string unit
+    null,
+    { unit: "surebet-server-gateway.service", from_mb: "zle", to_mb: 300, since: null },
+  ],
+  oldest_at: 500,
+  newest_at: 1600,
+} } } };
+
+const dinfo = durableMemoryInfo(durableHost);
+assert.equal(dinfo.available, true);
+assert.equal(dinfo.ranges["1h"].length, 3, JSON.stringify(dinfo.ranges["1h"]));  // 2 neplatné odfiltrované
+assert.equal(dinfo.ranges["1h"][0].available_mb, 8000);
+assert.equal(dinfo.ranges["1h"][0].units_mb["surebet-server-inspector.service"], 200);
+assert.equal(dinfo.ranges["1h"][2].available_mb, null);   // null ostáva null
+assert.deepEqual(dinfo.ranges["1h"][2].units_mb, {});
+assert.equal(dinfo.ranges["24h"].length, 0);
+assert.equal(dinfo.reserve.level, "warn");
+assert.equal(dinfo.reserve.trend, "falling");
+assert.equal(dinfo.reserve.available_mb, 1500);
+assert.equal(dinfo.growth.length, 2, JSON.stringify(dinfo.growth));  // 1 neplatný odfiltrovaný
+assert.equal(dinfo.growth[0].unit, "scanner");   // prefix surebet-server- a .service odstránené
+assert.equal(dinfo.growth[0].from_mb, 100);
+assert.equal(dinfo.growth[0].to_mb, 500);
+assert.equal(dinfo.growth[1].unit, "gateway");
+assert.equal(dinfo.growth[1].from_mb, null);      // nečíselná hodnota = null
+assert.equal(dinfo.oldest_at, 500);
+assert.equal(dinfo.newest_at, 1600);
+
+// reserve s neplatným levelom → unknown
+const badReserve = durableMemoryInfo({ host: { memory: { durable: {
+  available: true, ranges: {}, reserve: { level: "hacker", available_mb: 1 }, growth: [],
+} } } });
+assert.equal(badReserve.reserve.level, "unknown");
+
+// --- durableUnitSeries / durableAvailableSeries ---
+assert.deepEqual(durableUnitSeries(dinfo.ranges, "1h", "surebet-server-inspector.service"),
+  [[1000, 200], [1300, 220]]);
+assert.deepEqual(durableUnitSeries(dinfo.ranges, "1h", "neexistujuca"), []);
+assert.deepEqual(durableUnitSeries(dinfo.ranges, "24h", "surebet-server-inspector.service"), []);
+assert.deepEqual(durableUnitSeries(null, "1h", "x"), []);
+assert.deepEqual(durableAvailableSeries(dinfo.ranges, "1h"), [[1000, 8000], [1300, 7500]]);
+assert.deepEqual(durableAvailableSeries(dinfo.ranges, "6h"), [[2000, 7000]]);
+assert.deepEqual(durableAvailableSeries(null, "1h"), []);
+
+// --- reserveLabel ---
+assert.deepEqual(reserveLabel(null), { level: "unknown", text: "Bez údajov" });
+assert.equal(reserveLabel({ level: "ok", trend: "stable" }).level, "ok");
+assert.equal(reserveLabel({ level: "ok", trend: "stable" }).text, "Rezerva RAM v poriadku");
+assert.equal(reserveLabel({ level: "warn", trend: "stable" }).level, "warn");
+assert.equal(reserveLabel({ level: "critical", trend: "falling" }).level, "bad");
+assert.equal(reserveLabel({ level: "critical", trend: "falling" }).text, "Kritická rezerva RAM");
+// falling trend pri ok leveli povýši na warn
+assert.equal(reserveLabel({ level: "ok", trend: "falling" }).level, "warn");
+assert.equal(reserveLabel({ level: "ok", trend: "falling" }).text, "Rezerva RAM klesá");
+assert.equal(reserveLabel({ level: "unknown", trend: null }).level, "unknown");
 
 console.log("admin_model.test.mjs OK");

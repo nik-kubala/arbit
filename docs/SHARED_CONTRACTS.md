@@ -1171,3 +1171,68 @@ class DeepLinkTarget:
 ### A.3 Odložené mimo Wave 2B
 - CLI nástroj `surebetctl config` a samostatný agregačný endpoint `/api/telemetry/summary` (C12) — odložené do post-deploy iterácie po nasadení a overení Wave 2B na produkčnom Inspectore.
 - Aktivácia `unified_300s` TTL a 20 RPS v produkcii, manuálne overenie/odstránenie Tipos `ACCESS-STOP` po konfigurácii proxy a podpora `socks5h` v Python prostredí (`PySocks` nie je nainštalovaný v `requirements.txt` — pre `socks5h` sa fail-closed zastaví, kým nebude doplnený `PySocks`, zatiaľ čo `http`/`https` proxy funguje priamo).
+
+---
+
+## C13. Trvalá ohraničená 14-dňová história RAM (`memory.durable` v `surebet-host-status/1`)
+
+### 1. Účel
+Nízko-latenčná `history.json` monitora sa prepisuje celá pri každom polle a rotovala po ~32 min
+(200 vzoriek / 256 KiB). C13 pridáva **append-only** trvalú históriu per-service RAM s retention
+14 dní pre trendové analýzy, reserve warning a detekciu udržaného rastu – bez zmeny nízko-latenčnej
+cesty.
+
+### 2. Producent a konzument
+- **Producent:** `surebet/server/monitor.py` (`--ram-history-dir`, predvolene `<history parent>/ram-history/`)
+  zapisuje pri každom polle (~15 s) vzorku `{at, available_mb, units_mb}` do denných NDJSON súborov.
+- **Konzument UI:** Inspector `admin.js`/`admin_model.js`číta `memory.durable` zo status.json
+  (ohraničené preagregované rozsahy 1h/6h/24h, reserve status, growth warningy).
+- **Konzument telemetry:** `ram_history.read_reader_history()` pre backend spracovanie reader counters.
+
+### 3. Úložisko a stropy
+| Parameter | Hodnota |
+|---|---|
+| Retention | 14 dní (denné súbory `raw-YYYY-MM-DD.ndjson`, `readers-YYYY-MM-DD.ndjson`) |
+| Max veľkosť denného raw súboru | 2 MiB (pri prekročení sa nové vzorky zahodia) |
+| Max veľkosť denného readers súboru | 1 MiB |
+| Max celková veľkosť adresára | 24 MiB (pri prekročení sa mažú najstaršie dni) |
+| Rollup/prune interval | ~5 min (`ROLLUP_SEC = 300`) |
+| Cache preagregácií pre status | 240 s |
+| Formát | Append-only NDJSON, jeden riadok na vzorku; nikdy sa neprepisuje celý súbor |
+| Zlyhanie disku/korupcia | Tiché preskočenie zápisu/čítania, nikdy pád monitora |
+
+### 4. `memory.durable` v status.json
+```json
+{
+  "available": true,
+  "ranges": {
+    "1h":  [{"at": 1798311600, "available_mb": 8000.0, "units_mb": {"surebet-server-inspector.service": 200.0}}, ...],  // max 12 bodov, 5-min buckety
+    "6h":  [...],  // max 24 bodov, 15-min buckety
+    "24h": [...]   // max 24 bodov, 1-h buckety
+  },
+  "reserve": {"level": "ok|warn|critical|unknown", "available_mb": 8000.0, "trend": "stable|falling|rising", "at": 1798311600},
+  "growth": [{"unit": "surebet-server-scanner.service", "from_mb": 100.0, "to_mb": 500.0, "since": 1798311000}],
+  "oldest_at": 1798311000,
+  "newest_at": 1798311600
+}
+```
+- **Reserve prahy:** `warn` < 2048 MB voľnej RAM, `critical` < 1024 MB; `falling` = pokles > 512 MB za hodinu.
+- **Growth detekcia:** per služba (nie PID), aspoň 1 h dát, delta ≥ 100 MB, ≥ 60 % krokov nahor;
+  medzera > 15 min preruší rad (reštart/výpadok); posledný bod musí byť čerstvý (< 15 min).
+- **UI:** žiadne raw machine fields – len agregované MB série, slovenské popisy, existujúce Obsidian styly.
+
+### 5. reader-memory.json kontrakt (C13a)
+Monitor číta `<state_dir>/<role>/reader-memory.json` pre `role` ∈ {`inspector`, `scanner`}:
+```json
+{"version": 1, "pid": 123, "at": 1798311600,
+ "fixtures": 100, "markets": 500, "selections": 2000,
+ "vector_pairs": 50, "vector_fixtures": 30, "allocated_blocks": 42,
+ "arena_count": 4, "arena_used_bytes": 1024000, "arena_bytes": 2048000, "arena_at": 1798311600}
+```
+- Count polia môžu byť `null` (neznáme) – **nikdy sa nekoerčujú na nulu**; záporné/bool hodnoty = `null`.
+- Platnosť: `at` ≤ 150 s staré, nie v budúcnosti (> 30 s tolerancia), `pid` sa musí zhodovať s `MainPID`
+  bežiacej `surebet-server-<role>.service` (inak stale súbor po reštarte → ignoruje sa).
+- Arena polia sa akceptujú len z čerstvej vzorky (`arena_at` ≤ 600 s); inak sa ignorujú.
+- Deduplikácia v durable backend podľa `(role, at)`.
+- **Žiadne raw reader metriky v UI** – len backend telemetry cez `read_reader_history()`.
+- Implementácia reader strany (zápis súboru) je separátna úloha mimo tohto PR.

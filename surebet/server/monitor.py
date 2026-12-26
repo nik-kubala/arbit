@@ -20,6 +20,8 @@ from typing import Any, Callable
 
 from .memory_monitor import (GUARD_UNIT, compute_growth as _sustained_growth,
                              guard_info, read_guard_journal)
+from .ram_history import (DurableRamHistory, READER_ROLES,
+                          read_reader_memory)
 
 SCHEMA = "surebet-host-status/1"
 HISTORY_MAX_BYTES = 256 * 1024
@@ -510,7 +512,8 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
                  processes_truncated: bool = False,
                  sizes: list[dict[str, Any]] | None = None,
                  state_dir: str | None = None,
-                 guard: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
+                 guard: dict[str, Any] | None = None,
+                 durable: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
     """Čistá funkcia bez I/O okrem voliteľných čítaní; testy dodajú vstupy ručne.
     Growth = udržaný rast RSS jedného PID (nie tvrdenie o úniku pamäte)."""
     samples = history.get("samples") or []
@@ -615,6 +618,25 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
         history["guard_stop_at"] = float(guard_stop_at)
     if guard_stop_reason:
         history["guard_stop_reason"] = str(guard_stop_reason)[:240]
+    # ---- durable 14-day RAM history: preaggregated ranges + reserve/growth warnings ----
+    durable_out: dict[str, Any] | None = None
+    if isinstance(durable, dict) and durable.get("available"):
+        durable_out = durable
+        reserve = durable.get("reserve")
+        if isinstance(reserve, dict):
+            r_level = reserve.get("level")
+            r_mb = reserve.get("available_mb")
+            r_trend = reserve.get("trend")
+            if r_level == "critical" and isinstance(r_mb, (int, float)):
+                alerts.append(f"RAM rezerva kritická: voľných {r_mb:.0f} MB")
+            elif r_level == "warn" and isinstance(r_mb, (int, float)):
+                alerts.append(f"RAM rezerva nízka: voľných {r_mb:.0f} MB")
+            elif r_trend == "falling":
+                alerts.append("RAM rezerva klesá (posledná hodina)")
+        for g in (durable.get("growth") or []):
+            if isinstance(g, dict) and isinstance(g.get("unit"), str):
+                alerts.append(f"{g['unit']}: trvalý rast RAM "
+                              f"{g.get('from_mb', '?')} → {g.get('to_mb', '?')} MB")
     status = {
         "schema": SCHEMA,
         "at": now,
@@ -642,6 +664,7 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             "events": {k: units[k].get("memory_events") for k in units
                        if "memory_events" in units[k]},
             "sizes": sizes_now,
+            "durable": durable_out,
         },
         "alerts": alerts,
     }
@@ -660,7 +683,8 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                  runner: Callable[[list[str]], str] | None = None,
                  proc_root: str = "/proc", state_dir: str | None = None,
                  approval_path: str = MEMORY_APPROVAL_PATH,
-                 journal_runner: Callable[[list[str]], str] | None = None) -> dict[str, Any]:
+                 journal_runner: Callable[[list[str]], str] | None = None,
+                 ram_history: DurableRamHistory | None = None) -> dict[str, Any]:
     history = load_history(history_path)
     names = units if units is not None else (list_units(unit_prefix, runner) or
                                              [unit_prefix + n for n in
@@ -690,6 +714,29 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                        last_stop_at=stop_at, last_stop_reason=stop_reason)
     history["guard_state"] = guard["state"]
     history["guard_approved"] = guard["approved"]
+    # ---- durable RAM history + reader-memory.json ----
+    durable_snapshot: dict[str, Any] | None = None
+    if ram_history is not None:
+        meminfo_now = read_meminfo(str(Path(proc_root) / "meminfo"))
+        avail_now = _num_or_none(meminfo_now.get("MemAvailable"), 1)
+        units_mb_now = {}
+        for name in names:
+            props = raw.get(name) or {}
+            mem = props.get("MemoryCurrent")
+            if isinstance(mem, int) and not isinstance(mem, bool) and mem >= 0:
+                units_mb_now[name] = round(mem / 1048576.0, 1)
+        ram_history.record(float(now), avail_now, units_mb_now)
+        # reader-memory.json pre inspector/scanner – validácia voči MainPID bežiacej jednotky
+        effective_state_dir = state_dir or disk_path
+        for role in READER_ROLES:
+            unit_name = f"{unit_prefix}{role}.service"
+            props = raw.get(unit_name) or {}
+            main_pid = props.get("MainPID")
+            active_pid = main_pid if isinstance(main_pid, int) and not isinstance(main_pid, bool) and main_pid > 0 else None
+            sample = read_reader_memory(effective_state_dir, role, now=float(now),
+                                        active_main_pid=active_pid)
+            ram_history.record_reader(sample)
+        durable_snapshot = ram_history.snapshot(float(now))
     status, _ = build_status(now, raw, history, disk_path=disk_path,
                              meminfo=read_meminfo(str(Path(proc_root) / "meminfo")),
                              psi=read_psi(proc_root), swap_counters=read_vmstat(proc_root),
@@ -697,7 +744,8 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                              processes=fresh if fresh_at is not None else None,
                              processes_at=fresh_at,
                              processes_truncated=fresh_trunc,
-                             state_dir=state_dir or disk_path, guard=guard)
+                             state_dir=state_dir or disk_path, guard=guard,
+                             durable=durable_snapshot)
     save_history(history_path, history)
     p = Path(out_path)
     try:
@@ -719,11 +767,15 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--unit-prefix", default="surebet-server-")
     ap.add_argument("--disk-path", default="/var/lib/surebet-server")
     ap.add_argument("--proc-root", default="/proc")
+    ap.add_argument("--ram-history-dir", default=None,
+                    help="adresár trvalej 14-dňovej RAM histórie (predvolene <history parent>/ram-history)")
     a = ap.parse_args(argv)
     interval = max(0.0, a.interval)
+    ram_dir = a.ram_history_dir or str(Path(a.history).resolve().parent / "ram-history")
+    ram_hist = DurableRamHistory(ram_dir)
     while True:
         collect_once(time.time(), a.out, a.history, a.unit_prefix, disk_path=a.disk_path,
-                     proc_root=a.proc_root)
+                     proc_root=a.proc_root, ram_history=ram_hist)
         if interval <= 0:
             break
         time.sleep(interval)
