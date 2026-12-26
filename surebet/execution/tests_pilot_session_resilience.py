@@ -567,7 +567,7 @@ class TestPilotSessionKeeper(unittest.TestCase):
                     "auto_relogin_cooldown_until": now + 900.0,
                     "last_checked_at": now + 15.0,
                 },
-                now_ts=now + 15.0,
+                now_ts=now + 15.0, confirmed_vnc_stop=True,
             )
             store.update_config({"auto_relogin_enabled": True}, now_ts=now + 15.0)
             bridge.keepalive_replies["FortunaSK"] = [

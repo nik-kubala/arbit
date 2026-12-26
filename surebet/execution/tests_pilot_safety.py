@@ -96,7 +96,7 @@ class TestReservationOwnership(unittest.TestCase):
                     self.peer.update_session_state(bm, {"status": "logged_in", "logged_in": True})
                 self.owner.update_session_state(bm, {**start, "vnc_started_at": T0, "vnc_port": 5998})
                 self.assertEqual(self.peer.get_session(bm).vnc_port, 5998)
-                self.owner.update_session_state(bm, {"status": "logged_out", "login_active": False})
+                self.owner.update_session_state(bm, {"status": "logged_out", "login_active": False}, confirmed_vnc_stop=True)
         self.assertEqual(self.owner.get_today_live_count(), 0)
         self.assertEqual(self.owner.list_attempts(), [])
         _reserve(self.owner, "winner")
@@ -121,6 +121,7 @@ class TestReservationOwnership(unittest.TestCase):
                 restarted.update_session_state("Stake", {"status": "logged_out"})
             stopped, _ = restarted.update_session_state(
                 "Stake", {"status": "logged_out", "login_active": False, "profile_exists": False},
+                confirmed_vnc_stop=True,
             )
             self.assertFalse(stopped.login_active)
             self.assertEqual(stopped.attention_reason, "profile_missing")
@@ -200,7 +201,7 @@ class TestReservationOwnership(unittest.TestCase):
                 _reserve(self.peer, "after-promotion")
             self.assertEqual(blocked.exception.code, "vnc_login_active")
         self.assertTrue(self.peer.get_session("Tipos").login_active)
-        self.peer.update_session_state("Tipos", {"status": "logged_out", "login_active": False})
+        self.peer.update_session_state("Tipos", {"status": "logged_out", "login_active": False}, confirmed_vnc_stop=True)
         with self.assertRaises(PilotConflictError):
             self.owner.update_session_state("Tipos", start, session_action_owner=owner)
         _reserve(self.peer, "after-stop")

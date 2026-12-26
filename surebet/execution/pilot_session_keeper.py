@@ -15,6 +15,7 @@ privilege isolation:
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 import logging
 import math
 import re
@@ -32,6 +33,7 @@ from .pilot_contracts import (
     PILOT_KEEPALIVE_STAGGER_SEC,
     PILOT_RELOGIN_COOLDOWN_SEC,
     SESSION_BOOKMAKERS,
+    PilotConflictError,
     PilotSessionStatus,
     SessionHealthResult,
     MAX_AUTO_LOGINS_PER_DAY,
@@ -1373,11 +1375,11 @@ class PilotSessionKeeper:
             True,
         )
 
-    def finish_vnc(self, bookmaker: str) -> SessionHealthResult:
-        """After a confirmed stop, keep the VNC reservation until the read-only verdict commits."""
+    def finish_vnc(self, bookmaker: str) -> SessionHealthResult | None:
+        """Commit a confirmed stop. Only a completed read returns a new verdict."""
         prev = self._store.get_session(bookmaker)
         if not prev.login_active:
-            return prev
+            return None
         now = float(self._clock())
         raw: Mapping[str, Any] = {}
         reason = "vnc_unverified"
@@ -1394,8 +1396,10 @@ class PilotSessionKeeper:
         verdict, _, problem = _session_verdict(raw)
         gate = _blocking_reason(raw)
         checked = session_observation_time(raw, now, self._store.max_session_age_sec)
-        valid = (raw.get("ok") is True and not raw.get("deferred") and not raw.get("login_active")
-                 and not raw.get("vnc_login_active") and checked is not None and not gate)
+        completed = (raw.get("ok") is True and not raw.get("deferred") and not raw.get("login_active")
+                     and not raw.get("vnc_login_active") and checked is not None
+                     and raw.get("status") in ("logged_in", "logged_out", "needs_attention"))
+        valid = completed and not gate
         confirmed = valid and verdict == PilotSessionStatus.LOGGED_IN
         guest = valid and verdict == PilotSessionStatus.LOGGED_OUT and raw.get("guest_detected") is True
         if gate or valid:
@@ -1417,7 +1421,7 @@ class PilotSessionKeeper:
         else:
             self._notify_vnc_once(bookmaker, reason, auto_relogin_attempted=False, pilot_halted=halted,
                                   prev_manual_vnc=False)
-        return sess
+        return sess if completed else None
 
     def _reconcile_vnc(self) -> str | None:
         status = getattr(self._bridge, "login_status", None)
@@ -1439,6 +1443,16 @@ class PilotSessionKeeper:
                 self.finish_vnc(bm)
                 return bm
         return None
+
+    @contextmanager
+    def _try_session_io(self):
+        with ExitStack() as stack:
+            try:
+                stack.enter_context(self._store.session_io())
+            except PilotConflictError:
+                yield False
+                return
+            yield True
 
     def run_cycle(
         self,
@@ -1471,9 +1485,9 @@ class PilotSessionKeeper:
             if not force:
                 for book in self._store.pending_session_alerts(float(self._clock())):
                     self._send_pending_alert(book)
-                if self._reconcile_vnc():
-                    # The probe already used this tick's browser slot.
-                    return {}
+                with self._try_session_io() as acquired:
+                    if not acquired or self._reconcile_vnc():
+                        return {}
             if not force and self._store.get_config().auto_keepalive_enabled:
                 if not bookmakers:
                     targets += tuple(
@@ -1514,7 +1528,10 @@ class PilotSessionKeeper:
                             break
                     ran_browser = False
                 eff_now = float(self._clock()) if now_ts is None else float(now_ts)
-                res, did_run = self._keepalive_one(bm, now=eff_now, force=force)
+                with self._try_session_io() as acquired:
+                    if not acquired:
+                        break
+                    res, did_run = self._keepalive_one(bm, now=eff_now, force=force)
                 if res is not None:
                     results[bm] = res
                 if did_run:
@@ -1569,14 +1586,17 @@ class PilotSessionKeeper:
             raise PilotDeferError("single_flight_busy", f"Session keeper lock busy during pre-exec relogin for {bm}")
         try:
             # Re-verify after acquiring lock
-            cfg2 = self._store.get_config()
-            sess2 = self._store.get_session(bm)
-            can2, skip2 = self._can_attempt_relogin(cfg2.auto_relogin_enabled, sess2, now)
-            if skip2 in _LOGIN_STOPS:
-                return self._park_login_stop(bm, skip2, now, sess2)
-            if not can2:
-                return None, False
-            outcome, updated_sess, tg_sent = self._execute_single_relogin(bm, now=now, prev_sess=sess2)
+            with self._try_session_io() as acquired:
+                if not acquired or self._store.session_action_active():
+                    return None, False
+                cfg2 = self._store.get_config()
+                sess2 = self._store.get_session(bm)
+                can2, skip2 = self._can_attempt_relogin(cfg2.auto_relogin_enabled, sess2, now)
+                if skip2 in _LOGIN_STOPS:
+                    return self._park_login_stop(bm, skip2, now, sess2)
+                if not can2:
+                    return None, False
+                outcome, updated_sess, tg_sent = self._execute_single_relogin(bm, now=now, prev_sess=sess2)
             if outcome["outcome"] in ("deferred_cpu_psi", "deferred_busy"):
                 defer_code = "cpu_psi_guard" if outcome["outcome"] == "deferred_cpu_psi" else "single_flight_busy"
                 raise PilotDeferError(defer_code, str(outcome.get("detail") or defer_code))

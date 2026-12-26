@@ -2243,10 +2243,19 @@ export function createPilotController({
     }
   }
 
+  function unverifiedVncStop(bk, reply, wasStopped) {
+    return checkVerdict(bk, { session: {
+      status: "needs_attention", auto_login_hold: true,
+      access_stopped: Boolean(wasStopped || reply.session?.access_stopped || status?.sessions?.[bk]?.accessStopped),
+    } });
+  }
+
   async function finishLoginAndCheck(bookmaker) {
     const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
-    if (busyAction) return;
+    if (isSessionActionDisabled(bk, "login-stop")) return;
+    const wasStopped = status?.sessions?.[bk]?.accessStopped;
+    const restricted = wasStopped || status?.sessionActionActive;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -2260,9 +2269,11 @@ export function createPilotController({
       delete vncActive[bk];
       applyStatusPayload(stopRes);
 
-      // Older servers only stopped the service; current servers already checked the profile.
-      const checkRes = stopRes.check_completed === true ? stopRes
-        : await pilotRequest("POST", PILOT_ENDPOINTS.sessionCheck(bk), { body: {} });
+      // Only a legacy response without the field can require a second request.
+      const legacyCheck = !("check_completed" in stopRes) && !restricted
+        && !stopRes.session?.access_stopped && !status?.sessions?.[bk]?.accessStopped && !status?.sessionActionActive;
+      const checkRes = legacyCheck
+        ? await pilotRequest("POST", PILOT_ENDPOINTS.sessionCheck(bk), { body: {} }) : stopRes;
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
       let refreshedStatus;
       if (!applyStatusPayload(checkRes)) {
@@ -2270,7 +2281,9 @@ export function createPilotController({
         if (checkRes === stopRes) refreshedStatus = current;
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
-      const sess = checkVerdict(bk, checkRes, refreshedStatus);
+      const sess = wasStopped || (!legacyCheck && stopRes.check_completed !== true)
+        ? unverifiedVncStop(bk, stopRes, wasStopped)
+        : checkVerdict(bk, checkRes, refreshedStatus);
       feedback = statusError || sess.state === "inconclusive"
         ? { tone: "warn", text: `Reláciu ${bk} sa po ukončení VNC nepodarilo overiť — neoverené ≠ prihlásené.` }
         : sess.loggedIn
@@ -2290,7 +2303,8 @@ export function createPilotController({
   async function cancelVnc(bookmaker) {
     const bk = sessionBook(bookmaker);
     if (!bk || !isUnlocked()) return;
-    if (busyAction) return;
+    if (isSessionActionDisabled(bk, "login-stop")) return;
+    const wasStopped = status?.sessions?.[bk]?.accessStopped;
     const localGen = gen;
     const reqEpoch = ++statusEpoch;
     abortPendingStatusRefresh();
@@ -2305,6 +2319,9 @@ export function createPilotController({
         await refreshStatus({ silent: true, expectedEpoch: reqEpoch });
       }
       if (localGen !== gen || reqEpoch !== statusEpoch || !isUnlocked()) return;
+      if (!vncActive[bk] && (wasStopped || stopRes.check_completed === false || stopRes.session?.access_stopped)) {
+        unverifiedVncStop(bk, stopRes, wasStopped);
+      }
       feedback = statusError || vncActive[bk]
         ? { tone: "warn", text: `Ukončenie VNC pre ${bk} nie je potvrdené. Obnov stav.` }
         : { tone: "info", text: `VNC prihlásenie pre ${bk} bolo zastavené.` };

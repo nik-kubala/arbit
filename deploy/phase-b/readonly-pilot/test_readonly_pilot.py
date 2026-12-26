@@ -2924,6 +2924,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         rep_auth.write_text(
             json.dumps(
                 {
+                    "observed_at": time.time(),
                     "bookmaker": "FortunaSK",
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
                     "metadata": {"logged_in": True, "balance_cents": 4250},
@@ -2950,6 +2951,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "FortunaSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": True}},
                 }
             ),
@@ -2968,6 +2970,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         rep_fortuna_guest.write_text(
             json.dumps(
                 {
+                    "observed_at": time.time(),
                     "bookmaker": "FortunaSK",
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
                     "warnings": ["Toast on /user/betslips: Nie ste prihlásený."],
@@ -2989,6 +2992,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "NikeSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": False, "kind": "none"},
                     "warnings": ["Observed div[data-atid=\"tiket-header-ico-nonregistered\"] and _guestTicketsEmptyState_mhk1k_104"],
                 }
@@ -3009,6 +3013,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "NikeSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": False, "kind": "none", "signals": {"has_login_input": False}},
                     "open_tickets": {"tickets": []},
                 }
@@ -3029,6 +3034,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             json.dumps(
                 {
                     "bookmaker": "FortunaSK",
+                    "observed_at": time.time(),
                     "gate": {"blocked": True, "kind": "cloudflare_waf"},
                 }
             ),
@@ -3620,6 +3626,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                 json.dumps(
                     {
                         "bookmaker": "FortunaSK",
+                        "observed_at": time.time(),
                         "gate": {"blocked": True, "kind": gate_k},
                         "balance_eur": "77.77",
                     }
@@ -3741,7 +3748,7 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
         # Bad perms overriding an authenticated report with balance_cents MUST clear balance_* to None!
         rep_auth_bal = self.tmp_dir / "rep_auth_bal.json"
         rep_auth_bal.write_text(
-            json.dumps({"bookmaker": "FortunaSK", "logged_in": True, "metadata": {"balance_cents": 5000}}),
+            json.dumps({"observed_at": time.time(), "bookmaker": "FortunaSK", "logged_in": True, "metadata": {"balance_cents": 5000}}),
             encoding="utf-8",
         )
         os.chmod(fortuna_dir, 0o755)

@@ -61,6 +61,7 @@ from .pilot_contracts import (
     TicketStatusRequest,
     _coerce_access_gate_kind,
     _session_verdict,
+    session_observation_time,
     _coerce_anomaly_code,
     _coerce_cancel_status,
     _coerce_prepare_status,
@@ -321,17 +322,17 @@ def _deserialize_session_health(bookmaker: str, raw: Mapping[str, Any], *, now_t
     now = time.time() if now_ts is None else float(now_ts)
     gate = _coerce_access_gate_kind(raw.get("gate_kind") or raw.get("gate"))
     status, anom, reason = _session_verdict(raw)
+    checked_at = session_observation_time(raw, now, 900)
     if (raw.get("bookmaker", bookmaker) != bookmaker or
+            (checked_at is None and status in (PilotSessionStatus.LOGGED_IN, PilotSessionStatus.LOGGED_OUT)) or
             (status == PilotSessionStatus.LOGGED_OUT and (raw.get("logged_in") is not False
                                                          or raw.get("healthy") is not False))):
         status, anom, reason = PilotSessionStatus.NEEDS_ATTENTION, PilotAnomalyCode.UNCERTAIN, "session_unconfirmed"
     eff_in = status == PilotSessionStatus.LOGGED_IN
     needs_att = status == PilotSessionStatus.NEEDS_ATTENTION
     bal_minor = _parse_minor_cents(raw.get("balance_minor")) if eff_in else None
-    checked_at = _finite_float_or_none(raw.get("checked_at"))
-    if not checked_at or raw.get("currency") != "EUR":
+    if not checked_at or "checked_at" not in raw or raw.get("currency") != "EUR":
         bal_minor = None
-    checked_at = checked_at or now
     return SessionHealthResult(
         bookmaker=bookmaker,
         status=status,

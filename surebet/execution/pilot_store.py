@@ -63,6 +63,7 @@ from .pilot_contracts import (
     PilotValidationError,
     SessionHealthResult,
     _session_verdict,
+    session_observation_time,
     active_hours_window_for_service_day,
     compute_active_hours_offset,
     is_dry_only_pair,
@@ -394,6 +395,7 @@ class PilotStore:
         self._env = env
         self._clock = clock or time.time
         self._lock = threading.RLock()
+        self._memory_session_io = threading.Lock()
         self._revalidation_writes = 0
 
         if not self._is_memory:
@@ -788,7 +790,7 @@ class PilotStore:
             vnc_url=row["vnc_url"],
             vnc_ssh_tunnel_cmd=row["vnc_ssh_tunnel_cmd"],
             vnc_idle_timeout_sec=row["vnc_idle_timeout_sec"],
-            detail=row["detail"] or "",
+            detail=session_reason_code(row["detail"]) if row["detail"] else "",
             last_keepalive_at=row["last_keepalive_at"],
             keepalive_status=row["keepalive_status"] or "idle",
             keepalive_reason=row["keepalive_reason"],
@@ -1421,12 +1423,20 @@ class PilotStore:
             )
 
     @contextmanager
-    def _session_guard(self, *, recovery: bool) -> Iterator[str]:
-        """SQLite serializes admissions; only recovery needs exclusive proof of owner exit."""
+    def session_io(self, *, recovery: bool = False) -> Iterator[str]:
+        """One I/O owner across connections, without a SQLite transaction over the helper call.
+
+        A crash drops the lock, not the durable login hold or abandoned manual claim.
+        """
         if self._is_memory:
             if recovery:
                 raise PilotConflictError("recovery_denied", "In-memory actions cannot survive a crash")
-            yield ""
+            if not self._memory_session_io.acquire(blocking=False):
+                raise PilotConflictError("execution_in_progress", "Session action lock busy")
+            try:
+                yield ""
+            finally:
+                self._memory_session_io.release()
             return
         flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
         try:
@@ -1438,7 +1448,7 @@ class PilotStore:
             if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
                 raise PilotUnavailableError("unavailable", "Invalid session action lock")
             try:
-                fcntl.flock(fd, (fcntl.LOCK_EX if recovery else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 raise PilotConflictError("execution_in_progress", "Session action lock busy") from None
             # Never mistake an unlocked replacement file for proof about the original owner.
@@ -1449,7 +1459,7 @@ class PilotStore:
     @contextmanager
     def session_action(self) -> Iterator[str]:
         """Reserve check/logout/login-start. Pass the private token only when promoting to VNC."""
-        with self._session_guard(recovery=False) as lock_id:
+        with self.session_io() as lock_id:
             owner = lock_id + secrets.token_hex(16)
             with self._lock, self._conn:
                 self._conn.execute("BEGIN IMMEDIATE")
@@ -1477,7 +1487,7 @@ class PilotStore:
         if operator_confirmed is not True:
             raise PilotConflictError("recovery_denied", "Explicit operator confirmation required")
         started = require_finite_ts(expected_started_at, "expected_started_at")
-        with self._session_guard(recovery=True) as lock_id, self._lock, self._conn:
+        with self.session_io(recovery=True) as lock_id, self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             cfg = self._read_config_tx()
             if not cfg.halted or cfg.live_enabled or cfg.dry_run:
@@ -1546,14 +1556,20 @@ class PilotStore:
                     bal_minor = None
                 needs_att = st_enum == PilotSessionStatus.NEEDS_ATTENTION
                 login_active = bool(snapshot.get("login_active") or st_enum == PilotSessionStatus.LOGIN_IN_PROGRESS)
-                raw_checked = snapshot.get("last_checked_at")
-                if raw_checked is None:
-                    raw_checked = snapshot.get("checked_at")
-                checked_at = parse_timestamp_float(raw_checked)
-                if snapshot.get("currency") != "EUR" or checked_at is None:
+                # Preserve old observations for stale-state diagnostics. Imports need
+                # fresh evidence and future writes still fail validation at the store.
+                max_age = self.max_session_age_sec if snapshot.get("mode") == "report" else math.inf
+                checked_at = session_observation_time(snapshot, now, max_age)
+                if checked_at is None and any(
+                    (parse_timestamp_float(snapshot.get(key)) or 0) > now + 60
+                    for key in ("observed_at", "checked_at", "last_checked_at")
+                ):
+                    raise PilotValidationError("invalid_timestamp", "Session timestamp is more than 60s in the future")
+                if snapshot.get("currency") != "EUR" or not any(k in snapshot for k in ("checked_at", "last_checked_at")):
                     bal_minor = None
-                if checked_at is None:
-                    checked_at = now
+                if checked_at is None and st_enum in (PilotSessionStatus.LOGGED_IN, PilotSessionStatus.LOGGED_OUT):
+                    st_enum, anomaly, att_reason = PilotSessionStatus.NEEDS_ATTENTION, PilotAnomalyCode.UNCERTAIN, "session_unconfirmed"
+                    logged_in, needs_att, bal_minor = False, True, None
                 last_login_at = parse_timestamp_float(snapshot.get("last_login_at"))
                 explicit_clear_last_login = (
                     "last_login_at" in snapshot
@@ -1645,6 +1661,9 @@ class PilotStore:
             try:
                 prev = self._read_session_tx(bm)
                 cfg = self._read_config_tx()
+                if (prev.auto_login_hold and sess.logged_in
+                        and (sess.checked_at is None or not now - self.max_session_age_sec <= sess.checked_at <= now + 60)):
+                    raise PilotConflictError("stale_session_observation", "Fresh evidence required to lift a hold")
                 if confirmed_vnc_stop and not prev.login_active:
                     raise PilotConflictError("vnc_stop_stale", "VNC reservation no longer active")
                 if session_action_owner is not None:
@@ -1668,7 +1687,7 @@ class PilotStore:
                 elif prev.login_active or prev.status == PilotSessionStatus.LOGIN_IN_PROGRESS:
                     # A late check/keepalive must not implicitly close a pending or uncertain login.
                     if not (isinstance(snapshot, Mapping) and snapshot.get("login_active") is False
-                            and (snapshot.get("status") == PilotSessionStatus.LOGGED_OUT or confirmed_vnc_stop is True)):
+                            and confirmed_vnc_stop is True):
                         raise PilotConflictError("vnc_login_active", "Explicit login-stop required")
                 last_login = sess.last_login_at
                 if last_login is None:
@@ -1764,7 +1783,7 @@ class PilotStore:
                         eff_ar_attempted,
                         eff_ar_cooldown,
                         int(eff_manual_vnc),
-                        sess.detail,
+                        session_reason_code(sess.detail) if sess.detail else "",
                         now,
                         bm,
                     ),
@@ -1834,7 +1853,7 @@ class PilotStore:
         st_clean = str(status or "deferred_busy").strip().lower()
         if st_clean not in ("deferred_cpu_psi", "deferred_busy", "error"):
             st_clean = "deferred_busy"
-        clean_reason = sanitize_pilot_text(str(reason or st_clean))[:256]
+        clean_reason = session_reason_code(reason or st_clean)
         with self._lock:
             now = self._now(now_ts)
             self._conn.execute("BEGIN IMMEDIATE")
@@ -2033,7 +2052,7 @@ class PilotStore:
         ``cooldown_from`` (read-only checks only) counts the pause from the last submitted login.
         """
         bm = validate_session_bookmaker(bookmaker) if not auto_relogin_attempted else validate_auto_relogin_bookmaker(bookmaker)
-        clean_reason = sanitize_pilot_text(str(reason or "login_failed").strip())[:256] or "login_failed"
+        clean_reason = session_reason_code(reason or "login_failed")
         eff_cd_sec = max(PILOT_RELOGIN_COOLDOWN_SEC, int(cooldown_sec))
         with self._lock:
             now = self._now(now_ts)

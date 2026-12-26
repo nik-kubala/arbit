@@ -148,7 +148,7 @@ def _ensure_repo_on_syspath():
 
 
 _ensure_repo_on_syspath()
-from surebet.session_evidence import http_problem, is_session_gate_code, marker_problem, valid_http_status  # noqa: E402
+from surebet.session_evidence import http_problem, is_session_gate_code, valid_http_status  # noqa: E402
 from surebet.bookmaker_registry import (  # noqa: E402
     CHROME_ALIASES as BOOKMAKER_ALIASES,
     DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
@@ -3242,15 +3242,20 @@ def _detect_guest_session_markers(report: dict[str, Any]) -> str | None:
     return None
 
 
-def _extract_report_observed_at(report: dict[str, Any]) -> float | None:
-    """Return finite positive Unix epoch seconds from report['observed_at'] if present."""
-    for key in ("observed_at", "checked_at"):
-        val = report.get(key)
-        if isinstance(val, (int, float)) and not isinstance(val, bool):
-            fval = float(val)
-            if math.isfinite(fval) and fval > 0:
-                return round(fval, 3)
-    return None
+def _extract_report_observed_at(report: dict[str, Any], *, synchronous: bool) -> float | None:
+    """Only a synchronous probe can establish a time by omission."""
+    now = time.time()
+    sources = [obj for obj in (report, report.get("metadata"), report.get("session")) if isinstance(obj, dict)]
+    values = [obj[key] for obj in sources for key in ("observed_at", "checked_at") if key in obj]
+    display_times = [obj["last_checked_at"] for obj in sources if "last_checked_at" in obj]
+    if not values:
+        return round(now, 3) if synchronous and not display_times else None
+    if any(type(v) not in (int, float) or not 0 < v <= now + 0.001 or v != values[0] for v in values):
+        return None
+    observed = round(values[0], 3)
+    if any(v != _format_mtime_utc(observed) and v != values[0] for v in display_times):
+        return None
+    return observed
 
 
 def _atomic_write_0600_json(path: Path, payload: dict[str, Any]) -> None:
@@ -3296,12 +3301,15 @@ def _report_gate(report: dict[str, Any]) -> tuple[str, int | None]:
     blockers = ("has_captcha", "has_challenge", "has_maintenance", "has_geo_block", "login_wall_blocking_content")
     flags = ("has_login_input", "guest_detected", "session_expired", *blockers)
     if (type(report.get("gate_blocked", False)) is not bool or type(gate.get("blocked", False)) is not bool
+            or any(key in signals for key in ("reason", "attention_reason", "logged_in", "account_authenticated"))
             or any(type(signals.get(key, False)) is not bool for key in flags)):
         return "invalid_probe_evidence", None
     kinds = [obj[key] for obj, key in ((report, "gate_kind"), (gate, "kind")) if key in obj]
     if any(kind != "none" and not is_session_gate_code(kind) for kind in kinds) or len(set(kinds)) > 1:
         return "invalid_probe_evidence", None
     kind = kinds[0] if kinds else "none"
+    if kind != "none" and (gate.get("blocked") is False or report.get("gate_blocked") is False):
+        return "invalid_probe_evidence", None
     statuses = [obj[key] for obj in (report, gate) for key in ("http_status", "upstream_http_status") if key in obj]
     if kind != "none" and statuses == [None]:
         # A failed load can legitimately have no HTTP response.
@@ -3315,6 +3323,72 @@ def _report_gate(report: dict[str, Any]) -> tuple[str, int | None]:
         return "invalid_probe_evidence", upstream
     problem = http_problem(upstream) if upstream is not None else None
     return problem or "none", upstream
+
+
+def _report_session_problem(report: dict[str, Any], gate_kind: str) -> tuple[str | None, bool]:
+    """Reconcile authentication, guest and denial evidence before choosing a verdict."""
+    invalid = "invalid_probe_evidence", False
+    gate = report.get("gate", {})
+    if not isinstance(gate, dict) or not isinstance(gate.get("signals", {}), dict):
+        return invalid
+    auth_flags: set[bool] = set()
+    reasons: list[str] = []
+    attention = claims_login = False
+    for obj in (report, report.get("metadata", {}), report.get("session", {})):
+        if not isinstance(obj, dict) or obj.get("ok", True) is not True or obj.get("deferred", False) is not False:
+            return invalid
+        if obj is not report and any(key in obj for key in (
+                "session", "metadata", "gate", "gate_kind", "gate_blocked", "http_status",
+                "upstream_http_status", "bookmaker")):
+            return invalid
+        for key in ("guest_markers", "guest_markers_found", "logged_out_markers", "auth_markers"):
+            markers = obj.get(key, [])
+            if not isinstance(markers, list) or any(not isinstance(m, str) or not m.strip() for m in markers):
+                return invalid
+        for key in ("logged_in", "account_authenticated", "healthy", "guest_detected", "session_expired", "needs_attention"):
+            if key in obj and type(obj[key]) is not bool:
+                return invalid
+        auth_flags.update(obj[key] for key in ("logged_in", "account_authenticated") if key in obj)
+        if obj.get("healthy") is False:
+            auth_flags.add(False)
+        status = obj.get("status", "ok")
+        if status not in ("ok", "healthy", "logged_in", "logged_out", "session_expired", "needs_attention"):
+            return invalid
+        claims_login |= status in ("logged_in", "healthy") or obj.get("healthy", False) or bool(obj.get("auth_markers"))
+        attention |= status == "needs_attention" or obj.get("needs_attention", False)
+        for key in ("reason", "attention_reason"):
+            if key not in obj or obj[key] is None:
+                continue
+            if not isinstance(obj[key], str) or not obj[key]:
+                return invalid
+            reasons.append(obj[key])
+            attention |= key == "attention_reason"
+    authenticated = True in auth_flags
+    guest = _detect_guest_session_markers(report) is not None or gate.get("signals", {}).get("has_login_input") is True
+    if (claims_login and not authenticated) or (authenticated and (False in auth_flags or guest or attention)):
+        return invalid
+    if gate_kind != "none":
+        allowed = ("access_gate_blocked", f"access_gate_blocked:{gate_kind}", gate_kind, "transient_load_failure",
+                   "javascript_dialog_blocking")
+        if (authenticated or any(reason not in allowed for reason in reasons)
+                or gate.get("reason") in ("ok", "none", "probe_authenticated", "session_expired_or_logged_out")):
+            return invalid
+        return gate_kind, False
+    # The probe reports these two diagnostic details without an access gate.
+    if gate.get("reason") not in (None, "", "ok", "none") and not (
+        attention and (gate.get("reason"), report.get("reason")) in (
+            ("dom_unavailable", "probe_inconclusive"), ("javascript_dialog", "javascript_dialog_blocking")
+        )
+    ):
+        return invalid
+    if authenticated:
+        return invalid if any(r != "probe_authenticated" for r in reasons) else (None, False)
+    if guest and not attention:
+        return invalid if any(r != "session_expired_or_logged_out" for r in reasons) else (None, True)
+    if any(r not in ("probe_inconclusive", "conflicting_session", "ambiguous_header",
+                     "transient_load_failure", "javascript_dialog_blocking") for r in reasons):
+        return invalid
+    return "probe_inconclusive", False
 
 
 def _evaluate_probe_report_session(
@@ -3336,6 +3410,7 @@ def _evaluate_probe_report_session(
     gate_raw = report.get("gate")
     gate_dict = gate_raw if isinstance(gate_raw, dict) else {}
     gate_kind, upstream = _report_gate(report)
+    problem, guest = _report_session_problem(report, gate_kind)
     transport = {"upstream_http_status": upstream} if upstream is not None else {}
     if gate_kind != "none":
         rule = gate_dict.get("rule")
@@ -3346,7 +3421,7 @@ def _evaluate_probe_report_session(
         return {
             **transport,
             "status": "needs_attention",
-            "reason": "access_gate_blocked",
+            "reason": "invalid_probe_evidence" if problem == "invalid_probe_evidence" else "access_gate_blocked",
             "logged_in": False,
             "guest_detected": False,
             "needs_attention": True,
@@ -3360,33 +3435,6 @@ def _evaluate_probe_report_session(
             "detail": f"Probe hit blocking access gate ({gate_kind}) for {bookmaker}.",
         }
 
-    metadata = report.get("metadata", {})
-    auth_flags: set[bool] = set()
-    invalid = report.get("ok", True) is not True
-    attention = False
-    for obj in (report, metadata, report.get("session", {})):
-        if not isinstance(obj, dict):
-            invalid = True
-            continue
-        for key in ("logged_in", "account_authenticated", "guest_detected", "session_expired", "needs_attention"):
-            if key in obj and type(obj[key]) is not bool:
-                invalid = True
-        if type(obj.get("logged_in")) is bool:
-            auth_flags.add(obj["logged_in"])
-        status = obj.get("status", "ok")
-        if status not in ("ok", "healthy", "logged_in", "logged_out", "session_expired", "needs_attention"):
-            invalid = True
-        if status == "needs_attention" or obj.get("needs_attention") or obj.get("attention_reason"):
-            attention = True
-    if isinstance(metadata, dict) and type(metadata.get("account_authenticated")) is bool:
-        auth_flags.add(metadata["account_authenticated"])
-    authenticated = True in auth_flags
-    guest = _detect_guest_session_markers(report) is not None or gate_dict.get("signals", {}).get("has_login_input") is True
-    problem = marker_problem(authenticated, guest)
-    if invalid or (authenticated and (False in auth_flags or attention)) or (guest and report.get("status") == "logged_in"):
-        problem = "invalid_probe_evidence"
-    elif attention or report.get("reason") == "probe_inconclusive":
-        problem = "probe_inconclusive"
     if not problem and guest:
         return {
             **transport,
@@ -3404,7 +3452,7 @@ def _evaluate_probe_report_session(
             "detail": "guest_detected",
         }
 
-    if not problem and authenticated:
+    if not problem:
         balance_minor, balance_eur, balance_display = _extract_display_balance(report)
         # An invisible gate marker the login proof outweighed. Kept only for the journal.
         rule = gate_dict.get("rule")
@@ -3518,23 +3566,27 @@ def _cmd_check_session(
         print(json.dumps(base_payload, sort_keys=True))
         return rc
 
-    def _apply_report_timestamp(rep: dict[str, Any]) -> None:
-        rep_obs = _extract_report_observed_at(rep)
-        if rep_obs is not None:
-            base_payload["observed_at"] = rep_obs
-            base_payload["checked_at"] = rep_obs
-            base_payload["last_checked_at"] = _format_mtime_utc(rep_obs)
+    def _apply_report(rep: dict[str, Any], *, synchronous: bool) -> bool:
+        verdict = _evaluate_probe_report_session(rep, bookmaker)
+        base_payload.update(verdict)
+        observed = _extract_report_observed_at(rep, synchronous=synchronous)
+        if (verdict["gate_kind"] in ("invalid_probe_evidence", "invalid_http_status")
+                or verdict["reason"] == "invalid_probe_evidence" or not observed
+                or (not verdict["needs_attention"] and time.time() - observed > 900)):
+            base_payload.update(ok=False, error_code=12, exit_code=12, observed_at=None, checked_at=None,
+                                last_checked_at=None, logged_in=False, guest_detected=False,
+                                status="needs_attention", needs_attention=True, reason="invalid_probe_evidence",
+                                attention_reason=verdict["attention_reason"] or "invalid_probe_evidence",
+                                detail="Invalid probe evidence.")
+            return False
+        base_payload.update(observed_at=observed, checked_at=observed, last_checked_at=_format_mtime_utc(observed))
+        return True
 
     # Case 1: Report-backed inspection (zero network calls, parses sanitized probe JSON report).
     if args.probe_report:
         report = _read_sanitized_probe_report(args.probe_report)
-        verdict = _evaluate_probe_report_session(report, bookmaker)
-        base_payload.update(verdict)
-        if (verdict["gate_kind"] in ("invalid_probe_evidence", "invalid_http_status")
-                or verdict["reason"] == "invalid_probe_evidence"):
-            base_payload.update(ok=False, error_code=12, exit_code=12)
+        if not _apply_report(report, synchronous=False):
             return _finalize_and_emit(12)
-        _apply_report_timestamp(report)
         base_payload["probe_report_path"] = str(args.probe_report)
         if local_info["profile_exists"] and not local_info["perms_ok"]:
             base_payload["status"] = "needs_attention"
@@ -3684,9 +3736,8 @@ def _cmd_check_session(
 
             if res.returncode == 0 and fresh_report.is_file() and not fresh_report.is_symlink():
                 report = _read_sanitized_probe_report(str(fresh_report))
-                verdict = _evaluate_probe_report_session(report, bookmaker)
-                base_payload.update(verdict)
-                _apply_report_timestamp(report)
+                if not _apply_report(report, synchronous=True):
+                    return _finalize_and_emit(12)
                 if report_out_path is not None:
                     _atomic_write_0600_json(report_out_path, report)
                     base_payload["probe_report_path"] = str(report_out_path)

@@ -238,6 +238,9 @@ _SESSION_REASON_CODES = (
         "host_headroom_pause", "mem_low", "mem_guard", "cpu_psi_high", "cpu_psi_guard",
         "lock_busy", "single_flight_busy", "bookmaker_operation_busy", "warm_slot_warming",
         "busy", "deferred_busy", "deferred_cpu_psi",
+        "execution_in_progress", "vnc_login_active", "ok", "already_logged_in", "auto_relogin_succeeded",
+        "keepalive_ok", "session_expired_or_logged_out", "vnc_verified", "logout", "tipos_logout_rg",
+        "network_disable_failed", "password_rejected", "navigation_error",
     })
 )
 
@@ -980,11 +983,13 @@ class SessionHealthResult:
             object.__setattr__(self, "balance_minor", None)
             object.__setattr__(self, "anomaly_code", PilotAnomalyCode.UNCERTAIN)
         if self.attention_reason is not None:
-            object.__setattr__(self, "attention_reason", sanitize_pilot_text(self.attention_reason))
+            object.__setattr__(self, "attention_reason", session_reason_code(self.attention_reason))
         if self.keepalive_reason is not None:
-            object.__setattr__(self, "keepalive_reason", sanitize_pilot_text(self.keepalive_reason)[:256] or None)
+            object.__setattr__(self, "keepalive_reason", session_reason_code(self.keepalive_reason))
         if self.auto_relogin_reason is not None:
-            object.__setattr__(self, "auto_relogin_reason", sanitize_pilot_text(self.auto_relogin_reason)[:256] or None)
+            object.__setattr__(self, "auto_relogin_reason", session_reason_code(self.auto_relogin_reason))
+        if self.auto_login_hold is not None:
+            object.__setattr__(self, "auto_login_hold", session_reason_code(self.auto_login_hold))
         if self.vnc_bind is not None:
             object.__setattr__(self, "vnc_bind", sanitize_pilot_text(self.vnc_bind))
         if self.vnc_url is not None:
@@ -1844,7 +1849,10 @@ def parse_timestamp_float(val: Any) -> float | None:
     if val is None or isinstance(val, bool):
         return None
     if isinstance(val, (int, float)):
-        f = float(val)
+        try:
+            f = float(val)
+        except OverflowError:
+            return None
         return (0.0 if f == 0.0 else f) if math.isfinite(f) else None
     if isinstance(val, str):
         s = val.strip()
@@ -1869,10 +1877,25 @@ def parse_timestamp_float(val: Any) -> float | None:
 
 def session_observation_time(raw: Mapping[str, Any], now: float, max_age: float) -> float | None:
     """A synchronous read may omit its clock, but cannot refresh an invalid or stale timestamp."""
-    reported = raw.get("checked_at", raw.get("last_checked_at", now))
-    checked = parse_timestamp_float(reported)
-    if checked is None or not now - max_age <= checked <= now + 60:
-        return None
+    checked = None
+    # The synchronous deadline includes the time spent in the helper. An imported
+    # report predates the call; allow only the probe's millisecond rounding.
+    historical = raw.get("mode") == "report"
+    latest = now + (0.001 if historical else 60)
+    for key in ("observed_at", "checked_at", "last_checked_at"):
+        if key not in raw:
+            continue
+        value = parse_timestamp_float(raw[key])
+        if value is None or value <= 0 or not now - max_age <= value <= latest:
+            return None
+        if checked is not None and value != checked:
+            # The CLI also emits a seconds-only UTC display of the precise epoch.
+            if key != "last_checked_at" or not isinstance(raw[key], str) or value != int(checked):
+                return None
+        else:
+            checked = value
+    if checked is None and not historical:
+        return now
     return checked
 
 
@@ -2071,7 +2094,13 @@ class KwargPilotAdapterWrapper:
             bal_minor = _parse_eur_to_cents(_first_attr(raw, "balance_eur", "balance_display", default=None))
         if not logged_in:
             bal_minor = None
-        checked_at = _safe_ts(_first_attr(raw, "checked_at", "last_checked_at", default=None), self._clock())
+        times = raw if isinstance(raw, Mapping) else {
+            key: getattr(raw, key) for key in ("checked_at", "last_checked_at", "observed_at") if hasattr(raw, key)
+        }
+        checked_at = session_observation_time(times, self._clock(), 900)
+        if checked_at is None and status in (PilotSessionStatus.LOGGED_IN, PilotSessionStatus.LOGGED_OUT):
+            status, anom, att_reason_val = PilotSessionStatus.NEEDS_ATTENTION, PilotAnomalyCode.UNCERTAIN, "session_unconfirmed"
+            logged_in, bal_minor = False, None
         return SessionHealthResult(
             bookmaker=self._bookmaker,
             status=status,

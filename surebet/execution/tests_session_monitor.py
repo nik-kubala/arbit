@@ -11,6 +11,130 @@ from .tests_r34c import GUEST, IN, NOW, _Bridge, unclear
 
 
 class SessionMonitorTests(unittest.TestCase):
+    def test_r1_released_io_guard_preserves_unknown_outcome_for_manual_recovery(self):
+        from .pilot_contracts import PilotConflictError
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            with self.store.session_io():
+                self.store._conn.execute(
+                    "UPDATE pilot_sessions SET auto_login_hold='auto_relogin_outcome_unknown' WHERE bookmaker=?",
+                    (self.book,))
+                with self.assertRaises(PilotConflictError), peer.session_action():
+                    self.fail("overlapping manual action")
+                with self.assertRaises(PilotConflictError), peer.session_io():
+                    self.fail("overlapping keeper")
+            with peer.session_action():
+                self.assertEqual(peer.get_session(self.book).auto_login_hold, "auto_relogin_outcome_unknown")
+                self.assertFalse(peer.get_config().auto_relogin_enabled)
+
+    def test_r1_hold_history_and_session_reasons_are_bounded_on_read_and_write(self):
+        marker = "boundary_canary"
+        self.store.update_session_state(self.book, {
+            "status": "needs_attention", "attention_reason": marker, "detail": marker,
+            "keepalive_reason": marker, "auto_relogin_reason": marker,
+        })
+        def verify_clean():
+            row = self.store._conn.execute("SELECT * FROM pilot_sessions WHERE bookmaker=?", (self.book,)).fetchone()
+            self.assertNotIn(marker, str(dict(row)))
+            self.assertTrue(row["auto_login_hold"])
+            self.assertFalse(login_safe_reason(row["auto_login_hold"]))
+        with self.subTest(stage="new"):
+            verify_clean()
+        self.store._conn.execute(
+            "UPDATE pilot_sessions SET attention_reason=?,auto_login_hold=?,keepalive_reason=?,auto_relogin_reason=? "
+            "WHERE bookmaker=?", (marker, marker, marker, marker, self.book))
+        with self.subTest(stage="legacy"):
+            self.assertNotIn(marker, str(self.store.build_status()))
+            self.assertEqual(self.store.get_session(self.book).auto_login_hold, "session_unconfirmed")
+        self.store.update_session_state(self.book, unclear("captcha"))
+        with self.subTest(stage="previous"):
+            self.assertEqual(self.store.get_session(self.book).auto_login_hold, "captcha")
+            events = self.store._conn.execute("SELECT details_json FROM pilot_config_events WHERE event_type='auto_login_hold'")
+            self.assertNotIn(marker, str([r[0] for r in events]))
+        self.store.record_keepalive_defer(self.book, status="deferred_busy", reason=marker)
+        with self.subTest(stage="defer"):
+            verify_clean()
+        self.store.record_relogin_failure(self.book, reason=marker, auto_relogin_attempted=False)
+        with self.subTest(stage="park"):
+            verify_clean()
+            rows = self.store._conn.execute("SELECT details_json FROM pilot_config_events")
+            self.assertNotIn(marker, str([r[0] for r in rows]))
+
+    def test_r1_keeper_io_excludes_peer_action_without_holding_a_transaction(self):
+        from .pilot_contracts import PilotConflictError
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            observations = []
+
+            def observe(book):
+                self.assertFalse(self.store._conn.in_transaction)
+                peer._conn.execute("BEGIN IMMEDIATE")
+                peer._conn.execute("ROLLBACK")
+                try:
+                    with peer.session_action():
+                        observations.append("admitted")
+                except PilotConflictError as exc:
+                    observations.append(exc.code)
+                return {"bookmaker": book, "ok": True, **IN}
+
+            keeper = self.keeper(SimpleNamespace(check=observe, keepalive=observe))
+            keeper.run_cycle(bookmakers=(self.book,), force=True)
+            self.assertEqual(observations, ["execution_in_progress"])
+            with peer.session_action():
+                keeper.run_cycle(bookmakers=(self.book,), force=True)
+            self.assertEqual(len(observations), 1)
+
+    def test_r1_late_logout_cannot_consume_another_vnc_claim(self):
+        from .pilot_contracts import PilotConflictError
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            with self.store.session_action() as owner:
+                self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True},
+                                                session_action_owner=owner)
+            late = {"status": "logged_out", "logged_in": False, "login_active": False}
+            with self.assertRaises(PilotConflictError):
+                peer.update_session_state(self.book, late)
+            self.assertTrue(peer.get_session(self.book).login_active)
+            peer.update_session_state(self.book, late, confirmed_vnc_stop=True)
+            self.assertFalse(self.store.get_session(self.book).login_active)
+            with self.assertRaises(PilotConflictError):
+                peer.update_session_state(self.book, late, confirmed_vnc_stop=True)
+
+    def test_r1_rpc_timestamp_never_refreshes_bad_evidence_or_lifts_hold(self):
+        from .pilot_exec_bridge import _deserialize_session_health
+        self.store.update_session_state(self.book, unclear("captcha"))
+        for bad in (None, 0, -1, True, "bad", float("inf"), float("nan"), NOW - 901, NOW + 61):
+            with self.subTest(value=bad):
+                health = _deserialize_session_health(self.book, {**IN, "healthy": True, "checked_at": bad}, now_ts=NOW)
+                self.assertFalse(health.logged_in)
+                self.assertIsNone(health.checked_at)
+                result, _ = self.store.update_session_state(self.book, health)
+                self.assertTrue(result.auto_login_hold)
+        for times in ({"mode": "report"}, {"observed_at": 0}, {"checked_at": NOW, "observed_at": NOW - 1},
+                      {"checked_at": NOW, "last_checked_at": "bad"}):
+            with self.subTest(times=times):
+                health = _deserialize_session_health(self.book, {**IN, **times}, now_ts=NOW)
+                self.assertFalse(health.logged_in)
+                result, _ = self.store.update_session_state(self.book, {**IN, **times})
+                self.assertFalse(result.logged_in)
+                self.assertTrue(result.auto_login_hold)
+        for times, expected in (({}, NOW), ({"checked_at": NOW - 2}, NOW - 2)):
+            health = _deserialize_session_health(self.book, {**IN, **times}, now_ts=NOW)
+            self.assertEqual((health.logged_in, health.checked_at), (True, expected))
+
+    def test_r1_store_rejects_future_write_and_stale_report_without_lifting_hold(self):
+        from .pilot_contracts import PilotValidationError
+        self.store.update_session_state(self.book, unclear("captcha"))
+        with self.subTest(case="future"):
+            with self.assertRaises(PilotValidationError) as error:
+                self.store.update_session_state(self.book, {**IN, "checked_at": NOW + 120})
+            self.assertEqual(error.exception.code, "invalid_timestamp")
+        with self.subTest(case="stale report"):
+            session, _ = self.store.update_session_state(
+                self.book, {**IN, "mode": "report", "observed_at": NOW - 901})
+            self.assertFalse(session.logged_in)
+            self.assertTrue(session.auto_login_hold)
+        session, _ = self.store.update_session_state(self.book, {**IN, "mode": "report", "observed_at": NOW - 2})
+        self.assertTrue(session.logged_in)
+        self.assertIsNone(session.auto_login_hold)
+
     def test_alert_claim_bounds_input_and_existing_rows_independently_of_keeper(self):
         self.store.update_session_state(self.book, unclear("captcha"))
         raw = "access_gate_blocked:boundary_canary"
@@ -22,6 +146,27 @@ class SessionMonitorTests(unittest.TestCase):
         retry = self.store.claim_session_alert(self.book, now=NOW + 61)
         self.assertEqual(retry["reason"], "session_unconfirmed")
         self.assertEqual(retry["id"], alert["id"])
+
+    def test_r1_exhausted_alert_only_reopens_for_halt_or_a_new_episode(self):
+        self.store.update_session_state(self.book, unclear("captcha"))
+        for offset in (0, 60, 360):
+            alert = self.store.claim_session_alert(self.book, now=NOW + offset, reason="captcha")
+            self.assertIsNotNone(alert)
+        self.restart()
+        self.assertIsNone(self.store.claim_session_alert(self.book, now=NOW + 900, reason="challenge_2fa"))
+        halt = self.store.claim_session_alert(self.book, now=NOW + 900, reason="captcha", halted=True)
+        self.assertTrue(halt["halted"])
+        self.assertNotEqual(halt["id"], alert["id"])
+        self.store.confirm_session_alert(halt["id"])
+        self.assertIsNone(self.store.claim_session_alert(self.book, now=NOW + 1800, reason="captcha", halted=True))
+        for recovery in (IN, {**GUEST, "detail": "logout"}):
+            self.now += 3600
+            self.store.update_session_state(self.book, recovery)
+            self.assertIsNone(self.store.claim_session_alert(self.book, now=self.now, reason="captcha"))
+            self.assertFalse(self.store._conn.execute("SELECT 1 FROM pilot_session_alert").fetchone())
+            self.store.update_session_state(self.book, IN)
+            self.store.update_session_state(self.book, unclear("captcha"))
+            self.assertIsNotNone(self.store.claim_session_alert(self.book, now=self.now, reason="captcha"))
 
     def test_expired_vnc_never_persists_or_notifies_untrusted_reason(self):
         marker = "boundary_canary"
@@ -187,7 +332,8 @@ class SessionMonitorTests(unittest.TestCase):
 
     def test_stale_guest_after_vnc_is_unverified(self):
         self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
-        session = self.keeper(_Bridge({**GUEST, "checked_at": NOW - 7200})).finish_vnc(self.book)
+        self.assertIsNone(self.keeper(_Bridge({**GUEST, "checked_at": NOW - 7200})).finish_vnc(self.book))
+        session = self.store.get_session(self.book)
         self.assertTrue(session.needs_attention)
         self.assertEqual(session.auto_login_hold, "vnc_unverified")
 
@@ -246,7 +392,8 @@ class SessionMonitorTests(unittest.TestCase):
         self.store.record_relogin_failure(self.book, reason="probe_inconclusive", auto_relogin_attempted=True)
         self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
         self.store.update_session_state(self.book, {"status": "logged_out", "login_active": False,
-                                                   "auto_relogin_attempted_at": None, "manual_vnc_required": False})
+                                                   "auto_relogin_attempted_at": None, "manual_vnc_required": False},
+                                        confirmed_vnc_stop=True)
         self.now += 90000
         bridge = _Bridge(GUEST)
         self.keeper(bridge).run_cycle(force=True, bookmakers=(self.book,))

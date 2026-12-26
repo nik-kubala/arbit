@@ -2478,7 +2478,7 @@ class PilotEngine:
                 bookmaker=health.bookmaker,
                 status=health.status,
                 logged_in=health.logged_in,
-                checked_at=now,
+                checked_at=health.checked_at if health.checked_at is not None else now,
                 balance_minor=health.balance_minor if health.logged_in else None,
                 currency=health.currency,
                 needs_attention=health.needs_attention,

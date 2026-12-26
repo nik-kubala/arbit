@@ -118,6 +118,84 @@ def _proxy_entry(host: str, port: int) -> dict[str, object]:
 
 
 class R46VncUpstreamRedactionTests(unittest.TestCase):
+    def _import_report(self, fields):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            (root / BOOKMAKER).mkdir(mode=0o700)
+            path = root / "report.json"
+            _write_0600_json(path, {"bookmaker": BOOKMAKER, **fields})
+            args = self.mod._build_parser({}).parse_args([
+                "check-session", BOOKMAKER, "--profiles-root", str(root), "--probe-report", str(path),
+            ])
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = self.mod._cmd_check_session(args, {}, unit_state_fn=lambda _: "inactive")
+            self.assertNotIn("boundary_canary", out.getvalue() + err.getvalue())
+            return rc, json.loads(out.getvalue())
+
+    def test_r1_import_requires_consistent_reasons_at_every_level(self):
+        proof = {"observed_at": self.mod.time.time() - 1, "logged_in": True}
+        for key in ("root", "metadata", "session"):
+            for bad in ({"reason": "access_gate_blocked:captcha"}, {"reason": "captcha"},
+                        {"reason": "boundary_canary"}, {"reason": []}, {"reason": "probe_inconclusive"},
+                        {"reason": "session_expired_or_logged_out"}, {"account_authenticated": False},
+                        {"status": "logged_out"}, {"guest_detected": True}, {"ok": False},
+                        {"healthy": False}, {"deferred": True}, {"guest_markers": "invalid"},
+                        {"gate": {"kind": "captcha"}}, {"http_status": 403}):
+                with self.subTest(key=key, bad=bad):
+                    rc, result = self._import_report({**proof, **(bad if key == "root" else {key: bad})})
+                    self.assertEqual((rc, result["ok"], result["logged_in"]), (12, False, False))
+                    self.assertEqual(result["status"], "needs_attention")
+        for bad in ({"guest_detected": True, "reason": "probe_authenticated"},
+                    {"guest_detected": True, "metadata": {"auth_markers": ["account"]}},
+                    {"session": {"guest_markers": [False]}},
+                    {"guest_markers": [""]},
+                    {"gate": {"kind": "captcha", "reason": "probe_authenticated"}},
+                    {"gate": {"signals": {"reason": "captcha"}}, "logged_in": True},
+                    {"gate": {"kind": "captcha", "blocked": False}},
+                    {"gate": {"kind": "none", "reason": "access_gate_blocked:captcha"}, "logged_in": True},
+                    {"gate": {"kind": "captcha"}, "reason": "probe_authenticated"},
+                    {"metadata": {"session": {"logged_in": False}}, "logged_in": True}):
+            with self.subTest(evidence=bad):
+                self.assertEqual(self._import_report({"observed_at": proof["observed_at"], **bad})[0], 12)
+        for fields, expected in (
+            ({"logged_in": True, "reason": "probe_authenticated", "gate": {"kind": "none", "reason": "ok"},
+              "metadata": {"account_authenticated": True}}, "logged_in"),
+            ({"guest_detected": True, "reason": "session_expired_or_logged_out"}, "logged_out"),
+            ({"logged_in": False, "reason": "access_gate_blocked", "gate": {"kind": "captcha",
+              "blocked": True}}, "needs_attention"),
+            ({"logged_in": False, "reason": "ambiguous_header", "status": "needs_attention"}, "needs_attention"),
+            ({"status": "needs_attention", "reason": "probe_inconclusive",
+              "gate": {"kind": "none", "reason": "dom_unavailable"}}, "needs_attention"),
+            ({"status": "needs_attention", "reason": "javascript_dialog_blocking",
+              "gate": {"kind": "none", "reason": "javascript_dialog"}}, "needs_attention"),
+        ):
+            rc, result = self._import_report({"observed_at": proof["observed_at"], **fields})
+            self.assertEqual((rc, result["status"]), (0, expected))
+
+    def test_r1_import_never_dates_historical_evidence_at_import_time(self):
+        now = self.mod.time.time()
+        observed = round(now - 10, 3)
+        for bad in ({}, {"observed_at": 0}, {"checked_at": None}, {"checked_at": True},
+                    {"observed_at": float("inf")}, {"observed_at": "bad", "checked_at": observed},
+                    {"observed_at": now - 1000}, {"checked_at": now + 90},
+                    {"observed_at": observed, "checked_at": observed - 1},
+                    {"observed_at": observed, "last_checked_at": "bad"},
+                    {"observed_at": observed, "metadata": {"checked_at": 0}},
+                    {"observed_at": observed, "session": {"observed_at": observed - 1}}):
+            with self.subTest(case=bad):
+                rc, result = self._import_report({"logged_in": True, **bad})
+                self.assertEqual((rc, result["ok"], result["logged_in"]), (12, False, False))
+                self.assertIsNone(result["checked_at"])
+        for times in ({"observed_at": observed}, {"checked_at": observed},
+                      {"observed_at": observed, "checked_at": observed}):
+            rc, result = self._import_report({"logged_in": True, **times})
+            self.assertEqual((rc, result["logged_in"], result["checked_at"]), (0, True, observed))
+        with patch.object(self.mod.time, "time", return_value=now):
+            parse = self.mod._extract_report_observed_at
+            self.assertEqual(parse({}, synchronous=True), round(now, 3))
+            self.assertIsNone(parse({"observed_at": None}, synchronous=True))
+
     def test_report_import_rejects_duplicate_evidence_and_unrecognized_book_without_echo(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
@@ -167,7 +245,8 @@ class R46VncUpstreamRedactionTests(unittest.TestCase):
                 {"gate": {"signals": {"guest_detected": "boundary_canary"}}},
             )):
                 with self.subTest(case=case):
-                    _write_0600_json(path, {"bookmaker": BOOKMAKER, "logged_in": True, **extra})
+                    _write_0600_json(path, {"bookmaker": BOOKMAKER, "logged_in": True,
+                                            "observed_at": self.mod.time.time() - 1, **extra})
                     out, err = io.StringIO(), io.StringIO()
                     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
                         rc = self.mod._cmd_check_session(args, {}, unit_state_fn=lambda _: "inactive")
@@ -185,7 +264,7 @@ class R46VncUpstreamRedactionTests(unittest.TestCase):
                 ({"logged_in": False, "guest_detected": True}, "logged_out"),
                 ({"gate": {"kind": "captcha", "blocked": True}, "http_status": 403}, "needs_attention"),
             ):
-                _write_0600_json(path, {"bookmaker": BOOKMAKER, **fields})
+                _write_0600_json(path, {"bookmaker": BOOKMAKER, "observed_at": self.mod.time.time() - 1, **fields})
                 out = io.StringIO()
                 with contextlib.redirect_stdout(out):
                     rc = self.mod._cmd_check_session(args, {}, unit_state_fn=lambda _: "inactive")

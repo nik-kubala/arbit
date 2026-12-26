@@ -1375,6 +1375,87 @@ describe("Offline reliability: status, audit list & image decoding", () => {
     assert.doesNotMatch(pilot.renderSection().textContent, /DRY-RUN\) zapnutý/);
   }));
 
+  it("R1 permits both stop buttons only for the active VNC under access stop", withDomAndBlobMocks(async () => {
+    for (const label of ["Hotovo", "Zrušiť VNC"]) {
+      const posts = [];
+      const pilot = pilotFor(async (url, init) => {
+        if (init.method === "GET") return jsonResponse(200, {
+          ...makeStatusPayload({
+            master_env_live_allowed: false, vnc_active_bookmaker: posts.length ? null : "NikeSK",
+            nike: {status: posts.length ? "needs_attention" : "login_in_progress",
+              login_active: !posts.length, access_stopped: true},
+          }), session_action_active: true,
+        });
+        posts.push(url);
+        return jsonResponse(200, {ok: true, stopped: true, check_completed: true,
+          session: {bookmaker: "NikeSK", status: "needs_attention", access_stopped: true}});
+      });
+      await pilot.refreshStatus();
+      const section = pilot.renderSection();
+      assert.equal(attr(section, "data-pilot-vnc", "FortunaSK"), null);
+      for (const book of ["FortunaSK", "NikeSK"]) {
+        const actions = attr(section, "data-session-actions", book).findAll(e => e.tagName === "BUTTON");
+        assert.equal(actions.length, 3);
+        for (const button of actions) assert.notEqual(button.getAttribute("disabled"), null);
+      }
+      const buttons = attr(section, "data-session-vnc-actions", "NikeSK").findAll(e => e.tagName === "BUTTON");
+      assert.equal(buttons.length, 2);
+      const button = buttons.find(e => e.textContent.includes(label));
+      assert.equal(button.getAttribute("disabled"), null);
+      button.dispatch("click");
+      await tick();
+      assert.deepEqual(posts, ["/api/pilot/session/NikeSK/login-stop"]);
+      assert.equal(attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK"), null);
+      pilot.wipe();
+    }
+  }));
+
+  it("R1 never rechecks or reuses stale status after an unverified VNC stop", withDomAndBlobMocks(async () => {
+    for (const [blocked, label] of [[false, "Hotovo"], [true, "Hotovo"], [false, "Zrušiť VNC"], [true, "Zrušiť VNC"]]) {
+      const posts = [];
+      const pilot = pilotFor(async (url, init) => {
+        if (init.method === "GET") return jsonResponse(200, makeStatusPayload({
+          master_env_live_allowed: false, vnc_active_bookmaker: posts.length ? null : "NikeSK",
+          nike: posts.length ? {status: "logged_in", logged_in: true} :
+            {status: "login_in_progress", login_active: true, access_stopped: blocked},
+        }));
+        posts.push(url);
+        return jsonResponse(200, {ok: true, stopped: true, ...(blocked ? {} : {check_completed: false})});
+      });
+      await pilot.refreshStatus();
+      const vnc = attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK");
+      vnc.findAll(e => e.tagName === "BUTTON").find(b => b.textContent.includes(label)).dispatch("click");
+      await tick();
+      assert.deepEqual(posts, ["/api/pilot/session/NikeSK/login-stop"]);
+      assert.equal(pilot.getStatus().sessions.NikeSK.loggedIn, false);
+      assert.equal(pilot.getStatus().sessions.NikeSK.accessStopped, blocked);
+      pilot.wipe();
+    }
+  }));
+
+  it("R1 trusts a checked VNC stop and retains the unrestricted legacy check", withDomAndBlobMocks(async () => {
+    for (const legacy of [false, true]) {
+      const posts = [];
+      const pilot = pilotFor(async (url, init) => {
+        const session = {bookmaker: "NikeSK", status: "logged_in", logged_in: true};
+        if (init.method === "GET") return jsonResponse(200, makeStatusPayload({
+          master_env_live_allowed: false, vnc_active_bookmaker: posts.length ? null : "NikeSK",
+          nike: posts.length ? session : {status: "login_in_progress", login_active: true},
+        }));
+        posts.push(url.split("/").pop());
+        if (legacy && posts.length === 1) return jsonResponse(200, {ok: true, stopped: true});
+        return jsonResponse(200, {ok: true, stopped: true, check_completed: true, session});
+      });
+      await pilot.refreshStatus();
+      const vnc = attr(pilot.renderSection(), "data-pilot-vnc", "NikeSK");
+      vnc.findAll(e => e.tagName === "BUTTON").find(b => b.textContent.includes("Hotovo")).dispatch("click");
+      await tick();
+      assert.deepEqual(posts, legacy ? ["login-stop", "check"] : ["login-stop"]);
+      assert.equal(pilot.getStatus().sessions.NikeSK.loggedIn, true);
+      pilot.wipe();
+    }
+  }));
+
   it("uses the server's post-VNC verdict without a second check", withDomAndBlobMocks(async () => {
     const posts = [];
     const pilot = pilotFor(async (url, init) => {

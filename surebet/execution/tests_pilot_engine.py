@@ -642,7 +642,7 @@ class TestSessionBookmakers(unittest.TestCase):
                         self.assertEqual(active["vnc_active_bookmaker"], "Tipos")
                         self.assertEqual(compute_desired_warm(active), (False, "vnc_login_active"))
                         self.assertFalse(active["halted"])
-                    engine.update_session_state("Tipos", {"status": "logged_out", "login_active": False})
+                    store.update_session_state("Tipos", {"status": "logged_out", "login_active": False}, confirmed_vnc_stop=True)
                     self.assertEqual(compute_desired_warm(engine.get_status()), (True, "mode_live"))
             finally:
                 store.close()
@@ -3196,7 +3196,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 store.update_session_state(
                     PILOT_LEG1_BOOKMAKER,
                     {"status": "logged_out", "logged_in": False, "login_active": False, "checked_at": T0 + 1},
-                    now_ts=T0 + 1,
+                    now_ts=T0 + 1, confirmed_vnc_stop=True,
                 )
                 vnc_cleared = store.build_status(now_ts=T0 + 1)["sessions"]["FortunaSK"]["vnc"]
                 self.assertFalse(vnc_cleared["active"])

@@ -57,6 +57,7 @@ from ..execution.pilot_contracts import (
     SESSION_BOOKMAKERS_SET,
     _session_verdict,
     session_observation_time,
+    session_reason_code,
     active_hours_window_for_service_day,
     effective_keepalive_interval_sec,
     compute_desired_warm,
@@ -730,7 +731,7 @@ def normalize_check_session_payload(
     if bookmaker not in SESSION_BOOKMAKERS_SET:
         raise PilotApiError(400, "invalid_bookmaker", extra={"allowed": list(SESSION_BOOKMAKERS)})
     ts_now = time.time() if now_ts is None else float(now_ts)
-    checked_at = _parse_timestamp(raw.get("checked_at")) or _parse_timestamp(raw.get("last_checked_at")) or ts_now
+    checked_at = session_observation_time(raw, ts_now, max_age_sec)
     last_login_at = _parse_timestamp(raw.get("last_login_at"))
 
     # The helper can also expose an HTTP denial outside the adapter's gate fields.
@@ -742,15 +743,14 @@ def normalize_check_session_payload(
             evidence["active_browser_lock"] = False
     verdict, _, reason = _session_verdict(evidence)
     status = verdict.value
-    if (status in ("logged_in", "logged_out")
-            and session_observation_time(raw, ts_now, max_age_sec) is None):
+    if status in ("logged_in", "logged_out") and checked_at is None:
         status, reason = "needs_attention", "probe_inconclusive"
     vnc_active = bool(evidence.get("vnc_login_active") or evidence.get("login_active"))
     needs_attention = status == "needs_attention"
     if vnc_active and not needs_attention:
         status = "login_in_progress"
     logged_in = status == "logged_in"
-    attention_reason = _redact_text(reason)[:256] if needs_attention and reason else None
+    attention_reason = session_reason_code(reason) if needs_attention and reason else None
     if logged_in:
         if last_login_at is None:
             last_login_at = checked_at
@@ -866,7 +866,7 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
             "status_label_sk": SESSION_STATUS_LABELS_SK[status],
             "logged_in": logged_in,
             "needs_attention": needs_attention,
-            "attention_reason": _redact_text(str(attn))[:256] if isinstance(attn, str) and attn.strip() else None,
+            "attention_reason": session_reason_code(attn) if attn else None,
             "balance_minor": bal_minor,
             "balance_eur": bal_eur,
             "balance_display": bal_display,
@@ -876,17 +876,9 @@ def _normalize_session_snapshot(bookmaker: str, raw: Any) -> dict[str, Any]:
             "login_active": login_active,
             "last_keepalive_at": _parse_timestamp(raw.get("last_keepalive_at")),
             "keepalive_status": ka_st,
-            "keepalive_reason": (
-                _redact_text(str(ka_reason_raw))[:256]
-                if isinstance(ka_reason_raw, str) and ka_reason_raw.strip()
-                else None
-            ),
+            "keepalive_reason": session_reason_code(ka_reason_raw) if ka_reason_raw else None,
             "auto_relogin_status": ar_st,
-            "auto_relogin_reason": (
-                _redact_text(str(ar_reason_raw))[:256]
-                if isinstance(ar_reason_raw, str) and ar_reason_raw.strip()
-                else None
-            ),
+            "auto_relogin_reason": session_reason_code(ar_reason_raw) if ar_reason_raw else None,
             "auto_relogin_attempted_at": _parse_timestamp(raw.get("auto_relogin_attempted_at")),
             "auto_relogin_cooldown_until": cooldown_until,
             "auto_relogin_cooldown_remaining_sec": cd_rem,
@@ -2242,7 +2234,9 @@ def register_pilot_routes(
         try:
             with ExitStack() as reservation:
                 owner = None
-                if action != "login-stop":
+                if action == "login-stop":
+                    reservation.enter_context(store.session_io())
+                else:
                     try:
                         owner = reservation.enter_context(store.session_action())
                     except PilotConflictError as exc:
@@ -3221,14 +3215,16 @@ def register_pilot_routes(
                         # The protected status read is separate. Never copy a session
                         # snapshot, broker diagnostics or another book into this receipt.
                         access_stopped = _access_stopped(bookmaker)
+                        if access_stopped:
+                            checked = None
                         verdict = {
                             "bookmaker": bookmaker,
-                            "status": "needs_attention" if access_stopped else checked.status.value,
-                            "logged_in": checked.logged_in and not access_stopped,
+                            "status": checked.status.value if checked else "needs_attention",
+                            "logged_in": checked is not None and checked.logged_in,
                             "login_active": False,
-                            "needs_attention": access_stopped or checked.needs_attention,
-                            "auto_login_hold": access_stopped or bool(checked.auto_login_hold),
-                            "manual_vnc_required": checked.manual_vnc_required and not access_stopped,
+                            "needs_attention": checked is None or checked.needs_attention,
+                            "auto_login_hold": checked is None or bool(checked.auto_login_hold),
+                            "manual_vnc_required": checked is not None and checked.manual_vnc_required,
                             "access_stopped": access_stopped,
                             "vnc": {"active": False, "started_at": None, "vnc_url": None, "ssh_tunnel_cmd": None},
                         }
@@ -3239,7 +3235,7 @@ def register_pilot_routes(
                                 "ok": True,
                                 "bookmaker": bookmaker,
                                 "action": "login-stop",
-                                "check_completed": True,
+                                "check_completed": checked is not None,
                                 "stopped": True,
                                 "session": verdict,
                                 "status": {"vnc_active_bookmaker": None, "dry_run": store.get_config().dry_run},
