@@ -664,6 +664,7 @@ class FaultModeReplayTests(unittest.TestCase):
             (None, None, None, None, "accepted", None, True),
             (None, 60, None, None, "accepted", 60, True),
             (None, 60, None, None, "conditional", 30, False),
+            (None, None, None, True, "conditional", 30, False),
         )
         for plan, prepare, receipt, active, route, effective, allowed in cases:
             with self.subTest(route=route, plan=plan, prepare=prepare, receipt=receipt, active=active), \

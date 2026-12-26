@@ -297,10 +297,29 @@ def _same_selection(planned: LegQuote, quote: LegQuote) -> bool:
     return expected is not None and expected == _selection_identity(quote)
 
 
+def _same_future_start(planned: Any, observed: Any, now: float) -> bool:
+    return (all(type(t) in (int, float) and _is_finite_num(t) for t in (planned, observed))
+            and observed == planned and now < observed)
+
+
+def _conditional_deadline(bookmaker: str, accepted_at: float) -> float | None:
+    seconds = get_storno_rule(bookmaker).min_window_seconds
+    if seconds is None:
+        return None
+    # Match the decimal window check without rounding the stored upper bound up.
+    bound = Decimal(str(accepted_at)) + seconds
+    deadline = min(float(bound), accepted_at + seconds)
+    return math.nextafter(deadline, -math.inf) if Decimal(str(deadline)) > bound else deadline
+
+
 def _protected_leg1(leg: LegQuote, runtime: Mapping[str, Any], activated: bool | None,
                     deadline: float | None) -> LegQuote:
     """A later receipt or a restart cannot extend or reactivate prior protection."""
-    deadlines = (leg.ticket_storno_deadline_at, runtime.get("leg1_storno_deadline_at"), deadline)
+    prior = runtime.get("leg1_storno_deadline_at")
+    if prior is None and leg.ticket_storno_deadline_at is None and runtime.get("leg1_accepted_at") is not None:
+        # Older accepted rows may predate persistence of the conditional window.
+        prior = _conditional_deadline(leg.bookmaker, runtime["leg1_accepted_at"])
+    deadlines = (leg.ticket_storno_deadline_at, prior, deadline)
     if any(t is not None and not _is_finite_num(t) for t in deadlines):
         raise ValueError("Invalid Leg 1 storno deadline")
     return replace(
@@ -1024,13 +1043,16 @@ class ExecutionStateMachine:
     ) -> dict[str, Any]:
         # A failed Leg 2 prepare can lead straight to cancellation, bypassing the hedge gate.
         protected = _protected_leg1(self.leg1, runtime, activated, deadline)
+        limit = protected.ticket_storno_deadline_at
+        if limit is None:
+            limit = _conditional_deadline(protected.bookmaker, float(accepted_at))
         runtime.update(
             leg1_ticket_id=ticket_id.strip(),
             leg1_accepted_cents=cents,
             leg1_accepted_odds=odds,
             leg1_accepted_at=float(accepted_at),
             leg1_storno_activated=protected.storno_activated,
-            leg1_storno_deadline_at=protected.ticket_storno_deadline_at,
+            leg1_storno_deadline_at=limit,
         )
         return runtime
 
@@ -1498,6 +1520,9 @@ class ExecutionStateMachine:
         identity_changed = not _same_selection(self.leg2, l2_q)
         if identity_changed:
             unavail_reasons.append("leg2_identity_mismatch")
+        invalid_start = not _same_future_start(self.leg2.event_start_at, l2_q.event_start_at, now_ts)
+        if invalid_start:
+            unavail_reasons.append("leg2_event_start_mismatch")
         if f_l2 is None:
             unavail_reasons.append("invalid_leg2_price")
         if l2_q.status != "open":
@@ -1519,7 +1544,7 @@ class ExecutionStateMachine:
 
         self._assert_state_in({ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED}, "enter_leg2_recalc")
 
-        if identity_changed or (unavail_reasons and storno_on_unavailable):
+        if identity_changed or invalid_start or (unavail_reasons and storno_on_unavailable):
             reason_str = ",".join(unavail_reasons)
 
             def _upd_fail(r: dict[str, Any]) -> dict[str, Any]:
@@ -1718,7 +1743,12 @@ class ExecutionStateMachine:
         planned_leg2 = self.leg2
         if not _same_selection(planned_leg2, l2_q):
             reasons.append("leg2_identity_mismatch")
-        if not fresh_hedge(leg1_accepted_at, l2_q.confirmed_at, now_ts, planned_leg2.event_start_at):
+        # A replacement quote must not erase a conflicting recalc stored before restart.
+        recalc_start = (rt.get("leg2_recalc_quote") or {}).get("event_start_at")
+        if not all(_same_future_start(planned_leg2.event_start_at, start, now_ts)
+                   for start in (recalc_start, l2_q.event_start_at)):
+            reasons.append("leg2_event_start_mismatch")
+        elif not fresh_hedge(leg1_accepted_at, l2_q.confirmed_at, now_ts, l2_q.event_start_at):
             reasons.append("leg2_hedge_not_fresh")
         if f_l2 is None:
             reasons.append("invalid_leg2_price")

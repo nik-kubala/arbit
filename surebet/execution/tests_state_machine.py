@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import decimal
+import math
 import os
 import sqlite3
 import sys
@@ -1189,6 +1190,62 @@ class ReceiptProtectionTests(unittest.TestCase):
             out = sm.evaluate_and_begin_leg2_submit("hedge", Decimal(self.now + 3), leg2_quote=quote)
             self.assertFalse(out.external_submit_allowed)
             self.assertIn("leg2_hedge_not_fresh", out.details["reasons"])
+
+    def test_leg2_start_must_match_at_recalc_and_final_gate(self) -> None:
+        for at_recalc in (True, False):
+            for start in (None, True, self.now + 1, self.now + 2, self.now + 30, self.now + 7200,
+                          float("inf"), float("nan"), self.now + 3600):
+                with self.subTest(at_recalc=at_recalc, start=start), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "start.db"
+                    with ExecutionJournal(path) as journal:
+                        sm = self._submit(journal)
+                        self._accept(sm, "confirm", storno_activated=True)
+                        fresh = replace(sm.leg2, confirmed_at=self.now + 2)
+                        quote = replace(fresh, event_start_at=start)
+                        if not at_recalc:
+                            sm.enter_leg2_recalc("recalc", self.now + 2, leg2_quote=fresh)
+                    with ExecutionJournal(path) as journal:
+                        sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 2)
+                        gate = sm.enter_leg2_recalc if at_recalc else sm.evaluate_and_begin_leg2_submit
+                        valid = start == self.now + 3600
+                        if isinstance(start, float) and not math.isfinite(start):
+                            # Non-finite JSON cannot enter the command journal.
+                            with self.assertRaises(ValueError):
+                                gate("check", self.now + 2, leg2_quote=quote)
+                        else:
+                            out = gate("check", self.now + 2, leg2_quote=quote)
+                            expected = ExecutionState.LEG2_RECALC if at_recalc else ExecutionState.LEG2_SUBMITTING
+                            self.assertEqual(out.state, expected if valid else ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+                            self.assertIs(out.external_submit_allowed, valid and not at_recalc)
+                            replay = gate("check", self.now + 2, leg2_quote=quote)
+                            self.assertTrue(replay.replayed)
+                            self.assertFalse(replay.external_submit_allowed)
+                        self.assertEqual(len(journal.list_intents("pair")), 2 if valid and not at_recalc else 1)
+
+    def test_conditional_window_without_ticket_survives_reopen_and_late_override(self) -> None:
+        for book in ("TipsportSK", "MonacoBetSK"):
+            self.legs = [replace(self.legs[0], bookmaker=book), replace(self.legs[1], bookmaker="Synottip")]
+            for hedge in (True, False):
+                for elapsed in (29, 30, 31):
+                    with self.subTest(book=book, hedge=hedge, elapsed=elapsed), tempfile.TemporaryDirectory() as tmp:
+                        path = Path(tmp) / "window.db"
+                        with ExecutionJournal(path) as journal:
+                            sm = self._submit(journal)
+                            self._accept(sm, "confirm", storno_activated=True)
+                        now = self.now + 1 + elapsed
+                        with ExecutionJournal(path) as journal:
+                            sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=now)
+                            if hedge:
+                                quote = replace(sm.leg2, confirmed_at=now)
+                                sm.enter_leg2_recalc("recalc", now, leg2_quote=quote)
+                                out = sm.evaluate_and_begin_leg2_submit(
+                                    "hedge", now, leg2_quote=quote, ticket_storno_deadline_at=now + 90)
+                            else:
+                                sm.fail_leg2_prepare("reject", now)
+                                out = sm.begin_storno("cancel", now, ticket_deadline_at=now + 90)
+                            self.assertIs(out.external_submit_allowed, elapsed < 30)
+                            self.assertEqual(sm.runtime["leg1_storno_deadline_at"], self.now + 31)
+                            self.assertEqual(len(journal.list_intents("pair")), 2 if elapsed < 30 else 1)
 
 
 class StateMachineAndJournalTests(unittest.TestCase):

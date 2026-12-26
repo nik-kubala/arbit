@@ -68,21 +68,19 @@ from .policy import (
     OpenExposure,
     evaluate_policy,
 )
-from .state_machine import ExecutionStateMachine, active_holds_from_journal
-from .storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker, get_storno_rule
+from .state_machine import ExecutionStateMachine, _conditional_deadline, active_holds_from_journal
+from .storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker
 
 
 def _receipt_deadline(leg: LegQuote, prepared: float | None, submitted: float | None,
                       accepted_at: float | None) -> float | None:
     """Preparation can shorten, but never extend, the plan/receipt window."""
     deadline = min((t for t in (leg.ticket_storno_deadline_at, submitted) if t is not None), default=None)
-    if prepared is None:
-        return deadline
     if deadline is None and accepted_at is not None:
         # A preparation estimate alone must not replace a conditional book's shorter fallback.
-        fallback = get_storno_rule(leg.bookmaker).min_window_seconds
-        if fallback is not None:
-            deadline = accepted_at + fallback
+        deadline = _conditional_deadline(leg.bookmaker, accepted_at)
+    if prepared is None:
+        return deadline
     return prepared if deadline is None else min(prepared, deadline)
 
 
