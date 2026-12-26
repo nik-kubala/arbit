@@ -1,0 +1,258 @@
+"""Local PREMATCH sidecar: permissions and public evidence only."""
+from __future__ import annotations
+
+import json
+import re
+import secrets
+import threading
+import time
+from itertools import islice
+from pathlib import Path
+
+import requests
+
+from ..bookmaker_config import load_bookmaker_config
+from ..ingestion import wire
+from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED
+from ..ingestion.registry import infos
+from .authority import MAX_LAG_MS, PRIMARY_ADVANTAGE_MS, SEND_WINDOW
+from .markets import Catalogue, MAX_AGE, cell_key, project
+from .schema import number, registered, require
+
+
+class Gate:
+    """Re-read local vetoes before every grant. No legacy fallback, writes or recovery."""
+    def __init__(self, config: Path, approval: Path, sites: Path, denials: Path, stops: dict):
+        self.config, self.approval = config, approval
+        self.sites, self.denials, self.stops = sites, denials, stops
+
+    def can_refresh(self, book):
+        return bool(self(book, refresh=True))
+
+    def __call__(self, book, *, refresh=False):
+        try:
+            if not (registered(book) and book in self.stops and self.approval.is_file()):
+                return None
+            stop = self.stops[book]
+            if not stop.parent.is_dir():
+                return None
+            try:
+                stop.lstat()
+                return None
+            except FileNotFoundError:
+                pass
+            central = load_bookmaker_config(self.config, env={})
+            row = central.get(book)
+            if (central.authoritative_source != "bookmakers.json" or not central.permits(book)
+                    or not row.enabled or row.source_authorization.active_restriction):
+                return None
+            if refresh and (not row.revalidation_enabled or not row.revalidation_max_per_scan):
+                return None
+            states = json.loads(self.sites.read_bytes())
+            denied = json.loads(self.denials.read_bytes())
+            if (type(denied) is not dict or book in denied or states["version"] != 1
+                    or states["sites"].get(book, {"state": "enabled"})["state"] != "enabled"):
+                return None
+            return row.effective_ceiling_rps
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+            return None
+
+
+class _Loopback(requests.Session):
+    def __init__(self):
+        super().__init__()
+        self.trust_env = False
+
+    def request(self, *args, **kwargs):
+        kwargs["allow_redirects"] = False
+        return super().request(*args, **kwargs)
+
+
+class Producer:
+    """Talk to a fixed local wire export. Neither URLs nor its credentials leave this host."""
+    def __init__(self, book, port, source, token):
+        require(registered(book) and type(port) is int and 0 < port < 65536)
+        require(source in ("prematch", "prematch-cdp") and token)
+        self.source = source
+        self.info = infos()[book]
+        self.url = f"http://127.0.0.1:{port}"
+        self.http = _Loopback()
+        self.adapter = wire.RemoteAdapter(self.info, self.url, token=token, http=self.http)
+        self.headers = {wire.TOKEN_HEADER: token}
+        self.cursor = {}
+
+    def changes(self):
+        params = dict(bookmaker=self.info.bookmaker, source=self.source, **self.cursor)
+        batch, _ = wire.read_changes(self.http, self.url + wire.PREFIX + "changes",
+                                     params, self.headers, (.25, 2.))
+        require(batch.bookmaker == self.info.bookmaker and batch.source == self.source)
+        if batch.kind != "snapshot" and (batch.epoch != self.cursor.get("epoch")
+                                         or batch.after != self.cursor.get("after")):
+            self.cursor = {}
+            raise ValueError("gap")
+        self.cursor = dict(epoch=batch.epoch, after=batch.seq) if batch.health.usable else {}
+        return batch
+
+    def refresh(self, ticket, catalogue, remaining):
+        fx, m = catalogue.lookup(ticket["fixture"], ticket["market"])
+        if not m or remaining < .15:
+            return False
+        ids = tuple(s.id for s in m.selections if cell_key(s) in ticket["selections"])
+        if len(ids) != len(ticket["selections"]):
+            return False
+        req = RefreshRequest(self.info.bookmaker, fx.id, market_ids=(m.id,), selection_ids=ids,
+                             deadline_ms=min(30000, int(remaining * 1000)), force_fresh=True)
+        receipt = self.adapter.refresh_request(req)
+        return (receipt.status == STATUS_REFRESHED and receipt.request_id == req.request_id
+                and receipt.bookmaker == req.bookmaker and receipt.fixture_id == fx.id
+                and receipt.matched_requested_markets and receipt.matched_requested_selections)
+
+    def close(self):
+        self.http.close()
+
+
+class Worker:
+    """One heartbeat and a single ordered data pump per book; permits never wait on a batch."""
+    def __init__(self, book, gate, call, producer, *, authority=None, clock=time.time, can_refresh=None):
+        require(registered(book))
+        self.book, self.gate, self.call, self.clock = book, gate, call, clock
+        self.producer, self.authority = producer, authority
+        self.can_refresh = can_refresh or gate
+        self.instance = secrets.token_hex(16)
+        self.catalogue = Catalogue()
+        self.lease = {}
+        self._stop = threading.Event()
+        self._withdraw_until = self._last_data = 0.
+        self._sent, self._handled = {}, None
+        self._retired = set()
+        self._epoch, self._seq = None, 0
+
+    def _allowed(self):
+        cap = self.gate(self.book)
+        if not number(cap) or not .05 <= cap <= 100:
+            self._stop.set()
+        return None if self._stop.is_set() else cap
+
+    def heartbeat(self):
+        cap, now = self._allowed(), self.clock()
+        lag = int(max(0, now - self._last_data) * 1000) if self.lease.get("fence") else 0
+        if lag >= MAX_LAG_MS:
+            self._withdraw_until = now + 15
+        status = "stop" if not cap else "offline" if now < self._withdraw_until else "ready"
+        lease = self.call("lease", {"book": self.book, "instance": self.instance,
+                          "status": status, "ceiling": cap or 1., "lag_ms": min(lag, 3600000)})
+        if not lease["fence"] and lag >= PRIMARY_ADVANTAGE_MS:
+            # Losing a stalled lease must not make the next idle heartbeat look healthy.
+            self._withdraw_until = now + 15
+        if lease["fence"] and self.lease.get("fence") != lease["fence"]:
+            self._last_data = now
+        self.lease = lease
+
+    def permit(self):
+        lease = self.lease
+        if (not lease.get("fence") or not self._allowed()
+                or self.clock() + SEND_WINDOW >= lease["until"]):
+            return False
+        ok = self.call("permit", {"book": self.book, "fence": lease["fence"]})["ok"]
+        return bool(ok is True and self._allowed() and self.lease.get("fence") == lease["fence"]
+                    and self.clock() < lease["until"])
+
+    def _upload(self, rows, ticket=None):
+        if not self._allowed() or self._epoch != self.lease.get("fence"):
+            return 0
+        body = {"book": self.book, "fence": self._epoch, "seq": self._seq + 1,
+                "rows": rows, "ticket": ticket}
+        if self.call("ingest", body)["ok"] is not True:
+            return 0
+        self._seq += 1
+        self._last_data = self.clock()
+        if len(self._sent) > 250000:
+            self._sent = {key: at for key, at in self._sent.items() if self._last_data - at <= MAX_AGE}
+        for r in rows:
+            self._sent[r["fixture"], r["market"]] = max([r["at"], *(c["at"] for c in r["cells"])])
+        return len(rows)
+
+    def _withdraw(self):
+        while self._retired:
+            keys = list(islice(self._retired, 64))
+            if not self._allowed() or self._epoch != self.lease.get("fence"):
+                return False
+            body = {"book": self.book, "fence": self._epoch, "seq": self._seq + 1, "fixtures": keys}
+            if self.call("withdraw", body)["ok"] is not True:
+                return False
+            self._seq += 1
+            self._retired.difference_update(keys)
+        return True
+
+    def pump(self):
+        lease = self.lease
+        if not self._allowed() or not (lease.get("fence") or self.authority):
+            return 0
+        if self._epoch != lease.get("fence"):
+            self._sent.clear()
+            self._retired.clear()
+            self._epoch = lease.get("fence")
+            self._seq = 0
+        self._seq = max(self._seq, lease.get("seq", 0))
+        if not self._withdraw():
+            return 0
+        ticket = lease.get("verify")
+        confirmed = False
+        if ticket and ticket["id"] != self._handled and self.can_refresh(self.book):
+            self._handled = ticket["id"]
+            confirmed = self.producer.refresh(ticket, self.catalogue, ticket["deadline"] - self.clock())
+        batch = self.producer.changes()
+        now = self.clock()
+        if not batch.health.usable:
+            temporary = {"syncing", "stale", "disconnected", "unusable", "silent"}
+            if (batch.health.state.lower() not in temporary or
+                    any(str(reason).split(":", 1)[0].lower() not in temporary for reason in batch.health.reasons)):
+                self._stop.set()
+                self.heartbeat()
+            return 0
+        if not 0 <= now - batch.at < batch.health.ttl:
+            return 0
+        retired = self.catalogue.update(batch)
+        if self.authority:
+            self.authority.local_batch(self.book, batch)
+        elif self._epoch and retired:
+            self._retired.update(retired)
+            if not self._withdraw():
+                return 0
+        count, rows = 0, []
+        for fx in batch.fixtures:
+            if not self._epoch or not fx.start or fx.start <= now:
+                continue
+            for m in fx.markets:
+                try:
+                    row = project(fx, m)
+                except ValueError:
+                    continue
+                times = [row["at"], *(c["at"] for c in row["cells"])]
+                key = row["fixture"], row["market"]
+                if (min(times) < lease["since"] or max(times) > now
+                        or now - min(times) >= min(MAX_AGE, row["ttl"])
+                        or min(times) <= self._sent.get(key, 0)):
+                    continue
+                if confirmed and key == (ticket["fixture"], ticket["market"]):
+                    count += self._upload([row], ticket["id"])
+                    continue
+                rows.append(row)
+                if len(rows) == 16:
+                    count += self._upload(rows)
+                    rows = []
+        return count + (self._upload(rows) if rows else 0)
+
+
+def admit(conn, workers):
+    deadline = time.monotonic() + SEND_WINDOW
+    data = b""
+    while len(data) < 40 and not data.endswith(b"\n"):
+        conn.settimeout(max(0., deadline - time.monotonic()))
+        part = conn.recv(40 - len(data))
+        require(part)
+        data += part
+    match = re.fullmatch(rb"permit ([a-z][a-z0-9_]{0,31})\n", data)
+    if match and (worker := workers.get(match[1].decode("ascii"))) and worker.permit():
+        conn.settimeout(max(0., deadline - time.monotonic()))
+        conn.sendall(b"ok\n")
