@@ -301,17 +301,16 @@ def test_operator_mutations_real_writer_noop_when_ram_blocked() -> None:
     with tempfile.TemporaryDirectory() as d, ExitStack() as cleanup:
         arb, store, ppath, hist, _fw, queue, registry = _setup(clock, d, block=False)
         cleanup.callback(hist.close)
+        # Na test blokovania stačí detekcia. Úlohy na pozadí by mohli prežiť
+        # výmenu zapisovača alebo zatvorenie histórie pri chybe.
+        rev = arb.revalidator
+        rev.auto_enabled = False
         try:
+            arb._stop_ops_review_sync(timeout=10)
             arb.run_once()
         finally:
-            # Oneskorený zápis z revalidácie by vyprázdnil RAM nového zapisovača.
-            rev = arb.revalidator
             rev.close(wait=True, timeout=10)
             assert not rev._inflight_opps, "Revalidácia po run_once nedobehla"
-            # close() čaká na callbacky, ale executory zatvára s wait=False.
-            rev._pool.shutdown(wait=True)
-            if rev._leg_pool is not None:
-                rev._leg_pool.shutdown(wait=True)
             synced = arb.wait_ops_review_sync(timeout=10)
             assert synced, "Synchronizácia frontu po run_once nedobehla"
         key = next(iter(arb.lanes["A"].opps))
@@ -325,7 +324,7 @@ def test_operator_mutations_real_writer_noop_when_ram_blocked() -> None:
         _blocked(lambda: arb.set_profile("B", "Prísny", {"min_confidence": 90}), "real-set_profile")
         ok, check = arb.promote()
         assert ok is False, "promote pod RAM musí odmietnuť"
-        assert any("RAM" in r or "archív" in r for r in check["reasons"])
+        assert any("RAM" in r for r in check["reasons"])
         _blocked(lambda: arb.rollback(), "real-rollback")
         _blocked(lambda: arb.report_incorrect_match(key, reason="test"), "real-incorrect")
         assert arb.lanes["A"].opps[key]["state"] == "active"
