@@ -541,6 +541,10 @@ CREATE INDEX IF NOT EXISTS episodes_group_last ON episodes (group_key, last);
 CREATE INDEX IF NOT EXISTS episodes_prod_lane_state_last ON episodes (producer, lane, state, last);
 CREATE INDEX IF NOT EXISTS episodes_last ON episodes (last);
 CREATE INDEX IF NOT EXISTS episodes_lane_run_key_span ON episodes (lane, run, key, since, last);
+-- The active view looks up both identities independently across runs. Keep
+-- mutable state and last out of the indexes: they change on repeated sightings.
+CREATE INDEX IF NOT EXISTS episodes_key_producer_lane ON episodes (key, producer, lane);
+CREATE INDEX IF NOT EXISTS episodes_group_producer_lane ON episodes (group_key, producer, lane);
 CREATE TABLE IF NOT EXISTS transitions (id INTEGER PRIMARY KEY AUTOINCREMENT, episode_id INTEGER NOT NULL,
                                         producer TEXT, lane TEXT, group_key TEXT, key TEXT, at REAL NOT NULL,
                                         kind TEXT NOT NULL, state TEXT, profit REAL, reason TEXT,
