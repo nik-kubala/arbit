@@ -295,29 +295,45 @@ def test_writer_clear_rechecks_under_lock() -> None:
 def test_operator_mutations_real_writer_noop_when_ram_blocked() -> None:
     """End-to-end: reálny writer v RAM stave — set_profile/promote/rollback/
     incorrect-match nesmú mať ŽIADNY efekt (súbor/registry/queue/lane)."""
-    from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
+    from contextlib import ExitStack
+    from .archive_writer import ArchiveWriter
     clock = _Clock()
-    with tempfile.TemporaryDirectory() as d:
+    with tempfile.TemporaryDirectory() as d, ExitStack() as cleanup:
         arb, store, ppath, hist, _fw, queue, registry = _setup(clock, d, block=False)
-        arb.run_once()
+        cleanup.callback(hist.close)
+        try:
+            arb.run_once()
+        finally:
+            # Oneskorený zápis z revalidácie by vyprázdnil RAM nového zapisovača.
+            rev = arb.revalidator
+            rev.close(wait=True, timeout=10)
+            assert not rev._inflight_opps, "Revalidácia po run_once nedobehla"
+            # close() čaká na callbacky, ale executory zatvára s wait=False.
+            rev._pool.shutdown(wait=True)
+            if rev._leg_pool is not None:
+                rev._leg_pool.shutdown(wait=True)
+            synced = arb.wait_ops_review_sync(timeout=10)
+            assert synced, "Synchronizácia frontu po run_once nedobehla"
         key = next(iter(arb.lanes["A"].opps))
         real = ArchiveWriter(hist, os.path.join(d, "realpending.sqlite3"), clock=clock)
+        cleanup.callback(real.close)
         assert real.recover() is True
         arb.archive_writer = real
         real._ram["seed"] = ("write", "{}")   # dvojitá porucha
+        assert real.ram_pending == real.pending_count() == 1
         before = _snap(arb, store, ppath, hist, _fw, queue, registry)
         _blocked(lambda: arb.set_profile("B", "Prísny", {"min_confidence": 90}), "real-set_profile")
-        ok, _check = arb.promote()
+        ok, check = arb.promote()
         assert ok is False, "promote pod RAM musí odmietnuť"
+        assert any("RAM" in r or "archív" in r for r in check["reasons"])
         _blocked(lambda: arb.rollback(), "real-rollback")
         _blocked(lambda: arb.report_incorrect_match(key, reason="test"), "real-incorrect")
         assert arb.lanes["A"].opps[key]["state"] == "active"
         _assert_same(before, _snap(arb, store, ppath, hist, _fw, queue, registry), "real-writer")
+        assert real.ram_pending == real.pending_count() == 1
         real._ram.clear()
         arb.set_profile("B", "Prísny", {"min_confidence": 90})
         assert store.state["shadow"]["params"]["min_confidence"] == 90
-        real.close()
-        hist.close()
 
 
 def test_promote_check_revision_fields() -> None:
