@@ -4,12 +4,12 @@ from __future__ import annotations
 import secrets
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..ingestion.contract import OPEN, selection_stamp
 from ..ingestion.refresh import RefreshCoordinator, RefreshResult, STATUS_ERROR, STATUS_REFRESHED, STATUS_TIMEOUT
 from ..ingestion.registry import infos
-from .markets import Catalogue, PublicFeed, cell_key, fixture_key, market_key
+from .markets import MAX_AGE, Catalogue, PublicFeed, _materialize, bounds, cell_key, fixture_key, market_key
 
 
 @dataclass
@@ -19,6 +19,12 @@ class Check:
     started: float
     paid: int
     done: threading.Event | None  # Remote checks have no waiting thread on the authority.
+    proof: dict | None = None
+
+    def finish(self, row):
+        if self.done and not self.done.is_set():
+            self.proof = row
+            self.done.set()
 
 
 class LocalView:
@@ -123,7 +129,19 @@ class LocalView:
                         or not set(keys) <= {cell_key(s) for s in fresh.selections
                                              if s.offered and (selection_stamp(s) or 0) > start}):
                     return STATUS_ERROR, None, "unconfirmed"
-                return STATUS_REFRESHED, updated, None
+                # Another ticket or bulk update may have won the store in the
+                # meantime. Never issue its prices or timestamps on this receipt.
+                proof = check.proof
+                if (not proof or (proof["fixture"], proof["market"]) != (ticket["fixture"], ticket["market"])
+                        or not proof["open"] or bounds(proof)[0] <= start):
+                    return STATUS_ERROR, None, "unconfirmed"
+                _, exact = _materialize(proof, self.feed.templates[book])
+                offered = {cell_key(s): s.price for s in fresh.selections if s.offered}
+                if (self.clock() - exact.confirmed_at >= min(MAX_AGE, exact.max_age)
+                        or any(offered.get(c["id"]) != c["price"] for c in proof["cells"] if c["id"] in keys)
+                        or not set(keys) <= {c["id"] for c in proof["cells"]}):
+                    return STATUS_ERROR, None, "superseded"
+                return STATUS_REFRESHED, replace(updated, markets=(exact,), confirmed_at=exact.confirmed_at), None
 
         result = self._refresh.execute(req, get_current=current, get_source_state=health,
                                        perform_refresh=perform, wait_inflight=lambda event: event.wait(remaining()))

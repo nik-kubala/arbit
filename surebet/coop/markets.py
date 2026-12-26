@@ -39,6 +39,24 @@ def cell_key(s):
     return _key(s.id, s.role)
 
 
+def bounds(row):
+    times = [row["at"], *(c["at"] for c in row["cells"])]
+    return min(times), max(times)
+
+
+def conflicts(local, row):
+    if local is None:
+        return False
+    if (local.confirmed_at or 0) > row["at"]:
+        return True
+    by_id = {c["id"]: c for c in row["cells"]}
+    for s in local.selections:
+        c, stamp = by_id.get(cell_key(s)), selection_stamp(s)
+        if c and stamp and (stamp > c["at"] or (stamp == c["at"] and s.price != c["price"])):
+            return True
+    return False
+
+
 def project(fx: Fixture, m: Market) -> dict:
     require(not fx.live and not fx.identity_conflict and not is_srl_fixture(fx) and number(fx.start))
     require(not fx.extra.get("reschedule_pending"))
@@ -139,20 +157,31 @@ class PublicFeed:
     def observed(self, book, fixture, market):
         return (fixture, market) in self._seen.get(book, {})
 
-    def withdraw(self, book, keys, now):
+    def withdraw(self, book, keys, now, superseded=()):
         """Invalidate both classified and unresolved copies, preserving replay and TTL fences."""
         active = self._active.get(book)
-        if not active or not keys:
-            return
-        removed = tuple(fid for fid, (_, digest) in active.items() if digest in keys)
-        if not removed:
+        if not active or not (keys or superseded):
             return
         name = infos()[book].bookmaker
+        removed, changed = [], []
+        for fid, (_, digest) in active.items():
+            if digest in keys:
+                removed.append(fid)
+            elif digest in superseded:
+                fx = self.store.entry_fixture(name, SOURCE, fid)
+                if fx:
+                    keep = tuple(m for m in fx.markets if market_key(m) not in superseded[digest])
+                    if not keep:
+                        removed.append(fid)
+                    elif len(keep) < len(fx.markets):
+                        changed.append(replace(fx, markets=keep, confirmed_at=max(m.confirmed_at for m in keep)))
+        if not removed and not changed:
+            return
         source, = self.store.sources(name, now, fixtures=False)
         left = source.deadline - now
         health = Health(True, "connected", ttl=left) if source.usable and left > 0 else Health(False, "stale")
         batch = Batch(name, SOURCE, source.epoch, source.seq + 1, "delta", now, health,
-                      after=source.seq, removed=removed)
+                      after=source.seq, removed=tuple(removed), fixtures=tuple(changed))
         require(self.store.apply(batch).status == APPLIED)
         for fid in removed:
             active.pop(fid)
@@ -166,23 +195,17 @@ class PublicFeed:
         for row in rows:
             key = row["fixture"], row["market"]
             require(key not in stamps and row["start"] > now)
-            times = [row["at"], *(c["at"] for c in row["cells"])]
-            require(lane.first_send <= min(times) and max(times) <= now)
-            require(now - min(times) < min(MAX_AGE, row["ttl"]))
+            oldest, newest = bounds(row)
+            require(lane.first_send <= oldest and newest <= now)
+            require(now - oldest < min(MAX_AGE, row["ttl"]))
             # A partial cell update cannot advance its siblings. Conservatively wait
             # for a full new round before replacing this exact market.
-            if min(times) <= seen.get(key, 0):
+            if oldest <= seen.get(key, 0):
                 return False
             _, local = catalogue.lookup(*key)
-            if local:
-                if (local.confirmed_at or 0) > row["at"]:
-                    return False
-                by_id = {c["id"]: c for c in row["cells"]}
-                for s in local.selections:
-                    c, stamp = by_id.get(cell_key(s)), selection_stamp(s)
-                    if c and stamp and (stamp > c["at"] or (stamp == c["at"] and s.price != c["price"])):
-                        return False
-            stamps[key] = max(times)
+            if conflicts(local, row):
+                return False
+            stamps[key] = newest
             fx, market = _materialize(row, catalogue)
             digests[fx.id] = key[0]
             old = changes.get(fx.id) or self.store.entry_fixture(name, SOURCE, fx.id)

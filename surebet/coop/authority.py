@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .markets import MAX_AGE
+from .markets import MAX_AGE, Catalogue, bounds, conflicts
 from .schema import number, registered, require, validate
 from .view import Check, LocalView
 
@@ -246,7 +246,7 @@ class Authority(LocalView):
                 if job.done is None:
                     self._remove(ticket_id)
                 else:
-                    job.done.set()
+                    job.finish(row)
             return {"ok": ok}
 
 
@@ -282,46 +282,65 @@ class Mirror(LocalView):
             try:
                 body = {"book": book, "fence": lane.fence or None, "after": lane.seq}
                 reply = self.call("pull", body) if self.ceiling(book) else {"fence": None}
-                with self._lock:
-                    self._apply(book, lane, reply)
             except Exception:
                 with self._lock:
-                    lane.until = 0.
-                    self.feed.clear(book)
+                    self._reset(book, lane)
                 raise
+            # Keep the exported store and pull cursor atomic for local readers.
+            with self._lock, self.store.read_lock():
+                try:
+                    self._apply(book, lane, reply)
+                except Exception:
+                    self._reset(book, lane)
+                    raise
+
+    def _reset(self, book, lane):
+        lane.fence, lane.seq, lane.until, lane.first_send = "", 0, 0., math.inf
+        self.feed.clear(book)
 
     def _apply(self, book, lane, reply):
         now = self.clock()
         if not reply["fence"] or not self.ceiling(book):
-            lane.until = 0.
-            self.feed.clear(book)
+            self._reset(book, lane)
             return
         require(reply["since"] <= now < reply["until"] <= now + LEASE + .5)
         changes = reply["changes"]
         after = reply["seq"] - len(changes)
-        if lane.fence != reply["fence"]:
-            self.feed.clear(book)
-            lane.fence, lane.seq = reply["fence"], 0
-        require(after >= lane.seq)
-        if after != lane.seq:
+        same = lane.fence == reply["fence"]
+        require(not same or after >= lane.seq)
+        if not same or after != lane.seq:
             self.feed.clear(book)  # gap: never merge a truncated suffix with old odds
-        lane.first_send, lane.until = reply["since"], reply["until"]
-        lane.seq = reply["seq"]
-        latest, retired = {}, set()
+        staged = Lane(fence=reply["fence"], first_send=reply["since"], until=reply["until"])
+        latest, retired, proofs = {}, set(), {}
         for change in changes:
             if "fixtures" in change:
                 retired.update(change["fixtures"])
                 latest = {k: v for k, v in latest.items() if k[0] not in change["fixtures"]}
+                proofs = {k: v for k, v in proofs.items() if v["fixture"] not in change["fixtures"]}
             else:
                 for row in change["rows"]:
-                    latest[row["fixture"], row["market"]] = row, change["ticket"]
-        self.feed.withdraw(book, retired, now)
-        rows = [row for row, _ in latest.values() if row["start"] > now
-                and now - min([row["at"], *(s["at"] for s in row["cells"])]) < min(MAX_AGE, row["ttl"])]
+                    latest[row["fixture"], row["market"]] = row
+                    if ticket := change["ticket"]:
+                        require(len(change["rows"]) == 1 and ticket not in proofs)
+                        proofs[ticket] = row
+        rows, superseded = [], {}
+        catalogue = self.feed.templates.setdefault(book, Catalogue())
+        for key, row in latest.items():
+            oldest, newest = bounds(row)
+            require(staged.first_send <= oldest and newest <= now)
+            if (row["start"] <= now or now - oldest >= min(MAX_AGE, row["ttl"])
+                    or conflicts(catalogue.lookup(*key)[1], row)):
+                superseded.setdefault(key[0], set()).add(key[1])
+            else:
+                rows.append(row)
+        self.feed.withdraw(book, retired, now, superseded)
         if rows:
-            require(self.feed.ingest(book, lane, rows, now))
-            for row in rows:
-                key = row["fixture"], row["market"]
-                job = self._tickets.get(latest[key][1])
-                if job and job.fence == lane.fence and key == (job.ticket["fixture"], job.ticket["market"]):
-                    job.done.set()
+            require(self.feed.ingest(book, staged, rows, now))
+        lane.fence, lane.seq = staged.fence, reply["seq"]
+        lane.first_send, lane.until = staged.first_send, staged.until
+        for ticket, row in proofs.items():
+            job = self._tickets.get(ticket)
+            key = row["fixture"], row["market"]
+            if (job and job.fence == lane.fence and key == (job.ticket["fixture"], job.ticket["market"])
+                    and key[1] not in superseded.get(key[0], ())):
+                job.finish(row)
