@@ -8,11 +8,10 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
-from itertools import combinations
 from typing import Any
 
 from surebet.bookmaker_registry import SK_BOOKS
-from surebet.execution.pilot_contracts import LIVE_CAPABILITIES
+from surebet.execution.pilot_contracts import LIVE_CAPABILITIES, PILOT_DRY_PAIRS
 from surebet.execution.storno import get_storno_rule
 
 # ---------------------------------------------------------------------------
@@ -22,12 +21,11 @@ from surebet.execution.storno import get_storno_rule
 SK_BOOKMAKERS = SK_BOOKS
 SK_BOOKMAKERS_SET: frozenset[str] = frozenset(SK_BOOKMAKERS)
 
-SK_PAIRS_15: tuple[tuple[str, str], ...] = tuple(
-    sorted(
-        (a, b) if a < b else (b, a)
-        for a, b in combinations((book for book in SK_BOOKMAKERS if book in LIVE_CAPABILITIES), 2)
-    )
-)
+# Keep the public name and unordered keys. Only pairs with a feasible direction
+# enter planning; per-book telemetry still covers every registered SK session.
+SK_PAIRS_15: tuple[tuple[str, str], ...] = tuple(sorted(
+    (a, b) if a < b else (b, a) for a, b in PILOT_DRY_PAIRS
+))
 
 SPORT_MATCH_DURATION_HOURS: Mapping[str, float] = {
     "soccer": 2.0,
