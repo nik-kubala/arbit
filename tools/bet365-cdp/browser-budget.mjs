@@ -2,6 +2,7 @@
 // networkPaced preskočí druhé čakanie v kolektore. Výsledok vlastnej požiadavky učí iba kolektor (`observe`).
 // Zamietnutý permit zastaví zachytenú požiadavku. Nezaručuje však, že Fetch vidí každý worker alebo HTTP
 // handshake WebSocketu. `admitted` je počet povolení, nie nezávislé meranie všetkej komunikácie na sieti.
+import {coopPermit} from './coop-permit.mjs';
 
 // Zdroje so sieťovým rozpočtom. Bet365 nie je v zozname: nemá per-source rozpočet (source_budgets.json
 // reference_only, authorized/technical strop je null) a jeho karty riadia minGap plánovače kariet –
@@ -14,7 +15,7 @@ export const BUDGET_SITES = new Set(['nike', 'doxxbet', 'fortuna', 'tipsport', '
 // Strop `cap` čakajúcich: nad ním sa požiadavky zahadzujú, inak by pri pomalom tempe rástlo čakanie stránky.
 // `ledger` (resource-ledger.mjs) = spoločné účtovníctvo kontextov karty; bez potvrdeného a úplného účtovníctva
 // permit nič nepustí (fail closed) a povolenú požiadavku započíta ako grant (`http.granted`).
-export function createBudgetPermit({col, lost, cap = 256, ledger = null}) {
+export function createBudgetPermit({col, lost, cap = 256, ledger = null, site}) {
   let waiting = 0;
   return async () => {
     if (lost()) return false;
@@ -27,6 +28,11 @@ export function createBudgetPermit({col, lost, cap = 256, ledger = null}) {
       const off = () => lost() || !!(ledger && (!ledger.ready || ledger.incomplete)) || !!(col.blocked && col.blocked());
       if (!await rate.pace(off)) return false;
       if (off()) return false;
+      const path = process.env.SUREBET_COOP_SOCKET;
+      if (path !== undefined) {
+        const key = site === 'doxx' ? 'doxxbet' : site;
+        if (!BUDGET_SITES.has(key) || !await coopPermit(path, key) || off()) return false;
+      }
       col.admitted = (col.admitted || 0) + 1;
       if (ledger) ledger.grant();
       return true;
