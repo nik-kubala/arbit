@@ -348,6 +348,18 @@ class GateBoundary(Harness):
         self.t += 22
         self.assertFalse(self.lease(BACKSTOP)["fence"])
 
+    def test_authority_observing_denial_between_heartbeats_latches_stop(self):
+        self.auth = Authority(self.root, self.gate, clock=lambda: self.t, monotonic=lambda: self.t)
+        self.t += 22
+        lease = self.lease()
+        self.assertTrue(self.permit(lease))
+        self.denials.write_text('{"tipsport":{}}')
+        self.assertFalse(self.permit(lease))
+        self.denials.write_text("{}")
+        self.t += 4
+        self.assertFalse(self.lease(BACKSTOP)["fence"])
+        self.assertTrue((self.root / (BOOK + ".stop")).exists())
+
     def test_authority_approval_loss_blocks_both_without_permanent_access_stop(self):
         self.auth = Authority(self.root, self.gate, clock=lambda: self.t, monotonic=lambda: self.t)
         self.worker = Worker(BOOK, self.gate, lambda op, body: self.auth.call(MAC, op, body),
@@ -384,10 +396,13 @@ class ProducerHealth(Harness):
             site = SimpleNamespace(collector_state_gen=1, collector_state={"nike_lifecycle": phase})
             state, detail = Gateway._strict_health(gateway, "nike", site, self.t)
             health = Health(False, state, (f"{state}: {detail}",))
-            self.assertEqual(self.exported("Nike", health), Health(False, "stale", (), health.ttl))
+            expected = "backoff" if phase == "paused" else "stale"
+            self.assertEqual(self.exported("Nike", health), Health(False, expected, (), health.ttl))
             denied = replace(health, reasons=(*health.reasons, "HTTP 403"))
             self.assertEqual(self.exported("Nike", denied).state, "stopped")
         self.assertEqual(self.exported("Nike", Health(False, "paused")).state, "stopped")
+        unexpected = Health(False, "paused", ("paused: nike_lifecycle paused: unknown",))
+        self.assertEqual(self.exported("Nike", unexpected).state, "stopped")
 
     def fortuna(self, opt_in=True):
         from ..bookmakers.fortuna.adapter import FortunaAdapter
@@ -416,10 +431,28 @@ class ProducerHealth(Harness):
         self.assertEqual(self.exported("Fortuna", released._prematch_health(paused)).state, "backoff")
         paused["http"]["pause_reason"] = "HTTP 403"
         self.assertEqual(self.exported("Fortuna", released._prematch_health(paused)).state, "stopped")
+        paused["http"]["pause_reason"] = "HTTP 503, HTTP 403"
+        self.assertEqual(self.exported("Fortuna", released._prematch_health(paused)).state, "stopped")
         other, normal = self.fortuna(False)
         self.assertEqual(other._prematch_health(error).state, "error")
         normal._pause(30, "HTTP 503")
         self.assertEqual(other._prematch_health(error).state, "paused")
+
+    def test_native_503_and_consecutive_failures_are_bounded_backoffs(self):
+        adapter, http = self.fortuna()
+        response = SimpleNamespace(status_code=503, headers={"Retry-After": "7200"})
+        result = http._handle(response, "sports", self.t, "discovery", False, (0., None))
+        self.assertFalse(result.ok)
+        self.assertGreaterEqual(http.paused_until, self.t + 7200)
+        self.assertEqual(self.exported("Fortuna", adapter._prematch_health({"state": "PAUSED"})).state,
+                         "backoff")
+        self.assertEqual(http.pause_reason, "HTTP 503")
+        adapter, http = self.fortuna()
+        http._fails = 4
+        http._handle(SimpleNamespace(status_code=500, headers={}), "sports", self.t, "discovery", False, (0., None))
+        self.assertTrue(http.paused())
+        self.assertEqual(self.exported("Fortuna", adapter._prematch_health({"state": "PAUSED"})).state,
+                         "backoff")
 
     def test_backoff_blocks_failover_and_waits_for_explicit_healthy_export(self):
         health = Health(False, "backoff")

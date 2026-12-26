@@ -23,6 +23,11 @@ MAX_LAG_MS = 8000
 PRIMARY_ADVANTAGE_MS = 2000
 
 
+def policy(gate, book):
+    decision = getattr(gate, "decision", None)
+    return decision(book) if callable(decision) else ("ready", gate(book))
+
+
 @dataclass
 class Lane:
     node: str = ""
@@ -138,7 +143,11 @@ class Authority(LocalView):
         return False
 
     def _active(self, book, now):
-        cap = self.ceiling(book)
+        status, cap = policy(self.ceiling, book)
+        if status == "stop":
+            self._stop_book(book)
+        if status != "ready":
+            cap = None
         elapsed = self._mono() - self._boot
         drift = abs(now - self._origin - elapsed) > .25
         if drift and not self._clock_fault:
@@ -159,14 +168,18 @@ class Authority(LocalView):
             lane.fence = ""
             self.feed.clear(book)
 
+    def _stop_book(self, book):
+        self._halted.add(book)
+        self._revoke(book)
+        path = self.state / (book + ".stop")
+        if not path.exists():
+            path.touch(exist_ok=False)
+
     def _lease(self, lane, node, body, now, cap):
         book = body["book"]
         status, lag, instance = body["status"], body["lag_ms"], body["instance"]
         if status == "stop":
-            self._halted.add(book)
-            self._revoke(book)
-            if not (self.state / (book + ".stop")).exists():
-                (self.state / (book + ".stop")).touch(exist_ok=False)
+            self._stop_book(book)
             cap = None
         elif status == "hold":
             # A reported veto survives a disconnect and an authority restart.

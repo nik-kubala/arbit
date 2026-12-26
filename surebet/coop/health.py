@@ -19,8 +19,8 @@ def public_state(health, *, gap=False, silent=False):
         return "stopped"
     state = health.state.lower()
     if (not health.usable and state in ("paused", "recovering", "reconnecting", "lost")
-            and len(health.reasons) == 1 and health.reasons[0].startswith(f"{state}: nike_lifecycle {state}:")):
-        return "stale"
+            and tuple(health.reasons) == (f"{state}: nike_lifecycle {state}: epizóda nepotvrdzuje čerstvé kurzy",)):
+        return "backoff" if state == "paused" else "stale"
     if state == "backoff":
         return "stopped" if health.usable else "backoff"
     if state not in TEMPORARY and (state not in READY or not health.usable):

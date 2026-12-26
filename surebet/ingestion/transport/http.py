@@ -614,7 +614,8 @@ class PoliteHTTP:
             self._record(endpoint, "rate_limited", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "transient", kind, demand, retry=retry or 0.0)
             self._sync_rate()
-            reason = f"HTTP {status}" if self._private_proxy else f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}"
+            reason = (f"HTTP {status}" if self._private_proxy or self._coop is not None
+                      else f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
             self._pause(max(wait, 1.0), reason)
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
         return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
@@ -718,5 +719,6 @@ class PoliteHTTP:
                         fails)
         if pause > 0:
             self._pause(pause, f"{fails} zlyhaní po sebe"
-                        if fails >= 5 and legacy_pause >= adaptive_pause else "adaptívne spomalenie")
+                        if self._coop is None and fails >= 5 and legacy_pause >= adaptive_pause
+                        else "adaptívne spomalenie")
         return Result(False, status, None, error, finished - started, started, finished, wire, body)

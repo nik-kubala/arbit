@@ -708,9 +708,8 @@ class FortunaAdapter(BaseHttpAdapter):
         paused = callable(getattr(http, "paused", None)) and http.paused()
         if paused or (cooperative and raw_state == "PAUSED"):
             reason = (getattr(http, "pause_reason", None) if paused else http_stat.get("pause_reason")) or "HTTP pauza"
-            if cooperative and not http._access_stopped() and isinstance(reason, str) and (
-                    reason in ("uložený backoff", "adaptívne spomalenie", "HTTP 503")
-                    or reason.startswith("HTTP 503,")):
+            if (cooperative and not http._access_stopped()
+                    and reason in ("uložený backoff", "adaptívne spomalenie", "HTTP 503")):
                 return Health(False, "backoff", (), HEALTH_TTL)
             return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
         if http_stat.get("terminal"):

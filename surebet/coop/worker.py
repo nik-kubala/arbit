@@ -17,7 +17,7 @@ from ..ingestion import wire
 from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED, extract_market_confirmations
 from ..ingestion.registry import infos
 from ..ingestion.store import APPLIED, OddsStore
-from .authority import MAX_LAG_MS, PRIMARY_ADVANTAGE_MS, SEND_WINDOW
+from .authority import MAX_LAG_MS, PRIMARY_ADVANTAGE_MS, SEND_WINDOW, policy
 from .health import READY, public_state
 from .markets import Catalogue, MAX_AGE, cell_key, project
 from .schema import number, registered, require
@@ -169,8 +169,7 @@ class Worker:
         self._epoch, self._seq = None, 0
 
     def _allowed(self, *, poll=False):
-        status, cap = (self.gate.decision(self.book) if isinstance(self.gate, Gate)
-                       else ("ready", self.gate(self.book)))
+        status, cap = policy(self.gate, self.book)
         if status == "stop":
             self._stop.set()
         if (status == "ready" and not self._stop.is_set() and (poll or not self._backoff)
