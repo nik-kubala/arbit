@@ -1,0 +1,57 @@
+# Niké – integrácia
+
+[Balík `nike`](../../../surebet/bookmakers/nike/) · `INFO.bookmaker=NikeSK` · rodina `Nike` · [web](https://www.nike.sk/)
+
+Stav k 26. 12. 2026: [offline meranie](COVERAGE.md) a [rozsah overenia](VERIFICATION.md).
+
+## Čo adaptér zbiera
+
+Zdroj `prematch` v `cdp_source.py` spája menu NikeOne, zoznamy zápasov a detaily s kurzami. Simulované
+udalosti rozpoznané cez `is_srl_event()` vynechá; začiatok in-play uzavrie predzápasovú ponuku.
+
+## Objavovanie zápasov a trhov
+
+`tools/bet365-cdp/nike.mjs` načíta športy z `init-data/portal`, prechádza `boxes/search/portal` pomocou
+kurzora a vyžiada `boxes/extended/sport-event-id` pre vybrané zápasy. Každý reťazec strán má vlastný koniec.
+
+## Transport a protokoly
+
+Zberač v Chrome odovzdáva cez Gateway odpovede JSON z NikeOne spolu s časom prijatia a údajmi o priebehu
+stránkovania. `NikeAdapter` číta iba export cez `RemoteAdapter`.
+
+## Úvodný stav a priebežné aktualizácie
+
+Zoznam objaví zápas, detail dodá význam trhov. Novší prehľad môže potvrdiť len vrátené trhy. Pri neúplnom
+prechode sa zápas neodstráni. Ak v úplnom prehľade prvýkrát chýba, `_settle()` pozastaví jeho detail.
+Odstránenie vyžaduje ďalší úplný prechod po uplynutí platnosti.
+
+## Prečo táto stratégia
+
+Oddelené plánovanie zoznamov a detailov umožňuje zohľadniť čas štartu a vek cien. Balík obsahuje aj klientské
+funkcie `prematch.py`, ale `adapter.build()` spája Scanner so vzdialeným exportom.
+
+## Znovupoužité spoločné komponenty
+
+`BatchBuilder` prenáša zmeny obsahu aj potvrdenia jednotlivých trhov. `PrematchFreshnessPolicy` určuje ich
+platnosť. Spracovanie boxov a tipov ostáva v `mapping.py` a `cdp_source.py`.
+
+## Mapovanie na kontrakt
+
+`sportEventId` označuje zápas, `betId` trh a `marketId` jeho typ. Výber určuje `tip` v bunke `selectionGrid`.
+Opakované kódy tipov nepreukazujú presný výber. Účastníci sa priradia pri šablóne `H2H` s dvojicou mien.
+
+## Konfigurácia, spustenie, testy
+
+Pri povolenom zdroji číta Scanner `/odds/v1` z `INGEST_REMOTE` alebo `CDP_GATEWAY_URL`. Zber vyžaduje
+samostatný automat v Chrome a Gateway; `serve` ich nespustí. Offline test z dočasného adresára s `PYTHONPATH`
+nastaveným na koreň repozitára: `python -m surebet.bookmakers.nike.tests`.
+
+## Ladenie
+
+Pri chýbajúcich zápasoch porovnaj `chains_open` a `Coverage.gaps` s katalógom menu. Pri starých kurzoch
+skontroluj `overview_reconfirmed_markets` a čas detailu.
+
+## Známe obmedzenia
+
+Menu sa striedajú po častiach. Zastavenie na limite strán, chýbajúci kurzor alebo opakovanie strany nedokazuje
+koniec ponuky. Ani úplný detail jedného zápasu nepotvrdzuje celé menu.
