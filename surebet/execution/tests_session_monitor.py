@@ -93,6 +93,47 @@ class SessionMonitorTests(unittest.TestCase):
                 with self.subTest(stage=stage, boundary=boundary):
                     self.assertNotIn(marker, str(output))
 
+    def test_unknown_success_detail_keeps_live_blocked(self):
+        book = "FortunaSK"
+        session, _ = self.store.update_session_state(book, {
+            **IN, "bookmaker": book, "healthy": True, "checked_at": NOW, "detail": "test_logged_in",
+        })
+        self.assertEqual((session.status.value, session.attention_reason), ("needs_attention", "session_unconfirmed"))
+        self.assertFalse(session.logged_in)
+        status = self.store.build_status()
+        self.assertIn(f"session_{book}_not_logged_in", status["enable_live_blockers"])
+        self.assertFalse(status["live_enabled"])
+
+    def test_session_producer_success_contract(self):
+        from .pilot_contracts import SESSION_BOOKMAKERS
+        from .pilot_exec_bridge import _deserialize_session_health
+        from ..inspector.pilot_routes import normalize_check_session_payload
+
+        shell = {
+            "Synottip": ("synottip_shell_ok", "synottip_shell_account"),
+            "Stake": ("stake_shell_ok",),
+            "TipsportSK": ("tipsport_shell_ok",),
+        }
+        self.assertIn("Tipos", SESSION_BOOKMAKERS)
+        for book in SESSION_BOOKMAKERS:
+            base = {**IN, "ok": True, "bookmaker": book, "healthy": True, "checked_at": NOW}
+            for evidence in (
+                {"detail": "ok"},  # base adapter, including Tipos
+                *({"detail": detail} for detail in shell.get(book, ())),
+                {"reason": "probe_authenticated"},
+                {"reason": "probe_authenticated",
+                 "detail": f"Probe verified authenticated session evidence for {book}."},
+                {"reason": "authenticated"}, {"reason": "already_logged_in"},
+                {"reason": "auto_relogin_succeeded"}, {"detail": "keepalive_ok"},
+                {"detail": "vnc_verified"}, {"detail": "prepare_leg_verified"},
+            ):
+                with self.subTest(book=book, evidence=evidence):
+                    raw = {**base, **evidence}
+                    decoded = _deserialize_session_health(book, raw, now_ts=NOW)
+                    self.assertTrue(decoded.logged_in)
+                    self.assertTrue(normalize_check_session_payload(book, raw, now_ts=NOW)["logged_in"])
+                    self.assertTrue(self.store.update_session_state(book, decoded)[0].logged_in)
+
     def test_r2_positive_session_cannot_hide_a_contradictory_reason(self):
         from .pilot_contracts import _session_verdict
         from .pilot_exec_bridge import _deserialize_session_health

@@ -198,11 +198,29 @@ class TestR31bTipsportAndJsDialogs(unittest.TestCase):
         self.assertEqual(cents, 5000)
         self.assertIsNone(bal_text)
 
+    def test_expiry_dialog_before_http_response_is_an_unconfirmed_load(self):
+        client = _FakeCdpClient(batches=[[{"method": "Page.javascriptDialogOpening",
+                                          "params": {"type": "alert", "message": "Session expired"}}]])
+        page = ReadOnlyCdpPage(client, session_id="S1", target_id="T1")
+        client._fail_on = {"Page.getFrameTree"}
+        url = "https://tipkurz.etipos.sk/sk/top-zapasy"
+        meta = page.goto(url, timeout_ms=3000)
+        self.assertIsNone(meta["status"])
+        self.assertTrue(meta["javascript_dialog"]["logged_out_alert"])
+        probe = _load_script("_r31b_no_response", "deploy/phase-b/readonly-pilot/bin/phaseb-session-probe")
+        result = probe._inspect_live_page_session(_FakeProbePage(url, {}), "Tipos", meta)
+        self.assertEqual((result["status"], result["reason"]), ("needs_attention", "transient_load_failure"))
+        self.assertFalse(result["logged_in"] or result["guest_detected"])
+        self.assertEqual(result["gate"]["kind"], "main_document_load_failed")
+        self.assertTrue(result["gate"]["transient"])
+
     def test_readonly_cdp_goto_detects_logout_alert_without_get_frame_tree_or_text_leak(self) -> None:
         # Case 1: alert arrives during main loop.
         secret_msg = "Došlo k automatickému odhláseniu z dôvodu vypršania limitu user=secret_tok_99"
         client = _FakeCdpClient(
-            batches=[[{"method": "Page.javascriptDialogOpening", "params": {"type": "alert", "message": secret_msg}}]],
+            batches=[[{"method": "Network.responseReceived",
+                       "params": {"type": "Document", "frameId": "F1", "response": {"status": 200}}},
+                      {"method": "Page.javascriptDialogOpening", "params": {"type": "alert", "message": secret_msg}}]],
         )
         page = ReadOnlyCdpPage(client, session_id="S1", target_id="T1")
         client.sent.clear()

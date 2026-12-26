@@ -3240,8 +3240,13 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                 <footer><a href="/my-account/deposit" class="footer-pay-icon">Visa</a></footer>
                 </body></html>""",
             ),
-            # 3. FortunaSK visible password modal fails closed to logged_out even if header container exists.
+            # A visible login form proves a guest only in the absence of an authenticated header.
             "/fortuna-visible-pw": (
+                200,
+                {"Content-Type": "text/html; charset=utf-8"},
+                '<form><input type="password" name="pw" style="width:180px;height:30px"></form>',
+            ),
+            "/fortuna-conflicting-pw": (
                 200,
                 {"Content-Type": "text/html; charset=utf-8"},
                 """<!doctype html><html><head><title>Fortuna</title></head><body>
@@ -3383,6 +3388,10 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
             self.assertEqual(d3["status"], "logged_out")
             self.assertIs(d3["logged_in"], False)
             self.assertIs(d3["guest_detected"], True)
+
+            conflict = _run_live("FortunaSK", "/fortuna-conflicting-pw")
+            self.assertEqual((conflict["status"], conflict["reason"]), ("needs_attention", "conflicting_session"))
+            self.assertFalse(conflict["logged_in"] or conflict["guest_detected"])
             self.assertIsNone(d3["balance_minor"])
 
             # 4. NikeSK logged-in with 0 open tickets.

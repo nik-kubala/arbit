@@ -350,6 +350,21 @@ def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float
 
 
 class PilotRoutesTest(unittest.TestCase):
+    def test_stop_rejects_receipts_outside_the_call_and_keeps_vnc_active(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        book, now = "FortunaSK", 1_800_000_000.125
+        _, store, _, bridge, _, routes = self._make_stack(root, clock=lambda: now)
+        store.update_session_state(book, {"status": "login_in_progress", "login_active": True})
+        post = routes.post_handler(f"/api/pilot/session/{book}/login-stop")[0]
+        for offset in (-60, 60):
+            with self.subTest(offset=offset):
+                bridge.clock = lambda: now + offset
+                code, wire, *_ = post(b"{}", {}, POST_CREDS)
+                self.assertEqual(code, 503)
+                self.assertIn("error", json.loads(wire))
+                self.assertTrue(store.get_session(book).login_active)
+                self.assertFalse(store.get_session(book).logged_in)
+
     def test_r2_stop_requires_two_fresh_matching_receipts_under_one_lock(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         book, now = "FortunaSK", 1_800_000_000.125
@@ -1864,12 +1879,17 @@ class PilotRoutesTest(unittest.TestCase):
                 "logged_in": True,
                 "status": "logged_in",
                 "checked_at": 1797424211.5,
-                "last_checked_at": "2026-12-16T12:30:00Z",
+                "last_checked_at": "2026-12-16T12:30:11Z",
                 "balance_eur": "42.00",
             },
             now_ts=1797424230.0,
         )
         self.assertEqual(cli_both_ts["last_checked_at"], 1797424211.5)
+        mismatched = normalize_check_session_payload(
+            "FortunaSK", {"logged_in": True, "status": "logged_in", "checked_at": 1797424211.5,
+                          "last_checked_at": "2026-12-16T12:30:00Z"}, now_ts=1797424230.0)
+        self.assertEqual((mismatched["status"], mismatched["last_checked_at"]), ("needs_attention", None))
+        self.assertFalse(mismatched["logged_in"])
 
         cli_guest = normalize_check_session_payload(
             "FortunaSK",
@@ -2490,7 +2510,7 @@ class PilotRoutesTest(unittest.TestCase):
 
         class _R22Bridge(_FakeSessionBridge):
             def __init__(self) -> None:
-                super().__init__()
+                super().__init__(clock=lambda: t_now[0])
                 self.ka_map = {
                     "FortunaSK": {"ok": True, "bookmaker": "FortunaSK", "status": "logged_in", "logged_in": True, "currency": "EUR", "checked_at": t_now[0], "balance_minor": 6420},
                     "NikeSK": {"ok": True, "bookmaker": "NikeSK", "status": "logged_in", "logged_in": True, "currency": "EUR", "checked_at": t_now[0], "balance_minor": 9150},
@@ -2905,7 +2925,7 @@ class PilotRoutesTest(unittest.TestCase):
             store = PilotStore(td_p / "pilot.sqlite3", env={"PHASE_B_LIVE_EXECUTION": "0"}, clock=lambda: t_day)
             self.addCleanup(store.close)
             store.update_config({"mode": "dry_run"})
-            bridge = _TrackedBridge()
+            bridge = _TrackedBridge(clock=lambda: t_day)
             exec_client = _FakeExecClient()
             routes = RouteRegistry()
             register_pilot_routes(
@@ -3086,7 +3106,7 @@ class PilotRoutesTest(unittest.TestCase):
                         "healthy": True,
                         "checked_at": t_day,
                         "currency": "EUR", "balance_minor": 9450,
-                        "detail": "warm_tab_ok",
+                        "detail": "ok",
                     },
                 }
             ]
@@ -3154,7 +3174,7 @@ class PilotRoutesTest(unittest.TestCase):
                     return dict(warm_check_resp[0])
 
             exec_mock = _ExecMock()
-            bridge = _SpyBridge()
+            bridge = _SpyBridge(clock=lambda: t_day)
             routes = RouteRegistry()
             register_pilot_routes(
                 routes,
