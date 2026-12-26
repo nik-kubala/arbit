@@ -4260,8 +4260,10 @@ class ArbSearch:
             return [], set()
         since = now - (config.MAX_ODDS_AGE_MIN * 60 or 300.0)   # 0 = bez limitu kurzov; kandidát má vždy TTL 300 s
         try:
-            return (self.history.active_records("scanner", "scanner", since_last=since),
-                    self.history.recent_groups("inspector", since_last=since))
+            rows = self.history.active_records("scanner", "scanner", since_last=since)
+            if not rows:
+                return [], set()
+            return rows, self.history.recent_groups("inspector", since_last=since)
         except Exception:
             log.warning("arb: čítanie kandidátov Scannera zlyhalo", exc_info=True)
             return [], set()
