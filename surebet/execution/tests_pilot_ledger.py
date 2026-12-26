@@ -17,6 +17,7 @@ from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from ..inspector.bettracker import Coordinator
@@ -29,6 +30,7 @@ from ..inspector.redesign.bettracker_store import BetError, Ledger
 from ..inspector.tests_bettracker_v2 import configure, request
 from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
 from .pilot_contracts import LIVE_CAPABILITIES
+from . import pilot_contracts, pilot_ledger
 from .pilot_ledger import (
     PilotArbComplete,
     PilotLedgerBridge,
@@ -125,6 +127,72 @@ class _Clock:
 
 
 class PilotLedgerBridgeTests(unittest.TestCase):
+    def _restrict_first(self, *, remove=False):
+        caps = dict(LIVE_CAPABILITIES)
+        if remove:
+            del caps["FortunaSK"]
+        else:
+            caps["FortunaSK"] = replace(caps["FortunaSK"], max_leg_order_role="LEG2_ONLY")
+        for module in (pilot_contracts, pilot_ledger):
+            change = patch.object(module, "LIVE_CAPABILITIES", caps)
+            change.start()
+            self.addCleanup(change.stop)
+
+    def test_role_rejects_new_placement_uncertainty_and_hedge(self):
+        first = self._leg1_fill()
+        original = self.bridge.record_leg1_placed(first)
+        second = self._leg2_fill()
+        self._restrict_first()
+        with self.ledger.locked() as db:
+            before = _db_fingerprint(db)
+        with self.subTest("placement"), self.assertRaises(PilotLedgerError):
+            self.bridge.record_leg1_placed(self._leg1_fill(attempt_id="new", ticket_id="new-leg"))
+        with self.subTest("uncertain"), self.assertRaises(PilotLedgerError):
+            self.bridge.record_submit_uncertain(PilotUncertainRecord(
+                audit_attempt_id="new-unknown", phase="LEG1", bookmaker=first.bookmaker,
+                stake_cents=first.stake_cents, effective_us=self.clock(), reason="uncertain"))
+        with self.subTest("completion"), self.assertRaises(PilotLedgerError):
+            self.bridge.record_arb_complete(PilotArbComplete(
+                audit_attempt_id=first.audit_attempt_id, leg1_op_id=original.op_id,
+                leg1_bt_ticket_id=original.ticket_id, leg1_ticket_id=first.ticket_id,
+                leg1_stake_cents=first.stake_cents, leg1_odds=first.odds,
+                leg2_fill=second, guaranteed_net_profit_cents=40))
+        with self.ledger.locked() as db:
+            self.assertTrue(before == _db_fingerprint(db), "a denied write changed the ledger")
+
+    def test_role_change_preserves_replay_refund_and_crash_recovery(self):
+        first = self._leg1_fill()
+        original = self.bridge.record_leg1_placed(first)
+        self._restrict_first()
+        self.assertTrue(self.bridge.record_leg1_placed(first).duplicate)
+        with self.assertRaises(BetError):
+            self.bridge.record_leg1_placed(replace(first, ticket_id="changed"))
+        result = self.bridge.record_leg1_storno_confirmed(PilotStornoConfirmed(
+            audit_attempt_id=first.audit_attempt_id, leg1_op_id=original.op_id,
+            leg1_bt_ticket_id=original.ticket_id, leg1_ticket_id=first.ticket_id,
+            bookmaker=first.bookmaker, refunded_cents=first.stake_cents,
+            cancelled_us=self.clock.advance_sec(1), refunded_us=self.clock.advance_sec(1),
+            cancellation_ref="cancel-proof", ledger_refund_ref="refund-proof"))
+        self.assertEqual(result.state, "fully_refunded")
+        claim = dict(attempt_id="prior-claim", phase="LEG1", bookmaker=first.bookmaker,
+                     cents=first.stake_cents, submitted_at=self.clock() / 1_000_000)
+        for _ in range(2):
+            self.assertEqual(self.bridge.recover_submit(claim), "AMBIGUOUS_SUBMIT")
+        _assert_conservation(self.ledger, self.acc_ids, "restricted_recovery")
+
+    def test_missing_approval_blocks_new_first_leg_but_keeps_manual_recovery(self):
+        first = self._leg1_fill()
+        original = self.bridge.record_leg1_placed(first)
+        self._restrict_first(remove=True)
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.record_leg1_placed(self._leg1_fill(attempt_id="new", ticket_id="new-leg"))
+        result = self.bridge.record_needs_manual(PilotManualRequired(
+            audit_attempt_id=first.audit_attempt_id, leg1_op_id=original.op_id,
+            leg1_bt_ticket_id=original.ticket_id, leg1_ticket_id=first.ticket_id,
+            bookmaker=first.bookmaker, status="NEEDS_MANUAL", reason="uncertain",
+            effective_us=self.clock.advance_sec(1)))
+        self.assertEqual(result.state, "recovery_required")
+
     def setUp(self) -> None:
         self._tmp = _private_tmpdir()
         self.root = Path(self._tmp.name)

@@ -35,10 +35,10 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   the UI reads it through the API.
 - Permanent constraints: `SYNOTtip` is **Leg 2 only**; `Stake` is **permanently forbidden from LIVE execution**.
 - Registered does not mean enabled: new bookmakers start with collection and LIVE execution off.
-- **Current state:** the base is `INFO` in `surebet/bookmakers/<key>/__init__.py`, discovered by
-  `surebet/ingestion/registry.py`. It does not yet carry execution or proxy metadata, and legacy lists remain
-  (e.g. `SESSION_BOOKMAKERS`, `LIVE_CAPABILITIES`, `SK_BOOKMAKERS`, `DEFAULT_BOOKMAKERS`). Extend this registry,
-  never create a second one. Migrate a legacy list when your task touches it; if that exceeds the task, report it.
+- **Current state:** `surebet/ingestion/registry.py` discovers `INFO` in `surebet/bookmakers/<key>/__init__.py`.
+  Extend its `collector_mode` and optional `SessionInfo` metadata. `surebet/bookmaker_registry.py` projects
+  session, proxy and execution constraints; verified cancellation and runtime gates narrow them further.
+  Migrate remaining legacy lists when touched. Check all packages with `check_integration.py --all`.
 
 ## 3. Production and security invariants
 

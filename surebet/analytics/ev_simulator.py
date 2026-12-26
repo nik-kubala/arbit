@@ -24,12 +24,13 @@ from surebet.analytics.schemas import (
     SimResult,
     SweepPoint,
     TelemetrySnapshot,
-    canonical_pair,
+    planning_pair,
     get_bookmaker_capabilities,
     pair_key_str,
 )
 from surebet.execution.calculator import parse_price_fraction
 from surebet.execution.pilot_engine import solve_whole_euro_pilot_stakes
+from surebet.execution.pilot_contracts import permits_leg
 from surebet.execution.storno import select_leg_order
 
 _SQRT2 = math.sqrt(2.0)
@@ -624,7 +625,7 @@ def build_sim_params_for_direction(
     leg2_hazard_multiplier: float = 1.0,
 ) -> SimParams:
     """Calibrate ``SimParams`` for directed pair ``(leg1 -> leg2)`` from a ``TelemetrySnapshot``."""
-    pair = canonical_pair(leg1, leg2)
+    pair = planning_pair(leg1, leg2)
     caps = get_bookmaker_capabilities()
     cap1 = caps[leg1]
 
@@ -772,7 +773,7 @@ def compute_pair_breakeven_table(
     n_paths: int = 10_000,
     seed: int = 20261223,
 ) -> list[dict[str, Any]]:
-    """Compute breakeven ROI and EV metrics for all 15 SK pairs (no circular leg_order import)."""
+    """Compute breakeven ROI and EV metrics for approved SK pairs."""
     if ordered_pairs is None:
         pairs_to_run: list[tuple[str, str]] = []
         for a, b in SK_PAIRS_15:
@@ -783,7 +784,9 @@ def compute_pair_breakeven_table(
 
     rows: list[dict[str, Any]] = []
     for leg1, leg2 in pairs_to_run:
-        pair = canonical_pair(leg1, leg2)
+        pair = planning_pair(leg1, leg2)
+        if not permits_leg(leg1, first=True) or not permits_leg(leg2, first=False):
+            raise ValueError("Requested leg order is not permitted")
         for stake_eur in stakes:
             params = build_sim_params_for_direction(
                 leg1,

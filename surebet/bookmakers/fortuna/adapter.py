@@ -28,7 +28,7 @@ from typing import Any, Callable, Iterable
 from ...bookmaker_config import BookmakerEffectiveConfig, ProxySpec, load_bookmaker_config
 from ...fortuna.api import FortunaHTTP
 from ...fortuna.prematch import NON_MATCH_PREFIXES
-from ...ingestion.adapter import Adapter, BatchBuilder, BookmakerInfo, Item, Same
+from ...ingestion.adapter import BaseHttpAdapter, Item, Same
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
 from ...ingestion.deeplink import DeepLinkCapabilities, DeepLinkTarget, resolve_deep_link
 from ...ingestion.freshness import PrematchFreshnessPolicy
@@ -428,7 +428,7 @@ def _prematch_degraded_reasons(status: dict[str, Any], *, ready: bool, now: floa
     return tuple(reasons)
 
 
-class FortunaAdapter(Adapter):
+class FortunaAdapter(BaseHttpAdapter):
     """PRE-MATCH aj LIVE Fortuna nad jednotným kontraktom.
 
     `threads=True`: `start()` spustí vlastné vlákno s `engine.run_cycle()`. `threads=False`: kolo zberu
@@ -445,16 +445,13 @@ class FortunaAdapter(Adapter):
         self._engine, self._live = engine, live
         self.cycle_sec, self.max_age_factor = float(cycle_sec), float(max_age_factor)
         self._live_stale_sec = float(live_stale_sec)
-        self.clock = clock
+        super().__init__(replace(INFO, live=live is not None), clock=clock)
         self._threads = bool(threads)
         self._extra_gaps = tuple(gaps)
         self._freshness = freshness_policy or PrematchFreshnessPolicy()
         self._overlap = overlap
         self._proxy = proxy or ProxySpec()
         self._effective_config = effective_config
-        self.info: BookmakerInfo = replace(INFO, live=live is not None)
-        self._prematch = BatchBuilder(self.info.bookmaker, "prematch", clock)
-        self._live_batches = BatchBuilder(self.info.bookmaker, "live", clock) if live is not None else None
         self._mapped: dict[str, tuple[Any, Fixture]] = {}        # zápas -> (token, hotový kontrakt)
         self._live_mapped: dict[str, tuple[Any, Fixture]] = {}
         self._stop = threading.Event()
@@ -525,12 +522,6 @@ class FortunaAdapter(Adapter):
         if self._live is not None:
             out.append(self._live_batch(now))
         return out
-
-    def resync(self, source: str) -> None:
-        if source == "prematch":
-            self._prematch.reset()
-        elif source == "live" and self._live_batches is not None:
-            self._live_batches.reset()
 
     def ready(self, live: bool = False) -> bool:
         if live:

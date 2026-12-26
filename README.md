@@ -1,7 +1,8 @@
 # surebet-scanner
 
-Zber PREMATCH kurzov šiestich stávkoviek (Fortuna, Niké, Tipos, SYNOTtip, Stake, Tipsport), párovanie
-udalostí, normalizácia trhov, výpočet arbitráží a prevádzkové nástroje Scanner/Inspector.
+Zber PREMATCH kurzov, párovanie udalostí, normalizácia trhov, výpočet arbitráží
+a nástroje Scanner, Inspector a BetTracker. Registrované zdroje vypíše
+`python -m surebet.ingestion list`. Zoznam nepreukazuje povolenie ani stav zberu.
 
 Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má prednosť pred týmto súborom.
 
@@ -9,7 +10,8 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 
 | Cesta | Obsah |
 |---|---|
-| `surebet/bookmakers/<bookmaker>/` | adaptéry stávkoviek (natívne HTTP aj CDP) |
+| `surebet/bookmakers/<key>/` | `INFO`, `adapter.build()`, mapovanie a offline testy |
+| `surebet/ingestion/registry.py`, `surebet/bookmaker_registry.py` | register a odvodené pohľady pre proxy, relácie, Ledger a exekúciu |
 | `surebet/fortuna/`, `surebet/ingestion/` | natívne zberače, PoliteHTTP, AdaptiveRate, OddsStore |
 | `surebet/cdp_gateway/` | brána: stránky, generácie, granty, príjem dávok |
 | `surebet/main.py`, `surebet/arbitrage.py` | Scanner a výpočet arbitráží |
@@ -23,7 +25,8 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) – tok dát a komponenty
 - [docs/SHARED_CONTRACTS.md](docs/SHARED_CONTRACTS.md) – spoločné kontrakty adaptérov
-- per stávkovka: `docs/<Bookmaker>/README.md` (Fortuna, Nike, Stake, Synottip, Tipos, Tipsport), párovanie v `docs/Matching/`
+- [Kooperatívny PREMATCH](docs/COOPERATIVE_PREMATCH.md) – voliteľný `surebet.coop`, Mac mini a záloha proxmox2, lokálne Scannery; predvolene vypnuté
+- [Integrácia a offline dôkazy](docs/bookmakers/) podľa kľúča; niektoré balíky majú dokumenty priamo pri adaptéri. Prevádzkové poznámky sú v `docs/<Bookmaker>/`, párovanie v `docs/Matching/`.
 - prevádzka: [docs/Operations/](docs/Operations/), [deploy/production/README.md](deploy/production/README.md)
   (nasadené revízie, `pull.sh`, ovládanie zberu z panelu)
 - graf architektúry: `graphify update .` → `graphify-out/` (lokálne, mimo gitu)
@@ -31,17 +34,26 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 ## Vývoj
 
 ```bash
-uv venv && uv pip install -r requirements.txt
-# testy (offline, zapisujú runtime JSON do aktuálneho adresára → spúšťaj z dočasného adresára)
-cd "$(mktemp -d)" && PYTHONPATH=/cesta/k/surebet-scanner \
-  uv run --no-project --python 3.11 --with-requirements /cesta/k/surebet-scanner/requirements.txt python -m surebet.tests
-node tools/bet365-cdp/test-tipos.mjs        # testy automatu
+uv venv --python 3.13
+uv pip install -r requirements.txt
+source .venv/bin/activate
+export PYTHONPATH="$PWD"
+cd "$(mktemp -d)"  # izolovaný pracovný adresár bez produkčnej konfigurácie
+python -m surebet.ingestion list
+python -m unittest surebet.ingestion.tests_registry surebet.ingestion.tests_adapter_parity
+python -m unittest tests.analytics.test_registry_roles surebet.execution.tests_r45_live surebet.execution.tests_pilot_ledger
+python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/test_gate.py"
+python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" --all
+python -m surebet.tests
+node "$PYTHONPATH/tools/bet365-cdp/test-tipos.mjs"
 ```
 
 CI na každom PR spúšťa aj `surebet.arbitrage_calc_tests`, `surebet.arbitrage_alt_tests` a testy v `tests/analytics/`.
 Pri zmene výpočtov spusti tieto moduly aj lokálne z dočasného adresára.
 
-Podporované Pythony: 3.11 a 3.14. Tajomstvá (`.env`, proxy, cookies) nikdy necommituj; vzor je `.env.example`.
+Podporované Pythony: 3.11, 3.13 a 3.15. Tajomstvá nikdy necommituj; vzor je `.env.example`.
+Pri pridávaní zdroja postupuj podľa [bookmaker-integration](.opencode/skills/bookmaker-integration/SKILL.md).
+Namiesto `--all` možno zadať jeden kľúč. Kontrola používa záznamy a lokálny Inspector.
 
 Scanner v bežnej prevádzke nezapína `cProfile`: na Pythone 3.13 spomaľuje aj súbežné čítanie dávok.
 Časy pomalých skenov a ich fáz zostávajú v logu. Na jednorazové profilovanie spusti v prázdnom

@@ -24,6 +24,7 @@ from .refresh import (
     STATUS_ERROR,
     STATUS_NOT_FOUND,
     STATUS_REFRESHED,
+    STATUS_SOURCE_UNAVAILABLE,
     call_adapter_refresh,
 )
 from .store import APPLIED, OddsStore
@@ -51,6 +52,8 @@ class Runner:
         self._reports_lock = threading.Lock()
         self._lock = threading.Lock()
         self._started = False
+        self._start_failed = False
+        self._start_done = threading.Event()
         self._worker: threading.Thread | None = None   # prebiehajúci zber na pozadí (vzdialený adaptér)
         self._worker_lock = threading.Lock()
         self._refresh_coord = RefreshCoordinator(clock=store.now)
@@ -59,14 +62,43 @@ class Runner:
         """Prenesie pripravené dávky do store; pri strate kontinuity vyžiada od adaptéra snapshot
         a hneď ho raz prevezme (zdroj tak nie je nepoužiteľný až do ďalšieho kola scannera)."""
         with self._lock:
+            if self._start_failed:
+                return
             if not self._started:
-                self.adapter.start()
+                try:
+                    self.adapter.start()
+                except (Exception, SystemExit) as exc:
+                    # A partially started collector can own threads. Stop once, never auto-retry.
+                    self.errors += 1
+                    self._start_failed = True
+                    log.error("%s: start failed (%s)", self.adapter.info.key, type(exc).__name__)
+                    try:
+                        self.adapter.stop()
+                    except (Exception, SystemExit) as cleanup:
+                        log.error("%s: stop failed (%s)", self.adapter.info.key, type(cleanup).__name__)
+                    # The scan may already have returned. Publish this transition once, even
+                    # inside the status throttle window and without a first export.
+                    with _LOCK:
+                        registered = _RUNNERS.get(self.adapter.info.key) is self
+                    try:
+                        if registered:
+                            write_status(time.time(), force=True)
+                    finally:
+                        self._start_done.set()
+                    return
                 self._started = True
+                self._start_done.set()
             for _ in range(2):
                 again = False
                 try:
                     stream = getattr(self.adapter, "stream", None)
                     for b in (stream() if stream else self.adapter.collect()):
+                        info = self.adapter.info
+                        if b.bookmaker != info.bookmaker:
+                            raise ValueError("batch identity mismatch")
+                        if not (info.live and info.prematch) and any(
+                                not (info.live if fx.live else info.prematch) for fx in b.fixtures):
+                            raise ValueError("undeclared fixture mode")
                         res = self.store.apply(b)   # vzdialený adaptér dávky vydáva priebežne, ako prúdy dorazia
                         if am01.active(b.bookmaker, b.source):
                             am01.emit('apply', b.epoch, b.seq, b.at, end=time.time(), accepted=res.status == APPLIED,
@@ -76,9 +108,9 @@ class Runner:
                                         res.detail)
                             self.adapter.resync(b.source)
                             again = True
-                except Exception:
+                except (Exception, SystemExit) as exc:
                     self.errors += 1    # zdroj nedostane dávku a po health.ttl ho store sám označí za stale
-                    log.exception("%s: collect() zlyhal", self.adapter.info.key)
+                    log.error("%s: collect() zlyhal (%s)", self.adapter.info.key, type(exc).__name__)
                     return
                 if not again:
                     return
@@ -121,17 +153,21 @@ class Runner:
             if self._started:
                 self.adapter.stop()
                 self._started = False
+                self._start_done.clear()
 
     def refreshed(self, fixture_id: str, live: bool = False):
         """Overenie pred upozornením: (úspech, čerstvý Event alebo None, ak zápas už nič neponúka).
         Čas sa berie až PO obnove – tá trvá a čerstvé potvrdenie by voči staršiemu času vyzeralo ako z budúcnosti."""
-        if not self.adapter.refresh(fixture_id):
+        if self._start_failed or not self.adapter.refresh(fixture_id):
             return False, None
         self.pump()
         return True, bridge.one(self.store, self.adapter.info.bookmaker, fixture_id, live, self.store.now())
 
     def refresh(self, req: RefreshRequest) -> RefreshResult:
         """C4 cielená revalidácia cez lokálny alebo vzdialený adaptér bez zdvojeného dotazu."""
+        if self._start_failed:
+            return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
+                                 STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="start_failed")
         remote_fn = getattr(self.adapter, "refresh_request", None)
         if callable(remote_fn):
             res = remote_fn(req)
@@ -189,12 +225,17 @@ class Runner:
 
     def status(self, now: float) -> dict:
         info = self.adapter.info
+        try:
+            state = {"state": "start_failed"} if self._start_failed else self.adapter.status()
+        except (Exception, SystemExit) as exc:
+            log.error("%s: status failed (%s)", info.key, type(exc).__name__)
+            state = {"state": "status_failed"}
         with self._reports_lock:
             reports_snap = list(self.reports.items())
         return {"bookmaker": info.bookmaker, "collect_errors": self.errors,
                 "coverage": [coverage.measure(v, now) for v in self.store.sources(info.bookmaker, now)],
                 "export": {"live" if live else "prematch": r.as_dict() for live, r in reports_snap},
-                "adapter": self.adapter.status()}
+                "adapter": state}
 
 
 class IngestProvider:
@@ -210,9 +251,15 @@ class IngestProvider:
         wait = LIVE_SETTLE_SEC if self.live else PREMATCH_SETTLE_SEC
         self.runner.kick(wait)
         deadline, self._wait = time.monotonic() + self._wait, 0.0
-        while not self.runner.adapter.ready(self.live) and time.monotonic() < deadline:
+        if not self.runner._started:
+            self.runner._start_done.wait(max(0.0, deadline - time.monotonic()))
+        if self.runner._start_failed:
+            return []
+        while time.monotonic() < deadline and not self.runner.adapter.ready(self.live):
             time.sleep(0.5)             # jednorazový sken: počkaj na prvý úplný prechod zberu
             self.runner.kick(wait)
+            if self.runner._start_failed:
+                return []
         now = self._clock()
         events, report = bridge.export(self.runner.store, self.runner.adapter.info.bookmaker, self.live, now,
                                        self.sports)
@@ -223,17 +270,25 @@ class IngestProvider:
 
 
 def runner(key: str) -> Runner:
-    if not load_bookmaker_config().permits(key):
+    from .. import config
+    from .wire import RemoteAdapter
+    central = load_bookmaker_config()
+    remote = key in config.INGEST_REMOTE
+    if not central.permits_adapter(key, remote=remote):
         raise SystemExit(f"{key}: disabled (bookmakers.json)")
+    if remote:
+        url = config.INGEST_REMOTE[key]
+        if not isinstance(url, str) or not any(part.strip().rstrip("/") for part in url.split("|")):
+            raise registry.AdapterUnavailable(f"{key}: empty INGEST_REMOTE")
     with _LOCK:
+        if key in _RUNNERS and not isinstance(_RUNNERS[key].adapter, RemoteAdapter):
+            if remote:
+                raise registry.AdapterUnavailable(f"{key}: cached producer cannot serve INGEST_REMOTE")
+            if config.INGEST_REQUIRE_REMOTE:
+                raise SystemExit(f"INGEST_REQUIRE_REMOTE=1: {key}: producer disabled")
         if key not in _RUNNERS:
-            from .. import config
-            from .wire import RemoteAdapter
-            url = config.INGEST_REMOTE.get(key)
-            if url and key not in registry.infos():
-                raise SystemExit(f"INGEST_REMOTE: neznámy adaptér {key!r}")
-            if url:
-                adapter = RemoteAdapter(registry.infos()[key], url, config.INGEST_REMOTE_TOKEN)
+            if remote:
+                adapter = registry.build_remote(key, url, config.INGEST_REMOTE_TOKEN)
             else:
                 adapter = registry.build(key)
                 # Čitateľ cudzieho exportu (balíky so zberom mimo procesu vracajú RemoteAdapter) nie je
@@ -251,14 +306,25 @@ def runner(key: str) -> Runner:
         return _RUNNERS[key]
 
 
-def providers(keys, live: bool, ready_timeout: float = 0.0, sports=None) -> list[IngestProvider]:
-    """`sports`: športy, ktoré scanner v tomto režime počíta (napr. LIVE_SPORTS); None alebo prázdne = všetky."""
+def available_runners(keys) -> list[Runner]:
+    """Isolate bad packages only. Config, locking and remote-only guards still fail closed."""
+    from .. import config
     out = []
     central = load_bookmaker_config()
     for key in keys:
-        if not central.permits(key):
+        if not central.permits_adapter(key, remote=key in config.INGEST_REMOTE):
             continue
-        r = runner(key)
+        try:
+            out.append(runner(key))
+        except registry.AdapterUnavailable as exc:
+            log.error("%s", exc)
+    return out
+
+
+def providers(keys, live: bool, ready_timeout: float = 0.0, sports=None) -> list[IngestProvider]:
+    """`sports`: športy, ktoré scanner v tomto režime počíta (napr. LIVE_SPORTS); None alebo prázdne = všetky."""
+    out = []
+    for r in available_runners(keys):
         if r.adapter.info.live if live else r.adapter.info.prematch:
             out.append(IngestProvider(r, live, ready_timeout, sports=frozenset(sports) if sports else None))
     return out
@@ -277,7 +343,7 @@ def boost_local(bookmaker: str, ids: list[str]) -> None:
     with _LOCK:
         runners = list(_RUNNERS.values())
     for r in runners:
-        if r.adapter.info.bookmaker == bookmaker and not isinstance(r.adapter, RemoteAdapter):
+        if r.adapter.info.bookmaker == bookmaker and not isinstance(r.adapter, RemoteAdapter) and not r._start_failed:
             r.adapter.boost(ids)
 
 
@@ -397,7 +463,7 @@ def refresh_local(req):
         if r.adapter.info.bookmaker == req.bookmaker and not isinstance(r.adapter, RemoteAdapter):
             target = r
             break
-    if target is None:
+    if target is None or getattr(target, "_start_failed", False) is True:
         return RefreshResult(
             request_id=req.request_id, candidate_id=req.candidate_id,
             bookmaker=req.bookmaker, fixture_id=req.fixture_id,

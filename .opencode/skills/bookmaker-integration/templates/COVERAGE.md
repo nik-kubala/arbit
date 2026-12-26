@@ -29,7 +29,7 @@ Posledné meranie: {{DÁTUM}} · zdroj čísel: {{záznamy vo fixtures | živý 
 
 <!-- Rozdiely: čo stávkovka ponúka a adaptér nezbiera (športy, typy zápasov, trhy, varianty) a prečo.
      Patria sem filtre, capy, zakázané/nedostupné cesty a ručne otvorené pohľady (Coverage.gaps).
-     Uveď natívny alebo schválený browser-dependent režim; tento verdikt nie je dôkaz úplnosti. -->
+     Uveď zvolený režim (HTTP, Chrome/CDP, hybrid); tento verdikt nie je dôkaz úplnosti. -->
 
 ## PREMATCH a LIVE
 
