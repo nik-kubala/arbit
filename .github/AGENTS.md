@@ -1,0 +1,27 @@
+# Offline CI
+
+Pri úprave [workflow](workflows/ci.yml) zachovaj názvy povinných kontrol,
+`contents: read`, pripnutie akcií na SHA a `persist-credentials: false`.
+`setup-python` ukladá do cache iba dáta pip podľa `requirements.txt`.
+Aj pri zásahu cache musí prebehnúť inštalácia a všetky testy.
+Python testy zdieľajú skompilované moduly iba počas jednej úlohy
+v `runner.temp`, mimo repozitára.
+
+Úlohy **Python testy** a **Formálne overenie** spúšťajú po dve skupiny
+na tom istom runneri. Každá má vlastný dočasný pracovný adresár.
+Pri zmene skupín over, že chyba v ktorejkoľvek z nich ukončí úlohu
+s nenulovým kódom. Samotné `wait` bez PID túto záruku nedáva.
+
+Lokálne spúšťaj jednotlivé príkazy z workflow s Pythonom 3.13 a Node 22.
+Kontroly publikácie a overenia epizód spusti z koreňa repozitára takto:
+
+```bash
+export PYTHONPATH="$PWD"
+(cd "$(mktemp -d)" && python3 -m surebet.inspector.tests_publication_verified)
+(cd "$(mktemp -d)" && python3 -m unittest surebet.inspector.tests_episode_verification)
+```
+
+Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
+nenájde. Testy epizód sú metódy `unittest.TestCase`.
+Výnimkou z dočasného pracovného adresára je
+`bash deploy/phase-b/verify-offline.sh`, ktorý potrebuje koreň repozitára.
