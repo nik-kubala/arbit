@@ -29,7 +29,9 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 - Money is integer cents and exact `Fraction`/`Decimal`, never float. Never raise a hard cap to make a test pass.
 - Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
 - Serialize manual and keeper session I/O with `PilotStore.session_action()` or `session_io()`; keep SQLite
-  transactions short. Only a confirmed VNC stop may release its claim. Never refresh a report's clock on import.
+  transactions short. Manual VNC stop needs a fresh matching stop receipt and an independent inactive status under
+  the same lock. Recovery requires fresh inactivity. Check authentication separately. Never redate imported evidence.
+  Validate each positive session reason independently; emit only bounded session codes in RPC, logs and alerts.
 
 ## 2. Key files
 

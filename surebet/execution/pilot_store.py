@@ -25,7 +25,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -396,6 +396,7 @@ class PilotStore:
         self._clock = clock or time.time
         self._lock = threading.RLock()
         self._memory_session_io = threading.Lock()
+        self._session_io_owner: int | None = None
         self._revalidation_writes = 0
 
         if not self._is_memory:
@@ -1422,8 +1423,20 @@ class PilotStore:
                 "vnc_login_active", "VNC login is in progress", extra={"active_bookmaker": active["bookmaker"]},
             )
 
+    def session_io_owned(self) -> bool:
+        return self._session_io_owner == threading.get_ident()
+
     @contextmanager
     def session_io(self, *, recovery: bool = False) -> Iterator[str]:
+        with self._session_io_lock(recovery=recovery) as lock_id:
+            self._session_io_owner = threading.get_ident()
+            try:
+                yield lock_id
+            finally:
+                self._session_io_owner = None
+
+    @contextmanager
+    def _session_io_lock(self, *, recovery: bool) -> Iterator[str]:
         """One I/O owner across connections, without a SQLite transaction over the helper call.
 
         A crash drops the lock, not the durable login hold or abandoned manual claim.
@@ -1528,6 +1541,12 @@ class PilotStore:
                 if snapshot.bookmaker != bm:
                     raise PilotValidationError("invalid_bookmaker", "SessionHealthResult bookmaker mismatch")
                 sess = snapshot
+                if sess.logged_in:
+                    verdict, anomaly, reason = _session_verdict(sess)
+                    if verdict != PilotSessionStatus.LOGGED_IN:
+                        sess = replace(sess, logged_in=False, status=PilotSessionStatus.NEEDS_ATTENTION,
+                                       needs_attention=True, attention_reason=reason or "session_unconfirmed",
+                                       anomaly_code=anomaly, balance_minor=None)
                 if sess.last_keepalive_at is not None:
                     explicit_keys.add("last_keepalive_at")
                 if sess.keepalive_status != "idle":

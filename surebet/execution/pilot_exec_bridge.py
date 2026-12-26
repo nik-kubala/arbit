@@ -61,6 +61,7 @@ from .pilot_contracts import (
     TicketStatusRequest,
     _coerce_access_gate_kind,
     _session_verdict,
+    session_reason_code,
     session_observation_time,
     _coerce_anomaly_code,
     _coerce_cancel_status,
@@ -344,7 +345,8 @@ def _deserialize_session_health(bookmaker: str, raw: Mapping[str, Any], *, now_t
         attention_reason=reason if needs_att else None,
         gate=gate,
         anomaly_code=anom,
-        detail=sanitize_pilot_text(str(raw.get("detail") or "")),
+        detail=("probe_authenticated" if eff_in and raw.get("reason") == "probe_authenticated"
+                else session_reason_code(raw["detail"]) if raw.get("detail") else ""),
     )
 
 

@@ -68,8 +68,12 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     PILOT_BOOKMAKERS_SET as ALLOWED_BOOKMAKERS,
     PILOT_DRY_PAIRS,
     SESSION_BOOKMAKERS,
+    _coerce_access_gate_kind,
+    _session_verdict,
+    session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
 )
+from surebet.session_evidence import valid_http_status
 from surebet.bookmaker_registry import (  # noqa: E402
     BROKER_URLS as DEFAULT_SESSION_URLS,
     DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
@@ -2962,31 +2966,36 @@ _PERMANENT_HEALTH_GATES: frozenset[str] = frozenset(
 
 
 def _serialize_session_health(h: Any) -> dict[str, Any]:
-    meta_raw = getattr(h, "metadata", None)
+    # Read the adapter dataclass fields once. Do not synthesize missing evidence
+    # through dynamic attribute fallback, or put its metadata on the wire.
+    raw = vars(h)
+    meta_raw = raw.get("metadata")
     meta = meta_raw if isinstance(meta_raw, Mapping) else {}
-    status_str = _enum_str(getattr(h, "status", "logged_out"))
-    gate_str = _enum_str(getattr(h, "gate", "none")) or "none"
-    att_reason = getattr(h, "attention_reason", None)
-    detail_str = _redact(str(getattr(h, "detail", getattr(h, "reason", "")) or ""))[:240]
-    if status_str == "logged_out" and detail_str in ("logout_rg", "tipos_logout_rg"):
-        # Never turn an explicit logout-rg redirect into an ordinary expired session.
-        status_str, att_reason = "needs_attention", "logout_rg"
-    raw_gate_reason = meta.get("gate_reason") or att_reason or detail_str or ""
-    gate_reason = _redact(str(raw_gate_reason))[:120]
-    raw_http_status = getattr(h, "http_status", None)
+    status, anomaly, reason = _session_verdict(raw)
+    status_str = status.value
+    gate_str = _coerce_access_gate_kind(raw.get("gate") or raw.get("gate_kind")).value
+    detail = raw.get("detail") or raw.get("reason")
+    detail_str = session_reason_code(detail) if detail else ""
+    raw_gate_reason = meta.get("gate_reason") or raw.get("gate_reason") or reason or detail_str
+    gate_reason = session_reason_code(raw_gate_reason) if raw_gate_reason else ""
+    raw_http_status = raw.get("http_status")
     if raw_http_status is None:
         raw_http_status = meta.get("http_status")
-    http_status = (
-        raw_http_status
-        if isinstance(raw_http_status, int) and not isinstance(raw_http_status, bool)
-        else None
-    )
-    att_low = str(att_reason or "").strip().lower()
+    http_status = raw_http_status if valid_http_status(raw_http_status) else None
+    if raw_http_status is not None and (http_status is None or not 200 <= http_status < 300):
+        status_str = "needs_attention"
+        reason = reason or (f"http_{http_status}" if http_status else "invalid_http_status")
+    for code in (gate_str, reason, gate_reason, detail_str):
+        if code and code.removeprefix("access_gate_blocked:") in _PERMANENT_HEALTH_GATES - {"session_logged_out"}:
+            status_str, reason = "needs_attention", code
+            break
+    att_reason = session_reason_code(reason or "session_unconfirmed") if status_str == "needs_attention" else None
+    att_low = (att_reason or "").removeprefix("access_gate_blocked:")
     gate_low = gate_str.strip().lower()
     gr_low = gate_reason.strip().lower()
     is_guest_or_logged_out = (
         status_str == "logged_out"
-        or bool(getattr(h, "guest_detected", False))
+        or bool(raw.get("guest_detected"))
         or bool(meta.get("guest_detected"))
     )
     is_perm_gate = (
@@ -2994,7 +3003,7 @@ def _serialize_session_health(h: Any) -> dict[str, Any]:
         or att_low in _PERMANENT_HEALTH_GATES
         or (isinstance(http_status, int) and 400 <= http_status < 500)
     )
-    raw_transient = bool(getattr(h, "transient", False)) or meta.get("transient") is True
+    raw_transient = raw.get("transient") is True or meta.get("transient") is True
     derived_transient = (
         att_low in _TRANSIENT_HEALTH_REASONS
         or gr_low in _TRANSIENT_HEALTH_REASONS
@@ -3005,8 +3014,8 @@ def _serialize_session_health(h: Any) -> dict[str, Any]:
     return {
         "bookmaker": str(getattr(h, "bookmaker", "")),
         "status": status_str,
-        "logged_in": bool(getattr(h, "logged_in", False)),
-        "healthy": bool(getattr(h, "healthy", False)),
+        "logged_in": status_str == "logged_in",
+        "healthy": status_str == "logged_in" and getattr(h, "healthy", False) is True,
         "checked_at": getattr(h, "checked_at", getattr(h, "observed_at", None)),
         "balance_minor": getattr(h, "balance_minor", None),
         "currency": getattr(h, "currency", None),
@@ -3016,7 +3025,7 @@ def _serialize_session_health(h: Any) -> dict[str, Any]:
         "gate_reason": gate_reason,
         "http_status": http_status,
         "transient": transient,
-        "anomaly_code": _enum_str(getattr(h, "anomaly_code", "none")) or "none",
+        "anomaly_code": anomaly.value,
         "detail": detail_str,
     }
 
@@ -4523,7 +4532,7 @@ class ExecBrokerHandler:
                 )
                 if err_text or _slot_client_is_broken():
                     browser_errored = True
-                    err_detail = _redact(err_text)[:120] if err_text else "cdp_transport_broken"
+                    err_detail = "transport_error" if err_text else "cdp_transport_broken"
                     result = {
                         "bookmaker": bookmaker,
                         "status": "needs_attention",
@@ -4559,11 +4568,11 @@ class ExecBrokerHandler:
                 else:
                     health = adapter.check_session_health(response_meta=meta, audit=session, leg=req.get("leg"))
                 result = _serialize_session_health(health)
-                missing = (getattr(health, "metadata", None) or {}).get("missing", "none")
+                missing = bool((getattr(health, "metadata", None) or {}).get("missing"))
                 if (temp_lock and bookmaker == "NikeSK" and result["status"] == "logged_out"
                         and result["gate"] == "none" and not result["needs_attention"]
                         and meta.get("status") == 200 and not meta.get("error_text")
-                        and result["detail"].startswith(("logged_out_selector:", "guest_marker_text:"))):
+                        and str(getattr(health, "detail", "")).startswith(("logged_out_selector:", "guest_marker_text:"))):
                     from surebet.execution.adapters.relogin import NIKE_POSITIVE_AUTH_SELECTORS, wait_for_nike_account
 
                     # Re-read the same tab, never navigate again or retry a blocked check.
@@ -4580,9 +4589,7 @@ class ExecBrokerHandler:
                 verified_session = (result.get("logged_in") is True and result.get("healthy") is True
                                     and not result.get("needs_attention") and result.get("gate") == "none")
                 if not verified_session:
-                    diag_reason = _redact(
-                        str(result.get("attention_reason") or result.get("gate_reason") or result.get("status") or "")
-                    )[:80]
+                    diag_reason = session_reason_code(result["attention_reason"] or result["gate_reason"] or result["status"])
                     print(
                         f"phaseb-exec-broker: check_session_health bookmaker={bookmaker} status={result.get('status')} "
                         f"reason={diag_reason} http_status={result.get('http_status')} "
@@ -4600,12 +4607,12 @@ class ExecBrokerHandler:
                 browser_errored = True
                 msg = str(exc)
                 if msg.startswith("cpu_psi_guard:") or msg.startswith("mem_guard:"):
-                    code, _, detail = msg.partition(":")
-                    return _json_err(503, code, detail)
-                return _json_err(503, "exec_browser_error", msg)
-            except Exception as exc:
+                    code = msg.partition(":")[0]
+                    return _json_err(503, code, code)
+                return _json_err(503, "exec_browser_error", "exec_browser_error")
+            except Exception:
                 browser_errored = True
-                return _json_err(503, "exec_browser_error", f"{type(exc).__name__}: {exc}")
+                return _json_err(503, "exec_browser_error", "exec_browser_error")
             finally:
                 if temp_lock:
                     if not browser_errored and _slot_client_is_broken():

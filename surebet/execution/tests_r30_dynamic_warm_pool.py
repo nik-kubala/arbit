@@ -715,6 +715,71 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             finally:
                 pool.close_browser()
 
+    def test_r2_session_rpc_and_diagnostics_emit_only_bounded_codes(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        from types import SimpleNamespace
+
+        marker, book = "boundary_canary", "FortunaSK"
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        _, handler, _, ads, *_ = self._make_env(Path(root))
+        self.addCleanup(handler.cleanup_all, reason="test_done")
+        driver = _FakeDriver()
+        self.enterContext(patch.object(handler, "_acquire_bookmaker", return_value=(ads[book], driver, "warm", 0)))
+        request = {"op": "check_session_health", "bookmaker": book}
+        health = SimpleNamespace(bookmaker=book, status="needs_attention", gate="captcha",
+                                 logged_in=False, healthy=False, attention_reason=marker, detail=marker,
+                                 metadata={"gate_reason": marker, "missing": marker, "transient": True})
+        log = StringIO()
+        with redirect_stderr(log), patch.object(ads[book], "check_session_health", return_value=health):
+            wire = handler.handle(request)
+        self.assertEqual(wire["health"]["gate"], "captcha")
+        self.assertFalse(wire["health"]["transient"])
+        self.assertIn("check_session_health", log.getvalue())
+        for stage, result in (("rpc", wire), ("stderr", log.getvalue())):
+            with self.subTest(stage=stage):
+                self.assertNotIn(marker, str(result))
+        for error in (RuntimeError(marker), RuntimeError("mem_guard:" + marker), ValueError(marker), None):
+            with self.subTest(error=type(error).__name__), redirect_stderr(log):
+                nav = SimpleNamespace(to_response_meta=lambda: {"error_text": marker})
+                with patch.object(driver, "goto", side_effect=error, return_value=nav):
+                    result = handler.handle(request)
+                if error is None:
+                    self.assertEqual(result["health"]["attention_reason"], "transport_error")
+                else:
+                    self.assertFalse(result["ok"])
+                self.assertNotIn(marker, str(result))
+                self.assertNotIn(marker, log.getvalue())
+
+    def test_r2_session_serialization_keeps_stop_precedence_and_rejects_false_success(self):
+        from types import SimpleNamespace
+
+        for prefix, expected in (("captcha_selector", "captcha"), ("waf_selector", "cloudflare_waf"),
+                                 ("2fa_selector", "challenge_2fa"), ("2fa_text", "challenge_2fa")):
+            with self.subTest(prefix=prefix):
+                diagnostic = prefix + ":boundary_canary"
+                raw = SimpleNamespace(bookmaker="FortunaSK", status="needs_attention", logged_in=False,
+                                      healthy=False, attention_reason=diagnostic, detail=diagnostic,
+                                      gate="none", metadata={"transient": True})
+                result = self.mod._serialize_session_health(raw)
+                self.assertEqual(result["attention_reason"], expected)
+                self.assertFalse(result["transient"])
+                self.assertNotIn("boundary_canary", str(result))
+        for delta in ({"reason": "session_expired_or_logged_out"}, {"detail": "boundary_canary"},
+                      {"metadata": {"gate_reason": "captcha", "transient": True}},
+                      {"gate": "boundary_canary"}, {"status": "boundary_canary"},
+                      {"anomaly_code": "boundary_canary"}):
+            with self.subTest(fields=tuple(delta)):
+                raw = dict(bookmaker="FortunaSK", status="logged_in", logged_in=True, healthy=True,
+                           detail="ok", gate="none", attention_reason=None)
+                result = self.mod._serialize_session_health(SimpleNamespace(**{**raw, **delta}))
+                self.assertFalse(result["logged_in"] or result["healthy"])
+                self.assertTrue(result["needs_attention"])
+                self.assertNotIn("boundary_canary", str(result))
+                if "metadata" in delta:
+                    self.assertEqual(result["attention_reason"], "captcha")
+                    self.assertFalse(result["transient"])
+
     def test_waf_on_http_200_reports_only_rule_and_skips_parking_navigation(self) -> None:
         from contextlib import redirect_stderr
         from io import StringIO

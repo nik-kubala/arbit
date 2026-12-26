@@ -228,18 +228,25 @@ _LOGIN_SAFE_NOT_SUBMITTED: frozenset[str] = frozenset(
 )
 
 
+_SESSION_SUCCESS_CODES = frozenset({
+    "ok", "logged_in", "authenticated", "probe_authenticated", "already_logged_in",
+    "auto_relogin_succeeded", "keepalive_ok", "vnc_verified", "prepare_leg_verified",
+    "synottip_shell_ok", "synottip_shell_account", "stake_shell_ok", "tipsport_shell_ok",
+})
+
 _SESSION_REASON_CODES = (
-    _LOGIN_SAFE_REASONS | _LOGIN_SAFE_NOT_SUBMITTED | READ_ONLY_HOLDS | STARTUP_RECONCILE_REASONS
+    _SESSION_SUCCESS_CODES | _LOGIN_SAFE_REASONS | _LOGIN_SAFE_NOT_SUBMITTED | READ_ONLY_HOLDS
+    | STARTUP_RECONCILE_REASONS
     | frozenset({
         "2fa", "challenge_2fa_captcha", "access_denied_waf", "waf_blocked", "access_stop",
-        "needs_attention", "session_unconfirmed", "logged_in", "logged_out", "guest_relogin_deferred",
+        "needs_attention", "session_unconfirmed", "login_in_progress", "logged_out", "guest_relogin_deferred",
         "relogin_error", "relogin_timeout", "vnc_helper_timeout", "dispatch_uncertain",
         "profile_missing", "profile_permissions_invalid", "profile_locked", "session_conflict",
         "host_headroom_pause", "mem_low", "mem_guard", "cpu_psi_high", "cpu_psi_guard",
         "lock_busy", "single_flight_busy", "bookmaker_operation_busy", "warm_slot_warming",
         "busy", "deferred_busy", "deferred_cpu_psi",
-        "execution_in_progress", "vnc_login_active", "ok", "already_logged_in", "auto_relogin_succeeded",
-        "keepalive_ok", "session_expired_or_logged_out", "vnc_verified", "logout", "tipos_logout_rg",
+        "execution_in_progress", "vnc_login_active",
+        "session_expired_or_logged_out", "logout", "tipos_logout_rg",
         "network_disable_failed", "password_rejected", "navigation_error",
     })
 )
@@ -252,6 +259,13 @@ def session_reason_code(reason: object) -> str:
     """
     if type(reason) is not str:
         return "session_unconfirmed"
+    # Base adapter diagnostics include the matched selector or text. Keep only the STOP.
+    if reason.startswith("captcha_selector:"):
+        return "captcha"
+    if reason.startswith("waf_selector:"):
+        return "cloudflare_waf"
+    if reason.startswith(("2fa_selector:", "2fa_text:")):
+        return "challenge_2fa"
     code = reason
     if code.startswith(("relogin_not_submitted:", "relogin_failed:")):
         code = code.partition(":")[2]
@@ -1730,6 +1744,33 @@ def _coerce_access_gate_kind(val: Any) -> AccessGateKind:
     return AccessGateKind.NONE
 
 
+def _consistent_session_success(raw: Any, gate: Mapping[str, Any]) -> bool:
+    """Every supplied explanation must independently agree with the positive status."""
+    meta = _attr(raw, "metadata")
+    if meta is not None and not isinstance(meta, Mapping):
+        return False
+    for source in (raw, meta or {}):
+        if _attr(source, "attention_reason") not in (None, ""):
+            return False
+        for key in ("reason", "detail", "gate_reason"):
+            value = _attr(source, key)
+            if value is None or value == "":
+                continue
+            if type(value) is not str:
+                return False
+            if value in _SESSION_SUCCESS_CODES:
+                continue
+            # Exact legacy check-session CLI detail, tied to the same probe and bookmaker.
+            book = _attr(raw, "bookmaker")
+            if not (key == "detail" and source is raw and _attr(raw, "reason") == "probe_authenticated"
+                    and book in SESSION_BOOKMAKERS
+                    and value == f"Probe verified authenticated session evidence for {book}."):
+                return False
+    return (gate.get("reason") in (None, "", "ok", "none")
+            and _enum_str(_attr(raw, "session_state")).lower() in ("", "logged_in", "healthy", "ok")
+            and _attr(raw, "healthy", True) is True)
+
+
 def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, str | None]:
     """Only an observed guest may trigger relogin. A gate overrides guest hints."""
     status = _enum_str(_first_attr(raw, "status", "session_state")).strip().lower()
@@ -1738,7 +1779,7 @@ def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, st
     gates = (_first_attr(raw, "gate_kind"), gate_data.get("kind") if isinstance(nested, Mapping) else nested)
     gate = next((name for value in gates if (name := _enum_str(value).strip().lower())
                  not in ("", "none", "ok")), "")
-    reason = _enum_str(_first_attr(raw, "attention_reason", "reason"))
+    reason = _enum_str(_attr(raw, "attention_reason") or _attr(raw, "reason"))
     anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code"))
     attention = PilotSessionStatus.NEEDS_ATTENTION
     if _first_attr(raw, "detail") in _EXPLICIT_LOGOUT_DETAILS:
@@ -1747,11 +1788,32 @@ def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, st
         blocked = anomaly_from_access_gate(_coerce_access_gate_kind(gate))
         if blocked in (PilotAnomalyCode.NONE, PilotAnomalyCode.LOGGED_OUT):
             blocked = PilotAnomalyCode.UNCERTAIN
-        return attention, blocked, reason if reason and gate in reason.lower() else gate
+        return attention, blocked, session_reason_code(reason if reason == f"access_gate_blocked:{gate}" else gate)
+    # A provider STOP may accompany an unrelated, even malformed diagnostic.
+    # Never discard it just because another field was read first.
+    meta = _attr(raw, "metadata")
+    for candidate in (_attr(raw, "attention_reason"), _attr(raw, "reason"), _attr(raw, "gate_reason"),
+                      _attr(raw, "detail"), gate_data.get("reason"),
+                      meta.get("gate_reason") if isinstance(meta, Mapping) else None):
+        if type(candidate) is not str:
+            continue
+        candidate = session_reason_code(candidate)
+        code = candidate.removeprefix("access_gate_blocked:")
+        if code in ("captcha", "challenge_2fa", "challenge_2fa_captcha", "2fa"):
+            return attention, PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA, candidate
+        if code in ("cloudflare_waf", "waf_blocked", "access_denied_waf", "unexpected_origin",
+                    "maintenance", "geo_block", "http_redirect_302", "http_401_unauthorized",
+                    "http_403_forbidden", "http_429_rate_limit") or (
+                code.startswith("http_4") and is_session_gate_code(code)):
+            return attention, PilotAnomalyCode.ACCESS_DENIED_WAF, candidate
+        if code == "logout_rg":
+            return attention, PilotAnomalyCode.UNCERTAIN, candidate
     for key in ("http_status", "upstream_http_status"):
         code = _first_attr(raw, key)
         if code is not None and (failure := http_problem(code)):
             return attention, PilotAnomalyCode.UNCERTAIN, failure
+    if _attr(raw, "dry_run", False) is not False:
+        return attention, PilotAnomalyCode.UNCERTAIN, "session_unconfirmed"
     if (gate_data.get("blocked", False) is not False or _first_attr(raw, "gate_blocked")
             or _first_attr(raw, "ok", default=True) is not True or _first_attr(raw, "deferred")):
         return attention, PilotAnomalyCode.UNCERTAIN, reason or "needs_attention"
@@ -1761,8 +1823,7 @@ def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, st
                                     or _first_attr(raw, "guest_detected") or _first_attr(raw, "session_expired")))
             or (status == "logged_in" and logged is not True)):
         return attention, PilotAnomalyCode.UNCERTAIN, "conflicting_session"
-    if (_first_attr(raw, "attention_reason") or reason.startswith("access_gate_blocked:")
-            or reason in ("captcha", "challenge_2fa", "cloudflare_waf", "logout_rg", "unexpected_origin")):
+    if _first_attr(raw, "attention_reason") or reason.startswith("access_gate_blocked:"):
         return attention, anom if anom != PilotAnomalyCode.NONE else PilotAnomalyCode.UNCERTAIN, reason
     if status in ("challenge", "challenge_2fa", "captcha", "challenge_2fa_captcha"):
         anom = PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA
@@ -1781,6 +1842,8 @@ def _session_verdict(raw: Any) -> tuple[PilotSessionStatus, PilotAnomalyCode, st
         return attention, PilotAnomalyCode.UNCERTAIN, "active_browser_lock"
     if status == "needs_attention" or _first_attr(raw, "needs_attention"):
         return attention, PilotAnomalyCode.UNCERTAIN, reason or "needs_attention"
+    if logged is True and not _consistent_session_success(raw, gate_data):
+        return attention, PilotAnomalyCode.UNCERTAIN, "session_unconfirmed"
     if (
         _first_attr(raw, "guest_detected") is True or _first_attr(raw, "session_expired") is True
         or status in ("guest", "expired", "session_expired", "anonymous", "login_required")

@@ -422,6 +422,8 @@ class TestPilotSessionKeeper(unittest.TestCase):
             store.update_session_state("NikeSK", {"status": "logged_in", "logged_in": True}, now_ts=now - 680)
             keeper = PilotSessionKeeper(store, bridge, clock=lambda: now, sleep_fn=lambda _: None)
             state = {"ok": True, "bookmaker": "Tipos", "schema": "surebet.phase_b.vnc_login_status.v1",
+                     "started_at": None, "checked_at": now,
+                     "last_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                      "status": "inactive", "active": False, "active_units": [], "dry_run": False}
             bridge.login_status = lambda bk: state
             for extra in ({}, {"vnc_service_active": True}, {"vnc_service_active": False, "bookmaker": "NikeSK"},

@@ -117,6 +117,8 @@ from .pilot_contracts import (
     PilotUnavailableError,
     SessionHealthResult,
     _session_verdict,
+    session_observation_time,
+    session_reason_code,
     _parse_eur_to_cents,
     _parse_minor_cents,
     adapt_kwarg_adapter,
@@ -128,7 +130,9 @@ from .pilot_contracts import (
     sanitize_pilot_text,
     validate_pilot_bookmaker,
 )
-from .pilot_exec_bridge import PILOT_BROKER_MAX_CPU_PSI_AVG10, PilotDeferError, UnixSocketBookmakerAdapter
+from .pilot_exec_bridge import (
+    DEFER_BROKER_ERROR_CODES, PILOT_BROKER_MAX_CPU_PSI_AVG10, PilotDeferError, UnixSocketBookmakerAdapter,
+)
 from .pilot_store import (
     DRIVER_CONNECTION_LOST_CODE,
     DRIVER_LOST_HALT_THRESHOLD,
@@ -2284,7 +2288,11 @@ class PilotEngine:
         raw_sh = meta.get("session_health") if meta is not None else None
         if not isinstance(raw_sh, Mapping):
             return
-        if raw_sh.get("logged_in") is not True or raw_sh.get("healthy") is False:
+        if (raw_sh.get("bookmaker", bookmaker) != bookmaker
+                or _session_verdict(raw_sh)[0] != PilotSessionStatus.LOGGED_IN):
+            return
+        observed = session_observation_time(raw_sh, now, self.store.max_session_age_sec)
+        if observed is None:
             return
         try:
             self.store.update_session_state(
@@ -2294,8 +2302,8 @@ class PilotEngine:
                     "logged_in": True,
                     "healthy": True,
                     "balance_minor": raw_sh.get("balance_minor"),
-                    "last_checked_at": now,
-                    "detail": str(raw_sh.get("detail") or "prepare_leg_verified"),
+                    "last_checked_at": observed,
+                    "detail": "prepare_leg_verified",
                 },
                 now_ts=now,
             )
@@ -2437,23 +2445,25 @@ class PilotEngine:
         for bm in pair:
             adapter = self.adapters.get(bm)
             if adapter is None:
-                return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, f"Missing adapter for {bm}", balances)
+                return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, "missing_adapter", balances)
             stopped = getattr(self.session_keeper, "access_stopped", None)
             if callable(stopped) and stopped(bm):
                 return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
             try:
                 health = adapter.check_session_health()
-            except PilotDeferError:
-                raise
+            except PilotDeferError as exc:
+                code = exc.code if exc.code in DEFER_BROKER_ERROR_CODES else session_reason_code(exc.code)
+                raise PilotDeferError(code, code, os_errno=exc.os_errno) from None
             except PilotAdapterAnomalyError as exc:
-                self._persist_dropped_session(bm, exc.anomaly_code, exc.detail, now)
-                return (False, exc.anomaly_code, bm, exc.detail, balances)
-            except Exception as exc:
+                code = session_reason_code(exc.detail)
+                self._persist_dropped_session(bm, exc.anomaly_code, code, now)
+                return (False, exc.anomaly_code, bm, code, balances)
+            except Exception:
                 return (
                     False,
                     PilotAnomalyCode.UNHANDLED_EXCEPTION,
                     bm,
-                    f"{bm} check_session_health error: {type(exc).__name__}",
+                    "session_unconfirmed",
                     balances,
                 )
             if health.checked_at is not None and health.checked_at > now + 60.0:
@@ -2461,7 +2471,7 @@ class PilotEngine:
                     False,
                     PilotAnomalyCode.UNHANDLED_EXCEPTION,
                     bm,
-                    f"{bm} session health timestamp is in the future ({health.checked_at:.1f} > {now:.1f}+60s)",
+                    "invalid_timestamp",
                     balances,
                 )
             if health.bookmaker != bm:
@@ -2495,7 +2505,7 @@ class PilotEngine:
                 vnc_url=health.vnc_url,
                 vnc_ssh_tunnel_cmd=health.vnc_ssh_tunnel_cmd,
                 vnc_idle_timeout_sec=health.vnc_idle_timeout_sec,
-                detail=health.detail,
+                detail=session_reason_code(health.detail) if health.detail else "",
             )
             # Layer B pre-execution hook: if clean logged_out & auto_relogin_enabled & not in cooldown,
             # attempt strictly 1 Chrome-autofill relogin BEFORE halting live pilot.
@@ -2532,7 +2542,7 @@ class PilotEngine:
                         )
                     )
                     reason_tag = recovered.attention_reason or recovered.detail or recovered.status.value
-                    return (False, anom, bm, f"{bm} session unhealthy: {reason_tag}", balances)
+                    return (False, anom, bm, session_reason_code(reason_tag), balances)
 
             self.store.update_session_state(bm, fresh_health, now_ts=now)
             # P1-6: strictly require clean LOGGED_IN session without attention/login_active/anomaly flags
@@ -2552,12 +2562,12 @@ class PilotEngine:
                         else PilotAnomalyCode.LOGGED_OUT
                     )
                 )
-                reason_tag = fresh_health.detail or (
+                reason_tag = (
                     "login_in_progress"
                     if fresh_health.login_active
-                    else (fresh_health.attention_reason or fresh_health.status.value)
+                    else (fresh_health.attention_reason or fresh_health.detail or fresh_health.status.value)
                 )
-                return (False, anom, bm, f"{bm} session unhealthy: {reason_tag}", balances)
+                return (False, anom, bm, session_reason_code(reason_tag), balances)
             balances[bm] = fresh_health.balance_minor
         return (True, PilotAnomalyCode.NONE, None, "", balances)
 

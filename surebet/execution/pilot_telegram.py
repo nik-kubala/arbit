@@ -760,6 +760,8 @@ class PilotTelegramNotifier:
             )
         if remaining_storno_minutes is not None:
             lines.append(f"<b>Zostávajúce okno storna:</b> <b>{_format_remaining_minutes(remaining_storno_minutes)}</b>")
+        if code in ("LOGGED_OUT", "CHALLENGE_2FA_CAPTCHA", "ACCESS_DENIED_WAF"):
+            reason = session_reason_code(reason)
         lines.append(f"<b>Detail:</b> {sanitize_telegram_text(reason, max_len=260)}")
         lines.append("⛔ <b>Žiadne automatické opakovanie. Pred opätovným spustením skontroluj účet a potvrď stav v BetTrackeri.</b>")
         lines.extend(self._footer(audit_attempt_id))

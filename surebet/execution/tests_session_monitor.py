@@ -1,6 +1,7 @@
 """Offline session boundaries: real state, scripted read-only transport."""
 from pathlib import Path
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 
@@ -11,6 +12,165 @@ from .tests_r34c import GUEST, IN, NOW, _Bridge, unclear
 
 
 class SessionMonitorTests(unittest.TestCase):
+    def inactive_vnc(self, book):
+        return {
+            "schema": "surebet.phase_b.vnc_login_status.v1", "ok": True, "bookmaker": book, "dry_run": False,
+            "status": "inactive", "active": False, "active_units": [], "vnc_service_active": False,
+            "started_at": None, "checked_at": self.now,
+            "last_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now)),
+        }
+
+    def test_r2_recovery_requires_current_inactive_status_after_interruption(self):
+        from .pilot_contracts import PilotConflictError
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        old = self.inactive_vnc(self.book)
+        self.now += 1
+        self.restart()
+        bridge = _Bridge(IN)
+        keeper = self.keeper(bridge)
+        with self.assertRaises(PilotConflictError):
+            keeper.finish_vnc(self.book)
+        for reply in (old, {**self.inactive_vnc(self.book), "checked_at": None},
+                      {**self.inactive_vnc(self.book), "dry_run": True}):
+            bridge.login_status = lambda bk: reply
+            keeper.run_cycle(bookmakers=(self.book,))
+            self.assertTrue(self.store.get_session(self.book).login_active)
+            self.assertEqual(bridge.seen, 0)
+        bridge.login_status = self.inactive_vnc
+        keeper.run_cycle(bookmakers=(self.book,))
+        self.assertEqual(bridge.seen, 1)
+        self.assertFalse(self.store.get_session(self.book).login_active)
+        self.assertTrue(self.store.get_session(self.book).logged_in)
+
+    def test_r2_rpc_preflight_storage_and_session_notifications_bound_diagnostics(self):
+        from unittest.mock import patch
+        from .pilot_contracts import PilotAdapterAnomalyError, PilotAnomalyCode, PilotSessionStatus, SessionHealthResult
+        from .pilot_engine import PilotEngine
+        from .pilot_exec_bridge import UnixSocketBookmakerAdapter, PilotDeferError
+        from .pilot_telegram import PilotTelegramNotifier
+        from .readers.models import AccessGateKind
+
+        marker, book = "boundary_canary", self.book
+        wire = {"ok": True, "health": {"bookmaker": book, "status": "needs_attention",
+                "attention_reason": marker, "gate": "captcha", "gate_reason": marker, "detail": marker}}
+        adapter = UnixSocketBookmakerAdapter(book, SimpleNamespace(call=lambda *a, **kw: wire))
+        with patch("surebet.execution.pilot_exec_bridge.time.time", return_value=NOW):
+            decoded = adapter.check_session_health()
+        self.assertEqual(decoded.gate, AccessGateKind.CAPTCHA)
+        with self.subTest(stage="decoded"):
+            self.assertNotIn(marker, repr(decoded))
+        direct = SessionHealthResult(bookmaker=book, status=PilotSessionStatus.NEEDS_ATTENTION,
+                                     logged_in=False, gate=AccessGateKind.CAPTCHA, detail=marker, checked_at=NOW)
+        notifier = PilotTelegramNotifier(transport=lambda _: True)
+        for stage, value in (("rpc", decoded), ("direct", direct),
+                             ("exception", PilotAdapterAnomalyError(PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA, marker)),
+                             ("defer", PilotDeferError("mem_guard", marker))):
+            def read():
+                if isinstance(value, Exception):
+                    raise value
+                return value
+
+            engine = PilotEngine.__new__(PilotEngine)
+            engine.adapters = {book: SimpleNamespace(check_session_health=read)}
+            engine.store, engine.session_keeper = self.store, None
+            if stage == "defer":
+                with self.subTest(stage=stage), self.assertRaises(PilotDeferError) as raised:
+                    engine._preflight_live_sessions(NOW, (book,))
+                with self.subTest(stage="defer_detail"):
+                    self.assertEqual(raised.exception.code, "mem_guard")
+                    self.assertNotIn(marker, raised.exception.detail)
+                continue
+            ok, anomaly, _, message, _ = engine._preflight_live_sessions(NOW, (book,))
+            self.assertFalse(ok)
+            self.assertEqual(anomaly, PilotAnomalyCode.CHALLENGE_2FA_CAPTCHA)
+            row = self.store._conn.execute("SELECT * FROM pilot_sessions WHERE bookmaker=?", (book,)).fetchone()
+            for boundary, output in (
+                ("preflight", message), ("store", dict(row)),
+                ("stop", notifier.notify_anomaly_stop(anomaly.value, message, bookmaker=book).text),
+                ("vnc", notifier.notify_session_vnc_required(book, marker).text),
+                ("session_stop", notifier.notify_anomaly_stop(anomaly.value, marker, bookmaker=book).text),
+            ):
+                with self.subTest(stage=stage, boundary=boundary):
+                    self.assertNotIn(marker, str(output))
+
+    def test_r2_positive_session_cannot_hide_a_contradictory_reason(self):
+        from .pilot_contracts import _session_verdict
+        from .pilot_exec_bridge import _deserialize_session_health
+        from ..inspector.pilot_routes import normalize_check_session_payload
+        base = {**IN, "ok": True, "bookmaker": self.book, "healthy": True, "checked_at": NOW}
+        for bad in ({"reason": "session_expired_or_logged_out"},
+                    {"attention_reason": "", "reason": "boundary_canary"},
+                    {"reason": "authenticated", "detail": "boundary_canary"},
+                    {"detail": "ok", "gate_reason": "session_expired_or_logged_out"},
+                    {"attention_reason": "boundary_canary", "reason": "authenticated"},
+                    {"detail": False}, {"reason": []}, {"attention_reason": 0},
+                    {"gate": {"kind": "none", "reason": "captcha"}},
+                    {"metadata": {"gate_reason": "boundary_canary"}},
+                    {"session_state": "logged_out"}, {"healthy": "true"}, {"dry_run": True}):
+            raw = {**base, **bad}
+            for boundary, read in (
+                ("verdict", lambda: _session_verdict(raw)[0].value),
+                ("rpc", lambda: _deserialize_session_health(self.book, raw, now_ts=NOW).status.value),
+                ("api", lambda: normalize_check_session_payload(self.book, raw, now_ts=NOW)["status"]),
+                ("store", lambda: self.store.update_session_state(self.book, raw)[0].status.value),
+            ):
+                with self.subTest(fields=tuple(bad), boundary=boundary):
+                    self.assertEqual(read(), "needs_attention")
+        for good in ({"reason": "probe_authenticated",
+                      "detail": f"Probe verified authenticated session evidence for {self.book}."},
+                     {"detail": "ok", "gate_reason": "ok"}, {"reason": "authenticated"},
+                     {"detail": "synottip_shell_account"}, {"detail": "keepalive_ok"},
+                     {"reason": "already_logged_in"}, {"reason": "auto_relogin_succeeded"}):
+            with self.subTest(success=good):
+                decoded = _deserialize_session_health(self.book, {**base, **good}, now_ts=NOW)
+                self.assertTrue(decoded.logged_in)
+                self.assertTrue(self.store.update_session_state(self.book, decoded)[0].logged_in)
+
+    def test_r2_stop_codes_outrank_untrusted_annotations_across_session_boundaries(self):
+        from .pilot_contracts import _session_verdict
+        from .pilot_exec_bridge import _deserialize_session_health
+        from .pilot_session_keeper import _blocking_reason
+        from ..inspector.pilot_routes import normalize_check_session_payload
+
+        for field in ("detail", "reason", "gate_reason"):
+            raw = {**IN, "attention_reason": "boundary_canary", field: "captcha"}
+            for name, read in (
+                ("verdict", lambda: _session_verdict(raw)[2]),
+                ("rpc", lambda: _deserialize_session_health(self.book, raw, now_ts=NOW).attention_reason),
+                ("route", lambda: normalize_check_session_payload(self.book, raw, now_ts=NOW)["attention_reason"]),
+                ("keeper", lambda: _blocking_reason(raw)),
+            ):
+                with self.subTest(field=field, boundary=name):
+                    self.assertEqual(read(), "captcha")
+        gated = {**IN, "gate": "captcha", "attention_reason": "captcha:boundary_canary"}
+        self.assertEqual(_deserialize_session_health(self.book, gated, now_ts=NOW).attention_reason, "captcha")
+
+    def test_r2_contradictions_cannot_refresh_hold_preflight_or_keeper(self):
+        from .pilot_contracts import PilotSessionStatus, SessionHealthResult
+        from .pilot_engine import PilotEngine
+        raw = {**IN, "healthy": True, "reason": "session_expired_or_logged_out"}
+        health = SessionHealthResult(bookmaker=self.book, status=PilotSessionStatus.LOGGED_IN,
+                                     logged_in=True, detail="boundary_canary", checked_at=NOW)
+        engine = SimpleNamespace(adapters={self.book: SimpleNamespace(check_session_health=lambda: health)},
+                                 session_keeper=None, store=self.store)
+        for stage in ("prepare", "typed", "preflight", "keeper"):
+            self.store.update_session_state(self.book, unclear("captcha"))
+            with self.subTest(stage=stage):
+                if stage == "prepare":
+                    prep = SimpleNamespace(metadata={"session_health": raw})
+                    PilotEngine._refresh_session_from_prepare_meta(engine, self.book, prep, NOW)
+                elif stage == "typed":
+                    self.store.update_session_state(self.book, health)
+                elif stage == "preflight":
+                    self.assertFalse(PilotEngine._preflight_live_sessions(engine, NOW, (self.book,))[0])
+                else:
+                    bridge = _Bridge(raw)
+                    self.keeper(bridge).run_cycle(force=True, bookmakers=(self.book,))
+                    self.assertEqual(bridge.seen, 1)
+                session = self.store.get_session(self.book)
+                self.assertFalse(session.logged_in)
+                self.assertTrue(session.auto_login_hold)
+
     def test_r1_released_io_guard_preserves_unknown_outcome_for_manual_recovery(self):
         from .pilot_contracts import PilotConflictError
         with PilotStore(self.path, clock=lambda: self.now) as peer:
@@ -172,10 +332,7 @@ class SessionMonitorTests(unittest.TestCase):
         marker = "boundary_canary"
         self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
         bridge = _Bridge(unclear(marker, detail=marker))
-        bridge.login_status = lambda bk: {
-            "schema": "surebet.phase_b.vnc_login_status.v1", "ok": True, "bookmaker": bk, "dry_run": False,
-            "status": "inactive", "active": False, "active_units": [], "vnc_service_active": False,
-        }
+        bridge.login_status = self.inactive_vnc
         sent = []
         notifier = SimpleNamespace(notify_session_vnc_required=lambda **kw: sent.append(kw["reason"]))
         with self.assertNoLogs("surebet.execution.pilot_session_keeper", level="WARNING"):
@@ -307,13 +464,18 @@ class SessionMonitorTests(unittest.TestCase):
                     {"status": "logged_out", "detail": "logout_rg"}, {}, {"logged_in": False}):
             self.assertEqual(_deserialize_session_health(self.book, bad).status.value, "needs_attention")
 
+    def finish_inactive_vnc(self, reply):
+        bridge = _Bridge(reply)
+        bridge.login_status = self.inactive_vnc
+        with self.store.session_io():
+            return self.keeper(bridge).finish_vnc(self.book)
+
     def test_failed_vnc_recheck_cannot_downgrade_a_stronger_stop(self):
         self.store.record_relogin_failure(self.book, reason="captcha", auto_relogin_attempted=False)
         self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
-        keeper = self.keeper(_Bridge({**IN, "upstream_http_status": 403}))
-        self.assertFalse(keeper.finish_vnc(self.book).logged_in)
+        self.assertFalse(self.finish_inactive_vnc({**IN, "upstream_http_status": 403}).logged_in)
         self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
-        self.keeper(_Bridge({})).finish_vnc(self.book)
+        self.finish_inactive_vnc({})
         self.now += 7200
         bridge = _Bridge(IN)
         self.keeper(bridge).run_cycle(bookmakers=(self.book,))
@@ -322,7 +484,7 @@ class SessionMonitorTests(unittest.TestCase):
     def test_denial_in_failed_vnc_reply_blocks_later_reads(self):
         self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
         denied = {"ok": False, "gate": {"kind": "captcha", "blocked": True}}
-        self.keeper(_Bridge(denied)).finish_vnc(self.book)
+        self.finish_inactive_vnc(denied)
         self.now += 7200
         self.restart()
         bridge = _Bridge(IN)
@@ -332,10 +494,15 @@ class SessionMonitorTests(unittest.TestCase):
 
     def test_stale_guest_after_vnc_is_unverified(self):
         self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
-        self.assertIsNone(self.keeper(_Bridge({**GUEST, "checked_at": NOW - 7200})).finish_vnc(self.book))
+        self.assertIsNone(self.finish_inactive_vnc({**GUEST, "checked_at": NOW - 7200}))
         session = self.store.get_session(self.book)
         self.assertTrue(session.needs_attention)
         self.assertEqual(session.auto_login_hold, "vnc_unverified")
+        self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
+        self.assertIsNone(self.finish_inactive_vnc({**IN, "dry_run": True}))
+        session = self.store.get_session(self.book)
+        self.assertFalse(session.logged_in or session.login_active)
+        self.assertTrue(session.auto_login_hold)
 
     def test_stale_success_does_not_clear_a_possible_submit(self):
         self.store.update_config({"auto_relogin_enabled": True})
@@ -529,10 +696,7 @@ class SessionMonitorTests(unittest.TestCase):
         for reply, confirmed in ((IN, True), (GUEST, False), (unclear("cloudflare_waf"), False)):
             self.store.update_session_state(self.book, {"status": "login_in_progress", "login_active": True})
             bridge = _Bridge(reply)
-            bridge.login_status = lambda bk: {
-                "schema": "surebet.phase_b.vnc_login_status.v1", "ok": True, "bookmaker": bk, "dry_run": False,
-                "status": "inactive", "active": False, "active_units": [], "vnc_service_active": False,
-            }
+            bridge.login_status = self.inactive_vnc
             self.keeper(bridge).run_cycle(bookmakers=(self.book,))
             self.assertEqual((bridge.seen, bridge.relogins), (1, 0))
             session = self.store.get_session(self.book)

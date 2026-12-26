@@ -117,10 +117,22 @@ def _running_server(routes: RouteRegistry):
         thread.join(timeout=5)
 
 
+def _vnc_receipt(book, now, *, stopped):
+    kind = "stop" if stopped else "status"
+    return {
+        "ok": True, "bookmaker": book, "schema": f"surebet.phase_b.vnc_login_{kind}.v1",
+        "status": "stopped" if stopped else "inactive", "active": False, "started_at": None,
+        "dry_run": False, "checked_at": now,
+        "last_checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        **({} if stopped else {"active_units": [], "vnc_service_active": False}),
+    }
+
+
 class _FakeSessionBridge:
     """Offline mock session bridge returning configurable CLI/VNC payloads."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock=time.time) -> None:
+        self.clock = clock
         self.calls: list[tuple[str, str]] = []
         self.vnc_response: dict = {
             "bind": "127.0.0.1:5999",
@@ -198,7 +210,11 @@ class _FakeSessionBridge:
 
     def login_stop(self, bookmaker: str) -> dict:
         self._hook("login-stop", bookmaker)
-        return {"ok": True, "stopped": True}
+        return _vnc_receipt(bookmaker, self.clock(), stopped=True)
+
+    def login_status(self, bookmaker: str) -> dict:
+        self._hook("login-status", bookmaker)
+        return _vnc_receipt(bookmaker, self.clock(), stopped=False)
 
     def check(self, bookmaker: str) -> dict:
         self._hook("check", bookmaker)
@@ -334,6 +350,104 @@ def _create_sample_audit(audit_root: Path, attempt_id: str, *, started_at: float
 
 
 class PilotRoutesTest(unittest.TestCase):
+    def test_r2_stop_requires_two_fresh_matching_receipts_under_one_lock(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        book, now = "FortunaSK", 1_800_000_000.125
+        _, store, _, bridge, _, routes = self._make_stack(root, clock=lambda: now)
+        peer = self.enterContext(PilotStore(root / "pilot_dir" / "pilot.sqlite3", clock=lambda: now))
+        post = routes.post_handler(f"/api/pilot/session/{book}/login-stop")[0]
+        stop = _vnc_receipt(book, now, stopped=True)
+        inactive = _vnc_receipt(book, now, stopped=False)
+        calls = []
+
+        def respond(action, reply):
+            calls.append(action)
+            self.assertFalse(store._conn.in_transaction)
+            peer._conn.execute("BEGIN IMMEDIATE")
+            peer._conn.execute("ROLLBACK")
+            with self.assertRaises(PilotConflictError), peer.session_io():
+                self.fail("overlapping I/O")
+            return reply
+
+        bridge.login_stop = lambda bk: respond("stop", first)
+        bridge.login_status = lambda bk: respond("status", second)
+        bridge.check = lambda bk: respond("check", {"ok": True, "bookmaker": bk, "status": "logged_in",
+                                                    "logged_in": True, "reason": "session_expired_or_logged_out"})
+        for stage, sample in (("stop", stop), ("status", inactive)):
+            invalid = [dict(sample, **{key: value}) for key, value in (
+                ("ok", 1), ("schema", "other"), ("bookmaker", "NikeSK"), ("active", True), ("dry_run", True),
+                ("status", "active"), ("checked_at", False), ("checked_at", float("nan")),
+                ("last_checked_at", "invalid"), ("started_at", now), ("deferred", True),
+                ("active_units", ["other"]), ("vnc_service_active", True), ("http_status", 503))]
+            invalid += [{k: v for k, v in sample.items() if k != missing} for missing in sample]
+            invalid += [_vnc_receipt(book, now + offset, stopped=stage == "stop") for offset in (-1, 1)]
+            invalid += [{"ok": True, "stopped": True}, {"ok": True, "status": "stopped"}]
+            for idx, bad in enumerate(invalid):
+                with self.subTest(stage=stage, idx=idx):
+                    if not store.get_session(book).login_active:
+                        store.update_session_state(book, {"status": "login_in_progress", "login_active": True})
+                    calls.clear()
+                    first, second = (bad, inactive) if stage == "stop" else (stop, bad)
+                    code, wire, *_ = post(b"{}", {}, POST_CREDS)
+                    self.assertEqual(code, 503)
+                    self.assertNotIn("stopped", json.loads(wire))
+                    self.assertTrue(peer.get_session(book).login_active)
+                    self.assertEqual(calls, ["stop"] if stage == "stop" else ["stop", "status"])
+        first, second = stop, inactive
+        calls.clear()
+        code, wire, *_ = post(b"{}", {}, POST_CREDS)
+        self.assertEqual(code, 200)
+        self.assertEqual(calls, ["stop", "status", "check"])
+        self.assertTrue(json.loads(wire)["stopped"])
+        self.assertFalse(json.loads(wire)["session"]["logged_in"])
+        self.assertFalse(peer.get_session(book).login_active)
+        self.assertTrue(peer.get_session(book).auto_login_hold)
+
+    def test_r2_status_failure_survives_reopen_and_access_stop_skips_account(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        book = "FortunaSK"
+        _, store, _, bridge, _, routes = self._make_stack(root)
+        post = routes.post_handler(f"/api/pilot/session/{book}/login-stop")[0]
+        store.update_session_state(book, {"status": "login_in_progress", "login_active": True})
+        bridge.access_stopped = lambda _: True
+        with patch.object(bridge, "login_status", side_effect=RuntimeError("boundary_canary")):
+            code, wire, *_ = post(b"{}", {}, POST_CREDS)
+        with self.subTest(stage="interrupted"):
+            self.assertEqual(code, 503)
+            self.assertNotIn(b"boundary_canary", wire)
+            with PilotStore(root / "pilot_dir" / "pilot.sqlite3") as peer:
+                self.assertTrue(peer.get_session(book).login_active)
+        bridge.calls.clear()
+        code, wire, *_ = post(b"{}", {}, POST_CREDS)
+        self.assertEqual(code, 200)
+        self.assertEqual(bridge.calls, [("login-stop", book), ("login-status", book)])
+        self.assertFalse(store.get_session(book).login_active)
+        result = json.loads(wire)
+        self.assertTrue(result["stopped"] and result["session"]["access_stopped"])
+        self.assertFalse(result["check_completed"] or result["session"]["logged_in"])
+
+    def test_r2_proven_shutdown_is_independent_of_failing_or_successful_check(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _, store, _, bridge, _, routes = self._make_stack(root)
+        book = "FortunaSK"
+        post = routes.post_handler(f"/api/pilot/session/{book}/login-stop")[0]
+        for success in (False, True):
+            store.update_session_state(book, {"status": "login_in_progress", "login_active": True})
+            bridge.calls.clear()
+            bridge.check_responses[book] = {"ok": True, "bookmaker": book, "status": "logged_in", "logged_in": True}
+            with patch.object(bridge, "check", side_effect=bridge.check if success else RuntimeError("boundary_canary")):
+                code, wire, *_ = post(b"{}", {}, POST_CREDS)
+            with self.subTest(success=success):
+                self.assertEqual(code, 200)
+                self.assertEqual(bridge.calls[:2], [("login-stop", book), ("login-status", book)])
+                self.assertNotIn(b"boundary_canary", wire)
+                body = json.loads(wire)
+                self.assertTrue(body["stopped"])
+                self.assertEqual(body["check_completed"], success)
+                self.assertFalse(store.get_session(book).login_active)
+                self.assertEqual(store.get_session(book).logged_in, success)
+                self.assertEqual(bool(store.get_session(book).auto_login_hold), not success)
+
     def test_r1_stop_needs_a_matching_non_deferred_reply_for_a_completed_check(self):
         root = self.enterContext(tempfile.TemporaryDirectory())
         _, store, _, bridge, _, routes = self._make_stack(Path(root))
@@ -390,7 +504,7 @@ class PilotRoutesTest(unittest.TestCase):
                     self.assertFalse(body["check_completed"])
                     self.assertFalse(body["session"]["logged_in"])
                     self.assertTrue(body["session"]["needs_attention"])
-                    self.assertEqual(bridge.calls, [("login-stop", book)])
+                    self.assertEqual(bridge.calls, [("login-stop", book), ("login-status", book)])
                     self.assertFalse(store.get_session(book).login_active)
 
     def test_r1_manual_check_and_status_never_echo_unknown_reasons(self):
@@ -431,13 +545,13 @@ class PilotRoutesTest(unittest.TestCase):
         allowed = {"bookmaker", "status", "logged_in", "login_active", "auto_login_hold",
                    "needs_attention", "manual_vnc_required", "access_stopped", "vnc"}
         with _running_server(routes) as port:
-            for confirmed in (True, False):
+            for positive, detail, confirmed in ((True, "ok", True), (True, marker, False), (False, marker, False)):
                 store.update_session_state(bk, {"status": "login_in_progress", "login_active": True})
                 bridge.check_responses[bk] = {
-                    "ok": True, "bookmaker": bk, "logged_in": confirmed,
-                    "status": "logged_in" if confirmed else "needs_attention",
-                    "attention_reason": None if confirmed else marker,
-                    "detail": marker, "metadata": {"nested": marker},
+                    "ok": True, "bookmaker": bk, "logged_in": positive,
+                    "status": "logged_in" if positive else "needs_attention",
+                    "attention_reason": None if positive else marker,
+                    "detail": detail, "metadata": {"nested": marker},
                 }
                 code, _, wire = _call(port, "POST", f"/api/pilot/session/{bk}/login-stop", {}, headers=POST_CREDS)
                 self.assertEqual(code, 200)
@@ -512,7 +626,7 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertIs(body["check_completed"], completed)
                 self.assertEqual(body["session"]["logged_in"], confirmed)
                 self.assertEqual(body["session"]["auto_login_hold"], not confirmed)
-                self.assertEqual(bridge.calls[-2:], [("login-stop", bk), ("check", bk)])
+                self.assertEqual(bridge.calls[-3:], [("login-stop", bk), ("login-status", bk), ("check", bk)])
                 self.assertFalse(store.get_config().auto_relogin_enabled or store.get_config().live_enabled)
                 self.assertFalse(store.get_session(bk).login_active)
 
@@ -583,7 +697,7 @@ class PilotRoutesTest(unittest.TestCase):
         )
         self.addCleanup(store.close)
         wrapper = _RevokingPilotServiceWrapper(store)
-        bridge = _FakeSessionBridge()
+        bridge = _FakeSessionBridge(eff_clock)
         routes = RouteRegistry()
         audit_reader = PilotAuditStore(audit_dir) if use_pilot_audit_store else FilesystemAuditReader(audit_dir)
         register_pilot_routes(
@@ -1899,7 +2013,7 @@ class PilotRoutesTest(unittest.TestCase):
                 clock=eff_clock,
             )
             self.addCleanup(store.close)
-            bridge = _FakeSessionBridge()
+            bridge = _FakeSessionBridge(eff_clock)
             alerts: list[dict] = []
 
             class _MockTelegram:
@@ -3372,7 +3486,8 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertEqual(store.build_status()["vnc_active_bookmaker"], "TipsportSK")
                 self.assertEqual(post("logout")[0], 409)
                 with patch.object(bridge, "login_stop", return_value={"ok": True, "status": "stopped", "active": False}):
-                    self.assertEqual(post("login-stop")[0], 200)
+                    self.assertEqual(post("login-stop")[0], 503)
+                self.assertEqual(post("login-stop")[0], 200)
                 self.assertIsNone(store.build_status()["vnc_active_bookmaker"])
                 self.assertEqual(post("check")[0], 200)
 
@@ -3428,7 +3543,7 @@ class PilotRoutesTest(unittest.TestCase):
 
             store.update_session_state = _tracked_update
 
-            bridge = _FakeSessionBridge()
+            bridge = _FakeSessionBridge(lambda: t_day)
             exec_calls: list[tuple[str, str | None]] = []
             exec_health_calls: list[str] = []
 
@@ -3635,7 +3750,10 @@ class PilotRoutesTest(unittest.TestCase):
 
                     def login_stop(self, bk: str) -> dict:
                         bridge_calls.append(("login_stop", bk))
-                        return {"ok": True, "bookmaker": bk, "stopped": True}
+                        return _vnc_receipt(bk, t_day, stopped=True)
+
+                    def login_status(self, bk: str) -> dict:
+                        return _vnc_receipt(bk, t_day, stopped=False)
 
                 class _Exec:
                     def health(self, *, timeout_sec: float | None = None) -> dict:

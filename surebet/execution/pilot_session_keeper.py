@@ -34,6 +34,7 @@ from .pilot_contracts import (
     PILOT_RELOGIN_COOLDOWN_SEC,
     SESSION_BOOKMAKERS,
     PilotConflictError,
+    PilotUnavailableError,
     PilotSessionStatus,
     SessionHealthResult,
     MAX_AUTO_LOGINS_PER_DAY,
@@ -147,12 +148,17 @@ def _strip_gate_prefix(value: Any) -> str:
 def _blocking_reason(raw: Mapping[str, Any]) -> str | None:
     """A challenge or an explicit logout outranks a conflicting success or busy signal."""
     gate = raw.get("gate")
+    meta = raw.get("metadata")
     for value in (gate.get("kind") if isinstance(gate, Mapping) else gate,
-                  raw.get("gate_kind"), raw.get("attention_reason"), raw.get("reason"), raw.get("auto_relogin_reason")):
-        kind = _strip_gate_prefix(str(value or "").lower().removeprefix(_NOT_SUBMITTED_PREFIX))
+                  raw.get("gate_kind"), raw.get("attention_reason"), raw.get("reason"),
+                  raw.get("auto_relogin_reason"), raw.get("gate_reason"), raw.get("detail"),
+                  gate.get("reason") if isinstance(gate, Mapping) else None,
+                  meta.get("gate_reason") if isinstance(meta, Mapping) else None):
+        value = session_reason_code(str(value or "").strip().lower())
+        kind = _strip_gate_prefix(value.removeprefix(_NOT_SUBMITTED_PREFIX))
         if kind != "session_logged_out" and (
                 kind in _STARTUP_RECONCILE_FORBIDDEN_REASONS or _HTTP_4XX_REASON_RE.fullmatch(kind)):
-            return str(value).strip().lower()
+            return value
     if raw.get("detail") in ("logout_rg", "tipos_logout_rg"):
         return "logout_rg"
     for http_status in (raw.get("http_status"), raw.get("upstream_http_status")):
@@ -176,6 +182,28 @@ class _Recheck(NamedTuple):
     checks: int
     due_at: float
     confirm_cold: bool = False
+
+
+def vnc_receipt_time(reply: object, bookmaker: str, *, stopped: bool, start: float, end: float) -> float | None:
+    """Validate the helper's millisecond clock and whole-second UTC rendering for this call."""
+    action = "stop" if stopped else "status"
+    if (not isinstance(reply, Mapping) or reply.get("ok") is not True
+            or reply.get("schema") != f"surebet.phase_b.vnc_login_{action}.v1"
+            or reply.get("bookmaker") != bookmaker or reply.get("dry_run") is not False
+            or reply.get("status") != ("stopped" if stopped else "inactive")
+            or reply.get("active") is not False or reply.get("started_at", False) is not None
+            or reply.get("deferred", False) is not False or reply.get("error")
+            or reply.get("http_status", 200) != 200 or reply.get("stopped", True) is not True
+            or reply.get("active_units", [] if stopped else None) != []
+            or reply.get("vnc_service_active", False if stopped else None) is not False):
+        return None
+    checked = reply.get("checked_at")
+    if (type(checked) not in (int, float) or not 0 < checked <= end + 0.001
+            or not start - 0.001 <= checked or end < start):
+        return None
+    if reply.get("last_checked_at") != time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(checked)):
+        return None
+    return float(checked)
 
 
 class PilotSessionKeeper:
@@ -307,7 +335,7 @@ class PilotSessionKeeper:
                     anomaly_kind=("ACCESS_DENIED_WAF" if _strip_gate_prefix(reason) in (
                                   "cloudflare_waf", "waf_blocked", "access_denied_waf")
                                   else "LOGGED_OUT"),
-                    reason=f"Skontroluj účet {bookmaker} cez VNC ({reason})",
+                    reason=reason,
                     bookmaker=bookmaker,
                 )
             if getattr(result, "ok", False) is True:
@@ -1375,8 +1403,18 @@ class PilotSessionKeeper:
             True,
         )
 
-    def finish_vnc(self, bookmaker: str) -> SessionHealthResult | None:
-        """Commit a confirmed stop. Only a completed read returns a new verdict."""
+    def finish_vnc(self, bookmaker: str, *, stopped_at: float | None = None) -> SessionHealthResult | None:
+        """Under session_io, prove inactivity before checking the account or clearing a claim."""
+        if not self._store.session_io_owned():
+            raise PilotConflictError("execution_in_progress", "VNC verification requires the session lock")
+        start = float(self._clock())
+        try:
+            status_reply = self._bridge.login_status(bookmaker)
+        except Exception:
+            raise PilotUnavailableError("vnc_stop_unconfirmed") from None
+        inactive_at = vnc_receipt_time(status_reply, bookmaker, stopped=False, start=start, end=float(self._clock()))
+        if inactive_at is None or (stopped_at is not None and inactive_at < stopped_at):
+            raise PilotUnavailableError("vnc_stop_unconfirmed")
         prev = self._store.get_session(bookmaker)
         if not prev.login_active:
             return None
@@ -1396,7 +1434,8 @@ class PilotSessionKeeper:
         verdict, _, problem = _session_verdict(raw)
         gate = _blocking_reason(raw)
         checked = session_observation_time(raw, now, self._store.max_session_age_sec)
-        completed = (raw.get("ok") is True and not raw.get("deferred") and not raw.get("login_active")
+        completed = (raw.get("ok") is True and raw.get("dry_run", False) is False
+                     and not raw.get("deferred") and not raw.get("login_active")
                      and not raw.get("vnc_login_active") and checked is not None
                      and raw.get("status") in ("logged_in", "logged_out", "needs_attention"))
         valid = completed and not gate
@@ -1424,24 +1463,16 @@ class PilotSessionKeeper:
         return sess if completed else None
 
     def _reconcile_vnc(self) -> str | None:
-        status = getattr(self._bridge, "login_status", None)
-        if not callable(status):
-            return
         for bm, sess in self._store.get_all_sessions().items():
             if not sess.login_active:
                 continue
             try:
-                reply = status(bm)
-            except Exception as exc:
-                log.warning("VNC status %s unavailable: %s", bm, type(exc).__name__)
-                return
-            if (isinstance(reply, Mapping) and reply.get("ok") is True
-                    and reply.get("schema") == "surebet.phase_b.vnc_login_status.v1"
-                    and reply.get("bookmaker") == bm and reply.get("dry_run") is False
-                    and reply.get("status") == "inactive" and reply.get("active") is False
-                    and reply.get("active_units") == [] and reply.get("vnc_service_active") is False):
                 self.finish_vnc(bm)
-                return bm
+            except PilotUnavailableError as exc:
+                if exc.code != "vnc_stop_unconfirmed":
+                    raise
+                return None
+            return bm
         return None
 
     @contextmanager

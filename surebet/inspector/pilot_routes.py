@@ -317,6 +317,8 @@ class PilotSessionBridge(Protocol):
 
     def login_stop(self, bookmaker: str) -> dict[str, Any]: ...
 
+    def login_status(self, bookmaker: str) -> dict[str, Any]: ...
+
     def check(self, bookmaker: str) -> dict[str, Any]: ...
 
     def logout(self, bookmaker: str) -> dict[str, Any]: ...
@@ -1196,6 +1198,9 @@ class UnconfiguredSessionBridge:
         raise PilotApiError(503, "vnc_helper_unavailable", "VNC prihlasovací helper nie je nakonfigurovaný.")
 
     def login_stop(self, bookmaker: str) -> dict[str, Any]:
+        raise PilotApiError(503, "vnc_helper_unavailable", "VNC prihlasovací helper nie je nakonfigurovaný.")
+
+    def login_status(self, bookmaker: str) -> dict[str, Any]:
         raise PilotApiError(503, "vnc_helper_unavailable", "VNC prihlasovací helper nie je nakonfigurovaný.")
 
     def check(self, bookmaker: str) -> dict[str, Any]:
@@ -3189,6 +3194,7 @@ def register_pilot_routes(
                                 },
                             )
                         auth_cb()
+                        stop_started = float(clock())
                         try:
                             stop_reply = bridge.login_stop(bookmaker)
                         except Exception as exc:
@@ -3198,18 +3204,17 @@ def register_pilot_routes(
                         stop_reply_bookmaker = _enum_str(stop_map.get("bookmaker")).strip()
                         if stop_reply_bookmaker and stop_reply_bookmaker != bookmaker:
                             raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil odpoveď inej stávkovky.")
-                        if (
-                            stop_map.get("ok") is not True or stop_map.get("active") is True
-                            or (stop_map.get("stopped") is not True and stop_map.get("status") != "stopped")
-                        ):
+                        from ..execution.pilot_session_keeper import PilotSessionKeeper, vnc_receipt_time
+
+                        stopped_at = vnc_receipt_time(stop_map, bookmaker, stopped=True,
+                                                     start=stop_started, end=float(clock()))
+                        if stopped_at is None:
                             raise PilotApiError(503, "vnc_stop_unconfirmed", "Helper nepotvrdil ukončenie VNC.")
                         # The VNC reservation remains active across the read. A crash here
                         # leaves a recoverable inactive VNC, never a fabricated logout.
-                        from ..execution.pilot_session_keeper import PilotSessionKeeper
-
                         keeper = session_keeper or PilotSessionKeeper(
                             store, bridge, session_lock=session_lock, telegram_notifier=telegram_notifier, clock=clock)
-                        checked = keeper.finish_vnc(bookmaker)
+                        checked = keeper.finish_vnc(bookmaker, stopped_at=stopped_at)
                         with vnc_cache_lock:
                             active_vnc_cache.pop(bookmaker, None)
                         # The protected status read is separate. Never copy a session
