@@ -666,59 +666,41 @@ def _compute_episode_verification(ep_state: str, ep_since: float, ep_last: float
     was_verified = 0
     first_confirmed_at: float | None = None
     intervals: list[tuple[float, float]] = []
-    n = len(transitions_rows)
-    for i, row in enumerate(transitions_rows):
+    # In reverse (at, id) order each stop belongs to a strictly later row.
+    # A row can both start an interval and stop an earlier one.
+    confirmed_stop = publication_stop = identity_stop = ep_end
+    for row in reversed(transitions_rows):
         at, kind, st, prof, _ver, rstat, rprof, rat, pver, iver = row
         at_f = _finite_ts(at)
-        if at_f is None:
-            continue
-        if rstat == "confirmed":
-            was_verified = 1
+        t_start = None
+        if at_f is not None and rstat == "confirmed":
             t_start = _finite_ts(rat) or at_f
-            if first_confirmed_at is None or t_start < first_confirmed_at:
-                first_confirmed_at = t_start
+            t_stop = confirmed_stop
             lim = _policy_valid_age(rprof if rprof is not None else (prof if prof is not None else ep_profit),
                                     live=False)
-            t_stop = ep_end
-            for j in range(i + 1, n):
-                nj_at, nj_kind, nj_st, _np, _nv, nj_rstat, *_rest = transitions_rows[j]
-                if nj_st != "active" or nj_rstat == "invalidated" or nj_kind in ("invalidated", "interrupted"):
-                    t_stop = _finite_ts(nj_at) or ep_end
-                    break
-            t_end = min(t_stop, ep_end, t_start + lim)
-            if t_end > t_start:
-                intervals.append((t_start, t_end))
-        elif pver == 1 and st == "active":
-            was_verified = 1
+        elif at_f is not None and st == "active" and (
+            pver == 1 or (bool(ep_live) and iver == 1 and settlement_verified)
+        ):
             t_start = at_f
-            if first_confirmed_at is None or t_start < first_confirmed_at:
-                first_confirmed_at = t_start
+            t_stop = publication_stop if pver == 1 else identity_stop
             lim = _policy_valid_age(prof if prof is not None else ep_profit,
                                     live=bool(ep_live), max_age=max_age)
-            t_stop = ep_end
-            for j in range(i + 1, n):
-                nj_at, nj_kind, nj_st, _np, _nv, _nr, _nrp, _nra, nj_pver, _ni = transitions_rows[j]
-                if nj_st != "active" or nj_pver == 0 or nj_kind in ("invalidated", "interrupted"):
-                    t_stop = _finite_ts(nj_at) or ep_end
-                    break
-            t_end = min(t_stop, ep_end, t_start + lim)
-            if t_end > t_start:
-                intervals.append((t_start, t_end))
-        elif bool(ep_live) and iver == 1 and st == "active" and settlement_verified:
+        if t_start is not None:
             was_verified = 1
-            t_start = at_f
             if first_confirmed_at is None or t_start < first_confirmed_at:
                 first_confirmed_at = t_start
-            lim = _policy_valid_age(prof if prof is not None else ep_profit, live=True, max_age=max_age)
-            t_stop = ep_end
-            for j in range(i + 1, n):
-                nj_at, nj_kind, nj_st, _np, _nv, _nr, _nrp, _nra, _npv, nj_iver = transitions_rows[j]
-                if nj_st != "active" or nj_iver == 0 or nj_kind in ("invalidated", "interrupted"):
-                    t_stop = _finite_ts(nj_at) or ep_end
-                    break
             t_end = min(t_stop, ep_end, t_start + lim)
             if t_end > t_start:
                 intervals.append((t_start, t_end))
+
+        # An invalid timestamp still masks any later stop, falling back to ep_end.
+        stop_all = st != "active" or kind in ("invalidated", "interrupted")
+        if stop_all or rstat == "invalidated":
+            confirmed_stop = at_f or ep_end
+        if stop_all or pver == 0:
+            publication_stop = at_f or ep_end
+        if stop_all or iver == 0:
+            identity_stop = at_f or ep_end
     return was_verified, _merge_intervals(intervals), first_confirmed_at
 
 

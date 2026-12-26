@@ -2,7 +2,7 @@
 
 Kostra pre najbežnejší prípad: vlastné vlákno periodicky objaví a stiahne ponuku do `self._state`
 a `collect()` z neho iba skladá dávku. Iné stratégie (WebSocket runtime, čítanie lokálneho zberača,
-vzdialený export) majú rovnaké rozhranie – vzor: surebet/bookmakers/fortuna/adapter.py a surebet/bookmakers/tipsport/hub_source.py.
+vzdialený export) majú rovnaké rozhranie – vzor: surebet/bookmakers/fortuna/adapter.py a surebet/bookmakers/nike/adapter.py.
 
 Pravidlá:
   collect() nikdy nečaká na sieť; resync() znamená „ďalšia dávka je snímka“ (BatchBuilder.reset()).
@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Callable, Iterable
 
-from ...ingestion.adapter import Adapter, BatchBuilder, Item
+from ...ingestion.adapter import BaseHttpAdapter, Item
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
 from . import INFO
 
@@ -26,14 +26,13 @@ HEALTH_TTL = 30.0          # collect() sa volá každé ~2 s; po tomto čase bez
 ERROR_PAUSE_SEC = 5.0
 
 
-class {{CLASS}}Adapter(Adapter):
+class {{CLASS}}Adapter(BaseHttpAdapter):
     """`threads=False`: kolo zberu riadi volajúci cez `cycle()` (testy bez vlákien a siete)."""
 
     def __init__(self, client, cycle_sec: float = 60.0, clock: Callable[[], float] = time.time,
                  threads: bool = True):
-        self.info = INFO
-        self._client, self.cycle_sec, self.clock, self._threads = client, float(cycle_sec), clock, threads
-        self._builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
+        super().__init__(INFO, clock=clock)
+        self._client, self.cycle_sec, self._threads = client, float(cycle_sec), threads
         self._lock = threading.Lock()
         self._state: dict[str, Fixture] = {}       # ID zápasu -> posledný úplný stav
         self._declared: dict[str, int] = {}        # čo stávkovka podľa objavovania ponúka
@@ -57,13 +56,13 @@ class {{CLASS}}Adapter(Adapter):
             self._thread.join(timeout=5.0)
 
     def _loop(self) -> None:
-        while not self._stop.is_set():
+        while not self._stop.is_set() and not self._blocked:
             try:
                 self.cycle()
                 self._error = None
             except Exception as exc:                    # noqa: BLE001 – jedno zlyhané kolo nesmie zastaviť zber
-                self._error = f"{type(exc).__name__}: {exc}"
-                log.exception("{{BOOKMAKER_ID}}: kolo zberu zlyhalo")
+                self._error = type(exc).__name__
+                log.error("{{BOOKMAKER_ID}}: kolo zberu zlyhalo (%s)", self._error)
                 if self._stop.wait(ERROR_PAUSE_SEC):
                     break
                 continue
@@ -86,10 +85,7 @@ class {{CLASS}}Adapter(Adapter):
         with self._lock:
             items = [Item.of(fx) for fx in self._state.values()]
             coverage = Coverage(dict(self._declared), dict(self._pending), self._complete, self._gaps())
-        return [self._builder.build(items, self._health(), coverage)]
-
-    def resync(self, source: str) -> None:
-        self._builder.reset()
+        return [self._prematch.build(items, self._health(), coverage)]
 
     def ready(self, live: bool) -> bool:
         return not live and self._passes > 0
@@ -101,6 +97,8 @@ class {{CLASS}}Adapter(Adapter):
     def _health(self) -> Health:
         if self._blocked:
             return Health(False, "blocked", (self._blocked,), HEALTH_TTL)
+        if self._error:
+            return Health(False, "failed", (self._error,), HEALTH_TTL)
         if self._threads and (self._thread is None or not self._thread.is_alive()):
             return Health(False, "stopped", ("vlákno zberu nebeží",), HEALTH_TTL)
         if not self._passes:

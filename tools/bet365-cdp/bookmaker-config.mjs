@@ -164,11 +164,16 @@ export function loadBookmakerConfig({
 
 // PREMATCH používa centrálne povolené CDP zdroje, ostatné inštancie si ponechajú vlastné roly.
 export function automationSites(central, sites, prematch) {
-  if (!central) return sites;
+  // Chance (nový zdroj) sa bez povolenej centrály nespustí ANI pri ručne zadanom sites: legacy
+  // permits vráti True napriek veto denied_403, preto sa bez centrály chance z requested sites vyradí.
+  // Politika existujúcich zdrojov sa nemení; main.mjs má ako druhú vrstvu vlastný gate karty.
+  if (!central) return sites.filter(s => s !== 'chance');
   const permitsCdp = key => central[key]?.enabled && central[key].mode === 'cdp';
   if (!prematch) return sites.filter(permitsCdp);
-  return ['nike', 'doxxbet', 'tipsport', 'synottip', 'stake', 'chance']
-    .filter(key => permitsCdp(key) && (key !== 'chance' || permitsCdp('tipsport')));
+  // Chance je samostatný zdroj – jej povolenie NEzávisí od Tipsportu (legacy AUX väzba odstránená;
+  // gateway ju plánuje nezávisle). Autorizačné kontroly Chance (enabled + mode cdp, veto
+  // denied_403 premietnuté do enabled) ostávajú nedotknuté.
+  return ['nike', 'doxxbet', 'tipsport', 'synottip', 'stake', 'chance'].filter(permitsCdp);
 }
 
 

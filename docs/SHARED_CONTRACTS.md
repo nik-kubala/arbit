@@ -39,6 +39,14 @@ Jednotný dátový a životný kontrakt pre vstup všetkých stávkoviek do `Odd
 - **Konzumenti:** `surebet/ingestion/store.py` (`OddsStore`), `surebet/ingestion/bridge.py`, Scanner (`surebet/main.py`), Inspector (`surebet/inspector/hub.py`, `quality.py`, `arb.py`).
 
 ### 3. Rozhranie a dátová schéma
+- `surebet/bookmakers/<key>` poskytuje ľahké `INFO: BookmakerInfo` a `adapter.build() -> Adapter`
+  bez sieťového I/O. `registry.build(key)` kontroluje identitu, režimy, `collect()` a `resync(source)`.
+  Pre HTTP slúži `ingestion.adapter.BaseHttpAdapter`, pre čítanie exportu Chrome/CDP
+  `ingestion.wire.BaseChromeAdapter.from_config(INFO)`. Pri `INGEST_REMOTE` používa Runner
+  `registry.build_remote()` s `RemoteAdapter` alebo s triedou `adapter.REMOTE_ADAPTER`,
+  ktorá dedí jeho konštruktor. Prázdny export je chyba daného zdroja.
+  Neplatný balík sa izoluje. Runner odmietne celú dávku, ak identita alebo režim
+  ktoréhokoľvek zápasu nezodpovedá `adapter.info`.
 - `[EXISTUJÚCE]` `surebet/ingestion/contract.py` (`SCHEMA = "surebet-odds/1"`):
   - `Batch(bookmaker, source, epoch, seq, kind, at, health, after, fixtures, removed, confirmed, coverage)`
   - `Fixture(id, name, sport_raw, confirmed_at, max_age, markets, sport, competition, competition_id, home, away, start, live, status, complete, declared_markets, observed_at, source_ts, url, score, clock, refs, squad, participant_ids, identity_extra_refs, identity_extra_headers, identity_conflict, extra)`
@@ -636,6 +644,9 @@ Eliminovať 6 fragmentovaných zdrojov konfigurácie (`config.py`, `*.env`, `sca
 4. **Naučený runtime stav a stop markery** (`/var/lib/surebet-server/...`: `rate_state.json`, `sites.json`, `ACCESS-STOP`, `match_registry.sqlite3`) — nikdy neprepisuje operátorskú konfiguráciu.
 
 ### 4. Precedencia a globálne vs per-bookmaker hodnoty
+- Režim zberu určuje `bookmakers.<key>.mode`, inak `INFO.collector_mode`. Na štart
+  adaptéra vyžaduje `permits_adapter()` rozpočet a povolenie aj v legacy režime.
+  `reference_only` v ňom dovoľuje len čítanie explicitného vzdialeného exportu.
 - **Globálne defaulty (`defaults`):** PREMATCH TTL a 3-stupňová čerstvosť, revalidačná politika, overlap priority parametre, outage alert prahy, SRL exclusion (vždy `true`), default proxy (`direct`), okno adaptivity (900 s).
 - **Per-bookmaker overrides (`bookmakers.<key>`):** `enabled`, `desired_max_rps`, `initial_rps`, `workers`, `proxy`, `adaptive_rate.margin`, source-specific `capabilities_override`.
 - **Autoritatívna precedencia (od najsilnejšej po najslabšiu):**

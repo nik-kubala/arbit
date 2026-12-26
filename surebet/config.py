@@ -54,7 +54,8 @@ BOOKMAKERS = _list("BOOKMAKERS")
 # "tipsport=http://127.0.0.1:8765|http://127.0.0.1:8780" (LIVE receiver + CDP brána); ten istý zdroj
 # od dvoch producentov = oba nepoužiteľné (duplicate_producer). Mimo localhost je povinný
 # INGEST_REMOTE_TOKEN (iné tajomstvo než INGEST_TOKEN rozšírenia v paneli).
-INGEST_REMOTE = dict(s.split("=", 1) for s in _list("INGEST_REMOTE") if "=" in s)
+INGEST_REMOTE = {key.strip(): value.strip() for s in _list("INGEST_REMOTE") if "=" in s
+                 for key, value in [s.split("=", 1)]}
 INGEST_REMOTE_TOKEN = os.getenv("INGEST_REMOTE_TOKEN", "")
 # Adresár zámkov producentov (server): jedna stávkovka + režim (prematch/live) = jeden aktívny
 # producent na stroji; druhý proces sa odmietne spustiť. Prázdne = bez zámkov (vývoj).
