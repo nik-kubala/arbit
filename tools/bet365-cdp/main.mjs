@@ -25,7 +25,7 @@ import {rateDisabled} from './adaptive-rate.mjs';
 import {attachProxyAuth, resolveSiteProxy} from './proxy.mjs';
 import {createStakeLifecycle, isStakeOddsItem, isServerGeneration, acceptOddsCapture, createEpisodeClaimer, STAKE_HOST_RE} from './stake-lifecycle.mjs';
 import {automationSites, loadBookmakerConfig, DEFAULT_BUDGETS_PATH} from './bookmaker-config.mjs';
-import {BUDGET_SITES, createBudgetPermit, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType, siteQueueBudget, globalQueueBudget} from './browser-budget.mjs';
+import {BUDGET_SITES, createBudgetPermit, coopReady, coopBootRefused, networkPacedConfirmed, feedBackground, centralRateCfg, centralBlocked, admitType, siteQueueBudget, globalQueueBudget} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
 import {wireTransportTiming} from './transport-timing.mjs';
 import {TargetResources} from './target-resources.mjs';
@@ -660,6 +660,7 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       ownedGeneration = pendingClaim = null;
     }
     if (off(key) || d.paused()) { await sleep(5000); continue; }
+    if (!await coopReady(key)) { await sleep(500); continue; }
     let tab = null, col = null, ledger = null;
     let report = upload, generation;
     try {
@@ -696,6 +697,7 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       tab = await ownTab(key, createBudgetPermit({col, lost, ledger, site: key}), ledger, new URL(home).origin, generation);
       // zákaz prišiel počas otvárania karty: navigate ho overí tesne pred adresou, nič neotvárať
       if (await tab.navigate(home, () => off(key) || d.paused()) === false) continue;
+      if (coopBootRefused(col, ledger)) { await sleep(500); continue; }
       if (key === 'chance') {
         try {
           if (!await waitOfferSessionReady(tab, ledger, {origin: CHANCE_ORIGIN, stop: () => off(key) || d.paused()})) continue;
@@ -719,6 +721,7 @@ async function siteLoop(box, key, label, home, Collector, evalTimeout = 35000) {
       }
     } catch (e) {
       accountingStop(key, label, ledger, report);
+      if (coopBootRefused(col, ledger)) { await sleep(500); continue; }
       if (box.connected) say(label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
       else if (!box.told) { box.told = true; say(label + ': kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
       if (isNike && generation !== undefined && !off(key) && !ledger?.incomplete)
@@ -852,6 +855,7 @@ async function tipsportLoop() {
   let retries = 0;                                // neúspešné/krátke epizódy za sebou -> rastúca pauza (5 s .. 15 min)
   for (;;) {
     if (d.off() || d.paused()) { await sleep(5000); continue; }
+    if (!await coopReady('tipsport')) { await sleep(500); continue; }
     let tab = null, col = null, ledger = null, ready = 0;
     let why, planExpired = false;
     try {
@@ -869,6 +873,7 @@ async function tipsportLoop() {
       // neočakávané zatvorenie karty musí vyhodiť výnimku do catch -> exponenciálny backoff tipsportRetries.
       const stopBoot = () => d.off() || d.paused();
       if (await tab.navigate(TIPSPORT_HOME, stopBoot) === false) continue;
+      if (coopBootRefused(col, ledger)) { await sleep(500); continue; }
       if (await waitOfferSessionReady(tab, ledger, {stop: stopBoot}) === false) continue;
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       ready = now();
@@ -887,6 +892,7 @@ async function tipsportLoop() {
           : why === 'page' ? 'Tipsport: stránka neodpovedá – otváram ju znova.' : 'Tipsport: karta bola zatvorená – otvorím novú.');
     } catch (e) {
       accountingStop('tipsport', 'Tipsport', ledger);
+      if (coopBootRefused(col, ledger)) { await sleep(500); continue; }
       say('Tipsport: ' + (tipsport.connected ? 'spojenie s Chrome sa prerušilo' : 'reláciu sa nepodarilo pripraviť') + ' (' + (e.message || e) + ').');
     } finally {
       tipsport.connected = false; tipsport.collector = null; tipsport.budgetSample = null; tipsport.ledger = null;
@@ -1124,12 +1130,13 @@ async function stakeLoop() {
   setInterval(stakeMaintain, 1000);
   for (;;) {
     if (stakeAccessMemo().blocked || off('stake') || st.paused()) { await sleep(5000); continue; }
+    if (!await coopReady('stake')) { await sleep(500); continue; }
     // Bez explicitnej generácie z čerstvého plánu brány (a bez oprávnenia po odvolaní) sa karta neotvára.
     if (stakeServerGen() === null) {
       if (!stake.toldGen) { stake.toldGen = true; say('Stake: čakám na generáciu z čerstvého plánu brány – kým nepríde, kartu neotváram.'); }
       await sleep(5000); continue;
     }
-    let lease = null, ledger = null;
+    let lease = null, ledger = null, col = null, standby = false;
     try {
       await version(cfg.base);
       lease = await stakeLc.open();
@@ -1140,7 +1147,7 @@ async function stakeLoop() {
       const lost = () => off('stake') || !!stakeAccessMemo().blocked || stakeLc.phase !== 'running' ||
         stakeLc.lease() !== lease || (isServerGeneration(stakeServerGen()) && stakeServerGen() > lease.serverGen) ||
         tab.closed || !!ledger.incomplete;
-      const col = new StakeCollector({...d, off: lost, networkPaced: true, generation: lease.serverGen,
+      col = new StakeCollector({...d, off: lost, networkPaced: true, generation: lease.serverGen,
         uploadQueue: router.get('stake'),
         evalAsync: e => ledger.evaluate(tab, e, 30000), upload: (item, opts) => stakeUpload(item, lease, opts)});
       if (!networkPacedConfirmed(col)) {
@@ -1175,6 +1182,7 @@ async function stakeLoop() {
       }
       stakeRes.reset(); stakeResLast = null;
       if (await tab.navigate(STAKE_HOME, () => off('stake') || st.paused() || stakeAccessMemo().blocked) === false) { await stakeLc.close('navigate-denied', {revoke: true}).catch(() => {}); continue; }
+      if (coopBootRefused(col, ledger)) throw Error('coop_standby');
       await checkLanding(tab, ledger);
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       if (lost()) { accountingStop('stake', 'Stake', ledger); await stakeLc.close('permit-lost', {revoke: true}); continue; }
@@ -1188,15 +1196,16 @@ async function stakeLoop() {
       if (!acctStop) say(why === 'page' ? 'Stake: stránka neodpovedá – otváram ju znova.' : 'Stake: karta bola zatvorená – otvorím novú.');
     } catch (e) {
       accountingStop('stake', 'Stake', ledger);
-      if (stake.connected) say('Stake: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
-      else if (!stakeAccessMemo().blocked && !stake.told) { stake.told = true; say('Stake: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
+      standby = coopBootRefused(col, ledger);
+      if (!standby && stake.connected) say('Stake: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
+      else if (!standby && !stakeAccessMemo().blocked && !stake.told) { stake.told = true; say('Stake: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
       try { await stakeLc.close('error', {revoke: false}).catch(() => {}); } catch (_) {}
     }
     stake.connected = false; stake.collector = null; stake.budgetSample = null; stake.ledger = null;
     // Životný cyklus zatvára relácie až po potvrdenom zániku targetu aj kontextu; kým je stav 'uncertain',
     // intercept ostáva na živej karte a účtovníctvo sa neodpája.
     if (stakeLc.status === 'closed') { try { ledger && ledger.detach(); } catch (_) {} }
-    await sleep(5000);
+    await sleep(standby ? 500 : 5000);
   }
 }
 const tipos = {collector: null, connected: false}, synottip = {collector: null, connected: false};
@@ -1234,6 +1243,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
       await sleep(5000); continue;
     }
     if (off(S.site) || d.paused()) { await sleep(5000); continue; }
+    if (!await coopReady(S.site)) { await sleep(500); continue; }
     let tab = null, col = null, ledger = null;
     try {
       await version(cfg.base);
@@ -1261,6 +1271,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
       if (S.site === 'synottip') observeSynottipDocument(tab.s, ledger.mainFrameId, S.origin,
         row => say('Synottip: main_document ' + JSON.stringify(row)));
       if (await tab.navigate(S.origin + '/', () => off(S.site) || d.paused()) === false) continue;
+      if (coopBootRefused(col, ledger)) { await sleep(500); continue; }
       await checkLanding(tab, ledger);
       wireTransportTiming({session: tab.s, col});      // kauzálne časovanie transportu cez CDP (merací režim tempa)
       holder.collector = col; holder.connected = true; holder.ledger = ledger;
@@ -1270,6 +1281,7 @@ async function tiposLoop(S = TIPOS_SITES.tipos, holder = tipos) {
         say(why === 'page' ? S.label + ': stránka neodpovedá alebo jej relácia vypršala – otváram ju znova.' : S.label + ': karta bola zatvorená – otvorím novú.');
     } catch (e) {
       accountingStop(S.site, S.label, ledger);
+      if (coopBootRefused(col, ledger)) { await sleep(500); continue; }
       if (holder.connected) say(S.label + ': spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
       else if (!holder.told) { holder.told = true; say(S.label + ': kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
     } finally {

@@ -19,6 +19,7 @@
 //   detail:      GET /rest/offer/v3/matches/ID?fromResults=false – plná štruktúra zápasu; cielený fallback
 //     pre čakajúce verify žiadosti (C4), zlúčený podľa zápasu (jedna požiadavka, žiadna druhá fronta).
 import {siteOff, looksHtml} from './plan.mjs';
+import {coopAttempt} from './browser-budget.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {listScan, detailScan, scanForConfirmation} from './tipsport-cells.mjs';
 import {MatchBook, ViewBook, planNext, pickDetail, pickLane, ingestList, ingestDetail, targetFor, reconcileViews, DEFAULT_DETAIL_TARGETS} from './tipsport-plan.mjs';
@@ -291,7 +292,8 @@ export class TipsportCollector {
     // vlastné čakanie sa preskočí, learning pre vlastné požiadavky ostáva v observe().
     if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return {outcome: 'no_request'};
     if (this.blocked()) return {outcome: 'no_request'};
-    const startedAt = this.d.now();
+    let startedAt = this.d.now();
+    const attempt = coopAttempt(this);
     op.starts++;
     this.reqs++;
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, !!this.refreshPressure, retry);
@@ -303,14 +305,16 @@ export class TipsportCollector {
           (r.s === 200 && typeof r.t !== 'string')) throw Error('Neplatná odpoveď CDP');
     }
     catch (e) {
+      if (attempt?.unsent) return {outcome: 'no_request'};
       // Zastavený/zrušený CDP permit pri pauze alebo zákaze nie je strata karty ani chyba zdroja.
       if (this.adaptive.paused() || this.blocked()) return {outcome: 'no_request', startedAt, capturedAt: this.d.now()};
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
       this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1; this.pageFail++;
       op.timeout++; opNote(op, (this.d.now() - startedAt) * 1000);
       return {outcome: 'transport', startedAt};
-    }
+    } finally { attempt?.close(); }
     const capturedAt = this.d.now();
+    if (r.s === 0 && attempt?.unsent) return {outcome: 'no_request'};
     if (r.s === 0 && (this.adaptive.paused() || this.blocked())) return {outcome: 'no_request', startedAt, capturedAt};
     opNote(op, (capturedAt - startedAt) * 1000);
     this.last = capturedAt;
@@ -416,6 +420,11 @@ export class TipsportCollector {
       observe('invalid'); this.stat.fail++;
       op.invalid++;
       return {outcome: 'invalid', startedAt, capturedAt, status: r.s};
+    }
+    if (attempt) {
+      if (!(Number.isFinite(attempt.at) && startedAt <= attempt.at && attempt.at <= capturedAt))
+        return {outcome: 'no_request'};
+      startedAt = attempt.at;
     }
     observe('ok'); this.stat.ok++; this.stat.lastOk = capturedAt; this.pageFail = 0;
     const bytes = Buffer.byteLength(r.t, 'utf8');
