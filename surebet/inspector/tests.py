@@ -84,7 +84,7 @@ class _VectorHTTP(requests.Session):
     """requests.Session atrapa bez siete: /odds/v1 obslúži skutočný `wire.respond_http` nad store producenta
     vrátane vektorového kódovania (serverové sloty drží ako skutočný `wire.serve`). Na rozdiel od `_HTTP`
     je to Session, takže Hub číta reálnou cestou `wire.read_changes` -> `vectors.decode` s cache `ep.vectors`.
-    Zlyhania /sources a /changes aj useknutú odpoveď zapína po producenta."""
+    Zlyhania /sources a /changes aj useknutú odpoveď zapína podľa producenta."""
 
     def __init__(self, devs: dict[str, DevSource]):
         super().__init__()
@@ -337,7 +337,7 @@ def test_vector_basis_follows_cursor_expiry_and_recovery() -> None:
     """Základ vektorov (basis v ep.vectors) je viazaný na kurzor: pri zabudnutí zdroja po výpadku
     (> PULL_FORGET_SEC) sa musí uvoľniť spolu s kurzorom – inak drží tisíce Market/Selection objektov
     aj po src_forgotten (produkčný nález: výpadok /sources prvý; pri /changes prvom základ vyberie
-    už read_changes). Tombstone (removed) mažé základ zápasu, živý zdroj a páry iného exportu ostanú
+    už read_changes). Tombstone (removed) maže základ zápasu, živý zdroj a páry iného exportu ostanú
     nedotknuté a obnovenie číta plnú snímku. Reálna cesta read_changes/vectors.decode, bez siete."""
     clock = _Clock()
     dev = DevSource(clock)
@@ -381,7 +381,7 @@ def test_vector_basis_follows_cursor_expiry_and_recovery() -> None:
     assert pair_a not in ep.cursor and pair_a not in ep.vectors      # oprava: základ sa uvoľnil s kurzorom
     assert pair_cdp not in ep.cursor and pair_cdp not in ep.vectors
     assert hub.event("BookA", "prematch", "a1") is None
-    # živý zdroj sa expiry nemaže (LIVE bezpečnosť sa neuvoľňuje): kurzor aj základ ostanú na nadviazanie
+    # živý zdroj sa pri expiry nemaže (LIVE bezpečnosť sa neuvoľňuje): kurzor aj základ ostanú na nadviazanie
     assert pair_live in ep.cursor and pair_live in ep.vectors
     assert hub.event("BookB", "live", "b1") is not None
     # cudzí export a jeho páry sú nedotknuté
@@ -411,7 +411,7 @@ def test_vector_basis_follows_cursor_expiry_and_recovery() -> None:
 def test_vector_basis_freed_on_read_error_and_resync() -> None:
     """Základ vektorov sa uvoľní aj pri invalidácii kurzora čítaním: výpadok /changes prvý, neplatná
     (useknutá) dávka aj resync po medzere – ďalšie čítanie potom musí začať plnou snímkou. Reálna cesta
-    read_changes/vectors.decode cez atrapa Session, bez siete."""
+    read_changes/vectors.decode cez atrapu Session, bez siete."""
     clock = _Clock()
     dev = DevSource(clock)
     ep = Endpoint(DEV, "test")

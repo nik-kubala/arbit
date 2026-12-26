@@ -1699,8 +1699,8 @@ def test_wire_market_vector() -> None:
 
 def test_wire_remote_adapter_vector_invalidation() -> None:
     """Scanner RemoteAdapter: základ vektorov (_vectors) je viazaný na kurzor – pri resync(), neplatnej
-    dávke, cudzej identite aj odstránení/zmeně producenta sa zahodí spolu s ním; platná duplicita
-    a cudzie zdroje ostanú čítané. Reálna cesta read_changes -> vectors.decode cez atrapa Session nad
+    dávke, cudzej identite aj odstránení/zmene producenta sa zahodí spolu s ním; platná duplicita
+    a cudzie zdroje ostanú čítané. Reálna cesta read_changes -> vectors.decode cez atrapu Session nad
     wire.respond_http (serverové sloty ako wire.serve), bez siete."""
 
     class Handler:                       # atrapa BaseHTTPRequestHandler pre respond_http/vectors.send
@@ -1770,7 +1770,7 @@ def test_wire_remote_adapter_vector_invalidation() -> None:
     assert batches and pair in adapter._vectors and adapter._cursor.get("prematch") is not None
     assert "f" in adapter._vectors[pair][4]          # cache entry: (url, epoch, seq, token, basis)
 
-    # resync(): kurzor aj základ sa zahodía – ďalší stream žiada plnú snímku a základ sa naplní nanovo
+    # resync(): kurzor aj základ sa zahodia – ďalší stream žiada plnú snímku a základ sa naplní nanovo
     adapter.resync("prematch")
     assert adapter._cursor["prematch"] is None and pair not in adapter._vectors
     http.requests.clear()

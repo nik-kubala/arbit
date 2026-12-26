@@ -392,7 +392,7 @@ class RemoteAdapter(Adapter):
         self.info, self.url, self._clock, self._http, self._timeout = info, "|".join(self.urls), clock, http, timeout
         self._headers = {TOKEN_HEADER: token} if token else {}
         self._cursor: dict[str, tuple[str, int] | None] = {}
-        self._vectors = {}                            # základ vektorov patrí kurzoru – mažé sa spolu s ním
+        self._vectors = {}                            # základ vektorov patrí kurzoru – maže sa spolu s ním
         self._known: dict[str, list[str]] = {}      # posledná úspešná ponuka /sources na endpoint
         self._owners: dict[str, tuple[str, ...]] = {}
         self._error: str | None = None
