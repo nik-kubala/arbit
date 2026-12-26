@@ -4,6 +4,7 @@ R26d P2-2 guest_relogin_deferred HALT Telegram alert.
 """
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -16,7 +17,7 @@ from .pilot_contracts import (
     PilotConflictError,
     PilotSessionStatus,
 )
-from .pilot_engine import PilotEngine
+from .pilot_engine import PilotEngine, PilotGate
 from .pilot_exec_bridge import (
     PilotArbDispatcher,
     UnixSocketBookmakerAdapter,
@@ -456,29 +457,80 @@ class TestBoundedOneShotDryRunWhenOff(unittest.TestCase):
                     self.assertEqual(res.blocks, ("session_not_logged_in",))
                     self.assertEqual(ctx["launch_log"], [])
 
+    def test_incompatible_settlement_blocks_strict_dry_and_live_gates(self) -> None:
+        # Stateless decisions only, including both protected-first pairs with Tipos.
+        for pair in (("FortunaSK", "NikeSK"), ("FortunaSK", "Tipos"), ("NikeSK", "Tipos")):
+            raw = _make_raw_opp(NOW, *pair, settlement="incompatible")
+            opp = arb_opp_to_pilot_opportunity(raw, now_ts=NOW)
+            self.assertIsNotNone(opp)
+            for dry_run in (True, False):
+                with self.subTest(pair=pair, dry_run=dry_run):
+                    gate = PilotGate.evaluate(
+                        opp, allow_unverified_pilot=False, max_stake_eur=15,
+                        now_ts=NOW, dry_run=dry_run, dry_run_all_matched=False,
+                    )
+                    self.assertFalse(gate.allowed)
+                    self.assertIn("settlement_incompatible", gate.blocks)
+            with self.assertRaisesRegex(ValueError, "dry_run_all_matched"):
+                PilotGate.evaluate(
+                    opp, allow_unverified_pilot=False, max_stake_eur=15,
+                    now_ts=NOW, dry_run=False, dry_run_all_matched=True,
+                )
+
     def test_preserves_gate_and_active_hours_when_off(self) -> None:
-        # Incompatible settlement still hard-blocked
-        ctx_inc = self._build_env()
-        res_inc = ctx_inc["dispatcher"].trigger_dry_run_for_opportunity(
+        # A single diagnostic from OFF records why LIVE would refuse this pair.
+        ctx = self._build_env()
+        self.assertEqual(ctx["engine"].get_status(now_ts=NOW)["mode"], "off")
+        res = ctx["dispatcher"].trigger_dry_run_for_opportunity(
             _make_raw_opp(NOW, "FortunaSK", "NikeSK", settlement="incompatible"),
             now_ts=NOW,
             allow_when_off=True,
         )
-        self.assertFalse(res_inc.allowed)
-        self.assertIn("settlement_incompatible", res_inc.blocks)
+        self.assertTrue(res.allowed)
+        self.assertEqual(res.mode, "DRY_RUN")
+        self.assertEqual(res.status, PilotAttemptStatus.DRY_RUN_COMPLETE)
+        self.assertNotIn("settlement_incompatible", res.blocks)
+        self.assertIn("settlement_incompatible", res.live_would_skip_reasons)
+        row = ctx["store"].get_attempt(res.attempt_id)
+        self.assertIsNotNone(row)
+        meta = json.loads(row["meta_json"])
+        audit = json.loads((Path(res.audit_dir) / "attempt.json").read_text(encoding="utf-8"))
+        self.assertEqual(meta["live_would_skip_reasons"], list(res.live_would_skip_reasons))
+        self.assertEqual(audit["live_would_skip_reasons"], list(res.live_would_skip_reasons))
 
-        # Outside active hours still blocked (03:00 Bratislava time)
+        self.assertFalse(res.storno_triggered)
+        self.assertFalse(res.storno_confirmed)
+        self.assertTrue(res.execution_id)
+        self.assertEqual(len(ctx["journal"].list_intents(res.execution_id)), 0)
+        self.assertEqual(ctx["client"].ops.count("submit_leg"), 2)
+        self.assertNotIn("cancel_leg_online", ctx["client"].ops)
+        for book, adapter in ctx["ads"].items():
+            self.assertEqual(len(adapter.cancel_calls), 0)
+            self.assertEqual(len(adapter.submit_calls), int(book in ("FortunaSK", "NikeSK")))
+            for call in adapter.submit_calls:
+                self.assertIs(call["dry_run"], True)
+        self.assertEqual(ctx["store"].get_today_live_count(now_ts=NOW), 0)
+        self.assertEqual(ctx["engine"].get_status(now_ts=NOW)["mode"], "off")
+        cfg = ctx["store"].get_config()
+        self.assertFalse(cfg.dry_run)
+        self.assertFalse(cfg.live_enabled)
+        self.assertIsNone(cfg.active_attempt_id)
+
+        # A one-shot diagnostic cannot use the continuous DRY-RUN hours exemption.
         ctx_ah = self._build_env(now_ts=NOW)
         ah = ctx_ah["store"].get_active_hours_state(now_ts=NOW)
         outside_ts = float(ah["cutoff_at"]) + 60.0
         warm._seed_logged_in_sessions(ctx_ah["store"], outside_ts)
-        res_ah = ctx_ah["dispatcher"].trigger_dry_run_for_opportunity(
-            _make_raw_opp(outside_ts, "FortunaSK", "NikeSK"),
-            now_ts=outside_ts,
-            allow_when_off=True,
-        )
-        self.assertFalse(res_ah.allowed)
-        self.assertEqual(res_ah.blocks, ("outside_active_hours",))
+        for settlement in ("verified", "incompatible"):
+            with self.subTest(outside_hours=settlement):
+                res_ah = ctx_ah["dispatcher"].trigger_dry_run_for_opportunity(
+                    _make_raw_opp(outside_ts, "FortunaSK", "NikeSK", settlement=settlement),
+                    now_ts=outside_ts,
+                    allow_when_off=True,
+                )
+                self.assertFalse(res_ah.allowed)
+                self.assertEqual(res_ah.blocks, ("outside_active_hours",))
+                self.assertEqual(ctx_ah["launch_log"], [])
 
 
 class TestGuestReloginDeferredHaltAlert(unittest.TestCase):
