@@ -8,7 +8,11 @@ import {join, relative} from 'node:path';
 import {afterEach, test} from 'node:test';
 import {createBudgetPermit} from './browser-budget.mjs';
 import {ResourceLedger} from './resource-ledger.mjs';
-import {trimFixture} from './stake.mjs';
+import {StakeCollector, trimFixture} from './stake.mjs';
+import {TipsportCollector} from './tipsport.mjs';
+import {NikeCollector} from './nike.mjs';
+import {TiposCollector} from './tipos.mjs';
+import * as budgetApi from './browser-budget.mjs';
 
 const original = process.env.SUREBET_COOP_SOCKET;
 afterEach(() => {
@@ -62,6 +66,125 @@ function budget(site, {pace = async () => true, lost = () => false, blocked = ()
     counts: () => [col.admitted, ledger.http.granted],
   };
 }
+
+function simulated(site, response, {throwOnReject = false, overlap = false} = {}) {
+  let time = 100, permit;
+  const sent = [], learned = [];
+  const bookConfig = {effective_ceiling_rps: 1, initial_rps: 1};
+  const d = {now: () => time, sleep: async () => {}, upload: async () => true, plan: () => ({}),
+    cfg: {bookmakers_central: bookConfig}, bookConfig, networkPaced: true,
+    evalAsync: async () => {
+      const ok = await permit();
+      if (ok) sent.push(time);
+      if (overlap && await permit()) sent.push(time);
+      time += .1;
+      if (!ok && throwOnReject) throw Error('aborted');
+      const frame = ok ? response : {s: 0};
+      return site === 'tipsport' || site === 'nike' ? frame : JSON.stringify(frame);
+    }};
+  const Collector = {tipsport: TipsportCollector, stake: StakeCollector, nike: NikeCollector, tipos: TiposCollector}[site];
+  const col = new Collector(d);
+  const rate = col.adaptive || col.limiter;
+  rate.pace = async () => { time += .4; return true; };
+  rate.observe = (at, outcome) => learned.push(outcome);
+  permit = createBudgetPermit({site, col, lost: () => false});
+  const request = {
+    tipsport: () => col.fetchRaw('/offline', {}, 'discovery', 100, col.ops.discovery),
+    nike: () => col.get('/offline'),
+    stake: () => col.gql('offline', {}, 'refresh'),
+    tipos: () => col._bootstrap(),
+  }[site];
+  return {col, sent, learned, request};
+}
+
+for (const site of ['tipsport', 'stake', 'nike', 'tipos']) {
+  test(`${site}: rejected cooperative send is not a provider failure`, async t => {
+    let granted = false;
+    await fixture(t, socket => socket.end(granted ? 'ok\n' : ''));
+    for (const throwOnReject of [false, true]) {
+      granted = false;
+      const {col, request, sent, learned} = simulated(site, {s: 0}, {throwOnReject});
+      const result = await request();
+      if (site === 'tipsport') assert.equal(result.outcome, 'no_request');
+      assert.deepEqual(learned, []);
+      assert.equal(col.stat.requests + col.stat.fail + col.stat.timeout + (col.pageFail ?? 0), 0);
+      assert.deepEqual(sent, []);
+      granted = true;
+      await request();
+      assert.equal(sent.length, 1);
+      assert.equal(learned.length, 1);
+      assert.equal(col.pageFail, 1);
+    }
+  });
+}
+
+test('Tipsport: response carries the first possible paid send after network pacing', async t => {
+  await fixture(t);
+  const {request, sent} = simulated('tipsport', {s: 200, t: '{}'}, {overlap: true});
+  const result = await request();
+  assert.equal(result.outcome, 'ok');
+  assert.equal(result.startedAt, sent[0]);
+  assert.ok(sent[0] > 100 && sent[1] > sent[0]);
+});
+
+test('Tipsport: without cooperation the original evaluation time is unchanged', async () => {
+  delete process.env.SUREBET_COOP_SOCKET;
+  const {request, sent} = simulated('tipsport', {s: 200, t: '{}'});
+  const result = await request();
+  assert.equal(result.outcome, 'ok');
+  assert.equal(result.startedAt, 100);
+  assert.ok(sent[0] > result.startedAt);
+});
+
+test('Stake: active detail cells carry the paid request start, never completion', async t => {
+  await fixture(t);
+  const row = {id: '1', slug: 'fixture', status: 'active', data: {__typename: 'SportFixtureDataMatch'},
+    group: [{templates: [{extId: '4', markets: [{extId: '2', status: 'active',
+      outcomes: [{extId: '7', active: true, odds: 2.1}]}]}]}]};
+  const {col, sent} = simulated('stake', {s: 200, t: JSON.stringify({data: {slugFixture: row}})});
+  let payload;
+  col.d.upload = async item => { payload = item; return true; };
+  await col.execDetail({id: row.id, slug: row.slug, key: 'soccer|cup/round'});
+  assert.equal(payload.started_at, sent[0]);
+  assert.equal(payload.data.fx[0].group[0].templates[0].markets[0].outcomes[0].coop_observed_at, sent[0]);
+  assert.ok(payload.captured_at > payload.started_at);
+});
+
+test('Tipsport: genuine 429 respects a long Retry-After', async t => {
+  await fixture(t);
+  const {request, col} = simulated('tipsport', {s: 429, retry: '600'});
+  const result = await request();
+  assert.ok(col.blockedUntil >= result.capturedAt + 600);
+});
+
+test('Tipsport: overlapping local refusal never hides a real denial', async t => {
+  let count = 0;
+  await fixture(t, socket => socket.end(++count === 1 ? 'ok\n' : ''));
+  const {request, col} = simulated('tipsport', {s: 403}, {overlap: true});
+  assert.equal((await request()).outcome, 'denied');
+  assert.ok(col.blocked());
+});
+
+test('Standby: navigation checks readiness without spending a permit', async t => {
+  let granted = false;
+  const {requests} = await fixture(t, socket => socket.end(granted ? 'ok\n' : ''));
+  assert.equal(await budgetApi.coopReady('tipsport'), false);
+  granted = true;
+  assert.equal(await budgetApi.coopReady('tipsport'), true);
+  assert.deepEqual(requests, ['ready tipsport\n', 'ready tipsport\n']);
+  delete process.env.SUREBET_COOP_SOCKET;
+  assert.equal(await budgetApi.coopReady('nike'), true);
+});
+
+test('Lost lease during navigation never masks a document failure or an admitted request', async t => {
+  await fixture(t, socket => socket.end());
+  const {col, request} = simulated('tipsport', {s: 0});
+  await request();
+  const ledger = {ready: true, documentOK: false};
+  assert.equal(budgetApi.coopBootRefused(col, ledger), true);
+  assert.equal(budgetApi.coopBootRefused(col, {...ledger, incomplete: 'main_document_status:403'}), false);
+  assert.equal(budgetApi.coopBootRefused({...col, admitted: 1}, ledger), false);
+});
 
 test('unset socket keeps local pacing and accounting without a site', async () => {
   delete process.env.SUREBET_COOP_SOCKET;

@@ -120,6 +120,31 @@ class ClockBoundary(Harness):
         self.assertEqual(self.auth._lanes[BOOK].seq, 0)
 
 
+class Standby(Harness):
+    def test_unix_preflight_is_never_permission_to_send(self):
+        from .protocol import local_permit, server
+        from .worker import admit
+        worker = Worker(BOOK, self.cap.get, lambda op, body: self.auth.call(MAC, op, body),
+                        None, clock=lambda: self.t)
+        path = str(self.root / "perm")
+        svc = server(path, lambda conn: admit(conn, {BOOK: worker}))
+        self.addCleanup(svc.server_close)
+        job = threading.Thread(target=svc.serve_forever)
+        job.start()
+        self.addCleanup(job.join)
+        self.addCleanup(svc.shutdown)
+        self.assertFalse(local_permit(path, BOOK, op="ready"))
+        worker.heartbeat()
+        self.assertTrue(local_permit(path, BOOK, op="ready"))
+        self.assertEqual(self.auth._lanes[BOOK].paid, 0)
+        self.assertTrue(local_permit(path, BOOK))
+        self.assertTrue(local_permit(path, BOOK, op="ready"))
+        self.assertFalse(local_permit(path, BOOK))
+        self.t += 4
+        self.assertFalse(local_permit(path, BOOK, op="ready"))
+        self.assertEqual(self.auth._lanes[BOOK].paid, 1)
+
+
 class GateBoundary(Harness):
     def setUp(self):
         super().setUp()

@@ -248,7 +248,7 @@ def server(address, handler, *, peer=None, interface=None):
 
 def local_permit(path, book, *, op="permit", fence=None):
     """Browser: boolean admission. Native: carry the original fence through completion."""
-    if (not path.startswith("/") or not registered(book) or op not in ("permit", "begin", "valid")
+    if (not path.startswith("/") or not registered(book) or op not in ("permit", "begin", "valid", "ready")
             or (not identifier(fence) if op == "valid" else fence is not None)):
         return False
     deadline = time.monotonic() + SEND_WINDOW

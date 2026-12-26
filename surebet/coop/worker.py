@@ -330,11 +330,14 @@ def admit(conn, workers):
         part = conn.recv(72 - len(data))
         require(part)
         data += part
-    match = re.fullmatch(rb"(permit|begin|valid) ([a-z][a-z0-9_]{0,31})(?: ([a-f0-9]{32}))?\n", data)
+    match = re.fullmatch(rb"(permit|begin|valid|ready) ([a-z][a-z0-9_]{0,31})(?: ([a-f0-9]{32}))?\n", data)
     if not match or not (worker := workers.get(match[2].decode("ascii"))):
         return
     fence = worker.lease.get("fence")
-    if match[1] == b"valid":
+    if match[1] == b"ready":
+        if match[3] or not fence or not worker.valid(fence):
+            return
+    elif match[1] == b"valid":
         if not match[3] or not worker.valid(match[3].decode("ascii")):
             return
     elif match[3] or not fence or not worker.permit() or fence != worker.lease.get("fence"):

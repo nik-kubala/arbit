@@ -6,6 +6,7 @@
 // Zásady: len čítanie ponuky, žiadne prihlásenie. Odmietnutie preberá trvalý zákaz brány.
 // Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
 import {gunzipSync} from 'node:zlib';
+import {coopAttempt} from './browser-budget.mjs';
 import {siteOff, looksHtml, createVerifyPoller} from './plan.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
@@ -290,6 +291,7 @@ export class NikeCollector {
     if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked() || (kind === 'discovery' && this.halted()))) return null;
     if (this.blocked() || (stillEligible && !stillEligible())) return null;
     const startedAt = this.d.now();
+    const attempt = coopAttempt(this);
     const observe = (outcome, retry = 0) => this.adaptive.observe(startedAt, outcome, kind, outcome === 'ok' && (this.pressure?.() ?? false), retry);
     let r;
     try {
@@ -303,11 +305,13 @@ export class NikeCollector {
         if (r.t.length > 6e6) throw new Error('Príliš veľká odpoveď CDP');
       }
     } catch (e) {
+      if (attempt?.unsent) return null;
       if (this.site === 'nike' && this.adaptive.paused()) return null;  // zastavený permit nie je strata karty
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
       this.stat.timeout++; this.stat.lastFail = this.d.now(); this.stat.lastStatus = -1;
       this.pageFail = (this.pageFail || 0) + 1; return null;
-    }
+    } finally { attempt?.close(); }
+    if (r.s === 0 && attempt?.unsent) return null;
     this.stat.lastStatus = r.s;
     const rtt = Math.max(0, this.d.now() - startedAt);
     if (r.s === -2) { this.wrongHost++; return null; }

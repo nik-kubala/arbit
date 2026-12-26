@@ -19,6 +19,7 @@
 // Zásady: len čítanie ponuky, žiadne prihlásenie. Odmietnutie preberá trvalý zákaz brány.
 // Bez siete a bez Chrome sa dá testovať (všetko okolie prichádza cez `d`).
 import {siteOff, looksHtml, gatewayPlan, createVerifyPoller} from './plan.mjs';
+import {coopAttempt} from './browser-budget.mjs';
 import {AdaptiveRate, restrictedStatus, retryAfter, statusOf} from './adaptive-rate.mjs';
 import {createWorkerPool} from './pool.mjs';
 import {overlapFactor, overlapSnapshot, overlapTier, refreshPriority} from './overlap.mjs';
@@ -320,10 +321,11 @@ export class StakeCollector {
 
   // Jediná cesta požiadavky: pacing, STOP pri obmedzení, striktná validácia obálky aj tela.
   // Výsledok: parsed GraphQL data objekt alebo null (chyba je vždy viditeľná v stat/AdaptiveRate).
-  async gql(query, variables, layer) {
+  async gql(query, variables, layer, timing) {
     if (this.blocked()) return null;
     if (!this.d.networkPaced && !await this.adaptive.pace(() => this.blocked())) return null;
     const started = this.d.now(), kind = layer === 'discovery' ? 'discovery' : 'refresh';
+    const attempt = coopAttempt(this);
     const observe = (outcome, retry = 0) => this.adaptive.observe(started, outcome, kind, outcome === 'ok' && this.pressure(), retry);
     let r;
     try {
@@ -331,13 +333,15 @@ export class StakeCollector {
       const frame = await this.d.evalAsync(fetchExpression(query, variables));
       r = frame.startsWith('+') ? {s: 200, t: frame.slice(1)} : JSON.parse(frame);
     } catch (e) {
+      if (attempt?.unsent) return null;
       // Zastavený sieťový permit (429/backoff/zákaz): zlyhanie čakajúceho workera nie je strata karty ani transient chyba.
       if (this.adaptive.paused() || this.blocked()) return null;
       // CDP_NOT_SENT = požiadavka sa do stránky nedostala (zavretá karta) – nepočíta sa medzi requests stránky.
       if (e?.code !== 'CDP_NOT_SENT') observe('transient');
       this.last = this.d.now(); this.stat.timeout++; this.stat.lastFail = this.last; this.stat.lastStatus = -1; this.pageFail++;
       return null;
-    }
+    } finally { attempt?.close(); }
+    if (r.s === 0 && attempt?.unsent) return null;
     this.last = this.d.now();
     // Iný hostiteľ = stránka fetch vôbec nespustila (výraz sa vrátil skôr): nie je to požiadavka voči Stake
     // a nesmie sa počítať do vlastného tempa (inak by pozadie karty vyšlo menšie, než je).
@@ -396,6 +400,10 @@ export class StakeCollector {
       observe('invalid'); this.stat.fail++; this.stat.invalid++; this.stat.lastFail = this.last;
       this.stat.err = 'GraphQL: chýba ' + missing;
       return null;
+    }
+    if (attempt && timing) {
+      if (!(Number.isFinite(attempt.at) && started <= attempt.at && attempt.at <= this.last)) return null;
+      timing.at = attempt.at;
     }
     observe('ok'); this.stat.ok++; this.stat.lastOk = this.last; this.stat.err = '';
     // networkPaced (CDP): RTT kŕmi výhradne transportný pozorovateľ na meranej odpovedi (transport-timing.mjs);
@@ -747,11 +755,12 @@ export class StakeCollector {
       if (this.blocked()) break;
       // Neuzavri čiastočný prechod ani neposúvaj passAt. Po odľahčení začni novým tokenom.
       if (this.uploadFull()) return false;
-      const started = this.d.now();
+      const timing = {at: this.d.now()};
       // Prvá stránka bez offsetu; pri ďalších stránkach chyba nesmie autorizovať odstránenie.
       const query = gw && i > 0 ? Q_FULL_P : Q_FULL;
-      const data = await this.gql(query, {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {})}, 'refresh');
+      const data = await this.gql(query, {sport, category, tournament, ...(gw && i > 0 ? {offset: i * PAGE} : {})}, 'refresh', timing);
       if (!data || data.errors) break;
+      const started = timing.at;
       const list = data.slugTournament.fixtureList;
       const valid = [], seenId = new Map(), conflicts = [];
       for (const f of list) {
@@ -887,11 +896,12 @@ export class StakeCollector {
     return null;
   }
   async execDetail(found, {waitForReceipt = false} = {}) {
-    const started = this.d.now();
+    const timing = {at: this.d.now()};
     const cur = this.fxIndex.get(found.id);
-    if (cur) cur.detailStarted = Math.max(cur.detailStarted || 0, started);
-    const data = await this.gql(Q_DETAIL, {f: found.slug}, 'refresh');
+    if (cur) cur.detailStarted = Math.max(cur.detailStarted || 0, timing.at);
+    const data = await this.gql(Q_DETAIL, {f: found.slug}, 'refresh', timing);
     if (!data || data.errors) return null;
+    const started = timing.at;
     const f = data.slugFixture;
     // Dôkaz presne požadovaného zápasu: musí sediať natívne id AJ slug. Chýbajúce id v odpovedi nie je
     // dôkaz (zhoda textu mena nestačí) – `slugFixture` musí vrátiť ten istý zápas, ktorý sme žiadali.
