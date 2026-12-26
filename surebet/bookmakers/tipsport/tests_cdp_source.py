@@ -1078,6 +1078,11 @@ def _three_responses(order, change, tied):
     match, row = detail["data"]["match"], _replay_row(view)
     pick = next(s for s in row["oppRows"][0]["oppsTab"] if s["label"] == "1")
     pick["odd"] = 2.71
+    if tied and change == "matching":
+        # Zhodná kotva aj cena; pôvodný rozpor 1.51/2.71 má samostatný negatívny test.
+        native = next(s for table in match["eventTables"] for box in table["boxes"]
+                      for s in box["cells"] if s["id"] == pick["id"])
+        native["odd"] = pick["odd"]
     if change == "name":
         row["participantVisiting"] = "Other"
     elif change == "ids":
@@ -1680,6 +1685,170 @@ def test_replay_legacy_overlap_cannot_swap_ids_or_view():
             else:
                 assert "h2h" not in prices and "home_totals_0.5" not in prices
                 _blocked_market(fx, cells[0])
+
+
+def _legacy_third(*, bulk, anchored, tied, swap, dated):
+    n = _REPLAY_AT
+    view = _replay_upload(_LIST, n + 1, n + 2)
+    detail = _replay_upload(_EARLY, n, n + 1)
+    view["body"] = detail["body"] = None
+    third = _replay_upload(_LIST, n + (2 if tied else 3), n + (2 if tied and not anchored else 4))
+    row = _replay_row(third)
+    cells = row["oppRows"][0]["oppsTab"]
+    sides = {s["label"]: s for s in cells if s and s["label"] in ("1", "2")}
+    if swap:
+        for field in ("label", "type"):
+            sides["1"][field], sides["2"][field] = sides["2"][field], sides["1"][field]
+    if not dated:
+        for pick in sides.values():
+            pick.pop("dateClosed")
+    _single_view(third, row, cells, "WINNER_WHOLE_MATCH", bulk=bulk)
+    if not anchored:
+        third["body"] = None
+    return (view, detail, third), sides
+
+
+def test_replay_legacy_third_view_cannot_reverse_rank_one_winner():
+    from itertools import product
+
+    for bulk, anchored, tied, swap, dated in product((False, True), repeat=5):
+        items, sides = _legacy_third(bulk=bulk, anchored=anchored, tied=tied, swap=swap, dated=dated)
+        pick = sides["1"]
+        mid = str(pick["eventId"])
+        expected = {str(sides["1"]["id"]): "home", str(sides["2"]["id"]): "away"}
+        _, before, after = _replay_steps(*items)
+        for fx, prices, _ in (before, after) if dated and not swap else (before,):
+            winner = _market(fx, mid)
+            assert "h2h" in prices and "home_totals_0.5" not in prices
+            for oid, role in expected.items():
+                sel = _sel(winner, oid)
+                assert sel.role == role and sel.name in ("1", "2") and prices["h2h"][role] == sel.price
+                assert (mid, oid) not in _proofs(fx)
+        if swap or not dated:
+            fx, prices, _ = after
+            assert "h2h" not in prices and "home_totals_0.5" not in prices
+            assert not any(m == mid for m, _ in _proofs(fx))
+            _blocked_market(fx, pick)
+
+
+def test_replay_legacy_rank_one_conflict_needs_newer_anchored_complete_detail():
+    n = _REPLAY_AT
+    items, sides = _legacy_third(bulk=True, anchored=True, tied=False, swap=True, dated=True)
+    same = _replay_upload(_EARLY, n + 3, n + 5)
+    legacy = _replay_upload(_EARLY, n + 6, n + 7)
+    legacy["body"] = None
+    _, _, bad, clean_view, tied, unanchored, recovered = _replay_steps(
+        *items, _replay_upload(_LIST, n + 4, n + 5), same, legacy, _replay_upload(_EARLY, n + 8, n + 9))
+    for fx, prices, _ in (bad, clean_view, tied, unanchored):
+        assert "h2h" not in prices and "home_totals_0.5" not in prices
+        _blocked_market(fx, sides["1"])
+    assert "h2h" in recovered[1] and "home_totals_0.5" in recovered[1]
+    assert len(_proofs(recovered[0])) == 55
+
+
+def test_replay_equal_start_price_or_lock_disagreement_cannot_confirm_winner():
+    n = _REPLAY_AT
+    for dc, vc in ((1, 3), (3, 1), (2, 2)):
+        for change in ("price", "detail_lock", "view_lock", "matching"):
+            detail = _replay_upload(_EARLY, n, n + dc)
+            view = _replay_upload(_LIST, n, n + vc)
+            pick = next(s for s in _replay_row(view)["oppRows"][0]["oppsTab"] if s["label"] == "1")
+            native = next(s for table in detail["data"]["match"]["eventTables"]
+                          for box in table["boxes"] for s in box["cells"] if s["id"] == pick["id"])
+            pick["odd"] = 2.71 if change == "price" else native["odd"]
+            if change == "view_lock":
+                pick["bettingEnabled"] = False
+            if change == "detail_lock":
+                native["active"] = False
+            for order in ((detail, view), (view, detail)):
+                _, (fx, prices, _), good = _replay_steps(*order, _replay_upload(_EARLY, n + 4, n + 5))
+                if change == "matching":
+                    assert prices["h2h"]["home"] == native["odd"] and len(_proofs(fx)) == 55
+                else:
+                    assert "h2h" not in prices and "home_totals_0.5" not in prices
+                    _blocked_market(fx, pick)
+                assert good[1]["h2h"]["home"] == native["odd"] and len(_proofs(good[0])) == 55
+
+
+def test_replay_equal_start_same_channel_cannot_reopen_or_choose_price_by_capture():
+    n = _REPLAY_AT
+    for stem in (_EARLY, _LIST):
+        for lock in (True, False):
+            first = _replay_upload(stem, n, n + 1)
+            other = _replay_upload(stem, n, n + 3)
+            if stem == _EARLY:
+                table = next(t for t in first["data"]["match"]["eventTables"] if t["eventStatId"] == "WINNER_3W-1/1")
+                pick = next(s for b in table["boxes"] for s in b["cells"] if s["oppNumber"] == "1")
+                pick.update(active=not lock, odd=2.71)
+            else:
+                pick = next(s for s in _replay_row(first)["oppRows"][0]["oppsTab"] if s["label"] == "1")
+                pick.update(bettingEnabled=not lock, odd=2.71)
+            for order in ((first, other), (other, first)):
+                _, (fx, prices, _) = _replay_steps(*order)
+                assert "h2h" not in prices
+                _blocked_market(fx, pick)
+
+
+def test_replay_equal_start_delayed_copy_disagrees_with_retained_view_price():
+    n = _REPLAY_AT
+    view = _replay_upload(_LIST, n, n + 2)
+    detail = _replay_upload(_EARLY, n, n + 3)
+    copy = _replay_upload(_EARLY, n, n + 1)
+    pick = next(s for s in _replay_row(view)["oppRows"][0]["oppsTab"] if s["label"] == "1")
+    native = next(s for table in copy["data"]["match"]["eventTables"]
+                  for box in table["boxes"] for s in box["cells"] if s["id"] == pick["id"])
+    native["odd"] = 2.71
+    for order in ((view, detail), (detail, view)):
+        _, before, after = _replay_steps(*order, copy)
+        assert before[1]["h2h"]["home"] == pick["odd"] != native["odd"]
+        assert "h2h" not in after[1]
+        _blocked_market(after[0], pick)
+
+
+def test_plan_partial_detail_cannot_postpone_conflict_recovery_past_complete_ttl():
+    from itertools import product
+
+    n = _REPLAY_AT
+    for fixture_conflict, complete in product((True, False), repeat=2):
+        now = [n + 4]
+        src = CaptureSource(clock=lambda: now[0])
+        view = _replay_upload(_LIST, n + 2, n + 3)
+        row = _replay_row(view)
+        eid = str(row["id"])
+        if fixture_conflict:
+            row["participantVisiting"] = "Other"
+        else:
+            row["oppRows"][0]["oppsTab"][0]["type"] = "bad"
+        initial = _replay_upload(_EARLY, n, n + 1) if complete else _partial(n, "WINNER_3W-1/1")
+        assert src.accept(initial) is None and src.accept(view) is None
+        assert ("last_complete" in src._fixtures[eid]) == complete
+        ttl = src._ttl
+        assert eid not in src.plan(now[0])["wanted"]
+        for i in range(1, 4):
+            now[0] = n + i * ttl - 2
+            assert src.accept(_partial(now[0] - 2, "ASIAN_TOTAL-1/1")) is None
+            assert (eid in src.plan(now[0])["wanted"]) == (complete and i > 1)
+            now[0] += 2
+            assert (eid in src.plan(now[0])["wanted"]) == complete
+        if not complete:
+            # Neznámy katalóg: ponechať TTL od poslednej odpovede.
+            now[0] += ttl - 4
+            assert eid not in src.plan(now[0] - 1)["wanted"]
+            assert eid in src.plan(now[0])["wanted"]
+        now[0] += 3
+        assert src.accept(_replay_upload(_EARLY, now[0] - 2, now[0] - 1)) is None
+        assert eid not in src.plan(now[0])["wanted"]
+        assert not src._fixtures[eid]["market_conflicts"] and "conflict_at" not in src._fixtures[eid]
+
+
+def test_plan_partial_without_conflict_keeps_latest_detail_ttl():
+    n = _REPLAY_AT
+    src = CaptureSource(clock=lambda: n + 20)
+    eid = str(_replay_row(_replay_upload(_LIST, n, n + 1))["id"])
+    for at in (n, n + 10):
+        assert src.accept(_partial(at, "WINNER_3W-1/1")) is None
+    assert eid not in src.plan(n + src._ttl)["wanted"]
+    assert eid in src.plan(n + 10 + src._ttl)["wanted"]
 
 
 def test_replay_equal_start_details_cannot_reverse_id_roles():

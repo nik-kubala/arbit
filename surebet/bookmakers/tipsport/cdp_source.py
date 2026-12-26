@@ -384,7 +384,13 @@ def _invalidate_market(state: dict, event_id: int, key: float) -> None:
     state["dirty"] = state["urgent"] = True
 
 
-def _check_detail_overlap(state: dict, cells: dict, key: float, captured: float) -> bool:
+def _quote_conflict(old: dict, cell: dict, key: float) -> bool:
+    """Čas prijatia ani kanál neurčujú poradie cien a dostupnosti pri rovnakej kotve."""
+    return (key == _order_key(old)
+            and (cell["price"], cell["enabled"]) != (old["price"], old["enabled"]))
+
+
+def _check_detail_overlap(state: dict, cells: dict, key: float) -> bool:
     """Starší alebo súbežný detail môže odhaliť kolíziu aj bez zápisu buniek."""
     conflict = False
     for oid, cell in cells.items():
@@ -392,9 +398,8 @@ def _check_detail_overlap(state: dict, cells: dict, key: float, captured: float)
         if not old:
             continue
         same_start = old["channel"] == _CH_DETAIL and _order_key(old) == key
-        if (old["event_id"] != cell["event_id"] or cell.get("ambiguous")
-                or (same_start and any(old[k] != cell[k] for k in _IDENTITY_FIELDS + ("date_closed",)))
-                or (same_start and old["captured"] == captured and any(old[k] != cell[k] for k in _PRICE_FIELDS))):
+        if (old["event_id"] != cell["event_id"] or cell.get("ambiguous") or _quote_conflict(old, cell, key)
+                or (same_start and any(old[k] != cell[k] for k in _IDENTITY_FIELDS + ("date_closed", "winning")))):
             conflict = True
             for event_id in (old["event_id"], cell["event_id"]):
                 _invalidate_market(state, event_id, max(key, _order_key(old)))
@@ -754,6 +759,9 @@ class CaptureSource:
         if channel != _CH_DETAIL:
             ev["binding"] = cell["binding"]
         old = state["cells"].get(opp_id)
+        old_id = state["identity"].get(opp_id)
+        detail = state["detail"]
+        entry = detail["structure"].get(ev["event_id"]) if detail else None
         # Úplný detail vylučuje aj dovtedy nevidené trhy. Pre ne ešte nevznikol tombstone.
         if old is None and "last_complete" in state:
             last_key, last_capture = state["last_complete"]
@@ -770,6 +778,18 @@ class CaptureSource:
                     _invalidate_market(state, event_id, max(key, _order_key(old)))
                 self._manifest.drop_fixture(eid)
                 return
+            # Oneskorený legacy detail overil kódy, ale nedodal mená. Aj pri
+            # rovnakej kotve porovnaj pohľad s pôvodným kódom ešte pred prepisom.
+            if (channel != _CH_DETAIL and entry and old_id and old_id["rank"] == 1
+                    and key >= _order_key(old) and opp_id in entry["opps"]
+                    and not _same_selection(old_id, ev, entry, detail["binding"])):
+                _invalidate_market(state, ev["event_id"], key)
+                self._manifest.drop_fixture(eid)
+                return
+            # Pri rozpore vyberie _newer iba surový diagnostický záznam.
+            if _quote_conflict(old, ev, key):
+                _invalidate_market(state, ev["event_id"], key)
+                self._manifest.drop_fixture(eid)
             if channel == _CH_BULK and view:
                 vmap = state["v3_seen"].setdefault(opp_id, {})
                 if key > vmap.get(view, -math.inf):
@@ -791,16 +811,13 @@ class CaptureSource:
         state["cells"][opp_id] = ev
         # Štrukturálna identita (label/name/type): najnovší dôkaz v poradí detail > pohľad.
         ident = _identity(ev, key, 2 if channel == _CH_DETAIL else 1)
-        old_id = state["identity"].get(opp_id)
         if old_id is None or ident["rank"] > old_id["rank"] or (
                 ident["rank"] == old_id["rank"] and ident["key"] >= old_id["key"]):
             state["identity"][opp_id] = ident
             urgent = urgent or old_id is None or any(old_id[k] != ident[k] for k in _IDENTITY_FIELDS)
         event = state["events"].setdefault(ev["event_id"], {"view_opps": set(), "extra_opps": set()})
         event["view_opps"].add(opp_id)
-        detail = state["detail"]
         if channel != _CH_DETAIL:
-            entry = detail["structure"].get(ev["event_id"]) if detail else None
             if not entry:
                 # Pred príchodom detailu nesmie protirečivý kód potvrdiť ani
                 # samostatný pohľad. Ďalší pohľad rozpor neodvoláva.
@@ -892,7 +909,7 @@ class CaptureSource:
             state = self._fx(eid)
             old_detail = state["detail"]
             if (old_detail and state.get("last_complete", (-math.inf, 0))[0] <= key <= _order_key(old_detail)
-                    and _check_detail_overlap(state, cells, key, at)):
+                    and _check_detail_overlap(state, cells, key)):
                 self._manifest.drop_fixture(eid)
             if old_detail and (key, at) <= (_order_key(old_detail), old_detail["captured"]):
                 # Odmietnutá verzia štruktúry nesmie zapísať ani jednu bunku alebo meno
@@ -1470,7 +1487,13 @@ class CaptureSource:
         detail = state["detail"]
         if not detail:
             return False
-        key = detail["started"] if detail["started"] is not None else detail["captured"]
+        # Čiastková odpoveď nedokáže odstrániť rozpor. Nesmie opakovane
+        # odsunúť splatnosť obnovy štruktúry za TTL posledného úplného čítania.
+        # Bez predošlého úplného detailu nemusí JS poznať zápas v katalógu;
+        # zachovaj pôvodný interval aj po prvom neúplnom čítaní.
+        key = _order_key(detail)
+        if "last_complete" in state and ("conflict_at" in state or state["market_conflicts"]):
+            key = state["last_complete"][0]
         return key > now - self._ttl
 
     def plan(self, now: float, peers: Sequence[Fixture] = ()) -> dict:
