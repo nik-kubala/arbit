@@ -161,6 +161,81 @@ function deps(w, over = {}) {
   };
 }
 
+// Čiastočný lease drží kontext na upratanie; časovač nemá reláciu na meranie.
+{
+  const w = world();
+  w.failDispose = 1;
+  const lc = createStakeLifecycle(deps(w, {
+    openBrowserSession: async () => {
+      const bs = await w.openBrowserSession();
+      const send = bs.send;
+      bs.send = async (method, params) => {
+        if (method === 'Target.createTarget') throw new Error('create failed');
+        return send(method, params);
+      };
+      return bs;
+    },
+  }));
+  await assert.rejects(() => lc.open(), /create failed/);
+  assert.equal(lc.phase, 'incomplete');
+  await lc.enforce();
+  assert.equal(lc.phase, 'stopped');
+  assert.equal(w.contexts.length, 0);
+  assert.ok(!w.browserSessions[0].sends.includes('Target.closeTarget'), 'bez ID nezatváraj target');
+}
+
+{
+  const w = world();
+  w.failDispose = 1;
+  const lc = createStakeLifecycle(deps(w, {
+    openTabSession: async () => { throw new Error('attach failed'); },
+  }));
+  await assert.rejects(() => lc.open(), /attach failed/);
+  assert.equal(lc.phase, 'incomplete');
+  assert.equal(lc.lease().session, null);
+  assert.equal(lc.resourceSession(), null);
+  await assert.rejects(() => lc.open(), /nezaručen/);
+  await lc.enforce();
+  assert.equal(lc.resourceSession(), null);
+  assert.equal(lc.phase, 'stopped');
+  assert.equal(w.contexts.length, 0);
+}
+
+// STOP a zmena trasy smú zverejniť len režim – ani chyby CDP nemajú byť súčasťou hlásenia.
+{
+  const w = world();
+  let route = 'private-first';
+  const lc = createStakeLifecycle(deps(w, {
+    resolveProxy: () => ({enabled: true, effectiveRoute: route, chromeProxyServer: route}),
+    closeTab: async () => { throw new Error('private-fallback'); },
+  }));
+  const lease = await lc.open();
+  assert.ok(lc.resourceSession() === lease.session);
+  const send = lease.browserSession.send;
+  lease.browserSession.send = async (method, params) => {
+    if (method === 'Target.closeTarget') throw new Error('private-close');
+    return send(method, params);
+  };
+  w.failDispose = 1;
+  let failure;
+  try { await lc.close('disabled'); } catch (e) { failure = e; }
+  assert.ok(failure);
+  assert.equal(lc.stopProof.outcome, 'uncertain');
+  assert.equal(lc.resourceSession(), null);
+  const clean = () => !JSON.stringify([w.log, lc.lastError, lc.stopProof, failure.message]).includes('private-');
+  assert.ok(clean(), 'neistý STOP nesmie zverejniť trasu ani text výnimky');
+  assert.equal(lc.stopProof.route, 'proxy');
+  lease.browserSession.send = send;
+  await lc.enforce();
+  assert.equal(lc.stopProof.outcome, 'closed');
+  assert.equal(lc.stopProof.route, 'proxy');
+  await lc.open();
+  route = 'private-second';
+  await lc.enforce();
+  assert.equal(lc.phase, 'stopped');
+  assert.ok(clean(), 'zmena trasy nesmie zverejniť žiadnu z adries');
+}
+
 // 1. otvorenie vždy vytvorí izolovaný kontext s disposeOnDetach aj bez proxy (direct trasa); grant je z CAS
 {
   const w = world();

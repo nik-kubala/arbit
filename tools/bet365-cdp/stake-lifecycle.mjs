@@ -251,7 +251,7 @@ export function createStakeLifecycle(deps) {
     revokedServerGen: undefined,  // generácia servera, pod ktorou bolo naposledy odvolané (zber sa neobnoví pod tou istou)
     status: 'idle',         // idle | open | closed | uncertain
     lastError: '',
-    stopProof: null,        // explicit proof (nie neaktivita): {at, generation, targetId, route, outcome, error?}
+    stopProof: null,        // route: iba režim direct/proxy alebo null; presná trasa zostáva v lease
     phase: 'idle',          // idle | running | stopping | stopped | incomplete – pre lifecycle report bráne
     phaseAt: 0,             // čas vstupu do aktuálnej fázy
     episodeGen: null,       // generácia poslednej udelenej epizódy (CAS grant); pre koreláciu lifecycle reportov
@@ -342,7 +342,7 @@ export function createStakeLifecycle(deps) {
     lc.phase = 'stopping'; lc.phaseAt = now();
     if (!l) { lc.status = 'closed'; lc.phase = 'stopped'; lc.phaseAt = now(); return; }
     let err = null;
-    for (let i = 0; i < CLOSE_TRIES; i++) {
+    for (let i = 0; l.targetId && i < CLOSE_TRIES; i++) {
       try { await closeTarget(l); err = null; break; }
       catch (e) { err = e; }
     }
@@ -350,17 +350,18 @@ export function createStakeLifecycle(deps) {
     let ctxGone = false;
     try { ctxGone = await disposeContext(l); } catch (e) { if (!err) err = e; }
     if (ctxGone) err = null;                 // kontext je preč ⇒ target aj jeho workre/podzdroje sú preč
+    const route = l.proxy ? (l.proxy.enabled ? 'proxy' : 'direct') : null;
     if (!ctxGone || err) {
       lc.status = 'uncertain';
       lc.phase = 'incomplete'; lc.phaseAt = now();
-      lc.lastError = String((err && err.message) || 'kontext sa nepodarilo potvrdene zavrieť');
-      lc.stopProof = {at: now(), generation: l.generation, targetId: l.targetId, route: l.route,
-        outcome: 'uncertain', error: lc.lastError.slice(0, 120)};
+      lc.lastError = err ? 'nepotvrdené zavretie karty a kontextu' : 'kontext sa nepodarilo potvrdene zavrieť';
+      lc.stopProof = {at: now(), generation: l.generation, targetId: l.targetId, route,
+        outcome: 'uncertain', error: lc.lastError};
       say('Stake: zastavenie karty sa nepodarilo potvrdiť (' + lc.lastError + ') – zastavenie je NEZARUČENÉ, skúšam znova.');
-      throw err || new Error('kontext sa nepodarilo potvrdene zavrieť');
+      throw new Error(lc.lastError);
     }
     closeLeaseSessions(l);
-    lc.stopProof = {at: now(), generation: l.generation, targetId: l.targetId, route: l.route, outcome: 'closed'};
+    lc.stopProof = {at: now(), generation: l.generation, targetId: l.targetId, route, outcome: 'closed'};
     lease = null;
     lc.status = 'closed';
     lc.phase = 'stopped'; lc.phaseAt = now();
@@ -485,7 +486,7 @@ export function createStakeLifecycle(deps) {
     let route = null;
     try { route = (resolveProxy() || {}).effectiveRoute || 'direct'; }
     catch (_) { await closeImpl('chyba proxy trasy', {revoke: true}).catch(() => {}); return; }
-    if (route !== lease.route) await closeImpl('zmena trasy na ' + route, {revoke: false}).catch(() => {});
+    if (route !== lease.route) await closeImpl('zmena trasy', {revoke: false}).catch(() => {});
   }
 
   // Startup cleanup: iba preukázateľne vlastná legacy karta (záznam v state.json zo staršej verzie,
@@ -534,5 +535,7 @@ export function createStakeLifecycle(deps) {
     await closeImpl('shutdown', {revoke: false}).catch(() => {});   // graceful: epizóda žije, reštart pokračuje replayom
   });
   lc.lease = () => lease;
+  // Neúplný lease je dôkaz vlastníctva pri upratovaní, nemá merateľnú reláciu.
+  lc.resourceSession = () => lc.phase === 'running' && lease?.session && !lease.session.closed ? lease.session : null;
   return lc;
 }

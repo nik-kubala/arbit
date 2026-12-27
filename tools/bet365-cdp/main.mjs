@@ -1197,8 +1197,8 @@ async function stakeLoop() {
     } catch (e) {
       accountingStop('stake', 'Stake', ledger);
       standby = coopBootRefused(col, ledger);
-      if (!standby && stake.connected) say('Stake: spojenie s Chrome sa prerušilo (' + (e.message || e) + ') – skúšam znova.');
-      else if (!standby && !stakeAccessMemo().blocked && !stake.told) { stake.told = true; say('Stake: kartu sa nepodarilo pripraviť (' + (e.message || e) + ') – skúšam znova každých 5 s.'); }
+      if (!standby && stake.connected) say('Stake: spojenie s Chrome sa prerušilo – skúšam znova.');
+      else if (!standby && !stakeAccessMemo().blocked && !stake.told) { stake.told = true; say('Stake: kartu sa nepodarilo pripraviť – skúšam znova každých 5 s.'); }
       try { await stakeLc.close('error', {revoke: false}).catch(() => {}); } catch (_) {}
     }
     stake.connected = false; stake.collector = null; stake.budgetSample = null; stake.ledger = null;
@@ -1418,8 +1418,11 @@ async function main() {
     }
     const sk = stake.collector;
     // Vzorka zdrojov vlastného targetu (renderer vlákno + JS heap, nie OS CPU/RSS): len keď karta žije.
-    if (stakeLc.lease() && !stakeLc.lease().session.closed) {
-      stakeRes.sample(stakeLc.lease().session).then(m => { stakeResLast = m; }).catch(() => { stakeResLast = null; });
+    const stakeSession = stakeLc.resourceSession();
+    if (stakeSession) {
+      stakeRes.sample(stakeSession).then(m => {
+        if (stakeSession === stakeLc.resourceSession()) stakeResLast = m;
+      }).catch(() => { stakeResLast = null; });
     } else stakeResLast = null;
     if (sk) say(`Stake: požiadaviek ${sk.stat.requests} (OK ${sk.stat.ok}, prehľady ${sk.stat.discoveries}, dokončené prechody ${sk.stat.passes}, detaily ${sk.stat.details}) · turnajov v pláne ${sk.tours.size} · chyby ${sk.stat.fail + sk.stat.timeout} (GraphQL ${sk.stat.gql_errors}, neplatné ${sk.stat.invalid}, timeout ${sk.stat.timeout})` +
       ` · tempo ${sk.rate.toFixed(1)}/s` + (sk.blocked() ? ' · ⛔ stojí ešte ' + Math.max(0, Math.round((sk.blockedUntil - now()) / 60)) + ' min' : '') + (sk.stat.err ? ' · ' + sk.stat.err : '') +
