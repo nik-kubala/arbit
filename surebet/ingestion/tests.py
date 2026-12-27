@@ -2549,6 +2549,7 @@ def test_http_transport_timing_body_transfer_and_errors() -> None:
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
             self.end_headers()
             for i in range(0, len(payload), 4096):
                 self.wfile.write(payload[i:i + 4096])
