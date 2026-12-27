@@ -1,6 +1,6 @@
 # Tipsport SK – správa o overení integrácie
 
-26. 12. 2026 · [`tipsport`](../../../surebet/bookmakers/tipsport/) · `surebet-odds/1` · `906539cd`
+27. 12. 2026 · [`tipsport`](../../../surebet/bookmakers/tipsport/) · `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -14,11 +14,16 @@ Vstupy spracoval lokálny prijímač v testovacom režime. Automatické stránko
 
 ## Spustené overenia
 
-Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára.
+Izolovaný adresár, `PYTHONPATH` nastavený na koreň repozitára, bez prístupu na web stávkovky.
 
-- `python -m surebet.ingestion evidence tipsport`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
-- Východiskový beh `check_integration.py tipsport --root "$PYTHONPATH"`: kód 1, chýbali všetky tri dokumenty. Kontrakt aj Inspector E2E prešli.
-- Po obnove `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 9 riadkov dôkazov pre Tipsport.
+- `python -m surebet.bookmakers.tipsport.tests`: `TipsportSK adaptér: OK – 20 testov`, rc 0.
+  Vypnutý zdroj odmietne Runner aj s explicitným exportom.
+- Oproti `aadd8eda` sa zhoduje všetkých 884 821 B z 9 záznamov (294 zápasov, z toho 126 PREMATCH)
+  aj 121 776 B zo 6 dávok `prematch-cdp`. Oba čítače dostali ten istý lokálny export: snímku,
+  prázdnu deltu a snímku po resyncu. Test porovnáva `contract.iter_json` s pevnou epochou a hodinami.
+- `python -m surebet.ingestion evidence tipsport`: rc 0, [9 riadkov](COVERAGE.md).
+- `check_integration.py --all` na základe `b008fb73`: `OK: surebet/bookmakers/tipsport passes the integration gate`
+  vrátane Inspector E2E. Celkovo `TOTAL 9/10 passed`, rc 1 iba pre Stake.
 
 ## Pokrytie
 
@@ -26,7 +31,7 @@ Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň re
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | `build()` číta vzdialený export. |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Zberač CDP ani rozšírenie nebežali na webe. |
-| Offline implementačná správnosť | OVERENÉ | Cesta cez `HubSource`, kontrakt a lokálny Inspector. |
+| Offline implementačná správnosť | OVERENÉ | `HubSource`, detail z `CaptureSource` cez `BaseChromeAdapter`, kontrakt a lokálny Inspector. |
 | Reálny PREMATCH zber | NEOVERENÉ | Vstupy nepreverili automatické prechody `prematch-cdp`. |
 | Reálny LIVE zber | NEOVERENÉ | Lokálne prehratie zmien prijímača. |
 | Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Chýba nezávislé porovnanie s ponukou v rovnakom čase. |

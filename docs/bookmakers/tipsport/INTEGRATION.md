@@ -33,7 +33,8 @@ Zoznam objavuje zápasy, pohľady aktualizujú trhy viacerých zápasov naraz a 
 ## Znovupoužité spoločné komponenty
 
 Obe cesty používajú `BatchBuilder` a export `/odds/v1`. `cdp_source.py` skladá bunky, `hub_source.py` prekladá
-stav prijímača rozšírenia. `mapping.py` určuje význam trhov.
+stav prijímača rozšírenia. `mapping.py` určuje význam trhov. Runner číta explicitný export cez
+`BaseChromeAdapter`. Predvolený `TipsportAdapter` pridáva stav prijímača a čaká na prvú úspešnú snímku.
 
 ## Mapovanie na kontrakt
 

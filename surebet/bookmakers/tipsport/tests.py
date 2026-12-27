@@ -299,6 +299,9 @@ def test_recorded_is_valid_and_keeps_everything():
     """Kontrakt platí a nič sa nestratilo: počty zápasov/trhov/výberov = počty v surových záznamoch."""
     rows = recorded()
     assert not testkit.recorded_problems(rows), testkit.recorded_problems(rows)[:10]
+    # Zmrazený výstup aadd8eda vrátane nemenných záznamov prijímača.
+    assert testkit.recorded_digest(INFO.bookmaker, rows) == (
+        "76f2aaaa81f2e6b2c53b59d450f67bd60d667aa27d6fe44c977147857f63f415")
     by_label = {label: fixtures for label, fixtures in rows}
     assert len(rows) == 1 + 1 + 1 + 1 + len(OFFERS), [label for label, _ in rows]
     raw = _raw_live()
@@ -1154,6 +1157,36 @@ def test_export_serves_the_contract():
         assert export.respond("/odds/v1/unknown", {})[0] == 404
     finally:
         rx.stop()
+
+
+def test_prematch_export_readers():
+    """CDP má vlastný prúd; predvolený prijímač si zachováva svoju adresu a diagnostiku."""
+    from unittest.mock import patch
+    from ...ingestion import wire
+    from ...ingestion.tests import Loopback
+    from . import tests_cdp_source as cdp
+    from .cdp_source import SOURCE
+
+    now = cdp.CAPTURE_AT
+    source = cdp.CaptureSource(clock=lambda: now)
+    assert source.accept(cdp._detail(now, started=now - 1, start=now + 7200)) is None
+    store = OddsStore(clock=lambda: now)
+    testkit.pump(source, store)
+    with patch.object(config, "TIPSPORT_SK_LIVE_URL", "https://receiver.invalid"), \
+            patch.object(config, "INGEST_REMOTE", {}):
+        receiver = registry.build(INFO.key)
+    remote = registry.build_remote(INFO.key, "https://remote.invalid", "")
+    assert receiver.status()["collector"] == "https://receiver.invalid"
+    assert remote.url == "https://remote.invalid" and "collector" not in remote.status()
+    receiver._http = Loopback(OddsStore(clock=lambda: now))
+    assert not receiver.collect() and not receiver.ready(False)
+    batches = [b for reader in (receiver, remote) for b in testkit.reader_replay(reader, store, SOURCE)]
+    assert testkit.batch_digest(batches) == "6441edae269498c64b18186ef49563b4e1291c6be9ca725f565ca0f58cbd61e7"
+    assert all(isinstance(reader, wire.BaseChromeAdapter) for reader in (receiver, remote))
+
+
+def test_off_blocks_runner():
+    testkit.assert_runner_blocked(INFO.key)
 
 
 def test_build_from_config():

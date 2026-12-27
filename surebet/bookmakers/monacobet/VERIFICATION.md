@@ -39,6 +39,15 @@ Autonómne: HTTPS GET cez curl, verejný JS, JSON, pravidlá PERIX a natívny Py
 
 ## Spustené overenia
 
+27. 12. 2026, izolované offline testy `BaseHttpAdapter`: `python -m surebet.bookmakers.monacobet.tests`
+na Pythone 3.11, 3.13 a 3.15, rc 0 (21 testov). `python -m surebet.ingestion evidence monacobet`
+na 3.13: rc 0, 4 riadky. Oproti `aadd8eda` sa zhoduje všetkých 547 575 B zo 4 záznamov (9 zápasov)
+aj 653 530 B z prvých 5 dávok `test_poll` vrátane oneskorenej odpovede a resyncu. Test porovnáva
+`contract.iter_json` s pevnou epochou a hodinami. Resync iného prúdu už neresetuje PREMATCH.
+Pri ACCESS-STOP ostáva zdroj blokovaný aj po resyncu, bez volania klienta.
+`check_integration.py --all` na základe `b008fb73`: `OK: surebet/bookmakers/monacobet passes the integration gate`
+vrátane Inspector E2E. Celkovo `TOTAL 9/10 passed`, rc 1 iba pre Stake.
+
 Python cez `uv run --no-project --python <verzia> --with-requirements requirements.txt python`. Skripty pod `.opencode/skills/bookmaker-integration/scripts/`. Večerná verzia B je delta na `prematch-1213-913470f981fa`, nie samostatná verzia pre staré API `c281bfd`. Testovaná v izolovanej kópii `2218f84` s 39 súbormi overenými podľa manifestu nasadenia, oboma deltami a vlastným Inspectorom.
 
 | Príkaz | Python | Výsledok |
