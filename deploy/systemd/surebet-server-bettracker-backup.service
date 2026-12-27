@@ -20,8 +20,9 @@ User=surebet-server
 Group=surebet-server
 Environment=PYTHONPATH=/opt/surebet-server/current PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 EnvironmentFile=/etc/surebet-server/bettracker-backup.env
-ExecStart=/opt/surebet-server/current/deploy/bin/surebet-bettracker-backup backup
+ExecStart=/opt/surebet-server/current/deploy/bin/surebet-bettracker-backup backup --scheduled
 ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-bettracker-backup verify-latest
+ExecStartPost=/opt/surebet-server/current/deploy/bin/surebet-bettracker-backup status --strict --verify-all
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
