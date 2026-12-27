@@ -1104,7 +1104,7 @@ class UnixSocketBookmakerAdapter:
                 "bookmaker": self._bookmaker,
                 "request": {
                     "ticket_id": request.ticket_id,
-                    "expected_refund_cents": request.expected_refund_cents,
+                    "expected_refund_cents": request.expected_stake_cents,
                     "expected_stake_cents": request.expected_stake_cents,
                     "leg": request.leg_role.value if request.leg_role else None,
                 },
