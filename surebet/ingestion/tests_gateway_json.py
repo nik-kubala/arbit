@@ -2,9 +2,11 @@
 import json
 import math
 import sys
+import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from functools import lru_cache
 from types import MappingProxyType
 from unittest.mock import patch
 
@@ -50,8 +52,8 @@ class GatewayJSON(unittest.TestCase):
     def test_accelerated_row_preserves_unicode_precision_and_omissions(self):
         for compact in False, True:
             row = c._fixture_out(_fixture({"a": [0., -0., 0.0001, 1234567890123456.]}), compact=compact)
-            expected = _encode(row).encode()
-            self.assertEqual(c._fast_json(row), expected)
+            expected = _encode(row).encode() + (b"\n" if compact else b"")
+            self.assertEqual(c._fast_json(row, framed=compact), expected)
 
     @unittest.skipIf(c.orjson is None, "orjson unavailable")
     def test_native_keys_are_not_trusted_as_generated_containers(self):
@@ -63,7 +65,7 @@ class GatewayJSON(unittest.TestCase):
         self.assertIs(native, extra["markets"][0]["selections"][0]["extra"])
         for value in (1e-5, math.inf, 2**80, c.Health(True, "ok")):
             native["price"] = value
-            self.assertIsNone(c._fast_json(c._fixture_out(_fixture(extra), compact=True)))
+            self.assertIsNone(c._fast_json(c._fixture_out(_fixture(extra), compact=True), framed=True))
 
     def test_exact_chunks_and_partial_confirmations(self):
         values = [None, True, 1, 1., -0., 5e-324, 1.23e-5, 1e-6, -1e-7, 1e16,
@@ -128,6 +130,163 @@ class GatewayJSON(unittest.TestCase):
                 self.assertEqual(result(c.iter_json(batch, framed=True)), expected)
                 if expected is None:
                     break
+
+    def test_deep_caller_keeps_the_stdlib_limit_and_partial_output(self):
+        extra = 1
+        for _ in range(8):
+            extra = {"nested": extra}
+        def descend(depth, chunks):
+            if depth:
+                return result(depth - 1, chunks)
+            rows = []
+            try:
+                for chunk in chunks:
+                    rows.append(chunk)
+            except RecursionError:
+                rows.append(None)
+            return rows
+
+        # Also check the first failing call: on 3.11 orjson can still succeed
+        # when the standard encoder no longer has room for a selection.
+        # A C wrapper such as lru_cache uses stack space invisible to a count
+        # of Python frames. maxsize=0 keeps results out of the cache.
+        for fx, result in ((_fixture(), descend), (replace(_fixture(), extra=extra), descend),
+                           (_fixture(), lru_cache(maxsize=0)(descend))):
+            batch = _batch(fx)
+            for framed in False, True:
+                high = min(1500, sys.getrecursionlimit())
+                low = 0
+                while high - low > 1:
+                    depth = (low + high) // 2
+                    try:
+                        complete = result(depth, _reference(batch, framed))[-1] is not None
+                    except RecursionError:
+                        complete = False
+                    if complete:
+                        low = depth
+                    else:
+                        high = depth
+                for depth in range(max(0, low - 12), high + 1):
+                    expected = result(depth, _reference(batch, framed))
+                    self.assertEqual(result(depth, c.iter_json(batch, framed=framed)), expected)
+                    with patch.object(c, "orjson", None):
+                        expected = result(depth, vectors.encode(batch, {}))
+                    self.assertEqual(result(depth, vectors.encode(batch, {})), expected)
+
+    def test_shared_extra_cannot_split_while_encoding_one_row(self):
+        for count in (12, 48, 192):
+            with self.subTest(count=count):
+                self._check_shared_extra(count)
+
+    def _check_shared_extra(self, count):
+        shared = {"v": 0}
+        fx = _fixture()
+        m = fx.markets[0]
+        selections = tuple(c.Selection(str(i), "s", 1.5, extra={"native": shared}) for i in range(count))
+        done = threading.Event()
+
+        def mutate():
+            while not done.is_set():
+                shared["v"] += 1
+
+        old_interval = sys.getswitchinterval()
+        writer = threading.Thread(target=mutate)
+        writer.start()
+        try:
+            sys.setswitchinterval(0.00001)
+            for price in (2., 1e-5, 2**64):
+                tail = c.Selection("last", "", price)
+                market = replace(m, selections=(*selections, tail))
+                batch = _batch(replace(fx, markets=(market,)))
+                for framed in False, True:
+                    for _ in range(4):
+                        _, row, _ = c.iter_json(batch, framed=framed)
+                        sent = json.loads(row)["markets"][0]["selections"]
+                        self.assertEqual(len({s["extra"]["native"]["v"] for s in sent[:-1]}), 1)
+                        self.assertEqual(sent[-1]["price"], price)
+            # Compact projection borrows even the outer dict. Plain JSON already
+            # copies that level independently when building each selection.
+            market = replace(m, selections=tuple(replace(s, extra=shared) for s in selections))
+            batch = _batch(replace(fx, markets=(market,)))
+            for encode in (lambda: c.iter_json(batch, framed=True), lambda: vectors.encode(batch, {})):
+                for _ in range(4):
+                    sent = json.loads(list(encode())[1])["markets"][0]["selections"]
+                    self.assertEqual(len({s["extra"]["v"] for s in sent}), 1)
+        finally:
+            done.set()
+            writer.join()
+            sys.setswitchinterval(old_interval)
+
+    def test_expensive_native_shapes_and_late_errors_leave_fallback_intact(self):
+        extra = {"native": {"a": [1, 2]}}
+        fx = _fixture(extra)
+        m = fx.markets[0]
+        many = tuple(c.Selection(str(i), "", 1.5, extra={"item": {"id": i}}) for i in range(200))
+        for tail in (many, (c.Selection("t", "", 1e-5),), (c.Selection("t", "", 2**64),)):
+            market = replace(m, selections=m.selections + tail)
+            row = c._fixture_out(replace(fx, markets=(market,)), compact=True)
+            self.assertIsNone(c._fast_json(row, framed=True))
+            self.assertIs(row["markets"][0]["selections"][0]["extra"], extra)
+
+    def test_late_fallback_restores_borrowed_values(self):
+        labels = ["one", "two"]
+        extra = {"labels": labels}
+        fx = _fixture(extra)
+        m = fx.markets[0]
+        for price in (1e-5, 2**64, math.nan, "\udfff"):
+            tail = c.Selection("last", "", price)
+            market = replace(m, selections=(*m.selections, tail))
+            for framed in False, True:
+                row = c._fixture_out(replace(fx, markets=(market,)), compact=framed)
+                first = row["markets"][0]["selections"][0]
+                projected = first["extra"]
+                self.assertIsNone(c._fast_json(row, framed=framed))
+                self.assertIs(first["extra"], projected)
+                self.assertIs(first["extra"]["labels"], labels)
+                self.assertIs(extra["labels"], labels)
+
+    def test_shared_or_wide_selection_extras_use_original_projection(self):
+        fx = _fixture()
+        m = fx.markets[0]
+        shared = {"v": 1.5}
+        for extras in ([shared, shared], [{"v": i} for i in range(48)], [{"v": i} for i in range(256)]):
+            sels = tuple(c.Selection(str(i), "", 1.5, extra=e) for i, e in enumerate(extras))
+            f = replace(fx, markets=(replace(m, selections=sels),))
+            row = c._fixture_out(f, compact=True)
+            self.assertIsNone(c._fast_json(row, framed=True))
+            sent = row["markets"][0]["selections"]
+            self.assertTrue(all(item["extra"] is e for item, e in zip(sent, extras, strict=True)))
+            self.assertEqual(list(c.iter_json(_batch(f), framed=True)), list(_reference(_batch(f), True)))
+
+    @unittest.skipIf(c.orjson is None, "orjson unavailable")
+    def test_accelerated_output_does_not_retain_copied_selection_data(self):
+        extra = {"items": [1, 2]}
+        row = c._fixture_out(_fixture(extra), compact=True)
+        expected = _encode(row).encode() + b"\n"
+        self.assertEqual(c._fast_json(row, framed=True), expected)
+        self.assertIs(row["markets"][0]["selections"][0]["extra"], extra)
+
+    def test_many_small_markets_avoid_copying_a_whole_native_row(self):
+        fx = _fixture()
+        m = fx.markets[0]
+        markets = tuple(replace(m, id=str(i), extra={"index": i}) for i in range(128))
+        for price in (2., 1e-5, 2**64):
+            last = replace(m, selections=(c.Selection("last", "", price),))
+            f = replace(fx, markets=(*markets, last))
+            row = c._fixture_out(f, compact=True)
+            self.assertIsNone(c._fast_json(row, framed=True))
+            self.assertIs(row["markets"][0]["extra"], markets[0].extra)
+            self.assertEqual(list(c.iter_json(_batch(f), framed=True)), list(_reference(_batch(f), True)))
+
+    def test_missing_combo_part_and_large_native_lists(self):
+        fx = _fixture({"cells": list(range(1024))})
+        m = fx.markets[0]
+        for extra in ({}, fx.markets[0].selections[0].extra):
+            sem = c.Semantics(c.COMBO, 2, parts=(None, m.semantics))
+            market = replace(m, semantics=sem, selections=(replace(m.selections[0], extra=extra),))
+            batch = _batch(replace(fx, markets=(market,)))
+            for framed in False, True:
+                self.assertEqual(list(c.iter_json(batch, framed=framed)), list(_reference(batch, framed)))
 
     def test_vector_snapshot_and_delta_keep_basis_and_reject_nonfinite_prices(self):
         a = _fixture({"x": [2., -0.]})
