@@ -21,6 +21,7 @@ GUARD = "surebet-server-collection-guard.service"
 SOCKET = "surebet-phase-b-exec-broker.socket"
 SERVICE = "surebet-phase-b-exec-broker.service"
 HOOK = Path(GUARD + ".d/60-phase-b-exec.conf")
+UNIX_HEADER = b"Num       RefCount Protocol Flags    Type St Inode Path\n"
 
 
 def load(name):
@@ -151,6 +152,13 @@ class ExecUnits(unittest.TestCase):
         self.ops.LOCK = base / "lock"
         self.ops.BROKER = base / "phaseb-exec-broker"
         shutil.copyfile(ROOT / "phaseb-exec-broker", self.ops.BROKER)
+        self.ops.SOCKET_PATH = base / "exec-broker.sock"
+        self.ops.UNIX_TABLE = base / "unix"
+        self.ops.UNIX_TABLE.write_bytes(UNIX_HEADER + b"0000: 00000002 00000000 00000000 0001 01 44\n")
+        self.ops.CGROUP_ROOT = base / "cgroup"
+        self.ops.CGROUP_ROOT.mkdir()
+        (self.ops.CGROUP_ROOT / "cgroup.controllers").write_text("cpu memory pids\n")
+        self.properties = {SOCKET: {}, SERVICE: {}}
         self.commands = []
         self.states = {GUARD: "inactive"}
         self.load_states = {}
@@ -159,6 +167,15 @@ class ExecUnits(unittest.TestCase):
         def ctl(*args):
             self.commands.append(args)
             if args[0] == "show":
+                if "--all" in args:
+                    unit = args[-1]
+                    values = {"ActiveState": self.states.get(unit, "inactive"), "ControlPID": "0",
+                              "Job": "", "ControlGroup": "", "StateChangeTimestampMonotonic": "123"}
+                    if unit == SERVICE:
+                        values["MainPID"] = "0"
+                    values.update(self.properties[unit])
+                    return "\n".join(f"{key}={value}" for key, value in values.items()
+                                     if key in args and value is not None)
                 if "LoadState" in args:
                     if args[-1] in self.load_states:
                         return self.load_states[args[-1]]
@@ -177,7 +194,12 @@ class ExecUnits(unittest.TestCase):
                 self.states[SOCKET] = "active"
             if args[0] == "stop":
                 for name in args[1:]:
-                    self.states[name] = "inactive"
+                    # A stop job is redundant for UNIT_FAILED (systemd job.c).
+                    if self.states.get(name) != "failed":
+                        self.states[name] = "inactive"
+            if args[0] == "reset-failed":
+                self.assertIn(args[1], (SOCKET, SERVICE))
+                self.states[args[1]] = "inactive"
             return ""
 
         self.ops.ctl = ctl
@@ -244,6 +266,170 @@ class ExecUnits(unittest.TestCase):
         self.apply("stop")
         self.assertEqual(self.states, {SOCKET: "inactive", SERVICE: "inactive"})
         self.assertTrue(self.approval.exists())
+
+    def test_inert_failure_survives_stop_install_and_rollback(self):
+        for failed, peer in ((SOCKET, SERVICE), (SERVICE, SOCKET)):
+            for action in ("stop", "install", "rollback"):
+                with self.subTest(failed=failed, action=action):
+                    self.states.update({failed: "failed", peer: "active"})
+                    self.commands.clear()
+                    try:
+                        self.apply(action)
+                    except SystemExit as exc:
+                        self.fail(f"inert failed unit blocked {action}: {exc}")
+                    self.assertEqual(self.states[failed], "failed")
+                    self.assertEqual(self.states[peer], "inactive")
+                    self.assertIn(("stop", peer), self.commands)
+                    self.assertFalse(any(c[0] in ("reset-failed", "start") for c in self.commands))
+                    self.assertFalse(list(self.units.parent.glob("*.pending*")))
+                    if action == "install":
+                        self.assertEqual((self.units / HOOK).read_bytes(), (ROOT / "systemd" / HOOK).read_bytes())
+                    elif action == "rollback":
+                        self.assertFalse((self.units / HOOK).exists())
+                        for unit in (SOCKET, SERVICE):
+                            self.assertEqual(os.readlink(self.units / unit), "/dev/null")
+
+    def assert_stop_blocked(self, action="stop"):
+        self.commands.clear()
+        pending = set(self.units.parent.glob("*.pending*"))
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply(action)
+        self.assertTrue(pending < set(self.units.parent.glob("*.pending*")))
+        self.assertFalse(any(c[0] in ("reset-failed", "start", "daemon-reload") for c in self.commands))
+
+    def test_stop_requires_complete_idle_manager_evidence_for_both_units(self):
+        for unit in (SOCKET, SERVICE):
+            for key, value in (("ControlPID", "13"), ("ControlPID", ""), ("Job", "42"),
+                               ("Job", None), ("ControlGroup", None), ("ControlGroup", "/../foreign"),
+                               ("StateChangeTimestampMonotonic", "unknown"), ("ActiveState", None)):
+                with self.subTest(unit=unit, key=key, value=value):
+                    with patch.dict(self.properties[unit], {key: value}):
+                        self.assert_stop_blocked()
+        self.states[SOCKET] = "failed"
+        for pid in ("9", "", None):
+            with self.subTest(pid=pid), patch.dict(self.properties[SERVICE], {"MainPID": pid}):
+                for action in ("stop", "install", "rollback"):
+                    self.assert_stop_blocked(action)
+                    self.assertFalse(list(self.units.iterdir()))
+
+    def test_stop_checks_cgroup_descendants_even_when_manager_forgot_the_group(self):
+        self.states.update({SOCKET: "failed", SERVICE: "failed"})
+        for unit, group in ((SOCKET, "/system.slice/" + SOCKET),
+                            (SERVICE, "/surebet.slice/surebet-phase.slice/surebet-phase-b.slice/" + SERVICE)):
+            with self.subTest(unit=unit):
+                path = self.ops.CGROUP_ROOT / group.lstrip("/")
+                path.mkdir(parents=True)
+                events = path / "cgroup.events"
+                (path / "cgroup.procs").write_text("")
+                self.assert_stop_blocked()
+                events.write_text("populated 1\nfrozen 0\n")
+                self.assert_stop_blocked()
+                self.properties[unit]["ControlGroup"] = group
+                self.assert_stop_blocked()
+                for malformed in ("", "frozen 0\n", "populated 0\npopulated 1\n", "populated 0\n populated 1\n"):
+                    events.write_text(malformed)
+                    self.assert_stop_blocked()
+                events.write_text("populated 0\nfrozen 0\n")
+                self.apply("stop")
+                self.assertFalse(list(self.units.parent.glob("*.pending*")))
+        (self.ops.CGROUP_ROOT / "cgroup.controllers").unlink()
+        self.assert_stop_blocked()
+
+    def test_stop_rejects_lingering_path_unlinked_listener_or_unknown_socket_table(self):
+        path = self.ops.SOCKET_PATH
+        path.symlink_to("missing")
+        self.assert_stop_blocked()
+        self.assertTrue(path.is_symlink())
+        path.unlink()
+        path.touch()
+        self.assert_stop_blocked()
+        path.unlink()
+        self.states[SOCKET] = "failed"
+        self.ops.UNIX_TABLE.write_bytes(UNIX_HEADER + b"0000: 00000002 00000000 00010000 0001 01 45 "
+                                        + os.fsencode(path) + b"\n")
+        self.assert_stop_blocked()
+        for malformed in (b"", UNIX_HEADER + b"partial record\n", UNIX_HEADER + b"truncated"):
+            self.ops.UNIX_TABLE.write_bytes(malformed)
+            self.assert_stop_blocked()
+        self.ops.UNIX_TABLE.unlink()
+        self.assert_stop_blocked()
+
+    def test_stop_does_not_acknowledge_cgroup_reappearing_during_verification(self):
+        self.states[SERVICE] = "failed"
+        original = self.ops.ctl
+        path = self.ops.CGROUP_ROOT / "system.slice" / SOCKET
+        reads = 0
+
+        def reappeared(*args):
+            nonlocal reads
+            if "--all" in args and args[-1] == SERVICE:
+                reads += 1
+                if reads == 2:
+                    path.mkdir(parents=True)
+                    (path / "cgroup.events").write_text("populated 0\n")
+            return original(*args)
+
+        with patch.object(self.ops, "ctl", side_effect=reappeared):
+            self.assert_stop_blocked("rollback")
+        self.assertFalse(list(self.units.iterdir()))
+        self.apply("stop")
+
+    def test_stop_cannot_acknowledge_a_changed_snapshot_even_if_failed_again(self):
+        self.states[SOCKET] = "failed"
+        original = self.ops.ctl
+
+        def changed(*args):
+            result = original(*args)
+            if "--all" in args and args[-1] == SOCKET:
+                self.properties[SOCKET]["StateChangeTimestampMonotonic"] = "124"
+            return result
+
+        with patch.object(self.ops, "ctl", side_effect=changed):
+            self.assert_stop_blocked("install")
+        self.assertFalse(list(self.units.iterdir()))
+        self.apply("stop")
+        self.assertFalse(list(self.units.parent.glob("*.pending*")))
+
+    def test_failed_start_cleanup_keeps_failure_until_explicit_verified_recovery(self):
+        self.arm_fixture()
+        original = self.ops.ctl
+
+        def failed(*args):
+            if args[0] == "start":
+                self.states.update({SOCKET: "failed", SERVICE: "failed"})
+                raise subprocess.CalledProcessError(1, ["systemctl", "start"])
+            return original(*args)
+
+        with patch.object(self.ops, "ctl", side_effect=failed), self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+        self.assertTrue(list(self.units.parent.glob("*.pending*")))
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+        self.apply("stop")
+        self.assertFalse(any(c[0] == "reset-failed" for c in self.commands))
+        with patch.dict(self.properties[SOCKET], {"ControlPID": "67"}):
+            self.assert_stop_blocked("start")
+        self.apply("stop")
+        self.apply("start")
+        self.assertEqual([c for c in self.commands if c[0] == "reset-failed"],
+                         [("reset-failed", SOCKET), ("reset-failed", SERVICE)])
+
+    def test_guard_loss_during_explicit_reset_never_starts_socket(self):
+        self.arm_fixture()
+        self.states[SOCKET] = "failed"
+        original = self.ops.ctl
+
+        def guard_loss(*args):
+            result = original(*args)
+            if args[0] == "reset-failed":
+                self.states[GUARD] = "failed"
+            return result
+
+        with patch.object(self.ops, "ctl", side_effect=guard_loss), self.assertRaises(SystemExit):
+            self.apply("start")
+        self.assertTrue(list(self.units.parent.glob("*.pending*")))
+        self.assertNotIn(("start", SOCKET), self.commands)
+        self.assertNotIn(("reset-failed", GUARD), self.commands)
 
     def test_mask_or_missing_fragment_does_not_hide_running_units(self):
         for action in ("stop", "install", "rollback"):

@@ -95,16 +95,20 @@ Session, audit a PREMATCH majú vlastný životný cyklus.
 Použi `pilot-broker/phaseb-exec-units AKCIA` z overenej verzie Phase B (systemd ≥ 249). Bez `--apply`
 je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu jednotiek a kontrolu návratu.
 
-1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví len exec pár aj bez guardu. Úspech vyžaduje
-   `ActiveState=inactive` pre socket aj službu vrátane maskovaných jednotiek a jednotiek bez súboru.
+1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví len exec pár aj bez guardu. Zachová `failed`
+   aj pri `trigger-limit-hit`. Pri `inactive` aj `failed` vyžaduje pre obe jednotky stabilný stav bez
+   čakajúcej úlohy, riadiaceho PID, hlavného PID služby a procesov v cgroup v2. Cesta socketu musí
+   chýbať v súborovom systéme aj v `/proc/1/net/unix`. Platí aj po `daemon-reload`, pri maske či
+   chýbajúcej jednotke. Neúplný alebo meniaci sa dôkaz ponechá blokáciu štartu.
 2. `install --apply` pri odstavenom zbere nahradí obe jednotky a pridá guardu `60-phase-b-exec.conf`.
    Nespúšťa ich. Broker musí byť z rovnakého vydania v `/opt/surebet-phase-b/current`. Bežný
    `provision-phase-b.sh` ani `surebet-release` túto inštaláciu nespravujú.
    **Pri zmene obsahu drop-inu** najprv over jeho zhodu s pôvodným vydaním, spusti `rollback --apply`
    z pôvodného vydania a až potom `install --apply` z nového. Neznámy súbor ani symlink nemaž a neprepisuj.
 3. Až po diagnostike, samostatnom schválení zberu a overení všetkých STOP použi `start --apply`.
-   Overí načítané väzby, odmietne dodatočné drop-iny exec páru, uvoľní prípadný `failed` iba na ňom
-   a spustí len socket. Obnova zberu sama socket nespúšťa. LIVE ostáva vypnuté.
+   Overí načítané väzby a odmietne dodatočné drop-iny exec páru. Len tento príkaz po overení
+   odstavenia oboch jednotiek uvoľní prípadný `failed` na exec páre. Spustí len socket.
+   Obnova zberu sama socket nespúšťa. LIVE ostáva vypnuté.
 4. Pred návratom staršieho brokera pri odstavenom zbere použi `rollback --apply`: zastaví a zamaskuje
    obe exec jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
    vyžaduje opätovnú inštaláciu opravenej verzie a samostatný štart.

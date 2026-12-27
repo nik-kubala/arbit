@@ -5,6 +5,7 @@ from contextlib import contextmanager, ExitStack
 import fcntl
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -22,6 +23,13 @@ GUARD = "surebet-server-collection-guard.service"
 SOCKET = "surebet-phase-b-exec-broker.socket"
 SERVICE = "surebet-phase-b-exec-broker.service"
 HOOK = Path(GUARD + ".d/60-phase-b-exec.conf")
+SOCKET_PATH = Path("/run/surebet-phase-b-broker/exec-broker.sock")
+UNIX_TABLE = Path("/proc/1/net/unix")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+# system.slice (socket) and Slice=surebet-phase-b.slice (service). PID 1
+# can release ControlGroup on exit; still check the corresponding subtree.
+GROUPS = {SOCKET: "/system.slice/" + SOCKET,
+          SERVICE: "/surebet.slice/surebet-phase.slice/surebet-phase-b.slice/" + SERVICE}
 
 
 def ctl(*args):
@@ -32,16 +40,80 @@ def prop(unit, key):
     return ctl("show", "--value", "-p", key, unit)
 
 
+def stopped_state(unit):
+    keys = ["ActiveState", "Job", "ControlPID", "ControlGroup", "StateChangeTimestampMonotonic"]
+    if unit == SERVICE:
+        keys.append("MainPID")
+    # Keep property names: Job= means no job; a missing Job is not evidence.
+    output = ctl("show", "--all", *(arg for key in keys for arg in ("-p", key)), unit)
+    state = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in keys or key in state:
+            raise SystemExit(f"STOP nepotvrdený: nejednoznačný stav {unit}.")
+        state[key] = value
+    if (len(state) != len(keys) or state["ActiveState"] not in ("inactive", "failed")
+            or state["Job"] not in ("", "0") or state["ControlPID"] != "0"
+            or (unit == SERVICE and state["MainPID"] != "0")
+            or state["ControlGroup"] not in ("", GROUPS[unit])
+            or not state["StateChangeTimestampMonotonic"].isdecimal()):
+        raise SystemExit(f"STOP nepotvrdený: {unit} nie je preukázateľne odstavená.")
+    return state
+
+
+def verify_kernel(states):
+    # Require the unified hierarchy. populated includes descendants, unlike cgroup.procs.
+    (CGROUP_ROOT / "cgroup.controllers").read_bytes()
+    groups = {}
+    for unit, group in GROUPS.items():
+        path = CGROUP_ROOT / group.lstrip("/")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if states[unit]["ControlGroup"]:
+                raise SystemExit(f"STOP nepotvrdený: nedostupná cgroup {unit}.") from None
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise SystemExit(f"STOP nepotvrdený: neočakávaná cesta cgroup {unit}.")
+        groups[unit] = (info.st_dev, info.st_ino)
+        rows = [line.split() for line in (path / "cgroup.events").read_bytes().splitlines()]
+        if [row for row in rows if row[:1] == [b"populated"]] != [[b"populated", b"0"]]:
+            raise SystemExit(f"STOP nepotvrdený: cgroup {unit} nie je prázdna.")
+
+    # Check PID 1's namespace as well as the directory entry: a listening
+    # descriptor can outlive unlink. Never connect to or remove the endpoint.
+    table = UNIX_TABLE.read_bytes()
+    header, _, rows = table.partition(b"\n")
+    if (header.split() != b"Num RefCount Protocol Flags Type St Inode Path".split()
+            or not table.endswith(b"\n") or os.fsencode(SOCKET_PATH) in rows
+            or any(not re.fullmatch(rb"[\da-fA-F]+:(?: +[\da-fA-F]+){5} +\d+(?: .*)?", row)
+                   for row in rows.splitlines())):
+        raise SystemExit("STOP nepotvrdený: nevylúčený exec socket.")
+    try:
+        SOCKET_PATH.lstat()
+    except FileNotFoundError:
+        return groups
+    raise SystemExit("STOP nepotvrdený: cesta exec socketu stále existuje.")
+
+
 def verify_stopped():
-    for unit in (SOCKET, SERVICE):
-        if prop(unit, "ActiveState") != "inactive":
-            raise SystemExit(f"STOP nepotvrdený: {unit} nemá stav inactive.")
+    # A redundant stop job leaves failed units failed. Require stable evidence
+    # across both units, including a failed -> active -> failed transition.
+    before = {unit: stopped_state(unit) for unit in (SOCKET, SERVICE)}
+    groups = verify_kernel(before)
+    after = {unit: stopped_state(unit) for unit in (SERVICE, SOCKET)}
+    if after != before or verify_kernel(after) != groups:
+        raise SystemExit("STOP nepotvrdený: stav exec jednotiek sa zmenil.")
 
 
 def stop():
     # Masking or removing a fragment does not stop an already running unit.
-    units = [u for u in (SOCKET, SERVICE)
-             if prop(u, "LoadState") not in ("not-found", "masked") or prop(u, "ActiveState") != "inactive"]
+    units = []
+    for unit in (SOCKET, SERVICE):
+        state = prop(unit, "ActiveState")
+        if state == "failed" or (state == "inactive" and prop(unit, "LoadState") in ("not-found", "masked")):
+            continue
+        units.append(unit)
     if units:
         ctl("stop", *units)
     verify_stopped()
@@ -138,11 +210,18 @@ def start(pending):
             raise SystemExit("Neočakávané efektívne väzby alebo override exec jednotiek.")
     if any(prop(u, "NeedDaemonReload") != "no" for u in (GUARD, SOCKET, SERVICE)) or not approved():
         raise SystemExit("Chýba aktívny, schválený guard s aktuálnymi jednotkami.")
-    for unit in (SOCKET, SERVICE):
-        if prop(unit, "ActiveState") == "failed":
-            ctl("reset-failed", unit)
     with intent(pending) as own:
+        failed = [unit for unit in (SOCKET, SERVICE) if prop(unit, "ActiveState") == "failed"]
+        if failed:
+            verify_stopped()
+            for unit in failed:
+                reject_pending_stop(pending, own)
+                if not approved() or prop(unit, "ActiveState") != "failed":
+                    raise SystemExit("Pred obnovou sa zmenil guard alebo stav exec jednotky.")
+                ctl("reset-failed", unit)
         try:
+            if not approved():
+                raise SystemExit("Guard nie je aktívny a schválený.")
             reject_pending_stop(pending, own)
             ctl("start", SOCKET)
             if not approved() or prop(SOCKET, "ActiveState") != "active":
