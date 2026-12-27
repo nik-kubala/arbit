@@ -1252,8 +1252,9 @@ Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta h
 - `backup`: `BackupMonitor` raz za minútu číta súkromný `--bettracker-backups` (max. 1 024
   položiek, DB do 64 MiB). `published/count` sú potvrdenia pri vzniku ku všetkým súborom,
   `published_days` rôzne dni v Bratislave. `latest_at` patrí najnovšiemu kandidátovi podľa
-  manifestu, metadát alebo mtime. Po 36 h je starý. `BETTRACKER_BACKUP_RETENTION` musí
-  zodpovedať zálohovaniu; `retention_unit` rozlišuje súbory a režim troch rôznych dní.
+  manifestu, metadát alebo mtime. Po 36 h je starý. `retention_unit=days`: aj bez premennej
+  `BETTRACKER_BACKUP_RETENTION` sa uchováva najnovšia overená kópia z každého z posledných
+  troch rôznych dní so zálohou (`Europe/Bratislava`). Pri rozpore nastavení je retencia neznáma.
 - `verify_status` (`ok/failed/unknown/stale`) a `checked_at` pochádzajú zo samostatnej
   kontroly `verify_latest_backup` pri štarte, každú hodinu a po zmene (odstup min. 5 min).
   Proces dostane cestu cez stdin, vracia iba návratový kód. Obnova prebieha v súkromnom

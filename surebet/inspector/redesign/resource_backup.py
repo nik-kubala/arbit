@@ -45,7 +45,7 @@ class BackupMonitor:
 
     def __init__(self, directory):
         self.directory = Path(directory).absolute() if directory else None
-        target = os.environ.get("BETTRACKER_BACKUP_RETENTION", "")
+        target = os.environ.get("BETTRACKER_BACKUP_RETENTION", "").strip() or str(backup.DEFAULT_RETENTION)
         self.retention = int(target) if re.fullmatch("[1-9][0-9]{0,4}", target) else None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="inspector-backups", daemon=True)

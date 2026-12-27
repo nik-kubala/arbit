@@ -100,20 +100,37 @@ class BackupSummaryContracts(unittest.TestCase):
         self.assertEqual(s["published"], 2)
         self.assertEqual(s["published_days"], 1)
         self.assertEqual(float(s["latest_at"]), T2_S)
-        if bt_backup.DEFAULT_RETENTION == 3:
-            self.assertIsNone(s["retention"])  # configuration conflict
-        else:
-            self.assertEqual(s["retention"], 5)
+        self.assertIsNone(s["retention"])  # configuration conflict
 
-    def test_retention_uses_distinct_bratislava_days_when_daily_writer_is_present(self):
+    def test_retention_uses_distinct_bratislava_days_even_without_env(self):
+        from .resource_backup import BackupMonitor
+
         # During summer 22:00 UTC starts a new day in Bratislava.
         day = NOW_US // 86_400_000_000 * 86_400_000_000
         stamps = [day + i * 3_600_000_000 for i in (21, 22, 23)]
         directory, _ = self._verified_backups(self._empty_db(), *stamps)
-        with patch.object(bt_backup, "DEFAULT_RETENTION", 3), patch.object(bt_backup, "META_FORMAT_VERSION", 2):
-            s = backup_summary(directory, stamps[-1] / 1e6, 3)
+        now = stamps[-1] / 1e6
+        with patch.dict(os.environ):
+            os.environ.pop("BETTRACKER_BACKUP_RETENTION", None)
+            monitor = BackupMonitor(directory)
+        monitor.refresh(now)
+        s = monitor.snapshot(now)
+        self.assertEqual(s["verify_status"], "ok")
         self.assertEqual((s["published_days"], s["published"], s["retention_unit"], s["retention"]),
                          (2, 3, "days", 3))
+
+    def test_missing_archive_or_verifier_cannot_produce_success(self):
+        monitor, directory, _ = self._monitor()
+        with patch("sys.executable", str(self.root / "absent")):
+            monitor.refresh(T2_S)
+        self.assertEqual(monitor.snapshot(T2_S)["verify_status"], "unknown")
+        monitor.refresh(T2_S + 600)
+        self.assertEqual(monitor.snapshot(T2_S + 600)["verify_status"], "ok")
+        directory.rename(self.root / "offline")
+        monitor.refresh(T2_S + 660)
+        view = monitor.snapshot(T2_S + 660)
+        self.assertEqual((view["state"], view["verify_status"], view["checked_at"]),
+                         ("unavailable", "unknown", None))
 
     def test_stale_when_latest_older_than_36h(self):
         db_path = self._empty_db()

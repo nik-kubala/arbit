@@ -109,10 +109,8 @@ MAX_BACKUP_BYTES = 64 << 20
 
 def backup_inventory(directory: Path | None, now: float, retention: int | None):
     """Public creation receipts and a separate, process-private verification key."""
-    daily = backup.META_FORMAT_VERSION >= 2 and backup.DEFAULT_RETENTION == 3
     out = dict(state="unconfigured", count=None, published=None, latest_at=None, published_days=None,
-               retention=None if daily and retention != backup.DEFAULT_RETENTION else retention,
-               retention_unit="days" if daily else "files")
+               retention=retention if retention == backup.DEFAULT_RETENTION else None, retention_unit="days")
     if not directory:
         return out, None
     try:

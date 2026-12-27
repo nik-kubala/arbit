@@ -185,16 +185,15 @@ export function backupStatus(b) {
 function backups(data) {
   const b = data.backup || {};
   const { tone, text } = backupStatus(b);
-  const daily = b.retention_unit === 'days';
   return panel(h('h2', 'Zálohy BetTrackera'),
     h('span', { class: 'rs-status', dataset: { tone } }, text),
     h('dl', [['Posledná záloha', fmt.dateTime(b.latest_at)],
       ['Kontrola obnovy', fmt.dateTime(b.checked_at)],
       ['Pri vytvorení', `${fmt.num(b.published)} / ${fmt.num(b.count)}`],
-      ...(daily ? [['Dní s potvrdením', fmt.num(b.published_days)]] : []),
-      [daily ? 'Retencia (rôzne dni)' : 'Retencia (súbory)', b.retention ? fmt.num(b.retention) : 'Neznáma']]
+      ['Dní s potvrdením', fmt.num(b.published_days)],
+      ['Retencia (rôzne dni)', b.retention_unit === 'days' && b.retention ? fmt.num(b.retention) : 'Neznáma']]
       .map(([term, value]) => [h('dt', term), h('dd', value)])),
-    note('Kontrola obnovy sa týka poslednej zálohy. Pomer uvádza potvrdenia pri vytvorení zo všetkých záloh.'));
+    note('Kontrola obnovy sa týka poslednej zálohy. Za každý deň retencie zostáva najnovšia overená kópia podľa času v Bratislave.'));
 }
 
 function flamegraph(frames) {
