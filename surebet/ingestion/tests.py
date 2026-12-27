@@ -2530,7 +2530,7 @@ def test_http_transport_timing_separates_queue_wait_from_ttfb() -> None:
 
 
 def test_http_transport_timing_body_transfer_and_errors() -> None:
-    """Proti reálnemu loopback serveru: streamované telo (pomalé) TTFB nepredlžuje; meraná je len odozva
+    """Proti reálnemu loopback serveru: prenos streamovaného tela TTFB nepredlžuje; meraná je len odozva
     hlavičiek. Do latenčného učenia patria len úspešné 2xx bez presmerovania (zmluva s CDP): chybové statusy
     a presmerovaný reťazec majú plnú diagnostiku (`ttfb_ms`/`latency_ms` v metrics aj stavové `observe`),
     ale netrénujú latenciu ani frontu."""
@@ -2546,56 +2546,82 @@ def test_http_transport_timing_body_transfer_and_errors() -> None:
             pass
 
         def _respond(self, status: int) -> None:
-            time.sleep(0.1)              # server premýšľa: hlavičky až po 100 ms
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
-            for i in range(0, len(payload), 4096):     # prenos tela ďalších ~0,4 s, streamovane
+            for i in range(0, len(payload), 4096):
                 self.wfile.write(payload[i:i + 4096])
                 self.wfile.flush()
-                time.sleep(0.03)
 
         def do_GET(self):
             if self.path.startswith("/redir"):
                 self.send_response(302)
                 self.send_header("Location", "/big2")
+                self.send_header("Content-Length", "0")
                 self.end_headers()
                 return
             self._respond(500 if self.path.startswith("/err") else 200)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     server.handle_error = lambda *a: None       # klient telo chybovej odpovede nečíta celé (broken pipe je očakávaný)
+    clock = Clock(1000.0)
+    h = PoliteHTTP(f"http://127.0.0.1:{server.server_port}", {}, "ttfb", min_interval=0, clock=clock,
+                   rate_wait=lambda *_: None, rate_initial_rps=2, rate_hard_max_rps=2)
+    before_body = []
+
+    # Čas posúvajú skutočné udalosti na strane klienta, nezávisle od plánovania vlákien servera.
+    def on_headers(response, **_):
+        clock.t += 0.1
+        if response.status_code != 200:
+            return
+        iter_content = response.iter_content
+
+        def timed_body(*args, **kwargs):
+            before_body.append(h.rate.stats())
+            clock.t += 0.4
+            yield from iter_content(*args, **kwargs)
+
+        response.iter_content = timed_body
+
+    h.session.hooks["response"].append(on_headers)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        h = PoliteHTTP(f"http://127.0.0.1:{server.server_port}", {}, "ttfb", min_interval=0,
-                       rate_wait=lambda *_: None, rate_initial_rps=2, rate_hard_max_rps=2)
         r = h.get("/big", endpoint="detail")
-        # bez streamovania by .json() zlyhalo na ne-JSON tele; dôkaz, že klient sám číta telo cez stream
         assert r.error == "invalid_json" and r.bytes_body == len(payload), (r.error, r.bytes_body)
         metrics = h.stats()["metrics"]
-        assert metrics["ttfb_ms"]["p50"] is not None and 50 <= metrics["ttfb_ms"]["p50"] < 350, metrics["ttfb_ms"]
-        assert metrics["latency_ms"]["p50"] >= 400, metrics["latency_ms"]   # koniec tela je zvlášť
-        assert metrics["ttfb_ms"]["p50"] < metrics["latency_ms"]["p50"]     # telo TTFB nepredlžuje
-        assert metrics["queue_wait_ms"]["p50"] is not None and metrics["queue_wait_ms"]["p50"] < 100, \
-            metrics["queue_wait_ms"]
-        rate = h.stats()["adaptive_rate"]
-        assert rate["request_latency_ms"]["p50"] is not None and rate["request_latency_ms"]["p50"] <= 250
-        assert rate["queue_wait_ms"]["count"] == 1, rate["queue_wait_ms"]
+        assert metrics["ttfb_ms"]["p50"] == 100, metrics["ttfb_ms"]
+        assert metrics["latency_ms"]["p50"] == 500, metrics["latency_ms"]
+        assert metrics["queue_wait_ms"]["p50"] == 0, metrics["queue_wait_ms"]
+        assert len(before_body) == 1
+        for rate in (before_body[0], h.stats()["adaptive_rate"]):
+            assert rate["request_latency_ms"]["count"] == 1, rate["request_latency_ms"]
+            assert abs(rate["request_latency_ms"]["p50"] - 100) < .001, rate["request_latency_ms"]
+            assert rate["queue_wait_ms"]["count"] == 1, rate["queue_wait_ms"]
         # chybový status: TTFB a latencia v metrikách + stavová spätná väzba, ale bez tréningu učenia
-        h.get("/err", endpoint="detail")
+        error = h.get("/err", endpoint="detail")
+        assert error.status == 500 and error.error == "server_error", (error.status, error.error)
         trained = h.stats()["adaptive_rate"]
         assert trained["request_latency_ms"]["count"] == 1 and trained["queue_wait_ms"]["count"] == 1, trained
         assert trained["sample_count"] == 2, trained                      # chyba sa počíta do odozvy aj brzd
+        # V posledných 50 ms je len chyba; staršia 200 by zakryla chýbajúcu diagnostiku 500.
+        failed = h.metrics(window=0.05)
+        assert failed["status"] == {"500": 1}, failed["status"]
+        assert failed["ttfb_ms"]["p50"] == failed["latency_ms"]["p50"] == 100, failed
         m2 = h.stats()["metrics"]
-        assert m2["ttfb_ms"]["p50"] is not None                            # diagnostika TTFB sa zachová aj pre chyby
+        assert m2["ttfb_ms"]["p50"] == 100, m2["ttfb_ms"]
         assert (m2["ttfb_ms"]["p95"] or 0) < (m2["latency_ms"]["p95"] or 0), (m2["ttfb_ms"], m2["latency_ms"])
         # presmerovaný reťazec ukončený 2xx sa z učenia vynecháva (nejednoznačné priradenie, ako v CDP)
-        h.get("/redir", endpoint="detail")
+        redirected = h.get("/redir", endpoint="detail")
+        assert redirected.status == 200 and redirected.error == "invalid_json", (redirected.status, redirected.error)
+        assert redirected.bytes_body == len(payload), redirected.bytes_body
         trained = h.stats()["adaptive_rate"]
         assert trained["request_latency_ms"]["count"] == 1 and trained["queue_wait_ms"]["count"] == 1, trained
-        assert h.stats()["metrics"]["latency_ms"]["p95"] is not None      # diagnóza reťazca v metrics ostáva
+        assert trained["sample_count"] == 3, trained
+        m3 = h.stats()["metrics"]
+        assert m3["ttfb_ms"]["p95"] == 200 and m3["latency_ms"]["p95"] == 600, m3
     finally:
+        h.session.close()
         server.shutdown()
         server.server_close()
     # spojenie odmietnuté: žiadne hlavičky -> žiadna vzorka latencie ani čakania vo fronte
