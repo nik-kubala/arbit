@@ -265,7 +265,7 @@ def _symbol(value):
 _SVG_LIMIT = 2_000_000
 
 
-def _graph(stream, kind):
+def _graph(stream, kind, *, gateway_replay):
     """Reconstruct geometry only. HTML, SVG attributes, styles, links and arbitrary text stay local."""
     raw = stream.read(_SVG_LIMIT + 1)
     if (len(raw) > _SVG_LIMIT or b"<!" in raw or b"\0" in raw or raw.count(b"<") > 40000
@@ -276,9 +276,13 @@ def _graph(stream, kind):
         raise ValueError("svg")
     # S1 v1 puts provenance in the graph header, not the index. Only emit an enum.
     suffix = " · root below · frames under 1 px hidden"
-    sources = [_SOURCES[kind].get(t.text.removesuffix(suffix)) for t in root.findall("{*}text")
-               if t.text and t.text.endswith(suffix)]
-    source = sources[0] if len(sources) == 1 else None
+    headers = [t for t in root.findall("{*}text") if t.text and t.text.endswith(suffix)]
+    source = None
+    if len(headers) == 1 and len(headers[0]) == 0:
+        label = headers[0].text.removesuffix(suffix)
+        if gateway_replay and kind in ("disk", "network"):
+            label = label.removeprefix("synthetic Gateway export · ")
+        source = _SOURCES[kind].get(label)
     out = []
     for group in root.iter():
         if "transform" in group.attrib:
@@ -385,11 +389,12 @@ def profile_summary(directory: Path | None, now: float, *, cache=None) -> dict:
                     continue
                 with suppress(OSError, ValueError):
                     kind = item["kind"]
-                    with _profile_file(fd, name, _SVG_LIMIT, kind) as (stream, key):
+                    gateway_replay = item["offline"] and item["service"] == "gateway"
+                    with _profile_file(fd, name, _SVG_LIMIT, (kind, gateway_replay)) as (stream, key):
                         frames, source, needed = previous.get(key, (None, None, 0))
                         if frames is None and needed <= remaining:
                             try:
-                                frames, source = _graph(stream, kind)
+                                frames, source = _graph(stream, kind, gateway_replay=gateway_replay)
                             except (ValueError, ET.ParseError, RecursionError):
                                 frames, source = [], None
                             needed = len(frames)

@@ -173,6 +173,46 @@ class Files(unittest.TestCase):
         self.assertNotIn("private_marker", json.dumps(item))
         self.assertNotIn(ident, json.dumps(item))
 
+    def test_s1_synthetic_export_requires_exact_offline_gateway_io_header(self):
+        from .resource_files import profile_summary
+        prefix = "synthetic Gateway export · "
+        suffix = " · root below · frames under 1 px hidden"
+        disk = "regular file · logical read + write · page cache included"
+        network = "socket readability · elapsed select including timeouts"
+        cache = {}
+
+        def capture(kind, label, *, service="gateway", offline=True, duplicate=False):
+            ident = ("offline-" if offline else "") + "gateway-" + kind + "-example"
+            row = dict(self.record, id=ident, service=service, kind=kind, svg=ident + ".svg",
+                       html=ident + ".html", unit={"network": "ns", "disk": "bytes", "cpu": "samples"}[kind])
+            self.index.write_text(json.dumps({"version": 1, "profiles": [row]}))
+            path = self.root / row["svg"]
+            if label is not None:
+                header = f"<text>{label}{suffix}</text>"
+                path.write_text("<svg>" + header * (2 if duplicate else 1) +
+                                '<g><title>read</title><rect width="8" height="3"/></g></svg>')
+                path.chmod(0o600)
+            item, = profile_summary(self.root, self.now, cache=cache)["items"]
+            self.assertIs(item["offline"], offline)
+            self.assertNotIn("synthetic Gateway", json.dumps(item))
+            self.assertNotIn("private_marker", json.dumps(item))
+            return item["source"]
+
+        for kind, header, source in (("disk", disk, "file"), ("network", network, "select")):
+            with self.subTest(kind=kind):
+                self.assertEqual(capture(kind, prefix + header), source)
+                # Only the index changes. The cached SVG cannot carry Gateway provenance across services.
+                self.assertIsNone(capture(kind, None, service="inspector"))
+                self.assertIsNone(capture(kind, prefix + header, offline=False))
+                self.assertEqual(capture(kind, header, offline=False), source)
+                self.assertIsNone(capture(kind, prefix + header, duplicate=True))
+                for bad in (prefix + "private_marker", "private_marker · " + header,
+                            prefix * 2 + header, prefix + header + " private_marker",
+                            prefix + header + suffix + "<tspan>private_marker</tspan>"):
+                    self.assertIsNone(capture(kind, bad))
+        self.assertIsNone(capture("network", prefix + disk))
+        self.assertIsNone(capture("cpu", prefix + "SIGPROF · Python main thread"))
+
     def test_s1_ram_preserves_only_known_file_sites(self):
         self.svg.write_text('<svg><g><title>wire.py:42: 610 bytes</title>'
                             '<rect x="4" y="8" width="90" height="22"/></g></svg>')

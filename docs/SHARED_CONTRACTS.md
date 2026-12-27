@@ -1261,11 +1261,18 @@ Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta h
   Výsledok platí iba pri zhode kandidáta a nezmenenej identite adresára, DB, manifestov,
   metadát a sprievodných súborov pred aj po kontrole. Zmena alebo limit → neznámy stav;
   inventúra staršia ako 90 s alebo kontrola staršia ako 1 h 90 s → neaktuálny výsledok.
-  Kontrola nič nezapisuje do archívu a nerozhoduje o povolení stávok.
+  Na jednu inštanciu Inspectora beží najviac jeden proces tejto kontroly. GET ani obnova
+  karty ho nespúšťajú. Aj pri štarte môže čítanie, hashovanie a dočasná kópia zaťažiť disk
+  súbežne so zápisom zálohy alebo kontrolou pripravenosti. Počas publikácie či rotácie môže
+  overenie dočasne zlyhať. Po dokončení zápisu skontroluj nový výsledok a čas; pri trvalej
+  chybe zachovaj archív na diagnostiku. Kontrola nič nezapisuje do archívu a nerozhoduje
+  o povolení stávok.
 - `SUREBET_PROFILES_DIR`: absolútny súkromný adresár mimo Gitu (0700, súbory 0600,
   vlastník procesu, bez odkazov). Voliteľný UTF-8 `index.json` v1 do 1 MiB, najviac
   24 najnovších profilov. Každú minútu sa znova preverí identita a prístup k súborom.
   Z lokálnych SVG do 2 MB sa prenesie iba číselná geometria (2 048 rámcov na profil,
   4 096 spolu), povolené názvy a známy typ merania. Skryté názvy zachovajú poradie
   a hodnotu. Pri vyčerpaní spoločného limitu ostanú hodnoty dostupné bez grafu.
-  `offline-` označuje replay. HTML sa nečíta. Panel nespúšťa profilovanie.
+  `offline-` označuje replay. Prefix `synthetic Gateway export · ` sa uznáva iba pri offline
+  I/O Gateway so známou hlavičkou súboru alebo čakania na soket. Neznámy pôvod sa nezverejní.
+  HTML sa nečíta. Panel nespúšťa profilovanie.

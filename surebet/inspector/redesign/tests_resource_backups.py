@@ -1,11 +1,16 @@
 """Read-only backup diagnostics against real publication receipts from an empty temporary store."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import subprocess
 import tempfile
 import threading
+import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -276,6 +281,57 @@ class BackupSummaryContracts(unittest.TestCase):
             monitor.refresh(T2_S + 1200)
             verify.assert_not_called()
         self.assertEqual(monitor.snapshot(T2_S + 1200)["verify_status"], "unknown")
+
+    def test_parallel_gets_during_publication_do_not_multiply_verifiers_or_change_readiness(self):
+        from ..server import make_server
+        from .resources import ResourceDiagnostics
+
+        db, directory = self._empty_db(), self.root / "archive"
+        now = int(time.time())
+        bt_backup.create_verified_backup(db, directory, now_us=(now - 86400) * 1_000_000)
+        d = ResourceDiagnostics(backups=directory, proc=self.root / "proc")
+        d.sample(now)
+        server = make_server(None, None, port=0, operator_origin="http://localhost:9000", resources=d)
+        worker = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+
+        def get(_):
+            with closing(http.client.HTTPConnection(*server.server_address, timeout=3)) as c:
+                c.request("GET", "/api/resources", headers={"Host": "localhost:9000"})
+                response = c.getresponse()
+                self.assertEqual(response.status, 200)
+                return json.loads(response.read())["backup"]["verify_status"]
+
+        # Keep the real writer in its staging window (including destination
+        # lock on daily writers). Run the actual isolated child and UI reads.
+        copy = bt_backup._materialize_online_backup
+
+        def during_publication(*args, **kwargs):
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                check = pool.submit(d._backups.refresh, now)
+                statuses = list(pool.map(get, range(24)))
+                check.result(timeout=25)
+            self.assertTrue(set(statuses) <= {"unknown", "ok", "failed"})
+            return copy(*args, **kwargs)
+
+        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as launches:
+            with patch.object(bt_backup, "_materialize_online_backup", during_publication):
+                result = bt_backup.create_verified_backup(db, directory, now_us=now * 1_000_000)
+            self.assertTrue(result["verified"])
+            for offset in range(15, 120, 15):
+                d.sample(now + offset)
+                if offset == 60:
+                    d._backups.refresh(now + offset)
+            self.assertEqual(launches.call_count, 1)
+            self.assertEqual(d._backups.snapshot(now + 105)["verify_status"], "unknown")
+        ready = bt_backup.inspect_backup_readiness(directory, now_us=(now + 105) * 1_000_000, db_path=db)
+        self.assertTrue(ready["ready"])
+        self.assertEqual(ready["timestamp_us"], now * 1_000_000)
+        d._backups.refresh(now + 301)
+        self.assertEqual(d._backups.snapshot(now + 301)["verify_status"], "ok")
 
     def test_newest_candidate_change_and_wrong_filename_never_reuse_success(self):
         monitor, directory, path = self._monitor()
