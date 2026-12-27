@@ -46,8 +46,10 @@ Obmedzenie platí pre obe časti rozdeleného trhu 1X2/dvojtip. Tipy sa spájaj�
 aj definície stávky (typ, parametre, variant a rozsah). Pri zhode časov alebo zhodnej podmnožine
 tipov možno zákaz sprísniť bez obnovenia cien. `extra.min_multiple_at` označuje posledný dôkaz
 zákazu, ak sa jeho čas líši od času ceny. `detail_confirmed_at` označuje pôvod detailu.
-Kým trh zostáva v ponuke, zákaz zruší až novší úplný detail s celočíselným `minMultiple=1`.
-Chýbajúci či neplatný údaj ho neruší.
+Úplný detail môže odstrániť trh. V rámci toho istého zápasu si `_Detail` ponechá identitu,
+minimum a čas zákazu. Pri návrate sa použijú len aktuálne ceny a potvrdenia. Zákaz zruší až novší
+úplný detail s celočíselným `minMultiple=1`, zhodným zápasom, tímami, štartom a overenou
+mriežkou zahŕňajúcou všetky uložené tipy. Zoznam ani neúplný detail na zrušenie nestačia.
 
 ## Konfigurácia, spustenie, testy
 
@@ -65,6 +67,6 @@ skontroluj `overview_reconfirmed_markets` a čas detailu.
 Menu sa striedajú po častiach. Zastavenie na limite strán, chýbajúci kurzor alebo opakovanie strany nedokazuje
 koniec ponuky. Ani úplný detail jedného zápasu nepotvrdzuje celé menu.
 
-Ak úplný detail vynechá trh, zberač s ním stratí aj dôkaz zákazu. Pri návrate rovnakého `betId`
-bez pravidla môžu čítačky povoliť sólo. Pri takejto ponuke treba vyčkať na výslovné potvrdenie
-v novšom úplnom detaile.
+Pamäť chýbajúcich trhov má limit 64 pravidiel na zápas, 32 tipov na kľúč, 16 parametrov
+a 256 znakov na textovú zložku kľúča. Pri prekročení sa pozastaví výstup zápasu do konca
+jeho životného cyklu. Vymazaním celého zápasu alebo potvrdenou zmenou štartu pamäť zaniká.

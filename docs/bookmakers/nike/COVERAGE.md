@@ -41,7 +41,9 @@ je `363` riadny čas a `324` víťaz do rozhodnutia. Samotné ID typu nestačí 
 
 Syntetická kontrola `test_min_multiple_reused_bet_id_keeps_tip_sets_per_definition` pokrýva súbeh
 typu `122` (oba tímy dajú gól) a dvojtipu typu `361` po neúplnom detaile s rovnakým `betId`.
-Tip `52` z dvojtipu nedokazuje zákaz na type `122`. Tento prípad nie je súčasťou počtov vyššie.
+Tip `52` z dvojtipu nedokazuje zákaz na type `122`. Testy `test_min_multiple_gap_*` pokrývajú
+aj úplný a čiastočný návrat po prázdnom súpise či inom `betId`, rozdelený trh, opätovné použitie ID,
+poradie odpovedí a prekročenie limitu pamäte. Syntetické prípady nie sú súčasťou počtov vyššie.
 
 ## Neznáme, medzery a nepodporované
 

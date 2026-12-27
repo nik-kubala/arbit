@@ -699,11 +699,13 @@ def _keep_price(previous: Market, fresh: Market) -> bool:
 
 def _keep_limit(market: Market, other: Market) -> Market:
     """Zachovaj prísnejšie minimum bez zmeny ceny alebo dôkazu o jej čase."""
-    limit = other.extra.get("min_multiple", 1)
+    return _with_limit(market, other.extra.get("min_multiple", 1), _limit_at(other))
+
+
+def _with_limit(market: Market, limit: int, at: float) -> Market:
     if limit <= 1:
         return market
     current = market.extra.get("min_multiple", 1)
-    at = _limit_at(other)
     if limit <= current and at <= _limit_at(market):
         return market
     extra = {**market.extra, "min_multiple": max(current, limit)}
@@ -715,6 +717,19 @@ def _keep_limit(market: Market, other: Market) -> Market:
     else:
         extra.pop("min_multiple_at", None)
     return replace(market, extra=extra)
+
+
+def _parts(markets: Iterable[Market], bids) -> dict[str, list[Market]]:
+    parts = {}
+    for m in markets:
+        bid = m.extra.get("bet_id")
+        if bid in bids:
+            parts.setdefault(bid, []).append(m)
+    return parts
+
+
+def _bet_tips(parts: list[Market], definition: tuple) -> frozenset:
+    return frozenset(tip for part in parts if _bet_definition(part) == definition for tip in _tips(part))
 
 
 def merge_limits(markets: Iterable[Market], evidence: Iterable[Market], *,
@@ -735,11 +750,7 @@ def merge_limits(markets: Iterable[Market], evidence: Iterable[Market], *,
     # Zoznam má jednu mriežku, detail môže rozdeliť tie isté tipy na dva trhy.
     # Zhodná podmnožina stačí na zákaz, zmenený tip alebo jeho názov už nie.
     markets = tuple(markets)
-    parts = {}
-    for m in markets:
-        bid = m.extra.get("bet_id")
-        if bid in limits:
-            parts.setdefault(bid, []).append(m)
+    parts = _parts(markets, limits)
     out = []
     for m in markets:
         bid = m.extra.get("bet_id")
@@ -750,13 +761,95 @@ def merge_limits(markets: Iterable[Market], evidence: Iterable[Market], *,
             if _limit_at(other) < cutoff or _bet_definition(m) != _bet_definition(other):
                 continue
             # Pri opätovnom použití betId môže neúplný detail ponechať časť iného trhu.
-            tips = {tip for part in parts[bid] if _bet_definition(part) == _bet_definition(m)
-                    for tip in _tips(part)}
+            tips = _bet_tips(parts[bid], _bet_definition(m))
             observed = _tips(other)
             if observed <= tips or observed >= tips:
                 m = _keep_limit(m, other)
         out.append(m)
     return tuple(out)
+
+
+@dataclass(slots=True)
+class MissingLimits:
+    """Iba identita a dôkaz zákazu pri strate trhu. None namiesto pravidiel = prekročený limit."""
+    event: tuple
+    rules: dict[tuple, tuple[int, float]] | None
+
+
+def _event_key(fx: Fixture) -> tuple:
+    return fx.id, fx.sport_raw, fx.home, fx.away, fx.start
+
+
+def _bounded_key(bid: str, definition: tuple, tips: frozenset) -> bool:
+    typ, params, _, scope = definition
+    return (len(params) <= 16 and len(tips) <= 32
+            and all(isinstance(v, (int, float, str, type(None))) and (not isinstance(v, str) or len(v) <= 256)
+                    for v in (bid, typ, scope, *params))
+            and all(len(code) <= 256 and len(name or "") <= 256 for code, name in tips))
+
+
+def retain_limits(held: MissingLimits | None, fixture: Fixture, *, source: Fixture | None = None,
+                  proof: Fixture | None = None) -> tuple[MissingLimits | None, Fixture]:
+    """Pri výmene súpisu odlož len zákazy, ktoré by zmizli. Cenou je vždy aktuálny trh.
+
+    `source` je pôvodný súpis alebo súbežné sprísnenie. `proof` je prijatý úplný detail
+    pred zlúčením s inými cenami; iba ten môže zrušiť zákaz.
+    """
+    if held and held.rules is None:
+        return held, fixture
+    restricted = [m for m in source.markets if m.extra.get("min_multiple", 1) > 1] if source else []
+    if not held and not restricted:
+        return None, fixture
+    if held is None:
+        held = MissingLimits(_event_key(source), {})
+    rules = held.rules
+    bids = {m.extra["bet_id"] for m in restricted} | {key[0] for key in rules}
+    current = _parts(fixture.markets, bids)
+    proven = (_parts(proof.markets, bids) if proof and not fixture.identity_conflict
+              and all(held.event) and held.event == _event_key(proof) else {})
+
+    def released(bid, definition, tips, at):
+        parts = proven.get(bid)
+        return (parts and proof.confirmed_at > at and tips and tips <= _bet_tips(parts, definition)
+                and all(p.semantics and p.extra.get("min_multiple") == 1 for p in parts))
+
+    if proven:
+        for key, (_, at) in tuple(rules.items()):
+            if released(*key, at):
+                del rules[key]
+    original = _parts(source.markets, bids) if restricted else {}
+    for m in restricted:
+        bid, definition = m.extra["bet_id"], _bet_definition(m)
+        tips = _bet_tips(original[bid], definition)
+        limit, at = m.extra["min_multiple"], _limit_at(m)
+        if not tips or released(bid, definition, tips, at):
+            continue
+        parts = current.get(bid, [])
+        if (held.event == _event_key(fixture) and tips == _bet_tips(parts, definition)
+                and all(p.extra.get("min_multiple", 1) >= limit and _limit_at(p) >= at
+                        for p in parts if _bet_definition(p) == definition)):
+            continue  # trh sám naďalej nesie celý dôkaz
+        key = bid, definition, tips
+        if not _bounded_key(*key) or (len(rules) >= 64 and key not in rules):
+            held.rules = None
+            return held, fixture
+        old, stamp = rules.get(key, (1, 0.0))
+        rules[key] = max(limit, old), max(at, stamp)
+    if not rules:
+        return None, fixture
+    updates = {}
+    for (bid, definition, tips), (limit, at) in rules.items():
+        parts = current.get(bid)
+        if not parts:
+            continue
+        seen = _bet_tips(parts, definition)
+        if seen and (seen <= tips or tips <= seen):
+            for m in parts:
+                if _bet_definition(m) == definition:
+                    updates[m.id] = _with_limit(updates.get(m.id, m), limit, at)
+    if updates:
+        fixture = replace(fixture, markets=tuple(updates.get(m.id, m) for m in fixture.markets))
+    return held, fixture
 
 
 def _consistent(previous: Market, fresh: Market) -> bool:

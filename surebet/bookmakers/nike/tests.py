@@ -1940,6 +1940,101 @@ def test_min_multiple_concurrent_detail_can_clear_older_rule_without_reverting_n
     assert released.selections[0].price == 2.08 and selection_stamp(released.selections[0]) == AT + 5
 
 
+def _limit_gap(at, *, other=False):
+    item = _limit_capture("detail", at, None, count=int(other))
+    data = item["data"]
+    if other:
+        data["bets"][0]["betId"] = "92"
+        data["boxes"][0]["betIds"] = ["92"]
+    else:
+        data.update(bets=[], markets=[], boxes=[])
+    return item
+
+
+def test_min_multiple_gap_preserves_only_rule_on_full_and_partial_return():
+    for other in (False, True):
+        gap = _limit_gap(2, other=other)
+        seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 3), gap)
+        assert [(m.id, market_min_multiple(m)) for m in _limit_markets(*seed)] == ([("92", 1)] if other else [])
+        for count, limit in ((1, None), (2, 1), (1, True), (1, "1")):
+            back = _limit_capture("detail", 4, limit, count=count, price=1.94)
+            m = next(m for m in _limit_markets(*seed, back) if m.id == "91")
+            assert market_min_multiple(m) == 3 and m.extra["min_multiple_at"] == AT + 1
+            assert m.confirmed_at == AT + 4 and m.selections[0].price == 1.94
+            assert all(selection_stamp(s) == AT + 4 for s in m.selections)
+            released, = _limit_markets(*seed, back, _limit_capture("detail", 5, 1))
+            assert market_min_multiple(released) == 1
+
+
+def test_min_multiple_gap_refuses_unproven_release():
+    seed = (_limit_capture("list", 0, 2), _limit_gap(1))
+    missing_start = _limit_capture("detail", 2, 1)
+    missing_start["data"]["sportEvents"][0].pop("expiration")
+    duplicate = _limit_capture("detail", 2, 1, count=2)
+    duplicate["data"]["bets"].append(_limit_capture("detail", 2, 3)["data"]["bets"][0])
+    for attempt in (missing_start, duplicate, _limit_capture("detail", 2, 1, teams=()),
+                    _limit_capture("detail", 2, 1, cells=[_sel("49", "áno", 1.94)]),
+                    _limit_capture("detail", 2, 1, cells=[_sel("99", "áno", 1.94), _sel("50", "nie", 1.72)]),
+                    _limit_capture("list", 2, 1), _limit_capture("detail", 1, 1)):
+        m, = _limit_markets(*seed, attempt, _limit_capture("detail", 3, None))
+        assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 3
+
+
+def test_min_multiple_gap_keeps_new_barriers_and_capture_order():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for kind in ("detail", "list"):
+        tied = _limit_capture(kind, 2, 3)
+        gap = _limit_gap(2)
+        for pair in ((tied, gap), (gap, tied)):
+            m, = _limit_markets(*seed, *pair, _limit_capture("detail", 3, None))
+            assert market_min_multiple(m) == 3
+    pending = (*seed, _limit_capture("list", 2, 3), _limit_gap(3), _limit_capture("list", 5, 2))
+    for at in (4, 5):
+        m, = _limit_markets(*pending, _limit_capture("detail", at, 1))
+        assert market_min_multiple(m) == 3 and m.extra.get("min_multiple_at", m.confirmed_at) == AT + 5
+    m, = _limit_markets(*pending, _limit_capture("detail", 6, 1))
+    assert market_min_multiple(m) == 1
+    # História 91 nesmie obnoviť vyradený starší zákaz na inom trhu.
+    newer = _limit_capture("detail", 6, 1, count=2)
+    late = _limit_capture("list", 5, 3)
+    for item in (newer, late):
+        item["data"]["bets"][0]["betId"] = "92"
+        item["data"]["boxes"][0]["betIds"] = ["92"]
+    m, = _limit_markets(*seed, _limit_capture("detail", 2, 2), _limit_gap(3, other=True), newer, late)
+    assert m.id == "92" and m.confirmed_at == AT + 6 and market_min_multiple(m) == 1
+
+
+def test_min_multiple_gap_split_and_reused_id_release_independently():
+    cells = [_sel("49", "Axelion", 2.0), _sel("88", "remíza", 3.4), _sel("50", "Quorvantis", 3.6),
+             _sel("52", "1X", 1.30), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 2, typ=361, cells=cells),
+            _limit_gap(2), _limit_capture("detail", 3, 1), _limit_gap(4))
+    short = _limit_capture("detail", 5, 1, typ=361, cells=cells[:3])
+    back = _limit_capture("detail", 6, None, typ=361, cells=cells[::-1])
+    markets = _limit_markets(*seed, short, back)
+    assert [(m.id, market_min_multiple(m)) for m in markets] == [("91", 2), ("91/double", 2)]
+    released = _limit_markets(*seed, short, back, _limit_capture("detail", 7, 1, typ=361, cells=cells))
+    assert [market_min_multiple(m) for m in released] == [1, 1]
+
+
+def test_min_multiple_gap_overflow_suspends_only_retained_fixture():
+    many = _limit_capture("detail", 1, 2, count=65)
+    data = many["data"]
+    ids = [str(n) for n in range(91, 156)]
+    data["bets"] = [dict(data["bets"][0], betId=bid) for bid in ids]
+    data["boxes"][0]["betIds"] = ids
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in (_limit_capture("list", 0, 1), many, _limit_gap(2), _limit_capture("detail", 3, None)):
+        assert src.accept(item) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.status == "suspended" and fx.markets[0].id == "91"
+    moved = _limit_capture("detail", 4, None)
+    moved["data"]["sportEvents"][0]["expiration"] = datetime.fromtimestamp(AT + 10800, timezone.utc).isoformat()
+    assert src.accept(moved) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.status == "open" and market_min_multiple(fx.markets[0]) == 1
+
+
 def test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2():
     """Ochrany: validationRules.minMultiple>1, locked bunka s kurzom>1, 1X2/DC prepočet a rozpor."""
     from surebet.bookmakers.nike.mapping import merge_catalogue
@@ -2634,6 +2729,11 @@ def run():
     test_min_multiple_list_rule_outlives_older_detail_and_missing_evidence()
     test_min_multiple_first_partial_detail_cannot_release_list_restriction()
     test_min_multiple_concurrent_detail_can_clear_older_rule_without_reverting_newer_price()
+    test_min_multiple_gap_preserves_only_rule_on_full_and_partial_return()
+    test_min_multiple_gap_refuses_unproven_release()
+    test_min_multiple_gap_keeps_new_barriers_and_capture_order()
+    test_min_multiple_gap_split_and_reused_id_release_independently()
+    test_min_multiple_gap_overflow_suspends_only_retained_fixture()
     test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2()
     test_wave1_expanded_classification_and_review_evidence()
     test_wave1_srl_exclusion_and_esports_preserved()

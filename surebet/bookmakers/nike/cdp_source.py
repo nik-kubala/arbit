@@ -44,9 +44,9 @@ from ...ingestion.contract import CLOSED, INTERVAL, SUSPENDED, Coverage, Fixture
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ...ingestion.semantics import engine_market
 from . import INFO
-from .mapping import (ESPORT_GAMES, PRE_MAX_AGE, _event_url, effective_max_age, is_srl_event,
+from .mapping import (ESPORT_GAMES, PRE_MAX_AGE, MissingLimits, _event_url, effective_max_age, is_srl_event,
                       market_review_evidence, merge_catalogue, merge_detail, merge_incomplete, merge_limits, merge_markets,
-                      prematch_fixture, same_matchup, well_formed)
+                      prematch_fixture, retain_limits, same_matchup, well_formed)
 
 SITE = "nike"
 HOSTS = ("nike.sk",)
@@ -139,6 +139,7 @@ class _Detail:
     schedule_pending: bool = False
     closed_at: float = 0.0
     missing_at: float = 0.0
+    limits: MissingLimits | None = None
     _schedule: tuple[Fixture, float | None, list[float]] | None = None
 
     def timing(self) -> tuple[float | None, list[float]]:
@@ -474,6 +475,10 @@ class CaptureSource:
                         detail.schedule_pending = True
                     if not detail.fixture.identity_conflict and not changed:
                         merged_fx, rc, rce = _merge_listing(detail.fixture, fx, detail.complete_at)
+                        if detail.limits or at == detail.complete_at:
+                            # Novšiu cenu z čiastočného detailu nesmie staršia stránka spätne obmedziť.
+                            detail.limits, merged_fx = retain_limits(
+                                detail.limits, merged_fx, source=fx if at >= detail.fixture.confirmed_at else None)
                         detail.fixture = merged_fx
                         self._overview_reconfirmed += rc
                         self._overview_reconfirmed_eligible += rce
@@ -614,11 +619,14 @@ class CaptureSource:
                     head is None or not _schedule_differs(fresh, head) or at > head.confirmed_at))
                 if not stale and not verified_schedule:
                     schedule_pending = True
+            limits = previous.limits if previous else None
+            source = proof = None
             if previous is None:
                 fixture = fresh
             elif (not stale and at == complete_at and verified_schedule
                   and not _schedule_differs(previous.fixture, fresh) and not _contradicts(previous.fixture, fresh)):
                 fixture = replace(previous.fixture, markets=merge_limits(previous.fixture.markets, fresh.markets))
+                source = fresh
             elif stale or at <= complete_at or not same_matchup(previous.fixture, fresh) or not verified_schedule:
                 fixture = previous.fixture
             elif complete and at >= previous.fixture.confirmed_at:
@@ -642,6 +650,14 @@ class CaptureSource:
                 schedule_pending = False
                 prior = previous.fixture.markets if (
                     previous is not None and not _schedule_differs(previous.fixture, fresh)) else ()
+                if limits and fresh.start and limits.event[-1] and fresh.start != limits.event[-1]:
+                    limits = None  # prijatý úplný detail potvrdil iný termín
+                    prior = ()
+                if (event.get("isLive") is False and len({b["betId"] for b in bets}) == len(bets)
+                        and (previous is None or at > previous.fixture.confirmed_at)):
+                    proof = fresh
+                if prior:
+                    source = previous.fixture
                 fixture = replace(fresh, markets=merge_detail(fresh, prior, listed_markets))
             elif (not complete and listed_markets
                   and same_matchup(fixture, listed.fixture)):   # ceny len z toho istého zápasu
@@ -651,12 +667,16 @@ class CaptureSource:
                 fixture = _with_conflict(_with_conflict(fixture, previous.fixture), fresh)
             if listed is not None:
                 fixture = _with_header(fixture, listed.fixture)
+            if accepted_complete and listed_markets:
+                limits, fixture = retain_limits(limits, fixture, source=listed.fixture, proof=proof)
+            if limits or source:
+                limits, fixture = retain_limits(limits, fixture, source=source, proof=proof)
             if accepted_complete:
                 self._incomplete_attempts.pop(eid, None)
             elif not complete and not stale:
                 prev_cnt, prev_at = self._incomplete_attempts.get(eid, (0, 0.0))
                 self._incomplete_attempts[eid] = (prev_cnt + 1, max(prev_at, at))
-            self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at, missing_at)
+            self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at, missing_at, limits)
             if listed is not None and listed.fixture.markets and not _schedule_differs(fixture, listed.fixture):
                 listed.fixture = replace(listed.fixture, markets=())
             self._mutations += 1
@@ -684,7 +704,7 @@ class CaptureSource:
         head = l_fx
         if max(detail.closed_at, l_closed) > detail.complete_at:
             fx = replace(fx, status=CLOSED)
-        elif detail.missing_at:
+        elif detail.missing_at or (detail.limits and detail.limits.rules is None):
             fx = replace(fx, status=SUSPENDED)
         if (head is not None and head.confirmed_at >= detail.complete_at and _schedule_differs(fx, head)):
             # Zoznam vie zápas uzavrieť, nie posunúť platnosť starého detailu na neskorší štart.

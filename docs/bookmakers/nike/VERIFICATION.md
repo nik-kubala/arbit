@@ -36,6 +36,14 @@ Po oddelení tipov podľa definície prešlo 20/20 cielených testov. V deväťk
 čítačky zostali po zákaze len na dvojtipe dva kurzy typu `122`; po zákaze aj na `122` nezostal žiadny.
 Išlo o prenos v pamäti bez externého zberu, používateľského rozhrania a odoslania.
 
+Na `943d98fd` po vynechaní trhu zlyhalo 36 zo 73 syntetických prípadov a 3 zo 16 krokov
+publikácie. Po oprave samostatne aj v spojení s `12e18ad2` prešlo 25/25 cielených testov,
+73/73 prípadov a 16/16 krokov. V štyroch ďalších prípadoch ostal výpočet rozpracovaný
+cez celý výpadok: Scanner ho zamietol a `Lane.apply` vrátil `blocked:native_combo_only`.
+Po vymazaní celého zápasu pri TTL 120 s nový detail bez pravidla opäť vydal dva kurzy.
+Zákaz prijatý až medzi `_check` a `apply` stále umožnil dočasné `publication_verified`;
+nasledujúce čítanie stavu príležitosť zneplatnilo. Doručenie mimo procesu sa netestovalo.
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
