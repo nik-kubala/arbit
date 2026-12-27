@@ -13,7 +13,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import MISSING, asdict, dataclass, field, fields, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -2045,10 +2045,13 @@ def _safe_ts(val: Any, fallback: float) -> float:
 
 
 def _plain_proof_fields(value: Any, names: tuple[str, ...]) -> dict[str, Any]:
+    from dataclasses import MISSING, fields
+
     # Compatibility with explicit dataclass DTOs only. Defaults and aliases are
     # indistinguishable from missing provider data once an object is constructed.
-    required = {f.name for f in fields(value) if f.default is MISSING and f.default_factory is MISSING}
-    if required != set(names) or len(fields(value)) != len(names):
+    schema = fields(value)
+    required = {f.name for f in schema if f.default is MISSING and f.default_factory is MISSING}
+    if required != set(names) or len(schema) != len(names):
         raise ValueError("Missing explicit proof fields")
     return {key: getattr(value, key) for key in names}
 
