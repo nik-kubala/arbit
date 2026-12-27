@@ -244,7 +244,7 @@ _REFUND_SLOTS = {
 }
 
 
-def _command_payload(command_kind: str, payload: Any, stored: sqlite3.Row | None = None) -> Any:
+def _command_payload(command_kind: str, payload: Any, stored: Mapping[str, Any] | None = None) -> Any:
     """Encode normalized refund DTOs without changing explicit JSON or provider evidence."""
     slot = _REFUND_SLOTS.get(command_kind)
     if slot is None or not isinstance(payload, Mapping):
@@ -265,8 +265,7 @@ def _command_payload(command_kind: str, payload: Any, stored: sqlite3.Row | None
     if stored is not None:
         # A short-lived writer persisted both nulls. Select its encoding from
         # the stored shape only; every value in the digest comes from the caller.
-        original = json.loads(stored["payload_json"])
-        proof = original.get(slot) if isinstance(original, dict) else None
+        proof = stored["payload"].get(slot)
         if (
             isinstance(proof, dict) and proof.keys() == fields.keys()
             and proof["direction"] is None and proof["entry_type"] is None
@@ -503,16 +502,36 @@ class ExecutionJournal:
             raise ValueError(f"Invalid recorded_at timestamp: {recorded_at!r}")
         return 0.0 if f == 0.0 else f
 
-    def _command_row(self, command_id: str) -> sqlite3.Row | None:
-        return self._conn.execute(
+    def _command_row(self, command_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
             "SELECT seq, execution_id, command_kind, payload_sha256, payload_json, to_state, result_json "
             "FROM journal_entries WHERE command_id = ?",
             (command_id,),
         ).fetchone()
+        if row is None:
+            return None
+
+        # Verify the stored command independently of the caller, before using
+        # its shape for replay. Use the same canonical digest as recovery.
+        try:
+            stored = dict(row)
+            raw = stored.pop("payload_json")
+            if not isinstance(raw, str):
+                raise JournalIntegrityError("Invalid stored command payload")
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise JournalIntegrityError("Invalid stored command payload")
+            digest = payload_sha256(stored["command_kind"], stored["execution_id"], payload)
+            if stored["payload_sha256"] != digest:
+                raise JournalIntegrityError("Stored command payload digest mismatch")
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            raise JournalIntegrityError("Invalid stored command payload") from None
+        stored["payload"] = payload
+        return stored
 
     @staticmethod
     def _lookup_idempotency(
-        row: sqlite3.Row | None,
+        row: Mapping[str, Any] | None,
         command_id: str,
         command_kind: str,
         execution_id: str,

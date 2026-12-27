@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import decimal
+import json
 import math
 import os
 import sqlite3
@@ -1157,6 +1158,99 @@ class ReceiptProtectionTests(unittest.TestCase):
                                     payload_sha256(command, "pair", {**payload, slot: base}))
         typed = {"action": "record_ledger_refund_confirmation", "refund": refund}
         self.assertEqual(payload_sha256(kind, "pair", typed), payload_sha256(kind, "pair", {**typed, "refund": base}))
+
+    def test_replay_checks_stored_payload_before_trusting_the_callers_digest(self) -> None:
+        with ExecutionJournal(":memory:") as journal:
+            sm = self._submit(journal)
+            self._accept(sm, "confirm", storno_activated=True)
+            sm.fail_leg2_prepare("reject", self.now + 2)
+            sm.begin_storno("cancel", self.now + 3)
+            refund = LedgerRefundConfirmation("receipt", sm.leg1.bookmaker, "credit",
+                                              sm.runtime["leg1_accepted_cents"], self.now + 4)
+            sm.record_ledger_refund_confirmation("refund", self.now + 4, refund)
+            entries = journal.list_entries("pair")
+            plan, row = entries[0], entries[-1]
+            typed = {**row.payload, "refund": refund}
+            before = journal.connection.total_changes
+
+            def duplicate(kind, expected=None):
+                return journal.record_transition(
+                    row.command_id, "pair", command_kind=kind, expected_kinds=expected,
+                    allowed_from={row.from_state}, to_state=row.to_state, event_type=row.event_type,
+                    payload=typed, recorded_at=row.recorded_at,
+                )
+
+            routes = {
+                "create": lambda: journal.create_execution(
+                    plan.command_id, "pair", snapshot={}, runtime={}, payload=plan.payload, recorded_at=plan.recorded_at),
+                "check": lambda: journal.check_idempotency(row.command_id, row.command_kind, "pair", row.payload),
+                "replay": lambda: journal.replay_if_committed(row.command_id, {row.command_kind}, "pair", typed),
+                "transaction": lambda: duplicate(row.command_kind),
+                "multiple kinds": lambda: duplicate("OTHER", {"OTHER", row.command_kind}),
+                "public": lambda: sm.record_ledger_refund_confirmation(row.command_id, self.now + 4, refund),
+            }
+            # Simulate damaged reads, including cases the SQLite constraints
+            # prohibit inserting. The real append-only records remain untouched.
+            def read_row(cursor, values):
+                stored = sqlite3.Row(cursor, values)
+                if "payload_json" not in stored.keys():
+                    return stored
+                data = dict(stored)
+                if fault == "missing":
+                    del data["payload_json"]
+                elif fault == "bytes":
+                    data["payload_json"] = data["payload_json"].encode()
+                elif fault == "digest":
+                    data["payload_sha256"] = None
+                elif fault == "formatted":
+                    data["payload_json"] = json.dumps(json.loads(data["payload_json"]), indent=2)
+                else:
+                    data["payload_json"] = replacement
+                return data
+
+            journal.connection.row_factory = read_row
+            try:
+                for fault, replacement in (
+                    ("missing", None), ("null column", None), ("bytes", None), ("digest", None),
+                    ("malformed", '{"private-test-marker":'), ("changed", '{"private-test-marker":true}'),
+                    ("nonfinite", '{"private-test-marker":1e999}'), ("array", "[]"), ("null", "null"),
+                ):
+                    for route, call in routes.items():
+                        with self.subTest(fault=fault, route=route):
+                            with self.assertRaises(JournalIntegrityError) as caught:
+                                call()
+                            self.assertNotIn("private-test-marker", str(caught.exception))
+                            self.assertFalse(journal.connection.in_transaction)
+                            self.assertEqual(journal.connection.total_changes, before)
+                fault = "formatted"
+                for route, call in routes.items():
+                    with self.subTest(formatted=route):
+                        self.assertTrue(call().replayed)
+            finally:
+                journal.connection.row_factory = sqlite3.Row
+            self.assertEqual(journal.list_entries("pair"), entries)
+            journal.verify_execution_integrity("pair")
+            for route, call in routes.items():
+                with self.subTest(valid=route):
+                    self.assertTrue(call().replayed)
+            self.assertEqual(journal.connection.total_changes, before)
+
+    def test_stored_command_must_be_an_object_even_when_its_digest_matches(self) -> None:
+        with ExecutionJournal(":memory:") as journal:
+            journal.create_execution("plan", "pair", snapshot={}, runtime={}, payload={}, recorded_at=self.now)
+            for value in (None, False, 0, "private-test-marker", []):
+                with self.subTest(value_type=type(value).__name__):
+                    def read_row(cursor, values):
+                        data = dict(sqlite3.Row(cursor, values))
+                        data["payload_json"] = canonical_json(value)
+                        data["payload_sha256"] = payload_sha256("PLAN", "pair", value)
+                        return data
+
+                    journal.connection.row_factory = read_row
+                    with self.assertRaises(JournalIntegrityError):
+                        journal.check_idempotency("plan", "PLAN", "pair", value)
+            journal.connection.row_factory = sqlite3.Row
+            journal.verify_execution_integrity("pair")
 
     def test_receipt_survives_early_rejection_reopen_and_conflicting_replay(self) -> None:
         for route in ("confirm", "cap", "confirmed", "capped"):
