@@ -235,10 +235,44 @@ def _test_v2_live_wal_and_schema_compat(root: Path) -> None:
     schema_bak_dir = root / "schema_baks"
     schema_bak = schema_bak_dir / "bettracker-legacy-schema.sqlite"
     srep = schema.backup(v2_path, schema_bak)
+    assert schema_bak.read_bytes()[18:20] == b"\x01\x01"
+    # Ordinary read-only SQLite tools must not leave WAL/SHM beside new snapshots.
+    probe = sqlite3.connect(schema_bak.as_uri() + "?mode=ro", uri=True)
+    try:
+        assert probe.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+    finally:
+        probe.close()
     vr2 = bt_backup.verify_backup(schema_bak, now_us=NOW_US + 12_000_000)
     assert vr2["ok"] is True, vr2
     assert vr2["sha256"] == srep["sha256"]
     assert vr2["seq"] == srep["last_seq"]
+
+    # Older standalone snapshots retained WAL headers. Even their verification
+    # and offline restore must leave the entire input directory untouched.
+    probe = sqlite3.connect(schema_bak)
+    try:
+        assert probe.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    finally:
+        probe.close()
+    srep["sha256"] = _sha(schema_bak)
+    bt_backup.manifest_path_for(schema_bak).write_text(_json(srep), encoding="utf-8")
+    assert schema_bak.read_bytes()[18:20] == b"\x02\x02"
+    before = {p.name: _sha(p) for p in schema_bak_dir.iterdir()}
+    assert len(before) == 2
+    assert bt_backup.verify_latest_backup(schema_bak_dir)["ok"]
+    assert bt_backup.inspect_backup_readiness(schema_bak_dir, verify_all=True)["ready"]
+    schema.restore(schema_bak, restored_dir / "legacy.sqlite3")
+    assert {p.name: _sha(p) for p in schema_bak_dir.iterdir()} == before
+
+    # A zero-byte WAL is still untrusted. Do not ignore or remove historical pairs.
+    newer = bt_backup.create_verified_backup(v2_path, schema_bak_dir)
+    Path(str(schema_bak) + "-wal").touch(mode=0o600)
+    Path(str(schema_bak) + "-shm").write_bytes(bytes(32768))
+    before = {p.name: _sha(p) for p in schema_bak_dir.iterdir()}
+    assert bt_backup.verify_backup(newer["backup_path"])["ok"]
+    assert "orphan_sidecar_present" in bt_backup.verify_latest_backup(schema_bak_dir)["error_codes"]
+    assert not bt_backup.inspect_backup_readiness(schema_bak_dir, verify_all=True)["ready"]
+    assert {p.name: _sha(p) for p in schema_bak_dir.iterdir()} == before
 
     # v2 adversarial checks (even when attacker forges matching .sha256 manifest):
     adv_dir = root / "v2_adv"
