@@ -44,8 +44,9 @@ v `eventTables`; proti úplnosti môže svedčiť aj `countEventTables`.
 ## Konfigurácia, spustenie, testy
 
 Pri explicitnom `INGEST_REMOTE` pre `tipsport` použije Runner `build_remote()`. Lokálny `adapter.build()`
-vždy číta prijímač na `TIPSPORT_SK_LIVE_URL`. Priame `TipsportAdapter.from_config(INFO)` uprednostní
-explicitný export, inak zvolí rovnaký prijímač. Offline test z dočasného adresára
+vždy číta prijímač na `TIPSPORT_SK_LIVE_URL`. Priame `TipsportAdapter.from_config(INFO)` použije
+prijímač iba pri chýbajúcom kľúči `tipsport`. Ak je kľúč prítomný, vyžaduje rovnako ako Runner
+text s aspoň jednou neprázdnou adresou exportu, inak vyvolá `AdapterUnavailable`. Offline test z dočasného adresára
 s `PYTHONPATH` nastaveným na koreň repozitára: `python -m surebet.bookmakers.tipsport.tests`.
 
 ## Ladenie

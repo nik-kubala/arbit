@@ -6,6 +6,7 @@ Bez presmerovania `build()` zachováva adresu, diagnostiku a pripravenosť prij�
 from __future__ import annotations
 
 from ... import config
+from ...ingestion.registry import AdapterUnavailable
 from ...ingestion.wire import BaseChromeAdapter
 from . import INFO
 
@@ -17,8 +18,13 @@ class TipsportAdapter(BaseChromeAdapter):
 
     @classmethod
     def from_config(cls, info) -> TipsportAdapter:
-        """Bez explicitného exportu je zdrojom Tipsportu prijímač rozšírenia."""
-        url = config.INGEST_REMOTE.get(info.key) or config.TIPSPORT_SK_LIVE_URL
+        """Prijímač rozšírenia je predvolený iba pri chýbajúcom kľúči exportu."""
+        if info.key in config.INGEST_REMOTE:
+            url = config.INGEST_REMOTE[info.key]
+            if not isinstance(url, str) or not any(part.strip().rstrip("/") for part in url.split("|")):
+                raise AdapterUnavailable(f"{info.key}: empty INGEST_REMOTE")
+        else:
+            url = config.TIPSPORT_SK_LIVE_URL
         return cls(info, url, config.INGEST_REMOTE_TOKEN)
 
     def status(self) -> dict:

@@ -1200,6 +1200,20 @@ def test_from_config_defaults_to_receiver_and_honours_explicit_export():
             assert TipsportAdapter.from_config(INFO).url == "https://export.invalid"
             # Runner volá pri presmerovaní build_remote(); lokálna továreň patrí prijímaču.
             assert build().url == "https://receiver.invalid"
+        with patch.dict(config.INGEST_REMOTE, {INFO.key: "https://one.invalid/ | https://two.invalid/"}):
+            assert TipsportAdapter.from_config(INFO).url == "https://one.invalid|https://two.invalid"
+
+
+def test_from_config_rejects_empty_explicit_export():
+    from unittest.mock import patch
+
+    for value in ("", " \t", "|", " / | // ", None, 42):
+        with patch.object(config, "INGEST_REMOTE", {INFO.key: value}):
+            try:
+                TipsportAdapter.from_config(INFO)
+            except registry.AdapterUnavailable:
+                continue
+            raise AssertionError("Prázdny explicitný export musí zablokovať vytvorenie čítača")
 
 
 def test_build_from_config():
