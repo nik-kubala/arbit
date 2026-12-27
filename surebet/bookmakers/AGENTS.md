@@ -25,6 +25,7 @@ Core principle: **collect all accessible native data; classify only what is suff
   Use `ingestion.adapter.BaseHttpAdapter` (Fortuna) or `ingestion.wire.BaseChromeAdapter` (Niké) where applicable.
   Explicit `INGEST_REMOTE` skips `build()`; set `REMOTE_ADAPTER` for a specialized reader (Niké).
   Empty exports fail closed. Implement `docs/SHARED_CONTRACTS.md`. Registration grants no permissions.
+  `INFO.session.account_access_stopped` governs account access only. Keep PREMATCH source controls independent.
 - Never build a bookmaker-specific matcher, event identity, scheduler, AdaptiveRate, revalidation queue, OddsStore,
   Review Queue or proxy manager without proving that the shared one cannot support the need.
 - `enabled=false` blocks scheduling and collection through every startup path, including explicit start commands and

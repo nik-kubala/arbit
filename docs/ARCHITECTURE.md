@@ -35,7 +35,9 @@ identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
   bez schválenej exekúcie je v štatistikách s rolou `FORBIDDEN`. Rola `LEG2_ONLY`
   vylučuje prvú nohu aj pri dostupnom storne. SYNOTtip je iba druhá noha,
   Stake je trvalo zakázaný. `INFO.live` označuje kurzy počas zápasu.
-  LIVE exekúcia má samostatné brány a ostáva vypnutá.
+  LIVE exekúcia má samostatné brány a ostáva vypnutá. `account_access_stopped()`
+  kontroluje zákaz z `INFO.session` aj aktuálny zákaz účtu pred odoslaním požiadavky
+  a znova v oboch brokeroch. Zber PREMATCH má vlastné obmedzenia.
 - **Analytika a exekúcia:** oba extraktory SQLite zachovajú súhrny registrovaných
   SK relácií. Párové štatistiky, odporúčania a alokácie vychádzajú z `PILOT_DRY_PAIRS`.
   `permits_leg()` vyžaduje na prvú nohu `EITHER` a overené online storno.

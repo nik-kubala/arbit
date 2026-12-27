@@ -28,6 +28,9 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   rich diagnostics redacted, for agents only.
 - Money is integer cents and exact `Fraction`/`Decimal`, never float. Never raise a hard cap to make a test pass.
 - Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
+- Recheck `bookmaker_registry.account_access_stopped()` before dispatch and broker admission, including WARM
+  reuse, DRY preparation and route reopening. A keeper, prior login or validated route cannot lift an account
+  STOP. Keep local diagnostics and teardown available.
 - Serialize manual and keeper session I/O with `PilotStore.session_action()` or `session_io()`; keep SQLite
   transactions short. Manual VNC stop needs a fresh matching stop receipt and an independent inactive status under
   the same lock. Recovery requires fresh inactivity. Check authentication separately. Never redate imported evidence.

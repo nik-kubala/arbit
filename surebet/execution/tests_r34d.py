@@ -51,6 +51,10 @@ class RestartTests(unittest.TestCase):
                     for _ in range(3):
                         keeper.run_cycle(bookmakers=(book,))
                         self.now += 1300
+                if book == "MonacoBetSK":
+                    self.assertEqual((bridge.seen, bridge.relogins), (0, 0))
+                    self.assertFalse(self.store.get_session(book).logged_in)
+                    continue
                 self.assertEqual(bridge.relogins, 1)
                 sess = self.store.get_session(book)
                 self.assertEqual((sess.manual_vnc_required, sess.logged_in), (True, False))
@@ -64,25 +68,25 @@ class RestartTests(unittest.TestCase):
 
     def test_session_lost_right_after_a_successful_login_is_recovered(self):
         # Production 22.12. 21:29: login ok, no good check in between, page unclear three times.
-        self.seed("MonacoBetSK")
+        self.seed("Tipos")
         bridge = _Bridge(GUEST, *[unclear("logged_in_indicator_missing")] * 3, GUEST, relogin=[dict(IN), dict(FAILED), dict(IN)])
         keeper = self.restart(bridge)
-        keeper.run_cycle(bookmakers=("MonacoBetSK",))
-        sess = self.store.get_session("MonacoBetSK")
+        keeper.run_cycle(bookmakers=("Tipos",))
+        sess = self.store.get_session("Tipos")
         self.assertEqual((sess.logged_in, sess.auto_relogin_attempted_at), (True, sess.last_keepalive_at))
         self.now += 700
         for _ in range(3):
-            keeper.run_cycle(bookmakers=("MonacoBetSK",))
+            keeper.run_cycle(bookmakers=("Tipos",))
             self.now += 130
-        self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
+        self.assertTrue(self.store.get_session("Tipos").manual_vnc_required)
         for _ in range(5):  # The second login fails, so there must be no third one.
             self.now += 1300
-            keeper.run_cycle(bookmakers=("MonacoBetSK",))
+            keeper.run_cycle(bookmakers=("Tipos",))
         self.assertEqual(bridge.relogins, 2)
-        self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
+        self.assertTrue(self.store.get_session("Tipos").manual_vnc_required)
 
     def test_bookmaker_that_keeps_ending_sessions_gets_a_bounded_number_of_logins(self):
-        for book, checks in (("MonacoBetSK", (GUEST,)), ("MonacoBetSK", (unclear("logged_in_indicator_missing"),) * 3 + (GUEST,)), ("FortunaSK", (GUEST,))):
+        for book, checks in (("Tipos", (GUEST,)), ("Tipos", (unclear("logged_in_indicator_missing"),) * 3 + (GUEST,)), ("FortunaSK", (GUEST,))):
             with self.subTest(book=book, checks=len(checks)):
                 self.setUp()
                 self.seed(book)
@@ -107,7 +111,7 @@ class RestartTests(unittest.TestCase):
         class Killed(BaseException):
             pass
 
-        for book, was_in in (("FortunaSK", True), ("Synottip", True), ("Synottip", False), ("MonacoBetSK", False)):
+        for book, was_in in (("FortunaSK", True), ("Synottip", True), ("Synottip", False), ("Tipos", False)):
             with self.subTest(book=book, was_in=was_in):
                 self.setUp()
                 self.seed(book, **({} if was_in else {"status": "logged_out", "logged_in": False}))
@@ -213,25 +217,25 @@ class RestartTests(unittest.TestCase):
         for login_age, wait in ((5000, 0), (0, 1200)):
             with self.subTest(login_age=login_age):
                 self.now = NOW
-                self.seed("MonacoBetSK")
-                self.store.update_session_state("MonacoBetSK", {**IN, "last_checked_at": NOW, "last_keepalive_at": NOW,
+                self.seed("Tipos")
+                self.store.update_session_state("Tipos", {**IN, "last_checked_at": NOW, "last_keepalive_at": NOW,
                                                                 "auto_relogin_attempted_at": NOW - login_age}, now_ts=NOW)
                 bridge = _Bridge(*[unclear("logged_in_indicator_missing")] * 3, GUEST)
                 keeper = self.restart(bridge)
                 self.now += 700
-                while not self.store.get_session("MonacoBetSK").manual_vnc_required:
-                    keeper.run_cycle(bookmakers=("MonacoBetSK",))
+                while not self.store.get_session("Tipos").manual_vnc_required:
+                    keeper.run_cycle(bookmakers=("Tipos",))
                     self.now += 30
                     self.assertLess(self.now, NOW + 2000)
                 parked = self.now
                 while not bridge.relogins:
-                    keeper.run_cycle(bookmakers=("MonacoBetSK",))
+                    keeper.run_cycle(bookmakers=("Tipos",))
                     self.now += 30
                     self.assertLess(self.now, NOW + 2000)
                 login = self.now - 30
                 self.assertGreaterEqual(login - (NOW - login_age), 1200)
                 self.assertLessEqual(login - max(parked, NOW - login_age + wait), 60)
-                self.assertTrue(self.store.get_session("MonacoBetSK").logged_in)
+                self.assertTrue(self.store.get_session("Tipos").logged_in)
 
     def test_operator_logout_is_not_undone(self):
         self.seed("Tipos", status="logged_out", logged_in=False, detail="logout")
@@ -257,14 +261,14 @@ class RestartTests(unittest.TestCase):
         self.assertEqual((sess.manual_vnc_required, sess.attention_reason), (True, "probe_inconclusive"))
 
     def test_unclear_page_without_a_stop_is_looked_at_again(self):
-        self.seed("MonacoBetSK", status="needs_attention", logged_in=False, needs_attention=True,
+        self.seed("Tipos", status="needs_attention", logged_in=False, needs_attention=True,
                   attention_reason="logged_in_indicator_missing")
         bridge = _Bridge(unclear("logged_in_indicator_missing"), IN)
         keeper = self.restart(bridge)
         for _ in range(4):
-            keeper.run_cycle(bookmakers=("MonacoBetSK",))
+            keeper.run_cycle(bookmakers=("Tipos",))
             self.now += 700
-        self.assertTrue(self.store.get_session("MonacoBetSK").logged_in)
+        self.assertTrue(self.store.get_session("Tipos").logged_in)
         self.assertEqual(bridge.relogins, 0)
 
 

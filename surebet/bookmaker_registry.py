@@ -1,11 +1,15 @@
 """Read-only views of package INFO for session, proxy and ledger consumers."""
+from pathlib import Path
 from types import MappingProxyType
+from urllib.parse import unquote, urlsplit
 
 from .ingestion.registry import session_aliases, sessions
 
 _SESSIONS = sessions()
 BOOK_KEYS = MappingProxyType({i.bookmaker: i.key for i in _SESSIONS})
 SESSION_BOOKS = tuple(BOOK_KEYS)
+ACCOUNT_ACCESS_STOPS = frozenset(i.bookmaker for i in _SESSIONS if i.session.account_access_stopped)
+ACCOUNT_STOP_DIR = Path("/etc/surebet-account-stops")
 SK_BOOKS = tuple(i.bookmaker for i in _SESSIONS if i.session.sk)
 EXECUTION_ROLES = MappingProxyType({i.bookmaker: i.session.execution_role for i in _SESSIONS})
 APPROVED_ADAPTERS = frozenset(book for book, role in EXECUTION_ROLES.items() if role != "FORBIDDEN")
@@ -26,3 +30,43 @@ PROBE_URLS = MappingProxyType({i.bookmaker: i.session.probe_url or LOGIN_URLS[i.
 BROKER_URLS = MappingProxyType({i.bookmaker: i.session.broker_url or PROBE_URLS[i.bookmaker] for i in _SESSIONS})
 WARM_SESSIONS = tuple(sorted((i for i in _SESSIONS if i.session.warm_order is not None),
                              key=lambda i: i.session.warm_order))
+_ACCOUNT_DOMAINS = MappingProxyType({
+    i.bookmaker: frozenset(i.session.account_stop_domains + i.session.top_origin_hosts)
+    | {urlsplit(urls[i.bookmaker]).hostname for urls in (LOGIN_URLS, PROBE_URLS, BROKER_URLS)}
+    for i in _SESSIONS
+})
+
+
+def account_access_stopped(bookmaker: str, *additional_checks) -> bool:
+    """Recheck at admission. Runtime markers and optional vetoes can only narrow account access."""
+    if not isinstance(bookmaker, str) or bookmaker not in BOOK_KEYS or bookmaker in ACCOUNT_ACCESS_STOPS:
+        return True
+    # One shared, deny-only marker per registry key. Never open it, follow a
+    # symlink, cache a negative result, or consult the PREMATCH collector state.
+    try:
+        (ACCOUNT_STOP_DIR / BOOK_KEYS[bookmaker]).lstat()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        return True
+    else:
+        return True
+    try:
+        return any(check(bookmaker) is not False for check in additional_checks if check is not None)
+    except Exception:
+        return True
+
+
+def account_destination_stopped(url: object) -> bool:
+    """A different book's slot must not be used to navigate to a stopped account."""
+    if not url or url == "about:blank":
+        return False
+    try:
+        target = urlsplit(str(url).replace("\\", "/"))
+        host = unquote(target.hostname or "").encode("idna").decode("ascii").lower().rstrip(".")
+    except (ValueError, UnicodeError):
+        return True
+    if not host or target.scheme not in ("http", "https"):
+        return True
+    return any(account_access_stopped(book) for book, domains in _ACCOUNT_DOMAINS.items()
+               if any(d and (host == d or host.endswith("." + d)) for d in domains))

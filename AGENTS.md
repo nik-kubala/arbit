@@ -40,6 +40,7 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - **Current state:** `surebet/ingestion/registry.py` discovers `INFO` in `surebet/bookmakers/<key>/__init__.py`.
   Extend its `collector_mode` and optional `SessionInfo` metadata. `surebet/bookmaker_registry.py` projects
   session, proxy and execution constraints; verified cancellation and runtime gates narrow them further.
+  `account_access_stopped()` gates account navigation independently of PREMATCH and saved logins.
   Migrate remaining legacy lists when touched. Check all packages with `check_integration.py --all`.
 
 ## 3. Production and security invariants

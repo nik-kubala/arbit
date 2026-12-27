@@ -12,12 +12,9 @@ permissions or granting ``sudo`` to Inspector:
   ``read_screenshot`` over ``/run/surebet-phase-b-broker/audit-broker.sock``
   matching ``surebet.inspector.pilot_routes.UnixSocketAuditReader``.
 - ``--mode session`` (runs as ``root`` inside ``surebet-phase-b.slice``):
-  accepts ONLY allowlisted ``{action, bookmaker}`` requests. The four manual
-  actions (``login-start``, ``login-stop``, ``check``, ``logout``) are open to
-  exactly the 7 canonical session bookmakers (FortunaSK, NikeSK, Tipos,
-  TipsportSK, Synottip, Stake, MonacoBetSK); automation (``keepalive``,
-  ``relogin``) stays FortunaSK/NikeSK only, while exec-broker warm SIGINT
-  handoff covers all 7 canonical bookmakers.
+  accepts ONLY allowlisted ``{action, bookmaker}`` requests. Account STOP
+  vetoes navigation before warm handoff and again before helper dispatch.
+  Local profile inspection, cleanup and VNC status/stop remain available.
   Every request is strictly serialized through one broker lock, wraps
   ``check --mode probe`` in a Guard-bound ``systemd-run`` transient unit
   as ``User=surebet-exec`` (``MemoryMax=2G``, ``0`` swap, ``Nice=10``,
@@ -48,24 +45,23 @@ import threading
 import time
 from typing import Any, Callable, Mapping
 
-CANONICAL_SESSION_BOOKMAKERS: tuple[str, ...] = (
-    "FortunaSK",
-    "NikeSK",
-    "Tipos",
-    "TipsportSK",
-    "Synottip",
-    "Stake",
-    "MonacoBetSK",
-)
+# Same release-local, stdlib-only registry as the privileged route writer.
+_ROOT = Path(__file__).resolve().parents[3]
+if not (_ROOT / "surebet/bookmaker_registry.py").is_file():
+    raise RuntimeError("session_registry_unavailable")
+sys.path.insert(0, str(_ROOT))
+try:
+    from surebet.bookmaker_registry import (
+        APPROVED_ADAPTERS, SESSION_BOOKS as CANONICAL_SESSION_BOOKMAKERS, SK_BOOKS, account_access_stopped,
+    )
+finally:
+    sys.path.pop(0)
+
 ALLOWED_BOOKMAKERS: frozenset[str] = frozenset(CANONICAL_SESSION_BOOKMAKERS)
-# Four manual session actions: open to all 7 canonical bookmakers.
 ALLOWED_SESSION_ACTIONS: frozenset[str] = frozenset(("login-start", "login-stop", "check", "logout"))
-# Automation actions: strictly the pilot pair (warm handoff + relogin/keepalive).
 ALLOWED_BRIDGE_SESSION_ACTIONS: frozenset[str] = ALLOWED_SESSION_ACTIONS | frozenset(("login-status", "keepalive", "relogin"))
 PAIR_BOOKMAKERS: frozenset[str] = frozenset(("FortunaSK", "NikeSK"))
-AUTO_RELOGIN_BOOKMAKERS: frozenset[str] = frozenset(
-    ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK")
-)
+AUTO_RELOGIN_BOOKMAKERS = APPROVED_ADAPTERS.intersection(SK_BOOKS)
 _RELEASE_ROOT_RE = re.compile(r"^/opt/surebet-phase-b/releases/[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 ALLOWED_CHECK_MODES: frozenset[str] = frozenset(("probe", "offline"))
 ALLOWED_AUDIT_ACTIONS: frozenset[str] = frozenset(
@@ -1094,6 +1090,9 @@ class SessionBrokerHandler:
         if not isinstance(raw_mode, str) or raw_mode not in ALLOWED_CHECK_MODES:
             return _json_err(400, "invalid_request", "Nepovolený režim kontroly relácie.")
         mode = raw_mode
+        local = action in ("login-status", "login-stop", "logout") or (action == "check" and mode == "offline")
+        if not local and account_access_stopped(bookmaker):
+            return _json_err(409, "access_stop", "Prístup k účtu je pozastavený.")
 
         if action in ("keepalive", "relogin"):
             ok_hr, defer_code, defer_detail = self._check_keepalive_headroom()
@@ -1143,6 +1142,8 @@ class SessionBrokerHandler:
         if action != "relogin":
             env["PHASE_B_READONLY_ONLY"] = "1"
         eff_timeout = max(self._timeout, self._relogin_timeout) if action == "relogin" else self._timeout
+        if not local and account_access_stopped(bookmaker):
+            return _json_err(409, "access_stop", "Prístup k účtu je pozastavený.")
         try:
             res = self._run(
                 cmd,
@@ -1256,6 +1257,8 @@ class SessionBrokerHandler:
                 transient_retry: str | None = None
                 try:
                     cmd_retry, transient_retry = self._build_cmd(action, bookmaker, mode)
+                    if not local and account_access_stopped(bookmaker):
+                        return _json_err(409, "access_stop", "Prístup k účtu je pozastavený.")
                     res_retry = self._run(
                         cmd_retry,
                         capture_output=True,

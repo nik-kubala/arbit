@@ -162,7 +162,7 @@ class TestReloginCliAndBrokerAll6(unittest.TestCase):
         with self.assertRaises(SystemExit):
             RELOGIN_CLI._build_parser().parse_args(["--action", "relogin", "--bookmaker", "Stake"])
 
-    def test_broker_allows_6_sk_rejects_stake_and_binds_release_root(self) -> None:
+    def test_broker_checks_account_stop_and_binds_release_root(self) -> None:
         self.assertEqual(BROKER_MOD.AUTO_RELOGIN_BOOKMAKERS, AUTO_RELOGIN_BOOKMAKERS_SET)
         captured = []
 
@@ -184,7 +184,10 @@ class TestReloginCliAndBrokerAll6(unittest.TestCase):
             res_stake = handler.handle({"action": "relogin", "bookmaker": "Stake"})
             self.assertEqual(res_stake["http_status"], 400)
             self.assertEqual(res_stake["error"], "invalid_bookmaker")
-            for bm in ("Tipos", "TipsportSK", "Synottip", "MonacoBetSK"):
+            stopped = handler.handle({"action": "relogin", "bookmaker": "MonacoBetSK"})
+            self.assertEqual((stopped["http_status"], stopped["error"]), (409, "access_stop"))
+            self.assertEqual(captured, [])
+            for bm in ("Tipos", "TipsportSK", "Synottip", "FortunaSK"):
                 res_ok = handler.handle({"action": "relogin", "bookmaker": bm})
                 self.assertTrue(res_ok["ok"], res_ok)
         self.assertEqual(len(captured), 4)

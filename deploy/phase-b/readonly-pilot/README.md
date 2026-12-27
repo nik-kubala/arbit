@@ -153,8 +153,13 @@ Každý účet má vlastný trvalý profil Chromium na serveri. Kontrola použí
 Pri nastavených 20 minútach a platnosti overenia 15 minút je cieľový interval 10 minút (najviac dve tretiny platnosti).
 Pravidelné kontroly sú postupné, štandardne s 25-sekundovým odstupom. Zaťaženie alebo aktívne VNC môžu kontrolu odložiť.
 
-- **MonacoBetSK: ACCESS-STOP.** Zber kurzov nedáva oprávnenie na prácu s účtom. BetTracker nespustí kontrolu,
-  prihlásenie ani upozornenie pre tento účet. Ani cez CLI ho nekontroluj. ChanceSK zostáva vypnutý (`denied_403`).
+- **MonacoBetSK: ACCESS-STOP.** Zber PREMATCH ostáva oddelený. Zákaz v registri platí aj bez keepera,
+  pri uloženom prihlásení a otvorenom slote. Blokuje kontrolu účtu, prihlásenie, WARM, prípravu DRY aj LIVE
+  a uloženie či obnovenie trasy celej dotknutej skupiny. Stav, validácia trasy a ukončenie VNC či slotu
+  zostávajú dostupné. Ani cez CLI účet nekontroluj. ChanceSK zostáva vypnutý (`denied_403`).
+- Ďalší zákaz účtu počas behu: existencia `/etc/surebet-account-stops/<kľúč z INFO.key>` na spoločnom
+  hostiteľovi. Inspector aj oba brokery kontrolujú marker pred ďalšou akciou. Chyba prístupu blokuje akciu.
+  Marker môže iba pridať zákaz; jeho neprítomnosť neruší zákaz z registra. Už odoslanú požiadavku nezastaví.
 - Stav **Neoverené** alebo **Vyžaduje kontrolu** znamená, že chýba jednoznačný dôkaz. Rozporné znaky hosťa a účtu,
   cudzia doména ani samotné presmerovanie neoprávňujú na prihlásenie.
 - Ak dialóg oznámi vypršanie relácie bez potvrdenej HTTP odpovede, kontrola vráti `session_expiry_unconfirmed`.
