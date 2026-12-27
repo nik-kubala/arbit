@@ -18,6 +18,7 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import ModuleType
 
 import requests
 
@@ -28,6 +29,7 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
+from .ingestion.registry import infos as _bookmaker_infos
 from .scanner_arb_history import (begin_quiesce, detected, decided, drain_history, interrupt_run_history, quiesced,
                                   scan_admissible)
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
@@ -603,10 +605,20 @@ def build_notifier(live: bool = False):
     return ConsoleNotifier()
 
 
+# Statické INFO z registra, nie názvy z bežiacich adaptérov. Pri chybe nespúšťaj discovery.
+_INGEST_LABELS = {key: info.bookmaker for key, info in _bookmaker_infos().items()
+                  if type(key) is str and type(info.bookmaker) is str}
+
+
 def _provider_label(provider, index: int) -> str:
-    # Iba presná trieda z už načítaného modulu. Pri chybe neimportuj voliteľné zdroje
-    # a nečítaj provider.name, ktorý môže obsahovať ľubovoľné vstupné dáta.
+    # Iba presná trieda z už načítaného modulu. Nečítaj provider.name ani provider.label.
+    def matches(module, cls):
+        loaded = sys.modules.get(f"{__package__}.{module}")
+        return type(loaded) is ModuleType and type(provider) is vars(loaded).get(cls)
+
     for module, cls, label in (
+        ("demo", "DemoSourceA", "Demo A"),
+        ("demo", "DemoSourceB", "Demo B"),
         ("live", "TipsportLive", "Tipsport LIVE"),
         ("live", "Bet365Live", "Bet365 LIVE"),
         ("live_ws", "TipsportLiveWS", "Tipsport LIVE (WS)"),
@@ -615,9 +627,23 @@ def _provider_label(provider, index: int) -> str:
         ("tipsport", "Tipsport", "Tipsport"),
         ("the_odds_api", "TheOddsAPI", "The Odds API"),
     ):
-        loaded = sys.modules.get(f"{__package__}.providers.{module}")
-        if type(provider) is getattr(loaded, cls, None):
+        if matches(f"providers.{module}", cls):
             return label
+    try:
+        if matches("ingestion.runtime", "IngestProvider"):
+            key, live = provider.runner.adapter.info.key, provider.live
+            if type(key) is str and type(live) is bool and key in _INGEST_LABELS:
+                return _INGEST_LABELS[key] + (" LIVE" if live else " PREMATCH")
+        elif matches("providers.live_ws", "BookLiveWS"):
+            slug = provider.book
+            pulse = sys.modules.get(f"{__package__}.providers.pulsescore")
+            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
+            if type(slug) is str and type(names) is dict:
+                label = names.get(slug)
+                if type(label) is str:
+                    return label + " LIVE (WS)"
+    except Exception:  # noqa: BLE001 – neúplné metadáta nesmú prekryť pôvodnú chybu zdroja
+        pass
     return f"#{index}"
 
 

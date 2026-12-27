@@ -9,8 +9,12 @@ from unittest.mock import Mock, patch
 import requests
 
 from surebet import main, telegram_calc
+from surebet.ingestion import runtime
+from surebet.providers import demo, live_ws
 from surebet.providers.live import Bet365Live, TipsportLive
 from surebet.providers.the_odds_api import TheOddsAPI
+from surebet.providers.tipsport import Tipsport
+from surebet.providers.tipsport_sk_live import TipsportSKLive
 
 
 _MARKER = "synthetic_private_input"
@@ -106,6 +110,89 @@ class MainLogRedaction(unittest.TestCase):
             self.assertEqual(main.fetch_all([provider]), [[]])
         self.assert_safe(logs, "Zdroj #0", "RuntimeError")
         self.assertFalse(any("Tipsport" in line for line in logs.output))
+
+    def _check_sources(self, cases):
+        # Jedna skupina zachová poradie aj vo fetch_all. Na pozadí vykonaj jediný cyklus.
+        providers = [provider for provider, _ in cases]
+        for provider in providers:
+            provider.group = "offline"
+            provider.name = _MARKER
+        with patch.object(main.threading, "Thread"):
+            feed = main.BackgroundFeed(providers)
+        for background in (False, True):
+            with self.assertLogs("surebet", level="ERROR") as logs:
+                if background:
+                    with patch.object(main.time, "sleep", side_effect=StopIteration), self.assertRaises(StopIteration):
+                        feed._run("offline", range(len(providers)))
+                    self.assertTrue(feed._done["offline"].is_set())
+                else:
+                    self.assertEqual(main.fetch_all(providers), [[] for _ in providers])
+            self.assert_safe(logs, "Zdroj", "ValueError")
+            self.assertEqual(len(logs.output), len(cases))
+            for i, (_, label) in enumerate(cases):
+                with self.subTest(background=background, index=i):
+                    line = logs.output[i]
+                    expected = label or f"#{i}"
+                    self.assertTrue(f"Zdroj {expected}:" in line, "wrong source label")
+                    self.assertTrue("ValueError" in line and "sťahovanie" in line)
+                    self.assertEqual("na pozadí" in line, background)
+
+    def test_ingest_export_uses_registry_identity_across_reordering(self):
+        cases = []
+        for key, label in (("tipsport", "TipsportSK LIVE"), ("tipos", "Tipos LIVE"), ("bet365", "Bet365 LIVE")):
+            info = SimpleNamespace(key=key, bookmaker=_MARKER)
+            runner = SimpleNamespace(adapter=SimpleNamespace(info=info), kick=lambda wait: None,
+                                     _started=True, _start_failed=False, store=object())
+            cases.append((runtime.IngestProvider(runner, live=True), label))
+        with patch.object(runtime.bridge, "export", side_effect=ValueError(_MARKER)):
+            self._check_sources(cases)
+            self._check_sources(cases[::-1])
+
+    def test_websocket_bad_date_uses_known_book_across_reordering(self):
+        raw = {"home": "A", "away": "B", "startTime": _MARKER}
+        feed = SimpleNamespace(data=["soccer"], snapshot=lambda sport: [raw])
+        with patch.object(live_ws, "WSRotator", return_value=feed):
+            cases = [(live_ws.BookLiveWS("", slug, ["soccer"]), label)
+                     for slug, label in (("ps3838", "Pinnacle (PS3838) LIVE (WS)"), ("stake", "Stake LIVE (WS)"))]
+        for provider, _ in cases:
+            provider.label = _MARKER
+        self._check_sources(cases)
+        self._check_sources(cases[::-1])
+
+    def test_fixed_source_labels_in_both_fetch_paths(self):
+        cases = []
+        for cls, label in (
+            (demo.DemoSourceA, "Demo A"), (demo.DemoSourceB, "Demo B"),
+            (Tipsport, "Tipsport"), (TheOddsAPI, "The Odds API"),
+            (TipsportSKLive, "Tipsport SK LIVE"), (TipsportLive, "Tipsport LIVE"), (Bet365Live, "Bet365 LIVE"),
+            (live_ws.TipsportLiveWS, "Tipsport LIVE (WS)"), (live_ws.Bet365LiveWS, "Bet365 LIVE (WS)"),
+        ):
+            provider = object.__new__(cls)
+            provider.fetch = Mock(side_effect=ValueError(_MARKER))
+            cases.append((provider, label))
+        self._check_sources(cases)
+
+    def test_invalid_source_metadata_falls_back_to_index_and_never_masks_fetch_failure(self):
+        class BrokenRunner:
+            @property
+            def adapter(self):
+                raise RuntimeError(_MARKER)
+
+        cases = []
+        for cls, key in ((runtime.IngestProvider, "tipos"), (live_ws.BookLiveWS, "stake")):
+            impostor = type(cls.__name__, (cls,), {})
+            for kind, value in ((cls, None), (cls, _MARKER), (cls, []), (cls, type(_MARKER, (str,), {})(key)),
+                                (impostor, key), (cls, BrokenRunner())):
+                provider = object.__new__(kind)
+                if value is not None:
+                    info = SimpleNamespace(key=value, bookmaker=_MARKER)
+                    provider.runner = value if isinstance(value, BrokenRunner) else SimpleNamespace(
+                        adapter=SimpleNamespace(info=info))
+                    provider.live = True
+                    provider.book = value
+                provider.fetch = Mock(side_effect=ValueError(_MARKER))
+                cases.append((provider, None))
+        self._check_sources(cases)
 
     def test_transport_and_database_categories_are_distinct_and_closed(self):
         for error, label in (
