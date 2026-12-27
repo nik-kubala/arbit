@@ -285,8 +285,14 @@ done
 ```
 
 Do `/var/lib/surebet-phase-b/reports/ro-probe-<Bookmaker>-<UTC>.json` sa ukladá sanitizovaný report (`0600`).
-PNG môže vzniknúť iba pri `--offline-fixture` na lokálnej vzorke bez blokovania. Pri blokovaní alebo
-bežnom čítaní sa snímka nevytvorí ani s `--screenshot-out`: obsah stránky môže obsahovať súkromné údaje.
+Pri bežnom čítaní `phaseb-ro-probe` neposiela čítačke cestu k PNG. Aj samotná čítačka ignoruje
+`--screenshot-out` mimo režimu `--offline-fixture`.
+
+`--offline-fixture` používaj iba s dôveryhodnou syntetickou stránkou a čistým dočasným profilom.
+Kontrola vstupnej adresy overuje len loopback. Nepotvrdzuje pôvod ani bezpečnosť obsahu stránky.
+Nikdy nepoužívaj skutočné používateľské údaje, relácie ani profily (vrátane `PHASE_B_RO_PROFILES_DIR`).
+PNG sa nerediguje. V tomto režime ho wrapper vyžiada aj pri samotnom `--output-dir`, ak nezadáš
+`--no-screenshot`. Čítačka snímku uloží len pri `blocked=false` a `kind=none`.
 
 Direct one-command headless CLI invocation from the host shell (runs inside the same `surebet-exec` user with canonical persistent profile `/var/lib/surebet-phase-b/profiles/MonacoBetSK`):
 
