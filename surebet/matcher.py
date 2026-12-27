@@ -3175,12 +3175,14 @@ def _identity_proposals(a: Event, sa, b: Event, sb, anchor, propose) -> None:
 
 
 def _ev_header_sig(ev: Event) -> tuple:
+    # fixture_evidence vyžaduje skutočný začiatok a číta timestamp(); rovnosť datetime
+    # v rovnakej zóne nerozlíši opakovanú hodinu. Rovnaké polia kontroluje _hsig_matches_list.
     refs = ev.refs
     refs_t = () if not refs else (tuple(refs.items()) if len(refs) == 1 else tuple(sorted(refs.items())))
     return (ev.id, ev.sport, ev.league, ev.home, ev.away, ev.native_start, ev.start, ev.live,
             ev.score, ev.competition_id, refs_t, ev.identity_source, ev.participant_ids,
             ev.identity_extra_refs, ev.identity_extra_headers, ev.identity_conflict,
-            ev.esport_game, ev.squad)
+            ev.esport_game, ev.squad, ev.start_real, ev.start.fold if ev.start is not None else None)
 
 
 def _proof_sig_key(signatures: dict) -> tuple:
@@ -3203,7 +3205,8 @@ def _hsig_matches_list(flat: list[Event], cached: list[tuple]) -> bool:
                 or ev.live != s[7] or ev.score != s[8] or ev.competition_id != s[9]
                 or ev.identity_source != s[11] or ev.participant_ids != s[12]
                 or ev.identity_extra_refs != s[13] or ev.identity_extra_headers != s[14]
-                or ev.identity_conflict != s[15] or ev.esport_game != s[16] or ev.squad != s[17]):
+                or ev.identity_conflict != s[15] or ev.esport_game != s[16] or ev.squad != s[17]
+                or ev.start_real != s[18] or (ev.start is not None and ev.start.fold != s[19])):
             return False
         refs = ev.refs
         sr = s[10]
