@@ -25,3 +25,7 @@ Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
 nenájde. Testy epizód sú metódy `unittest.TestCase`.
 Výnimkou z dočasného pracovného adresára je
 `bash deploy/phase-b/verify-offline.sh`, ktorý potrebuje koreň repozitára.
+
+V úlohe **Phase B offline kontrola** spúšťaj `tests_probe_screenshots` a vybrané
+testy odovzdania argumentov v `TestPhaseBRoProbeFunctional` v samostatných dočasných
+adresároch. Celý `test_readonly_pilot.py` zahŕňa aj testy so skutočným prehliadačom.
