@@ -1,7 +1,8 @@
 """Offline service I/O for operators. Run record() in a clean, single-core test environment.
 
 The child has its own empty cwd, synthetic inputs and no configurable endpoints.
-Network weights are reader select ns. Disk weights are successful logical bytes
+Network weights are client select ns against pre-rendered responses, including
+server dispatch and scheduling. Disk weights are successful logical bytes
 from selected Linux syscalls, including page cache. Syscall elapsed time under
 strace is separate, and includes scheduling/tracing; physical IOPS are unknown.
 """
@@ -11,7 +12,10 @@ import hashlib
 import json
 import os
 import re
+import select
+import selectors
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -27,6 +31,9 @@ from . import capture, report
 
 T0 = 1_893_456_000.0
 PAIR = ("Offline", "prematch")
+WAIT_SCOPE = "client_select_prerendered"
+CHILD_TIMEOUT = 60
+PIPE_LIMIT = 2 << 20
 
 
 def _digest(data):
@@ -67,7 +74,7 @@ class ReaderProfile(report.Profile):
 
         super().__init__("select")
         self.service = service
-        self.calls = Counter()
+        self.wait_samples = 0
         caller = wire.RemoteAdapter._batch if service == "scanner" else Hub._pull_locked
         self.required = [capture.IO.wait_readable.__code__, wire.read_changes.__code__, caller.__code__]
 
@@ -75,26 +82,31 @@ class ReaderProfile(report.Profile):
         sites, codes = _frames(sys._getframe(1))
         if sites[:1] != [self.service] or [code for code in codes if code in self.required] != self.required:
             raise RuntimeError("unattributed socket wait")
-        self.calls.update(code.co_qualname for code in self.required)
         super().add(sites, value)
+        self.wait_samples += 1
 
 
 def _observe(stack, peer, profile, info):
-    """Only the calling reader thread; never the server or another connection."""
+    """Verify bytes and decoded envelopes on both runs; add select only when measured."""
     from surebet.ingestion import wire
 
     owner, recv, decode = threading.get_ident(), socket.socket.recv_into, wire.decode_changes
     io = capture.IO()
     io.network = profile
+    received, decoded = bytearray(), []
 
-    def recv_into(sock, *args, **kwargs):
+    def recv_into(sock, buffer, *args, **kwargs):
         if threading.get_ident() != owner:
-            return recv(sock, *args, **kwargs)
+            return recv(sock, buffer, *args, **kwargs)
         started = time.thread_time_ns()
-        if sock.getpeername() != peer or not io.wait_readable(sock, sock.gettimeout()):
+        if sock.getpeername() != peer or (profile and not io.wait_readable(sock, sock.gettimeout())):
             raise RuntimeError("unexpected peer or timeout")
-        n = recv(sock, *args, **kwargs)
+        n = recv(sock, buffer, *args, **kwargs)
         info["recv_ops"] += 1
+        # A ready select with zero elapsed time does not emit a sample.
+        if profile and profile.wait_samples != info["recv_ops"]:
+            raise ValueError("missing or duplicate wait sample")
+        received.extend(memoryview(buffer)[:n])
         info["recv_bytes"] += n
         info["recv_cpu_ns"] += time.thread_time_ns() - started
         return n
@@ -103,11 +115,13 @@ def _observe(stack, peer, profile, info):
         before, started = info["recv_cpu_ns"], time.thread_time_ns()
         batch, size = decode(*args, **kwargs)
         info["decode_cpu_ns"] += time.thread_time_ns() - started - (info["recv_cpu_ns"] - before)
+        decoded.append((batch, size))
         info["body_bytes"] += size
         return batch, size
 
     stack.enter_context(patch.object(socket.socket, "recv_into", recv_into))
     stack.enter_context(patch.object(wire, "decode_changes", decode_changes))
+    return received, decoded
 
 
 def _batch(count, seq):
@@ -123,17 +137,51 @@ def _batch(count, seq):
                    c.Health(True, "connected", ttl=120.0), after=seq - 1 or None, fixtures=fixtures)
 
 
+def _responses(count, cycles):
+    """Freeze the producer clock, epoch and vector cursors before either reader starts."""
+    from surebet.ingestion import vectors
+    from surebet.ingestion.store import APPLIED, OddsStore
+
+    store = OddsStore(clock=lambda: T0)
+    store.id = "offline"
+    basis, epoch, after, ack = {}, "", None, "-"
+    for seq in range(1, cycles + 1):
+        batch = _batch(count, seq)
+        if store.apply(batch).status != APPLIED:
+            raise ValueError("producer rejected input")
+        expected = store.changes(*PAIR, epoch, after, market_level=True)
+        if expected.kind != batch.kind or expected.fixtures != batch.fixtures:
+            raise ValueError("producer mismatch")
+        body = b"".join(vectors.encode(expected, basis)) + b"null\n"
+        cursor = f"{seq:032x}"
+        header = (f"HTTP/1.0 200 OK\r\nContent-Type: {vectors.MEDIA}\r\nCache-Control: no-store\r\n"
+                  f"{vectors.HEADER}: {ack}:{cursor}\r\nConnection: close\r\n\r\n").encode("ascii")
+        query = dict(bookmaker=PAIR[0], source=PAIR[1], mc="1")
+        if after is not None:
+            query.update(epoch=epoch, after=str(after))
+        yield expected, query, ack, header + body, len(body)
+        epoch, after, ack = expected.epoch, expected.seq, cursor
+
+
 def _network(service, count, cycles, measured):
     import requests
-    from surebet.ingestion import contract as c, wire
-    from surebet.ingestion.store import APPLIED, OddsStore
+    from surebet.ingestion import contract as c, vectors, wire
     from surebet.inspector.hub import Endpoint, Hub
 
     info = Counter()
-    batches = [_batch(count, seq) for seq in range(1, cycles + 1)]
-    store = OddsStore(clock=lambda: T0)
+    responses = list(_responses(count, cycles))
+
+    def send(handler, store, path, query):
+        handler.close_connection = True
+        if (path != wire.PREFIX + "changes" or query != params
+                or handler.headers.get("Accept") != wire.STREAM_MEDIA
+                or handler.headers.get(vectors.HEADER) != f"{service}:{ack}"):
+            return handler.send_error(400)
+        handler.wfile.write(packet)
+
     with ExitStack() as stack:
-        server = stack.enter_context(wire.serve(store, port=0))
+        stack.enter_context(patch.object(wire, "respond_http", send))
+        server = stack.enter_context(wire.serve(None, port=0))
         stack.callback(server.shutdown)
         peer = server.server_address
         base = "http://%s:%s" % peer
@@ -157,18 +205,19 @@ def _network(service, count, cycles, measured):
                 return hub._pull_locked(ep, PAIR)
 
         profile = ReaderProfile(service)
-        if measured:
-            _observe(stack, peer, profile, info)
+        received, decoded = _observe(stack, peer, profile if measured else None, info)
         epoch, after = "", ""
-        outputs, kinds = [], []
-        for batch in batches:
-            if store.apply(batch).status != APPLIED:
-                raise ValueError("producer rejected input")
-            expected = store.changes(*PAIR, epoch, after or None, market_level=True)
-            if expected.kind != batch.kind or expected.fixtures != batch.fixtures:
-                raise ValueError("producer mismatch")
+        outputs, kinds, packets = [], [], []
+        for expected, params, ack, packet, size in responses:
+            received.clear()
+            decoded.clear()
             with _timed(info):
                 result = scanner() if service == "scanner" else inspector()
+            if received != packet or len(decoded) != 1 or decoded[0][1] != size:
+                raise ValueError("response byte mismatch")
+            envelope = c.to_json(decoded[0][0])
+            if _digest(envelope) != _digest(c.to_json(expected)):
+                raise ValueError("response envelope mismatch")
             epoch, after = expected.epoch, expected.seq
             if service == "scanner":
                 if c.to_json(result) != c.to_json(expected):
@@ -181,23 +230,26 @@ def _network(service, count, cycles, measured):
             rows = c.to_json(actual)["fixtures"]
             if rows != c.to_json(expected)["fixtures"]:
                 raise ValueError("fixture mismatch")
-            outputs.append(_digest(rows))
-            kinds.append(expected.kind)
+            packets.append(hashlib.sha256(received).hexdigest())
+            outputs.append(_digest(envelope))
+            kinds.append(decoded[0][0].kind)
         profile.stop()
         if service == "inspector":
             info["ingest_ns"] = round(lane.ingest_sec * 1e9)
             info["room_ns"] = round(lane.wait_sec * 1e9)
         if measured:
-            if (not profile.stacks or profile.calls["read_changes"] != info["recv_ops"]
-                    or not 0 < info["body_bytes"] < info["recv_bytes"]
+            if (not profile.stacks or not 0 < info["body_bytes"] < info["recv_bytes"]
                     or (service == "inspector" and info["body_bytes"] != lane.bytes_in)):
                 raise ValueError("incomplete reader measurement")
-            info["calls"] = profile.calls
+            info["wait_samples"] = profile.wait_samples
+            info["wait_path"] = [code.co_qualname for code in reversed(profile.required)]
+            info["wait_scope"] = WAIT_SCOPE
             info["wait_ns"] = sum(profile.stacks.values())
             info["stacks"] = list(profile.stacks.items())
             info["captured_at"] = profile.captured_at
             info["duration"] = profile.duration
-        return dict(info, digest=_digest(outputs), fixtures=sum(len(b.fixtures) for b in batches), batches=kinds)
+        return dict(info, digest=_digest(outputs), response_digest=_digest(packets),
+                    fixtures=sum(len(b.fixtures) for b, *_ in responses), batches=kinds)
 
 
 def _trace_args(path):
@@ -205,7 +257,8 @@ def _trace_args(path):
     names = ["mark", "state.json", "state.tmp"]
     names += [db + suffix for db in ("events.db", "arb.db") for suffix in ("", "-wal", "-shm")]
     syscalls = "read,write,pread64,pwrite64,fsync,fdatasync,rename,renameat,renameat2"
-    return ["strace", "-qq", "-s", "0", "-T", "-e", "trace=" + syscalls, "-e", "raw=" + syscalls,
+    return ["strace", "-qq", "-s", "0", "-T", "-C", "-U", "calls,name",
+            "-e", "trace=" + syscalls, "-e", "raw=" + syscalls,
             *(arg for name in names for arg in ("-P", str(path / name)))]
 
 
@@ -250,6 +303,26 @@ def _mark(info, measured):
         raise ValueError("unbalanced writer calls")
 
 
+WALS = {"History.flush": "events.db-wal", "ArbHistory.write": "arb.db-wal"}
+
+
+def _wal_start(info, measured):
+    """Observe SQLite's own open files after bootstrap, independently of strace."""
+    info["wal"] = {}
+    for writer, filename in WALS.items():
+        path = Path.cwd() / filename
+        with path.open("rb") as f:
+            header = f.read(32)
+        if len(header) != 32 or int.from_bytes(header[:4], "big") not in (0x377f0682, 0x377f0683):
+            raise ValueError("invalid WAL header")
+        info["wal"][writer] = dict(page=int.from_bytes(header[8:12], "big"), sizes=[path.stat().st_size])
+        if measured:
+            files = [int(p.name) for p in Path("/proc/self/fd").iterdir() if p.exists() and p.samefile(path)]
+            if not files:
+                raise ValueError("missing open WAL")
+            info.setdefault("wal_fds", {})[writer] = files
+
+
 def _disk(service, count, cycles, measured):
     if any(Path.cwd().iterdir()):
         raise FileExistsError("empty scratch directory required")
@@ -270,6 +343,7 @@ def _disk(service, count, cycles, measured):
 
             history = stack.enter_context(closing(History(str(Path.cwd() / "events.db"), clock=lambda: T0)))
             arb = stack.enter_context(closing(ArbHistory(str(Path.cwd() / "arb.db"), clock=lambda: T0)))
+            _wal_start(info, measured)
 
             def inspector(rows):
                 if history.flush() != count or not arb.write(rows):
@@ -303,6 +377,8 @@ def _disk(service, count, cycles, measured):
                 rows = [("A", "offline", record, {"input": {"seq": i}}) for record in records]
                 with _timed(info):
                     inspector(rows)
+                for writer, filename in WALS.items():
+                    info["wal"][writer]["sizes"].append(Path(filename).stat().st_size)
                 changes = history.since(i * count, count)
                 episodes = arb.active_records("inspector", "A", since_last=at)
                 saved = sorted((ep["rec"] for ep in episodes), key=lambda r: int(r["event"]["id"]))
@@ -317,27 +393,90 @@ def _disk(service, count, cycles, measured):
                     captured_at=window.captured_at, duration=window.duration)
 
 
+def _trace_lines(trace):
+    """Require the final strace count table, including calls outside our windows."""
+    lines = trace.splitlines()
+    start = next((i for i, line in enumerate(lines) if line.split() == ["calls", "syscall"]), None)
+    if start is None or len(lines) < start + 5 or not trace.endswith("\n"):
+        raise ValueError("missing syscall summary")
+    counts = Counter(line.partition("(")[0] for line in lines[:start])
+    if (not re.fullmatch(r"-+ +-+", lines[start + 1]) or lines[start + 1] != lines[-2]
+            or lines[-1].split() != [str(start), "total"]):
+        raise ValueError("incomplete syscall count")
+    for line in lines[start + 2:-2]:
+        count, name = line.split()
+        if count != str(counts.pop(name, None)):
+            raise ValueError("incorrect syscall count")
+    if counts:
+        raise ValueError("missing syscall count")
+    return lines[:start]
+
+
+def _check_wal(info, windows):
+    """Only support contiguous WAL frame appends and FULL's trailing sync."""
+    fds = info.pop("wal_fds", {})
+    cycles = info.get("cycles", 0)
+    if (not 1 <= cycles <= 8 or set(info.get("wal", {})) != WALS.keys() or set(fds) != WALS.keys()
+            or len(windows) != cycles * len(WALS)):
+        raise ValueError("missing WAL evidence")
+    for i, (name, calls) in enumerate(windows):
+        cycle, index = divmod(i, len(WALS))
+        writer = tuple(WALS)[index]
+        wal = info["wal"][writer]
+        page, sizes = wal["page"], wal["sizes"]
+        if (name != writer or not calls or len(sizes) != cycles + 1
+                or not 512 <= page <= 65536 or page & (page - 1)):
+            raise ValueError("invalid WAL window")
+        start, end = sizes[cycle:cycle + 2]
+        fd = calls[0][1]
+        if (fd not in fds[writer] or not 32 <= start < end or (start - 32) % (24 + page)
+                or (end - start) % (24 + page) or end - start > 100 << 20):
+            raise ValueError("unsupported WAL growth")
+        if writer == "ArbHistory.write":
+            op, sync_fd, n, offset = calls.pop()
+            if op not in ("fsync", "fdatasync") or (sync_fd, n, offset) != (fd, 0, None):
+                raise ValueError("missing WAL sync")
+        if len(calls) != 2 * ((end - start) // (24 + page)):
+            raise ValueError("incomplete WAL trace")
+        for j, call in enumerate(calls):
+            size = page if j % 2 else 24
+            if call != ("pwrite64", fd, size, start):
+                raise ValueError("unexpected WAL write")
+            start += size
+
+
 def disk_profile(trace, info):
     """Exclude setup, verification, teardown and marker calls from all weights."""
     profile = report.Profile("file", info.pop("duration"), info.pop("captured_at"))
     markers, fd = info.pop("markers"), info.pop("fd")
     paths = defaultdict(Counter)
+    windows = []
+    inspector = "state_bytes" not in info
     stage, pos = None, 0
-    for line in trace.splitlines():
+    for line in _trace_lines(trace):
         match = re.fullmatch(r"(\w+)\(([^)]*)\)\s+= (0x[\da-f]+|0) <(\d+)\.(\d{6})>", line)
         if not match:
             raise ValueError("invalid or failed syscall")
         op, args, result, sec, usec = match.groups()
         n = int(result, 0)
-        if op == "write" and n == 0 and int(args.split(",")[0], 0) == fd:
-            if pos >= len(markers):
+        values = [int(v, 0) for v in args.split(",")]
+        if op == "write" and n == 0 and values[0] == fd:
+            if pos >= len(markers) or len(values) != 3 or values[2] != 0:
                 raise ValueError("unexpected marker")
+            if inspector and stage is None and markers[pos]:
+                windows.append((markers[pos][0], []))
             stage = markers[pos]
             pos += 1
             continue
         if stage is None:
             continue
         name, sites = stage
+        if inspector:
+            if (name != windows[-1][0] or sites[0] != "inspector" or sites[-1] != "execute"
+                    or not ((op == "pwrite64" and len(values) == 4 and values[2] == n)
+                            or (op in ("fdatasync", "fsync") and len(values) == 1 and n == 0))):
+                raise ValueError("unsupported SQLite operation")
+            windows[-1][1].append((op, values[0], n, values[3] if len(values) == 4 else None))
         kind = {"pread64": "read", "pwrite64": "write", "fsync": "sync", "fdatasync": "sync",
                 "renameat": "rename", "renameat2": "rename"}.get(op, op)
         if kind not in ("read", "write", "sync", "rename"):
@@ -355,11 +494,84 @@ def disk_profile(trace, info):
                 or paths["_write_json_atomic"]["write_bytes"] != info["state_bytes"]
                 or paths["_write_json_atomic"]["rename_ops"] != info["cycles"]):
             raise ValueError("incomplete scanner file trace")
-    elif (set(paths) != {"History.flush", "ArbHistory.write"}
-          or any(not p["write_bytes"] for p in paths.values())):
-        raise ValueError("incomplete inspector file trace")
+    else:
+        _check_wal(info, windows)
     info["paths"] = dict(paths)
     return profile
+
+
+def _supervise():
+    """PID 1 in an ephemeral namespace. Its exit tears down even detached descendants."""
+    if os.getpid() != 1 or not os.geteuid() or [n for _, n in socket.if_nameindex()] != ["lo"]:
+        raise RuntimeError("private unprivileged sandbox required")
+    child = subprocess.Popen(sys.argv[1:], stdin=subprocess.DEVNULL)
+    # Only this init owns/reaps the child. Never signal a PID or process group.
+    # stdin is a lifeline held exclusively by the outer reader.
+    with os.fdopen(os.pidfd_open(child.pid), "rb", buffering=0) as pidfd:
+        ready, _, _ = select.select([0, pidfd], [], [], CHILD_TIMEOUT + 1)
+        if pidfd in ready and child.wait() == 0:
+            os._exit(0)
+    os._exit(1)
+
+
+def _bounded_output(proc, deadline):
+    out, err = bytearray(), bytearray()
+    with selectors.DefaultSelector() as pipes:
+        pipes.register(proc.stdout, selectors.EVENT_READ, out)
+        pipes.register(proc.stderr, selectors.EVENT_READ, err)
+        while pipes.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not (ready := pipes.select(remaining)):
+                raise TimeoutError("offline child timed out")
+            for key, _ in ready:
+                data = os.read(key.fd, min(65536, PIPE_LIMIT - len(key.data) + 1))
+                if not data:
+                    pipes.unregister(key.fd)
+                elif len(key.data) + len(data) > PIPE_LIMIT:
+                    raise OverflowError("offline child output limit")
+                else:
+                    key.data.extend(data)
+    try:
+        rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        raise TimeoutError("offline child timed out") from None
+    if rc:
+        raise RuntimeError("offline sandbox or child failed")
+    return out.decode("utf-8"), err.decode("utf-8")
+
+
+def _run_child(args, path):
+    """No fallback to an unsupervised process when namespaces are unavailable."""
+    if sys.platform != "linux" or not os.geteuid() or not hasattr(os, "pidfd_open"):
+        raise RuntimeError("unprivileged Linux with pidfd required")
+    repo = Path(__file__).resolve().parents[2]
+    env = dict(PATH=os.defpath, HOME=str(path), TMPDIR=str(path), PHASE_B_LIVE_EXECUTION="0",
+               PYTHONHASHSEED="0", PYTHONPATH="/repo")
+    cmd = ["bwrap", "--unshare-all", "--unshare-user", "--as-pid-1", "--die-with-parent",
+           "--cap-drop", "ALL", "--ro-bind", "/usr", "/usr", "--symlink", "usr/bin", "/bin",
+           "--ro-bind-try", "/lib", "/lib", "--ro-bind-try", "/lib64", "/lib64",
+           "--ro-bind-try", "/etc/ssl/certs", "/etc/ssl/certs", "--proc", "/proc", "--dev", "/dev",
+           "--ro-bind", repo / "surebet", "/repo/surebet",
+           "--ro-bind", repo / "tools/profiling", "/repo/tools/profiling"]
+    if not Path(sys.prefix).is_relative_to("/usr"):
+        cmd += ["--ro-bind", sys.prefix, sys.prefix]
+    cmd += ["--bind", path, path, "--chdir", path, "--", sys.executable, "-B", "-c",
+            "from tools.profiling.service_io import _supervise; _supervise()", *args]
+    deadline = time.monotonic() + CHILD_TIMEOUT
+    # Defer Ctrl-C across ownership transfer and teardown, including a second interrupt.
+    blocked = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+    try:
+        with subprocess.Popen(cmd, cwd=path, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, start_new_session=True) as proc:
+            try:
+                signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
+                return _bounded_output(proc, deadline)
+            finally:
+                signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGINT})
+                proc.stdin.close()
+                proc.wait()
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, blocked)
 
 
 def replay(service, kind, events, cycles, *, measured=True, scratch=None):
@@ -372,9 +584,6 @@ def replay(service, kind, events, cycles, *, measured=True, scratch=None):
         path = Path(root).resolve()
         if shutil.disk_usage(path).free < (9 << 30) + (100 << 20):
             raise OSError("insufficient offline scratch space")
-        repo = str(Path(__file__).resolve().parents[2])
-        env = dict(PATH=os.defpath, HOME=root, TMPDIR=str(path.parent), PHASE_B_LIVE_EXECUTION="0",
-                   PYTHONHASHSEED="0", PYTHONPATH=repo)
         args = [sys.executable, "-B", "-c",
                 "import json,sys; from tools.profiling.service_io import _disk,_network; "
                 "run = _disk if sys.argv[1] == 'disk' else _network; "
@@ -383,19 +592,88 @@ def replay(service, kind, events, cycles, *, measured=True, scratch=None):
         if measured and kind == "disk":
             args = _trace_args(path) + args
         with report.private_directory(path, lock=False):
-            run = subprocess.run(args, cwd=path, env=env, stdin=subprocess.DEVNULL,
-                                 capture_output=True, timeout=60, text=True)
-        if run.returncode:
-            raise RuntimeError(f"offline {kind} child failed (rc={run.returncode})")
-        info = json.loads(run.stdout)
+            stdout, stderr = _run_child(args, path)
+        info = json.loads(stdout)
         if not measured:
             return None, info
         if kind == "disk":
-            return disk_profile(run.stderr, info), info
+            return disk_profile(stderr, info), info
         profile = report.Profile("select", info.pop("duration"), info.pop("captured_at"))
         for frames, weight in info.pop("stacks"):
             profile.add(frames, weight)
         return profile, info
+
+
+def _check_reader(service, profile, before, info, events, cycles):
+    """Recheck the surviving v1 frames as well as the child's code-object checks."""
+    from surebet.ingestion import wire
+
+    _, reader, caller = ReaderProfile(service).required
+
+    def sites(code):
+        return {f"wire.py:{line}" for _, _, line in code.co_lines() if line}
+
+    def valid_stack(stack):
+        if len(stack) < 4 or stack[1] not in callers or stack[2] not in readers:
+            return False
+        # A wait for HTTP headers, the first body line, or a streamed vector row.
+        tail = stack[3:-1]
+        return (not tail or (len(tail) in (2, 4) and tail[0] in decoder and tail[-1] in lines
+                             and (len(tail) == 2 or (tail[1] == "decode" and tail[2] in fixtures))))
+
+    # hub.py isn't a v1 symbol; its frame is deliberately redacted to "other".
+    callers = sites(caller) if service == "scanner" else {"other"}
+    readers = sites(reader)
+    decoder, lines = sites(wire.decode_changes.__code__), sites(wire._lines.__code__)
+    fixtures = {s for code in wire.decode_changes.__code__.co_consts
+                if getattr(code, "co_name", None) == "fixtures" for s in sites(code)}
+    if (not all(map(valid_stack, profile.stacks))
+            or info.get("wait_path") != [caller.co_qualname, "read_changes", "IO.wait_readable"]
+            or info.get("wait_scope") != WAIT_SCOPE
+            or not 0 < info.get("recv_ops", 0) == info.get("wait_samples")
+            or sum(profile.stacks.values()) != info.get("wait_ns")
+            or not 0 < info.get("body_bytes", 0) < info.get("recv_bytes", 0)
+            or info.get("batches") != ["snapshot"] + ["delta"] * (cycles - 1)
+            or info.get("fixtures") != events * cycles
+            or not re.fullmatch("[0-9a-f]{64}", info.get("response_digest", ""))
+            or any(before.get(k) != info[k] for k in
+                   ("batches", "fixtures", "body_bytes", "recv_bytes", "response_digest"))):
+        raise ValueError("invalid reader path or response parity")
+
+
+def _check_writers(service, profile, before, info, events, cycles):
+    """Reconcile the published stacks with the verified per-writer byte totals."""
+    paths = info.get("paths", {})
+    if service == "scanner":
+        keys = ("cycles", "previous_bytes", "state_bytes")
+        expected = {("scanner", "other", "read"): info.get("previous_bytes"),
+                    ("scanner", "other", "other", "write"): info.get("state_bytes")}
+        if (paths.get("_state_write", {}).get("read_bytes") != info.get("previous_bytes")
+                or paths.get("_write_json_atomic", {}).get("write_bytes") != info.get("state_bytes")
+                or paths.get("_write_json_atomic", {}).get("rename_ops") != cycles):
+            raise ValueError("scanner path mismatch")
+    else:
+        from surebet.inspector.arb_history import ArbHistory
+
+        keys = ("cycles", "wal", "entries", "episodes")
+        if (info.get("entries") != events * cycles or info.get("episodes") != events * cycles
+                or set(info.get("wal", {})) != WALS.keys() or set(paths) != WALS.keys()):
+            raise ValueError("inspector evidence mismatch")
+        for writer, wal in info["wal"].items():
+            sizes = wal["sizes"]
+            if len(sizes) != cycles + 1 or sizes[-1] - sizes[0] != paths[writer]["write_bytes"]:
+                raise ValueError("WAL byte mismatch")
+        code = ArbHistory._transaction.__wrapped__.__code__
+        sites = {f"arb_history.py:{line}" for _, _, line in code.co_lines() if line}
+        expected = {("inspector", "other", "execute", "write"): paths["History.flush"]["write_bytes"]}
+        for stack in profile.stacks:
+            if len(stack) == 5 and stack[1] == "write" and stack[2] in sites and stack[3:] == ("execute", "write"):
+                expected[stack] = paths["ArbHistory.write"]["write_bytes"]
+        if len(expected) != 2 or paths["ArbHistory.write"].get("sync_ops") != cycles:
+            raise ValueError("missing inspector commit")
+    if (info.get("cycles") != cycles or any(info.get(k) != before.get(k) for k in keys)
+            or dict(profile.stacks) != expected):
+        raise ValueError("writer path or replay mismatch")
 
 
 def record(output, service, kind, events, cycles, *, scratch=None):
@@ -410,9 +688,14 @@ def record(output, service, kind, events, cycles, *, scratch=None):
         profile, info = replay(service, kind, events, cycles, measured=True, scratch=scratch)
         source, operations = {"disk": ("file", {"read", "write"}),
                               "network": ("select", {"wait_readable"})}[kind]
-        if (info["digest"] != before["digest"] or profile.source != source or not profile.stacks
+        if (not re.fullmatch("[0-9a-f]{64}", info.get("digest", "")) or info["digest"] != before.get("digest")
+                or profile.source != source or not profile.stacks
                 or any(s[0] != service or s[-1] not in operations for s in profile.stacks)):
             raise ValueError("invalid attribution or replay mismatch")
+        if kind == "network":
+            _check_reader(service, profile, before, info, events, cycles)
+        else:
+            _check_writers(service, profile, before, info, events, cycles)
         row = report.publish(output, service, profile, offline=True, expected_dir=expected)
     return {"profile": row, "total": sum(profile.stacks.values()), "synthetic": True,
             "baseline": before, "measured": info}

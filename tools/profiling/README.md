@@ -55,29 +55,44 @@ pre replay a prevádzku. Nikdy nezamieňať tieto prenosy za telemetriu služby.
 
 ### Scanner a Inspector: syntetické I/O
 
-Z rovnakého izolovaného `work`, s vlastným prázdnym `$OUT` (0700 mimo Git)
-a samostatným `$root/tmp` na disku (voľných aspoň 9 GiB + 100 MiB).
-Na Linuxe nastavte `$CORE` na jedno voľné jadro.
+Z rovnakého izolovaného `work`, s vlastným prázdnym `$OUT` (0700 mimo Git).
+Použite absolútnu cestu bez symlinkov vrátane rodičov (`pwd -P`; napr. `/var`
+na macOS býva symlink).
+Oba režimy vyžadujú samostatný `$root/tmp` na disku (voľných aspoň 9 GiB + 100 MiB).
+Táto dvojica replayov vyžaduje neprivilegovaný Linux, `bwrap`, používateľské,
+PID a sieťové menné priestory, súkromný `/proc` a `pidfd_open`. Pri chýbajúcej
+izolácii sa beh zastaví. Nastavte `$CORE` na jedno voľné jadro.
 Spúšťajte po jednom: `scanner` alebo `inspector`, `network` alebo `disk`,
 10–200 udalostí, 1–8 cyklov.
 
 ```bash
 env -i PATH="$PATH" HOME="$PWD" TMPDIR="$root/tmp" PYTHONPATH="$repo" \
-  PHASE_B_LIVE_EXECUTION=0 PYTHONHASHSEED=0 taskset -c "$CORE" nice -n 12 \
+  PHASE_B_LIVE_EXECUTION=0 PYTHONHASHSEED=0 taskset -c "$CORE" nice -n 17 \
   python3 -B -m tools.profiling.service_io --service scanner --kind network \
   --events 40 --cycles 2 --output "$OUT"
 ```
 
-- **Sieť:** lokálny `wire.serve` so syntetickou snímkou a deltami. `RemoteAdapter._batch`
-  a `Hub._pull_locked` volajú `read_changes`. Šírka je čas v pridanom `select` pred
-  čítaním klienta (ns). JSON rozlišuje celé prijaté bajty, telo, CPU dekódovania
-  mimo obalených čítaní a čas spracovania v Inspectore.
-- **Disk:** Linux `strace -T` sleduje iba vlastný nový proces a jeho dočasné súbory.
+- **Sieť:** pred meraním vznikne snímka a delty cez `OddsStore.changes` a `vectors.encode`.
+  Lokálny `wire.serve` vracia pripravené HTTP odpovede. `RemoteAdapter._batch`
+  a `Hub._pull_locked` volajú `read_changes`. Šírka je čas klienta v pridanom
+  `select` pred čítaním (ns) vrátane plánovania a obsluhy požiadavky na serveri.
+  Nedá sa z neho odvodiť čistý čas prenosu, RTT ani CPU. `wait_samples` počíta
+  vzorky čakania s overenou cestou `wait_path`; jedno volanie `read_changes`
+  môže potrebovať viac čítaní `recv_into`.
+  JSON rozlišuje celé prijaté bajty, telo, CPU dekódovania
+  mimo obalených čítaní a čas spracovania v Inspectore. Oba behy kontrolujú
+  všetky bajty vrátane hlavičiek aj celú dekódovanú dávku pri pevnom čase a epoche.
+- **Disk:** `strace -T -C -U calls,name` sleduje iba vlastný nový proces a jeho dočasné súbory.
   Značky volaní oddeľujú `_state_write` a `_write_json_atomic` od `History.flush`
   a `ArbHistory.write`. Šírka udáva logické bajty vrátane page cache. `paths` obsahuje
   počty a časy syscallov vrátane samostatnej synchronizácie a premenovania.
-  Trasovanie výrazne spomaľuje zápisy; fyzické IOPS zostávajú neznáme.
+  Kontroluje sa záverečný súčet volaní. Inspector podporuje len postupné pridávanie
+  celých rámcov WAL: pre každý zápis porovnáva súbor, offset a veľkosť s rastom WAL
+  v danom cykle. `ArbHistory` vyžaduje aj záverečnú synchronizáciu. Iný priebeh
+  (napr. checkpoint) odmietne. Trasovanie spomaľuje zápisy; fyzické IOPS zostávajú neznáme.
 
+Každý beh má vlastný PID priestor a iba loopback. Pri prerušení, limite 60 s alebo
+prekročení 2 MiB na ktoromkoľvek výstupe ukončenie PID 1 odstráni aj oddelených potomkov.
 `baseline` a `measured` merajú čas volaní; `duration_s` zahŕňa aj kontrolu dát.
 Pri zhode kontrolných súčtov a pôvodu operácií vznikne pár SVG/HTML a položka
 `offline-` vo v1 pre S2. Testy `tools.profiling.test_service_io` štandardne
