@@ -4,7 +4,9 @@ from importlib import import_module
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -1361,6 +1363,9 @@ def _manifest() -> list[str]:
     """Pôvodné poradie. Modul bez prípony :funkcia má vlastné run() vrátane prípravy a čistenia."""
     from .ingestion import registry
 
+    errors = registry.discovery_errors()
+    if errors:
+        raise RuntimeError("Neúplný register adaptérov: " + ", ".join(sorted(errors)))
     adapters = registry.test_modules()
     if not adapters:
         raise RuntimeError("Register nenašiel žiadne testy adaptérov")
@@ -1467,6 +1472,26 @@ _JOBS = range(1, 9)
 _DEFAULT_JOBS = min(6, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
 
 
+def _release_self_test() -> bool:
+    # Aj starší nainštalovaný surebet-release rozbaľuje nový balík do releases/.build-REV.
+    package = Path(__file__).parents[1]
+    return package.parent.name == "releases" and package.name.startswith(".build-")
+
+
+def _scratch_parent() -> str:
+    # Necháme priestor pre sbXXXXXXXX/NNN/t a názvy AF_UNIX soketov aj na macOS.
+    path = os.getenv("TMPDIR", "")
+    if os.path.isabs(path) and len(os.fsencode(path)) <= 40:
+        try:
+            mode = os.stat(path).st_mode
+            if (stat.S_ISDIR(mode) and (mode & stat.S_ISVTX or not mode & 0o022)
+                    and os.access(path, os.W_OK | os.X_OK)):
+                return path
+        except OSError:
+            pass
+    return "/tmp"
+
+
 def _worker():
     name, done = sys.argv[1:]
     del sys.argv[1:]
@@ -1496,19 +1521,32 @@ def _start(name: str, root: Path) -> subprocess.Popen:
 
 
 def _stop(proc: subprocess.Popen) -> bool:
-    """Uprace aj vnorené procesy, ktoré prežili svojho rodiča."""
+    """Iba vlastná relácia z _start. wait() čaká len na lídra, nie na celú skupinu."""
     try:
         os.killpg(proc.pid, signal.SIGKILL)
     except ProcessLookupError:
+        proc.wait(timeout=5)
         return False
-    finally:
-        proc.wait()
-    return True
+    proc.wait(timeout=5)
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # macOS môže pri zániku skupiny krátko hlásiť EPERM. Čakáme na ESRCH.
+            pass
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Skupina procesov stále existuje")
+        time.sleep(0.01)
 
 
 def run(jobs: int = _DEFAULT_JOBS):
-    if jobs not in _JOBS:
+    if type(jobs) is not int or jobs not in _JOBS:
         raise ValueError("Počet procesov musí byť 1 až 8")
+    if _release_self_test():
+        jobs = 1
     names = _manifest()
     if not names:
         raise RuntimeError("Nenašli sa žiadne testy")
@@ -1517,43 +1555,61 @@ def run(jobs: int = _DEFAULT_JOBS):
     pending = iter(enumerate(names))
     active = {}
     failed = []
+    undrained = []
     interrupted = 0
 
     def interrupt(signum, frame):
         nonlocal interrupted
-        interrupted = signum
+        interrupted = interrupted or signum
 
-    # Krátke cesty aj pre AF_UNIX na macOS; exporty musia ležať mimo cwd.
-    with tempfile.TemporaryDirectory(prefix="sb", dir="/tmp") as directory:
-        previous = {s: signal.signal(s, interrupt) for s in (signal.SIGINT, signal.SIGTERM)}
+    def drain(proc):
+        name, _, _ = active.pop(proc)
         try:
-            while not interrupted:
+            return _stop(proc)
+        except (OSError, subprocess.TimeoutExpired):
+            undrained.append(name)
+
+    previous = {}
+    try:
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, interrupt)
+        directory = Path(tempfile.mkdtemp(prefix="sb", dir=_scratch_parent()))
+        try:
+            while not interrupted and not undrained:
                 while len(active) < jobs and not interrupted:
                     item = next(pending, None)
                     if item is None:
                         break
                     index, name = item
-                    root = Path(directory) / str(index)
+                    root = directory / str(index)
                     active[_start(name, root)] = (name, root, time.monotonic())
                 if not active:
                     break
                 for proc, (name, root, start) in list(active.items()):
                     if proc.poll() is None:
                         continue
-                    del active[proc]
-                    leaked = _stop(proc)
+                    leaked = drain(proc)
+                    if undrained:
+                        break
                     print(f"--- {name} ({time.monotonic() - start:.2f} s)", flush=True)
-                    print((root / "log").read_text(encoding="utf-8", errors="replace"), end="", flush=True)
+                    with (root / "log").open(encoding="utf-8", errors="replace") as log:
+                        shutil.copyfileobj(log, sys.stdout)
+                    sys.stdout.flush()
                     if proc.returncode or leaked or not (root / "done").exists():
                         reason = "zostal proces" if leaked else "neúplný beh"
                         failed.append(f"{name}: rc={proc.returncode} ({reason})")
+                    shutil.rmtree(root)
                 if active and not interrupted:
                     time.sleep(0.02)
         finally:
-            for proc in active:
-                _stop(proc)
-            for signum, handler in previous.items():
-                signal.signal(signum, handler)
+            for proc in list(active):
+                drain(proc)
+            if undrained:
+                raise RuntimeError("Neukončené skupiny, dočasné dáta ponechané: " + ", ".join(undrained))
+            shutil.rmtree(directory)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
     if interrupted:
         raise SystemExit(128 + interrupted)
     if failed:

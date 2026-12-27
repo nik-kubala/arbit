@@ -5,6 +5,8 @@ from __future__ import annotations
 import gzip
 import json
 import os
+import queue
+import sys
 import tempfile
 import time
 import threading
@@ -58,28 +60,40 @@ def _write_gz(path: Path, text: str) -> None:
         fh.write(text)
 
 
+class _TestQueue(queue.Queue):
+    def get(self, *args, **kwargs):
+        batch = super().get(*args, **kwargs)
+        if batch is None:
+            raise SystemExit
+        return batch
+
+
 class _TwoBatches(IR.IdentityRecorder):
-    """Skutočný _loop aj _step; tretie čakanie na dáta nahradí bariéra pre koniec testu."""
+    """Skutočný _loop aj _step; pri treťom čakaní už obe dávky prešli spracovaním."""
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
+        self._q = _TestQueue(self._q.maxsize)
         self.drained = threading.Event()
-        self.release = threading.Event()
         self.remaining = 2
 
     def _step(self):
         if self._thread is not None:
             if not self.remaining:
                 self.drained.set()
-                self.release.wait(10)
-                raise SystemExit
             self.remaining -= 1
         super()._step()
 
     def close(self):
-        self.release.set()
-        self._thread.join(10)
-        assert not self._thread.is_alive()
+        if self._thread is None:
+            return
+        self._q.put_nowait(None)  # zobudí aj prvé či druhé čakanie pri predčasnej chybe
+        self._thread.join(2)
+        if self._thread.is_alive():
+            if (exc := sys.exception()) is not None:
+                exc.add_note("Vlákno rekordéra sa neukončilo")
+            else:
+                raise AssertionError("Vlákno rekordéra sa neukončilo")
 
 
 def run() -> None:
