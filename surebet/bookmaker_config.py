@@ -366,6 +366,11 @@ _DEPRECATED_RATE_ENVS = (
 )
 
 
+def cooperative_socket_configured() -> bool:
+    """Opt-in pri vytvorení zdroja, bez načítania .env alebo sprístupnenia cesty adaptéru."""
+    return os.path.isabs(os.environ.get("SUREBET_COOP_SOCKET", ""))
+
+
 def load_bookmaker_config(path: str | Path | None = None, *,
                           budgets_path: str | Path | None = None,
                           env: Mapping[str, str] | None = None) -> BookmakerConfigSet:
