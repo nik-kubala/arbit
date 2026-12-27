@@ -20,7 +20,8 @@ import uuid
 from dataclasses import astuple, dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping
 
-from .contract import OPEN, Fixture, market_confirmation_trusted, market_confirmed_at, selection_stamp, valid_price
+from .contract import (OPEN, Fixture, is_srl_fixture, market_confirmation_trusted, market_confirmed_at,
+                       market_min_multiple, selection_min_multiple, selection_stamp, valid_price)
 
 BOOST_SCHEMA = "surebet-boost/2"
 REFRESH_SCHEMA = "surebet-refresh/1"
@@ -45,6 +46,8 @@ DEFAULT_DEADLINE_MS = 4000
 MAX_DEADLINE_MS = 30_000
 DEFAULT_MAX_CONFIRMED_AGE_SEC = 15.0
 DEFAULT_COOLDOWN_SEC = 15.0
+MAX_RECEIPT_ROWS = 8192
+MAX_RECEIPT_BYTES = 1024 * 1024
 
 
 @dataclass(frozen=True)
@@ -207,11 +210,33 @@ class RefreshRequest:
         )
 
 
-def event_identity(fx: Fixture):
-    return (fx.id, fx.name, fx.sport_raw, fx.sport, fx.start, fx.home, fx.away, fx.competition, fx.competition_id,
-            fx.participant_ids, tuple(sorted(fx.refs.items())), fx.identity_conflict,
-            fx.identity_extra_refs, fx.identity_extra_headers, astuple(fx.squad) if fx.squad else None,
-            fx.extra.get("sportradar_ids"))
+def _sportradar_ids(fx: Fixture) -> tuple[tuple | None, bool]:
+    """Freeze supported IDs only. An alternate anchor is a veto, as in bridge.native_event."""
+    ids = fx.extra.get("sportradar_ids")
+    if ids is None:
+        return None, False
+    if not isinstance(ids, (tuple, list)):
+        return None, True
+    ids = tuple(ids)
+    if any(type(i) not in (str, int) for i in ids):
+        return None, True
+    primary = fx.refs.get("sportradar")
+    return ids, any(str(i) != primary for i in ids)
+
+
+def event_identity(fx: Fixture | None) -> tuple | None:
+    """Snapshot the native header before I/O. Fixture.extra can still be mutated in place."""
+    if fx is None:
+        return None
+    ids, conflict = _sportradar_ids(fx)
+    header = (fx.id, fx.name, fx.sport_raw, fx.sport, fx.start, fx.home, fx.away, fx.competition, fx.competition_id,
+              fx.participant_ids, tuple(sorted(fx.refs.items())), fx.identity_conflict or conflict,
+              fx.identity_extra_refs, fx.identity_extra_headers, astuple(fx.squad) if fx.squad else None, ids)
+    if fx.sport != "esports":
+        return header  # preserve existing non-esports wire fingerprints
+    from ..identity import esport_game
+    game = esport_game(fx.competition, {"esport_game": fx.extra.get("esport_game"), "game": fx.extra.get("game")})
+    return header + (game,)
 
 
 def cell_digest(bookmaker, source, fx, mid, sid, market):
@@ -219,13 +244,99 @@ def cell_digest(bookmaker, source, fx, mid, sid, market):
     content = None
     if market is not None:
         m = market
-        prices = [(s.id, s.name, s.status, s.price, s.role, selection_stamp(s))
-                  for s in m.selections if not sid or sid == s.id]
+        prices = []
+        for s in m.selections:
+            if sid and sid != s.id:
+                continue
+            price = (s.id, s.name, s.status, s.price, s.role, selection_stamp(s))
+            minimum = selection_min_multiple(s)
+            prices.append(price + (minimum,) if minimum > 1 else price)
         content = (m.name, m.type_id, astuple(m.semantics) if m.semantics else None,
                    m.status, market_confirmed_at(fx, m, strict=True), prices)
+        if (minimum := market_min_multiple(m)) > 1:
+            content += (minimum,)
     data = (bookmaker, source, event_identity(fx), fx.live, fx.status, fx.confirmed_at, fx.complete,
             mid, sid, content)
+    # Bind C1 exclusions without changing fingerprints for unrestricted offers.
+    srl, pending = is_srl_fixture(fx), fx.extra.get("reschedule_pending") is True
+    if srl or pending:
+        data += (srl, pending)
     return hashlib.sha256(json.dumps(data, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def offer_digest(m, s):
+    """Negative evidence only: identical terms at an older timestamp keep their original age."""
+    data = (m.type_id, m.name, astuple(m.semantics) if m.semantics else None, market_min_multiple(m),
+            s.name, s.role, s.price, s.status, selection_min_multiple(s))
+    return hashlib.sha256(json.dumps(data, allow_nan=False, separators=(",", ":")).encode()).hexdigest()
+
+
+def full_market_list(fx):
+    return (fx.complete and fx.extra.get("partial_overview") is not True
+            and fx.extra.get("header_only_confirm") is not True and fx.extra.get("partial_source") is None)
+
+
+@dataclass(frozen=True)
+class OfferScope:
+    """What the response can contradict, independently of the cells it can confirm."""
+    complete: bool
+    markets: tuple[tuple[str, str, tuple[tuple[str, str], ...]], ...]
+
+    def covered_cells(self, cells):
+        """Retained data and omissions in a filtered response carry no new evidence."""
+        coverage = {mid: (mode, {sid for sid, _ in prices}) for mid, mode, prices in self.markets}
+        for mid, sid, digest in cells:
+            if mid not in coverage:
+                if self.complete:
+                    yield mid, sid, digest
+                continue
+            mode, observed = coverage[mid]
+            if mode != "retained" and (mode != "partial" or not sid or sid in observed):
+                yield mid, sid, digest
+
+    @classmethod
+    def capture(cls, fx, at, full_detail, retained):
+        complete = full_detail and full_market_list(fx) and fx.confirmed_at == at
+        rows = []
+        for m in fx.markets:
+            if m.id in retained or market_confirmed_at(fx, m, strict=True)[0] != at:
+                if complete:
+                    rows.append((m.id, "retained", ()))
+                continue
+            if (fx.live or fx.status != OPEN or m.status != OPEN
+                    or is_srl_fixture(fx) or fx.extra.get("reschedule_pending") is True):
+                rows.append((m.id, "closed", ()))
+                continue
+            mode = "full" if complete and m.extra.get("partial_source") is None else "partial"
+            rows.append((m.id, mode, tuple((s.id, offer_digest(m, s)) for s in m.selections)))
+        return cls(complete, tuple(rows))
+
+    @classmethod
+    def parse(cls, raw):
+        if not isinstance(raw, dict) or type(raw.get("complete")) is not bool:
+            raise ValueError("invalid_scope")
+        markets = raw.get("markets")
+        if not isinstance(markets, (list, tuple)) or len(markets) > MAX_RECEIPT_ROWS:
+            raise ValueError("invalid_scope_markets")
+        rows = {}
+        remaining = MAX_RECEIPT_ROWS - len(markets)
+        for row in markets:
+            if not isinstance(row, (tuple, list)) or len(row) != 3:
+                raise ValueError("invalid_scope_market")
+            mid, mode, offers = row
+            if (not isinstance(mid, str) or not mid or mid in rows or mode not in ("full", "partial", "retained", "closed")
+                    or (mode == "full" and not raw["complete"]) or (offers and mode in ("retained", "closed"))
+                    or not isinstance(offers, (tuple, list)) or len(offers) > remaining):
+                raise ValueError("invalid_scope_market")
+            remaining -= len(offers)
+            cells = {}
+            for item in offers:
+                if (not isinstance(item, (list, tuple)) or len(item) != 2 or not isinstance(item[0], str)
+                        or not item[0] or item[0] in cells or not isinstance(item[1], str) or len(item[1]) != 64):
+                    raise ValueError("invalid_scope_offer")
+                cells[item[0]] = item[1]
+            rows[mid] = (mid, mode, tuple(cells.items()))
+        return cls(raw["complete"], tuple(rows.values()))
 
 
 @dataclass(frozen=True)
@@ -234,17 +345,29 @@ class NativeReceipt:
     source: str
     at: float
     cells: tuple[tuple[str, str, str], ...]
+    scope: OfferScope | None = field(default=None, compare=False)
 
     @classmethod
-    def capture(cls, req, fx, at):
+    def capture(cls, req, fx, at, *, full_detail=True, retained=(), observation=True):
         if fx.id != req.fixture_id or not _is_finite_num(at) or at <= 0:
             raise ValueError("invalid_native_observation")
         markets = {m.id: m for m in fx.markets}
         if len(markets) != len(fx.markets):
             raise ValueError("ambiguous_market")
-        return cls("prematch", at, tuple(
+        cells = tuple(
             (mid, sid, cell_digest(req.bookmaker, "prematch", fx, mid, sid, markets.get(mid)))
-            for mid in sorted(req.market_ids or markets) for sid in sorted(req.selection_ids or ("",))))
+            for mid in sorted(req.market_ids or markets) for sid in sorted(req.selection_ids or ("",)))
+        return cls("prematch", at, cells, OfferScope.capture(fx, at, full_detail, retained) if observation else None)
+
+    def to_json(self):
+        if len(self.cells) > MAX_RECEIPT_ROWS:
+            return None
+        data = {"source": self.source, "at": self.at, "cells": self.cells}
+        if self.scope is not None:
+            if sum(1 + len(offers) for _, _, offers in self.scope.markets) > MAX_RECEIPT_ROWS:
+                return None
+            data["scope"] = {"complete": self.scope.complete, "markets": self.scope.markets}
+        return data if len(json.dumps(data)) <= MAX_RECEIPT_BYTES else None
 
     def targets(self, req):
         if not req.market_ids:
@@ -257,11 +380,17 @@ class NativeReceipt:
         if not isinstance(raw, dict) or raw.get("source") != "prematch":
             return None
         at, rows = raw.get("at"), raw.get("cells")
-        if (not _is_finite_num(at) or at <= 0 or not isinstance(rows, (tuple, list))
+        if (not _is_finite_num(at) or at <= 0 or not isinstance(rows, (tuple, list)) or len(rows) > MAX_RECEIPT_ROWS
                 or not all(isinstance(r, (tuple, list)) and len(r) == 3 and all(type(v) is str for v in r)
-                           and r[0] and len(r[2]) == 64 for r in rows)):
+                            and r[0] and len(r[2]) == 64 for r in rows)):
             return None
-        return cls("prematch", at, tuple(tuple(r) for r in rows))
+        try:
+            scope = OfferScope.parse(raw["scope"]) if "scope" in raw else None
+            if len(json.dumps(raw)) > MAX_RECEIPT_BYTES:
+                return None
+        except (ValueError, TypeError):
+            return None
+        return cls("prematch", at, tuple(tuple(r) for r in rows), scope)
 
 
 @dataclass(frozen=True)
@@ -287,6 +416,11 @@ class RefreshResult:
         return self.status in (STATUS_REFRESHED, STATUS_FRESH_ENOUGH)
 
     def to_json(self) -> dict[str, Any]:
+        receipt = self.receipt.to_json() if self.receipt else None
+        if self.receipt is not None and receipt is None:
+            # Never truncate a complete scope: a missing row would look like a withdrawal.
+            return replace(self, status=STATUS_ERROR, error="receipt_too_large", receipt=None, markets={},
+                           matched_requested_markets=False, matched_requested_selections=False).to_json()
         return {
             "schema": self.schema,
             "request_id": self.request_id,
@@ -302,8 +436,7 @@ class RefreshResult:
             "matched_requested_markets": self.matched_requested_markets,
             "matched_requested_selections": self.matched_requested_selections,
             "error": self.error,
-            **({"receipt": {"source": self.receipt.source, "at": self.receipt.at,
-                            "cells": self.receipt.cells}} if self.receipt else {}),
+            **({"receipt": receipt} if receipt else {}),
         }
 
     @classmethod
@@ -436,20 +569,25 @@ def fixture_satisfies_fresh_enough(fx: Fixture | None, req: RefreshRequest, now:
 
 def native_status(req, fx, now, *, receipt=None, cutoff=None):
     """Validate the applied observation, with independent clocks for each requested cell."""
-    if (fx is None or fx.id != req.fixture_id or fx.live or fx.identity_conflict
+    if (fx is None or fx.id != req.fixture_id or fx.live or fx.identity_conflict or _sportradar_ids(fx)[1]
+            or is_srl_fixture(fx) or fx.extra.get("reschedule_pending") is True
             or not _is_finite_num(fx.confirmed_at) or fx.confirmed_at > now):
         return STATUS_ERROR
     if receipt is not None:
-        if (not cutoff <= receipt.at <= now or receipt != NativeReceipt.capture(req, fx, receipt.at)):
+        if (not cutoff <= receipt.at <= now or receipt != NativeReceipt.capture(req, fx, receipt.at, observation=False)):
             return STATUS_ERROR
     if fx.status != OPEN or (fx.start is not None and fx.start <= now):
         return STATUS_NOT_FOUND
     missing = False
     open_market = False
     markets = {m.id: m for m in fx.markets}
+    scope = receipt.scope if receipt else None
+    if scope and tuple(scope.covered_cells(receipt.cells)) != receipt.cells:
+        return STATUS_ERROR
     for mid in req.market_ids or markets:
         m = markets.get(mid)
-        if m is None and fx.complete and receipt and fx.confirmed_at == receipt.at:
+        if (m is None and full_market_list(fx) and receipt and fx.confirmed_at == receipt.at
+                and (receipt.scope is None or receipt.scope.complete)):
             missing = True
             continue
         if m is None:
@@ -463,17 +601,22 @@ def native_status(req, fx, now, *, receipt=None, cutoff=None):
             if req.market_ids:
                 missing = True
             continue
+        if req.market_ids and market_min_multiple(m) > 1:
+            return STATUS_ERROR
         open_market = True
         for sid in req.selection_ids:
             found = [s for s in m.selections if s.id == sid]
             if len(found) > 1:
+                return STATUS_ERROR
+            if not found and (not full_market_list(fx) or m.extra.get("partial_source") is not None
+                              or (receipt and receipt.scope and not receipt.scope.complete)):
                 return STATUS_ERROR
             if not found or not found[0].offered:
                 missing = True
                 continue
             s, = found
             stamp = selection_stamp(s)
-            if (not valid_price(s.price) or stamp is None or not 0 <= now - stamp <= ttl
+            if (not valid_price(s.price) or selection_min_multiple(s) > 1 or stamp is None or not 0 <= now - stamp <= ttl
                     or (stamp != receipt.at if receipt else now - stamp > req.max_confirmed_age_sec)):
                 return STATUS_ERROR
     return STATUS_NOT_FOUND if missing or not open_market else STATUS_REFRESHED
@@ -484,7 +627,7 @@ def unproven(req, error, *, receipt=None, source_state="HEALTHY"):
                          STATUS_ERROR, source_state=source_state, error=error, receipt=receipt)
 
 
-def reconcile_remote(store, source, req, res, started, pull):
+def reconcile_remote(store, source, req, res, started, pull, *, before):
     """A producer ACK cannot stand in for delivery to this Scanner/Hub."""
     if (res.request_id, res.candidate_id, res.bookmaker, res.fixture_id) != (
             req.request_id, req.candidate_id, req.bookmaker, req.fixture_id):
@@ -492,15 +635,14 @@ def reconcile_remote(store, source, req, res, started, pull):
         return unproven(req, "response_mismatch")
     receipt = res.receipt
     if receipt is None:
-        if res.ok or res.status == STATUS_NOT_FOUND or res.error == "missing_native_receipt":
+        if res.ok or res.status == STATUS_NOT_FOUND or res.error in ("missing_native_receipt", "receipt_too_large"):
             store.await_receipt(req, None)
-        if res.status == STATUS_NOT_FOUND:
+        if res.status == STATUS_NOT_FOUND or res.error == "receipt_too_large":
             pull()
         return unproven(req, "missing_native_receipt") if res.ok else res
     if receipt.source != source or not receipt.targets(req):
         store.await_receipt(req, None)
         return unproven(req, "native_receipt_mismatch")
-    before = store.refresh_fixture(req.bookmaker, req.fixture_id)
     store.await_receipt(req, receipt)
     if not res.ok and res.status != STATUS_NOT_FOUND:
         return res
@@ -510,10 +652,10 @@ def reconcile_remote(store, source, req, res, started, pull):
     if res.status == STATUS_FRESH_ENOUGH:
         valid = (fixture_satisfies_fresh_enough(fx, req, now)
                  and native_status(req, fx, now) == STATUS_REFRESHED
-                 and receipt == NativeReceipt.capture(req, fx, fx.confirmed_at))
+                  and receipt == NativeReceipt.capture(req, fx, fx.confirmed_at, observation=False))
     else:
         valid = native_status(req, fx, now, receipt=receipt, cutoff=started) == res.status
-    if (not valid or (before and event_identity(before) != event_identity(fx))
+    if (not valid or (before is not None and before != event_identity(fx))
             or res.fixture_confirmed_at != fx.confirmed_at or res.source_state != "HEALTHY"
             or (res.markets, res.matched_requested_markets, res.matched_requested_selections)
             != extract_market_confirmations(fx, market_ids=req.market_ids, selection_ids=req.selection_ids)):
@@ -591,15 +733,15 @@ class RefreshCoordinator:
                 deduplicated=False, elapsed_ms=int((self._clock() - t0) * 1000),
                 fixture_confirmed_at=current_fx.confirmed_at if current_fx else None,
                 markets=m_map, matched_requested_markets=ok_m, matched_requested_selections=ok_s,
-                receipt=NativeReceipt.capture(req, current_fx, current_fx.confirmed_at) if native else None,
+                receipt=NativeReceipt.capture(req, current_fx, current_fx.confirmed_at, observation=False) if native else None,
             )
 
         key = (req.bookmaker, req.fixture_id)
         proof_key = (key, tuple(sorted(req.market_ids)), tuple(sorted(req.selection_ids)),
                      req.requires_new_source_confirmation, req.max_confirmed_age_sec)
-        # A forced Tipos request must reach the adapter: only the paid-turn queue
-        # knows whether a shared Ext request is still waiting or already sent.
-        if req.bookmaker == "Tipos" and req.requires_new_source_confirmation:
+        # Only the native adapter knows whether an HTTP request is still queued
+        # or has already been sent. A late forced caller needs its own send window.
+        if (native or req.bookmaker == "Tipos") and req.requires_new_source_confirmation:
             proof_key += (object(),)
         wait_pair: tuple[threading.Event, list[RefreshResult | None]] | None = None
         is_owner = False
@@ -629,6 +771,7 @@ class RefreshCoordinator:
 
         if not is_owner:
             ev, box = wait_pair
+            before = event_identity(current_fx) if native else None
             done = wait_inflight(ev) if wait_inflight else ev.wait(timeout=req.deadline_ms / 1000.0)
             elapsed = int((self._clock() - t0) * 1000)
             if not done or box[0] is None:
@@ -641,9 +784,10 @@ class RefreshCoordinator:
             shared = box[0]
             if native and shared.ok:
                 now = self._clock()
-                valid = (shared.receipt is not None and get_source_state()[1]
-                         and native_status(req, get_current(), now, receipt=shared.receipt,
-                                           cutoff=t0) == STATUS_REFRESHED)
+                fx = get_current() if shared.receipt is not None and get_source_state()[1] else None
+                valid = (fx is not None
+                         and (before is None or before == event_identity(fx))
+                         and native_status(req, fx, now, receipt=shared.receipt, cutoff=t0) == STATUS_REFRESHED)
                 if not valid:
                     shared = unproven(req, "inflight_receipt_stale")
             return replace(shared, request_id=req.request_id, candidate_id=req.candidate_id,

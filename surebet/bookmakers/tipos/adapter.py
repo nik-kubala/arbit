@@ -1556,7 +1556,10 @@ class TiposAdapter(BaseHttpAdapter):
             if not state or self._blocked or self._stop.is_set():
                 return False
             if capture is not None:
-                capture(state.fixture, state.last_auth_at)
+                # A newer fast response can survive the detail merge even at the same timestamp.
+                retained = {mid for mid, obs in state.obs.items() if not obs.authoritative
+                            or obs.request_started_at != state.last_auth_started_at}
+                capture(state.fixture, state.last_auth_at, retained=retained)
             for mid in market_ids or ():
                 obs = state.obs.get(mid)
                 if obs is None:

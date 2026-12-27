@@ -652,6 +652,12 @@ class Hub:
                 status=refresh_mod.STATUS_SOURCE_UNAVAILABLE, error="no_owning_endpoint",
             )
         started = self._clock()
+        ln = None
+        if getattr(self.enabled.get(bookmaker), "collector_mode", None) == "native":
+            ln = self.lane(bookmaker, create=False)
+            if ln is None or pair != (bookmaker, source):
+                return refresh_mod.unproven(req, "source_mismatch")
+            before = refresh_mod.event_identity(ln.store.refresh_fixture(bookmaker, req.fixture_id))
         remaining = max(1.0, min(30.0, float(req.deadline_ms) / 1000.0))
         headers = {TOKEN_HEADER: ep.token} if ep.token else {}
         try:
@@ -687,11 +693,8 @@ class Hub:
                 self._pull(ep, pair)
             except Exception:
                 log.warning("pull po revalidácii %s zlyhal", pair, exc_info=True)
-        if getattr(self.enabled.get(bookmaker), "collector_mode", None) == "native":
-            ln = self.lane(bookmaker, create=False)
-            if ln is None or pair != (bookmaker, source):
-                return refresh_mod.unproven(req, "source_mismatch")
-            return refresh_mod.reconcile_remote(ln.store, source, req, res, started, pull)
+        if ln is not None:
+            return refresh_mod.reconcile_remote(ln.store, source, req, res, started, pull, before=before)
         if res.ok or res.status == refresh_mod.STATUS_NOT_FOUND:
             pull()
         return res

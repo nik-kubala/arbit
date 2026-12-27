@@ -181,9 +181,11 @@ class Runner:
         remote_fn = getattr(self.adapter, "refresh_request", None)
         if callable(remote_fn):
             started = self.store.now()
+            native = getattr(self.adapter.info, "collector_mode", None) == "native"
+            before = event_identity(self.store.refresh_fixture(req.bookmaker, req.fixture_id)) if native else None
             res = remote_fn(req)
-            if getattr(self.adapter.info, "collector_mode", None) == "native":
-                return reconcile_remote(self.store, "prematch", req, res, started, self.pump)
+            if native:
+                return reconcile_remote(self.store, "prematch", req, res, started, self.pump, before=before)
             # not_found = autoritatívne potvrdená neprítomnosť (chýbajúci trh/výber/zápas v čerstvom capture):
             # vzdialená delta už môže obsahovať odstránenie, takže ju treba prebrať do store rovnako ako pri ok.
             # Nejde o chybu ani neúplnosť – tie vracajú error/cooldown/source_unavailable a pump sa nespúšťa.
@@ -531,12 +533,13 @@ def _native_refresh(target, req, current, source_state):
     store = target.store
     started = store.now()
     before = current()
+    before_identity = event_identity(before)
     receipt = None
     claims = None
 
-    def capture(fx, at):
+    def capture(fx, at, *, full_detail=True, retained=()):
         nonlocal receipt, claims
-        receipt = NativeReceipt.capture(req, fx, at)
+        receipt = NativeReceipt.capture(req, fx, at, full_detail=full_detail, retained=retained)
         store.await_receipt(req, receipt)
         # Structured adapters report the requested markets before selection filtering.
         claims = extract_market_confirmations(fx, market_ids=req.market_ids)
@@ -569,7 +572,7 @@ def _native_refresh(target, req, current, source_state):
         store.await_receipt(req, None)
         return unproven(req, "missing_native_receipt")
     status = native_status(req, fx, store.now(), receipt=receipt, cutoff=started)
-    if status == STATUS_ERROR or (before and event_identity(before) != event_identity(fx)):
+    if status == STATUS_ERROR or (before_identity is not None and before_identity != event_identity(fx)):
         return unproven(req, "native_receipt_not_applied", receipt=receipt)
     if isinstance(out, RefreshResult) and (
             out.source_state != "HEALTHY" or (out.status == STATUS_NOT_FOUND and status == STATUS_REFRESHED)

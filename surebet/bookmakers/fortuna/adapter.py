@@ -648,11 +648,9 @@ class FortunaAdapter(BaseHttpAdapter):
             mapped = self._map_prematch(view, ages, token)
             if (capture is not None and status_str == STATUS_REFRESHED and callable(detailed)
                     and raw.get("receipt_at") is not None):
-                # The engine flight may have waiters asking for different markets.
-                present = {m.id for m in mapped.markets}
-                wanted = set(m_ids) or present
-                if (not wanted.intersection(raw["retained"]) and (raw["full_detail"] or wanted <= present)):
-                    capture(mapped, raw["receipt_at"])
+                # The merged view may look complete even for a filtered response.
+                # Pass the actual flight's coverage, including when a requested market was retained.
+                capture(mapped, raw["receipt_at"], full_detail=raw["full_detail"], retained=raw["retained"])
         markets_map, ok_m, ok_s = extract_market_confirmations(mapped, market_ids=m_ids)
         if status_str not in (STATUS_REFRESHED, STATUS_NOT_FOUND, STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, STATUS_ERROR):
             status_str = STATUS_ERROR

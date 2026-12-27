@@ -245,6 +245,37 @@ def _bad_markets_inc(fx: Fixture, old: _Entry | None) -> tuple[dict[str, list[st
     return out, (all_safe and not out)
 
 
+class _Pending:
+    """Positive proofs and independent vetoes have different release conditions."""
+
+    def __init__(self):
+        self.cells: dict[tuple[str, str], tuple[float, str]] = {}
+        self.vetoes: dict[tuple[str, str], tuple[float, str | None]] = {}
+        self.latest = None
+
+    def observe(self, fx, at, scope):
+        # Compare with this store's own raw offers, which may differ from both the
+        # producer and the snapshot at dispatch. Never infer absence from an overview.
+        from .refresh import offer_digest
+        observed = {mid: (mode, dict(prices)) for mid, mode, prices in scope.markets}
+        for m in fx.markets:
+            mode, prices = observed.get(m.id, ("closed" if scope.complete else "retained", {}))
+            if mode == "retained":
+                continue
+            for s in m.selections:
+                if not s.offered or (mode == "partial" and s.id not in prices):
+                    continue
+                expected = prices.get(s.id)
+                if expected is not None and expected == offer_digest(m, s):
+                    continue
+                key = (m.id, s.id)
+                old = self.vetoes.get(key)
+                if old is None or old[0] < at:
+                    self.vetoes[key] = (at, expected)
+                elif old[0] == at and old[1] != expected:
+                    self.vetoes[key] = (at, None)
+
+
 class _Source:
     __slots__ = ("bookmaker", "source", "epoch", "seq", "health", "at", "received", "gap", "ahead", "entries",
                  "tombs", "tomb_floor", "coverage", "counters", "rejects", "base_rev", "continuity",
@@ -262,7 +293,7 @@ class _Source:
         self.at = self.received = 0.0
         self.gap: str | None = NO_SNAPSHOT
         self.entries: dict[str, _Entry] = {}
-        self.pending: dict[str, dict[tuple[str, str], tuple[float, str]]] = {}
+        self.pending: dict[str, _Pending] = {}
         self.masked: dict[str, Fixture] = {}
         self.tombs: dict[str, int] = {}         # zrušený zápas -> revízia zrušenia (pre delty čitateľom)
         self.ahead: tuple[str, int] | None = None   # (epocha, seq) najnovšej dávky videnej počas medzery
@@ -440,10 +471,17 @@ class OddsStore:
             if not src or (fid not in src.entries and fid not in src.tombs):
                 return
             now = self._clock()
-            pending = src.pending.setdefault(fid, {})
+            waiting = src.pending.setdefault(fid, _Pending())
+            pending = waiting.cells
             cells = receipt.cells if receipt else (
                 (mid, sid, "") for mid in req.market_ids for sid in req.selection_ids or ("",))
             at = receipt.at if receipt and receipt.at <= now + CLOCK_AHEAD_SEC else now
+            if receipt and receipt.scope and at == receipt.at:
+                cells = receipt.scope.covered_cells(cells)
+                if waiting.latest is None or at >= waiting.latest[0]:
+                    waiting.latest = (at, receipt.scope)
+                elif fid in src.entries:
+                    waiting.observe(src.entries[fid].fixture, at, receipt.scope)
             for mid, sid, digest in cells:
                 if (req.market_ids and mid not in req.market_ids) or sid not in (req.selection_ids or ("",)):
                     continue
@@ -456,23 +494,59 @@ class OddsStore:
                 self._project_pending(src, fid, now)
 
     def _project_pending(self, src, fid, now):
-        from .refresh import cell_digest
+        from .refresh import cell_digest, full_market_list, offer_digest
         e = src.entries[fid]
         fx = e.fixture
-        pending = src.pending[fid]
+        waiting = src.pending[fid]
+        pending = waiting.cells
         markets = {m.id: m for m in fx.markets}
+        blocked = set()
+        if waiting.latest:
+            # A delayed reader can receive Tm after the ACK but before the corresponding delta.
+            waiting.observe(fx, *waiting.latest)
+        if waiting.vetoes:
+            selections = {(m.id, s.id): s for m in fx.markets for s in m.selections}
+            for key, (at, expected) in tuple(waiting.vetoes.items()):
+                m, s = markets.get(key[0]), selections.get(key)
+                stamp = market_confirmed_at(fx, m, strict=True)[0] if m else None
+                if m is None:
+                    resolved = full_market_list(fx) and at <= fx.confirmed_at <= now
+                elif stamp is None or not at <= stamp <= now:
+                    resolved = False
+                elif fx.status != OPEN or m.status != OPEN or (s is not None and not s.offered):
+                    resolved = True
+                elif s is None:
+                    resolved = full_market_list(fx) and m.extra.get("partial_source") is None
+                else:
+                    seen = selection_stamp(s) or 0
+                    resolved = (at < stamp and at < seen <= now) or (
+                        stamp == seen == at and expected == offer_digest(m, s))
+                if resolved:
+                    del waiting.vetoes[key]
+                else:
+                    blocked.add(key)
         for (mid, sid), (at, digest) in tuple(pending.items()):
             m = markets.get(mid)
             stamp = market_confirmed_at(fx, m, strict=True)[0] if m else None
             newer = stamp is not None and at < stamp <= now
-            if newer and sid:
-                s = next((s for s in m.selections if s.id == sid), None)
-                newer = s is None or not s.offered or at < (selection_stamp(s) or 0) <= now
-            if (newer or (not m and fx.complete and at < fx.confirmed_at <= now)
+            if newer:
+                # A market tick cannot renew its siblings. Keep the original whole-market
+                # digest for exact delivery, but expose independently reconfirmed cells.
+                stale = {(mid, s.id) for s in m.selections if (not sid or s.id == sid)
+                         and s.offered and not at < (selection_stamp(s) or 0) <= now}
+                complete = full_market_list(fx) and m.extra.get("partial_source") is None
+                if not stale and (complete or m.status != OPEN or (sid and any(s.id == sid for s in m.selections))):
+                    del pending[mid, sid]
+                    continue
+            else:
+                stale = {(mid, sid)}
+            if ((not m and full_market_list(fx) and at < fx.confirmed_at <= now)
                     or cell_digest(src.bookmaker, src.source, fx, mid, sid, m) == digest):
                 del pending[mid, sid]
+            else:
+                blocked.update(stale)
         was_masked = src.masked.get(fid)
-        if not pending:
+        if not pending and not waiting.vetoes:
             del src.pending[fid]
             if was_masked is None:
                 return
@@ -480,10 +554,10 @@ class OddsStore:
         else:
             masked = []
             for m in fx.markets:
-                whole = (m.id, "") in pending
-                if whole or any((m.id, s.id) in pending for s in m.selections):
+                whole = (m.id, "") in blocked
+                if whole or any((m.id, s.id) in blocked for s in m.selections):
                     m = replace(m, selections=tuple(
-                        replace(s, price=None) if whole or (m.id, s.id) in pending else s for s in m.selections))
+                        replace(s, price=None) if whole or (m.id, s.id) in blocked else s for s in m.selections))
                 masked.append(m)
             src.masked[fid] = replace(fx, markets=tuple(masked))
         # Send full content on both transitions; a price-less reader cannot apply a compact delta.
