@@ -10,7 +10,7 @@ import secrets
 import stat
 import time
 from collections import Counter, defaultdict
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
@@ -227,6 +227,21 @@ def _index(fd):
     return doc["profiles"]
 
 
+def _discard_unpublished(fd, ident, created):
+    # A signal can arrive after rename but before os.replace returns. Check the
+    # bounded manifest under the same lock; on uncertainty preserve the files.
+    try:
+        if any(row["id"] == ident for row in _index(fd)):
+            return
+    except Exception:
+        return
+    for name, original in created.items():
+        with suppress(OSError):
+            current = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            if os.path.samestat(original, current):
+                os.unlink(name, dir_fd=fd)
+
+
 def publish(path: Path, service: str, profile: Profile, *, offline=False, expected_dir=None) -> dict:
     """Publish files first and atomically replace the manifest last."""
     if profile.duration is None:
@@ -245,16 +260,18 @@ def publish(path: Path, service: str, profile: Profile, *, offline=False, expect
         if len(data) > MAX_INDEX or len(svg) > 2_000_000:
             raise ValueError("rotate output directory")
         tmp = ident + ".tmp"
-        created = []
+        created = {}
         try:
             for name, body in ((row["svg"], svg), (row["html"], html), (tmp, data)):
                 file = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
-                created.append(name)
-                with os.fdopen(file, "w", encoding="utf-8") as out:
-                    out.write(body)
+                try:
+                    created[name] = os.fstat(file)
+                    with os.fdopen(file, "w", encoding="utf-8", closefd=False) as out:
+                        out.write(body)
+                finally:
+                    os.close(file)
             os.replace(tmp, "index.json", src_dir_fd=fd, dst_dir_fd=fd)
-        except Exception:
-            for name in created:
-                os.unlink(name, dir_fd=fd)
+        except BaseException:
+            _discard_unpublished(fd, ident, created)
             raise
     return row

@@ -110,6 +110,59 @@ class Profiles(unittest.TestCase):
         self.assertCountEqual(data["profiles"], rows)
         self.assertEqual(len(list(self.root.iterdir())), 17)
 
+    def test_interrupted_publication_respects_the_actual_index_commit(self):
+        replace = os.replace
+        for committed in (False, True):
+            for error in (KeyboardInterrupt(), SystemExit(7), OSError()):
+                with self.subTest(committed=committed, error=type(error).__name__):
+                    out = self.root / f"{committed}-{type(error).__name__}"
+                    out.mkdir(mode=0o700)
+                    old = report.publish(out, "scanner", self.folded())
+                    (out / "other.tmp").write_bytes(b"untouched")
+                    before = {p.name: p.read_bytes() for p in out.iterdir()}
+
+                    def interrupt(*args, **kwargs):
+                        if committed:
+                            replace(*args, **kwargs)
+                        raise error
+
+                    with patch.object(os, "replace", interrupt), self.assertRaises(type(error)) as raised:
+                        report.publish(out, "scanner", self.folded())
+                    self.assertIs(raised.exception, error)
+                    files = {p.name: p.read_bytes() for p in out.iterdir()}
+                    if committed:
+                        new, previous = json.loads(files.pop("index.json"))["profiles"]
+                        self.assertEqual(previous, old)
+                        self.assertIn(files.pop(new["svg"]), files.pop(new["html"]))
+                        before.pop("index.json")
+                    self.assertEqual(files, before)
+
+    def test_interrupted_cleanup_does_not_unlink_a_replaced_artifact(self):
+        other = self.root / "other"
+        other.write_bytes(b"replacement")
+        replace = os.replace
+
+        def interrupt(tmp, *args, **kwargs):
+            replace(other, self.root / Path(tmp).with_suffix(".svg"))
+            raise KeyboardInterrupt
+
+        with patch.object(os, "replace", interrupt), self.assertRaises(KeyboardInterrupt):
+            report.publish(self.root, "scanner", self.folded())
+        self.assertEqual([(p.suffix, p.read_bytes()) for p in self.root.iterdir()], [(".svg", b"replacement")])
+
+    def test_interrupt_before_first_write_closes_and_removes_new_file(self):
+        opened = []
+
+        def interrupt(fd, *args, **kwargs):
+            opened.append(fd)
+            raise KeyboardInterrupt
+
+        with patch.object(os, "fdopen", interrupt), self.assertRaises(KeyboardInterrupt):
+            report.publish(self.root, "scanner", self.folded())
+        self.assertEqual(list(self.root.iterdir()), [])
+        with self.assertRaises(OSError):
+            os.fstat(opened[0])
+
     def test_existing_index_must_be_private_owned_and_integer_version(self):
         index = self.root / "index.json"
         for version, mode in ((True, 0o600), (1.0, 0o600), (1, 0o644), (1, 0o700)):

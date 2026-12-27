@@ -67,16 +67,20 @@ Bez pridávania oprávnení, reštartu, zníženia ochrany alebo opakovania po z
 set -eu
 umask 077
 python3 -B -m tools.profiling capabilities
-python3 -B -m tools.profiling capture-cpu --pid "$PID" --duration 10 \
+python3 -B -m tools.profiling capture-cpu --pid "$PID" --duration 4 \
   --service "$SERVICE" --output "$OUT"
 ```
 
-`capture-cpu` vzorkuje aktívne vlákna cez py-spy `--nonblocking` pri 20 Hz.
-`--duration` určuje **minimum 1–14 celých sekúnd** (predvolene 10). Py-spy
-môže vrátiť dáta skôr, preto dostane sekundu navyše: pri minime 10 s sa
-spustí s `-d 11`, pri 14 s s `-d 15`. Vyššie minimum sa odmietne pred štartom.
-Limit na celý beh producenta vrátane štartu a ukončenia je menšia z hodnôt
-`minimum + 5 s` a 15 s. Najmä pri 14 s môže limit zber ukončiť bez výsledku.
+`capture-cpu` používa py-spy `--nonblocking` s požadovanou frekvenciou 20 Hz.
+Vzorkuje aktívne vlákna. Nízky počet vzoriek sám osebe nerozlíši nečinnosť
+od nedostatku času CPU pre vzorkovač. Skutočnú frekvenciu z neho nemožno určiť.
+
+`--duration` určuje **minimum 1–14 celých sekúnd** (predvolene 10). Pre schválený
+zber v prevádzke odporúčame minimum **4 s** overené na syntetickom procese.
+Py-spy môže vrátiť dáta skôr, preto dostane sekundu navyše (`-d 5` pri 4 s).
+Celý beh vrátane štartu a ukončenia má limit `min(minimum + 5 s, 15 s)`.
+Pri minime 14 s vyčerpá `-d 15` celý limit bez rezervy na štart a ukončenie;
+aj riadny zber preto môže skončiť bez výsledku. Vyššie minimum sa odmietne pred štartom.
 
 `duration_s` je skutočne namerané okno od prijatia hlavičky po prvé neprázdne
 dáta. Py-spy neuvádza čas každej vzorky; rezerva nezaručuje úspech. Čakanie
