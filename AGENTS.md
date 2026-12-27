@@ -79,6 +79,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
   Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
+  `python -m surebet.tests` isolates each suite (default up to 6 workers); use `--jobs 1` for serial
+  diagnostics and `--list` for the same manifest. Test the runner via `python -m unittest surebet.tests_runner`.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
   actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.
 - Owner-facing reports and operational docs are in Slovak: root cause, changes, commit, tests actually run,

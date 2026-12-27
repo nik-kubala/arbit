@@ -10,6 +10,7 @@ import time
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from . import identity_recorder as IR
 from .models import Event, Quote
@@ -55,6 +56,30 @@ def _drain(rec: IR.IdentityRecorder, timeout: float = 5.0) -> None:
 def _write_gz(path: Path, text: str) -> None:
     with gzip.open(path, "wt", encoding="utf-8") as fh:
         fh.write(text)
+
+
+class _TwoBatches(IR.IdentityRecorder):
+    """Skutočný _loop aj _step; tretie čakanie na dáta nahradí bariéra pre koniec testu."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.drained = threading.Event()
+        self.release = threading.Event()
+        self.remaining = 2
+
+    def _step(self):
+        if self._thread is not None:
+            if not self.remaining:
+                self.drained.set()
+                self.release.wait(10)
+                raise SystemExit
+            self.remaining -= 1
+        super()._step()
+
+    def close(self):
+        self.release.set()
+        self._thread.join(10)
+        assert not self._thread.is_alive()
 
 
 def run() -> None:
@@ -198,21 +223,20 @@ def run() -> None:
     # 9. Výnimka: nečistý vstup nezabije rekordér a ďalšie kolo funguje
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
-        rec = IR.IdentityRecorder(root=tmp)
+        rec = _TwoBatches(root=tmp)
         rec._interval = lambda phase: 0
         rec.capture([[_ev(away="A")]], "prematch")
         _drain(rec)
         rec._last_flush.pop("prematch", None)                 # kadencia: flush hneď, bez reálneho čakania
         rec._q.put(("prematch", time.time(), "nie-zoznam"))   # str namiesto listu -> výnimka
-        t = threading.Thread(target=rec._loop, daemon=True)    # _loop prehltne výnimku ako na pozadí
-        t.start()
-        rec.capture([[_ev(away="B")]], "prematch")             # rekordér žije aj po chybe
-        deadline = time.time() + 10
-        while time.time() < deadline and (rec._q.unfinished_tasks or not any(
-                r["away"] == "B" for r in _lines(next(tmp.glob("*.jsonl.gz"))))):
-            time.sleep(0.02)
-        assert rec.records >= 2 and t.is_alive(), \
-            f"výnimka zabila vlákno alebo nezapisuje; records={rec.records}"
+        rec.start()
+        try:
+            rec.capture([[_ev(away="B")]], "prematch")
+            assert rec.drained.wait(10) and rec.records >= 2 and rec._thread.is_alive(), \
+                f"výnimka zabila vlákno alebo nezapisuje; records={rec.records}"
+            assert any(r["away"] == "B" for file in tmp.glob("*.jsonl.gz") for r in _lines(file))
+        finally:
+            rec.close()
 
     # 10. Vypnutý záznam: hook nič nevytvorí, nič nezapíše, status hlási vypnuté
     with tempfile.TemporaryDirectory() as td:
@@ -268,19 +292,22 @@ def run() -> None:
     # 13. Zapnutý modulový hook vytvorí spoločnú inštanciu; zapisuje do dočasného adresára testu
     _old = cfg.IDENTITY_RECORDER
     _oldd = cfg.IDENTITY_RECORDER_DIR
-    cfg.IDENTITY_RECORDER, cfg.IDENTITY_RECORDER_DIR = True, str(Path(tempfile.mkdtemp()) / "ir")
-    try:
-        IR._RECORDER = None
-        IR.capture([[_ev()]], "prematch")
-        _first = IR._RECORDER
-        IR.capture([[_ev(away="X")]], "prematch")     # druhá dávka ide do tej istej inštancie
-        assert IR._RECORDER is _first and IR.status()["enabled"] is True
-        IR._RECORDER.stopped = "max_mb"              # vypneme vlákno, aby nezapisovalo po skone testu
-        assert IR.status()["stopped"] == "max_mb"
-    finally:
-        cfg.IDENTITY_RECORDER, cfg.IDENTITY_RECORDER_DIR = _old, _oldd
-        IR._RECORDER = None
-
+    with tempfile.TemporaryDirectory() as td, patch.object(IR, "IdentityRecorder", _TwoBatches):
+        cfg.IDENTITY_RECORDER, cfg.IDENTITY_RECORDER_DIR = True, str(Path(td) / "ir")
+        try:
+            IR._RECORDER = None
+            IR.capture([[_ev()]], "prematch")
+            _first = IR._RECORDER
+            IR.capture([[_ev(away="X")]], "prematch")
+            assert IR._RECORDER is _first and IR.status()["enabled"] is True
+            assert _first.drained.wait(10)
+            _first.stopped = "max_mb"
+            assert IR.status()["stopped"] == "max_mb"
+        finally:
+            cfg.IDENTITY_RECORDER, cfg.IDENTITY_RECORDER_DIR = _old, _oldd
+            if IR._RECORDER is not None:
+                IR._RECORDER.close()
+            IR._RECORDER = None
 
     # 14. Chyba vnútri hooku sa nikdy nedostane do skenovacieho vlákna
     class _Broken:

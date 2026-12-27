@@ -44,9 +44,17 @@ python -m unittest surebet.ingestion.tests_registry surebet.ingestion.tests_adap
 python -m unittest tests.analytics.test_registry_roles surebet.execution.tests_r45_live surebet.execution.tests_pilot_ledger
 python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/test_gate.py"
 python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" --all
-python -m surebet.tests
+python -m surebet.tests           # celá offline sada, predvolene najviac 6 súbežných sád
+python -m unittest surebet.tests_runner  # izolácia, návratové kódy a ukončenie spúšťača
 node "$PYTHONPATH/tools/bet365-cdp/test-tipos.mjs"
 ```
+
+`python -m surebet.tests --list` vypíše vstupné body vrátane adaptérov z registra.
+`--jobs 1` ich spustí sériovo v uvedenom poradí, `--jobs 2` až `--jobs 8` súbežne.
+Na macOS a Linuxe dostane každá sada vlastný proces, pracovný adresár, `HOME` a krátky
+súrodenecký `TMPDIR`. Sady môžu spustiť aj vlastné podprocesy. Cache `.pyc` je spoločná
+iba počas jedného behu. Výstup sa vypíše po sadách. Chyba, predčasný koniec alebo
+ponechaný podproces znamenajú neúspech celého behu.
 
 CI na každom PR spúšťa aj `surebet.arbitrage_calc_tests`, `surebet.arbitrage_alt_tests` a testy v `tests/analytics/`.
 Pri zmene výpočtov spusti tieto moduly aj lokálne z dočasného adresára.
