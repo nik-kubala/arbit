@@ -886,40 +886,40 @@ class Ledger:
     @staticmethod
     def _backup_stamp(target):
         # Aj nový WAL/SHM/žurnál zneplatní dôkaz bez zmeny súboru či digestu.
-        from .bettracker_schema import _reject_sidecar_files
-        if target.parent.is_symlink():
-            raise BetError("invalid_path", 422, "Adresár záloh nesmie byť symlink.")
+        from .bettracker_backup import _reject_symlinks, _sidecars_in_dir, manifest_path_for, meta_path_for
+        _reject_symlinks(target)
         _check_private(target.parent, is_dir=True)
-        _reject_sidecar_files(target)
+        if _sidecars_in_dir(target.parent):
+            raise BetError("invalid_path", 422, "Neoverené SQLite sidecary v adresári záloh.")
         return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-                     for s in (target.lstat(), target.with_name(target.name + '.sha256').lstat()))
+                     for s in (target.lstat(), manifest_path_for(target).lstat(), meta_path_for(target).lstat()))
 
     def backed_up(self, now):
         from .bettracker_reports import boundaries
         try:
             return (self._day == boundaries(now, 'day')[0] and self._backup is not None
+                    and self._backup_created <= now
                     and self._backup_stamp(self._backup) == self._stamp)
         except (OSError, BetError):
             return False
 
     def daily_backup(self, now):
-        import os
+        from .bettracker_backup import create_verified_backup
         from .bettracker_reports import boundaries
-        from .bettracker_schema import backup
         day = boundaries(now, 'day')[0]
         dest = self.backup_dir
         if not dest or self.backed_up(now) or now < self._retry_after:
             return
         self._retry_after = now + 60_000_000
         try:
-            if (not dest.is_dir() or dest.is_symlink() or dest.stat().st_uid != os.geteuid()
-                    or dest.stat().st_mode & 0o777 != 0o700 or dest.samefile(self.path.parent)):
+            if not dest.is_dir():
                 return
-            target = dest / f'bettracker-{day}-{uuid.uuid4()}.sqlite'
-            report = backup(self.path, target)
-            if report['user_version'] != 2:
+            report = create_verified_backup(self.path, dest, now_us=now, scheduled=True, create_dir=False)
+            if report['schema_version'] != 2:
                 return
+            target = Path(report['backup_path'])
             self._stamp = self._backup_stamp(target)
+            self._backup_created = report['created_us']
             self._backup, self._day = target, day
             self._retry_after = 0
         except (BetError, OSError, sqlite3.Error, ValueError):

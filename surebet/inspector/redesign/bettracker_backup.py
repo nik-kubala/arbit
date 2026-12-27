@@ -1,7 +1,7 @@
 """BetTracker verified daily backup automation, restore verifier, and readiness inspector.
 
 Standalone pure-stdlib + SQLite module and CLI:
-    python3 -m surebet.inspector.redesign.bettracker_backup <backup|verify|verify-latest|status|prune>
+    python3 -m surebet.inspector.redesign.bettracker_backup <backup|predeploy|verify|verify-latest|status|prune>
 
 Security and compatibility invariants:
 - 100% compatible with `bettracker_schema.py` and `lab-neon/main` commit `87b0bac`:
@@ -39,6 +39,8 @@ from typing import Any
 
 from . import bettracker_journal as _journal
 from . import bettracker_schema as _schema
+from .bettracker_backup_limits import BackupError, admission, locked_destination
+from .bettracker_reports import boundaries
 from .bettracker_store import BetError, _json, _uri
 
 APP_ID = _schema.APP_ID              # 0x42545452 "BTTR"
@@ -48,12 +50,14 @@ SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 BACKUP_SUFFIXES = (".sqlite3", ".sqlite")
 SQLITE_MAGIC = b"SQLite format 3\x00"
 DEFAULT_MAX_AGE_HOURS = 36.0
-DEFAULT_RETENTION = 14
+DEFAULT_RETENTION = 3
 DEFAULT_BUSY_TIMEOUT_S = 10.0
 DEFAULT_BACKUP_PAGES = 256
-META_FORMAT_VERSION = 1
+META_FORMAT_VERSION = 2
 
 _HASH_RE = re.compile(r"\A[0-9a-f]{64}\Z")
+_MANAGED = re.compile(r"bettracker-\d{8}T\d{6}Z-seq\d+-[0-9a-f]{8}\.sqlite3")
+_LEGACY_DAILY = re.compile(r"bettracker-(\d{1,17})-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\.sqlite")
 _DARWIN_SYSTEM_SYMLINKS = (
     {Path("/tmp"): "private/tmp", Path("/var"): "private/var"}
     if sys.platform == "darwin"
@@ -74,10 +78,6 @@ _V2_REQUIRED_TRIGGERS = frozenset({
     "plans_no_update", "plans_no_delete",
     "migration_receipt_no_update", "migration_receipt_no_delete",
 })
-
-
-class BackupError(BetError):
-    """Structured error raised by backup creation, pruning, or path validation."""
 
 
 # ------------------------------------------------------------------ time & fs helpers
@@ -175,15 +175,7 @@ def _sidecars_adjacent_to(path: Path) -> list[str]:
 
 
 def _sidecars_in_dir(directory: Path) -> list[str]:
-    found: list[str] = []
-    try:
-        entries = sorted(directory.iterdir(), key=lambda p: p.name)
-    except OSError:
-        return found
-    for entry in entries:
-        if entry.name.endswith(SQLITE_SIDECAR_SUFFIXES):
-            found.append(entry.name)
-    return found
+    return sorted(entry.name for entry in directory.iterdir() if entry.name.endswith(SQLITE_SIDECAR_SUFFIXES))
 
 
 def manifest_path_for(backup_path: str | Path) -> Path:
@@ -829,24 +821,14 @@ def create_verified_backup(
     busy_timeout_s: float = DEFAULT_BUSY_TIMEOUT_S,
     backup_pages: int = DEFAULT_BACKUP_PAGES,
     create_dir: bool = True,
+    scheduled: bool = False,
 ) -> dict[str, Any]:
-    """Create a self-contained sidecar-free BetTracker backup, verify restore immediately, and publish atomically.
-
-    Steps:
-    1. Validate source DB and private `0700` `backup_dir` (must not be the same directory as `db_path.parent`).
-    2. Run SQLite online backup API (`conn.backup(...)`) into an isolated temp staging directory inside
-       `backup_dir`, checkpoint WAL, switch to `journal_mode=DELETE`, verify zero sidecars.
-    3. Compute SHA-256 + byte size + journal `seq`, write `.sha256` manifest, and immediately run
-       `verify_backup()` (`mode=ro&immutable=1`, `PRAGMA integrity_check`, schema + ledger continuity)
-       BEFORE publishing into `backup_dir`.
-    4. Atomically publish `<backup>.sqlite3` and `<backup>.sqlite3.sha256` (no-clobber hardlinks, `0600`),
-       re-verify the published artifact via `verify_backup()`, and atomically write `<backup>.sqlite3.meta.json`.
-    5. If `retention` is specified (`>= 1`), prune older verified backups while preserving at least
-       `retention` verified backups (never pruning the newly created or last verified backup).
-    """
+    """Reserve and verify a NEW predeploy snapshot or ensure today's scheduled proof."""
     ts_us = _now_us(now_us)
-    if retention is not None and (not _is_exact_int(retention) or retention < 1):
-        raise BackupError("invalid_retention", 422, "Retention musí byť celé číslo >= 1")
+    if retention is not None and (not _is_exact_int(retention) or retention != DEFAULT_RETENTION):
+        raise BackupError("invalid_retention", 422, "Nastav BETTRACKER_BACKUP_RETENTION=3 (tri rôzne dni).")
+    if type(scheduled) is not bool:
+        raise BackupError("invalid_schedule", 422, "Neplatný režim zálohy")
     if (isinstance(busy_timeout_s, bool) or not isinstance(busy_timeout_s, (int, float))
             or not 0 < busy_timeout_s <= 2_147_483.647):
         raise BackupError("invalid_timeout", 422, "busy_timeout_s musí byť kladný čas v rozsahu SQLite")
@@ -856,17 +838,53 @@ def create_verified_backup(
     src = _reject_symlinks(Path(db_path), "Zdrojová DB")
     if not src.exists():
         raise BackupError("not_found", 404, f"Zdrojová databáza sa nenašla: {src.name}")
-    if not src.is_file():
-        raise BackupError("invalid_source_db", 422, f"Zdrojová databáza nie je regulárny súbor: {src.name}")
+    src_stat = src.lstat()
+    if not stat.S_ISREG(src_stat.st_mode) or src_stat.st_nlink != 1 or not _is_private_dir(src.parent.lstat()):
+        raise BackupError("invalid_source_db", 422, "Vyžaduje sa samostatný súbor DB v súkromnom adresári.")
+    if (_MANAGED.fullmatch(src.name) or _LEGACY_DAILY.fullmatch(src.name)
+            or any(p.is_symlink() or p.exists() for p in (manifest_path_for(src), meta_path_for(src)))):
+        raise BackupError("invalid_source_db", 422, "Ako zdroj je potrebná živá DB; zálohu nemožno predatovať.")
+    if _reject_symlinks(Path(backup_dir)).resolve() == src.parent.resolve():
+        raise BackupError("same_as_db_dir", 409, "Adresár záloh nesmie byť totožný s adresárom živej DB.")
 
-    dest_dir = _ensure_private_backup_dir(Path(backup_dir), create=create_dir)
-    if dest_dir.samefile(src.parent):
-        raise BackupError(
-            "same_as_db_dir",
-            409,
-            "Adresár záloh nesmie byť totožný s adresárom živej databázy BetTrackera",
-        )
+    with admission(src, ts_us, scheduled=scheduled) as (proof, confirm):
+        dest_dir = _ensure_private_backup_dir(Path(backup_dir), create=create_dir)
+        if dest_dir.samefile(src.parent):
+            raise BackupError("same_as_db_dir", 409, "Adresár záloh nesmie byť totožný s adresárom živej DB.")
+        with locked_destination(dest_dir):
+            if _sidecars_in_dir(dest_dir):
+                raise BackupError("sidecar_present", 409, "Zálohy obsahujú neoverené SQLite sidecary.")
+            if proof is None:
+                # First start after upgrade: old writers had no shared receipt.
+                # Do not publish a second daily copy or adopt an unbound file.
+                if scheduled:
+                    start, _ = boundaries(ts_us, "day")
+                    for created, p in _list_backup_candidates(dest_dir):
+                        legacy = _LEGACY_DAILY.fullmatch(p.name)
+                        if created >= start or (legacy and int(legacy[1]) >= start):
+                            raise BackupError("backup_daily_limit", 409, "Dnešná záloha nemá spoločný doklad.")
+                result = _publish_snapshot(src, dest_dir, ts_us, busy_timeout_s, backup_pages)
+                proof = {"created_us": ts_us, "filename": result["filename"], "sha256": result["sha256"],
+                         "device": src_stat.st_dev, "inode": src_stat.st_ino}
+            # Recheck the whole directory and the exact receipt, including
+            # metadata. A stale/foreign latest file can never stand in for it.
+            latest = verify_latest_backup(dest_dir, now_us=ts_us)
+            source = src.lstat()
+            if (not latest["ok"] or latest["filename"] != proof.get("filename")
+                    or latest["sha256"] != proof.get("sha256")
+                    or (source.st_dev, source.st_ino) != (proof.get("device"), proof.get("inode"))
+                    or _managed_time(Path(latest["backup_path"]), latest, src) != proof["created_us"]):
+                raise BackupError("backup_verification_failed", 409, "Posledná záloha nezodpovedá overenému pokusu.")
+            if confirm is None:
+                return dict(latest, verified=True, created=False, created_us=proof["created_us"], pruned=None)
+            confirm(proof)
+            result["created"] = True
+            result["pruned"] = _retention(dest_dir, ts_us, new=result, source=src)
+            return result
 
+
+def _publish_snapshot(src, dest_dir, ts_us, busy_timeout_s, backup_pages):
+    """Verify staged and published files, then publish the metadata last."""
     stage_dir = Path(tempfile.mkdtemp(prefix=".bt-backup-", dir=dest_dir))
     os.chmod(stage_dir, 0o700)
     published_files: list[Path] = []
@@ -937,6 +955,7 @@ def create_verified_backup(
                 verify_result=post_verify,
             )
 
+        origin = src.lstat()
         meta_payload = {
             "format_version": META_FORMAT_VERSION,
             "filename": filename,
@@ -955,6 +974,7 @@ def create_verified_backup(
             "schema_version": user_version,
             "application_id": app_id,
             "source_db_name": src.name,
+            "source_identity": [origin.st_dev, origin.st_ino],
             "journal_mode": final_mode,
             "verify_result": post_verify,
         }
@@ -971,15 +991,6 @@ def create_verified_backup(
 
         # Publication succeeded; prevent rollback cleanup of published artifacts.
         published_files.clear()
-
-        prune_result = None
-        if retention is not None:
-            prune_result = prune_backups(
-                dest_dir,
-                keep=retention,
-                protect={filename},
-                now_us=ts_us,
-            )
 
         return {
             "ok": True,
@@ -1000,7 +1011,6 @@ def create_verified_backup(
             "journal_mode": final_mode,
             "verified": True,
             "verify_result": post_verify,
-            "pruned": prune_result,
         }
     except BaseException:
         for pub in reversed(published_files):
@@ -1070,6 +1080,10 @@ def _check_meta_consistency(backup_file: Path, verify_res: dict[str, Any]) -> li
     if read_err is not None:
         return [("meta_invalid", read_err)]
     if meta is None:
+        if _MANAGED.fullmatch(backup_file.name):
+            return [("meta_invalid", "Chýbajú metadata dokončenej zálohy.")]
+        if _LEGACY_DAILY.fullmatch(backup_file.name) and _managed_time(backup_file, verify_res, None) is None:
+            return [("meta_mismatch", "Historickú dennú zálohu nemožno priradiť k jej dňu.")]
         return []
     errs: list[tuple[str, str]] = []
     if meta.get("verified") is not True:
@@ -1080,7 +1094,52 @@ def _check_meta_consistency(backup_file: Path, verify_res: dict[str, Any]) -> li
         errs.append(("meta_mismatch", f"last_seq v {mpath.name} nesedí so zálohou"))
     if meta.get("size_bytes") is not None and meta.get("size_bytes") != verify_res["size_bytes"]:
         errs.append(("meta_mismatch", f"size_bytes v {mpath.name} nesedí so zálohou"))
+    if _MANAGED.fullmatch(backup_file.name) and _managed_time(backup_file, verify_res, None) is None:
+        errs.append(("meta_mismatch", "Čas, názov alebo metadata zálohy nesedia s manifestom."))
     return errs
+
+
+def _managed_time(path: Path, verified: dict, source: Path | None) -> int | None:
+    """Only recognize complete, private artifacts published by our two writers."""
+    manifest_path = manifest_path_for(path)
+    if not _is_private_file(manifest_path.lstat()):
+        return None
+    legacy = _LEGACY_DAILY.fullmatch(path.name)
+    if legacy and verified["schema_version"] == 2:
+        # Older Ledger filenames encoded the local midnight, not the copy time.
+        # A touched or moved timestamp outside that day is ambiguous: leave it alone.
+        ts = path.lstat().st_mtime_ns // 1000
+        if boundaries(ts, "day")[0] == int(legacy[1]) and not meta_path_for(path).exists():
+            return ts
+        return None
+    if not _MANAGED.fullmatch(path.name):
+        return None
+    meta, _ = _read_optional_json(meta_path_for(path))
+    manifest, _ = _read_optional_json(manifest_path)
+    if not meta or not manifest or not _is_private_file(meta_path_for(path).lstat()):
+        return None
+    ts = manifest.get("created_us")
+    if not _is_exact_int(ts) or not 0 <= ts < 253402300799000000:
+        return None
+    version = meta.get("format_version")
+    if not _is_exact_int(version) or version not in (1, META_FORMAT_VERSION):
+        return None
+    if version == META_FORMAT_VERSION:
+        identity = meta.get("source_identity")
+        if not isinstance(identity, list) or len(identity) != 2 or not all(map(_is_exact_int, identity)):
+            return None
+        if source is not None:
+            st = source.lstat()
+            if identity != [st.st_dev, st.st_ino]:
+                return None
+    if (meta.get("filename") != path.name or meta.get("verified") is not True
+            or meta.get("created_us") != ts or meta.get("created_at") != _iso_utc(ts)
+            or manifest.get("created_at") != _iso_utc(ts)
+            or not path.name.startswith(f"bettracker-{_compact_utc(ts)}-seq{verified['seq']}-")
+            or (source is not None and meta.get("source_db_name") != source.name)
+            or any(meta.get(k) != verified[k] for k in ("sha256", "size_bytes", "schema_version", "last_seq"))):
+        return None
+    return ts
 
 
 def _lightweight_verified_check(backup_file: Path) -> bool:
@@ -1346,7 +1405,7 @@ def inspect_backup_readiness(
             result["remediation"] = [
                 _remediation_item(
                     "clean_orphan_sidecars",
-                    "Skontroluj a odstráň cudzie SQLite sidecar súbory",
+                    "Zachovaj vedľajšie SQLite súbory na preverenie",
                     "Adresár záloh smie obsahovať iba overené zálohy bez -wal/-shm/-journal súborov.",
                     f"ls -la {bdir}",
                 ),
@@ -1385,6 +1444,8 @@ def inspect_backup_readiness(
 
     latest_verify = verify_backup(latest_path, now_us=checked_us)
     meta_errs = _check_meta_consistency(latest_path, latest_verify) if latest_verify["ok"] else []
+    if latest_created_us > checked_us:
+        meta_errs.append(("backup_in_future", "Záloha má čas v budúcnosti; skontroluj hodiny."))
     latest_ok = bool(latest_verify["ok"]) and not meta_errs and not orphan_sidecars
 
     result["last_verify_result"] = latest_verify
@@ -1435,6 +1496,10 @@ def inspect_backup_readiness(
 
     result["total_verified_count"] = verified_count
     result["verified_count"] = verified_count
+    if verify_all and latest_ok and verified_count != len(candidates):
+        latest_ok = False
+        latest_error_codes.append("history_verification_failed")
+        latest_errors.append("Niektorá zo starších záloh neprešla úplnou kontrolou.")
 
     if latest_verified_tuple is not None:
         lv_created_us, lv_path, lv_verify = latest_verified_tuple
@@ -1475,8 +1540,8 @@ def inspect_backup_readiness(
             remediation.append(
                 _remediation_item(
                     "remove_unverified_sidecars",
-                    "Odstráň neoverené -wal/-shm/-journal súbory mimo živej DB",
-                    "Zálohový adresár nesmie obsahovať necheckpointnuté SQLite sidecar súbory.",
+                    "Prever pôvod súborov -wal/-shm/-journal",
+                    "Nič nemaž. Iba preukázateľne neaktívne pomocné súbory záloh odlož do karantény.",
                     f"ls -la {bdir}",
                 )
             )
@@ -1593,9 +1658,11 @@ def verify_latest_backup(
             f"V adresári záloh sa nenašla žiadna záloha: {bdir}",
             _sidecars_in_dir(bdir),
         )
-    _, latest_path = candidates[0]
+    latest_us, latest_path = candidates[0]
     res = verify_backup(latest_path, now_us=checked_us)
     meta_errs = _check_meta_consistency(latest_path, res) if res["ok"] else []
+    if latest_us > checked_us:
+        meta_errs.append(("backup_in_future", "Záloha má čas v budúcnosti; skontroluj hodiny."))
     for code, msg in meta_errs:
         if code not in res["error_codes"]:
             res["error_codes"].append(code)
@@ -1624,68 +1691,71 @@ def prune_backups(
     *,
     keep: int = DEFAULT_RETENTION,
     dry_run: bool = False,
-    protect: set[str] | frozenset[str] | None = None,
     now_us: int | None = None,
 ) -> dict[str, Any]:
-    """Prune older verified backups in `backup_dir`, retaining at least `keep` verified backups.
-
-    Safety invariants:
-    - `keep` must be an integer `>= 1`.
-    - NEVER prunes the last remaining verified backup (even if `keep` or filters change).
-    - Unverified / tampered artifacts are NOT deleted automatically (preserved for investigation).
-    """
-    checked_us = _now_us(now_us)
-    if not _is_exact_int(keep) or keep < 1:
-        raise BackupError("invalid_retention", 422, "Počet uchovaných záloh (keep) musí byť celé číslo >= 1")
+    """Standalone inspection cannot authorize deletion."""
+    if not _is_exact_int(keep) or keep != DEFAULT_RETENTION:
+        raise BackupError("invalid_retention", 422, "Retencia vyžaduje tri rôzne dni.")
+    if not dry_run:
+        raise BackupError("new_backup_required", 409, "Samostatne je povolené iba prune --dry-run.")
     bdir = _ensure_private_backup_dir(Path(backup_dir), create=False)
-    protected = set(protect or ())
+    return _retention(bdir, _now_us(now_us))
 
-    candidates = _list_backup_candidates(bdir)
-    verified_paths: list[Path] = []
-    unverified_paths: list[Path] = []
 
-    for _, cand in candidates:
-        vr = verify_backup(cand, now_us=checked_us)
-        if vr["ok"] and not _check_meta_consistency(cand, vr):
-            verified_paths.append(cand)
+def _artifact_stamp(path: Path):
+    stamp = []
+    for artifact in (path, manifest_path_for(path), meta_path_for(path)):
+        try:
+            st = artifact.lstat()
+        except FileNotFoundError:
+            stamp.append(None)
         else:
-            unverified_paths.append(cand)
+            stamp.append((st.st_dev, st.st_ino, st.st_mode, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_nlink))
+    return tuple(stamp)
 
+
+def _retention(bdir: Path, checked_us: int, *, new=None, source=None):
+    """Newest fully verified snapshot per Bratislava day; never rotate foreign files."""
+    days = set()
     kept: list[Path] = []
     pruned: list[Path] = []
+    unverified_paths: list[Path] = []
+    stamps = {}
+    for created, p in _list_backup_candidates(bdir):
+        stamp = _artifact_stamp(p)
+        vr = verify_backup(p, now_us=checked_us)
+        if (not vr["ok"] or _check_meta_consistency(p, vr) or created > checked_us
+                or _managed_time(p, vr, source) != created
+                or (source and (p.samefile(source) or vr["schema_version"] != new["schema_version"]))
+                or any(item is not None and item[-1] != 1 for item in stamp)):
+            unverified_paths.append(p)
+            continue
+        stamps[p] = stamp
+        day = boundaries(created, "day")[0]
+        if day not in days and len(days) < DEFAULT_RETENTION:
+            kept.append(p)
+            days.add(day)
+        else:
+            pruned.append(p)
 
-    if verified_paths:
-        # Always keep at least the newest `keep` verified backups (>= 1) plus any explicitly protected ones.
-        effective_keep = max(1, keep)
-        for idx, p in enumerate(verified_paths):
-            if idx < effective_keep or p.name in protected:
-                kept.append(p)
-            else:
-                pruned.append(p)
-
-        # Hard belt-and-suspenders guard: NEVER allow pruning the last verified backup.
-        if not kept and pruned:
-            kept.append(pruned.pop(0))
-
-        if not dry_run and pruned:
-            for p in pruned:
-                for artifact in (meta_path_for(p), manifest_path_for(p), p):
-                    try:
-                        if artifact.exists() or artifact.is_symlink():
-                            artifact.unlink()
-                    except OSError as exc:
-                        raise BackupError(
-                            "prune_failed",
-                            500,
-                            f"Nepodarilo sa odstrániť starú zálohu {artifact.name}: {exc}",
-                        ) from exc
+    if new is not None:
+        if (not kept or kept[0].name != new["filename"] or _sidecars_in_dir(bdir)
+                or any(_artifact_stamp(p) != stamp for p, stamp in stamps.items())):
+            raise BackupError("prune_blocked", 409, "Chýba nová overená záloha; retencia zastavená.")
+        for p in pruned:
+            for artifact in (meta_path_for(p), manifest_path_for(p), p):
+                try:
+                    artifact.unlink(missing_ok=True)
+                except OSError as exc:
+                    raise BackupError("prune_failed", 500, "Starú zálohu sa nepodarilo odstrániť.") from exc
+        if pruned:
             _fsync_dir(bdir)
 
     return {
         "ok": True,
         "backup_dir": str(bdir),
-        "keep": keep,
-        "dry_run": bool(dry_run),
+        "keep": DEFAULT_RETENTION,
+        "dry_run": new is None,
         "kept": [p.name for p in kept],
         "pruned": [p.name for p in pruned],
         "unverified_skipped": [p.name for p in unverified_paths],
@@ -1702,7 +1772,7 @@ def _env_int(name: str) -> int | None:
     try:
         return int(raw)
     except ValueError as exc:
-        raise BackupError("invalid_env", 422, f"Premenná {name} nie je platné celé číslo: {raw!r}") from exc
+        raise BackupError("invalid_env", 422, f"Premenná {name} nie je platné celé číslo.") from exc
 
 
 def _env_float(name: str, default: float) -> float:
@@ -1712,7 +1782,7 @@ def _env_float(name: str, default: float) -> float:
     try:
         return float(raw)
     except ValueError as exc:
-        raise BackupError("invalid_env", 422, f"Premenná {name} nie je platné číslo: {raw!r}") from exc
+        raise BackupError("invalid_env", 422, f"Premenná {name} nie je platné číslo.") from exc
 
 
 def _print_output(payload: dict[str, Any], *, as_json: bool, summary: str) -> None:
@@ -1746,16 +1816,20 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_bak = sub.add_parser("backup", help="Create a verified sidecar-free backup with immediate restore check")
+    p_bak = argparse.ArgumentParser(add_help=False)
     p_bak.add_argument("--db", default=os.environ.get("BETTRACKER_DB") or None,
                        help="Path to live BetTracker SQLite DB (or env BETTRACKER_DB)")
     p_bak.add_argument("--backup-dir", default=os.environ.get("BETTRACKER_BACKUPS") or None,
                        help="Path to private 0700 backup directory (or env BETTRACKER_BACKUPS)")
     p_bak.add_argument("--retention", type=int, default=None,
-                       help="Keep N verified backups after backup succeeds (or env BETTRACKER_BACKUP_RETENTION)")
+                       help="Retain three verified days (only 3 is accepted)")
     p_bak.add_argument("--busy-timeout", type=float, default=None,
                        help="SQLite busy timeout in seconds (default 10)")
     p_bak.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    sub.add_parser("predeploy", parents=[p_bak], help="Require a NEW verified predeploy snapshot")
+    p_daily = sub.add_parser("backup", parents=[p_bak], help="Create a new backup (default: predeploy)")
+    p_daily.add_argument("--scheduled", action="store_true",
+                         help="Ensure today's daily backup; recheck a completed same-day proof without copying")
 
     p_ver = sub.add_parser("verify", help="Verify a specific backup file and its .sha256 manifest")
     p_ver.add_argument("backup_path", help="Path to backup .sqlite3/.sqlite file")
@@ -1780,18 +1854,18 @@ def main(argv: list[str] | None = None) -> int:
                       help="Exit with code 1 if backup readiness is not healthy")
     p_st.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
-    p_pr = sub.add_parser("prune", help="Prune old verified backups (never prunes the last verified backup)")
+    p_pr = sub.add_parser("prune", help="Preview retention; deletion only follows a new verified backup")
     p_pr.add_argument("--backup-dir", default=os.environ.get("BETTRACKER_BACKUPS") or None,
                       help="Path to private 0700 backup directory (or env BETTRACKER_BACKUPS)")
     p_pr.add_argument("--keep", type=int, default=None,
-                      help="Number of verified backups to retain (>= 1, default 14 or env BETTRACKER_BACKUP_RETENTION)")
+                      help="Number of verified days (only 3 is accepted)")
     p_pr.add_argument("--dry-run", action="store_true", help="Show what would be pruned without deleting")
     p_pr.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
     args = ap.parse_args(argv)
 
     try:
-        if args.cmd == "backup":
+        if args.cmd in ("backup", "predeploy"):
             if not args.db:
                 ap.error("backup vyžaduje --db alebo premennú BETTRACKER_DB")
             if not args.backup_dir:
@@ -1807,12 +1881,13 @@ def main(argv: list[str] | None = None) -> int:
                 args.backup_dir,
                 retention=retention,
                 busy_timeout_s=busy_timeout,
+                scheduled=args.cmd == "backup" and args.scheduled,
             )
             _print_output(
                 res,
                 as_json=args.json,
                 summary=(
-                    f"OK backup={res['filename']} seq={res['seq']} size={res['size_bytes']} "
+                    f"OK created={res['created']} backup={res['filename']} seq={res['seq']} size={res['size_bytes']} "
                     f"sha256={res['sha256_prefix']} schema=v{res['schema_version']}"
                 ),
             )
@@ -1879,6 +1954,12 @@ def main(argv: list[str] | None = None) -> int:
 
         ap.error(f"Neznámy príkaz: {args.cmd}")
         return 2
+    except OSError:
+        if args.json:
+            print(json.dumps({"ok": False, "error": "backup_io_failed"}))
+        else:
+            print("FAIL [backup_io_failed]: Chyba súborového systému.", file=sys.stderr)
+        return 1
     except BackupError as exc:
         err_payload = {
             "ok": False,

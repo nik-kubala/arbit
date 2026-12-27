@@ -15,16 +15,22 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import unittest
+import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 from ...models import CONFIRMED
 from . import bettracker_backup as bt_backup
+from . import bettracker_backup_limits as limits
 from . import bettracker_schema as schema
 from .bettracker_store import BetStore, Ledger, _json
 
 NOW_US = 1_750_000_000_000_000
 HOUR_US = 3_600 * 1_000_000
+DAY_US = 24 * HOUR_US
 REPO_ROOT = Path(__file__).resolve().parents[3]
 WRAPPER_SCRIPT = REPO_ROOT / "deploy" / "bin" / "surebet-bettracker-backup"
 SERVICE_UNIT = REPO_ROOT / "deploy" / "systemd" / "surebet-server-bettracker-backup.service"
@@ -265,7 +271,8 @@ def _test_v2_live_wal_and_schema_compat(root: Path) -> None:
     assert {p.name: _sha(p) for p in schema_bak_dir.iterdir()} == before
 
     # A zero-byte WAL is still untrusted. Do not ignore or remove historical pairs.
-    newer = bt_backup.create_verified_backup(v2_path, schema_bak_dir)
+    os.utime(schema_bak, ns=(NOW_US * 1000, NOW_US * 1000))
+    newer = bt_backup.create_verified_backup(v2_path, schema_bak_dir, now_us=NOW_US + 2 * HOUR_US)
     Path(str(schema_bak) + "-wal").touch(mode=0o600)
     Path(str(schema_bak) + "-shm").write_bytes(bytes(32768))
     before = {p.name: _sha(p) for p in schema_bak_dir.iterdir()}
@@ -329,14 +336,16 @@ def _test_v2_live_wal_and_schema_compat(root: Path) -> None:
     vr_gap = bt_backup.verify_backup(gap_v2, now_us=NOW_US)
     assert vr_gap["ok"] is False and "journal_continuity_failed" in vr_gap["error_codes"], vr_gap
 
-    # Inline retention in create_verified_backup retains exact count and keeps newest
+    # Each retained point must survive full verification and represent a different day.
     ret_dir = root / "v2_retention"
-    r1 = bt_backup.create_verified_backup(v2_path, ret_dir, retention=2, now_us=NOW_US + 20_000_000)
-    r2 = bt_backup.create_verified_backup(v2_path, ret_dir, retention=2, now_us=NOW_US + 21_000_000)
-    r3 = bt_backup.create_verified_backup(v2_path, ret_dir, retention=2, now_us=NOW_US + 22_000_000)
-    assert r3["pruned"]["kept_count"] == 2 and r3["pruned"]["pruned_count"] == 1
-    assert not Path(r1["backup_path"]).exists()
-    assert Path(r2["backup_path"]).exists() and Path(r3["backup_path"]).exists()
+    r1, r2, r3, r4 = [
+        bt_backup.create_verified_backup(v2_path, ret_dir, retention=3, now_us=NOW_US + i * DAY_US)
+        for i in (1, 2, 3, 5)
+    ]
+    assert r4["pruned"]["kept_count"] == 3 and r4["pruned"]["pruned_count"] == 1
+    for key in ("backup_path", "manifest_path", "meta_path"):
+        assert not Path(r1[key]).exists()
+        assert all(Path(r[key]).exists() for r in (r2, r3, r4))
 
 
 def _test_tampering_sidecars_and_corruption(root: Path) -> None:
@@ -675,10 +684,10 @@ def _test_inspect_backup_readiness(root: Path) -> None:
     assert st_stale["remediation"]
 
     # 9. Failed latest backup (newer backup in dir has rogue -wal sidecar; older verified backup remains visible)
-    bak2 = bt_backup.create_verified_backup(db_path, empty_dir, now_us=NOW_US + 3 * HOUR_US)
+    bak2 = bt_backup.create_verified_backup(db_path, empty_dir, now_us=NOW_US + DAY_US)
     rogue_wal = Path(bak2["backup_path"] + "-wal")
     rogue_wal.write_bytes(b"rogue-wal")
-    st_fail = bt_backup.inspect_backup_readiness(empty_dir, max_age_hours=36, now_us=NOW_US + 4 * HOUR_US)
+    st_fail = bt_backup.inspect_backup_readiness(empty_dir, max_age_hours=36, now_us=NOW_US + DAY_US)
     assert st_fail["status"] == "failed" and st_fail["ready"] is False
     assert st_fail["verify_status"] == "failed"
     assert st_fail["last_verify_ok"] is False
@@ -697,7 +706,7 @@ def _test_inspect_backup_readiness(root: Path) -> None:
     mdata = json.loads(orig_meta2_text)
     mdata["verified"] = False
     meta2.write_text(_json(mdata), encoding="utf-8")
-    st_meta = bt_backup.inspect_backup_readiness(empty_dir, max_age_hours=36, now_us=NOW_US + 4 * HOUR_US)
+    st_meta = bt_backup.inspect_backup_readiness(empty_dir, max_age_hours=36, now_us=NOW_US + DAY_US)
     assert st_meta["status"] == "failed" and st_meta["ready"] is False
     assert "meta_marked_failed" in st_meta["error_codes"]
     vl_meta = bt_backup.verify_latest_backup(empty_dir, now_us=NOW_US + 4 * HOUR_US)
@@ -733,8 +742,8 @@ def _test_inspect_backup_readiness(root: Path) -> None:
     orphan_wal.unlink()
 
     # After cleanup, verify_latest_backup & readiness return clean healthy
-    assert bt_backup.verify_latest_backup(empty_dir, now_us=NOW_US + 4 * HOUR_US)["ok"] is True
-    assert bt_backup.inspect_backup_readiness(empty_dir, max_age_hours=36, now_us=NOW_US + 4 * HOUR_US)["ready"] is True
+    assert bt_backup.verify_latest_backup(empty_dir, now_us=NOW_US + DAY_US)["ok"] is True
+    assert bt_backup.inspect_backup_readiness(empty_dir, max_age_hours=36, now_us=NOW_US + DAY_US)["ready"] is True
 
     # 12. Linux symlink allowlist: when _DARWIN_SYSTEM_SYMLINKS is empty, /tmp MUST NOT be allowlisted
     saved_darwin = bt_backup._DARWIN_SYSTEM_SYMLINKS
@@ -766,8 +775,8 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
 
     # Create 4 verified backups spaced in time via library + CLI
     b1 = bt_backup.create_verified_backup(db_path, bak_dir, now_us=NOW_US)
-    b2 = bt_backup.create_verified_backup(db_path, bak_dir, now_us=NOW_US + 10_000_000)
-    b3 = bt_backup.create_verified_backup(db_path, bak_dir, now_us=NOW_US + 20_000_000)
+    b2 = bt_backup.create_verified_backup(db_path, bak_dir, now_us=NOW_US + DAY_US)
+    b3 = bt_backup.create_verified_backup(db_path, bak_dir, now_us=NOW_US + 2 * DAY_US)
 
     # CLI backup
     r = _run_cli("backup", "--db", str(db_path), "--backup-dir", str(bak_dir), "--json")
@@ -791,7 +800,8 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
     r = _run_cli("status", "--backup-dir", str(bak_dir), "--json")
     assert r.returncode == 0, r.stderr
     st = json.loads(r.stdout)
-    assert st["status"] == "healthy" and st["ready"] is True and st["total_verified_count"] == 4
+    assert st["status"] == "healthy" and st["ready"] is True and st["total_verified_count"] == 3
+    assert not Path(b1["backup_path"]).exists()
 
     # CLI status --strict on empty dir exits 1
     empty_cli_dir = root / "cli_empty"
@@ -806,38 +816,17 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
     unverified_file.chmod(0o600)
 
     # CLI prune --dry-run
-    r_dry = _run_cli("prune", "--backup-dir", str(bak_dir), "--keep", "2", "--dry-run", "--json")
+    r_dry = _run_cli("prune", "--backup-dir", str(bak_dir), "--dry-run", "--json")
     assert r_dry.returncode == 0, r_dry.stderr
     dry = json.loads(r_dry.stdout)
-    assert dry["dry_run"] is True and dry["kept_count"] == 2 and dry["pruned_count"] == 2
-    assert Path(b1["backup_path"]).exists()  # dry-run deleted nothing
-
-    # CLI prune --keep 2 (removes b1 and b2 + their .sha256/.meta.json, keeps b3 and b4)
-    r_pr = _run_cli("prune", "--backup-dir", str(bak_dir), "--keep", "2", "--json")
-    assert r_pr.returncode == 0, r_pr.stderr
-    pr = json.loads(r_pr.stdout)
-    assert pr["kept_count"] == 2 and pr["pruned_count"] == 2
-    assert set(pr["kept"]) == {b3["filename"], b4["filename"]}
-    assert set(pr["pruned"]) == {b1["filename"], b2["filename"]}
-    assert unverified_file.name in pr["unverified_skipped"]
+    assert dry["dry_run"] is True and dry["kept_count"] == 3 and dry["pruned_count"] == 0
+    assert unverified_file.name in dry["unverified_skipped"]
+    for keep in ("1", "3"):
+        r_pr = _run_cli("prune", "--backup-dir", str(bak_dir), "--keep", keep, "--json")
+        assert r_pr.returncode == 1 and not json.loads(r_pr.stdout)["ok"]
+    assert all(Path(b["backup_path"]).exists() for b in (b2, b3, b4))
     assert unverified_file.exists()
-    for old in (b1, b2):
-        assert not Path(old["backup_path"]).exists()
-        assert not Path(old["manifest_path"]).exists()
-        assert not Path(old["meta_path"]).exists()
     unverified_file.unlink()
-
-    # Prune --keep 1 keeps only b4; repeating prune --keep 1 NEVER prunes the last verified backup!
-    r_pr1 = _run_cli("prune", "--backup-dir", str(bak_dir), "--keep", "1", "--json")
-    assert r_pr1.returncode == 0, r_pr1.stderr
-    pr1 = json.loads(r_pr1.stdout)
-    assert pr1["kept"] == [b4["filename"]] and pr1["pruned"] == [b3["filename"]]
-
-    r_pr_again = _run_cli("prune", "--backup-dir", str(bak_dir), "--keep", "1", "--json")
-    assert r_pr_again.returncode == 0
-    pr_again = json.loads(r_pr_again.stdout)
-    assert pr_again["kept"] == [b4["filename"]] and pr_again["pruned"] == []
-    assert Path(b4["backup_path"]).exists()
 
     # Prune --keep 0 MUST FAIL (never wipe last verified backup)
     r_zero = _run_cli("prune", "--backup-dir", str(bak_dir), "--keep", "0", "--json")
@@ -862,12 +851,14 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
     # Test deploy/bin/surebet-bettracker-backup shell wrapper with isolated env file
     assert WRAPPER_SCRIPT.exists() and os.access(WRAPPER_SCRIPT, os.X_OK)
     wrap_baks = root / "wrapper_backups"
+    db_path = root / "wrapper_db" / "tracker.sqlite3"
+    _make_v1_betstore(db_path)
     env_file = root / "bt-backup.env"
     env_file.write_text(
         f"# test env\n"
         f"BETTRACKER_DB={db_path}\n"
         f"BETTRACKER_BACKUPS={wrap_baks}\n"
-        f"BETTRACKER_BACKUP_RETENTION=5\n"
+        f"BETTRACKER_BACKUP_RETENTION=3\n"
         f"BETTRACKER_BACKUP_MAX_AGE_HOURS=36\n",
         encoding="utf-8",
     )
@@ -887,6 +878,12 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
     wres = json.loads(rw.stdout)
     assert wres["ok"] is True and wres["verified"] is True
     assert stat.S_IMODE(Path(wres["backup_path"]).lstat().st_mode) == 0o600
+    for cmd in ([], ["backup"], ["predeploy"]):
+        repeat = subprocess.run([str(WRAPPER_SCRIPT), *cmd], env=wrap_env, capture_output=True)
+        assert repeat.returncode == 1 and b"backup_cooldown" in repeat.stderr
+    repeat = _run_cli("backup", "--db", str(db_path), "--backup-dir", str(root / "other"), "--json")
+    assert repeat.returncode == 1 and json.loads(repeat.stdout)["error"] == "backup_cooldown"
+    assert list(wrap_baks.glob("*.sqlite3")) == [Path(wres["backup_path"])]
 
     rw_vl = subprocess.run(
         [str(WRAPPER_SCRIPT), "verify-latest", "--json"],
@@ -947,6 +944,8 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
     # Unresolved tempfile.TemporaryDirectory() works smoothly on macOS (/var -> /private/var)
     with tempfile.TemporaryDirectory(prefix="bt-unresolved-") as raw_td:
         td_path = Path(raw_td)
+        db_path = root / "unresolved_db" / "tracker.sqlite3"
+        _make_v1_betstore(db_path)
         res_unres = bt_backup.create_verified_backup(db_path, td_path / "baks", now_us=NOW_US)
         assert res_unres["ok"] is True
         st_unres = bt_backup.inspect_backup_readiness(td_path / "baks", now_us=NOW_US + 10_000_000)
@@ -978,7 +977,7 @@ def _test_deploy_templates() -> None:
         "PrivateTmp=yes",
         "PrivateDevices=yes",
         "IPAddressDeny=any",
-        "surebet-bettracker-backup backup",
+        "surebet-bettracker-backup backup --scheduled",
         "surebet-bettracker-backup verify-latest",
         "--bettracker-backups",
     ):
@@ -986,7 +985,7 @@ def _test_deploy_templates() -> None:
 
     for directive in (
         "PartOf=surebet-server.target",
-        "OnCalendar=",
+        "OnCalendar=*-*-* 03:15:00 Europe/Bratislava",
         "Persistent=true",
         "Unit=surebet-server-bettracker-backup.service",
         "WantedBy=surebet-server.target",
@@ -996,13 +995,238 @@ def _test_deploy_templates() -> None:
     for key in (
         "BETTRACKER_DB=",
         "BETTRACKER_BACKUPS=",
-        "BETTRACKER_BACKUP_RETENTION=",
+        "BETTRACKER_BACKUP_RETENTION=3\n",
         "BETTRACKER_BACKUP_MAX_AGE_HOURS=",
     ):
         assert key in env_ex, f"Missing {key!r} in {ENV_EXAMPLE.name}"
 
 
+class BackupPolicy(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.db = self.root / "source" / "book.sqlite3"
+        self.dest = self.root / "copies"
+        self.dest.mkdir(mode=0o700)
+        schema.migrate(None, self.db, now=NOW_US)
+
+    def take(self, now=NOW_US, **kwargs):
+        return bt_backup.create_verified_backup(self.db, self.dest, now_us=now, **kwargs)
+
+    def files(self):
+        return {p.name: _sha(p) for p in self.dest.iterdir() if p.is_file()}
+
+    def test_daily_bound_across_restart_and_timer(self):
+        now = time.time_ns() // 1000
+        with Ledger(self.db, backup_dir=self.dest) as ledger:
+            ledger.daily_backup(now)
+            self.assertTrue(ledger.backed_up(now))
+            first = ledger._backup
+            self.assertFalse(ledger.backed_up(now - 1))
+        original = self.files()
+        for _ in range(2):
+            with Ledger(self.db, backup_dir=self.dest) as ledger:
+                ledger.daily_backup(now)
+                self.assertTrue(ledger.backed_up(now))
+                self.assertEqual(ledger._backup, first)
+        result = _run_cli("backup", "--scheduled", "--db", str(self.db),
+                          "--backup-dir", str(self.dest), "--json")
+        self.assertEqual(result.returncode, 0)
+        self.assertFalse(json.loads(result.stdout)["created"])
+        self.assertEqual(self.files(), original)
+        first.write_bytes(b"damaged")
+        damaged = self.files()
+        with Ledger(self.db, backup_dir=self.dest) as ledger:
+            ledger.daily_backup(now)
+            self.assertFalse(ledger.backed_up(now))
+        self.assertEqual(self.files(), damaged)
+
+    def test_future_and_clock_rollback_never_unlock(self):
+        self.take()
+        status = bt_backup.inspect_backup_readiness(self.dest, now_us=NOW_US - 1)
+        self.assertFalse(status["ready"] or status["exposure_unlocked"])
+        self.assertFalse(bt_backup.verify_latest_backup(self.dest, now_us=NOW_US - 1)["ok"])
+        _expect_backup_error(lambda: self.take(NOW_US - DAY_US), "backup_clock")
+        _expect_backup_error(lambda: self.take(NOW_US - 1, scheduled=True), "backup_clock")
+
+    def test_backup_cannot_be_redated_as_a_predeploy_source(self):
+        old = self.take()
+        original = self.files()
+        _expect_backup_error(lambda: bt_backup.create_verified_backup(
+            old["backup_path"], self.root / "other", now_us=NOW_US + 5 * DAY_US), "invalid_source_db")
+        self.assertEqual(self.files(), original)
+
+    def test_calendar_rollover_does_not_reset_cooldown_or_trust_a_clock_jump(self):
+        # 21:50 UTC, ten minutes before local summer midnight.
+        before = NOW_US + 6 * HOUR_US + 2600_000_000
+        with patch.object(limits, "_boot_clock", return_value=["boot", 0]):
+            self.take(before)
+            _expect_backup_error(lambda: self.take(before + HOUR_US // 2), "backup_cooldown")
+        with patch.object(limits, "_boot_clock", return_value=["boot", DAY_US]):
+            _expect_backup_error(lambda: self.take(before + DAY_US), "backup_clock")
+
+    def test_predeploy_does_not_prune_same_named_foreign_source(self):
+        first = self.take()
+        self.db = self.root / "other" / self.db.name
+        schema.migrate(None, self.db, now=NOW_US)
+        other = self.take(NOW_US + HOUR_US)
+        self.assertIn(first["filename"], other["pruned"]["unverified_skipped"])
+        self.assertTrue(Path(first["backup_path"]).exists())
+
+    def test_scheduled_recheck_requires_current_source_and_does_not_retimestamp(self):
+        first = self.take()
+        second = self.take(NOW_US + HOUR_US, scheduled=True)
+        self.assertEqual(second["created_us"], first["created_us"])
+        self.assertFalse(second["created"])
+        self.assertIsNone(second["pruned"])
+        original = self.files()
+        self.db.rename(self.db.with_suffix(".offline"))
+        schema.migrate(None, self.db, now=NOW_US + HOUR_US)
+        _expect_backup_error(lambda: self.take(NOW_US + HOUR_US, scheduled=True), "backup_verification_failed")
+        self.assertEqual(original, self.files())
+
+    def test_schedule_does_not_rearm_on_the_day_of_an_existing_legacy_copy(self):
+        day = limits.boundaries(NOW_US, "day")[0]
+        old = self.dest / f"bettracker-{day}-{uuid.uuid4()}.sqlite"
+        schema.backup(self.db, old)
+        os.utime(old, ns=(NOW_US * 1000,) * 2)
+        original = self.files()
+        _expect_backup_error(lambda: self.take(NOW_US + HOUR_US, scheduled=True), "backup_daily_limit")
+        self.assertEqual(original, self.files())
+
+    def test_legacy_daily_retention_does_not_promote_a_touched_snapshot(self):
+        day = limits.boundaries(NOW_US, "day")[0]
+        old = self.dest / f"bettracker-{day}-{uuid.uuid4()}.sqlite"
+        schema.backup(self.db, old)
+        os.utime(old, ns=((NOW_US + DAY_US) * 1000,) * 2)
+        self.assertFalse(bt_backup.inspect_backup_readiness(self.dest, now_us=NOW_US + DAY_US)["ready"])
+        os.utime(old, ns=(NOW_US * 1000,) * 2)
+        self.assertTrue(bt_backup.inspect_backup_readiness(self.dest, now_us=NOW_US)["ready"])
+        for i in range(1, 4):
+            self.take(NOW_US + i * DAY_US)
+        self.assertFalse(old.exists() or bt_backup.manifest_path_for(old).exists())
+
+    def test_changed_new_file_during_history_check_blocks_pruning(self):
+        for i in range(3):
+            self.take(NOW_US + i * DAY_US)
+        original = self.files()
+        verify = bt_backup.verify_backup
+
+        def verify_and_change_newest(path, **kwargs):
+            result = verify(path, **kwargs)
+            if Path(path).name in original:
+                newest, = (p for p in self.dest.glob("*.sqlite3") if p.name not in original)
+                newest.write_bytes(b"damaged")
+            return result
+
+        with patch.object(bt_backup, "verify_backup", verify_and_change_newest):
+            _expect_backup_error(lambda: self.take(NOW_US + 3 * DAY_US))
+        self.assertTrue(original.items() <= self.files().items())
+
+    def test_first_lock_open_without_committed_attempt_is_recoverable(self):
+        # The process creating the lock inode can be preempted before flock.
+        self.db.with_name(self.db.name + ".backup.lock").touch(mode=0o600)
+        self.assertTrue(self.take()["created"])
+
+    def test_failed_attempts_consume_persistent_budget(self):
+        with patch.object(bt_backup, "_materialize_online_backup", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.take()
+        _expect_backup_error(lambda: self.take(NOW_US + HOUR_US - 1), "backup_cooldown")
+        self.take(NOW_US + HOUR_US)
+        last = self.take(NOW_US + 2 * HOUR_US)
+        # Neither deleting the result nor changing destination resets admission.
+        Path(last["backup_path"]).unlink()
+        self.dest = self.root / "elsewhere"
+        _expect_backup_error(lambda: self.take(NOW_US + 4 * HOUR_US), "backup_daily_limit")
+        self.assertTrue(self.take(NOW_US + DAY_US)["created"])
+
+    def test_failed_schedule_never_reports_yesterday_as_today(self):
+        old = self.take()
+        with patch.object(bt_backup, "_materialize_online_backup", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                self.take(NOW_US + DAY_US, scheduled=True)
+        _expect_backup_error(lambda: self.take(NOW_US + DAY_US + HOUR_US, scheduled=True),
+                             "backup_daily_limit")
+        self.assertEqual(list(self.dest.glob("*.sqlite3")), [Path(old["backup_path"])])
+
+    def test_concurrent_process_cannot_pass_lock_or_reuse_previous_backup(self):
+        import threading
+        started = threading.Event()
+        release = threading.Event()
+        real_copy = bt_backup._materialize_online_backup
+
+        def held(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(15))
+            return real_copy(*args, **kwargs)
+
+        with patch.object(bt_backup, "_materialize_online_backup", held), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.take, time.time_ns() // 1000)
+            try:
+                self.assertTrue(started.wait(5))
+                competing = _run_cli("backup", "--db", str(self.db),
+                                     "--backup-dir", str(self.root / "another"), "--json")
+                self.assertEqual(competing.returncode, 1)
+                self.assertEqual(json.loads(competing.stdout)["error"], "backup_busy")
+            finally:
+                release.set()
+            self.assertTrue(first.result()["ok"])
+
+    def test_retention_uses_distinct_local_days_and_full_verification(self):
+        # 22:00 UTC in June is the next day in Bratislava. A second
+        # predeploy snapshot that night must not evict a different day.
+        old = self.take(NOW_US - 4 * DAY_US)
+        invalid = self.take(NOW_US - 3 * DAY_US)
+        corrupt = Path(invalid["backup_path"])
+        data = bytearray(corrupt.read_bytes())
+        data[-1] ^= 1
+        corrupt.write_bytes(data)
+        second = self.take()
+        third = self.take(NOW_US + 7 * HOUR_US)
+        fourth = self.take(NOW_US + 8 * HOUR_US)
+        self.assertEqual(set(fourth["pruned"]["kept"]),
+                         {old["filename"], second["filename"], fourth["filename"]})
+        self.assertEqual(fourth["pruned"]["pruned"], [third["filename"]])
+        self.assertTrue(corrupt.exists())
+        self.assertFalse(bt_backup.inspect_backup_readiness(
+            self.dest, now_us=NOW_US + 9 * HOUR_US, verify_all=True)["ready"])
+        self.assertTrue(self.db.exists())
+
+    def test_no_prune_without_new_fully_verified_publication(self):
+        for i in range(3):
+            self.take(NOW_US + i * DAY_US)
+        old = self.files()
+        rogue = self.dest / "unknown.sqlite-wal"
+        rogue.touch()
+        _expect_backup_error(lambda: self.take(NOW_US + 3 * DAY_US))
+        self.assertTrue(rogue.exists())
+        rogue.unlink()
+        with patch.object(bt_backup, "verify_latest_backup", return_value={"ok": False}):
+            _expect_backup_error(lambda: self.take(NOW_US + 4 * DAY_US))
+        self.assertTrue(old.items() <= self.files().items())
+        _expect_backup_error(lambda: bt_backup.prune_backups(self.dest))
+        self.assertTrue(old.items() <= self.files().items())
+
+    def test_invalid_state_and_obsolete_retention_fail_closed(self):
+        for value in (1, 14, 9223372036854775807):
+            _expect_backup_error(lambda: self.take(retention=value), "invalid_retention")
+        self.take()
+        old = self.files()
+        state = self.db.with_name(self.db.name + ".backup.json")
+        for bad in (b"", b"{}", b'{"scheduled_us":false}'):
+            state.write_bytes(bad)
+            _expect_backup_error(lambda: self.take(NOW_US + DAY_US), "backup_state_invalid")
+        state.unlink()
+        _expect_backup_error(lambda: self.take(NOW_US + DAY_US), "backup_state_invalid")
+        self.assertEqual(self.files(), old)
+
+
 def run() -> None:
+    result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(BackupPolicy))
+    if not result.wasSuccessful():
+        raise SystemExit(1)
     raw_tmp = tempfile.mkdtemp(prefix="bt-backup-tests-")
     root = Path(raw_tmp).resolve()
     os.chmod(root, 0o700)
