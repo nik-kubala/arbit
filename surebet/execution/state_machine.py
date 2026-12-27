@@ -141,6 +141,10 @@ def _parse_stored_price(value: Any) -> Fraction | None:
     return parse_price_fraction(value)
 
 
+class _ImplicitProofLabel(str):
+    """Keep historical normalized defaults distinguishable at provider ingress."""
+
+
 @dataclass(frozen=True)
 class CancellationProof:
     """Explicit provider-level proof that the Leg 1 ticket was cancelled."""
@@ -149,7 +153,7 @@ class CancellationProof:
     bookmaker: str
     cancellation_ref: str
     cancelled_at: float
-    evidence_type: str = "provider_cancellation_receipt"
+    evidence_type: str = _ImplicitProofLabel("provider_cancellation_receipt")
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -181,9 +185,12 @@ class LedgerRefundConfirmation:
     ledger_entry_id: str
     refunded_cents: int
     confirmed_at: float
-    currency: str = "EUR"
-    source: str = "ledger_payment"
+    currency: str = _ImplicitProofLabel("EUR")
+    source: str = _ImplicitProofLabel("ledger_payment")
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Provider ingress only. Replayed normalized journal records are not provider observations.
+    direction: str | None = None
+    entry_type: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.ticket_id, str) or not self.ticket_id.strip():

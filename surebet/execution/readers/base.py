@@ -37,7 +37,10 @@ from .models import (
     parse_odds_decimal,
     parse_stake_cap_text,
     parse_ticket_status,
+    pilot_cancelled_proof,
+    pilot_ledger_credit,
     sanitize_text,
+    uses_pilot_refund_contract,
 )
 from .selectors import (
     BALANCE_DELTA_SELECTORS,
@@ -954,6 +957,14 @@ class BaseReadOnlyReader:
     ) -> Optional[TicketIdCancelledProof]:
         if status != TicketReadStatus.CANCELLED:
             return None
+        if uses_pilot_refund_contract(self._bookmaker):
+            return pilot_cancelled_proof(
+                lambda key: _safe_attr(receipt_el, key), ticket_id=ticket_id, bookmaker=self._bookmaker,
+                observed_at=observed_at, raw_status=raw_status, page_url=page_url,
+                visible_ticket=_first_text(receipt_el, TICKET_ID_SUBSELECTORS),
+                visible_ref=_first_text(receipt_el, CANCELLATION_REF_SUBSELECTORS),
+                visible_status=_first_text(receipt_el, TICKET_STATUS_SUBSELECTORS),
+            )
         cancel_ref = (
             _safe_attr(receipt_el, "data-cancellation-ref")
             or _safe_attr(receipt_el, "data-storno-ref")
@@ -1010,6 +1021,20 @@ class BaseReadOnlyReader:
                 else:
                     if not _contains_exact_ticket_id(desc, ticket_id):
                         continue
+
+                if uses_pilot_refund_contract(self._bookmaker):
+                    if not row.is_visible():
+                        continue
+                    proof = pilot_ledger_credit(
+                        lambda key: _safe_attr(row, key), ticket_id=ticket_id, bookmaker=self._bookmaker,
+                        observed_at=observed_at, description=desc, row_text=_safe_inner_text(row),
+                        amount_text=_first_text(row, LEDGER_AMOUNT_SUBSELECTORS),
+                        visible_ticket=_first_text(row, LEDGER_TICKET_ID_SUBSELECTORS),
+                        visible_entry=_first_text(row, LEDGER_ENTRY_ID_SUBSELECTORS),
+                    )
+                    if proof is not None:
+                        return proof
+                    continue
 
                 entry_id = (
                     _safe_attr(row, "data-ledger-entry-id")
@@ -1225,6 +1250,9 @@ class BaseReadOnlyReader:
                 ticket_id=resolved_tid,
                 observed_at=now,
             )
+            if (uses_pilot_refund_contract(self._bookmaker) and fields["status"] == TicketReadStatus.CANCELLED
+                    and cancelled_proof is None):
+                ledger_proof = None
             balance_delta = self._extract_balance_delta_cents(scope)
             if (
                 cancelled_proof is not None

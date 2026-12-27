@@ -88,6 +88,7 @@ from surebet.execution.readers.fixtures import (
     launch_headless_chromium,
     resolve_chromium_binary,
 )
+from surebet.execution.readers.fixtures import bookmaker_pages
 from surebet.execution.readers.models import (
     ReadOnlyProxyConfigError,
     _raw_number_token_to_cents,
@@ -182,6 +183,13 @@ def _assert_zero_unsafe_actions(
                 [],
                 f"Console errors in iframe {frame.url}: {f_errs!r}",
             )
+
+
+def _synthetic_refund_html(html: str) -> str:
+    """Fully evidenced synthetic control; the original fixture stays unchanged."""
+    return html.replace('data-cancelled-at=', 'data-evidence-type="provider_ticket_cancelled" data-cancelled-at=').replace(
+        'data-ledger-source=', 'data-direction="credit" data-entry-type="storno_refund" data-currency="EUR" data-ledger-source='
+    )
 
 
 class TestRealChromiumReaders(unittest.TestCase):
@@ -295,6 +303,11 @@ class TestRealChromiumReaders(unittest.TestCase):
         _assert_zero_unsafe_actions(self, self.page)
 
         meta2 = _goto_with_response_meta(self.page, self.server.url("/fortuna/cancelled-dual-proof"))
+        original = inspect_ticket_receipt("FortunaSK", self.page, response_meta=meta2)
+        self.assertEqual(original.status, TicketReadStatus.CANCELLED)
+        self.assertIsNone(original.dual_proof_refund)
+        _assert_zero_unsafe_actions(self, self.page)
+        self.page.set_content(_synthetic_refund_html(bookmaker_pages.fortuna_cancelled_dual_proof_page()))
         receipt = inspect_ticket_receipt("FortunaSK", self.page, response_meta=meta2)
         _assert_zero_unsafe_actions(self, self.page)
         self.assertEqual(receipt.ticket_id, "FORT-2026-0001")
@@ -345,6 +358,11 @@ class TestRealChromiumReaders(unittest.TestCase):
         _assert_zero_unsafe_actions(self, self.page)
 
         meta_canc = _goto_with_response_meta(self.page, self.server.url("/nike/cancelled-dual-proof"))
+        original = inspect_ticket_receipt("NikeSK", self.page, response_meta=meta_canc)
+        self.assertEqual(original.status, TicketReadStatus.CANCELLED)
+        self.assertIsNone(original.dual_proof_refund)
+        _assert_zero_unsafe_actions(self, self.page)
+        self.page.set_content(_synthetic_refund_html(bookmaker_pages.nike_cancelled_dual_proof_page()))
         canc_receipt = inspect_ticket_receipt("NikeSK", self.page, response_meta=meta_canc)
         _assert_zero_unsafe_actions(self, self.page)
         self.assertEqual(canc_receipt.status, TicketReadStatus.CANCELLED)
@@ -819,6 +837,11 @@ class TestRealChromiumReaders(unittest.TestCase):
         self.assertIsNone(rec_123.ledger_credit_proof)
         self.assertIsNone(rec_123.dual_proof_refund)
 
+        original = inspect_ticket_receipt("FortunaSK", self.page, ticket_id="T-1234", response_meta=meta)
+        self.assertEqual(original.status, TicketReadStatus.CANCELLED)
+        self.assertIsNone(original.dual_proof_refund)
+        _assert_zero_unsafe_actions(self, self.page)
+        self.page.set_content(_synthetic_refund_html(bookmaker_pages.fortuna_substring_collision_page()))
         rec_1234 = inspect_ticket_receipt(
             "FortunaSK",
             self.page,
@@ -945,6 +968,7 @@ class TestDualProofRefundValidation(unittest.TestCase):
             confirmed_at=confirmed_at,
             currency="EUR",
             source="ledger_credit",
+            direction="credit", entry_type="storno_refund",  # Fully evidenced synthetic credit.
             raw_description="Vrátenie vkladu - storno tiketu FORT-2026-0001",
         )
 
