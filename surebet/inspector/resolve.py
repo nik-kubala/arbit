@@ -358,6 +358,9 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
     rep = bridge.Report(bookmaker, live, now)
     events, memo = [], {}
     cache = static if static is not None else {}, memo
+    # Iba úspešné kľúče (šport, celý význam) v jednom PREMATCH exporte.
+    # Dostupnosť, pôvod, časy a kolízie sa vždy posudzujú pre konkrétny zápas.
+    market_keys = None if live else {}
     last_sv = None
     last_ftoks = None
     last_frevs = None
@@ -394,7 +397,7 @@ def export(resolutions: dict[str, Resolution], bookmaker: str, live: bool, now: 
             revision = next(((getattr(s.view, "fixture_revisions", None) or {}).get(r.fid)
                              for s, _ in r.entries if s.id == r.header), None)
         ev = bridge._event(fx, r.header, bookmaker, now, rep, r.deadline, origin=origins,
-                           token=token, revision=revision, cache=cache)
+                           token=token, revision=revision, cache=cache, market_keys=market_keys)
         if ev is not None:
             events.append(ev)
     if static is not None:
