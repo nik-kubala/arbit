@@ -1,6 +1,8 @@
 """REL-XY-17: refusals only. No account, external network or persistent profile."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import shlex
+import sys
 import tempfile
 import threading
 import unittest
@@ -132,6 +134,19 @@ class TestBlockedForm(unittest.TestCase):
         fixture = sessions.TestOfflineChromiumSessionResilienceE2E()
         fixture.port = server.server_port
         fixture.chrome_bin = sessions._find_chrome_bin()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        # Exercise the form guards independently of the test host's /proc load.
+        psi = root / 'psi'
+        meminfo = root / 'meminfo'
+        psi.write_text('some avg10=12.40 avg60=10.00 avg300=9.00 total=1\n')
+        meminfo.write_text('MemTotal: 32768000 kB\nMemAvailable: 16777216 kB\n')
+        if sys.platform == 'darwin':
+            # A fresh profile alone does not isolate Chrome from the macOS Keychain.
+            launcher = root / 'chrome'
+            launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(fixture.chrome_bin)} --use-mock-keychain "$@"\n')
+            launcher.chmod(0o700)
+            fixture.chrome_bin = str(launcher)
+
         button = '<button type="submit" data-atid="login-submit-btn">Prihlásiť</button>'
         fields = ('<input autocomplete="username"><input type="password" autocomplete="current-password">'
                   '<script>for(const i of document.querySelectorAll("input")) i.value="x";</script>')
@@ -155,6 +170,7 @@ class TestBlockedForm(unittest.TestCase):
                 rc, result, _, _ = fixture._run_cli(
                     action='relogin', bookmaker='NikeSK', path='/nike',
                     profile_dir=Path(tmp) / 'profile', lock_file=Path(tmp) / 'lock',
+                    cpu_psi_path=psi, meminfo_path=meminfo,
                 )
                 self.assertEqual(rc, 0)
                 self.assertTrue(result['manual_vnc_required'])

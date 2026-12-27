@@ -36,6 +36,9 @@ class ChromeRouteTests(unittest.TestCase):
         self.vnc = runpy.run_path(str(PILOT / "bin/vnc-login-profile"))
 
     def stamp(self):
+        # Match Routes._snapshot(): read before committing so the writer's
+        # own read isn't the first one to refresh the fixture's atime.
+        self.path.read_bytes()
         st = self.path.stat()
         return [st.st_ino, st.st_ctime_ns]
 
@@ -62,11 +65,10 @@ class ChromeRouteTests(unittest.TestCase):
         script = """
 import json, os, pathlib, runpy, sys
 path = pathlib.Path('proxy.json')
-st = path.stat()
 commit = runpy.run_path(sys.argv[1])['commit']
-commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sys.stdin)})
+commit(path, os.getuid(), json.loads(sys.argv[2]), {'Synottip': json.load(sys.stdin)})
 """
-        result = subprocess.run([sys.executable, "-IB", "-c", script, str(WRITER)],
+        result = subprocess.run([sys.executable, "-IB", "-c", script, str(WRITER), json.dumps(self.stamp())],
                                 cwd=self.path.parent, input=json.dumps(ROUTE),
                                 capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, 0, result.stderr)
