@@ -20,6 +20,7 @@ export const NETWORK_PARAMS = {maxTotalBufferSize: 0, maxResourceBufferSize: 0, 
 const MAX_ENDPOINTS = 24, MAX_PENDING = 2000, PENDING_SEC = 300;
 const API_TYPES = new Set(['Fetch', 'XHR', 'EventSource']);
 
+const nonnegative = n => Number.isFinite(n) && n > 0 ? n : 0;
 const headerBytes = h => Object.entries(h || {}).reduce((n, [k, v]) => n + k.length + String(v).length + 4, 0);
 const utf8 = s => Buffer.byteLength(String(s || ''), 'utf8');
 function hostOf(url) {
@@ -45,7 +46,8 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
   const since = now();
   const c = {};
   const eps = new Map();
-  const add = (key, k, v) => {
+  const add = (key, k, amount) => {
+    const v = nonnegative(amount);
     if (!v) return;
     c[k] = (c[k] || 0) + v;
     if (!key) return;
@@ -61,13 +63,16 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
   // Jedna CDP relácia = jedna karta; pri výmene karty sa pripojí nová relácia, počítadlá stránky pokračujú.
   function attach(s) {
     const pending = new Map(), sockets = new Map();
-    // Plochá child relácia môže mať rovnaké requestId ako karta.
-    const onPage = (event, fn) => s.on(event, (p, sid) => { if (!sid) fn(p); });
+    // Priame spojenie s page targetom: sessionId patrí child targetu, ktorý môže použiť rovnaké ID.
+    // Bez platného CDP RequestId sa udalosti nedajú bezpečne spárovať.
+    const onPage = (event, fn) => s.on(event, (p, sid) => {
+      if (sid == null && typeof p?.requestId === 'string' && p.requestId.trim()) fn(p);
+    });
     onPage('Network.requestWillBeSent', p => {
       const r = p.request || {};
       const prev = pending.get(p.requestId);
       if (prev && p.redirectResponse) {        // predošlý skok presmerovania skončil: jeho hlavičky prišli
-        const n = Math.max(0, p.redirectResponse.encodedDataLength || 0);
+        const n = nonnegative(p.redirectResponse.encodedDataLength);
         add(prev.key, 'rx', n);
         if (prev.page) add(prev.key, 'page_rx', n);
         pending.delete(p.requestId);
@@ -94,14 +99,14 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
       const e = pending.get(p.requestId), r = p.response || {};
       if (!e) return;
       e.status = r.status || 0;
-      e.hdr = Math.max(0, r.encodedDataLength || 0);
+      e.hdr = nonnegative(r.encodedDataLength);
       e.identity = !Object.entries(r.headers || {}).some(([k, v]) =>
         k.toLowerCase() === 'content-encoding' && String(v).trim().toLowerCase() !== 'identity');
       if (r.fromDiskCache || r.fromServiceWorker || r.fromPrefetchCache || r.fromEarlyHints) e.cached = true;
     });
     onPage('Network.dataReceived', p => {
       const e = pending.get(p.requestId);
-      if (e) { e.dec += p.dataLength || 0; e.enc += p.encodedDataLength || 0; }
+      if (e) { e.dec += nonnegative(p.dataLength); e.enc += nonnegative(p.encodedDataLength); }
     });
     function finish(p, aborted) {
       const e = pending.get(p.requestId);
@@ -110,7 +115,7 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
       // Pri prerušení môže CDP oznámiť dáta skôr než ich sieťovú dĺžku. Dĺžky sa dorovnávajú
       // za celú odpoveď (nie po kusoch); pri kompresii je známa iba dolná hranica zo siete.
       const partial = e.identity && !e.cached ? Math.max(e.enc, e.dec) : e.enc;
-      const n = aborted ? e.hdr + partial : p.encodedDataLength || 0;
+      const n = aborted ? e.hdr + partial : nonnegative(p.encodedDataLength);
       if (e.cached) add(e.key, 'cached', 1);
       add(e.key, 'rx', n);
       if (e.page) add(e.key, 'page_rx', n);
