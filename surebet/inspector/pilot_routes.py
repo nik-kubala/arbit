@@ -48,6 +48,7 @@ from . import analytics_overview
 from ..proxy_probe import ERRORS as PROBE_ERRORS
 from ..execution.pilot_contracts import (
     LIVE_CAPABILITIES,
+    has_accessible_live_pair,
     AUTO_RELOGIN_BOOKMAKERS,
     AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_ACTIVE_HOURS_START_LOCAL,
@@ -987,6 +988,7 @@ def _normalize_status_response(
     audit_count: int | None = None,
     session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
     now_ts: float | None = None,
+    access_check: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     now_val = float(now_ts) if now_ts is not None else (_parse_timestamp(raw.get("now")) or time.time())
     halted = bool(raw.get("halted", False))
@@ -1012,6 +1014,8 @@ def _normalize_status_response(
 
     raw_sessions = raw.get("sessions") if isinstance(raw.get("sessions"), Mapping) else {}
     sessions = {bk: _normalize_session_snapshot(bk, raw_sessions.get(bk)) for bk in SESSION_BOOKMAKERS}
+    for bk, sess in sessions.items():
+        sess["access_stopped"] = account_access_stopped(bk, access_check)
     max_age = float(session_max_age_sec)
     stale_books: list[str] = []
     enabled = raw.get('enabled_books', ALLOWED_BOOKMAKERS)
@@ -1062,6 +1066,8 @@ def _normalize_status_response(
         blockers.append("halted")
     if vnc_active_bk is not None:
         blockers.append("vnc_login_active")
+    if not has_accessible_live_pair(bk for bk in enabled if not sessions[bk]["access_stopped"]):
+        blockers.append("insufficient_live_books")
     for bk in enabled:
         if not sessions[bk]["logged_in"]:
             blockers.append(f"session_{bk}_not_logged_in")
@@ -2494,6 +2500,7 @@ def register_pilot_routes(
             audit_count=_audit_count(),
             session_max_age_sec=session_max_age_sec,
             now_ts=float(clock()),
+            access_check=_access_stopped,
         )
         if policy:
             status['live_policy'] = policy
@@ -2503,7 +2510,6 @@ def register_pilot_routes(
         with vnc_cache_lock:
             for bk in SESSION_BOOKMAKERS:
                 sess = status["sessions"][bk]
-                sess["access_stopped"] = _access_stopped(bk)
                 if sess["access_stopped"] and not sess["login_active"]:
                     sess.update(status="needs_attention", status_label_sk="Prístup pozastavený",
                                 logged_in=False, needs_attention=True, attention_reason="access_stop",

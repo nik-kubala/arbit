@@ -1873,6 +1873,13 @@ def _build_leg_fill_payload(
     }
 
 
+def _require_access_after_claim(access_stopped: Callable[[], bool]) -> None:
+    # A local veto is not a provider receipt. Once claimed, preserve the
+    # unresolved intent and use the existing uncertainty/HALT path.
+    if access_stopped():
+        raise PilotAdapterAnomalyError(PilotAnomalyCode.UNCERTAIN, "access_stop")
+
+
 def _logged_in_warm_bookmakers(status: Mapping[str, Any], session_keeper: Any = None) -> list[str]:
     """Return canonical session bookmakers marked ``logged_in is True`` in deterministic order."""
     sessions = status.get("sessions") if isinstance(status, Mapping) else None
@@ -2012,7 +2019,8 @@ class PilotEngine:
         """Return exact ``surebet.pilot.status.v1`` dict."""
         now = self._now(now_ts)
         audit_cnt = self.audit_store.count_attempts()
-        status = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=audit_cnt)
+        status = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=audit_cnt,
+                                         access_check=getattr(self.session_keeper, "access_stopped", None))
         status['enabled_books'] = list(live.enabled(self.store.live_policy()))
         status['enable_live_blockers'].extend(self.ledger_blockers())
         status['can_enable_live'] = not status['enable_live_blockers']
@@ -2188,6 +2196,7 @@ class PilotEngine:
             now_ts=now,
             env=self._env,
             recent_audit_count=audit_cnt,
+            access_check=getattr(self.session_keeper, "access_stopped", None),
         )
         desired, reason = compute_desired_warm(status)
         logged_in_bks = _logged_in_warm_bookmakers(status, self.session_keeper)
@@ -4209,7 +4218,11 @@ class PilotEngine:
             # DRY-RUN BRANCH (BOTH legs already prepared — 0 submit clicks!)
             # ------------------------------------------------------------------
             if is_dry_run:
-                if dry_only_pair:
+                if access_stopped():
+                    final_status = PilotAttemptStatus.ABORTED
+                    final_reason = "access_stop"
+                    sm.abort(next_cmd("abort_dry_access_stop"), clock_now, reason=final_reason)
+                elif dry_only_pair:
                     # No submit RPC (even simulated) on either side of any dry-only rehearsal.
                     leg1_outcome_label = leg2_outcome_label = PilotSubmitStatus.DRY_RUN_STOPPED.value
                     final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
@@ -4264,6 +4277,10 @@ class PilotEngine:
                             ticket_id=sub1_dry.ticket_id,
                             match=match_name,
                         )
+                    elif access_stopped():
+                        final_status = PilotAttemptStatus.ABORTED
+                        final_reason = "access_stop"
+                        sm.abort(next_cmd("abort_dry_access_stop"), clock_now, reason=final_reason)
                     else:
                         sub2_dry = second.submit_leg(
                             PilotSubmitRequest(
@@ -4532,6 +4549,7 @@ class PilotEngine:
                 "leg2_submit_ms": None,
                 "leg1_to_leg2_gap_ms": None,
             }
+            _require_access_after_claim(access_stopped)
             if isinstance(first, UnixSocketBookmakerAdapter):
                 first.browser_proof = browser_proof
                 first.press_deadline = validity
@@ -5339,6 +5357,7 @@ class PilotEngine:
                                             wf_live_submit["leg1_to_leg2_gap_ms"] = round(
                                                 max(0.0, (l2_submit_mono_t0 - l1_confirmed_mono) * 1000.0), 2
                                             )
+                                    _require_access_after_claim(access_stopped)
                                     if isinstance(nike, UnixSocketBookmakerAdapter):
                                         def hedge_proof(lease):
                                             cfg = self.store.get_config()

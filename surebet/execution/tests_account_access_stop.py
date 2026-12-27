@@ -1,20 +1,303 @@
 """Account STOP is independent of collection, saved logins and both optional sockets."""
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
+import io
 import json
+import os
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
 import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
+from urllib.parse import urljoin
 
 from .. import bookmaker_registry as registry
 from ..inspector import pilot_routes
 from ..inspector.server import RouteRegistry
 from ..inspector.tests_pilot_routes import GET_CREDS, ORIGIN, POST_CREDS, _write_auth
-from . import chrome_routes
+from . import chrome_routes, pilot_engine
 from . import tests_pilot_bounded_dry as dry
-from .tests_r30_dynamic_warm_pool import _FakeDriver
+from .adapters import relogin
+from .adapters.driver import ActiveCdpPageDriver
+from .pilot_contracts import PilotAdapterAnomalyError, PilotAnomalyCode, PilotPreconditionError
+from .readers import cli as readonly_cli
+from .tests_r30_dynamic_warm_pool import _FakeCdpClient, _FakeDriver
 
 STOP = "MonacoBetSK"
 NOW = dry.NOW
+
+
+class DirectAccountAccessStop(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch.object(registry, "ACCOUNT_STOP_DIR", self.root))
+        self.env = {"PHASE_B_LIVE_EXECUTION": "0", "PHASE_B_READONLY_ONLY": "1"}
+        self.enterContext(patch.dict(os.environ, self.env, clear=True))
+
+    def load(self, relative):
+        path = Path(__file__).resolve().parents[2] / "deploy/phase-b" / relative
+        loader = SourceFileLoader("stop_" + path.name, str(path))
+        module = module_from_spec(spec_from_loader(loader.name, loader))
+        self.enterContext(patch.dict(sys.modules, {loader.name: module}))
+        loader.exec_module(module)
+        return module
+
+    def test_vnc_start_runner_and_probe_stop_before_profile(self):
+        vnc = self.load("readonly-pilot/bin/vnc-login-profile")
+        for fn, argv in (
+            (vnc._cmd_start, ["start", STOP]),
+            (vnc._cmd_run_session, ["_run-session", "--bookmaker", STOP]),
+            (vnc._cmd_check_session, ["check-session", STOP, "--mode", "probe"]),
+            (vnc._cmd_run_session, ["_run-session", "--bookmaker", "TipsportSK",
+                                    "--url", registry.LOGIN_URLS[STOP]]),
+        ):
+            args = vnc._build_parser(self.env).parse_args(argv)
+            with self.subTest(operation=fn.__name__, book=args.bookmaker), \
+                    patch.object(vnc.os, "geteuid", return_value=65534), \
+                    patch.object(vnc, "resolve_persistent_profile_dir", side_effect=AssertionError("profile")), \
+                    patch.object(vnc, "_resolve_profile_strictly_inside_root", side_effect=AssertionError("profile")), \
+                    self.assertRaisesRegex(vnc.VncLoginFailure, "access_stop"):
+                fn(args, self.env)
+
+    def test_direct_cli_rejects_stopped_book_or_destination_before_profile(self):
+        for path, opts in (
+            ("readonly-pilot/bin/phaseb-session-probe", []),
+            ("pilot-broker/phaseb-session-relogin", ["--action", "keepalive"]),
+            ("pilot-broker/phaseb-session-relogin", ["--action", "relogin"]),
+        ):
+            cli = self.load(path)
+            for args in ([STOP], ["TipsportSK", "--url", registry.LOGIN_URLS[STOP]]):
+                out = io.StringIO()
+                with self.subTest(helper=path, book=args[0], action=opts), \
+                        patch.object(cli, "_resolve_profile_dir", side_effect=AssertionError("profile")) as profile, \
+                        redirect_stdout(out), redirect_stderr(out):
+                    rc = cli.main([*opts, "--bookmaker", *args])
+                    self.assertFalse(profile.called)
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("access_stop", out.getvalue())
+
+    def test_direct_adapter_stops_before_navigation_or_dom(self):
+        driver = SimpleNamespace(goto=lambda *a, **kw: self.fail("navigated"))
+        for run in (relogin.run_session_keepalive, relogin.run_autofill_relogin):
+            with self.subTest(run=run.__name__), self.assertRaisesRegex(RuntimeError, "access_stop"):
+                run(driver, STOP)
+            with self.subTest(run=run.__name__, destination=True), self.assertRaisesRegex(RuntimeError, "access_stop"):
+                run(driver, "NikeSK", target_url=registry.LOGIN_URLS[STOP])
+
+    def test_readonly_smoke_probe_cannot_open_an_account_profile(self):
+        wrapper = self.load("readonly-pilot/bin/phaseb-ro-probe")
+        # Verify the original default targets without handing the stopped account to a child.
+        self.assertEqual(wrapper.DEFAULT_BOOKMAKER_URLS[STOP], "https://kurzy.monacobet.sk/kurzy")
+        self.assertEqual(wrapper.DEFAULT_ALLOWED_FRAME_ORIGINS[STOP], ("https://ibet-monaco.dualsoft.bet",))
+        self.assertTrue(registry.account_destination_stopped(wrapper.DEFAULT_ALLOWED_FRAME_ORIGINS[STOP][0]))
+        for cli in (wrapper, readonly_cli):
+            for args in ([STOP], ["FortunaSK", "--url", registry.BROKER_URLS[STOP]]):
+                out = io.StringIO()
+                with self.subTest(helper=cli.__name__, book=args[0]), \
+                        patch.object(cli, "resolve_profile_dir", side_effect=AssertionError("profile")), \
+                        redirect_stderr(out):
+                    rc = cli.main(["--bookmaker", *args])
+                    self.assertNotEqual(rc, 0)
+                    self.assertIn("access_stop", out.getvalue())
+
+    def test_readonly_probe_rechecks_after_browser_acquisition(self):
+        marker = self.root / registry.BOOK_KEYS["NikeSK"]
+
+        @contextmanager
+        def acquire(**kwargs):
+            marker.touch()
+            yield SimpleNamespace(goto=lambda *a, **kw: self.fail("navigated"))
+
+        with patch.object(readonly_cli, "launch_readonly_cdp_browser", acquire), \
+                self.assertRaisesRegex(readonly_cli.ReadOnlyLockViolationError, "access_stop"):
+            readonly_cli._run_cdp_probe(bookmaker="NikeSK", url="https://localhost/", chrome_bin=None,
+                                        cdp_port=0, user_data_dir=None, headless=True, extra_args=(),
+                                        timeout_ms=100, ticket_id=None, allowed_frame_origins=None,
+                                        screenshot_out=None)
+        self.assertTrue(marker.exists())
+
+    def test_stop_during_final_login_target_check_prevents_press(self):
+        marker = self.root / registry.BOOK_KEYS["NikeSK"]
+        events = []
+
+        def send(method, params):
+            if method == "Runtime.evaluate":
+                return {"result": {"type": "function", "objectId": "guard"}}
+            if method == "Runtime.callFunctionOn":
+                if events:
+                    marker.touch()
+                return {"result": {"value": {"x": 1, "y": 2}}}
+            if method == "Input.dispatchMouseEvent":
+                events.append(params["type"])
+            return {}
+
+        driver = SimpleNamespace(_send=send, url=relogin.DEFAULT_BOOKMAKER_SESSION_URLS["NikeSK"])
+        origin = relogin._origin(driver.url)
+        for field in (False, True):
+            marker.unlink(missing_ok=True)
+            events.clear()
+            with self.subTest(field=field), patch.object(relogin, "inspect_session_dom",
+                                                        return_value={"guest_detected": True}):
+                if field:
+                    refusal, _ = relogin._guarded_field_click(driver, "NikeSK", origin)
+                else:
+                    refusal = relogin._guarded_click(driver, "NikeSK", origin, submit=True)
+                self.assertTrue(marker.exists())
+                self.assertEqual(events, ["mouseMoved"])
+                self.assertEqual(refusal, "access_stop")
+
+    def test_absent_optional_directory_and_marker_symlinks(self):
+        directory = self.root / "stops"
+        with patch.object(registry, "ACCOUNT_STOP_DIR", directory):
+            self.assertFalse(registry.account_access_stopped("Tipos"))
+            directory.mkdir()
+            self.assertFalse(registry.account_access_stopped("Tipos"))
+            (directory / registry.BOOK_KEYS["Tipos"]).symlink_to(self.root / "missing")
+            self.assertTrue(registry.account_access_stopped("Tipos"))
+
+    def test_marker_directory_link_is_unsafe_even_when_target_is_missing(self):
+        directory = self.root / "stops"
+        for target in (self.root / "missing", self.root):
+            directory.unlink(missing_ok=True)
+            directory.symlink_to(target, target_is_directory=True)
+            with self.subTest(dangling=not target.exists()), patch.object(registry, "ACCOUNT_STOP_DIR", directory):
+                self.assertTrue(registry.account_access_stopped("Tipos"))
+
+    def test_marker_directory_replacement_cannot_prove_absence(self):
+        directory = self.root / "stops"
+        directory.mkdir()
+        stat = os.stat
+
+        def replace_before_stat(path, *args, **kwargs):
+            if path == registry.BOOK_KEYS["Tipos"] and kwargs.get("dir_fd") is not None:
+                directory.rename(self.root / "old")
+                directory.mkdir()
+                (directory / path).touch()
+            return stat(path, *args, **kwargs)
+
+        with patch.object(registry, "ACCOUNT_STOP_DIR", directory), patch.object(os, "stat", replace_before_stat):
+            self.assertTrue(registry.account_access_stopped("Tipos"))
+        self.assertTrue((directory / registry.BOOK_KEYS["Tipos"]).exists())
+
+    def test_marker_read_failure_logs_only_a_bounded_code_and_does_not_cache_access(self):
+        registry._warn_stop_directory.cache_clear()
+        self.addCleanup(registry._warn_stop_directory.cache_clear)
+        with self.assertLogs(registry.__name__, "WARNING") as warnings, \
+                patch.object(os, "open", side_effect=PermissionError("private-path")):
+            for _ in range(3):
+                self.assertTrue(registry.account_access_stopped("Tipos"))
+        self.assertEqual([r.getMessage() for r in warnings.records], ["account_stop_directory_unavailable"])
+        self.assertFalse(registry.account_access_stopped("Tipos"))
+
+    def test_domain_normalization_and_non_http_targets(self):
+        for target in ("file:///local", "javascript:void(0)", "data:,", "ftp://localhost/", "about:srcdoc"):
+            self.assertTrue(registry.account_destination_stopped(target))
+        self.assertFalse(registry.account_destination_stopped("about:blank"))
+        self.assertFalse(registry.account_destination_stopped(None))
+        self.assertEqual(registry._account_host("BÜCHER.Example."), "xn--bcher-kva.example")
+
+    def test_warm_shell_rejects_observed_stop_even_between_trusted_pages(self):
+        broker = dry.warm.EXEC_BROKER
+        book = "FortunaSK"
+        shell = broker.WARM_SHELL_URLS[book]
+        stopped = registry.LOGIN_URLS[STOP]
+        for hops, allowed in (((shell + "?ok",), True), ((stopped,), False), ((stopped, shell), False)):
+            with self.subTest(hops=len(hops), allowed=allowed):
+                order = []
+
+                class FollowingClient(_FakeCdpClient):
+                    def send(self, method, params=None, **kwargs):
+                        result = super().send(method, params, **kwargs)
+                        if method == "Page.navigate":
+                            order.append("navigate")
+                        return result
+
+                    def pump_events(self, duration=0.025):
+                        events = super().pump_events(duration)
+                        if self.url != shell:
+                            return events
+                        redirects = []
+                        for target in hops:
+                            order.append("observed")
+                            redirects.append({"method": "Network.requestWillBeSent", "params": {
+                                "frameId": "f1", "type": "Document", "redirectResponse": {
+                                    "url": self.url, "status": 302, "headers": {"Location": target}}}})
+                            self.url = target
+                        return redirects + [{"method": "Network.responseReceived", "params": {
+                            "frameId": "f1", "type": "Document", "response": {"status": 200}}}] + events
+
+                client = FollowingClient(eval_handler=lambda _: True)
+                driver = ActiveCdpPageDriver(client, session_id="s1")
+                parked = broker._park_warm_shell(driver, book, super_goto=driver.goto,
+                                                  env={"PHASEB_WARM_SPA_SHELL": "1"})
+                self.assertEqual(order, ["navigate"] + ["observed"] * len(hops))
+                self.assertEqual(parked, shell if allowed else "about:blank")
+                self.assertEqual(client.url, hops[-1] if allowed else "about:blank")
+                self.assertEqual([m for m, _ in client.sent].count("Runtime.evaluate"), int(allowed))
+
+    def test_spa_cannot_replace_observed_stop_with_requested_match(self):
+        broker = dry.warm.EXEC_BROKER
+        shell = broker.WARM_SHELL_URLS["FortunaSK"]
+        target = urljoin(shell, "/stavkovanie/test")
+
+        class Redirected(_FakeDriver):
+            def evaluate(self, js):
+                value = super().evaluate(js)
+                if len(self.eval_calls) == 3:
+                    self._url = registry.LOGIN_URLS[STOP]
+                return value
+
+        for ready in (True, False):
+            with self.subTest(ready=ready):
+                driver = Redirected(shell, eval_results=["[]", True, ready])
+                nav = broker._try_spa_goto(driver, "FortunaSK", target, timeout_s=0.1,
+                                           env={"PHASEB_WARM_SPA_SHELL": "1"})
+                self.assertEqual(len(driver.eval_calls), 3)
+                self.assertIsNotNone(nav)  # None would cause a second navigation.
+                self.assertEqual(nav.error_text, "access_stop")
+                self.assertEqual(driver.url, registry.LOGIN_URLS[STOP])
+
+    def test_shell_changed_during_readiness_must_park_blank(self):
+        broker = dry.warm.EXEC_BROKER
+
+        class Redirected(_FakeDriver):
+            def evaluate(self, js):
+                self._url = registry.LOGIN_URLS[STOP]
+                return True
+
+        driver = Redirected(broker.WARM_SHELL_URLS["FortunaSK"])
+        parked = broker._park_warm_shell(driver, "FortunaSK", super_goto=driver.goto,
+                                          env={"PHASEB_WARM_SPA_SHELL": "1"})
+        self.assertEqual(parked, "about:blank")
+        self.assertEqual(driver.park_blank_calls, 1)
+        self.assertFalse(driver.goto_calls)
+
+    def test_readonly_probe_stops_before_reading_after_automatic_follow(self):
+        target = registry.PROBE_URLS["FortunaSK"]
+        stopped = registry.LOGIN_URLS[STOP]
+        for final, chain in ((stopped, []), (target, [{"url": target, "location": stopped}]),
+                             (target, [{"url": stopped, "location": target}])):
+            calls = []
+
+            @contextmanager
+            def acquire(**kwargs):
+                def goto(url, **kw):
+                    calls.append(url)
+                    return {"url": final, "status": 200, "redirect_chain": chain}
+                yield SimpleNamespace(url=final, goto=goto)
+
+            with self.subTest(final_stopped=final == stopped), \
+                    patch.object(readonly_cli, "launch_readonly_cdp_browser", acquire), \
+                    patch.object(readonly_cli, "probe_readonly_page", side_effect=AssertionError("read page")), \
+                    self.assertRaisesRegex(readonly_cli.ReadOnlyLockViolationError, "access_stop"):
+                readonly_cli._run_cdp_probe(bookmaker="FortunaSK", url=target, chrome_bin=None,
+                                            cdp_port=0, user_data_dir=None, headless=True, extra_args=(),
+                                            timeout_ms=100, ticket_id=None, allowed_frame_origins=None,
+                                            screenshot_out=None)
+            self.assertEqual(calls, [target])
 
 
 class AccountAccessStop(unittest.TestCase):
@@ -81,6 +364,75 @@ class AccountAccessStop(unittest.TestCase):
         self.assert_filtered()
         self.assertTrue(data["sessions"][STOP]["access_stopped"])
         self.assertFalse(data["sessions"][STOP]["logged_in"])
+
+    def test_fresh_stopped_and_unrelated_sessions_cannot_complete_policy_pair(self):
+        self.login()
+        store = self.x.store
+        policy = store.live_policy()
+        books = policy["books"]
+        books["NikeSK"], books[STOP] = books[STOP], books["NikeSK"]
+        store.set_live_policy(policy)
+        self.assertFalse(store.get_config().live_enabled)
+        self.assertTrue(store.get_session("NikeSK").logged_in)  # fresh but outside the policy
+        raw = store.build_status(now_ts=NOW)
+        self.assertTrue(raw["sessions"][STOP]["logged_in"])
+        isolated = dict(raw, enabled_books=[STOP, "FortunaSK"], enable_live_blockers=[])
+        for source, status in (
+            ("store", raw), ("engine", self.x.engine.get_status(now_ts=NOW)),
+            ("inspector", self.request("/status")[1]),
+            ("raw", pilot_routes._normalize_status_response(isolated, now_ts=NOW)),
+        ):
+            with self.subTest(source=source):
+                self.assertIn("master_env_disabled", status["enable_live_blockers"])
+                self.assertIn("insufficient_live_books", status["enable_live_blockers"])
+                self.assertFalse(status["can_enable_live"])
+
+    def test_stop_after_status_is_counted_by_writer_predicate(self):
+        store = self.x.store
+        marker = self.marker("NikeSK")
+        self.assertNotIn("insufficient_live_books", store.build_status(now_ts=NOW)["enable_live_blockers"])
+        # Exercise the exact arming predicate with a write snapshot and master OFF.
+        with store._lock:
+            store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cfg = store._read_config_tx()
+                sessions = {b: store._read_session_tx(b) for b in registry.SESSION_BOOKS}
+                self.assertFalse(cfg.live_enabled)
+                self.assertTrue(sessions["NikeSK"].logged_in)
+                marker.touch()
+                allowed, blocks, _ = store._compute_live_blockers_tx(
+                    cfg, sessions, 0, now_ts=NOW, session_action_active=False)
+                self.assertFalse(allowed)
+                self.assertIn("master_env_disabled", blocks)
+                self.assertIn("insufficient_live_books", blocks)
+            finally:
+                store._conn.rollback()
+
+    def test_keeper_veto_counts_before_status_overlay(self):
+        self.x.engine.session_keeper = SimpleNamespace(access_stopped=lambda book: book == "NikeSK")
+        status = self.x.engine.get_status(now_ts=NOW)
+        self.assertIn("insufficient_live_books", status["enable_live_blockers"])
+
+    def test_precommit_guard_rejects_marker_created_during_transaction(self):
+        store = self.x.store
+        marker = self.marker("NikeSK")
+        with self.assertRaises(PilotPreconditionError) as caught, store._lock, store._conn:
+            store._conn.execute("BEGIN IMMEDIATE")
+            self.assertFalse(store._read_config_tx().live_enabled)
+            store._require_live_pair_tx()
+            marker.touch()
+            store._require_live_pair_tx()
+        self.assertIn("insufficient_live_books", caught.exception.reasons)
+        self.assertFalse(store._conn.in_transaction)
+        self.assertFalse(store.get_config().live_enabled)
+
+    def test_stop_does_not_remove_existing_stale_session_blocker(self):
+        self.marker("NikeSK").touch()
+        self.x.store.update_session_state("NikeSK", dict(status="logged_in", logged_in=True, checked_at=NOW-86400),
+                                          now_ts=NOW-86400)
+        blocks = self.x.store.build_status(now_ts=NOW)["enable_live_blockers"]
+        self.assertIn("session_NikeSK_stale", blocks)
+        self.assertIn("insufficient_live_books", blocks)
 
     def test_config_without_keeper_filters_before_sending(self):
         self.login()
@@ -284,6 +636,81 @@ class AccountAccessStop(unittest.TestCase):
         self.assertIsNone(x.store.get_config().active_attempt_id)
         self.assertFalse(x.pool.has_active_slot("Tipos"))
 
+    def check_late_broker_stop(self, op, stopped):
+        x = self.x
+        handle = x.handler.handle
+        marker = self.marker(stopped)
+        first = "FortunaSK"
+        self.assertTrue(handle(dict(op="start_attempt", attempt_id="race", dry_run=True))["ok"])
+        req = dict(bookmaker=first, attempt_id="race", dry_run=True,
+                   request=dict(stake_eur=1, min_acceptable_odds="2"))
+        if op != "prepare_leg":
+            res = handle(dict(req, op="prepare_leg"))
+            self.assertTrue(res["ok"] and res["result"]["ready"])
+        acquire = x.handler._acquire_bookmaker
+
+        def revoke(*args, **kwargs):
+            slot = acquire(*args, **kwargs)
+            marker.touch()
+            return slot
+
+        with patch.object(x.handler, "_acquire_bookmaker", side_effect=revoke):
+            result = handle(dict(req, op=op))
+        self.assertTrue(marker.exists())
+        self.assertTrue(handle(dict(op="finish_attempt", attempt_id="race"))["ok"])
+        calls = {"submit_leg": x.ads[first].submit_calls, "recheck_prepared_leg": x.ads[first].recheck_calls,
+                 "prepare_leg": x.ads[first].prepare_calls}
+        self.assertFalse(calls[op])
+        self.assertEqual(result.get("error"), "access_stop")
+
+    def test_submit_rechecks_after_acquisition(self):
+        self.check_late_broker_stop("submit_leg", "FortunaSK")
+
+    def test_stop_after_claim_does_not_supply_a_provider_rejection(self):
+        self.assertFalse(self.x.store.get_config().live_enabled)
+        marker = self.marker("NikeSK")
+
+        def stopped():
+            return any(registry.account_access_stopped(b) for b in ("FortunaSK", "NikeSK"))
+
+        self.assertFalse(stopped())
+        marker.touch()
+        with self.assertRaises(PilotAdapterAnomalyError) as caught:
+            pilot_engine._require_access_after_claim(stopped)
+        self.assertEqual(caught.exception.anomaly_code, PilotAnomalyCode.UNCERTAIN)
+        self.assertEqual(caught.exception.detail, "access_stop")
+
+    def test_recheck_rechecks_after_acquisition(self):
+        self.check_late_broker_stop("recheck_prepared_leg", "FortunaSK")
+
+    def test_prepare_rechecks_partner_after_acquisition(self):
+        self.check_late_broker_stop("prepare_leg", "NikeSK")
+
+    def check_dry_handoff(self, completed):
+        marker = self.marker("NikeSK")
+
+        def revoke(op, payload, reply):
+            step = payload.get("step", {})
+            if completed == 0 and step.get("action") == "pre_submit_barrier" and step["outcome"] == "passed":
+                marker.touch()
+            elif completed == 1 and op == "submit_leg":
+                marker.touch()
+
+        self.x.client._on_call = revoke
+        result = self.x.dispatcher.trigger_dry_run_for_opportunity(
+            dry._make_raw_opp(NOW, "FortunaSK", "NikeSK"), now_ts=NOW, allow_when_off=True)
+        self.assertTrue(marker.exists())
+        self.assertEqual(self.x.client.ops.count("submit_leg"), completed)
+        self.assertEqual((result.status.value, result.reason), ("ABORTED", "access_stop"))
+        self.assertIsNone(self.x.store.get_config().active_attempt_id)
+        self.assertFalse(self.x.pool.has_active_slot("NikeSK"))
+
+    def test_stop_during_barrier_audit_prevents_dry_submit(self):
+        self.check_dry_handoff(0)
+
+    def test_stop_between_dry_legs_prevents_second_rpc(self):
+        self.check_dry_handoff(1)
+
     def test_old_warm_list_and_explicit_readd_cannot_reopen(self):
         driver = self.seed_stale_slot()
         pool = self.x.pool
@@ -327,6 +754,17 @@ class AccountAccessStop(unittest.TestCase):
         self.assertTrue(marker.exists())
         self.assertEqual(parked, "about:blank")
         self.assertFalse(driver.eval_calls or driver.goto_calls)
+
+    def test_observed_stopped_page_cannot_be_handed_out_as_warm(self):
+        pool = self.x.pool
+        pool.warm_sync(True, blocking=True)
+        self.assertTrue(pool.is_slot_warm_ready("FortunaSK"))
+        driver = self.drivers["FortunaSK"]
+        driver._url = registry.LOGIN_URLS[STOP]
+        with self.assertRaisesRegex(RuntimeError, "access_stop"):
+            pool.acquire_slot_adapter("FortunaSK")
+        self.assertFalse(pool.has_active_slot("FortunaSK"))
+        self.assertFalse(driver.goto_calls)
 
     def marker(self, book):
         self.enterContext(patch.object(registry, "ACCOUNT_STOP_DIR", self.x.root))

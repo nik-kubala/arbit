@@ -35,6 +35,7 @@ from .pilot_contracts import (
     PILOT_ACTIVE_HOURS_SKIP_REASON,
     PILOT_BOOKMAKERS,
     LIVE_CAPABILITIES,
+    has_accessible_live_pair,
     PILOT_HARD_MAX_STAKE_CENTS,
     PILOT_DRY_PAIRS,
     PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
@@ -875,6 +876,11 @@ class PilotStore:
             _, count, _, _ = self._today_counts_tx(self._now(now_ts))
             return count
 
+    def _require_live_pair_tx(self, access_check: Callable[[str], bool] | None = None) -> None:
+        if not has_accessible_live_pair(live.enabled(self.live_policy()), access_check):
+            raise PilotPreconditionError("precondition_failed", "insufficient_live_books",
+                                         reasons=["insufficient_live_books"])
+
     def _compute_live_blockers_tx(
         self,
         cfg: PilotConfigState,
@@ -884,6 +890,7 @@ class PilotStore:
         now_ts: float,
         session_action_active: bool,
         env: Mapping[str, str] | None = None,
+        access_check: Callable[[str], bool] | None = None,
     ) -> tuple[bool, list[str], str | None]:
         eff_env = self._env if env is None else env
         master_env_ok = is_pilot_env_live_allowed(eff_env)
@@ -903,10 +910,12 @@ class PilotStore:
                 vnc_active_bm = bm
                 break
         enabled = live.enabled(self.live_policy())
-        if len(enabled) < 2:
+        if not has_accessible_live_pair(enabled, access_check):
             blockers.append("insufficient_live_books")
+        # STOP can only add a veto. Retain every configured freshness check.
         for bm in enabled:
             if bm not in sessions:
+                blockers.append(f"session_{bm}_not_logged_in")
                 continue
             s = sessions[bm]
             if not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN or s.auto_login_hold:
@@ -942,6 +951,7 @@ class PilotStore:
         now_ts: float | None = None,
         env: Mapping[str, str] | None = None,
         recent_audit_count: int | None = None,
+        access_check: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Build exact ``surebet.pilot.status.v1`` response dict (R21 locks #1-#4 + #10 §3.1)."""
         with self._lock:
@@ -956,6 +966,7 @@ class PilotStore:
                 today_date, today_count, today_dry_count, today_storno_count = self._today_counts_tx(now)
             master_env_ok, blockers, vnc_active_bm = self._compute_live_blockers_tx(
                 cfg, sessions, today_count, now_ts=now, env=env, session_action_active=session_action_active,
+                access_check=access_check,
             )
             mode = self.effective_mode(cfg, master_env_live_allowed=master_env_ok)
             if recent_audit_count is None:
@@ -1020,6 +1031,7 @@ class PilotStore:
         now_ts: float | None = None,
         env: Mapping[str, str] | None = None,
         recent_audit_count: int | None = None,
+        access_check: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Validate & atomically persist ``POST /api/pilot/config`` updates (R21 locks #1-#4)."""
         if not isinstance(patch, Mapping) or len(patch) == 0:
@@ -1229,7 +1241,8 @@ class PilotStore:
                     )
 
                 # Enforce strict preconditions when arming live (or trying dry_run/live while halted)
-                if new_live and (wants_live or not cfg.live_enabled):
+                arming_live = new_live and (wants_live or not cfg.live_enabled)
+                if arming_live:
                     if new_halted:
                         raise PilotConflictError(
                             "pilot_halted",
@@ -1239,6 +1252,7 @@ class PilotStore:
                     master_env_ok, blockers, _ = self._compute_live_blockers_tx(
                         cfg, sessions, today_count, now_ts=now, env=env,
                         session_action_active=self._session_action_active_tx(),
+                        access_check=access_check,
                     )
                     if not master_env_ok:
                         raise PilotPreconditionError(
@@ -1302,13 +1316,17 @@ class PilotStore:
                         "acknowledge_reason": req_ack_reason,
                     },
                 )
+                # The filesystem veto can change independently of the SQLite lock.
+                if arming_live:
+                    self._require_live_pair_tx(access_check)
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
 
-            return self.build_status(now_ts=now, env=env, recent_audit_count=recent_audit_count)
+            return self.build_status(now_ts=now, env=env, recent_audit_count=recent_audit_count,
+                                     access_check=access_check)
 
     def _write_halt_tx(self, code: str, reason: str, now: float, attempt_id: str | None) -> None:
         """Store a sanitized stop and its audit event in the same writer transaction."""

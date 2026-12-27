@@ -277,7 +277,8 @@ class LoginFormTests(unittest.TestCase):
 
     def run_login(self, *, clicks=(None,), forms, gates=((None, "ok"),)):
         clock = SimpleNamespace(t=0.0)
-        url = relogin.DEFAULT_BOOKMAKER_SESSION_URLS["MonacoBetSK"]
+        bookmaker = "Synottip"
+        url = relogin.DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
         driver = SimpleNamespace(url=url, wait_ms=lambda ms: setattr(clock, "t", clock.t + ms / 1000.0))
         seen = []
 
@@ -300,7 +301,7 @@ class LoginFormTests(unittest.TestCase):
                                 ("check_autofill_booleans", step(forms)), ("detect_blocking_gate", step(gates))):
                 stack.enter_context(patch.object(relogin, name, value))
             stack.enter_context(patch.object(relogin.time, "monotonic", lambda: clock.t))
-            return relogin.run_autofill_relogin(driver, "MonacoBetSK", autofill_wait_sec=5.0), seen, clock.t
+            return relogin.run_autofill_relogin(driver, bookmaker, autofill_wait_sec=5.0), seen, clock.t
 
     NONE = relogin.AutofillState(False, False, False)
     EMPTY = relogin.AutofillState(True, False, False)

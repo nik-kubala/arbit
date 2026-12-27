@@ -614,6 +614,8 @@ def _park_warm_shell(
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Park driver on verified same-origin lightweight shell, failing closed to ``park_blank()``."""
+    from surebet.session_evidence import check_navigation
+
     def _fallback_blank() -> str:
         blank_fn = getattr(driver, "park_blank", None)
         if callable(blank_fn):
@@ -628,7 +630,7 @@ def _park_warm_shell(
         return _fallback_blank()
 
     cur_url = str(getattr(driver, "url", "") or "")
-    if "logout-rg" in cur_url.lower():
+    if "logout-rg" in cur_url.lower() or account_destination_stopped(cur_url):
         return _fallback_blank()
 
     cur_origin, cur_path, _ = _url_origin_and_path(cur_url)
@@ -661,6 +663,10 @@ def _park_warm_shell(
         resp_status = getattr(resp, "status", None)
         if resp_err or "logout-rg" in resp_url.lower() or (isinstance(resp_status, int) and resp_status >= 400):
             return _fallback_blank()
+        # CDP reports redirects after navigation. Do not inspect or reuse a shell
+        # reached through a foreign hop, even if the last page looks familiar.
+        if check_navigation(bookmaker, resp_url, resp_url, getattr(resp, "redirect_chain", ())) != (None, False):
+            return _fallback_blank()
         deadline_s = full_timeout_s
 
     js = _shell_ready_js(bookmaker, shell_path)
@@ -676,7 +682,9 @@ def _park_warm_shell(
         if verdict is True:
             break
         time.sleep(poll_interval_s)
-    if verdict is not True:
+    actual = str(getattr(driver, "url", "") or "")
+    if (verdict is not True or account_access_stopped(bookmaker)
+            or check_navigation(bookmaker, actual, shell_url, ()) != (None, False)):
         return _fallback_blank()
 
     inv_fn = getattr(driver, "_invalidate_doc_cache", None)
@@ -778,11 +786,14 @@ def _try_spa_goto(
             verdict = _eval_driver_js(driver, ready_js, await_promise=True) if in_page else _eval_driver_js(driver, ready_js)
         except Exception:
             verdict = False
+        actual = str(getattr(driver, "url", "") or "")
+        if account_access_stopped(bookmaker) or account_destination_stopped(actual):
+            # None would cause a second, full navigation after the observed STOP.
+            return NavigationResponse(url=actual, error_text="access_stop")
         if verdict == "logout_rg":
             inv_fn = getattr(driver, "_invalidate_doc_cache", None)
             if callable(inv_fn):
                 inv_fn()
-            actual = str(getattr(driver, "url", "") or "")
             if "logout-rg" not in actual.lower():
                 actual = f"{target_origin}/logout-rg"
             try:
@@ -2320,6 +2331,11 @@ class _WarmBrowserPoolManager:
                         enable_ok = True if enable_res is None else bool(enable_res)
                     except Exception:
                         enable_ok = False
+                # Network.enable restores CDP observation. Check the actual tab
+                # before handing out a parked adapter, including late redirects.
+                if enable_ok and slot.state == "ready" and account_destination_stopped(getattr(slot.driver, "url", None)):
+                    self._close_slot_locked(slot, reason="access_stop")
+                    raise RuntimeError("access_stop")
                 drv_client = getattr(slot.driver, "_client", None)
                 client_broken = (
                     getattr(slot.client, "is_broken", False) is True
@@ -3705,6 +3721,10 @@ class ExecBrokerHandler:
             return int(fn(bookmaker))
         return int(getattr(self._browsers, "tab_count", 1))
 
+    def _pair_stopped(self, url: object = None) -> bool:
+        # New exposure only. Cancellation and cleanup have their own account gates.
+        return any(account_access_stopped(b) for b in self._pair) or account_destination_stopped(url)
+
     def _bookmaker_slot_ready_for_submit(self, bookmaker: str) -> bool:
         fn = getattr(self._browsers, "has_active_slot", None)
         if callable(fn):
@@ -3833,7 +3853,7 @@ class ExecBrokerHandler:
         return _json_err(503, "driver_connection_lost", f"{method}:{int(elapsed_ms)}ms")
 
     def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any], session: Any) -> dict[str, Any]:
-        if account_access_stopped(bookmaker) or account_destination_stopped(p.get("match_url")):
+        if account_access_stopped(bookmaker) or self._pair_stopped(p.get("match_url")):
             return _access_stop_error()
         _ensure_repo_on_syspath()
         from surebet.execution.adapters.driver import CdpCommandTimeoutError, CdpConnectionLostError
@@ -3859,6 +3879,8 @@ class ExecBrokerHandler:
             adapter, drv, browser_mode, browser_ready_ms = self._acquire_bookmaker(bookmaker)
             with self._state_lock:
                 self._touched_slots.add(bookmaker)
+            if self._pair_stopped(match_url):
+                return _access_stop_error()
             dirty_fn = getattr(self._browsers, "mark_slot_dirty", None)
             if callable(dirty_fn):
                 dirty_fn(bookmaker)
@@ -3873,7 +3895,7 @@ class ExecBrokerHandler:
                 self._dry_slips.forget(bookmaker)  # A dry record must never vouch for a LIVE leg.
 
             def _prepare(ad: Any) -> Any:
-                if account_access_stopped(bookmaker):
+                if self._pair_stopped(match_url):
                     raise RuntimeError("access_stop")
                 ad._pick_journal = (
                     (lambda mark: self._dry_slips.record(bookmaker, attempt_id, mark)) if self._dry_only() else None
@@ -4386,9 +4408,7 @@ class ExecBrokerHandler:
                 return _access_stop_error()
             if op == "check_session_health" and account_destination_stopped(req.get("url")):
                 return _access_stop_error()
-            if op in ("prepare_leg", "prepare_parallel", "recheck_prepared_leg", "submit_leg") and any(
-                account_access_stopped(b) for b in self._pair
-            ):
+            if op in ("prepare_leg", "prepare_parallel", "recheck_prepared_leg", "submit_leg") and self._pair_stopped():
                 return _access_stop_error()
             if self._active_dry_run and _is_dry_only_pair(self._pair):
                 if (not self._active_dry_run or attempt_id != self._active_attempt_id
@@ -4734,6 +4754,8 @@ class ExecBrokerHandler:
                 self._begin_prepare(bookmaker, session)
                 # A failed or raising recheck must not lose the proof that the leg is ours.
                 self._owned_cleanup_cache[bookmaker] = prep
+                if self._pair_stopped(getattr(prep, "match_url", None)):
+                    return _access_stop_error()
                 fresh = recheck_fn(
                     prep,
                     new_stake_eur=new_stake,
@@ -4790,7 +4812,14 @@ class ExecBrokerHandler:
                     deadline = p.get('press_deadline')
                     if type(deadline) not in (int,float) or not math.isfinite(deadline) or deadline <= time.time():
                         return _json_err(409, 'expired_press_proof', 'Platnosť potvrdenia vypršala.')
-                    trace = adapter._submit_trace = SubmitTrace(req['_proof'], deadline)
+                target = getattr(prep, "match_url", None)
+                if self._pair_stopped(target):
+                    return _access_stop_error()
+                if not eff_dry:
+                    def proof():
+                        return req["_proof"]() is True and not self._pair_stopped(target)
+
+                    trace = adapter._submit_trace = SubmitTrace(proof, deadline)
                 try:
                     sub = adapter.submit_leg(prep, dry_run=eff_dry, pilot_guard=guard,
                                              audit=self._active_audit_session, leg=p.get('leg'))

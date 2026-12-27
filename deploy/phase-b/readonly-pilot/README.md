@@ -156,10 +156,13 @@ Pravidelné kontroly sú postupné, štandardne s 25-sekundovým odstupom. Zaťa
 - **MonacoBetSK: ACCESS-STOP.** Zber PREMATCH ostáva oddelený. Zákaz v registri platí aj bez keepera,
   pri uloženom prihlásení a otvorenom slote. Blokuje kontrolu účtu, prihlásenie, WARM, prípravu DRY aj LIVE
   a uloženie či obnovenie trasy celej dotknutej skupiny. Stav, validácia trasy a ukončenie VNC či slotu
-  zostávajú dostupné. Ani cez CLI účet nekontroluj. ChanceSK zostáva vypnutý (`denied_403`).
+  zostávajú dostupné. Zákaz kontrolujú aj priame CLI pred otvorením profilu a navigáciou. Platí pre
+  vlastníka profilu aj pre zadaný cieľ. ChanceSK zostáva vypnutý (`denied_403`).
 - Ďalší zákaz účtu počas behu: existencia `/etc/surebet-account-stops/<kľúč z INFO.key>` na spoločnom
-  hostiteľovi. Inspector aj oba brokery kontrolujú marker pred ďalšou akciou. Chyba prístupu blokuje akciu.
-  Marker môže iba pridať zákaz; jeho neprítomnosť neruší zákaz z registra. Už odoslanú požiadavku nezastaví.
+  hostiteľovi. Adresár je voliteľný; symbolický odkaz namiesto adresára alebo chyba prístupu blokuje akciu.
+  Neprítomnosť markera neruší zákaz z registra. Prehliadač môže presmerovanie nasledovať automaticky,
+  ešte pred doručením udalosti CDP. Čítacia sonda pri zistenom STOP nepokračuje v čítaní a WARM
+  nepoužije stránku s nepovoleným cieľom alebo medzikrokom. Tieto kontroly už odoslanú požiadavku nezastavia.
 - Stav **Neoverené** alebo **Vyžaduje kontrolu** znamená, že chýba jednoznačný dôkaz. Rozporné znaky hosťa a účtu,
   cudzia doména ani samotné presmerovanie neoprávňujú na prihlásenie.
 - Ak dialóg oznámi vypršanie relácie bez potvrdenej HTTP odpovede, kontrola vráti `session_expiry_unconfirmed`.
