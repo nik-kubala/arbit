@@ -67,6 +67,7 @@ Produkcia beží na proxmox2 ako systemd jednotky `surebet-server-*` ovládané 
 Zdroje sa spúšťajú/zastavujú a odmietnutia obnovujú aj z Inspectora (Prevádzka → Ovládanie PREMATCH zberu) cez
 SSH tunel; obnova ide len cez `surebetctl resume` s review incidentu a nikdy neobchádza guard ani odmietnutie
 upstreamu. Postup je v [deploy/production/README.md](deploy/production/README.md).
+BetTracker: [denné zálohy, kontrola obnovy a postup pred nasadením](docs/redesign-bettracker-api.md#zálohy-pred-nasadením).
 
 V operátorskom Inspectore otvor **Server** (`#server`) pre rezervu RAM do STOP, grafy zdrojov,
 revízie služieb, stav záloh a uložené profily. [Zdroje a obmedzenia meraní](docs/SHARED_CONTRACTS.md#diagnostika-servera).

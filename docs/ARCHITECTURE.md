@@ -367,6 +367,12 @@ Scanner aj Inspector čítajú `total_stake` z toho istého `SUREBET_OWNER_STAKE
 
 V BetTrackeri sa každý prijatý tiket počíta raz. Dvojica potrebuje dve voľné miesta. Denný, obrat podľa prijatých vkladov, nie rezervácií. Čas posledného prijatia sa nepreruší polnocou. Na tom istom zápase sa porovnáva smer na tej istej stávkovke. Opačný smer blokuje prípravu, neporovnateľný vyžaduje kontrolu. Bez sprístupnenej účtovnej knihy nemožno overiť osobné čerpanie ani vystavenie. `--bettracker-backups` zostáva podmienkou ostrého zápisu.
 
+Ledger, časovač a CLI zdieľajú `bettracker_backup._locked_snapshot`. `bettracker_backup_limits` uchováva
+pokusy pri zdroji a samostatný doklad pre každý cieľ (zariadenie a inode adresára). Nový Ledger drží
+výlučný `.writer.lock` a spolu so zálohami zdieľaný `.lock`, ktorý vylučuje starý Inspector. Pri výmene
+dokladu Ledger pod zámkami overí jeho zhodu so zdrojom a najnovšou kópiou bez ďalšej publikácie.
+[Limity a prechod zo starej verzie](redesign-bettracker-api.md#zálohy-pred-nasadením).
+
 Alternatíva s rôznymi stávkovkami musí prejsť vlastným overením. Poradie podľa `static/assisted.js` vyjadruje podmienky storna, nie záruku. `static/execution.js` je spoločná kalkulačka pre Inspector a lokálny HUD. Strop 4,13 € dovolí navrhnúť najviac 4 celé eurá. Už prijatú sumu nemení. Pri zmene kurzu skontroluj oba scenáre vrátane najhoršieho výsledku. Záporný alebo nulový výsledok nie je surebet. Podanie, overenie prijatia a prípadné storno robí človek.
 
 `GET /api/arb-analytics` číta históriu na vyžiadanie bez spúšťania revalidácie. ROI príležitostí nie je účtovný zisk. Súkromný denný prehľad používa samostatné rozhranie BetTrackera; nezverejňuje zostatky v stave arbitráží.
