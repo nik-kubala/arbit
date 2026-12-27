@@ -21,6 +21,9 @@ from pathlib import Path
 from .report import FILES, SYMBOLS, EmptyProfile, Profile, private_directory, validate_private_file
 
 MAX_FOLDED = 8 << 20
+SPY_HZ = 20
+SPY_LIMIT_S = 15
+SPY_RESERVE_S = 1
 
 
 class IncompleteCapture(ValueError):
@@ -151,9 +154,9 @@ def folded(stream, source, duration, captured_at=None):
     return profile
 
 
-def checked_spy(code, err, raw, duration, elapsed, captured_at):
+def checked_spy(code, err, raw, minimum, elapsed, captured_at):
     """Require one successful py-spy 0.4.4 summary matching the folded weights."""
-    if code != 0 or err or not duration <= elapsed <= duration + 5:
+    if code != 0 or err or not minimum <= elapsed <= min(minimum + 5, SPY_LIMIT_S):
         raise IncompleteCapture
     data, marker, tail = raw.partition(b"py-spy> Wrote raw flamegraph data to '/dev/stdout'.")
     summary = re.fullmatch(
@@ -171,9 +174,8 @@ def checked_spy(code, err, raw, duration, elapsed, captured_at):
     return profile
 
 
-def _read_spy(proc, duration):
+def _read_spy(proc, minimum, producer_seconds, deadline):
     """Bound both pipes and elapsed time. Start the clock after the sampling banner."""
-    deadline = time.monotonic() + duration + 5
     data = bytearray()
     started = elapsed = None
     with selectors.DefaultSelector() as pipes:
@@ -197,10 +199,9 @@ def _read_spy(proc, duration):
                             raise IncompleteCapture
                         continue
                     banner, _, data = data.partition(b"\n")
-                    if not re.fullmatch(
-                        rb"py-spy> Sampling process 25 times a second for " + str(duration).encode()
-                        + rb" seconds?\. Press Control-C to exit\.", banner.strip()
-                    ):
+                    expected = (f"py-spy> Sampling process {SPY_HZ} times a second for "
+                                f"{producer_seconds} seconds. Press Control-C to exit.")
+                    if banner.strip() != expected.encode():
                         raise IncompleteCapture
                     started = time.monotonic()
                     captured_at = datetime.now(timezone.utc).isoformat()
@@ -211,21 +212,27 @@ def _read_spy(proc, duration):
     if elapsed is None:
         raise IncompleteCapture
     code = proc.wait(timeout=max(0, deadline - time.monotonic()))
-    return checked_spy(code, b"", bytes(data), duration, elapsed, captured_at)
+    if time.monotonic() > deadline:
+        raise IncompleteCapture
+    return checked_spy(code, b"", bytes(data), minimum, elapsed, captured_at)
 
 
 def capture_cpu(pid: int, duration: int):
-    if pid <= 0 or not 1 <= duration <= 60:
+    # py-spy can emit raw data before -d seconds have elapsed since its banner.
+    # The reserve extends the producer request only, never the measured window.
+    producer_seconds = duration + SPY_RESERVE_S
+    if pid <= 0 or duration < 1 or producer_seconds > SPY_LIMIT_S:
         raise ValueError("invalid PID or duration")
     binary = shutil.which("py-spy")
     if not binary or not os.path.isabs(binary):
         raise ImportError("py-spy unavailable")
-    command = [binary, "record", "--nonblocking", "-f", "raw", "-r", "25", "-d", str(duration),
-               "-p", str(pid), "-o", "/dev/stdout"]
+    command = [binary, "record", "--nonblocking", "-f", "raw", "-r", str(SPY_HZ),
+               "-d", str(producer_seconds), "-p", str(pid), "-o", "/dev/stdout"]
+    deadline = time.monotonic() + min(duration + 5, SPY_LIMIT_S)
     with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                           stderr=subprocess.PIPE, env={"LC_ALL": "C", "NO_COLOR": "1"}) as proc:
         try:
-            return _read_spy(proc, duration)
+            return _read_spy(proc, duration, producer_seconds, deadline)
         except subprocess.TimeoutExpired:
             raise IncompleteCapture from None
         finally:

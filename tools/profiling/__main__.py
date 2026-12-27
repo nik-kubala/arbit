@@ -26,7 +26,10 @@ def parse():
     subs.add_parser("capabilities")
     spy = subs.add_parser("capture-cpu", help="authorized operator only: nonblocking py-spy")
     spy.add_argument("--pid", type=int, required=True)
-    spy.add_argument("--duration", type=int, default=10, help="1–60 seconds at 25 Hz")
+    spy.add_argument("--duration", type=int, default=10,
+                     help=f"minimum 1–{capture.SPY_LIMIT_S - capture.SPY_RESERVE_S} seconds "
+                          f"at {capture.SPY_HZ} Hz (default 10); py-spy gets "
+                          f"{capture.SPY_RESERVE_S} extra second, {capture.SPY_LIMIT_S} seconds max")
     cpu = subs.add_parser("import-cpu")
     cpu.add_argument("--source", choices=("py-spy", "perf"), required=True)
     cpu.add_argument("--duration", type=float, required=True, help="actual capture seconds")

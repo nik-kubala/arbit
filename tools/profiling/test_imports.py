@@ -24,16 +24,19 @@ class Imports(unittest.TestCase):
     def artifacts(self):
         return {p.name: p.read_bytes() for p in self.out.iterdir() if p.is_file()}
 
-    def spy(self, scenario):
+    def spy(self, scenario, duration=1, pid=99999999):
         # A controlled executable is the only program on PATH. Never inspect a host PID.
         exe = self.root / "py-spy"
         exe.write_text(f"""#!{sys.executable}
 import sys, time
+from pathlib import Path
 scenario = {scenario!r}
-assert sys.argv[1] == "record" and "--nonblocking" in sys.argv
-print("py-spy> Sampling process 25 times a second for 1 seconds. Press Control-C to exit.", flush=True)
-if scenario == "success":
-    time.sleep(1.05)
+Path(__file__).with_name("arguments").write_text(" ".join(sys.argv[1:]))
+rate = "25" if scenario == "wrong_rate" else "20"
+seconds = "1" if scenario == "wrong_duration" else sys.argv[sys.argv.index("-d") + 1]
+print(f"py-spy> Sampling process {{rate}} times a second for {{seconds}} seconds. Press Control-C to exit.", flush=True)
+if scenario in ("success", "wrong_rate", "wrong_duration"):
+    time.sleep(1.15)
 if scenario == "warning":
     print("py-spy> behind in sampling {CANARY}")
 if scenario == "early":
@@ -51,11 +54,13 @@ sys.exit(1 if scenario == "failure" else 0)
 """)
         exe.chmod(0o700)
         with patch.dict(os.environ, PATH=str(self.root)):
-            return run_cli("capture-cpu", "--pid", "99999999", "--duration", "1",
+            return run_cli("capture-cpu", "--pid", str(pid), "--duration", str(duration),
                            "--service", "scanner", "--output", str(self.out))
 
     def test_completed_capture_uses_measured_elapsed_and_only_publishes_safe_files(self):
         proc = self.spy("success")
+        self.assertEqual((self.root / "arguments").read_text(),
+                         "record --nonblocking -f raw -r 20 -d 2 -p 99999999 -o /dev/stdout")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stderr, "")
         self.assertNotIn(CANARY, proc.stdout)
@@ -64,14 +69,42 @@ sys.exit(1 if scenario == "failure" else 0)
         self.assertNotIn(CANARY.encode(), b"".join(files.values()))
         row, = json.loads(files["index.json"])["profiles"]
         self.assertGreaterEqual(row["duration_s"], 1.04)
+        self.assertLess(row["duration_s"], 2)
+        self.assertEqual(json.loads(proc.stdout)["profile"], row)
         self.assertEqual(row["hotspots"], [{"label": "loads", "value": 12}])
+
+    def test_largest_minimum_runs_at_most_fifteen_seconds(self):
+        proc = self.spy("short", duration=14)
+        self.assertEqual((self.root / "arguments").read_text(),
+                         "record --nonblocking -f raw -r 20 -d 15 -p 99999999 -o /dev/stdout")
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertFalse(self.artifacts())
+
+    def test_invalid_pid_or_minimum_never_starts_producer(self):
+        for pid, duration in ((0, 1), (-1, 1), (99999999, 0), (99999999, 15), (99999999, 60)):
+            with self.subTest(pid=pid, duration=duration):
+                proc = self.spy("short", duration=duration, pid=pid)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse((self.root / "arguments").exists())
+                self.assertFalse(self.artifacts())
+
+    def test_measured_window_must_reach_minimum_without_exceeding_cap(self):
+        raw = b"run;loads 99\npy-spy> Wrote raw flamegraph data to '/dev/stdout'. Samples: 99 Errors: 0\n"
+        stamp = "2026-12-27T00:00:00Z"
+        for minimum, elapsed in ((4, 3.847153), (5, 4.362885), (14, 15.001), (1, 6.001)):
+            with self.subTest(minimum=minimum, elapsed=elapsed), self.assertRaises(capture.IncompleteCapture):
+                capture.checked_spy(0, b"", raw, minimum, elapsed, stamp)
+        for minimum, elapsed in ((4, 4.0), (4, 4.362885), (14, 14.999)):
+            profile = capture.checked_spy(0, b"", raw, minimum, elapsed, stamp)
+            self.assertEqual(profile.duration, elapsed)
 
     def test_capture_failures_never_append_to_existing_index(self):
         ok = run_cli("import-cpu", "--source", "perf", "--service", "gateway", "--output",
                      str(self.out), "--duration", "2", stdin="loads 7\n")
         self.assertEqual(ok.returncode, 0)
         before = self.artifacts()
-        for scenario in ("failure", "short", "early", "errors", "lost", "partial", "warning", "stderr", "late_exit"):
+        for scenario in ("failure", "short", "early", "errors", "lost", "partial", "warning", "stderr",
+                         "late_exit", "wrong_rate", "wrong_duration"):
             with self.subTest(scenario=scenario):
                 proc = self.spy(scenario)
                 self.assertNotEqual(proc.returncode, 0)

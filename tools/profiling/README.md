@@ -71,12 +71,20 @@ python3 -B -m tools.profiling capture-cpu --pid "$PID" --duration 10 \
   --service "$SERVICE" --output "$OUT"
 ```
 
-`capture-cpu` spúšťa py-spy s `--nonblocking` pri 25 Hz na 1–60 sekúnd.
-Výstup spracuje v pamäti. Vyžaduje úspešný koniec, celé časové okno od
-oznámenia štartu, prázdny stderr a zhodu počtu vzoriek so záverečným
-hlásením bez chýb. Pri strate, varovaní alebo neznámom formáte nič nepublikuje.
-`duration_s` udáva namerané trvanie; py-spy vzorkuje aktívne vlákna.
-Pri chýbajúcom nástroji ostáva offline replay.
+`capture-cpu` vzorkuje aktívne vlákna cez py-spy `--nonblocking` pri 20 Hz.
+`--duration` určuje **minimum 1–14 celých sekúnd** (predvolene 10). Py-spy
+môže vrátiť dáta skôr, preto dostane sekundu navyše: pri minime 10 s sa
+spustí s `-d 11`, pri 14 s s `-d 15`. Vyššie minimum sa odmietne pred štartom.
+Limit na celý beh producenta vrátane štartu a ukončenia je menšia z hodnôt
+`minimum + 5 s` a 15 s. Najmä pri 14 s môže limit zber ukončiť bez výsledku.
+
+`duration_s` je skutočne namerané okno od prijatia hlavičky po prvé neprázdne
+dáta. Py-spy neuvádza čas každej vzorky; rezerva nezaručuje úspech. Čakanie
+na záverečné hlásenie ani ukončenie procesu okno nepredĺži. Výstup sa spracuje
+v pamäti. Vyžaduje sa dosiahnutie minima, úspešný koniec, prázdny stderr
+a zhoda počtu vzoriek so záverečným hlásením bez chýb. Pri krátkom okne,
+strate, varovaní alebo neznámom formáte sa nič nepublikuje. Pri chýbajúcom
+nástroji ostáva offline replay.
 
 `import-cpu` je len pre **už dokončené a overené** záznamy. Vstupom sú čisté
 zbalené zásobníky bez diagnostiky. Živý proces doň nepripájať cez rúru:
