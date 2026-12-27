@@ -23,6 +23,7 @@ import threading
 import time
 from typing import Any, NamedTuple
 
+from ..bookmaker_registry import account_access_stopped
 from ..session_evidence import valid_http_status
 from .pilot_contracts import (
     PERMANENT_SESSION_GATES as _PERMANENT_GATE_KINDS,
@@ -139,6 +140,14 @@ class _Recheck(NamedTuple):
     due_at: float
     confirm_cold: bool = False
 
+    @classmethod
+    def after_inconclusive(cls, bookmaker: str, checks: int, now: float, *, warm: bool, gate_blocked: bool):
+        # A cold probe starts a fresh Chromium; Tipsport answered a quick repeat with a WAF page.
+        pause = SITE_DOWN_RETRY_SEC if bookmaker == "TipsportSK" and not warm else 60.0 * checks
+        confirm = (warm and not gate_blocked and bookmaker == "MonacoBetSK"
+                   and checks == MAX_INCONCLUSIVE_CHECKS - 1)
+        return cls(checks, now + pause, confirm)
+
 
 def vnc_receipt_time(reply: object, bookmaker: str, *, stopped: bool, start: float, end: float) -> float | None:
     """Validate the helper's millisecond clock and whole-second UTC rendering for this call."""
@@ -194,12 +203,15 @@ class PilotSessionKeeper:
         self._sleep_fn = sleep_fn
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self.access_stopped = access_stopped or getattr(session_bridge, "access_stopped", lambda _: False)
+        self._access_check = access_stopped
         self._startup_reconciled_non_live: set[str] = set()
         self._parked_checks: dict[str, int] = {}
         self._site_down: dict[str, tuple[int, float]] = {}  # Logged-out book: (failures so far, next try at).
         self._inconclusive: dict[str, _Recheck] = {}
         self._last_cold_probe_at: dict[str, float] = {}  # bookmaker -> last via=session probe time
+
+    def access_stopped(self, bookmaker: str) -> bool:
+        return account_access_stopped(bookmaker, self._access_check, getattr(self._bridge, "access_stopped", None))
 
     @property
     def stagger_sec(self) -> float:
@@ -342,6 +354,8 @@ class PilotSessionKeeper:
         if slot.get("state") not in ("ready", "busy") or slot.get("browser_mode") != "warm":
             return None
 
+        if self.access_stopped(bookmaker):
+            raise RuntimeError("access_stop")
         try:
             resp = chk_fn(bookmaker)
         except Exception as exc:
@@ -380,6 +394,8 @@ class PilotSessionKeeper:
         warm_res = self._try_warm_exec_keepalive(bookmaker)
         if warm_res is not None:
             return warm_res
+        if self.access_stopped(bookmaker):
+            raise RuntimeError("access_stop")
         if bookmaker not in PILOT_BOOKMAKERS_SET:
             # Fall back to the bounded read-only probe, never the login form.
             res = self._bridge.check(bookmaker)
@@ -397,6 +413,8 @@ class PilotSessionKeeper:
 
     def _call_bridge_relogin(self, bookmaker: str) -> dict[str, Any]:
         bm = validate_auto_relogin_bookmaker(bookmaker)
+        if self.access_stopped(bm):
+            raise RuntimeError("access_stop")
         fn = getattr(self._bridge, "relogin", None)
         if not callable(fn):
             raise RuntimeError("relogin_unsupported")
@@ -932,6 +950,8 @@ class PilotSessionKeeper:
         if not force and sess.auto_login_hold in _READ_ONLY_HOLDS and not self._store.claim_stopped_probe(
                 bookmaker, hold=sess.auto_login_hold, now=now, interval=_STOPPED_CHECK_SEC):
             return None, False
+        if self.access_stopped(bookmaker):
+            return None, False
         try:
             if confirm or sess.auto_login_hold in _READ_ONLY_HOLDS:
                 self._last_cold_probe_at[bookmaker] = now
@@ -1061,11 +1081,8 @@ class PilotSessionKeeper:
             checks = (pending.checks if pending else 0) + 1
             if checks < MAX_INCONCLUSIVE_CHECKS:
                 # Keep the last proven state and its age: execution still expires it after 900 s.
-                # A cold probe starts a fresh Chromium; Tipsport answered a quick repeat with a WAF page.
-                pause = SITE_DOWN_RETRY_SEC if bookmaker == "TipsportSK" and not warm else 60.0 * checks
-                confirm_next = (warm and not gate_blocked and bookmaker == "MonacoBetSK"
-                                and checks == MAX_INCONCLUSIVE_CHECKS - 1)
-                self._inconclusive[bookmaker] = _Recheck(checks, now + pause, confirm_next)
+                self._inconclusive[bookmaker] = _Recheck.after_inconclusive(
+                    bookmaker, checks, now, warm=warm, gate_blocked=gate_blocked)
                 self._store.record_keepalive_defer(
                     bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
                 )
@@ -1493,6 +1510,8 @@ class PilotSessionKeeper:
             for bm in targets:
                 if self._stop_event.is_set() and not force:
                     break
+                if self.access_stopped(bm):
+                    continue
                 if ran_browser and delay_between > 0:
                     if not force:
                         cfg = self._store.get_config()

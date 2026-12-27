@@ -262,10 +262,12 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             pool, mem_p, launch_log, close_log = self._make_pool_env(Path(td), mem_gib=10.5)
             try:
-                # 1) 10.5 GiB admits all 7 logged-in slots in priority order.
+                # 1) 10.5 GiB admits all eligible logged-in slots in priority order.
                 st = pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
-                self.assertEqual(launch_log, list(ALL_7))
-                for bk in ALL_7:
+                eligible = [b for b in ALL_7 if b != "MonacoBetSK"]
+                self.assertEqual(launch_log, eligible)
+                self.assertNotIn("MonacoBetSK", st["browsers"])
+                for bk in eligible:
                     self.assertEqual(st["browsers"][bk]["state"], "ready", bk)
 
                 # 2) At 9.5 GiB exactly, nothing is shed.
@@ -276,8 +278,8 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
                 # 3) Below 9.5 GiB sheds in reverse priority while preserving FortunaSK/NikeSK.
                 self._set_mem(mem_p, 9.4)
                 shed = pool._maybe_shed_warm_slots()
-                self.assertEqual(shed, ["TipsportSK", "Stake", "MonacoBetSK", "Synottip", "Tipos"])
-                self.assertEqual(close_log, ["TipsportSK", "Stake", "MonacoBetSK", "Synottip", "Tipos"])
+                self.assertEqual(shed, ["TipsportSK", "Stake", "Synottip", "Tipos"])
+                self.assertEqual(close_log, ["TipsportSK", "Stake", "Synottip", "Tipos"])
                 self.assertTrue(pool.has_active_slot("FortunaSK"))
                 self.assertTrue(pool.has_active_slot("NikeSK"))
 
@@ -289,7 +291,8 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
                 self.assertEqual(launch_log, ["FortunaSK", "NikeSK"])
                 self.assertEqual(st2["browsers"]["FortunaSK"]["state"], "ready")
                 self.assertEqual(st2["browsers"]["NikeSK"]["state"], "ready")
-                for bk in ALL_7[2:]:
+                self.assertNotIn("MonacoBetSK", st2["browsers"])
+                for bk in eligible[2:]:
                     self.assertEqual(st2["browsers"][bk]["state"], "off", bk)
 
                 # 5) HARD_MIN_MEM_GIB == 9 allows check_host_guard at 9.5 GiB and denies at 8.9 GiB.
