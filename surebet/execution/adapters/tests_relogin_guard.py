@@ -1,12 +1,13 @@
 """REL-XY-17: refusals only. No account, external network or persistent profile."""
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
 from pathlib import Path
 import shlex
 import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from .. import tests_pilot_session_resilience as sessions
 from . import relogin
@@ -136,6 +137,9 @@ class TestBlockedForm(unittest.TestCase):
         fixture.chrome_bin = sessions._find_chrome_bin()
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         # Exercise the form guards independently of the test host's /proc load.
+        env = self.enterContext(patch.dict(os.environ))
+        env.pop('PHASE_B_KEEPALIVE_CPU_PSI_MAX_AVG10', None)
+        env.pop('PHASE_B_RO_MEM_MIN_GIB', None)
         psi = root / 'psi'
         meminfo = root / 'meminfo'
         psi.write_text('some avg10=12.40 avg60=10.00 avg300=9.00 total=1\n')
