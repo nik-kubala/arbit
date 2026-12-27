@@ -14,8 +14,9 @@ import threading
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import patch
 
-from ..ingestion import wire
+from ..ingestion import bridge, wire
 from ..ingestion.contract import Coverage, Semantics
 from .arb import ArbSearch
 from .devsource import DevSource, _totals, _x12
@@ -23,7 +24,7 @@ from .fleet import FORGET_STREAM_SEC, STALE_SEC, Fleet
 from .hub import Hub, coverage_scope
 from .ingest import make_ingest_server
 from .producers import ProducersFile
-from .resolve import Stream, resolve, resolve_fixture
+from .resolve import Stream, export, resolve, resolve_fixture
 from .tests import START, _Clock, _fx
 
 _TMP: list[str] = []
@@ -86,6 +87,47 @@ def test_resolve_union_and_precedence() -> None:
     assert _mids(r.fixture) == _mids(b) and r.fixture is b
     r = resolve_fixture("e1", [(_st("srvA/main/pre", [a], available=False), a)])
     assert r.fixture is None and r.reason == "no_available_stream"
+
+
+def test_export_reuses_market_meaning_only_within_one_export() -> None:
+    now = 1_000_000.0
+    a = _fx("a", [_x12(2.0, 3.0, 4.0), _totals(2.5, 1.8, 2.0)], now)
+    b = _fx("b", [_x12(2.2, 3.1, 4.1, mid="other"), _totals(2.5, 1.9, 1.9)], now - 5)
+    hockey = replace(_fx("c", [_x12(2.3, 3.2, 4.2)], now), sport="icehockey")
+    rows = resolve([_st("main", [a, b, hockey])])
+    # Tri rôzne (šport, význam) napriek piatim trhom. Ceny ani identitu nezdieľame.
+    with patch.object(bridge, "engine_market", wraps=bridge.engine_market) as classify:
+        (one, two, three), report = export(rows, "BookA", False, now)
+        assert classify.call_count == 3, classify.call_count
+        assert list(one.markets) == list(two.markets) == ["h2h", "totals_2.5"]
+        assert list(three.markets) == ["h2h_regtime"]
+        assert (report.markets_exported, report.quotes) == (5, 13)
+        q = two.markets["h2h"]["home"][0]
+        assert (q.ref, q.trace, q.price, q.updated, q.expires) == ("b", "main|other|other-1", 2.2, now - 5, now + 25)
+        q.price = 9.0
+        assert one.markets["h2h"]["home"][0].price == 2.0
+        b.markets[0].selections[0].extra["min_multiple"] = 2
+        (_, again, _), report = export(rows, "BookA", False, now)
+        assert classify.call_count == 6, classify.call_count
+        assert list(again.markets["h2h"]) == ["draw", "away"] and report.quotes == 12
+
+
+def test_export_distinguishes_settlement_and_keeps_rejections_per_fixture() -> None:
+    now = 1_000_000.0
+    goals = _totals(2.5, 1.8, 2.0)
+    home = replace(goals, id="home", semantics=replace(goals.semantics, side="home"))
+    half = replace(goals, id="half", semantics=replace(goals.semantics, period="half1"))
+    unknown = replace(goals, id="unknown", semantics=None, name="Native")
+    a = _fx("a", [goals, home, half, _totals(3.5, 1.7, 2.1), unknown], now)
+    b = _fx("b", [goals, replace(goals, id="copy"), replace(unknown, name="Other"), home], now)
+    rows = resolve([_st("main", [a, b])])
+    with patch.object(bridge, "engine_market", wraps=bridge.engine_market) as classify:
+        (one, two), report = export(rows, "BookA", False, now)
+        assert classify.call_count == 4, classify.call_count
+    assert list(one.markets) == ["totals_2.5", "home_totals_2.5", "1h_totals_2.5", "totals_3.5"]
+    assert list(two.markets) == ["home_totals_2.5"]
+    assert list(report.market_rejections.items()) == [("unclassified", 2), ("duplicate_key", 2)]
+    assert list(report.unclassified.items()) == [("OU | Native", 1), ("OU | Other", 1)]
 
 
 def test_resolve_conflicts() -> None:
@@ -534,6 +576,8 @@ def test_ingest_http() -> None:
 def run() -> None:
     try:
         test_resolve_union_and_precedence()
+        test_export_reuses_market_meaning_only_within_one_export()
+        test_export_distinguishes_settlement_and_keeps_rejections_per_fixture()
         test_resolve_conflicts()
         test_fleet_union_availability_and_recovery()
         test_quality_window_after_silent_producer()
