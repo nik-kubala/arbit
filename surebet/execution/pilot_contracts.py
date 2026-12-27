@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit, urlunsplit
 
-from ..bookmaker_registry import APPROVED_ADAPTERS, EXECUTION_ROLES, SESSION_BOOKS, SK_BOOKS
+from ..bookmaker_registry import APPROVED_ADAPTERS, EXECUTION_ROLES, SESSION_BOOKS, SK_BOOKS, account_access_stopped
 from .adapter import (
     CancelTicketRequest,
     DualProofCancellationEvidence,
@@ -122,6 +122,13 @@ def pilot_pair(books, *, dry_run: bool) -> tuple[str, str] | None:
         if pair[0] in books and pair[1] in books:
             return pair
     return None
+
+
+def has_accessible_live_pair(enabled, access_check: Callable[[str], bool] | None = None) -> bool:
+    """A policy entry is insufficient when the account cannot participate now."""
+    available = {book for book in enabled if not account_access_stopped(book, access_check)}
+    return any(pilot_pair(pair, dry_run=False) is not None for pair in combinations(available, 2))
+
 
 PILOT_MIN_STAKE_EUR: int = 2
 PILOT_HARD_MAX_STAKE_EUR: int = 15

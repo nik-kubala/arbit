@@ -52,6 +52,30 @@ class TestAutoReloginContractsAndAll6(unittest.TestCase):
             with self.assertRaises(PilotValidationError):
                 validate_auto_relogin_bookmaker(bad)
 
+    def test_monaco_stop_precedes_navigation_even_with_recognizable_account_dom(self) -> None:
+        bm = "MonacoBetSK"
+        drv = Mock(spec=["goto", "url", "query_all", "eval_json_readonly", "_send"])
+        drv.url = relogin.DEFAULT_BOOKMAKER_SESSION_URLS[bm]
+        drv.goto.side_effect = AssertionError("unexpected navigation")
+        with self.assertRaisesRegex(RuntimeError, "access_stop"):
+            relogin.run_autofill_relogin(drv, bm)
+        drv.goto.assert_not_called()
+        drv.query_all.assert_not_called()
+        drv.eval_json_readonly.assert_not_called()
+        drv._send.assert_not_called()
+
+        # Preserve provider-specific recognition on a static snapshot only.
+        drv.eval_json_readonly.return_value = {"gateKind": None, "gateReason": "ok"}
+        account = 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user'
+        for selector, expected in ((relogin.MONACOBET_VISIBLE_GUEST_SELECTORS[0], False), (account, True)):
+            with self.subTest(logged_in=expected):
+                drv.query_all.side_effect = lambda sel: [Mock(is_visible=lambda: True)] if sel == selector else []
+                snap = relogin.inspect_session_dom(drv, bm, {"status": 200, "url": drv.url})
+                self.assertIs(snap["logged_in"], expected)
+                self.assertIs(snap["guest_detected"], not expected)
+        drv.goto.assert_not_called()
+        drv._send.assert_not_called()
+
     def test_all6_relogin_happy_path_and_fail_closed_guards(self) -> None:
         self.assertIn("tipsport.sk | chyba", relogin.SITE_ERROR_TITLE_MARKERS)
         self.assertEqual(set(relogin._LOGIN_FORM_SPECS.keys()), AUTO_RELOGIN_BOOKMAKERS_SET)
@@ -64,7 +88,8 @@ class TestAutoReloginContractsAndAll6(unittest.TestCase):
         self.assertIn("el.matches(submitSel)", relogin._GUARDED_TARGET_JS)
         self.assertIn("['post', 'get'].includes", relogin._LOGIN_FORM_JS)
 
-        for bm in ("Tipos", "Synottip", "MonacoBetSK", "TipsportSK"):
+        # Exercise the full simulated flow on permitted accounts. Monaco is STOP even for a fake driver.
+        for bm in ("Tipos", "Synottip", "FortunaSK", "TipsportSK"):
             with self.subTest(bookmaker=bm):
                 url = relogin.DEFAULT_BOOKMAKER_SESSION_URLS[bm]
                 drv = Mock(spec=["goto", "url", "query_all", "eval_json_readonly", "wait_ms", "_send", "_client"])
@@ -76,7 +101,7 @@ class TestAutoReloginContractsAndAll6(unittest.TestCase):
                 guest_sel = {
                     "Tipos": relogin.TIPOS_VISIBLE_GUEST_SELECTORS[0],
                     "Synottip": relogin.SYNOTTIP_VISIBLE_GUEST_SELECTORS[0],
-                    "MonacoBetSK": relogin.MONACOBET_VISIBLE_GUEST_SELECTORS[0],
+                    "FortunaSK": relogin.FORTUNA_VISIBLE_GUEST_SELECTORS[0],
                     "TipsportSK": relogin.TIPSPORT_VISIBLE_GUEST_SELECTORS[0],
                 }[bm]
 
@@ -94,8 +119,8 @@ class TestAutoReloginContractsAndAll6(unittest.TestCase):
                     elif _bm == "Synottip":
                         if sel in ('a[data-test-role="menu__toggle menu__toggle--player"]', 'a[data-test-role="header--deposit"]'):
                             return [Mock(is_visible=Mock(return_value=True))]
-                    elif _bm == "MonacoBetSK":
-                        if sel == 'a.shf-button[data-test-role="menu__toggle menu__toggle--player"] .monacobet-icon--user':
+                    elif _bm == "FortunaSK":
+                        if sel == "button#my-account-button":
                             return [Mock(is_visible=Mock(return_value=True))]
                     elif _bm == "TipsportSK":
                         if sel in ('div[class*="ClientMenu-styled__Avatar"]', 'a[href="/moj-ucet/vlozit-peniaze"]'):
@@ -162,7 +187,7 @@ class TestReloginCliAndBrokerAll6(unittest.TestCase):
         with self.assertRaises(SystemExit):
             RELOGIN_CLI._build_parser().parse_args(["--action", "relogin", "--bookmaker", "Stake"])
 
-    def test_broker_allows_6_sk_rejects_stake_and_binds_release_root(self) -> None:
+    def test_broker_checks_account_stop_and_binds_release_root(self) -> None:
         self.assertEqual(BROKER_MOD.AUTO_RELOGIN_BOOKMAKERS, AUTO_RELOGIN_BOOKMAKERS_SET)
         captured = []
 
@@ -184,7 +209,10 @@ class TestReloginCliAndBrokerAll6(unittest.TestCase):
             res_stake = handler.handle({"action": "relogin", "bookmaker": "Stake"})
             self.assertEqual(res_stake["http_status"], 400)
             self.assertEqual(res_stake["error"], "invalid_bookmaker")
-            for bm in ("Tipos", "TipsportSK", "Synottip", "MonacoBetSK"):
+            stopped = handler.handle({"action": "relogin", "bookmaker": "MonacoBetSK"})
+            self.assertEqual((stopped["http_status"], stopped["error"]), (409, "access_stop"))
+            self.assertEqual(captured, [])
+            for bm in ("Tipos", "TipsportSK", "Synottip", "FortunaSK"):
                 res_ok = handler.handle({"action": "relogin", "bookmaker": bm})
                 self.assertTrue(res_ok["ok"], res_ok)
         self.assertEqual(len(captured), 4)

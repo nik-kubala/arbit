@@ -1630,7 +1630,7 @@ class TestOfflineChromiumSessionResilienceE2E(unittest.TestCase):
 class TestR32TransientDefersAndFailClosed(unittest.TestCase):
     """R32 P0-2: transient 5xx/neterror/broken-CDP defer without false logout; permanent gates still fail closed."""
 
-    def test_synottip_and_monacobet_transient_defers_preserve_logged_in(self) -> None:
+    def test_synottip_and_tipos_transient_defers_preserve_logged_in(self) -> None:
         now = 1765950000.0
         transient_payloads = (
             ("http_502_with_flag", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "http_502", "gate": "none", "gate_reason": "http_502", "http_status": 502, "transient": True}),
@@ -1641,7 +1641,7 @@ class TestR32TransientDefersAndFailClosed(unittest.TestCase):
             ("cdp_transport_broken", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "cdp_transport_broken", "gate": "none", "gate_reason": "cdp_transport_broken", "transient": True}),
             ("nav_error_transient_true", {"status": "needs_attention", "logged_in": False, "healthy": False, "needs_attention": True, "attention_reason": "navigation_error", "gate": "none", "gate_reason": "navigation_error", "transient": True}),
         )
-        for bk in ("Synottip", "MonacoBetSK"):
+        for bk in ("Synottip", "Tipos"):
             for label, payload in transient_payloads:
                 with self.subTest(bookmaker=bk, case=label), PilotStore(":memory:", clock=lambda: now) as store:
                     store.update_session_state(

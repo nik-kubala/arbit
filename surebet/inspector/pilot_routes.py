@@ -43,11 +43,12 @@ from typing import Any, Callable, Mapping, Protocol, runtime_checkable
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
-from ..bookmaker_registry import DISPLAY_NAMES, SK_BOOKS
+from ..bookmaker_registry import DISPLAY_NAMES, SK_BOOKS, account_access_stopped
 from . import analytics_overview
 from ..proxy_probe import ERRORS as PROBE_ERRORS
 from ..execution.pilot_contracts import (
     LIVE_CAPABILITIES,
+    has_accessible_live_pair,
     AUTO_RELOGIN_BOOKMAKERS,
     AUTO_RELOGIN_BOOKMAKERS_SET,
     PILOT_ACTIVE_HOURS_START_LOCAL,
@@ -987,6 +988,7 @@ def _normalize_status_response(
     audit_count: int | None = None,
     session_max_age_sec: float = DEFAULT_SESSION_CHECK_MAX_AGE_SEC,
     now_ts: float | None = None,
+    access_check: Callable[[str], bool] | None = None,
 ) -> dict[str, Any]:
     now_val = float(now_ts) if now_ts is not None else (_parse_timestamp(raw.get("now")) or time.time())
     halted = bool(raw.get("halted", False))
@@ -1012,6 +1014,8 @@ def _normalize_status_response(
 
     raw_sessions = raw.get("sessions") if isinstance(raw.get("sessions"), Mapping) else {}
     sessions = {bk: _normalize_session_snapshot(bk, raw_sessions.get(bk)) for bk in SESSION_BOOKMAKERS}
+    for bk, sess in sessions.items():
+        sess["access_stopped"] = account_access_stopped(bk, access_check)
     max_age = float(session_max_age_sec)
     stale_books: list[str] = []
     enabled = raw.get('enabled_books', ALLOWED_BOOKMAKERS)
@@ -1062,6 +1066,8 @@ def _normalize_status_response(
         blockers.append("halted")
     if vnc_active_bk is not None:
         blockers.append("vnc_login_active")
+    if not has_accessible_live_pair(bk for bk in enabled if not sessions[bk]["access_stopped"]):
+        blockers.append("insufficient_live_books")
     for bk in enabled:
         if not sessions[bk]["logged_in"]:
             blockers.append(f"session_{bk}_not_logged_in")
@@ -1230,8 +1236,7 @@ class UnixSocketSessionBridge:
 
     @staticmethod
     def access_stopped(bookmaker: str) -> bool:
-        # Account access is separately stopped. Collection activity cannot release it.
-        return bookmaker == "MonacoBetSK" or bookmaker not in SESSION_BOOKMAKERS_SET
+        return account_access_stopped(bookmaker)
 
     def _call(
         self,
@@ -1265,6 +1270,8 @@ class UnixSocketSessionBridge:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
                 client.settimeout(2.0)
                 client.connect(self._path)
+                if action not in ("login-status", "login-stop") and self.access_stopped(bookmaker):
+                    raise PilotApiError(409, "access_stop", "Prístup k relácii je pozastavený.")
                 if before_send is not None:
                     before_send()
                 client.sendall(wire)
@@ -2228,8 +2235,8 @@ def register_pilot_routes(
     store = getattr(pilot_service, "store", pilot_service)
 
     def _access_stopped(bookmaker: str) -> bool:
-        check = getattr(session_keeper, "access_stopped", None) or getattr(bridge, "access_stopped", None)
-        return bool(check and check(bookmaker))
+        return account_access_stopped(bookmaker, getattr(session_keeper, "access_stopped", None),
+                                      getattr(bridge, "access_stopped", None))
 
     @contextmanager
     def _manual_session(action: str, bookmaker: str):
@@ -2493,6 +2500,7 @@ def register_pilot_routes(
             audit_count=_audit_count(),
             session_max_age_sec=session_max_age_sec,
             now_ts=float(clock()),
+            access_check=_access_stopped,
         )
         if policy:
             status['live_policy'] = policy
@@ -2502,7 +2510,6 @@ def register_pilot_routes(
         with vnc_cache_lock:
             for bk in SESSION_BOOKMAKERS:
                 sess = status["sessions"][bk]
-                sess["access_stopped"] = _access_stopped(bk)
                 if sess["access_stopped"] and not sess["login_active"]:
                     sess.update(status="needs_attention", status_label_sk="Prístup pozastavený",
                                 logged_in=False, needs_attention=True, attention_reason="access_stop",
@@ -2603,9 +2610,15 @@ def register_pilot_routes(
     def _proxy_status(action, data):
         if exec_client is None:
             raise PilotApiError(503, 'unavailable')
+        if action in ('save', 'recycle'):
+            affected = data.get('affected')
+            if not isinstance(affected, list) or not all(isinstance(b, str) for b in affected):
+                raise PilotApiError(400, 'invalid_request')
+            if any(_access_stopped(b) for b in [data.get('book'), *affected]):
+                raise PilotApiError(409, 'access_stop', 'Prístup k relácii je pozastavený.')
         if action != 'status':
             data['blocked'] = [b for b in SESSION_BOOKMAKERS if (s := store.get_session(b)).needs_attention
-                               or s.manual_vnc_required or s.login_active]
+                               or s.manual_vnc_required or s.login_active or _access_stopped(b)]
         response = exec_client.call({'op': 'chrome_proxy', 'action': action, 'data': data}, timeout_sec=280)
         if not response.get('ok'):
             code = response.get('error')
@@ -2615,7 +2628,9 @@ def register_pilot_routes(
         # Only the broker sees the decrypted route. Join slot liveness with persisted session gates.
         for book, row in response['routes'].items():
             session = store.get_session(book)
-            if session.manual_vnc_required or session.needs_attention:
+            if _access_stopped(book):
+                reason = 'access_stop'
+            elif session.manual_vnc_required or session.needs_attention:
                 reason = session.attention_reason
                 reason = reason if reason in ('challenge_2fa','captcha','waf','transport_error','access_denied') else 'needs_attention'
             elif session.login_active or not session.logged_in:
@@ -3130,6 +3145,8 @@ def register_pilot_routes(
 
                         def promote_login() -> None:
                             auth_cb()
+                            if _access_stopped(bookmaker):
+                                raise PilotApiError(409, "access_stop")
                             if bookmaker in ALLOWED_BOOKMAKER_SET:
                                 pilot_service.force_pilot_off(f"vnc_login_start:{bookmaker}")
                                 auth_cb()
@@ -3264,6 +3281,8 @@ def register_pilot_routes(
                                 else None
                             )
                             if isinstance(ws_b, Mapping) and str(ws_b.get("state") or "").lower() == "ready":
+                                if _access_stopped(bookmaker):
+                                    raise PilotApiError(409, "access_stop")
                                 try:
                                     w_resp = exec_client.check_session_health(bookmaker, timeout_sec=45.0)
                                 except Exception as w_exc:
@@ -3291,6 +3310,8 @@ def register_pilot_routes(
                             auth_cb()
                             _teardown_warm_before_session_action(f"session_check:{bookmaker}")
                             auth_cb()
+                            if _access_stopped(bookmaker):
+                                raise PilotApiError(409, "access_stop")
                             raw_check = bridge.check(bookmaker)
                         if isinstance(raw_check, Mapping):
                             reply_bookmaker = _enum_str(raw_check.get("bookmaker")).strip()

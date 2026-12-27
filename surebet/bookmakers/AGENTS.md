@@ -22,9 +22,12 @@ Core principle: **collect all accessible native data; classify only what is suff
 - Flow: adapter/collector → scheduling and rate control → Gateway/ingestion → OddsStore → Inspector and Scanner.
 - An adapter is a package `surebet/bookmakers/<key>/` with `INFO` in `__init__.py` and `build()` in `adapter.py`,
   discovered by `surebet/ingestion/registry.py`. Keep INFO import-light; `build()` performs no network I/O.
-  Use `ingestion.adapter.BaseHttpAdapter` (Fortuna) or `ingestion.wire.BaseChromeAdapter` (Niké) where applicable.
-  Explicit `INGEST_REMOTE` skips `build()`; set `REMOTE_ADAPTER` for a specialized reader (Niké).
+  `ingestion.adapter.BaseHttpAdapter` owns per-stream builders; keep `collect()` and `resync(source)`
+  under the same adapter lock (MonacoBet). Gateway readers use `ingestion.wire.BaseChromeAdapter.from_config(INFO)`
+  (Chance). Explicit `INGEST_REMOTE` skips `build()`; set `REMOTE_ADAPTER` for that path. Tipsport keeps
+  receiver-specific readiness and diagnostics in `build()` only.
   Empty exports fail closed. Implement `docs/SHARED_CONTRACTS.md`. Registration grants no permissions.
+  `INFO.session.account_access_stopped` governs account access only. Keep PREMATCH source controls independent.
 - Never build a bookmaker-specific matcher, event identity, scheduler, AdaptiveRate, revalidation queue, OddsStore,
   Review Queue or proxy manager without proving that the shared one cannot support the need.
 - `enabled=false` blocks scheduling and collection through every startup path, including explicit start commands and

@@ -661,7 +661,7 @@ class TestRealBrokerClearReply(unittest.TestCase):
         for book in ("FortunaSK", "Tipos"):
             client = Mock()
             client.is_broken = False
-            drv = Mock(park_blank=park)
+            drv = Mock(url="about:blank", park_blank=park)
             drv._client = client
             adapters[book] = Mock()
             adapters[book]._driver = drv
@@ -796,7 +796,8 @@ class TestDriverLossStore(unittest.TestCase):
 class TestDispatcherGuards(unittest.TestCase):
     def setUp(self) -> None:
         self.now = [1797418800.0]
-        self.engine = Mock()
+        # A bare Mock would fabricate an indeterminate keeper veto before the broker probe.
+        self.engine = Mock(session_keeper=None)
         self.engine.get_status.return_value = {
             "mode": "dry_run",
             "active_hours": {"enabled": True, "in_window": True},
@@ -831,6 +832,7 @@ class TestDispatcherGuards(unittest.TestCase):
         self.engine.broker_dispatch_block_reason = Mock(return_value="cpu_psi_guard")
         res = disp.process_batch([_make_arb_opp(self.now[0])], now_ts=self.now[0])
         self.assertIsNone(res)
+        self.engine.broker_dispatch_block_reason.assert_called_once_with()
         self.engine.execute_opportunity.assert_not_called()
 
     def test_non_string_probe_result_is_ignored(self) -> None:
