@@ -390,7 +390,7 @@ export function createStakeLifecycle(deps) {
     if (proxy.enabled && (proxy.error || !proxy.chromeProxyServer))
       throw new Error('Proxy fail-closed (stake): ' + (proxy.error || 'missing_proxy_server'));
     const bs = await openBrowserSession();
-    let targetId = null, browserContextId = null;
+    let targetId = null, browserContextId = null, session = null;
     try {
       const {browserContextId: ctx} = await bs.send('Target.createBrowserContext', {
         disposeOnDetach: true,
@@ -417,7 +417,7 @@ export function createStakeLifecycle(deps) {
         if (!info) await new Promise(r => setTimeout(r, 200));
       }
       if (!info) throw new Error('karta sa nenašla v zozname kariet');
-      const session = await openTabSession(info);
+      session = await openTabSession(info);
       const generation = lc.generation + 1;
       lease = {targetId, browserContextId, browserSession: bs, session, tab: await makeTab(session, proxy, grant),
         route: proxy.effectiveRoute || 'direct', info, generation, proxy, serverGen: grant};
@@ -435,7 +435,8 @@ export function createStakeLifecycle(deps) {
         let gone = false;
         try { gone = await disposeContext({browserSession: bs, browserContextId}); } catch (_) {}
         if (!gone) {
-          lease = {targetId, browserContextId, browserSession: bs, session: null, tab: null,
+          // makeTab môže zlyhať po pripojení. Obe relácie zavrie až potvrdené upratanie.
+          lease = {targetId, browserContextId, browserSession: bs, session, tab: null,
             route: null, info: null, generation: lc.generation, proxy: null, serverGen: grant, partial: true};
           lc.status = 'uncertain';
           lc.phase = 'incomplete'; lc.phaseAt = now();
@@ -446,7 +447,7 @@ export function createStakeLifecycle(deps) {
           throw e;
         }
       }
-      try { bs.close(); } catch (_) {}
+      closeLeaseSessions({session, browserSession: bs});
       throw e;
     }
   }
@@ -537,5 +538,16 @@ export function createStakeLifecycle(deps) {
   lc.lease = () => lease;
   // Neúplný lease je dôkaz vlastníctva pri upratovaní, nemá merateľnú reláciu.
   lc.resourceSession = () => lc.phase === 'running' && lease?.session && !lease.session.closed ? lease.session : null;
+  lc.sampleResources = async (sampler, publish) => {
+    const session = lc.resourceSession();
+    if (!session) {
+      sampler.reset();
+      publish(null);
+      return;
+    }
+    // Počas merania sa karta môže vymeniť. Aj chyba patrí iba pôvodnej relácii.
+    const metrics = await sampler.sample(session).catch(() => null);
+    if (session === lc.resourceSession()) publish(metrics);
+  };
   return lc;
 }

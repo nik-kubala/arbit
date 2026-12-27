@@ -1418,12 +1418,7 @@ async function main() {
     }
     const sk = stake.collector;
     // Vzorka zdrojov vlastného targetu (renderer vlákno + JS heap, nie OS CPU/RSS): len keď karta žije.
-    const stakeSession = stakeLc.resourceSession();
-    if (stakeSession) {
-      stakeRes.sample(stakeSession).then(m => {
-        if (stakeSession === stakeLc.resourceSession()) stakeResLast = m;
-      }).catch(() => { stakeResLast = null; });
-    } else stakeResLast = null;
+    void stakeLc.sampleResources(stakeRes, m => { stakeResLast = m; });
     if (sk) say(`Stake: požiadaviek ${sk.stat.requests} (OK ${sk.stat.ok}, prehľady ${sk.stat.discoveries}, dokončené prechody ${sk.stat.passes}, detaily ${sk.stat.details}) · turnajov v pláne ${sk.tours.size} · chyby ${sk.stat.fail + sk.stat.timeout} (GraphQL ${sk.stat.gql_errors}, neplatné ${sk.stat.invalid}, timeout ${sk.stat.timeout})` +
       ` · tempo ${sk.rate.toFixed(1)}/s` + (sk.blocked() ? ' · ⛔ stojí ešte ' + Math.max(0, Math.round((sk.blockedUntil - now()) / 60)) + ' min' : '') + (sk.stat.err ? ' · ' + sk.stat.err : '') +
       (stakeResLast && stakeResLast.js_heap_bytes != null ? ' · heap ' + Math.round(stakeResLast.js_heap_bytes / 1048576) + ' MB' : '') + bg(sk));
