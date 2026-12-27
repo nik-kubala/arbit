@@ -48,10 +48,40 @@ exportu v bajtoch, počet potvrdených skupín Scannera alebo udalostí Inspecto
 `capture.cpu()` a `capture.ram()` sú kontexty pre vlastný izolovaný Python
 replay. `IO()` meria len explicitne obalené volania. Po okne zavolať
 `io.disk.stop()` / `io.network.stop()` a `report.publish(out, service, profile, offline=True)`.
-Diskový a sieťový replay podporuje iba `--service gateway`: prenáša syntetický
+Príkaz `profile replay` podporuje pre disk a sieť iba `--service gateway`: prenáša syntetický
 export cez dočasný súbor a lokálny `socketpair` bez externého spojenia.
 Pre Scanner a Inspector tento príkaz odmietne oba druhy. Oddeliť adresáre
 pre replay a prevádzku. Nikdy nezamieňať tieto prenosy za telemetriu služby.
+
+### Scanner a Inspector: syntetické I/O
+
+Z rovnakého izolovaného `work`, s vlastným prázdnym `$OUT` (0700 mimo Git)
+a samostatným `$root/tmp` na disku (voľných aspoň 9 GiB + 100 MiB).
+Na Linuxe nastavte `$CORE` na jedno voľné jadro.
+Spúšťajte po jednom: `scanner` alebo `inspector`, `network` alebo `disk`,
+10–200 udalostí, 1–8 cyklov.
+
+```bash
+env -i PATH="$PATH" HOME="$PWD" TMPDIR="$root/tmp" PYTHONPATH="$repo" \
+  PHASE_B_LIVE_EXECUTION=0 PYTHONHASHSEED=0 taskset -c "$CORE" nice -n 12 \
+  python3 -B -m tools.profiling.service_io --service scanner --kind network \
+  --events 40 --cycles 2 --output "$OUT"
+```
+
+- **Sieť:** lokálny `wire.serve` so syntetickou snímkou a deltami. `RemoteAdapter._batch`
+  a `Hub._pull_locked` volajú `read_changes`. Šírka je čas v pridanom `select` pred
+  čítaním klienta (ns). JSON rozlišuje celé prijaté bajty, telo, CPU dekódovania
+  mimo obalených čítaní a čas spracovania v Inspectore.
+- **Disk:** Linux `strace -T` sleduje iba vlastný nový proces a jeho dočasné súbory.
+  Značky volaní oddeľujú `_state_write` a `_write_json_atomic` od `History.flush`
+  a `ArbHistory.write`. Šírka udáva logické bajty vrátane page cache. `paths` obsahuje
+  počty a časy syscallov vrátane samostatnej synchronizácie a premenovania.
+  Trasovanie výrazne spomaľuje zápisy; fyzické IOPS zostávajú neznáme.
+
+`baseline` a `measured` merajú čas volaní; `duration_s` zahŕňa aj kontrolu dát.
+Pri zhode kontrolných súčtov a pôvodu operácií vznikne pár SVG/HTML a položka
+`offline-` vo v1 pre S2. Testy `tools.profiling.test_service_io` štandardne
+používajú náhrady; `PROFILE_IO_INTEGRATION=1` zapne aj lokálne prenosy a zápisy.
 
 ## Len pre povereného operátora
 
