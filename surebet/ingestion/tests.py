@@ -5,6 +5,7 @@ Spustenie: python -m surebet.ingestion.tests
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import tempfile
@@ -15,6 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import requests
+from requests.structures import CaseInsensitiveDict
 
 from ..arbitrage import find_surebets
 from ..matcher import merge_sources
@@ -1693,6 +1695,137 @@ def test_wire_market_vector() -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_wire_remote_adapter_vector_invalidation() -> None:
+    """Scanner RemoteAdapter: základ vektorov (_vectors) je viazaný na kurzor – pri resync(), neplatnej
+    dávke, cudzej identite aj odstránení/zmene producenta sa zahodí spolu s ním; platná duplicita
+    a cudzie zdroje ostanú čítané. Reálna cesta read_changes -> vectors.decode cez atrapu Session nad
+    wire.respond_http (serverové sloty ako wire.serve), bez siete."""
+
+    class Handler:                       # atrapa BaseHTTPRequestHandler pre respond_http/vectors.send
+        def __init__(self, headers):
+            self.headers = headers
+            self.wfile = io.BytesIO()
+            self.response_headers = {}
+            self.status = 0
+            self.close_connection = False
+
+        def send_response(self, code):
+            self.status = code
+
+        def send_header(self, name, value):
+            self.response_headers[name] = value
+
+        def end_headers(self):
+            pass
+
+    class FakeSession(requests.Session):
+        """/odds/v1 obslúži skutočný wire.respond_http nad store producenta; truncate usekne odpoveď
+        /changes (neplatná dávka), swap podstrčí iný source (cudzia identita)."""
+
+        def __init__(self, stores):
+            super().__init__()
+            self.stores = stores
+            self.slots = {base: {} for base in stores}     # serverové sloty vektorov (trvalé)
+            self.truncate: set[str] = set()
+            self.swap: dict[str, dict[str, str]] = {}
+            self.requests: list[tuple[str, str, dict]] = []
+
+        def get(self, url, params=None, headers=None, timeout=None, stream=None, **kw):
+            base = next((b for b in self.stores if url.startswith(b + "/")), None)
+            if base is None:
+                raise requests.ConnectionError(url)
+            path = url[len(base):]
+            params = {k: str(v) for k, v in (params or {}).items()}
+            self.requests.append((base, path, dict(params)))
+            if path == "/odds/v1/changes":
+                swap = self.swap.get(base, {})
+                if params.get("source") in swap:
+                    params["source"] = swap[params["source"]]
+            handler = Handler(dict(headers or {}))
+            code = wire.respond_http(handler, self.stores[base], path, params, vector_slots=self.slots[base])
+            body = handler.wfile.getvalue()
+            if path == "/odds/v1/changes" and base in self.truncate:
+                assert body.endswith(b"null\n"), "vektorový prenos musí končiť null\\n"
+                body = body[:-5]                          # neúplná dávka: decode skončí ContractError
+            r = requests.Response()
+            r.status_code = code
+            r.headers = CaseInsensitiveDict(handler.response_headers)
+            r._content, r._content_consumed, r.url = body, True, url
+            return r
+
+    now = [1000.0]
+    p1, p2 = "http://p1.test", "http://p2.test"
+    far1, far2 = OddsStore(lambda: now[0]), OddsStore(lambda: now[0])
+    http = FakeSession({p1: far1, p2: far2})
+    info = BookmakerInfo("booka", "BookA", "BookA", "https://example.invalid")
+    adapter = wire.RemoteAdapter(info, f"{p1}|{p2}", http=http, clock=lambda: now[0])
+    pair, other = ("BookA", "prematch"), ("BookA", "other")
+    f = fix("f", [winner3("a", 2., 3., 4.)], now[0])
+    g = fix("g", [winner3("b", 2., 3., 4.)], now[0])
+
+    far1.apply(snap([f], now[0]))
+    batches = list(adapter.stream())
+    assert batches and pair in adapter._vectors and adapter._cursor.get("prematch") is not None
+    assert "f" in adapter._vectors[pair][4]          # cache entry: (url, epoch, seq, token, basis)
+
+    # resync(): kurzor aj základ sa zahodia – ďalší stream žiada plnú snímku a základ sa naplní nanovo
+    adapter.resync("prematch")
+    assert adapter._cursor["prematch"] is None and pair not in adapter._vectors
+    http.requests.clear()
+    now[0] += 1
+    batches = list(adapter.stream())
+    asked = [p[2] for p in http.requests
+             if p[1] == "/odds/v1/changes" and p[2].get("source") == "prematch"]
+    assert asked and all(p.get("epoch") == "" and p.get("after") == "" for p in asked)
+    assert pair in adapter._vectors and "f" in adapter._vectors[pair][4]
+
+    # druhý zdroj toho istého producenta: číta sa tiež a má vlastný základ
+    far1.apply(snap([g], now[0], source="other"))
+    now[0] += 1
+    batches = list(adapter.stream())
+    assert other in adapter._vectors and pair in adapter._vectors
+
+    # cudzia identita: producent podstrčí iný zdroj -> ContractError; postihnutý pár sa vyčistí, cudzí nie
+    http.swap[p1] = {"prematch": "other"}
+    now[0] += 1
+    batches = list(adapter.stream())
+    assert adapter._cursor["prematch"] is None and pair not in adapter._vectors
+    assert other in adapter._vectors and adapter._cursor.get("other") is not None
+    del http.swap[p1]
+    now[0] += 1
+    batches = list(adapter.stream())
+    assert pair in adapter._vectors
+
+    # neplatná (useknutá) dávka: ContractError z decode vyčistí kurzor aj základ oboch zdrojov
+    http.truncate.add(p1)
+    now[0] += 1
+    batches = list(adapter.stream())
+    assert pair not in adapter._vectors and other not in adapter._vectors
+    assert adapter._cursor["prematch"] is None and adapter._cursor["other"] is None
+    http.truncate.discard(p1)
+    now[0] += 1
+    batches = list(adapter.stream())
+    assert pair in adapter._vectors and other in adapter._vectors
+
+    # duplicitný producent: ten istý zdroj na dvoch exportoch -> duplicate_producer; čítanie prvého
+    # vlastníka pokračuje (kurzor aj základ sa vedú ďalej) – platná duplicita sa nesmie pokaziť
+    far2.apply(snap([f], now[0]))
+    now[0] += 1
+    batches = list(adapter.stream())
+    assert any(b.health.state == "duplicate_producer" for b in batches)
+    assert pair in adapter._vectors and adapter._cursor.get("prematch") is not None
+    assert other in adapter._vectors
+
+    # odstránenie zdroja producentmi: zmena vlastníctva zahodí kurzor aj základ, ostatné zdroje ostanú
+    far1.drop_source("BookA", "prematch")
+    far2.drop_source("BookA", "prematch")
+    now[0] += 1
+    batches = list(adapter.stream())
+    assert any(b.health.state == "source_removed" for b in batches)
+    assert pair not in adapter._vectors and adapter._cursor.get("prematch") is None
+    assert other in adapter._vectors and adapter._cursor.get("other") is not None
 
 
 def test_wire_streams_snapshot_before_later_fixture_is_encoded() -> None:
