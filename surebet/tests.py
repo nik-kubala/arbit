@@ -688,12 +688,15 @@ def run():
     run_release()                       # deploy/bin/surebet-release: stage + publikácia/rollback Inspector app.js
     from .cdp_gateway.tests import run as run_cdp_gateway
     from .server.tests import run as run_server_monitor
-    from .server import tests_collection_ops, tests_memory_monitor
+    from .server import tests_collection_ops, tests_memory_monitor, tests_ram_history
+    from .ingestion import tests_reader_memory
     from .inspector import tests_collection_routes
     run_cdp_gateway()                   # CDP brána: smerovanie, trvalé stavy stránok, plán, /odds/v1
     run_server_monitor()                # monitor CPU/RAM jednotiek a hosta
     tests_collection_ops.run()
     tests_memory_monitor.run()
+    tests_ram_history.run()             # trvalá 14-dňová RAM história (C14)
+    tests_reader_memory.run()           # reader-memory.json telemetria
     tests_collection_routes.run()
     # Do Telegramu len od SEND_MIN_PROFIT (3 %): 2 % surebet nejde, 4 % ide
     import tempfile as _tf4

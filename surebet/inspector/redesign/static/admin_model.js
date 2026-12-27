@@ -156,6 +156,113 @@ export function hostInfo(host) {
   };
 }
 
+/** Trvalá 14-dňová RAM história z host monitora (memory.durable).
+ *  Vráti ohraničené preagregované rozsahy, reserve headroom a growth warningy.
+ *  Žiadne raw machine fields – len agregované MB série a slovenské popisy. */
+export function durableMemoryInfo(host) {
+  const mem = host?.host?.memory || host?.memory || {};
+  const d = mem?.durable;
+  if (!d || typeof d !== "object" || d.available !== true) {
+    return { available: false, ranges: {}, reserve: null, growth: [],
+             oldest_at: null, newest_at: null };
+  }
+  const ranges = {};
+  for (const key of ["1h", "6h", "24h"]) {
+    const pts = d.ranges?.[key];
+    if (!Array.isArray(pts)) { ranges[key] = []; continue; }
+    ranges[key] = pts.filter((p) => p && isNum(p.at)).map((p) => {
+      const units = {};
+      if (p.units_mb && typeof p.units_mb === "object") {
+        for (const [k, v] of Object.entries(p.units_mb)) {
+          if (isNum(v)) units[k] = v;
+        }
+      }
+      return { at: p.at,
+               available_mb: isNum(p.available_mb) ? p.available_mb : null,
+               units_mb: units };
+    });
+  }
+  const reserve = d.reserve && typeof d.reserve === "object"
+    ? { level: ["ok", "warn", "critical"].includes(d.reserve.level) ? d.reserve.level : "unknown",
+        headroom_mb: isNum(d.reserve.headroom_mb) ? d.reserve.headroom_mb : null,
+        available_mb: isNum(d.reserve.available_mb) ? d.reserve.available_mb : null,
+        baseline_mb: isNum(d.reserve.baseline_mb) ? d.reserve.baseline_mb : null,
+        trend: ["stable", "falling", "rising"].includes(d.reserve.trend) ? d.reserve.trend : null,
+        at: isNum(d.reserve.at) ? d.reserve.at : null,
+        stale: d.reserve.stale === true }
+    : null;
+  const growth = Array.isArray(d.growth)
+    ? d.growth.filter((g) => g && typeof g.unit === "string").map((g) => ({
+        unit: String(g.unit).replace(/^surebet-server-/, "").replace(/\.service$/, ""),
+        from_mb: isNum(g.from_mb) ? g.from_mb : null,
+        to_mb: isNum(g.to_mb) ? g.to_mb : null,
+        since: isNum(g.since) ? g.since : null,
+      }))
+    : [];
+  return {
+    available: true,
+    ranges,
+    reserve,
+    growth,
+    oldest_at: isNum(d.oldest_at) ? d.oldest_at : null,
+    newest_at: isNum(d.newest_at) ? d.newest_at : null,
+  };
+}
+
+/** Séria [[t, mb], …] pre jednu službu z durable ranges. */
+export function durableUnitSeries(ranges, rangeKey, unitName) {
+  const pts = ranges?.[rangeKey];
+  if (!Array.isArray(pts)) return [];
+  const out = [];
+  for (const p of pts) {
+    const v = p?.units_mb?.[unitName];
+    if (isNum(p?.at) && isNum(v)) out.push([p.at, v]);
+  }
+  return out;
+}
+
+/** Séria [[t, mb], …] pre MemAvailable z durable ranges. */
+export function durableAvailableSeries(ranges, rangeKey) {
+  const pts = ranges?.[rangeKey];
+  if (!Array.isArray(pts)) return [];
+  const out = [];
+  for (const p of pts) {
+    if (isNum(p?.at) && isNum(p?.available_mb)) out.push([p.at, p.available_mb]);
+  }
+  return out;
+}
+
+/** Zoradené názvy služieb pre durable graf: Inspector+Scanner prvú, potom abecedne. */
+export function durableUnitNames(ranges, rangeKey) {
+  const pts = ranges?.[rangeKey];
+  if (!Array.isArray(pts)) return [];
+  const names = new Set();
+  for (const p of pts) {
+    for (const k of Object.keys(p?.units_mb || {})) names.add(k);
+  }
+  const PRIORITY = ["surebet-server-inspector.service", "surebet-server-scanner.service"];
+  const prio = PRIORITY.filter((n) => names.has(n));
+  const rest = [...names].filter((n) => !PRIORITY.includes(n)).sort();
+  return [...prio, ...rest];
+}
+
+/** Slovenský popis reserve levelu (rezerva do zastavenia zberu guardom). */
+export function reserveLabel(reserve) {
+  if (!reserve) return { level: "unknown", text: "Bez údajov" };
+  if (reserve.stale) return { level: "unknown", text: "Rezerva – staré dáta" };
+  const map = {
+    ok: { level: "ok", text: "Rezerva do zastavenia zberu v poriadku" },
+    warn: { level: "warn", text: "Malá rezerva do zastavenia zberu" },
+    critical: { level: "bad", text: "Pod prahom zastavenia zberu" },
+    unknown: { level: "unknown", text: "Rezerva neznáma" },
+  };
+  const base = map[reserve.level] || map.unknown;
+  if (reserve.trend === "falling" && reserve.level === "ok") {
+    return { level: "warn", text: "Rezerva do zastavenia zberu klesá" };
+  }
+  return base;
+}
+
 /** Celkový verdikt produkcie z books + ops + host. */
 export function overallVerdict({ books, ops, host } = {}) {
   const problems = [], warnings = [];
