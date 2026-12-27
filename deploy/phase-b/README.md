@@ -86,8 +86,11 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
 
 Socket aj služba vyžadujú už aktívny guard (`Requisite` + `After`), schválenie a živý proces guardu.
 `StopPropagatedFrom` pokrýva príkaz STOP. Pri samovoľnom zániku guardu jeho `ExecStopPost` zaradí
-zastavenie oboch jednotiek bez čakania. Broker kontroluje živý proces aj pred odovzdaním požiadavky;
-už prijatá operácia dokončí pôvodné spracovanie. Session, audit a PREMATCH majú vlastný životný cyklus.
+zastavenie oboch jednotiek bez čakania. Broker kontroluje živý proces aj pred odovzdaním požiadavky.
+Pri ukončení čaká na rozpracované operácie, ale ich dokončenie nie je zaručené. Predvolený
+`KillMode=control-group` posiela SIGTERM aj podprocesom; po `TimeoutStopSec=15s` môže nasledovať
+SIGKILL. Pri neistom výsledku zachovaj HALT, over stav a podanie neopakuj.
+Session, audit a PREMATCH majú vlastný životný cyklus.
 
 Použi `pilot-broker/phaseb-exec-units AKCIA` z overenej verzie Phase B (systemd ≥ 249). Bez `--apply`
 je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu jednotiek a kontrolu návratu.
@@ -107,9 +110,13 @@ je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu
    vyžaduje opätovnú inštaláciu opravenej verzie a samostatný štart.
 
 **Núdzový STOP pri súbežnej zmene:** najprv `stop --apply`. Na spoločný zámok `surebetctl` čaká najviac
-30 s; ostatné akcie pri obsadení končia ihneď. Každé volanie `systemctl` má limit 30 s. Nepotvrdený
-STOP považuj za stále možný beh. Značka `/run/surebet-phase-b-exec-stop.pending` blokuje štart cez CLI
-do úspešného `stop --apply`. Zámok ani značku neodstraňuj ručne.
+30 s; ostatné akcie pri obsadení končia ihneď. Každé volanie `systemctl` má samostatný limit 30 s.
+Pri nepotvrdenom STOP môžu jednotky stále bežať. Každá operácia má vlastnú značku
+`/run/surebet-phase-b-exec-stop.pending.v1-*`. Prerušený štart, výmena jednotiek aj neúspešné
+odstavenie blokujú ďalší štart cez CLI. Po páde zopakuj `stop --apply`: po overení oboch stavov
+odstráni iba rozpoznané opustené požiadavky zachytené pred STOP. Súbežné požiadavky ostávajú chránené.
+Starú značku `.pending`, neznámy súbor alebo symlink ponechá na kontrolu operátorovi. Blokujú štart,
+odstavenie je naďalej možné. Zámok ani značky neodstraňuj ručne.
 
 Ak treba priamo odstaviť jednotky, zachovaj rovnaký zámok aj pri núdzovom zásahu:
 

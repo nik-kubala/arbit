@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -384,6 +385,234 @@ class ExecUnits(unittest.TestCase):
             self.assertIn("timeout", run.call_args.kwargs)
             self.assertGreater(run.call_args.kwargs["timeout"], 0)
             self.assertLessEqual(run.call_args.kwargs["timeout"], 30)
+
+    def arm_fixture(self):
+        self.apply("install")
+        self.approval.touch()
+        self.active.mkdir()
+        self.states[GUARD] = "active"
+
+    def assert_recovery_required(self):
+        self.commands.clear()
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+        self.assertNotIn(("start", SOCKET), self.commands)
+        self.apply("stop")
+        self.assertEqual((self.states[SOCKET], self.states[SERVICE]), ("inactive", "inactive"))
+        self.apply("start")
+        self.assertEqual(self.states[SOCKET], "active")
+
+    def test_guard_loss_and_unconfirmed_start_cleanup_block_reactivation(self):
+        self.arm_fixture()
+        original = self.ops.ctl
+
+        def loss(*args):
+            if args[0] == "stop":
+                raise subprocess.TimeoutExpired("systemctl", 30)
+            result = original(*args)
+            if args[0] == "start":
+                self.states[GUARD] = "failed"
+            return result
+
+        with patch.object(self.ops, "ctl", side_effect=loss), self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+        self.assertEqual(self.states[SOCKET], "active")
+        self.states[GUARD] = "active"
+        self.assert_recovery_required()
+
+    def test_cancelled_install_and_rollback_stop_require_explicit_recovery(self):
+        self.apply("install")
+        original = self.ops.ctl
+
+        def cancelled(*args):
+            if args[0] == "stop":
+                raise KeyboardInterrupt
+            return original(*args)
+
+        for action in ("install", "rollback"):
+            with self.subTest(action=action):
+                self.states.update({GUARD: "inactive", SOCKET: "active", SERVICE: "active"})
+                with patch.object(self.ops, "ctl", side_effect=cancelled), self.assertRaises(KeyboardInterrupt):
+                    self.apply(action)
+                self.states[GUARD] = "active"
+                self.approval.touch()
+                self.active.mkdir(exist_ok=True)
+                try:
+                    self.assert_recovery_required()
+                finally:
+                    self.approval.unlink()
+
+    def test_failed_reload_cleanup_fences_install(self):
+        self.apply("install")
+        original = self.ops.ctl
+        reloaded = False
+
+        def reload(*args):
+            nonlocal reloaded
+            if args[0] == "daemon-reload":
+                reloaded = True
+                self.states[SOCKET] = "active"
+            if reloaded and args[0] == "stop":
+                raise subprocess.TimeoutExpired("systemctl", 30)
+            return original(*args)
+
+        with patch.object(self.ops, "ctl", side_effect=reload), self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("install")
+        self.states[GUARD] = "active"
+        self.approval.touch()
+        self.active.mkdir()
+        self.assert_recovery_required()
+
+    def test_later_stop_survives_older_verification_and_start_overtaking_waiter(self):
+        self.arm_fixture()
+        verified = self.ops.verify_stopped
+        acquire = self.ops.acquire
+        waiting, resume = threading.Event(), threading.Event()
+        errors = []
+
+        def wait_for_lock(lock, *, stopping):
+            if threading.current_thread() is later:
+                waiting.set()
+                if not resume.wait(5):
+                    raise AssertionError("waiter did not resume")
+                with patch("time.monotonic", side_effect=[0, 60]):
+                    return acquire(lock, stopping=stopping)
+            return acquire(lock, stopping=stopping)
+
+        def stop_b():
+            try:
+                self.apply("stop")
+            except BaseException as exc:
+                errors.append(exc)
+
+        def verified_a():
+            verified()
+            later.start()
+            self.assertTrue(waiting.wait(5))
+
+        later = threading.Thread(target=stop_b)
+        with patch.object(self.ops, "acquire", side_effect=wait_for_lock):
+            try:
+                with patch.object(self.ops, "verify_stopped", side_effect=verified_a):
+                    self.apply("stop")
+                with self.assertRaisesRegex(SystemExit, "STOP"):
+                    self.apply("start")
+            finally:
+                with self.ops.LOCK.open("a") as owner:
+                    fcntl.flock(owner, fcntl.LOCK_EX)
+                    resume.set()
+                    later.join(5)
+        self.assertFalse(later.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertIsInstance(errors[0], SystemExit)
+        self.assertIn("STOP nepotvrdený", str(errors[0]))
+        self.assert_recovery_required()
+
+    def test_killed_start_leaves_a_recoverable_request(self):
+        self.arm_fixture()
+        # Abrupt process exit, without finally blocks. No real manager or host paths.
+        child = """
+import os, runpy, sys
+from pathlib import Path
+ops = runpy.run_path(sys.argv[1])['main']
+base = Path.cwd()
+def fake(*args):
+    if args[0] == 'start':
+        os._exit(73)
+    if args[0] != 'show':
+        raise AssertionError(args[0])
+    return {'NeedDaemonReload': 'no', 'ActiveState': 'active', 'Requisite': sys.argv[2],
+            'StopPropagatedFrom': sys.argv[2],
+            'DropInPaths': str(base / 'units' / sys.argv[3]) if args[-1] == sys.argv[2] else ''}[args[-2]]
+ops.__globals__.update(LOCK=base/'lock', APPROVAL=base/'approval', ACTIVE=base/'active',
+                       UNITS=base/'units', BROKER=base/'phaseb-exec-broker', ctl=fake)
+os.geteuid = lambda: 0
+ops(['start', '--apply'])
+"""
+        result = subprocess.run([sys.executable, "-IB", "-c", child, ROOT / "phaseb-exec-units", GUARD, HOOK],
+                                cwd=self.units.parent, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 73)
+        self.states[SOCKET] = "active"
+        self.assert_recovery_required()
+
+    def test_interrupted_waiter_is_not_cleared_by_an_older_or_failed_stop(self):
+        self.arm_fixture()
+        verified = self.ops.verify_stopped
+
+        def late_stop():
+            verified()
+            with patch.object(self.ops, "acquire", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                self.apply("stop")
+
+        with patch.object(self.ops, "verify_stopped", side_effect=late_stop):
+            self.apply("stop")
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+        with patch.object(self.ops, "verify_stopped", side_effect=SystemExit("STOP unconfirmed")):
+            with self.assertRaisesRegex(SystemExit, "STOP"):
+                self.apply("stop")
+        self.assert_recovery_required()
+
+    def test_interruption_after_atomic_publication_before_staging_unlink(self):
+        self.arm_fixture()
+        # A kill between link() and unlink() leaves the original temporary name.
+        with patch.object(os, "unlink", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.apply("stop")
+        try:
+            self.assert_recovery_required()
+        except SystemExit as exc:
+            self.fail(f"abandoned publication blocked verified recovery: {exc}")
+
+    def test_replaced_request_contents_are_never_deleted_or_acknowledged(self):
+        self.arm_fixture()
+        verified = self.ops.verify_stopped
+        prefix = "surebet-phase-b-exec-stop.pending."
+        changed = []
+
+        def replace_contents():
+            verified()
+            marker, = self.units.parent.glob(prefix + "*")
+            marker.write_bytes(b"foreign")
+            changed.append(marker)
+
+        with patch.object(self.ops, "verify_stopped", side_effect=replace_contents):
+            with self.assertRaisesRegex(SystemExit, "STOP"):
+                self.apply("stop")
+        self.apply("stop")
+        self.assertEqual(changed[0].read_bytes(), b"foreign")
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+
+    def test_foreign_pending_objects_cannot_suppress_stop_or_allow_start(self):
+        self.arm_fixture()
+        target = self.units.parent / "foreign"
+        target.write_text("unchanged")
+        for kind in ("file", "directory", "symlink", "dangling", "directory-link"):
+            with self.subTest(kind=kind):
+                self.ops.LOCK = self.units.parent / kind / "lock"
+                self.ops.LOCK.parent.mkdir()
+                pending = self.ops.LOCK.with_name("surebet-phase-b-exec-stop.pending")
+                if kind == "file":
+                    pending.write_text("unchanged")
+                elif kind == "directory":
+                    pending.mkdir()
+                else:
+                    pending.symlink_to({"symlink": target, "dangling": target.with_name("missing"),
+                                        "directory-link": self.units}[kind])
+                before = pending.lstat()
+                self.states.update({SOCKET: "active", SERVICE: "active"})
+                try:
+                    self.apply("stop")
+                except SystemExit as exc:
+                    self.assertIn("STOP", str(exc))
+                self.assertEqual((self.states[SOCKET], self.states[SERVICE]), ("inactive", "inactive"))
+                self.assertTrue(pending.exists() or pending.is_symlink())
+                self.assertTrue(os.path.samestat(before, pending.lstat()))
+                with self.assertRaisesRegex(SystemExit, "STOP"):
+                    self.apply("start")
+                self.assertEqual(target.read_text(), "unchanged")
+                if kind == "file":
+                    self.assertEqual(pending.read_text(), "unchanged")
 
     def test_incomplete_rollback_must_not_arm_an_old_broker(self):
         self.apply("install")
