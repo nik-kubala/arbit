@@ -1520,23 +1520,108 @@ def _start(name: str, root: Path) -> subprocess.Popen:
                                 stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 
 
-def _stop(proc: subprocess.Popen) -> bool:
-    """Iba vlastná relácia z _start. wait() čaká len na lídra, nie na celú skupinu."""
+def _can_waitid() -> bool:
+    return (callable(getattr(os, "waitid", None)) and hasattr(os, "P_PID")
+            and all(getattr(os, flag, 0) for flag in ("WEXITED", "WNOHANG", "WNOWAIT")))
+
+
+def _waitid(pid: int):
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+
+def _exited(proc: subprocess.Popen) -> bool:
+    """Zistíme koniec bez poll()/waitpid(): nezobratý líder drží číslo skupiny."""
+    if proc.returncode is not None or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ChildProcessError("Stratené vlastníctvo potomka")
+    if _can_waitid():
+        status = _waitid(proc.pid)
+        if status is None or not status.si_pid:
+            return False
+        if status.si_pid != proc.pid:
+            raise ChildProcessError("Neočakávaný PID potomka")
+        return True
+    # CPython 3.11 na macOS nemá waitid. Darwin už pri zombie vráti ESRCH.
+    if sys.platform != "darwin":
+        raise ChildProcessError("Nedostupné waitid s WNOWAIT")
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        if os.getpgid(proc.pid) != proc.pid:
+            raise ChildProcessError("Neočakávaná skupina potomka")
     except ProcessLookupError:
-        proc.wait(timeout=5)
+        return True
+    return False
+
+
+def _has_descendant(pgid: int) -> bool:
+    if sys.platform == "linux":
+        # Na Linuxe killpg(..., 0) uspeje aj so samotným zombie lídrom.
+        deadline = time.monotonic() + 1
+        leader_seen = False
+        with os.scandir("/proc") as entries:
+            for count, entry in enumerate(entries):
+                if count >= 65536 or time.monotonic() >= deadline:
+                    raise TimeoutError("Neúplný výpis /proc")
+                if not entry.name.isdecimal():
+                    continue
+                pid = int(entry.name)
+                if pid == pgid:
+                    leader_seen = True
+                    continue
+                try:
+                    if os.getpgid(pid) == pgid:
+                        return True
+                except ProcessLookupError:
+                    continue
+        if not leader_seen:
+            raise PermissionError("V /proc chýba vlastný líder")
         return False
-    proc.wait(timeout=5)
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        # Darwin: pri samotnom zombie EPERM. Po wait() ešte vyžadujeme ESRCH.
+        return False
+    return True
+
+
+def _stop(proc: subprocess.Popen, *, cancel: bool) -> bool | None:
+    """None: ešte beží. Inak vrátime, či líder zanechal potomka."""
+    exited = _exited(proc)
+    if not exited and not cancel:
+        return None
+    inspection_error = None
+    leaked = False
+    if exited:
+        try:
+            leaked = _has_descendant(proc.pid)
+        except OSError as exc:
+            inspection_error = exc
+        # Aj po pomalom výpise musíme stále vlastniť nezobratého lídra.
+        if not _exited(proc):
+            raise ChildProcessError("Zmenil sa stav lídra")
+    try:
+        if not exited or leaked or inspection_error:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if sys.platform != "darwin":
+                    raise
+    finally:
+        proc.wait(timeout=5)
+    # Po wait() sa číslo môže použiť znovu. Už iba kontrola, nikdy ďalší signál.
     deadline = time.monotonic() + 5
     while True:
         try:
             os.killpg(proc.pid, 0)
         except ProcessLookupError:
-            return True
+            if inspection_error is not None:
+                raise inspection_error
+            return leaked
         except PermissionError:
             # macOS môže pri zániku skupiny krátko hlásiť EPERM. Čakáme na ESRCH.
             pass
+        # Člen neviditeľný pri výpise alebo vzniknutý medzitým nesmie prejsť potichu.
+        leaked = True
         if time.monotonic() >= deadline:
             raise TimeoutError("Skupina procesov stále existuje")
         time.sleep(0.01)
@@ -1545,6 +1630,18 @@ def _stop(proc: subprocess.Popen) -> bool:
 def run(jobs: int = _DEFAULT_JOBS):
     if type(jobs) is not int or jobs not in _JOBS:
         raise ValueError("Počet procesov musí byť 1 až 8")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError("Spúšťač musí byť jediný, kto čaká na potomkov (SIGCHLD)")
+    if _can_waitid():
+        # Vlastný PID nemôže byť náš potomok. Overíme aj podporu príznakov v jadre.
+        try:
+            _waitid(os.getpid())
+        except ChildProcessError:
+            pass
+        except (OSError, NotImplementedError) as exc:
+            raise RuntimeError("Nedostupné waitid s WNOWAIT") from exc
+    elif sys.platform != "darwin":
+        raise RuntimeError("Spúšťač potrebuje waitid s WNOWAIT")
     if _release_self_test():
         jobs = 1
     names = _manifest()
@@ -1562,12 +1659,16 @@ def run(jobs: int = _DEFAULT_JOBS):
         nonlocal interrupted
         interrupted = interrupted or signum
 
-    def drain(proc):
-        name, _, _ = active.pop(proc)
+    def drain(proc, *, cancel=False):
         try:
-            return _stop(proc)
-        except (OSError, subprocess.TimeoutExpired):
-            undrained.append(name)
+            leaked = _stop(proc, cancel=cancel)
+            if leaked is None:
+                return None
+        except (OSError, NotImplementedError, subprocess.TimeoutExpired) as exc:
+            undrained.append(f"{active[proc][0]}: rc={proc.returncode} ({type(exc).__name__})")
+            leaked = None
+        del active[proc]
+        return leaked
 
     previous = {}
     try:
@@ -1586,24 +1687,26 @@ def run(jobs: int = _DEFAULT_JOBS):
                 if not active:
                     break
                 for proc, (name, root, start) in list(active.items()):
-                    if proc.poll() is None:
-                        continue
                     leaked = drain(proc)
                     if undrained:
                         break
+                    if leaked is None:
+                        continue
                     print(f"--- {name} ({time.monotonic() - start:.2f} s)", flush=True)
                     with (root / "log").open(encoding="utf-8", errors="replace") as log:
                         shutil.copyfileobj(log, sys.stdout)
                     sys.stdout.flush()
                     if proc.returncode or leaked or not (root / "done").exists():
-                        reason = "zostal proces" if leaked else "neúplný beh"
+                        reason = "zlyhanie" if proc.returncode else "neúplný beh"
+                        if leaked:
+                            reason = "zostal proces"
                         failed.append(f"{name}: rc={proc.returncode} ({reason})")
                     shutil.rmtree(root)
                 if active and not interrupted:
                     time.sleep(0.02)
         finally:
             for proc in list(active):
-                drain(proc)
+                drain(proc, cancel=True)
             if undrained:
                 raise RuntimeError("Neukončené skupiny, dočasné dáta ponechané: " + ", ".join(undrained))
             shutil.rmtree(directory)

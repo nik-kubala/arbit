@@ -1,4 +1,6 @@
 """Offline regresie spúšťača: python -m unittest surebet.tests_runner."""
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -84,8 +87,17 @@ def early():
 def crash():
     os._exit(7)
 
+def hold():
+    # Pri chybe rodiča zmizne adresár testu. Neposielame signály na odložené PID.
+    deadline = time.monotonic() + 60
+    while root.exists() and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+def sleeper():
+    return subprocess.Popen([sys.executable, '-c', 'from sample import hold; hold()'])
+
 def leak():
-    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
+    child = sleeper()
     (root / 'leak').write_text(json.dumps([child.pid, str(Path.cwd())]))
 
 def remember():
@@ -103,12 +115,12 @@ def overlap():
         time.sleep(0.01)
 
 def block():
-    code = "import time,subprocess,sys; p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(60)']); print(p.pid,flush=True); time.sleep(60)"
+    code = "from sample import sleeper, hold; print(sleeper().pid, flush=True); hold()"
     child = subprocess.Popen([sys.executable, '-c', code], stdout=subprocess.PIPE)
     grandchild = int(child.stdout.readline())
     (root / 'pending').write_text(json.dumps([os.getpid(), child.pid, grandchild, str(Path.cwd())]))
     (root / 'pending').rename(root / 'ready')
-    time.sleep(60)
+    hold()
 """, encoding="utf-8")
 
     def command(self, jobs, *entries):
@@ -250,8 +262,8 @@ tests._manifest = lambda: ['sample:remember', 'sample:check_cleanup']
                 result = self.invoke(jobs, "fail", "early", "crash", "record")
                 self.assertEqual(result.returncode, 1)
                 self.assertIn("AssertionError: sample failure", result.stdout)
-                self.assertIn("sample:early: rc=0", result.stdout)
-                self.assertIn("sample:crash: rc=7", result.stdout)
+                self.assertIn("sample:early: rc=0 (neúplný beh)", result.stdout)
+                self.assertIn("sample:crash: rc=7 (zlyhanie)", result.stdout)
                 self.assertIn("sample:record", result.stdout)
                 self.assertNotIn("Všetky testy prešli", result.stdout)
 
@@ -294,6 +306,121 @@ tests._manifest = lambda: ['sample:remember', 'sample:check_cleanup']
             os.kill(child, 0)
         self.assertFalse(Path(cwd).parent.parent.exists())
 
+    def test_group_signals_precede_reap_even_on_cancellation(self):
+        # Model jadra: po waitpid sa číslo skupiny okamžite pridelí cudziemu procesu.
+        class Leader:
+            pid = 12345
+            returncode = None
+
+            def poll(self):
+                return None if running else self.wait()
+
+            def wait(self, timeout=None):
+                self.returncode = 0
+                return 0
+
+        def start(name, root):
+            root.mkdir()
+            (root / "log").touch()
+            (root / "done").touch()
+            if running:
+                signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
+            return proc
+
+        def observe(kind, pid, options):
+            if pid == os.getpid():
+                raise ChildProcessError  # kontrola podpory waitid pred štartom
+            self.assertEqual((kind, pid), (os.P_PID, proc.pid))
+            self.assertTrue(options & os.WNOWAIT)
+            if state in ("lost", "cancel_lost") or (state == "lost_during_scan" and scanned):
+                raise ChildProcessError
+            return None if running else SimpleNamespace(si_pid=pid)
+
+        def group_signal(pgid, sig):
+            self.assertEqual(pgid, proc.pid)
+            if sig:
+                self.assertIsNone(proc.returncode, "signál po uvoľnení PID")
+                self.assertNotEqual(state, "lost_during_scan")
+                signals.append(sig)
+            elif proc.returncode is not None:
+                if state in ("late", "late_denied") and not probes:
+                    probes.append(sig)  # člen sa objavil medzi výpisom a wait(); už len zisťujeme
+                    if state == "late_denied":
+                        raise PermissionError
+                    return
+                raise ProcessLookupError
+
+        real_scan = os.scandir
+
+        def scan(path):
+            nonlocal scanned
+            if path != "/proc":
+                return real_scan(path)
+            scanned = True
+            if state == "restricted":
+                raise PermissionError
+            return nullcontext(SimpleNamespace(name=n) for n in members)
+
+        lost = ("lost", "cancel_lost", "lost_during_scan")
+        for state in ("clean", "leak", "cancel", *lost, "restricted", "hidden", "late", "late_denied"):
+            proc, signals = Leader(), []
+            scanned, probes = False, []
+            running = state in ("cancel", "cancel_lost")
+            members = [] if state == "hidden" else ["12345"]
+            if state in ("leak", "lost_during_scan"):
+                members.append("12346")
+            with (self.subTest(state=state), patch.object(tests, "_manifest", return_value=["sample"]),
+                  patch.object(tests, "_scratch_parent", return_value=str(self.root)),
+                  patch.object(tests, "_start", start), patch.object(sys, "platform", "linux"),
+                  patch.object(os, "waitid", observe, create=True), patch.object(os, "killpg", group_signal),
+                  patch.object(os, "listdir", return_value=members), patch.object(os, "scandir", scan),
+                  patch.object(os, "getpgid", return_value=proc.pid),
+                  redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                if state in (*lost, "restricted", "hidden"):
+                    with self.assertRaises(RuntimeError):
+                        tests.run(1)
+                elif state == "clean":
+                    tests.run(1)
+                else:
+                    with self.assertRaises(SystemExit) as exc:
+                        tests.run(1)
+                    self.assertEqual(exc.exception.code, 128 + signal.SIGTERM if running else 1)
+                must_stop = state in ("cancel", "leak", "restricted", "hidden")
+                self.assertEqual(signals, [signal.SIGKILL] if must_stop else [])
+                if state not in lost:
+                    self.assertEqual(proc.returncode, 0)
+
+    def test_linux_process_scan_has_deadline(self):
+        def entries():
+            yield SimpleNamespace(name="12345")
+            yield SimpleNamespace(name="12346")
+            self.fail("prekročený limit prechádzania /proc")
+
+        with (patch.object(sys, "platform", "linux"), patch.object(os, "listdir", return_value=[]),
+              patch.object(os, "scandir", return_value=nullcontext(entries())),
+              patch.object(time, "monotonic", side_effect=[0, 0, 10]),
+              patch.object(os, "getpgid", return_value=12345), self.assertRaises(TimeoutError)):
+            tests._has_descendant(12345)
+
+    def test_automatic_reaping_is_rejected_before_launch(self):
+        with (patch.object(signal, "getsignal", return_value=signal.SIG_IGN),
+              patch.object(tests, "_manifest", return_value=["sample"]),
+              patch.object(tests, "_start", side_effect=AssertionError("unsafe launch")),
+              self.assertRaisesRegex(RuntimeError, "SIGCHLD")):
+            tests.run(1)
+
+    def test_unsupported_exit_observation_stops_before_launch(self):
+        def unavailable(*args):
+            raise NotImplementedError
+
+        for waitid in (None, unavailable):
+            with (self.subTest(waitid=waitid), patch.object(sys, "platform", "linux"),
+                  patch.object(os, "waitid", waitid, create=True),
+                  patch.object(tests, "_manifest", return_value=["sample"]),
+                  patch.object(tests, "_start", side_effect=AssertionError("unsafe launch")),
+                  self.assertRaisesRegex(RuntimeError, "waitid")):
+                tests.run(1)
+
     @unittest.skipUnless(os.name == "posix", "process groups")
     def test_termination_reaps_worker_and_its_subprocess(self):
         for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT):
@@ -319,11 +446,5 @@ tests._manifest = lambda: ['sample:remember', 'sample:check_cleanup']
                         with self.assertRaises(ProcessLookupError):
                             os.kill(pid, 0)
                 finally:
-                    # Aj pri regresii uprac iba vlastnú reláciu syntetického workera.
-                    try:
-                        if os.getsid(worker) == worker and os.getpgid(worker) == worker:
-                            os.killpg(worker, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
                     if proc.poll() is None:
                         proc.kill()
