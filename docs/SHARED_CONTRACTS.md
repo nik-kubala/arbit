@@ -413,7 +413,8 @@ Scanner objaví kandidáta (TTL <= 300 s; pri anomálii napr. favourite_disagree
   -> publication.validate() overí identitu, orientáciu, settlement, čerstvosť (<= 30 s / 15 s), staleSister a anomálie
   -> VERIFIED publikácia len ak prešli VŠETKY nohy; inak ostáva AWAITING_VERIFICATION / PROVISIONAL.
 ```
-- **Anomália nikdy neobchádza čerstvé potvrdenie:** `RefreshCoordinator` (`surebet/ingestion/refresh.py`) pri `req.requires_fresh_confirmation` (`force_fresh=True` alebo neprázdne `anomaly_reasons`) **nikdy** nevráti `fresh_enough` — vyžaduje nové zdrojové potvrdenie s novším `confirmed_at` a zodpovedajúcimi `market_ids`/`selection_ids`.
+- **Anomália nikdy neobchádza čerstvé potvrdenie:** `RefreshCoordinator` pri `req.requires_new_source_confirmation` (`force_fresh=True` alebo neprázdne `anomaly_reasons`) vyžaduje nové potvrdenie pre každého čakateľa.
+- **Natívne C4:** voliteľné `receipt` v `surebet-refresh-result/1` nesie zdroj, čas odpovede a odtlačky požadovaných trhov/výberov vrátane identity, stavu, ceny, roly a časov. Producent, vzdialený Scanner aj Inspector vyžadujú pri úspechu zhodu s vlastným OddsStore. Pri chybe prenosu zostáva dotknutá cena nedostupná aj v ďalších cykloch až do prijatia zodpovedajúceho alebo novšieho pozorovania. `receipt` pri chybe slúži iba na zadržanie ceny. Starší natívny producent bez dôkazu nemôže potvrdiť výber novému čitateľovi. CDP používa vlastný dôkaz brány.
 - **Adresovanie výberov (zmena na integračnej vetve Stake, ešte nie produkcia):** neprázdne `selection_ids` vyžaduje presne jeden rôzny `market_id`. ID výberu môže byť lokálne pre každú inštanciu trhu. Pre viac trhov s konkrétnymi výbermi poslať samostatné požiadavky podľa trhu; nejednoznačná požiadavka skončí `selection_ids_require_one_market` bez prístupu k zdroju. Samotné `market_ids` bez výberov naďalej podporujú viac trhov.
 
 ### 5. Ochrana rozpočtu a prevencia slučiek

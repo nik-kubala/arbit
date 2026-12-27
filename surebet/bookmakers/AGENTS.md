@@ -131,8 +131,8 @@ compatibility is missing. Never loosen these rules to show more opportunities.
 1. Scanner identifies the exact bookmaker event, market and selection.
 2. The shared revalidation mechanism requests confirmation.
 3. The collector obtains a new source observation.
-4. The exact requested selection is found and validated.
-5. OddsStore receives the new observation and timestamp.
+4. Native adapters capture the exact observation for this invocation before pumping; CDP validates its ticket.
+5. Each OddsStore must match that evidence. Suppress an undelivered price across cycles until reconciled.
 6. Scanner recalculates the whole opportunity from the latest observations.
 7. Publication rules decide whether it can be shown as verified/actionable.
 

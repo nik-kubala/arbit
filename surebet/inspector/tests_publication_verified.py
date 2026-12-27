@@ -13,6 +13,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -676,6 +677,13 @@ def run() -> None:
     test_manual_replacement_withdraws_both_modes_without_changing_inspector()
     test_retained_selection_and_future_evidence_never_turn_green()
     test_refresh_needs_exact_ack_even_if_store_advanced()
+    # This is the publication entry point in both Offline CI and surebet.tests.
+    from ..ingestion import tests_c4_application
+    print("C4: Scanner a Inspector – overenie prijatia natívneho potvrdenia", flush=True)
+    suite = unittest.defaultTestLoader.loadTestsFromModule(tests_c4_application)
+    result = unittest.TextTestRunner().run(suite)
+    if not result.testsRun or not result.wasSuccessful():
+        raise AssertionError("C4 publication checks failed or ran no tests")
     print("inspector publication-verified tests: OK")
 
 

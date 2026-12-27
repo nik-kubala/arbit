@@ -610,7 +610,7 @@ class FortunaAdapter(BaseHttpAdapter):
         return list(rows)
 
     def refresh(self, fixture_id: str, *, market_ids: Any = _UNSET, deadline_ms: Any = _UNSET,
-                force_fresh: Any = _UNSET) -> bool | RefreshResult:
+                force_fresh: Any = _UNSET, capture=None) -> bool | RefreshResult:
         """Cielená obnova zápasu: 1-argumentové volanie vracia `bool` (spätná kompatibilita),
         C4 volanie s kľúčovými argumentmi (`call_adapter_refresh`) vracia `RefreshResult` s dôkazmi trhov."""
         c4 = market_ids is not _UNSET or deadline_ms is not _UNSET or force_fresh is not _UNSET
@@ -646,6 +646,13 @@ class FortunaAdapter(BaseHttpAdapter):
             token = Same((view.fixture, view.markets), (view.league, view.markets_at, view.detail_at,
                                                         view.overview_at, view.markets_endpoint, key))
             mapped = self._map_prematch(view, ages, token)
+            if (capture is not None and status_str == STATUS_REFRESHED and callable(detailed)
+                    and raw.get("receipt_at") is not None):
+                # The engine flight may have waiters asking for different markets.
+                present = {m.id for m in mapped.markets}
+                wanted = set(m_ids) or present
+                if (not wanted.intersection(raw["retained"]) and (raw["full_detail"] or wanted <= present)):
+                    capture(mapped, raw["receipt_at"])
         markets_map, ok_m, ok_s = extract_market_confirmations(mapped, market_ids=m_ids)
         if status_str not in (STATUS_REFRESHED, STATUS_NOT_FOUND, STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, STATUS_ERROR):
             status_str = STATUS_ERROR

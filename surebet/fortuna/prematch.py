@@ -581,7 +581,6 @@ class PrematchEngine:
             out = dict(shared_box)
             out["deduplicated"] = True
             out["elapsed_ms"] = elapsed
-            out["view"] = self.view(fixture_id)
             return out
         res: dict | None = None
         try:
@@ -596,13 +595,29 @@ class PrematchEngine:
                         _Task(endpoint, fixtures=(fixture_id,), probe=probe),
                         deadline_at=deadline_at,
                     )
-            applied, failed, _skipped = self._apply_outcomes(outcomes)
+            # Capture the applied view while still holding the same lock. A later
+            # overview must never be attributed to this C4 request or its waiters.
+            with self._lock:
+                applied, failed, _skipped = self._apply_outcomes(outcomes)
+                applied_view = self.view(fixture_id) if applied else None
             elapsed = int(max(0.0, (self.clock() - req_start) * 1000.0))
             paused_now = self.http.paused()
             first_err = next((o.error for o in outcomes if o.error), None)
             if applied > 0:
+                # The merged view can retain an earlier detail or a later overview,
+                # even at identical wall-clock timestamps. Only credit actual input.
+                outcome, = outcomes
+                incoming = {m.id: m for m in outcome.markets}
+                present = {m.id: m for m in applied_view.markets}
+                if outcome.endpoint == "detail":
+                    retained = {mid for mid in present.keys() | incoming.keys()
+                                if present.get(mid) is not incoming.get(mid)}
+                else:
+                    retained = {mid for mid, m in present.items() if mid not in incoming
+                                or m.overview_request != (outcome.started_at, outcome.side)}
                 res = {"ok": True, "status": "refreshed", "deduplicated": False, "elapsed_ms": elapsed,
-                       "view": self.view(fixture_id), "error": None,
+                       "view": applied_view, "receipt_at": outcome.finished_at, "error": None,
+                       "retained": frozenset(retained), "full_detail": outcome.endpoint == "detail",
                        "source_state": "BLOCKED" if paused_now else "HEALTHY"}
             elif paused_now or first_err in ("paused", "blocked"):
                 res = {"ok": False, "status": "source_unavailable", "deduplicated": False, "elapsed_ms": elapsed,

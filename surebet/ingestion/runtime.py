@@ -11,6 +11,7 @@ import logging
 import os
 import threading
 import time
+from dataclasses import replace
 from pathlib import Path
 
 from ..bookmaker_config import load_bookmaker_config
@@ -18,6 +19,7 @@ from .. import providers as _providers   # legacy UNMAPPED počítadlá do inges
 from . import am01, bridge, coverage, locks, registry
 from .adapter import Adapter
 from .refresh import (
+    NativeReceipt,
     RefreshCoordinator,
     RefreshRequest,
     RefreshResult,
@@ -25,7 +27,13 @@ from .refresh import (
     STATUS_NOT_FOUND,
     STATUS_REFRESHED,
     STATUS_SOURCE_UNAVAILABLE,
+    STATUS_UNSUPPORTED,
     call_adapter_refresh,
+    event_identity,
+    extract_market_confirmations,
+    native_status,
+    reconcile_remote,
+    unproven,
 )
 from .store import APPLIED, OddsStore
 
@@ -165,12 +173,17 @@ class Runner:
 
     def refresh(self, req: RefreshRequest) -> RefreshResult:
         """C4 cielená revalidácia cez lokálny alebo vzdialený adaptér bez zdvojeného dotazu."""
+        if self.adapter.info.bookmaker != req.bookmaker:
+            return unproven(req, "bookmaker_mismatch")
         if self._start_failed:
             return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
                                  STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="start_failed")
         remote_fn = getattr(self.adapter, "refresh_request", None)
         if callable(remote_fn):
+            started = self.store.now()
             res = remote_fn(req)
+            if getattr(self.adapter.info, "collector_mode", None) == "native":
+                return reconcile_remote(self.store, "prematch", req, res, started, self.pump)
             # not_found = autoritatívne potvrdená neprítomnosť (chýbajúci trh/výber/zápas v čerstvom capture):
             # vzdialená delta už môže obsahovať odstránenie, takže ju treba prebrať do store rovnako ako pri ok.
             # Nejde o chybu ani neúplnosť – tie vracajú error/cooldown/source_unavailable a pump sa nespúšťa.
@@ -178,50 +191,7 @@ class Runner:
                 self.pump()
             return res
 
-        def _get_current():
-            if isinstance(self.store, OddsStore):
-                return self.store.find_fixture(self.adapter.info.bookmaker, req.fixture_id)
-            for v in self.store.sources(self.adapter.info.bookmaker, self.store.now()):
-                if v.usable:
-                    for fx in v.fixtures:
-                        if fx.id == req.fixture_id:
-                            return fx
-            return None
-
-        def _get_source_state():
-            if isinstance(self.store, OddsStore):
-                health = self.store.source_health(self.adapter.info.bookmaker)
-                if health is None:
-                    return "HEALTHY", True
-                usable, st_name = health
-                return ("HEALTHY" if usable else st_name), usable
-            sources = self.store.sources(self.adapter.info.bookmaker, self.store.now())
-            if not sources:
-                return "HEALTHY", True
-            usable = any(v.usable for v in sources)
-            state = "HEALTHY" if usable else (sources[0].state or "STALE").upper()
-            return state, usable
-
-        def _perform(r: RefreshRequest):
-            out = call_adapter_refresh(self.adapter, r)
-            if isinstance(out, RefreshResult):
-                if out.ok or out.status == STATUS_NOT_FOUND:
-                    self.pump()
-                return out.status, _get_current(), out.error
-            if not out:
-                return STATUS_ERROR, _get_current(), "adapter_refresh_failed"
-            self.pump()
-            fx = _get_current()
-            if fx is None:
-                return STATUS_NOT_FOUND, None, "fixture_not_found_after_refresh"
-            return STATUS_REFRESHED, fx, None
-
-        return self._refresh_coord.execute(
-            req,
-            get_current=_get_current,
-            get_source_state=_get_source_state,
-            perform_refresh=_perform,
-        )
+        return _local_refresh(self, req, self._refresh_coord, allow_empty=True)
 
     def status(self, now: float) -> dict:
         info = self.adapter.info
@@ -452,17 +422,15 @@ def _adapter_access_state(adapter) -> tuple[str, bool] | None:
 
 def refresh_local(req):
     """Spracuje `POST /odds/v1/refresh` pre lokálne bežiaci adaptér (C4)."""
-    from .refresh import (RefreshResult, STATUS_NOT_FOUND, STATUS_REFRESHED,
-                          STATUS_SOURCE_UNAVAILABLE, STATUS_UNSUPPORTED, call_adapter_refresh)
     from .wire import RemoteAdapter
 
-    target = None
     with _LOCK:
         runners = list(_RUNNERS.values())
-    for r in runners:
-        if r.adapter.info.bookmaker == req.bookmaker and not isinstance(r.adapter, RemoteAdapter):
-            target = r
-            break
+    owners = [r for r in runners if r.adapter.info.bookmaker == req.bookmaker
+              and not isinstance(r.adapter, RemoteAdapter)]
+    if len(owners) > 1:
+        return unproven(req, "ambiguous_adapter")
+    target = owners[0] if owners else None
     if target is None or getattr(target, "_start_failed", False) is True:
         return RefreshResult(
             request_id=req.request_id, candidate_id=req.candidate_id,
@@ -470,8 +438,16 @@ def refresh_local(req):
             status=STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="adapter_not_running",
         )
 
+    return _local_refresh(target, req, _refresh_coordinator())
+
+
+def _local_refresh(target, req, coordinator, *, allow_empty=False):
+    native = getattr(target.adapter.info, "collector_mode", None) == "native"
+
     def _current():
         if isinstance(target.store, OddsStore):
+            if native:
+                return target.store.refresh_fixture(req.bookmaker, req.fixture_id)
             return target.store.find_fixture(req.bookmaker, req.fixture_id)
         now = time.time()
         for view in target.store.sources(req.bookmaker, now):
@@ -491,7 +467,10 @@ def refresh_local(req):
                 now = target.store.now()
                 streams = [src for bk, src in target.store.catalogue() if bk == req.bookmaker]
                 if not streams:
-                    return "NO_DATA", False
+                    return ("HEALTHY", True) if allow_empty else ("NO_DATA", False)
+                if native and any(src != "prematch" and target.store.entry_fixture(
+                        req.bookmaker, src, req.fixture_id) is not None for src in streams):
+                    return "AMBIGUOUS_SOURCE", False
                 if len(streams) == 1:
                     health = target.store.source_health(req.bookmaker, now)
                     if health is None:
@@ -526,6 +505,8 @@ def refresh_local(req):
         return "STALE" if states - {"no_data"} else "NO_DATA", False
 
     def _perform(r_req):
+        if native:
+            return _native_refresh(target, r_req, _current, _source_state)
         res = call_adapter_refresh(target.adapter, r_req)
         if isinstance(res, RefreshResult):
             target.pump()
@@ -540,9 +521,67 @@ def refresh_local(req):
             return STATUS_NOT_FOUND, None, "fixture_not_in_store_after_refresh"
         return STATUS_REFRESHED, fx, None
 
-    return _refresh_coordinator().execute(
-        req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
+    return coordinator.execute(
+        req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform, native=native,
     )
+
+
+def _native_refresh(target, req, current, source_state):
+    """Only the invocation that accepted the detail can supply its receipt."""
+    store = target.store
+    started = store.now()
+    before = current()
+    receipt = None
+    claims = None
+
+    def capture(fx, at):
+        nonlocal receipt, claims
+        receipt = NativeReceipt.capture(req, fx, at)
+        store.await_receipt(req, receipt)
+        # Structured adapters report the requested markets before selection filtering.
+        claims = extract_market_confirmations(fx, market_ids=req.market_ids)
+
+    out = call_adapter_refresh(target.adapter, req, capture=capture)
+    if isinstance(out, RefreshResult):
+        if (out.bookmaker, out.fixture_id) != (req.bookmaker, req.fixture_id):
+            return unproven(req, "adapter_identity_mismatch", receipt=receipt)
+        if not out.ok and out.status != STATUS_NOT_FOUND:
+            return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id, out.status,
+                                 source_state=out.source_state, error=out.error, receipt=receipt,
+                                 fixture_confirmed_at=before.confirmed_at if before else None)
+    elif not out:
+        return unproven(req, "adapter_refresh_failed", receipt=receipt)
+
+    target.pump()
+    state, available = source_state()
+    if not available:
+        return replace(unproven(req, "source_unavailable", receipt=receipt, source_state=state),
+                       status=STATUS_SOURCE_UNAVAILABLE)
+    fx = current()
+    if receipt is None:
+        # A legacy producer can still withdraw a market via a complete replacement.
+        # This is strictly negative evidence; never promote the remaining cache to an ACK.
+        withdrawn = (before and fx and fx.complete and not fx.live and fx.confirmed_at > before.confirmed_at
+                     and set(req.market_ids).intersection(m.id for m in before.markets)
+                     .difference(m.id for m in fx.markets))
+        if withdrawn or (isinstance(out, RefreshResult) and out.status == STATUS_NOT_FOUND and fx is None):
+            return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id, STATUS_NOT_FOUND)
+        store.await_receipt(req, None)
+        return unproven(req, "missing_native_receipt")
+    status = native_status(req, fx, store.now(), receipt=receipt, cutoff=started)
+    if status == STATUS_ERROR or (before and event_identity(before) != event_identity(fx)):
+        return unproven(req, "native_receipt_not_applied", receipt=receipt)
+    if isinstance(out, RefreshResult) and (
+            out.source_state != "HEALTHY" or (out.status == STATUS_NOT_FOUND and status == STATUS_REFRESHED)
+            or (out.fixture_confirmed_at is not None and out.fixture_confirmed_at != fx.confirmed_at)
+            or (out.markets and (out.markets, out.matched_requested_markets, out.matched_requested_selections)
+                != claims)):
+        return unproven(req, "adapter_receipt_mismatch", receipt=receipt)
+    markets, ok_m, ok_s = extract_market_confirmations(fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
+    return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id, status,
+                         source_state=state, receipt=receipt, fixture_confirmed_at=fx.confirmed_at,
+                         markets=markets, matched_requested_markets=ok_m, matched_requested_selections=ok_s,
+                         error="requested_markets_or_selections_missing" if status == STATUS_NOT_FOUND else None)
 
 _last_status = [0.0]
 _written: set[tuple[str, bool]] = set()      # (adaptér, LIVE) už zapísané v stavovom súbore

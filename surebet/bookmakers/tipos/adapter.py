@@ -1533,7 +1533,7 @@ class TiposAdapter(BaseHttpAdapter):
         """Spoločné rozhranie `Adapter.review_evidence()` pre C10 Review Queue."""
         return self.market_review_evidence(max_groups=limit)
     def refresh(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
-                deadline_ms: int | None = None, force_fresh: bool = False) -> bool | RefreshResult:
+                deadline_ms: int | None = None, force_fresh: bool = False, capture=None) -> bool | RefreshResult:
         """C4 overenie jedného zápasu pred upozornením: fail-closed pri ACCESS-STOP/blokovaní/pauze,
         LIVE = nová LIVE odpoveď, PRE-MATCH = `GetWebStandardEventExt`."""
         if self._blocked or self._is_access_stopped() or self._is_paused():
@@ -1555,6 +1555,8 @@ class TiposAdapter(BaseHttpAdapter):
                 state = self._refresh_detail(fixture_id)
             if not state or self._blocked or self._stop.is_set():
                 return False
+            if capture is not None:
+                capture(state.fixture, state.last_auth_at)
             for mid in market_ids or ():
                 obs = state.obs.get(mid)
                 if obs is None:
@@ -1582,6 +1584,18 @@ class TiposAdapter(BaseHttpAdapter):
         if len(hits) != 1:                      # zápas už beží (IsLiveAvailable) alebo zmizol z ponuky
             return None
         path, event = hits[0]
+        # The catalogue mapper keeps the first copy of a repeated detail. A
+        # contradictory detail or duplicate TipID cannot serve as C4 evidence.
+        details = {}
+        for group in event.get("GameGroups") or ():
+            for game in group.get("Games") or ():
+                for detail in game.get("Details") or ():
+                    mid = mapping._clean_id(detail.get("ID"))
+                    ids = [mapping._clean_id(o.get("TipID")) for o in detail.get("OddsList") or ()]
+                    content = (game.get("ID"), game.get("State"), detail)
+                    if (not mid or None in ids or len(ids) != len(set(ids))
+                            or details.setdefault(mid, content) != content):
+                        return None
         if self.exclude_srl and mapping.is_srl_event(event, path):
             with self._lock:
                 self._filtered_srl_events += 1
