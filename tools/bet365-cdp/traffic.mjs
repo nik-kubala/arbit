@@ -20,6 +20,7 @@ export const NETWORK_PARAMS = {maxTotalBufferSize: 0, maxResourceBufferSize: 0, 
 const MAX_ENDPOINTS = 24, MAX_PENDING = 2000, PENDING_SEC = 300;
 const API_TYPES = new Set(['Fetch', 'XHR', 'EventSource']);
 
+const nonnegative = n => Number.isFinite(n) && n > 0 ? n : 0;
 const headerBytes = h => Object.entries(h || {}).reduce((n, [k, v]) => n + k.length + String(v).length + 4, 0);
 const utf8 = s => Buffer.byteLength(String(s || ''), 'utf8');
 function hostOf(url) {
@@ -45,7 +46,8 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
   const since = now();
   const c = {};
   const eps = new Map();
-  const add = (key, k, v) => {
+  const add = (key, k, amount) => {
+    const v = nonnegative(amount);
     if (!v) return;
     c[k] = (c[k] || 0) + v;
     if (!key) return;
@@ -61,12 +63,16 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
   // Jedna CDP relácia = jedna karta; pri výmene karty sa pripojí nová relácia, počítadlá stránky pokračujú.
   function attach(s) {
     const pending = new Map(), sockets = new Map();
-    const finish = (id, e) => { pending.delete(id); return e; };
-    s.on('Network.requestWillBeSent', p => {
+    // Priame spojenie s page targetom: sessionId patrí child targetu, ktorý môže použiť rovnaké ID.
+    // Bez platného CDP RequestId sa udalosti nedajú bezpečne spárovať.
+    const onPage = (event, fn) => s.on(event, (p, sid) => {
+      if (sid == null && typeof p?.requestId === 'string' && p.requestId.trim()) fn(p);
+    });
+    onPage('Network.requestWillBeSent', p => {
       const r = p.request || {};
       const prev = pending.get(p.requestId);
       if (prev && p.redirectResponse) {        // predošlý skok presmerovania skončil: jeho hlavičky prišli
-        const n = p.redirectResponse.encodedDataLength || 0;
+        const n = nonnegative(p.redirectResponse.encodedDataLength);
         add(prev.key, 'rx', n);
         if (prev.page) add(prev.key, 'page_rx', n);
         pending.delete(p.requestId);
@@ -82,55 +88,53 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
       if (page) add(key, 'page_requests', 1);
       add(key, 'tx', requestBytes(r));
     });
-    s.on('Network.requestWillBeSentExtraInfo', p => {      // skutočné hlavičky vrátane cookies (len spresnenie odhadu)
+    onPage('Network.requestWillBeSentExtraInfo', p => {      // skutočné hlavičky vrátane cookies (len spresnenie odhadu)
       const e = pending.get(p.requestId);
       if (!e) return;
       const full = headerBytes(p.headers);
       if (full > e.txh) { add(e.key, 'tx', full - e.txh); e.txh = full; }
     });
-    s.on('Network.requestServedFromCache', p => { const e = pending.get(p.requestId); if (e) e.cached = true; });
-    s.on('Network.responseReceived', p => {
+    onPage('Network.requestServedFromCache', p => { const e = pending.get(p.requestId); if (e) e.cached = true; });
+    onPage('Network.responseReceived', p => {
       const e = pending.get(p.requestId), r = p.response || {};
       if (!e) return;
       e.status = r.status || 0;
-      e.hdr = r.encodedDataLength || 0;
+      e.hdr = nonnegative(r.encodedDataLength);
+      e.identity = !Object.entries(r.headers || {}).some(([k, v]) =>
+        k.toLowerCase() === 'content-encoding' && String(v).trim().toLowerCase() !== 'identity');
       if (r.fromDiskCache || r.fromServiceWorker || r.fromPrefetchCache || r.fromEarlyHints) e.cached = true;
     });
-    s.on('Network.dataReceived', p => {
+    onPage('Network.dataReceived', p => {
       const e = pending.get(p.requestId);
-      if (e) { e.dec += p.dataLength || 0; e.enc += p.encodedDataLength || 0; }
+      if (e) { e.dec += nonnegative(p.dataLength); e.enc += nonnegative(p.encodedDataLength); }
     });
-    s.on('Network.loadingFinished', p => {
+    function finish(p, aborted) {
       const e = pending.get(p.requestId);
       if (!e) return;
-      finish(p.requestId, e);
-      const n = p.encodedDataLength || 0;
+      pending.delete(p.requestId);    // rozhoduje prvá koncová udalosť
+      // Pri prerušení môže CDP oznámiť dáta skôr než ich sieťovú dĺžku. Dĺžky sa dorovnávajú
+      // za celú odpoveď (nie po kusoch); pri kompresii je známa iba dolná hranica zo siete.
+      const partial = e.identity && !e.cached ? Math.max(e.enc, e.dec) : e.enc;
+      const n = aborted ? e.hdr + partial : nonnegative(p.encodedDataLength);
       if (e.cached) add(e.key, 'cached', 1);
       add(e.key, 'rx', n);
       if (e.page) add(e.key, 'page_rx', n);
-      if (n > e.hdr) { add(e.key, 'body_wire', n - e.hdr); add(e.key, 'body', e.dec); }
-      if (e.status >= 400) { add(e.key, 'failed', 1); add(e.key, 'failed_rx', n); }
-    });
-    s.on('Network.loadingFailed', p => {
-      const e = pending.get(p.requestId);
-      if (!e) return;
-      finish(p.requestId, e);
-      const n = e.hdr + e.enc;                 // čo stihlo prísť (dataReceived.encodedDataLength môže byť 0)
-      add(e.key, 'failed', 1);
-      add(e.key, 'rx', n);
-      add(e.key, 'failed_rx', n);
-      if (e.page) add(e.key, 'page_rx', n);
-    });
-    s.on('Network.webSocketCreated', p => { const h = hostOf(p.url); if (h) sockets.set(p.requestId, 'ws ' + h); });
-    s.on('Network.webSocketFrameReceived', p => {
+      if (n > e.hdr) add(e.key, 'body_wire', n - e.hdr);
+      if (n > e.hdr || (aborted && !e.cached)) add(e.key, 'body', e.dec);
+      if (aborted || e.status >= 400) { add(e.key, 'failed', 1); add(e.key, 'failed_rx', n); }
+    }
+    onPage('Network.loadingFinished', p => finish(p, false));
+    onPage('Network.loadingFailed', p => finish(p, true));
+    onPage('Network.webSocketCreated', p => { const h = hostOf(p.url); if (h) sockets.set(p.requestId, 'ws ' + h); });
+    onPage('Network.webSocketFrameReceived', p => {
       const key = sockets.get(p.requestId);
       if (key) { add(key, 'ws_rx', frameBytes(p.response, false)); add(key, 'ws_frames', 1); }
     });
-    s.on('Network.webSocketFrameSent', p => {
+    onPage('Network.webSocketFrameSent', p => {
       const key = sockets.get(p.requestId);
       if (key) { add(key, 'ws_tx', frameBytes(p.response, true)); add(key, 'ws_frames', 1); }
     });
-    s.on('Network.webSocketClosed', p => { sockets.delete(p.requestId); });
+    onPage('Network.webSocketClosed', p => { sockets.delete(p.requestId); });
     // Udalosti bez konca (zatvorená karta, stratená udalosť) sa po 5 min zahodia – pamäť je ohraničená.
     sessions.add({s, pending});
   }
