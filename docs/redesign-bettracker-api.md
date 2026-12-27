@@ -63,6 +63,55 @@ Bez overenej dennej zálohy sú nové záväzky blokované, doklady možno evido
 Cieľ záloh nesmie byť adresár DB. Operátor overuje pripojenie, šifrovanie a fyzické
 oddelenie disku. Nezálohuj samotný otvorený súbor SQLite kopírovaním.
 
+## Zálohy pred nasadením
+
+Ledger a `surebet-server-bettracker-backup.timer` (03:15 + najviac 10 minút, `Europe/Bratislava`)
+majú spolu jeden plánovaný pokus za deň. `backup --scheduled` môže znovu overiť dnešný doklad
+tej istej DB (`created=false`); nemení čas ani nerotuje súbory. Staršiu zálohu bez dokladu
+z dnešného dňa automaticky neprevezme. `predeploy` a pôvodný `backup` bez príznaku vyžadujú
+novú kópiu: spolu najviac tri pokusy za deň, odstup aspoň hodinu aj cez polnoc.
+Počíta sa aj zlyhanie. Súbeh, spätný čas, výrazný skok hodín v rámci štartu Linuxu alebo
+poškodený stav zastaví vytváranie. Pri DB zachovaj `<DB>.backup.lock` a `<DB>.backup.json`
+(0600); nepremiestňuj ich pri zmene cieľa ani nenuluj pri návrate verzie.
+
+1. Po schválení zaisti výlučný prístup k nasadeniu, aktuálne revízie, zálohu konfigurácie,
+   naučeného stavu, jednotiek a pôvodných záloh mimo rotácie. Vyžaduj `rollback.py --check` rc=0.
+   V `/etc/surebet-server/bettracker-backup.env` (root:root 0600) zachovaj existujúce cesty,
+   nastav `BETTRACKER_BACKUP_RETENTION=3` (iná hodnota je chyba). Predvolené limity sú 36 h
+   a `BETTRACKER_BACKUP_BUSY_TIMEOUT=10`. DB i zálohy majú oddelené adresáre 0700 vlastníka služby.
+2. Príkazy spusti z overeného vydania ako `surebet-server`. Vzor predpokladá `BT` ako absolútnu
+   cestu k `deploy/bin/surebet-bettracker-backup`, `DB` a `DIR` podľa skutočnej konfigurácie.
+   Službe sprístupní súbor nastavení systemd; pri `runuser` odovzdaj cesty výslovne.
+
+   ```bash
+   runuser -u surebet-server -- "$BT" verify-latest --backup-dir "$DIR"
+   runuser -u surebet-server -- "$BT" status --db "$DB" --backup-dir "$DIR" --strict --verify-all
+   runuser -u surebet-server -- "$BT" prune --backup-dir "$DIR" --dry-run
+   runuser -u surebet-server -- "$BT" predeploy --db "$DB" --backup-dir "$DIR" --retention 3 --json
+   ```
+
+   Pri chybe zastav nasadenie. Pre `predeploy` vyžaduj rc=0, `created=true`, `verified=true`,
+   over rovnaký názov a digest opakovaním prvých dvoch kontrol. Doklad na návrat verzie
+   archivuj aj s `.sha256` a `.meta.json` mimo rotácie. Ďalšie automatické skripty musia
+   volať `predeploy`; `schema.backup` je určená na samostatnú offline migráciu.
+3. Použi spolu kód Inspectora, wrapper, službu a časovač z rovnakého vydania. Skontroluj
+   `ReadWritePaths`, vykonaj `daemon-reload`, obnov iba dotknuté jednotky a over ďalší beh,
+   SHA-256 bežiaceho kódu a čerstvé dáta. LIVE zostáva vypnuté. Pri návrate obnov pôvodné
+   verzie a nastavenia, ponechaj účtovnú knihu, doklady, limity aj karanténu.
+
+**Rotácia:** až po úplnej kontrole novej publikovanej kópie vrátane metadát a skúšobnej
+obnovy zostane najnovšia overená kópia z každého z posledných troch rôznych dní so zálohou.
+Viaceré nasadenia v ten istý deň nezaberú ďalšie dni. Neplatné alebo nerozpoznané súbory
+ostanú na preverenie. Samostatný `prune` povoľuje iba náhľad.
+
+**WAL/SHM:** obyčajné `mode=ro` môže pri historickej WAL hlavičke vytvoriť prázdny WAL a SHM.
+Overovač používa `mode=ro&immutable=1`; každý `-wal`, `-shm` aj `-journal` blokuje kontrolu
+adresára. Veľkosť sama nestačí. Pri incidente zastav ďalšie prístupy, over vlastníka, typ,
+manifest, digest a integritu samostatnej kópie mimo adresára, nulové otvorené deskriptory
+a neprítomnosť rámcov či aktívneho indexu. Až po schválení presuň dokázateľne neaktívne
+pomocné dvojice do súkromnej vratnej karantény mimo skenovania so zoznamom pôvodných ciest
+a odtlačkov. Nezasahuj do DB ani jej živého WAL. Pri neistote zastav postup. Zopakuj obe kontroly.
+
 ## Kontá a účtovanie
 
 Pre Fortuna (`fortuna`), Niké (`nike`), Tipos (`tipos`), SYNOTtip (`synottip`),
