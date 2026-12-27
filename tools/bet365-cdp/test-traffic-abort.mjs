@@ -1,13 +1,13 @@
-// Deterministický replay udalostí CDP bez prehliadača. Každý requestId patrí jednej karte.
+// Deterministický replay CDP bez prehliadača. requestId je lokálne pre danú reláciu.
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
 import test from 'node:test';
+import {ResourceLedger} from './resource-ledger.mjs';
 import {createMeter} from './traffic.mjs';
 
 function fixture() {
   const meter = createMeter({site: 'fixture', now: () => 1});
-  const tab = () => {
-    const s = new EventEmitter();
+  const tab = (s = new EventEmitter()) => {
     meter.attach(s);
     return (event, data = {}, sid) => s.emit('Network.' + event, {requestId: 'q', ...data}, sid);
   };
@@ -25,6 +25,8 @@ for (const [name, headers, chunks, wire, decoded] of [
   ['oneskorená súhrnná dĺžka', {}, [[20, 0], [10, 30]], 30, 30],
   ['chunked s réžiou', {'Transfer-Encoding': 'chunked'}, [[20, 26]], 26, 20],
   ['gzip, nesmie sa pripočítať dekódovaná veľkosť', {'cOnTeNt-EnCoDiNg': 'gzip'}, [[3000, 40], [500, 0]], 40, 3500],
+  ['gzip, záporná dĺžka nezníži predošlý kus', {'Content-Encoding': 'gzip'}, [[10, 4], [-1, 2], [2, -1]], 6, 12],
+  ['nečíselná a nekonečná dĺžka', {}, [[10, 4], ['5', Infinity]], 10, 10],
   ['br bez známej wire dĺžky', {'content-encoding': 'br'}, [[200, 0]], 0, 200],
   ['iba hlavičky', {'Content-Length': '10000'}, [], 0, 0],
 ]) {
@@ -44,6 +46,42 @@ for (const [name, headers, chunks, wire, decoded] of [
     }
   });
 }
+
+test('dokončená 404 so zápornou dĺžkou nezníži už prijaté bajty', () => {
+  const {meter, tab} = fixture(), send = tab();
+  start(send, {type: 'Document'});
+  send('loadingFinished', {encodedDataLength: 100});
+  start(send, {type: 'Document', status: 404});
+  send('loadingFinished', {encodedDataLength: -1});
+  const snap = meter.snapshot();
+  for (const c of [snap.c, snap.endpoints['page fixture.invalid']]) {
+    assert.equal(c.rx, 100);
+    assert.equal(c.page_rx, 100);
+    assert.equal(c.failed, 1);
+    assert.equal(c.failed_rx ?? 0, 0);
+  }
+});
+
+test('prerušený gzip bez známej sieťovej dĺžky zachová len dekódované telo', () => {
+  const {meter, tab} = fixture(), send = tab();
+  start(send, {encodedDataLength: 0, headers: {'Content-Encoding': 'gzip'}});
+  send('dataReceived', {dataLength: 10, encodedDataLength: -1});
+  send('loadingFailed');
+  const snap = meter.snapshot();
+  for (const c of [snap.c, snap.endpoints['api fixture.invalid']]) {
+    assert.equal(c.rx ?? 0, 0);
+    assert.equal(c.failed_rx ?? 0, 0);
+    assert.equal(c.body_wire ?? 0, 0);
+    assert.equal(c.body, 10);
+  }
+});
+
+test('interný prenos zachová aj zlomkový podiel bez záporných prírastkov', () => {
+  const {meter} = fixture();
+  meter.internal(1, 20, 7.5);
+  meter.internal(0, -1, -1);
+  assert.deepEqual(meter.snapshot().c, {internal_items: 1, internal_bytes: 20, internal_wire: 7.5});
+});
 
 for (const first of ['loadingFailed', 'loadingFinished']) {
   test(`${first} uzatvorí požiadavku práve raz`, () => {
@@ -78,6 +116,26 @@ test('prerušenie pred odpoveďou a dáta z cache nevytvoria prenos', () => {
   assert.equal(c.body ?? 0, 0);
 });
 
+test('záporná dĺžka presmerovania neodčíta bajty pred prerušením cieľovej odpovede', () => {
+  const {meter, tab} = fixture(), send = tab();
+  send('requestWillBeSent', {type: 'Document', request: {url: 'https://first.invalid/'}});
+  send('requestWillBeSent', {type: 'Document', request: {url: 'https://second.invalid/'},
+    redirectResponse: {status: 302, encodedDataLength: 40}});
+  send('requestWillBeSent', {type: 'Document', request: {url: 'https://final.invalid/'},
+    redirectResponse: {status: 302, encodedDataLength: -1}});
+  send('responseReceived', {response: {status: 200, encodedDataLength: 100}});
+  send('dataReceived', {dataLength: 7, encodedDataLength: 0});
+  send('loadingFailed', {canceled: true});
+  const {c, endpoints} = meter.snapshot();
+  assert.equal(c.rx, 147);
+  assert.equal(c.page_rx, 147);
+  assert.equal(c.failed_rx, 107);
+  assert.equal(endpoints['page first.invalid'].rx, 40);
+  assert.equal(endpoints['page second.invalid'].rx ?? 0, 0);
+  assert.equal(endpoints['page second.invalid'].page_rx ?? 0, 0);
+  assert.equal(endpoints['page final.invalid'].failed_rx, 107);
+});
+
 test('rovnaké ID v dvoch kartách a plochej child relácii nezmieša odpovede', () => {
   const {meter, tab} = fixture(), a = tab(), b = tab();
   start(a);
@@ -93,3 +151,73 @@ test('rovnaké ID v dvoch kartách a plochej child relácii nezmieša odpovede',
   assert.equal(c.page_rx, 105);
   assert.equal(c.failed_rx, 105);
 });
+
+test('HTTP bez platného requestId nevytvorí požiadavku ani nepriradí cudzie bajty', () => {
+  const {meter, tab} = fixture(), send = tab();
+  start(send);
+  const before = meter.snapshot();
+  for (const requestId of [undefined, null, '', '  ', 1]) {
+    send('requestWillBeSent', {requestId, request: {url: 'https://other.invalid/'}});
+    send('dataReceived', {requestId, dataLength: 10, encodedDataLength: 10});
+    send('loadingFinished', {requestId, encodedDataLength: 40});
+  }
+  assert.deepEqual(meter.snapshot(), before);
+  send('loadingFinished', {encodedDataLength: 100});
+  assert.equal(meter.snapshot().c.rx, 100);
+});
+
+test('WebSocket bez requestId sa nemeria, ale ResourceLedger stále zastaví zber', async () => {
+  const s = new EventEmitter();
+  s.send = async method => method === 'Page.getFrameTree' ? {frameTree: {frame: {id: 'main'}}} : {};
+  const {meter, tab} = fixture();
+  tab(s);
+  const ledger = await new ResourceLedger().attach(s);
+  assert.equal(ledger.ready, true);
+  s.emit('Network.webSocketCreated', {url: 'wss://unknown.invalid/'});
+  s.emit('Network.webSocketFrameReceived', {response: {opcode: 1, payloadData: 'abc'}});
+  assert.equal(ledger.incomplete, 'uncontrolled_websocket');
+  assert.equal(ledger.ws.frames_rx, 1);
+  assert.deepEqual(meter.snapshot().c, {});
+});
+
+test('WebSocket s vlastným ID v child relácii nevytvorí prenos karty', () => {
+  const {meter, tab} = fixture(), send = tab();
+  send('webSocketCreated', {requestId: 'other', url: 'wss://worker.invalid/'}, 'worker');
+  send('webSocketFrameReceived', {requestId: 'other', response: {opcode: 1, payloadData: 'abc'}}, 'worker');
+  send('webSocketFrameSent', {requestId: 'other', response: {opcode: 1, payloadData: 'ok'}}, 'worker');
+  assert.deepEqual(meter.snapshot().c, {});
+});
+
+test('zatvorenie WebSocketu karty neovplyvní rovnaké ID druhej karty', () => {
+  const {meter, tab} = fixture(), a = tab(), b = tab();
+  a('webSocketCreated', {url: 'wss://first.invalid/'}, null);
+  b('webSocketCreated', {url: 'wss://second.invalid/'}, null);
+  a('webSocketFrameReceived', {response: {opcode: 1, payloadData: 'abc'}}, null);
+  a('webSocketClosed', {}, null);
+  a('webSocketFrameSent', {response: {opcode: 1, payloadData: 'late'}}, null);
+  b('webSocketFrameSent', {response: {opcode: 1, payloadData: 'ok'}}, null);
+  const {c, endpoints} = meter.snapshot();
+  assert.deepEqual(c, {ws_rx: 5, ws_tx: 8, ws_frames: 2});
+  assert.deepEqual(endpoints, {
+    'ws first.invalid': {ws_rx: 5, ws_frames: 1},
+    'ws second.invalid': {ws_tx: 8, ws_frames: 1},
+  });
+});
+
+for (const [event, data] of [
+  ['webSocketCreated', {url: 'wss://worker.invalid/'}],
+  ['webSocketFrameReceived', {response: {opcode: 1, payloadData: 'worker'}}],
+  ['webSocketFrameSent', {response: {opcode: 1, payloadData: 'worker'}}],
+  ['webSocketClosed', {}],
+]) {
+  test(`child relácia s rovnakým ID neovplyvní WebSocket karty: ${event}`, () => {
+    const {meter, tab} = fixture(), send = tab();
+    send('webSocketCreated', {url: 'wss://page.invalid/'});
+    send(event, data, 'worker');
+    send('webSocketFrameReceived', {response: {opcode: 1, payloadData: 'abc'}});
+    send('webSocketFrameSent', {response: {opcode: 1, payloadData: 'ok'}});
+    const {c, endpoints} = meter.snapshot();
+    assert.deepEqual(c, {ws_rx: 5, ws_tx: 8, ws_frames: 2});
+    assert.deepEqual(endpoints, {'ws page.invalid': c});
+  });
+}
