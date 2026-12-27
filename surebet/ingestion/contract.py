@@ -27,6 +27,11 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
 
+try:
+    import orjson
+except ImportError:
+    orjson = None
+
 _INF = math.inf
 _NEG_INF = -math.inf
 
@@ -725,6 +730,51 @@ def to_json(b: Batch) -> dict:
     return {**_batch_out(b), "fixtures": [_fixture_out(f) for f in b.fixtures]}
 
 
+def _prepare_json(obj, depth=0, owned=False):
+    """Kontroluje len čerstvý výstup _fixture_out. Natívne kontajnery najprv oddelí.
+
+    orjson mení NaN/Inf na null, inak píše exponenty a prijíma aj typy mimo JSON.
+    Pri neistote necháme celú položku pôvodnému enkodéru vrátane jeho chýb.
+    """
+    if depth > 12:  # hlboké alebo cyklické dáta spracuje json so svojím limitom
+        raise ValueError
+    if type(obj) is dict:
+        # Iba obaly vytvorené v _fixture_out, _market_out a _sem_out sú súkromné.
+        # V extra môže byť aj rovnomenný kľúč či zdieľaný vnorený slovník.
+        out = obj if owned else obj.copy()
+        for key, value in out.items():
+            if not owned and type(key) is not str:
+                raise ValueError
+            if type(value) is str or value is None:
+                continue
+            if type(value) is float and (1e-4 <= abs(value) < 1e16 or value == 0.0):
+                continue
+            if type(value) is int or type(value) is bool:
+                continue
+            if owned and key in ("markets", "selections", "parts"):
+                for child in value:
+                    _prepare_json(child, depth + 1, True)
+            else:
+                out[key] = _prepare_json(value, depth + 1, owned and key == "semantics")
+        return out
+    if type(obj) is list or type(obj) is tuple:
+        return [_prepare_json(v, depth + 1) for v in obj]
+    if type(obj) is str or obj is None or type(obj) is bool or type(obj) is int:
+        return obj
+    if type(obj) is float and (1e-4 <= abs(obj) < 1e16 or obj == 0.0):
+        return obj
+    raise ValueError
+
+
+def _fast_json(row: dict, *, framed: bool = False) -> bytes | None:
+    if orjson is None:
+        return None
+    try:
+        return orjson.dumps(_prepare_json(row, owned=True), option=orjson.OPT_APPEND_NEWLINE if framed else 0)
+    except (ValueError, orjson.JSONEncodeError):  # napr. celé číslo mimo 64 bitov
+        return None
+
+
 def iter_json(b: Batch, *, framed: bool = False):
     """JSON dávka po zápasoch, voliteľne s oddelenými riadkami pre čítačku."""
     import json
@@ -734,7 +784,16 @@ def iter_json(b: Batch, *, framed: bool = False):
     yield (header + "\n" if framed else header[:-1] + ',"fixtures":[').encode()
     sep = ""
     for f in b.fixtures:
-        yield (sep + encode(_fixture_out(f, compact=framed)) + ("\n" if framed else "")).encode()
+        row = _fixture_out(f, compact=framed)
+        body = _fast_json(row, framed=framed)
+        if body is None:
+            # Priame volanie zachová aj hranicu rekurzie v Pythone 3.11.
+            body = (sep + encode(row) + ("\n" if framed else "")).encode()
+        elif sep:
+            body = b"," + body
+        del row
+        yield body
+        del body
         sep = "" if framed else ","
     yield b"null\n" if framed else b"]}"
 
