@@ -22,8 +22,8 @@ Izolovaný adresár, `PYTHONPATH` nastavený na koreň repozitára, bez prístup
   aj 121 776 B zo 6 dávok `prematch-cdp`. Oba čítače dostali ten istý lokálny export: snímku,
   prázdnu deltu a snímku po resyncu. Test porovnáva `contract.iter_json` s pevnou epochou a hodinami.
 - `python -m surebet.ingestion evidence tipsport`: rc 0, [9 riadkov](COVERAGE.md).
-- `check_integration.py --all` na základe `b008fb73`: `OK: surebet/bookmakers/tipsport passes the integration gate`
-  vrátane Inspector E2E. Celkovo `TOTAL 9/10 passed`, rc 1 iba pre Stake.
+- `check_integration.py --all` s opravou Stake z #53: `TOTAL 10/10 passed`, rc 0 vrátane Inspector E2E.
+  Pred #53 prešiel Tipsport tiež, celkový výsledok bol 9/10 (rc 1 iba pre Stake).
 
 ## Pokrytie
 

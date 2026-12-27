@@ -45,8 +45,8 @@ na 3.13: rc 0, 4 riadky. Oproti `aadd8eda` sa zhoduje všetkých 547 575 B zo 4 
 aj 653 530 B z prvých 5 dávok `test_poll` vrátane oneskorenej odpovede a resyncu. Test porovnáva
 `contract.iter_json` s pevnou epochou a hodinami. Resync iného prúdu už neresetuje PREMATCH.
 Pri ACCESS-STOP ostáva zdroj blokovaný aj po resyncu, bez volania klienta.
-`check_integration.py --all` na základe `b008fb73`: `OK: surebet/bookmakers/monacobet passes the integration gate`
-vrátane Inspector E2E. Celkovo `TOTAL 9/10 passed`, rc 1 iba pre Stake.
+`check_integration.py --all` s opravou Stake z #53: `TOTAL 10/10 passed`, rc 0 vrátane Inspector E2E.
+Pred #53 prešiel MonacoBet tiež, celkový výsledok bol 9/10 (rc 1 iba pre Stake).
 
 Python cez `uv run --no-project --python <verzia> --with-requirements requirements.txt python`. Skripty pod `.opencode/skills/bookmaker-integration/scripts/`. Večerná verzia B je delta na `prematch-1213-913470f981fa`, nie samostatná verzia pre staré API `c281bfd`. Testovaná v izolovanej kópii `2218f84` s 39 súbormi overenými podľa manifestu nasadenia, oboma deltami a vlastným Inspectorom.
 

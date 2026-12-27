@@ -42,7 +42,7 @@ určiť príčina troch rozdielov ani zaručiť trvalá zhoda cien.
 | `python -m surebet.tests` | 3.11 | `Všetky testy prešli`, rc 0 |
 | `python -m surebet.tests` | 3.14 | `Všetky testy prešli`, rc 0 |
 | `python -m surebet.ingestion evidence chance` | 3.13 | tabuľka 3 záznamov (1043/1/1 zápasov), rc 0 |
-| `check_integration.py --all` na základe `b008fb73` | 3.13 | `OK: surebet/bookmakers/chance passes the integration gate` vrátane Inspector E2E. `TOTAL 9/10 passed`, rc 1 iba pre Stake. |
+| `check_integration.py --all` s opravou Stake z #53 | 3.13 | `TOTAL 10/10 passed`, rc 0 vrátane Inspector E2E. Pred #53 prešiel Chance tiež, celkovo 9/10 (rc 1 iba pre Stake). |
 | `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py chance` | 3.11 | `OK: chance passes the Odds Inspector compatibility check (contract + inspector E2E)`, rc 0 |
 | izolované demo (`python -m surebet.main --demo --once`, mktemp + PYTHONPATH) | 3.11 | `Zápasov: 1, surebetov: 0, nových správ: 0`, rc 0 |
 | `capture_summary.py fixtures/*.json.gz --strict` | 3.11 | `nothing credential-like found`, rc 0 |
