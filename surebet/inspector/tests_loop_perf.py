@@ -2,7 +2,7 @@
 
 Covers:
   - P0 #1: Inspector Gen-2 GC suppression guard (`Hub.maybe_full_gc`)
-  - P0 #2: `EvidenceRecord.version` cache, memoized `confidence.stamp` / `witness_events`,
+  - P0 #2: `EvidenceRecord.version` cache, stamp lifetime, memoized `witness_events`,
            `Check.stamps` stream-signature skip, and incremental `CandidateMemo` differential parity
   - P0 #4: `ReviewQueue.submit_many` WAL atomicity + C10 `decision_revision` invariant,
            plus single-flight non-blocking background `ops` review sync in `ArbSearch`
@@ -19,6 +19,7 @@ import json
 import tempfile
 import threading
 import time
+import weakref
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -291,9 +292,29 @@ def test_incremental_candidate_memo_differential_parity() -> None:
     check_step("remove_witness_mirror", state, BASE_T + 18.0)
 
 
-def test_stamp_memo_and_check_stamps_skip() -> None:
-    """`confidence.stamp` reuses cached tuples by `id(fx)` without ABA bugs, and `Check.stamps`
-    skips full re-stamping when witness streams are identical between Input and Check."""
+def test_stamps_release_markets_without_another_tick() -> None:
+    """A stopped search can keep its diagnostic indexes, even after a late state() read."""
+    class MarketName(str):
+        pass  # Fixture and Market have no weakref slot.
+
+    def observe(live, prune_live):
+        fx = _mk_fx("same", "Alpha", "Beta", live=live, score="1:0" if live else None)
+        name = MarketName("Winner")
+        fx = dataclasses.replace(fx, markets=(dataclasses.replace(fx.markets[0], name=name),))
+        assert fx.markets[0].name is name
+        rows = [("BookA", "live" if live else "prematch", fx)]
+        return weakref.ref(name), confidence.stamp_index(confidence.stamp(rows, prune_live=prune_live))
+
+    for live in (False, True):
+        for prune_live in (live, None):  # Input/Check, then the read path without pruning
+            market, index = observe(live, prune_live)
+            gc.collect()
+            assert market() is None, "stamp retained a market after the last snapshot was released"
+            assert index["BookA:same"][9:11] == (live, "1:0" if live else None)
+
+
+def test_stamp_headers_and_check_stamps_skip() -> None:
+    """Only identical witness streams let Check reuse the Input's stamp index."""
     fx1 = _mk_fx("f1", "Alpha", "Beta", refs={"sportradar": "sr:1"})
     fx2 = _mk_fx("f2", "Gamma", "Delta", extra={"sportradar_ids": ["111", "222"]})
     rows = [("FortunaSK", "prematch", fx1), ("FortunaSK", "prematch", fx2)]
@@ -601,8 +622,7 @@ def test_lightweight_compare_summarize_excludes_verified_subset_in_3book_clique(
 
 
 def test_row_memo_prunes_disconnected_scopes_and_empty_live_phase() -> None:
-    """`stamp(..., prune_live=...)`, `witness_events(..., prune_live=...)`, and `prune_row_caches`
-    immediately release pinned `Fixture`/`Event` caches when a bookmaker disconnects or LIVE drops to 0."""
+    """Witness pruning only affects the requested phase, including when LIVE drops to zero."""
     f_pre_a = _mk_fx("pa1", "Alpha", "Beta", live=False)
     f_pre_b = _mk_fx("pb1", "Alpha", "Beta", live=False)
     f_live_a = _mk_fx("la1", "Gamma", "Delta", live=True, score="1:0")
@@ -610,36 +630,29 @@ def test_row_memo_prunes_disconnected_scopes_and_empty_live_phase() -> None:
     pre_both = [("FortunaSK", "prematch", f_pre_a), ("NikeSK", "prematch", f_pre_b)]
     live_one = [("FortunaSK", "live", f_live_a)]
 
-    confidence.stamp(pre_both, prune_live=False)
     confidence.witness_events(pre_both, prune_live=False)
-    confidence.stamp(live_one, prune_live=True)
     confidence.witness_events(live_one, prune_live=True)
 
-    assert ("FortunaSK", "prematch", False) in confidence._STAMP_CUR
-    assert ("NikeSK", "prematch", False) in confidence._STAMP_CUR
-    assert ("FortunaSK", "live", True) in confidence._STAMP_CUR
+    assert ("FortunaSK", "prematch", False) in confidence._WITNESS_CUR
     assert ("NikeSK", "prematch", False) in confidence._WITNESS_CUR
     assert ("FortunaSK", "live", True) in confidence._WITNESS_CUR
 
-    # NikeSK disconnects from prematch -> must be pruned from both caches; live untouched!
+    # NikeSK disconnects from prematch; live untouched.
     pre_only_a = [("FortunaSK", "prematch", f_pre_a)]
-    confidence.stamp(pre_only_a, prune_live=False)
     confidence.witness_events(pre_only_a, prune_live=False)
-    assert ("NikeSK", "prematch", False) not in confidence._STAMP_CUR
     assert ("NikeSK", "prematch", False) not in confidence._WITNESS_CUR
-    assert ("FortunaSK", "prematch", False) in confidence._STAMP_CUR
-    assert ("FortunaSK", "live", True) in confidence._STAMP_CUR
+    assert ("FortunaSK", "prematch", False) in confidence._WITNESS_CUR
+    assert ("FortunaSK", "live", True) in confidence._WITNESS_CUR
 
     # LIVE drops to 0 fixtures overnight -> empty rows with prune_live=True must clear all LIVE scopes!
     assert confidence.stamp((), prune_live=True) == frozenset()
+    assert ("FortunaSK", "live", True) in confidence._WITNESS_CUR
     assert confidence.witness_events((), prune_live=True) == ([], [])
-    assert not any(scope[2] is True for scope in confidence._STAMP_CUR)
     assert not any(scope[2] is True for scope in confidence._WITNESS_CUR)
-    assert ("FortunaSK", "prematch", False) in confidence._STAMP_CUR
+    assert ("FortunaSK", "prematch", False) in confidence._WITNESS_CUR
 
     # prune_row_caches(False) clears prematch scopes cleanly
     confidence.prune_row_caches(False)
-    assert not any(scope[2] is False for scope in confidence._STAMP_CUR)
     assert not any(scope[2] is False for scope in confidence._WITNESS_CUR)
 
 
@@ -1053,7 +1066,8 @@ def test_hub_maybe_full_gc_guard() -> None:
 def run() -> None:
     test_evidence_record_version_cache_and_immutability()
     test_incremental_candidate_memo_differential_parity()
-    test_stamp_memo_and_check_stamps_skip()
+    test_stamps_release_markets_without_another_tick()
+    test_stamp_headers_and_check_stamps_skip()
     test_review_queue_submit_many_equivalence_c10_and_atomicity()
     test_background_ops_review_sync_nonblocking_and_single_flight()
     test_lightweight_compare_summarize_parity()
@@ -1065,7 +1079,7 @@ def run() -> None:
     test_parallel_revalidation_preserves_high_roi_post_detection_cutoff()
     test_parallel_revalidation_saturated_leg_pool_pickup_timing()
     test_hub_maybe_full_gc_guard()
-    print("tests_loop_perf: ALL OK (14 scenarios)")
+    print("tests_loop_perf: ALL OK (15 scenarios)")
 
 
 if __name__ == "__main__":

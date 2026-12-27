@@ -393,7 +393,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 bettracker_enabled: bool = False,
                 telemetry_store: PrefillTelemetryStore | None = None,
                 shadow_report_path: str | Path | None = None,
-                bettracker_reader: Any = None) -> ThreadingHTTPServer:
+                bettracker_reader: Any = None, resources=None) -> ThreadingHTTPServer:
     operator_origin = validate_operator_origin(operator_origin) if operator_origin is not None else None
     operator_netloc = urlparse(operator_origin).netloc if operator_origin else None
     browse = ArchiveBrowse()
@@ -696,6 +696,16 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     return self._json(404, {"error": "not_found"})
                 fpath, ctype = entry
                 return self._send(200, fpath.read_bytes(), ctype)
+            if path == "/api/resources":
+                if (not self._operator_ok() or len(self.headers.get_all("Host", [])) != 1
+                        or len(self.headers.get_all("Origin", [])) > 1
+                        or self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none")):
+                    return self._json(403, {"error": "operator_origin"})
+                if self.path != path:
+                    return self._json(400, {"error": "invalid_query"})
+                if resources is None:
+                    return self._json(503, {"error": "unavailable"})
+                return self._json(200, resources.snapshot())
             if path == "/api/app/meta":
                 operator = operator_origin is not None
                 if operator and not self._operator_ok():
@@ -707,6 +717,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                     "upstream": operator,
                     "production": False,
                     "preview_tracker": operator,
+                    "resources": operator and resources is not None,
                     "bettracker_v2": operator and bool(bettracker_enabled),
                     "helper_proxy": False,
                     "pilot_available": pilot_available,
