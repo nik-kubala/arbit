@@ -206,24 +206,31 @@ def _is_private_file(st: os.stat_result) -> bool:
 
 def _ensure_private_backup_dir(backup_dir: Path, *, create: bool = True) -> Path:
     p = _reject_symlinks(backup_dir, "Adresár záloh")
-    if p.exists():
-        if not p.is_dir():
-            raise BackupError("not_a_directory", 409, f"Cieľ záloh nie je adresár: {p}")
-        st = p.lstat()
-        if not _is_private_dir(st):
-            raise BackupError(
-                "insecure_permissions",
-                409,
-                f"Adresár záloh {p} musí patriť používateľovi a mať práva presne 0700 "
-                f"(aktuálne {oct(stat.S_IMODE(st.st_mode))})",
-            )
-        return p
-    if not create:
-        raise BackupError("missing_dir", 404, f"Adresár záloh neexistuje: {p}")
-    p.mkdir(parents=True, exist_ok=True)
-    os.chmod(p, 0o700)
-    _reject_symlinks(p, "Adresár záloh")
-    _fsync_dir(p.parent)
+    if not p.exists():
+        if not create:
+            raise BackupError("missing_dir", 404, f"Adresár záloh neexistuje: {p}")
+        # Never chmod an existing directory reached via missing/.. or a racing mkdir.
+        missing = []
+        parent = p
+        while not parent.exists():
+            if parent.name == "..":
+                raise BackupError("invalid_path", 422, "Nejednoznačná cesta k adresáru záloh.")
+            missing.append(parent)
+            parent = parent.parent
+        for directory in reversed(missing):
+            directory.mkdir(mode=0o700, exist_ok=True)
+            _reject_symlinks(directory, "Adresár záloh")
+            _fsync_dir(directory.parent)
+    st = p.lstat()
+    if not stat.S_ISDIR(st.st_mode):
+        raise BackupError("not_a_directory", 409, f"Cieľ záloh nie je adresár: {p}")
+    if not _is_private_dir(st):
+        raise BackupError(
+            "insecure_permissions",
+            409,
+            f"Adresár záloh {p} musí patriť používateľovi a mať práva presne 0700 "
+            f"(aktuálne {oct(stat.S_IMODE(st.st_mode))})",
+        )
     return p
 
 
@@ -857,26 +864,31 @@ def _backup_source(db_path, backup_dir):
             or any(p.is_symlink() or p.exists() for p in (manifest_path_for(src), meta_path_for(src)))):
         raise BackupError("invalid_source_db", 422, "Ako zdroj je potrebná živá DB; zálohu nemožno predatovať.")
     dest = _reject_symlinks(Path(backup_dir))
-    if dest.resolve() == src.parent.resolve() or (dest.exists() and dest.samefile(src.parent)):
+    target, parent = dest.resolve(), src.parent.resolve()
+    if target == parent or (dest.exists() and dest.samefile(src.parent)):
         raise BackupError("same_as_db_dir", 409, "Adresár záloh nesmie byť totožný s adresárom živej DB.")
+    # Creating the destination must not occupy a still-missing state file or SQLite helper.
+    reserved = (".lock", ".writer.lock", ".backup.lock", ".backup.json", ".sha256", ".meta.json",
+                *SQLITE_SIDECAR_SUFFIXES)
+    if any(target.is_relative_to(parent / (src.name + suffix)) for suffix in reserved):
+        raise BackupError("invalid_path", 422, "Cieľ záloh koliduje s pomocným súborom živej DB.")
     return src, src_stat, dest
 
 
 @contextmanager
 def _locked_snapshot(db_path, backup_dir, ts_us, *, scheduled, create_dir=False, recheck_only=False,
                      busy_timeout_s=DEFAULT_BUSY_TIMEOUT_S, backup_pages=DEFAULT_BACKUP_PAGES):
-    """Keep both locks until Ledger has captured the verified artifact's stamp."""
+    """Keep DB.lock → DB.backup.lock → destination until Ledger captures the stamp."""
     ts_us = _now_us(ts_us)
     src, src_stat, dest = _backup_source(db_path, backup_dir)
-    with admission(src, dest, ts_us, scheduled=scheduled, recheck_only=recheck_only) as (proof, confirm):
-        dest_dir = _ensure_private_backup_dir(dest, create=create_dir)
-        if dest_dir.samefile(src.parent):
-            raise BackupError("same_as_db_dir", 409, "Adresár záloh nesmie byť totožný s adresárom živej DB.")
+    with admission(src, dest, ts_us, scheduled=scheduled, recheck_only=recheck_only) as (proof, reserve):
+        dest_dir = _ensure_private_backup_dir(dest, create=create_dir and proof is None)
         with locked_destination(dest_dir) as destination:
             if _incomplete_operation(dest_dir):
                 raise BackupError("backup_incomplete", 409, "Nevyriešená publikácia alebo rotácia záloh.")
             if _sidecars_in_dir(dest_dir):
                 raise BackupError("sidecar_present", 409, "Zálohy obsahujú neoverené SQLite sidecary.")
+            confirm = None
             if proof is None:
                 # First start after upgrade: old writers had no shared receipt.
                 # Do not publish a second daily copy or adopt an unbound file.
@@ -886,6 +898,14 @@ def _locked_snapshot(db_path, backup_dir, ts_us, *, scheduled, create_dir=False,
                         legacy = _LEGACY_DAILY.fullmatch(p.name)
                         if created >= start or (legacy and int(legacy[1]) >= start):
                             raise BackupError("backup_daily_limit", 409, "Dnešná záloha nemá spoločný doklad.")
+                # The path names must still refer to the source we checked and the
+                # private directory we actually locked. No charge until this point.
+                _, source, _ = _backup_source(src, dest_dir)
+                directory = dest_dir.lstat()
+                if (not os.path.samestat(src_stat, source) or not _is_private_dir(directory)
+                        or [directory.st_dev, directory.st_ino] != destination):
+                    raise BackupError("backup_busy", 409, "Zdroj alebo cieľ sa počas prípravy zmenil.")
+                confirm = reserve()
                 result = _publish_snapshot(src, dest_dir, ts_us, busy_timeout_s, backup_pages)
                 proof = {"created_us": ts_us, "filename": result["filename"], "sha256": result["sha256"],
                          "device": src_stat.st_dev, "inode": src_stat.st_ino, "destination": destination}
@@ -1737,7 +1757,7 @@ def prune_backups(
         raise BackupError("invalid_source_db", 422, "Náhľad vyžaduje --db alebo BETTRACKER_DB.")
     source, info, dest = _backup_source(db_path, backup_dir)
     bdir = _ensure_private_backup_dir(dest, create=False)
-    with locked_destination(bdir):
+    with locked_destination(bdir, read_only=True):
         if _incomplete_operation(bdir) or _sidecars_in_dir(bdir):
             raise BackupError("prune_blocked", 409, "Pred náhľadom prever nedokončené zálohy a sidecary.")
         # Inspect only the two schema identifiers. Opening a standalone WAL

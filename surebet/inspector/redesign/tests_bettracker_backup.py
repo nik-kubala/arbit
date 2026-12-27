@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -966,6 +967,10 @@ def _test_deploy_templates() -> None:
     )
     state_dirs = install.split("for d in ", 1)[1].split("; do", 1)[0].replace("\\\n", " ").split()
     assert {"bettracker", "bettracker-backups"} <= set(state_dirs), state_dirs
+    config = dict(line.split("=", 1) for line in env_ex.splitlines() if line.startswith("BETTRACKER_"))
+    writable = {Path(p.removeprefix("-")) for line in svc.splitlines() if line.startswith("ReadWritePaths=")
+                for p in line.split("=", 1)[1].split()}
+    assert writable == {Path(config["BETTRACKER_DB"]).parent, Path(config["BETTRACKER_BACKUPS"])}
 
     for directive in (
         "Type=oneshot",
@@ -1018,6 +1023,154 @@ class BackupPolicy(unittest.TestCase):
     def files(self):
         return {p.name: _sha(p) for p in self.dest.iterdir() if p.is_file()}
 
+    def test_preview_contention_preserves_both_budgets_and_ledger_can_retry_immediately(self):
+        now = limits.boundaries(NOW_US, "day")[0] + 300_000_000
+        old = self.take(now - DAY_US)
+        state = Path(str(self.db) + ".backup.json")
+        original, previous = self.files(), _sha(state)
+        started, release = threading.Event(), threading.Event()
+        verify = bt_backup.verify_backup
+
+        def held(*args, **kwargs):
+            started.set()
+            self.assertTrue(release.wait(10))
+            return verify(*args, **kwargs)
+
+        with Ledger(self.db, backup_dir=self.dest) as ledger, ThreadPoolExecutor(1) as pool:
+            with patch.object(bt_backup, "verify_backup", held):
+                preview = pool.submit(bt_backup.prune_backups, self.dest, db_path=self.db, dry_run=True, now_us=now)
+                try:
+                    self.assertTrue(started.wait(5))
+                    ledger.daily_backup(now)
+                    self.assertFalse(ledger.backed_up(now))
+                    _expect_backup_error(lambda: self.take(now), "backup_busy")
+                    self.assertEqual(self.files(), original)
+                    record = json.loads(state.read_bytes())
+                    with self.subTest(mode="scheduled"):
+                        self.assertIsNone(record["scheduled"])
+                    with self.subTest(mode="predeploy"):
+                        self.assertEqual(record["predeploy"], [now - DAY_US])
+                finally:
+                    release.set()
+                self.assertEqual(preview.result(timeout=5)["kept"], [old["filename"]])
+            self.assertEqual(_sha(state), previous)
+            ledger.daily_backup(now + 1)
+            self.assertTrue(ledger.backed_up(now + 1))
+            self.assertFalse(self.take(now + 2, scheduled=True)["created"])
+            fresh = self.take(now + 3)
+            self.assertTrue(fresh["created"] and ledger.backed_up(now + 3))
+            self.assertEqual(ledger._backup.name, fresh["filename"])
+            record = json.loads(state.read_bytes())
+            self.assertEqual(record["scheduled"], now + 1)
+            self.assertEqual(record["predeploy"], [now - DAY_US, now + 3])
+
+    def test_nonprivate_destination_never_starts_either_limit(self):
+        self.dest.chmod(0o755)
+        with Ledger(self.db, backup_dir=self.dest) as ledger:
+            ledger.daily_backup(NOW_US)
+            for scheduled in (True, False):
+                with self.subTest(scheduled=scheduled):
+                    _expect_backup_error(lambda: self.take(scheduled=scheduled), "insecure_permissions")
+            self.assertFalse(Path(str(self.db) + ".backup.json").exists())
+            self.assertEqual(Path(str(self.db) + ".backup.lock").read_bytes(), b"")
+            self.assertFalse(self.files())
+            self.assertEqual(stat.S_IMODE(self.dest.stat().st_mode), 0o755)
+            self.dest.chmod(0o700)
+            ledger.daily_backup(NOW_US + 1)
+            self.assertTrue(ledger.backed_up(NOW_US + 1))
+        self.assertTrue(self.take(NOW_US + 2)["created"])
+
+    def test_preview_can_share_read_lock_but_excludes_publication(self):
+        fd = os.open(self.dest, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            result = bt_backup.prune_backups(self.dest, db_path=self.db, dry_run=True)
+            self.assertEqual(result["pruned"], [])
+            _expect_backup_error(self.take, "backup_busy")
+            self.assertFalse(Path(str(self.db) + ".backup.json").exists())
+        finally:
+            os.close(fd)
+        self.assertTrue(self.take()["created"])
+
+    def test_missing_component_cannot_redirect_creation_or_chmod_existing_target(self):
+        loose = self.root / "loose"
+        loose.mkdir()
+        loose.chmod(0o755)
+        missing = self.root / "absent"
+        _expect_backup_error(lambda: bt_backup.create_verified_backup(
+            self.db, missing / ".." / "loose", now_us=NOW_US), "invalid_path")
+        self.assertFalse(missing.exists())
+        self.assertEqual(stat.S_IMODE(loose.stat().st_mode), 0o755)
+        self.assertFalse(Path(str(self.db) + ".backup.json").exists())
+
+    def test_invalid_or_denied_destination_has_no_creation_side_effect(self):
+        missing = self.root / "absent"
+        alias = self.root / "link"
+        alias.symlink_to(self.dest)
+        state = Path(str(self.db) + ".backup.json")
+        for dest, code in ((alias / "new", "symlink_rejected"), (self.db.parent, "same_as_db_dir"),
+                           (missing, "missing_dir"), (self.db, "not_a_directory"), (state / "new", "invalid_path")):
+            _expect_backup_error(lambda: bt_backup.create_verified_backup(
+                self.db, dest, create_dir=dest != missing, now_us=NOW_US), code)
+            self.assertFalse(state.exists())
+        self.assertFalse((self.dest / "new").exists())
+        self.assertTrue(self.take()["created"])
+        _expect_backup_error(lambda: bt_backup.create_verified_backup(
+            self.db, missing / "nested", now_us=NOW_US + 1), "backup_cooldown")
+        self.assertFalse(missing.exists())
+
+    def test_replaced_paths_during_locked_preflight_never_start_copy(self):
+        check = bt_backup._sidecars_in_dir
+        for path in (self.db, self.dest):
+            def swap(directory, path=path):
+                result = check(directory)
+                original = path.rename(self.root / "original")
+                if path == self.db:
+                    shutil.copy2(original, path)
+                else:
+                    path.mkdir(mode=0o700)
+                return result
+
+            with patch.object(bt_backup, "_sidecars_in_dir", swap):
+                _expect_backup_error(self.take)
+                self.assertFalse(Path(str(self.db) + ".backup.json").exists())
+                self.assertFalse(self.files())
+            if path == self.db:
+                path.unlink()
+            else:
+                path.rmdir()
+            (self.root / "original").rename(path)
+        self.assertTrue(self.take()["created"])
+
+    def test_all_locks_held_from_preflight_through_rotation_and_ledger_stamp(self):
+        def probe(fn):
+            def checked(*args, **kwargs):
+                for path, mode in ((Path(str(self.db) + ".lock"), fcntl.LOCK_EX),
+                                   (Path(str(self.db) + ".backup.lock"), fcntl.LOCK_SH),
+                                   (self.dest, fcntl.LOCK_SH)):
+                    fd = os.open(path, os.O_RDONLY)
+                    try:
+                        with self.assertRaises(BlockingIOError, msg=f"{fn.__name__}: {path.name}"):
+                            fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                    finally:
+                        os.close(fd)
+                return fn(*args, **kwargs)
+            return checked
+
+        with (Ledger(self.db, backup_dir=self.dest) as ledger,
+              patch.object(limits, "_save", probe(limits._save)),
+              patch.object(bt_backup, "_incomplete_operation", probe(bt_backup._incomplete_operation)),
+              patch.object(bt_backup, "_publish_snapshot", probe(bt_backup._publish_snapshot)),
+              patch.object(bt_backup, "verify_latest_backup", probe(bt_backup.verify_latest_backup)),
+              patch.object(bt_backup, "_retention", probe(bt_backup._retention)),
+              patch.object(bt_backup, "_retire", probe(bt_backup._retire)),
+              patch.object(ledger, "_backup_stamp", probe(ledger._backup_stamp))):
+            ledger.daily_backup(NOW_US)
+            self.assertEqual(ledger._backup_created, NOW_US)
+            fresh = self.take(NOW_US + 1)
+            self.assertEqual(fresh["pruned"]["pruned_count"], 1)
+        self.assertEqual(self.take(NOW_US + 2, scheduled=True)["filename"], fresh["filename"])
+
     def test_legacy_writer_excluded_both_directions_and_one_new_writer(self):
         lock = Path(str(self.db) + ".lock")
         lock.touch(mode=0o600)
@@ -1065,7 +1218,6 @@ class BackupPolicy(unittest.TestCase):
             self.assertEqual(len(list(self.dest.glob("*.sqlite3"))), 1)
 
     def test_busy_during_rotation_does_not_delay_adoption(self):
-        import threading
         rotating, release = threading.Event(), threading.Event()
         rotate = bt_backup._retention
 
@@ -1265,6 +1417,7 @@ class BackupPolicy(unittest.TestCase):
             self.assertFalse(bt_backup.verify_latest_backup(self.dest)["ok"])
             self.assertFalse(bt_backup.inspect_backup_readiness(self.dest, verify_all=True, now_us=NOW_US)["ready"])
             _expect_backup_error(lambda: self.take(NOW_US + HOUR_US), "backup_incomplete")
+            self.assertEqual(json.loads(Path(str(self.db) + ".backup.json").read_bytes())["predeploy"], [])
             self.assertTrue(stage.is_dir())
             self.assertEqual(original, self.files())
 
@@ -1346,7 +1499,6 @@ class BackupPolicy(unittest.TestCase):
         self.assertEqual(list(self.dest.glob("*.sqlite3")), [Path(old["backup_path"])])
 
     def test_concurrent_process_cannot_pass_lock_or_reuse_previous_backup(self):
-        import threading
         started = threading.Event()
         release = threading.Event()
         real_copy = bt_backup._materialize_online_backup
@@ -1394,7 +1546,10 @@ class BackupPolicy(unittest.TestCase):
         old = self.files()
         rogue = self.dest / "unknown.sqlite-wal"
         rogue.touch()
-        _expect_backup_error(lambda: self.take(NOW_US + 3 * DAY_US))
+        state = Path(str(self.db) + ".backup.json")
+        before = _sha(state)
+        _expect_backup_error(lambda: self.take(NOW_US + 3 * DAY_US), "sidecar_present")
+        self.assertEqual(_sha(state), before)
         self.assertTrue(rogue.exists())
         rogue.unlink()
         with patch.object(bt_backup, "verify_latest_backup", return_value={"ok": False}):

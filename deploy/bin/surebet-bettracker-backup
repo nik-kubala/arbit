@@ -6,7 +6,7 @@
 #   surebet-bettracker-backup verify BACKUP_PATH [--manifest PATH] [--json]
 #   surebet-bettracker-backup verify-latest [--backup-dir DIR] [--json]
 #   surebet-bettracker-backup status [--backup-dir DIR] [--max-age-hours H] [--strict] [--json]
-#   surebet-bettracker-backup prune --dry-run [--backup-dir DIR] [--json]
+#   surebet-bettracker-backup prune --dry-run --db PATH [--backup-dir DIR] [--json]
 #
 # Bezpečnostné pravidlá:
 # - umask 077: všetky dočasné aj výsledné súbory sú súkromné (0600/0700).

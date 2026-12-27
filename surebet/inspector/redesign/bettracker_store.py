@@ -947,7 +947,11 @@ class Ledger:
                 if (self._db is not None and self.backup_dir.is_dir()
                         and os.path.samestat(self.path.lstat(), self._source)):
                     self._accept_daily(now, recheck_only=False)
-            except (BetError, OSError, sqlite3.Error, ValueError):
+            except BetError as exc:
+                # A rejected preflight can be retried on the next maintenance tick.
+                if exc.code in ('backup_busy', 'insecure_permissions'):
+                    self._retry_after = 0
+            except (OSError, sqlite3.Error, ValueError):
                 # Neistá záloha blokuje nové riziko, nie príjem dokladov.
                 return
 

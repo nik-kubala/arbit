@@ -70,8 +70,10 @@ majú spolu jeden plánovaný pokus za deň. `backup --scheduled` môže znovu o
 tej istej DB a cieľového adresára (`created=false`); nemení čas ani nerotuje súbory. Dnešná
 historická kópia bez dokladu spôsobí `backup_daily_limit`. `predeploy` a pôvodný `backup` bez
 príznaku vyžadujú novú kópiu. Všetky ciele zdieľajú tri pokusy denne, odstup aspoň hodinu
-aj cez polnoc. Počíta sa aj zlyhanie po rezervácii. Po prvom pokuse v čase T zostávajú
-najviac dva: druhý najskôr T + 1 h a tretí hodinu po skutočnom druhom pokuse.
+aj cez polnoc. Pokus sa rezervuje až po kontrole a výlučnom zamknutí cieľa, pred kopírovaním.
+`backup_busy` pri súbehu s náhľadom ani odmietnutie práv 0755 limit nečerpajú. Po rezervácii
+sa počíta aj zlyhanie alebo prerušenie procesu. Po prvom pokuse v čase T zostávajú najviac
+dva: druhý najskôr T + 1 h a tretí hodinu po skutočnom druhom pokuse.
 Pri DB zachovaj `<DB>.lock`, `<DB>.writer.lock`, `<DB>.backup.lock` a `<DB>.backup.json`
 (0600). Pri zmene cieľa ani pri návrate verzie ich nepremiestňuj a nenuluj.
 
@@ -91,6 +93,8 @@ Pri DB zachovaj `<DB>.lock`, `<DB>.writer.lock`, `<DB>.backup.lock` a `<DB>.back
 3. V `/etc/surebet-server/bettracker-backup.env` (root:root 0600) zachovaj existujúce cesty,
    nastav `BETTRACKER_BACKUP_RETENTION=3` (iná hodnota je chyba). Predvolené limity sú 36 h
    a `BETTRACKER_BACKUP_BUSY_TIMEOUT=10`. DB i zálohy majú oddelené adresáre 0700 vlastníka služby.
+   Over, či `ReadWritePaths` služby záloh pokrývajú cieľ aj rodičovský adresár skutočnej DB
+   (zámky, doklady, dočasné `.bt-limit-*`).
    Príkazy spusti z overeného vydania ako `surebet-server`. Vzor predpokladá `BT` ako absolútnu
    cestu k `deploy/bin/surebet-bettracker-backup`, `DB` a `DIR` podľa skutočnej konfigurácie.
    Súbor číta systemd; pri `runuser` výslovne odovzdaj cesty a prípadné vlastné nastavenia
@@ -113,8 +117,8 @@ Pri DB zachovaj `<DB>.lock`, `<DB>.writer.lock`, `<DB>.backup.lock` a `<DB>.back
    over rovnaký názov a digest opakovaním prvých dvoch kontrol. Doklad na návrat verzie
    archivuj aj s `.sha256` a `.meta.json` mimo rotácie. Ďalšie automatické skripty musia
    volať `predeploy`; `schema.backup` je určená na samostatnú offline migráciu.
-4. Použi spolu kód Inspectora, wrapper, službu a časovač z rovnakého vydania. Skontroluj
-   `ReadWritePaths`, vykonaj `daemon-reload`, obnov iba dotknuté jednotky a over ďalší beh,
+4. Použi spolu kód Inspectora, wrapper, službu a časovač z rovnakého vydania. Vykonaj `daemon-reload`,
+   skontroluj účinné `ReadWritePaths`, obnov iba dotknuté jednotky a over ďalší beh,
    SHA-256 bežiaceho kódu a čerstvé dáta. LIVE zostáva vypnuté. Pri návrate po úspešnom
    `rollback.py --check` vráť spolu pôvodné verzie, jednotky a pôvodnú retenciu zo zálohy env.
    Zachovaj živú DB aj jej WAL, nové fakty, doklady, limity a karanténu. Obnovuj iba do nového cieľa.

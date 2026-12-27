@@ -63,12 +63,14 @@ def ledger_writer(source):
 
 
 @contextmanager
-def locked_destination(directory):
-    """Serialize retention even if two different sources use the same directory."""
+def locked_destination(directory, *, read_only=False):
+    """Only previews may share the directory. All publishers need exclusive access."""
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
-        _lock(fd)
+        _lock(fd, fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
         st = os.fstat(fd)
+        if not os.path.samestat(st, directory.lstat()):
+            raise BackupError("backup_busy", 409, "Adresár záloh sa počas zamykania zmenil.")
         yield [st.st_dev, st.st_ino]
     finally:
         os.close(fd)
@@ -142,10 +144,11 @@ def _save(path, state):
 
 @contextmanager
 def admission(source: Path, destination: Path, now: int, *, scheduled: bool, recheck_only=False):
-    """Reserve durably before any copy. Never replace the inode carrying flock.
+    """Hold the source locks and return either a receipt or a deferred reservation.
 
-    The lock also distinguishes first use from a missing attempt record.
-    Both live beside the source: --backup-dir cannot buy another quota.
+    Check eligibility before creating a destination. The caller must lock and
+    validate it before calling reserve(), which durably charges the attempt
+    and returns the confirmation callback. Never replace the lock inode.
     """
     path = source.with_name(source.name + ".backup.json")
     lock = source.with_name(source.name + ".backup.lock")
@@ -186,14 +189,17 @@ def admission(source: Path, destination: Path, now: int, *, scheduled: bool, rec
             state["predeploy"] = [*attempts, now][-PREDEPLOY_LIMIT:]
         state["proofs"] = proofs
         state["clock"] = clock
-        _save(path, state)
-        if first:
-            if os.write(fd, b"1") != 1:
-                raise _invalid()
-            os.fsync(fd)
 
         def confirm(receipt):
             others = [p for p in proofs if p["destination"] != receipt["destination"]]
             _save(path, dict(state, proofs=[*others, receipt]))
 
-        yield None, confirm
+        def reserve():
+            _save(path, state)
+            if first:
+                if os.write(fd, b"1") != 1:
+                    raise _invalid()
+                os.fsync(fd)
+            return confirm
+
+        yield None, reserve
