@@ -55,6 +55,10 @@ jobs:
             python3 -m surebet.inspector.tests_publication_verified
             cd "$(mktemp -d)"
             python3 -m unittest surebet.inspector.tests_episode_verification
+            cd "$(mktemp -d)"
+            python3 -m unittest \
+              surebet.inspector.redesign.tests_resources \
+              surebet.inspector.redesign.tests_resource_backups
           ) &
           core=$!
           (
