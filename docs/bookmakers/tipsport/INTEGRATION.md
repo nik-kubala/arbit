@@ -33,7 +33,8 @@ Zoznam objavuje zápasy, pohľady aktualizujú trhy viacerých zápasov naraz a 
 ## Znovupoužité spoločné komponenty
 
 Obe cesty používajú `BatchBuilder` a export `/odds/v1`. `cdp_source.py` skladá bunky, `hub_source.py` prekladá
-stav prijímača rozšírenia. `mapping.py` určuje význam trhov.
+stav prijímača rozšírenia. `mapping.py` určuje význam trhov. Runner číta explicitný export cez
+`BaseChromeAdapter`. Predvolený `TipsportAdapter` pridáva stav prijímača a čaká na prvú úspešnú snímku.
 
 ## Mapovanie na kontrakt
 
@@ -42,8 +43,10 @@ v `eventTables`; proti úplnosti môže svedčiť aj `countEventTables`.
 
 ## Konfigurácia, spustenie, testy
 
-Pre povolený zdroj z Gateway musí `INGEST_REMOTE` pre `tipsport` odkazovať na jej export. Bez tohto
-presmerovania používa `adapter.build()` prijímač na `TIPSPORT_SK_LIVE_URL`. Offline test z dočasného adresára
+Pri explicitnom `INGEST_REMOTE` pre `tipsport` použije Runner `build_remote()`. Lokálny `adapter.build()`
+vždy číta prijímač na `TIPSPORT_SK_LIVE_URL`. Priame `TipsportAdapter.from_config(INFO)` použije
+prijímač iba pri chýbajúcom kľúči `tipsport`. Ak je kľúč prítomný, vyžaduje rovnako ako Runner
+text s aspoň jednou neprázdnou adresou exportu, inak vyvolá `AdapterUnavailable`. Offline test z dočasného adresára
 s `PYTHONPATH` nastaveným na koreň repozitára: `python -m surebet.bookmakers.tipsport.tests`.
 
 ## Ladenie

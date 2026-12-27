@@ -14,13 +14,14 @@ zapíše `start_failed` aj pri oneskorenej chybe a štart neopakuje. Dávku s cu
 identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
 
 - **HTTP:** `ingestion.adapter.BaseHttpAdapter` poskytuje oddelené `BatchBuilder`
-  a resync PREMATCH a prípadného in-play prúdu. Fortuna vlastní klienta, pravidlá
-  mapovania, plánovanie a životný cyklus vlákien.
+  a resync PREMATCH a prípadného in-play prúdu. MonacoBet používa iba PREMATCH.
+  Klienta, mapovanie, plánovanie a životný cyklus vlákien riadi príslušný adaptér.
 - **Chrome/CDP:** `ingestion.wire.BaseChromeAdapter.from_config(INFO)` číta
   `/odds/v1` z explicitného exportu alebo Gateway. Niké pridáva deklaráciu odkazov.
   Prehliadač vlastní oddelený kolektor. Pri explicitnom `INGEST_REMOTE`
   použije Runner `registry.build_remote()` bez volania lokálneho `build()`.
-  Čítačom je `RemoteAdapter` alebo jeho špecializácia `REMOTE_ADAPTER` (Niké).
+  Čítačom je `RemoteAdapter` alebo trieda z `REMOTE_ADAPTER`. Chance aj Tipsport
+  tu používajú `BaseChromeAdapter`. Bez presmerovania Tipsport číta prijímač rozšírenia.
   Prázdny export pre daný kľúč zablokuje aj použitie existujúceho producenta.
 - **Povolenie:** registrácia ani `BOOKMAKERS` neprebijú centrálnu konfiguráciu.
   Explicitný `mode` v `bookmakers.json` má prednosť pred `INFO.collector_mode`.
@@ -337,6 +338,12 @@ nohy. Zmena rodín ruší pamäť výpočtu. Samostatný zdroj s datovanými kur
 sa preskočí len v numerickom hľadaní; evidencia identity a jej veto zostávajú.
 `modes.last_batch` používa čas z aktívnej dráhy, nie staršiu vzorku kvality.
 
+**Inspector → Server** (`#server`, Obsidian): pri `--operator-origin` zbiera
+`ResourceDiagnostics` na pozadí stav hosta, služby a profily. `BackupMonitor`
+nezávisle sleduje zmeny archívu a v izolovanom procese overuje najnovšiu zálohu.
+`GET /api/resources` vráti poslednú vzorku aj pri viacerých otvorených kartách.
+Panel obnovuje údaje iba počas zobrazenia. [Kontrakt a konfigurácia](SHARED_CONTRACTS.md#diagnostika-servera).
+
 ### 5.1 Aktívne arbitráže vs. História (Inspector, záložka Arbitráž)
 
 - **Overené:** príležitosti dráhy A Inspectora (`/api/arb` → `opportunities`), so stavom overenia, vkladmi a akciami ako doteraz.
@@ -362,6 +369,12 @@ sa preskočí len v numerickom hľadaní; evidencia identity a jej veto zostáva
 Scanner aj Inspector čítajú `total_stake` z toho istého `SUREBET_OWNER_STAKE_FILE`. Vlastník v Inspectore uloží cez `POST /api/arb/start` vklad a celé `execution` naraz. Zmena samotného vkladu zachová pravidlá. Počiatočné nastavenie: 25 € spolu, 15 € na nohu, 4 prijaté tikety denne, 08:00–22:00 Europe/Bratislava, bez denného stropu v EUR a odstupu (0), iba dve nohy. Vypnutie filtra ukáže aj trojice. Reštart nie je reset.
 
 V BetTrackeri sa každý prijatý tiket počíta raz. Dvojica potrebuje dve voľné miesta. Denný, obrat podľa prijatých vkladov, nie rezervácií. Čas posledného prijatia sa nepreruší polnocou. Na tom istom zápase sa porovnáva smer na tej istej stávkovke. Opačný smer blokuje prípravu, neporovnateľný vyžaduje kontrolu. Bez sprístupnenej účtovnej knihy nemožno overiť osobné čerpanie ani vystavenie. `--bettracker-backups` zostáva podmienkou ostrého zápisu.
+
+Ledger, časovač a CLI zdieľajú `bettracker_backup._locked_snapshot`. `bettracker_backup_limits` uchováva
+pokusy pri zdroji a samostatný doklad pre každý cieľ (zariadenie a inode adresára). Nový Ledger drží
+výlučný `.writer.lock` a spolu so zálohami zdieľaný `.lock`, ktorý vylučuje starý Inspector. Pri výmene
+dokladu Ledger pod zámkami overí jeho zhodu so zdrojom a najnovšou kópiou bez ďalšej publikácie.
+[Limity a prechod zo starej verzie](redesign-bettracker-api.md#zálohy-pred-nasadením).
 
 Alternatíva s rôznymi stávkovkami musí prejsť vlastným overením. Poradie podľa `static/assisted.js` vyjadruje podmienky storna, nie záruku. `static/execution.js` je spoločná kalkulačka pre Inspector a lokálny HUD. Strop 4,13 € dovolí navrhnúť najviac 4 celé eurá. Už prijatú sumu nemení. Pri zmene kurzu skontroluj oba scenáre vrátane najhoršieho výsledku. Záporný alebo nulový výsledok nie je surebet. Podanie, overenie prijatia a prípadné storno robí človek.
 
