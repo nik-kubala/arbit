@@ -7,7 +7,7 @@ import threading
 import time
 from urllib.parse import quote
 
-from ...ingestion.adapter import Adapter, BatchBuilder, Item, market_times, restamp_identical
+from ...ingestion.adapter import BaseHttpAdapter, Item, market_times, restamp_identical
 from ...ingestion.contract import OPEN, Coverage, Health
 from ...ingestion.freshness import PrematchFreshnessPolicy, UNIFIED_300S_MODE
 from ...ingestion.refresh import (RefreshResult, STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED,
@@ -22,17 +22,15 @@ BATCH = 160
 REFRESH_BATCH = 64
 
 
-class MonacoBet(Adapter):
-    info = INFO
-
+class MonacoBet(BaseHttpAdapter):
     def __init__(self, client, clock=time.time, stop_file=Path("ACCESS-STOP"), *,
                  overlap=None, revalidation=True,
                  freshness_policy: PrematchFreshnessPolicy | None = None):
-        self.client, self.clock, self.stop_file = client, clock, stop_file
+        super().__init__(INFO, clock=clock)
+        self.client, self.stop_file = client, stop_file
         self.claim = stop_file.with_name(stop_file.name + ".resuming")
         self._freshness = freshness_policy or PrematchFreshnessPolicy(mode=UNIFIED_300S_MODE)
         self.max_age = self._freshness.effective_candidate_max_age(mapping.MAX_AGE)
-        self.builder = BatchBuilder(INFO.bookmaker, "prematch", clock)
         self.lock = threading.Lock()
         self.done = threading.Event()
         self.thread = threading.Thread(target=self._serve, name=INFO.key, daemon=True)
@@ -172,7 +170,7 @@ class MonacoBet(Adapter):
 
     def resync(self, source):
         with self.lock:
-            self.builder.reset()
+            super().resync(source)
 
     def collect(self):
         with self.lock:
@@ -184,7 +182,7 @@ class MonacoBet(Adapter):
             if health.usable and not any(it.confirmed_at + self.max_age >= self.clock()
                                          for it in self.items.values()):
                 health = Health(False, "stale")
-            return [self.builder.build(self._identity_items(), health, self.coverage)]
+            return [self._prematch.build(self._identity_items(), health, self.coverage)]
 
     def _identity_items(self):
         # Kolízia môže pribudnúť v inej dávke. Veto mení export oboch, nie čas ich cien.
@@ -263,7 +261,7 @@ class MonacoBet(Adapter):
                             continue
                         with self.lock:
                             self.items.clear()
-                            self.builder.reset()
+                            self._prematch.reset()
                             self.coverage = Coverage(complete=False)
                             self.finished = False
                             self.boosted.clear()

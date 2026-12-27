@@ -1301,10 +1301,10 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output-dir",
         default=os.environ.get("PHASE_B_RO_OUTPUT_DIR", ""),
-        help="Directory for auto-named sanitized JSON reports and PNG screenshots.",
+        help="Directory for sanitized JSON reports; --offline-fixture also requests PNG unless --no-screenshot.",
     )
     parser.add_argument("--report-out", default="", help="Explicit path for sanitized JSON report (mode 0600).")
-    parser.add_argument("--screenshot-out", default="", help="Explicit path for PNG screenshot (mode 0600).")
+    parser.add_argument("--screenshot-out", default="", help="Unredacted PNG path (0600); ignored outside --offline-fixture.")
     parser.add_argument("--no-screenshot", action="store_true", help="Skip PNG screenshot output.")
     parser.add_argument("--user-data-dir", default="", help="Explicit isolated Chromium profile directory override.")
     parser.add_argument(
@@ -1343,7 +1343,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--offline-fixture",
         action="store_true",
-        help="Allow loopback-only local HTML fixture probe without external proxy.",
+        help="Trusted synthetic fixtures only. Checks the loopback URL, not page content. Never use real data or profiles.",
     )
     parser.add_argument(
         "--dry-run-preflight",
@@ -1493,13 +1493,16 @@ def main(argv: list[str] | None = None) -> int:
         ts_tag = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
         explicit_report_out = bool(args.report_out)
         report_path: Path | None = Path(args.report_out) if args.report_out else None
-        screenshot_path: Path | None = Path(args.screenshot_out) if args.screenshot_out else None
-        if args.output_dir:
-            out_dir = Path(args.output_dir)
-            if report_path is None:
-                report_path = out_dir / f"ro-probe-{bookmaker}-{ts_tag}.json"
-            if screenshot_path is None and not args.no_screenshot:
-                screenshot_path = out_dir / f"ro-probe-{bookmaker}-{ts_tag}.png"
+        if args.output_dir and report_path is None:
+            report_path = Path(args.output_dir) / f"ro-probe-{bookmaker}-{ts_tag}.json"
+
+        # Older readers may capture whenever a path is supplied. Decide before delegation.
+        screenshot_path: Path | None = None
+        if args.offline_fixture and not args.no_screenshot:
+            if args.screenshot_out:
+                screenshot_path = Path(args.screenshot_out)
+            elif args.output_dir:
+                screenshot_path = Path(args.output_dir) / f"ro-probe-{bookmaker}-{ts_tag}.png"
 
         frame_origins = list(args.allowed_frame_origin)
         if not frame_origins and bookmaker in DEFAULT_ALLOWED_FRAME_ORIGINS:
@@ -1529,7 +1532,7 @@ def main(argv: list[str] | None = None) -> int:
                 cli_cmd.append("--allow-loopback-proxy-for-test")
         if report_path is not None:
             cli_cmd.extend(["--report-out", str(report_path)])
-        if screenshot_path is not None and not args.no_screenshot:
+        if screenshot_path is not None:
             cli_cmd.extend(["--screenshot-out", str(screenshot_path)])
         if user_data_dir:
             cli_cmd.extend(["--user-data-dir", user_data_dir])
@@ -1564,7 +1567,7 @@ def main(argv: list[str] | None = None) -> int:
             "cpu_psi": cpu_psi_info,
             "proxy": proxy_summary,
             "report_out": str(report_path) if report_path else None,
-            "screenshot_out": str(screenshot_path) if (screenshot_path and not args.no_screenshot) else None,
+            "screenshot_out": str(screenshot_path) if screenshot_path else None,
         }
 
         if args.dry_run_preflight:
@@ -1591,7 +1594,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if report_path is not None:
             report_path.parent.mkdir(parents=True, exist_ok=True)
-        if screenshot_path is not None and not args.no_screenshot:
+        if screenshot_path is not None:
             screenshot_path.parent.mkdir(parents=True, exist_ok=True)
 
         proc: subprocess.Popen[Any] | None = None
