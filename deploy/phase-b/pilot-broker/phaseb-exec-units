@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -I
+"""Samostatná správa exec socketu. Bez --apply sa hostiteľ ani nečíta."""
+import argparse
+import fcntl
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+
+SOURCE = Path(__file__).resolve().parent / "systemd"
+BROKER = Path("/opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-exec-broker")
+UNITS = Path("/etc/systemd/system")
+LOCK = Path("/run/surebetctl.lock")
+APPROVAL = Path("/run/surebet-server/live-approved")
+ACTIVE = Path("/run/surebet-phase-b-exec-guard/active")
+GUARD = "surebet-server-collection-guard.service"
+SOCKET = "surebet-phase-b-exec-broker.socket"
+SERVICE = "surebet-phase-b-exec-broker.service"
+HOOK = Path(GUARD + ".d/60-phase-b-exec.conf")
+
+
+def ctl(*args):
+    return subprocess.check_output(["/usr/bin/systemctl", *args], text=True).strip()
+
+
+def prop(unit, key):
+    return ctl("show", "--value", "-p", key, unit)
+
+
+def stop():
+    units = [u for u in (SOCKET, SERVICE) if prop(u, "LoadState") not in ("not-found", "masked")]
+    if units:
+        ctl("stop", *units)
+
+
+def approved():
+    return APPROVAL.is_file() and ACTIVE.is_dir() and prop(GUARD, "ActiveState") == "active"
+
+
+def start():
+    if not BROKER.is_file() or BROKER.read_bytes() != (SOURCE.parent / BROKER.name).read_bytes():
+        raise SystemExit("Nezhoduje sa verzia exec brokera.")
+    for path in (HOOK, SOCKET, SERVICE):
+        target = UNITS / path
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != (SOURCE / path).read_bytes():
+            raise SystemExit("Chýba aktuálna inštalácia exec jednotiek.")
+    if str(UNITS / HOOK) not in prop(GUARD, "DropInPaths").split():
+        raise SystemExit("Guard nemá načítaný exec drop-in.")
+    for unit in (SOCKET, SERVICE):
+        if (prop(unit, "DropInPaths") or GUARD not in prop(unit, "Requisite").split()
+                or GUARD not in prop(unit, "StopPropagatedFrom").split()):
+            raise SystemExit("Neočakávané efektívne väzby alebo override exec jednotiek.")
+    if any(prop(u, "NeedDaemonReload") != "no" for u in (GUARD, SOCKET, SERVICE)) or not approved():
+        raise SystemExit("Chýba aktívny, schválený guard s aktuálnymi jednotkami.")
+    for unit in (SOCKET, SERVICE):
+        if prop(unit, "ActiveState") == "failed":
+            ctl("reset-failed", unit)
+    try:
+        ctl("start", SOCKET)
+        if not approved() or prop(SOCKET, "ActiveState") != "active":
+            raise SystemExit("Guard alebo socket nie je aktívny.")
+    except (subprocess.CalledProcessError, SystemExit):
+        stop()
+        raise
+
+
+def replace_units(rollback):
+    if APPROVAL.exists() or prop(GUARD, "ActiveState") not in ("inactive", "failed"):
+        raise SystemExit("Inštalácia a rollback vyžadujú odstavený zber.")
+    stop()
+    hook = UNITS / HOOK
+    if hook.is_symlink() or (hook.exists() and hook.read_bytes() != (SOURCE / HOOK).read_bytes()):
+        raise SystemExit("Cudzí drop-in guardu; skontroluj ho ručne.")
+    # Replace atomically, never follow an old mask or overwrite its target.
+    with tempfile.TemporaryDirectory(dir=UNITS) as tmp:
+        staged = Path(tmp) / "unit"
+        for path in (SOCKET, SERVICE, HOOK):
+            target = UNITS / path
+            if rollback and path == HOOK:
+                target.unlink(missing_ok=True)
+                continue
+            if rollback:
+                staged.symlink_to("/dev/null")
+            else:
+                target.parent.mkdir(exist_ok=True)
+                shutil.copyfile(SOURCE / path, staged)
+                staged.chmod(0o644)
+            staged.replace(target)
+    ctl("daemon-reload")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("install", "start", "stop", "rollback"))
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.apply:
+        print(f"DRY-RUN: exec {args.action}; zmeny vyžadujú --apply.")
+        return
+    if os.geteuid() != 0:
+        raise SystemExit("Vyžaduje root.")
+    with LOCK.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action == "stop":
+            stop()
+        elif args.action == "start":
+            start()
+        else:
+            replace_units(args.action == "rollback")
+
+
+if __name__ == "__main__":
+    main()
