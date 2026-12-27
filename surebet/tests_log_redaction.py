@@ -22,10 +22,12 @@ def transport_error(category=requests.ConnectionError):
     return error
 
 
-def rate_limit(body):
+def rate_limit(body, header=None):
     response = requests.Response()
     response.status_code = 429
     response._content = (body if isinstance(body, str) else json.dumps(body)).encode()
+    if header is not None:
+        response.headers["Retry-After"] = header
     return response
 
 
@@ -52,19 +54,82 @@ class LogRedaction(unittest.TestCase):
         sender.calc_button = False
         accepted = Mock(ok=True)
         accepted.json.return_value = {"result": {"message_id": 17}}
-        invalid = (MARK, {"parameters": {"retry_after": MARK}}, [MARK], {"parameters": {"retry_after": -1}})
+        invalid = [MARK, [MARK], {"parameters": [MARK]}]
+        invalid.extend({"parameters": {"retry_after": raw}} for raw in
+                       (MARK, -1, -0.5, True, False, float("nan"), float("inf"), float("-inf"), {"value": MARK}))
         for case, body in enumerate(invalid):
-            with self.subTest(case=case), patch.object(requests, "post", side_effect=[rate_limit(body), accepted]), \
+            with self.subTest(case=case), patch.object(requests, "post", side_effect=[rate_limit(body, MARK), accepted]), \
                     patch.object(notifier.time, "sleep") as sleep, self.assertLogs(notifier.log) as logs:
                 self.assertEqual(notifier.send_checked(sender, MARK, lambda: True), 17)
                 sleep.assert_called_once_with(3)
                 self.assert_clean(logs)
                 self.assertTrue(any("HTTP 429" in line for line in logs.output))
 
+    def test_notifier_waits_for_longer_of_header_and_body(self):
+        sender = notifier.TelegramNotifier(MARK, MARK)
+        sender.calc_button = False
+        accepted = Mock(ok=True)
+        accepted.json.return_value = {"result": {}}
+        cases = (
+            (MARK, "25", 25),
+            ("", "Thu, 01 Jan 1970 00:00:25 GMT", 25),
+            ({"parameters": {"retry_after": [MARK]}}, "23", 23),
+            ({"parameters": {"retry_after": 15.0}}, None, 15),
+            ({"parameters": {"retry_after": 7.25}}, "5", 8),
+            ({"parameters": {"retry_after": 1}}, "17", 17),
+        )
+        with self.assertLogs(notifier.log) as logs, patch.object(notifier.time, "time", return_value=0):
+            for case, (body, header, delay) in enumerate(cases):
+                with self.subTest(case=case), patch.object(notifier.time, "sleep") as sleep, \
+                        patch.object(requests, "post", side_effect=[rate_limit(body, header), accepted]):
+                    self.assertTrue(sender.send(MARK))
+                    sleep.assert_called_once_with(delay)
+        self.assert_clean(logs)
+
+    def test_notifier_repeated_429_does_not_expand_attempt_budget(self):
+        sender = notifier.TelegramNotifier(MARK, MARK)
+        sender.calc_button = False
+        with patch.object(requests, "post", return_value=rate_limit({}, "1")) as post, \
+                patch.object(notifier.time, "sleep"):
+            self.assertFalse(sender.send(MARK))
+            self.assertEqual(post.call_count, 6)  # HTML aj čistý text, najviac tri pokusy pre každý
+
+    def test_notifier_excess_wait_blocks_plain_text_and_immediate_new_send_after_edit(self):
+        for response in (rate_limit({"parameters": {"retry_after": 45.0}}), rate_limit("not modified", "45")):
+            sender = notifier.TelegramNotifier(MARK, MARK)
+            sender.calc_button = False
+            accepted = Mock(ok=True)
+            accepted.json.return_value = {"result": {}}
+            with patch.object(requests, "post", side_effect=[response, accepted]) as post, \
+                    patch.object(notifier.time, "sleep") as sleep, patch.object(notifier.time, "monotonic") as clock, \
+                    self.assertLogs(notifier.log) as logs:
+                clock.return_value = 10
+                self.assertFalse(sender.edit(17, MARK))
+                clock.return_value = 54
+                self.assertFalse(sender.send(MARK))
+                self.assertEqual(post.call_count, 1)
+                sleep.assert_not_called()
+                clock.return_value = 55
+                self.assertTrue(sender.send(MARK))
+            self.assert_clean(logs)
+            self.assertTrue(any("HTTP 429" in line for line in logs.output))
+
+    def test_notifier_large_integer_does_not_overflow_into_short_retry(self):
+        delay = 10 ** 400  # platné celé číslo mimo rozsahu float
+        for response in (rate_limit({"parameters": {"retry_after": delay}}), rate_limit({}, str(delay))):
+            sender = notifier.TelegramNotifier(MARK, MARK)
+            sender.calc_button = False
+            with patch.object(requests, "post", return_value=response) as post, \
+                    patch.object(notifier.time, "sleep") as sleep, self.assertLogs(notifier.log) as logs:
+                self.assertFalse(sender.send(MARK))
+                sleep.assert_not_called()
+                self.assertEqual(post.call_count, 1)
+            self.assert_clean(logs)
+
     def test_notifier_edit_rechecks_permission_after_429(self):
         sender = notifier.TelegramNotifier(MARK, MARK)
         sender.calc_button = False
-        for raw, delay in ((45, 30), ("7", 7)):
+        for raw, delay in ((30, 30), ("7", 7)):
             limited = rate_limit({"parameters": {"retry_after": raw}})
             allowed = iter([True, False])
             with self.subTest(delay=delay), patch.object(requests, "post", side_effect=[limited, Mock(ok=True)]), \
@@ -85,9 +150,9 @@ class LogRedaction(unittest.TestCase):
             self.assertTrue(any(method in line and "ConnectionError" in line for line in logs.output))
         self.assertTrue(any("sendMessage" in line and "HTTP 403" in line for line in logs.output))
 
-    def test_calc_edit_handles_malformed_and_capped_429(self):
+    def test_calc_edit_handles_malformed_and_in_budget_429(self):
         tip = {"chat": MARK, "mid": 17, "parts": {}}
-        for body, delay in (({"parameters": [MARK]}, 3), ({"parameters": {"retry_after": 45}}, 20)):
+        for body, delay in (({"parameters": [MARK]}, 3), ({"parameters": {"retry_after": 20.0}}, 20)):
             with self.subTest(delay=delay), patch.object(calc, "_current_tip", return_value=True), \
                     patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "sleep") as sleep, \
                     patch.object(calc._SESSION, "post", side_effect=[rate_limit(body), Mock(ok=True)]), \
@@ -97,6 +162,18 @@ class LogRedaction(unittest.TestCase):
                 self.assert_clean(logs)
                 self.assertTrue(any("editMessageText" in line and "HTTP 429" in line for line in logs.output))
 
+    def test_calc_edit_does_not_retry_over_budget_or_after_tip_expires(self):
+        tip = {"chat": MARK, "mid": 17, "parts": {}}
+        for header, waits, still_current in (("25", [], True), ("15", [15], False)):
+            with self.subTest(waits=waits), patch.object(calc, "_current_tip", side_effect=[True, True, still_current]), \
+                    patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "sleep") as sleep, \
+                    patch.object(calc._SESSION, "post", return_value=rate_limit(MARK, header)) as post, \
+                    self.assertLogs("surebet") as logs:
+                self.assertFalse(calc._edit(MARK, tip, 10))
+                self.assertEqual(post.call_count, 1)
+                self.assertEqual([c.args[0] for c in sleep.call_args_list], waits)
+                self.assert_clean(logs)
+
     def test_calc_button_cleanup_survives_malformed_429(self):
         with TemporaryDirectory() as tmp, patch.object(calc, "TIPS_FILE", Path(tmp) / "tips"), \
                 patch.object(calc, "OLD_V1_TIPS", Path(tmp) / "old"), patch.object(calc, "_TIPS", None), \
@@ -105,6 +182,19 @@ class LogRedaction(unittest.TestCase):
             calc.OLD_V1_TIPS.write_text(json.dumps({f"{MARK}:17": {}}), encoding="utf-8")
             self.assertEqual(calc.strip_old_buttons([MARK], before=0, pause=0), 1)
             sleep.assert_any_call(5)
+        self.assert_clean(logs)
+
+    def test_calc_cleanup_stops_on_excess_wait(self):
+        with TemporaryDirectory() as tmp, patch.object(calc, "TIPS_FILE", Path(tmp) / "tips"), \
+                patch.object(calc, "OLD_V1_TIPS", Path(tmp) / "old"), patch.object(calc, "_TIPS", None), \
+                patch.object(calc, "CLEANUP_FLAG", Path(tmp) / "flag"), \
+                patch.object(calc._SESSION, "post", return_value=rate_limit({}, "61")) as post, \
+                patch.object(calc.time, "sleep") as sleep, self.assertLogs("surebet") as logs:
+            calc.OLD_V1_TIPS.write_text(json.dumps({f"{MARK}:17": {}, f"{MARK}:18": {}}), encoding="utf-8")
+            calc._cleanup_once([MARK], before=0)
+            self.assertFalse(calc.CLEANUP_FLAG.exists())
+            self.assertEqual(post.call_count, 1)
+            sleep.assert_not_called()
         self.assert_clean(logs)
 
     def test_callback_and_unauthorized_verdict(self):

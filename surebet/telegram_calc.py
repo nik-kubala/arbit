@@ -347,7 +347,7 @@ def _api(token: str, method: str, **payload):
     except requests.RequestException as ex:
         log.warning("Telegram %s nedostupný: %s", method, type(ex).__name__)
         return None
-    if not r.ok and "not modified" not in r.text:
+    if not r.ok and (r.status_code == 429 or "not modified" not in r.text):
         log.warning("Telegram %s odmietol (HTTP %s, %.1f s)", method, r.status_code, time.time() - t0)
     elif method != "getUpdates" and time.time() - t0 > 2:
         log.warning("Telegram %s pomalý: %.1f s", method, time.time() - t0)
@@ -369,10 +369,13 @@ def _edit(token: str, tip: dict, amount: float) -> bool:
         if not _current_tip(tip):
             return False
         r = _api(token, "editMessageText", **base, **payload)
-        if r is not None and (r.ok or "not modified" in r.text):
-            return True
         if r is not None and r.status_code == 429:
-            time.sleep(telegram_retry_after(r, limit=20))
+            delay = telegram_retry_after(r)
+            if delay > 20:
+                return False
+            time.sleep(delay)
+        elif r is not None and (r.ok or "not modified" in r.text):
+            return True
     return False
 
 
@@ -723,9 +726,9 @@ CLEANUP_PAUSE = 1.0
 OLD_V1_TIPS = Path("telegram_tipy.json")      # tipy z 1. verzie kalkulačky (tlačidlo „🧮 Môj vklad“ s iným správaním)
 
 
-def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -> int:
+def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -> int | None:
     """Jednorazovo odstráni tlačidlá kalkulačky zo starých tipov (staršie verzie: 50/100/200/500, 1. verzia)
-    – tlačidlá ostanú len na nových tipoch. Vráti počet upravených správ."""
+    – tlačidlá ostanú len na nových tipoch. Vráti počet úprav, pri prerušení pre dlhé čakanie None."""
     from .notifier import telegram_retry_after
 
     bots = {t.split(":")[0]: t for t in tokens}
@@ -743,10 +746,13 @@ def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -
             for _ in range(2):
                 r = _api(tok, "editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": []})
                 if r is not None and r.status_code == 429:
-                    time.sleep(telegram_retry_after(r, limit=60, default=5))
+                    delay = telegram_retry_after(r, default=5)
+                    if delay > 60:
+                        return None
+                    time.sleep(delay)
                     continue
                 break
-            if r is not None and (r.ok or "not modified" in r.text):
+            if r is not None and r.status_code != 429 and (r.ok or "not modified" in r.text):
                 done += 1
                 break
         if key:
@@ -768,7 +774,8 @@ def _cleanup_once(tokens: list, before: float) -> None:
     if CLEANUP_FLAG.exists():
         return
     try:
-        strip_old_buttons(tokens, before)
+        if strip_old_buttons(tokens, before) is None:
+            return  # prerušené upratovanie neoznačiť ako dokončené
     except Exception as exc:  # noqa: BLE001 – upratovanie nesmie zhodiť bota
         log.error("Odstránenie starých tlačidiel zlyhalo: %s", type(exc).__name__)
     try:
