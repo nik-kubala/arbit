@@ -78,6 +78,26 @@ export function coverageNote(data, range, metric) {
     (isNum(data.ram_history_at) ? ` · do ${fmt.time(end)}` : '');
 }
 
+const statuses = { active: 'Beží', inactive: 'Vypnutá', failed: 'Chyba', activating: 'Štartuje' };
+const stateLabel = state => typeof state === 'string' && Object.hasOwn(statuses, state) ? statuses[state] : 'Neznámy';
+const badge = (tone, text) => h('span', { class: 'rs-status', dataset: { tone }, role: 'status' }, text);
+
+function monitorSummary(data) {
+  const fresh = data.state === 'fresh' && data.monitor_state === 'fresh';
+  const guard = fresh ? data.guard : null;
+  const approved = guard?.approved === true ? 'áno' : guard?.approved === false ? 'nie' : 'neznáme';
+  const tone = guard?.state === 'failed' ? 'error'
+    : guard?.state === 'active' && guard.approved === true ? 'neutral' : 'warning';
+  const stop = guard?.last_stop_at;
+  const count = fresh && Number.isSafeInteger(data.alert_count) && data.alert_count >= 0 ? data.alert_count : null;
+  const pss = fresh ? data.pss_state : null;
+  return bar(badge(tone, `Stav stráže zberu: ${stateLabel(guard?.state)}`),
+    note(`Schválenie: ${approved}`),
+    note(`Posledný STOP: ${isNum(stop) && stop > 0 && stop <= data.host_at ? fmt.dateTime(stop) : 'neznámy'}`),
+    badge(count > 0 ? 'warning' : 'neutral', `Upozornenia monitora: ${fmt.num(count)}`),
+    note(`PSS: ${pss === 'available' ? 'dostupné' : pss === 'partial' ? 'neúplné' : 'nedostupné'}`));
+}
+
 function summary(data) {
   const c = data.current || {};
   const status = resourceStatus(data);
@@ -89,10 +109,11 @@ function summary(data) {
       stat('Využitie CPU', fmt.pct(c.cpu_pct, 1), `RAM ${fmt.pct(percent(c.available_mb, c.total_mb), 1)} z ${memorySize(c.total_mb)}`),
       stat('Obsadenie disku', fmt.pct(disk, 1), `Voľné ${memorySize(c.disk_free_mb)} z ${memorySize(c.disk_total_mb)}`),
       stat('Príjem zo siete', rate(c.rx_bps), `Odoslané ${rate(c.tx_bps)}`)),
-    bar(h('span', { class: 'rs-status', dataset: { tone: status.tone }, role: 'status' }, status.text),
+    bar(badge(status.tone, status.text),
       data.incomplete ? note('Časť histórie RAM chýba') : null,
       note(ico('refresh', { size: 13 }), data.host_at ? ` Monitor ${fmt.dateTime(data.host_at)}` : ' Monitor nedostupný',
         ' · obnova 15 s')),
+    monitorSummary(data),
   ];
 }
 
@@ -152,10 +173,9 @@ function trends(data, state, update, width) {
   ];
 }
 
-const statuses = { active: 'Beží', inactive: 'Vypnutá', failed: 'Chyba', activating: 'Štartuje' };
-
 function services(data, state, update) {
-  const rows = data.services || [];
+  // Older snapshots were ordered by RAM alone. Keep failures visible when collapsed.
+  const rows = [...(data.services || [])].sort((a, b) => Number(b.active === 'failed') - Number(a.active === 'failed'));
   const count = rows.filter(r => r.commit).length;
   const drift = data.drift === true ? 'Rôzne revízie' : data.drift === false ? 'Zhodné známe revízie' : 'Bez porovnania revízií';
   const td = (...children) => h('td', ...children);
@@ -165,7 +185,7 @@ function services(data, state, update) {
       h('table', { class: 'obs-table', 'aria-label': 'Využitie podľa služby' },
         h('thead', h('tr', ['Služba', 'Stav', 'RAM', 'CPU', 'Reštarty', 'Commit'].map(t => h('th', { scope: 'col' }, t)))),
         h('tbody', rows.slice(0, state.expanded ? rows.length : 6).map(s =>
-          h('tr', h('th', { scope: 'row' }, s.name), td(statuses[s.active] || '–'),
+          h('tr', h('th', { scope: 'row' }, s.name), td(stateLabel(s.active)),
             td(memorySize(s.memory_mb)),
             td(fmt.pct(s.cpu_pct, 1)), td(fmt.num(s.restarts)), td(s.commit || '–'))))),
       bar(note('100 % CPU = jedno jadro · – bez údaja'),

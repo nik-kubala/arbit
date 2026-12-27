@@ -2,6 +2,8 @@
 import http.client
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -430,6 +432,219 @@ class Files(unittest.TestCase):
         with path.open("a") as out:
             out.write(json.dumps({"at": start + 119, "av": 0}) + "\n")
         self.assertIsNone(host_history(self.root, self.now)["48h"][0]["max_gap_s"])
+
+
+class MonitorPipeline(unittest.TestCase):
+    """Systemd and the host are synthetic; use the real status, history and cached wire view."""
+
+    def setUp(self):
+        from .resources import ResourceDiagnostics
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.proc = self.root / "proc"
+        self.proc.mkdir()
+        (self.proc / "meminfo").write_text("MemTotal: 16384000 kB\nMemAvailable: 12288000 kB\n")
+        self.path = self.root / "status.json"
+        self.history = self.root / "history.json"
+        self.approval = self.root / "approved"
+        self.now = 1_798_761_600
+        self.d = ResourceDiagnostics(self.path, proc=self.proc)
+
+    def collect(self, shows, journal=""):
+        from ...server import monitor
+        units = {f"surebet-server-{key}.service": value for key, value in shows.items()}
+
+        def systemctl(argv, **kwargs):
+            result = units[argv[2]]
+            if isinstance(result, Exception):
+                raise result
+            rc, text = result if isinstance(result, tuple) else (0, result)
+            return subprocess.CompletedProcess(argv, rc, text, "private_marker")
+
+        with patch.object(monitor.subprocess, "run", systemctl), \
+                patch.object(monitor.platform, "node", return_value="private_marker"), \
+                patch.object(monitor, "read_loadavg", return_value=[0, 0, 0]), \
+                patch.object(monitor, "statvfs_mb", return_value={"free_mb": 2048, "total_mb": 4096}):
+            self.status = monitor.collect_once(
+                self.now, str(self.path), str(self.history), units=list(units),
+                proc_root=str(self.proc), disk_path=str(self.root), approval_path=str(self.approval),
+                journal_runner=lambda _: journal)
+        return self.view()
+
+    def view(self):
+        self.d.sample(self.now)
+        view = self.d.snapshot(self.now)
+        self.assertNotIn("private_marker", json.dumps(view, allow_nan=False))
+        return view
+
+    def test_failed_queries_discard_even_plausible_stdout(self):
+        view = self.collect({
+            "scanner": (1, "ActiveState=active\nMemoryCurrent=1048576\nNRestarts=4"),
+            "gateway": OSError("private_marker"), "inspector": subprocess.TimeoutExpired("show", 10),
+            "worker": "", "gone": "LoadState=not-found\nActiveState=inactive\nNRestarts=0",
+        })
+        self.assertEqual(len(view["services"]), 5)
+        for row in view["services"]:
+            with self.subTest(service=row["name"]):
+                self.assertEqual(row["active"], "unknown")
+                for key in ("cpu_pct", "memory_mb", "restarts"):
+                    self.assertIsNone(row[key])
+                unit = f"surebet-server-{row['name']}.service"
+                self.assertIsNone(self.status["units"][unit]["cpu_seconds"])
+                self.assertIsNone(self.status["memory"]["samples"][-1]["units"][unit])
+
+    def test_gaps_do_not_seed_cpu_or_restart_deltas_and_measured_zero_survives(self):
+        unit = "surebet-server-scanner.service"
+        zero = "ActiveState=inactive\nMemoryCurrent=0\nNRestarts=0\nCPUUsageNSec=0"
+        self.collect({"scanner": zero})
+        self.now += 15
+        row, = self.collect({"scanner": zero})["services"]
+        self.assertEqual((row["active"], row["memory_mb"], row["cpu_pct"], row["restarts"]),
+                         ("inactive", 0, 0, 0))
+        self.assertEqual(self.status["units"][unit]["cpu_seconds"], 0)
+        self.now += 15
+        row, = self.collect({"scanner": "ActiveState=active\nMemoryMax=1048576\nCPUUsageNSec=-1"})["services"]
+        self.assertEqual((row["active"], row["memory_mb"], row["cpu_pct"], row["restarts"]),
+                         ("active", None, None, None))
+        sample = json.loads(self.history.read_text())["samples"][-1]
+        for key in ("units_mb", "cpu", "restarts"):
+            self.assertIsNone(sample[key][unit])
+        self.now += 15
+        row, = self.collect({"scanner": "ActiveState=active\nCPUUsageNSec=1500000000\nNRestarts=3"})["services"]
+        self.assertIsNone(row["cpu_pct"])
+        self.assertFalse(self.status["alerts"])
+        self.now += 15
+        view = self.collect({"scanner": "ActiveState=active\nCPUUsageNSec=3000000000\nNRestarts=4"})
+        self.assertEqual(view["services"][0]["cpu_pct"], 10)
+        self.assertEqual(view["alert_count"], 1)
+
+    def test_unset_systemd_counters_do_not_trigger_memory_or_restart_alerts(self):
+        self.collect({"scanner": "ActiveState=active\nNRestarts=1\nCPUUsageNSec=5"})
+        self.now += 15
+        unset = "18446744073709551615"
+        view = self.collect({"scanner": f"ActiveState=active\nMemoryMax=1048576\nMemoryCurrent={unset}\n"
+                                        f"CPUUsageNSec={unset}\nNRestarts=-1"})
+        row, = view["services"]
+        self.assertEqual((row["memory_mb"], row["cpu_pct"], row["restarts"]), (None, None, None))
+        self.assertFalse(self.status["alerts"])
+
+    def incident(self):
+        return self.collect({
+            **{f"worker{i}": "ActiveState=active\nMemoryCurrent=2097152" for i in range(6)},
+            "collection-guard": "ActiveState=failed\nSubState=private_marker",
+            "gateway": (1, "ActiveState=inactive"),
+        }, "2026-12-10T12:00:00Z STOP prevádzkového zberu: private_marker")
+
+    def test_safe_guard_alerts_and_priority_expire_with_the_monitor(self):
+        view = self.incident()
+        self.assertEqual(view["services"][0]["name"], "collection-guard")
+        self.assertEqual(view["guard"], {"state": "failed", "approved": False,
+                                         "last_stop_at": 1_796_904_000})
+        self.assertEqual(view["alert_count"], 1)
+        self.approval.touch()
+        self.now += 15
+        recovered = self.collect({"collection-guard": "ActiveState=active"})
+        self.assertEqual(recovered["guard"], {**view["guard"], "state": "active", "approved": True})
+        self.assertEqual(recovered["alert_count"], 0)
+        self.assertIs(recovered["guard"]["approved"], True)
+        stale = self.d.snapshot(self.now + 46)
+        self.assertIsNone(stale.get("guard"))
+        self.assertIsNone(stale.get("alert_count"))
+        self.assertEqual(stale["services"], [])
+
+    def test_invalid_guard_and_unknown_alerts_are_not_approval_or_all_clear(self):
+        self.collect({})
+        self.status["memory"]["guard"] = {"state": "private_marker", "approved": 1,
+                                          "last_stop_at": self.now + 1, "last_stop_reason": "private_marker"}
+        self.status["alerts"] = "private_marker"
+        self.path.write_text(json.dumps(self.status))
+        view = self.view()
+        self.assertEqual(view.get("guard"), {"state": "unknown", "approved": None, "last_stop_at": None})
+        self.assertIsNone(view["alert_count"])
+
+    def test_service_cap_does_not_hide_a_failure(self):
+        self.collect({})
+        self.status["units"] = {f"surebet-server-job{i}.service": {"active": "active"} for i in range(96)}
+        self.status["units"]["surebet-server-scanner.service"] = {"active": "failed"}
+        self.path.write_text(json.dumps(self.status))
+        rows = self.view()["services"]
+        self.assertEqual(len(rows), 96)
+        self.assertEqual(rows[0]["name"], "scanner")
+
+    def test_pss_coverage_is_distinct_from_cgroup_ram_and_host_history(self):
+        self.collect({"scanner": "ActiveState=active\nMemoryCurrent=1048576"})
+        memory = self.status["memory"]
+        for values, truncated, expected in (([], False, "unavailable"), ([None], False, "unavailable"),
+                                            ([0, None], False, "partial"), ([3], True, "partial"),
+                                            ([0], False, "available")):
+            with self.subTest(values=values, truncated=truncated):
+                memory.update(processes_truncated=truncated,
+                              processes=[dict(pss_mb=v, name="private_marker") for v in values])
+                self.path.write_text(json.dumps(self.status))
+                view = self.view()
+                self.assertEqual(view.get("pss_state"), expected)
+                self.assertEqual(view["services"][0]["memory_mb"], 1)
+                self.assertFalse(view["incomplete"])
+        self.assertNotEqual(self.d.snapshot(self.now + 46).get("pss_state"), "available")
+
+    def render(self, view):
+        if not shutil.which("node"):
+            self.skipTest("Node required for the synthetic Server tab")
+        dom = Path(__file__).with_name("tests_resources_dom.mjs")
+        result = subprocess.run(["node", str(dom)], input=json.dumps(view), text=True,
+                                capture_output=True, timeout=5, check=True)
+        self.assertNotIn("private_marker", result.stdout)
+        return json.loads(result.stdout)
+
+    def test_server_tab_renders_the_incident_before_expanding_services(self):
+        rendered = self.render(self.incident())
+        self.assertEqual(rendered["rows"][0][:5], ["collection-guard", "Chyba", "–", "–", "–"])
+        self.assertIn(["gateway", "Neznámy", "–", "–", "–", "–"], rendered["rows"])
+        self.assertIn("Stav stráže zberu: Chyba", rendered["text"])
+        self.assertIn("Posledný STOP", rendered["text"])
+        self.assertNotIn("Posledný STOP: neznámy", rendered["text"])
+        self.assertIn("Schválenie: nie", rendered["text"])
+        self.assertIn("Upozornenia monitora: 1", rendered["text"])
+        self.assertIn("PSS: nedostupné", rendered["text"])
+
+    def test_partial_process_scan_and_approved_guard_reach_the_tab(self):
+        self.approval.touch()
+        for pid in ("31", "32"):
+            directory = self.proc / pid
+            directory.mkdir()
+            (directory / "cgroup").write_text("0::/system.slice/surebet-server-scanner.service\n")
+            (directory / "comm").write_text("private_marker")
+        (self.proc / "31/smaps_rollup").write_text("Pss: 0 kB\n")
+        (self.proc / "32/status").write_text("VmRSS: 512 kB\n")
+        view = self.collect({"collection-guard": "ActiveState=active", "scanner": "ActiveState=active"})
+        rendered = self.render(view)
+        self.assertIn("Stav stráže zberu: Beží", rendered["text"])
+        self.assertIn("Schválenie: áno", rendered["text"])
+        self.assertIn("Posledný STOP: neznámy", rendered["text"])
+        self.assertIn("Upozornenia monitora: 0", rendered["text"])
+        self.assertIn("PSS: neúplné", rendered["text"])
+
+    def test_server_tab_uses_fixed_labels_and_keeps_real_zero(self):
+        shows = {"scanner": "ActiveState=inactive\nMemoryCurrent=0\nNRestarts=0\nCPUUsageNSec=0"}
+        self.collect(shows)
+        self.now += 15
+        view = self.collect(shows)
+        view.update(guard={"state": "private_marker", "approved": "private_marker",
+                           "last_stop_reason": "private_marker", "last_stop_at": "private_marker"},
+                    alerts=["private_marker"], alert_count="private_marker", pss_state="private_marker")
+        rendered = self.render(view)
+        self.assertEqual(rendered["rows"][0][:5], ["scanner", "Vypnutá", "0 MiB", "0,0 %", "0"])
+        self.assertIn("Schválenie: neznáme", rendered["text"])
+        self.assertIn("PSS: nedostupné", rendered["text"])
+
+    def test_server_tab_prioritizes_failed_rows_on_older_ram_sorted_payloads(self):
+        view = self.incident()
+        for key in ("guard", "alert_count", "pss_state"):
+            view.pop(key, None)
+        view["services"].sort(key=lambda s: -(s["memory_mb"] or 0))
+        rendered = self.render(view)
+        self.assertEqual(rendered["rows"][0][0], "collection-guard")
+        self.assertIn("Schválenie: neznáme", rendered["text"])
+        self.assertNotIn("Upozornenia monitora: 0", rendered["text"])
 
 
 class Samples(unittest.TestCase):

@@ -8,8 +8,10 @@ import threading
 import time
 from collections import deque
 from contextlib import suppress
+from heapq import nsmallest
 from pathlib import Path
 
+from ...server.monitor import PROCESS_SCAN_SEC
 from ...server.ram_history import RESERVE_BASELINE_MB
 from ..ops import HOST_SCHEMA, MAX_STATUS_BYTES
 from ..quality_resources import ResourceSampler
@@ -65,23 +67,32 @@ def _commit(proc, unit, pid):
     return None
 
 
-def _services(status, proc):
-    rows, commits = [], set()
+def _unit_state(value):
+    return value if value in ("active", "inactive", "failed", "activating") else "unknown"
+
+
+def _service_candidates(status):
     for unit, raw in mapping(status.get("units")).items():
         match = _UNIT.fullmatch(unit)
         if not match or _PRIVATE.search(match[1]) or not isinstance(raw, dict):
             continue
-        active = raw.get("active")
-        sha = _commit(proc, unit, raw.get("main_pid")) if active == "active" else None
+        active = _unit_state(raw.get("active"))
+        mb = number(raw.get("memory_mb"))
+        priority = (active != "failed", active != "unknown", -(mb or 0))
+        yield priority, unit, raw.get("main_pid"), dict(
+            name=match[1], active=active, memory_mb=mb,
+            cpu_pct=number(raw.get("cpu_pct")), restarts=number(raw.get("restarts")))
+
+
+def _services(status, proc):
+    rows, commits = [], set()
+    # Prioritize failures before both the lookup bound and the UI's six-row preview.
+    for _, unit, pid, row in nsmallest(96, _service_candidates(status), key=lambda item: item[0]):
+        sha = _commit(proc, unit, pid) if row["active"] == "active" else None
         if sha:
             commits.add(sha)
-        rows.append(dict(name=match[1], commit=sha[:12] if sha else None,
-                         active=active if active in ("active", "inactive", "failed", "activating") else "unknown",
-                         cpu_pct=number(raw.get("cpu_pct")), memory_mb=number(raw.get("memory_mb")),
-                         restarts=number(raw.get("restarts"))))
-        if len(rows) == 96:
-            break
-    rows.sort(key=lambda r: -(r["memory_mb"] or 0))
+        row["commit"] = sha[:12] if sha else None
+        rows.append(row)
     if sum(bool(r["commit"]) for r in rows) < 2:
         return rows, None
     if len(commits) == 1:
@@ -89,6 +100,29 @@ def _services(status, proc):
     # Different abbreviations of a single revision do not prove drift.
     longest = max(commits, key=len)
     return rows, None if all(longest.startswith(sha) for sha in commits) else True
+
+
+def _guard(memory, at):
+    # The journal reason can contain arbitrary exception text. A past STOP is not current state.
+    guard = mapping(memory.get("guard"))
+    approved = guard.get("approved")
+    stop = number(guard.get("last_stop_at"), at)
+    return dict(state=_unit_state(guard.get("state")),
+                approved=approved if isinstance(approved, bool) else None, last_stop_at=stop or None)
+
+
+def _pss_state(memory, at):
+    rows = memory.get("processes")
+    scanned = number(memory.get("processes_at"), at)
+    if not isinstance(rows, list) or not scanned or at - scanned >= PROCESS_SCAN_SEC:
+        return "unavailable"
+    measured = sum(number(mapping(row).get("pss_mb")) is not None for row in rows)
+    if not measured:
+        return "unavailable"
+    incomplete = mapping(mapping(memory.get("durable")).get("incomplete"))
+    if measured < len(rows) or memory.get("processes_truncated") is not False or incomplete.get("rss_partial"):
+        return "partial"
+    return "available"
 
 
 def _disk(proc, directory):
@@ -212,6 +246,8 @@ class ResourceDiagnostics:
                        rx_bps=number(net.get("rx_bytes_per_s")) if interval else None,
                        tx_bps=number(net.get("tx_bytes_per_s")) if interval else None)
         services, drift = _services(doc, self.proc) if fresh else ([], None)
+        alerts = doc.get("alerts") if fresh else None
+        alert_count = len(alerts) if isinstance(alerts, list) and all(isinstance(a, str) for a in alerts) else None
         self._record(now, current)
         ram, incomplete = _ram_ranges(memory, now)
         if now >= self._next_files:
@@ -222,6 +258,8 @@ class ResourceDiagnostics:
             self._long_at = now
             self._next_history = now + 900
         self._view = dict(sampled_at=now, host_at=at, current=current, services=services, drift=drift,
+                          guard=_guard(memory, at) if fresh else None, alert_count=alert_count,
+                          pss_state=_pss_state(memory, at) if fresh else "unavailable",
                           series=_series_for_wire(self._series, now), ram={**ram, **self._long},
                           ram_history_at=self._long_at, incomplete=incomplete, profiles=self._profiles)
 
@@ -239,6 +277,7 @@ class ResourceDiagnostics:
             if fresh:
                 for key in ("cpu_pct", "rx_bps", "tx_bps", "read_bps", "write_bps"):
                     current[key] = view["current"][key]
-            out.update(current=current, services=[], drift=None)
+            out.update(current=current, services=[], drift=None, guard=None, alert_count=None,
+                       pss_state="unavailable")
         out["backup"] = self._backups.snapshot(now) if fresh else {"state": "unavailable"}
         return out

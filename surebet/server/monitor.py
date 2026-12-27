@@ -41,7 +41,7 @@ MEMORY_JOURNAL_CHECK_SEC = 300.0   # žurnál guardu sa pýta najviac raz za 5 m
 MEMORY_STATUS_SAMPLES = 80        # riadky memory.samples v statusovom súbore (~20 min pri 15 s); plná história ostáva v history.json
 
 _SYSTEMCTL_PROPS = ("MemoryCurrent", "MemoryPeak", "MemoryMax", "CPUUsageNSec",
-                    "NRestarts", "ActiveState", "SubState", "MainPID", "ControlGroup",
+                    "NRestarts", "LoadState", "ActiveState", "SubState", "MainPID", "ControlGroup",
                     "ActiveEnterTimestamp", "TasksCurrent")
 
 
@@ -407,6 +407,15 @@ def statvfs_mb(path: str) -> dict[str, Any]:
             "used_pct": round(used / total * 100.0, 1) if total else 0.0}
 
 
+def _counter(value: Any) -> int | None:
+    """Nezáporná hodnota systemd; UINT64_MAX označuje nedostupný údaj."""
+    return value if type(value) is int and 0 <= value < 2**64 - 1 else None
+
+
+def _memory_mb(value: Any) -> float | None:
+    return round(value / 1048576.0, 1) if _counter(value) is not None else None
+
+
 def parse_systemctl_show(text: str) -> dict[str, Any]:
     props: dict[str, Any] = {}
     for line in text.splitlines():
@@ -416,9 +425,7 @@ def parse_systemctl_show(text: str) -> dict[str, Any]:
         key, val = key.strip(), val.strip()
         if key in ("MemoryCurrent", "MemoryPeak", "MemoryMax", "CPUUsageNSec",
                    "NRestarts", "MainPID", "TasksCurrent"):
-            props[key] = int(val) if val.lstrip("-").isdigit() else None
-        elif key == "ActiveEnterTimestamp":
-            props[key] = val
+            props[key] = _counter(int(val)) if re.fullmatch(r"[0-9]{1,20}", val) else None
         else:
             props[key] = val
     return props
@@ -437,9 +444,10 @@ def query_units(units: list[str], runner: Callable[[list[str]], str] | None = No
                 r = subprocess.run(["systemctl", "show", unit,
                                     "--property=" + ",".join(_SYSTEMCTL_PROPS)],
                                    capture_output=True, text=True, timeout=10)
-                text = r.stdout
-            out[unit] = parse_systemctl_show(text)
-        except (OSError, subprocess.SubprocessError):
+                text = r.stdout if r.returncode == 0 else ""
+            props = parse_systemctl_show(text)
+            out[unit] = {} if props.get("LoadState") == "not-found" else props
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             out[unit] = {}
     return out
 
@@ -458,33 +466,25 @@ def list_units(prefix: str, runner: Callable[[list[str]], str] | None = None) ->
 
 def unit_entry(props: dict[str, Any], prev_cpu_ns: int | None, prev_at: float | None,
                now: float) -> dict[str, Any]:
-    mem = props.get("MemoryCurrent")
-    mem_mb = round(mem / 1048576.0, 1) if isinstance(mem, int) and mem >= 0 else 0.0
-    peak = props.get("MemoryPeak")
-    peak_mb = round(peak / 1048576.0, 1) if isinstance(peak, int) and peak > 0 else None
-    mx = props.get("MemoryMax")
-    max_mb = round(mx / 1048576.0, 1) if isinstance(mx, int) and mx > 0 else None
-    cpu_ns = props.get("CPUUsageNSec")
-    cpu_sec = round(cpu_ns / 1e9, 1) if isinstance(cpu_ns, int) and cpu_ns >= 0 else 0.0
+    cpu_ns = _counter(props.get("CPUUsageNSec"))
+    prev_cpu_ns = _counter(prev_cpu_ns)
     cpu_pct: float | None = None    # % jedného jadra ako top a CPUQuota= (150 % = 1,5 jadra)
-    if (isinstance(cpu_ns, int) and isinstance(prev_cpu_ns, int) and prev_at is not None
+    if (cpu_ns is not None and prev_cpu_ns is not None and type(prev_at) in (int, float)
             and now > prev_at and cpu_ns >= prev_cpu_ns):
         cpu_pct = round((cpu_ns - prev_cpu_ns) / 1e9 / (now - prev_at) * 100.0, 1)
     since = str(props.get("ActiveEnterTimestamp") or "")   # text systemd, len na zobrazenie
-    pid = props.get("MainPID")
-    tasks = props.get("TasksCurrent")
     return {
-        "active": str(props.get("ActiveState") or "inactive"),
+        "active": str(props.get("ActiveState") or "unknown"),
         "sub": str(props.get("SubState") or ""),
-        "main_pid": pid if isinstance(pid, int) else 0,
+        "main_pid": _counter(props.get("MainPID")),
         "since": since,
-        "restarts": props.get("NRestarts") if isinstance(props.get("NRestarts"), int) else 0,
-        "memory_mb": mem_mb,
-        "memory_peak_mb": peak_mb,
-        "memory_max_mb": max_mb,
+        "restarts": _counter(props.get("NRestarts")),
+        "memory_mb": _memory_mb(props.get("MemoryCurrent")),
+        "memory_peak_mb": _memory_mb(props.get("MemoryPeak")),
+        "memory_max_mb": _memory_mb(props.get("MemoryMax")),
         "cpu_pct": cpu_pct,
-        "cpu_seconds": cpu_sec,
-        "tasks": tasks if isinstance(tasks, int) else 0,
+        "cpu_seconds": round(cpu_ns / 1e9, 1) if cpu_ns is not None else None,
+        "tasks": _counter(props.get("TasksCurrent")),
     }
 
 
@@ -554,12 +554,13 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
         entry = unit_entry(props, prev_cpu.get(name) if isinstance(prev_cpu, dict) else None,
                            prev_at, now)
         units[name] = entry
-        if entry["memory_max_mb"] and entry["memory_mb"] > MEM_ALERT_RATIO * entry["memory_max_mb"]:
+        if (entry["memory_max_mb"] and entry["memory_mb"] is not None
+                and entry["memory_mb"] > MEM_ALERT_RATIO * entry["memory_max_mb"]):
             alerts.append(f"{name}: pamäť {entry['memory_mb']:.0f} MB > 90 % MemoryMax {entry['memory_max_mb']:.0f} MB")
         if entry["active"] == "failed":
             alerts.append(f"{name}: jednotka failed (sub={entry['sub']})")
-        prev_n = prev_restarts.get(name) if isinstance(prev_restarts, dict) else None
-        if isinstance(prev_n, int) and entry["restarts"] > prev_n:
+        prev_n = _counter(prev_restarts.get(name)) if isinstance(prev_restarts, dict) else None
+        if prev_n is not None and entry["restarts"] is not None and entry["restarts"] > prev_n:
             alerts.append(f"{name}: reštartov {prev_n} → {entry['restarts']}")
         ev = _clean_events(events_in.get(name))
         if ev is not None:
@@ -723,7 +724,7 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
               "units_mb": {k: units[k]["memory_mb"] for k in sorted(units)},
               "rss": rss_now, "swap_in": _pages(in_pages), "swap_out": _pages(out_pages),
               "enter": {k: str(units_raw.get(k, {}).get("ActiveEnterTimestamp") or "") for k in units},
-              "cpu": {k: (v.get("CPUUsageNSec") if isinstance(v, dict) else None) for k, v in units_raw.items()},
+              "cpu": {k: _counter(v.get("CPUUsageNSec")) for k, v in units_raw.items()},
               "restarts": {k: units[k]["restarts"] for k in units}}
     history.setdefault("samples", []).append(sample)
     return status, alerts
@@ -781,8 +782,7 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
             svc_units: dict[str, tuple[float | None, float | None, int | None]] = {}
             for name in names:
                 props = raw.get(name) or {}
-                mem = props.get("MemoryCurrent")
-                mem_mb = round(mem / 1048576.0, 1) if isinstance(mem, int) and not isinstance(mem, bool) and mem >= 0 else None
+                mem_mb = _memory_mb(props.get("MemoryCurrent"))
                 anon_mb = read_memory_stat_anon(proc_root, name, props.get("ControlGroup"))
                 main_pid = props.get("MainPID")
                 pid_val = main_pid if isinstance(main_pid, int) and not isinstance(main_pid, bool) and main_pid > 0 else None
