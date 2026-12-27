@@ -14,6 +14,7 @@ from pathlib import Path
 
 from ...server.ram_history import MAX_FILE_BYTES
 from . import bettracker_backup as backup
+from .bettracker_reports import boundaries
 
 
 def number(value, maximum=2**53 - 1):
@@ -73,15 +74,15 @@ def read_json(fd, name, limit, *, private=False):
         return mapping(json.loads(raw.decode("utf-8")))
 
 
-def _receipt(fd, name, names, now):
+def _identity(info):
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_nlink,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _receipt(name, names, now, info, meta, manifest):
     """Evidence from publication, never a new restore or a live ledger read."""
     if any(name + suffix in names for suffix in ("-wal", "-shm", "-journal")):
         return None
-    info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-    if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and backup._is_private_file(info)):
-        return None
-    meta = read_json(fd, name + ".meta.json", 65536, private=True)
-    manifest = read_json(fd, name + ".sha256", 16384, private=True)
     result = mapping(meta.get("verify_result"))
     checks = mapping(result.get("checks"))
     required = ("path", "no_sidecars", "manifest", "size", "sha256", "restore_stage",
@@ -89,7 +90,7 @@ def _receipt(fd, name, names, now):
     created, verified = meta.get("created_us"), meta.get("verified_at_us")
     digest = manifest.get("sha256")
     if (type(created) is int and type(verified) is int and 0 < created <= verified <= now * 1e6
-            and meta.get("format_version") == backup.META_FORMAT_VERSION
+            and type(meta.get("format_version")) is int and meta["format_version"] in (1, backup.META_FORMAT_VERSION)
             and meta.get("verified") is True and result.get("ok") is True
             and all(checks.get(key) is True for key in required)
             and result.get("error_codes") == [] and result.get("sidecars_found") == []
@@ -99,31 +100,66 @@ def _receipt(fd, name, names, now):
             and isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest)
             and digest == meta.get("sha256") == result.get("sha256") == result.get("expected_sha256")
             and result.get("size_bytes") == meta.get("size_bytes") == manifest.get("size") == info.st_size > 0):
-        return created / 1e6
+        return created
     return None
 
 
-def backup_summary(directory: Path | None, now: float, retention: int | None) -> dict:
-    out = dict(state="unconfigured", count=None, verified=None, latest_at=None, retention=retention)
+MAX_BACKUP_BYTES = 64 << 20
+
+
+def backup_inventory(directory: Path | None, now: float, retention: int | None):
+    """Public creation receipts and a separate, process-private verification key."""
+    daily = backup.META_FORMAT_VERSION >= 2 and backup.DEFAULT_RETENTION == 3
+    out = dict(state="unconfigured", count=None, published=None, latest_at=None, published_days=None,
+               retention=None if daily and retention != backup.DEFAULT_RETENTION else retention,
+               retention_unit="days" if daily else "files")
     if not directory:
-        return out
+        return out, None
     try:
         with directory_fd(directory) as fd, os.scandir(fd) as entries:
+            root = os.fstat(fd)
             names = {entry.name for entry in islice(entries, 1025)}
-            if len(names) > 1024 or not backup._is_private_dir(os.fstat(fd)):
+            if len(names) > 1024 or not backup._is_private_dir(root):
                 raise ValueError("unsafe directory")
-            candidates = [n for n in names if not n.startswith(".") and n.endswith(backup.BACKUP_SUFFIXES)]
-            receipts = []
+            candidates = sorted(n for n in names if not n.startswith(".") and n.endswith(backup.BACKUP_SUFFIXES))
+            receipts, stamps, times = [], {}, []
             for name in candidates:
-                with suppress(OSError, ValueError, RecursionError):
-                    if (at := _receipt(fd, name, names, now)) is not None:
-                        receipts.append(at)
+                for suffix, cap in (("", MAX_BACKUP_BYTES), (".meta.json", 65536), (".sha256", 16384)):
+                    key = name + suffix
+                    if key not in names:
+                        continue
+                    info = os.stat(key, dir_fd=fd, follow_symlinks=False)
+                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                            or not backup._is_private_file(info) or info.st_size > cap):
+                        raise ValueError("unsafe artifact")
+                    stamps[key] = _identity(info)
+                meta, manifest = {}, {}
+                with suppress(ValueError, RecursionError, FileNotFoundError):
+                    meta = read_json(fd, name + ".meta.json", 65536, private=True)
+                with suppress(ValueError, RecursionError, FileNotFoundError):
+                    manifest = read_json(fd, name + ".sha256", 16384, private=True)
+                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+                # Match verify_latest_backup: manifest, then metadata, then mtime;
+                # break ties by filename. Never substitute an older valid receipt.
+                ts = next((t for t in (manifest.get("created_us"), meta.get("created_us"))
+                           if type(t) is int and t >= 0), info.st_mtime_ns // 1000)
+                times.append((ts, name))
+                if (at := _receipt(name, names, now, info, meta, manifest)) is not None:
+                    receipts.append(at)
+            sidecars = sorted(n for n in names if n.endswith(backup.SQLITE_SIDECAR_SUFFIXES))
+            for name in sidecars:
+                stamps[name] = _identity(os.stat(name, dir_fd=fd, follow_symlinks=False))
+            if _identity(os.fstat(fd)) != _identity(root):
+                raise ValueError("archive changed")
     except (OSError, ValueError):
-        return {**out, "state": "unavailable"}
-    latest = max(receipts, default=None)
-    state = ("empty" if not candidates else "partial" if len(receipts) != len(candidates)
-             else "stale" if now - latest > backup.DEFAULT_MAX_AGE_HOURS * 3600 else "verified")
-    return dict(state=state, count=len(candidates), verified=len(receipts), latest_at=latest, retention=retention)
+        return {**out, "state": "unavailable"}, None
+    ts, latest = max(times, default=(0, None))
+    created = ts / 1e6 if 0 < ts <= now * 1e6 else None
+    state = ("empty" if not candidates else "partial" if not created or sidecars or len(receipts) != len(candidates)
+             else "stale" if now - created > backup.DEFAULT_MAX_AGE_HOURS * 3600 else "available")
+    out.update(state=state, count=len(candidates), published=len(receipts), latest_at=created,
+               published_days=len({boundaries(t, "day")[0] for t in receipts}))
+    return out, (latest, _identity(root), stamps) if latest else None
 
 
 def _rollup(hours, first, step):
@@ -226,12 +262,13 @@ def _symbol(value):
     return None
 
 
-def _graph(fd, name, kind):
+_SVG_LIMIT = 2_000_000
+
+
+def _graph(stream, kind):
     """Reconstruct geometry only. HTML, SVG attributes, styles, links and arbitrary text stay local."""
-    limit = 2_000_000
-    with _file(fd, name, limit, private=True) as f:
-        raw = f.read(limit + 1)
-    if (len(raw) > limit or b"<!" in raw or b"\0" in raw or raw.count(b"<") > 40000
+    raw = stream.read(_SVG_LIMIT + 1)
+    if (len(raw) > _SVG_LIMIT or b"<!" in raw or b"\0" in raw or raw.count(b"<") > 40000
             or b"xmlns:" in raw or raw.count(b"xmlns") > 1):
         raise ValueError("unsafe svg")
     root = ET.fromstring(raw.decode("utf-8"))
@@ -286,42 +323,87 @@ def _profile(row, now):
     for entry in row["hotspots"]:
         label = _symbol(mapping(entry).get("label"))
         value = number(mapping(entry).get("value"))
-        if label and type(value) is int and value > 0:
-            spots.append(dict(label=label, value=value))
+        if type(value) is int and value > 0:
+            spots.append(dict(label=label or "Skryté", value=value))
     spots.sort(key=lambda s: -s["value"])
     key = hashlib.sha256(ident.encode("ascii")).hexdigest()[:16]
     return dict(key=key, service=row["service"], kind=row["kind"], unit=row["unit"], at=stamp.timestamp(),
                 duration_s=duration, offline=ident.startswith("offline-"), source=None, hotspots=spots, frames=[])
 
 
-def profile_summary(directory: Path | None, now: float) -> dict:
+def _index(stream, now):
+    raw = stream.read((1 << 20) + 1)
+    if len(raw) > 1 << 20:
+        raise ValueError("oversize")
+    index = mapping(json.loads(raw.decode("utf-8")))
+    rows = index.get("profiles")
+    if (type(index.get("version")) is not int or index["version"] != 1
+            or not isinstance(rows, list) or len(rows) > 8192):
+        raise ValueError("index")
+    valid = {}
+    for row in rows:
+        item = _profile(mapping(row), now)
+        if item:
+            valid.setdefault(row["svg"], item)
+    return len(rows), sorted(valid.items(), key=lambda pair: -pair[1]["at"])[:24], len(valid) == len(rows)
+
+
+@contextmanager
+def _profile_file(fd, name, limit, kind):
+    """Re-open privately even for cache hits. Never cache raw text or markup."""
+    with _file(fd, name, limit, private=True) as stream:
+        stamp = _identity(os.fstat(stream.fileno()))
+        yield stream, (name, kind, stamp)
+        if _identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp:
+            raise ValueError("file changed")
+
+
+def profile_summary(directory: Path | None, now: float, *, cache=None) -> dict:
+    cache = {} if cache is None else cache
+    previous = cache.copy()
+    cache.clear()
     if not directory:
         return {"state": "unconfigured", "items": []}
     try:
         with directory_fd(directory, outside_git=True) as fd:
             if not backup._is_private_dir(os.fstat(fd)):
                 raise ValueError("unsafe directory")
-            index = read_json(fd, "index.json", 1 << 20, private=True)
-            rows = index.get("profiles")
-            if (type(index.get("version")) is not int or index["version"] != 1
-                    or not isinstance(rows, list) or len(rows) > 8192):
-                raise ValueError("index")
-            valid = {}
-            for row in rows:
-                item = _profile(mapping(row), now)
-                if item and row["svg"] not in valid:
-                    valid[row["svg"]] = item
+            with _profile_file(fd, "index.json", 1 << 20, "index") as (stream, key):
+                index = previous.get(key) or _index(stream, now)
+            count, records, valid = index
+            if valid:  # retry invalid/future timestamps on the next pass
+                cache[key] = index
             items = []
             remaining = 4096
-            for name, item in sorted(valid.items(), key=lambda pair: -pair[1]["at"])[:24]:
-                with suppress(OSError, ValueError, ET.ParseError, RecursionError):
-                    if remaining:
-                        frames, item["source"] = _graph(fd, name, item["kind"])
-                        if len(frames) <= remaining:
-                            item["frames"] = frames
-                            remaining -= len(frames)
+            for name, record in records:
+                if record["at"] > now:
+                    continue
+                item = record.copy()
                 items.append(item)
-            partial = len(items) != len(rows) or any(not p["frames"] or not p["hotspots"] for p in items)
+                if not remaining:
+                    item["frame_limit"] = True
+                    continue
+                with suppress(OSError, ValueError):
+                    kind = item["kind"]
+                    with _profile_file(fd, name, _SVG_LIMIT, kind) as (stream, key):
+                        frames, source, needed = previous.get(key, (None, None, 0))
+                        if frames is None and needed <= remaining:
+                            try:
+                                frames, source = _graph(stream, kind)
+                            except (ValueError, ET.ParseError, RecursionError):
+                                frames, source = [], None
+                            needed = len(frames)
+                    item["source"] = source
+                    if needed <= remaining:
+                        cache[key] = frames, source, needed
+                        item["frames"] = frames
+                        remaining -= needed
+                    else:
+                        # Remember the size, not discarded geometry. Retry only
+                        # if an earlier profile changes and frees enough room.
+                        cache[key] = None, source, needed
+                        item["frame_limit"] = True
+            partial = len(items) != count or any(not p["frames"] or not p["hotspots"] for p in items)
             state = "partial" if partial else "available" if items else "empty"
             return {"state": state, "items": items}
     except (OSError, ValueError, RecursionError):

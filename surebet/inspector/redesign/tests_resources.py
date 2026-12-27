@@ -8,6 +8,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from ..server import make_server
 from .server import Upstream, _preview_upstream_get_spec, make_server as make_preview
@@ -118,10 +119,18 @@ class Files(unittest.TestCase):
             {"label": "secret_marker", "value": 42}, {"label": "bad/path", "value": 123},
             {"label": "bad", "value": True}, {"label": "read", "value": 25},
             {"label": "unlisted_marker", "value": 5}, {"label": "write", "value": 1.1}])
-        self.assertEqual([x["label"] for x in items[0]["hotspots"]], ["read", "wait_readable"])
+        self.assertEqual([x["label"] for x in items[0]["hotspots"]],
+                         ["Skryté", "Skryté", "Skryté", "read", "wait_readable", "Skryté"])
         self.assertEqual(items[0]["frames"], [[1, 2, 70, 9, "wait_readable"]])
         for text in ("unsafe", "secret", "bad", ".svg", ".html", "cpu-A_01", "<"):
             self.assertNotIn(text, json.dumps(items))
+
+    def test_hidden_hotspot_preserves_weight_and_rank(self):
+        item, = self.profiles(hotspots=[{"label": "read", "value": 10},
+                                       {"label": "private_marker", "value": 900}])
+        self.assertEqual(item["hotspots"], [{"label": "Skryté", "value": 900},
+                                            {"label": "read", "value": 10}])
+        self.assertNotIn("private_marker", json.dumps(item))
 
     def test_contract_rejects_bad_names_types_or_time(self):
         for fields in ({"svg": "../other.svg"}, {"id": "../cpu"}, {"id": "a" * 65},
@@ -169,7 +178,8 @@ class Files(unittest.TestCase):
                             '<rect x="4" y="8" width="90" height="22"/></g></svg>')
         item, = self.profiles(kind="ram", unit="bytes", hotspots=[{"label": k, "value": 610}
                               for k in ("wire.py:42", "unlisted.py:42", "wire.py:123456")])
-        self.assertEqual(item["hotspots"], [{"label": "wire.py:42", "value": 610}])
+        self.assertEqual(item["hotspots"], [{"label": "wire.py:42", "value": 610},
+                                            *[{"label": "Skryté", "value": 610}] * 2])
         self.assertEqual(item["frames"][0][-1], "wire.py:42")
         self.assertIs(item["offline"], False)
 
@@ -198,6 +208,75 @@ class Files(unittest.TestCase):
             item, = self.profiles()
             self.assertEqual(len(item["frames"]), accepted)
             self.assertEqual(item["hotspots"], self.record["hotspots"])
+
+    def test_aggregate_frame_limit_explicit_for_selectable_profile(self):
+        from . import resource_files as files
+        records = []
+        rect = '<rect width="1" height="22"/>'
+        for i in range(3):
+            name = f"graph{i}"
+            records.append(dict(self.record, id=name, svg=f"{name}.svg", html=f"{name}.html"))
+            path = self.root / f"{name}.svg"
+            path.write_text('<svg><g><title>read</title>' + rect * 2048 + '</g></svg>')
+            path.chmod(0o600)
+        self.index.write_text(json.dumps({"version": 1, "profiles": records}))
+        view = files.profile_summary(self.root, self.now)
+        self.assertEqual([len(p["frames"]) for p in view["items"]], [2048, 2048, 0])
+        self.assertIs(view["items"][-1].get("frame_limit"), True)
+        self.assertEqual(view["items"][-1]["hotspots"], self.record["hotspots"])
+        # A non-zero remainder can also be too small; don't repeatedly parse
+        # a graph that cannot fit. A changed budget must still reveal it.
+        (self.root / "graph0.svg").write_text('<svg><g><title>read</title>' + rect + '</g></svg>')
+        cache = {}
+        with patch.object(files, "_graph", wraps=files._graph) as parse:
+            for i in range(2):
+                view = files.profile_summary(self.root, self.now + i * 60, cache=cache)
+                self.assertIs(view["items"][-1].get("frame_limit"), True)
+            self.assertEqual(parse.call_count, 3)
+            self.index.write_text(json.dumps({"version": 1, "profiles": records[1:]}))
+            view = files.profile_summary(self.root, self.now + 120, cache=cache)
+            self.assertEqual([len(p["frames"]) for p in view["items"]], [2048, 2048])
+
+    def test_cache_avoids_reparse_and_rechecks_private_inputs(self):
+        from . import resource_files as files
+        from .resources import ResourceDiagnostics
+        other = dict(self.record, id="second", svg="second.svg", html="second.html")
+        svg2 = self.root / other["svg"]
+        svg2.write_bytes(self.svg.read_bytes())
+        svg2.chmod(0o600)
+        self.index.write_text(json.dumps({"version": 1, "profiles": [self.record, other]}))
+        d = ResourceDiagnostics(profiles=self.root, proc=self.root / "absent")
+        def refresh():
+            self.now += 61
+            d.sample(self.now)
+            return d.snapshot(self.now)["profiles"]["items"]
+        with patch.object(files, "_graph", wraps=files._graph) as parse, \
+                patch.object(files, "_profile", wraps=files._profile) as decode:
+            first = refresh()
+            self.assertEqual(refresh(), first)
+            self.assertEqual((parse.call_count, decode.call_count), (2, 2))
+            st = self.svg.stat()
+            new = self.root / "replacement"
+            new.write_bytes(self.svg.read_bytes().replace(b'width="70"', b'width="60"'))
+            new.chmod(0o600)
+            os.utime(new, ns=(st.st_atime_ns, st.st_mtime_ns))
+            new.replace(self.svg)
+            self.assertEqual(refresh()[0]["frames"][0][2], 60)
+            self.assertEqual(first[0]["frames"][0][2], 70)
+            self.assertEqual(parse.call_count, 3)
+            self.svg.chmod(0o644)
+            self.assertFalse(refresh()[0]["frames"])
+            self.svg.unlink()
+            self.svg.symlink_to(svg2)
+            self.assertFalse(refresh()[0]["frames"])
+            self.index.write_text(json.dumps({"version": 1, "profiles": [other]}))
+            self.assertEqual(len(refresh()), 1)
+            self.assertEqual(parse.call_count, 3)
+            self.index.chmod(0o644)
+            self.assertEqual(refresh(), [])
+            self.index.chmod(0o600)
+            (self.root / ".git").mkdir()
+            self.assertEqual(refresh(), [])
 
     def test_s1_requires_private_files_and_no_git_markers(self):
         self.root.chmod(0o755)
@@ -349,6 +428,31 @@ class Samples(unittest.TestCase):
         self.assertEqual(history[-1]["at"], self.now)
         self.assertEqual(history[-60]["at"], self.now - 59 * 60)
         self.assertEqual(history[0]["cpu_pct"], 12)
+
+    def test_wire_minute_alignment_at_realistic_drift_and_real_gap(self):
+        from .resources import ResourceDiagnostics, _series_for_wire
+        for interval in (15.001, 15.1, 15.234):
+            d = ResourceDiagnostics()
+            for i in range(6000):
+                now = self.now + i * interval
+                d._record(now, {"cpu_pct": 12})
+                if 240 <= i < 360 or i == 5999:
+                    wire = _series_for_wire(d._series, now)
+                    self.assertLessEqual(len(wire), 271)
+                    hour = [p["at"] for p in wire if p["at"] >= now - 3600]
+                    self.assertLessEqual(max(b - a for a, b in zip(hour, hour[1:])), 105)
+                    self.assertLessEqual(hour[0] - (now - 3600), 105)
+            d._record(now + 240, {"cpu_pct": 33})
+            history = _series_for_wire(d._series, now + 240)
+            self.assertGreater(history[-1]["at"] - history[-2]["at"], 105)
+
+    def test_host_history_incomplete_ignores_other_streams(self):
+        from .resources import _ram_ranges
+        flags = {"readers": True, "svc": True, "rss": True, "rss_partial": True, "host": False}
+        memory = {"durable": {"incomplete": flags}}
+        self.assertIs(_ram_ranges(memory, self.now)[1], False)
+        flags["host"] = True
+        self.assertIs(_ram_ranges(memory, self.now)[1], True)
 
     def test_stale_monitor_or_sampler_never_claims_headroom(self):
         d = self.diagnostics()

@@ -4,12 +4,14 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from . import bettracker_backup as bt_backup
 from .bettracker_store import BetStore
-from .resource_files import backup_summary
+from . import resource_files
 
 NOW_US = 1_750_000_000_000_000          # whole-second epoch microseconds
 NOW_S = NOW_US / 1_000_000            # 1750000000.0
@@ -17,11 +19,16 @@ T2_US = NOW_US + 3_600_000_000         # +1 h
 T2_S = T2_US / 1_000_000              # 1750003600.0
 HOUR_S = 3600.0
 
-SUMMARY_KEYS = frozenset({"state", "count", "verified", "latest_at", "retention"})
+SUMMARY_KEYS = frozenset({"state", "count", "published", "latest_at", "retention",
+                          "retention_unit", "published_days"})
+
+
+def backup_summary(directory, now, retention):
+    return resource_files.backup_inventory(directory, now, retention)[0]
 
 
 class BackupSummaryContracts(unittest.TestCase):
-    """Black-box contract tests for `resource_files.backup_summary`."""
+    """Publication history and current verification are separate measurements."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(prefix="rb-summary-")
@@ -41,10 +48,19 @@ class BackupSummaryContracts(unittest.TestCase):
     def _verified_backups(self, db_path: Path, *timestamps_us: int):
         """Real `create_verified_backup` artifacts in a private dir separate from the DB dir."""
         bak_dir = self.root / "backups"
-        results = [
-            bt_backup.create_verified_backup(db_path, bak_dir, now_us=ts)
-            for ts in timestamps_us
-        ]
+        # Publish independently so a same-day duplicate can be inspected even
+        # with writers which retain only one snapshot per Bratislava day.
+        bak_dir.mkdir(mode=0o700)
+        results = []
+        for i, ts in enumerate(timestamps_us):
+            source = self.root / str(i)
+            result = bt_backup.create_verified_backup(db_path, source, now_us=ts)
+            for path in source.iterdir():
+                if path.name.startswith("."):
+                    continue
+                path.rename(bak_dir / path.name)
+            results.append({k: str(bak_dir / Path(v).name) if k in ("backup_path", "meta_path") else v
+                            for k, v in result.items()})
         return bak_dir, results
 
     def test_unconfigured_directory(self):
@@ -52,7 +68,7 @@ class BackupSummaryContracts(unittest.TestCase):
         self.assertEqual(frozenset(s), SUMMARY_KEYS)
         self.assertEqual(s["state"], "unconfigured")
         self.assertIsNone(s["count"])
-        self.assertIsNone(s["verified"])
+        self.assertIsNone(s["published"])
         self.assertIsNone(s["latest_at"])
         self.assertIsNone(s["retention"])
 
@@ -64,7 +80,7 @@ class BackupSummaryContracts(unittest.TestCase):
         self.assertEqual(frozenset(s), SUMMARY_KEYS)
         self.assertEqual(s["state"], "empty")
         self.assertEqual(s["count"], 0)
-        self.assertEqual(s["verified"], 0)
+        self.assertEqual(s["published"], 0)
         self.assertIsNone(s["latest_at"])
         self.assertIsNone(s["retention"])
 
@@ -74,11 +90,25 @@ class BackupSummaryContracts(unittest.TestCase):
 
         s = backup_summary(bak_dir, now=T2_S + 2 * HOUR_S, retention=5)
         self.assertEqual(frozenset(s), SUMMARY_KEYS)
-        self.assertEqual(s["state"], "verified")
+        self.assertEqual(s["state"], "available")
         self.assertEqual(s["count"], 2)
-        self.assertEqual(s["verified"], 2)
+        self.assertEqual(s["published"], 2)
+        self.assertEqual(s["published_days"], 1)
         self.assertEqual(float(s["latest_at"]), T2_S)
-        self.assertEqual(s["retention"], 5)
+        if bt_backup.DEFAULT_RETENTION == 3:
+            self.assertIsNone(s["retention"])  # configuration conflict
+        else:
+            self.assertEqual(s["retention"], 5)
+
+    def test_retention_uses_distinct_bratislava_days_when_daily_writer_is_present(self):
+        # During summer 22:00 UTC starts a new day in Bratislava.
+        day = NOW_US // 86_400_000_000 * 86_400_000_000
+        stamps = [day + i * 3_600_000_000 for i in (21, 22, 23)]
+        directory, _ = self._verified_backups(self._empty_db(), *stamps)
+        with patch.object(bt_backup, "DEFAULT_RETENTION", 3), patch.object(bt_backup, "META_FORMAT_VERSION", 2):
+            s = backup_summary(directory, stamps[-1] / 1e6, 3)
+        self.assertEqual((s["published_days"], s["published"], s["retention_unit"], s["retention"]),
+                         (2, 3, "days", 3))
 
     def test_stale_when_latest_older_than_36h(self):
         db_path = self._empty_db()
@@ -86,13 +116,13 @@ class BackupSummaryContracts(unittest.TestCase):
 
         # control: 35 h old is still inside the 36 h freshness window
         fresh = backup_summary(bak_dir, now=T2_S + 35 * HOUR_S, retention=None)
-        self.assertEqual(fresh["state"], "verified")
+        self.assertEqual(fresh["state"], "available")
 
         s = backup_summary(bak_dir, now=T2_S + 37 * HOUR_S, retention=None)
         self.assertEqual(frozenset(s), SUMMARY_KEYS)
         self.assertEqual(s["state"], "stale")
         self.assertEqual(s["count"], 2)
-        self.assertEqual(s["verified"], 2)
+        self.assertEqual(s["published"], 2)
         self.assertEqual(float(s["latest_at"]), T2_S)
 
     def test_partial_on_unverified_candidate_or_sidecar(self):
@@ -107,7 +137,7 @@ class BackupSummaryContracts(unittest.TestCase):
         s = backup_summary(bak_dir, now=now, retention=None)
         self.assertEqual(s["state"], "partial")
         self.assertEqual(s["count"], 3)
-        self.assertEqual(s["verified"], 2)
+        self.assertEqual(s["published"], 2)
         rogue.unlink()
 
         # (b) SQLite sidecar next to a verified backup -> partial
@@ -117,8 +147,8 @@ class BackupSummaryContracts(unittest.TestCase):
         s = backup_summary(bak_dir, now=now, retention=None)
         self.assertEqual(s["state"], "partial")
         self.assertEqual(s["count"], 2)
-        self.assertEqual(s["verified"], 1)
-        self.assertEqual(s["latest_at"], NOW_S)
+        self.assertEqual(s["published"], 1)
+        self.assertEqual(s["latest_at"], T2_S)
 
     def test_symlink_directory_unavailable(self):
         real = self.root / "real_backups"
@@ -130,7 +160,7 @@ class BackupSummaryContracts(unittest.TestCase):
         self.assertEqual(frozenset(s), SUMMARY_KEYS)
         self.assertEqual(s["state"], "unavailable")
         self.assertIsNone(s["count"])
-        self.assertIsNone(s["verified"])
+        self.assertIsNone(s["published"])
         self.assertIsNone(s["latest_at"])
 
     def test_conflicting_post_publish_checks_are_not_verified(self):
@@ -140,7 +170,128 @@ class BackupSummaryContracts(unittest.TestCase):
         receipt["verify_result"]["checks"]["sqlite_integrity"] = False
         path.write_text(json.dumps(receipt))
         s = backup_summary(bak_dir, now=NOW_S, retention=14)
-        self.assertEqual((s["state"], s["verified"], s["latest_at"]), ("partial", 0, None))
+        self.assertEqual((s["state"], s["published"], s["latest_at"]), ("partial", 0, NOW_S))
+
+    def _monitor(self):
+        from .resource_backup import BackupMonitor
+        directory, results = self._verified_backups(self._empty_db(), NOW_US, T2_US)
+        return BackupMonitor(directory), directory, Path(results[-1]["backup_path"])
+
+    def test_real_verification_same_size_corruption_and_orphan_wal(self):
+        monitor, directory, path = self._monitor()
+        def verify(at, status):
+            def stamp():
+                return {p.name: (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                        for p in [directory, *directory.iterdir()] if (s := p.stat())}
+            before = stamp()
+            monitor.refresh(at)
+            view = monitor.snapshot(at)
+            self.assertEqual(before, stamp())
+            self.assertEqual(set(view), SUMMARY_KEYS | {"verify_status", "checked_at"})
+            self.assertEqual((view["verify_status"], view["checked_at"]), (status, at))
+            self.assertEqual(view["published"], 2)
+            self.assertNotIn(path.name, json.dumps(view))
+        verify(T2_S + 1, "ok")
+        content, info = path.read_bytes(), path.stat()
+        path.write_bytes(b"X" + content[1:])
+        os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+        monitor.refresh(T2_S + 61)
+        self.assertEqual(monitor.snapshot(T2_S + 61)["verify_status"], "unknown")
+        verify(T2_S + 601, "failed")
+        path.write_bytes(content)
+        verify(T2_S + 1201, "ok")
+        (directory / "orphan.sqlite-wal").touch(mode=0o600)
+        verify(T2_S + 1801, "failed")
+
+    def test_evidence_invalidated_by_replacement_permissions_or_change_during_verification(self):
+        monitor, directory, path = self._monitor()
+        meta = bt_backup.meta_path_for(path)
+        monitor.refresh(T2_S)
+        new = self.root / "replacement"
+        new.write_bytes(meta.read_bytes())
+        new.chmod(0o600)
+        new.replace(meta)
+        monitor.refresh(T2_S + 60)
+        self.assertEqual(monitor.snapshot(T2_S + 60)["verify_status"], "unknown")
+        def race(*args):
+            bt_backup.manifest_path_for(path).touch()
+            return "ok"
+        with patch.object(monitor, "_verify", race):
+            monitor.refresh(T2_S + 600)
+        self.assertEqual(monitor.snapshot(T2_S + 600)["verify_status"], "unknown")
+        monitor.refresh(T2_S + 1200)
+        self.assertEqual(monitor.snapshot(T2_S + 1200)["verify_status"], "ok")
+        meta.chmod(0o644)
+        monitor.refresh(T2_S + 1260)
+        self.assertEqual(monitor.snapshot(T2_S + 1260)["verify_status"], "unknown")
+        self.assertIsNone(monitor.snapshot(T2_S + 1260)["checked_at"])
+
+    def test_isolated_low_frequency_expiry_errors_and_no_get_or_sampler_verification(self):
+        from .resources import ResourceDiagnostics
+        monitor, directory, path = self._monitor()
+        d = ResourceDiagnostics(backups=directory, proc=self.root / "proc")
+        started, release = threading.Event(), threading.Event()
+        def slow(*args):
+            started.set()
+            release.wait(3)
+            return "ok"
+        d._backups = monitor
+        with patch.object(monitor, "_verify", side_effect=slow) as verify:
+            thread = threading.Thread(target=monitor.refresh, args=(T2_S,))
+            thread.start()
+            try:
+                self.assertTrue(started.wait(1))
+                d.sample(T2_S)
+                self.assertEqual(d.snapshot(T2_S)["backup"]["verify_status"], "unknown")
+                self.assertTrue(thread.is_alive())
+            finally:
+                release.set()
+                thread.join()
+            for i in range(0, 900, 15):
+                if i % 60 == 0:
+                    monitor.refresh(T2_S + i)
+                d.sample(T2_S + i)
+                self.assertEqual(d.snapshot(T2_S + i)["backup"]["verify_status"], "ok")
+            verify.assert_called_once()
+            self.assertEqual(monitor.snapshot(T2_S + 1000)["verify_status"], "stale")
+        with patch.object(monitor, "_verify", side_effect=OSError("private_marker")):
+            monitor.refresh(T2_S + 7200)
+        view = monitor.snapshot(T2_S + 7200)
+        self.assertEqual(view["verify_status"], "unknown")
+        self.assertNotIn("private_marker", json.dumps(view))
+
+    def test_unsafe_oversize_or_archive_as_tmp_never_verified(self):
+        monitor, directory, path = self._monitor()
+        with patch.dict(os.environ, TMPDIR=str(directory)):
+            before = directory.stat().st_ctime_ns
+            monitor.refresh(T2_S)
+            self.assertEqual(directory.stat().st_ctime_ns, before)
+            self.assertEqual(monitor.snapshot(T2_S)["verify_status"], "unknown")
+        with path.open("r+b") as f:
+            f.truncate(128 * 1024**2)
+        with patch.object(monitor, "_verify") as verify:
+            monitor.refresh(T2_S + 600)
+            path.unlink()
+            path.symlink_to(self.root / "db/tracker.sqlite3")
+            monitor.refresh(T2_S + 1200)
+            verify.assert_not_called()
+        self.assertEqual(monitor.snapshot(T2_S + 1200)["verify_status"], "unknown")
+
+    def test_newest_candidate_change_and_wrong_filename_never_reuse_success(self):
+        monitor, directory, path = self._monitor()
+        self.assertEqual(monitor._verify("different.sqlite3", T2_S), "unknown")
+        monitor.refresh(T2_S)
+        self.assertEqual(monitor.snapshot(T2_S)["verify_status"], "ok")
+        bad = directory / "other.sqlite3"
+        bad.write_bytes(b"bad")
+        bad.chmod(0o600)
+        os.utime(bad, (T2_S + 30, T2_S + 30))
+        monitor.refresh(T2_S + 60)
+        view = monitor.snapshot(T2_S + 60)
+        self.assertEqual((view["latest_at"], view["checked_at"], view["verify_status"]),
+                         (T2_S + 30, None, "unknown"))
+        monitor.refresh(T2_S + 600)
+        self.assertEqual(monitor.snapshot(T2_S + 600)["verify_status"], "failed")
 
 
 if __name__ == "__main__":

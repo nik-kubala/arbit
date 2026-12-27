@@ -63,7 +63,11 @@ export function coverageNote(data, range, metric) {
   const points = (data.ram?.[range] || []).filter(p => isNum(p.available_mb) && p.at <= data.now &&
     p.at >= data.now - spans[range]);
   const n = points.reduce((sum, p) => sum + p.samples, 0);
-  const partial = points.length < target || n < spans[range] / 5 || data.incomplete;
+  // The host poll waits five seconds *plus* scheduling and I/O. Allow 1%
+  // drift per bucket; extra samples elsewhere cannot mask a sparse interval.
+  const expected = spans[range] / target / 5;
+  const partial = points.length < target || data.incomplete ||
+    points.some(p => !isNum(p.samples) || p.samples < .99 * expected);
   return `${partial ? 'Neúplné · ' : ''}${points.length}/${target} úsekov · ${fmt.num(n)} vzoriek RAM`;
 }
 
@@ -120,13 +124,14 @@ function trends(data, state, update, width) {
   const ram = [['available_mb', 'Dostupná', 'c1']];
   if (long) ram.push(['minimum_mb', 'Minimum', 'c4']);
   const [lines, unit, detail] = long
-    ? [[['cpu_psi', 'Čakanie na CPU', 'c2']], '%', `Priemer PSI za ${step}`]
+    ? [[['cpu_psi', 'Čakanie na CPU', 'c2']], '%', `PSI · čas čakania úloh, priemer za ${step}`]
     : {
       cpu: [[['cpu_pct', 'Využitie CPU', 'c4']], '%', 'Všetky jadrá'],
       disk: [[['disk', 'Obsadenie disku', 'c4']], '%', 'Dátový disk'],
       io: [[['read_bps', 'Čítanie', 'c4'], ['write_bps', 'Zápis', 'c2']], 'MiB/s',
         `Čítanie ${rate(data.current?.read_bps)} · zápis ${rate(data.current?.write_bps)}`],
-      network: [[['rx_bps', 'Príjem', 'c4'], ['tx_bps', 'Odosielanie', 'c2']], 'MiB/s', 'Bez lokálnej slučky'],
+      network: [[['rx_bps', 'Príjem', 'c4'], ['tx_bps', 'Odosielanie', 'c2']], 'MiB/s',
+        'Bez lokálnej slučky · virtuálne rozhrania môžu prenos započítať viackrát'],
     }[metric];
   return [
     bar(h('h2', 'História'), note(coverageNote(data, range, metric)),
@@ -135,7 +140,8 @@ function trends(data, state, update, width) {
       panel(bar(h('h2', 'Pamäť'), note(long ? `Priemer a minimum za ${step}` : 'Dostupná RAM')),
         plot(data, range, ram, 'Dostupná pamäť a prah STOP', 'GiB', width)),
       panel(bar(long ? h('h2', 'Tlak na CPU') : controls('Metrika', metrics, metric, id => update('metric', id)), note(detail)),
-        plot(data, range, lines, lines[0][1], unit, width))),
+        plot(data, range, lines, lines[0][1], unit, width),
+        !long && metric === 'io' ? note('I/O sa meria od štartu Inspectora. Po reštarte môže časť histórie chýbať.') : null)),
   ];
 }
 
@@ -161,19 +167,34 @@ function services(data, state, update) {
     ] : note('Zoznam služieb nie je dostupný.'));
 }
 
+export function backupStatus(b) {
+  const warning = text => ({ tone: 'warning', text });
+  if (b.state === 'unconfigured') return warning('Zálohy nie sú nastavené');
+  if (b.state === 'empty') return warning('Bez záloh');
+  if (b.verify_status === 'stale') return warning('Kontrola už nie je aktuálna');
+  if (b.state === 'unavailable') return warning('Údaje nedostupné');
+  if (b.verify_status === 'failed') return { tone: 'error', text: 'Kontrola poslednej zálohy zlyhala' };
+  if (b.verify_status !== 'ok' || !isNum(b.checked_at) || !isNum(b.latest_at) || b.checked_at < b.latest_at) {
+    return warning('Výsledok kontroly neznámy');
+  }
+  if (b.state === 'stale') return warning('Overená záloha je staršia ako 36 h');
+  if (b.state !== 'available') return warning('Posledná overená · neúplné potvrdenia');
+  return { tone: 'success', text: 'Posledná záloha overená' };
+}
+
 function backups(data) {
   const b = data.backup || {};
-  const status = { unconfigured: 'Zálohy nie sú nastavené', empty: 'Bez záloh', partial: 'Neúplné overenie',
-    stale: 'Záloha staršia ako 36 h', verified: 'Overené pri vytvorení' };
-  const tone = b.state === 'verified' ? 'success' : 'warning';
+  const { tone, text } = backupStatus(b);
+  const daily = b.retention_unit === 'days';
   return panel(h('h2', 'Zálohy BetTrackera'),
-    h('span', { class: 'rs-status', dataset: { tone } }, status[b.state] || 'Údaje nedostupné'),
-    h('dl', [['Overené', `${fmt.num(b.verified)} / ${fmt.num(b.count)}`],
-      ['Posledná overená', fmt.dateTime(b.latest_at)],
-      ['Retencia', b.retention ? `${fmt.num(b.retention)} záloh` : 'Neznáma']]
+    h('span', { class: 'rs-status', dataset: { tone } }, text),
+    h('dl', [['Posledná záloha', fmt.dateTime(b.latest_at)],
+      ['Kontrola obnovy', fmt.dateTime(b.checked_at)],
+      ['Pri vytvorení', `${fmt.num(b.published)} / ${fmt.num(b.count)}`],
+      ...(daily ? [['Dní s potvrdením', fmt.num(b.published_days)]] : []),
+      [daily ? 'Retencia (rôzne dni)' : 'Retencia (súbory)', b.retention ? fmt.num(b.retention) : 'Neznáma']]
       .map(([term, value]) => [h('dt', term), h('dd', value)])),
-    b.retention && b.verified > b.retention ? h('p', { class: 'rs-warning' }, 'Počet presahuje nastavenú retenciu.') : null,
-    note('Podľa záznamov o overení pri vytvorení. Kontrola obnovy sa tu nespúšťa.'));
+    note('Kontrola obnovy sa týka poslednej zálohy. Pomer uvádza potvrdenia pri vytvorení zo všetkých záloh.'));
 }
 
 function flamegraph(frames) {
@@ -229,14 +250,16 @@ function profiles(data, state, update) {
   if (!selected) return panel(title, note(({ empty: 'Zatiaľ bez profilov.', unconfigured: 'Adresár profilov nie je nastavený.' })[data.profiles?.state]
     || 'Profily nie sú dostupné.'));
   const options = items.map((p, i) => h('option', { value: p.key, selected: p === selected },
-    `${i + 1}. ${profileLabel(p)}`));
+    `${i + 1}. ${profileLabel(p)}${p.frame_limit ? ' · bez grafu' : ''}`));
   const spots = selected.hotspots || [];
   const peak = spots[0]?.value || 1;
   return panel(bar(title, h('select', { class: 'select', 'aria-label': 'Uložený profil', dataset: { focus: 'profile' },
     onchange: e => update('profile', e.target.value) }, options)),
   bar(note(profileSource(selected.source)),
     data.profiles.state === 'partial' ? note('Časť profilov alebo grafov chýba.') : null),
-  h('div', { class: 'rs-profile' }, flamegraph(selected.frames),
+  h('div', { class: 'rs-profile' }, selected.frame_limit
+    ? note('Graf sa nezmestil do spoločného limitu 4 096 rámcov. Hodnoty profilu sú dostupné.')
+    : flamegraph(selected.frames),
     h('div', h('h3', selected.unit === 'ns' ? 'Najdlhšie čakania' : 'Najväčšie podiely'),
       spots.length ? spots.slice(0, 6).map(({ label, value }) =>
         h('div', { class: 'rs-spot' }, h('code', label), h('span', fmt.num(value), ' ',
@@ -252,13 +275,30 @@ async function loadSnapshot(signal) {
 
 export function mountResources(root, { doc = document, load = loadSnapshot } = {}) {
   const state = { range: '1h', metric: 'cpu', expanded: false, profile: null };
-  let closed = false, timer, request, data;
+  let closed = false, timer, request, data, live, profilePanel, profileKey;
   function draw() {
     const focus = doc.activeElement?.dataset?.focus;
     const width = Math.max(240, (root.clientWidth > 790 ? (root.clientWidth - 16) / 2 : root.clientWidth) - 42);
-    root.replaceChildren(...summary(data), ...trends(data, state, update, width),
-      h('div', { class: 'rs-split' }, services(data, state, update), backups(data)), profiles(data, state, update));
-    if (focus) Array.from(root.querySelectorAll('[data-focus]')).find(el => el.dataset.focus === focus)?.focus({ preventScroll: true });
+    if (!live) {
+      live = h('div', { class: 'rs-live' });
+      root.replaceChildren(live);
+    }
+    live.replaceChildren(...summary(data), ...trends(data, state, update, width),
+      h('div', { class: 'rs-split' }, services(data, state, update), backups(data)));
+    // Keep the native select and the scrollable SVG mounted on a normal refresh.
+    const items = data.profiles?.items || [];
+    if (!items.some(p => p.key === state.profile)) state.profile = items[0]?.key ?? null;
+    const nextKey = JSON.stringify([state.profile, data.profiles]);
+    if (nextKey !== profileKey) {
+      const next = profiles(data, state, update);
+      if (profilePanel) profilePanel.replaceWith(next);
+      else root.append(next);
+      profilePanel = next;
+      profileKey = nextKey;
+    }
+    if (focus && doc.activeElement?.dataset?.focus !== focus) {
+      Array.from(root.querySelectorAll('[data-focus]')).find(el => el.dataset.focus === focus)?.focus({ preventScroll: true });
+    }
   }
   function update(key, value) {
     state[key] = value;
@@ -276,8 +316,10 @@ export function mountResources(root, { doc = document, load = loadSnapshot } = {
       data = next;
       draw();
     } catch {
-      if (!closed && ctrl === request && !doc.hidden) root.replaceChildren(panel(
-        h('h2', 'Diagnostika je nedostupná'), note('Ďalší pokus o 15 sekúnd.')));
+      if (!closed && ctrl === request && !doc.hidden) {
+        live = profilePanel = profileKey = null;
+        root.replaceChildren(panel(h('h2', 'Diagnostika je nedostupná'), note('Ďalší pokus o 15 sekúnd.')));
+      }
     } finally {
       clearTimeout(timeout);
       if (!closed && ctrl === request && !doc.hidden) timer = setTimeout(refresh, 15000);

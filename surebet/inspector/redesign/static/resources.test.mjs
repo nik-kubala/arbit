@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import * as resources from './resources.js';
 import { metricSeries, resourceStatus, mountResources, memorySize, coverageNote, profileLabel, profileSource } from './resources.js';
 
 test('S1 replay is visibly offline even for captures shorter than one second', () => {
@@ -50,6 +51,41 @@ test('a newly started Inspector identifies short history gaps separately from C1
   assert.match(coverageNote(data, '1h', 'network'), /Neúplné.*Sieť/);
   data.series = Array.from({ length: 60 }, (_, i) => ({ at: 4990 - i * 60, cpu_pct: 0 }));
   assert.doesNotMatch(coverageNote(data, '1h', 'cpu'), /Neúplné/);
+  data.series.splice(15, 3);
+  assert.match(coverageNote(data, '1h', 'cpu'), /Neúplné.*CPU/);
+});
+
+test('5.001 s host cadence covers both long ranges; sparse or missing buckets remain incomplete', () => {
+  for (const [range, count, step] of [['48h', 48, 3600], ['14d', 56, 21600]]) {
+    const now = count * step;
+    const points = Array.from({ length: count }, () => ({ available_mb: 9500, samples: 0 }));
+    for (let at = 0; at < now; at += 5.001) {
+      const p = points[Math.floor(at / step)];
+      p.at = at;
+      p.samples++;
+    }
+    const data = { now, ram: { [range]: points } };
+    assert.doesNotMatch(coverageNote(data, range), /Neúplné/);
+    assert.match(coverageNote({ ...data, incomplete: true }, range), /Neúplné/);
+    points[2].samples -= 120;
+    assert.match(coverageNote(data, range), /Neúplné/);
+    points.splice(2, 1);
+    assert.match(coverageNote(data, range), /Neúplné/);
+  }
+});
+
+test('creation receipts alone never turn verify-latest green', () => {
+  const b = { state: 'available', latest_at: 20, published: 2, count: 2 };
+  for (const status of [undefined, 'unknown', 'failed', 'stale']) {
+    const badge = resources.backupStatus({ ...b, verify_status: status, checked_at: 21 });
+    assert.notEqual(badge.tone, 'success');
+    if (status === 'failed') assert.equal(badge.tone, 'error');
+  }
+  const good = { ...b, verify_status: 'ok', checked_at: 21 };
+  assert.equal(resources.backupStatus(good).tone, 'success');
+  for (const change of [{ checked_at: null }, { checked_at: 19 }, { state: 'stale' }, { state: 'partial' }]) {
+    assert.notEqual(resources.backupStatus({ ...good, ...change }).tone, 'success');
+  }
 });
 
 test('no healthy state for unknown or stale host, or at/below the reserve', () => {

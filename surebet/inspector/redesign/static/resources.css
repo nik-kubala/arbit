@@ -1,4 +1,5 @@
 #resources { display: grid; gap: 16px; container-type: inline-size; }
+.rs-live { display: grid; gap: 16px; min-width: 0; }
 #resources .obs-bar h2 { margin: 0 auto 0 0; width: auto; }
 #resources .obs-panel > .obs-bar:first-child { margin-bottom: 14px; min-height: 36px; }
 #resources .rs-stats { grid-template-columns: repeat(4, minmax(0,1fr)); }
@@ -8,7 +9,7 @@
 .rs-status { display: inline-flex; gap: 8px; align-items: center; }
 .rs-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; }
 .rs-status[data-tone=success] { color: var(--success); }
-.rs-status[data-tone=warning], .rs-warning { color: var(--warning); }
+.rs-status[data-tone=warning] { color: var(--warning); }
 .rs-status[data-tone=error] { color: var(--error); }
 .rs-pair, .rs-split, .rs-profile { display: grid; gap: 16px; align-items: start; }
 .rs-pair { grid-template-columns: repeat(2, minmax(0,1fr)); align-items: stretch; }

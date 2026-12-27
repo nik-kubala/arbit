@@ -335,8 +335,9 @@ nohy. Zmena rodín ruší pamäť výpočtu. Samostatný zdroj s datovanými kur
 sa preskočí len v numerickom hľadaní; evidencia identity a jej veto zostávajú.
 `modes.last_batch` používa čas z aktívnej dráhy, nie staršiu vzorku kvality.
 
-**Inspector → Server** (`#server`, Obsidian): pri `--operator-origin` zbiera jediný
-`ResourceDiagnostics` na pozadí stav lokálneho hosta, služby a súhrny súborov.
+**Inspector → Server** (`#server`, Obsidian): pri `--operator-origin` zbiera
+`ResourceDiagnostics` na pozadí stav hosta, služby a profily. `BackupMonitor`
+nezávisle sleduje zmeny archívu a v izolovanom procese overuje najnovšiu zálohu.
 `GET /api/resources` vráti poslednú vzorku aj pri viacerých otvorených kartách.
 Panel obnovuje údaje iba počas zobrazenia. [Kontrakt a konfigurácia](SHARED_CONTRACTS.md#diagnostika-servera).
 

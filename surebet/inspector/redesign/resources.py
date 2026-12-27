@@ -13,7 +13,8 @@ from pathlib import Path
 from ...server.ram_history import RESERVE_BASELINE_MB
 from ..ops import HOST_SCHEMA, MAX_STATUS_BYTES
 from ..quality_resources import ResourceSampler
-from .resource_files import (backup_summary, directory_fd, host_history, mapping, number,
+from .resource_backup import BackupMonitor
+from .resource_files import (directory_fd, host_history, mapping, number,
                              profile_summary, read_json)
 
 _FRESH = 45
@@ -113,17 +114,20 @@ def _ram_ranges(memory, now):
             result[key] = [dict(at=at, available_mb=mb) for p in points[:24]
                            if (at := number(mapping(p).get("at"))) and now - 86400 <= at <= now
                            and (mb := number(p.get("available_mb"))) is not None]
-    return result, any(mapping(durable.get("incomplete")).values())
+    return result, mapping(durable.get("incomplete")).get("host") is True
 
 
 def _series_for_wire(series, now):
     """Keep the last measured point in each 1, 3 or 10 minute bucket (≤271 points)."""
     buckets = {}
+    minute = now // 60 * 60
     for point in series:
-        age = now - point["at"]
-        if 0 <= age <= 86400:
-            step = 60 if age < 3600 else 180 if age < 21600 else 600
-            buckets[step, int(age // step)] = point
+        at = point["at"]
+        if now - 86400 <= at <= now:
+            # _record already coalesces by wall-clock minute. A moving, age-based
+            # grid can merge adjacent minutes and manufacture a gap at every drift.
+            step = 60 if at >= minute - 3600 else 180 if at >= minute - 21600 else 600
+            buckets[step, at // step] = point
     return list(buckets.values())
 
 
@@ -133,7 +137,7 @@ class ResourceDiagnostics:
         self.path = Path(status_path).absolute() if status_path else None
         self.history = quality_history
         self.proc = proc
-        self.backups = Path(backups).absolute() if backups else None
+        self._backups = BackupMonitor(backups)
         self.profiles = Path(profiles) if profiles else None
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, name="inspector-resources", daemon=True)
@@ -141,13 +145,16 @@ class ResourceDiagnostics:
         self._previous = self._device = self._view = None
         self._series = deque(maxlen=1441)
         self._long = {}
+        self._profile_cache = {}
         self._next_history = self._next_files = 0
 
     def start(self):
         self._thread.start()
+        self._backups.start()
 
     def stop(self):
         self._stop.set()
+        self._backups.stop()
         self._thread.join(timeout=3)
 
     def _run(self):
@@ -207,17 +214,14 @@ class ResourceDiagnostics:
         self._record(now, current)
         ram, incomplete = _ram_ranges(memory, now)
         if now >= self._next_files:
-            target = os.environ.get("BETTRACKER_BACKUP_RETENTION", "")
-            retention = int(target) if re.fullmatch("[1-9][0-9]{0,4}", target) else None
-            self._backup = backup_summary(self.backups, now, retention)
-            self._profiles = profile_summary(self.profiles, now)
+            self._profiles = profile_summary(self.profiles, now, cache=self._profile_cache)
             self._next_files = now + 60
         if self.path and now >= self._next_history:
             self._long = host_history(self.path.parent / "ram-history", now)
             self._next_history = now + 900
         self._view = dict(sampled_at=now, host_at=at, current=current, services=services, drift=drift,
                           series=_series_for_wire(self._series, now), ram={**ram, **self._long},
-                          incomplete=incomplete, backup=self._backup, profiles=self._profiles)
+                          incomplete=incomplete, profiles=self._profiles)
 
     def snapshot(self, now=None):
         now = time.time() if now is None else now
@@ -234,6 +238,5 @@ class ResourceDiagnostics:
                 for key in ("cpu_pct", "rx_bps", "tx_bps", "read_bps", "write_bps"):
                     current[key] = view["current"][key]
             out.update(current=current, services=[], drift=None)
-        if not fresh:
-            out["backup"] = {"state": "unavailable"}
+        out["backup"] = self._backups.snapshot(now) if fresh else {"state": "unavailable"}
         return out
