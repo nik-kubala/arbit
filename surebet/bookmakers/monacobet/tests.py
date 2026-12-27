@@ -335,6 +335,10 @@ def _isolated_stops():
         yield Path(tmp) / "ACCESS-STOP"
 
 
+def test_off_blocks_runner():
+    testkit.assert_runner_blocked(INFO.key)
+
+
 def test_prematch_resync_preserves_stop():
     from unittest.mock import Mock
     from .adapter import MonacoBet
@@ -1550,6 +1554,7 @@ def test_selection_observation_evidence():
 
 
 def run():
+    test_off_blocks_runner()
     test_prematch_resync_preserves_stop()
     test_selection_observation_evidence()
     test_proxy_public_state()

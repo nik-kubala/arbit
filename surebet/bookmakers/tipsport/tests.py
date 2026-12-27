@@ -1189,6 +1189,19 @@ def test_off_blocks_runner():
     testkit.assert_runner_blocked(INFO.key)
 
 
+def test_from_config_defaults_to_receiver_and_honours_explicit_export():
+    from unittest.mock import patch
+
+    with patch.object(config, "TIPSPORT_SK_LIVE_URL", "https://receiver.invalid/"), \
+            patch.object(config, "CDP_GATEWAY_URL", "https://gateway.invalid"), \
+            patch.object(config, "INGEST_REMOTE", {}):
+        assert TipsportAdapter.from_config(INFO).url == build().url == "https://receiver.invalid"
+        with patch.dict(config.INGEST_REMOTE, {INFO.key: "https://export.invalid/"}):
+            assert TipsportAdapter.from_config(INFO).url == "https://export.invalid"
+            # Runner volá pri presmerovaní build_remote(); lokálna továreň patrí prijímaču.
+            assert build().url == "https://receiver.invalid"
+
+
 def test_build_from_config():
     """`build()` postaví adaptér z configu bez siete a vypne starý LIVE provider scannera."""
     adapter = TipsportAdapter(INFO, config.TIPSPORT_SK_LIVE_URL)

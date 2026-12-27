@@ -16,7 +16,8 @@ Vstupy spracoval lokálny prijímač v testovacom režime. Automatické stránko
 
 Izolovaný adresár, `PYTHONPATH` nastavený na koreň repozitára, bez prístupu na web stávkovky.
 
-- `python -m surebet.bookmakers.tipsport.tests`: `TipsportSK adaptér: OK – 20 testov`, rc 0.
+- `python -m surebet.bookmakers.tipsport.tests` na Pythone 3.13: `TipsportSK adaptér: OK – 21 testov`, rc 0.
+  Overené predvolené smerovanie `from_config(INFO)` na prijímač aj explicitný export.
   Vypnutý zdroj odmietne Runner aj s explicitným exportom.
 - Oproti `aadd8eda` sa zhoduje všetkých 884 821 B z 9 záznamov (294 zápasov, z toho 126 PREMATCH)
   aj 121 776 B zo 6 dávok `prematch-cdp`. Oba čítače dostali ten istý lokálny export: snímku,

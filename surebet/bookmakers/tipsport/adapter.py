@@ -15,6 +15,12 @@ REMOTE_ADAPTER = BaseChromeAdapter
 class TipsportAdapter(BaseChromeAdapter):
     """Dávky Tipsportu z lokálneho receivera zberu; nič nečíta priamo z tipsport.sk."""
 
+    @classmethod
+    def from_config(cls, info) -> TipsportAdapter:
+        """Bez explicitného exportu je zdrojom Tipsportu prijímač rozšírenia."""
+        url = config.INGEST_REMOTE.get(info.key) or config.TIPSPORT_SK_LIVE_URL
+        return cls(info, url, config.INGEST_REMOTE_TOKEN)
+
     def status(self) -> dict:
         return {**super().status(), "collector": self.url}
 

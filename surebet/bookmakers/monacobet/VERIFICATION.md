@@ -40,7 +40,8 @@ Autonómne: HTTPS GET cez curl, verejný JS, JSON, pravidlá PERIX a natívny Py
 ## Spustené overenia
 
 27. 12. 2026, izolované offline testy `BaseHttpAdapter`: `python -m surebet.bookmakers.monacobet.tests`
-na Pythone 3.11, 3.13 a 3.15, rc 0 (21 testov). `python -m surebet.ingestion evidence monacobet`
+na Pythone 3.13, rc 0 (22 testov vrátane vypnutia pre lokálny štart aj explicitný export).
+Pred doplnením testu vypnutia prešlo 21 testov aj na 3.11 a 3.15. `python -m surebet.ingestion evidence monacobet`
 na 3.13: rc 0, 4 riadky. Oproti `aadd8eda` sa zhoduje všetkých 547 575 B zo 4 záznamov (9 zápasov)
 aj 653 530 B z prvých 5 dávok `test_poll` vrátane oneskorenej odpovede a resyncu. Test porovnáva
 `contract.iter_json` s pevnou epochou a hodinami. Resync iného prúdu už neresetuje PREMATCH.
