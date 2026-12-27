@@ -4,6 +4,7 @@ priamo cez `wire.respond` (bez siete); server sa testuje na náhodnom porte loca
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import os
 import shutil
@@ -17,10 +18,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 import requests
+from requests.structures import CaseInsensitiveDict
 
 from .. import config
 from ..ingestion import registry, wire
-from ..ingestion.contract import DELTA, SNAPSHOT, SUSPENDED, Batch, Fixture, Health, Semantics, from_json, to_json
+from ..ingestion.contract import (DELTA, SNAPSHOT, SUSPENDED, Batch, Fixture, Health, Market, Semantics,
+                                  from_json, to_json)
+from ..ingestion.store import APPLIED
 from .arb import ArbSearch
 from .devsource import A, B, Demo, DevSource, _totals, _x12, pump
 from .history import History
@@ -54,6 +58,65 @@ class _HTTP:
                 r.status_code, r._content, r.url = code, json.dumps(body).encode(), url
                 return r
         raise requests.ConnectionError(f"{url}: connection refused")
+
+
+class _VectorHandler:
+    """Atrapa BaseHTTPRequestHandler: `wire.respond_http`/`vectors.send` píšu do pamäte, nie do socketu."""
+
+    def __init__(self, headers: dict):
+        self.headers = headers
+        self.wfile = io.BytesIO()
+        self.response_headers: dict[str, str] = {}
+        self.status = 0
+        self.close_connection = False
+
+    def send_response(self, code) -> None:
+        self.status = code
+
+    def send_header(self, name, value) -> None:
+        self.response_headers[name] = value
+
+    def end_headers(self) -> None:
+        pass
+
+
+class _VectorHTTP(requests.Session):
+    """requests.Session atrapa bez siete: /odds/v1 obslúži skutočný `wire.respond_http` nad store producenta
+    vrátane vektorového kódovania (serverové sloty drží ako skutočný `wire.serve`). Na rozdiel od `_HTTP`
+    je to Session, takže Hub číta reálnou cestou `wire.read_changes` -> `vectors.decode` s cache `ep.vectors`.
+    Zlyhania /sources a /changes aj useknutú odpoveď zapína podľa producenta."""
+
+    def __init__(self, devs: dict[str, DevSource]):
+        super().__init__()
+        self.devs = devs
+        self.slots = {base: {} for base in devs}     # serverové sloty vektorov per producent (trvalé)
+        self.fail_sources: set[str] = set()
+        self.fail_changes: set[str] = set()
+        self.truncate_changes: set[str] = set()      # odpoveď /changes príde bez ukončenia null\n
+        self.requests: list[tuple[str, str, dict]] = []
+
+    def get(self, url, params=None, headers=None, timeout=None, stream=None, **kw):
+        base = next((b for b in self.devs if url.startswith(b + "/")), None)
+        if base is None:
+            raise requests.ConnectionError(f"{url}: connection refused")
+        path = url[len(base):]
+        params = {k: str(v) for k, v in (params or {}).items()}
+        self.requests.append((base, path, dict(params)))
+        if path == "/odds/v1/sources" and base in self.fail_sources:
+            raise requests.ConnectionError(f"{base}: /sources nedostupné")
+        if path == "/odds/v1/changes" and base in self.fail_changes:
+            raise requests.ConnectionError(f"{base}: /changes nedostupné")
+        handler = _VectorHandler(dict(headers or {}))
+        code = wire.respond_http(handler, self.devs[base].store, path, params, vector_slots=self.slots[base])
+        body = handler.wfile.getvalue()
+        if path == "/odds/v1/changes" and base in self.truncate_changes:
+            assert body.endswith(b"null\n"), "vektorový prenos musí končiť null\\n"
+            body = body[:-5]                          # neúplná dávka: decode skončí ContractError
+        r = requests.Response()
+        r.status_code = code
+        r.headers = CaseInsensitiveDict(handler.response_headers)
+        r._content, r._content_consumed, r.url = body, True, url
+        return r
 
 
 def _fx(fid: str, markets, now: float, **kw) -> Fixture:
@@ -268,6 +331,143 @@ def test_long_pull_outage_reclaims_only_stale_prematch() -> None:
     hub.poll(ep)
     (ev,) = hub.export("BookA", False, clock())[0]
     assert ev.markets["h2h"]["home"][0].price == 2.4
+
+
+def test_vector_basis_follows_cursor_expiry_and_recovery() -> None:
+    """Základ vektorov (basis v ep.vectors) je viazaný na kurzor: pri zabudnutí zdroja po výpadku
+    (> PULL_FORGET_SEC) sa musí uvoľniť spolu s kurzorom – inak drží tisíce Market/Selection objektov
+    aj po src_forgotten (produkčný nález: výpadok /sources prvý; pri /changes prvom základ vyberie
+    už read_changes). Tombstone (removed) maže základ zápasu, živý zdroj a páry iného exportu ostanú
+    nedotknuté a obnovenie číta plnú snímku. Reálna cesta read_changes/vectors.decode, bez siete."""
+    clock = _Clock()
+    dev = DevSource(clock)
+    healthy = DevSource(clock)
+    ep = Endpoint(DEV, "test")
+    healthy_ep = Endpoint("http://healthy.test", "test")
+    http = _VectorHTTP({DEV: dev, healthy_ep.url: healthy})
+    hub = _mkhub([ep, healthy_ep], {}, clock=clock, http=http)
+
+    def publish(dev, book, source, fid, price):
+        dev.publish(book, source, [_fx(fid, [_x12(price, 3.0, 4.0)], clock(), live=source == "live")])
+
+    pair_a, pair_live, pair_cdp = ("BookA", "prematch"), ("BookB", "live"), ("BookB", "prematch-cdp")
+    pair_c = ("BookC", "prematch")
+    publish(dev, "BookA", "prematch", "a1", 2.0)
+    publish(dev, "BookB", "live", "b1", 2.0)
+    publish(dev, "BookB", "prematch-cdp", "b2", 2.0)
+    publish(healthy, "BookC", "prematch", "c1", 2.0)
+    hub.poll(ep)
+    hub.poll(healthy_ep)
+    for pair in (pair_a, pair_live, pair_cdp):           # cache entry: (url, epoch, seq, token, basis)
+        basis = ep.vectors[pair][4]
+        assert basis and all(isinstance(m, Market) for markets in basis.values() for m in markets), pair
+    assert pair_c in healthy_ep.vectors
+
+    # tombstone: odstránený zápas sa zo základu vymaže a po návrate sa zakóduje celý (existujúca cesta)
+    dev.publish("BookA", "prematch", [])
+    hub.poll(ep)
+    assert "a1" not in ep.vectors[pair_a][4]
+    publish(dev, "BookA", "prematch", "a1", 2.1)
+    hub.poll(ep)
+    assert "a1" in ep.vectors[pair_a][4]
+
+    # výpadok /sources prvý: čítania sa zastavia a základ v ep.vectors dovtedy prežíva (únik pred opravou)
+    http.fail_sources.add(DEV)
+    hub.poll(ep)
+    assert ep.reachable is False and pair_a in ep.vectors and pair_a in ep.cursor
+    clock.t += 3601
+    hub._expire_pull()
+    assert "src_forgotten" in _kinds(hub)
+    assert pair_a not in ep.cursor and pair_a not in ep.vectors      # oprava: základ sa uvoľnil s kurzorom
+    assert pair_cdp not in ep.cursor and pair_cdp not in ep.vectors
+    assert hub.event("BookA", "prematch", "a1") is None
+    # živý zdroj sa pri expiry nemaže (LIVE bezpečnosť sa neuvoľňuje): kurzor aj základ ostanú na nadviazanie
+    assert pair_live in ep.cursor and pair_live in ep.vectors
+    assert hub.event("BookB", "live", "b1") is not None
+    # cudzí export a jeho páry sú nedotknuté
+    assert pair_c in healthy_ep.cursor and pair_c in healthy_ep.vectors
+    assert hub.event("BookC", "prematch", "c1") is not None
+
+    # obnovenie: zabudnutý pár žiada plnú snímku (prázdny kurzor), živý nadviaže na zachovaný kurzor
+    http.fail_sources.discard(DEV)
+    http.requests.clear()
+    seq = _seq(hub)
+    hub.poll(ep)
+    asked = {(p[2].get("bookmaker"), p[2].get("source")): (p[2].get("epoch"), p[2].get("after"))
+             for p in http.requests if p[1] == "/odds/v1/changes"}
+    assert asked[pair_a] == ("", "") and asked[pair_cdp] == ("", "")
+    assert asked[pair_live][0] not in ("", None)
+    assert hub.event("BookA", "prematch", "a1") is not None
+    assert hub.event("BookB", "prematch-cdp", "b2") is not None
+    assert "src_snapshot" in _kinds(hub, seq)
+    assert pair_a in ep.vectors and "a1" in ep.vectors[pair_a][4]    # základ sa naplnil nanovo
+    # delta čítanie po obnovení funguje ďalej (vektorová cesta sa znovu zapojí)
+    publish(dev, "BookA", "prematch", "a1", 2.4)
+    hub.poll(ep)
+    (ev,) = hub.export("BookA", False, clock())[0]
+    assert ev.markets["h2h"]["home"][0].price == 2.4
+
+
+def test_vector_basis_freed_on_read_error_and_resync() -> None:
+    """Základ vektorov sa uvoľní aj pri invalidácii kurzora čítaním: výpadok /changes prvý, neplatná
+    (useknutá) dávka aj resync po medzere – ďalšie čítanie potom musí začať plnou snímkou. Reálna cesta
+    read_changes/vectors.decode cez atrapu Session, bez siete."""
+    clock = _Clock()
+    dev = DevSource(clock)
+    ep = Endpoint(DEV, "test")
+    http = _VectorHTTP({DEV: dev})
+    hub = _mkhub([ep], {}, clock=clock, http=http)
+    pair = ("BookA", "prematch")
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.0, 3.0, 4.0)], clock())])
+    hub.poll(ep)
+    assert pair in ep.vectors and ep.cursor[pair] is not None
+
+    # výpadok /changes prvý (/sources odpovedá): _source_error zahodí kurzor aj základ vektorov
+    http.fail_changes.add(DEV)
+    hub.poll(ep)
+    assert ep.cursor[pair] is None and pair not in ep.vectors
+    assert "src_error" in _kinds(hub)
+    http.fail_changes.discard(DEV)
+    http.requests.clear()
+    hub.poll(ep)
+    asked = [p[2] for p in http.requests if p[1] == "/odds/v1/changes"]
+    assert asked and all(p.get("epoch") == "" and p.get("after") == "" for p in asked)   # plná snímka
+    assert pair in ep.vectors and hub.event("BookA", "prematch", "a1") is not None
+
+    # neplatná dávka: useknutý prenos -> ContractError z vectors.decode invaliduje kurzor aj základ
+    http.truncate_changes.add(DEV)
+    hub.poll(ep)
+    assert ep.cursor[pair] is None and pair not in ep.vectors
+    http.truncate_changes.discard(DEV)
+    http.requests.clear()
+    hub.poll(ep)
+    asked = [p[2] for p in http.requests if p[1] == "/odds/v1/changes"]
+    assert asked and all(p.get("epoch") == "" for p in asked)
+    assert pair in ep.vectors and hub.event("BookA", "prematch", "a1") is not None
+
+    # resync: store prijal novšiu dávku, než je kurzor (duplicitné doručenie) – ďalšia delta skončí
+    # medzerou (GAP) a _pull_locked zahodí kurzor aj základ vektorov
+    ln = hub.lane("BookA")
+    epoch, after = ep.cursor[pair]
+    clock.t += 1
+    ahead = Batch("BookA", "prematch", epoch, after + 1, DELTA, clock(), Health(True, "connected", (), ttl=10),
+                 after=after, fixtures=(_fx("a1", [_x12(2.1, 3.0, 4.0)], clock()),))
+    assert hub._apply(ln, ahead, 0).status == APPLIED
+    assert ep.cursor[pair] == (epoch, after)          # kurzor sa priamym apply nepohol
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.2, 3.0, 4.0)], clock())])
+    dev.publish("BookA", "prematch", [_fx("a1", [_x12(2.3, 3.0, 4.0)], clock())])
+    seq = _seq(hub)
+    hub.poll(ep)
+    assert "src_gap" in _kinds(hub, seq)
+    assert ep.cursor[pair] is None and pair not in ep.vectors      # oprava: resync uvoľnil oboje
+    # ďalšie čítanie začne plnou snímkou a prinesie správny stav
+    http.requests.clear()
+    hub.poll(ep)
+    asked = [p[2] for p in http.requests if p[1] == "/odds/v1/changes"]
+    assert asked and all(p.get("epoch") == "" and p.get("after") == "" for p in asked)
+    assert pair in ep.vectors and ep.cursor[pair] is not None
+    (ev,) = hub.export("BookA", False, clock())[0]
+    assert ev.markets["h2h"]["home"][0].price == 2.3
 
 
 def test_restart_and_gap() -> None:
@@ -1791,6 +1991,8 @@ def run() -> None:
         test_changes_and_lifecycle()
         test_removed_odds_do_not_keep_previous_state()
         test_long_pull_outage_reclaims_only_stale_prematch()
+        test_vector_basis_follows_cursor_expiry_and_recovery()
+        test_vector_basis_freed_on_read_error_and_resync()
         test_restart_and_gap()
         test_history()
         test_history_storage()
