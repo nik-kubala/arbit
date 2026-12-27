@@ -1,0 +1,240 @@
+"""One metric per stack tree. Only allowlisted symbols reach persistent storage."""
+from __future__ import annotations
+
+import fcntl
+import json
+import math
+import os
+import re
+import secrets
+import stat
+import time
+from collections import Counter, defaultdict
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+
+SERVICES = ("gateway", "scanner", "inspector")
+# The description travels in both standalone artifacts; the index stays v1.
+SOURCES = {
+    "py-spy": ("cpu", "samples", "py-spy · active Python stacks"),
+    "perf": ("cpu", "samples", "perf · CPU sampling, folded stacks"),
+    "sigprof": ("cpu", "samples", "SIGPROF · Python main thread"),
+    "tracemalloc": ("ram", "bytes", "tracemalloc · live Python allocations at end"),
+    "memray": ("ram", "bytes", "Memray · live allocations at peak"),
+    "file": ("disk", "bytes", "regular file · logical read + write · page cache included"),
+    "select": ("network", "ns", "socket readability · elapsed select including timeouts"),
+}
+SYMBOLS = frozenset("""
+    other run main replay cycle ingest pump export resolve resolve_fixture apply changes sources
+    _upsert _clone_fixture _index_fixture _src_fixtures _resolve _event _make_event _rows
+    _static _decide _classify _event_header_meta _availability _retime _reconfirm _classify_market
+    _compose_plan wanted _pump_locked _export _chosen _market_confirmed _selection_confirmed
+    iter_json _fixture_out _market_out _sem_out _batch_out _squad_out _market_in _fixture_in
+    _similarity _normalize _prefixes _join_many _tier3_on _hyp_select
+    _copy _pair_grades _evidence_fuzzy _swap_sides _hard_veto _full _digest
+    _validate validate validate_batch validate_fixture to_json from_json fixture_json market_json
+    loads dumps encode iterencode decode raw_decode read write wait_readable sendall recv
+    snapshot transfer scanner gateway inspector run_once _lane_run _input _diagnostic_opps
+    match resolve_verified current_cohort _pair_score _sim_core _sim_normed similarity
+    _decide_tier3 _hypotheses _evidence _norm_person _confirmed_groups _anchor_decisions
+    _market_surebet _event_surebets find_split find_surebets classify_opportunities
+    _market_batch_scan _line_pairs _axis_groups _axis_best _line_best _line_groups _chain
+    _fresh_view _quick_profit _fresh _family_leaders _cross_dnb _cross_ot _static_needed
+    _leg_payouts required_outcomes calc_stakes best_quote _row_view _filt_view
+    parse normalize candidates compute execute fetchall commit replace deepcopy
+    malloc free memcpy memset PyObject_Malloc PyObject_Free _PyEval_EvalFrameDefault
+""".split())
+# tracemalloc has file/line, no function names. Only known source files get a site label.
+FILES = frozenset("""
+    store.py bridge.py contract.py gateway.py resolve.py arb.py arb_history.py models.py
+    matcher.py arbitrage.py incremental.py incremental_match.py markets.py identity.py
+    wire.py vectors.py adapter.py confidence.py publication.py replay.py
+    encoder.py decoder.py dataclasses.py
+""".split())
+MAX_WEIGHT = 2**53 - 1
+MAX_INDEX = 1 << 20
+
+
+class EmptyProfile(ValueError):
+    """No measurement is available; publishing zero would be misleading."""
+
+
+def _safe(symbol: str) -> bool:
+    if symbol in SYMBOLS:
+        return True
+    name, _, line = symbol.partition(":")
+    return name in FILES and re.fullmatch(r"[1-9][0-9]{0,4}", line) is not None
+
+
+class Profile:
+    def __init__(self, source: str, duration: float | None = None, captured_at: str | None = None):
+        if source not in SOURCES:
+            raise ValueError("unknown source")
+        self.source = source
+        self.started = time.monotonic()
+        self.captured_at = captured_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.duration = duration
+        self.stacks: Counter[tuple[str, ...]] = Counter()
+
+    def add(self, frames, value: int):
+        if type(value) is not int or not 0 < value <= MAX_WEIGHT:
+            raise ValueError("invalid weight")
+        stack = tuple(name if _safe(name) else "other" for name in frames)[-24:]
+        if not stack or (len(self.stacks) >= 4096 and stack not in self.stacks):
+            raise ValueError("invalid or oversized stack set")
+        self.stacks[stack] += value
+
+    def stop(self):
+        self.duration = time.monotonic() - self.started
+
+
+def _render(profile: Profile, service: str, duration: float, offline: bool):
+    kind, unit, source = SOURCES[profile.source]
+    widths, leaves = Counter(), Counter()
+    children = defaultdict(set)
+    for stack, value in profile.stacks.items():
+        leaves[stack[-1]] += value
+        for i, symbol in enumerate(stack):
+            if not _safe(symbol):
+                raise ValueError("unknown symbol")
+            children[stack[:i]].add(symbol)
+            widths[stack[:i + 1]] += value
+    total = sum(leaves.values())
+    if not total:
+        raise EmptyProfile
+    if not 0 < total <= MAX_WEIGHT:
+        raise ValueError("overflow")
+    hotspots = [{"label": k, "value": v} for k, v in leaves.most_common(10)]
+    height = 88 + 23 * max(map(len, widths))
+    prefix = "offline / " if offline else ""
+    title = f"{prefix}{service} / {kind} · {total} {unit} · {duration:.3f} s"
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 {height}" '
+        f'font-family="monospace" font-size="13"><title>{title}</title>',
+        f'<rect width="1200" height="{height}" fill="#101620"/>',
+        f'<text x="12" y="24" fill="white">{title} · {profile.captured_at}</text>',
+        f'<text x="12" y="47" fill="#acc1d9">{source} · root below · frames under 1 px hidden</text>',
+    ]
+
+    def draw(parent, x):
+        for name in sorted(children.get(parent, ())):
+            key = parent + (name,)
+            value = widths[key]
+            w = value * 1176 / total
+            if w >= 1:
+                y = height - 23 * len(key) - 10
+                hue = (sum(map(ord, name)) % 42) + (0 if kind == "cpu" else 155)
+                color = "#aebac9" if name == "other" else f"hsl({hue},80%,70%)"
+                text = name[:max(0, int((w - 8) / 8))]
+                parts.append(
+                    f'<g><title>{name}: {value} {unit}</title>'
+                    f'<rect x="{x:.3f}" y="{y}" width="{w:.3f}" height="22" '
+                    f'fill="{color}" stroke="#101620" stroke-width=".5"/>'
+                    f'<text x="{x+4:.3f}" y="{y+16}">{text}</text></g>')
+                draw(key, x)
+            x += w
+
+    draw((), 12)
+    svg = "".join(parts) + "</svg>"
+    html = ('<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" '
+            f'content="default-src \'none\'"><title>{title}</title>{svg}')
+    return svg, html, hotspots
+
+
+@contextmanager
+def private_directory(path: Path):
+    """Keep the directory pinned, reject symlinks at every level and Git worktrees."""
+    path = Path(path)
+    if not path.is_absolute() or ".." in path.parts or ".git" in path.parts:
+        raise ValueError("unsafe path")
+    flags = os.O_DIRECTORY | os.O_RDONLY | os.O_NOFOLLOW
+    fd = os.open("/", flags)
+    try:
+        for part in path.parts[1:]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            for marker in (".git", "HEAD"):
+                try:
+                    os.stat(marker, dir_fd=fd, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise ValueError("Git directory")
+        st = os.fstat(fd)
+        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise ValueError("private output directory required")
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _validate(row):
+    # Validate old entries too: never propagate foreign fields or arbitrary markup.
+    if set(row) != {"id", "service", "kind", "captured_at", "duration_s", "unit", "hotspots", "svg", "html"}:
+        raise ValueError("unexpected fields")
+    ident = row["id"]
+    duration = row["duration_s"]
+    date = row["captured_at"]
+    if not (
+        re.fullmatch("[a-zA-Z0-9_-]{1,64}", ident)
+        and row["service"] in SERVICES
+        and (row["kind"], row["unit"]) in {s[:2] for s in SOURCES.values()}
+        and all(row[ext] == f"{ident}.{ext}" for ext in ("svg", "html"))
+        and type(duration) in (float, int) and math.isfinite(duration) and duration > 0
+        and re.fullmatch(r"[0-9T:.-]+(?:Z|\+00:00)", date)
+        and datetime.fromisoformat(date).tzinfo == timezone.utc
+        and isinstance(row["hotspots"], list) and 1 <= len(row["hotspots"]) <= 10
+        and all(set(h) == {"label", "value"} and _safe(h["label"])
+                and type(h["value"]) is int and 0 < h["value"] <= MAX_WEIGHT for h in row["hotspots"])
+    ):
+        raise ValueError("invalid profile")
+
+
+def _index(fd):
+    try:
+        index = os.open("index.json", os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(index, "rb") as file:
+        st = os.fstat(index)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_INDEX:
+            raise ValueError("invalid index")
+        doc = json.loads(file.read(MAX_INDEX + 1).decode("utf-8"))
+    if set(doc) != {"version", "profiles"} or doc["version"] != 1 or not isinstance(doc["profiles"], list):
+        raise ValueError("unsupported index")
+    for row in doc["profiles"]:
+        _validate(row)
+    return doc["profiles"]
+
+
+def publish(path: Path, service: str, profile: Profile, *, offline=False) -> dict:
+    """Publish files first and atomically replace the manifest last."""
+    if profile.duration is None:
+        profile.stop()
+    kind, unit, _ = SOURCES[profile.source]
+    ident = ("offline-" if offline else "") + f"{service}-{kind}-{secrets.token_hex(10)}"
+    svg, html, hotspots = _render(profile, service, profile.duration, offline)
+    row = dict(id=ident, service=service, kind=kind, unit=unit, captured_at=profile.captured_at,
+               duration_s=profile.duration, hotspots=hotspots, svg=ident + ".svg", html=ident + ".html")
+    _validate(row)
+    with private_directory(path) as fd:
+        rows = _index(fd)
+        data = json.dumps({"version": 1, "profiles": [row, *rows]}, allow_nan=False)
+        if len(data) > MAX_INDEX or len(svg) > 2_000_000:
+            raise ValueError("rotate output directory")
+        tmp = ident + ".tmp"
+        created = []
+        try:
+            for name, body in ((row["svg"], svg), (row["html"], html), (tmp, data)):
+                file = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=fd)
+                created.append(name)
+                with os.fdopen(file, "w", encoding="utf-8") as out:
+                    out.write(body)
+            os.replace(tmp, "index.json", src_dir_fd=fd, dst_dir_fd=fd)
+        except Exception:
+            for name in created:
+                os.unlink(name, dir_fd=fd)
+            raise
+    return row
