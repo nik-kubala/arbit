@@ -4196,7 +4196,7 @@ def ambiguousSubmit (m : ExecMachine) : Option ExecMachine :=
   | .leg2Submitting => (execStep m .markLeg2Uncertain).bind (execStep · .reconcileLeg2Manual)
   | _ => none
 
-/-- Pilot refinement for an alleged accepted or capped fill. An unbound
+/-- Pilot refinement for an alleged fill, cap or refusal. An unbound
     response takes the uncertain/manual path before any further intent. -/
 def applySubmitReceipt (m : ExecMachine) (planned observed : Option NativeSelection)
     (fill : ExecEvent) : Option ExecMachine :=
@@ -4255,6 +4255,42 @@ structure PendingOrder where
 def boundAnswer (p : PendingOrder) (r : ProviderAnswer) (now : Nat) : Bool :=
   sameSelection p.selection r.selection &&
     decide (r.intent = p.intent ∧ p.submitted ≤ r.observed ∧ r.observed ≤ now)
+
+/-- The parser supplies only explicit acknowledgements, with any ticket or
+    financial terms excluding a clean refusal. Times here are in seconds.
+    At the broker the lower bound is the press; the pilot uses dispatch. -/
+def directRefusal (m : ExecMachine) (p : PendingOrder) (now : Nat)
+    (rows : List ProviderAnswer) : Option ExecMachine :=
+  match rows with
+  | [r] =>
+    if boundAnswer p r now = true ∧ r.kind = .rejection ∧ r.terms = none ∧
+        0 < p.submitted ∧ now < p.submitted + 15 then
+      execStep m (if m.state = .leg1Submitting then .rejectLeg1 else .rejectLeg2)
+    else ambiguousSubmit m
+  | _ => ambiguousSubmit m
+
+theorem direct_refusal_requires_single_bound_answer (m : ExecMachine) (p : PendingOrder) (now : Nat)
+    (rows : List ProviderAnswer)
+    (phase : m.state = .leg1Submitting ∨ m.state = .leg2Submitting)
+    (done : directRefusal m p now rows ≠ some { m with state := .manualInterventionRequired }) :
+    ∃ r key, rows = [r] ∧ p.selection = some key ∧ r.selection = some key ∧
+      r.kind = .rejection ∧ r.intent = p.intent ∧ r.terms = none ∧
+      0 < p.submitted ∧ p.submitted ≤ r.observed ∧ r.observed ≤ now ∧ now < p.submitted + 15 := by
+  have manual : ambiguousSubmit m = some { m with state := .manualInterventionRequired } := by
+    cases phase <;> simp_all [ambiguousSubmit, execStep]
+  cases rows with
+  | nil => exact False.elim (done manual)
+  | cons r tail =>
+    cases tail with
+    | cons => exact False.elim (done manual)
+    | nil =>
+      simp only [directRefusal] at done
+      split at done
+      · rename_i valid
+        simp only [boundAnswer, Bool.and_eq_true, submit_selection_exact, decide_eq_true_eq] at valid
+        obtain ⟨⟨⟨key, hp, hr⟩, hi, lo, upper⟩, kind, terms, positive, timely⟩ := valid
+        exact ⟨r, key, rfl, hp, hr, kind, hi, terms, positive, lo, upper, timely⟩
+      · exact False.elim (done manual)
 
 /-- Both rejection paths and Leg 2 acceptance. Leg 1 acceptance is handled
     separately below because only its receipt can establish cancellation terms. -/
@@ -4421,8 +4457,8 @@ theorem recovered_step_requires_receipt (m m' : ExecMachine) (planned : Option N
     exact ⟨passed.1.1, by omega, recovered_intent_limits planned intent accepted queried prior kickoff
       window now d active receipt h (by omega)⟩
 
-/-- `recorded` is the durable time of the rejection, for direct and queried
-    fills alike. Expiry is also latched when the earlier gate used a tighter hint. -/
+/-- `recorded` is the maximum durable timestamp over the execution's journal,
+    not just its newest entry. Expiry is also latched for a tighter earlier hint. -/
 def stornoAfterRejection (m : ExecMachine) (recorded now limit : Nat)
     (expiryRecorded : Bool) : Option ExecMachine :=
   execStep m (.beginStorno (!expiryRecorded && decide (recorded ≤ now ∧ now < limit)))
@@ -4437,6 +4473,34 @@ theorem recorded_expiry_never_reopens (m : ExecMachine) (recorded now limit : Na
   unfold stornoAfterRejection
   rw [deny]
   simp [execStep, phase]
+
+/-- Even a fresh replacement quote cannot authorize a hedge after a recorded
+    expiry. The rejection appends its time without erasing any previous time. -/
+def hedgeAfterRecalc (m : ExecMachine) (recorded now limit : Nat) (otherChecks : Bool) :=
+  execStep m (.beginLeg2Submit (otherChecks && decide (recorded ≤ now ∧ now < limit)))
+
+theorem recorded_expiry_blocks_hedge_and_storno (m : ExecMachine)
+    (recorded now limit later : Nat) (otherChecks : Bool)
+    (phase : m.state = .leg2Recalc) (closed : limit ≤ recorded) :
+    hedgeAfterRecalc m recorded now limit otherChecks =
+      some { m with state := .leg2RejectedStornoNeeded } ∧
+    (hedgeAfterRecalc m recorded now limit otherChecks).bind
+      (fun r => stornoAfterRejection r (max recorded now) later limit false) =
+      some { m with state := .manualInterventionRequired } := by
+  have deny : decide (recorded ≤ now ∧ now < limit) = false := by simp; omega
+  have blocked : hedgeAfterRecalc m recorded now limit otherChecks =
+      some { m with state := .leg2RejectedStornoNeeded } := by
+    simp [hedgeAfterRecalc, deny, execStep, phase]
+  refine ⟨blocked, ?_⟩
+  rw [blocked]
+  exact recorded_expiry_never_reopens { m with state := .leg2RejectedStornoNeeded }
+    (max recorded now) later limit false rfl (Or.inr (Or.inl (by omega)))
+
+theorem rollback_blocks_first_submit (m : ExecMachine) (recorded now : Nat)
+    (policy positive : Bool) (phase : m.state = .planned) (rollback : now < recorded) :
+    execStep m (.beginLeg1Submit (policy && decide (recorded ≤ now)) positive) =
+      some { m with state := .aborted } := by
+  simp [execStep, phase, Nat.not_le.mpr rollback]
 
 /-- On reload of a reconciled refusal, only the matching durable marker
     permits a clean abort or evaluation of a cancellation. -/
@@ -4550,10 +4614,13 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.conditional_no_ticket_limit
 #print axioms Surebet.ExecutionStateMachine.submit_selection_exact
 #print axioms Surebet.ExecutionStateMachine.wrong_submit_receipt_manual
+#print axioms Surebet.ExecutionStateMachine.direct_refusal_requires_single_bound_answer
 #print axioms Surebet.ExecutionStateMachine.multiple_receipts_manual
 #print axioms Surebet.ExecutionStateMachine.reconciled_hedge_requires_bound_fill
 #print axioms Surebet.ExecutionStateMachine.reconciled_rejection_requires_bound_refusal
 #print axioms Surebet.ExecutionStateMachine.recorded_expiry_never_reopens
+#print axioms Surebet.ExecutionStateMachine.recorded_expiry_blocks_hedge_and_storno
+#print axioms Surebet.ExecutionStateMachine.rollback_blocks_first_submit
 #print axioms Surebet.ExecutionStateMachine.unbound_refusal_manual_after_reload
 #print axioms Surebet.ExecutionStateMachine.recovered_intent_limits
 #print axioms Surebet.ExecutionStateMachine.missing_protection_no_intents

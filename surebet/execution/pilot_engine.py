@@ -4497,33 +4497,30 @@ class PilotEngine:
             if isinstance(first, UnixSocketBookmakerAdapter):
                 first.browser_proof = browser_proof
                 first.press_deadline = validity
-            sub1: PilotSubmitResult = fortuna.submit_leg(
-                PilotSubmitRequest(
-                    attempt_id=attempt_id,
-                    execution_id=execution_id,
-                    intent_id=intent1_id,
-                    command_id=next_cmd("submit_leg1"),
-                    leg_role=LegRole.LEG1,
-                    bookmaker=book1,
-                    stake_cents=planned_s1,
-                    expected_odds=eff_l1_odds,
-                    min_acceptable_odds=eff_l1_odds,
-                    submitted_at=leg1_submitted_at,
-                    prepare_token=prep1.prepare_token,
-                    armed_token=armed1,
-                    match_url=leg1_in.match_url,
-                    match_name=match_name,
-                    market=opportunity.market,
-                    selection=leg1_in.selection_name or leg1_in.outcome,
-                    outcome=leg1_in.outcome,
-                    fixture=leg1_in.fixture,
-                    market_id=leg1_in.market_id,
-                    selection_id=leg1_in.selection_id,
-                ),
-                dry_run=False,
-                audit=audit,
+            request1 = PilotSubmitRequest(
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                intent_id=intent1_id,
+                command_id=next_cmd("submit_leg1"),
+                leg_role=LegRole.LEG1,
+                bookmaker=book1,
+                stake_cents=planned_s1,
+                expected_odds=eff_l1_odds,
+                min_acceptable_odds=eff_l1_odds,
+                submitted_at=leg1_submitted_at,
+                prepare_token=prep1.prepare_token,
+                armed_token=armed1,
+                match_url=leg1_in.match_url,
+                match_name=match_name,
+                market=opportunity.market,
+                selection=leg1_in.selection_name or leg1_in.outcome,
+                outcome=leg1_in.outcome,
+                fixture=leg1_in.fixture,
+                market_id=leg1_in.market_id,
+                selection_id=leg1_in.selection_id,
             )
-            sub1 = sub1.bind(leg1_in, LegRole.LEG1)
+            sub1: PilotSubmitResult = fortuna.submit_leg(request1, dry_run=False, audit=audit)
+            sub1 = sub1.bind(request1, LegRole.LEG1)
             if sub1.status == PilotSubmitStatus.UNCERTAIN:
                 leg_details[0]["submit_identity"] = sub1.audit_identity(leg1_in)
             leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value)
@@ -5314,33 +5311,30 @@ class PilotEngine:
                                                     and is_pilot_env_live_allowed(self._env))
                                         nike.browser_proof = hedge_proof
                                         nike.press_deadline = min(fresh_q2.confirmed_at + 15, ev_start_l2)
-                                    sub2: PilotSubmitResult = nike.submit_leg(
-                                        PilotSubmitRequest(
-                                            attempt_id=attempt_id,
-                                            execution_id=execution_id,
-                                            intent_id=intent2_id,
-                                            command_id=next_cmd("submit_leg2"),
-                                            leg_role=LegRole.LEG2,
-                                            bookmaker=book2,
-                                            stake_cents=s2_sub,
-                                            expected_odds=odds2_sub,
-                                            min_acceptable_odds=odds2_sub,
-                                            submitted_at=leg2_submitted_at,
-                                            prepare_token=prep2.prepare_token,
-                                            armed_token=armed2,
-                                            match_url=leg2_in.match_url,
-                                            match_name=match_name,
-                                            market=opportunity.market,
-                                            selection=leg2_in.selection_name or leg2_in.outcome,
-                                            outcome=leg2_in.outcome,
-                                            fixture=leg2_in.fixture,
-                                            market_id=leg2_in.market_id,
-                                            selection_id=leg2_in.selection_id,
-                                        ),
-                                        dry_run=False,
-                                        audit=audit,
+                                    request2 = PilotSubmitRequest(
+                                        attempt_id=attempt_id,
+                                        execution_id=execution_id,
+                                        intent_id=intent2_id,
+                                        command_id=next_cmd("submit_leg2"),
+                                        leg_role=LegRole.LEG2,
+                                        bookmaker=book2,
+                                        stake_cents=s2_sub,
+                                        expected_odds=odds2_sub,
+                                        min_acceptable_odds=odds2_sub,
+                                        submitted_at=leg2_submitted_at,
+                                        prepare_token=prep2.prepare_token,
+                                        armed_token=armed2,
+                                        match_url=leg2_in.match_url,
+                                        match_name=match_name,
+                                        market=opportunity.market,
+                                        selection=leg2_in.selection_name or leg2_in.outcome,
+                                        outcome=leg2_in.outcome,
+                                        fixture=leg2_in.fixture,
+                                        market_id=leg2_in.market_id,
+                                        selection_id=leg2_in.selection_id,
                                     )
-                                    sub2 = sub2.bind(leg2_in, LegRole.LEG2)
+                                    sub2: PilotSubmitResult = nike.submit_leg(request2, dry_run=False, audit=audit)
+                                    sub2 = sub2.bind(request2, LegRole.LEG2)
                                     if sub2.status == PilotSubmitStatus.UNCERTAIN:
                                         leg_details[1]["submit_identity"] = sub2.audit_identity(leg2_in)
                                     leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value)

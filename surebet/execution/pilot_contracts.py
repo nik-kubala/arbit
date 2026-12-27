@@ -1283,7 +1283,7 @@ class PilotSubmitRequest:
 
 @dataclass(frozen=True)
 class PilotSubmitResult:
-    """Observed response. Only receipt-side identifiers may bind a reported fill."""
+    """Observed response. Only receipt-side identifiers may bind a fill or refusal."""
 
     status: PilotSubmitStatus
     bookmaker: str
@@ -1302,16 +1302,27 @@ class PilotSubmitResult:
     selection_id: str | None = None
     outcome: str | None = None
     missing_receipt_bookmaker: bool = False
+    intent_id: str | None = None
 
     def bind(self, expected: PilotSubmitRequest | PilotLegInput, role: LegRole, *, raw: Any = None) -> PilotSubmitResult:
         """Preserve possible exposure, but never book or cancel an unbound ticket."""
-        if self.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and (
-                not submit_selection_matches(expected, self)
-                or (raw is not None and not submit_selection_matches(expected, raw))):
-            return replace(self, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
-                           reason=f"{role.value.lower()}_submit_identity_mismatch",
-                           missing_receipt_bookmaker=raw is not None and not _first_attr(raw, "bookmaker"))
-        return self
+        if self.status not in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED):
+            return self
+        response = self
+        if raw is not None and self.status == PilotSubmitStatus.REJECTED and self.intent_id is None:
+            response = replace(self, intent_id=_first_attr(raw, "intent_id"))
+        evidence = (response,) if raw is None else (response, raw)
+        same = not self.missing_receipt_bookmaker and all(submit_selection_matches(expected, r) for r in evidence)
+        if same and (self.status != PilotSubmitStatus.REJECTED or (
+                isinstance(expected, PilotSubmitRequest) and expected.leg_role == role
+                and all(_first_attr(r, "observed_at") == response.observed_at
+                        and submit_refusal_matches(r, expected.intent_id, expected.submitted_at) for r in evidence))):
+            return response
+        reason = "submit_refusal_unproven" if same else "submit_identity_mismatch"
+        return replace(response, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                       reason=f"{role.value.lower()}_{reason}",
+                       missing_receipt_bookmaker=self.missing_receipt_bookmaker or (
+                           raw is not None and not _first_attr(raw, "bookmaker")))
 
     def audit_identity(self, expected: PilotLegInput) -> dict[str, Any]:
         """Correlate a possible exposure without copying arbitrary receipt text to the audit."""
@@ -2007,9 +2018,36 @@ def submit_selection_matches(expected: Any, receipt: Any) -> bool:
     return planned is not None and planned == submit_selection_key(receipt)
 
 
+def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, received: float | None = None) -> bool:
+    """Require one timely, explicit negative answer. No ticket, fill or cancellation terms.
+
+    Check the original wire values too: parsing must not replace a missing observation
+    with the submission time or turn a malformed fill into an empty one.
+    """
+    observed = _first_attr(receipt, "observed_at")
+    response_intent = _first_attr(receipt, "intent_id")
+    status = _first_attr(receipt, "status")
+    if isinstance(status, Enum):
+        status = status.value
+    return (type(status) is str and status == "REJECTED"
+            and type(intent) is str and bool(intent.strip())
+            and type(response_intent) is str and response_intent == intent
+            and _attr(receipt, "dry_run", default=False) is False
+            and type(submitted) in (float, int) and type(observed) in (float, int)
+            and 0 < submitted <= observed < submitted + 15
+            and (received is None or observed <= received < submitted + 15)
+            and _first_attr(receipt, "ticket_id", "accepted_at", "accepted_odds", "accepted_cents",
+                            "accepted_stake_cents", "accepted_stake_eur", "storno_activated",
+                            "ticket_storno_deadline_at", "storno_deadline_at") is None)
+
+
 def _submit_amount(raw: Any, status: PilotSubmitStatus, request: PilotSubmitRequest) -> int | None:
     """Never turn an invalid or contradictory fill into a clean rejection."""
     for field in ("bookmaker", "intent_id", "command_id", "attempt_id"):
+        # A foreign refusal is evidence of an unresolved submit. Keep its IDs
+        # for bind() and manual handling instead of discarding the entire reply.
+        if field == "intent_id" and status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.UNCERTAIN):
+            continue
         actual = _first_attr(raw, field)
         if actual is not None and actual != getattr(request, field):
             raise ValueError("Submit identity mismatch")
@@ -3062,10 +3100,19 @@ class MockPilotAdapter:
                 reason="ok",
             )
         if self.submit_status == PilotSubmitStatus.REJECTED:
+            # Scripted offline provider response for the standard two test fixtures.
+            # Never complete the receipt with the submit request's native fields.
+            first = self._bookmaker == PILOT_LEG1_BOOKMAKER
+            phase = "LEG1" if first else "LEG2"
             return PilotSubmitResult(
                 status=PilotSubmitStatus.REJECTED,
                 bookmaker=self._bookmaker,
                 observed_at=obs,
+                fixture="fx-f-101" if first else "fx-n-202",
+                market_id="mkt-f-1" if first else "mkt-n-1",
+                selection_id="sel-f-1" if first else "sel-n-2",
+                outcome="over" if first else "under",
+                intent_id=f"pilot-{audit.attempt_id}:{phase}" if audit is not None else None,
                 reason="mock_provider_rejected",
             )
         return PilotSubmitResult(

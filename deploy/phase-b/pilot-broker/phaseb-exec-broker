@@ -74,6 +74,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_blocking_reason,
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
+    submit_refusal_matches,
     submit_selection_matches,
     submit_selection_key,
 )
@@ -3143,8 +3144,9 @@ def _serialize_submit_result(res: Any) -> dict[str, Any]:
         "status": _enum_str(getattr(res, "status", "UNCERTAIN")),
         "bookmaker": str(getattr(res, "bookmaker", "")),
         "dry_run": bool(getattr(res, "dry_run", True)),
-        "observed_at": getattr(res, "observed_at", time.time()),
+        "observed_at": getattr(res, "observed_at", None),
         "ticket_id": getattr(res, "ticket_id", None),
+        "intent_id": getattr(res, "intent_id", None),
         "fixture": getattr(res, "fixture", None),
         "market_id": getattr(res, "market_id", None),
         "selection_id": getattr(res, "selection_id", None),
@@ -4770,10 +4772,17 @@ class ExecBrokerHandler:
                 else:
                     result['metadata'] = {'timeline': timeline}
                     if trace.press is None and result['status'] == 'ABORTED':
-                        result.update(status='REJECTED', reason='pre_press_refused')
+                        result.update(status='UNCERTAIN', reason='pre_press_refused')
                     else:
                         result['reason'] = 'submit_' + result['status'].lower()
-                    if result['status'] in ('ACCEPTED', 'CAPPED') and not submit_selection_matches(planned, result):
+                    if result["status"] == "REJECTED":
+                        presses = [event["at"] for event in timeline if event["kind"] == "submit_press"]
+                        received = time.time()
+                        if (trace.press is None or len(presses) != 1
+                                or not all(submit_refusal_matches(r, p.get("intent_id"), presses[0], received=received)
+                                           for r in (sub, result))):
+                            result.update(status="UNCERTAIN", reason="unbound_refusal")
+                    if result['status'] in ('ACCEPTED', 'CAPPED', 'REJECTED') and not submit_selection_matches(planned, result):
                         result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_identity_mismatch")
                     if (p['leg'] == 'LEG1' and result['status'] in ('ACCEPTED','CAPPED') and result.get('ticket_id')
                             and result.get('accepted_cents') and result.get('accepted_odds') and trace.press is not None):

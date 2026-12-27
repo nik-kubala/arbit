@@ -3480,9 +3480,20 @@ def verify_recorded_expiry(ex: Any, stats: VerifierStats) -> None:
     suite = "recorded_expiry"
     start, divs = stats.assertions, len(stats.divergences)
     sequences = transitions = 0
-    for book, queried in itertools.product(("Tipos", "TipsportSK"), (True, False)):
+    with ex.ExecutionJournal(":memory:") as journal:
+        eid = "planned-expiry"
+        sm = ex.ExecutionStateMachine.plan(journal, "plan", eid, now_ts=T0+13, detected_at=T0-1,
+            legs=_make_arb_legs(ex, l1_kwargs={"ticket_storno_deadline_at": T0+12}), anchor_euros=10)
+        out = sm.begin_leg1_submit("begin", T0+4)
+        stats.check(not out.external_submit_allowed and out.state == ex.ExecutionState.ABORTED
+                    and not journal.list_intents(eid), suite, eid, "rollback reopened first submit")
+        journal.verify_execution_integrity(eid)
         sequences += 1
-        eid = f"{book}-{queried}"
+        transitions += len(journal.list_entries(eid))
+    for book, queried, point in itertools.product(
+            ("FortunaSK", "Tipos", "TipsportSK"), (True, False), ("recalc", "refused", "earlier")):
+        sequences += 1
+        eid = f"{book}-{queried}-{point}"
         with _tmp_dir() as tmp:
             db = Path(tmp) / "clock.db"
             with ex.ExecutionJournal(db) as journal:
@@ -3496,10 +3507,21 @@ def verify_recorded_expiry(ex: Any, stats: VerifierStats) -> None:
                     sm.reconcile_leg1("query", T0+3, outcome="confirmed", proof=proof, **terms)
                 else:
                     sm.confirm_leg1("fill", T0+2, ticket_id="t", **terms, **protection)
-                quote = _fresh_leg2_quote(ex, sm, T0+12)
-                sm.enter_leg2_recalc("recalc", T0+12, leg2_quote=quote)
-                sm.evaluate_and_begin_leg2_submit("hedge", T0+12, leg2_quote=quote)
-                stats.check("storno_window_expired" in sm.runtime["leg2_reject_reasons"], suite, eid, "expiry missing")
+                at = T0 + (12 if point == "refused" else 13)
+                quote = _fresh_leg2_quote(ex, sm, at)
+                sm.enter_leg2_recalc("recalc", at, leg2_quote=quote)
+                if point == "refused":
+                    sm.evaluate_and_begin_leg2_submit("hedge", at, leg2_quote=quote)
+                    stats.check("storno_window_expired" in sm.runtime["leg2_reject_reasons"], suite, eid, "expiry missing")
+                if point == "earlier":
+                    sm.fail_leg2_prepare("failed", T0+3)
+            if point == "recalc":
+                with ex.ExecutionJournal(db) as journal:
+                    sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=T0+4)
+                    fresh = _fresh_leg2_quote(ex, sm, T0+4)
+                    out = sm.evaluate_and_begin_leg2_submit("hedge", T0+4, leg2_quote=fresh)
+                    stats.check(not out.external_submit_allowed and out.state == ex.ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+                                suite, eid, "clock rollback reopened hedge")
             with ex.ExecutionJournal(db) as journal:
                 sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=T0+4)
                 out = sm.begin_storno("cancel", T0+4)

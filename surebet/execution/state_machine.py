@@ -980,6 +980,11 @@ class ExecutionStateMachine:
         self.refresh()
         return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
+    def _clock_rolled_back(self, now_ts: float) -> bool:
+        # A later non-financial transition (e.g. failed preparation) can have
+        # an earlier timestamp. updated_at alone loses the prior observation.
+        return any(entry.recorded_at > now_ts for entry in self.journal.list_entries(self.execution_id))
+
     def _safe_refusal(self, phase: str) -> bool:
         # Direct refusals are distinct from uncertain intents resolved by a
         # later query. Old RECONCILED rows lack the bound rejection marker.
@@ -1059,8 +1064,11 @@ class ExecutionStateMachine:
         )
         expired = (prepared_deadline_at is not None and
                    (prepared_deadline_at <= now_ts or prepared_deadline_at - now_ts < self.policy.storno_safety_margin_sec))
-        if not eval_res.allowed or w is None or w <= 0 or expired:
+        rollback = self._clock_rolled_back(now_ts)
+        if not eval_res.allowed or w is None or w <= 0 or expired or rollback:
             reasons = list(eval_res.block_codes)
+            if rollback:
+                reasons.append("storno_clock_rollback")
             if expired:
                 reasons.append("storno_window_expired")
             if w is None or w <= 0:
@@ -1885,6 +1893,8 @@ class ExecutionStateMachine:
         from .live_policy import fresh_hedge
 
         planned_leg2 = self.leg2
+        if self._clock_rolled_back(now_ts):
+            reasons.append("storno_clock_rollback")
         if not _same_selection(planned_leg2, l2_q):
             reasons.append("leg2_identity_mismatch")
         # A replacement quote must not erase a conflicting recalc stored before restart.
@@ -1934,7 +1944,8 @@ class ExecutionStateMachine:
         check_storno = pol.enforce_storno_window_before_leg2 and (
             pol.require_online_cancellable_leg1 or l1_rule.is_verified_online_cancellable
         )
-        if check_storno or rt.get("leg1_protection_source") != "submit" or l1_rule.online_conditional:
+        if (check_storno or rt.get("leg1_protection_source") != "submit" or l1_rule.online_conditional
+                or l1.ticket_storno_deadline_at is not None):
             margin = pol.storno_safety_margin_sec if storno_safety_margin_sec is None else storno_safety_margin_sec
             block = _protection_block(l1, leg1_accepted_at, float(now_ts), bool(snap["is_live"]), margin)
             if block:
@@ -2382,7 +2393,7 @@ class ExecutionStateMachine:
             reason = "unbound_leg2_rejection"
         elif "storno_window_expired" in rt.get("leg2_reject_reasons", ()):
             reason = "storno_window_expired"
-        elif now_ts < self.record.updated_at:
+        elif self._clock_rolled_back(now_ts):
             reason = "storno_clock_rollback"
         if reason:
 

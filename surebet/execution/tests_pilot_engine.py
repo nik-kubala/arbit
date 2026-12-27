@@ -1040,7 +1040,7 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                 return replace(result, **{field: value})
 
         for phase in ("LEG1", "LEG2"):
-            for status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED):
+            for status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED):
                 for field, value in ((None, None), ("fixture", "other"), ("market_id", "other"),
                                      ("selection_id", "other"), ("selection_id", " "), ("outcome", "other")):
                     with self.subTest(phase=phase, status=status, field=field, value=value), _tmp_root() as tmp:
@@ -1079,6 +1079,42 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                             store.close()
                             journal.close()
                             ledger.close()
+
+    def test_refusal_requires_current_intent_and_ordered_evidence_before_abort_or_cancel(self):
+        for phase in ("LEG1", "LEG2"):
+            for fault in ("intent", "absent", "stale", "late", "deadline", "activation", "bound"):
+                with self.subTest(phase=phase, fault=fault), _tmp_root() as tmp:
+                    class Refusal(MockPilotAdapter):
+                        def submit_leg(self, request, *, dry_run=True, audit=None):
+                            self.submit_calls.append((request, dry_run))
+                            ids = (("fx-f-101", "mkt-f-1", "sel-f-1", "over") if phase == "LEG1"
+                                   else ("fx-n-202", "mkt-n-1", "sel-n-2", "under"))
+                            return PilotSubmitResult(PilotSubmitStatus.REJECTED, self.bookmaker,
+                                request.submitted_at + {"stale": -1, "late": 60}.get(fault, 0.1),
+                                fixture=ids[0], market_id=ids[1], selection_id=ids[2], outcome=ids[3],
+                                intent_id={"absent": None, "intent": "foreign"}.get(fault, f"pilot-{audit.attempt_id}:{phase}"),
+                                ticket_storno_deadline_at=T0 + 100 if fault == "deadline" else None,
+                                storno_activated=True if fault == "activation" else None)
+
+                    fa = (Refusal if phase == "LEG1" else MockPilotAdapter)("FortunaSK")
+                    na = (Refusal if phase == "LEG2" else MockPilotAdapter)("NikeSK")
+                    engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                    try:
+                        res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                        states = [e.to_state.value for e in journal.list_entries(res.execution_id)]
+                        if fault == "bound":
+                            self.assertEqual(states[-1], "ABORTED" if phase == "LEG1" else "STORNO_CONFIRMED")
+                            self.assertEqual(len(fa.cancel_calls), int(phase == "LEG2"))
+                        else:
+                            self.assertEqual(states[-2:], [phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"])
+                            self.assertTrue(res.halt_triggered)
+                            self.assertFalse(fa.cancel_calls or na.cancel_calls)
+                            self.assertNotIn("STORNO_SUBMITTING", states)
+                        self.assertEqual(len(na.submit_calls), int(phase == "LEG2"))
+                    finally:
+                        store.close()
+                        journal.close()
+                        ledger.close()
 
     def test_dry_run_stops_before_submit_records_audit_and_does_not_consume_daily_cap(self) -> None:
         with _tmp_root() as tmp:
@@ -2426,6 +2462,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                         status=PilotSubmitStatus.REJECTED,
                         bookmaker=self._bookmaker,
                         observed_at=request.submitted_at + 0.1,
+                        fixture="fx-f-101", market_id="mkt-f-1", selection_id="sel-f-1", outcome="over",
+                        intent_id=f"pilot-{audit.attempt_id}:LEG1",
                         anomaly_code=PilotAnomalyCode.LOGGED_OUT,
                         reason="session_expired_on_submit",
                     )

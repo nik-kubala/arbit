@@ -662,6 +662,53 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     self.assertEqual(result.get("error"), "submit_mismatch")
                     req["_proof"].assert_not_called()
 
+    def test_submit_refusal_binds_to_one_observed_press_and_the_requested_native_selection(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        for index, book in enumerate(("FortunaSK", "NikeSK")):
+            for fault in ("foreign", "absent", "intent", "ticket", "missing_press", "late", "stale", "bound"):
+                with self.subTest(book=book, fault=fault):
+                    h = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+                    h._active_dry_run = False
+                    h._active_attempt_id = "offline"
+                    h._pair = ("FortunaSK", "NikeSK")
+                    h._env = {"PHASE_B_LIVE_EXECUTION": "1"}
+                    h._first_accepted = bool(index)
+                    h._state_lock = threading.RLock()
+                    h._active_audit_session = Mock()
+                    prep = SimpleNamespace(ready=True, bookmaker=book, stake_eur=5, observed_odds=Decimal("2.10"),
+                                           market_id="m", selection_id="s")
+                    adapter = Mock(_last_owned_prepared=prep, receipt_binding_verified=True)
+                    h._prepared_cache = {book: prep}
+                    h._submit_ready = dict.fromkeys(h._pair, prep)
+                    h._prepare_blocked = set()
+                    h._bookmaker_slot_ready_for_submit = lambda _: True
+                    h._make_live_guard_if_authorized = Mock()
+                    h._acquire_bookmaker = Mock(return_value=(adapter, None, "warm", 0))
+
+                    def refuse(*args, **kwargs):
+                        trace = adapter._submit_trace
+                        if fault != "missing_press":
+                            self.assertTrue(trace.authorize() and trace.before_press())
+                        return SimpleNamespace(status=AdapterSubmitStatus.REJECTED, bookmaker=book, dry_run=False,
+                            observed_at=time.time() + {"late": 60, "stale": -1}.get(fault, 0),
+                            fixture="f", market_id="m", outcome="home",
+                            selection_id={"foreign": "other", "absent": None}.get(fault, "s"),
+                            intent_id="other" if fault == "intent" else "intent",
+                            ticket_id="ticket" if fault == "ticket" else None)
+
+                    adapter.submit_leg.side_effect = refuse
+                    request = dict(leg=f"LEG{index+1}", armed_token=object(), stake_eur=5, expected_odds="2.10",
+                                   fixture="f", market_id="m", selection_id="s", outcome="home",
+                                   intent_id="intent", press_deadline=time.time() + 10)
+                    req = dict(attempt_id="offline", dry_run=False, request=request, _proof=lambda: True)
+                    out = h._run_bookmaker_op("submit_leg", req, (book,), "offline", h._active_audit_session)
+                    self.assertEqual(adapter.submit_leg.call_count, 1)
+                    self.assertEqual(out["result"]["status"], "REJECTED" if fault == "bound" else "UNCERTAIN")
+                    self.assertEqual(h._first_accepted, bool(index))
+                    self.assertNotIn(book, h._submit_ready)
+
     def _make_slot_launcher(
         self,
         profiles_dir: Path,

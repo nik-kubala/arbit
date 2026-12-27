@@ -1053,11 +1053,19 @@ class ReceiptProtectionTests(unittest.TestCase):
                         self.assertEqual(sm.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
                         self.assertEqual(len(j.list_intents("pair")), phase)
 
+    def test_planned_deadline_cannot_reopen_for_first_submit(self):
+        legs = [replace(self.legs[0], ticket_storno_deadline_at=self.now + 12), self.legs[1]]
+        with ExecutionJournal(":memory:") as journal:
+            sm = ExecutionStateMachine.plan(journal, "plan", "pair", legs=legs, now_ts=self.now + 13, anchor_euros=10,
+                                            detected_at=self.now - 1)
+            self.assertFalse(sm.begin_leg1_submit("submit", self.now + 4).external_submit_allowed)
+            self.assertEqual(len(journal.list_intents("pair")), 0)
+
     def test_recorded_expiry_survives_reload_and_clock_rollback(self):
-        for book in ("Tipos", "TipsportSK"):
+        for book in ("FortunaSK", "Tipos", "TipsportSK"):
             self.legs = [replace(self.legs[0], bookmaker=book), replace(self.legs[1], bookmaker="Synottip")]
-            for query in (False, True):
-                with self.subTest(book=book, query=query), tempfile.TemporaryDirectory() as tmp:
+            for query, reopen in ((q, r) for q in (False, True) for r in ("recalc", "refused", "earlier")):
+                with self.subTest(book=book, query=query, reopen=reopen), tempfile.TemporaryDirectory() as tmp:
                     path = Path(tmp) / "clock.db"
                     with ExecutionJournal(path) as journal:
                         sm = self._submit(journal, reconcile=query)
@@ -1069,13 +1077,24 @@ class ReceiptProtectionTests(unittest.TestCase):
                                               accepted_odds="2.10", accepted_at=self.now + 1, proof=proof)
                         else:
                             self._accept(sm, "confirm", storno_activated=True, ticket_storno_deadline_at=self.now + 12)
-                        quote = replace(sm.leg2, confirmed_at=self.now + 12)
-                        sm.enter_leg2_recalc("recalc", self.now + 12, leg2_quote=quote)
-                        sm.evaluate_and_begin_leg2_submit("hedge", self.now + 12, leg2_quote=quote)
-                        self.assertIn("storno_window_expired", sm.runtime["leg2_reject_reasons"])
+                        at = self.now + (12 if reopen == "refused" else 13)
+                        quote = replace(sm.leg2, confirmed_at=at)
+                        sm.enter_leg2_recalc("recalc", at, leg2_quote=quote)
+                        if reopen == "refused":
+                            sm.evaluate_and_begin_leg2_submit("hedge", at, leg2_quote=quote)
+                            self.assertIn("storno_window_expired", sm.runtime["leg2_reject_reasons"])
+                        if reopen == "earlier":
+                            sm.fail_leg2_prepare("failed", self.now + 3, reason="unavailable")
                     with ExecutionJournal(path) as journal:
-                        sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 3)
-                        self.assertFalse(sm.begin_storno("cancel", self.now + 3).external_submit_allowed)
+                        sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 4)
+                        if reopen == "recalc":
+                            fresh = replace(sm.leg2, confirmed_at=self.now + 4)
+                            out = sm.evaluate_and_begin_leg2_submit("hedge", self.now + 4, leg2_quote=fresh)
+                            self.assertFalse(out.external_submit_allowed)
+                            self.assertEqual(out.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+                    with ExecutionJournal(path) as journal:
+                        sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 4)
+                        self.assertFalse(sm.begin_storno("cancel", self.now + 4).external_submit_allowed)
                         self.assertEqual(sm.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
                         self.assertEqual(len(journal.list_intents("pair")), 1)
 

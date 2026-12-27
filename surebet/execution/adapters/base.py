@@ -986,6 +986,7 @@ class SubmitLegResult:
     market_id: Optional[str] = None
     selection_id: Optional[str] = None
     outcome: Optional[str] = None
+    intent_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, AdapterSubmitStatus):
@@ -1056,7 +1057,9 @@ class SubmitLegResult:
                 reason=self.reason or "capped",
                 metadata=meta,
             )
-        if self.status in (AdapterSubmitStatus.REJECTED, AdapterSubmitStatus.ABORTED, AdapterSubmitStatus.DRY_RUN_HALT):
+        # This conversion has no request to bind a provider refusal against.
+        # Only a local stop before pressing can be classified as a clean refusal.
+        if self.status in (AdapterSubmitStatus.ABORTED, AdapterSubmitStatus.DRY_RUN_HALT):
             return CoreSubmitLegResult(
                 status=SubmitStatus.REJECTED,
                 bookmaker=self.bookmaker,
@@ -5599,6 +5602,15 @@ class BaseBrowserExecutionAdapter:
             parsed_status = parse_ticket_status(raw_status)
             if parsed_status == TicketReadStatus.UNKNOWN:
                 parsed_status = parse_ticket_status(el.inner_text())
+            if parsed_status in (TicketReadStatus.ACCEPTED, TicketReadStatus.OPEN):
+                # Another status source on the same row can contradict the first.
+                signals = [el.get_attribute("data-status"), el.inner_text()]
+                for selector in ("[data-ticket-status]", "[data-status]", *TICKET_STATUS_SUBSELECTORS):
+                    for child in el.query_all(selector):
+                        signals.extend((child.get_attribute("data-ticket-status"),
+                                        child.get_attribute("data-status"), child.inner_text()))
+                if any(parse_ticket_status(signal) == TicketReadStatus.REJECTED for signal in signals):
+                    parsed_status = TicketReadStatus.UNKNOWN
 
             raw_odds = el.get_attribute("data-odds") or _first_element_text(el, TICKET_ODDS_SUBSELECTORS)
             odds = parse_odds_decimal(raw_odds) if raw_odds else _extract_odds_from_text(el.inner_text())
@@ -5608,15 +5620,34 @@ class BaseBrowserExecutionAdapter:
                 raw_stake = el.get_attribute("data-stake") or _first_element_text(el, TICKET_STAKE_SUBSELECTORS)
                 stake_cents = parse_eur_cents(raw_stake)
 
-            # Only the ticket itself can identify the accepted selection. Never
-            # complete a partial reply from the prepared slip or display text.
+            # A refusal has no ticket. Keep the receipt's own native fields even
+            # if they differ from the slip. A banner or display text cannot bind it.
             identity = {}
-            if tid:
-                native = _native_ids(el, receipt=True)
-                if (native and native[4][0] == tid
-                        and all(own and len(own) <= 256 and not own.startswith(("{", "[")) for own, _ in native)):
-                    identity = dict(fixture=native[0][0], market_id=native[1][0],
-                                    selection_id=native[2][0], outcome=native[3][0])
+            native = _native_ids(el, receipt=True)
+            if native and (parsed_status == TicketReadStatus.REJECTED or (tid and native[4][0] == tid)):
+                for key, (own, _) in zip(("fixture", "market_id", "selection_id", "outcome"), native):
+                    if own and len(own) <= 256 and not own.startswith(("{", "[")):
+                        identity[key] = own
+            if parsed_status == TicketReadStatus.REJECTED:
+                # Only a single explicit negative acknowledgement can carry
+                # an intent. Reject contradictory or unparseable fill fields too.
+                intent = el.get_attribute("data-intent-id")
+                if (not native or any(native[4]) or tid or odds is not None or stake_cents is not None
+                        or not intent or not intent.strip() or len(intent) > 256 or len(identity) != 4
+                        or el.get_attribute("data-ticket-status") != "rejected"
+                        or el.get_attribute("data-status") not in (None, "rejected")
+                        or _norm_ci(el.inner_text()) not in ("", "rejected")
+                        or any(el.get_attribute(k) is not None for k in (
+                            "data-id", "data-stake-cents", "data-stake", "data-odds", "data-accepted-at",
+                            "data-storno-activated", "data-storno-deadline"))
+                        or any(el.query_all(sel) for sel in (
+                            "[data-intent-id]", "[data-ticket-status]", "[data-status]", "[data-stake-cents]",
+                            "[data-stake]", "[data-odds]", "[data-accepted-at]",
+                            *TICKET_ID_SUBSELECTORS, *TICKET_ODDS_SUBSELECTORS,
+                            *TICKET_STAKE_SUBSELECTORS, *TICKET_STATUS_SUBSELECTORS))):
+                    parsed_status = TicketReadStatus.UNKNOWN
+                else:
+                    identity["intent_id"] = intent
             return {
                 **identity,
                 "selector": sel,
@@ -6179,9 +6210,9 @@ class BaseBrowserExecutionAdapter:
         # LIVE SUBMIT: click Submit EXACTLY ONCE — STRICTLY ZERO BLIND RETRY!
         if trace:
             trace.begin(sub_btn, self._selectors)
-            if self._inspect_receipt_modal() is not None:
-                return SubmitLegResult(status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker,
-                                       dry_run=False, observed_at=self._now(), reason='preexisting_receipt')
+        if self._inspect_receipt_modal() is not None:
+            return SubmitLegResult(status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker,
+                                   dry_run=False, observed_at=self._now(), reason='preexisting_receipt')
         pre_click_alerts = self._snapshot_visible_alert_texts()
         click_timeout_ms = max(1000, min(int(receipt_timeout_s * 1000), 10000))
         click_exc: Optional[Exception] = None
@@ -6476,6 +6507,11 @@ class BaseBrowserExecutionAdapter:
                     dry_run=False,
                     observed_at=self._now(now_ts),
                     ticket_id=tid,
+                    fixture=receipt.get("fixture"),
+                    market_id=receipt.get("market_id"),
+                    selection_id=receipt.get("selection_id"),
+                    outcome=receipt.get("outcome"),
+                    intent_id=receipt.get("intent_id"),
                     observed_odds=live_odds,
                     storno_window_seconds=self.storno_window_seconds,
                     submit_selector=sub_sel,
@@ -6517,6 +6553,10 @@ class BaseBrowserExecutionAdapter:
                     dry_run=False,
                     observed_at=self._now(now_ts),
                     ticket_id=tid,
+                    fixture=receipt.get("fixture"),
+                    market_id=receipt.get("market_id"),
+                    selection_id=receipt.get("selection_id"),
+                    outcome=receipt.get("outcome"),
                     observed_odds=acc_odds or live_odds,
                     storno_window_seconds=self.storno_window_seconds,
                     submit_selector=sub_sel,
