@@ -33,7 +33,7 @@ import sys
 import tempfile
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -48,6 +48,7 @@ APP_ID = _schema.APP_ID              # 0x42545452 "BTTR"
 DEMO_APP_ID = _schema.DEMO_APP_ID    # 0x4254444D "BTDM" — never backed up as production
 
 SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
+STAGING_PREFIXES = (".bt-retire-", ".bt-backup-")
 BACKUP_SUFFIXES = (".sqlite3", ".sqlite")
 SQLITE_MAGIC = b"SQLite format 3\x00"
 DEFAULT_MAX_AGE_HOURS = 36.0
@@ -177,6 +178,10 @@ def _sidecars_adjacent_to(path: Path) -> list[str]:
 
 def _sidecars_in_dir(directory: Path) -> list[str]:
     return sorted(entry.name for entry in directory.iterdir() if entry.name.endswith(SQLITE_SIDECAR_SUFFIXES))
+
+
+def _incomplete_operation(directory: Path) -> bool:
+    return any(p.name.startswith(STAGING_PREFIXES) for p in directory.iterdir())
 
 
 def manifest_path_for(backup_path: str | Path) -> Path:
@@ -861,12 +866,15 @@ def _backup_source(db_path, backup_dir):
 def _locked_snapshot(db_path, backup_dir, ts_us, *, scheduled, create_dir=False, recheck_only=False,
                      busy_timeout_s=DEFAULT_BUSY_TIMEOUT_S, backup_pages=DEFAULT_BACKUP_PAGES):
     """Keep both locks until Ledger has captured the verified artifact's stamp."""
+    ts_us = _now_us(ts_us)
     src, src_stat, dest = _backup_source(db_path, backup_dir)
     with admission(src, dest, ts_us, scheduled=scheduled, recheck_only=recheck_only) as (proof, confirm):
         dest_dir = _ensure_private_backup_dir(dest, create=create_dir)
         if dest_dir.samefile(src.parent):
             raise BackupError("same_as_db_dir", 409, "Adresár záloh nesmie byť totožný s adresárom živej DB.")
         with locked_destination(dest_dir) as destination:
+            if _incomplete_operation(dest_dir):
+                raise BackupError("backup_incomplete", 409, "Nevyriešená publikácia alebo rotácia záloh.")
             if _sidecars_in_dir(dest_dir):
                 raise BackupError("sidecar_present", 409, "Zálohy obsahujú neoverené SQLite sidecary.")
             if proof is None:
@@ -902,7 +910,7 @@ def _locked_snapshot(db_path, backup_dir, ts_us, *, scheduled, create_dir=False,
                 return
             confirm(proof)
             result["created"] = True
-            result["pruned"] = _retention(dest_dir, ts_us, new=result, source=src)
+            result["pruned"] = _retention(dest_dir, ts_us, source=src, version=result["schema_version"], new=result)
             yield result
 
 
@@ -1255,6 +1263,7 @@ def inspect_backup_readiness(
         "verify_error": None,
         "last_verify_result": None,
         "last_verify_errors": [],
+        "history_failures": [],
         "errors": [],
         "error_codes": [],
         "total_backup_count": 0,
@@ -1401,6 +1410,14 @@ def inspect_backup_readiness(
 
     result["backup_dir_status"] = "ok"
     result["backup_dir_ok"] = True
+    if _incomplete_operation(bdir):
+        result.update(status="failed", verify_status="failed")
+        add_error("backup_incomplete", "Nedokončená publikácia alebo rotácia záloh. Zachovaj všetky súbory.")
+        result["verify_error"] = result["errors"][0]
+        result["remediation"] = [_remediation_item(
+            "inspect_interrupted_backup", "Zastav nasadenie a skontroluj priebeh zálohy",
+            "Po ukončení zápisov porovnaj celý adresár a dočasné súbory s nezávislým archívom.")]
+        return result
 
     # Scan backup candidates & orphan SQLite sidecars
     candidates = _list_backup_candidates(bdir)
@@ -1488,41 +1505,35 @@ def inspect_backup_readiness(
         latest_errors.append(
             f"V adresári záloh existujú neoverené vedľajšie SQLite súbory: {', '.join(orphan_sidecars)}"
         )
-    result["last_verify_errors"] = latest_errors
+    result["last_verify_errors"] = list(latest_errors)
 
     # Find latest verified backup and total_verified_count
-    verified_count = 0
-    latest_verified_tuple: tuple[int, Path, dict[str, Any]] | None = None
-
-    if latest_ok:
-        verified_count += 1
-        latest_verified_tuple = (latest_created_us, latest_path, latest_verify)
-        for _, cand_path in candidates[1:]:
-            if verify_all:
-                vr = verify_backup(cand_path, now_us=checked_us)
-                if vr["ok"] and not _check_meta_consistency(cand_path, vr):
-                    verified_count += 1
-            else:
-                if _lightweight_verified_check(cand_path):
-                    verified_count += 1
-    else:
-        for cand_created_us, cand_path in candidates[1:]:
-            if latest_verified_tuple is None or verify_all:
-                vr = verify_backup(cand_path, now_us=checked_us)
-                if vr["ok"] and not _check_meta_consistency(cand_path, vr):
-                    verified_count += 1
-                    if latest_verified_tuple is None:
-                        latest_verified_tuple = (cand_created_us, cand_path, vr)
-            else:
-                if _lightweight_verified_check(cand_path):
-                    verified_count += 1
+    verified_count = int(latest_ok)
+    latest_verified_tuple = (latest_created_us, latest_path, latest_verify) if latest_ok else None
+    for created, candidate in candidates[1:]:
+        if not verify_all and latest_verified_tuple is not None:
+            verified_count += int(_lightweight_verified_check(candidate))
+            continue
+        vr = verify_backup(candidate, now_us=checked_us)
+        codes = list(vr["error_codes"])
+        if vr["ok"]:
+            codes.extend(code for code, _ in _check_meta_consistency(candidate, vr))
+        if created > checked_us:
+            codes.append("backup_in_future")
+        if vr["ok"] and not codes:
+            verified_count += 1
+            if latest_verified_tuple is None:
+                latest_verified_tuple = (created, candidate, vr)
+        elif verify_all:
+            # Only known artifact names and stable codes belong in diagnostics.
+            known = _MANAGED.fullmatch(candidate.name) or _LEGACY_DAILY.fullmatch(candidate.name)
+            result["history_failures"].append({
+                "filename": candidate.name if known else None,
+                "error_codes": sorted(set(codes)),
+            })
 
     result["total_verified_count"] = verified_count
     result["verified_count"] = verified_count
-    if verify_all and latest_ok and verified_count != len(candidates):
-        latest_ok = False
-        latest_error_codes.append("history_verification_failed")
-        latest_errors.append("Niektorá zo starších záloh neprešla úplnou kontrolou.")
 
     if latest_verified_tuple is not None:
         lv_created_us, lv_path, lv_verify = latest_verified_tuple
@@ -1542,7 +1553,17 @@ def inspect_backup_readiness(
     else:
         result["latest_filename"] = latest_path.name
 
-    # If latest backup failed verification -> FAILED (never hide a broken/tampered latest backup!)
+    if result["history_failures"]:
+        result.update(last_verify_ok=False, status="failed", verify_status="failed")
+        add_error("history_verification_failed", "Niektorá zo starších záloh neprešla úplnou kontrolou.")
+        result["verify_error"] = result["errors"][0]
+        result["remediation"].append(_remediation_item(
+            "diagnose_backup_history", "Prever staršie zálohy uvedené v history_failures",
+            "Zachovaj súbory aj manifesty. Porovnaj ich s nezávislým archívom a zopakuj úplnú kontrolu."))
+        if latest_ok:
+            return result
+
+    # Never hide a broken/tampered latest backup.
     if not latest_ok:
         result["status"] = "failed"
         result["verify_status"] = "failed"
@@ -1551,32 +1572,20 @@ def inspect_backup_readiness(
                 result["error_codes"].append(code)
         result["errors"].extend(latest_errors)
         result["verify_error"] = result["errors"][0] if result["errors"] else "Overenie poslednej zálohy zlyhalo"
-        remediation = [
+        result["remediation"].append(
             _remediation_item(
                 "diagnose_failed_backup",
                 "Diagnostikuj zlyhanie overenia poslednej zálohy",
-                f"Over posledný súbor zálohy ({latest_path.name}); nikdy neoslabuj kontrolu SHA-256 ani sidecarov.",
-                f"surebet-bettracker-backup verify {latest_path}",
-            ),
-        ]
+                "Over poslednú zálohu a jej manifest; nikdy neoslabuj kontrolu SHA-256 ani sidecarov.",
+            ))
         if "sidecar_present" in result["error_codes"] or "orphan_sidecar_present" in result["error_codes"]:
-            remediation.append(
+            result["remediation"].append(
                 _remediation_item(
                     "remove_unverified_sidecars",
                     "Prever pôvod súborov -wal/-shm/-journal",
                     "Nič nemaž. Iba preukázateľne neaktívne pomocné súbory záloh odlož do karantény.",
-                    f"ls -la {bdir}",
                 )
             )
-        remediation.append(
-            _remediation_item(
-                "create_fresh_verified_backup",
-                "Po preverení incidentu vytvor novú overenú zálohu",
-                "Presuň poškodený artefakt do karantény a spusti čerstvú overenú zálohu.",
-                "surebet-bettracker-backup backup",
-            )
-        )
-        result["remediation"] = remediation
         return result
 
     # Latest backup verified cleanly; now check freshness against max_age_hours
@@ -1674,6 +1683,8 @@ def verify_latest_backup(
             f"Adresár záloh {bdir} musí mať práva presne 0700 a patriť aktuálnemu používateľovi "
             f"(aktuálne {oct(stat.S_IMODE(st.st_mode))}).",
         )
+    if _incomplete_operation(bdir):
+        return failed("backup_incomplete", "Nedokončená publikácia alebo rotácia záloh.")
     candidates = _list_backup_candidates(bdir)
     if not candidates:
         return failed(
@@ -1714,6 +1725,7 @@ def prune_backups(
     *,
     keep: int = DEFAULT_RETENTION,
     dry_run: bool = False,
+    db_path: str | Path | None = None,
     now_us: int | None = None,
 ) -> dict[str, Any]:
     """Standalone inspection cannot authorize deletion."""
@@ -1721,8 +1733,31 @@ def prune_backups(
         raise BackupError("invalid_retention", 422, "Retencia vyžaduje tri rôzne dni.")
     if not dry_run:
         raise BackupError("new_backup_required", 409, "Samostatne je povolené iba prune --dry-run.")
-    bdir = _ensure_private_backup_dir(Path(backup_dir), create=False)
-    return _retention(bdir, _now_us(now_us))
+    if not db_path:
+        raise BackupError("invalid_source_db", 422, "Náhľad vyžaduje --db alebo BETTRACKER_DB.")
+    source, info, dest = _backup_source(db_path, backup_dir)
+    bdir = _ensure_private_backup_dir(dest, create=False)
+    with locked_destination(bdir):
+        if _incomplete_operation(bdir) or _sidecars_in_dir(bdir):
+            raise BackupError("prune_blocked", 409, "Pred náhľadom prever nedokončené zálohy a sidecary.")
+        # Inspect only the two schema identifiers. Opening a standalone WAL
+        # header with ordinary mode=ro would create sidecars during dry-run.
+        sidecars = _sidecars_adjacent_to(source)
+        if sidecars and sidecars != [source.name + "-wal", source.name + "-shm"]:
+            raise BackupError("prune_blocked", 409, "Nejednoznačný stav WAL zdrojovej DB.")
+        try:
+            uri = _uri(source, "ro") if sidecars else _immutable_ro_uri(source)
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                app_id = db.execute("PRAGMA application_id").fetchone()[0]
+        except sqlite3.Error as exc:
+            raise BackupError("invalid_source_db", 422, "Zdrojovú DB nemožno overiť.") from exc
+        after = source.lstat()
+        if (app_id != APP_ID or version not in (1, 2) or not os.path.samestat(info, after)
+                or sidecars != _sidecars_adjacent_to(source)
+                or (not sidecars and info.st_ctime_ns != after.st_ctime_ns)):
+            raise BackupError("invalid_source_db", 422, "Neplatná alebo vymenená zdrojová DB.")
+        return _retention(bdir, _now_us(now_us), source=source, version=version)
 
 
 def _artifact_stamp(path: Path):
@@ -1737,19 +1772,62 @@ def _artifact_stamp(path: Path):
     return tuple(stamp)
 
 
-def _retention(bdir: Path, checked_us: int, *, new=None, source=None):
+def _retire(bdir: Path, pruned: list[Path]):
+    """Keep a durable second name for every file until the entire removal succeeds."""
+    stage = Path(tempfile.mkdtemp(prefix=".bt-retire-", dir=bdir))
+    links = []
+    removed = []
+
+    def finish():
+        for link in links:
+            link.unlink()
+        stage.rmdir()
+        _fsync_dir(bdir)
+
+    try:
+        for path in pruned:
+            artifacts = [manifest_path_for(path), path]
+            if _MANAGED.fullmatch(path.name):
+                artifacts.insert(0, meta_path_for(path))
+            for artifact in artifacts:
+                link = stage / artifact.name
+                os.link(artifact, link, follow_symlinks=False)
+                links.append(link)
+        _fsync_dir(stage)
+        _fsync_dir(bdir)
+        for link in links:
+            original = bdir / link.name
+            if not os.path.samestat(link.lstat(), original.lstat()):
+                raise OSError("artifact changed")
+            original.unlink()
+            removed.append(link)
+        _fsync_dir(bdir)
+    except OSError as exc:
+        # Never overwrite a concurrent replacement. An interrupted or failed
+        # rollback leaves the private stage in place and blocks further writes.
+        for link in removed:
+            os.link(link, bdir / link.name, follow_symlinks=False)
+        _fsync_dir(bdir)
+        finish()
+        raise BackupError("prune_failed", 500, "Rotácia zlyhala; pôvodné zálohy ostali zachované.") from exc
+    finish()
+
+
+def _retention(bdir: Path, checked_us: int, *, source: Path, version: int, new=None):
     """Newest fully verified snapshot per Bratislava day; never rotate foreign files."""
     days = set()
     kept: list[Path] = []
     pruned: list[Path] = []
     unverified_paths: list[Path] = []
     stamps = {}
-    for created, p in _list_backup_candidates(bdir):
+    candidates = _list_backup_candidates(bdir)
+    source_stat, dir_stat = source.lstat(), bdir.lstat()
+    for created, p in candidates:
         stamp = _artifact_stamp(p)
         vr = verify_backup(p, now_us=checked_us)
         if (not vr["ok"] or _check_meta_consistency(p, vr) or created > checked_us
                 or _managed_time(p, vr, source) != created
-                or (source and (p.samefile(source) or vr["schema_version"] != new["schema_version"]))
+                or p.samefile(source) or vr["schema_version"] != version
                 or any(item is not None and item[-1] != 1 for item in stamp)):
             unverified_paths.append(p)
             continue
@@ -1761,18 +1839,13 @@ def _retention(bdir: Path, checked_us: int, *, new=None, source=None):
         else:
             pruned.append(p)
 
-    if new is not None:
-        if (not kept or kept[0].name != new["filename"] or _sidecars_in_dir(bdir)
-                or any(_artifact_stamp(p) != stamp for p, stamp in stamps.items())):
-            raise BackupError("prune_blocked", 409, "Chýba nová overená záloha; retencia zastavená.")
-        for p in pruned:
-            for artifact in (meta_path_for(p), manifest_path_for(p), p):
-                try:
-                    artifact.unlink(missing_ok=True)
-                except OSError as exc:
-                    raise BackupError("prune_failed", 500, "Starú zálohu sa nepodarilo odstrániť.") from exc
-        if pruned:
-            _fsync_dir(bdir)
+    if ((new is not None and (not kept or kept[0].name != new["filename"]))
+            or not os.path.samestat(source_stat, source.lstat()) or not os.path.samestat(dir_stat, bdir.lstat())
+            or _incomplete_operation(bdir) or _sidecars_in_dir(bdir) or candidates != _list_backup_candidates(bdir)
+            or any(_artifact_stamp(p) != stamp for p, stamp in stamps.items())):
+        raise BackupError("prune_blocked", 409, "Stav záloh sa zmenil; retencia zastavená.")
+    if new is not None and pruned:
+        _retire(bdir, pruned)
 
     return {
         "ok": True,
@@ -1878,6 +1951,8 @@ def main(argv: list[str] | None = None) -> int:
     p_st.add_argument("--json", action="store_true", help="Emit structured JSON output")
 
     p_pr = sub.add_parser("prune", help="Preview retention; deletion only follows a new verified backup")
+    p_pr.add_argument("--db", default=os.environ.get("BETTRACKER_DB") or None,
+                      help="Live source DB for the retention preview (or env BETTRACKER_DB)")
     p_pr.add_argument("--backup-dir", default=os.environ.get("BETTRACKER_BACKUPS") or None,
                       help="Path to private 0700 backup directory (or env BETTRACKER_BACKUPS)")
     p_pr.add_argument("--keep", type=int, default=None,
@@ -1964,7 +2039,7 @@ def main(argv: list[str] | None = None) -> int:
             if keep is None:
                 env_keep = _env_int("BETTRACKER_BACKUP_RETENTION")
                 keep = env_keep if env_keep is not None else DEFAULT_RETENTION
-            res = prune_backups(args.backup_dir, keep=keep, dry_run=args.dry_run)
+            res = prune_backups(args.backup_dir, db_path=args.db, keep=keep, dry_run=args.dry_run)
             _print_output(
                 res,
                 as_json=args.json,

@@ -54,6 +54,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - **Deploy** only with owner authorization. Before: identify the deployed revision per service, back up config and
   learned state, require `rollback.py --check` rc=0. Restart only affected units.
 - **BetTracker:** use [predeploy](docs/redesign-bettracker-api.md#zálohy-pred-nasadením) for a new snapshot.
+  Before the first rotation stop the legacy Inspector and timer, drain the backup service and verify a full
+  independent archive outside rotation, including the last three scheduled restore points.
   A limit, failed check or `created=false` stops deployment. Never reset backup counters or discard SQLite sidecars.
 - **After deploy:** verify running code by SHA-256 through `/proc/<pid>/root`, then real data flow. An active
   systemd unit is not proof of collection.

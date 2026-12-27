@@ -882,11 +882,14 @@ class Ledger:
     @staticmethod
     def _backup_stamp(target):
         # Aj nový WAL/SHM/žurnál zneplatní dôkaz bez zmeny súboru či digestu.
-        from .bettracker_backup import _reject_symlinks, _sidecars_in_dir, manifest_path_for, meta_path_for
+        from .bettracker_backup import (
+            SQLITE_SIDECAR_SUFFIXES, STAGING_PREFIXES, _reject_symlinks, manifest_path_for, meta_path_for,
+        )
         _reject_symlinks(target)
         _check_private(target.parent, is_dir=True)
-        if _sidecars_in_dir(target.parent):
-            raise BetError("invalid_path", 422, "Neoverené SQLite sidecary v adresári záloh.")
+        if any(p.name.endswith(SQLITE_SIDECAR_SUFFIXES) or p.name.startswith(STAGING_PREFIXES)
+               for p in target.parent.iterdir()):
+            raise BetError("invalid_path", 422, "Neoverené sidecary alebo nedokončená záloha.")
         return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
                      for s in (target.lstat(), manifest_path_for(target).lstat(), meta_path_for(target).lstat()))
 
@@ -913,10 +916,10 @@ class Ledger:
 
     def backed_up(self, now):
         from .bettracker_reports import boundaries
-        if not self.backup_dir or self._db is None:
-            return False
         try:
             with self._lock:
+                if not self.backup_dir or self._db is None:
+                    return False
                 generation = self._proof_generation()
                 if generation == self._generation:
                     return (self._day == boundaries(now, 'day')[0] and self._backup_created <= now

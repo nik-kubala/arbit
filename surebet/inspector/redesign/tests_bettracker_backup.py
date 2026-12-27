@@ -817,7 +817,7 @@ def _test_cli_and_prune_and_wrapper(root: Path) -> None:
     unverified_file.chmod(0o600)
 
     # CLI prune --dry-run
-    r_dry = _run_cli("prune", "--backup-dir", str(bak_dir), "--dry-run", "--json")
+    r_dry = _run_cli("prune", "--db", str(db_path), "--backup-dir", str(bak_dir), "--dry-run", "--json")
     assert r_dry.returncode == 0, r_dry.stderr
     dry = json.loads(r_dry.stdout)
     assert dry["dry_run"] is True and dry["kept_count"] == 3 and dry["pruned_count"] == 0
@@ -1195,6 +1195,78 @@ class BackupPolicy(unittest.TestCase):
         other = self.take(NOW_US + HOUR_US)
         self.assertIn(first["filename"], other["pruned"]["unverified_skipped"])
         self.assertTrue(Path(first["backup_path"]).exists())
+
+    def test_preview_requires_source_and_skips_foreign_inode(self):
+        foreign = self.take()
+        self.db = self.root / "other" / self.db.name
+        schema.migrate(None, self.db, now=NOW_US)
+        mine = self.take(NOW_US + HOUR_US)
+        before = self.files()
+        args = ("prune", "--backup-dir", str(self.dest), "--dry-run", "--json")
+        no_source = _run_cli(*args, env_extra={"BETTRACKER_DB": ""})
+        self.assertNotEqual(no_source.returncode, 0)
+        preview = _run_cli(*args, "--db", str(self.db))
+        self.assertEqual(preview.returncode, 0)
+        result = json.loads(preview.stdout)
+        self.assertEqual(result["kept"], [mine["filename"]])
+        self.assertEqual(result["pruned"], [])
+        self.assertEqual(result["unverified_skipped"], [foreign["filename"]])
+        self.assertEqual(before, self.files())
+
+    def test_preview_does_not_create_source_wal_or_attempt_state(self):
+        before = {p.name: _sha(p) for p in self.db.parent.iterdir()}
+        result = bt_backup.prune_backups(self.dest, db_path=self.db, dry_run=True)
+        self.assertEqual(result["pruned"], [])
+        self.assertEqual(before, {p.name: _sha(p) for p in self.db.parent.iterdir()})
+
+    def test_history_failure_does_not_blame_or_suggest_moving_good_latest(self):
+        old = self.take(NOW_US - DAY_US)
+        latest = self.take()
+        Path(old["meta_path"]).write_text("{}")
+        st = bt_backup.inspect_backup_readiness(self.dest, now_us=NOW_US, verify_all=True)
+        self.assertFalse(st["ready"] or st["last_verify_ok"])
+        self.assertIn("history_verification_failed", st["error_codes"])
+        self.assertTrue(st["last_verify_result"]["ok"])
+        self.assertEqual(st["last_verify_errors"], [])
+        self.assertEqual(st["latest_verified_backup"], latest["filename"])
+        self.assertEqual([x["filename"] for x in st["history_failures"]], [old["filename"]])
+        self.assertTrue(st["history_failures"][0]["error_codes"])
+        self.assertNotIn(latest["filename"], str(st["remediation"]))
+        self.assertTrue(all(not item["command"] for item in st["remediation"]))
+        self.assertTrue(bt_backup.inspect_backup_readiness(self.dest, now_us=NOW_US)["ready"])
+        self.assertEqual(_run_cli("status", "--backup-dir", str(self.dest), "--strict",
+                                  "--verify-all", "--json").returncode, 1)
+
+    def test_retirement_io_failure_keeps_complete_original_bundles(self):
+        old = self.take()
+        original = self.files()
+        unlink = Path.unlink
+
+        def fail_manifest(path, *args, **kwargs):
+            if path == Path(old["manifest_path"]):
+                raise OSError("interrupted rotation")
+            return unlink(path, *args, **kwargs)
+
+        with patch.object(Path, "unlink", fail_manifest):
+            _expect_backup_error(lambda: self.take(NOW_US + HOUR_US), "prune_failed")
+        self.assertTrue(original.items() <= self.files().items())
+        self.assertEqual(len(list(self.dest.glob("*.sqlite3"))), 2)
+        self.assertTrue(bt_backup.inspect_backup_readiness(
+            self.dest, now_us=NOW_US + HOUR_US, verify_all=True)["ready"])
+        _expect_backup_error(lambda: self.take(NOW_US + HOUR_US + 1), "backup_cooldown")
+
+    def test_interrupted_rotation_preserves_evidence_and_blocks_new_writes(self):
+        with Ledger(self.db, backup_dir=self.dest) as ledger:
+            ledger.daily_backup(NOW_US)
+            original = self.files()
+            stage = self.dest / ".bt-retire-interrupted"
+            stage.mkdir(mode=0o700)
+            self.assertFalse(ledger.backed_up(NOW_US))
+            self.assertFalse(bt_backup.verify_latest_backup(self.dest)["ok"])
+            self.assertFalse(bt_backup.inspect_backup_readiness(self.dest, verify_all=True, now_us=NOW_US)["ready"])
+            _expect_backup_error(lambda: self.take(NOW_US + HOUR_US), "backup_incomplete")
+            self.assertTrue(stage.is_dir())
+            self.assertEqual(original, self.files())
 
     def test_scheduled_recheck_requires_current_source_and_does_not_retimestamp(self):
         first = self.take()
