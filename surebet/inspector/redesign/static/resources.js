@@ -5,6 +5,8 @@ const spans = { '1h': 3600, '6h': 21600, '24h': 86400, '48h': 172800, '14d': 120
 const gap = { '1h': 450, '6h': 1350, '24h': 5400, '48h': 5400, '14d': 32400 };
 const ranges = { '1h': '1 h', '6h': '6 h', '24h': '24 h', '48h': '48 h', '14d': '14 dní' };
 const longRange = range => range === '48h' || range === '14d';
+const historyEnd = (data, range) => longRange(range) && isNum(data.ram_history_at)
+  ? Math.min(data.ram_history_at, data.now) : data.now;
 const metrics = { cpu: 'CPU', disk: 'Disk', io: 'I/O', network: 'Sieť' };
 const localGap = { '1h': 105, '6h': 270, '24h': 900 };
 const kind = { cpu: 'CPU', ram: 'RAM', disk: 'Disk', network: 'Sieť' };
@@ -38,7 +40,8 @@ export function metricSeries(data, range, key) {
   const measured = memory ? data.ram?.[range] : null;
   const source = measured?.length || longRange(range) ? measured : data.series;
   const divisor = key.endsWith('_bps') ? 1048576 : key.endsWith('_mb') ? 1024 : 1;
-  const points = (source || []).filter(p => isNum(p.at) && p.at <= data.now && p.at >= data.now - spans[range])
+  const end = historyEnd(data, range);
+  const points = (source || []).filter(p => isNum(p.at) && p.at <= end && p.at >= end - spans[range])
     .map(p => {
       const v = key === 'disk' ? percent(p.disk_free_mb, p.disk_total_mb) : p[key];
       return [p.at, isNum(v) ? v / divisor : null];
@@ -60,15 +63,19 @@ export function coverageNote(data, range, metric) {
     return missing.length ? `Neúplné · ${missing.join(', ')}` : '';
   }
   const target = range === '48h' ? 48 : 56;
-  const points = (data.ram?.[range] || []).filter(p => isNum(p.available_mb) && p.at <= data.now &&
-    p.at >= data.now - spans[range]);
-  const n = points.reduce((sum, p) => sum + p.samples, 0);
-  // The host poll waits five seconds *plus* scheduling and I/O. Allow 1%
-  // drift per bucket; extra samples elsewhere cannot mask a sparse interval.
-  const expected = spans[range] / target / 5;
-  const partial = points.length < target || data.incomplete ||
-    points.some(p => !isNum(p.samples) || p.samples < .99 * expected);
-  return `${partial ? 'Neúplné · ' : ''}${points.length}/${target} úsekov · ${fmt.num(n)} vzoriek RAM`;
+  const end = historyEnd(data, range);
+  const points = (data.ram?.[range] || []).filter(p => isNum(p.available_mb) && isNum(p.at) &&
+    p.at <= end && p.at >= end - spans[range]);
+  const n = points.every(p => Number.isSafeInteger(p.samples) && p.samples > 0)
+    ? points.reduce((sum, p) => sum + p.samples, 0) : null;
+  // The monitor sleeps 5 s after work. Report the measured interval, including
+  // both window edges; flag gaps longer than two nominal polling intervals.
+  const known = points.length && points.every(p => isNum(p.max_gap_s) && p.max_gap_s >= 0);
+  const longest = known ? Math.max(...points.map(p => p.max_gap_s)) : null;
+  const partial = points.length !== target || data.incomplete || n == null || !known || longest > 10;
+  return `${partial ? 'Neúplné · ' : ''}${points.length}/${target} úsekov · ${fmt.num(n)} vzoriek RAM` +
+    (known ? ` · najdlhší odstup ${fmt.dec(longest, 1)} s` : '') +
+    (isNum(data.ram_history_at) ? ` · do ${fmt.time(end)}` : '');
 }
 
 function summary(data) {
@@ -171,15 +178,19 @@ export function backupStatus(b) {
   const warning = text => ({ tone: 'warning', text });
   if (b.state === 'unconfigured') return warning('Zálohy nie sú nastavené');
   if (b.state === 'empty') return warning('Bez záloh');
-  if (b.verify_status === 'stale') return warning('Kontrola už nie je aktuálna');
-  if (b.state === 'unavailable') return warning('Údaje nedostupné');
-  if (b.verify_status === 'failed') return { tone: 'error', text: 'Kontrola poslednej zálohy zlyhala' };
-  if (b.verify_status !== 'ok' || !isNum(b.checked_at) || !isNum(b.latest_at) || b.checked_at < b.latest_at) {
-    return warning('Výsledok kontroly neznámy');
+  if (b.state === 'unavailable') {
+    return warning(b.verify_status === 'stale' ? 'Kontrola už nie je aktuálna' : 'Údaje nedostupné');
   }
-  if (b.state === 'stale') return warning('Overená záloha je staršia ako 36 h');
-  if (b.state !== 'available') return warning('Posledná overená · neúplné potvrdenia');
-  return { tone: 'success', text: 'Posledná záloha overená' };
+  const failed = b.verify_status === 'failed';
+  const verified = b.verify_status === 'ok' && isNum(b.checked_at) && isNum(b.latest_at) && b.checked_at >= b.latest_at;
+  const risks = [];
+  if (b.missing_databases > 0) risks.push('Chýba databáza zálohy');
+  else if (b.state === 'partial') risks.push('Neúplný archív');
+  if (b.latest_stale || b.state === 'stale') risks.push('Záloha staršia ako 36 h');
+  if (verified && b.state === 'available' && !risks.length) return { tone: 'success', text: 'Posledná záloha overená' };
+  const check = failed ? 'Kontrola obnovy zlyhala' : b.verify_status === 'stale' ? 'Kontrola už nie je aktuálna'
+    : verified ? 'Posledná dostupná overená' : 'Výsledok kontroly neznámy';
+  return { tone: failed ? 'error' : 'warning', text: [...risks, check].join(' · ') };
 }
 
 function backups(data) {
@@ -187,13 +198,13 @@ function backups(data) {
   const { tone, text } = backupStatus(b);
   return panel(h('h2', 'Zálohy BetTrackera'),
     h('span', { class: 'rs-status', dataset: { tone } }, text),
-    h('dl', [['Posledná záloha', fmt.dateTime(b.latest_at)],
+    h('dl', [['Posledná dostupná', fmt.dateTime(b.latest_at)],
       ['Kontrola obnovy', fmt.dateTime(b.checked_at)],
       ['Pri vytvorení', `${fmt.num(b.published)} / ${fmt.num(b.count)}`],
       ['Dní s potvrdením', fmt.num(b.published_days)],
       ['Retencia (rôzne dni)', b.retention_unit === 'days' && b.retention ? fmt.num(b.retention) : 'Neznáma']]
       .map(([term, value]) => [h('dt', term), h('dd', value)])),
-    note('Kontrola obnovy sa týka poslednej zálohy. Za každý deň retencie zostáva najnovšia overená kópia podľa času v Bratislave.'));
+    note('Kontrola obnovy sa týka poslednej dostupnej zálohy. Za každý deň retencie zostáva najnovšia overená kópia podľa času v Bratislave.'));
 }
 
 function flamegraph(frames) {

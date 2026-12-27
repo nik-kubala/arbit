@@ -1247,12 +1247,16 @@ Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta h
   započítať rovnaký prenos viackrát.
 - `ram`: krátke okná C14 a raz za 15 min susedný `ram-history/host-*.ndjson` pre 48 h
   (48 × 1 h) a 14 dní (56 × 6 h). Priemer, minimum a počet vzoriek RAM; PSI `some avg10`
-  meria čas čakania úloh na CPU, využitie jadier je samostatná metrika. Neúplnosť:
-  `incomplete.host`, chýbajúci úsek alebo menej ako 99 % vzoriek pri 5 s kadencii v úseku.
+  meria čas čakania úloh na CPU, využitie jadier je samostatná metrika. Dlhé okná končia
+  v `ram_history_at`. `max_gap_s` je najdlhší odstup meraní RAM vrátane prechodu z predošlého
+  úseku a okrajov okna. UI hlási neúplnosť pri `incomplete.host`, chýbajúcom úseku,
+  neznámom pokrytí alebo odstupe nad 10 s (dva plánované intervaly). Počet vzoriek je skutočný.
 - `backup`: `BackupMonitor` raz za minútu číta súkromný `--bettracker-backups` (max. 1 024
-  položiek, DB do 64 MiB). `published/count` sú potvrdenia pri vzniku ku všetkým súborom,
-  `published_days` rôzne dni v Bratislave. `latest_at` patrí najnovšiemu kandidátovi podľa
-  manifestu, metadát alebo mtime. Po 36 h je starý. `retention_unit=days`: aj bez premennej
+  položiek, DB do 64 MiB). `published/count` sú potvrdenia pri vzniku ku všetkým prítomným DB,
+  `published_days` rôzne dni v Bratislave. `missing_databases` počíta chýbajúce DB podľa
+  súkromných `.meta.json` alebo `.sha256` (bez odkazov, raz za DB). Archív ostáva `partial`
+  aj po overení poslednej dostupnej DB. Jej `latest_at` vychádza z manifestu, metadát alebo
+  mtime. `latest_stale` (vek nad 36 h) platí aj pri `partial`. `retention_unit=days`: aj bez premennej
   `BETTRACKER_BACKUP_RETENTION` sa uchováva najnovšia overená kópia z každého z posledných
   troch rôznych dní so zálohou (`Europe/Bratislava`). Pri rozpore nastavení je retencia neznáma.
 - `verify_status` (`ok/failed/unknown/stale`) a `checked_at` pochádzajú zo samostatnej

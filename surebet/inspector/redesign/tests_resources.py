@@ -382,6 +382,55 @@ class Files(unittest.TestCase):
         self.assertEqual([p["samples"] for p in series], [1, 2, 1])
         self.assertEqual(series[-1]["at"], self.now)
 
+    def test_ram_gaps_use_real_cadence_across_hours_and_six_hour_boundaries(self):
+        from .resource_files import host_history
+
+        # A sample just before the six-hour boundary, then a 5.2 s cadence.
+        start = self.now - 21600
+        path = self.root / time.strftime("host-%Y-%m-%d.ndjson", time.localtime(start))
+        ticks = range(-52, 216000, 52)
+
+        def history(skip):
+            with path.open("w") as out:
+                for tick in ticks:
+                    row = {"at": start + tick / 10, "cp": 1}
+                    if not skip(tick):
+                        row["av"] = 9000
+                    out.write(json.dumps(row) + "\n")
+            return host_history(self.root, self.now)
+
+        data = history(lambda t: False)
+        hours = data["48h"][-6:]
+        self.assertEqual({p["samples"] for p in hours}, {692, 693})
+        self.assertEqual(data["14d"][-1]["samples"], len(ticks) - 1)
+        for point in [*hours, data["14d"][-1]]:
+            self.assertAlmostEqual(point["max_gap_s"], 5.2, places=5)
+
+        # PSI continues through a RAM outage crossing an hourly boundary and
+        # after the final RAM reading. Neither counts as RAM coverage.
+        data = history(lambda t: 35700 <= t < 36300 or t == 52 * 2000 or t >= 215800)
+        self.assertAlmostEqual(data["48h"][-5]["max_gap_s"], 67.6, places=5)
+        self.assertAlmostEqual(data["14d"][-1]["max_gap_s"], 67.6, places=5)
+        self.assertAlmostEqual(data["48h"][-4]["max_gap_s"], 10.4, places=5)
+        self.assertAlmostEqual(data["48h"][-1]["max_gap_s"], 25.2, places=5)
+
+    def test_ram_gaps_include_leading_edge_and_interior_despite_duplicate_samples(self):
+        from .resource_files import host_history
+
+        start = self.now - 48 * 3600
+        path = self.root / time.strftime("host-%Y-%m-%d.ndjson", time.localtime(start))
+        # More than 720 observations in the hour cannot fill missing time.
+        times = [start + 90] * 730 + [start + 120, start + 3599, start + 3600]
+        path.write_text("".join(json.dumps({"at": at, "av": 0}) + "\n" for at in times))
+        data = host_history(self.root, self.now)
+        self.assertEqual(data["48h"][0]["samples"], len(times) - 1)
+        self.assertEqual(data["48h"][0]["max_gap_s"], 3599 - 120)
+        self.assertEqual(data["48h"][1]["max_gap_s"], 47 * 3600)
+        self.assertEqual(data["14d"][0]["max_gap_s"], 12 * 86400 + 90)
+        with path.open("a") as out:
+            out.write(json.dumps({"at": start + 119, "av": 0}) + "\n")
+        self.assertIsNone(host_history(self.root, self.now)["48h"][0]["max_gap_s"])
+
 
 class Samples(unittest.TestCase):
     def setUp(self):
@@ -457,6 +506,8 @@ class Samples(unittest.TestCase):
         view = d.snapshot(self.now + 3)
         self.assertEqual(len(view["ram"]["48h"]), 48)
         self.assertEqual(len(view["ram"]["14d"]), 8)
+        d.sample(self.now + 840)
+        self.assertEqual(d.snapshot(self.now + 840)["ram_history_at"], self.now)
 
     def test_wire_history_is_downsampled_at_source_without_changing_latest(self):
         d = self.diagnostics()

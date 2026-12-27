@@ -55,23 +55,76 @@ test('a newly started Inspector identifies short history gaps separately from C1
   assert.match(coverageNote(data, '1h', 'cpu'), /Neúplné.*CPU/);
 });
 
-test('5.001 s host cadence covers both long ranges; sparse or missing buckets remain incomplete', () => {
+test('real 5.001 s and 5.2 s cadence, cached window, actual gaps and missing evidence', () => {
   for (const [range, count, step] of [['48h', 48, 3600], ['14d', 56, 21600]]) {
     const now = count * step;
-    const points = Array.from({ length: count }, () => ({ available_mb: 9500, samples: 0 }));
-    for (let at = 0; at < now; at += 5.001) {
-      const p = points[Math.floor(at / step)];
-      p.at = at;
-      p.samples++;
+    for (const cadence of [5.2, 5.001]) {
+      const points = Array.from({ length: count }, () => ({ available_mb: 9500, samples: 0, max_gap_s: 0 }));
+      let prev = 0;
+      for (let at = 0; at < now; at += cadence) {
+        const p = points[Math.floor(at / step)];
+        p.at = at;
+        p.samples++;
+        p.max_gap_s = Math.max(p.max_gap_s, at - prev);
+        prev = at;
+      }
+      const data = { now: now + 840, ram_history_at: now, ram: { [range]: points } };
+      const note = coverageNote(data, range);
+      assert.doesNotMatch(note, /Neúplné/);
+      assert.match(note, cadence === 5.2 ? /odstup 5,2 s/ : /odstup 5,0 s/);
+      assert.match(coverageNote({ ...data, incomplete: true }, range), /Neúplné/);
+      points[2].max_gap_s = 10;
+      assert.doesNotMatch(coverageNote(data, range), /Neúplné/);
+      points[2].max_gap_s = 10.4;
+      assert.match(coverageNote(data, range), /Neúplné.*odstup 10,4 s/);
+      points[2].samples += 120;
+      points[2].max_gap_s = 65;
+      assert.match(coverageNote(data, range), /Neúplné.*odstup 65,0 s/);
+      delete points[2].max_gap_s;
+      assert.match(coverageNote(data, range), /Neúplné/);
+      points.splice(2, 1);
+      assert.match(coverageNote(data, range), /Neúplné/);
     }
-    const data = { now, ram: { [range]: points } };
-    assert.doesNotMatch(coverageNote(data, range), /Neúplné/);
-    assert.match(coverageNote({ ...data, incomplete: true }, range), /Neúplné/);
-    points[2].samples -= 120;
-    assert.match(coverageNote(data, range), /Neúplné/);
-    points.splice(2, 1);
-    assert.match(coverageNote(data, range), /Neúplné/);
   }
+});
+
+test('cached RAM rollup keeps its own edges and never invents missing sample counts', () => {
+  const end = 48 * 3600;
+  const points = Array.from({ length: 48 }, (_, i) =>
+    ({ at: 3600 * i + 5, available_mb: 9500, samples: 692, max_gap_s: 5.2 }));
+  const data = { now: end + 840, ram_history_at: end, ram: { '48h': points } };
+  assert.equal(metricSeries(data, '48h', 'available_mb').length, 48);
+  points[7].samples = '692';
+  assert.match(coverageNote(data, '48h'), /Neúplné.*– vzoriek RAM/);
+});
+
+test('verification of a survivor never conceals a missing backup database', () => {
+  const b = { state: 'partial', latest_at: 20, published: 1, count: 1, missing_databases: 1 };
+  for (const result of [{ verify_status: 'ok', checked_at: 21 }, { verify_status: 'unknown' },
+                        { count: 0, latest_at: null, verify_status: 'unknown' }]) {
+    const badge = resources.backupStatus({ ...b, ...result });
+    assert.equal(badge.tone, 'warning');
+    assert.match(badge.text, /chýba databáza/i);
+    assert.doesNotMatch(badge.text, /posledná záloha overená/i);
+  }
+});
+
+test('age, missing records and restore result remain independent', () => {
+  const b = { state: 'partial', latest_at: 20, published: 1, count: 2, latest_stale: true,
+    checked_at: 20 + 5 * 86400, verify_status: 'ok' };
+  for (const status of ['ok', 'failed', 'stale', 'unknown']) {
+    const badge = resources.backupStatus({ ...b, verify_status: status });
+    assert.equal(badge.tone, status === 'failed' ? 'error' : 'warning');
+    assert.match(badge.text, /staršia ako 36 h/i);
+    assert.match(badge.text, /neúpln/i);
+    if (status === 'ok') assert.match(badge.text, /overená/i);
+    else assert.doesNotMatch(badge.text, /overená/i);
+  }
+  assert.doesNotMatch(resources.backupStatus({ ...b, latest_stale: false }).text, /36 h/);
+  const missing = resources.backupStatus({ ...b, missing_databases: 1, verify_status: 'failed' });
+  assert.match(missing.text, /chýba databáza/i);
+  assert.match(missing.text, /staršia ako 36 h/i);
+  assert.equal(missing.tone, 'error');
 });
 
 test('creation receipts alone never turn verify-latest green', () => {

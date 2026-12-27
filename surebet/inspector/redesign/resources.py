@@ -145,6 +145,7 @@ class ResourceDiagnostics:
         self._previous = self._device = self._view = None
         self._series = deque(maxlen=1441)
         self._long = {}
+        self._long_at = None
         self._profile_cache = {}
         self._next_history = self._next_files = 0
 
@@ -218,10 +219,11 @@ class ResourceDiagnostics:
             self._next_files = now + 60
         if self.path and now >= self._next_history:
             self._long = host_history(self.path.parent / "ram-history", now)
+            self._long_at = now
             self._next_history = now + 900
         self._view = dict(sampled_at=now, host_at=at, current=current, services=services, drift=drift,
                           series=_series_for_wire(self._series, now), ram={**ram, **self._long},
-                          incomplete=incomplete, profiles=self._profiles)
+                          ram_history_at=self._long_at, incomplete=incomplete, profiles=self._profiles)
 
     def snapshot(self, now=None):
         now = time.time() if now is None else now

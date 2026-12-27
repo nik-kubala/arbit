@@ -1,6 +1,7 @@
 """Read-only backup diagnostics against real publication receipts from an empty temporary store."""
 from __future__ import annotations
 
+import hashlib
 import http.client
 import json
 import os
@@ -25,7 +26,7 @@ T2_S = T2_US / 1_000_000              # 1750003600.0
 HOUR_S = 3600.0
 
 SUMMARY_KEYS = frozenset({"state", "count", "published", "latest_at", "retention",
-                          "retention_unit", "published_days"})
+                          "retention_unit", "published_days", "missing_databases", "latest_stale"})
 
 
 def backup_summary(directory, now, retention):
@@ -172,6 +173,22 @@ class BackupSummaryContracts(unittest.TestCase):
         self.assertEqual(s["published"], 1)
         self.assertEqual(s["latest_at"], T2_S)
 
+    def test_partial_legacy_history_does_not_hide_age_of_verified_latest(self):
+        from .resource_backup import BackupMonitor
+
+        directory, results = self._verified_backups(self._empty_db(), NOW_US, T2_US)
+        Path(results[0]["meta_path"]).unlink()  # legacy DB and manifest only
+        at_limit = backup_summary(directory, T2_S + 36 * HOUR_S, 3)
+        self.assertEqual(at_limit["state"], "partial")
+        self.assertIs(at_limit.get("latest_stale"), False)
+        monitor = BackupMonitor(directory)
+        now = T2_S + 5 * 86400
+        monitor.refresh(now)
+        view = monitor.snapshot(now)
+        self.assertEqual((view["state"], view["verify_status"], view["checked_at"]), ("partial", "ok", now))
+        self.assertEqual((view["published"], view["count"], view["latest_at"]), (1, 2, T2_S))
+        self.assertIs(view["latest_stale"], True)
+
     def test_symlink_directory_unavailable(self):
         real = self.root / "real_backups"
         real.mkdir(mode=0o700)
@@ -198,6 +215,55 @@ class BackupSummaryContracts(unittest.TestCase):
         from .resource_backup import BackupMonitor
         directory, results = self._verified_backups(self._empty_db(), NOW_US, T2_US)
         return BackupMonitor(directory), directory, Path(results[-1]["backup_path"])
+
+    def test_lost_latest_db_remains_partial_after_verifying_survivor(self):
+        monitor, directory, path = self._monitor()
+        monitor.refresh(T2_S)
+        self.assertEqual(monitor.snapshot(T2_S)["state"], "available")
+        path.unlink()  # only the newest DB; both real publication records survive
+        meta, manifest = bt_backup.meta_path_for(path), bt_backup.manifest_path_for(path)
+
+        def contents():
+            return {p.name: (p.stat().st_ctime_ns, hashlib.sha256(p.read_bytes()).digest()) for p in directory.iterdir()}
+
+        before = contents()
+        monitor.refresh(T2_S + 60)
+        pending = monitor.snapshot(T2_S + 60)
+        self.assertEqual((pending["state"], pending["verify_status"], pending["checked_at"]),
+                         ("partial", "unknown", None))
+        monitor.refresh(T2_S + 300)
+        view = monitor.snapshot(T2_S + 300)
+        self.assertEqual(contents(), before)
+        self.assertEqual((view["state"], view["verify_status"], view["latest_at"]), ("partial", "ok", NOW_S))
+        self.assertEqual((view["count"], view["published"], view["missing_databases"]), (1, 1, 1))
+        self.assertNotIn(path.name, json.dumps(view))
+        # Either artifact suffices. Changes to an orphan also invalidate evidence.
+        meta.write_bytes(meta.read_bytes() + b"\n")
+        monitor.refresh(T2_S + 360)
+        self.assertIsNone(monitor.snapshot(T2_S + 360)["checked_at"])
+        for artifact in (meta, manifest):
+            moved = self.root / artifact.name
+            artifact.rename(moved)
+            self.assertEqual(backup_summary(directory, T2_S, 3)["state"], "partial")
+            moved.rename(artifact)
+        next(directory.glob("*.sqlite3")).unlink()
+        view = backup_summary(directory, T2_S, 3)
+        self.assertEqual((view["state"], view["count"], view["missing_databases"]), ("partial", 0, 2))
+        self.assertIsNone(view["latest_at"])
+
+    def test_orphan_scan_ignores_links_hidden_files_and_unrelated_extensions(self):
+        _, directory, path = self._monitor()
+        for name in ("lost.sqlite.meta.json", "lost.sqlite3.sha256"):
+            (directory / name).symlink_to(bt_backup.meta_path_for(path))
+        for name in (".stage.sqlite3.meta.json", "note.sha256", "other.meta.json"):
+            (directory / name).touch(mode=0o600)
+        view = backup_summary(directory, T2_S, 3)
+        self.assertEqual((view["state"], view["missing_databases"]), ("available", 0))
+        orphan = directory / "lost.sqlite.sha256"
+        orphan.touch(mode=0o600)
+        self.assertEqual(backup_summary(directory, T2_S, 3)["missing_databases"], 1)
+        orphan.chmod(0o644)
+        self.assertEqual(backup_summary(directory, T2_S, 3)["state"], "unavailable")
 
     def test_real_verification_same_size_corruption_and_orphan_wal(self):
         monitor, directory, path = self._monitor()

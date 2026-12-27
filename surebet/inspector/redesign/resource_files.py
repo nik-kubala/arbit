@@ -107,9 +107,38 @@ def _receipt(name, names, now, info, meta, manifest):
 MAX_BACKUP_BYTES = 64 << 20
 
 
+def _backup_artifacts(fd, names):
+    """Track publication records even after their DB disappears. Never open an orphan."""
+    candidates, missing, stamps = [], set(), {}
+    for key in names:
+        if key.startswith("."):
+            continue
+        if key.endswith(".meta.json"):
+            name, cap = key.removesuffix(".meta.json"), 65536
+        elif key.endswith(".sha256"):
+            name, cap = key.removesuffix(".sha256"), 16384
+        else:
+            name, cap = key, MAX_BACKUP_BYTES
+        if not name.endswith(backup.BACKUP_SUFFIXES):
+            continue
+        info = os.stat(key, dir_fd=fd, follow_symlinks=False)
+        if name not in names and stat.S_ISLNK(info.st_mode):
+            continue
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or not backup._is_private_file(info) or info.st_size > cap):
+            raise ValueError("unsafe artifact")
+        stamps[key] = _identity(info)
+        if key == name:
+            candidates.append(name)
+        elif name not in names:
+            missing.add(name)
+    return candidates, len(missing), stamps
+
+
 def backup_inventory(directory: Path | None, now: float, retention: int | None):
     """Public creation receipts and a separate, process-private verification key."""
     out = dict(state="unconfigured", count=None, published=None, latest_at=None, published_days=None,
+               missing_databases=None, latest_stale=None,
                retention=retention if retention == backup.DEFAULT_RETENTION else None, retention_unit="days")
     if not directory:
         return out, None
@@ -119,18 +148,9 @@ def backup_inventory(directory: Path | None, now: float, retention: int | None):
             names = {entry.name for entry in islice(entries, 1025)}
             if len(names) > 1024 or not backup._is_private_dir(root):
                 raise ValueError("unsafe directory")
-            candidates = sorted(n for n in names if not n.startswith(".") and n.endswith(backup.BACKUP_SUFFIXES))
-            receipts, stamps, times = [], {}, []
+            candidates, missing, stamps = _backup_artifacts(fd, names)
+            receipts, times = [], []
             for name in candidates:
-                for suffix, cap in (("", MAX_BACKUP_BYTES), (".meta.json", 65536), (".sha256", 16384)):
-                    key = name + suffix
-                    if key not in names:
-                        continue
-                    info = os.stat(key, dir_fd=fd, follow_symlinks=False)
-                    if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                            or not backup._is_private_file(info) or info.st_size > cap):
-                        raise ValueError("unsafe artifact")
-                    stamps[key] = _identity(info)
                 meta, manifest = {}, {}
                 with suppress(ValueError, RecursionError, FileNotFoundError):
                     meta = read_json(fd, name + ".meta.json", 65536, private=True)
@@ -153,25 +173,47 @@ def backup_inventory(directory: Path | None, now: float, retention: int | None):
         return {**out, "state": "unavailable"}, None
     ts, latest = max(times, default=(0, None))
     created = ts / 1e6 if 0 < ts <= now * 1e6 else None
-    state = ("empty" if not candidates else "partial" if not created or sidecars or len(receipts) != len(candidates)
-             else "stale" if now - created > backup.DEFAULT_MAX_AGE_HOURS * 3600 else "available")
+    stale = now - created > backup.DEFAULT_MAX_AGE_HOURS * 3600 if created is not None else None
+    if not candidates and not missing:
+        state = "empty"
+    elif not created or missing or sidecars or len(receipts) != len(candidates):
+        state = "partial"
+    else:
+        state = "stale" if stale else "available"
     out.update(state=state, count=len(candidates), published=len(receipts), latest_at=created,
+               missing_databases=missing, latest_stale=stale,
                published_days=len({boundaries(t, "day")[0] for t in receipts}))
     return out, (latest, _identity(root), stamps) if latest else None
 
 
-def _rollup(hours, first, step):
+def _rollup(hours, first, step, now):
     points = []
+    previous = now - (336 - first) * 3600
+    last_ram = None
     for start in range(first, 336, step):
         group = [hours[i] for i in range(start, start + step) if i in hours]
         if not group:
             continue
         n = sum(b["n"] for b in group)
         m = sum(b["m"] for b in group)
-        points.append(dict(at=max(b["at"] for b in group), samples=n,
+        # Attribute a cross-bucket gap to the next actual RAM observation.
+        # PSI-only records cannot bridge an interruption in RAM sampling.
+        gap = 0
+        for b in group:
+            if b["n"]:
+                if b["gap"] is None:
+                    gap = None  # non-monotonic timestamps; the largest interval is unknown
+                elif gap is not None:
+                    gap = max(gap, b["first_av"] - previous, b["gap"])
+                previous = b["last_av"]
+        points.append(dict(at=max(b["at"] for b in group), samples=n, max_gap_s=gap if n else None,
                            minimum_mb=min((b["low"] for b in group if b["n"]), default=None),
                            available_mb=round(sum(b["av"] for b in group)/n, 1) if n else None,
                            cpu_psi=round(sum(b["cp"] for b in group)/m, 2) if m else None))
+        if n:
+            last_ram = points[-1]
+    if last_ram and last_ram["max_gap_s"] is not None:
+        last_ram["max_gap_s"] = max(last_ram["max_gap_s"], now - previous)
     return points
 
 
@@ -198,16 +240,22 @@ def host_history(directory: Path, now: float) -> dict[str, list[dict]]:
                     if at is None or not since <= at <= now or (av is None and cp is None):
                         continue
                     key = min(335, int((at - since) // 3600))
-                    b = buckets.setdefault(key, dict(at=at, av=0, cp=0, n=0, m=0, low=None))
+                    b = buckets.setdefault(key, dict(at=at, av=0, cp=0, n=0, m=0, low=None, gap=0))
                     b["at"] = max(at, b["at"])
                     if av is not None:
+                        if not b["n"]:
+                            b["first_av"] = at
+                        elif b["gap"] is not None:
+                            delta = at - b["last_av"]
+                            b["gap"] = max(b["gap"], delta) if delta >= 0 else None
+                        b["last_av"] = at
                         b["av"] += av
                         b["n"] += 1
                         b["low"] = min(av, b["low"]) if b["low"] is not None else av
                     if cp is not None:
                         b["cp"] += cp
                         b["m"] += 1
-    return {"48h": _rollup(buckets, 336 - 48, 1), "14d": _rollup(buckets, 0, 6)}
+    return {"48h": _rollup(buckets, 336 - 48, 1, now), "14d": _rollup(buckets, 0, 6, now)}
 
 
 # S1 v1 is an optional, independent producer. Unknown labels never cross the API,
