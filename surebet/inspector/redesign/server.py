@@ -212,6 +212,10 @@ def _preview_upstream_get_spec(target: str) -> tuple[str, float, bool] | None:
     path, _, query = target.partition("?")
     if len(target) > 2048:
         raise ValueError("query_too_long")
+    if path == "/api/resources":
+        if target != path:
+            raise ValueError("unexpected_query")
+        return path, 0.0, False
     if path in ("/api/proxies", "/api/arb", "/api/execution-policy/presets", "/api/arb-analytics"):
         if query:
             raise ValueError("unexpected_query")
@@ -995,6 +999,7 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                 return self._json(200, {"mode": app.mode, "upstream": bool(app.upstream),
                                         "production": app.production, "logos": app.logos,
                                         "preview_tracker": app.preview_tracker,
+                                        "resources": bool(app.preview_tracker and app.upstream),
                                         "bettracker_v2": bool(app.preview_tracker and app.upstream is not None),
                                         "helper_proxy": bool(app.preview_tracker),
                                         "pilot_available": bool(
@@ -1074,6 +1079,8 @@ def make_server(app: AppState, host: str = "127.0.0.1", port: int = 18795) -> Th
                     except ValueError:
                         return self._json(400, {"error": "invalid_query"})
                     if spec is not None:
+                        if path == "/api/resources" and not self._get_origin_ok():
+                            return self._json(403, {"error": "origin"})
                         if self.headers.get("Sec-Fetch-Site") not in (None, "same-origin", "none"):
                             return self._json(403, {"error": "origin"})
                         target, cache_ttl, allow_auth = spec

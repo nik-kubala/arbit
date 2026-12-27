@@ -839,27 +839,41 @@ console.log(JSON.stringify({{
         with self.assertRaises(LiveExecutionForbiddenError):
             ad.cancel_leg_online("T1")
 
-    def test_tipos_ambiguous_candidates_do_not_mutate_target(self) -> None:
-        class _El:
-            def __init__(self, text):
-                self._text = text
-            def is_visible(self):
-                return True
-            def inner_text(self):
-                return self._text
-            def get_attribute(self, k):
-                return None
+    def _ambiguous_tipos_adapter(self, *, fast_scan: bool) -> TiposDryRunAdapter:
+        class _Client:
+            def send(self, method, params=None, *, session_id, timeout=None):
+                if method in ("Page.enable", "Network.enable", "DOM.enable", "CSS.enable"):
+                    return {}
+                if method != "Runtime.evaluate" or params.get("returnByValue") is not True:
+                    raise AssertionError(f"Unexpected CDP request: {method}")
+                expr = params["expression"]
+                if "!!document.querySelector(sel)" in expr:
+                    return {"result": {"type": "boolean", "value": True}}
+                if "arg.rate_sel" not in expr:
+                    raise AssertionError("Unexpected Tipos page evaluation")
+                if not fast_scan:
+                    # No batch result: scan the two DOM elements individually.
+                    return {"result": {"type": "undefined"}}
+                matches = [
+                    {"idx": idx, "key": "3068471-0-19d437292563-437292563_1184070336",
+                     "bad": None, "selectable": True, "hdr_text": "Zápas", "odd_name": "Bournemouth",
+                     "label_text": "Bournemouth", "odds_text": "1,41"}
+                    for idx in (0, 1)
+                ]
+                return {"result": {"type": "object", "value": {"matches": matches}}}
 
         class _Drv(ActiveCdpPageDriver):
             def __init__(self):
-                self._url = "https://tipkurz.etipos.sk/zapas/3068471"
-                self._rates = [_El("Bournemouth\n1,41"), _El("Bournemouth\n1,41")]
+                super().__init__(_Client(), session_id="offline", url="https://tipkurz.etipos.sk/zapas/3068471")
+                self._rates = [_FakeEl("Bournemouth\n1,41"), _FakeEl("Bournemouth\n1,41")]
+
             @property
             def url(self):
                 return self._url
+
             def query_all(self, sel):
                 if sel == ".event-detail-title":
-                    return [_El("Bournemouth - Coventry City")]
+                    return [_FakeEl("Bournemouth - Coventry City")]
                 if sel == "#CybotCookiebotDialog":
                     return []
                 if 'rate-btn' in sel:
@@ -867,8 +881,12 @@ console.log(JSON.stringify({{
                 return []
 
         ad = TiposDryRunAdapter(_Drv())
-        ad._event_id = "3068471"
         ad._is_betslip_clean_empty = lambda: (True, "ok")
+        return ad
+
+    def test_tipos_ambiguous_candidates_do_not_mutate_target(self) -> None:
+        ad = self._ambiguous_tipos_adapter(fast_scan=False)
+        ad._event_id = "3068471"
         probes = [
             {"key": "3068471-0-19d437292563-437292563_1184070336", "bad": None, "selectable": True, "market_match": True, "odd_name": "Bournemouth"},
             {"key": "3068471-0-19d437292563-437292563_1184070336", "bad": None, "selectable": True, "market_match": True, "odd_name": "Bournemouth"},
@@ -879,7 +897,28 @@ console.log(JSON.stringify({{
                 event_name="Bournemouth - Coventry City",
             )
         self.assertEqual(len(cands), 2)
+        self.assertEqual(cands, ad.driver._rates)
         self.assertIsNone(ad._target)
+
+    def test_tipos_fast_scan_rejects_ambiguous_candidates_before_click(self) -> None:
+        ad = self._ambiguous_tipos_adapter(fast_scan=True)
+        health = SessionHealthResult("Tipos", SessionHealthStatus.LOGGED_IN, logged_in=True, healthy=True)
+        with (
+            patch.object(ad, "check_session_health", return_value=health),
+            patch.object(ad, "_capture_dom_html", return_value=None),
+            patch.object(ad.driver, "screenshot", return_value=None),
+            patch.object(ad.driver, "goto", return_value=NavigationResponse(url=ad.driver.url, status=200)),
+            patch("surebet.execution.adapters.tipos._evaluate", side_effect=AssertionError("unexpected fallback")),
+        ):
+            result = ad.prepare_leg(
+                ad.driver.url, "Zápas", "1", 5, "1.41", fixture="3068471",
+                market_id="437292563", selection_id="1184070336", event_name="Bournemouth - Coventry City",
+            )
+        self.assertFalse(result.ready)
+        self.assertEqual(result.status, AdapterPrepareStatus.SELECTION_AMBIGUOUS)
+        self.assertEqual(result.reason, "selection_ambiguous:2")
+        self.assertIsNone(ad._target)
+        self.assertEqual([rate.clicks for rate in ad.driver._rates], [0, 0])
 
 
 if __name__ == "__main__":

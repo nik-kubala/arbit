@@ -30,6 +30,7 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from ..bookmaker_registry import account_access_stopped, account_destination_stopped
 from .adapter import CancelStatus, DualProofCancellationEvidence, LegRole, PrepareStatus, TicketStatus
 from .pilot_contracts import (
     NON_LIVE_BOOKMAKERS, LIVE_CAPABILITIES,
@@ -43,6 +44,7 @@ from .pilot_contracts import (
     CancelTicketRequest,
     PilotAnomalyCode,
     PilotAttemptResult,
+    PilotAttemptStatus,
     PilotCancelResult,
     PilotCancelStatus,
     PilotError,
@@ -102,6 +104,7 @@ SKIP_REASON_LABELS_SK: dict[str, str] = {
     "daily_limit": "Denný limit mikro-pilota (3/deň) bol vyčerpaný",
     "stale_session": "Zastaraná kontrola prihlásenia účtu",
     "session_not_logged_in": "Chýba potvrdené prihlásenie účtu",
+    "access_stop": "Prístup k účtu je pozastavený",
     "freshness_stale": "Zastaraný kurz (prekročil limit čerstvosti)",
     "below_min_profit": "Bez kladného zisku po zaokrúhlení na celé € (<= 15 €)",
     "missing_match_url": "Chýba priamy odkaz na zápas",
@@ -157,6 +160,7 @@ def classify_skip_reason(blocks: Sequence[str], *, fallback: str = "") -> tuple[
         return code, SKIP_REASON_LABELS_SK.get(code, SKIP_REASON_LABELS_SK["other"])
 
     for exact in (
+        "access_stop",
         "outside_active_hours",
         "cpu_psi_guard",
         "mem_guard",
@@ -739,7 +743,8 @@ class UnixSocketExecAuditStore:
         if not resp.get("ok"):
             err = str(resp.get("error") or "audit_init_failed")
             detail = str(resp.get("detail") or err)
-            if err in DEFER_BROKER_ERROR_CODES:
+            # A veto at start is definitive: the broker has admitted no attempt.
+            if err == "access_stop" or err in DEFER_BROKER_ERROR_CODES:
                 raise PilotDeferError(err, detail)
             raise PilotUnavailableError(err, detail)
         adir = Path(str(resp.get("audit_dir") or (self.audit_root / aid)))
@@ -1634,6 +1639,14 @@ class PilotArbDispatcher:
         if record is not None:
             record(rv)
 
+    def _access_stopped(self, book: str) -> bool:
+        keeper = getattr(self._engine, "session_keeper", None)
+        return account_access_stopped(book, getattr(keeper, "access_stopped", None))
+
+    def _opportunity_stopped(self, opp: PilotOpportunity) -> bool:
+        return any(self._access_stopped(leg.bookmaker) or account_destination_stopped(leg.match_url)
+                   for leg in opp.legs)
+
     def notify_opportunities(self, opps: Sequence[Mapping[str, Any]], *, snapshot_seq: int | None = None,
                              is_current: Callable[[str], bool] | None = None) -> None:
         """Replace the full Lane A snapshot, including empty withdrawals, outside ArbSearch._lock."""
@@ -1661,6 +1674,9 @@ class PilotArbDispatcher:
                     except Exception:
                         pass
             if pilot_pair(bks, dry_run=True):
+                if any(self._access_stopped(b) for b in bks):
+                    rejected.append((opp, "access_stop"))
+                    continue
                 if not _pilot_times(opp, self._clock()):
                     rv = opp.get("revalidation") or {}
                     if rv.get("status") == "refreshing":
@@ -1790,7 +1806,9 @@ class PilotArbDispatcher:
                 continue
             reval = raw.get("revalidation") or {}
             reason = None
-            if run_mode == "LIVE" and any(l.bookmaker not in st.get("enabled_books", LIVE_CAPABILITIES) for l in opp.legs):
+            if self._opportunity_stopped(opp):
+                reason = "access_stop"
+            elif run_mode == "LIVE" and any(l.bookmaker not in st.get("enabled_books", LIVE_CAPABILITIES) for l in opp.legs):
                 reason = "book_disabled"
             elif reval.get("status") == "refreshing":
                 reason = "revalidation_pending"
@@ -1926,6 +1944,9 @@ class PilotArbDispatcher:
             if not claim(now):
                 self._record_skip_dedup(opp=opp, mode=run_mode, blocks=("snapshot_superseded",), detail="", now=now)
                 continue
+            if self._opportunity_stopped(opp):
+                self._record_skip_dedup(opp=opp, mode=run_mode, blocks=("access_stop",), detail="", now=now)
+                continue
             try:
                 res = self._engine.execute_opportunity(opp, now_ts=now_ts, record_active_hours_skip=False,
                                                        expected_mode=mode, dispatch_claim=claim)
@@ -2005,6 +2026,12 @@ class PilotArbDispatcher:
         if opp is None:
             self._raw_skip(raw_opp, "conversion_rejected", "DRY_RUN", now)
             raise ValueError("Unsupported dry-run pair")
+        if self._opportunity_stopped(opp):
+            self._raw_skip(raw_opp, "access_stop", "DRY_RUN", now)
+            return PilotAttemptResult(
+                attempt_id="", execution_id="", mode="DRY_RUN", status=PilotAttemptStatus.ABORTED,
+                execution_state=None, allowed=False, blocks=("access_stop",), reason="access_stop",
+            )
         if any(leg.confirmed_at is None for leg in opp.legs):
             self._raw_skip(raw_opp, "selection_proof_missing", "DRY_RUN", now)
             raise ValueError("selection_proof_missing")
