@@ -1,101 +1,102 @@
 # Benchmark alokátorov pamäte (PREMATCH ingestion)
 
-Offline porovnanie variantov alokátora pamäte pre cestu PREMATCH ingestion
-(`vectors.encode`/`decode` → `OddsStore.apply`/`changes`). Bez siete, SSH,
-produkčných dát a zmien produkčných predvolieb.
+Pre vývojárov a agentov: offline porovnanie nastavení alokátora pri príjme
+PREMATCH dát. Päť syntetických zdrojov prechádza cez `vectors.encode`/`decode`,
+`OddsStore.apply` a export `changes` s kurzorom čitateľa. Oba prenosy čítajú
+riadky priebežne cez štandardný JSON dekodér. HTTP, sieť, produkčné dáta
+a zmeny služieb sú mimo merania.
 
 ## Spustenie
 
-```bash
-repo=$(git rev-parse --show-toplevel)
-root=$(mktemp -d /tmp/sb.XXXXXXXX)
-mkdir "$root/work" "$root/tmp"
-cd "$root/work"
-env -i PATH="$PATH" HOME="$PWD" PYTHONPATH="$repo" TMPDIR="$root/tmp" \
-  PHASE_B_LIVE_EXECUTION=0 \
-  python3 -B "$repo/tools/benchmarks/bench_allocator.py" \
-  --n-per-book 200 --cycles 30 --warmup-cycles 5 --runs 3 --seed 42 \
-  --expiry-cycle 20 --parallel-lanes 4 --json "$root/result.json"
-```
-
-Testy:
+Z koreňa repozitára. Testy aj meranie spusti v dočasnom adresári:
 
 ```bash
-repo=$(git rev-parse --show-toplevel)
-root=$(mktemp -d /tmp/sb.XXXXXXXX)
-mkdir "$root/work" "$root/tmp"
-cd "$root/work"
-env -i PATH="$PATH" HOME="$PWD" PYTHONPATH="$repo" TMPDIR="$root/tmp" \
-  python3 -B -m unittest discover \
-  -s "$repo/tools/benchmarks" -p "test_bench_allocator.py" -v
+(
+  set -eu
+  repo=$(git rev-parse --show-toplevel)
+  root=$(mktemp -d /tmp/sb.XXXXXXXX)
+  mkdir "$root/work" "$root/tmp"
+  cd "$root/work"
+  offline() {
+    env -i PATH="$PATH" HOME="$PWD" PYTHONPATH="$repo" TMPDIR="$root/tmp" \
+      PHASE_B_LIVE_EXECUTION=0 live_enabled=0 python3 -B "$@"
+  }
+  offline -m unittest discover -s "$repo/tools/benchmarks" -p test_bench_allocator.py
+  offline "$repo/tools/benchmarks/bench_allocator.py" \
+    --n-per-book 200 --cycles 30 --warmup-cycles 5 --runs 3 --seed 42 \
+    --expiry-cycle 20 --parallel-lanes 4 --json "$root/result.json"
+  echo "$root/result.json"
+)
 ```
+
+Po spracovaní výsledku odstráň vytvorený dočasný adresár. Na rýchlu kontrolu
+použi `--variants default --n-per-book 12 --cycles 6 --runs 1`. Bez `--json`
+alebo s `--json -` ide čistý JSON na stdout a tabuľka na stderr. Pri zápise
+do súboru ide tabuľka na stdout. `--worker --variant` je interný režim;
+samotný názov variantu nemení už spustený interpreter.
 
 ## Varianty
 
 | Variant | Nastavenie | Platnosť |
 |---|---|---|
-| `default` (A) | bez zmien | všade |
+| `default` (A) | bez oboch premenných v čistom prostredí | všade |
 | `arena2` (B) | `MALLOC_ARENA_MAX=2` | len Linux/glibc |
 | `malloc_arena2` (C) | `PYTHONMALLOC=malloc` + `MALLOC_ARENA_MAX=2` | len Linux/glibc |
-| `mimalloc` (D) | `PYTHONMALLOC=mimalloc` | len ak build prijme env |
+| `mimalloc` (D) | `PYTHONMALLOC=mimalloc` | ak interpreter prijme nastavenie |
 
-Benchmark nikdy neoznačí nepodporovaný variant ako otestovaný. Na Darwin
-(libSystem) sú B a C `not_applicable`. Pri neznámom libc sú glibc varianty
-`not_applicable` (fail closed). Build podpora mimalloc neznamená, že je
-predvolený – variant D sa spustí vždy, keď je env prijatý.
+Každý beh má nový proces. `config.variants_filter` obsahuje výber z `--variants`
+alebo `null` pre všetky. Dostupnosť vynechaných variantov (`filtered_out`)
+sa netestuje. Na macOS a pri neznámej libc sú vybrané B a C `not_applicable`. `not_supported`
+znamená neúspešný štart skúšobného procesu. Pri `applicable` over aj `runs_ok`.
+
+`runtime.requested_env` udáva požiadavku, `env` hodnoty pozorované v procese.
+Účinný alokátor ani limit arén tým nemožno dokázať: `effective_allocator`
+a `effective_arena_max` zostávajú `null`. `free_threaded_build` opisuje zostavu
+CPythonu. Ak je zostava neznáma alebo má voliteľný GIL, `gil_enabled` je `null`.
+`--parallel-lanes` je strop. Každý zdroj má vlastný store, generátor, vektorové
+bázy a kurzor. `threads_used` počíta rôzne vlákna počas cyklu. Ani viac vlákien
+nedokazuje súčasnú prácu na viacerých jadrách.
 
 ## Čo sa meria
 
-- **RSS working set**: `/proc/self/statm` (Linux) alebo `ps` (Darwin);
-  `null` ak zdroj nie je dostupný
-- **RSS peak**: `max(working, ru_maxrss)` – kernel counter `ru_maxrss` je
-  dávkovaný a môže zaostávať za working RSS
-- **RSS after drop**: okamžitý odber po vyčistení inventára/zdrojov/bases,
-  pred doplnením (len expiry cyklus); nie je zárukou produkčných úspor
-- **CPU**: `process_time()` per cyklus
-- **Wall čas**: p50 / p95 / p99 / mean (len merané cykly)
-- **Korektnosť**: streaming SHA-256 per fixture; zahŕňa simulované
-  `confirmed_at`/`observed_at`, identity, ceny, statusy; bez wall-clock časov
+Číslovanie začína nulou vrátane warmupu. `--expiry-cycle 0` vypína obnovu;
+automatická hodnota je 20, ak sa zmestí a zostane aspoň jedna meraná DELTA.
+Príklad vyššie dá 35 záznamov: 1 úvodnú snímku, 4 zahrievacie dávky DELTA,
+29 meraných dávok DELTA a 1 obnovu. Pri nulovom warmupe zaberie úvodná snímka
+prvý cyklus. Obnova počas warmupu neuberie z počtu meraných dávok.
 
-## Pracovná záťaž
+- `initial`: inventár sa vytvorí raz. Úvodný SNAPSHOT používa rovnaké objekty
+  ako kontrolný súčet vstupu. Jeho čas nezahŕňa generovanie inventára.
+- `measured`: iba DELTA po warmupe. Ak je index deliteľný piatimi a zdroj
+  má viac ako 10 zápasov, časť ID sa nahradí novými. V tom istom cykle sa
+  menia ceny a potvrdzujú iba zápasy, ktoré zostali z predošlého cyklu.
+- `expiry_wall_ms` a `expiry_cpu_ms`: po posune času za `max_age` sa obnoví
+  dostupnosť zdroja a potvrdí jeden expirovaný zápas na zdroj. Delta musí vrátiť
+  odstránenie aj celý zápas. Potom `drop_source` odstráni zdroj a uvoľnia sa
+  inventár aj vektorové bázy.
+- `recovery`: `recovery_wall_ms` a `recovery_cpu_ms` zahŕňajú nové dáta aj
+  SNAPSHOT. Pôvodný `OddsStore` musí na starý kurzor vrátiť snímku obnoveného zdroja.
 
-Deterministická syntetická inventúra so syntetickými ID (`book-a` až `book-e`):
+`aggregate` počíta p50/p95/p99, priemerný čas cyklu a CPU (`process_time`)
+iba za `measured`. Odbery RSS a výpočet kontrolných súčtov sú mimo časovania.
+`comparison` uvádza priemery dostupných výsledkov jednotlivých behov.
+RSS v MiB sa číta cez `/proc` na Linuxe a `ps` na macOS, pri nedostupnosti je
+`null`. Špička zahŕňa celý proces vrátane snímok (`ru_maxrss` a namerané RSS).
+`rss_before_drop_mib` je odber po predošlom cykle, `rss_after_drop_mib` po
+odstránení pred doplnením a `rss_recovery_mib` po obnove.
 
-- Warmup SNAPSHOT → staggered refresh DELTA (mutácia cien + heartbeat)
-- Churn každých 5 cyklov: drop cez `Batch.removed` → mutácia len preživších
-  (nové ID vylúčené zo changed/confirmed loop) → additions v `Batch.fixtures`
-- Expiry (`--expiry-cycle N`): sim clock past `max_age` → `drop_source` →
-  fresh SNAPSHOT
-- Parallel lanes (`--parallel-lanes N`): ThreadPoolExecutor, deterministické
-  poradie výsledkov
-- Inventory assert: porovnanie množín ID (nie len počtov) pri každom cykle
+## Ako čítať výsledok
 
-## Correctness gate
+`parity` kontroluje množiny ID a zhodu SHA-256 v každom cykle vrátane
+simulovaných časov potvrdenia, cien a stavov. Jeden beh overí integritu,
+opakované behy aj reprodukovateľnosť. `cross_variant` potvrdzuje zhodu
+výsledkov rôznych nastavení. `cross_allocator` zostáva `false`, keďže rozdiel
+aktívnych alokátorov nemožno doložiť. Pred porovnaním výkonu skontroluj
+zostavu Pythonu, GIL, počet vlákien, veľkosť záťaže a rozptyl viacerých behov.
+Okamžitý odber RSS pri syntetickej záťaži nedokazuje trvalú úsporu v produkcii.
 
-Benchmark zlyhá (rc=2) pri: worker chybe, malformed výstupe, 0 behoch,
-inventory mismatch v ľubovoľnom cykle, checksum mismatch v ľubovoľnom cykle.
-Single-variant beh netvrdí cross-allocator paritu.
-
-## Rozhodovacie kritériá
-
-1. **Korektnosť nadovšetko** – identické checksumy v každom cykle naprieč
-   variantmi; rozdiel = blokujúca chyba
-2. **RSS working vs peak** – nižší peak pri rovnakom working set je lepší
-3. **p95/p99 wall** – predvídateľnosť dôležitejšia než priemer
-4. **Parallel lanes** – na glibc otestuj `--parallel-lanes 4+` pre arény
-5. **Opakovateľnosť** – aspoň 3 behy; rozptyl p95 > 20 % = šum merania
-
-## Výstup
-
-- **JSON** (`--json <path>`): `probes`, `results`, `parity` (s `gate_errors`),
-  `comparison`
-- **stdout**: tabuľka + PARITY verdict
-- **rc**: 0 = OK, 2 = parity FAIL, 1 = neplatné argumenty / žiadny variant
-
-## Limitácie
-
-- Syntetická záťaž slúži na relatívne porovnanie, nie kapacitné plánovanie
-- Na Darwin nie je možné otestovať glibc varianty (B, C) – vyžaduje Linux VM
-- RSS z `/proc` zahŕňa celý proces, rozlíšenie ~1 MiB
-- `rss_after_drop_mib` je okamžitý odber pred doplnením; nepreukazuje
-  produkčné úspory pamäte
+Návratový kód `0` znamená úspech, `1` neplatné hodnoty, nedostupný výber
+alebo chybu zápisu. `2` označuje chybnú syntax CLI alebo zlyhanie kontroly
+(`parity.gate_errors`): chybný výstup, chýbajúci beh, nesúlad ID či kontrolných
+súčtov. Pri zlyhaní workera sa uvádza návratový kód a bezpečný názov chyby
+s fázou, ak ho worker poskytol. Surový výstup výnimky sa neukladá.
