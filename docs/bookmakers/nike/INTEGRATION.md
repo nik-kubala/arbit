@@ -41,6 +41,13 @@ platnosť. Spracovanie boxov a tipov ostáva v `mapping.py` a `cdp_source.py`.
 `sportEventId` označuje zápas, `betId` trh a `marketId` jeho typ. Výber určuje `tip` v bunke `selectionGrid`.
 Opakované kódy tipov nepreukazujú presný výber. Účastníci sa priradia pri šablóne `H2H` s dvojicou mien.
 
+`validationRules.minMultiple > 1` vylúči sólo stávku aj pri nezmenenom kurze a čase (`combo_only`).
+Obmedzenie platí pre obe časti rozdeleného trhu 1X2/dvojtip. Pri zhode časov alebo zhodnej podmnožine
+tipov možno zákaz sprísniť bez obnovenia cien. Ak sa čas zákazu líši od času ceny, nesie ho
+`extra.min_multiple_at`; `detail_confirmed_at` naďalej označuje pôvod detailu.
+Zákaz zruší až novší úplný detail tej istej stávky s celočíselným `minMultiple=1`. Chýbajúci či
+neplatný údaj ho neruší. Ponuky bez predchádzajúceho zákazu zostávajú v pôvodnom režime.
+
 ## Konfigurácia, spustenie, testy
 
 Pri povolenom zdroji číta Scanner `/odds/v1` z `INGEST_REMOTE` alebo `CDP_GATEWAY_URL`. Zber vyžaduje

@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ...arbitrage import find_surebets
 from ...ingestion import bridge, testkit, wire
-from ...ingestion.contract import Health, from_json, to_json
+from ...ingestion.contract import Health, from_json, market_min_multiple, selection_stamp, to_json
 from ...ingestion.store import OddsStore
 from ...matcher import merge_sources
 from . import INFO
@@ -1669,6 +1669,259 @@ def _sel(tip: str, name: str, odds: float, *, locked: bool = False, enabled: boo
     return {"type": "selection", "tip": tip, "name": name, "odds": odds, "locked": locked, "enabled": enabled}
 
 
+def _limit_capture(kind, offset, limit, *, count=1, price=2.06, locked=False, cells=None, typ=122, line=None,
+                   teams=("Axelion", "Quorvantis"), rules=None):
+    at = AT + offset
+    event = {"sportEventId": "71", "sportId": 1, "matchTemplate": "H2H", "participants": list(teams),
+             "tournamentName": "Lunaris", "tournamentId": 81, "betCount": count, "isLive": False,
+             "expiration": datetime.fromtimestamp(AT + 7200, timezone.utc).isoformat()}
+    if cells is None:
+        cells = [_sel("49", "áno", price, locked=locked), _sel("50", "nie", 1.72)]
+    bet = {"betId": "91", "marketId": typ, "sportEventId": "71", "bettingState": "RUNNING",
+           "header": "Axelion - Quorvantis Obaja dajú gól" if typ == 122 else "Zápas", "selectionGrid": [cells]}
+    if rules is not None:
+        bet["validationRules"] = rules
+    elif limit is not None:
+        bet["validationRules"] = {"minMultiple": limit}
+    if line is not None:
+        bet["betParams"] = [line]
+    data = {"sportEvents": [event], "bets": [bet], "markets": [{"marketId": typ}], "boxes": [{"betIds": ["91"]}],
+            "hasMoreBets": False}
+    if kind == "detail":
+        return _detail(data, at)
+    assert kind == "list"
+    return page(data, at, pid=str(int(at * 1000)), started=at, end="done")
+
+
+def _check_limit_readers(restricted_at):
+    """Rovnaké ceny a ID: zmení sa len minimum. Obe čítačky už majú uložený export aj základ vektorov."""
+    from ...ingestion import vectors
+    from ...ingestion.store import APPLIED
+    from ...inspector.hub import Hub
+
+    def clock():
+        return AT + 5
+
+    book = INFO.bookmaker
+    src = CaptureSource(clock=clock)
+    gateway, scanner = OddsStore(clock), OddsStore(clock, identity_index=True)
+    hub = Hub([], {}, clock=clock)
+    try:
+        stores = (scanner, hub.lane(book).store)
+        bases = [({}, {}), ({}, {})]
+        cursor = ()
+        revisions = [None, None]
+        listed = None
+        assert src.accept(_limit_capture("list", 0, 1)) is None
+        for kind, at, minimum in (("detail", 1, 1), ("list", 2, 1), ("list", restricted_at, 2), ("detail", 4, 1)):
+            assert src.accept(_limit_capture(kind, at, minimum)) is None
+            batch, = src.collect()
+            assert gateway.apply(batch).status == APPLIED
+            delta = gateway.changes(book, "prematch", *cursor, market_level=True)
+            cursor = (delta.epoch, delta.seq)
+            for i, (store, (encode, decode)) in enumerate(zip(stores, bases)):
+                head, *rows = map(json.loads, vectors.encode(delta, encode))
+                assert store.apply(vectors.decode(head, rows, decode)).status == APPLIED
+                view, = store.sources(book, clock())
+                assert view.usable and not view.rejects
+                fx, = view.fixtures
+                m, = fx.markets
+                assert (fx.id, m.id, m.semantics.family) == ("71", "91", "btts")
+                assert [(s.id, s.role, s.price, selection_stamp(s)) for s in m.selections] == [
+                    ("49", "yes", 2.06, AT + at), ("50", "no", 1.72, AT + at)]
+                assert m.confirmed_at == AT + at and m.extra["evidence"]
+                if kind == "list":
+                    assert m.transport == "CDP:list" and m.extra["detail_confirmed_at"] == fx.confirmed_at == AT + 1
+                assert market_min_multiple(m) == minimum
+                assert view.fixture_revisions[fx.id] != revisions[i]
+                revisions[i] = view.fixture_revisions[fx.id]
+            assert len(batch.fixtures) == len(delta.fixtures) == 1
+            assert not delta.market_confirmed and not delta.selection_confirmed
+            if kind == "list" and minimum == 1:
+                listed = delta.fixtures[0].markets[0]
+            if minimum == 2 and restricted_at == 2:
+                # Dataclass rovnosť ignoruje extra. Aj samotná zmena minima musí nahradiť obsah.
+                assert m == listed and market_min_multiple(listed) == 1
+                assert m.extra == {**listed.extra, "min_multiple": 2}
+                assert [s.extra for s in m.selections] == [s.extra for s in listed.selections]
+            for events, report in (bridge.export(scanner, book, False, clock()), hub.export(book, False, clock())):
+                assert (report.quotes, report.market_rejections["combo_only"]) == ((0, 1) if minimum == 2 else (2, 0))
+                assert bool(events) == (minimum == 1)
+    finally:
+        hub.close()
+
+
+def test_min_multiple_newer_list_masks_both_readers():
+    _check_limit_readers(3)
+
+
+def test_min_multiple_same_time_list_replaces_content_in_both_readers():
+    _check_limit_readers(2)
+
+
+def test_min_multiple_unchanged_rule_keeps_compact_confirmations():
+    for limit in (None, 1, 2):
+        src = CaptureSource(clock=lambda: AT + 4)
+        assert src.accept(_limit_capture("list", 0, 1)) is None
+        assert src.accept(_limit_capture("detail", 1, limit)) is None
+        assert src.accept(_limit_capture("list", 2, limit)) is None
+        initial, = src.collect()
+        assert market_min_multiple(initial.fixtures[0].markets[0]) == (limit or 1)
+        for at in (2, 3):
+            assert src.accept(_limit_capture("list", at, limit)) is None
+            delta, = src.collect()
+            assert not delta.fixtures and not delta.confirmed and not delta.removed
+            assert delta.market_confirmed == (() if at == 2 else (("71", "91", AT + 3),))
+            assert len(delta.selection_confirmed) == (0 if at == 2 else 2)
+
+
+def _limit_markets(*captures):
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in captures:
+        assert src.accept(item) is None
+    batch, = src.collect()
+    fx, = batch.fixtures
+    return fx.markets
+
+
+def test_min_multiple_tie_with_detail_only_tightens_without_repricing():
+    seed = _limit_capture("list", 0, 1)
+    detail = _limit_capture("detail", 2, 1)
+    restricted = _limit_capture("list", 2, 3, price=1.94)
+    for captures in ((seed, detail, restricted), (restricted, detail),
+                     (seed, detail, _limit_capture("detail", 2, 3, price=1.94))):
+        m, = _limit_markets(*captures)
+        assert market_min_multiple(m) == 3
+        assert m.transport == "CDP:detail" and m.confirmed_at == AT + 2 and m.selections[0].price == 2.06
+
+
+def test_min_multiple_equal_list_or_partial_never_reprices_or_reopens():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for kind in ("list", "detail"):
+        for first, second in ((1, 3), (3, 1)):
+            m, = _limit_markets(*seed, _limit_capture(kind, 2, first, count=2),
+                                _limit_capture(kind, 2, second, count=2, price=1.94))
+            assert market_min_multiple(m) == 3 and m.confirmed_at == AT + 2
+            assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 2
+        # Bez obmedzenia na AKO musí aj naďalej fungovať pôvodná blokácia výberu.
+        locked, = _limit_markets(*seed, _limit_capture(kind, 2, 1, count=2),
+                                 _limit_capture(kind, 2, 1, count=2, locked=True))
+        assert not locked.selections[0].offered and selection_stamp(locked.selections[0]) is None
+
+
+def test_min_multiple_tied_detail_preserves_already_proven_prices():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for kind in ("list", "detail"):
+        for first, second in ((1, 3), (3, 1)):
+            m, = _limit_markets(*seed, _limit_capture(kind, 2, first, count=2),
+                                _limit_capture("detail", 2, second, price=1.94))
+            assert market_min_multiple(m) == 3 and m.confirmed_at == AT + 2
+            assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 2
+
+
+def test_min_multiple_different_selection_line_or_fixture_never_updates_detail():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for cells in ([_sel("99", "áno", 1.94), _sel("50", "nie", 1.88)],
+                  [_sel("49", "nie", 1.94), _sel("50", "áno", 1.88)]):
+        m, = _limit_markets(*seed, _limit_capture("list", 2, 2, cells=cells))
+        assert market_min_multiple(m) == 1 and m.confirmed_at == AT + 1
+        assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 1
+
+    def totals(kind, at, line, limit):
+        cells = [_sel("49", f"menej ako {line}", 1.80), _sel("50", f"viac ako {line}", 1.94)]
+        return _limit_capture(kind, at, limit, typ=3675, line=line, cells=cells)
+
+    m, = _limit_markets(totals("list", 0, 1.5, 1), totals("detail", 1, 1.5, 2), totals("list", 2, 2.5, 1))
+    assert m.semantics.line == 1.5 and market_min_multiple(m) == 2 and m.confirmed_at == AT + 1
+    alien = _limit_capture("detail", 3, 1, teams=("Axelion", "Polaris"))
+    src = CaptureSource(clock=lambda: AT + 4)
+    for capture in (*seed, _limit_capture("list", 2, 2), alien):
+        assert src.accept(capture) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.identity_conflict and market_min_multiple(fx.markets[0]) == 2
+    assert fx.markets[0].confirmed_at == AT + 2
+
+
+def test_min_multiple_requires_newer_explicit_complete_detail_to_relax():
+    seed = _limit_capture("list", 0, 1)
+    restricted = _limit_capture("detail", 1, 3)
+    for update in (_limit_capture("list", 2, 1), _limit_capture("list", 2, None),
+                   _limit_capture("detail", 2, 1, count=2),
+                   *(_limit_capture("detail", 2, None, rules=v) for v in ({}, [], {"minMultiple": None}, "1")),
+                   *(_limit_capture("detail", 2, v) for v in (None, True, 0, -1, 1.0, "1"))):
+        m, = _limit_markets(seed, restricted, update)
+        assert market_min_multiple(m) == 3
+        released, = _limit_markets(seed, restricted, update, _limit_capture("detail", 3, 1))
+        assert market_min_multiple(released) == 1 and released.semantics.family == "btts"
+    # Ani následný odomknutý zoznam bez pravidiel nesmie odkryť predtým zamaskovaný kurz.
+    m, = _limit_markets(seed, _limit_capture("detail", 1, 1), _limit_capture("list", 2, 2, locked=True),
+                        _limit_capture("list", 3, None))
+    assert m.selections[0].offered and market_min_multiple(m) == 2
+    legacy, = _limit_markets(_limit_capture("list", 0, None), _limit_capture("detail", 1, None),
+                             _limit_capture("list", 2, None, price=2.08))
+    assert market_min_multiple(legacy) == 1 and legacy.selections[0].price == 2.08
+    assert legacy.confirmed_at == AT + 2 and legacy.extra["detail_confirmed_at"] == AT + 1
+
+
+def test_min_multiple_late_list_and_concurrent_detail_keep_capture_order():
+    initial = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    pending = (*initial, _limit_capture("list", 4, 2, price=2.08), _limit_capture("detail", 3, 1))
+    m, = _limit_markets(*pending)
+    assert m.extra["detail_confirmed_at"] == AT + 3 and market_min_multiple(m) == 2
+    assert m.selections[0].price == 2.08 and selection_stamp(m.selections[0]) == AT + 4
+    restored, = _limit_markets(*pending, _limit_capture("detail", 6, 1), _limit_capture("list", 5, 3, price=1.98))
+    assert market_min_multiple(restored) == 1 and restored.confirmed_at == AT + 6
+    assert restored.selections[0].price == 2.06 and selection_stamp(restored.selections[0]) == AT + 6
+
+
+def test_min_multiple_partial_grid_blocks_both_parts_without_renewal():
+    cells = [_sel("49", "Axelion", 2.0), _sel("88", "remíza", 3.4), _sel("50", "Quorvantis", 3.6),
+             _sel("52", "1X", 1.30), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]
+    initial = (_limit_capture("list", 0, 1, cells=cells, typ=361), _limit_capture("detail", 1, 1, cells=cells, typ=361))
+    full = _limit_markets(*initial, _limit_capture("list", 3, 2, cells=cells, typ=361))
+    assert {m.id for m in full} == {"91", "91/double"}
+    assert all(m.confirmed_at == AT + 3 and market_min_multiple(m) == 2 for m in full)
+    for kind in ("list", "detail"):
+        markets = _limit_markets(*initial, _limit_capture(kind, 3, 2, cells=cells[:1], typ=361, count=2))
+        assert {m.id for m in markets} == {"91", "91/double"}
+        for m in markets:
+            assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 1
+            assert all(selection_stamp(s) == AT + 1 for s in m.selections)
+    other = _limit_markets(*initial, _limit_capture("list", 3, 2))
+    assert all(m.confirmed_at == AT + 1 and market_min_multiple(m) == 1 for m in other)
+
+
+def test_min_multiple_list_rule_outlives_older_detail_and_missing_evidence():
+    restricted = _limit_capture("list", 2, 2)
+    for following in ((_limit_capture("detail", 3, None),),
+                      (_limit_capture("list", 3, None), _limit_capture("detail", 1, 1))):
+        m, = _limit_markets(restricted, *following)
+        assert market_min_multiple(m) == 2 and m.semantics.family == "btts"
+    # Čas pravidla môže byť novší ako čas ceny. Starší detail ešte nemôže odblokovať sólo.
+    m, = _limit_markets(_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+                        _limit_capture("list", 4, 2, cells=[_sel("49", "áno", 1.94)]),
+                        _limit_capture("detail", 3, 1))
+    assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 3
+    assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 3
+
+
+def test_min_multiple_first_partial_detail_cannot_release_list_restriction():
+    for limit in (None, 1):
+        m, = _limit_markets(_limit_capture("list", 1, 2), _limit_capture("detail", 2, limit, count=2))
+        assert m.semantics.family == "btts" and market_min_multiple(m) == 2
+
+
+def test_min_multiple_concurrent_detail_can_clear_older_rule_without_reverting_newer_price():
+    # Zoznam s jednotkou sám neodblokuje sólo, ale ani neobnoví čas starého zákazu.
+    pending = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+               _limit_capture("list", 2, 2), _limit_capture("list", 5, 1, price=2.08))
+    blocked, = _limit_markets(*pending)
+    assert market_min_multiple(blocked) == 2
+    released, = _limit_markets(*pending, _limit_capture("detail", 4, 1))
+    assert market_min_multiple(released) == 1 and released.extra["detail_confirmed_at"] == AT + 4
+    assert released.selections[0].price == 2.08 and selection_stamp(released.selections[0]) == AT + 5
+
+
 def test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2():
     """Ochrany: validationRules.minMultiple>1, locked bunka s kurzom>1, 1X2/DC prepočet a rozpor."""
     from surebet.bookmakers.nike.mapping import merge_catalogue
@@ -2349,6 +2602,19 @@ def run():
     test_extra_sports_partial_double_merge_and_mutations()
     test_extra_sports_merge_never_crosses_scope_conflict()
     test_wave1_unified_ttl_and_freshness_policy()
+    test_min_multiple_newer_list_masks_both_readers()
+    test_min_multiple_same_time_list_replaces_content_in_both_readers()
+    test_min_multiple_unchanged_rule_keeps_compact_confirmations()
+    test_min_multiple_tie_with_detail_only_tightens_without_repricing()
+    test_min_multiple_equal_list_or_partial_never_reprices_or_reopens()
+    test_min_multiple_tied_detail_preserves_already_proven_prices()
+    test_min_multiple_different_selection_line_or_fixture_never_updates_detail()
+    test_min_multiple_requires_newer_explicit_complete_detail_to_relax()
+    test_min_multiple_late_list_and_concurrent_detail_keep_capture_order()
+    test_min_multiple_partial_grid_blocks_both_parts_without_renewal()
+    test_min_multiple_list_rule_outlives_older_detail_and_missing_evidence()
+    test_min_multiple_first_partial_detail_cannot_release_list_restriction()
+    test_min_multiple_concurrent_detail_can_clear_older_rule_without_reverting_newer_price()
     test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2()
     test_wave1_expanded_classification_and_review_evidence()
     test_wave1_srl_exclusion_and_esports_preserved()

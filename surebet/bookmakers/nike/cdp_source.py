@@ -45,7 +45,7 @@ from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPol
 from ...ingestion.semantics import engine_market
 from . import INFO
 from .mapping import (ESPORT_GAMES, PRE_MAX_AGE, _event_url, effective_max_age, is_srl_event,
-                      market_review_evidence, merge_catalogue, merge_incomplete, merge_markets,
+                      market_review_evidence, merge_catalogue, merge_detail, merge_incomplete, merge_limits, merge_markets,
                       prematch_fixture, same_matchup, well_formed)
 
 SITE = "nike"
@@ -248,6 +248,8 @@ def _merge_listing(fixture: Fixture, page: Fixture, complete_at: float) -> tuple
                 reconf += 1
                 if m.semantics is not None:
                     reconf_eligible += 1
+    elif page.confirmed_at == complete_at:
+        markets = merge_limits(fixture.markets, page.markets)
     else:
         markets = fixture.markets
     extra = {**fixture.extra, "sports_slug": slug}
@@ -614,6 +616,9 @@ class CaptureSource:
                     schedule_pending = True
             if previous is None:
                 fixture = fresh
+            elif (not stale and at == complete_at and verified_schedule
+                  and not _schedule_differs(previous.fixture, fresh) and not _contradicts(previous.fixture, fresh)):
+                fixture = replace(previous.fixture, markets=merge_limits(previous.fixture.markets, fresh.markets))
             elif stale or at <= complete_at or not same_matchup(previous.fixture, fresh) or not verified_schedule:
                 fixture = previous.fixture
             elif complete and at >= previous.fixture.confirmed_at:
@@ -635,15 +640,13 @@ class CaptureSource:
                     missing_at = 0.0
                 complete_at = at
                 schedule_pending = False
-                # Úplný detail rozhoduje len k svojmu capture času; novší zoznam nesmie cúvnuť.
-                kept = (m for m in previous.fixture.markets if (m.confirmed_at or 0.0) > at) if (
+                prior = previous.fixture.markets if (
                     previous is not None and not _schedule_differs(previous.fixture, fresh)) else ()
-                markets = merge_catalogue(fresh.markets, kept)
-                fixture = replace(fresh, markets=merge_catalogue(
-                    markets, (m for m in listed_markets if (m.confirmed_at or 0.0) > at)))
+                fixture = replace(fresh, markets=merge_detail(fresh, prior, listed_markets))
             elif (not complete and listed_markets
                   and same_matchup(fixture, listed.fixture)):   # ceny len z toho istého zápasu
-                fixture = replace(fixture, markets=merge_catalogue(fixture.markets, listed_markets))
+                markets = merge_limits(fixture.markets, listed_markets, complete_at=complete_at)
+                fixture = replace(fixture, markets=merge_catalogue(markets, listed_markets))
             if previous is not None and _contradicts(previous.fixture, fresh):
                 fixture = _with_conflict(_with_conflict(fixture, previous.fixture), fresh)
             if listed is not None:
