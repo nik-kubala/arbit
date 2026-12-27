@@ -1,8 +1,10 @@
 """Disposable, unprivileged integration tests; no project imports or live inputs."""
 
 import hashlib
+import io
 import json
 import os
+import runpy
 import shutil
 import signal
 import sqlite3
@@ -12,6 +14,7 @@ import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("rollback.py")
@@ -56,6 +59,85 @@ def database(path, *, wal=False, orphan=False):
             db.execute("INSERT INTO parent VALUES('fixture')")
             db.commit()
     return path.read_bytes()
+
+
+class Authentication(unittest.TestCase):
+    """Run the actual shell function, substituting only stat ownership for root."""
+
+    def setUp(self):
+        self.assertNotEqual(os.getuid(), 0)
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name).resolve() / "rollback.py"
+        self.pin = write(self.path, SCRIPT.read_bytes())
+        block = SCRIPT.with_name("README.md").read_text().split("```sh\n", 1)[1]
+        self.function = block.split('authenticate "$TRUSTED"', 1)[0]
+
+    def authenticate(self, *, code="", uid=0, gid=0, pin=None):
+        prelude = f"""
+import os, sys
+from types import SimpleNamespace
+def owned(s):
+    values = {{k: getattr(s, k) for k in dir(s) if k.startswith("st_")}}
+    return SimpleNamespace(**dict(values, st_uid={uid}, st_gid={gid}))
+real_stat, real_fstat = os.stat, os.fstat
+os.stat = lambda *a, **kw: owned(real_stat(*a, **kw))
+os.fstat = lambda fd: owned(real_fstat(fd))
+{code}
+"""
+        start = "python3.13 -ISB -c '\n"
+        function = self.function.replace(start, start + prelude, 1)
+        result = subprocess.run(
+            ["/bin/sh", "-c", function + 'authenticate "$1"\n', "test", str(self.path)],
+            env={"PATH": os.environ["PATH"], "SNAPSHOT": str(self.path.parent),
+                 "RECOVERY_VERIFIER_SHA256": pin if pin is not None else self.pin},
+            capture_output=True, timeout=5, check=False,
+        )
+        self.assertEqual((result.stdout, result.stderr), (b"", b""))
+        return result.returncode
+
+    def test_exact_bytes_and_private_single_link_are_required(self):
+        self.assertEqual(self.authenticate(), 0)
+        self.assertNotEqual(self.authenticate(uid=1), 0)
+        self.assertNotEqual(self.authenticate(gid=1), 0)
+        self.assertNotEqual(self.authenticate(pin=""), 0)
+        self.path.chmod(0)
+        self.assertNotEqual(self.authenticate(), 0)
+        self.path.chmod(0o640)
+        self.assertNotEqual(self.authenticate(), 0)
+        self.path.chmod(0o600)
+        alias = self.path.with_name("alias")
+        os.link(self.path, alias)
+        self.assertNotEqual(self.authenticate(), 0)
+        self.path.unlink()
+        self.path.symlink_to(alias)
+        self.assertNotEqual(self.authenticate(), 0)
+
+    def test_short_read_never_authenticates_only_a_pinned_prefix(self):
+        self.assertNotEqual(self.authenticate(pin=digest(self.path.read_bytes()[:8]), code="""
+read = os.read
+os.read = lambda fd, n: read(fd, min(n, 8)) if os.lseek(fd, 0, os.SEEK_CUR) == 0 else b""
+"""), 0)
+        self.assertEqual(self.authenticate(code="""
+read = os.read
+os.read = lambda fd, n: read(fd, min(n, 128))
+"""), 0)
+        self.path.write_bytes(self.path.read_bytes()[:8])
+        self.assertNotEqual(self.authenticate(), 0)
+
+    def test_identity_change_while_reading_rejects_even_the_expected_bytes(self):
+        self.assertNotEqual(self.authenticate(code="""
+read = os.read
+def exchange(fd, n):
+    block = read(fd, n)
+    if block:
+        os.rename(sys.argv[1], "prior")
+        with open(sys.argv[1], "wb") as out:
+            out.write(block)
+        os.read = read
+    return block
+os.read = exchange
+"""), 0)
 
 
 class Recovery(unittest.TestCase):
@@ -375,6 +457,27 @@ command.__globals__["verify_item"] = lambda *a: signal.raise_signal(signal.SIGAL
         self.pin()
         self.denied()
 
+    def test_derived_evidence_cannot_have_a_restore_destination(self):
+        for role in ("metadata", "pin", "link", "acl", "offline"):
+            row = self.items[role + "_0"]
+            original = row.copy()
+            row.update(original="/unmounted/invented", uid=0, gid=0, mode="0600", mtime_ns=1)
+            self.pin()
+            self.denied()
+            row.update(original)
+
+    def test_empty_inert_artifact_does_not_count_as_a_database(self):
+        path = self.payload / "artifact_0"
+        self.items["artifact_0"].update(original="/unmounted/inert.db", size=0,
+                                        sha256=write(path, b""))
+        self.pin()
+        self.success()
+        self.success(check=True)
+        db = self.items["sqlite_0"]
+        db.update(size=0, sha256=write(self.payload / db["id"], b""))
+        self.pin()
+        self.denied(check=True)
+
     def test_consistent_but_excess_helper_count_is_not_accepted(self):
         self.items["artifact_0"]["role"] = "helper"
         self.doc["counts"].pop("artifact")
@@ -396,13 +499,34 @@ command.__globals__["verify_item"] = lambda *a: signal.raise_signal(signal.SIGAL
         self.pin()
         self.denied(check=True)
 
-    def test_missing_memory_telemetry_or_low_reserve_blocks_work(self):
-        for line in (b"", b"MemAvailable: 8388608 kB\n", b"MemAvailable: ? kB\n"):
-            self.denied(inject=f"""
+    def test_linux_memory_telemetry_and_exact_reserve_boundary(self):
+        reserve = runpy.run_path(str(SCRIPT))["reserve"]
+
+        def check(data, extra=0):
+            with patch.object(sys, "platform", "linux"), \
+                    patch.dict(reserve.__globals__, open=lambda *a: io.BytesIO(data)):
+                reserve(extra)
+
+        floor = b"MemAvailable: 8388608 kB\n"
+        check(floor)
+        check(b"MemFree: 1 kB\nMemAvailable: 8912897 kB\n", (1 << 29) + 1024)
+        for data, extra in ((b"", 0), (b"MemAvailable: ? kB\n", 0), (floor, 1),
+                            (b"MemAvailable: 8388607 kB\n", 0),
+                            (b"MemAvailable: 8912897 kB\n", (1 << 29) + 1025),
+                            (b"MemAvailable: 8388608 MB\n", 0),
+                            (b"MemAvailable: +8388608 kB\n", 0),
+                            (b"MemAvailable:bad 8388608 kB\n", 0), (floor + floor, 0)):
+            with self.subTest(data=data, extra=extra), self.assertRaisesRegex(
+                    reserve.__globals__["Refused"], "^memory$"):
+                check(data, extra)
+
+    def test_invalid_linux_memory_telemetry_stops_cli_before_reading_payload(self):
+        result = self.invoke(inject="""
 import io
 sys.platform = "linux"
-command.__globals__["open"] = lambda *a: io.BytesIO({line!r})
+command.__globals__["open"] = lambda *a: io.BytesIO(b"")
 """)
+        self.assertEqual((result.returncode, result.stdout, result.stderr), (1, "", "FAIL memory\n"))
         self.assertFalse(self.installed.exists())
 
     def test_fail_closed_on_unexpected_interruption_without_traceback(self):

@@ -87,6 +87,7 @@ def check_archive(daily, items):
                 "daily")
         previous = day
         seen.add(db["id"])
+    return len(seen)
 
 
 def inventory(data, root):
@@ -111,10 +112,9 @@ def inventory(data, root):
         require(number(row["size"], GIB), "size")
         require(row["size"] or role in {"helper", "artifact"}, "size")
         if role == "offline":
-            require(path is None and row["size"] <= 4096)
-        if path is None:
-            require(role in DERIVED)
-            require(all(row[k] is None for k in ("uid", "gid", "mode", "mtime_ns")))
+            require(row["size"] <= 4096)
+        if role in DERIVED:
+            require(all(row[k] is None for k in ("original", "uid", "gid", "mode", "mtime_ns")))
         else:
             original_path(path, root)
             require(path.casefold() not in targets)
@@ -132,8 +132,8 @@ def inventory(data, root):
         while parent != "/":
             require(parent not in targets)
             parent = os.path.dirname(parent)
-    check_archive(doc["daily"], items)
-    return doc["snapshot_id"], items
+    daily_count = check_archive(doc["daily"], items)
+    return doc["snapshot_id"], items, daily_count
 
 
 def stamp(s):
@@ -210,9 +210,10 @@ def control(fd, name, pin, maximum):
 def reserve(extra):
     if sys.platform == "linux":
         with open("/proc/meminfo", "rb") as f:
-            line = next(line for line in f if line.startswith(b"MemAvailable:"))
-        _, value, unit = line.split()
-        require(unit == b"kB" and int(value) * 1024 >= 8 * GIB + extra, "memory")
+            lines = [line for line in f if line.startswith(b"MemAvailable:")]
+        require(len(lines) == 1, "memory")
+        match = re.fullmatch(rb"MemAvailable:\s+([0-9]+)\s+kB", lines[0].rstrip())
+        require(match and int(match[1]) * 1024 >= 8 * GIB + extra, "memory")
 
 
 def configure(db):
@@ -328,7 +329,7 @@ def run(root, payload, seal):
         script_before, _ = control(root, "rollback.py", verifier_pin, 1 << 18)
     listing(root, layout)
     manifest_before, raw = control(root, "inventory.json", inventory_pin, 8 << 20)
-    snapshot_id, items = inventory(raw, cwd)
+    snapshot_id, items, daily_count = inventory(raw, cwd)
     files = audit(root, payload, items)
 
     def unchanged(key=None):
@@ -356,7 +357,7 @@ def run(root, payload, seal):
                 stamp(state(root, "payload")) == payload_before and
                 stamp(state(root, "inventory.json")) == manifest_before, "race")
     listing(root, layout)
-    return "SEALED" if seal else f"CHECKED sqlite={restored} files={len(items)} daily=3"
+    return "SEALED" if seal else f"CHECKED sqlite={restored} files={len(items)} daily={daily_count}"
 
 
 def _command():
