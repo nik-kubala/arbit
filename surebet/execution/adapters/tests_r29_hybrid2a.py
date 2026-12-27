@@ -2,7 +2,7 @@
 
 Covers:
 1. 3-slot warm pool (FortunaSK, NikeSK, Tipos) + DEFAULT_PILOT_PAIR 2-tuple isolation +
-   WARM_SLOT3_MIN_MEM_GIB=12.0 RAM guard skipping Tipos cleanly while FortunaSK/NikeSK stay ready.
+   R31c RAM admission and shedding of Tipos while FortunaSK/NikeSK stay ready.
 2. _finish_attempt_cleanup keeps warm Tipos alive (parks on shell) on clean dry run,
    retires/closes it if dirty/unverified, desired_warm=False, or halt_triggered.
 3. acquire_slot_adapter("Tipos") yields a fresh TiposDryRunAdapter on each warm reuse
@@ -192,6 +192,10 @@ class TestR29Hybrid2a(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.mod = _load_broker_module()
 
+    @staticmethod
+    def _set_mem(path: Path, gib: float) -> None:
+        path.write_text(f"MemAvailable:   {int(gib * 1024 * 1024)} kB\n", encoding="utf-8")
+
     def _make_pool_and_handler(
         self,
         root: Path,
@@ -207,8 +211,7 @@ class TestR29Hybrid2a(unittest.TestCase):
         psi_p = root / "psi"
         mem_p = root / "mem"
         psi_p.write_text(f"some avg10={psi_val:.2f} avg60=4.00 avg300=3.00 total=1\n", encoding="utf-8")
-        mem_kb = int(mem_gib * 1024 * 1024)
-        mem_p.write_text(f"MemAvailable:   {mem_kb} kB\n", encoding="utf-8")
+        self._set_mem(mem_p, mem_gib)
         ads = adapters if adapters is not None else {bk: _FakeAdapter(bk) for bk in ("FortunaSK", "NikeSK", "Tipos", "Synottip")}
         drvs = drivers if drivers is not None else {}
         alive: dict[str, bool] = {}
@@ -258,8 +261,10 @@ class TestR29Hybrid2a(unittest.TestCase):
         self.assertEqual(self.mod.ALLOWED_BOOKMAKERS, frozenset(("FortunaSK", "NikeSK")))
         self.assertEqual(self.mod.DEFAULT_PILOT_PAIR, ("FortunaSK", "NikeSK"))
         self.assertEqual(self.mod.WARM_BOOKMAKER_ORDER, ("FortunaSK", "NikeSK", "Tipos"))
-        self.assertEqual(self.mod.HARD_MIN_MEM_GIB, 11)
-        self.assertEqual(self.mod.WARM_SLOT3_MIN_MEM_GIB, 12.0)
+        self.assertEqual(self.mod.HARD_MIN_MEM_GIB, 9)
+        self.assertEqual(self.mod.WARM_ADMIT_MIN_MEM_GIB, 10.2)
+        self.assertEqual(self.mod.WARM_SLOT3_MIN_MEM_GIB, 10.2)
+        self.assertEqual(self.mod.WARM_SHED_MIN_MEM_GIB, 9.5)
         self.assertEqual(
             self.mod.WARM_SHELL_URLS,
             {
@@ -296,7 +301,7 @@ class TestR29Hybrid2a(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             launch_log: list[str] = []
             pool, handler, mem_p, _ads, _drvs, alive = self._make_pool_and_handler(
-                Path(td), mem_gib=11.5, launch_log=launch_log
+                Path(td), mem_gib=10.0, launch_log=launch_log
             )
             try:
                 st = pool.warm_sync(True, reason="mode_dry_run", blocking=True)
@@ -307,31 +312,81 @@ class TestR29Hybrid2a(unittest.TestCase):
                 self.assertEqual(st["browsers"]["Tipos"]["state"], "off")
                 self.assertIsNone(st["browsers"]["Tipos"]["last_error"])
 
-                # Repeated warm_sync under 12 GiB does not spawn a warmup thread or relaunch Tipos.
+                # Even just below admission, repeated sync must not start another warmup.
+                self._set_mem(mem_p, 10.19)
                 with patch.object(pool, "_run_staggered_warmup") as m_warm:
                     st2 = pool.warm_sync(True, reason="mode_dry_run", blocking=True)
                 m_warm.assert_not_called()
                 self.assertEqual(st2["state"], "ready")
+                self.assertEqual(st2["browsers"]["Tipos"]["state"], "off")
                 self.assertEqual(launch_log, ["FortunaSK", "NikeSK"])
 
-                # Raising MemAvailable >= 12.0 GiB launches slot #3 cleanly.
-                mem_p.write_text(f"MemAvailable:   {int(12.5 * 1024 * 1024)} kB\n", encoding="utf-8")
+                # Admission is inclusive.
+                self._set_mem(mem_p, 10.2)
                 st3 = pool.warm_sync(True, reason="mode_dry_run", blocking=True)
                 self.assertEqual(launch_log, ["FortunaSK", "NikeSK", "Tipos"])
                 self.assertEqual(st3["state"], "ready")
                 self.assertEqual(st3["browsers"]["Tipos"]["state"], "ready")
 
-                # Dropping RAM back below 12 GiB does NOT kill an already-warm Tipos.
-                mem_p.write_text(f"MemAvailable:   {int(11.5 * 1024 * 1024)} kB\n", encoding="utf-8")
+                # The same 10 GiB that blocked admission must preserve an already-warm slot.
+                self._set_mem(mem_p, 10.0)
                 st4 = pool.warm_status()
                 self.assertEqual(st4["state"], "ready")
                 self.assertEqual(st4["browsers"]["Tipos"]["state"], "ready")
 
-                # But if Tipos crashes under 12 GiB, state is "error" -> pool_state is "degraded".
+                # A crash below admission still degrades the pool.
                 alive["Tipos"] = False
                 st5 = pool.warm_status()
                 self.assertEqual(st5["browsers"]["Tipos"]["state"], "error")
                 self.assertEqual(st5["state"], "degraded")
+            finally:
+                handler.cleanup_all(reason="test_done")
+
+    def test_slot3_shed_below_boundary_preserves_primary_pair(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            launch_log: list[str] = []
+            close_log: list[str] = []
+            pool, handler, mem_p, *_ = self._make_pool_and_handler(
+                Path(td), mem_gib=11.5, launch_log=launch_log, close_log=close_log
+            )
+            try:
+                # The original R29 fixture is now above the R31c admission threshold.
+                initial = pool.warm_sync(True, reason="mode_dry_run", blocking=True)
+                self.assertEqual(launch_log, ["FortunaSK", "NikeSK", "Tipos"])
+                self.assertEqual(initial["state"], "ready")
+                self.assertEqual(initial["browsers"]["Tipos"]["state"], "ready")
+
+                self._set_mem(mem_p, 9.5)
+                self.assertEqual(pool.warm_status()["browsers"]["Tipos"]["state"], "ready")
+                self.assertEqual(close_log, [])
+
+                self._set_mem(mem_p, 9.49)
+                shed = pool.warm_status()
+                self.assertEqual(close_log, ["Tipos"])
+                self.assertEqual(shed["state"], "ready")
+                self.assertEqual(shed["browsers"]["Tipos"]["state"], "off")
+                self.assertIsNone(shed["browsers"]["Tipos"]["last_error"])
+                for bk in ("FortunaSK", "NikeSK"):
+                    self.assertEqual(shed["browsers"][bk]["state"], "ready")
+
+                self._set_mem(mem_p, 12.5)
+                restored = pool.warm_sync(True, reason="mode_dry_run", blocking=True)
+                self.assertEqual(launch_log, ["FortunaSK", "NikeSK", "Tipos", "Tipos"])
+                self.assertEqual(restored["state"], "ready")
+                self.assertEqual(restored["browsers"]["Tipos"]["state"], "ready")
+            finally:
+                handler.cleanup_all(reason="test_done")
+
+    def test_host_ram_floor_applies_to_cold_and_warm_launches(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            pool, handler, mem_p, *_ = self._make_pool_and_handler(Path(td))
+            try:
+                for warm in (False, True):
+                    with self.subTest(for_warm=warm):
+                        self._set_mem(mem_p, 8.99)
+                        self.assertEqual(pool.check_host_guard(for_warm=warm)[:2], (False, "mem_guard"))
+                        self._set_mem(mem_p, 9.0)
+                        self.assertTrue(pool.check_host_guard(for_warm=warm)[0])
             finally:
                 handler.cleanup_all(reason="test_done")
 

@@ -340,6 +340,12 @@ nohy. Zmena rodín ruší pamäť výpočtu. Samostatný zdroj s datovanými kur
 sa preskočí len v numerickom hľadaní; evidencia identity a jej veto zostávajú.
 `modes.last_batch` používa čas z aktívnej dráhy, nie staršiu vzorku kvality.
 
+**Inspector → Server** (`#server`, Obsidian): pri `--operator-origin` zbiera
+`ResourceDiagnostics` na pozadí stav hosta, služby a profily. `BackupMonitor`
+nezávisle sleduje zmeny archívu a v izolovanom procese overuje najnovšiu zálohu.
+`GET /api/resources` vráti poslednú vzorku aj pri viacerých otvorených kartách.
+Panel obnovuje údaje iba počas zobrazenia. [Kontrakt a konfigurácia](SHARED_CONTRACTS.md#diagnostika-servera).
+
 ### 5.1 Aktívne arbitráže vs. História (Inspector, záložka Arbitráž)
 
 - **Overené:** príležitosti dráhy A Inspectora (`/api/arb` → `opportunities`), so stavom overenia, vkladmi a akciami ako doteraz.

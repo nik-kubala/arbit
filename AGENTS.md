@@ -5,6 +5,9 @@ Scanner, Inspector and BetTracker. Architecture: `docs/ARCHITECTURE.md`, contrac
 `docs/SHARED_CONTRACTS.md`, deployment: `deploy/production/README.md`.
 Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARED_CONTRACTS.md`,
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
+Operátorská diagnostika (`#server`, `GET /api/resources`): `surebet/inspector/redesign/resources.py`,
+`resource_files.py`, `resource_backup.py`. HTTP číta iba hotový súhrn; overenie obnovy patrí
+do izolovaného procesu. Cesty, protokoly overenia a surové profily ostávajú lokálne.
 
 **Read the subsystem guide before touching its area, even if your tool did not load it:**
 
