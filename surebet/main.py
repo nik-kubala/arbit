@@ -549,6 +549,15 @@ def live_loop(providers, notifier, sent) -> None:
         _QUIESCE.wait(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
 
 
+def _error_category(exc: Exception) -> str:
+    """Do logu patrí len známa kategória, nie vstup, názov vlastnej výnimky ani reťaz príčin."""
+    for category in (ValueError, TypeError, AttributeError, LookupError, TimeoutError,
+                     ConnectionError, OSError, RuntimeError):
+        if isinstance(exc, category):
+            return category.__name__
+    return "Exception"
+
+
 def _calc_register(notifier, res, parts, best, live: bool = False, silent: bool = False) -> None:
     """Zapamätá tip pre tlačidlá kalkulačky (prepočet na sumu chatu). Chyba nesmie zhodiť odosielanie."""
     if silent or parts is None or not getattr(notifier, "calc_button", False):
@@ -557,8 +566,8 @@ def _calc_register(notifier, res, parts, best, live: bool = False, silent: bool 
         from . import telegram_calc
         telegram_calc.register(notifier.chat_id, res, parts, getattr(notifier, "bot", ""),
                                None if live else best.event.start.timestamp())
-    except Exception:  # noqa: BLE001
-        log.exception("Registrácia tipu pre kalkulačku zlyhala")
+    except Exception as exc:  # noqa: BLE001
+        log.error("Registrácia tipu pre kalkulačku zlyhala (%s)", _error_category(exc))
 
 
 def build_notifier(live: bool = False):
@@ -584,8 +593,8 @@ def fetch_all(providers) -> list:
         for i in indices:
             try:
                 results[i] = providers[i].fetch()
-            except Exception:
-                log.exception("Zdroj %s zlyhal", getattr(providers[i], "name", i))
+            except Exception as exc:
+                log.error("Zdroj #%d: sťahovanie zlyhalo (%s)", i, _error_category(exc))
 
     with ThreadPoolExecutor(max_workers=len(groups) or 1) as pool:
         list(pool.map(run, groups.values()))
@@ -643,8 +652,8 @@ class BackgroundFeed:
             for i in indices:
                 try:
                     self._publish(i, self.providers[i].fetch())
-                except Exception:
-                    log.exception("Zdroj %s zlyhal", getattr(self.providers[i], "name", i))
+                except Exception as exc:
+                    log.error("Zdroj #%d: sťahovanie na pozadí zlyhalo (%s)", i, _error_category(exc))
             self._done[g].set()
             with self._cond:
                 self._cond.notify_all()
@@ -2419,8 +2428,8 @@ def _build_tip(best, group, live: bool, notes: str, notifier, tag: str = "", pre
         parts = tc.make_parts(best, group, notes=notes, alts=alts or [], tag=tag, prefix=prefix, tail=tail)
         amount = tc.chat_amount(notifier.chat_id) if getattr(notifier, "calc_button", False) else None
         return tc.render(parts, amount), parts
-    except Exception:  # noqa: BLE001
-        log.exception("Zloženie tipu cez kalkulačku zlyhalo – posielam pôvodný text")
+    except Exception as exc:  # noqa: BLE001
+        log.error("Zloženie tipu cez kalkulačku zlyhalo (%s) – posielam pôvodný text", _error_category(exc))
         text = prefix + tag + format_message(best, config.CURRENCY, config.WARN_ABOVE) + notes
         text += "".join("\n\n" + format_alt(sb, t, config.CURRENCY) for t, sb in (alts or []))
         if len(group) > 1:
@@ -2986,8 +2995,8 @@ def _prov_delivery_worker(q):
                     rec = _sb_dict(sb, first)
                     rec.update(sent_at=time.time(), reason_codes=list(sb.reasons))
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť nič
-            log.exception("Doručenie neistého tipu zlyhalo")
+        except Exception as exc:  # noqa: BLE001 – doručenie nesmie zhodiť nič
+            log.error("Doručenie neistého tipu vo fronte zlyhalo (%s)", _error_category(exc))
 
 
 def _prov_deliver_chat(cid, text, mid, allowed):
@@ -2995,8 +3004,8 @@ def _prov_deliver_chat(cid, text, mid, allowed):
     n = _prov_notifier(cid)
     try:
         return send_checked(n, text, allowed, mid)
-    except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť sken
-        log.exception("Doručenie neistého tipu v chate %s zlyhalo", cid)
+    except Exception as exc:  # noqa: BLE001 – doručenie nesmie zhodiť sken
+        log.error("Doručenie neistého tipu v chate zlyhalo (%s)", _error_category(exc))
         return False
 
 
