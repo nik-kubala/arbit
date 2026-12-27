@@ -1,25 +1,31 @@
-"""Tipsport SK v procese scannera: číta kontrakt, ktorý vystaví receiver zberu (`/odds/v1`).
+"""Čítanie exportov Tipsportu cez `/odds/v1`.
 
-Prečo nie vlastný klient Tipsportu: stránka funguje len v bežnej Chrome karte (automatizovaný
-prehliadač dostal HTTP 403, docs/tipsport-live-feed.md), preto dáta získava rozšírenie a vlastní ich
-receiver na `TIPSPORT_SK_LIVE_URL`. Ten istý proces prekladá stav na kontrakt (`hub_source.HubExport`)
-a vystaví ho na `/odds/v1`; scanner ho číta ako vzdialený zdroj – kontinuita, strata dávky a karanténa
-sú tak riešené raz, na hranici (`ingestion/store.py`), nie dvakrát.
-
-`INGEST_REMOTE=tipsport=<url>` je rovnocenná cesta (runtime.Runner postaví `wire.RemoteAdapter` sám);
-`build()` ju sprístupní aj jedným kľúčom `BOOKMAKERS=tipsport`. Vzdialený režim nevie `refresh`/`boost`,
-preto pre Tipsport platí limit `INGEST_MAX_SEND_AGE_SEC` pred odoslaním upozornenia
-(docs/ingestion-architecture.md §8).
+Pre PREMATCH z CDP brány používa Runner explicitný `INGEST_REMOTE` a spoločný čítač.
+Bez presmerovania `build()` zachováva adresu, diagnostiku a pripravenosť prijímača rozšírenia.
 """
 from __future__ import annotations
 
 from ... import config
-from ...ingestion.wire import RemoteAdapter
+from ...ingestion.registry import AdapterUnavailable
+from ...ingestion.wire import BaseChromeAdapter
 from . import INFO
 
+REMOTE_ADAPTER = BaseChromeAdapter
 
-class TipsportAdapter(RemoteAdapter):
+
+class TipsportAdapter(BaseChromeAdapter):
     """Dávky Tipsportu z lokálneho receivera zberu; nič nečíta priamo z tipsport.sk."""
+
+    @classmethod
+    def from_config(cls, info) -> TipsportAdapter:
+        """Prijímač rozšírenia je predvolený iba pri chýbajúcom kľúči exportu."""
+        if info.key in config.INGEST_REMOTE:
+            url = config.INGEST_REMOTE[info.key]
+            if not isinstance(url, str) or not any(part.strip().rstrip("/") for part in url.split("|")):
+                raise AdapterUnavailable(f"{info.key}: empty INGEST_REMOTE")
+        else:
+            url = config.TIPSPORT_SK_LIVE_URL
+        return cls(info, url, config.INGEST_REMOTE_TOKEN)
 
     def status(self) -> dict:
         return {**super().status(), "collector": self.url}
