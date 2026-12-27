@@ -30,7 +30,7 @@ from .incremental_match import MatchMemo, resolution_view
 from .ingestion.contract import from_json
 from .ingestion.store import OddsStore
 from .ingestion import bridge
-from .match_store import MatchStore, evidence_snapshot
+from .match_store import EvidenceSnapshot, MatchStore, evidence_snapshot
 from .models import Event, Quote
 
 FIXTURE = Path(__file__).with_name("fixtures") / "verified_identity" / "incident_20261128_replay.json"
@@ -916,6 +916,57 @@ def memo_identity_stability() -> dict:
     return {"cold_groups": len(_groups(cold))}
 
 
+def memo_header_transitions() -> None:
+    """Rovnaké objekty a ID, zmena jedného vstupu dôkazu v oboch smeroch."""
+    from zoneinfo import ZoneInfo
+
+    snap = EvidenceSnapshot(STALE, True, (), frozenset())
+    local = datetime(2030, 10, 27, 2, 30, tzinfo=ZoneInfo("Europe/Bratislava"))
+    assert local.timestamp() != local.replace(fold=1).timestamp()
+
+    def event(book, *, anchored=True):
+        return Event(f"{book}:cup", "esports", "Series", "Coral Falcons", "Silver Pines", local,
+                     start_real=True, esport_game="cs", refs={"sportradar": "853331"} if anchored else {},
+                     identity_source=(book, "prematch"))
+
+    changes = (
+        ("start_real", True, False, "identity_anchor_conflict"),
+        ("start", local, local.replace(fold=1), "identity_anchor_conflict"),
+        ("esport_game", "cs", "lol", "identity_insufficient_or_competing"),
+        ("identity_conflict", False, True, "identity_anchor_conflict"),
+    )
+    # Scanner s návrhmi preskakuje plán, Inspector ho môže prehrať celý.
+    proposals = (None, lambda **kw: None)
+    for (field, valid, invalid, reason), propose in product(changes, proposals):
+        left, right = event("FortunaSK"), event("Tipos")
+        sources = [[left], [right]]
+        memo = MatchMemo()
+        for value, joined in ((valid, True), (invalid, False), (valid, True)):
+            setattr(right, field, value)
+            full = matcher.resolve_verified(sources, evidence=snap, propose=propose)
+            if joined:
+                group, = full.confirmed
+                assert group.members == [left.id, right.id] and matcher.verify_event_group(group, snap)
+            else:
+                assert [g.members for g in full.confirmed] == [[left.id], [right.id]]
+                assert [d["reasons"] for d in full.decisions] == [[reason]]
+            for _ in range(2):
+                cached = matcher.resolve_verified(sources, evidence=snap, memo=memo, propose=propose)
+                assert resolution_view(cached) == resolution_view(full), (field, joined, bool(propose))
+
+    # Námietku môže priniesť aj člen bez kotvy, ktorý vo výslednom dôkaze vôbec nie je.
+    for propose in proposals:
+        left, right, peer = event("FortunaSK"), event("Tipos"), event("NikeSK", anchored=False)
+        memo = MatchMemo()
+        cohort = [[left], [right], [peer]]
+        for game in ("cs", "lol", "cs"):
+            peer.esport_game = game
+            full = matcher.resolve_verified(cohort, evidence=snap, propose=propose)
+            assert list(_groups(full).values()) == ([(left.id, right.id)] if game == "cs" else [])
+            cached = matcher.resolve_verified(cohort, evidence=snap, memo=memo, propose=propose)
+            assert resolution_view(cached) == resolution_view(full)
+
+
 def opportunity_identity_control() -> dict:
     """Nezávislý orákulum príležitostí: rovnaké ceny, identita rozhoduje o pokrytí."""
     t = 1795878000.0
@@ -1071,6 +1122,7 @@ def run() -> None:
     low = incident_low_margin()
     duplicate_source_events()
     memo_identity_stability()
+    memo_header_transitions()
     control = opportunity_identity_control()
     r19_subset_identity_soundness_regressions()
     from .identity_resolver_tests import run as run_identity_resolver

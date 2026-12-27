@@ -1,6 +1,20 @@
 graphify-out/graph.json merge=graphify
-# Nasadzuje sa git archive: dokumentácia a inštrukcie pre agentov na server nepatria (vlastník: MacBook).
+# Dokumentácia a inštrukcie pre agentov sa štandardne neexportujú.
 *.md export-ignore
 docs/ export-ignore
 .opencode/ export-ignore
 graphify-out/ export-ignore
+
+# Self-test vydania overuje existenciu týchto citácií. Git musí prejsť aj
+# ich rodičovské adresáre, ostatný obsah docs/ zostáva vylúčený.
+/docs/** export-ignore
+/docs/ -export-ignore
+/docs/Nike/ -export-ignore
+/docs/settlement/ -export-ignore
+/docs/Nike/README.md -export-ignore
+/docs/SETTLEMENT_COVERAGE_LEDGER.md -export-ignore
+/docs/settlement/fortuna.md -export-ignore
+/docs/settlement/monacobet.md -export-ignore
+/docs/settlement/sk_6books_rules_evidence.md -export-ignore
+/docs/settlement/tipos.md -export-ignore
+/surebet/bookmakers/monacobet/INTEGRATION.md -export-ignore

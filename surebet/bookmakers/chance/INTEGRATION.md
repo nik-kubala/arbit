@@ -119,7 +119,8 @@ Native-first rozhodovací záznam (podľa references/architecture.md):
 
 ## Znovupoužité spoločné komponenty
 
-`BatchBuilder`, `OddsStore`, `/odds/v1` (`ingestion/wire.py`), `RemoteAdapter`, kontrakt `surebet-odds/1`,
+`BatchBuilder`, `OddsStore`, `/odds/v1` (`ingestion/wire.py`), `BaseChromeAdapter` pre bránu aj explicitný
+export, kontrakt `surebet-odds/1`,
 bridge/export a testkit; parsovanie detailu `tipsport/native_detail.parse_detail` a mapovanie/klasifikácia
 `tipsport/mapping.fixture` (cez `chance/mapping.py`). Špecifické pre Chance: routing hostu, origin URL,
 identita INFO, merge politika `cdp_source.CaptureSource`, GAPS a fixtures.
