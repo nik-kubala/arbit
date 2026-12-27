@@ -130,6 +130,19 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Snímky Phase B bez prehliadača
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PHASE_B_LIVE_EXECUTION: "0"
+        run: |
+          cd "$(mktemp -d)"
+          python3 -m unittest surebet.execution.readers.tests_probe_screenshots
+          cd "$(mktemp -d)"
+          python3 "$GITHUB_WORKSPACE/deploy/phase-b/readonly-pilot/test_readonly_pilot.py" \
+            TestPhaseBRoProbeFunctional.test_delegates_to_readers_cli_with_immutable_locks_and_0600_outputs \
+            TestPhaseBRoProbeFunctional.test_output_dir_does_not_request_a_page_image_by_default \
+            TestPhaseBRoProbeFunctional.test_fixture_output_dir_respects_no_screenshot_even_with_explicit_path
       # Skript odovzdáva unittestu absolútnu cestu, preto musí bežať z koreňa repozitára.
       - run: bash deploy/phase-b/verify-offline.sh
         env:

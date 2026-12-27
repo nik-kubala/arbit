@@ -1427,11 +1427,13 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             "import json, os, pathlib, sys\n"
             "args = sys.argv[1:]\n"
             "rep = args[args.index('--report-out') + 1]\n"
-            "shot = args[args.index('--screenshot-out') + 1]\n"
             "pathlib.Path(rep).write_text('{\"ok\": true}\\n', encoding='utf-8')\n"
             "os.chmod(rep, 0o644)\n"
-            "pathlib.Path(shot).write_bytes(b'PNGDATA')\n"
-            "os.chmod(shot, 0o644)\n"
+            # Simulate an older CLI that captures whenever given a path.
+            "if '--screenshot-out' in args:\n"
+            "    shot = args[args.index('--screenshot-out') + 1]\n"
+            "    pathlib.Path(shot).write_bytes(b'PNGDATA')\n"
+            "    os.chmod(shot, 0o644)\n"
             f"pathlib.Path({str(capture_file)!r}).write_text(json.dumps({{\n"
             "  'argv': args,\n"
             "  'PHASE_B_LIVE_EXECUTION': os.environ.get('PHASE_B_LIVE_EXECUTION'),\n"
@@ -1443,46 +1445,86 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         )
 
         report_out = self.tmp_dir / "delegated" / "monaco.json"
-        shot_out = self.tmp_dir / "delegated" / "monaco.png"
+        shot_out = self.tmp_dir / "images" / "monaco.png"
         env = dict(self.base_env, PYTHONPATH=str(stub_root))
-        r = run_probe(
-            [
-                "--bookmaker",
-                "monacobet",
-                "--proxy-config",
-                str(self.proxy_file),
-                "--allow-loopback-proxy-for-test",
-                "--report-out",
-                str(report_out),
-                "--screenshot-out",
-                str(shot_out),
-                "--cdp-port",
-                "9299",
-                "--headed",
-            ],
-            env,
-            cwd=stub_root,
-        )
+        common = [
+            "--bookmaker", "monacobet", "--report-out", str(report_out),
+            "--screenshot-out", str(shot_out), "--cdp-port", "9299", "--headed",
+        ]
+        for backend, options in (("cdp", []), ("playwright", ["--backend", "playwright"])):
+            with self.subTest(backend=backend):
+                r = run_probe([
+                    *common, *options, "--proxy-config", str(self.proxy_file), "--allow-loopback-proxy-for-test",
+                ], env, cwd=stub_root)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                captured = json.loads(capture_file.read_text(encoding="utf-8"))
+                self.assertEqual(captured["PHASE_B_LIVE_EXECUTION"], "0")
+                self.assertEqual(captured["PHASE_B_READONLY_ONLY"], "1")
+                self.assertEqual(captured["SUREBET_PHASE_B_ALLOW_DIRECT"], "0")
+                self.assertEqual(captured["PREFILL_PROXY_FAIL_CLOSED"], "1")
+
+                argv = captured["argv"]
+                self.assertIn("--backend", argv)
+                self.assertEqual(argv[argv.index("--backend") + 1], backend)
+                self.assertEqual(argv[argv.index("--bookmaker") + 1], "MonacoBetSK")
+                self.assertEqual(argv[argv.index("--url") + 1], "https://kurzy.monacobet.sk/kurzy")
+                self.assertEqual(argv[argv.index("--cdp-port") + 1], "9299")
+                self.assertEqual(argv[argv.index("--allowed-frame-origin") + 1], "https://ibet-monaco.dualsoft.bet")
+                self.assertIn("--headed", argv)
+                self.assertIn("--allow-loopback-proxy-for-test", argv)
+                self.assertNotIn("--offline-fixture", argv)
+                self.assertFalse(any(arg.partition("=")[0] == "--screenshot-out" for arg in argv))
+                self.assertNotIn(str(shot_out), argv)
+                self.assertFalse(shot_out.parent.exists())
+                self.assertEqual(stat.S_IMODE(report_out.stat().st_mode), 0o600)
+
+        # A trusted synthetic fixture still gets both outputs, tightened from 0644 to 0600.
+        r = run_probe([*common, "--offline-fixture", "--url", "http://localhost/fixture"], env, cwd=stub_root)
         self.assertEqual(r.returncode, 0, r.stderr)
-        captured = json.loads(capture_file.read_text(encoding="utf-8"))
-        self.assertEqual(captured["PHASE_B_LIVE_EXECUTION"], "0")
-        self.assertEqual(captured["PHASE_B_READONLY_ONLY"], "1")
-        self.assertEqual(captured["SUREBET_PHASE_B_ALLOW_DIRECT"], "0")
-        self.assertEqual(captured["PREFILL_PROXY_FAIL_CLOSED"], "1")
-
-        argv = captured["argv"]
-        self.assertIn("--backend", argv)
-        self.assertEqual(argv[argv.index("--backend") + 1], "cdp")
-        self.assertEqual(argv[argv.index("--bookmaker") + 1], "MonacoBetSK")
-        self.assertEqual(argv[argv.index("--url") + 1], "https://kurzy.monacobet.sk/kurzy")
-        self.assertEqual(argv[argv.index("--cdp-port") + 1], "9299")
-        self.assertEqual(argv[argv.index("--allowed-frame-origin") + 1], "https://ibet-monaco.dualsoft.bet")
-        self.assertIn("--headed", argv)
-        self.assertIn("--allow-loopback-proxy-for-test", argv)
-
-        # Wrapper must tighten child outputs to 0600 even if child created 0644!
+        argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+        self.assertIn("--offline-fixture", argv)
+        self.assertEqual(argv[argv.index("--screenshot-out") + 1], str(shot_out))
+        self.assertEqual(shot_out.read_bytes(), b"PNGDATA")
         self.assertEqual(stat.S_IMODE(report_out.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(shot_out.stat().st_mode), 0o600)
+
+    def test_output_dir_does_not_request_a_page_image_by_default(self) -> None:
+        args = [
+            "--bookmaker", "fortuna", "--proxy-config", str(self.proxy_file),
+            "--allow-loopback-proxy-for-test", "--output-dir", str(self.tmp_dir / "reports"),
+        ]
+        result = run_probe([*args, "--dry-run-preflight"], self.base_env)
+        self.assertEqual(result.returncode, 0)
+        preflight = json.loads(result.stdout)
+        self.assertTrue(preflight["report_out"].endswith(".json"))
+        self.assertIsNone(preflight["screenshot_out"])
+
+        stub_root, capture_file = self._make_stub_cli_root()
+        env = dict(self.base_env, PYTHONPATH=str(stub_root))
+        result = run_probe(args, env, cwd=stub_root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+        self.assertTrue(argv[argv.index("--report-out") + 1].endswith(".json"))
+        self.assertNotIn("--screenshot-out", argv)
+
+    def test_fixture_output_dir_respects_no_screenshot_even_with_explicit_path(self) -> None:
+        stub_root, capture_file = self._make_stub_cli_root()
+        env = dict(self.base_env, PYTHONPATH=str(stub_root))
+        args = [
+            "--bookmaker", "fortuna", "--offline-fixture", "--url", "http://localhost/fixture",
+            "--output-dir", str(self.tmp_dir / "reports"),
+        ]
+        result = run_probe(args, env, cwd=stub_root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+        report = Path(argv[argv.index("--report-out") + 1])
+        self.assertEqual(argv[argv.index("--screenshot-out") + 1], str(report.with_suffix(".png")))
+
+        result = run_probe([*args, "--no-screenshot", "--screenshot-out", "ignored.png"], env, cwd=stub_root)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        argv = json.loads(capture_file.read_text(encoding="utf-8"))["argv"]
+        self.assertIn("--report-out", argv)
+        self.assertNotIn("--screenshot-out", argv)
 
     def test_succeeds_dry_run_preflight_for_all_7_bookmakers_without_leaking_secrets(self) -> None:
         out_dir = self.tmp_dir / "reports"
