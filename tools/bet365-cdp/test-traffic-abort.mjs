@@ -78,6 +78,26 @@ test('prerušenie pred odpoveďou a dáta z cache nevytvoria prenos', () => {
   assert.equal(c.body ?? 0, 0);
 });
 
+test('záporná dĺžka presmerovania neodčíta bajty pred prerušením cieľovej odpovede', () => {
+  const {meter, tab} = fixture(), send = tab();
+  send('requestWillBeSent', {type: 'Document', request: {url: 'https://first.invalid/'}});
+  send('requestWillBeSent', {type: 'Document', request: {url: 'https://second.invalid/'},
+    redirectResponse: {status: 302, encodedDataLength: 40}});
+  send('requestWillBeSent', {type: 'Document', request: {url: 'https://final.invalid/'},
+    redirectResponse: {status: 302, encodedDataLength: -1}});
+  send('responseReceived', {response: {status: 200, encodedDataLength: 100}});
+  send('dataReceived', {dataLength: 7, encodedDataLength: 0});
+  send('loadingFailed', {canceled: true});
+  const {c, endpoints} = meter.snapshot();
+  assert.equal(c.rx, 147);
+  assert.equal(c.page_rx, 147);
+  assert.equal(c.failed_rx, 107);
+  assert.equal(endpoints['page first.invalid'].rx, 40);
+  assert.equal(endpoints['page second.invalid'].rx ?? 0, 0);
+  assert.equal(endpoints['page second.invalid'].page_rx ?? 0, 0);
+  assert.equal(endpoints['page final.invalid'].failed_rx, 107);
+});
+
 test('rovnaké ID v dvoch kartách a plochej child relácii nezmieša odpovede', () => {
   const {meter, tab} = fixture(), a = tab(), b = tab();
   start(a);
@@ -93,3 +113,21 @@ test('rovnaké ID v dvoch kartách a plochej child relácii nezmieša odpovede',
   assert.equal(c.page_rx, 105);
   assert.equal(c.failed_rx, 105);
 });
+
+for (const [event, data] of [
+  ['webSocketCreated', {url: 'wss://worker.invalid/'}],
+  ['webSocketFrameReceived', {response: {opcode: 1, payloadData: 'worker'}}],
+  ['webSocketFrameSent', {response: {opcode: 1, payloadData: 'worker'}}],
+  ['webSocketClosed', {}],
+]) {
+  test(`child relácia s rovnakým ID neovplyvní WebSocket karty: ${event}`, () => {
+    const {meter, tab} = fixture(), send = tab();
+    send('webSocketCreated', {url: 'wss://page.invalid/'});
+    send(event, data, 'worker');
+    send('webSocketFrameReceived', {response: {opcode: 1, payloadData: 'abc'}});
+    send('webSocketFrameSent', {response: {opcode: 1, payloadData: 'ok'}});
+    const {c, endpoints} = meter.snapshot();
+    assert.deepEqual(c, {ws_rx: 5, ws_tx: 8, ws_frames: 2});
+    assert.deepEqual(endpoints, {'ws page.invalid': c});
+  });
+}

@@ -67,7 +67,7 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
       const r = p.request || {};
       const prev = pending.get(p.requestId);
       if (prev && p.redirectResponse) {        // predošlý skok presmerovania skončil: jeho hlavičky prišli
-        const n = p.redirectResponse.encodedDataLength || 0;
+        const n = Math.max(0, p.redirectResponse.encodedDataLength || 0);
         add(prev.key, 'rx', n);
         if (prev.page) add(prev.key, 'page_rx', n);
         pending.delete(p.requestId);
@@ -120,16 +120,16 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
     }
     onPage('Network.loadingFinished', p => finish(p, false));
     onPage('Network.loadingFailed', p => finish(p, true));
-    s.on('Network.webSocketCreated', p => { const h = hostOf(p.url); if (h) sockets.set(p.requestId, 'ws ' + h); });
-    s.on('Network.webSocketFrameReceived', p => {
+    onPage('Network.webSocketCreated', p => { const h = hostOf(p.url); if (h) sockets.set(p.requestId, 'ws ' + h); });
+    onPage('Network.webSocketFrameReceived', p => {
       const key = sockets.get(p.requestId);
       if (key) { add(key, 'ws_rx', frameBytes(p.response, false)); add(key, 'ws_frames', 1); }
     });
-    s.on('Network.webSocketFrameSent', p => {
+    onPage('Network.webSocketFrameSent', p => {
       const key = sockets.get(p.requestId);
       if (key) { add(key, 'ws_tx', frameBytes(p.response, true)); add(key, 'ws_frames', 1); }
     });
-    s.on('Network.webSocketClosed', p => { sockets.delete(p.requestId); });
+    onPage('Network.webSocketClosed', p => { sockets.delete(p.requestId); });
     // Udalosti bez konca (zatvorená karta, stratená udalosť) sa po 5 min zahodia – pamäť je ohraničená.
     sessions.add({s, pending});
   }
