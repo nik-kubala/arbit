@@ -2,6 +2,8 @@
 
 Applies to PREMATCH collection, ingestion, matching and odds freshness: `surebet/bookmakers/`,
 `surebet/ingestion/`, `surebet/cdp_gateway/`, `tools/bet365-cdp/`. Root rules in `AGENTS.md` also apply.
+Reader telemetria (`reader-memory.json`): kontrakt C14 v `docs/SHARED_CONTRACTS.md`,
+implementácia `surebet/ingestion/reader_memory.py`.
 
 Core principle: **collect all accessible native data; classify only what is sufficiently understood.**
 
