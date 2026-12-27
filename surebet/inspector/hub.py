@@ -70,7 +70,7 @@ class Endpoint:
     dupes: set = field(default_factory=set)         # zdroje ponúkané aj iným exportom (duplicate_producer; číta prvý vlastník)
     workers: dict = field(default_factory=dict)     # (bookmaker, source) -> vlákno čítania
     pull_locks: dict = field(default_factory=dict)  # (bookmaker, source) -> zámok serializácie _pull
-    vectors: dict = field(default_factory=dict)
+    vectors: dict = field(default_factory=dict)     # (bookmaker, source) -> (url, epoch, seq, token, basis); základ patrí kurzoru
 
 
 def _ident_header_sig(bookmaker: str, fx: Fixture) -> tuple:
@@ -601,6 +601,7 @@ class Hub:
                             continue
                         self.forget(*pair, f"PREMATCH export bez dát najmenej {PULL_FORGET_SEC} s")
                     ep.cursor.pop(pair, None)            # aj tá istá epocha musí začať plnou snímkou
+                    ep.vectors.pop(pair, None)           # základ vektorov patrí kurzoru; inak drží trhy aj po src_forgotten
                     with ln.rlock:
                         ln.memo.clear()
                         ln.static.clear()
@@ -788,6 +789,7 @@ class Hub:
         applied = self._apply(ln, b, size, sent=sent)
         if applied.resync:
             ep.cursor[pair] = None
+            ep.vectors.pop(pair, None)       # resync začína novú kontinuitu, starý základ vektorov je neplatný
         elif applied.status != DUPLICATE:
             ep.cursor[pair] = (b.epoch, b.seq)
         # duplicate: kurzor nikdy dozadu — novšia dávka už bola aplikovaná skôr
@@ -986,6 +988,7 @@ class Hub:
 
     def _source_error(self, ep: Endpoint, ln: Lane, pair: tuple[str, str], why: str) -> None:
         ep.cursor[pair] = None                      # ďalšie čítanie začne snímkou
+        ep.vectors.pop(pair, None)                  # základ vektorov viazaný na kurzor zahodíme tiež
         log.warning("%s %s/%s: %s", ep.url, pair[0], pair[1], why)
         ln.tracker.source_event(pair[0], pair[1], "src_error", f"čítanie zlyhalo: {why}; ďalšie čítanie = snímka")
 
