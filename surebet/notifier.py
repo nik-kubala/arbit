@@ -402,6 +402,21 @@ def _calc_markup(chat_id, token: str = ""):
     return markup(chat_id, token)
 
 
+def telegram_retry_after(response: requests.Response, *, limit: int, default: int = 3) -> int:
+    """Chybná odpoveď 429 nesmie preniesť telo ani hodnotu retry_after do logu volajúceho."""
+    try:
+        raw = (response.json().get("parameters") or {}).get("retry_after", default)
+        if type(raw) not in (int, str):
+            raise ValueError
+        delay = int(raw)
+        if delay < 0:
+            raise ValueError
+    except (AttributeError, TypeError, ValueError, RecursionError) as exc:
+        log.warning("Telegram HTTP 429: neplatný retry_after (%s)", type(exc).__name__)
+        return default
+    return min(delay, limit)
+
+
 class TelegramNotifier:
     def __init__(self, token: str, chat_id: str):
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -447,8 +462,7 @@ class TelegramNotifier:
                 if message_id and "not modified" in r.text:
                     return True                         # rovnaký text – nič sa nezmenilo
                 if r.status_code == 429:               # Telegram limit – počkaj, koľko povie
-                    wait = (r.json().get("parameters") or {}).get("retry_after", 3)
-                    time.sleep(min(int(wait), 30))
+                    time.sleep(telegram_retry_after(r, limit=30))
                     continue
                 log.error("Telegram odmietol správu (HTTP %s)", r.status_code)
                 break                                   # skús jednoduchý text

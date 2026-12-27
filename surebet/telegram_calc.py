@@ -355,7 +355,7 @@ def _api(token: str, method: str, **payload):
 
 
 def _edit(token: str, tip: dict, amount: float) -> bool:
-    from .notifier import fit_telegram
+    from .notifier import fit_telegram, telegram_retry_after
     try:
         if not _current_tip(tip):
             return False
@@ -372,10 +372,7 @@ def _edit(token: str, tip: dict, amount: float) -> bool:
         if r is not None and (r.ok or "not modified" in r.text):
             return True
         if r is not None and r.status_code == 429:
-            try:
-                time.sleep(min(int((r.json().get("parameters") or {}).get("retry_after", 3)), 20))
-            except (ValueError, TypeError):
-                time.sleep(3)
+            time.sleep(telegram_retry_after(r, limit=20))
     return False
 
 
@@ -729,6 +726,8 @@ OLD_V1_TIPS = Path("telegram_tipy.json")      # tipy z 1. verzie kalkulačky (tl
 def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -> int:
     """Jednorazovo odstráni tlačidlá kalkulačky zo starých tipov (staršie verzie: 50/100/200/500, 1. verzia)
     – tlačidlá ostanú len na nových tipoch. Vráti počet upravených správ."""
+    from .notifier import telegram_retry_after
+
     bots = {t.split(":")[0]: t for t in tokens}
     targets = []
     for key, t in list((_load_tips() or {}).items()):
@@ -744,10 +743,7 @@ def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -
             for _ in range(2):
                 r = _api(tok, "editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": []})
                 if r is not None and r.status_code == 429:
-                    try:
-                        time.sleep(min(int((r.json().get("parameters") or {}).get("retry_after", 5)), 60))
-                    except (ValueError, TypeError):
-                        time.sleep(5)
+                    time.sleep(telegram_retry_after(r, limit=60, default=5))
                     continue
                 break
             if r is not None and (r.ok or "not modified" in r.text):
