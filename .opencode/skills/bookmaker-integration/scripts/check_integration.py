@@ -16,6 +16,7 @@ import gzip
 import importlib
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,23 @@ def fixture_problem(path):
                 return "credential-like content"
             tail = chunk[-4096:]
     return None
+
+
+def run_child(cmd, *, capture_output=False, timeout=None):
+    """Let the nested checker unwind its own Inspector and temporary state before escalating."""
+    pipe = subprocess.PIPE if capture_output else None
+    with subprocess.Popen(cmd, stdout=pipe, stderr=pipe, text=True, start_new_session=True) as proc:
+        try:
+            out, err = proc.communicate(timeout=timeout)
+        except BaseException:
+            # subprocess.run() would SIGKILL just the direct child, orphaning the Inspector.
+            proc.terminate()
+            try:
+                proc.wait(timeout=25)  # Inspector has 15 s to flush history.
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def check(root, key, inspector):
@@ -193,8 +211,8 @@ def check(root, key, inspector):
     # 5. COVERAGE.md numbers match the current recorded data
     cov = docs / "COVERAGE.md"
     if cov.exists() and rows:
-        res = subprocess.run([sys.executable, "-m", "surebet.ingestion", "evidence", key],
-                             capture_output=True, text=True, timeout=600)
+        res = run_child([sys.executable, "-m", "surebet.ingestion", "evidence", key],
+                        capture_output=True, timeout=600)
         table = [line for line in res.stdout.splitlines() if line.startswith("| ") and not line.startswith("| Záznam")]
         if res.returncode != 0 or not table:
             fail(f"`python -m surebet.ingestion evidence {key}` failed (rc {res.returncode})")
@@ -216,7 +234,7 @@ def check(root, key, inspector):
     cmd = [sys.executable, str(SKILL / "scripts" / "check_inspector.py"), key, "--root", str(root)]
     if inspector:
         cmd += ["--inspector", str(inspector)]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    res = run_child(cmd, capture_output=True, timeout=900)
     out = (res.stdout + res.stderr).strip()
     if res.returncode != 0:
         site = re.search(r"^FAIL: \w+ in \w+ at line \d+$", res.stdout, re.M)
@@ -266,7 +284,7 @@ def main() -> int:
             cmd = [sys.executable, __file__, key, "--root", str(root)]
             if inspector:
                 cmd.extend(["--inspector", str(inspector)])
-            result = subprocess.run(cmd)
+            result = run_child(cmd)
             passed += result.returncode == 0
         print(f"TOTAL {passed}/{len(keys)} passed")
         return int(not keys or passed != len(keys))
@@ -274,7 +292,7 @@ def main() -> int:
         ap.error("invalid package key")
     with tempfile.TemporaryDirectory() as work:
         os.environ.clear()
-        os.environ.update(HOME=work, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
+        os.environ.update(HOME=work, TMPDIR=tempfile.gettempdir(), PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
                           PHASE_B_LIVE_EXECUTION="0", live_enabled="0", PATH=os.defpath)
         os.chdir(work)
         try:
@@ -285,4 +303,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # SystemExit is caught by the package checks; interruption must unwind the whole chain.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
