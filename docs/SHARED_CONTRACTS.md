@@ -1,5 +1,10 @@
 # Technické zdieľané kontrakty (`SHARED_CONTRACTS.md`)
 
+## Exekúcia – potvrdenie tiketu a obnova
+
+- `submit_leg` prenáša `bookmaker`, `fixture`, `market_id`, `selection_id`, `outcome`. Pri `ACCEPTED` aj `CAPPED` musí `PilotSubmitResult` na oboch nohách presne zodpovedať plánu. Chýbajúce údaje z potvrdenia sa nedopĺňajú z požiadavky, prípravy ani metadát. Pri nezhode ostáva pozorovaný tiket a suma na ručné overenie (`UNCERTAIN`, HALT), bez ďalšieho podania alebo storna.
+- `begin_leg1_submit` ukladá prípadný termín z prípravy s pokynom. Po strate potvrdenia `ProviderOutcomeProof` dokladá výsledok, ochranu môže preukázať iba `Leg1ReceiptProof` s rovnakým pokynom, výberom, tiketom, pôvodným časom prijatia, výslovnou aktiváciou a absolútnym termínom. Skoršie obmedzenia platia ďalej. Časové okno plynie od prijatia, pri obnove sa použije najviac pevný limit alebo podmienené minimum. Starší zápis bez pôvodu ochrany nepovoľuje ďalší pokyn.
+
 ## PREMATCH – výpočet a história R5
 
 V druhom behu Scannera s `exclude=SILENT_BOOKS` sa využíva iba `confirmed`. Preto sa tu nepočítajú provizórne skupiny ani diagnostika `stale`. Vlastná kontrola platnosti a veku každej ceny v hľadaní zostáva aktívna, vrátane overenia po zmene ceny počas skenu. Prvý beh počíta celú diagnostiku.

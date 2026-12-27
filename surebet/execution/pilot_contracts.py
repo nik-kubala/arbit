@@ -13,7 +13,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -1283,7 +1283,7 @@ class PilotSubmitRequest:
 
 @dataclass(frozen=True)
 class PilotSubmitResult:
-    """Typed immutable response from ``PilotBookmakerAdapter.submit_leg``."""
+    """Observed response. Only receipt-side identifiers may bind a reported fill."""
 
     status: PilotSubmitStatus
     bookmaker: str
@@ -1297,6 +1297,19 @@ class PilotSubmitResult:
     anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
     reason: str = ""
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    fixture: str | None = None
+    market_id: str | None = None
+    selection_id: str | None = None
+    outcome: str | None = None
+
+    def bind(self, expected: PilotSubmitRequest | PilotLegInput, role: LegRole, *, raw: Any = None) -> PilotSubmitResult:
+        """Preserve possible exposure, but never book or cancel an unbound ticket."""
+        if self.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and (
+                not submit_selection_matches(expected, self)
+                or (raw is not None and not submit_selection_matches(expected, raw))):
+            return replace(self, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                           reason=f"{role.value.lower()}_submit_identity_mismatch")
+        return self
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, PilotSubmitStatus):
@@ -1963,6 +1976,18 @@ def _first_attr(obj: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+def submit_selection_key(obj: Any) -> tuple[str, ...] | None:
+    """Only complete native identifiers form a key. Never infer one from labels or metadata."""
+    identity = tuple(_first_attr(obj, k) for k in ("bookmaker", "fixture", "market_id", "selection_id", "outcome"))
+    return identity if all(type(part) is str and part.strip() for part in identity) else None
+
+
+def submit_selection_matches(expected: Any, receipt: Any) -> bool:
+    """Same native tuple for the broker RPC, adapter results and final pilot barrier."""
+    planned = submit_selection_key(expected)
+    return planned is not None and planned == submit_selection_key(receipt)
+
+
 def _submit_amount(raw: Any, status: PilotSubmitStatus, request: PilotSubmitRequest) -> int | None:
     """Never turn an invalid or contradictory fill into a clean rejection."""
     for field in ("bookmaker", "intent_id", "command_id", "attempt_id"):
@@ -2363,6 +2388,8 @@ class KwargPilotAdapterWrapper:
                     prep_stake_cents = _parse_eur_to_cents(prep_stake_eur)
         if prep_stake_cents is None and tok_key in self._prepared_stakes_cents:
             prep_stake_cents = self._prepared_stakes_cents[tok_key]
+        if not dry_run and (request.bookmaker != self._bookmaker or submit_selection_key(request) is None):
+            raise PilotPreconditionError("invalid_submit_identity", "Chýba presná identita výberu.")
         if prep_stake_cents is not None and prep_stake_cents != request.stake_cents:
             raise PilotPreconditionError(
                 "prepared_stake_mismatch",
@@ -2386,7 +2413,7 @@ class KwargPilotAdapterWrapper:
         )
         raw = self._inner.submit_leg(**kwargs)
         if isinstance(raw, PilotSubmitResult):
-            return raw
+            return raw.bind(request, request.leg_role)
         acc_odds_raw = _first_attr(raw, "accepted_odds", default=None)
         acc_odds = coerce_exact_odds(acc_odds_raw, "accepted_odds") if acc_odds_raw is not None else None
         obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.submitted_at)
@@ -2407,6 +2434,10 @@ class KwargPilotAdapterWrapper:
             bookmaker=self._bookmaker,
             observed_at=obs,
             ticket_id=_first_attr(raw, "ticket_id", default=None),
+            fixture=_first_attr(raw, "fixture"),
+            market_id=_first_attr(raw, "market_id"),
+            selection_id=_first_attr(raw, "selection_id"),
+            outcome=_first_attr(raw, "outcome"),
             accepted_cents=acc_cents,
             accepted_odds=acc_odds,
             accepted_at=acc_at,
@@ -2415,7 +2446,7 @@ class KwargPilotAdapterWrapper:
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
             metadata=_first_attr(raw, "metadata", default=None) or {},
-        )
+        ).bind(request, request.leg_role, raw=raw)
 
     def cancel_leg_online(
         self,
@@ -2993,6 +3024,10 @@ class MockPilotAdapter:
                 bookmaker=self._bookmaker,
                 observed_at=obs,
                 ticket_id=tid,
+                fixture=request.fixture,
+                market_id=request.market_id,
+                selection_id=request.selection_id,
+                outcome=request.outcome,
                 accepted_cents=acc_cents,
                 accepted_odds=acc_odds,
                 accepted_at=obs,

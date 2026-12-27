@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import random
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from enum import Enum
 from typing import Any
@@ -47,9 +47,10 @@ from .state_machine import (
     BalanceDeltaObservation,
     CancellationProof,
     LedgerRefundConfirmation,
+    Leg1ReceiptProof,
     ProviderOutcomeProof,
 )
-from .storno import canonical_bookmaker, evaluate_storno_window
+from .storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 
 
 class AdapterBoundary(str, Enum):
@@ -206,6 +207,7 @@ class _RemoteSubmitRecord:
     reconcile_missing_proof: bool = False
     reconcile_wrong_bookmaker: bool = False
     reason: str = ""
+    receipt: Leg1ReceiptProof | None = None
 
 
 @dataclass
@@ -727,6 +729,21 @@ class DeterministicMockAdapter:
                 reason=spec.submit_reason,
             )
 
+        # Model the terms held by the simulated provider even when the caller
+        # loses its response. A conditional ticket has no implicit activation.
+        remote = self._remote_submits[request.intent_id]
+        if request.leg_role == LegRole.LEG1 and remote.ticket_id:
+            window = get_storno_rule(request.bookmaker).window_seconds
+            if deadline_at is None and window is not None:
+                deadline_at = observed_at + window
+            if deadline_at is not None and (spec.storno_activated is not None or window is not None):
+                remote.receipt = Leg1ReceiptProof(
+                    request.bookmaker, "receipt:" + remote.ticket_id, observed_at, ticket_id=remote.ticket_id,
+                    intent_id=request.intent_id,
+                    fixture=request.fixture, market_id=request.market_id, selection_id=request.selection_id,
+                    outcome=request.outcome, accepted_at=observed_at, storno_activated=spec.storno_activated is not False,
+                    ticket_storno_deadline_at=deadline_at,
+                )
         self._record_call(
             method="submit_leg",
             execution_id=request.execution_id,
@@ -1138,6 +1155,9 @@ class DeterministicMockAdapter:
                         evidence_type="provider_ticket_query",
                     )
                 )
+                if proof is not None and rem_sub.receipt is not None:
+                    proof = replace(rem_sub.receipt, bookmaker=proof.bookmaker, proof_ref=proof.proof_ref,
+                                    observed_at=proof.observed_at)
                 result = TicketStatusResult(
                     status=rem_sub.underlying_status,
                     bookmaker=rem_sub.bookmaker,

@@ -140,7 +140,7 @@ from .pilot_store import (
     PilotStore,
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
-from .state_machine import ExecutionStateMachine
+from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
 
 log = logging.getLogger("surebet.execution.pilot_engine")
@@ -1740,6 +1740,7 @@ def _resolve_leg1_storno_deadline(
     *,
     event_start_at: float | None = None,
     ticket_deadline_at: float | None = None,
+    prior_deadline_at: float | None = None,
     storno_activated: bool | None = None,
 ) -> float | None:
     """Compute effective Leg 1 storno deadline without TypeError on conditional (`None`) windows."""
@@ -1747,38 +1748,17 @@ def _resolve_leg1_storno_deadline(
     cap = LIVE_CAPABILITIES.get(canon)
     if cap is None or not cap.online_cancel_supported:
         return None
-    if cap.cancel_window_sec is not None:
-        fixed_deadline = float(accepted_at) + float(cap.cancel_window_sec)
-        deadline = min(t for t in (ticket_deadline_at, fixed_deadline) if t is not None)
-        if (
-            event_start_at is not None
-            and not isinstance(event_start_at, bool)
-            and math.isfinite(float(event_start_at))
-            and float(event_start_at) < deadline
-        ):
-            return float(event_start_at)
-        return float(deadline)
-    # Conditional cancel books (TipsportSK / MonacoBetSK: cancel_window_sec is None)
-    if ticket_deadline_at is not None:
-        deadline = float(ticket_deadline_at)
-        if (
-            event_start_at is not None
-            and not isinstance(event_start_at, bool)
-            and math.isfinite(float(event_start_at))
-            and float(event_start_at) < deadline
-        ):
-            return float(event_start_at)
-        return deadline
-    if storno_activated is True:
-        sw = evaluate_storno_window(
-            canon,
-            float(accepted_at),
-            float(accepted_at),
-            event_start_at=event_start_at,
-            storno_activated=True,
-        )
-        return sw.deadline_at if sw.eligible else None
-    return None
+    # Resolve missing ticket terms before applying a plan/preparation bound.
+    if cap.cancel_conditional and ticket_deadline_at is None:
+        if storno_activated is not True or not evaluate_storno_window(
+                canon, accepted_at, accepted_at, event_start_at=event_start_at, storno_activated=True).eligible:
+            return None
+        ticket_deadline_at = _conditional_deadline(canon, accepted_at)
+    fixed = _deadline_after(accepted_at, cap.cancel_window_sec) if cap.cancel_window_sec is not None else None
+    if fixed is None and ticket_deadline_at is None:
+        return None
+    limits = (fixed, ticket_deadline_at, prior_deadline_at, event_start_at)
+    return min(require_finite_ts(t, "storno_limit") for t in limits if t is not None)
 
 
 def _remaining_storno_sec(
@@ -4426,6 +4406,7 @@ class PilotEngine:
             out_b1 = sm.begin_leg1_submit(
                 next_cmd("begin_leg1"),
                 clock_now,
+                prepared_deadline_at=prep1.ticket_storno_deadline_at,
                 detected_at=opportunity.detected_at,
                 kill_switch_active=ks_now,
                 open_exposures=positions(),
@@ -4534,6 +4515,7 @@ class PilotEngine:
                 dry_run=False,
                 audit=audit,
             )
+            sub1 = sub1.bind(leg1_in, LegRole.LEG1)
             leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value)
             observed_s1 = sub1.accepted_cents
             self.store.observe_submit(attempt_id, "LEG1", observed_s1, leg_details[0]['timeline'])
@@ -4544,11 +4526,8 @@ class PilotEngine:
             if sub1.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub1.ticket_id:
                 wf_live_submit["leg1_confirmed_at"] = _wf_now()
             clock_now = max(clock_now, sub1.observed_at)
-            if sub1.storno_activated is not None:
-                leg1_storno_activated = sub1.storno_activated
-            if sub1.ticket_storno_deadline_at is not None:
-                leg1_ticket_deadline_at = min(t for t in (leg1_ticket_deadline_at, sub1.ticket_storno_deadline_at)
-                                              if t is not None)
+            if LIVE_CAPABILITIES[book1].cancel_conditional or sub1.storno_activated is not None:
+                leg1_storno_activated = leg1_storno_activated is True and sub1.storno_activated is True
 
             if sub1.status == PilotSubmitStatus.REJECTED:
                 self.store.resolve_submit(attempt_id, "LEG1", "REJECTED")
@@ -4706,7 +4685,8 @@ class PilotEngine:
                 book1,
                 float(sub1.accepted_at),
                 event_start_at=ev_start_l1,
-                ticket_deadline_at=leg1_ticket_deadline_at,
+                ticket_deadline_at=sub1.ticket_storno_deadline_at,
+                prior_deadline_at=leg1_ticket_deadline_at,
                 storno_activated=leg1_storno_activated,
             )
             clock_now = max(clock_now, leg1_acc_at)
@@ -5353,6 +5333,7 @@ class PilotEngine:
                                         dry_run=False,
                                         audit=audit,
                                     )
+                                    sub2 = sub2.bind(leg2_in, LegRole.LEG2)
                                     leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value)
                                     observed_s2 = sub2.accepted_cents
                                     self.store.observe_submit(attempt_id, "LEG2", observed_s2, leg_details[1]['timeline'])

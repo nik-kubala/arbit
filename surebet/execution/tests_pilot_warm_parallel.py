@@ -151,6 +151,7 @@ class _FakeWarmAdapter:
         self.slip_empty = True
         self.submit_calls: list[dict[str, Any]] = []
         self.ticket_seq = 0
+        self.receipt_suffix = ""
         self.cancel_calls: list[dict[str, Any]] = []
         self.health_calls: int = 0
 
@@ -367,12 +368,15 @@ class _FakeWarmAdapter:
         if self.on_submit_end is not None:
             self.on_submit_end(self.bookmaker)
         self.ticket_seq += 1
+        prefix = "fortuna" if self.bookmaker == "FortunaSK" else "nike"
         return SubmitLegResult(
             status=AdapterSubmitStatus.ACCEPTED,
             bookmaker=self.bookmaker,
             dry_run=False,
             observed_at=now,
             ticket_id=f"TKT-{self.bookmaker}-{self.ticket_seq:03d}",
+            fixture=f"{prefix}-fix-1{self.receipt_suffix}", market_id=f"{prefix}-mkt-1",
+            selection_id=f"{prefix}-sel-1", outcome="over" if prefix == "fortuna" else "under",
             accepted_stake_cents=prepared.stake_eur * 100,
             accepted_odds=prepared.observed_odds,
             accepted_at=now,
@@ -1591,6 +1595,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 prep_count_before = len(adapters_a["NikeSK"].prepare_calls)
                 recheck_count_before = len(adapters_a["NikeSK"].recheck_calls)
                 opp_a2 = _warm_request(now_ts + 2.0)
+                for adapter in adapters_a.values():
+                    adapter.receipt_suffix = "a2"
                 assert opp_a2 is not None
                 res_a2 = engine.execute_opportunity(replace(opp_a2, legs=tuple(replace(l, fixture=l.fixture+"a2") for l in opp_a2.legs), event={"canonical_id":"a2"}, opportunity_id="improved"), now_ts=now_ts + 2.0,
                                                      dispatch_claim=lambda at: True)
@@ -1609,6 +1615,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 adapters_a["FortunaSK"].cancel_calls.clear()
 
                 opp_b = _warm_request(now_ts + 5.0)
+                adapters_a["FortunaSK"].receipt_suffix = "b"
                 assert opp_b is not None
                 res_b = engine.execute_opportunity(replace(opp_b, legs=tuple(replace(l, fixture=l.fixture+"b") for l in opp_b.legs), event={"canonical_id":"b"}, opportunity_id="dropped"), now_ts=now_ts + 5.0,
                                                     dispatch_claim=lambda at: True)
@@ -1630,6 +1637,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 adapters_a["FortunaSK"].cancel_calls.clear()
 
                 opp_c = _warm_request(now_ts + 10.0)
+                adapters_a["FortunaSK"].receipt_suffix = "c"
                 assert opp_c is not None
                 res_c = engine.execute_opportunity(replace(opp_c, legs=tuple(replace(l, fixture=l.fixture+"c") for l in opp_c.legs), event={"canonical_id":"c"}, opportunity_id="stopped"), now_ts=now_ts + 10.0,
                                                     dispatch_claim=lambda at: True)

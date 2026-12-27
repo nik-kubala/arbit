@@ -780,7 +780,11 @@ def suite_1_exhaustive_state_event_matrix(ex: Any, stats: VerifierStats) -> None
             p1 = int(sm.runtime["planned_leg1_cents"])
             sm.begin_leg1_submit(f"{eid}:s1", T0 + 1.0)
             sm.mark_leg1_uncertain(f"{eid}:s2", T0 + 2.0, reason="u1")
-            p1_prf = ex.ProviderOutcomeProof(sm.runtime["leg1_bookmaker"], "P1-10", T0 + 3.0, ticket_id="T1-10")
+            p1_prf = ex.Leg1ReceiptProof(
+                sm.runtime["leg1_bookmaker"], "P1-10", T0 + 3.0, ticket_id="T1-10",
+                intent_id=f"{eid}:LEG1",
+                fixture="fx-2", market_id="m-2", selection_id="s-2", outcome="away",
+                accepted_at=T0 + 3.0, storno_activated=True, ticket_storno_deadline_at=T0 + 60.0)
             sm.reconcile_leg1(f"{eid}:s3", T0 + 3.0, outcome="confirmed", proof=p1_prf, accepted_cents=p1, accepted_odds="2.10", accepted_at=T0 + 3.0)
             q2 = _fresh_leg2_quote(ex, sm, T0 + 4.0)
             sm.enter_leg2_recalc(f"{eid}:s4", T0 + 4.0, leg2_quote=q2)
@@ -3358,6 +3362,71 @@ def verify_protected_hedge(ex: Any, stats: VerifierStats) -> None:
     stats.record_suite(suite, seqs, transitions, stats.assertions - start, divs)
 
 
+def verify_recovered_protection(ex: Any, stats: VerifierStats) -> None:
+    """Exercise both execStep intent branches after losing the original fill transaction."""
+    suite = "recovered_protection"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    accepted, queried = T0 + 2, T0 + 5
+
+    def interrupt(stage: str) -> None:
+        if stage == "before_commit":
+            raise _InjectedCrash(stage)
+
+    for (book, window), capped, hedge, case in itertools.product(
+        (("Tipos", 60), ("TipsportSK", 30)), (False, True), (False, True),
+        ("plain", "inactive", "rollback", "prepared", "ticket", "open", "endpoint"),
+    ):
+        sequences += 1
+        eid = f"{book}-{capped}-{hedge}-{case}"
+        prepared = accepted + (6 if case == "prepared" else 120)
+        reported = accepted + (6 if case == "ticket" else 120)
+        now = {"rollback": queried - 1, "open": accepted + window - 1,
+               "endpoint": accepted + window}.get(case, accepted + 6)
+        expected = case == "open"
+        with _tmp_dir() as tmp:
+            path = Path(tmp) / "restart.db"
+            with ex.ExecutionJournal(path) as journal:
+                sm, _ = _reach_state(ex, journal, eid, "PLANNED", legs=_make_arb_legs(ex, book1=book))
+                sm.begin_leg1_submit("begin", T0 + 1, prepared_deadline_at=prepared)
+                terms = dict(accepted_cents=sm.runtime["planned_leg1_cents"] - int(capped),
+                             accepted_at=accepted, accepted_odds="2.10")
+                try:
+                    (sm.cap_leg1 if capped else sm.confirm_leg1)(
+                        "accept", accepted, ticket_id="t", **terms, crash_hook=interrupt)
+                except _InjectedCrash:
+                    pass
+                else:
+                    stats.diverge(suite, eid, "missed fill crash")
+            with ex.ExecutionJournal(path) as journal:
+                sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=queried)
+                stats.check(sm.state == ex.ExecutionState.LEG1_UNCERTAIN, suite, eid, "lost fill not uncertain")
+                proof = ex.ProviderOutcomeProof(book, "query", queried, ticket_id="t")
+                if case != "plain":
+                    proof = ex.Leg1ReceiptProof(
+                        book, "query", queried, ticket_id="t", intent_id=eid + ":LEG1", accepted_at=accepted,
+                        fixture="fx-1", market_id="m-1", selection_id="s-1", outcome="home",
+                        storno_activated=case != "inactive", ticket_storno_deadline_at=reported)
+                sm.reconcile_leg1("query", queried, outcome="capped" if capped else "confirmed",
+                                  proof=proof, **terms, storno_activated=True, ticket_storno_deadline_at=T0 + 240)
+            with ex.ExecutionJournal(path) as journal:
+                sm = ex.ExecutionStateMachine(journal, eid)
+                stats.check(sm.runtime["leg1_storno_activated"] is (case not in ("plain", "inactive")),
+                            suite, eid, "revoked or unsupported protection restored")
+                if hedge:
+                    quote = _fresh_leg2_quote(ex, sm, now)
+                    sm.enter_leg2_recalc("recalc", now, leg2_quote=quote)
+                    out = sm.evaluate_and_begin_leg2_submit("hedge", now, leg2_quote=quote, storno_activated=True)
+                else:
+                    sm.fail_leg2_prepare("reject", now)
+                    out = sm.begin_storno("cancel", now, storno_activated=True, ticket_deadline_at=T0 + 240)
+                stats.check(out.external_submit_allowed is expected and len(journal.list_intents(eid)) == 1 + expected,
+                            suite, eid, "intent disagrees with bound receipt and original window")
+                transitions += len(journal.list_entries(eid))
+                journal.verify_execution_integrity(eid)
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
 def verify_pilot_order(stats: VerifierStats) -> None:
     """Check the real pilot planner, independently of its capability registry."""
     from surebet.execution.pilot_contracts import PilotLegInput
@@ -3428,6 +3497,7 @@ def main(argv: list[str] | None = None) -> int:
                 fn(ex, stats)
             if source_label == "direct_import":
                 verify_protected_hedge(ex, stats)
+                verify_recovered_protection(ex, stats)
                 verify_pilot_order(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():

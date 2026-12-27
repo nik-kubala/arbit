@@ -664,6 +664,7 @@ class FaultModeReplayTests(unittest.TestCase):
             (None, None, None, None, "accepted", None, True),
             (None, 60, None, None, "accepted", 60, True),
             (None, 60, None, None, "conditional", 30, False),
+            (90, 60, None, True, "conditional", 30, False),
             (None, None, None, True, "conditional", 30, False),
         )
         for plan, prepare, receipt, active, route, effective, allowed in cases:
@@ -704,7 +705,7 @@ class FaultModeReplayTests(unittest.TestCase):
                 with ExecutionJournal(path) as journal:
                     rt = ExecutionStateMachine(journal, "early").runtime
                     self.assertEqual(rt["leg1_storno_deadline_at"], None if effective is None else ts + effective)
-                    self.assertIs(rt["leg1_storno_activated"], active is not False)
+                    self.assertIs(rt["leg1_storno_activated"], active is True if conditional else active is not False)
                     self.assertEqual(len(journal.list_intents("early")), 2 if allowed else 1)
                     journal.verify_execution_integrity("early")
 

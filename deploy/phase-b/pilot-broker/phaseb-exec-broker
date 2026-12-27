@@ -74,6 +74,8 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_blocking_reason,
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
+    submit_selection_matches,
+    submit_selection_key,
 )
 from surebet.session_evidence import valid_http_status
 from surebet.bookmaker_registry import (  # noqa: E402
@@ -3143,6 +3145,10 @@ def _serialize_submit_result(res: Any) -> dict[str, Any]:
         "dry_run": bool(getattr(res, "dry_run", True)),
         "observed_at": getattr(res, "observed_at", time.time()),
         "ticket_id": getattr(res, "ticket_id", None),
+        "fixture": getattr(res, "fixture", None),
+        "market_id": getattr(res, "market_id", None),
+        "selection_id": getattr(res, "selection_id", None),
+        "outcome": getattr(res, "outcome", None),
         "accepted_stake_cents": acc_cents,
         "accepted_cents": acc_cents,
         "accepted_odds": str(acc_odds) if acc_odds is not None else None,
@@ -4700,10 +4706,13 @@ class ExecBrokerHandler:
             with self._state_lock:
                 if not eff_dry:
                     expected = 'LEG2' if self._first_accepted else 'LEG1'
+                    planned = {**p, "bookmaker": bookmaker}
                     if (req.get('dry_run') is not False or req.get('attempt_id') != self._active_attempt_id
                             or p.get('leg') != expected or bookmaker != self._pair[int(self._first_accepted)]
                             or not callable(req.get('_proof')) or not p.get('armed_token')):
                         return _json_err(409, 'submit_order', 'Chýba dôkaz alebo nesprávne poradie nôh.')
+                    if submit_selection_key(planned) is None:
+                        return _json_err(409, "invalid_submit_identity", "Chýba presná identita výberu.")
                 prep = self._submit_ready.get(bookmaker)
                 if prep is not self._prepared_cache.get(bookmaker):
                     prep = None
@@ -4753,6 +4762,8 @@ class ExecBrokerHandler:
                         result.update(status='REJECTED', reason='pre_press_refused')
                     else:
                         result['reason'] = 'submit_' + result['status'].lower()
+                    if result['status'] in ('ACCEPTED', 'CAPPED') and not submit_selection_matches(planned, result):
+                        result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_identity_mismatch")
                     if (p['leg'] == 'LEG1' and result['status'] in ('ACCEPTED','CAPPED') and result.get('ticket_id')
                             and result.get('accepted_cents') and result.get('accepted_odds') and trace.press is not None):
                         self._first_accepted = True

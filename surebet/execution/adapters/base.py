@@ -113,6 +113,7 @@ from .driver import (
     ActiveCdpElement,
     ActiveCdpPageDriver,
     PlaywrightElement,
+    PlaywrightPageDriver,
     BrowserDriver,
     BrowserDriverError,
     BrowserElement,
@@ -981,6 +982,10 @@ class SubmitLegResult:
     session_health: Optional[SessionHealthResult] = None
     audit_step_seq: Optional[int] = None
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    fixture: Optional[str] = None
+    market_id: Optional[str] = None
+    selection_id: Optional[str] = None
+    outcome: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, AdapterSubmitStatus):
@@ -1032,7 +1037,7 @@ class SubmitLegResult:
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
                 accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=rule.is_verified_online_cancellable,
+                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
                 ticket_storno_deadline_at=self.storno_deadline_at,
                 reason=self.reason or "accepted",
                 metadata=meta,
@@ -1046,7 +1051,7 @@ class SubmitLegResult:
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
                 accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=rule.is_verified_online_cancellable,
+                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
                 ticket_storno_deadline_at=self.storno_deadline_at,
                 reason=self.reason or "capped",
                 metadata=meta,
@@ -1785,9 +1790,11 @@ class _LegMark:
                 and set(self.lines) <= set(_slip_lines(info.get("raw_text"))))
 
 
-def _native_ids(el: BrowserElement) -> Optional[tuple]:
+def _native_ids(el: BrowserElement, *, receipt: bool = False) -> Optional[tuple]:
     """Record both sources: losing a child ID is a change even if the row still agrees."""
     names = ("data-event-id", "data-market-id", "data-selection-id")
+    if receipt:
+        names += ("data-outcome", "data-ticket-id")
     if type(el) is ActiveCdpElement:
         try:
             rows = el._call_on_remote("""function(names) {
@@ -5553,7 +5560,12 @@ class BaseBrowserExecutionAdapter:
     # ------------------------------------------------------------------
 
     def _inspect_receipt_modal(self) -> Optional[dict[str, Any]]:
-        for sel in self._selectors.ticket_receipt:
+        selectors = self._selectors.ticket_receipt
+        if selectors and type(self._driver) in (ActiveCdpPageDriver, PlaywrightPageDriver):
+            # A single DOM node can match several selectors. A CSS union
+            # deduplicates those nodes before checking receipt cardinality.
+            selectors = (", ".join(selectors),)
+        for sel in selectors:
             els = self._driver.query_all(sel)
             vis = [el for el in els if el.is_visible()]
             if not vis:
@@ -5582,7 +5594,20 @@ class BaseBrowserExecutionAdapter:
                 raw_stake = el.get_attribute("data-stake") or _first_element_text(el, TICKET_STAKE_SUBSELECTORS)
                 stake_cents = parse_eur_cents(raw_stake)
 
+            # Only the ticket itself can identify the accepted selection. Never
+            # complete a partial reply from the prepared slip or display text.
+            identity = {}
+            if len(vis) == 1 and tid:
+                native = _native_ids(el, receipt=True)
+                if (native and native[4][0] == tid
+                        and all(own and len(own) <= 256 and not own.startswith(("{", "[")) for own, _ in native)
+                        and not any(other.is_visible() and other is not el
+                                    for alt in selectors if alt != sel
+                                    for other in self._driver.query_all(alt))):
+                    identity = dict(fixture=native[0][0], market_id=native[1][0],
+                                    selection_id=native[2][0], outcome=native[3][0])
             return {
+                **identity,
                 "selector": sel,
                 "ticket_id": tid,
                 "status": parsed_status,
@@ -6526,6 +6551,10 @@ class BaseBrowserExecutionAdapter:
                 accepted_odds=acc_odds,
                 observed_odds=live_odds,
                 accepted_at=accepted_ts,
+                fixture=receipt.get("fixture"),
+                market_id=receipt.get("market_id"),
+                selection_id=receipt.get("selection_id"),
+                outcome=receipt.get("outcome"),
                 storno_window_seconds=self.storno_window_seconds,
                 storno_deadline_at=storno_deadline,
                 submit_selector=sub_sel,

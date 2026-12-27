@@ -2620,16 +2620,27 @@ def resolveLeg1StornoDeadline (c : SkLegCandidate) (acceptedAt : Nat)
     | none => none
     | some base => some (if c.eventStartTs < base then c.eventStartTs else base)
 
-/-- Apply the optional submit-response deadline before resolving Leg 1
-    (`pilot_engine.py:4375-4379`, `pilot_engine.py:4532-4539`). -/
+/-- Resolve ticket terms before applying a plan/preparation upper bound. -/
 def resolveLeg1SubmitDeadline (c : SkLegCandidate) (acceptedAt : Nat)
     (submitDeadlineTs : Option Nat) (stornoActivated : Option Bool) : Option Nat :=
-  let deadline :=
-    match c.ticketDeadlineTs, submitDeadlineTs with
-    | some current, some updated => some (min current updated)
-    | some current, none => some current
-    | none, updated => updated
-  resolveLeg1StornoDeadline { c with ticketDeadlineTs := deadline } acceptedAt stornoActivated
+  let ticket := resolveLeg1StornoDeadline { c with ticketDeadlineTs := submitDeadlineTs } acceptedAt stornoActivated
+  match c.ticketDeadlineTs with
+  | some prior => ticket.map (min prior)
+  | none => ticket
+
+theorem conditional_no_ticket_limit (c : SkLegCandidate) (accepted d : Nat)
+    (activation : Option Bool) (conditional : (skLiveCapability c.bookmaker).cancelWindowSec = none)
+    (resolved : resolveLeg1SubmitDeadline c accepted none activation = some d) :
+    activation = some true ∧ d ≤ accepted + 30 ∧ d ≤ c.eventStartTs ∧
+      (∀ p, c.ticketDeadlineTs = some p → d ≤ p) := by
+  cases hp : c.ticketDeadlineTs <;>
+    simp [resolveLeg1SubmitDeadline, resolveLeg1StornoDeadline, conditional, hp] at resolved ⊢ <;>
+    split at resolved <;> simp_all <;> split at resolved
+  all_goals
+    first
+    | omega
+    | have ⟨_, _, _⟩ := resolved
+      omega
 
 /-- Cancel protection at Leg 2 submission using the final acceptance timestamp
     and the deadline resolved from bookmaker acceptance. Only effective `some true`
@@ -2765,6 +2776,19 @@ def leg1ProtectedForLeg2 (s : LiveTwoLegState) : Bool :=
         legCancelProtectionValidResolved l1 finalAcceptedAt s.nowTs resolvedDeadline activation
   | _, _, _, _ => false
 
+/-- A preparation can be revoked, never restored by a fill. Conditional
+    protection additionally needs an explicit positive receipt. -/
+def fillActivation (leg : Option SkLegCandidate) (prepared reported : Option Bool) : Option Bool :=
+  let conditional := leg.any (fun c => (skLiveCapability c.bookmaker).cancelConditional)
+  some (prepared == some true &&
+    (reported == some true || (reported == none && !conditional)))
+
+theorem fill_activation_requires_evidence (c : SkLegCandidate) (prepared reported : Option Bool) :
+    fillActivation (some c) prepared reported = some true ↔
+      prepared = some true ∧ (reported = some true ∨
+        (reported = none ∧ (skLiveCapability c.bookmaker).cancelConditional = false)) := by
+  simp [fillActivation]
+
 /-- Single-step transition mirroring `plan_live_legs` + `prepareComplete` +
     the Leg 1/Leg 2 pre-submit protection re-checks (`pilot_engine.py:3747, 5083`). -/
 def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :=
@@ -2819,10 +2843,7 @@ def liveTwoLegStep (s : LiveTwoLegState) (op : LiveTwoLegOp) : LiveTwoLegState :
       match s.phase, s.leg1SubmittedAtTs with
       | .leg1Submitting, some submittedAt =>
           let finalAcceptedAt := max acceptedAt submittedAt
-          let effectiveActivation :=
-            match submitStornoActivated with
-            | some activated => some activated
-            | none => s.leg1StornoActivated
+          let effectiveActivation := fillActivation s.leg1 s.leg1StornoActivated submitStornoActivated
           { s with
             phase := .leg1Confirmed
             nowTs := max s.nowTs finalAcceptedAt
@@ -3986,7 +4007,7 @@ theorem resolveLeg1StornoDeadline_models_conditional_activation :
     resolveLeg1StornoDeadline c 1000 (some true) = some 1030 := by
   decide
 
-/-- A submit activation report replaces the prepared activation and fails closed. -/
+/-- A negative submit activation report revokes prepared protection. -/
 theorem confirmLeg1_applies_submit_activation :
     let fLeg : SkLegCandidate := ⟨.fortunaSK, false, true, true, 5000, none⟩
     let nLeg : SkLegCandidate := ⟨.nikeSK, false, true, true, 5000, none⟩
@@ -4118,9 +4139,7 @@ theorem live_fill_limits_leg2 (s : LiveTwoLegState) (c : SkLegCandidate)
   have prot := barrier g (by simp [g, liveTwoLegStep, phase, sent, time]) intent
   simp only [g, liveTwoLegStep, phase, first, sent, if_pos time, leg1ProtectedForLeg2,
     leg1FinalAcceptedAt, Option.bind] at prot
-  let active := match activation with
-    | some a => some a
-    | none => s.leg1StornoActivated
+  let active := fillActivation (some c) s.leg1StornoActivated activation
   cases hd : resolveLeg1SubmitDeadline c raw receipt active with
   | none => simp [active] at hd; simp [hd] at prot
   | some d =>
@@ -4131,7 +4150,7 @@ theorem live_fill_limits_leg2 (s : LiveTwoLegState) (c : SkLegCandidate)
       fixed_protection_limits c raw submitted now w d receipt active fixed hd valid
     refine ⟨avail, ?_, limits⟩
     intro revoked
-    simp [active, revoked] at enabled
+    simp [active, fillActivation, revoked] at enabled
 
 /-- At exactly 60 seconds the raw Tipos window with zero margin includes
     the endpoint. No receipt, however late, can authorize an intent there. -/
@@ -4163,6 +4182,127 @@ def sameSelection (planned fresh : Option NativeSelection) : Bool :=
   match planned, fresh with
   | some p, some q => decide (p = q)
   | _, _ => false
+
+/-- An absent key is not a match, including when both keys are absent. -/
+theorem submit_selection_exact (planned observed : Option NativeSelection) :
+    sameSelection planned observed = true ↔
+      ∃ key, planned = some key ∧ observed = some key := by
+  cases planned <;> cases observed <;> simp [sameSelection, eq_comm]
+
+/-- Pilot refinement for an alleged accepted or capped fill. An unbound
+    response takes the uncertain/manual path before any further intent. -/
+def applySubmitReceipt (m : ExecMachine) (planned observed : Option NativeSelection)
+    (fill : ExecEvent) : Option ExecMachine :=
+  if sameSelection planned observed then execStep m fill
+  else match m.state with
+    | .leg1Submitting => (execStep m .markLeg1Uncertain).bind (execStep · .reconcileLeg1Manual)
+    | .leg2Submitting => (execStep m .markLeg2Uncertain).bind (execStep · .reconcileLeg2Manual)
+    | _ => none
+
+theorem wrong_submit_receipt_manual (m : ExecMachine) (planned observed : Option NativeSelection)
+    (fill : ExecEvent) (phase : m.state = .leg1Submitting ∨ m.state = .leg2Submitting)
+    (bad : planned = none ∨ planned ≠ observed) :
+    applySubmitReceipt m planned observed fill = some { m with state := .manualInterventionRequired } := by
+  have mismatch : sameSelection planned observed = false := by
+    cases planned <;> cases observed <;> simp_all [sameSelection]
+  cases phase <;> simp_all [applySubmitReceipt, execStep]
+
+/-- The caller has validated the provider response kind and ticket ID.
+    All fields below come from that same query, never from preparation. -/
+structure Leg1Receipt where
+  intent : Nat
+  selection : Option NativeSelection
+  accepted : Nat
+  observed : Nat
+  activated : Bool
+  deadline : Nat
+
+/-- `prior` aggregates earlier plan, preparation and caller bounds; `window`
+    is the fixed book window or the conservative conditional limit. -/
+def recoveredProtection (planned : Option NativeSelection) (intent accepted queried prior kickoff window : Nat)
+    (stillActive : Bool) (receipt : Option Leg1Receipt) : Option Nat :=
+  match receipt with
+  | none => none
+  | some r =>
+    if stillActive && r.activated && sameSelection planned r.selection &&
+        decide (r.intent = intent ∧ r.accepted = accepted ∧ accepted ≤ r.observed ∧ r.observed ≤ queried) then
+      some (min prior (min r.deadline (min kickoff (accepted + window))))
+    else none
+
+/-- No query-time reset. Every enabled intent has original, bound, positive
+    evidence and is strictly inside *all* the independently imposed bounds. -/
+theorem recovered_intent_limits (planned : Option NativeSelection)
+    (intent accepted queried prior kickoff window now d : Nat) (active : Bool)
+    (receipt : Option Leg1Receipt)
+    (bound : recoveredProtection planned intent accepted queried prior kickoff window active receipt = some d)
+    (openNow : now < d) :
+    active = true ∧ now < prior ∧ now < kickoff ∧ now < accepted + window ∧
+      ∃ r key, receipt = some r ∧ planned = some key ∧ r.selection = some key ∧
+        r.intent = intent ∧ r.accepted = accepted ∧ accepted ≤ r.observed ∧ r.observed ≤ queried ∧
+        r.activated = true ∧ now < r.deadline := by
+  cases receipt with
+  | none => contradiction
+  | some r =>
+    simp only [recoveredProtection] at bound
+    split at bound
+    · rename_i ok
+      simp only [Bool.and_eq_true, decide_eq_true_eq, submit_selection_exact] at ok
+      have ⟨⟨⟨ha, hr⟩, key, hp, hs⟩, hi, ht, hlo, hhi⟩ := ok
+      cases bound
+      exact ⟨ha, by omega, by omega, by omega, r, key, rfl, hp, hs, hi, ht, hlo, hhi, hr, by omega⟩
+    · contradiction
+
+def recoveredGate (limit : Option Nat) (queried now hint : Nat) (otherChecks : Bool) : Bool :=
+  limit.any (fun t => decide (queried ≤ now ∧ now < min t hint)) && otherChecks
+
+/-- Missing protection blocks both paths, including early preparation failure
+    where no hedge gate ran. A later hint can only narrow the durable window. -/
+theorem missing_protection_no_intents (m : ExecMachine) (now hint : Nat) (otherChecks : Bool) :
+    let gate := fun d : Option Nat => recoveredGate d now now hint otherChecks
+    (m.state = .leg2Recalc →
+      execStep m (.beginLeg2Submit (gate none)) = some { m with state := .leg2RejectedStornoNeeded }) ∧
+    (m.state = .leg2RejectedStornoNeeded →
+      execStep m (.beginStorno (gate none)) = some { m with state := .manualInterventionRequired }) := by
+  constructor <;> intro phase <;> simp [execStep, phase, recoveredGate]
+
+/-- An actual second-submit or cancellation transition after recovery implies
+    positive evidence from the original intent. A clock rollback cannot reopen it. -/
+theorem recovered_step_requires_receipt (m m' : ExecMachine) (planned : Option NativeSelection)
+    (intent accepted queried prior kickoff window now hint : Nat) (active other : Bool)
+    (receipt : Option Leg1Receipt)
+    (step :
+      let gate := recoveredGate
+        (recoveredProtection planned intent accepted queried prior kickoff window active receipt) queried now hint other
+      (m.state = .leg2Recalc ∧ execStep m (.beginLeg2Submit gate) = some m' ∧ m'.state = .leg2Submitting) ∨
+      (m.state = .leg2RejectedStornoNeeded ∧ execStep m (.beginStorno gate) = some m' ∧
+        m'.state = .stornoSubmitting)) :
+    queried ≤ now ∧ now < hint ∧ active = true ∧ now < prior ∧ now < kickoff ∧ now < accepted + window ∧
+      ∃ r key, receipt = some r ∧ planned = some key ∧ r.selection = some key ∧
+        r.intent = intent ∧ r.accepted = accepted ∧ accepted ≤ r.observed ∧ r.observed ≤ queried ∧
+        r.activated = true ∧ now < r.deadline := by
+  let limit := recoveredProtection planned intent accepted queried prior kickoff window active receipt
+  have passed : recoveredGate limit queried now hint other = true := by
+    cases denied : recoveredGate limit queried now hint other with
+    | true => rfl
+    | false =>
+      dsimp only [limit] at denied
+      cases step with
+      | inl hedge =>
+        have ⟨phase, next, dest⟩ := hedge
+        simp [execStep, phase, denied] at next
+        subst m'
+        contradiction
+      | inr cancel =>
+        have ⟨phase, next, dest⟩ := cancel
+        simp [execStep, phase, denied] at next
+        subst m'
+        contradiction
+  cases h : limit with
+  | none => simp [recoveredGate, h] at passed
+  | some d =>
+    simp [recoveredGate, h] at passed
+    exact ⟨passed.1.1, by omega, recovered_intent_limits planned intent accepted queried prior kickoff
+      window now d active receipt h (by omega)⟩
 
 /-- Caller refinement of `gatePassed`. It assumes the caller supplies the
     planned and fresh keys; `execStep` has no native IDs or recalc quote. -/
@@ -4248,6 +4388,13 @@ end Surebet.ExecutionStateMachine
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
 
 #print axioms Surebet.ExecutionStateMachine.state_machine_cardinality
+#print axioms Surebet.ExecutionStateMachine.fill_activation_requires_evidence
+#print axioms Surebet.ExecutionStateMachine.conditional_no_ticket_limit
+#print axioms Surebet.ExecutionStateMachine.submit_selection_exact
+#print axioms Surebet.ExecutionStateMachine.wrong_submit_receipt_manual
+#print axioms Surebet.ExecutionStateMachine.recovered_intent_limits
+#print axioms Surebet.ExecutionStateMachine.missing_protection_no_intents
+#print axioms Surebet.ExecutionStateMachine.recovered_step_requires_receipt
 #print axioms Surebet.ExecutionStateMachine.tipos_plan_exact
 #print axioms Surebet.ExecutionStateMachine.tipos_expired_order_mismatch
 #print axioms Surebet.ExecutionStateMachine.fixed_protection_limits

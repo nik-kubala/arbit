@@ -17,6 +17,100 @@ FIELD = 'input[data-test="betslip-payin-input"]'
 
 
 class LegIdentityTest(unittest.TestCase):
+    def test_receipt_selectors_count_distinct_visible_tickets(self):
+        from playwright.sync_api import sync_playwright
+        from tools.e2e.mock_bookmakers import chromium_executable
+        from .nike import NikeSKAdapter
+
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(executable_path=chromium_executable(pw),
+                                         args=["--disable-background-networking"])
+            page = browser.new_context(offline=True, service_workers="block").new_page()
+            page.set_content("""
+                <div data-atid="ticket-receipt" class="ticket-receipt" data-ticket-id="NK-1"
+                     data-status="accepted" data-event-id="42" data-market-id="555"
+                     data-selection-id="777" data-outcome="away">Accepted</div>
+                <div hidden data-ticket-receipt data-ticket-id="NK-2">Accepted</div>
+            """)
+            adapter = NikeSKAdapter(page)
+            self.assertEqual(adapter._inspect_receipt_modal()["selection_id"], "777")
+            page.locator("[data-ticket-receipt]").evaluate("el => el.hidden = false")
+            self.assertNotIn("selection_id", adapter._inspect_receipt_modal())
+            browser.close()
+
+    def test_incomplete_submit_request_never_reaches_broker(self):
+        from unittest.mock import Mock
+        from ..adapter import LegRole
+        from ..pilot_contracts import PilotSubmitRequest, PilotUnavailableError
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+
+        request = PilotSubmitRequest("a", "e", "intent", "cmd", LegRole.LEG2, "NikeSK",
+                                     500, Decimal("1.95"), 1000., fixture="42", market_id="555",
+                                     selection_id="777", outcome="away")
+        for field in ("fixture", "market_id", "selection_id", "outcome"):
+            client = Mock()
+            client.call.return_value = {"ok": True, "result": {"status": "REJECTED"}}
+            with self.subTest(field=field), self.assertRaises(PilotUnavailableError):
+                UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(replace(request, **{field: " "}), dry_run=False)
+            client.call.assert_not_called()
+
+    def test_submit_identity_comes_from_one_receipt_not_the_prepared_slip(self):
+        from .tests_r36_submit import leg
+        from ..tests_pilot_warm_parallel import EXEC_BROKER
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+        from ..pilot_contracts import PilotSubmitRequest, PilotSubmitStatus
+        from ..adapter import LegRole
+        from unittest.mock import Mock
+
+        request = PilotSubmitRequest("a", "e", "intent", "cmd", LegRole.LEG2, "NikeSK",
+                                     500, Decimal("1.95"), 1000., fixture="42", market_id="555",
+                                     selection_id="777", outcome="away")
+        # A foreign receipt must not inherit the requested selection from the RPC.
+        for kind in ("missing", "foreign", "conflict", "outcome_conflict", "multiple",
+                     "second_modal", "no_book", "match"):
+            with self.subTest(kind=kind):
+                driver, state, adapter, prep = leg("NikeSK")
+                row = FakeElement(attrs={"data-ticket-id": "NK-1", "data-ticket-status": "accepted",
+                                         "data-stake-cents": "500", "data-odds": "1.95",
+                                         "data-event-id": "42", "data-market-id": "555",
+                                         "data-selection-id": "888" if kind == "foreign" else "777",
+                                         "data-outcome": "away"})
+                if kind == "missing":
+                    del row.attrs["data-selection-id"]
+                if kind == "conflict":
+                    row.children["[data-selection-id]"] = [FakeElement(attrs={"data-selection-id": "999"})]
+                if kind == "outcome_conflict":
+                    row.children["[data-outcome]"] = [FakeElement(attrs={"data-outcome": "home"})]
+
+                def receipt_after_click(_):
+                    driver.elements['[data-atid="ticket-receipt"]'] = [row, row] if kind == "multiple" else [row]
+                    if kind == "second_modal":
+                        driver.elements['.ticket-receipt'] = [FakeElement(attrs={"data-ticket-id": "NK-2"})]
+
+                state["submit_btn"].on_click = receipt_after_click
+                result = adapter.submit_leg(prep, dry_run=False)
+                self.assertEqual(result.status, AdapterSubmitStatus.ACCEPTED)
+                payload = EXEC_BROKER._serialize_submit_result(result)
+                if kind == "no_book":
+                    del payload["bookmaker"]
+                client = Mock()
+                client.call.return_value = {"ok": True, "result": payload}
+                observed = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(request, dry_run=False)
+                expected = PilotSubmitStatus.ACCEPTED if kind == "match" else PilotSubmitStatus.UNCERTAIN
+                self.assertEqual(observed.status, expected)
+                self.assertEqual((observed.ticket_id, observed.accepted_cents), ("NK-1", 500))
+                self.assertNotIn("777", observed.reason)
+                if kind in ("foreign", "match"):
+                    self.assertEqual(observed.selection_id, "888" if kind == "foreign" else "777")
+
+    def test_core_bridge_does_not_infer_ticket_activation_from_book_capability(self):
+        from .base import SubmitLegResult
+
+        for status in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED):
+            result = SubmitLegResult(status, "TipsportSK", False, 1001., ticket_id="TS-1",
+                                     accepted_stake_cents=500, accepted_odds=Decimal("1.95"), accepted_at=1001.)
+            self.assertIsNone(result.to_core_result().storno_activated)
+
     def fixture(self):
         driver, state = _build_fortuna_match_driver()
         self.adapter = FortunaSKAdapter(driver, poll_interval_s=.01)

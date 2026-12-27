@@ -75,13 +75,9 @@ from .storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker
 def _receipt_deadline(leg: LegQuote, prepared: float | None, submitted: float | None,
                       accepted_at: float | None) -> float | None:
     """Preparation can shorten, but never extend, the plan/receipt window."""
-    deadline = min((t for t in (leg.ticket_storno_deadline_at, submitted) if t is not None), default=None)
-    if deadline is None and accepted_at is not None:
-        # A preparation estimate alone must not replace a conditional book's shorter fallback.
-        deadline = _conditional_deadline(leg.bookmaker, accepted_at)
-    if prepared is None:
-        return deadline
-    return prepared if deadline is None else min(prepared, deadline)
+    if submitted is None and accepted_at is not None:
+        submitted = _conditional_deadline(leg.bookmaker, accepted_at)
+    return min((t for t in (leg.ticket_storno_deadline_at, prepared, submitted) if t is not None), default=None)
 
 
 class JournalSimulatedCrash(BaseException):
@@ -692,6 +688,7 @@ class OfflineReplayDriver:
                         out_b1 = sm.begin_leg1_submit(
                             next_cmd("begin_leg1"),
                             clock.now,
+                            prepared_deadline_at=leg1_prepare_res.ticket_storno_deadline_at,
                             accepted_tickets=scenario.accepted_tickets,
                             active_holds=scenario.active_holds,
                             open_exposures=scenario.open_exposures,
@@ -733,7 +730,7 @@ class OfflineReplayDriver:
                             )
                         )
                         clock.advance_to(sub1.observed_at)
-                        if leg1_storno_activated is not False and sub1.storno_activated is not None:
+                        if leg1_storno_activated is not False:
                             leg1_storno_activated = sub1.storno_activated
                         leg1_ticket_deadline_at = sub1.ticket_storno_deadline_at
                         if sub1.status in (SubmitStatus.ACCEPTED, SubmitStatus.CAPPED):
