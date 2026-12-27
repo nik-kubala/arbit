@@ -23,6 +23,10 @@ export PYTHONPATH="$PWD"
 
 Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
 nenájde. Testy epizód sú metódy `unittest.TestCase`.
+V skupine `safety` spúšťaj aj `tests_adapter_replay`, `tests_pilot_engine`
+a `tests_pilot_warm_parallel`. `tests_leg_identity` potrebuje klienta Playwright
+a lokálny Chrome (`CHROME_FOR_TESTING`); stránky sú izolované offline.
+Chýbajúci prehliadač musí ukončiť kontrolu chybou.
 Výnimkou z dočasného pracovného adresára je
 `bash deploy/phase-b/verify-offline.sh`, ktorý potrebuje koreň repozitára.
 
