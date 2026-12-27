@@ -17,7 +17,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ..ingestion import bridge, wire
-from ..ingestion.contract import Coverage, Semantics
+from ..ingestion.contract import DELTA, SNAPSHOT, Batch, Coverage, Health, Market, Selection, Semantics
+from ..ingestion.store import APPLIED, OddsStore
+from ..models import SnapshotMarkets
 from .arb import ArbSearch
 from .devsource import DevSource, _totals, _x12
 from .fleet import FORGET_STREAM_SEC, STALE_SEC, Fleet
@@ -128,6 +130,128 @@ def test_export_distinguishes_settlement_and_keeps_rejections_per_fixture() -> N
     assert list(two.markets) == ["home_totals_2.5"]
     assert list(report.market_rejections.items()) == [("unclassified", 2), ("duplicate_key", 2)]
     assert list(report.unclassified.items()) == [("OU | Native", 1), ("OU | Other", 1)]
+
+
+def test_export_market_key_limit_still_classifies_overflow() -> None:
+    now = 1_000_000.0
+    markets = [replace(_totals(i / 4, 1.8, 2.0),
+                       semantics=Semantics("totals", 2, scope="overtime", unit="points", line=i / 4))
+               for i in range(1, 1027)]
+    full = replace(_fx("a", markets, now), sport="basketball")
+    # Zopakuj prvý, posledný uložený a oba významy nad limitom v tom istom exporte.
+    tail = replace(full, id="b", markets=(markets[0], *markets[-3:]))
+    with patch.object(bridge, "engine_market", wraps=bridge.engine_market) as classify:
+        (one, two), report = export(resolve([_st("main", [full, tail])]), "BookA", False, now)
+        assert classify.call_count == 1026 + 2
+        assert [c.args[1].line for c in classify.call_args_list[1026:]] == [256.25, 256.5]
+    assert len(one.markets) == 1026
+    assert list(two.markets) == ["pts_totals_0.25", "pts_totals_256.0", "pts_totals_256.25", "pts_totals_256.5"]
+    assert (report.markets_exported, report.quotes) == (1030, 2060)
+
+
+def test_export_unhashable_meaning_preserves_later_reuse() -> None:
+    class Unhashable(Semantics):
+        __hash__ = None
+
+    now = 1_000_000.0
+    unusual = replace(_x12(2.0, 3.0, 4.0), semantics=Unhashable("winner", 3))
+    a = _fx("a", [_totals(2.5, 1.9, 1.9), unusual, _totals(3.5, 2.1, 1.7)], now)
+    b = _fx("b", [_totals(2.5, 1.7, 2.1), _totals(3.5, 2.2, 1.6)], now)
+    with patch.object(bridge, "engine_market", wraps=bridge.engine_market) as classify:
+        (one, two), report = export(resolve([_st("main", [a, b])]), "BookA", False, now)
+        assert classify.call_count == 3
+    assert list(one.markets) == ["totals_2.5", "h2h", "totals_3.5"]
+    assert two.markets["totals_3.5"]["over"][0].price == 2.2
+    assert report.quotes == 11 and not report.market_rejections
+
+
+def test_export_rechecks_unsupported_meanings_and_bypasses_cache_in_play() -> None:
+    now = 1_000_000.0
+    unsupported = replace(_x12(2.0, 3.0, 4.0), semantics=Semantics("winner", 3, scope="overtime"))
+    for live in (False, True):
+        rows = resolve([_st("main", [_fx(fid, [unsupported, _totals(2.5, 1.8, 2.0)], now, live=live)
+                                     for fid in ("a", "b")])])
+        with patch.object(bridge, "engine_market", wraps=bridge.engine_market) as classify:
+            events, report = export(rows, "BookA", live, now)
+            families = [c.args[1].family for c in classify.call_args_list]
+            assert families.count("winner") == 2
+            assert families.count("totals") == (2 if live else 1)
+        assert [list(e.markets) for e in events] == [["totals_2.5"], ["totals_2.5"]]
+        assert dict(report.market_rejections) == {"engine_unsupported": 2}
+        assert dict(report.unsupported) == {"soccer: winner/3 match overtime scanner neporovnáva": 2}
+        assert (report.markets, report.markets_exported, report.quotes) == (4, 2, 4)
+
+
+def test_export_distinguishes_scope_unit_and_way() -> None:
+    now = 1_000_000.0
+    goals = _totals(2.5, 1.9, 1.9)
+    corners = replace(goals, id="corners", semantics=replace(goals.semantics, unit="corners"))
+    ot = replace(goals, id="ot", semantics=replace(goals.semantics, scope="overtime"))
+    eh = replace(_x12(2.0, 3.0, 4.0), semantics=Semantics("handicap", 3, unit="goals", line=-1.0))
+    ah = replace(eh, id="ah", selections=eh.selections[::2], semantics=replace(eh.semantics, way=2))
+    soccer = _fx("a", [goals, corners, ah, eh], now)
+    hockey = replace(_fx("b", [goals, ot], now), sport="icehockey")
+    events, report = export(resolve([_st("main", [soccer, hockey])]), "BookA", False, now)
+    assert len(events) == 2 and not report.market_rejections
+    one, two = events
+    assert list(one.markets) == ["totals_2.5", "corners_totals_2.5", "ah_-1.0", "eh_-1.0"]
+    assert list(two.markets) == ["rt_totals_2.5", "totals_2.5"]
+    assert report.quotes == 13
+
+
+def test_export_reuses_interval_key_but_distinguishes_combo_parts() -> None:
+    now = 1_000_000.0
+    interval = Semantics("range", 1, unit="goals")
+    low = Market("low", "Rozsah", (Selection("s", "1–2", 1.8, role="1:2"),), semantics=interval)
+    high = replace(low, id="high", selections=(replace(low.selections[0], price=2.1),))
+    combos = [Market(mid, "Výsledok a počet", (Selection("v", "1 a viac", 3.0, role="home+over"),),
+                     semantics=Semantics("combo", 6, parts=(Semantics("winner", 3),
+                                                            Semantics("totals", 2, unit="goals", line=line))))
+              for mid, line in (("x", 2.5), ("y", 3.5))]
+    rows = resolve([_st("main", [_fx("a", [low, high, *combos], now)])])
+    with patch.object(bridge, "engine_market", wraps=bridge.engine_market) as classify:
+        (event,), report = export(rows, "BookA", False, now)
+        assert classify.call_count == 3
+    assert list(event.markets) == ["range", "x:h2h&totals_2.5", "x:h2h&totals_3.5"]
+    (best,) = event.markets["range"]["1:2"]
+    assert (best.price, best.trace) == (2.1, "main|high|s")
+    assert (report.markets_exported, report.quotes) == (4, 3)
+
+
+def test_export_indexed_price_and_structural_deltas() -> None:
+    clock = _Clock()
+    store = OddsStore(clock, identity_index=True)
+    memo, static = {}, {}
+
+    def cycle(seq, line, price):
+        fixtures = tuple(_fx(fid, [_totals(line, price, 1.9, mid="total")], clock()) for fid in ("a", "b"))
+        batch = Batch("BookA", "main", "epoch", seq, SNAPSHOT if seq == 1 else DELTA, clock(),
+                      Health(True, "connected", ttl=15), after=None if seq == 1 else seq - 1, fixtures=fixtures)
+        assert store.apply(batch).status == APPLIED
+        (view,) = store.sources("BookA")
+        rows = resolve([Stream(view, view.usable, ())], memo)
+        events, report = export(rows, "BookA", False, clock(), static=static)
+        assert all(isinstance(ev.markets, SnapshotMarkets) for ev in events)
+        assert (report.events, report.markets_exported, report.quotes) == (2, 2, 4)
+        return events
+
+    with patch.object(bridge, "engine_market", wraps=bridge.engine_market) as classify:
+        first = cycle(1, 2.5, 1.8)
+        assert classify.call_count == 1
+        clock.t += 1
+        repriced = cycle(2, 2.5, 2.0)
+        assert classify.call_count == 1  # nezmenený význam už pozná static
+        clock.t += 1
+        changed = cycle(3, 3.5, 2.2)
+        assert classify.call_count == 2  # nová čiara sa klasifikuje raz pre oba zápasy
+    assert [list(ev.markets) for ev in changed] == [["totals_3.5"], ["totals_3.5"]]
+    for events, key, price, at in ((first, "totals_2.5", 1.8, 1_000_000.0),
+                                   (repriced, "totals_2.5", 2.0, 1_000_001.0),
+                                   (changed, "totals_3.5", 2.2, 1_000_002.0)):
+        quotes = [ev.markets[key]["over"][0] for ev in events]
+        assert [q.ref for q in quotes] == ["a", "b"]
+        assert all((q.price, q.updated, q.expires, q.trace) == (price, at, at + 15, "main|total|total-o")
+                   for q in quotes)
 
 
 def test_resolve_conflicts() -> None:
@@ -578,6 +702,12 @@ def run() -> None:
         test_resolve_union_and_precedence()
         test_export_reuses_market_meaning_only_within_one_export()
         test_export_distinguishes_settlement_and_keeps_rejections_per_fixture()
+        test_export_market_key_limit_still_classifies_overflow()
+        test_export_unhashable_meaning_preserves_later_reuse()
+        test_export_rechecks_unsupported_meanings_and_bypasses_cache_in_play()
+        test_export_distinguishes_scope_unit_and_way()
+        test_export_reuses_interval_key_but_distinguishes_combo_parts()
+        test_export_indexed_price_and_structural_deltas()
         test_resolve_conflicts()
         test_fleet_union_availability_and_recovery()
         test_quality_window_after_silent_producer()
