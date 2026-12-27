@@ -50,7 +50,9 @@ class TheOddsAPI:
             try:
                 events.extend(self._fetch_sport(sport))
             except requests.RequestException as e:
-                log.warning("Chyba pri %s: %s", sport, e)
+                # raise_for_status() includes the API key in the URL. A 4xx response is falsy.
+                status = e.response.status_code if e.response is not None else None
+                log.warning("The Odds API: %s (HTTP %s)", type(e).__name__, status or "–")
         return events
 
     def _fetch_sport(self, sport: str) -> list[Event]:

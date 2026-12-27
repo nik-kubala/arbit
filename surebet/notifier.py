@@ -435,7 +435,8 @@ class TelegramNotifier:
                     r = requests.post(url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
                                                  **extra, **markup, **payload}, timeout=15)
                 except requests.RequestException as ex:
-                    log.error("Telegram nedostupný: %s", ex)
+                    # RequestException can include the complete bot URL.
+                    log.error("Telegram nedostupný: %s", type(ex).__name__)
                     time.sleep(2)
                     continue
                 if r.ok:
@@ -449,7 +450,7 @@ class TelegramNotifier:
                     wait = (r.json().get("parameters") or {}).get("retry_after", 3)
                     time.sleep(min(int(wait), 30))
                     continue
-                log.error("Telegram odmietol správu (%s): %s", r.status_code, r.text[:300])
+                log.error("Telegram odmietol správu (HTTP %s)", r.status_code)
                 break                                   # skús jednoduchý text
         return False
 

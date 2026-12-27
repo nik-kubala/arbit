@@ -57,8 +57,8 @@ def _atomic(path: Path, data: bytes) -> None:
         tmp = path.with_suffix(".tmp")
         tmp.write_bytes(data)
         tmp.replace(path)                       # atomicky – reštart uprostred zápisu nepoškodí súbor
-    except OSError:
-        log.exception("Zápis %s zlyhal", path)
+    except OSError as exc:
+        log.error("Zápis údajov kalkulačky zlyhal: %s", type(exc).__name__)
 
 
 def _load_json(path: Path) -> dict:
@@ -345,10 +345,10 @@ def _api(token: str, method: str, **payload):
         else:
             r = _SESSION.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=(5, 15))
     except requests.RequestException as ex:
-        log.warning("Telegram %s nedostupný: %s", method, ex)
+        log.warning("Telegram %s nedostupný: %s", method, type(ex).__name__)
         return None
     if not r.ok and "not modified" not in r.text:
-        log.warning("Telegram %s odmietol (%s, %.1f s): %s", method, r.status_code, time.time() - t0, r.text[:200])
+        log.warning("Telegram %s odmietol (HTTP %s, %.1f s)", method, r.status_code, time.time() - t0)
     elif method != "getUpdates" and time.time() - t0 > 2:
         log.warning("Telegram %s pomalý: %.1f s", method, time.time() - t0)
     return r
@@ -360,8 +360,8 @@ def _edit(token: str, tip: dict, amount: float) -> bool:
         if not _current_tip(tip):
             return False
         text = fit_telegram(render(tip["parts"], amount))
-    except Exception:  # noqa: BLE001
-        log.exception("Prepočet tipu %s zlyhal", tip.get("mid"))
+    except Exception as exc:  # noqa: BLE001
+        log.error("Prepočet tipu zlyhal: %s", type(exc).__name__)
         return False
     base = {"chat_id": tip["chat"], "message_id": tip["mid"], "disable_web_page_preview": True,
             "reply_markup": markup(tip["chat"])}
@@ -435,9 +435,7 @@ def handle_update(token: str, upd: dict, background: bool = True) -> None:
         try:
             _callback(token, cb, background)
         finally:
-            log.info("Vklad klik %s (chat %s, typ %s) spracovaný za %.2f s", cb.get("data"),
-                     ((cb.get("message") or {}).get("chat") or {}).get("id"),
-                     ((cb.get("message") or {}).get("chat") or {}).get("type"), time.time() - t0)
+            log.info("Klik v kalkulačke spracovaný za %.2f s", time.time() - t0)
         return
     _message(token, upd, background)
 
@@ -529,7 +527,7 @@ def _review_verdict(token: str, cb: dict, parsed, qid, chat, mid) -> None:
     def say(text, alert=False):
         _api(token, "answerCallbackQuery", callback_query_id=qid, show_alert=alert, text=text)
     if not _review.allowed_chat(chat):          # O-3: cudzí človek nemá čo rozhodovať
-        log.warning("Verdikt od neautorizovaného chatu %s (user %s)", chat, user.get("id"))
+        log.warning("Verdikt od neautorizovaného chatu")
         say("Toto nie je tvoj tip na rozhodnutie.", alert=True)
         return
     st = _review_store()
@@ -693,8 +691,8 @@ def _personal(token: str, chat, uid, text: str, is_answer: bool, reply: dict) ->
 def _safe_handle(token: str, upd: dict) -> None:
     try:
         handle_update(token, upd)
-    except Exception:  # noqa: BLE001 – zlý update nesmie zastaviť čítanie ďalších
-        log.exception("Spracovanie Telegram aktualizácie zlyhalo")
+    except Exception as exc:  # noqa: BLE001 – zlý update nesmie zastaviť čítanie ďalších
+        log.error("Spracovanie Telegram aktualizácie zlyhalo: %s", type(exc).__name__)
 
 
 def _poll(token: str) -> None:
@@ -775,8 +773,8 @@ def _cleanup_once(tokens: list, before: float) -> None:
         return
     try:
         strip_old_buttons(tokens, before)
-    except Exception:  # noqa: BLE001 – upratovanie nesmie zhodiť bota
-        log.exception("Odstránenie starých tlačidiel zlyhalo")
+    except Exception as exc:  # noqa: BLE001 – upratovanie nesmie zhodiť bota
+        log.error("Odstránenie starých tlačidiel zlyhalo: %s", type(exc).__name__)
     try:
         CLEANUP_FLAG.write_text(time.strftime("%Y-%m-%d %H:%M:%S"), encoding="utf-8")
     except OSError:
