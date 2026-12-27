@@ -250,6 +250,7 @@ def stop_visible(f):
 
 
 def missing_backup(f):
+    from .redesign.bettracker_backup import create_verified_backup
     f.backups.rename(f.base / 'offline')
     f.clock.advance(86400)
     f.co.recover(f.clock.us(), startup=False)
@@ -259,7 +260,7 @@ def missing_backup(f):
     f.clock.advance(61)
     f.co.recover(f.clock.us(), startup=False)
     assert f.co.read('overview', {})['backup_verified']
-    for suffix in ('.sha256', '.sqlite'):
+    for suffix in ('.sha256', '.sqlite3'):
         current = set(f.backups.iterdir())
         path, = (p for p in current - previous if p.suffix == suffix)
         previous = current
@@ -267,6 +268,12 @@ def missing_backup(f):
         path.write_bytes(bytes([blob[0] ^ 1]) + blob[1:])
         assert not f.co.read('overview', {})['backup_verified']
         f.clock.advance(61)
+        f.co.recover(f.clock.us(), startup=False)
+        # A damaged daily proof cannot trigger a replacement every minute.
+        assert not f.co.read('overview', {})['backup_verified']
+        assert set(f.backups.iterdir()) == current
+        f.clock.advance(3600)
+        create_verified_backup(f.db, f.backups, now_us=f.clock.us())
         f.co.recover(f.clock.us(), startup=False)
         assert f.co.read('overview', {})['backup_verified']
 
