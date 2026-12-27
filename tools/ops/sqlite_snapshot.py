@@ -7,6 +7,8 @@ if __name__ == "__main__" and not (sys.flags.isolated and sys.flags.no_site
     sys.exit(1)
 
 import argparse
+from contextlib import contextmanager
+import ctypes
 import fcntl
 import hashlib
 import json
@@ -32,6 +34,15 @@ NEW = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
 FLAGS = os.ST_RDONLY | os.ST_NOSUID | os.ST_NODEV | os.ST_NOEXEC
 BIND_FLAGS = ("ro", "nosuid", "nodev", "noexec", "nosymfollow")
 SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+CONFIG_LIMIT = 64 * 1024
+BASE = {"uid", "gid", "source", "deadline"}
+CONFIG_KEYS = {
+    "snapshot": BASE | {"mode", "timeout", "output", "metadata"},
+    "isolate-capture": BASE | {"parent", "src", "ids", "mode", "timeout"},
+    "isolate-verify": BASE | {"parent", "src"},
+    "capture": BASE | {"bound", "ids", "mode", "timeout"},
+    "verify": BASE,
+}
 
 
 def require(condition):
@@ -105,23 +116,102 @@ def arguments():
     values = vars(parser.parse_args())
     require(all(len(v) == 1 for v in values.values()))
     a = {key: v[0] for key, v in values.items()}
-    for name in ("source", "output", "metadata"):
-        p = Path(a[name])
-        require(p.is_absolute() and p.anchor == "/" and str(p) == a[name])
-        require(".." not in p.parts and len(p.parts) >= 3 and p.name.isprintable())
     for key in ("uid", "gid", "timeout"):
         require(re.fullmatch(r"[1-9][0-9]{0,9}", a[key]))
         a[key] = int(a[key])
-        require(a[key] < 2**32 - 1)
-    require(a["timeout"] <= 900 and a["mode"] in ("WAL", "DELETE"))
-    src, dst = Path(a["source"]).parent, Path(a["output"]).parent
-    meta = Path(a["metadata"])
-    require(meta.parent == dst and meta.suffix == ".json" and a["metadata"] != a["output"])
-    require(not any(a["output"] == a["metadata"] + s for s in ("-wal", "-shm", "-journal")))
-    require(not (src.is_relative_to(dst) or dst.is_relative_to(src)))
-    require(src.parts[1] not in {"usr", "etc", "dev", "proc", "sys", "bin", "sbin", "lib", "lib64"})
-    require(not any(p.is_relative_to(STAGE) or STAGE.is_relative_to(p) for p in (src, dst)))
     return a
+
+
+def validate_config(stage, a):
+    require(type(a) is dict and set(a) == CONFIG_KEYS[stage])
+    require(all(type(a[k]) is int and 0 < a[k] < 2**32 - 1 for k in ("uid", "gid")))
+    if "timeout" in a:
+        require(type(a["timeout"]) is int and 1 <= a["timeout"] <= 900 and a["mode"] in ("WAL", "DELETE"))
+    now = time.monotonic()
+    require(type(a["deadline"]) is float and 0 < a["deadline"] <= now + a.get("timeout", 900))
+    if a["deadline"] <= now:
+        raise TimeoutError
+    for key in {"source", "output", "metadata"} & a.keys():
+        require(type(a[key]) is str and "\0" not in a[key])
+        p = Path(a[key])
+        require(p.is_absolute() and p.anchor == "/" and str(p) == a[key])
+        require(".." not in p.parts and len(p.parts) >= 3 and p.name.isprintable())
+        require(not p.parent.is_relative_to(STAGE) and not STAGE.is_relative_to(p.parent))
+    src = Path(a["source"]).parent
+    require(src.parts[1] not in {"usr", "etc", "dev", "proc", "sys", "bin", "sbin", "lib", "lib64"})
+    if stage == "snapshot":
+        dst, meta = Path(a["output"]).parent, Path(a["metadata"])
+        require(meta.parent == dst and meta.suffix == ".json" and a["metadata"] != a["output"])
+        require(not any(a["output"] == a["metadata"] + s for s in ("-wal", "-shm", "-journal")))
+        require(not (src.is_relative_to(dst) or dst.is_relative_to(src)))
+    if "parent" in a:
+        require(type(a["parent"]) is str and re.fullmatch(r"mnt:\[[1-9][0-9]{0,19}\]", a["parent"]))
+
+    def check_id(value, n):
+        require(type(value) is list and len(value) == n)
+        require(all(type(part) is int and 0 <= part < 2**64 for part in value) and all(value[1:]))
+
+    for key in {"src", "bound"} & a.keys():
+        check_id(a[key], 3)
+    if "ids" in a:
+        require(type(a["ids"]) is list and len(a["ids"]) == (3 if a["mode"] == "WAL" else 1))
+        for item in a["ids"]:
+            check_id(item, 2)
+            require(item[0] == a["src" if "src" in a else "bound"][0])
+        require(len({item[1] for item in a["ids"]}) == len(a["ids"]))
+
+
+def encode_config(stage, a):
+    validate_config(stage, a)
+    data = json.dumps([stage, a], allow_nan=False, sort_keys=True, separators=(",", ":")).encode("ascii")
+    require(0 < len(data) <= CONFIG_LIMIT)
+    return data
+
+
+@contextmanager
+def config_fd(stage, a):
+    """Only the sealed, read-only open description crosses an exec boundary."""
+    data = encode_config(stage, a)
+    rw = os.memfd_create("config", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    try:
+        os.fchmod(rw, 0o400)
+        require(os.write(rw, data) == len(data))
+        fcntl.fcntl(rw, fcntl.F_ADD_SEALS, SEALS)
+        fd = os.open(f"/proc/self/fd/{rw}", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
+        os.close(rw)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_config(stage, fd):
+    require(type(fd) is int and fd >= 3)
+    try:
+        try:
+            st = os.fstat(fd)
+            require(stat.S_ISREG(st.st_mode) and st.st_nlink == st.st_uid == st.st_gid == 0)
+            require(stat.S_IMODE(st.st_mode) == 0o400 and 0 < st.st_size <= CONFIG_LIMIT)
+            require(fcntl.fcntl(fd, fcntl.F_GETFL) & (os.O_ACCMODE | os.O_PATH) == os.O_RDONLY)
+            require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) == SEALS)
+            data = os.pread(fd, st.st_size + 1, 0)
+            require(len(data) == st.st_size)
+        finally:
+            os.close(fd)
+        packet = json.loads(data.decode("ascii"))
+        require(type(packet) is list and len(packet) == 2 and packet[0] == stage)
+        # Reject duplicates, trailing bytes, non-finite numbers and noncanonical encodings.
+        require(encode_config(stage, packet[1]) == data)
+        return packet[1]
+    except TimeoutError:
+        raise
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, OverflowError):
+        raise ValueError from None
+
+
+def stage_config(stage, a):
+    return config_fd(stage, {key: a[key] for key in CONFIG_KEYS[stage]})
 
 
 def walk(path, uid=0):
@@ -249,32 +339,53 @@ def mask_source(a):
 
 
 def drop(a, program, role, fd):
-    cmd = ["/usr/bin/setpriv", "--reuid", str(a["uid"]), "--regid", str(a["gid"]),
-           "--clear-groups", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all",
-           "--bounding-set=-all", "--", "/usr/bin/env", "-i", *[f"{k}={v}" for k, v in ENV.items()],
-           *PYTHON, "-c", program + "\nworker()", role, str(fd), json.dumps(a)]
-    os.execve(cmd[0], cmd, ENV)
+    with stage_config(role, a) as config:
+        # setpriv's --reuid/--regid expose their operands. Switch all IDs here
+        # after dropping the bounding set while CAP_SETPCAP is still effective.
+        close_extra({config, fd})
+        os.set_inheritable(config, True)
+        os.set_inheritable(fd, True)
+        prctl = ctypes.CDLL(None).prctl
+        require(prctl(38, 1, 0, 0, 0) == 0)  # PR_SET_NO_NEW_PRIVS
+        last = int(Path("/proc/sys/kernel/cap_last_cap").read_text())
+        require(0 <= last < 64)
+        for cap_number in range(last + 1):
+            require(prctl(24, cap_number, 0, 0, 0) == 0)  # PR_CAPBSET_DROP
+        os.setgroups([])
+        os.setresgid(a["gid"], a["gid"], a["gid"])
+        os.setresuid(a["uid"], a["uid"], a["uid"])
+        cmd = ["/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all",
+               "--", *PYTHON, "-c", program + "\nworker()", role, str(fd), str(config)]
+        os.execve(cmd[0], cmd, ENV)
 
 
 def isolate():
-    a = json.loads(sys.argv[1])
-    fd = int(sys.argv[2])
-    if sys.argv[4] == "verify":
+    config, image, program, role = sys.argv[1:]
+    fd = int(image)
+    require(role in ("capture", "verify") and fd >= 3 and fd != int(config))
+    a = read_config("isolate-" + role, int(config))
+    close_extra({fd})
+    if role == "verify":
         mask_source(a)
-        drop(a, sys.argv[3], "verify", fd)
-    require(sys.argv[4] == "capture")
+        drop(a, program, role, fd)
     a["bound"] = bind_readonly(a)
     # Stage only inside this namespace. Do not mask the DB, executables or a submount.
     staging = STAGE
     require(not source_mount(staging, private=True))
     d = walk(staging)
     os.fchdir(d)
-    mount("-t", "tmpfs", "-o", f"size={STAGE_LIMIT},mode=0700,uid={a['uid']},gid={a['gid']},"
-          "nosuid,nodev,noexec,nosymfollow", "tmpfs", ".")
+    # Keep uid/gid out of mount(8) arguments. Linux MS_{NOSUID,NODEV,NOEXEC,NOSYMFOLLOW}.
+    flags = 2 | 4 | 8 | 256
+    options = f"size={STAGE_LIMIT},mode=0700,uid={a['uid']},gid={a['gid']}".encode("ascii")
+    require(ctypes.CDLL(None).mount(b"tmpfs", b".", b"tmpfs", ctypes.c_ulong(flags), options) == 0)
     os.chdir("/")
     os.close(d)
-    require(staging.lstat().st_uid == a["uid"] and staging.is_mount())
-    drop(a, sys.argv[3], "capture", fd)
+    st = staging.lstat()
+    require((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode)) == (a["uid"], a["gid"], 0o700))
+    records = source_mount(staging, private=True)
+    require(staging.is_mount() and len(records) == 1)
+    require({b"rw", b"nosuid", b"nodev", b"noexec", b"nosymfollow"} <= records[0][1])
+    drop(a, program, role, fd)
 
 
 def check_source(a):
@@ -371,22 +482,27 @@ def verify(fd):
         pages = db.execute("PRAGMA page_count").fetchone()[0]
         page_size = db.execute("PRAGMA page_size").fetchone()[0]
         require(image_size(pages, page_size) == size)
-        require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)])
-        require(db.execute("PRAGMA foreign_key_check").fetchone() is None)
-    print(json.dumps({"page_count": pages, "page_size": page_size, "sha256": digest}))
+        integrity = db.execute("PRAGMA integrity_check").fetchall()
+        require(integrity == [("ok",)])
+        violations = db.execute("PRAGMA foreign_key_check").fetchmany(1)
+        require(not violations)
+    print(json.dumps({"page_count": pages, "page_size": page_size, "sha256": digest,
+                      "integrity_check": integrity[0][0], "foreign_key_errors": len(violations)}))
 
 
 def worker():
     role, fd, config = sys.argv[1:]
-    a = json.loads(config)
+    require(ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0)  # PR_SET_DUMPABLE
+    fd = int(fd)
+    require(role in ("capture", "verify") and fd >= 3 and fd != int(config))
+    a = read_config(role, int(config))
+    close_extra({fd})
+    os.set_inheritable(fd, False)
     require(os.getresuid() == (a["uid"],) * 3 and os.getresgid() == (a["gid"],) * 3)
     require(not os.getgroups() and os.environ == ENV)
     fields = dict(line.split(":", 1) for line in Path("/proc/self/status").read_text().splitlines() if ":" in line)
     require(int(fields["NoNewPrivs"]) == 1 and all(int(fields["Cap" + k], 16) == 0
             for k in ("Inh", "Prm", "Eff", "Bnd", "Amb")))
-    import ctypes
-    require(ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0)  # PR_SET_DUMPABLE
-    fd = int(fd)
     if role == "capture":
         limit_worker(0)
         try:
@@ -404,13 +520,15 @@ def run_worker(a, fd, program, capture_db, d):
     remaining = a["deadline"] - time.monotonic()
     if remaining < 0.001:
         raise TimeoutError
+    role = "capture" if capture_db else "verify"
     cmd = ["/usr/bin/timeout", "-k", "1s", f"{remaining:.6f}s",
            "/usr/bin/unshare", "--net", "--pid", "--fork", "--kill-child=KILL",
            "--mount", "--propagation", "private", "--mount-proc",
-           "--", *PYTHON, "-c", program + "\nisolate()", json.dumps(a), str(fd), program,
-           "capture" if capture_db else "verify"]
-    with subprocess.Popen(cmd, pass_fds=(fd,), env=ENV, cwd="/", stdin=subprocess.DEVNULL,
-                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as p:
+           "--", *PYTHON, "-c", program + "\nisolate()"]
+    with stage_config("isolate-" + role, a) as config, subprocess.Popen(
+        [*cmd, str(config), str(fd), program, role], pass_fds=(config, fd), env=ENV, cwd="/",
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True
+    ) as p:
         try:
             while True:
                 try:
@@ -554,12 +672,15 @@ def snapshot(a, program):
         verified = run_worker(a, fd, program, False, d)
         require(image_size(verified["page_count"], verified["page_size"]) == os.fstat(fd).st_size)
         require(re.fullmatch("[0-9a-f]{64}", verified["sha256"]))
+        require(verified["integrity_check"] == "ok" and type(verified["foreign_key_errors"]) is int
+                and verified["foreign_key_errors"] == 0)
         fields.update(page_count=verified["page_count"], page_size=verified["page_size"])
         parent_unchanged(a)
         reason = "publication"
         digest, result = publish(d, out.name, fd, token, a["deadline"], verified["sha256"])
         record(d, meta, name, dict(fields, status="ok", rc=0, sha256=digest, output=describe(result),
-                                   integrity_check="ok", foreign_key_errors=0))
+                                   integrity_check=verified["integrity_check"],
+                                   foreign_key_errors=verified["foreign_key_errors"]))
         guard(d, a["deadline"])
         os.unlink(evidence, dir_fd=d)
         os.fsync(d)
@@ -581,6 +702,23 @@ def snapshot(a, program):
         os.close(d)
 
 
+def close_extra(keep):
+    for entry in os.listdir("/proc/self/fd"):
+        fd = int(entry)
+        if fd > 2 and fd not in keep:
+            try:
+                os.close(fd)
+            except OSError:
+                pass  # transient listdir descriptor
+
+
+def supervisor():
+    config, program = sys.argv[1:]
+    a = read_config("snapshot", int(config))
+    close_extra(set())
+    print(json.dumps(snapshot(a, program)))
+
+
 def main():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -589,12 +727,7 @@ def main():
     null = os.open("/dev/null", os.O_RDWR)
     os.dup2(null, 0)
     os.dup2(null, 2)
-    for fd in os.listdir("/proc/self/fd"):
-        if int(fd) > 2:
-            try:
-                os.close(int(fd))
-            except OSError:
-                pass
+    close_extra(set())
     require(os.getresuid() == (0, 0, 0) and os.getegid() == 0)
     path = Path(__file__)
     parent = walk(path.parent)
@@ -608,15 +741,21 @@ def main():
     a["deadline"] = time.monotonic() + a["timeout"]
     # Also bound the root-side preflight and fsync. No path is interpolated
     # into Python source. Only this verified script is run by the children.
-    invoke = "\nprint(json.dumps(snapshot(json.loads(sys.argv[1]), sys.argv[2])))"
-    command = ["/usr/bin/timeout", "-k", "1s", f"{a['timeout'] + 1}s",
-               *PYTHON, "-c", program + invoke, json.dumps(a), program]
-    guard = subprocess.run(command, cwd="/", env=ENV, capture_output=True,
-                           stdin=subprocess.DEVNULL, timeout=a["timeout"] + 4)
-    if guard.returncode in (124, 137, -9):
+    with config_fd("snapshot", a) as config:
+        command = ["/usr/bin/timeout", "-k", "1s", f"{a['timeout'] + 1}s",
+                   *PYTHON, "-c", program + "\nsupervisor()", str(config), program]
+        result = subprocess.run(command, cwd="/", env=ENV, pass_fds=(config,), capture_output=True,
+                                stdin=subprocess.DEVNULL, timeout=a["timeout"] + 4)
+    if result.returncode in (124, 137, -9):
         return {"status": "failed", "reason": "timeout"}
-    require(guard.returncode == 0 and not guard.stderr)
-    return json.loads(guard.stdout)
+    require(result.returncode == 0 and not result.stderr)
+    reply = json.loads(result.stdout)
+    if reply == {"status": "ok"}:
+        return {"status": "ok"}
+    require(set(reply) == {"status", "reason"} and reply["status"] == "failed")
+    require(reply["reason"] in ("preflight", "capture", "verification", "publication",
+                                "timeout", "capacity", "source_access"))
+    return {"status": "failed", "reason": reply["reason"]}
 
 
 if __name__ == "__main__":

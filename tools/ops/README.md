@@ -10,12 +10,13 @@ rez viacerých databáz. Zatvorená DB patrí do samostatného postupu.
 ## Spustenie
 
 Over SHA-256 samostatného skriptu oproti schválenej revízii. Ulož ho mimo
-zapisovateľných stromov služby pod rootom, bez symlinkov. Ako root z `/` s povinným `-ISB`
-nahraď zástupné hodnoty; `NEW` je **nový názov súboru**. Cesty sú viditeľné
-v argumentoch procesov, nedávaj do nich tajomstvá.
+zapisovateľných stromov služby pod rootom, bez symlinkov. Ako root z `/`
+použi **absolútnu cestu ku skriptu** a povinné `-ISB`. Nahraď zástupné
+hodnoty; `NEW` je **nový názov súboru**. Argumenty úvodného príkazu sú
+viditeľné, nedávaj do nich tajomstvá.
 
 ```sh
-/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3 -ISB '<SCRIPT>' \
+/usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/python3 -ISB '<ABS_SCRIPT>' \
   --db '<ABS_DB>' --out '<ROOT_PRIVATE_DIR>/<NEW>' \
   --uid '<UID>' --gid '<GID>' --mode WAL --deadline 120 \
   --metadata '<ROOT_PRIVATE_DIR>/<NEW>.json'
@@ -48,8 +49,10 @@ v argumentoch procesov, nedávaj do nich tajomstvá.
   `r+x` na priamom adresári a `r` na DB aj každom sidecare. Rozhodujú aj ACL.
   `0750` môže vyhovovať vlastníkovi alebo skupine; nepriechodná cesta skončí
   `source_access`. Nemeň vlastníctvo, oprávnenia ani ACL.
-- `WAL` vyžaduje hlavičku 2/2 a existujúce `-wal` aj `-shm`; prípustný je aj
-  nulový WAL po skrátení. `DELETE` vyžaduje 1/1 bez žurnálu a bez WAL/SHM.
+- `WAL` vyžaduje hlavičku 2/2 a existujúce `-wal` aj `-shm`. Prípustný je
+  nulový WAL po skrátení alebo WAL dlhší ako 32 bajtov. Dĺžky 1–32 bajtov
+  vrátane samotnej 32-bajtovej hlavičky sa preventívne odmietnu.
+  `DELETE` vyžaduje 1/1 bez žurnálu a bez WAL/SHM.
   Súbory musia byť bežné, s jediným odkazom, rovnakým očakávaným nenulovým
   UID/GID a bez skupinového či verejného zápisu. Chýbajúce súbory nedopĺňaj.
   **Otvorený audit Collection Ops `root:root` je vylúčený** aj pri hlavičke
@@ -58,10 +61,15 @@ v argumentoch procesov, nedávaj do nich tajomstvá.
 
 ## Výsledok a rollback
 
+Každý interný krok prevezme svoju konfiguráciu cez zapečatený `memfd` iba
+na čítanie (do 64 KiB), overí ju a deskriptor zatvorí. UID/GID sa zmenia
+v procese pred `setpriv`. Interné identity zostávajú mimo argumentov a prostredia.
+
 Zdroj sa číta cez RO bind, `mode=ro`, `query_only`, `BEGIN` a `SELECT` na
 rovnakom spojení ako SQLite backup. Iba kópia sa zmení na `DELETE`. Druhý
 proces bez privilégií má vlastný mount namespace so zakrytým adresárom zdroja.
-Overí zapečatený obraz v RAM (`integrity_check`, FK). Root porovná SHA-256
+Overí zapečatený obraz v RAM a vráti výsledky `integrity_check` a
+`foreign_key_check` pre súkromný JSON. Root porovná SHA-256
 znovu prečítaného výstupu s digestom tohto obrazu a publikuje `0600` bez prepísania.
 
 Konzola vráti iba stav a prípadnú kategóriu chyby. Súkromný JSON `0600`:

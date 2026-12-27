@@ -1,6 +1,8 @@
 """Opt-in DEV tests. Run this file directly in an outer private namespace (README)."""
 import concurrent.futures
+import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -17,13 +19,61 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stdout
 
 
 CLI = Path(__file__).absolute().with_name("sqlite_snapshot.py")
 MOUNTS = Path("/proc/self/mountinfo")
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 GIB = 1024**3
+
+# Static probe prepended to the synthetic CLI only. Inspect our own launches before
+# exec and our own argv after forwarding. Never render a command or config on failure.
+AUDIT = r"""
+import fcntl, os, stat, sys
+def check_forwarded(tail):
+    if len(tail) == 2:
+        cfg, program = tail
+    elif len(tail) == 4:
+        cfg, image, program, role = tail
+    else:
+        role, image, cfg = tail
+        program = None
+    if program is not None:
+        assert program.startswith("__name__ = 'isolated_worker'\n")
+    if len(tail) != 2:
+        assert role in ('capture', 'verify') and image.isdecimal() and image != cfg
+        assert stat.S_ISREG(os.fstat(int(image)).st_mode)
+    assert cfg.isdecimal() and int(cfg) > 2
+    assert fcntl.fcntl(int(cfg), fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+    assert fcntl.fcntl(int(cfg), fcntl.F_GET_SEALS) == (
+        fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+def check_launch(event, args):
+    if event not in ('subprocess.Popen', 'os.exec'):
+        return
+    _, cmd, *rest = args
+    assert rest[-1] == {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+    assert not any(arg.startswith(('{', '[', '--reuid', '--regid')) for arg in cmd)
+    if cmd[0] == '/usr/bin/mount':
+        assert all(not part.startswith(('uid=', 'gid=')) or part in ('uid=0', 'gid=0')
+                   for arg in cmd for part in arg.split(','))
+        assert cmd[-1] == '.'
+    else:
+        assert cmd[0] in ('/usr/bin/timeout', '/usr/bin/setpriv')
+        i = cmd.index('-c')
+        assert cmd[i-2:i] == ['/usr/bin/python3', '-ISB']
+        if cmd[0] == '/usr/bin/setpriv':
+            assert cmd[1:i-2] == ['--no-new-privs', '--inh-caps=-all', '--ambient-caps=-all', '--']
+        else:
+            assert cmd[1:3] == ['-k', '1s'] and cmd[3].endswith('s') and 0 < float(cmd[3][:-1]) <= 901
+            assert cmd[4:i-2] in ([], ['/usr/bin/unshare', '--net', '--pid', '--fork',
+                   '--kill-child=KILL', '--mount', '--propagation', 'private', '--mount-proc', '--'])
+        check_forwarded(cmd[i+2:])
+sys.addaudithook(check_launch)
+if __name__ == 'isolated_worker':
+    assert os.environ == {'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'}
+    check_forwarded(sys.argv[1:])
+"""
 
 
 def digest(path):
@@ -163,19 +213,20 @@ class Snapshot(unittest.TestCase):
             meta = json.loads(self.meta.read_bytes())
             self.assertEqual(meta["sha256"], digest(self.out))
             self.assertEqual(meta["rc"], 0)
+            self.assertEqual((meta["integrity_check"], meta["foreign_key_errors"]), ("ok", 0))
             self.assertEqual(meta["deadline_seconds"], int(options.get("seconds", 6)))
-            self.assertEqual(meta["source"]["uid"], self.user.pw_uid)
-            self.assertEqual(meta["source"]["gid"], self.user.pw_gid)
-            self.assertEqual(meta["source"]["inode"], self.db.stat().st_ino)
-            self.assertEqual(meta["output"]["inode"], self.out.stat().st_ino)
+            self.assertTrue(meta["source"]["uid"] == self.user.pw_uid)
+            self.assertTrue(meta["source"]["gid"] == self.user.pw_gid)
+            self.assertTrue(meta["source"]["inode"] == self.db.stat().st_ino)
+            self.assertTrue(meta["output"]["inode"] == self.out.stat().st_ino)
             self.assertEqual(meta["output"]["uid"], 0)
             self.assertEqual(meta["output"]["bytes"], self.out.stat().st_size)
             self.assertTrue({"page_count", "page_size"} <= meta.keys())
             self.assertEqual(meta["page_count"] * meta["page_size"], self.out.stat().st_size)
             self.assertTrue({"ro", "nosuid", "nodev", "noexec", "nosymfollow"} <= set(meta["mount_flags"]))
             self.assertNotIn("rw", meta["mount_flags"])
-            self.assertGreater(meta["bind_mount_id"], 0)
-            self.assertNotEqual(meta["bind_mount_id"], meta["pre_bind_mount_id"])
+            self.assertTrue(meta["bind_mount_id"] > 0)
+            self.assertTrue(meta["bind_mount_id"] != meta["pre_bind_mount_id"])
             self.assertEqual(set(meta["sidecars"]), {"wal", "shm"} if options.get("mode") != "DELETE" else set())
             self.assertNotIn(b"/", self.meta.read_bytes())
             st = self.meta.lstat()
@@ -218,6 +269,134 @@ class Snapshot(unittest.TestCase):
             self.run_cli(ok=True)
             self.assertEqual(before, self.hashes())
             self.restored(2)
+
+    def test_internal_launches_do_not_forward_identities(self):
+        probe = self.src.parent / "audit_cli.py"
+        probe.write_text(AUDIT + CLI.read_text())
+        with self.writer(action="write"):
+            cmd = self.command()
+            cmd[2] = str(probe)
+            before = self.hashes()
+            p = subprocess.run(cmd, capture_output=True, timeout=12, cwd="/", env=ENV)
+            self.assertTrue(p.returncode == 0 and not p.stderr and p.stdout == b'{"status":"ok"}\n',
+                            "internal forwarding failed privacy checks")
+            self.assertTrue(self.hashes() == before)
+            self.assertTrue(set(self.dest.iterdir()) == {self.meta, self.out})
+            self.restored(2)
+
+    def test_bad_supervisor_reply_never_reaches_console(self):
+        probe = self.src.parent / "reply_cli.py"
+        cmd = self.command()
+        cmd[2] = str(probe)
+        for reply in ('print(json.dumps(dict(status="ok", extra="unexpected")))',
+                      'print(json.dumps(dict(status="failed", reason="unexpected")))',
+                      'print("unexpected", file=sys.stderr); print(json.dumps(dict(status="ok")))'):
+            probe.write_text(CLI.read_text() + "\ndef supervisor():\n    " + reply + "\n")
+            p = subprocess.run(cmd, capture_output=True, timeout=12, cwd="/", env=ENV)
+            self.assertTrue(p.returncode == 1 and not p.stderr and
+                            p.stdout == b'{"status":"failed","reason":"refused"}\n',
+                            "unexpected diagnostic forwarded")
+        self.assertFalse(list(self.dest.iterdir()))
+
+    def test_config_descriptor_is_private_sealed_bounded_and_consumed(self):
+        ops = runpy.run_path(str(CLI))
+        self.assertTrue({"read_config", "config_fd"} <= ops.keys())
+        a = dict(source=str(self.db), output=str(self.out), metadata=str(self.meta),
+                 uid=self.user.pw_uid, gid=self.user.pw_gid, mode="WAL", timeout=6,
+                 deadline=time.monotonic() + 6)
+        with ops["config_fd"]("snapshot", a) as fd:
+            self.assertFalse(os.get_inheritable(fd))
+            st = os.fstat(fd)
+            self.assertTrue(st.st_uid == st.st_gid == st.st_nlink == 0 and stat.S_IMODE(st.st_mode) == 0o400)
+            self.assertEqual(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDONLY)
+            self.assertEqual(fcntl.fcntl(fd, fcntl.F_GET_SEALS), ops["SEALS"])
+            received = os.dup(fd)
+            self.assertTrue(ops["read_config"]("snapshot", received) == a)
+            with self.assertRaises(OSError):
+                os.fstat(received)
+            with self.assertRaises(ValueError):
+                ops["read_config"]("capture", os.dup(fd))
+        with self.assertRaises(OSError):
+            os.fstat(fd)
+        self.assertFalse(list(self.dest.iterdir()))
+
+    def test_reject_bad_config_without_disclosing_data(self):
+        ops = runpy.run_path(str(CLI))
+        self.assertTrue({"read_config", "config_fd"} <= ops.keys())
+        a = dict(source=str(self.db), output=str(self.out), metadata=str(self.meta),
+                 uid=self.user.pw_uid, gid=self.user.pw_gid, mode="WAL", timeout=6,
+                 deadline=time.monotonic() + 6)
+        with ops["config_fd"]("snapshot", a) as fd:
+            data = os.pread(fd, os.fstat(fd).st_size, 0)
+        def reject(payload, *, seals=ops["SEALS"], writable=False):
+            tmp = os.memfd_create("test", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+            try:
+                os.fchmod(tmp, 0o400)
+                os.write(tmp, payload)
+                fcntl.fcntl(tmp, fcntl.F_ADD_SEALS, seals)
+                other = os.dup(tmp) if writable else os.open(f"/proc/self/fd/{tmp}", os.O_RDONLY)
+                with self.assertRaises(ValueError) as caught:
+                    ops["read_config"]("snapshot", other)
+                self.assertFalse(str(caught.exception))
+                with self.assertRaises(OSError):
+                    os.fstat(other)
+            finally:
+                os.close(tmp)
+        reject(data, seals=0)
+        reject(data, seals=ops["SEALS"] ^ fcntl.F_SEAL_WRITE)
+        reject(data, writable=True)
+        for bad in (b"", b"[]", b"\xff", b"{" * 1024, data[:-1], data + b"\0", data + b" " * 65536,
+                    data.replace(b'"timeout":6', b'"timeout":true'),
+                    data.replace(b'"timeout":6', b'"timeout":6,"timeout":6'),
+                    data.replace(b'"WAL"', b'"OTHER"')):
+            reject(bad)
+        with self.assertRaises(ValueError):
+            ops["read_config"]("snapshot", os.open(self.dest, os.O_DIRECTORY))
+        with self.assertRaises(TimeoutError):
+            with ops["config_fd"]("snapshot", dict(a, deadline=time.monotonic()-1)):
+                self.fail("expired configuration accepted")
+
+    def test_verifier_itself_reports_checks(self):
+        ops = runpy.run_path(str(CLI))
+        fd = os.memfd_create("test", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        self.addCleanup(os.close, fd)
+        db = sqlite3.connect(":memory:")
+        try:
+            db.execute("CREATE TABLE t(x)")
+            os.write(fd, db.serialize())
+        finally:
+            db.close()
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, ops["SEALS"])
+        with redirect_stdout(io.StringIO()) as out:
+            ops["verify"](fd)
+        report = json.loads(out.getvalue())
+        self.assertTrue(report.get("integrity_check") == "ok" and report.get("foreign_key_errors") == 0)
+
+    def test_isolation_config_rejects_malformed_identities(self):
+        ops = runpy.run_path(str(CLI))
+        with self.writer():
+            src = os.open(self.src, os.O_DIRECTORY)
+            self.addCleanup(os.close, src)
+            a = dict(uid=self.user.pw_uid, gid=self.user.pw_gid, mode="WAL", source=str(self.db),
+                     parent=os.readlink("/proc/self/ns/mnt"), src=ops["identity"](src), timeout=6,
+                     deadline=time.monotonic() + 6)
+            a["ids"] = ops["companions"](a, src)
+            for change in (dict(ids=a["ids"][:1]), dict(src=a["src"][:2]), dict(uid=True),
+                           dict(parent="invalid"), dict(dest=a["src"]), dict(deadline=float("nan")),
+                           dict(ids=[a["ids"][0]] * 3), dict(ids=[*a["ids"][:2], [False, 1]])):
+                with self.assertRaises(ValueError):
+                    with ops["config_fd"]("isolate-capture", dict(a, **change)):
+                        self.fail("malformed identity accepted")
+
+    def test_header_only_wal_refused(self):
+        with self.writer():
+            path = Path(str(self.db) + "-wal")
+            self.assertEqual(path.stat().st_size, 0)
+            path.write_bytes(bytes(32))  # synthetic fixture only
+            before = self.hashes()
+            self.assertEqual(self.run_cli()["reason"], "preflight")
+            self.assertFalse(self.out.exists())
+            self.assertTrue(self.hashes() == before)
 
     def test_source_mapping_matches_original_main_and_logical_image(self):
         with self.writer(action="write"):
@@ -343,9 +522,11 @@ db.close()
         ops = runpy.run_path(str(CLI))
         program = "__name__ = 'isolated_worker'\n" + CLI.read_text() + """
 def worker():
-    a = json.loads(sys.argv[3])
+    a = read_config(sys.argv[1], int(sys.argv[3]))
     assert os.geteuid() == a['uid'] and os.getegid() == a['gid']
-    assert os.readlink('/proc/self/ns/mnt') != a['parent']
+    assert 'output' not in a and 'metadata' not in a and 'dest' not in a
+    assert set(os.listdir('/proc/self/fd')) >= {'0', '1', '2', sys.argv[2]}
+    assert len(os.listdir('/proc/self/fd')) == 5  # plus listdir itself
     src = Path(a['source']).parent
     records = source_mount(src, private=True)
     assert len(records) == 1 and b'ro' in records[0][1]
@@ -367,7 +548,8 @@ def worker():
             dest = os.open(self.dest, os.O_DIRECTORY)
             self.addCleanup(os.close, dest)
             a = dict(uid=self.user.pw_uid, gid=self.user.pw_gid, mode="WAL", source=str(self.db),
-                     output=str(self.out), parent=os.readlink("/proc/self/ns/mnt"), src=ops["identity"](src))
+                     output=str(self.out), parent=os.readlink("/proc/self/ns/mnt"), src=ops["identity"](src),
+                     timeout=6)
             a["ids"] = ops["companions"](a, src)
             for capture in (False, True):
                 with self.subTest(capture=capture):
@@ -377,8 +559,8 @@ def worker():
                     except ValueError:
                         self.fail("worker source isolation or tmpfs headroom missing")
                     if capture:
-                        self.assertEqual([proof["bind_mount_id"], proof["mount_flags"]],
-                                         json.loads(os.pread(fd, 1024, 0)))
+                        self.assertTrue([proof["bind_mount_id"], proof["mount_flags"]] ==
+                                        json.loads(os.pread(fd, 1024, 0)))
 
     def test_root_only_output_ancestors_are_supported(self):
         with self.writer(action="write"):
