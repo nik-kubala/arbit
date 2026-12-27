@@ -5,10 +5,13 @@ import json
 import os
 from pathlib import Path
 import pwd
+import runpy
 import select
+import shutil
 import socket
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +23,12 @@ from contextlib import contextmanager
 CLI = Path(__file__).absolute().with_name("sqlite_snapshot.py")
 MOUNTS = Path("/proc/self/mountinfo")
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+GIB = 1024**3
+
+
+def digest(path):
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 # Keep SQLite locks in a different process from the test's hash observations.
 WRITER = """
@@ -64,12 +73,32 @@ while True:
 c.close()
 """
 
+LARGE_WRITER = """
+import sqlite3, sys
+c = sqlite3.connect(sys.argv[1], isolation_level=None)
+c.execute('PRAGMA page_size=4096')
+c.executescript('''CREATE TABLE parent(id INTEGER PRIMARY KEY);
+CREATE TABLE child(ref INTEGER REFERENCES parent(id), data BLOB);
+INSERT INTO parent VALUES(1); BEGIN;''')
+c.executemany('INSERT INTO child VALUES(1,zeroblob(?))', [(1048576,)] * 672)
+c.execute('COMMIT')
+assert c.execute('PRAGMA journal_mode=WAL').fetchone() == ('wal',)
+c.execute('PRAGMA wal_autocheckpoint=0')
+c.execute('INSERT INTO child VALUES(1,zeroblob(4718592))')
+c.execute('BEGIN IMMEDIATE')
+c.execute('INSERT INTO child VALUES(1,NULL)')
+print('ready', flush=True)
+sys.stdin.readline()
+c.rollback()
+c.close()
+"""
+
 
 @unittest.skipUnless(__name__ == "__main__", "explicit isolated DEV invocation required")
 class Snapshot(unittest.TestCase):
     def setUp(self):
         self.assertTrue(CLI.is_file(), "operator CLI missing")
-        temp = tempfile.TemporaryDirectory(dir="/tmp")
+        temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         base = Path(temp.name)
         base.chmod(0o711)
@@ -84,9 +113,9 @@ class Snapshot(unittest.TestCase):
         self.meta = self.dest / "result.json"
 
     @contextmanager
-    def writer(self, mode="WAL", action=None):
+    def writer(self, mode="WAL", action=None, program=WRITER):
         with subprocess.Popen(
-            ["/usr/bin/python3", "-ISB", "-c", WRITER, self.db, mode],
+            ["/usr/bin/python3", "-ISB", "-c", program, self.db, mode],
             user=self.user.pw_uid, group=self.user.pw_gid, extra_groups=(), cwd="/",
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=ENV,
         ) as p:
@@ -103,7 +132,7 @@ class Snapshot(unittest.TestCase):
                 p.wait(timeout=3)
 
     def hashes(self):
-        return {p.name: hashlib.sha256(p.read_bytes()).digest() for p in self.src.iterdir()
+        return {p.name: (digest(p), p.stat().st_ino, p.stat().st_mtime_ns) for p in self.src.iterdir()
                 if p.is_file() and not p.is_symlink()}
 
     def command(self, mode="WAL", seconds="6", **options):
@@ -120,7 +149,7 @@ class Snapshot(unittest.TestCase):
             self.meta = self.dest / (os.urandom(8).hex() + ".json")
         cmd = self.command(**options)
         before = MOUNTS.read_bytes()
-        p = subprocess.run(cmd, capture_output=True, timeout=12, cwd="/", env=ENV)
+        p = subprocess.run(cmd, capture_output=True, timeout=int(options.get("seconds", 6)) + 6, cwd="/", env=ENV)
         self.assertEqual(before, MOUNTS.read_bytes())
         self.assertFalse(p.stderr, "unexpected stderr")
         self.assertNotIn(b"/", p.stdout)
@@ -132,22 +161,29 @@ class Snapshot(unittest.TestCase):
         if ok:
             self.assertEqual(reply, {"status": "ok"})
             meta = json.loads(self.meta.read_bytes())
-            self.assertEqual(meta["sha256"], hashlib.sha256(self.out.read_bytes()).hexdigest())
+            self.assertEqual(meta["sha256"], digest(self.out))
             self.assertEqual(meta["rc"], 0)
-            self.assertEqual(meta["deadline_seconds"], 6)
+            self.assertEqual(meta["deadline_seconds"], int(options.get("seconds", 6)))
             self.assertEqual(meta["source"]["uid"], self.user.pw_uid)
             self.assertEqual(meta["source"]["gid"], self.user.pw_gid)
             self.assertEqual(meta["source"]["inode"], self.db.stat().st_ino)
             self.assertEqual(meta["output"]["inode"], self.out.stat().st_ino)
             self.assertEqual(meta["output"]["uid"], 0)
-            self.assertEqual(set(meta["mount_flags"]), {"ro", "nosuid", "nodev", "noexec", "nosymfollow"})
+            self.assertEqual(meta["output"]["bytes"], self.out.stat().st_size)
+            self.assertTrue({"page_count", "page_size"} <= meta.keys())
+            self.assertEqual(meta["page_count"] * meta["page_size"], self.out.stat().st_size)
+            self.assertTrue({"ro", "nosuid", "nodev", "noexec", "nosymfollow"} <= set(meta["mount_flags"]))
+            self.assertNotIn("rw", meta["mount_flags"])
+            self.assertGreater(meta["bind_mount_id"], 0)
+            self.assertNotEqual(meta["bind_mount_id"], meta["pre_bind_mount_id"])
             self.assertEqual(set(meta["sidecars"]), {"wal", "shm"} if options.get("mode") != "DELETE" else set())
             self.assertNotIn(b"/", self.meta.read_bytes())
             st = self.meta.lstat()
             self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), st.st_nlink), (0, 0, 0o600, 1))
             st = self.out.lstat()
             self.assertEqual((st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode), st.st_nlink), (0, 0, 0o600, 1))
-            self.assertEqual(self.out.read_bytes()[18:20], b"\x01\x01")
+            with self.out.open("rb") as file:
+                self.assertEqual(file.read(20)[18:20], b"\x01\x01")
             for suffix in ("-wal", "-shm", "-journal"):
                 self.assertFalse(os.path.lexists(str(self.out) + suffix))
         else:
@@ -182,6 +218,309 @@ class Snapshot(unittest.TestCase):
             self.run_cli(ok=True)
             self.assertEqual(before, self.hashes())
             self.restored(2)
+
+    def test_source_mapping_matches_original_main_and_logical_image(self):
+        with self.writer(action="write"):
+            initial = self.db.stat()
+            self.run_cli(ok=True)
+            meta = json.loads(self.meta.read_bytes())
+            self.assertEqual(meta["source"]["bytes"], initial.st_size)
+            self.assertEqual(meta["source"]["mode"], initial.st_mode)
+            self.assertEqual(meta["source"]["permissions"], stat.S_IMODE(initial.st_mode))
+            self.assertEqual(meta["source"]["mtime_ns"], initial.st_mtime_ns)
+            self.assertGreater(meta["output"]["bytes"], initial.st_size)
+            self.assertEqual(meta["page_size"], 1024)
+            with sqlite3.connect(self.out.as_uri() + "?mode=ro", uri=True) as db:
+                self.assertEqual(meta["page_count"], db.execute("PRAGMA page_count").fetchone()[0])
+            db.close()
+
+    def separate_source(self):
+        private = self.src.parent / "root-source"
+        private.mkdir()
+        private.chmod(0o711)
+        self.src = self.src.rename(private / self.src.name)
+        self.db = self.src / self.db.name
+        return private
+
+    def test_source_under_root_only_ancestor_fails_closed(self):
+        private = self.separate_source()
+        with self.writer(action="write"):
+            before = self.hashes()
+            private.chmod(0o700)
+            try:
+                result = self.run_cli()
+                self.assertEqual(result["reason"], "source_access")
+                self.assertEqual(json.loads(self.meta.read_bytes())["reason"], "source_access")
+                self.assertFalse(self.out.exists())
+                self.assertEqual(self.hashes(), before)
+                self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o700)
+            finally:
+                private.chmod(0o711)
+
+    def test_delete_0750_ancestor_service_owner(self):
+        private = self.separate_source()
+        os.chown(private, self.user.pw_uid, 0)
+        private.chmod(0o750)
+        with self.writer("DELETE"):
+            before = self.hashes()
+            self.run_cli(ok=True, mode="DELETE")
+            self.assertEqual(self.hashes(), before)
+
+    def test_root_owned_open_delete_is_ineligible_even_with_service_ancestor(self):
+        private = self.separate_source()
+        os.chown(private, self.user.pw_uid, self.user.pw_gid)
+        private.chmod(0o750)
+        writer = """
+import sqlite3, sys
+db = sqlite3.connect(sys.argv[1])
+db.executescript('PRAGMA page_size=4096; CREATE TABLE t(x); INSERT INTO t VALUES(zeroblob(13000));')
+print('ready', flush=True)
+sys.stdin.readline()
+db.close()
+"""
+        with self.writer("DELETE", program=writer):
+            self.assertEqual(self.db.stat().st_size, 20 * 1024)
+            self.assertFalse(Path(str(self.db) + "-journal").exists())
+            os.chown(self.db, 0, 0)
+            os.chown(self.src, 0, 0)
+            before = self.hashes()
+            self.assertEqual(self.run_cli(mode="DELETE", uid=0, gid=0)["reason"], "refused")
+            self.assertFalse(list(self.dest.iterdir()))
+            self.assertEqual(self.run_cli(mode="DELETE")["reason"], "preflight")
+            self.assertEqual(self.hashes(), before)
+            self.assertFalse(self.out.exists())
+
+    def test_delete_0750_ancestor_primary_group(self):
+        private = self.separate_source()
+        os.chown(private, 0, self.user.pw_gid)
+        private.chmod(0o750)
+        with self.writer("DELETE"):
+            self.run_cli(ok=True, mode="DELETE")
+
+    def test_delete_0750_ancestor_acl_search_only(self):
+        private = self.separate_source()
+        # Linux POSIX ACL: owner rwx, named service user --x, group r-x, mask r-x, other ---.
+        entries = [(1, 7, -1), (2, 1, self.user.pw_uid), (4, 5, -1), (16, 5, -1), (32, 0, -1)]
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHi", *entry) for entry in entries)
+        os.setxattr(private, "system.posix_acl_access", acl)
+        self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o750)
+        with self.writer("DELETE"):
+            self.run_cli(ok=True, mode="DELETE")
+            self.assertEqual(os.getxattr(private, "system.posix_acl_access"), acl)
+
+    def test_delete_0750_unrelated_group_and_parent_without_read_refused(self):
+        private = self.separate_source()
+        with self.writer("DELETE"):
+            before = self.hashes()
+            for path, mode in ((private, 0o750), (self.src, 0o100), (self.src, 0o400)):
+                previous = stat.S_IMODE(path.stat().st_mode)
+                path.chmod(mode)
+                try:
+                    self.assertEqual(self.run_cli(mode="DELETE")["reason"], "source_access")
+                    self.assertFalse(self.out.exists())
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode)
+                finally:
+                    path.chmod(previous)
+            self.assertEqual(self.hashes(), before)
+
+    def test_wal_read_access_required_for_main_and_each_sidecar(self):
+        with self.writer(action="write"):
+            before = self.hashes()
+            for suffix in ("", "-wal", "-shm"):
+                path = Path(str(self.db) + suffix)
+                previous = stat.S_IMODE(path.stat().st_mode)
+                path.chmod(0o200)
+                try:
+                    self.assertEqual(self.run_cli()["reason"], "source_access")
+                    self.assertFalse(self.out.exists())
+                    self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o200)
+                finally:
+                    path.chmod(previous)
+            self.assertEqual(self.hashes(), before)
+
+    def test_worker_mounts_and_stage_headroom(self):
+        # Inspect actual namespaces after setpriv in place of SQLite, without opening the DB.
+        ops = runpy.run_path(str(CLI))
+        program = "__name__ = 'isolated_worker'\n" + CLI.read_text() + """
+def worker():
+    a = json.loads(sys.argv[3])
+    assert os.geteuid() == a['uid'] and os.getegid() == a['gid']
+    assert os.readlink('/proc/self/ns/mnt') != a['parent']
+    src = Path(a['source']).parent
+    records = source_mount(src, private=True)
+    assert len(records) == 1 and b'ro' in records[0][1]
+    if sys.argv[1] == 'verify':
+        assert not os.access(src, os.X_OK)
+        assert not os.access(a['source'], os.R_OK)
+    else:
+        assert os.access(a['source'], os.R_OK)
+        assert 1024**3 < os.statvfs(STAGE).f_blocks * os.statvfs(STAGE).f_frsize <= 1024**3 + 64 * 1024**2
+        os.write(int(sys.argv[2]), json.dumps([records[0][0], sorted(f.decode() for f in records[0][1])]).encode())
+    if sys.argv[1] == 'verify':
+        print('{}')
+"""
+        with self.writer():
+            fd = os.memfd_create("test")
+            self.addCleanup(os.close, fd)
+            src = os.open(self.src, os.O_DIRECTORY)
+            self.addCleanup(os.close, src)
+            dest = os.open(self.dest, os.O_DIRECTORY)
+            self.addCleanup(os.close, dest)
+            a = dict(uid=self.user.pw_uid, gid=self.user.pw_gid, mode="WAL", source=str(self.db),
+                     output=str(self.out), parent=os.readlink("/proc/self/ns/mnt"), src=ops["identity"](src))
+            a["ids"] = ops["companions"](a, src)
+            for capture in (False, True):
+                with self.subTest(capture=capture):
+                    a["deadline"] = time.monotonic() + 6
+                    try:
+                        proof = ops["run_worker"](a, fd, program, capture, dest)
+                    except ValueError:
+                        self.fail("worker source isolation or tmpfs headroom missing")
+                    if capture:
+                        self.assertEqual([proof["bind_mount_id"], proof["mount_flags"]],
+                                         json.loads(os.pread(fd, 1024, 0)))
+
+    def test_root_only_output_ancestors_are_supported(self):
+        with self.writer(action="write"):
+            self.dest = self.dest / "trusted"
+            self.dest.mkdir(mode=0o700)
+            self.out = self.dest / "out.db"
+            self.meta = self.dest / "result.json"
+            self.run_cli(ok=True)
+            self.restored(2)
+
+    def test_image_and_budget_boundaries(self):
+        ops = runpy.run_path(str(CLI))
+        self.assertTrue("image_size" in ops)
+        self.assertEqual(ops["image_size"](262144, 4096), GIB)
+        with self.assertRaises(ValueError):
+            ops["image_size"](262145, 4096)
+        self.assertEqual(ops["image_size"](16384, 65536), GIB)
+        for pages, size in ((0, 4096), (1, 0), (1, 1025), (1, 256), (1, 131072)):
+            with self.assertRaises(ValueError):
+                ops["image_size"](pages, size)
+        self.assertTrue("reserve" in ops)
+        ops["reserve"](12 * GIB, 12 * GIB, preflight=True)
+        for ram, disk in ((12 * GIB - 1, 13 * GIB), (13 * GIB, 12 * GIB - 1)):
+            with self.assertRaises(ops["CapacityError"]):
+                ops["reserve"](ram, disk, preflight=True)
+        for ram, disk in ((8 * GIB, 13 * GIB), (13 * GIB, 8 * GIB)):
+            with self.assertRaises(ops["CapacityError"]):
+                ops["reserve"](ram, disk)
+
+    def test_worker_memory_and_file_limits(self):
+        # Apply irreversible process limits in fresh children, never in the test runner.
+        check = """
+import resource, sqlite3, sys
+ops = {'__name__': 'limits_test'}
+exec(sys.stdin.read(), ops)
+assert 'limit_worker' in ops
+size = int(sys.argv[1])
+ops['limit_worker'](size)
+assert resource.getrlimit(resource.RLIMIT_AS) == (2 * size + 256 * 1024**2,) * 2
+assert resource.getrlimit(resource.RLIMIT_FSIZE) == (1024**3,) * 2
+with sqlite3.connect(':memory:') as db:
+    assert db.execute('PRAGMA hard_heap_limit').fetchone() == (size + 128 * 1024**2,)
+"""
+        for size in (0, GIB):
+            p = subprocess.run(["/usr/bin/python3", "-ISB", "-c", check, str(size)],
+                               input=CLI.read_bytes(), capture_output=True, timeout=5,
+                               user=self.user.pw_uid, group=self.user.pw_gid, extra_groups=(),
+                               cwd="/", env=ENV)
+            self.assertEqual(p.returncode, 0, "missing or incorrect worker limits")
+
+    @contextmanager
+    def destination_tmpfs(self, size):
+        before = MOUNTS.read_bytes()
+        subprocess.run(["/usr/bin/mount", "-nic", "-t", "tmpfs", "-o",
+                        f"size={size},mode=0700,nosuid,nodev,noexec", "tmpfs", self.dest],
+                       check=True, env=ENV, capture_output=True)
+        try:
+            yield
+        finally:
+            subprocess.run(["/usr/bin/umount", "-nic", self.dest], check=True, env=ENV, capture_output=True)
+            self.assertEqual(MOUNTS.read_bytes(), before)
+
+    def test_small_tmpfs_refused_before_capture(self):
+        with self.writer(), self.destination_tmpfs("4M"):
+            self.assertEqual(self.run_cli()["reason"], "capacity")
+            self.assertEqual(json.loads(self.meta.read_bytes())["reason"], "capacity")
+            self.assertFalse(self.out.exists())
+
+    def test_guard_during_busy_capture(self):
+        with self.writer("DELETE", "busy"), self.destination_tmpfs("13G"), subprocess.Popen(
+            self.command(mode="DELETE"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd="/", env=ENV
+        ) as p:
+            # A tmpfs size is a ceiling; this simulates pressure without filling the disk.
+            end = time.monotonic() + 3
+            while not list(self.dest.glob(".failed-*")) and time.monotonic() < end:
+                time.sleep(.005)
+            time.sleep(.3)
+            self.assertIsNone(p.poll())
+            subprocess.run(["/usr/bin/mount", "-nic", "-o", "remount,size=4M", self.dest],
+                           check=True, env=ENV, capture_output=True)
+            out, err = p.communicate(timeout=9)
+            self.assertEqual((p.returncode, err), (1, b""))
+            self.assertEqual(json.loads(out)["reason"], "capacity")
+            self.assertFalse(self.out.exists())
+
+    def test_deadline_before_publication_writes_no_blocks(self):
+        ops = runpy.run_path(str(CLI))
+        d = os.open(self.dest, os.O_DIRECTORY)
+        self.addCleanup(os.close, d)
+        fd = os.memfd_create("test")
+        self.addCleanup(os.close, fd)
+        os.write(fd, b"synthetic")
+        with self.assertRaises(TimeoutError):
+            ops["publish"](d, self.out.name, fd, "unused", time.monotonic() - 1, "0" * 64)
+        self.assertFalse(list(self.dest.iterdir()))
+
+    def test_verifier_digest_mismatch_cannot_publish(self):
+        ops = runpy.run_path(str(CLI))
+        d = os.open(self.dest, os.O_DIRECTORY)
+        self.addCleanup(os.close, d)
+        fd = os.memfd_create("test")
+        self.addCleanup(os.close, fd)
+        os.write(fd, b"synthetic")
+        with self.assertRaises(ValueError):
+            ops["publish"](d, self.out.name, fd, "unused", time.monotonic() + 6, "0" * 64)
+        self.assertFalse(self.out.exists())
+
+    def large_image(self):
+        """One opt-in invocation only; run separately under an external DEV reserve monitor."""
+        ram = int(next(l.split()[1] for l in Path("/proc/meminfo").read_text().splitlines()
+                       if l.startswith("MemAvailable:"))) * 1024
+        self.assertGreater(ram, 15 * GIB)
+        self.assertGreater(shutil.disk_usage(self.dest).free, 13 * GIB)
+        self.assertGreater(shutil.disk_usage("/").free, 10 * GIB)
+        with self.writer(program=LARGE_WRITER):
+            self.assertGreater(self.db.stat().st_size, 661 * 1024**2)
+            wal_size = Path(str(self.db) + "-wal").stat().st_size
+            self.assertGreater(wal_size, 4 * 1024**2)
+            before = self.hashes()
+            self.assertEqual(set(before), {self.db.name + suffix for suffix in ("", "-wal", "-shm")})
+            started = time.monotonic()
+            self.run_cli(ok=True, seconds="90")
+            self.assertEqual(before, self.hashes())
+            self.assertEqual(set(self.dest.iterdir()), {self.out, self.meta})
+            self.assertGreater(self.out.stat().st_size, 661 * 1024**2)
+            meta = json.loads(self.meta.read_bytes())
+            self.assertEqual(meta["source"]["bytes"], self.db.stat().st_size)
+            self.assertGreater(meta["output"]["bytes"], meta["source"]["bytes"])
+            self.assertEqual(meta["source"]["mtime_ns"], self.db.stat().st_mtime_ns)
+            self.assertEqual(meta["source"]["mode"], self.db.stat().st_mode)
+            db = sqlite3.connect(self.out.as_uri() + "?mode=ro", uri=True)
+            try:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM child").fetchone()[0], 673)
+                self.assertEqual(db.execute("SELECT length(data) FROM child WHERE rowid=673").fetchone(),
+                                 (4718592,))
+                self.assertEqual(db.execute("PRAGMA page_count").fetchone()[0],
+                                 json.loads(self.meta.read_bytes())["page_count"])
+            finally:
+                db.close()
+            print("LARGE main", self.db.stat().st_size, "WAL", wal_size, "out", self.out.stat().st_size,
+                  "pages", meta["page_count"], "wall including checks",
+                  round(time.monotonic() - started, 2), "source unchanged, one output + metadata", flush=True)
 
     def test_concurrent_commits_are_consistent(self):
         with self.writer(action="race") as send:
@@ -372,10 +711,11 @@ class Snapshot(unittest.TestCase):
     def test_requires_root_and_isolated_python(self):
         with self.writer():
             cmd = self.command()
-            p = subprocess.run([*cmd[:1], "-IB", *cmd[2:]], cwd="/", env=ENV, capture_output=True)
-            self.assertEqual(p.returncode, 1)
-            self.assertFalse(p.stderr)
-            self.assertEqual(json.loads(p.stdout)["reason"], "refused")
+            for flags in ("-IB", "-IS", "-SB", "-ISBO"):
+                p = subprocess.run([*cmd[:1], flags, *cmd[2:]], cwd="/", env=ENV, capture_output=True)
+                self.assertEqual(p.returncode, 1, flags)
+                self.assertFalse(p.stderr)
+                self.assertEqual(json.loads(p.stdout)["reason"], "refused")
             # Feed via stdin so the non-root test does not require access to this checkout.
             p = subprocess.run([*cmd[:2], "-", *cmd[3:]], input=CLI.read_bytes(),
                                user=self.user.pw_uid, group=self.user.pw_gid, extra_groups=(),
@@ -401,11 +741,11 @@ class Snapshot(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if (sys.argv[1:] != ["--isolated-dev"] or os.geteuid() != 0
+    if (sys.argv[1:] not in (["--isolated-dev"], ["--isolated-dev", "--large"]) or os.geteuid() != 0
             or [n for _, n in socket.if_nameindex()] != ["lo"]
             or os.readlink("/proc/self/ns/mnt") == os.readlink("/proc/1/ns/mnt")
             or any(t.startswith(("shared:", "master:", "propagate_from:"))
                    for line in MOUNTS.read_text().splitlines() for t in line.split(" - ")[0].split()[6:])):
         sys.exit("Requires isolated DEV namespace; see README")
     os.umask(0o077)
-    unittest.main(argv=[sys.argv[0]])
+    unittest.main(argv=[sys.argv[0], "Snapshot.large_image"] if "--large" in sys.argv else [sys.argv[0]])

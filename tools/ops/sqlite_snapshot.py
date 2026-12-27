@@ -1,7 +1,8 @@
 """One approved Linux SQLite recovery copy. Run /usr/bin/python3 -ISB; see README."""
 import sys
 
-if __name__ == "__main__" and not (sys.flags.isolated and sys.flags.no_site and not sys.flags.optimize):
+if __name__ == "__main__" and not (sys.flags.isolated and sys.flags.no_site
+                                   and sys.flags.dont_write_bytecode and not sys.flags.optimize):
     print('{"status":"failed","reason":"refused"}')
     sys.exit(1)
 
@@ -13,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import resource
+import signal
 import stat
 import subprocess
 import time
@@ -20,7 +22,10 @@ import time
 
 PYTHON = ["/usr/bin/python3", "-ISB"]
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
-LIMIT = 512 * 1024**2
+MIB = 1024**2
+GIB = 1024**3
+LIMIT = GIB
+STAGE_LIMIT = LIMIT + 32 * MIB
 STAGE = Path("/var/tmp")
 DIRECTORY = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
 NEW = os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_WRONLY
@@ -32,6 +37,59 @@ SEALS = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_S
 def require(condition):
     if not condition:
         raise ValueError
+
+
+class CapacityError(Exception):
+    pass
+
+
+class SourceAccessError(Exception):
+    pass
+
+
+def image_size(pages, page_size):
+    require(type(pages) is int and type(page_size) is int)
+    require(512 <= page_size <= 65536 and page_size & (page_size - 1) == 0)
+    require(0 < pages * page_size <= LIMIT)
+    return pages * page_size
+
+
+def reserve(ram, disk, preflight=False):
+    # Leave another GiB above the operator's 8 GiB stop during the run.
+    if min(ram, disk) < (12 if preflight else 9) * GIB:
+        raise CapacityError
+
+
+def guard(d, deadline, preflight=False):
+    if time.monotonic() >= deadline:
+        raise TimeoutError
+    try:
+        with open("/proc/meminfo", "rb") as info:
+            available, unit = next(line.split()[1:] for line in info if line.startswith(b"MemAvailable:"))
+        require(unit == b"kB")
+        fs = os.fstatvfs(d)
+        reserve(int(available) * 1024, fs.f_bavail * fs.f_frsize, preflight)
+    except (OSError, StopIteration, ValueError) as error:
+        raise CapacityError from error
+
+
+def cap(which, ceiling):
+    # Never increase an inherited limit.
+    value = min([ceiling] + [n for n in resource.getrlimit(which) if n != resource.RLIM_INFINITY])
+    resource.setrlimit(which, (value, value))
+
+
+def limit_worker(size):
+    import sqlite3
+    from contextlib import closing
+
+    require(0 <= size <= LIMIT)
+    cap(resource.RLIMIT_FSIZE, LIMIT)
+    # During deserialize the read-only mapping and SQLite's allocation coexist.
+    cap(resource.RLIMIT_AS, 2 * size + 256 * MIB)
+    heap = size + 128 * MIB
+    with closing(sqlite3.connect(":memory:")) as db:
+        require(db.execute(f"PRAGMA hard_heap_limit={heap}").fetchone() == (heap,))
 
 
 class Parser(argparse.ArgumentParser):
@@ -166,7 +224,28 @@ def bind_readonly(a):
     require(all(flag.encode() in records[0][1] for flag in BIND_FLAGS))
     require(os.fstatvfs(fd).f_flag & FLAGS == FLAGS and directory(src, a["uid"]) == bound)
     os.close(fd)
+    # Report the actual VFS options and the two IDs in this namespace before setpriv.
+    print(json.dumps({"pre_bind_mount_id": original[2], "bind_mount_id": records[0][0],
+                      "mount_flags": sorted(flag.decode("ascii") for flag in records[0][1])}), flush=True)
     return bound
+
+
+def mask_source(a):
+    """The verifier needs only its sealed fd. Hide the source tree before dropping root."""
+    src = Path(a["source"]).parent
+    require(os.readlink("/proc/self/ns/mnt") != a["parent"] and not source_mount(src, private=True))
+    d = walk(src, a["uid"])
+    original = identity(d)
+    require(original[:2] == a["src"][:2])
+    os.fchdir(d)
+    mount("-t", "tmpfs", "-o", "size=4096,mode=0000,uid=0,gid=0," + ",".join(BIND_FLAGS), "tmpfs", ".")
+    os.chdir("/")
+    os.close(d)
+    records = source_mount(src, private=True)
+    require(len(records) == 1 and records[0][0] != original[2])
+    require(all(flag.encode() in records[0][1] for flag in BIND_FLAGS))
+    st = src.lstat()
+    require(st.st_uid == st.st_gid == 0 and stat.S_IMODE(st.st_mode) == 0 and st.st_dev != original[0])
 
 
 def drop(a, program, role, fd):
@@ -180,13 +259,17 @@ def drop(a, program, role, fd):
 def isolate():
     a = json.loads(sys.argv[1])
     fd = int(sys.argv[2])
+    if sys.argv[4] == "verify":
+        mask_source(a)
+        drop(a, sys.argv[3], "verify", fd)
+    require(sys.argv[4] == "capture")
     a["bound"] = bind_readonly(a)
     # Stage only inside this namespace. Do not mask the DB, executables or a submount.
     staging = STAGE
     require(not source_mount(staging, private=True))
     d = walk(staging)
     os.fchdir(d)
-    mount("-t", "tmpfs", "-o", f"size={LIMIT},mode=0700,uid={a['uid']},gid={a['gid']},"
+    mount("-t", "tmpfs", "-o", f"size={STAGE_LIMIT},mode=0700,uid={a['uid']},gid={a['gid']},"
           "nosuid,nodev,noexec,nosymfollow", "tmpfs", ".")
     os.chdir("/")
     os.close(d)
@@ -199,12 +282,17 @@ def check_source(a):
     try:
         require(identity(fd) == a["bound"] and os.fstatvfs(fd).f_flag & FLAGS == FLAGS)
         require(companions(a, fd) == a["ids"])
-        f = os.open(Path(a["source"]).name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
-        with os.fdopen(f, "rb") as file:
-            require(identity(file.fileno()) == [*a["ids"][0], a["bound"][2]])
-            header = file.read(100)
-            require(header[:16] == b"SQLite format 3\0" and header[18:20] ==
-                    (b"\x02\x02" if a["mode"] == "WAL" else b"\x01\x01"))
+        # Real opens exercise traversal, ACLs and read access under the dropped identity.
+        # Only run outside the lifetime of the SQLite connection (POSIX locks).
+        for suffix, expected in zip(("", "-wal", "-shm"), a["ids"]):
+            name = Path(a["source"]).name + suffix
+            f = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(f, "rb") as file:
+                require(identity(file.fileno()) == [*expected, a["bound"][2]])
+                if not suffix:
+                    header = file.read(100)
+                    require(header[:16] == b"SQLite format 3\0" and header[18:20] ==
+                            (b"\x02\x02" if a["mode"] == "WAL" else b"\x01\x01"))
     finally:
         os.close(fd)
 
@@ -247,36 +335,45 @@ def capture(a, fd):
                 check_read_handles(a)
                 pages = db.execute("PRAGMA page_count").fetchone()[0]
                 size = db.execute("PRAGMA page_size").fetchone()[0]
-                require(0 < pages * size <= LIMIT)
+                expected = image_size(pages, size)
                 db.backup(target, pages=512, progress=tick, sleep=0.1)
             finally:
                 db.rollback()
         check_source(a)
         require(target.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",))
+        require(target.execute("PRAGMA page_size").fetchone() == (size,))
+        require(target.execute("PRAGMA page_count").fetchone() == (pages,))
     require(list(path.parent.iterdir()) == [path])
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW), "rb") as copy:
         st = os.fstat(copy.fileno())
-        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size == pages * size)
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size == expected)
         while chunk := copy.read(1024**2):
             require(os.write(fd, chunk) == len(chunk))
-    require(os.fstat(fd).st_size == pages * size)
+    require(os.fstat(fd).st_size == expected)
 
 
 def verify(fd):
+    import mmap
     import sqlite3
     from contextlib import closing
 
     require(fcntl.fcntl(fd, fcntl.F_GET_SEALS) == SEALS)
     size = os.fstat(fd).st_size
     require(100 <= size <= LIMIT)
-    data = os.pread(fd, size, 0)
-    require(len(data) == size and data[18:20] == b"\x01\x01")
     with closing(sqlite3.connect(":memory:")) as db:
-        db.deserialize(data)
+        with mmap.mmap(fd, size, access=mmap.ACCESS_READ) as data:
+            require(data[18:20] == b"\x01\x01")
+            digest = hashlib.sha256(data).hexdigest()
+            db.deserialize(data)
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA temp_store=MEMORY")
         db.execute("PRAGMA query_only=ON")
+        pages = db.execute("PRAGMA page_count").fetchone()[0]
+        page_size = db.execute("PRAGMA page_size").fetchone()[0]
+        require(image_size(pages, page_size) == size)
         require(db.execute("PRAGMA integrity_check").fetchall() == [("ok",)])
         require(db.execute("PRAGMA foreign_key_check").fetchone() is None)
+    print(json.dumps({"page_count": pages, "page_size": page_size, "sha256": digest}))
 
 
 def worker():
@@ -289,31 +386,51 @@ def worker():
             for k in ("Inh", "Prm", "Eff", "Bnd", "Amb")))
     import ctypes
     require(ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0)  # PR_SET_DUMPABLE
-    resource.setrlimit(resource.RLIMIT_FSIZE, (LIMIT, LIMIT))
+    fd = int(fd)
     if role == "capture":
-        capture(a, int(fd))
+        limit_worker(0)
+        try:
+            capture(a, fd)
+        except PermissionError:
+            sys.exit(os.EX_NOPERM)
     else:
-        require(role == "verify")
-        verify(int(fd))
+        require(role == "verify" and not os.access(Path(a["source"]).parent, os.X_OK))
+        limit_worker(os.fstat(fd).st_size)
+        verify(fd)
 
 
-def run_worker(a, fd, program, capture_db):
+def run_worker(a, fd, program, capture_db, d):
+    guard(d, a["deadline"])
     remaining = a["deadline"] - time.monotonic()
     if remaining < 0.001:
         raise TimeoutError
     cmd = ["/usr/bin/timeout", "-k", "1s", f"{remaining:.6f}s",
-           "/usr/bin/unshare", "--net", "--pid", "--fork", "--kill-child=KILL"]
-    if capture_db:
-        cmd += ["--mount", "--propagation", "private"]
-        invoke = "isolate()"
-    else:
-        invoke = "drop(json.loads(sys.argv[1]), sys.argv[3], 'verify', int(sys.argv[2]))"
-    cmd += ["--", *PYTHON, "-c", program + "\n" + invoke, json.dumps(a), str(fd), program]
-    result = subprocess.run(cmd, pass_fds=(fd,), env=ENV, cwd="/", stdin=subprocess.DEVNULL,
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=remaining + 3)
-    if result.returncode in (124, 137, -9) or time.monotonic() >= a["deadline"]:
-        raise TimeoutError
-    require(result.returncode == 0)
+           "/usr/bin/unshare", "--net", "--pid", "--fork", "--kill-child=KILL",
+           "--mount", "--propagation", "private", "--mount-proc",
+           "--", *PYTHON, "-c", program + "\nisolate()", json.dumps(a), str(fd), program,
+           "capture" if capture_db else "verify"]
+    with subprocess.Popen(cmd, pass_fds=(fd,), env=ENV, cwd="/", stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True) as p:
+        try:
+            while True:
+                try:
+                    rc = p.wait(timeout=0.1)
+                    break
+                except subprocess.TimeoutExpired:
+                    guard(d, a["deadline"])
+        except BaseException:
+            if p.poll() is None:
+                os.killpg(p.pid, signal.SIGKILL)
+            raise
+        guard(d, a["deadline"])
+        if rc in (124, 137, -9):
+            raise TimeoutError
+        if capture_db and rc == os.EX_NOPERM:
+            raise SourceAccessError
+        require(rc == 0)
+        report = p.stdout.read(1025)
+        require(len(report) <= 1024)
+        return json.loads(report)
 
 
 def parent_unchanged(a):
@@ -332,35 +449,41 @@ def vacant(d, name):
         raise FileExistsError
 
 
-def publish(d, name, fd, token, deadline):
+def publish(d, name, fd, token, deadline, verified_digest):
+    guard(d, deadline)
     tmp = ".partial-" + token
-    digest = hashlib.sha256()
     os.lseek(fd, 0, os.SEEK_SET)
     with os.fdopen(os.open(tmp, NEW, 0o600, dir_fd=d), "wb") as file:
-        while block := os.read(fd, 1024**2):
-            digest.update(block)
+        while block := os.read(fd, MIB):
+            guard(d, deadline)
             file.write(block)
         file.flush()
         st = os.fstat(file.fileno())
         require(st.st_uid == st.st_gid == 0 and st.st_nlink == 1 and stat.S_IMODE(st.st_mode) == 0o600)
         require(st.st_size == os.fstat(fd).st_size)
         os.fsync(file.fileno())
+    digest = hashlib.sha256()
     with os.fdopen(os.open(tmp, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=d), "rb") as file:
-        require(hashlib.file_digest(file, "sha256").digest() == digest.digest())
-    if time.monotonic() >= deadline:
-        raise TimeoutError
+        require(os.path.samestat(st, os.fstat(file.fileno())))
+        while block := file.read(MIB):
+            guard(d, deadline)
+            digest.update(block)
+    require(digest.hexdigest() == verified_digest)
+    guard(d, deadline)
     vacant(d, name)
     os.link(tmp, name, src_dir_fd=d, dst_dir_fd=d, follow_symlinks=False)
     os.unlink(tmp, dir_fd=d)
     os.fsync(d)
     final = os.stat(name, dir_fd=d, follow_symlinks=False)
-    require(os.path.samestat(final, st) and final.st_nlink == 1)
+    require(os.path.samestat(final, st) and final.st_nlink == 1 and final.st_size == st.st_size)
+    guard(d, deadline)
     return digest.hexdigest(), final
 
 
 def describe(st):
     return {"uid": st.st_uid, "gid": st.st_gid, "inode": st.st_ino, "device": st.st_dev,
-            "permissions": stat.S_IMODE(st.st_mode), "bytes": st.st_size}
+            "mode": st.st_mode, "permissions": stat.S_IMODE(st.st_mode),
+            "bytes": st.st_size, "mtime_ns": st.st_mtime_ns}
 
 
 def record(d, fd, name, fields):
@@ -399,11 +522,14 @@ def snapshot(a, program):
         os.fsync(receipt)
         os.fsync(d)
         vacant(d, out.name)
+        guard(d, a["deadline"], preflight=True)
         s = walk(src, a["uid"])
         try:
             require(identity(s) == a["src"])
             a["ids"] = companions(a, s)
-            fields["source"] = describe(os.stat(Path(a["source"]).name, dir_fd=s, follow_symlinks=False))
+            st = os.stat(Path(a["source"]).name, dir_fd=s, follow_symlinks=False)
+            require([st.st_dev, st.st_ino] == a["ids"][0])
+            fields["source"] = describe(st)
             fields["source_mount_id"] = a["src"][2]
             fields["sidecars"] = {
                 kind: {"device": entry[0], "inode": entry[1], "uid": a["uid"], "gid": a["gid"]}
@@ -416,24 +542,35 @@ def snapshot(a, program):
         fd = os.memfd_create("snapshot", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         reason = "capture"
         try:
-            run_worker(a, fd, program, True)
+            proof = run_worker(a, fd, program, True, d)
         finally:
             parent_unchanged(a)
-        fields["mount_flags"] = BIND_FLAGS
+        require(set(proof) == {"pre_bind_mount_id", "bind_mount_id", "mount_flags"})
+        require(proof["pre_bind_mount_id"] != proof["bind_mount_id"])
+        require(set(BIND_FLAGS) <= set(proof["mount_flags"]) and "rw" not in proof["mount_flags"])
+        fields.update(proof)
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, SEALS)
         reason = "verification"
-        run_worker(a, fd, program, False)
+        verified = run_worker(a, fd, program, False, d)
+        require(image_size(verified["page_count"], verified["page_size"]) == os.fstat(fd).st_size)
+        require(re.fullmatch("[0-9a-f]{64}", verified["sha256"]))
+        fields.update(page_count=verified["page_count"], page_size=verified["page_size"])
         parent_unchanged(a)
         reason = "publication"
-        digest, result = publish(d, out.name, fd, token, a["deadline"])
+        digest, result = publish(d, out.name, fd, token, a["deadline"], verified["sha256"])
         record(d, meta, name, dict(fields, status="ok", rc=0, sha256=digest, output=describe(result),
                                    integrity_check="ok", foreign_key_errors=0))
+        guard(d, a["deadline"])
         os.unlink(evidence, dir_fd=d)
         os.fsync(d)
         return {"status": "ok"}
     except Exception as error:
         if isinstance(error, (TimeoutError, subprocess.TimeoutExpired)):
             reason = "timeout"
+        elif isinstance(error, CapacityError):
+            reason = "capacity"
+        elif isinstance(error, SourceAccessError):
+            reason = "source_access"
         os.write(receipt, (reason + "\n").encode())
         os.fsync(receipt)
         record(d, meta, name, dict(fields, status="failed", reason=reason))
@@ -447,6 +584,8 @@ def snapshot(a, program):
 def main():
     os.umask(0o077)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    cap(resource.RLIMIT_AS, 2 * LIMIT + 256 * MIB)
+    cap(resource.RLIMIT_FSIZE, LIMIT)
     null = os.open("/dev/null", os.O_RDWR)
     os.dup2(null, 0)
     os.dup2(null, 2)

@@ -10,7 +10,7 @@ rez viacerých databáz. Zatvorená DB patrí do samostatného postupu.
 ## Spustenie
 
 Over SHA-256 samostatného skriptu oproti schválenej revízii. Ulož ho mimo
-zapisovateľných stromov služby pod rootom, bez symlinkov. Ako root z `/`
+zapisovateľných stromov služby pod rootom, bez symlinkov. Ako root z `/` s povinným `-ISB`
 nahraď zástupné hodnoty; `NEW` je **nový názov súboru**. Cesty sú viditeľné
 v argumentoch procesov, nedávaj do nich tajomstvá.
 
@@ -26,30 +26,54 @@ v argumentoch procesov, nedávaj do nich tajomstvá.
   `/proc`, `nosymfollow`, tmpfs, zapečatený `memfd` a lokálny FS s hardlinkmi
   a `fsync`. Timeout 1–900 s zahŕňa kontroly; na ukončenie rátaj s ďalšími
   sekundami. Proces v neprerušiteľnom kernelovom I/O môže skončiť neskôr.
-- DB aj výsledný obraz najviac 512 MiB. Rátaj s približne trojnásobkom
-  veľkosti obrazu v RAM plus réžiou, diskovým priestorom na kópiu a rastom
-  WAL počas čítania. Pri nedostatočnej rezerve zastav postup.
+- Hlavný súbor aj logický obraz najviac **1 GiB**. Pred čítaním musí byť
+  `MemAvailable` aj priestor dostupný na cieľovom FS ≥12 GiB. Pri poklese pod
+  9 GiB nastane STOP (`capacity`), s rezervou nad hranicou 8 GiB. Kontrola
+  počas práce procesov každých 100 ms a pri prenose po 1 MiB. Operátor navyše
+  overí limity cgroup, rast WAL na zdroji a rezervu pri súbežnej záťaži.
+- Staging tmpfs má 1 GiB + 32 MiB na réžiu žurnálu, limit jedného súboru je
+  1 GiB. Pre čítanie je limit adresného priestoru 256 MiB a SQLite 128 MiB;
+  pri obnove sa pripočítajú dve veľkosti obrazu k prvému a jedna k druhému.
+  Mapovanie je len na čítanie. Limity procesov nezahŕňajú všetku pamäť FS.
 - Vyžadujú sa absolútne cesty, dôveryhodní vlastníci a stabilné lokálne
   adresáre bez výmen, DDL, rotácie či nepriateľského procesu pod rovnakým UID.
   Zdrojový adresár nesmie byť mountpoint ani obsahovať ďalšie mounty. Cieľový
-  adresár musí byť samostatný `root:root 0700`, mimo zdroja a rotácie.
+  adresár musí byť samostatný `root:root 0700`, mimo zdroja a rotácie;
+  môže byť aj pod ďalším adresárom prístupným len rootovi.
   Výstup aj odlišný súbor `.json` musia byť nové v tom istom adresári.
   `/var/tmp` je vyhradené pre privátny tmpfs. Nepoužívaj aliasy cez bind.
+- Vlastník každého adresára na ceste k zdroju musí byť root alebo zadané UID,
+  bez zápisu pre skupinu/ostatných (výnimka: root so sticky bitom). Po odobratí
+  doplnkových skupín musí mať UID s primárnym GID právo `x` na predkoch,
+  `r+x` na priamom adresári a `r` na DB aj každom sidecare. Rozhodujú aj ACL.
+  `0750` môže vyhovovať vlastníkovi alebo skupine; nepriechodná cesta skončí
+  `source_access`. Nemeň vlastníctvo, oprávnenia ani ACL.
 - `WAL` vyžaduje hlavičku 2/2 a existujúce `-wal` aj `-shm`; prípustný je aj
   nulový WAL po skrátení. `DELETE` vyžaduje 1/1 bez žurnálu a bez WAL/SHM.
   Súbory musia byť bežné, s jediným odkazom, rovnakým očakávaným nenulovým
   UID/GID a bez skupinového či verejného zápisu. Chýbajúce súbory nedopĺňaj.
+  **Otvorený audit Collection Ops `root:root` je vylúčený** aj pri hlavičke
+  1/1 bez žurnálu. Ojedinelé pozorovanie bez otvoreného FD nestačí pre studenú
+  kópiu. Vyžaduje sa samostatný schválený postup so zaručenou nečinnosťou.
 
 ## Výsledok a rollback
 
 Zdroj sa číta cez RO bind, `mode=ro`, `query_only`, `BEGIN` a `SELECT` na
 rovnakom spojení ako SQLite backup. Iba kópia sa zmení na `DELETE`. Druhý
-proces bez privilégií overí zapečatený obraz v RAM (`integrity_check`, FK).
-Root overí SHA-256 zapísaných bajtov a publikuje súbor `0600` bez prepísania.
+proces bez privilégií má vlastný mount namespace so zakrytým adresárom zdroja.
+Overí zapečatený obraz v RAM (`integrity_check`, FK). Root porovná SHA-256
+znovu prečítaného výstupu s digestom tohto obrazu a publikuje `0600` bez prepísania.
 
-Konzola vráti iba stav a prípadnú kategóriu chyby. Súkromný JSON `0600`
-obsahuje UID/GID, inode, overené príznaky RO bindu, režim, limit, rc a pri
-úspechu SHA-256 výstupu. `source_mount_id` patrí pôvodnému pripojeniu.
+Konzola vráti iba stav a prípadnú kategóriu chyby. Súkromný JSON `0600`:
+
+- `source` opisuje hlavný súbor pred čítaním: `uid`, `gid`, `device`, `inode`,
+  `bytes`, celé `mode` zo stat, `permissions` a `mtime_ns`. `output` má rovnaké
+  polia. `page_count × page_size = output.bytes` zahŕňa potvrdené dáta WAL;
+  `source.bytes` sa môže líšiť. `sha256` patrí výslednému obrazu.
+- `source_mount_id` patrí rodičovi; `pre_bind_mount_id`, `bind_mount_id` a
+  namerané `mount_flags` po remounte patria súkromnému namespace. Režim DB,
+  identita sidecarov, časový limit, stav a rc sú samostatné polia.
+
 Prijmi iba **rc 0**, `status=ok` v oboch výstupoch, `rc=0` v metadátach
 a zhodu `sha256` s nezávislým prepočtom. Over aj očakávaný obsah a obnovu
 v izolácii. Každý iný stav vrátane neúplných metadát alebo
@@ -58,13 +82,29 @@ aj prípadný výstup ako nepotvrdené dôkazy; bez nového schválenia neopakuj
 Rollback na živom zdroji je bez úkonu. Neodstraňuj sidecary, nespúšťaj
 checkpoint, nemeň počítadlá ani neobnovuj DB cez bežiacu službu.
 
+## Odovzdanie W0-D
+
+Vytvor OUT a META (`.json`) mimo plochého payloadu na tom istom koreňovom
+súborovom systéme. Až po úspešnom ukončení CLI over oba zatvorené súbory,
+ich veľkosti a samostatné SHA-256. Nadradený postup priradí každému vlastné
+nepriehľadné ID bez bodky a samostatne uloží rolu a cestu. Presuň každý súbor
+bez prepísania (`renameat2` s `RENAME_NOREPLACE`), over inode a digest pod
+novým ID a vykonaj `fsync` oboch adresárov. Pri kolízii, inom zariadení alebo
+čiastočnom presune STOP; bez ďalšej kópie DB a bez opakovania pokusu.
+
 ## Syntetické testy iba na DEV
 
 Ako root v dôveryhodnej kópii repozitára; testy používajú výhradne vlastné
-dočasné súbory a kontrolujú tabuľku pripojení rodiča.
+dočasné súbory a kontrolujú tabuľku pripojení rodiča. Vyžadujú podporu POSIX
+ACL na dočasnom FS a rovnaké počiatočné rezervy ako CLI.
 
 ```sh
 /usr/bin/env -i PATH=/usr/bin:/bin LANG=C.UTF-8 /usr/bin/nice -n19 \
   /usr/bin/unshare --mount --propagation private --net -- \
   /usr/bin/python3 -ISB tools/ops/test_sqlite_snapshot.py --isolated-dev
 ```
+
+`--isolated-dev --large` vyberie výlučne jeden veľký syntetický test. Iba
+samostatne po schválení, bez inej veľkej sady, s externým časovým limitom
+a dohľadom nad rezervou ≥10 GiB RAM a ≥9 GiB voľného disku. Vstupná kontrola
+testu vyžaduje >15 GiB RAM, >13 GiB na dočasnom FS a >10 GiB na `/`.
