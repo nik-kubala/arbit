@@ -1171,3 +1171,61 @@ class DeepLinkTarget:
 ### A.3 Odložené mimo Wave 2B
 - CLI nástroj `surebetctl config` a samostatný agregačný endpoint `/api/telemetry/summary` (C12) — odložené do post-deploy iterácie po nasadení a overení Wave 2B na produkčnom Inspectore.
 - Aktivácia `unified_300s` TTL a 20 RPS v produkcii, manuálne overenie/odstránenie Tipos `ACCESS-STOP` po konfigurácii proxy a podpora `socks5h` v Python prostredí (`PySocks` nie je nainštalovaný v `requirements.txt` — pre `socks5h` sa fail-closed zastaví, kým nebude doplnený `PySocks`, zatiaľ čo `http`/`https` proxy funguje priamo).
+
+---
+
+## C14. Trvalá ohraničená 14-dňová história RAM (`memory.durable` v `surebet-host-status/1`)
+
+### 1. Účel
+Nízko-latenčná `history.json` monitora sa prepisuje celá pri každom polle a rotovala po ~50 min
+(200 vzoriek × 15 s / 256 KiB). C14 pridáva **append-only** trvalú históriu per-service RAM
+s retention 14 dní pre trendové analýzy, reserve warning a detekciu udržaného rastu.
+
+### 2. Producent a konzument
+- **Producent:** `surebet/server/monitor.py` (`--ram-history-dir`, predvolene `<history parent>/ram-history/`).
+- **Konzument UI:** Inspector `admin.js`/`admin_model.js` číta `memory.durable` zo status.json.
+- **Konzument telemetry:** `ram_history.read_reader_history()` pre backend reader counters.
+
+### 3. Úložisko: streamy a stropy
+| Stream | Cadencia | Obsah |
+|---|---|---|
+| host | 5 s | MemAvailable MB, CPU/mem PSI some avg10 |
+| svc | 15 s | MemoryCurrent + cgroup memory.stat anon + MainPID per služba |
+| rss | 60 s | RSS/PSS **suma** cez PIDy z fresh scanu |
+| readers | pri zmene | reader counters, dedup na zápise podľa (role, at, pid) |
+
+| Parameter | Hodnota |
+|---|---|
+| Retention | 14 dní |
+| Max denný súbor | 16 MiB (kontrola PRED appendom) |
+| Max adresár | 256 MiB (izolovaný 32-service workload: 15.14 MiB/deň → ~212 MiB/14 dní; závisí od dĺžky mien) |
+| Súbory | 0600, `O_NOFOLLOW`, `lstat` kontrola (žiadny symlink) |
+| Preagregácia | stream riadok po riadku, nikdy celý raw do RAM |
+| Zlyhanie | tiché preskočenie + `incomplete` flag per stream v statuse |
+
+**Cadencie:** `--interval` (15 s) = full collect; `--host-interval` (5 s) = lacné host vzorky
+medzi full collectmi (na full ticku sa preskočí – žiadny duplicit). `--interval 0` = one-shot.
+
+### 4. `memory.durable` v status.json
+- `ranges`: preagregované 1h (max 12 bodov/5-min), 6h (max 24/15-min), 24h (max 24/1-h)
+- `reserve`: `level` (ok/warn/critical/unknown), `headroom_mb`, `available_mb`, `baseline_mb`,
+  `trend` (stable/falling/rising), `stale`. **Reserve = headroom nad `MIN_AVAILABLE_GIB × 1024` MB**
+  (8 GiB = 8192 MB). `critical` = pod prahom, `warn` = headroom < 1 GiB. Čerstvý pri každom
+  full statuse (nie 240 s cache). Guard sa nemodifikuje.
+- `growth`: udržaný rast per (služba, MainPID) – online akumulátor O(1) pamäť, reset pri
+  PID zmene/medzere/chýbajúcom PID, filter voči live MainPID. Missing data ≠ growth.
+- `incomplete`: bounded telemetry – ktorý stream má zlyhaný zápis (host/svc/rss/readers/rss_partial)
+- `oldest_at`/`newest_at`: z filtrovaného streamu
+
+### 5. reader-memory.json (C14a)
+Monitor číta `<state_dir>/<role>/reader-memory.json` pre `role` ∈ {`inspector`, `scanner`}.
+Kanonická cesta: `/var/lib/surebet-server/<role>/reader-memory.json` (zdieľaný state root
+s monitorom). Reader strana zapisuje cez `reader_memory.default_output_path(role)`
+– nikdy do source checkout.
+
+- Count polia (`fixtures`, `markets`, `selections`, `vector_pairs`, `vector_fixtures`,
+  `allocated_blocks`) môžu byť `null` – nikdy sa nekoerčujú na nulu; bool/NaN/inf/huge int = `null`.
+- `arena_*` polia sú vždy `null` (žiadne bezpečné verejné CPython API pre arena štatistiky).
+- Platnosť: `at` ≤ 150 s, nie v budúcnosti, `pid` = `MainPID` bežiacej jednotky.
+  Bez platného aktívneho MainPID sa vzorka zamietne. Bool `version` sa zamietne.
+- Dedup na zápise podľa (role, at, pid). Žiadne raw reader metriky v UI.
