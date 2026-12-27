@@ -61,8 +61,9 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
   // Jedna CDP relácia = jedna karta; pri výmene karty sa pripojí nová relácia, počítadlá stránky pokračujú.
   function attach(s) {
     const pending = new Map(), sockets = new Map();
-    const finish = (id, e) => { pending.delete(id); return e; };
-    s.on('Network.requestWillBeSent', p => {
+    // Plochá child relácia môže mať rovnaké requestId ako karta.
+    const onPage = (event, fn) => s.on(event, (p, sid) => { if (!sid) fn(p); });
+    onPage('Network.requestWillBeSent', p => {
       const r = p.request || {};
       const prev = pending.get(p.requestId);
       if (prev && p.redirectResponse) {        // predošlý skok presmerovania skončil: jeho hlavičky prišli
@@ -82,45 +83,43 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
       if (page) add(key, 'page_requests', 1);
       add(key, 'tx', requestBytes(r));
     });
-    s.on('Network.requestWillBeSentExtraInfo', p => {      // skutočné hlavičky vrátane cookies (len spresnenie odhadu)
+    onPage('Network.requestWillBeSentExtraInfo', p => {      // skutočné hlavičky vrátane cookies (len spresnenie odhadu)
       const e = pending.get(p.requestId);
       if (!e) return;
       const full = headerBytes(p.headers);
       if (full > e.txh) { add(e.key, 'tx', full - e.txh); e.txh = full; }
     });
-    s.on('Network.requestServedFromCache', p => { const e = pending.get(p.requestId); if (e) e.cached = true; });
-    s.on('Network.responseReceived', p => {
+    onPage('Network.requestServedFromCache', p => { const e = pending.get(p.requestId); if (e) e.cached = true; });
+    onPage('Network.responseReceived', p => {
       const e = pending.get(p.requestId), r = p.response || {};
       if (!e) return;
       e.status = r.status || 0;
-      e.hdr = r.encodedDataLength || 0;
+      e.hdr = Math.max(0, r.encodedDataLength || 0);
+      e.identity = !Object.entries(r.headers || {}).some(([k, v]) =>
+        k.toLowerCase() === 'content-encoding' && String(v).trim().toLowerCase() !== 'identity');
       if (r.fromDiskCache || r.fromServiceWorker || r.fromPrefetchCache || r.fromEarlyHints) e.cached = true;
     });
-    s.on('Network.dataReceived', p => {
+    onPage('Network.dataReceived', p => {
       const e = pending.get(p.requestId);
       if (e) { e.dec += p.dataLength || 0; e.enc += p.encodedDataLength || 0; }
     });
-    s.on('Network.loadingFinished', p => {
+    function finish(p, aborted) {
       const e = pending.get(p.requestId);
       if (!e) return;
-      finish(p.requestId, e);
-      const n = p.encodedDataLength || 0;
+      pending.delete(p.requestId);    // rozhoduje prvá koncová udalosť
+      // Pri prerušení môže CDP oznámiť dáta skôr než ich sieťovú dĺžku. Dĺžky sa dorovnávajú
+      // za celú odpoveď (nie po kusoch); pri kompresii je známa iba dolná hranica zo siete.
+      const partial = e.identity && !e.cached ? Math.max(e.enc, e.dec) : e.enc;
+      const n = aborted ? e.hdr + partial : p.encodedDataLength || 0;
       if (e.cached) add(e.key, 'cached', 1);
       add(e.key, 'rx', n);
       if (e.page) add(e.key, 'page_rx', n);
-      if (n > e.hdr) { add(e.key, 'body_wire', n - e.hdr); add(e.key, 'body', e.dec); }
-      if (e.status >= 400) { add(e.key, 'failed', 1); add(e.key, 'failed_rx', n); }
-    });
-    s.on('Network.loadingFailed', p => {
-      const e = pending.get(p.requestId);
-      if (!e) return;
-      finish(p.requestId, e);
-      const n = e.hdr + e.enc;                 // čo stihlo prísť (dataReceived.encodedDataLength môže byť 0)
-      add(e.key, 'failed', 1);
-      add(e.key, 'rx', n);
-      add(e.key, 'failed_rx', n);
-      if (e.page) add(e.key, 'page_rx', n);
-    });
+      if (n > e.hdr) add(e.key, 'body_wire', n - e.hdr);
+      if (n > e.hdr || (aborted && !e.cached)) add(e.key, 'body', e.dec);
+      if (aborted || e.status >= 400) { add(e.key, 'failed', 1); add(e.key, 'failed_rx', n); }
+    }
+    onPage('Network.loadingFinished', p => finish(p, false));
+    onPage('Network.loadingFailed', p => finish(p, true));
     s.on('Network.webSocketCreated', p => { const h = hostOf(p.url); if (h) sockets.set(p.requestId, 'ws ' + h); });
     s.on('Network.webSocketFrameReceived', p => {
       const key = sockets.get(p.requestId);
