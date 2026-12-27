@@ -20,6 +20,8 @@ from typing import Any, Callable
 
 from .memory_monitor import (GUARD_UNIT, compute_growth as _sustained_growth,
                              guard_info, read_guard_journal)
+from .ram_history import (DurableRamHistory, READER_ROLES, RESERVE_BASELINE_MB,
+                          RESERVE_WARN_HEADROOM_MB, read_reader_memory)
 
 SCHEMA = "surebet-host-status/1"
 HISTORY_MAX_BYTES = 256 * 1024
@@ -153,6 +155,26 @@ def read_memory_events(proc_root: str, unit: str, control_group: Any = None) -> 
             if v >= 0:
                 out[parts[0]] = v
     return out or None
+
+
+def read_memory_stat_anon(proc_root: str, unit: str, control_group: Any = None) -> float | None:
+    """cgroup memory.stat `anon` v MB pre jednotku; nečitateľné/chýbajúce = None.
+    Lacné čítanie jedného súboru – vhodné pre 15 s cadenciu bez systemctl."""
+    rel = _cg_rel(control_group, unit)
+    d = _cgroup_dir(proc_root, rel) if rel else None
+    if d is None:
+        return None
+    for line in _read_lines(d / "memory.stat") or []:
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "anon":
+            try:
+                v = int(parts[1])
+            except ValueError:
+                return None
+            if v >= 0:
+                return round(v / 1048576.0, 1)
+            return None
+    return None
 
 
 def _smaps_mb(path: Path) -> tuple[float | None, float | None]:
@@ -510,7 +532,8 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
                  processes_truncated: bool = False,
                  sizes: list[dict[str, Any]] | None = None,
                  state_dir: str | None = None,
-                 guard: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
+                 guard: dict[str, Any] | None = None,
+                 durable: dict[str, Any] | None = None) -> tuple[dict[str, Any], list[str]]:
     """Čistá funkcia bez I/O okrem voliteľných čítaní; testy dodajú vstupy ručne.
     Growth = udržaný rast RSS jedného PID (nie tvrdenie o úniku pamäte)."""
     samples = history.get("samples") or []
@@ -615,6 +638,56 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
         history["guard_stop_at"] = float(guard_stop_at)
     if guard_stop_reason:
         history["guard_stop_reason"] = str(guard_stop_reason)[:240]
+    # ---- durable 14-day RAM history: preaggregated ranges + reserve/growth warnings ----
+    durable_out: dict[str, Any] | None = None
+    if isinstance(durable, dict):
+        # Incomplete flagy sa surfajjú AJ pri available=False (prvý zápis zlyhal)
+        incomplete = durable.get("incomplete")
+        if isinstance(incomplete, dict) and incomplete:
+            _STREAM_LABELS = {
+                "host": "hostiteľské vzorky",
+                "svc": "vzorky služieb",
+                "rss": "RSS/PSS agregáty",
+                "readers": "telemetria čitateľov",
+                "rss_partial": "RSS/PSS sken (orezaný zoznam procesov)",
+            }
+            failed = [_STREAM_LABELS.get(k, k) for k, v in incomplete.items() if v]
+            if failed:
+                alerts.append(f"RAM história neúplná: {', '.join(failed)}")
+        if durable.get("available"):
+            durable_out = durable
+            reserve = durable.get("reserve")
+            if isinstance(reserve, dict):
+                r_level = reserve.get("level")
+                r_headroom = reserve.get("headroom_mb")
+                r_avail = reserve.get("available_mb")
+                r_baseline = reserve.get("baseline_mb")
+                r_trend = reserve.get("trend")
+                # None-safe formátovanie – malformed reserve nesmie hodiť
+                def _fmt(v: Any) -> str:
+                    return f"{v:.0f}" if isinstance(v, (int, float)) and not isinstance(v, bool) else "?"
+                _headroom_ok = (isinstance(r_headroom, (int, float))
+                                and not isinstance(r_headroom, bool))
+                # Alert len pri skutočne nízkom headroome – falling trend pri vysokom
+                # headroome NESMIE vytvoriť false "Malá rezerva" (compute_reserve
+                # eskaluje ok→warn pri falling aj pri vysokom headroome)
+                if r_level == "critical" and _headroom_ok:
+                    alerts.append(f"RAM pod prahom zastavenia zberu: rezerva {_fmt(r_headroom)} MB "
+                                  f"(voľných {_fmt(r_avail)} MB < prah {_fmt(r_baseline)} MB)")
+                elif (r_level == "warn" and _headroom_ok
+                      and r_headroom < RESERVE_WARN_HEADROOM_MB):
+                    # "Malá rezerva" len pri SKUTOČNE nízkom headroome,
+                    # nie len preto že level==warn z falling eskalácie
+                    alerts.append(f"Malá rezerva do zastavenia zberu: {_fmt(r_headroom)} MB "
+                                  f"nad prahom {_fmt(r_baseline)} MB")
+                elif (r_trend == "falling" and _headroom_ok
+                      and r_headroom < RESERVE_WARN_HEADROOM_MB * 2):
+                    # Falling trend hlásime len ak je headroom už relatívne nízky
+                    alerts.append("Rezerva do zastavenia zberu klesá (posledná hodina)")
+            for g in (durable.get("growth") or []):
+                if isinstance(g, dict) and isinstance(g.get("unit"), str):
+                    alerts.append(f"{g['unit']}: trvalý rast RAM "
+                                  f"{g.get('from_mb', '?')} → {g.get('to_mb', '?')} MB")
     status = {
         "schema": SCHEMA,
         "at": now,
@@ -642,6 +715,7 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             "events": {k: units[k].get("memory_events") for k in units
                        if "memory_events" in units[k]},
             "sizes": sizes_now,
+            "durable": durable_out,
         },
         "alerts": alerts,
     }
@@ -660,7 +734,8 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                  runner: Callable[[list[str]], str] | None = None,
                  proc_root: str = "/proc", state_dir: str | None = None,
                  approval_path: str = MEMORY_APPROVAL_PATH,
-                 journal_runner: Callable[[list[str]], str] | None = None) -> dict[str, Any]:
+                 journal_runner: Callable[[list[str]], str] | None = None,
+                 ram_history: DurableRamHistory | None = None) -> dict[str, Any]:
     history = load_history(history_path)
     names = units if units is not None else (list_units(unit_prefix, runner) or
                                              [unit_prefix + n for n in
@@ -690,6 +765,79 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                        last_stop_at=stop_at, last_stop_reason=stop_reason)
     history["guard_state"] = guard["state"]
     history["guard_approved"] = guard["approved"]
+    # ---- durable RAM history: host 5s + service 15s + rss 60s + readers ----
+    # Celý blok je v try/except – chyba durable nesmie zhodiť normal status.
+    durable_snapshot: dict[str, Any] | None = None
+    if ram_history is not None:
+        try:
+            meminfo_now = read_meminfo(str(Path(proc_root) / "meminfo"))
+            psi_now = read_psi(proc_root)
+            avail_now = _num_or_none(meminfo_now.get("MemAvailable"), 1)
+            cpu_psi_now = _num_or_none((psi_now.get("cpu") or {}).get("some"), 2) if isinstance(psi_now.get("cpu"), dict) else None
+            mem_psi_now = _num_or_none((psi_now.get("memory") or {}).get("some"), 2) if isinstance(psi_now.get("memory"), dict) else None
+            # Host vzorka (5 s cadencia – lacné čítanie /proc, bez systemctl)
+            ram_history.record_host(float(now), avail_now, cpu_psi_now, mem_psi_now)
+            # Service vzorky (15 s – MemoryCurrent + cgroup anon + MainPID zo systemctl)
+            svc_units: dict[str, tuple[float | None, float | None, int | None]] = {}
+            for name in names:
+                props = raw.get(name) or {}
+                mem = props.get("MemoryCurrent")
+                mem_mb = round(mem / 1048576.0, 1) if isinstance(mem, int) and not isinstance(mem, bool) and mem >= 0 else None
+                anon_mb = read_memory_stat_anon(proc_root, name, props.get("ControlGroup"))
+                main_pid = props.get("MainPID")
+                pid_val = main_pid if isinstance(main_pid, int) and not isinstance(main_pid, bool) and main_pid > 0 else None
+                svc_units[name] = (mem_mb, anon_mb, pid_val)
+            ram_history.record_service(float(now), svc_units)
+            # RSS/PSS agregáty (60 s – len z fresh scanu, SUMA cez PIDy nie priemer)
+            if fresh_at is not None:
+                rss_units: dict[str, tuple[float | None, float | None]] = {}
+                agg: dict[str, list[float]] = {}
+                for row in fresh:
+                    unit = row.get("unit")
+                    if not isinstance(unit, str):
+                        continue
+                    rss = row.get("rss_mb")
+                    pss = row.get("pss_mb")
+                    a = agg.setdefault(unit, [0.0, 0.0, 0, 0])
+                    if isinstance(rss, (int, float)) and not isinstance(rss, bool):
+                        a[0] += float(rss); a[2] += 1
+                    if isinstance(pss, (int, float)) and not isinstance(pss, bool):
+                        a[1] += float(pss); a[3] += 1
+                for unit, (rs, ps, rn, pn) in agg.items():
+                    rss_units[unit] = (round(rs, 1) if rn else None,
+                                       round(ps, 1) if pn else None)
+                ram_history.record_rss(float(now), rss_units)
+            # reader-memory.json pre inspector/scanner – validácia voči MainPID
+            effective_state_dir = state_dir or disk_path
+            for role in READER_ROLES:
+                unit_name = f"{unit_prefix}{role}.service"
+                props = raw.get(unit_name) or {}
+                main_pid = props.get("MainPID")
+                active_pid = main_pid if isinstance(main_pid, int) and not isinstance(main_pid, bool) and main_pid > 0 else None
+                sample = read_reader_memory(effective_state_dir, role, now=float(now),
+                                            active_main_pid=active_pid)
+                ram_history.record_reader(sample)
+            # Zber live MainPID pre filtráciu growth (reštart = stará PID sa nehlási)
+            live_pids: dict[str, int | None] = {}
+            for name in names:
+                props = raw.get(name) or {}
+                mp = props.get("MainPID")
+                live_pids[name] = mp if isinstance(mp, int) and not isinstance(mp, bool) and mp > 0 else None
+            durable_snapshot = ram_history.snapshot(float(now), live_pids=live_pids)
+            # Čerstvý reserve z AKTUÁLNEJ hodnoty MemAvailable – prepíše cache
+            # (cache má charty/trendy 240 s, ale reserve musí byť vždy fresh)
+            if durable_snapshot is not None:
+                if durable_snapshot.get("available"):
+                    fresh_reserve = ram_history.refresh_reserve(avail_now, now=float(now))
+                    durable_snapshot = {**durable_snapshot, "reserve": fresh_reserve}
+                # RSS partial flag – fresh_trunc znamená orezaný zoznam procesov.
+                # Pridá sa AJ pri available=False (prvý zápis zlyhal).
+                if fresh_trunc:
+                    inc = dict(durable_snapshot.get("incomplete") or {})
+                    inc["rss_partial"] = True
+                    durable_snapshot = {**durable_snapshot, "incomplete": inc}
+        except Exception:
+            durable_snapshot = None   # durable zlyhanie nikdy nezhodí status
     status, _ = build_status(now, raw, history, disk_path=disk_path,
                              meminfo=read_meminfo(str(Path(proc_root) / "meminfo")),
                              psi=read_psi(proc_root), swap_counters=read_vmstat(proc_root),
@@ -697,7 +845,8 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                              processes=fresh if fresh_at is not None else None,
                              processes_at=fresh_at,
                              processes_truncated=fresh_trunc,
-                             state_dir=state_dir or disk_path, guard=guard)
+                             state_dir=state_dir or disk_path, guard=guard,
+                             durable=durable_snapshot)
     save_history(history_path, history)
     p = Path(out_path)
     try:
@@ -710,23 +859,58 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
     return status
 
 
+def collect_host_only(now: float, proc_root: str = "/proc",
+                      ram_history: DurableRamHistory | None = None) -> None:
+    """Lacná host vzorka bez systemctl – len /proc/meminfo + PSI.
+    Volá sa medzi full collectmi pre 5 s cadenciu durable host streamu."""
+    if ram_history is None:
+        return
+    meminfo = read_meminfo(str(Path(proc_root) / "meminfo"))
+    psi = read_psi(proc_root)
+    avail = _num_or_none(meminfo.get("MemAvailable"), 1)
+    cpu_psi = _num_or_none((psi.get("cpu") or {}).get("some"), 2) if isinstance(psi.get("cpu"), dict) else None
+    mem_psi = _num_or_none((psi.get("memory") or {}).get("some"), 2) if isinstance(psi.get("memory"), dict) else None
+    ram_history.record_host(float(now), avail, cpu_psi, mem_psi)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m surebet.server.monitor",
                                  description="Host monitor → surebet-host-status/1")
     ap.add_argument("--out", required=True, help="výstupný JSON (číta ho Inspector --host-status)")
     ap.add_argument("--history", required=True, help="ohraničený hist. súbor pre cpu_pct/restarty")
-    ap.add_argument("--interval", type=float, default=15.0, help="sekundy medzi zápismi (0 = raz)")
+    ap.add_argument("--interval", type=float, default=15.0, help="sekundy medzi full zápismi (0 = raz)")
+    ap.add_argument("--host-interval", type=float, default=5.0,
+                    help="sekundy medzi lacnými host vzorkami do durable histórie (0 = vypnuté)")
     ap.add_argument("--unit-prefix", default="surebet-server-")
     ap.add_argument("--disk-path", default="/var/lib/surebet-server")
     ap.add_argument("--proc-root", default="/proc")
+    ap.add_argument("--ram-history-dir", default=None,
+                    help="adresár trvalej 14-dňovej RAM histórie (predvolene <history parent>/ram-history)")
     a = ap.parse_args(argv)
     interval = max(0.0, a.interval)
-    while True:
+    host_interval = max(0.0, a.host_interval)
+    ram_dir = a.ram_history_dir or str(Path(a.history).resolve().parent / "ram-history")
+    ram_hist = DurableRamHistory(ram_dir)
+    if interval <= 0:
+        # One-shot režim: jediný full collect, žiadny loop
         collect_once(time.time(), a.out, a.history, a.unit_prefix, disk_path=a.disk_path,
-                     proc_root=a.proc_root)
-        if interval <= 0:
-            break
-        time.sleep(interval)
+                     proc_root=a.proc_root, ram_history=ram_hist)
+        return 0
+    # Multi-cadencia loop: tick na min(interval, host_interval)
+    tick = min(interval, host_interval) if host_interval > 0 else interval
+    last_full = 0.0
+    while True:
+        now = time.time()
+        full_due = now - last_full >= interval
+        # Lacná host vzorka LEN keď full collect NIE JE due – inak duplicit
+        # (collect_once už host zaznamená v rámci full collectu)
+        if host_interval > 0 and not full_due:
+            collect_host_only(now, proc_root=a.proc_root, ram_history=ram_hist)
+        if full_due:
+            collect_once(now, a.out, a.history, a.unit_prefix, disk_path=a.disk_path,
+                         proc_root=a.proc_root, ram_history=ram_hist)
+            last_full = now
+        time.sleep(tick)
     return 0
 
 

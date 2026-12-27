@@ -96,6 +96,22 @@ def _full_rows(fid: str) -> dict:
     return fx
 
 
+def test_relative_socket_cannot_authorize_cooperative_stamps():
+    from unittest.mock import patch
+    from ...ingestion.contract import selection_stamp
+
+    item = _item(detail=True, fid=AB)
+    raw = next(f for f in item["data"]["fx"] if str(f["id"]) == AB)
+    for _, _, market in _mk_rows(raw):
+        for outcome in market.get("outcomes") or ():
+            outcome["coop_observed_at"] = item["started_at"]
+    with patch.dict("os.environ", {"SUREBET_COOP_SOCKET": "relative/socket"}, clear=True):
+        src = CaptureSource(clock=lambda: DETAIL_AT)
+    _feed(src, item)
+    offered = [s for m in _fixtures(src)[AB].markets for s in m.selections if s.offered]
+    assert offered and all(selection_stamp(s) is None for s in offered)
+
+
 # ------------------------------------------------------------------------------------------ mapovanie
 def test_mapping_roles_and_semantics():
     """Tabuľka šablón z legacy `market_of`: role, obdobie, rozsah, jednotka, čiara – z natívnych riadkov."""

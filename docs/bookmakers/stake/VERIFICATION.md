@@ -1,6 +1,6 @@
 # Stake – správa o overení integrácie
 
-26. 12. 2026 · [`stake`](../../../surebet/bookmakers/stake/) · `surebet-odds/1`
+27. 12. 2026 · [`stake`](../../../surebet/bookmakers/stake/) · `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -17,8 +17,15 @@ hodinami. Skutočná stránka ani jej odpovede sa neoverovali.
 Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára.
 
 - `python -m surebet.ingestion evidence stake`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
-- `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre Stake.
-- `python -m surebet.bookmakers.stake.tests`: 62 testov, kód 0 na Pythone 3.11, 3.13 a 3.15.
+- `check_integration.py stake`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre Stake.
+  `check_integration.py --all`: `TOTAL 10/10 passed`, kód 0. Pred opravou 9/10; adaptér čítal
+  prostredie priamo. Kontrola aj vzorky ostali nezmenené.
+- `python -m surebet.bookmakers.stake.tests`: `Stake adaptér: OK – 63 testov`, kód 0 na Pythone 3.11, 3.13 a 3.15.
+  Nový test overuje, že relatívna cesta nepovolí kooperatívne potvrdenia.
+- `python -m unittest surebet.coop.tests surebet.coop.tests_pair surebet.coop.tests_remediation`:
+  `OK` (84 testov), `python -m surebet.ingestion.tests`: `OK – 73 scenárov offline`, oba kód 0.
+- `node --test tools/bet365-cdp/test-coop-permit.mjs`: 32/32, kód 0. Izolované
+  `python -m surebet.main --demo --once --profile-scan`: 1 zápas, 0 nových správ, kód 0.
 - Parita s `df07ced7`: pri pevných hodinách a zjednotení náhodných epoch sa zhodovali všetky polia
   7 syntetických zápasov, 28 trhov a 64 výberov. Obe cesty cez register zachovali aj identitu súťaží
   a poradie výberov. Zhodovali sa všetky tri dávky (snímka, delta, vynútená snímka).

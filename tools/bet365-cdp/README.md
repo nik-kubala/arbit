@@ -165,6 +165,36 @@ a sám sa vráti, keď ju server vyberie zo zoznamu.
 - položky z Chance nesú `"via": "chance"` (brána podľa toho vie, že stojí len pomocný kanál, nie celý Tipsport);
   starému panelu (plán bez `disabled`) sa hlásenie o blokácii Chance neposiela, aby nezastavilo Tipsport.
 
+## PREMATCH: prehliadač a meranie prenosu
+
+`main.mjs` sa pripája cez CDP. Binárku vyberá `deploy/bin/surebet-browser prematch`
+z `browser-prematch.env`. Predvolené `PREMATCH_BROWSER=chromium` používa plné Chromium
+(`BROWSER_BIN` alebo systémová binárka) na Xvfb s profilom `controlled`. Bet365, LIVE,
+Phase B a ručné VNC zostávajú na plnom prehliadači.
+
+- **Voliteľný pilot po zlúčení, iba centrálny operátor:** overiť guard, schválené zdroje, zálohu
+  a návrat na pôvodné revízie. Skontrolovať efektívne `ExecStart` pre `browser@prematch`
+  aj `automat@prematch`: drop-iny v snímke nasadenia pripínajú samostatné vydania.
+  S vypnutým VNC nastaviť len `PREMATCH_BROWSER=chromium-headless-shell`.
+  Predvolená cesta je `/usr/lib/chromium/chromium-headless-shell`; inú overenú binárku rovnakej
+  verzie zadať absolútnou cestou `PREMATCH_HEADLESS_SHELL_BIN`. Shell má profil `controlled-shell`.
+- Pozastaviť automat PREMATCH, reštartovať iba príslušný prehliadač, overiť výber v denníku,
+  pripravenosť CDP a až potom obnoviť automat podľa schváleného plánu. Porovnať pri rovnakom
+  zaťažení izoláciu kariet, rozpočty a odmietnutia, identitu a vek ponúk v Gateway, prenos,
+  počet procesov, PSS a CPU. Pri STOP zachovať dôkazy a neobnovovať zber.
+- **Návrat a ručné VNC:** pred otvorením VNC alebo pri odchýlke vrátiť `PREMATCH_BROWSER=chromium`
+  a zopakovať riadenú výmenu. Pri štarte sa pri chýbajúcej binárke, neznámom režime,
+  nedostupnom CDP porte alebo nepotvrdenom vypnutí VNC vyberie plné Chromium s hlásením
+  `fallback`. Po spustení sa binárka automaticky nemení. Pri chybe štartu vrátiť aj
+  pôvodné pripnuté vydania podľa zálohy. Sandbox a obmedzenia štartu platia v oboch režimoch.
+
+`traffic.mjs` uzavrie HTTP požiadavku prvou koncovou udalosťou. Pri prerušení počíta prijaté
+hlavičky a časť tela. Iba pri nekomprimovanom prenose môže dekódovaná veľkosť doplniť
+oneskorenú sieťovú dĺžku. Pri kompresii je neúplná sieťová dĺžka dolná hranica.
+Offline: `node test-traffic-abort.mjs`, `python3 ../../deploy/test_browser_launcher.py`;
+pre každú binárku `CHROME_BIN=… node test-traffic.mjs` a `node smoke-transport-timing.mjs …`
+(lokálny server, dočasné profily). Výsledok nedokazuje správanie poskytovateľa.
+
 ## E2E test (offline)
 
 `venv/bin/python -m surebet.cdp_gateway.e2e --sites nike,doxxbet,synottip,tipsport,stake [--chance]` – postaví mock

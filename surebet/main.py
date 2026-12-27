@@ -3627,6 +3627,21 @@ def main():
         from .ingestion import runtime, wire     # ladenie (`python -m surebet.ingestion explain`) a ďalší čitatelia
         wire.serve(runtime.STORE, config.INGEST_HOST, config.INGEST_PORT, config.INGEST_REMOTE_TOKEN,
                    boost=runtime.boost_local)
+    if config.INGEST_REQUIRE_REMOTE and not (args.demo or args.once or args.live_once):
+        try:
+            from .ingestion import reader_memory, runtime as _rt
+
+            def _rm_stores():
+                return [_rt.STORE]
+
+            _rm_path = reader_memory.default_output_path("scanner")
+            if _rm_path is not None:
+                _rm_reporter = reader_memory.Reporter(
+                    _rm_stores, vector_caches_fn=reader_memory.scanner_vector_caches,
+                    path=_rm_path)
+                _rm_reporter.start()
+        except Exception:
+            log.exception("reader-memory telemetria sa nespustila")
     global _FEED
     feed = None if args.once else BackgroundFeed(providers)
     _FEED = feed
