@@ -13,9 +13,11 @@ from unittest.mock import patch
 from . import config, main, match_profiles, match_store, matcher, publication, telegram_calc
 from .bookmakers.fortuna import INFO as FORTUNA
 from .bookmakers.nike import INFO as NIKE
+from .bookmakers.tipos import INFO as TIPOS
 from .ingestion import bridge, runtime
 from .ingestion.adapter import BatchBuilder, Item
 from .ingestion.contract import NOT_APPLICABLE, WINNER, Fixture, Health, Market, Selection, Semantics, to_json
+from .ingestion.overlap import OverlapConsumer
 from .ingestion.store import OddsStore
 from .ingestion.tests import FakeAdapter
 from .inspector.arb import ArbSearch
@@ -187,7 +189,8 @@ class PublicationTests(_ProfileCase):
 class OverlapTests(_ProfileCase):
     def setUp(self):
         super().setUp()
-        self.builders = {info.key: BatchBuilder(info.bookmaker, "prematch", time.time) for info in (FORTUNA, NIKE)}
+        self.builders = {info.key: BatchBuilder(info.bookmaker, "prematch", time.time)
+                         for info in (FORTUNA, NIKE, TIPOS)}
         listed = {(b.bookmaker, b.source) for b in self.builders.values()}
         self.hub = Hub([Endpoint("offline", "fixture", listed=listed)], {}, clock=time.time)
         self.addCleanup(self.hub.close)
@@ -307,6 +310,30 @@ class OverlapTests(_ProfileCase):
             for entry in book.values():
                 self.assertFalse(entry["active_arb_candidate"])
                 self.assertIsNone(entry["best_profit_pct"])
+
+    def test_diagnostic_tip_cannot_boost_verified_pair(self):
+        # Fortuna a Niké majú spoločnú kotvu, ale zisk vznikne až s neovereným Tiposom.
+        self._push(FORTUNA, _fixture(FORTUNA, "cs"))
+        self._push(NIKE, _fixture(NIKE, "cs2", price=1.86))
+        self._push(TIPOS, replace(_fixture(TIPOS, "cs", dt=30), id="t", refs={}))
+        self.inp = self.search._input()
+        self.comp = self.lane.compute(self.inp)
+        snap = self._apply()
+        row, = [r for r in self.lane.view(True) if r["state"] == "active"]
+        self.assertTrue(row["identity_provisional"])
+        self.assertFalse(row["identity_verified"] or row["publication_verified"] or row["actionable"])
+        self.assertCountEqual([leg["bookmaker"] for leg in row["legs"]], [FORTUNA.bookmaker, TIPOS.bookmaker])
+        self.assertEqual((snap["stats"]["verified_entries"], snap["stats"]["diagnostic_entries"]), (2, 1))
+        consumer = OverlapConsumer(clock=time.time)
+        self.assertTrue(consumer.apply(snap))
+        for info, fid in ((FORTUNA, "f"), (NIKE, "n"), (TIPOS, "t")):
+            entry = consumer.entry(info.bookmaker, fid)
+            self.assertFalse(entry.active_arb_candidate)
+            self.assertIsNone(entry.best_profit_pct)
+            if info == TIPOS:
+                self.assertEqual(entry.priority_multiplier(), 1.0)
+            else:
+                self.assertLess(entry.priority_multiplier(), 1.0)
 
 
 if __name__ == "__main__":
