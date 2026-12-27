@@ -14,13 +14,14 @@ zapíše `start_failed` aj pri oneskorenej chybe a štart neopakuje. Dávku s cu
 identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
 
 - **HTTP:** `ingestion.adapter.BaseHttpAdapter` poskytuje oddelené `BatchBuilder`
-  a resync PREMATCH a prípadného in-play prúdu. Fortuna vlastní klienta, pravidlá
-  mapovania, plánovanie a životný cyklus vlákien.
+  a resync PREMATCH a prípadného in-play prúdu. MonacoBet používa iba PREMATCH.
+  Klienta, mapovanie, plánovanie a životný cyklus vlákien riadi príslušný adaptér.
 - **Chrome/CDP:** `ingestion.wire.BaseChromeAdapter.from_config(INFO)` číta
   `/odds/v1` z explicitného exportu alebo Gateway. Niké pridáva deklaráciu odkazov.
   Prehliadač vlastní oddelený kolektor. Pri explicitnom `INGEST_REMOTE`
   použije Runner `registry.build_remote()` bez volania lokálneho `build()`.
-  Čítačom je `RemoteAdapter` alebo jeho špecializácia `REMOTE_ADAPTER` (Niké).
+  Čítačom je `RemoteAdapter` alebo trieda z `REMOTE_ADAPTER`. Chance aj Tipsport
+  tu používajú `BaseChromeAdapter`. Bez presmerovania Tipsport číta prijímač rozšírenia.
   Prázdny export pre daný kľúč zablokuje aj použitie existujúceho producenta.
 - **Povolenie:** registrácia ani `BOOKMAKERS` neprebijú centrálnu konfiguráciu.
   Explicitný `mode` v `bookmakers.json` má prednosť pred `INFO.collector_mode`.

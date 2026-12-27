@@ -111,8 +111,12 @@ def test_recorded_counts_match_raw():
 
 
 def test_recorded_valid_contract():
-    problems = testkit.recorded_problems(recorded())
+    rows = recorded()
+    problems = testkit.recorded_problems(rows)
     assert not problems, problems[:10]
+    # Zmrazený výstup aadd8eda pred migráciou.
+    assert testkit.recorded_digest(INFO.bookmaker, rows) == (
+        "a54d1cffe51d8183518b81f107c2d7a1cd6de96e3f8b6c28e88c733a7cb9c68c")
 
 
 def test_cell_rejects_placeholder_and_invalid_ids():
@@ -742,7 +746,11 @@ def test_prune_old_started():
 
 
 def test_wire_roundtrip():
-    """Dávky zdroja prejdú wire.respond a RemoteAdapter rozhranie (/odds/v1)."""
+    """Predvolená brána aj explicitný export musia čítať rovnaký detail aj po resyncu."""
+    from unittest.mock import patch
+    from ... import config
+    from ...ingestion import registry
+
     now = AT
     src = _source_with(load("detail-8834443"), now)
     store = OddsStore(clock=lambda: now)
@@ -752,6 +760,18 @@ def test_wire_roundtrip():
     status, payload = wire.respond(store, "/odds/v1/changes",
                                    {"bookmaker": INFO.bookmaker, "source": SOURCE, "epoch": "", "after": ""})
     assert status == 200 and any(f["id"] == "8834443" for f in payload["fixtures"])
+    with patch.object(config, "CDP_GATEWAY_URL", "https://gateway.invalid"), \
+            patch.object(config, "INGEST_REMOTE", {}):
+        gateway = registry.build(INFO.key)
+    remote = registry.build_remote(INFO.key, "https://remote.invalid", "")
+    assert (gateway.url, remote.url) == ("https://gateway.invalid", "https://remote.invalid")
+    batches = [b for reader in (gateway, remote) for b in testkit.reader_replay(reader, store, SOURCE)]
+    assert testkit.batch_digest(batches) == "e59da17d4a286c84ec879b16b1c9583a229422379184ca529582b7911a35db92"
+    assert all(isinstance(reader, wire.BaseChromeAdapter) for reader in (gateway, remote))
+
+
+def test_denied_403_blocks_runner():
+    testkit.assert_runner_blocked(INFO.key, restriction="denied_403")
 
 
 # ------------------------------------------------------------------------------------------ arbitráž
