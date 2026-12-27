@@ -77,6 +77,8 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
 )
 from surebet.session_evidence import valid_http_status
 from surebet.bookmaker_registry import (  # noqa: E402
+    account_access_stopped,
+    account_destination_stopped,
     BROKER_URLS as DEFAULT_SESSION_URLS,
     DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
     HEADED_LINUX,
@@ -266,6 +268,10 @@ def _json_err(http_status: int, code: str, detail: str, extra: Mapping[str, Any]
             if k not in out:
                 out[k] = v
     return out
+
+
+def _access_stop_error() -> dict[str, Any]:
+    return _json_err(409, "access_stop", "Prístup k účtu je pozastavený.")
 
 
 def _read_cpu_psi_avg10(psi_path: str | None = None) -> float | None:
@@ -608,6 +614,8 @@ def _park_warm_shell(
     env: Mapping[str, str] | None = None,
 ) -> str:
     """Park driver on verified same-origin lightweight shell, failing closed to ``park_blank()``."""
+    from surebet.session_evidence import check_navigation
+
     def _fallback_blank() -> str:
         blank_fn = getattr(driver, "park_blank", None)
         if callable(blank_fn):
@@ -618,11 +626,11 @@ def _park_warm_shell(
         return "about:blank"
 
     shell_url = WARM_ALL_SHELL_URLS.get(bookmaker)
-    if not _should_use_warm_spa_shell(env) or not shell_url:
+    if account_access_stopped(bookmaker) or not _should_use_warm_spa_shell(env) or not shell_url:
         return _fallback_blank()
 
     cur_url = str(getattr(driver, "url", "") or "")
-    if "logout-rg" in cur_url.lower():
+    if "logout-rg" in cur_url.lower() or account_destination_stopped(cur_url):
         return _fallback_blank()
 
     cur_origin, cur_path, _ = _url_origin_and_path(cur_url)
@@ -632,6 +640,8 @@ def _park_warm_shell(
 
     if cur_origin == shell_origin and bookmaker in WARM_SHELL_URLS:
         if cur_path.rstrip("/") != shell_path.rstrip("/"):
+            if account_access_stopped(bookmaker) or account_destination_stopped(shell_url):
+                return _fallback_blank()
             triggered = _eval_driver_js(driver, _spa_trigger_js(bookmaker, shell_path_search))
             if triggered is not True:
                 return _fallback_blank()
@@ -642,6 +652,8 @@ def _park_warm_shell(
         enable_fn = getattr(driver, "ensure_network_enabled", None)
         if callable(enable_fn):
             enable_fn()
+        if account_access_stopped(bookmaker) or account_destination_stopped(shell_url):
+            return _fallback_blank()
         try:
             resp = super_goto(shell_url, timeout_ms=timeout_ms)
         except Exception:
@@ -650,6 +662,10 @@ def _park_warm_shell(
         resp_err = str(getattr(resp, "error_text", "") or "")
         resp_status = getattr(resp, "status", None)
         if resp_err or "logout-rg" in resp_url.lower() or (isinstance(resp_status, int) and resp_status >= 400):
+            return _fallback_blank()
+        # CDP reports redirects after navigation. Do not inspect or reuse a shell
+        # reached through a foreign hop, even if the last page looks familiar.
+        if check_navigation(bookmaker, resp_url, resp_url, getattr(resp, "redirect_chain", ())) != (None, False):
             return _fallback_blank()
         deadline_s = full_timeout_s
 
@@ -666,7 +682,9 @@ def _park_warm_shell(
         if verdict is True:
             break
         time.sleep(poll_interval_s)
-    if verdict is not True:
+    actual = str(getattr(driver, "url", "") or "")
+    if (verdict is not True or account_access_stopped(bookmaker)
+            or check_navigation(bookmaker, actual, shell_url, ()) != (None, False)):
         return _fallback_blank()
 
     inv_fn = getattr(driver, "_invalidate_doc_cache", None)
@@ -729,7 +747,7 @@ def _try_spa_goto(
         return None
 
     pre_fp = _eval_driver_js(driver, _odds_fingerprint_js(bookmaker))
-    if not isinstance(pre_fp, str):
+    if not isinstance(pre_fp, str) or account_access_stopped(bookmaker) or account_destination_stopped(url):
         return None
     triggered = _eval_driver_js(driver, _spa_trigger_js(bookmaker, target_path_search))
     if triggered is not True:
@@ -768,11 +786,14 @@ def _try_spa_goto(
             verdict = _eval_driver_js(driver, ready_js, await_promise=True) if in_page else _eval_driver_js(driver, ready_js)
         except Exception:
             verdict = False
+        actual = str(getattr(driver, "url", "") or "")
+        if account_access_stopped(bookmaker) or account_destination_stopped(actual):
+            # None would cause a second, full navigation after the observed STOP.
+            return NavigationResponse(url=actual, error_text="access_stop")
         if verdict == "logout_rg":
             inv_fn = getattr(driver, "_invalidate_doc_cache", None)
             if callable(inv_fn):
                 inv_fn()
-            actual = str(getattr(driver, "url", "") or "")
             if "logout-rg" not in actual.lower():
                 actual = f"{target_origin}/logout-rg"
             try:
@@ -1132,9 +1153,15 @@ class _ManagedBrowserSlot:
         }
 
 
-def _build_dry_run_adapter(bookmaker: str, driver: Any) -> Any:
+def _build_dry_run_adapter(bookmaker: str, driver: Any, *, previous: Any = None) -> Any:
     """Instantiate a fresh dry-run adapter for any non-live bookmaker slot."""
     _ensure_repo_on_syspath()
+    detach_fn = getattr(previous, "detach_oopif", None)
+    if callable(detach_fn):
+        try:
+            detach_fn()
+        except Exception:
+            pass
     if bookmaker == "Tipos":
         from surebet.execution.adapters.tipos import TiposDryRunAdapter
         return TiposDryRunAdapter(
@@ -1632,6 +1659,11 @@ def _check_tier23_shell_session_health(
     )
 
 
+def _warm_order(logged_in: tuple[str, ...] | None) -> tuple[str, ...]:
+    requested = WARM_BOOKMAKER_ORDER if logged_in is None else (*DEFAULT_PILOT_PAIR, *logged_in)
+    return tuple(b for b in WARM_ALL_BOOKMAKER_ORDER if b in requested and not account_access_stopped(b))
+
+
 class _WarmBrowserPoolManager:
     """Manages priority-ordered, RAM-gated pre-warmed Chromium slots across all 7 bookmakers.
 
@@ -1720,14 +1752,7 @@ class _WarmBrowserPoolManager:
 
     def eligible_warm_bookmakers(self) -> tuple[str, ...]:
         with self._pool_lock:
-            logged_in = self._logged_in_warm_bks
-        if logged_in is None:
-            return WARM_BOOKMAKER_ORDER
-        logged_set = frozenset(logged_in)
-        return tuple(
-            bk for bk in WARM_ALL_BOOKMAKER_ORDER
-            if bk in DEFAULT_PILOT_PAIR or bk in logged_set
-        )
+            return _warm_order(self._logged_in_warm_bks)
 
     @property
     def active_bookmaker(self) -> str | None:
@@ -1763,7 +1788,7 @@ class _WarmBrowserPoolManager:
 
     def is_slot_warm_ready(self, bookmaker: str) -> bool:
         slot = self._slots.get(bookmaker)
-        if slot is None:
+        if slot is None or account_access_stopped(bookmaker):
             return False
         with slot.lock:
             if not self._refresh_slot_liveness_locked(slot):
@@ -2022,6 +2047,8 @@ class _WarmBrowserPoolManager:
 
     def _launch_slot_locked(self, slot: _ManagedBrowserSlot, *, pilot_guard: Any = None) -> tuple[Any, Any]:
         bookmaker = slot.bookmaker
+        if account_access_stopped(bookmaker):
+            raise RuntimeError("access_stop")
         if self._slot_launcher is not None:
             launched = self._slot_launcher(bookmaker, pilot_guard=pilot_guard)
             slot.adapter = launched["adapter"]
@@ -2125,6 +2152,8 @@ class _WarmBrowserPoolManager:
                 )
 
             def goto(self, url: str, *, timeout_ms: int = 25000, force_full: bool = False):
+                if account_access_stopped(self._bk) or account_destination_stopped(url):
+                    raise RuntimeError("access_stop")
                 if not self.ensure_network_enabled() or getattr(self._client, "is_broken", False) is True:
                     _ensure_repo_on_syspath()
                     from surebet.execution.adapters.driver import NavigationResponse
@@ -2134,6 +2163,8 @@ class _WarmBrowserPoolManager:
                     spa_resp = _try_spa_goto(self, self._bk, url)
                     if spa_resp is not None:
                         return spa_resp
+                if account_access_stopped(self._bk) or account_destination_stopped(url):
+                    raise RuntimeError("access_stop")
                 resp = super().goto(url, timeout_ms=timeout_ms)
                 if (
                     bool(str(getattr(resp, "error_text", "") or "").strip())
@@ -2213,6 +2244,8 @@ class _WarmBrowserPoolManager:
                 cmd.append("--headless=new")
             cmd.append("about:blank")
 
+            if account_access_stopped(bookmaker):
+                raise RuntimeError("access_stop")
             slot.proc = subprocess.Popen(
                 cmd,
                 env=child_env,
@@ -2279,9 +2312,13 @@ class _WarmBrowserPoolManager:
         Reuses a live warm slot (``browser_mode="warm"``) or transparently cold-launches a
         replacement slot (``browser_mode="cold_fallback"``) if the slot was off or crashed.
         """
+        if account_access_stopped(bookmaker):
+            raise RuntimeError("access_stop")
         self._maybe_shed_warm_slots(exclude={bookmaker})
         slot = self._slots[bookmaker]
         with slot.lock:
+            if account_access_stopped(bookmaker):
+                raise RuntimeError("access_stop")
             t0 = time.monotonic()
             if self.has_unconfirmed_close:
                 raise RuntimeError(CLOSE_UNCONFIRMED)
@@ -2294,6 +2331,11 @@ class _WarmBrowserPoolManager:
                         enable_ok = True if enable_res is None else bool(enable_res)
                     except Exception:
                         enable_ok = False
+                # Network.enable restores CDP observation. Check the actual tab
+                # before handing out a parked adapter, including late redirects.
+                if enable_ok and slot.state == "ready" and account_destination_stopped(getattr(slot.driver, "url", None)):
+                    self._close_slot_locked(slot, reason="access_stop")
+                    raise RuntimeError("access_stop")
                 drv_client = getattr(slot.driver, "_client", None)
                 client_broken = (
                     getattr(slot.client, "is_broken", False) is True
@@ -2302,17 +2344,14 @@ class _WarmBrowserPoolManager:
                 if not enable_ok or client_broken:
                     self._close_slot_locked(slot, mark_error="cdp_network_enable_failed", reason="cdp_broken")
                 else:
+                    if account_access_stopped(bookmaker):
+                        self._close_slot_locked(slot, reason="access_stop")
+                        raise RuntimeError("access_stop")
                     if bookmaker in NON_LIVE_BOOKMAKERS and not getattr(slot.adapter, '_live_bound', False):
                         _ensure_repo_on_syspath()
                         from surebet.execution.adapters.driver import ActiveCdpPageDriver
                         if self._slot_launcher is None or isinstance(slot.driver, ActiveCdpPageDriver):
-                            detach_fn = getattr(slot.adapter, "detach_oopif", None)
-                            if callable(detach_fn):
-                                try:
-                                    detach_fn()
-                                except Exception:
-                                    pass
-                            slot.adapter = _build_dry_run_adapter(bookmaker, slot.driver)
+                            slot.adapter = _build_dry_run_adapter(bookmaker, slot.driver, previous=slot.adapter)
                     if pilot_guard is not None and slot.adapter is not None:
                         slot.adapter._pilot_guard = pilot_guard
                     slot.state = "busy"
@@ -2332,6 +2371,9 @@ class _WarmBrowserPoolManager:
 
             slot.state = "warming"
             adapter, driver = self._launch_slot_locked(slot, pilot_guard=pilot_guard)
+            if account_access_stopped(bookmaker):
+                self._close_slot_locked(slot, reason="access_stop")
+                raise RuntimeError("access_stop")
             slot.state = "busy"
             slot.last_used_at = time.time()
             slot.parked_url = None
@@ -2423,6 +2465,9 @@ class _WarmBrowserPoolManager:
             return None
         with slot.lock:
             if not self._refresh_slot_liveness_locked(slot):
+                return None
+            if account_access_stopped(bookmaker):
+                self._close_slot_locked(slot, reason="access_stop")
                 return None
             if clear_betslip and not slot.betslip_clean:
                 # Dirty slot must never be parked as ready for the next attempt.
@@ -2533,17 +2578,15 @@ class _WarmBrowserPoolManager:
                 if bk not in visible_bks:
                     visible_bks.append(bk)
                 snap = slot.snapshot()
+                if account_access_stopped(bk) and slot.state == "ready":
+                    snap.update(state="error", last_error="access_stop")
                 if self._close_failed and slot.state != "off":
                     snap.update(state="error", last_error=CLOSE_UNCONFIRMED)
                 browsers[bk] = snap
                 if snap["rss_mib"] is not None:
                     rss_vals.append(float(snap["rss_mib"]))
 
-        eligible_bks = (
-            tuple(bk for bk in WARM_ALL_BOOKMAKER_ORDER if bk in DEFAULT_PILOT_PAIR or bk in logged_set)
-            if logged_in is not None
-            else WARM_BOOKMAKER_ORDER
-        )
+        eligible_bks = _warm_order(logged_in)
         all_states = [browsers[bk]["state"] for bk in visible_bks if bk in browsers]
         ok_admit, _mem_admit = self._admit_mem_ok()
         required_states = [
@@ -2680,7 +2723,13 @@ class _WarmBrowserPoolManager:
                         slot.last_error = None
                         with self._pool_lock:
                             self._updated_at = time.time()
+                        if bk not in self.eligible_warm_bookmakers():
+                            slot.state = "off"
+                            continue
                         self._launch_slot_locked(slot)
+                        if bk not in self.eligible_warm_bookmakers():
+                            self._close_slot_locked(slot, reason="not_eligible")
+                            continue
                         # Park on lightest same-origin shell (or about:blank fallback / kill-switch)
                         use_shell = _should_use_warm_spa_shell() and bk in WARM_ALL_SHELL_URLS
                         park_shell_fn = getattr(slot.driver, "park_shell", None) if use_shell else None
@@ -2763,38 +2812,24 @@ class _WarmBrowserPoolManager:
 
         self._maybe_shed_warm_slots()
 
-        normalized_logged_in: tuple[str, ...] | None = None
-        if logged_in_bookmakers is not None:
-            valid_set = {
-                bk for bk in logged_in_bookmakers
-                if isinstance(bk, str) and bk in WARM_ALL_BOOKMAKER_ORDER
-            }
-            normalized_logged_in = tuple(
-                bk for bk in WARM_ALL_BOOKMAKER_ORDER
-                if bk in DEFAULT_PILOT_PAIR or bk in valid_set
-            )
-
         now_m = time.monotonic()
         with self._pool_lock:
             self._desired_warm = True
             self._desired_reason = str(reason or "mode_dry_run")[:120]
-            if normalized_logged_in is not None:
-                self._logged_in_warm_bks = normalized_logged_in
-            eff_logged = self._logged_in_warm_bks
-            eff_order = (
-                tuple(bk for bk in WARM_ALL_BOOKMAKER_ORDER if bk in DEFAULT_PILOT_PAIR or bk in eff_logged)
-                if eff_logged is not None
-                else WARM_BOOKMAKER_ORDER
-            )
+            # Omission retains earlier logins, never earlier permission.
+            requested = self._logged_in_warm_bks if logged_in_bookmakers is None else tuple(logged_in_bookmakers)
+            eff_order = _warm_order(requested)
+            self._logged_in_warm_bks = eff_order if requested is not None else None
             if clear_holdoff:
                 for bk in WARM_ALL_BOOKMAKER_ORDER:
                     self._slot_holdoff_until[bk] = 0.0
             candidate_bks = [bk for bk in eff_order if now_m >= self._slot_holdoff_until.get(bk, 0.0)]
             self._updated_at = time.time()
 
-        # If caller explicitly narrowed logged_in_bookmakers, prune idle non-primary ineligible slots.
-        if normalized_logged_in is not None:
-            eff_set = frozenset(eff_order)
+        # Also retire stopped idle slots on legacy syncs that omit the list.
+        prune = [b for b in reversed(WARM_ALL_BOOKMAKER_ORDER) if b not in eff_order
+                 and (logged_in_bookmakers is not None or account_access_stopped(b))]
+        if prune:
             busy: set[str] = set()
             cb = self._busy_bookmakers_fn
             if callable(cb):
@@ -2802,8 +2837,8 @@ class _WarmBrowserPoolManager:
                     busy.update(cb())
                 except Exception:
                     pass
-            for bk in reversed(WARM_ALL_BOOKMAKER_ORDER):
-                if bk in DEFAULT_PILOT_PAIR or bk in eff_set or bk in busy:
+            for bk in prune:
+                if bk in busy:
                     continue
                 slot = self._slots[bk]
                 if not slot.lock.acquire(blocking=False):
@@ -3347,9 +3382,8 @@ class ExecBrokerHandler:
 
     def _eligible_warm_bookmakers(self) -> tuple[str, ...]:
         fn = getattr(self._browsers, "eligible_warm_bookmakers", None)
-        if callable(fn):
-            return tuple(fn())
-        return WARM_BOOKMAKER_ORDER
+        requested = fn() if callable(fn) else WARM_BOOKMAKER_ORDER
+        return tuple(b for b in requested if not account_access_stopped(b))
 
     def _is_warm_pool(self) -> bool:
         return hasattr(self._browsers, "warm_status") and hasattr(self._browsers, "acquire_slot_adapter")
@@ -3566,10 +3600,17 @@ class ExecBrokerHandler:
                     and getattr(self._browsers, "desired_warm", False)):
                 try:
                     park = getattr(self._browsers, "_park_after_attempt", self._browsers.park_slot)
+                    # The normal park loop omits revoked slots. Never leave a dirty one busy.
+                    for bk in touched.difference(warm_eligible):
+                        if account_access_stopped(bk):
+                            self._browsers.retire_slot(bk, reason="access_stop")
                     for bk in warm_eligible:
                         with self._state_lock:
                             if self._pending_warm_teardown_reason:
                                 break
+                        if account_access_stopped(bk):
+                            self._browsers.retire_slot(bk, reason="access_stop")
+                            continue
                         if bk in touched and not self._clear_own_slot(bk, proofs.get(bk), expected_session):
                             continue
                         park(bk, clear_betslip=bk in touched)
@@ -3666,6 +3707,8 @@ class ExecBrokerHandler:
         *,
         pilot_guard: Any = None,
     ) -> tuple[Any, Any, str, float]:
+        if account_access_stopped(bookmaker):
+            raise RuntimeError("access_stop")
         if hasattr(self._browsers, "acquire_slot_adapter"):
             return self._browsers.acquire_slot_adapter(bookmaker, pilot_guard=pilot_guard)
         t0 = time.monotonic()
@@ -3677,6 +3720,10 @@ class ExecBrokerHandler:
         if callable(fn):
             return int(fn(bookmaker))
         return int(getattr(self._browsers, "tab_count", 1))
+
+    def _pair_stopped(self, url: object = None) -> bool:
+        # New exposure only. Cancellation and cleanup have their own account gates.
+        return any(account_access_stopped(b) for b in self._pair) or account_destination_stopped(url)
 
     def _bookmaker_slot_ready_for_submit(self, bookmaker: str) -> bool:
         fn = getattr(self._browsers, "has_active_slot", None)
@@ -3761,6 +3808,8 @@ class ExecBrokerHandler:
     def _validate_prepare(self, p: Any) -> dict[str, Any] | None:
         if not isinstance(p, Mapping):
             return _json_err(400, "invalid_request", "Chýba request objekt.")
+        if account_destination_stopped(p.get("match_url")):
+            return _access_stop_error()
         stake_eur = p.get("stake_eur")
         if isinstance(stake_eur, bool) or not isinstance(stake_eur, int) or not (1 <= stake_eur <= (15 if self._active_dry_run else 45)):
             return _json_err(400, "invalid_stake", "stake_eur je mimo limitu.")
@@ -3804,6 +3853,8 @@ class ExecBrokerHandler:
         return _json_err(503, "driver_connection_lost", f"{method}:{int(elapsed_ms)}ms")
 
     def _execute_prepare_one(self, bookmaker: str, p: Mapping[str, Any], session: Any) -> dict[str, Any]:
+        if account_access_stopped(bookmaker) or self._pair_stopped(p.get("match_url")):
+            return _access_stop_error()
         _ensure_repo_on_syspath()
         from surebet.execution.adapters.driver import CdpCommandTimeoutError, CdpConnectionLostError
 
@@ -3828,6 +3879,8 @@ class ExecBrokerHandler:
             adapter, drv, browser_mode, browser_ready_ms = self._acquire_bookmaker(bookmaker)
             with self._state_lock:
                 self._touched_slots.add(bookmaker)
+            if self._pair_stopped(match_url):
+                return _access_stop_error()
             dirty_fn = getattr(self._browsers, "mark_slot_dirty", None)
             if callable(dirty_fn):
                 dirty_fn(bookmaker)
@@ -3842,6 +3895,8 @@ class ExecBrokerHandler:
                 self._dry_slips.forget(bookmaker)  # A dry record must never vouch for a LIVE leg.
 
             def _prepare(ad: Any) -> Any:
+                if self._pair_stopped(match_url):
+                    raise RuntimeError("access_stop")
                 ad._pick_journal = (
                     (lambda mark: self._dry_slips.record(bookmaker, attempt_id, mark)) if self._dry_only() else None
                 )
@@ -3905,7 +3960,8 @@ class ExecBrokerHandler:
 
     def _reopen_route(self, book):
         pool = self._browsers
-        if (self._halted_snapshot() or self._close_blocked() or not pool.check_host_guard(for_warm=True)[0]
+        if (account_access_stopped(book) or self._halted_snapshot() or self._close_blocked()
+                or not pool.check_host_guard(for_warm=True)[0]
                 or not pool._admit_mem_ok()[0]):
             return False
         slot = pool._slots[book]
@@ -3914,6 +3970,8 @@ class ExecBrokerHandler:
                 return False
             slot.state = 'warming'
             adapter, driver = pool._launch_slot_locked(slot)
+            if account_access_stopped(book):
+                return False
             target = DEFAULT_SESSION_URLS[book]
             meta = driver.goto(target, timeout_ms=20000).to_response_meta()
             if meta.get('error_text') or not 200 <= (meta.get('status') or 0) < 400:
@@ -3936,6 +3994,10 @@ class ExecBrokerHandler:
         try:
             if action == 'status':
                 return self._routes.status(pool)
+            if action in ('save', 'recycle') and any(
+                account_access_stopped(b) for b in (req['data']['book'], *req['data']['affected'])
+            ):
+                return _access_stop_error()
             with self._state_lock:
                 if (self._start_conflict('route') or self._halted or _is_broker_live_allowed(self._env)):
                     return _json_err(409, 'single_flight_busy', 'Údržba nedostupná.')
@@ -4024,7 +4086,8 @@ class ExecBrokerHandler:
             if raw_logged_in is not None:
                 if not isinstance(raw_logged_in, (list, tuple)) or not all(isinstance(x, str) for x in raw_logged_in):
                     return _json_err(400, "invalid_request", "logged_in_bookmakers musí byť zoznam reťazcov.")
-                logged_in_bks = [x for x in raw_logged_in if x in WARM_ALL_BOOKMAKER_ORDER]
+                logged_in_bks = [x for x in raw_logged_in if x in WARM_ALL_BOOKMAKER_ORDER
+                                 and not account_access_stopped(x)]
             if not self._is_warm_pool():
                 if self._close_blocked():
                     return self._close_error()
@@ -4142,6 +4205,8 @@ class ExecBrokerHandler:
                     (req.get('dry_run',True) and (req.get('dry_run') is not True or _is_broker_live_allowed(self._env)))):
                 return _json_err(422, "dry_only", "Dvojica vyžaduje výhradne skúšobný režim.")
             dry_run = bool(req.get("dry_run", True))
+            if any(account_access_stopped(b) for b in pair):
+                return _access_stop_error()
             if not dry_run and not _is_broker_live_allowed(self._env):
                 return _json_err(
                     422,
@@ -4171,6 +4236,9 @@ class ExecBrokerHandler:
                 )
                 if not self._acquire_lock(attempt_id):
                     return _json_err(409, "single_flight_busy", "Single-flight zámok drží iná VNC alebo probe relácia.")
+                if any(account_access_stopped(b) for b in pair):
+                    self._release_lock()
+                    return _access_stop_error()
                 try:
                     revision = self._routes.revision(pair) if self._routes else None
                     sess = self._audit_store.start_attempt(
@@ -4317,6 +4385,8 @@ class ExecBrokerHandler:
                     and chk_bk not in self._pair
                 )
             if chk_needs_active:
+                if account_access_stopped(chk_bk):
+                    return _access_stop_error()
                 active_fn = getattr(self._browsers, "has_active_slot", None)
                 if not (self._is_warm_pool() and callable(active_fn) and active_fn(chk_bk)):
                     return _json_err(400, "invalid_bookmaker", "Kancelária nemá aktívny warm slot.")
@@ -4334,6 +4404,12 @@ class ExecBrokerHandler:
                 for b in books
             ):
                 return _json_err(400, "invalid_bookmaker", "Kancelária nepatrí do dvojice.")
+            if any(account_access_stopped(b) for b in books):
+                return _access_stop_error()
+            if op == "check_session_health" and account_destination_stopped(req.get("url")):
+                return _access_stop_error()
+            if op in ("prepare_leg", "prepare_parallel", "recheck_prepared_leg", "submit_leg") and self._pair_stopped():
+                return _access_stop_error()
             if self._active_dry_run and _is_dry_only_pair(self._pair):
                 if (not self._active_dry_run or attempt_id != self._active_attempt_id
                         or op not in ("prepare_parallel", "clear_betslips_and_park")
@@ -4516,6 +4592,8 @@ class ExecBrokerHandler:
             try:
                 adapter, drv, browser_mode, _ready_ms = self._acquire_bookmaker(bookmaker)
                 target_url = str(req.get("url") or DEFAULT_SESSION_URLS[bookmaker])
+                if account_access_stopped(bookmaker) or account_destination_stopped(target_url):
+                    return _access_stop_error()
                 if bookmaker in NON_LIVE_BOOKMAKERS:
                     goto_params = inspect.signature(drv.goto).parameters
                     if "force_full" in goto_params or any(
@@ -4676,6 +4754,8 @@ class ExecBrokerHandler:
                 self._begin_prepare(bookmaker, session)
                 # A failed or raising recheck must not lose the proof that the leg is ours.
                 self._owned_cleanup_cache[bookmaker] = prep
+                if self._pair_stopped(getattr(prep, "match_url", None)):
+                    return _access_stop_error()
                 fresh = recheck_fn(
                     prep,
                     new_stake_eur=new_stake,
@@ -4732,7 +4812,14 @@ class ExecBrokerHandler:
                     deadline = p.get('press_deadline')
                     if type(deadline) not in (int,float) or not math.isfinite(deadline) or deadline <= time.time():
                         return _json_err(409, 'expired_press_proof', 'Platnosť potvrdenia vypršala.')
-                    trace = adapter._submit_trace = SubmitTrace(req['_proof'], deadline)
+                target = getattr(prep, "match_url", None)
+                if self._pair_stopped(target):
+                    return _access_stop_error()
+                if not eff_dry:
+                    def proof():
+                        return req["_proof"]() is True and not self._pair_stopped(target)
+
+                    trace = adapter._submit_trace = SubmitTrace(proof, deadline)
                 try:
                     sub = adapter.submit_leg(prep, dry_run=eff_dry, pilot_guard=guard,
                                              audit=self._active_audit_session, leg=p.get('leg'))

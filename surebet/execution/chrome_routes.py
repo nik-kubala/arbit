@@ -14,6 +14,7 @@ from contextlib import closing
 from pathlib import Path
 
 from .. import proxy_probe
+from ..bookmaker_registry import account_access_stopped
 from .pilot_contracts import SESSION_BOOKMAKERS
 
 _STATES = ('pending', 'recycling', 'failed', 'approved')
@@ -172,6 +173,9 @@ class Routes:
         books = self._group(routes, book) if data.get('shared') is True else [book]
         if data['revision'] != revision or data['affected'] != books or action not in ('validate','save','recycle'):
             raise ValueError
+        # Check the resolved group before decrypting, committing or recycling even its first member.
+        if action != 'validate' and any(account_access_stopped(b) for b in books):
+            raise ValueError('access_stop')
         candidate = routes.get(book)
         if 'sealed' in data:
             if action == 'recycle':
@@ -183,6 +187,8 @@ class Routes:
             validate(candidate, self.probe)
         if action == 'validate':
             return dict(self.status(pool), validated=books)
+        if any(account_access_stopped(b) for b in books):
+            raise ValueError('access_stop')
         # Commit a durable stop BEFORE the atomic swap. Even a power loss must require a successful recycle.
         self._record(revision, books, 'pending')
         try:
@@ -203,7 +209,8 @@ class Routes:
             pool.close_slot(b, reason='route_recycle')
             self.reopening.book = b
             try:
-                if self.revision([b]) != current or not reopen(b) or self.revision([b]) != current:
+                if (self.revision([b]) != current or account_access_stopped(b)
+                        or not reopen(b) or self.revision([b]) != current):
                     raise ValueError
                 self._record(current, [b], 'approved')
             except Exception:

@@ -5,7 +5,7 @@ from pathlib import Path
 import time
 
 from ...ingestion import bridge, testkit
-from ...ingestion.adapter import BatchBuilder, Item
+from ...ingestion.adapter import BaseHttpAdapter, BatchBuilder, Item
 from ...ingestion.contract import (BTTS, COMBO, DOUBLE_CHANCE, DRAW_NO_BET, HANDICAP, MATCH, NOT_APPLICABLE,
                                    ODD_EVEN, OVERTIME, RANGE, REGULATION, TOTALS, WINNER, Health, SUSPENDED, Semantics)
 from ...ingestion.semantics import engine_market
@@ -96,6 +96,8 @@ def test_football_classification():
 def test_recorded():
     rows = recorded()
     assert not testkit.recorded_problems(rows), testkit.recorded_problems(rows)[:3]
+    # Zmrazený výstup aadd8eda pred migráciou.
+    assert testkit.recorded_digest(BK, rows) == "117a740502a5403185a40447dffd246ca4d4fd654144c79795ff682182fe8135"
     assert [(len(fs), sum(len(f.markets) for f in fs), sum(len(m.selections) for f in fs for m in f.markets))
             for _, fs in rows] == [(3, 54, 115), (4, 107, 233), (1, 158, 636), (1, 158, 636)]
     assert {x["id"] for x in load("sports")["categories"]} - mapping.SPORTS.keys() == {
@@ -293,6 +295,8 @@ def test_poll():
         adapter.resync("prematch")
         restored, = adapter.collect()
         assert restored.kind == "snapshot" and restored.fixtures[0].confirmed_at == now - 10
+        assert testkit.batch_digest((first, second, same, stale, restored)) == (
+            "52fb600cdee1644f648f5f7005a37809125406725051c7cca6208e6de68c338f")
         assert store.apply(restored).status == APPLIED
         missing = poll([])
         assert not missing.coverage.complete and missing.coverage.pending["fixtures"] == 1
@@ -329,6 +333,31 @@ def _isolated_stops():
     # _blocked kontroluje aj relatívny monacobet.ACCESS-STOP mimo stop_file.
     with TemporaryDirectory() as tmp, patch.object(adapter, "Path", Path(tmp).joinpath):
         yield Path(tmp) / "ACCESS-STOP"
+
+
+def test_off_blocks_runner():
+    testkit.assert_runner_blocked(INFO.key)
+
+
+def test_prematch_resync_preserves_stop():
+    from unittest.mock import Mock
+    from .adapter import MonacoBet
+
+    with _isolated_stops() as marker:
+        marker.touch()
+        client = Mock()
+        source = MonacoBet(client, lambda: 1797157900., marker)
+        first, = source.collect()
+        source.resync("live")
+        same, = source.collect()
+        assert same.kind == "delta" and same.after == first.seq
+        source.resync("prematch")
+        restored, = source.collect()
+        assert restored.kind == "snapshot" and first.epoch == restored.epoch
+        assert all(not b.health.usable and b.health.state == "blocked" for b in (first, same, restored))
+        assert source.refresh("513778331", deadline_ms=100).status == "source_unavailable"
+        assert marker.exists() and not client.get.called
+        assert isinstance(source, BaseHttpAdapter) and source._live_batches is None
 
 
 def test_proxy_public_state():
@@ -1525,6 +1554,8 @@ def test_selection_observation_evidence():
 
 
 def run():
+    test_off_blocks_runner()
+    test_prematch_resync_preserves_stop()
     test_selection_observation_evidence()
     test_proxy_public_state()
     test_proxy_failure_diagnostics()

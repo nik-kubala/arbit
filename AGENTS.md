@@ -5,6 +5,9 @@ Scanner, Inspector and BetTracker. Architecture: `docs/ARCHITECTURE.md`, contrac
 `docs/SHARED_CONTRACTS.md`, deployment: `deploy/production/README.md`.
 Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARED_CONTRACTS.md`,
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
+Operátorská diagnostika (`#server`, `GET /api/resources`): `surebet/inspector/redesign/resources.py`,
+`resource_files.py`, `resource_backup.py`. HTTP číta iba hotový súhrn; overenie obnovy patrí
+do izolovaného procesu. Cesty, protokoly overenia a surové profily ostávajú lokálne.
 
 **Read the subsystem guide before touching its area, even if your tool did not load it:**
 
@@ -40,6 +43,7 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - **Current state:** `surebet/ingestion/registry.py` discovers `INFO` in `surebet/bookmakers/<key>/__init__.py`.
   Extend its `collector_mode` and optional `SessionInfo` metadata. `surebet/bookmaker_registry.py` projects
   session, proxy and execution constraints; verified cancellation and runtime gates narrow them further.
+  `account_access_stopped()` gates account navigation independently of PREMATCH and saved logins.
   Migrate remaining legacy lists when touched. Check all packages with `check_integration.py --all`.
 
 ## 3. Production and security invariants
@@ -53,6 +57,10 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   reports, screenshots, fixtures, diffs and delegated prompts. Raw HAR files and production state never enter Git.
 - **Deploy** only with owner authorization. Before: identify the deployed revision per service, back up config and
   learned state, require `rollback.py --check` rc=0. Restart only affected units.
+- **BetTracker:** use [predeploy](docs/redesign-bettracker-api.md#zálohy-pred-nasadením) for a new snapshot.
+  Before the first rotation stop the legacy Inspector and timer, drain the backup service and verify a full
+  independent archive outside rotation, including the last three scheduled restore points.
+  A limit, failed check or `created=false` stops deployment. Never reset backup counters or discard SQLite sidecars.
 - **After deploy:** verify running code by SHA-256 through `/proc/<pid>/root`, then real data flow. An active
   systemd unit is not proof of collection.
 - **Collection guard:** `surebet/server/collection_guard.py` defines the thresholds; verify the running values, do
@@ -79,6 +87,7 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
   Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
+- [Profiling](tools/profiling/README.md): only an authorized operator may sample production; keep redacted profiles in a private directory outside Git.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
   actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.
 - Owner-facing reports and operational docs are in Slovak: root cause, changes, commit, tests actually run,
