@@ -2,8 +2,10 @@
 
 ## Exekúcia – potvrdenie tiketu a obnova
 
-- `submit_leg` prenáša `bookmaker`, `fixture`, `market_id`, `selection_id`, `outcome`. Pri `ACCEPTED` aj `CAPPED` musí `PilotSubmitResult` na oboch nohách presne zodpovedať plánu. Chýbajúce údaje z potvrdenia sa nedopĺňajú z požiadavky, prípravy ani metadát. Pri nezhode ostáva pozorovaný tiket a suma na ručné overenie (`UNCERTAIN`, HALT), bez ďalšieho podania alebo storna.
-- `begin_leg1_submit` ukladá prípadný termín z prípravy s pokynom. Po strate potvrdenia `ProviderOutcomeProof` dokladá výsledok, ochranu môže preukázať iba `Leg1ReceiptProof` s rovnakým pokynom, výberom, tiketom, pôvodným časom prijatia, výslovnou aktiváciou a absolútnym termínom. Skoršie obmedzenia platia ďalej. Časové okno plynie od prijatia, pri obnove sa použije najviac pevný limit alebo podmienené minimum. Starší zápis bez pôvodu ochrany nepovoľuje ďalší pokyn.
+- Pred LIVE musia oba adaptéry preukázať `receipt_binding_verified` (predvolene `false`). Broker túto hodnotu zapisuje do metadát prípravy a pred podaním znova kontroluje adaptér, `market_id`, `selection_id`, vklad a kurz. Žiadny produkčný adaptér zatiaľ väzbu nepotvrdil.
+- `submit_leg` prenáša `bookmaker`, `fixture`, `market_id`, `selection_id`, `outcome`. Pri `ACCEPTED` aj `CAPPED` musia všetky polia pochádzať z jediného potvrdenia a zodpovedať plánu. Viac potvrdení vrátane zamietnutia alebo nezhoda znamená `UNCERTAIN` a HALT bez ďalšieho podania či storna. Audit `leg1/leg2.submit_identity` oddelí odtlačky plánovaných a pozorovaných polí a označí rozdiely. Ledger ponechá neznámy výber a pozorovaný tiket a sumu na ručné overenie.
+- `begin_leg1_submit` ukladá termín z prípravy s pokynom. Po strate potvrdenia prvej nohy `ProviderOutcomeProof` dokladá iba prijatie. Ochranu preukazuje `Leg1ReceiptProof` s rovnakým pokynom, výberom, tiketom, pôvodným časom prijatia, výslovnou aktiváciou a absolútnym termínom. Skoršie obmedzenia platia ďalej. Okno plynie od prijatia, pri obnove sa použije najviac pevný limit alebo podmienené minimum. Návrat hodín neobnoví zaznamenané vypršanie.
+- `SubmissionProof` pri obnove vyžaduje zhodný pokyn, kanceláriu a výber. Pri prijatí druhej nohy musí sedieť aj samostatne hlásený tiket, vklad, kurz a čas (`podanie ≤ prijatie ≤ pozorovanie ≤ vyhodnotenie`). Zamietnutie oboch nôh vyžaduje `provider_rejection_receipt` bez tiketu a údajov o prijatí. Chýbajúci záznam ani staršie zamietnutie po obnove bez väzby na pokyn neoprávňuje na storno ani na uzavretie bez ručnej kontroly.
 
 ## PREMATCH – výpočet a história R5
 

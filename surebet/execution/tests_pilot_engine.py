@@ -1003,6 +1003,22 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
 
 
 class TestPilotEngineExecutionFlows(unittest.TestCase):
+    def test_unverified_receipt_on_either_adapter_prevents_both_live_submits(self):
+        for phase in (1, 2):
+            with self.subTest(phase=phase), _tmp_root() as tmp:
+                fa, na = MockPilotAdapter("FortunaSK"), MockPilotAdapter("NikeSK")
+                (fa if phase == 1 else na).receipt_binding_verified = False
+                engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                try:
+                    result = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                    self.assertFalse(fa.submit_calls or na.submit_calls or fa.cancel_calls)
+                    self.assertEqual(result.status, PilotAttemptStatus.ABORTED)
+                    self.assertEqual(result.reason, "receipt_binding_unverified")
+                finally:
+                    store.close()
+                    journal.close()
+                    ledger.close()
+
     def test_prepared_deadline_only_limits_the_conditional_receipt(self):
         from .pilot_engine import _resolve_leg1_storno_deadline
 
@@ -1032,13 +1048,22 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                               else MockPilotAdapter("FortunaSK"))
                         na = (WrongReceipt("NikeSK", submit_status=status) if phase == "LEG2"
                               else MockPilotAdapter("NikeSK"))
-                        engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                        engine, store, journal, audits, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
                         try:
                             result = engine.execute_opportunity(_make_opp(), now_ts=T0)
                             self.assertEqual(result.status, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED)
                             self.assertTrue(result.halt_triggered)
                             self.assertEqual(engine.get_status()["mode"], "halted")
                             self.assertEqual(result.reason, phase.lower() + "_submit_identity_mismatch")
+                            summary = json.loads((audits.audit_root / result.attempt_id / "attempt.json").read_text())
+                            evidence = summary[phase.lower()].get("submit_identity")
+                            self.assertIsInstance(evidence, dict)
+                            key = field or "selection_id"
+                            self.assertTrue(evidence["planned"][key])
+                            self.assertNotEqual(evidence["planned"][key], evidence["observed"][key])
+                            self.assertNotIn("other", json.dumps(evidence))
+                            if not value or not value.strip():
+                                self.assertIsNone(evidence["observed"][key])
                             claim = store._conn.execute(
                                 "SELECT outcome FROM pilot_submit_intents WHERE attempt_id=? AND phase=?",
                                 (result.attempt_id, phase)).fetchone()
@@ -2026,6 +2051,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             bookmaker = PILOT_LEG1_BOOKMAKER
             adapter_name = "ag_full_mock"
             is_offline_mock = True
+            receipt_binding_verified = True
 
             def __init__(self) -> None:
                 self.use_core = True
@@ -3399,6 +3425,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             class _KwargNikeBetslipAdapter:
                 adapter_name = "nike_kwarg_betslip_sim"
                 is_offline_mock = True
+                receipt_binding_verified = True
 
                 def __init__(self) -> None:
                     self._call_idx = 0

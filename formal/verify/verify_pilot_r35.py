@@ -979,7 +979,7 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
             with _real_tmpdir("r35_receipt_") as td:
                 fa = MockPilotAdapter("FortunaSK", emit_screenshots=False)
                 na = MockPilotAdapter("NikeSK", emit_screenshots=False)
-                engine, store, journal, _, _, ledger = eng._setup_live_engine(
+                engine, store, journal, audits, _, ledger = eng._setup_live_engine(
                     os.path.realpath(td), fortuna=fa, nike=na, with_real_ledger_and_telegram=True)
                 try:
                     adapter = fa if phase == "LEG1" else na
@@ -996,6 +996,10 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
                              suite, case, "unbound response did not halt")
                     sa.check([e.to_state.value for e in entries[-2:]] == [
                         phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"], suite, case, "wrong journal path")
+                    summary = json.loads((audits.audit_root / result.attempt_id / "attempt.json").read_text())
+                    identity = summary[phase.lower()]["submit_identity"]
+                    sa.check(field in identity["mismatches"] and identity["planned"][field] != identity["observed"][field]
+                             and "other" not in json.dumps(identity), suite, case, "receipt identity not separated")
                     sa.check(len(fa.submit_calls) == 1 and len(na.submit_calls) == int(phase == "LEG2")
                              and not fa.cancel_calls and not na.cancel_calls
                              and len(journal.list_intents(result.execution_id)) == (1 if phase == "LEG1" else 2),
@@ -1005,6 +1009,31 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
                     for obj in (store, journal, ledger):
                         obj.close()
     sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
+
+
+def _suite_multiple_receipts(sa: _StatsAdapter) -> None:
+    """Compare multiple_receipts_manual with actual post-press classification."""
+    from surebet.execution.adapters.tests_adapters import FakeElement
+    from surebet.execution.adapters.tests_r36_submit import leg
+    from surebet.execution.adapters.base import AdapterSubmitStatus
+
+    suite = "multiple_submit_receipts"
+    a0, d0 = sa.assertions, sa.div_count()
+    seqs = 0
+    for role, first, second in itertools.product(("LEG1", "LEG2"), ("accepted", "rejected"), ("accepted", "rejected")):
+        seqs += 1
+        case = f"{role}:{first}:{second}"
+        driver, state, adapter, prepared = leg("NikeSK")
+        adapter.receipt_binding_verified = True  # Simulated DOM only.
+        rows = [FakeElement(attrs={"data-ticket-status": status, "data-ticket-id": f"T-{idx}",
+                                   "data-stake-cents": "500", "data-odds": "1.95"})
+                for idx, status in enumerate((first, second))]
+        state["submit_btn"].on_click = lambda _: driver.elements.update({'[data-atid="ticket-receipt"]': rows})
+        result = adapter.submit_leg(prepared, dry_run=False, leg=role)
+        sa.check(result.status == AdapterSubmitStatus.UNCERTAIN and result.ticket_id is None,
+                 suite, case, "ambiguous receipts produced a definitive answer")
+        sa.check(state["submit_btn"].click_count == 1, suite, case, "expected exactly one simulated click")
+    sa.record_suite(suite, seqs, 0, sa.assertions - a0, d0)
 
 
 # ---------------------------------------------------------------------------
@@ -1816,6 +1845,7 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
         other_bk = "FortunaSK" if book == "NikeSK" else "NikeSK"
         adapters = {book: adapter, other_bk: other}
         for ad in adapters.values():
+            ad.receipt_binding_verified = True  # Isolate cleanup on synthetic slips; no submit allowed.
             ad.submit_leg = Mock(side_effect=AssertionError("submit boundary reached"))
         pool, handler = fixture._make_clear_pool_and_handler(root, adapters)
         pool.warm_sync(True, reason="mode_dry_run", blocking=True)
@@ -2185,6 +2215,7 @@ def run_execution_r35_suites(
     sa = _StatsAdapter(stats, strict_upstream=strict_upstream)
     _suite_r35_1_capability(sa)
     _suite_submit_receipt(sa)
+    _suite_multiple_receipts(sa)
     _suite_r35_3_isolation(sa)
     _suite_r35_4_clear(sa)
     if findings is not None:

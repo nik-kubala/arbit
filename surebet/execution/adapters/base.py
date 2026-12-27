@@ -2188,6 +2188,9 @@ class BaseBrowserExecutionAdapter:
     """Shared active browser execution engine for logged-in Phase B bookmakers."""
 
     BOOKMAKER: str = ""
+    # No production receipt selector has yet been verified to bind the full
+    # native tuple. Neither preparation nor network status establishes this.
+    receipt_binding_verified = False
     _payout_may_blur = False
     _safe_odds_policies: frozenset[str] = frozenset()
     _submit_label_shows_stake = False  # True: the button reads "Staviť 5,00 €" and that amount must be our stake.
@@ -5559,6 +5562,13 @@ class BaseBrowserExecutionAdapter:
     # Receipt & rejection parsers (overridable by bookmaker subclasses)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _ambiguous_receipt() -> dict[str, Any]:
+        # Stop polling before a rejection banner or one of the tickets can win.
+        return {"status": TicketReadStatus.UNKNOWN, "ticket_id": None, "selector": None,
+                "accepted_stake_cents": None, "accepted_odds": None, "raw_status": "multiple_receipts",
+                "outer_html": "", "text": ""}
+
     def _inspect_receipt_modal(self) -> Optional[dict[str, Any]]:
         selectors = self._selectors.ticket_receipt
         if selectors and type(self._driver) in (ActiveCdpPageDriver, PlaywrightPageDriver):
@@ -5570,6 +5580,10 @@ class BaseBrowserExecutionAdapter:
             vis = [el for el in els if el.is_visible()]
             if not vis:
                 continue
+            if len(vis) != 1 or any(other.is_visible() and other is not vis[0]
+                                    for alt in selectors if alt != sel
+                                    for other in self._driver.query_all(alt)):
+                return self._ambiguous_receipt()
             el = vis[0]
             tid = _clean_ticket_id(
                 el.get_attribute("data-ticket-id")
@@ -5597,13 +5611,10 @@ class BaseBrowserExecutionAdapter:
             # Only the ticket itself can identify the accepted selection. Never
             # complete a partial reply from the prepared slip or display text.
             identity = {}
-            if len(vis) == 1 and tid:
+            if tid:
                 native = _native_ids(el, receipt=True)
                 if (native and native[4][0] == tid
-                        and all(own and len(own) <= 256 and not own.startswith(("{", "[")) for own, _ in native)
-                        and not any(other.is_visible() and other is not el
-                                    for alt in selectors if alt != sel
-                                    for other in self._driver.query_all(alt))):
+                        and all(own and len(own) <= 256 and not own.startswith(("{", "[")) for own, _ in native)):
                     identity = dict(fixture=native[0][0], market_id=native[1][0],
                                     selection_id=native[2][0], outcome=native[3][0])
             return {
@@ -5766,6 +5777,13 @@ class BaseBrowserExecutionAdapter:
                     error=str(exc),
                 )
                 raise
+
+            if self.receipt_binding_verified is not True:
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker, dry_run=False,
+                    observed_at=now, anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING,
+                    reason="receipt_binding_unverified",
+                )
 
         # Immediate pre-submit session health & live betslip verification.
         health = self.check_session_health(

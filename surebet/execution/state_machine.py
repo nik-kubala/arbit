@@ -249,6 +249,20 @@ class ProviderOutcomeProof:
 
 
 @dataclass(frozen=True, kw_only=True)
+class SubmissionProof(ProviderOutcomeProof):
+    """One provider response to a specific intent. A rejection issues no ticket."""
+
+    intent_id: str
+    fixture: str
+    market_id: str
+    selection_id: str
+    outcome: str
+    accepted_at: float | None = None
+    accepted_cents: int | None = None
+    accepted_odds: Any = None
+
+
+@dataclass(frozen=True, kw_only=True)
 class Leg1ReceiptProof(ProviderOutcomeProof):
     """Original ticket terms observed together in one provider response.
 
@@ -313,15 +327,40 @@ def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
     )
 
 
-def _selection_identity(leg: LegQuote | Leg1ReceiptProof) -> tuple[str, ...] | None:
+def _selection_identity(leg: LegQuote | Leg1ReceiptProof | SubmissionProof) -> tuple[str, ...] | None:
     """Bookmaker is checked separately. A price refresh cannot retarget the hedge."""
     identity = (leg.fixture, leg.market_id, leg.selection_id, leg.outcome)
     return identity if all(type(part) is str and part.strip() for part in identity) else None
 
 
-def _same_selection(planned: LegQuote, quote: LegQuote | Leg1ReceiptProof) -> bool:
+def _same_selection(planned: LegQuote, quote: LegQuote | Leg1ReceiptProof | SubmissionProof) -> bool:
     expected = _selection_identity(planned)
     return expected is not None and expected == _selection_identity(quote)
+
+
+def _require_submission_proof(proof: ProviderOutcomeProof, leg: LegQuote, intent_id: str,
+                              submitted: float | None, now: float, *, rejected: bool,
+                              ticket_id: str | None, accepted_at: float | None,
+                              accepted_cents: int | None, accepted_odds: Any) -> None:
+    if (not isinstance(proof, SubmissionProof) or proof.intent_id != intent_id
+            or not _same_selection(leg, proof) or not _is_finite_num(submitted)
+            or not submitted <= proof.observed_at <= now):
+        raise ExecutionError("Unbound or stale provider response")
+    kind = proof.evidence_type.strip().lower()
+    if rejected:
+        if (kind != "provider_rejection_receipt" or any(v is not None for v in (
+                ticket_id, accepted_at, accepted_cents, accepted_odds, proof.ticket_id,
+                proof.accepted_at, proof.accepted_cents, proof.accepted_odds))):
+            raise ExecutionError("Expected an explicit rejection without a fill")
+        return
+    if (kind not in {"provider_ticket_query", "provider_order_status", "provider_receipt", "account_history_ticket"}
+            or type(ticket_id) is not str or not ticket_id.strip()
+            or ticket_id != proof.ticket_id or ticket_id != ticket_id.strip()
+            or not _is_finite_num(accepted_at) or not _is_finite_num(proof.accepted_at)
+            or proof.accepted_at != accepted_at or not submitted <= accepted_at <= proof.observed_at
+            or not _is_strict_int(proof.accepted_cents) or proof.accepted_cents != accepted_cents
+            or parse_price_fraction(proof.accepted_odds) != parse_price_fraction(accepted_odds)):
+        raise ExecutionError("Provider response does not establish this fill")
 
 
 def _same_future_start(planned: Any, observed: Any, now: float) -> bool:
@@ -904,7 +943,7 @@ class ExecutionStateMachine:
         details: Mapping[str, Any] | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
-        """Transition PLANNED or LEG1_REJECTED cleanly to terminal ABORTED."""
+        """Abort a clean refusal or quarantine a legacy unproven rejection."""
         if not _is_finite_num(now_ts):
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "abort", "reason": reason, "details": dict(details or {})}
@@ -916,6 +955,11 @@ class ExecutionStateMachine:
         self.refresh()
         self._assert_state_in({ExecutionState.PLANNED, ExecutionState.LEG1_REJECTED}, "abort")
 
+        # Older reconciliations could mark an unrelated rejection as definitive.
+        manual = self.state == ExecutionState.LEG1_REJECTED and not self._safe_refusal("LEG1")
+        if manual:
+            reason = "unbound_leg1_rejection"
+
         def _upd(rt: dict[str, Any]) -> dict[str, Any]:
             rt["terminal_reason"] = reason
             return rt
@@ -925,8 +969,8 @@ class ExecutionStateMachine:
             self.execution_id,
             command_kind="ABORT",
             allowed_from={ExecutionState.PLANNED, ExecutionState.LEG1_REJECTED},
-            to_state=ExecutionState.ABORTED,
-            event_type="EXECUTION_ABORTED",
+            to_state=ExecutionState.MANUAL_INTERVENTION_REQUIRED if manual else ExecutionState.ABORTED,
+            event_type="LEG1_REJECTION_UNPROVEN" if manual else "EXECUTION_ABORTED",
             payload=payload,
             runtime_updater=_upd,
             result_builder=lambda st, rt: {"state": st.value, "reason": reason},
@@ -935,6 +979,19 @@ class ExecutionStateMachine:
         )
         self.refresh()
         return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+
+    def _safe_refusal(self, phase: str) -> bool:
+        # Direct refusals are distinct from uncertain intents resolved by a
+        # later query. Old RECONCILED rows lack the bound rejection marker.
+        intent = next((i for i in self.journal.list_intents(self.execution_id) if i.phase == phase), None)
+        if intent is None:
+            # A failed preparation can legitimately have no Leg 2 intent.
+            return (phase == "LEG2" and self.runtime.get("leg2_submitted_at") is None
+                    and self.runtime.get("uncertain_phase") != phase)
+        if intent.status == "REJECTED":
+            return True
+        return (intent.status == "RECONCILED"
+                and self.runtime.get(f"{phase.lower()}_rejection_intent") == intent.intent_id)
 
     def begin_leg1_submit(
         self,
@@ -1386,6 +1443,7 @@ class ExecutionStateMachine:
         *,
         outcome: str,
         proof: ProviderOutcomeProof | None = None,
+        ticket_id: str | None = None,
         accepted_cents: int | None = None,
         accepted_odds: Any = None,
         accepted_at: float | None = None,
@@ -1404,6 +1462,7 @@ class ExecutionStateMachine:
         odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg1",
+            **({"ticket_id": ticket_id} if ticket_id is not None else {}),
             "outcome": outcome,
             "proof": proof,
             "accepted_cents": accepted_cents,
@@ -1449,10 +1508,13 @@ class ExecutionStateMachine:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 1")
 
         if outcome == "rejected":
-            if isinstance(proof, Leg1ReceiptProof):
-                raise ExecutionError("An acceptance receipt cannot establish a rejection")
+            _require_submission_proof(proof, self.leg1, f"{self.execution_id}:LEG1",
+                                      self.runtime.get("leg1_submitted_at"), now_ts, rejected=True,
+                                      ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
+                                      accepted_odds=accepted_odds)
 
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
+                r["leg1_rejection_intent"] = proof.intent_id
                 r["leg1_reject_reason"] = reason or "reconciled_rejected"
                 return r
 
@@ -1472,7 +1534,8 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
-        if not proof.ticket_id or not proof.ticket_id.strip():
+        if (not isinstance(proof.ticket_id, str) or not proof.ticket_id.strip()
+                or (ticket_id is not None and proof.ticket_id != ticket_id)):
             raise ExecutionError("ProviderOutcomeProof.ticket_id required for confirmed/capped Leg 1")
         f_odds = parse_price_fraction(accepted_odds)
         if f_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
@@ -2129,6 +2192,7 @@ class ExecutionStateMachine:
         *,
         outcome: str,
         proof: ProviderOutcomeProof | None = None,
+        ticket_id: str | None = None,
         accepted_cents: int | None = None,
         accepted_odds: Any = None,
         accepted_at: float | None = None,
@@ -2143,6 +2207,7 @@ class ExecutionStateMachine:
         odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg2",
+            **({"ticket_id": ticket_id} if ticket_id is not None else {}),
             "outcome": outcome,
             "proof": proof,
             "accepted_cents": accepted_cents,
@@ -2186,8 +2251,13 @@ class ExecutionStateMachine:
         if canonical_bookmaker(proof.bookmaker) != self.runtime["leg2_bookmaker"]:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 2")
 
+        _require_submission_proof(proof, self.leg2, f"{self.execution_id}:LEG2",
+                                  self.runtime.get("leg2_submitted_at"), now_ts, rejected=outcome == "rejected",
+                                  ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
+                                  accepted_odds=accepted_odds)
         if outcome == "rejected":
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
+                r["leg2_rejection_intent"] = proof.intent_id
                 r["leg2_reject_reasons"] = [reason or "reconciled_rejected"]
                 return r
 
@@ -2207,16 +2277,11 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
-        if not proof.ticket_id or not proof.ticket_id.strip():
-            raise ExecutionError("ProviderOutcomeProof.ticket_id required for confirmed Leg 2")
         f_odds = parse_price_fraction(accepted_odds)
         if f_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
             raise ValueError("reconcile_leg2 confirmed requires valid accepted_cents, accepted_odds, accepted_at")
 
         rt = self.runtime
-        sub_at = rt.get("leg2_submitted_at")
-        if sub_at is not None and float(accepted_at) < float(sub_at):
-            raise ValueError("accepted_at cannot precede leg2_submitted_at")
         leg1_cents = int(rt["leg1_accepted_cents"])
         leg1_odds_frac = _parse_stored_price(rt["leg1_accepted_odds"])
         assert leg1_odds_frac is not None
@@ -2313,6 +2378,12 @@ class ExecutionStateMachine:
 
         protected = _protected_leg1(l1, rt, storno_activated, ticket_deadline_at, now_ts=now_ts)
         reason = _protection_block(protected, float(leg1_accepted_at), float(now_ts), bool(snap["is_live"]), eff_margin)
+        if not self._safe_refusal("LEG2"):
+            reason = "unbound_leg2_rejection"
+        elif "storno_window_expired" in rt.get("leg2_reject_reasons", ()):
+            reason = "storno_window_expired"
+        elif now_ts < self.record.updated_at:
+            reason = "storno_clock_rollback"
         if reason:
 
             def _upd_man(r: dict[str, Any]) -> dict[str, Any]:

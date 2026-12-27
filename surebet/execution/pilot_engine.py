@@ -3850,6 +3850,14 @@ class PilotEngine:
                 reasons: list[str] = []
                 if not is_dry_run and snapshot.dry_run:
                     reasons.append("dry_run_enabled")
+                if not is_dry_run:
+                    for adapter, prepared in ((first, prep1), (second, prep2)):
+                        verified = (prepared.metadata.get("receipt_binding_verified")
+                                    if isinstance(adapter, UnixSocketBookmakerAdapter)
+                                    else getattr(adapter, "receipt_binding_verified", False))
+                        if verified is not True:
+                            reasons.append("receipt_binding_unverified")
+                            break
                 if policy and (self.store.live_policy() != policy or snapshot.allow_unverified_pilot):
                     reasons.append('live_policy_changed')
                 if not policy and snapshot.max_stake_eur < eff_max_stake_eur:
@@ -4516,6 +4524,8 @@ class PilotEngine:
                 audit=audit,
             )
             sub1 = sub1.bind(leg1_in, LegRole.LEG1)
+            if sub1.status == PilotSubmitStatus.UNCERTAIN:
+                leg_details[0]["submit_identity"] = sub1.audit_identity(leg1_in)
             leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value)
             observed_s1 = sub1.accepted_cents
             self.store.observe_submit(attempt_id, "LEG1", observed_s1, leg_details[0]['timeline'])
@@ -4630,12 +4640,9 @@ class PilotEngine:
                         "home": opportunity.home or leg1_in.home or "Home",
                         "away": opportunity.away or leg1_in.away or "Away",
                         "canonical_market": opportunity.market or "unknown",
-                        "outcome": leg1_in.outcome,
-                        "description": leg1_in.selection_name or leg1_in.outcome,
+                        "outcome": "unknown",
+                        "description": "Unconfirmed selection",
                         "unverified_pilot_override": gate.unverified_pilot_override,
-                        "fixture": leg1_in.fixture,
-                        "market_id": leg1_in.market_id,
-                        "selection_id": leg1_in.selection_id,
                         "observed_ticket_id": sub1.ticket_id,
                     },
                 )
@@ -5334,6 +5341,8 @@ class PilotEngine:
                                         audit=audit,
                                     )
                                     sub2 = sub2.bind(leg2_in, LegRole.LEG2)
+                                    if sub2.status == PilotSubmitStatus.UNCERTAIN:
+                                        leg_details[1]["submit_identity"] = sub2.audit_identity(leg2_in)
                                     leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value)
                                     observed_s2 = sub2.accepted_cents
                                     self.store.observe_submit(attempt_id, "LEG2", observed_s2, leg_details[1]['timeline'])
@@ -5605,13 +5614,10 @@ class PilotEngine:
                                                 "home": opportunity.home or leg2_in.home or "Home",
                                                 "away": opportunity.away or leg2_in.away or "Away",
                                                 "canonical_market": opportunity.market or "unknown",
-                                                "outcome": leg2_in.outcome,
-                                                "description": leg2_in.selection_name or leg2_in.outcome,
+                                                "outcome": "unknown",
+                                                "description": "Unconfirmed selection",
                                                 "leg1_op_id": leg1_bt_op_id,
                                                 "unverified_pilot_override": gate.unverified_pilot_override,
-                                                "fixture": leg2_in.fixture,
-                                                "market_id": leg2_in.market_id,
-                                                "selection_id": leg2_in.selection_id,
                                                 "observed_ticket_id": sub2.ticket_id,
                                             },
                                         )
@@ -6207,12 +6213,9 @@ class PilotEngine:
                         "home": opportunity.home or leg1_in.home or "Home",
                         "away": opportunity.away or leg1_in.away or "Away",
                         "canonical_market": opportunity.market or "unknown",
-                        "outcome": leg1_in.outcome,
-                        "description": leg1_in.selection_name or leg1_in.outcome,
+                        "outcome": "unknown",
+                        "description": "Unconfirmed selection",
                         "unverified_pilot_override": gate.unverified_pilot_override,
-                        "fixture": leg1_in.fixture,
-                        "market_id": leg1_in.market_id,
-                        "selection_id": leg1_in.selection_id,
                         "observed_ticket_id": leg1_ticket_id,
                     },
                 )
@@ -6232,13 +6235,10 @@ class PilotEngine:
                         "home": opportunity.home or leg2_in.home or "Home",
                         "away": opportunity.away or leg2_in.away or "Away",
                         "canonical_market": opportunity.market or "unknown",
-                        "outcome": leg2_in.outcome,
-                        "description": leg2_in.selection_name or leg2_in.outcome,
+                        "outcome": "unknown",
+                        "description": "Unconfirmed selection",
                         "leg1_op_id": leg1_bt_op_id,
                         "unverified_pilot_override": gate.unverified_pilot_override,
-                        "fixture": leg2_in.fixture,
-                        "market_id": leg2_in.market_id,
-                        "selection_id": leg2_in.selection_id,
                         "observed_ticket_id": leg2_ticket_id,
                     },
                 )

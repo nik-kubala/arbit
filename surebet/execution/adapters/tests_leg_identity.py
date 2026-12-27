@@ -17,6 +17,33 @@ FIELD = 'input[data-test="betslip-payin-input"]'
 
 
 class LegIdentityTest(unittest.TestCase):
+    def test_multiple_receipts_always_uncertain_before_status(self):
+        from .tests_r36_submit import leg
+        for role in ("LEG1", "LEG2"):
+            for first in ("rejected", "accepted"):
+                for second in ("accepted", "rejected"):
+                    with self.subTest(role=role, first=first, second=second):
+                        driver, state, adapter, prep = leg("NikeSK")
+                        adapter.receipt_binding_verified = True  # Offline synthetic DOM only.
+                        rows = [FakeElement(attrs={"data-ticket-id": f"NK-{n}", "data-ticket-status": status,
+                                "data-stake-cents": "500", "data-odds": "1.95"})
+                                for n, status in enumerate((first, second))]
+                        state["submit_btn"].on_click = lambda _: driver.elements.update({'[data-atid="ticket-receipt"]': rows})
+                        result = adapter.submit_leg(prep, dry_run=False, leg=role)
+                        self.assertEqual(result.status, AdapterSubmitStatus.UNCERTAIN)
+                        self.assertIsNone(result.ticket_id)
+                        self.assertEqual(state["submit_btn"].click_count, 1)
+
+    def test_unproven_binding_blocks_live_press(self):
+        from .tests_r36_submit import leg
+        for book in ("FortunaSK", "NikeSK"):
+            with self.subTest(book=book):
+                _, state, adapter, prep = leg(book)
+                result = adapter.submit_leg(prep, dry_run=False)
+                self.assertEqual(state["submit_btn"].click_count, 0)
+                self.assertEqual(result.status, AdapterSubmitStatus.ABORTED)
+                self.assertEqual(result.reason, "receipt_binding_unverified")
+
     def test_receipt_selectors_count_distinct_visible_tickets(self):
         from playwright.sync_api import sync_playwright
         from tools.e2e.mock_bookmakers import chromium_executable
@@ -70,6 +97,7 @@ class LegIdentityTest(unittest.TestCase):
                      "second_modal", "no_book", "match"):
             with self.subTest(kind=kind):
                 driver, state, adapter, prep = leg("NikeSK")
+                adapter.receipt_binding_verified = True
                 row = FakeElement(attrs={"data-ticket-id": "NK-1", "data-ticket-status": "accepted",
                                          "data-stake-cents": "500", "data-odds": "1.95",
                                          "data-event-id": "42", "data-market-id": "555",
@@ -89,7 +117,8 @@ class LegIdentityTest(unittest.TestCase):
 
                 state["submit_btn"].on_click = receipt_after_click
                 result = adapter.submit_leg(prep, dry_run=False)
-                self.assertEqual(result.status, AdapterSubmitStatus.ACCEPTED)
+                ambiguous = kind in ("multiple", "second_modal")
+                self.assertEqual(result.status, AdapterSubmitStatus.UNCERTAIN if ambiguous else AdapterSubmitStatus.ACCEPTED)
                 payload = EXEC_BROKER._serialize_submit_result(result)
                 if kind == "no_book":
                     del payload["bookmaker"]
@@ -98,7 +127,7 @@ class LegIdentityTest(unittest.TestCase):
                 observed = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(request, dry_run=False)
                 expected = PilotSubmitStatus.ACCEPTED if kind == "match" else PilotSubmitStatus.UNCERTAIN
                 self.assertEqual(observed.status, expected)
-                self.assertEqual((observed.ticket_id, observed.accepted_cents), ("NK-1", 500))
+                self.assertEqual((observed.ticket_id, observed.accepted_cents), (None, None) if ambiguous else ("NK-1", 500))
                 self.assertNotIn("777", observed.reason)
                 if kind in ("foreign", "match"):
                     self.assertEqual(observed.selection_id, "888" if kind == "foreign" else "777")

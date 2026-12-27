@@ -46,7 +46,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 
 - **LIVE stays off:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0` on every deploy unless the owner explicitly
   changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass. Unbound submit
-  receipts require HALT; recovery must never extend cancellation protection (see the execution guide).
+  receipts require HALT. LIVE requires verified receipt binding on both legs. Recovery must never extend
+  cancellation protection or treat a missing provider record as a rejection (see the execution guide).
 - **Prefill:** `stake_prefill.filled=false` does not prove the field is empty. If `typing_started=true` and
   verification fails, warn the operator to check the stake manually and avoid submission. Never clear or retry.
 - **Secrets:** never print, log, commit or show unmasked in the UI numeric account balances, proxy

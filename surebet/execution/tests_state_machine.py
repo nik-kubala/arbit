@@ -78,6 +78,7 @@ from surebet.execution.state_machine import (
     CancellationProof,
     ExecutionStateMachine,
     Leg1ReceiptProof,
+    SubmissionProof,
     LedgerRefundConfirmation,
     ProviderOutcomeProof,
     active_holds_from_journal,
@@ -1025,6 +1026,114 @@ class ReceiptProtectionTests(unittest.TestCase):
         accept = sm.confirm_leg1 if route == "confirm" else sm.cap_leg1
         return accept("fill", self.now + 1, ticket_id="receipt", **args, **evidence)
 
+    def _uncertain(self, journal, phase):
+        sm = self._submit(journal, reconcile=phase == 1)
+        if phase == 2:
+            self._accept(sm, "confirm")
+            quote = replace(sm.leg2, confirmed_at=self.now + 2)
+            sm.enter_leg2_recalc("recalc", self.now + 2, leg2_quote=quote)
+            self.assertTrue(sm.evaluate_and_begin_leg2_submit("hedge", self.now + 2).external_submit_allowed)
+            sm.mark_leg2_uncertain("unknown", self.now + 3)
+        return sm
+
+    def test_unbound_outcomes_never_authorize_hedge_or_rejection(self):
+        for phase, outcome in ((1, "rejected"), (2, "rejected"), (2, "confirmed")):
+            for kind in ("provider_ticket_query", "provider_rejection_receipt"):
+                for offset in (-1, 4, 6):
+                    with self.subTest(phase=phase, outcome=outcome, kind=kind, offset=offset), ExecutionJournal(":memory:") as j:
+                        sm = self._uncertain(j, phase)
+                        proof = ProviderOutcomeProof(sm.runtime[f"leg{phase}_bookmaker"], "other-intent",
+                                                     self.now + offset, ticket_id="other", evidence_type=kind)
+                        args = {} if outcome == "rejected" else dict(accepted_at=self.now + 3,
+                                accepted_cents=sm.runtime["leg2_recalc_cents"], accepted_odds="2.10")
+                        reconcile = sm.reconcile_leg1 if phase == 1 else sm.reconcile_leg2
+                        with self.assertRaises(ExecutionError):
+                            reconcile("query", self.now + 5, outcome=outcome, proof=proof, **args)
+                        reconcile("manual", self.now + 5, outcome="manual")
+                        self.assertEqual(sm.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                        self.assertEqual(len(j.list_intents("pair")), phase)
+
+    def test_recorded_expiry_survives_reload_and_clock_rollback(self):
+        for book in ("Tipos", "TipsportSK"):
+            self.legs = [replace(self.legs[0], bookmaker=book), replace(self.legs[1], bookmaker="Synottip")]
+            for query in (False, True):
+                with self.subTest(book=book, query=query), tempfile.TemporaryDirectory() as tmp:
+                    path = Path(tmp) / "clock.db"
+                    with ExecutionJournal(path) as journal:
+                        sm = self._submit(journal, reconcile=query)
+                        if query:
+                            proof = Leg1ReceiptProof(book, "query", self.now + 2, ticket_id="receipt",
+                                intent_id="pair:LEG1", fixture="f", market_id="m", selection_id="home", outcome="home",
+                                accepted_at=self.now + 1, storno_activated=True, ticket_storno_deadline_at=self.now + 12)
+                            sm.reconcile_leg1("query", self.now + 2, outcome="confirmed", accepted_cents=1000,
+                                              accepted_odds="2.10", accepted_at=self.now + 1, proof=proof)
+                        else:
+                            self._accept(sm, "confirm", storno_activated=True, ticket_storno_deadline_at=self.now + 12)
+                        quote = replace(sm.leg2, confirmed_at=self.now + 12)
+                        sm.enter_leg2_recalc("recalc", self.now + 12, leg2_quote=quote)
+                        sm.evaluate_and_begin_leg2_submit("hedge", self.now + 12, leg2_quote=quote)
+                        self.assertIn("storno_window_expired", sm.runtime["leg2_reject_reasons"])
+                    with ExecutionJournal(path) as journal:
+                        sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 3)
+                        self.assertFalse(sm.begin_storno("cancel", self.now + 3).external_submit_allowed)
+                        self.assertEqual(sm.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                        self.assertEqual(len(journal.list_intents("pair")), 1)
+
+    def test_only_exact_outcome_evidence_can_resolve_an_unknown_submit(self):
+        for phase, outcome in ((1, "rejected"), (2, "rejected"), (2, "confirmed")):
+            with self.subTest(phase=phase, outcome=outcome), ExecutionJournal(":memory:") as journal:
+                sm = self._uncertain(journal, phase)
+                side = "home" if phase == 1 else "away"
+                filled = outcome == "confirmed"
+                terms = dict(ticket_id="second", accepted_at=self.now + 3, accepted_cents=1000,
+                             accepted_odds="2.10") if filled else {}
+                proof = SubmissionProof("FortunaSK" if phase == 1 else "Tipos", "query", self.now + 4,
+                    intent_id=f"pair:LEG{phase}", fixture="f", market_id="m", selection_id=side, outcome=side,
+                    evidence_type="provider_ticket_query" if filled else "provider_rejection_receipt", **terms)
+                reconcile = sm.reconcile_leg1 if phase == 1 else sm.reconcile_leg2
+                wrong = [dict(intent_id="other"), dict(fixture="other"), dict(market_id="other"),
+                         dict(selection_id="other"), dict(outcome="other"), dict(ticket_id="other"),
+                         dict(observed_at=self.now - 1), dict(observed_at=self.now + 6),
+                         dict(accepted_at=self.now + 4), dict(accepted_cents=999), dict(accepted_odds="2.20"),
+                         dict(evidence_type="provider_rejection_receipt" if filled else "provider_ticket_query")]
+                if filled:
+                    wrong.append(dict(observed_at=self.now + 2))
+                    with self.assertRaises(ExecutionError):
+                        reconcile("query", self.now + 5, outcome=outcome, proof=proof, **{**terms, "ticket_id": None})
+                for mutation in wrong:
+                    with self.subTest(mutation=mutation), self.assertRaises(ExecutionError):
+                        reconcile("query", self.now + 5, outcome=outcome, proof=replace(proof, **mutation), **terms)
+                result = reconcile("query", self.now + 5, outcome=outcome, proof=proof, **terms)
+                expected = (ExecutionState.HEDGED if filled else ExecutionState.LEG1_REJECTED if phase == 1
+                            else ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+                self.assertEqual(result.state, expected)
+                replay = reconcile("query", self.now + 5, outcome=outcome, proof=proof, **terms)
+                self.assertTrue(replay.replayed)
+                self.assertFalse(replay.external_submit_allowed)
+                journal.verify_execution_integrity("pair")
+
+    def test_legacy_reconciled_rejection_without_provenance_requires_manual_after_reload(self):
+        for phase in (1, 2):
+            with self.subTest(phase=phase), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "legacy.db"
+                with ExecutionJournal(path) as journal:
+                    sm = self._uncertain(journal, phase)
+                    leg = sm.leg1 if phase == 1 else sm.leg2
+                    proof = SubmissionProof(leg.bookmaker, "query", self.now + 4, intent_id=f"pair:LEG{phase}",
+                        fixture=leg.fixture, market_id=leg.market_id, selection_id=leg.selection_id,
+                        outcome=leg.outcome, evidence_type="provider_rejection_receipt")
+                    reconcile = sm.reconcile_leg1 if phase == 1 else sm.reconcile_leg2
+                    reconcile("query", self.now + 4, outcome="rejected", proof=proof)
+                    journal.connection.execute("UPDATE executions SET runtime_json=json_remove(runtime_json, ?)",
+                                               (f"$.leg{phase}_rejection_intent",))
+                with ExecutionJournal(path) as journal:
+                    sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 5)
+                    finish = sm.abort if phase == 1 else sm.begin_storno
+                    self.assertFalse(finish("finish", self.now + 5).external_submit_allowed)
+                    self.assertEqual(sm.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                    self.assertEqual(len(journal.list_intents("pair")), phase)
+                    journal.verify_execution_integrity("pair")
+
     def test_lost_acceptance_cannot_borrow_protection_from_plan_or_unbound_hints(self):
         class Crash(BaseException):
             pass
@@ -1676,7 +1785,10 @@ class StateMachineAndJournalTests(unittest.TestCase):
             self.assertEqual(rec4.state, ExecutionState.LEG2_UNCERTAIN)
             with self.assertRaises(UncertainOutcomeRetryForbiddenError):
                 sm4.evaluate_and_begin_leg2_submit("cr-s2-retry", self.now + 11)
-            sm4.reconcile_leg2("cr-rec2", self.now + 11, outcome="rejected", proof=ProviderOutcomeProof("NikeSK", "Q-N1", self.now + 11))
+            sm4.reconcile_leg2("cr-rec2", self.now + 11, outcome="rejected",
+                proof=SubmissionProof("NikeSK", "Q-N1", self.now + 11, intent_id="exec-crash-pre:LEG2",
+                    evidence_type="provider_rejection_receipt", fixture="fx2", market_id="m2",
+                    selection_id="s2", outcome="away"))
             self.assertEqual(sm4.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
             with self.assertRaises(SimulatedCrash):
                 sm4.begin_storno("cr-st", self.now + 12, crash_hook=crash_after)

@@ -3727,10 +3727,15 @@ class ExecBrokerHandler:
             prep, tab_count=self._slot_tab_count(bookmaker),
             browser_mode=browser_mode, browser_ready_ms=ready_ms,
         )
+        # Never accept a capability asserted by a page or a prepare response.
+        binding = getattr(adapter, "receipt_binding_verified", False) is True
+        result["metadata"]["receipt_binding_verified"] = binding
         if not self._active_dry_run and result['ready']:
             observed = getattr(prep, 'observed_at', getattr(prep, 'prepared_at', None))
             if type(observed) not in (int, float) or not 0 < observed <= time.time():
                 result.update(status='UNCERTAIN', ready=False, selection_open=False, reason='missing_observation')
+            elif not binding:
+                result.update(status='UNCERTAIN', ready=False, selection_open=False, reason='receipt_binding_unverified')
         if not self._active_dry_run and bookmaker == self._pair[0] and result['ready']:
             if adapter is None or result['storno_available'] is False:
                 result['storno_available'] = False
@@ -4713,6 +4718,8 @@ class ExecBrokerHandler:
                         return _json_err(409, 'submit_order', 'Chýba dôkaz alebo nesprávne poradie nôh.')
                     if submit_selection_key(planned) is None:
                         return _json_err(409, "invalid_submit_identity", "Chýba presná identita výberu.")
+                    if not self._first_accepted and self._pair[1] not in self._submit_ready:
+                        return _json_err(409, "not_prepared", "Druhá noha nie je pripravená.")
                 prep = self._submit_ready.get(bookmaker)
                 if prep is not self._prepared_cache.get(bookmaker):
                     prep = None
@@ -4734,6 +4741,10 @@ class ExecBrokerHandler:
                 if not eff_dry:
                     from surebet.execution.adapters.submit_trace import SubmitTrace
                     if (getattr(adapter,'_last_owned_prepared', None) is not prep
+                            or getattr(adapter, "receipt_binding_verified", False) is not True
+                            or getattr(prep, "bookmaker", None) != bookmaker
+                            or getattr(prep, "market_id", None) != p["market_id"]
+                            or getattr(prep, "selection_id", None) != p["selection_id"]
                             or (p['leg'] == 'LEG1' and not adapter.supervised_storno_evidence(prep))
                             or p.get('stake_eur') != prep.stake_eur
                             or _dec_or_none(p.get('expected_odds')) != prep.observed_odds):

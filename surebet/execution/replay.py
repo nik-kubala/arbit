@@ -35,6 +35,7 @@ from .adapter import (
     SubmitStatus,
     TicketStatus,
     TicketStatusRequest,
+    TicketStatusResult,
     assert_phase_b_offline_safety,
     coerce_exact_odds,
 )
@@ -70,6 +71,14 @@ from .policy import (
 )
 from .state_machine import ExecutionStateMachine, _conditional_deadline, active_holds_from_journal
 from .storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker
+
+
+def _consistent_query(result: TicketStatusResult, leg: LegQuote, queried_at: float) -> bool:
+    proof = result.provider_proof
+    return (result.bookmaker == canonical_bookmaker(leg.bookmaker)
+            and result.observed_at >= queried_at
+            and (proof is None or (proof.observed_at == result.observed_at
+                                    and proof.ticket_id == result.ticket_id)))
 
 
 def _receipt_deadline(leg: LegQuote, prepared: float | None, submitted: float | None,
@@ -828,6 +837,11 @@ class OfflineReplayDriver:
                                 )
                             )
                             status_polls += 1
+                            if not _consistent_query(qres, sm.leg1, clock.now):
+                                sm.reconcile_leg1(next_cmd("query_mismatch"), clock.now, outcome="manual",
+                                                  reason="leg1_query_mismatch")
+                                reconciled = True
+                                break
                             clock.advance_to(qres.observed_at)
 
                             if qres.status == TicketStatus.PENDING:
@@ -853,6 +867,7 @@ class OfflineReplayDriver:
                                         clock.now,
                                         outcome=rec_outcome,
                                         proof=qres.provider_proof,
+                                        ticket_id=qres.ticket_id,
                                         accepted_cents=qres.accepted_cents,
                                         accepted_odds=qres.accepted_odds,
                                         accepted_at=qres.accepted_at,
@@ -885,6 +900,8 @@ class OfflineReplayDriver:
                                             clock.now,
                                             outcome="rejected",
                                             proof=qres.provider_proof,
+                                            ticket_id=qres.ticket_id, accepted_at=qres.accepted_at,
+                                            accepted_cents=qres.accepted_cents, accepted_odds=qres.accepted_odds,
                                             reason=qres.reason or "reconciled_rejected",
                                         )
                                     except (ExecutionError, ValueError) as exc:
@@ -1185,6 +1202,11 @@ class OfflineReplayDriver:
                                 )
                             )
                             status_polls += 1
+                            if not _consistent_query(qres, sm.leg2, clock.now):
+                                sm.reconcile_leg2(next_cmd("query_mismatch"), clock.now, outcome="manual",
+                                                  reason="leg2_query_mismatch")
+                                reconciled = True
+                                break
                             clock.advance_to(qres.observed_at)
 
                             if qres.status == TicketStatus.PENDING:
@@ -1206,6 +1228,7 @@ class OfflineReplayDriver:
                                             clock.now,
                                             outcome="confirmed",
                                             proof=qres.provider_proof,
+                                            ticket_id=qres.ticket_id,
                                             accepted_cents=qres.accepted_cents,
                                             accepted_odds=qres.accepted_odds,
                                             accepted_at=qres.accepted_at,
@@ -1236,6 +1259,8 @@ class OfflineReplayDriver:
                                             clock.now,
                                             outcome="rejected",
                                             proof=qres.provider_proof,
+                                            ticket_id=qres.ticket_id, accepted_at=qres.accepted_at,
+                                            accepted_cents=qres.accepted_cents, accepted_odds=qres.accepted_odds,
                                             reason=qres.reason or "reconciled_rejected",
                                         )
                                     except (ExecutionError, ValueError) as exc:

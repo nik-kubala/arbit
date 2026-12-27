@@ -1301,6 +1301,7 @@ class PilotSubmitResult:
     market_id: str | None = None
     selection_id: str | None = None
     outcome: str | None = None
+    missing_receipt_bookmaker: bool = False
 
     def bind(self, expected: PilotSubmitRequest | PilotLegInput, role: LegRole, *, raw: Any = None) -> PilotSubmitResult:
         """Preserve possible exposure, but never book or cancel an unbound ticket."""
@@ -1308,8 +1309,23 @@ class PilotSubmitResult:
                 not submit_selection_matches(expected, self)
                 or (raw is not None and not submit_selection_matches(expected, raw))):
             return replace(self, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
-                           reason=f"{role.value.lower()}_submit_identity_mismatch")
+                           reason=f"{role.value.lower()}_submit_identity_mismatch",
+                           missing_receipt_bookmaker=raw is not None and not _first_attr(raw, "bookmaker"))
         return self
+
+    def audit_identity(self, expected: PilotLegInput) -> dict[str, Any]:
+        """Correlate a possible exposure without copying arbitrary receipt text to the audit."""
+        def fingerprint(value: Any) -> str | None:
+            if type(value) is not str or not value.strip():
+                return None
+            return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+        planned = {key: fingerprint(getattr(expected, key)) for key in _SUBMIT_ID_FIELDS}
+        observed = {key: fingerprint(getattr(self, key)) for key in _SUBMIT_ID_FIELDS}
+        if self.missing_receipt_bookmaker:
+            observed["bookmaker"] = None
+        return {"planned": planned, "observed": observed, "ticket": fingerprint(self.ticket_id),
+                "mismatches": [key for key in planned if not observed[key] or observed[key] != planned[key]]}
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, PilotSubmitStatus):
@@ -1976,9 +1992,12 @@ def _first_attr(obj: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+_SUBMIT_ID_FIELDS = ("bookmaker", "fixture", "market_id", "selection_id", "outcome")
+
+
 def submit_selection_key(obj: Any) -> tuple[str, ...] | None:
     """Only complete native identifiers form a key. Never infer one from labels or metadata."""
-    identity = tuple(_first_attr(obj, k) for k in ("bookmaker", "fixture", "market_id", "selection_id", "outcome"))
+    identity = tuple(_first_attr(obj, k) for k in _SUBMIT_ID_FIELDS)
     return identity if all(type(part) is str and part.strip() for part in identity) else None
 
 
@@ -2233,6 +2252,10 @@ class KwargPilotAdapterWrapper:
     def is_offline_mock(self) -> bool:
         return bool(getattr(self._inner, "is_offline_mock", False))
 
+    @property
+    def receipt_binding_verified(self) -> bool:
+        return getattr(self._inner, "receipt_binding_verified", False) is True
+
     def _build_pilot_guard(self, armed_token: str | None) -> Any:
         if not armed_token:
             return None
@@ -2397,6 +2420,8 @@ class KwargPilotAdapterWrapper:
                 reasons=["prepared_stake_mismatch"],
             )
         pilot_guard = None if dry_run else self._build_pilot_guard(request.armed_token)
+        if not dry_run and not self.receipt_binding_verified:
+            raise PilotPreconditionError("receipt_binding_unverified", "Neoverená identita výberu na potvrdení.")
         kwargs = _filter_kwargs(
             self._inner.submit_leg,
             {
@@ -2774,6 +2799,8 @@ TINY_VALID_PNG: bytes = (
 
 class MockPilotAdapter:
     """100% offline deterministic mock implementing ``PilotBookmakerAdapter``."""
+
+    receipt_binding_verified = True
 
     def __init__(
         self,

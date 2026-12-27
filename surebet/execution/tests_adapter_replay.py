@@ -639,6 +639,29 @@ class FaultModeReplayTests(unittest.TestCase):
         self.assertEqual(res5.final_state, ExecutionState.STORNO_CONFIRMED)
         self.assertEqual(ad5.submit_attempts_by_intent["timeout-l2-rej-storno:LEG2"], 1)
 
+    def test_query_envelope_must_agree_with_the_proof_before_reconciliation(self):
+        class MixedAnswer(DeterministicMockAdapter):
+            def query_ticket_status(self, request):
+                result = super().query_ticket_status(request)
+                if mutation == "book":
+                    return replace(result, bookmaker="Tipos")
+                if mutation == "time":
+                    return replace(result, observed_at=result.observed_at + 1)
+                if mutation == "ticket":
+                    return replace(result, ticket_id="foreign")
+                return replace(result, provider_proof=replace(result.provider_proof, intent_id="other"))
+
+        for phase, status in (("leg1", "rejected"), ("leg2", "rejected"), ("leg2", "confirmed")):
+            for mutation in ("book", "time", "ticket", "intent"):
+                with self.subTest(phase=phase, status=status, mutation=mutation), tempfile.TemporaryDirectory() as tmp:
+                    sc = _make_pair_scenario("mixed-answer")
+                    plan = ExecutionFaultPlan(**{phase: LegFaultSpec(submit_outcome="uncertain", uncertain_underlying=status)})
+                    adapter = MixedAnswer(plans_by_execution={sc.execution_id: plan}, env={})
+                    result = OfflineReplayDriver(adapter, env={}).run_scenario(Path(tmp) / "query.db", sc)
+                    self.assertEqual(result.final_state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                    self.assertFalse(adapter.cancel_attempts_by_intent)
+                    self.assertEqual(sum(adapter.submit_attempts_by_intent.values()), 1 if phase == "leg1" else 2)
+
     def test_early_rejection_uses_durable_plan_prepare_and_submit_evidence(self) -> None:
         ts = _daytime_ts()
 
@@ -901,7 +924,7 @@ class FaultModeReplayTests(unittest.TestCase):
             (
                 "crash-before-sub-l1",
                 ExecutionFaultPlan(crash_rules=(AdapterCrashRule(AdapterBoundary.BEFORE_SUBMIT_LEG, leg_role=LegRole.LEG1),)),
-                ExecutionState.ABORTED,  # never reached provider -> reconciled rejected -> aborted
+                ExecutionState.MANUAL_INTERVENTION_REQUIRED,  # absent record cannot prove rejection
             ),
             (
                 "crash-after-sub-l1",
@@ -921,7 +944,7 @@ class FaultModeReplayTests(unittest.TestCase):
             (
                 "crash-before-sub-l2",
                 ExecutionFaultPlan(crash_rules=(AdapterCrashRule(AdapterBoundary.BEFORE_SUBMIT_LEG, leg_role=LegRole.LEG2),)),
-                ExecutionState.STORNO_CONFIRMED,  # L2 never placed -> reconciled rejected -> storno confirmed
+                ExecutionState.MANUAL_INTERVENTION_REQUIRED,  # no bound rejection, no cancellation
             ),
             (
                 "crash-after-sub-l2",
@@ -967,6 +990,9 @@ class FaultModeReplayTests(unittest.TestCase):
                 res, ad = self._run_one(sc, plan)
                 self.assertEqual(res.final_state, expected_state)
                 self.assertGreaterEqual(res.crash_recoveries, 1)
+                if exec_id.startswith("crash-before-sub-"):
+                    self.assertFalse(ad.cancel_attempts_by_intent)
+                    self.assertNotIn(ExecutionState.STORNO_SUBMITTING, res.states_visited)
                 for cnt in ad.submit_attempts_by_intent.values():
                     self.assertLessEqual(cnt, 1)
                 for cnt in ad.cancel_attempts_by_intent.values():
@@ -977,9 +1003,9 @@ class FaultModeReplayTests(unittest.TestCase):
             ("jcrash-plan-before", ("plan", "before_commit"), ExecutionFaultPlan(), ExecutionState.HEDGED),
             ("jcrash-plan-after", ("plan", "after_commit"), ExecutionFaultPlan(), ExecutionState.HEDGED),
             ("jcrash-b1-before", ("begin_leg1", "before_commit"), ExecutionFaultPlan(), ExecutionState.HEDGED),
-            ("jcrash-b1-after", ("begin_leg1", "after_commit"), ExecutionFaultPlan(), ExecutionState.ABORTED),
+            ("jcrash-b1-after", ("begin_leg1", "after_commit"), ExecutionFaultPlan(), ExecutionState.MANUAL_INTERVENTION_REQUIRED),
             ("jcrash-recalc-after", ("enter_leg2_recalc", "after_commit"), ExecutionFaultPlan(), ExecutionState.HEDGED),
-            ("jcrash-b2-after", ("begin_leg2", "after_commit"), ExecutionFaultPlan(), ExecutionState.STORNO_CONFIRMED),
+            ("jcrash-b2-after", ("begin_leg2", "after_commit"), ExecutionFaultPlan(), ExecutionState.MANUAL_INTERVENTION_REQUIRED),
             (
                 "jcrash-storno-after",
                 ("begin_storno", "after_commit"),
@@ -990,9 +1016,12 @@ class FaultModeReplayTests(unittest.TestCase):
         for exec_id, jpoint, plan, expected_state in journal_cases:
             with self.subTest(journal_case=exec_id):
                 sc = _make_pair_scenario(exec_id, journal_crash_point=jpoint)
-                res, _ = self._run_one(sc, plan)
+                res, ad = self._run_one(sc, plan)
                 self.assertEqual(res.final_state, expected_state)
                 self.assertGreaterEqual(res.crash_recoveries, 1)
+                if exec_id in ("jcrash-b1-after", "jcrash-b2-after"):
+                    self.assertFalse(ad.cancel_attempts_by_intent)
+                    self.assertEqual(sum(ad.submit_attempts_by_intent.values()), int(exec_id == "jcrash-b2-after"))
 
     def test_stake_synottip_pair_block_zero_adapter_calls(self) -> None:
         # Stake x Synottip (either order + Unicode/space aliases) MUST abort pre-submit with 0 adapter calls!
