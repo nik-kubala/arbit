@@ -83,7 +83,7 @@ class ProfilingCliContractTests(unittest.TestCase):
         self.assert_rejected_cleanly(self.import_cpu(stdin=bad))
 
     def test_import_never_guesses_or_echoes_invalid_capture_metadata(self):
-        for date, duration in (("2026-01-01", "10"), (CANARY, "5"), ("2026-01-01T00:00:00Z", "nan")):
+        for date, duration in (("", "1"), ("2026-01-01", "10"), (CANARY, "5"), ("2026-01-01T00:00:00Z", "nan")):
             self.assert_rejected_cleanly(run_cli(
                 "import-cpu", "--source", "perf", "--service", "scanner", "--output", self.out,
                 "--captured-at", date, "--duration", duration, stdin="run;loads 2\n"))
@@ -91,6 +91,13 @@ class ProfilingCliContractTests(unittest.TestCase):
     def test_memray_missing_capture_has_sanitized_error(self):
         self.assert_rejected_cleanly(run_cli("import-ram", "--service", "gateway",
                                              "--output", self.out, "--input", CANARY))
+
+    def test_gateway_transport_cannot_claim_scanner_or_inspector_measurements(self):
+        for service in ("scanner", "inspector"):
+            for kind in ("disk", "network"):
+                with self.subTest(service=service, kind=kind):
+                    self.assert_rejected_cleanly(run_cli("replay", "--service", service, "--kind", kind,
+                                                         "--events", "10", "--cycles", "1", "--output", self.out))
 
     def test_replay_transports_match_and_use_real_byte_counts(self):
         results = []
@@ -107,9 +114,13 @@ class ProfilingCliContractTests(unittest.TestCase):
         profiles = json.loads((Path(self.out) / "index.json").read_text())["profiles"]
         self.assertEqual([(p["kind"], p["unit"]) for p in profiles], [("network", "ns"), ("disk", "bytes")])
         self.assertEqual(sum(h["value"] for h in profiles[1]["hotspots"]), disk["disk_bytes"])
+        self.assertEqual(profiles[0]["hotspots"], [{"label": "transfer", "value": net["wait_ns"]}])
+        self.assertEqual(profiles[1]["hotspots"], [{"label": "snapshot", "value": disk["disk_bytes"]}])
         for profile in profiles:
             self.assertTrue(profile["id"].startswith("offline-"))
-            self.assertIn("offline", (Path(self.out) / profile["svg"]).read_text())
+            svg = (Path(self.out) / profile["svg"]).read_text()
+            self.assertIn("offline", svg)
+            self.assertIn("synthetic Gateway export", svg)
 
     def test_replay_bounds_and_no_false_empty_profile(self):
         for size in ("9", "401"):

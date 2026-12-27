@@ -1,4 +1,4 @@
-"""Read folded CPU stacks, inspect a Memray recording, or replay synthetic data."""
+"""Capture CPU with py-spy, import completed recordings, or replay synthetic data."""
 from __future__ import annotations
 
 import argparse
@@ -24,6 +24,9 @@ def parse():
     parser = Parser(prog="python3 -m tools.profiling", description=__doc__)
     subs = parser.add_subparsers(dest="action", required=True)
     subs.add_parser("capabilities")
+    spy = subs.add_parser("capture-cpu", help="authorized operator only: nonblocking py-spy")
+    spy.add_argument("--pid", type=int, required=True)
+    spy.add_argument("--duration", type=int, default=10, help="1–60 seconds at 25 Hz")
     cpu = subs.add_parser("import-cpu")
     cpu.add_argument("--source", choices=("py-spy", "perf"), required=True)
     cpu.add_argument("--duration", type=float, required=True, help="actual capture seconds")
@@ -34,7 +37,7 @@ def parse():
     replay.add_argument("--kind", choices=("baseline", "cpu", "ram", "disk", "network"), required=True)
     replay.add_argument("--events", type=int, default=80, help="10–400 (RAM: 10–120)")
     replay.add_argument("--cycles", type=int, default=2, help="1–8")
-    for sub in (cpu, ram, replay):
+    for sub in (cpu, spy, ram, replay):
         sub.add_argument("--service", choices=report.SERVICES, required=True)
         sub.add_argument("--output", type=Path, help="existing private directory outside Git")
     args = parser.parse_args()
@@ -66,20 +69,23 @@ def collect(args):
         return {"py-spy": bool(shutil.which("py-spy")), "perf": bool(shutil.which("perf")),
                 "memray": importlib.util.find_spec("memray") is not None,
                 "sigprof": hasattr(signal, "ITIMER_PROF")}
+    expected_dir = None
     if args.output:
-        with report.private_directory(args.output):
-            pass
+        with report.private_directory(args.output, lock=False) as fd:
+            expected_dir = os.fstat(fd)
     info = {}
     if args.action == "import-cpu":
         profile = capture.folded(sys.stdin.buffer, args.source, args.duration, args.captured_at)
+    elif args.action == "capture-cpu":
+        profile = capture.capture_cpu(args.pid, args.duration)
     elif args.action == "import-ram":
-        profile = capture.memray_peak(args.input)
+        profile = capture.memray_peak(args.input, args.output)
     else:
         from .replay import replay
         profile, info = replay(args.service, args.kind, args.events, args.cycles)
     if profile is not None:
         info["profile"] = report.publish(args.output, args.service, profile,
-                                         offline=args.action == "replay")
+                                         offline=args.action == "replay", expected_dir=expected_dir)
         info["total"] = sum(profile.stacks.values())
     return info
 
@@ -95,6 +101,8 @@ def main():
         sys.exit("I/O failed; check private paths and permissions")
     except RuntimeError:
         sys.exit("collector unavailable or replay failed")
+    except capture.IncompleteCapture:
+        sys.exit("incomplete py-spy capture; no samples published")
     except report.EmptyProfile:
         sys.exit("no samples or measured activity; nothing published")
     except Exception:

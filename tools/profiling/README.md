@@ -27,7 +27,7 @@ profile replay --service inspector --kind ram --events 100 --cycles 2 --output "
 profile replay --service gateway --kind disk --events 400 --cycles 4 --output "$OUT"
 profile replay --service gateway --kind network --events 400 --cycles 4 --output "$OUT"
 env -i PATH="$PATH" HOME="$PWD" TMPDIR="$root/tmp" PYTHONPATH="$repo" PHASE_B_LIVE_EXECUTION=0 \
-  python3 -B -m unittest tools.profiling.test_profiles tools.profiling.test_cli
+  python3 -B -m unittest tools.profiling.test_profiles tools.profiling.test_cli tools.profiling.test_imports
 ```
 
 Jeden beh naraz. `--events` 10–400 (RAM do 120), `--cycles` 1–8.
@@ -48,10 +48,10 @@ exportu v bajtoch, počet potvrdených skupín Scannera alebo udalostí Inspecto
 `capture.cpu()` a `capture.ram()` sú kontexty pre vlastný izolovaný Python
 replay. `IO()` meria len explicitne obalené volania. Po okne zavolať
 `io.disk.stop()` / `io.network.stop()` a `report.publish(out, service, profile, offline=True)`.
-Pri diskovom a sieťovom replayi je záťažou vždy rovnaký syntetický export
-Gateway, označenie služby určuje kontext experimentu. Používa sa dočasný súbor
-a lokálny `socketpair` bez externého spojenia. Oddeliť adresáre pre replay a
-prevádzku. Nikdy nezamieňať tieto prenosy za telemetriu služby.
+Diskový a sieťový replay podporuje iba `--service gateway`: prenáša syntetický
+export cez dočasný súbor a lokálny `socketpair` bez externého spojenia.
+Pre Scanner a Inspector tento príkaz odmietne oba druhy. Oddeliť adresáre
+pre replay a prevádzku. Nikdy nezamieňať tieto prenosy za telemetriu služby.
 
 ## Len pre povereného operátora
 
@@ -63,20 +63,25 @@ absolútny `$OUT` režimu 0700 mimo Git, bez symlinkov, vo vlastníctve operáto
 Bez pridávania oprávnení, reštartu, zníženia ochrany alebo opakovania po zamietnutí.
 
 ```bash
-# Bash, v overenom checkoute; bez xtrace a bez ukladania surového výstupu
-set -euo pipefail
+# V overenom checkoute; bez xtrace, py-spy 0.4.4 cez absolútnu cestu v PATH
+set -eu
 umask 077
 python3 -B -m tools.profiling capabilities
-start=$(date -u +%FT%TZ)
-py-spy record --nonblocking -f raw -r 25 -d 10 -p "$PID" -o /dev/stdout 2>/dev/null |
-  python3 -B -m tools.profiling import-cpu --source py-spy --duration 10 \
-    --captured-at "$start" --service "$SERVICE" --output "$OUT"
+python3 -B -m tools.profiling capture-cpu --pid "$PID" --duration 10 \
+  --service "$SERVICE" --output "$OUT"
 ```
 
-Ak proces skončí predčasne alebo zlyhá ktorákoľvek časť pipeline, výsledok
-vyradiť. py-spy poskytuje vzorky aktívnych vlákien; presný CPU čas dodá OS.
-Pri chýbajúcom nástroji ostáva offline replay. Ďalšie importy **už existujúcich**
-dôveryhodných súkromných záznamov mimo Git a mimo adresára pre S2:
+`capture-cpu` spúšťa py-spy s `--nonblocking` pri 25 Hz na 1–60 sekúnd.
+Výstup spracuje v pamäti. Vyžaduje úspešný koniec, celé časové okno od
+oznámenia štartu, prázdny stderr a zhodu počtu vzoriek so záverečným
+hlásením bez chýb. Pri strate, varovaní alebo neznámom formáte nič nepublikuje.
+`duration_s` udáva namerané trvanie; py-spy vzorkuje aktívne vlákna.
+Pri chýbajúcom nástroji ostáva offline replay.
+
+`import-cpu` je len pre **už dokončené a overené** záznamy. Vstupom sú čisté
+zbalené zásobníky bez diagnostiky. Živý proces doň nepripájať cez rúru:
+stdin neposkytuje stav producenta. Importovať len dôveryhodné súkromné
+záznamy mimo Git a mimo adresára pre S2:
 
 ```bash
 python3 -B -m tools.profiling import-ram --input "$MEMRAY_FILE" --service "$SERVICE" --output "$OUT"
@@ -84,8 +89,11 @@ python3 -B -m tools.profiling import-cpu --source perf --duration "$SECONDS_CAPT
   --captured-at "$START_UTC" --service "$SERVICE" --output "$OUT" < "$FOLDED"
 ```
 
-Memray: súbor 0600 do 256 MiB, čítanie cez `FileReader`, iba alokácie s Python
-zásobníkom v maxime. Perf: iba **počty CPU vzoriek** zo `stackcollapse-perf.pl`
+Memray: absolútna cesta bez `..` a symlinkov, samostatný adresár 0700,
+súbor 0600 s jediným odkazom do 256 MiB, oba vo vlastníctve operátora.
+`FileReader` číta cez otvorený deskriptor (`/proc/self/fd` alebo `/dev/fd`);
+výsledok zahŕňa iba alokácie s Python zásobníkom v maxime.
+Perf: iba **počty CPU vzoriek** zo `stackcollapse-perf.pl`
 (jeden event, bez váženia periódou), formát `root;leaf 12`. Nikdy nepripísať
 cykly, bajty či ns vzorkám. Pre staršie záznamy uviesť začiatok v UTC a reálne
 trvanie; bez `--captured-at` sa použije začiatok importu stdin. Disk/sieť nemajú
@@ -97,8 +105,9 @@ UTF-8 `{"version":1,"profiles":[...]}`, najnovší zápis prvý. Položka:
 `id`, `service`, `kind`, `captured_at` (ISO UTC), `duration_s`, `unit`
 (`samples`, `bytes`, `ns`), `hotspots` (do 10 dvojíc `label`, `value`),
 `svg` a `html` (`<id>.<prípona>`). ID je `[a-zA-Z0-9_-]{1,64}`, replay má
-prefix `offline-`. Hotspot sčíta váhu listov s rovnakým názvom; šírka rámca
-v grafe zahŕňa potomkov. Korene sú dole, os X vyjadruje podiel. Popis a
+prefix `offline-`. Hotspot sčíta váhu listov s rovnakým názvom; pri I/O ju
+pripíše známemu volajúcemu. V grafe zostáva aj samotná operácia. Šírka rámca
+zahŕňa potomkov. Korene sú dole, os X vyjadruje podiel. Popis a
 presná hodnota sú v titulku po prejdení myšou. Rámce pod 1 px sú skryté.
 
 Názvy mimo pevného zoznamu sa zmenia na `other`. Maximálne 24 koncových

@@ -1,19 +1,30 @@
-"""Opt-in collectors. No service hooks, command execution or discovery of targets."""
+"""Opt-in collectors. Only capture_cpu launches py-spy, against an explicit PID."""
 from __future__ import annotations
 
+import io
 import os
+import re
 import select
+import selectors
+import shutil
 import signal
 import stat
+import subprocess
 import sys
 import threading
 import time
 import tracemalloc
 from contextlib import contextmanager
-from datetime import timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .report import FILES, SYMBOLS, EmptyProfile, Profile
+from .report import FILES, SYMBOLS, EmptyProfile, Profile, private_directory, validate_private_file
+
+MAX_FOLDED = 8 << 20
+
+
+class IncompleteCapture(ValueError):
+    """Untrusted producer output must never reach diagnostics or publication."""
 
 
 def _stack(frame):
@@ -120,11 +131,13 @@ def folded(stream, source, duration, captured_at=None):
     size = 0
     while raw := stream.readline(16385):
         size += len(raw)
-        if len(raw) > 16384 or size > 8 * 1024 * 1024:
+        if len(raw) > 16384 or size > MAX_FOLDED:
             raise ValueError("input too large")
         line = raw.decode("utf-8").strip()
-        if not line or (source == "py-spy" and line.startswith("py-spy>")):
+        if not line:
             continue
+        if line.startswith("py-spy>"):
+            raise IncompleteCapture
         stack, _, count = line.rpartition(" ")
         if not stack or not count.isascii() or not count.isdecimal() or len(count) > 16:
             raise ValueError("invalid folded stack")
@@ -138,15 +151,123 @@ def folded(stream, source, duration, captured_at=None):
     return profile
 
 
-def memray_peak(path: Path):
+def checked_spy(code, err, raw, duration, elapsed, captured_at):
+    """Require one successful py-spy 0.4.4 summary matching the folded weights."""
+    if code != 0 or err or not duration <= elapsed <= duration + 5:
+        raise IncompleteCapture
+    data, marker, tail = raw.partition(b"py-spy> Wrote raw flamegraph data to '/dev/stdout'.")
+    summary = re.fullmatch(
+        rb"Samples: ([0-9]{1,16}) Errors: 0\.?"
+        rb"(?:\s+py-spy> You can use the flamegraph\.pl script from "
+        rb"https://github\.com/brendangregg/[Ff]lame[Gg]raph to generate a SVG\.?)?", tail.strip())
+    if not marker or not summary:
+        raise IncompleteCapture
+    try:
+        profile = folded(io.BytesIO(data), "py-spy", elapsed, captured_at)
+    except ValueError:
+        raise IncompleteCapture from None
+    if int(summary[1]) != sum(profile.stacks.values()):
+        raise IncompleteCapture
+    return profile
+
+
+def _read_spy(proc, duration):
+    """Bound both pipes and elapsed time. Start the clock after the sampling banner."""
+    deadline = time.monotonic() + duration + 5
+    data = bytearray()
+    started = elapsed = None
+    with selectors.DefaultSelector() as pipes:
+        pipes.register(proc.stdout, selectors.EVENT_READ)
+        pipes.register(proc.stderr, selectors.EVENT_READ)
+        while pipes.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not (ready := pipes.select(remaining)):
+                raise IncompleteCapture
+            for key, _ in ready:
+                chunk = os.read(key.fd, 65536)
+                if not chunk:
+                    pipes.unregister(key.fd)
+                    continue
+                if key.fileobj is proc.stderr or len(data) + len(chunk) > MAX_FOLDED:
+                    raise IncompleteCapture
+                data.extend(chunk)
+                if started is None:
+                    if b"\n" not in data:
+                        if len(data) > 256:
+                            raise IncompleteCapture
+                        continue
+                    banner, _, data = data.partition(b"\n")
+                    if not re.fullmatch(
+                        rb"py-spy> Sampling process 25 times a second for " + str(duration).encode()
+                        + rb" seconds?\. Press Control-C to exit\.", banner.strip()
+                    ):
+                        raise IncompleteCapture
+                    started = time.monotonic()
+                    captured_at = datetime.now(timezone.utc).isoformat()
+                # Raw format serializes at the end of sampling. A slow write,
+                # summary or process teardown cannot satisfy the time gate.
+                if elapsed is None and data.strip():
+                    elapsed = time.monotonic() - started
+    if elapsed is None:
+        raise IncompleteCapture
+    code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+    return checked_spy(code, b"", bytes(data), duration, elapsed, captured_at)
+
+
+def capture_cpu(pid: int, duration: int):
+    if pid <= 0 or not 1 <= duration <= 60:
+        raise ValueError("invalid PID or duration")
+    binary = shutil.which("py-spy")
+    if not binary or not os.path.isabs(binary):
+        raise ImportError("py-spy unavailable")
+    command = [binary, "record", "--nonblocking", "-f", "raw", "-r", "25", "-d", str(duration),
+               "-p", str(pid), "-o", "/dev/stdout"]
+    with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, env={"LC_ALL": "C", "NO_COLOR": "1"}) as proc:
+        try:
+            return _read_spy(proc, duration)
+        except subprocess.TimeoutExpired:
+            raise IncompleteCapture from None
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+
+
+@contextmanager
+def private_recording(path: Path, output: Path):
+    """Keep the original file pinned across all native reader passes."""
+    with private_directory(output, lock=False) as out:
+        excluded = os.fstat(out)
+        with private_directory(path.parent, exclude=excluded, lock=False) as parent:
+            flags = getattr(os, "O_PATH", os.O_RDONLY | os.O_NONBLOCK)
+            fd = os.open(path.name, flags | os.O_NOFOLLOW, dir_fd=parent)
+            try:
+                before = os.fstat(fd)
+                validate_private_file(before, 256 << 20)
+                # Never give FileReader a mutable pathname. Fail closed if the OS
+                # doesn't expose a descriptor alias to this exact inode.
+                base = "/proc/self/fd" if sys.platform == "linux" else "/dev/fd"
+                alias = Path(base) / str(fd)
+                if not os.path.samestat(before, alias.stat()):
+                    raise ValueError("recording descriptor unavailable")
+                yield alias
+                with private_directory(path.parent, exclude=excluded, lock=False) as current:
+                    after = os.stat(path.name, dir_fd=current, follow_symlinks=False)
+                    validate_private_file(after, 256 << 20)
+                    if (not os.path.samestat(os.fstat(parent), os.fstat(current))
+                            or not os.path.samestat(before, after)
+                            or before.st_size != after.st_size or before.st_ctime_ns != after.st_ctime_ns
+                            or before.st_mtime_ns != after.st_mtime_ns):
+                        raise ValueError("recording changed")
+            finally:
+                os.close(fd)
+
+
+def memray_peak(path: Path, output: Path):
     """Read an operator-provided private Memray capture in place. Never dump it."""
     import memray
 
-    st = path.lstat()
-    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid()
-            or st.st_mode & 0o077 or st.st_size > 256 << 20):
-        raise ValueError("private bounded file required")
-    with memray.FileReader(path) as reader:
+    with private_recording(path, output) as pinned, memray.FileReader(pinned) as reader:
         meta = reader.metadata
         profile = Profile("memray", (meta.end_time - meta.start_time).total_seconds(),
                           meta.start_time.astimezone(timezone.utc).isoformat())

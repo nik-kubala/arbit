@@ -63,7 +63,11 @@ def transfer(io, payload):
 
         def send():
             with writer:
-                writer.sendall(payload)
+                try:
+                    writer.sendall(payload)
+                except OSError:
+                    # The reader observes short sends as EOF. It can also abort first.
+                    return
 
         producer = threading.Thread(target=send)
         producer.start()
@@ -78,7 +82,10 @@ def transfer(io, payload):
                 result.extend(chunk)
             return result
         finally:
-            producer.join()
+            reader.close()
+            producer.join(timeout=1)
+            if producer.is_alive():
+                raise TimeoutError("local producer did not stop")
 
 
 def snapshot(io, payload):
@@ -97,6 +104,8 @@ def _rss():
 
 
 def replay(service, kind, events, cycles):
+    if kind in ("disk", "network") and service != "gateway":
+        raise ValueError("transport replay is Gateway only")
     if not (10 <= events <= (120 if kind == "ram" else 400) and 1 <= cycles <= 8):
         raise ValueError("outside replay limits")
     store, books, counts = _store(events)

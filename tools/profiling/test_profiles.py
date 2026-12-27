@@ -1,14 +1,17 @@
 """Offline contract, privacy and measurements. Run from a temporary cwd."""
 import concurrent.futures
 import json
+import os
 import signal
 import socket
 import tempfile
+import threading
 import time
 import tracemalloc
 import unittest
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest.mock import patch
 
 from tools.profiling import capture, report
 
@@ -106,6 +109,50 @@ class Profiles(unittest.TestCase):
         data = json.loads((self.root / "index.json").read_text())
         self.assertCountEqual(data["profiles"], rows)
         self.assertEqual(len(list(self.root.iterdir())), 17)
+
+    def test_existing_index_must_be_private_owned_and_integer_version(self):
+        index = self.root / "index.json"
+        for version, mode in ((True, 0o600), (1.0, 0o600), (1, 0o644), (1, 0o700)):
+            with self.subTest(version=version, mode=mode):
+                original = json.dumps(dict(version=version, profiles=[]))
+                index.write_text(original)
+                index.chmod(mode)
+                with self.assertRaises(ValueError):
+                    report.publish(self.root, "scanner", self.folded())
+                self.assertEqual(index.read_text(), original)
+                self.assertEqual(list(self.root.iterdir()), [index])
+        index.chmod(0o600)
+        with report.private_directory(self.root) as fd, patch("os.geteuid", return_value=os.geteuid() + 1):
+            with self.assertRaises(ValueError):
+                report._index(fd)
+
+    def test_renderer_escapes_even_a_future_allowlisted_markup_character(self):
+        label = "run<&>"
+        with patch.object(report, "SYMBOLS", report.SYMBOLS | {label}):
+            profile = report.Profile("perf", 10)
+            profile.add([label], 7)
+            row = report.publish(self.root, "scanner", profile)
+        html = (self.root / row["html"]).read_text()
+        self.assertNotIn(label, html)
+        self.assertIn("run&lt;&amp;&gt;", html)
+        tree = ET.parse(self.root / row["svg"])
+        self.assertEqual(tree.find(".//{*}g/{*}title").text, "run<&>: 7 samples")
+
+    def test_socket_consumer_failure_closes_reader_before_waiting_for_producer(self):
+        from tools.profiling.replay import transfer
+
+        class Failed:
+            def wait_readable(self, reader, timeout):
+                raise ConnectionAbortedError
+
+        before = set(threading.enumerate())
+        with patch.object(threading, "excepthook") as uncaught:
+            start = time.monotonic()
+            with self.assertRaises(ConnectionAbortedError):
+                transfer(Failed(), b"x" * (4 << 20))
+            self.assertLess(time.monotonic() - start, 2)
+            self.assertFalse(set(threading.enumerate()) - before)
+            uncaught.assert_not_called()
 
     def test_only_successful_logical_io_counts(self):
         io = self.capture.IO()

@@ -12,6 +12,7 @@ import time
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 
 SERVICES = ("gateway", "scanner", "inspector")
@@ -73,7 +74,8 @@ class Profile:
             raise ValueError("unknown source")
         self.source = source
         self.started = time.monotonic()
-        self.captured_at = captured_at or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self.captured_at = (datetime.now(timezone.utc).isoformat(timespec="seconds")
+                            if captured_at is None else captured_at)
         self.duration = duration
         self.stacks: Counter[tuple[str, ...]] = Counter()
 
@@ -94,7 +96,10 @@ def _render(profile: Profile, service: str, duration: float, offline: bool):
     widths, leaves = Counter(), Counter()
     children = defaultdict(set)
     for stack, value in profile.stacks.items():
-        leaves[stack[-1]] += value
+        # Keep the measured operation in the graph; attribute I/O to its caller
+        # when that frame survived redaction.
+        caller = kind in ("disk", "network") and len(stack) > 1 and stack[-2] != "other"
+        leaves[stack[-2] if caller else stack[-1]] += value
         for i, symbol in enumerate(stack):
             if not _safe(symbol):
                 raise ValueError("unknown symbol")
@@ -108,13 +113,15 @@ def _render(profile: Profile, service: str, duration: float, offline: bool):
     hotspots = [{"label": k, "value": v} for k, v in leaves.most_common(10)]
     height = 88 + 23 * max(map(len, widths))
     prefix = "offline / " if offline else ""
-    title = f"{prefix}{service} / {kind} · {total} {unit} · {duration:.3f} s"
+    title = escape(f"{prefix}{service} / {kind} · {total} {unit} · {duration:.3f} s")
+    if offline and service == "gateway" and kind in ("disk", "network"):
+        source = "synthetic Gateway export · " + source
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 {height}" '
         f'font-family="monospace" font-size="13"><title>{title}</title>',
         f'<rect width="1200" height="{height}" fill="#101620"/>',
-        f'<text x="12" y="24" fill="white">{title} · {profile.captured_at}</text>',
-        f'<text x="12" y="47" fill="#acc1d9">{source} · root below · frames under 1 px hidden</text>',
+        f'<text x="12" y="24" fill="white">{title} · {escape(profile.captured_at)}</text>',
+        f'<text x="12" y="47" fill="#acc1d9">{escape(source)} · root below · frames under 1 px hidden</text>',
     ]
 
     def draw(parent, x):
@@ -128,10 +135,10 @@ def _render(profile: Profile, service: str, duration: float, offline: bool):
                 color = "#aebac9" if name == "other" else f"hsl({hue},80%,70%)"
                 text = name[:max(0, int((w - 8) / 8))]
                 parts.append(
-                    f'<g><title>{name}: {value} {unit}</title>'
+                    f'<g><title>{escape(name)}: {value} {escape(unit)}</title>'
                     f'<rect x="{x:.3f}" y="{y}" width="{w:.3f}" height="22" '
                     f'fill="{color}" stroke="#101620" stroke-width=".5"/>'
-                    f'<text x="{x+4:.3f}" y="{y+16}">{text}</text></g>')
+                    f'<text x="{x+4:.3f}" y="{y+16}">{escape(text)}</text></g>')
                 draw(key, x)
             x += w
 
@@ -143,7 +150,7 @@ def _render(profile: Profile, service: str, duration: float, offline: bool):
 
 
 @contextmanager
-def private_directory(path: Path):
+def private_directory(path: Path, *, exclude=None, lock=True):
     """Keep the directory pinned, reject symlinks at every level and Git worktrees."""
     path = Path(path)
     if not path.is_absolute() or ".." in path.parts or ".git" in path.parts:
@@ -155,6 +162,11 @@ def private_directory(path: Path):
             child = os.open(part, flags, dir_fd=fd)
             os.close(fd)
             fd = child
+            st = os.fstat(fd)
+            if exclude is not None and os.path.samestat(st, exclude):
+                raise ValueError("recording inside output directory")
+            if st.st_uid not in (0, os.geteuid()) or (st.st_mode & 0o022 and not st.st_mode & stat.S_ISVTX):
+                raise ValueError("untrusted parent")
             for marker in (".git", "HEAD"):
                 try:
                     os.stat(marker, dir_fd=fd, follow_symlinks=False)
@@ -162,9 +174,10 @@ def private_directory(path: Path):
                     continue
                 raise ValueError("Git directory")
         st = os.fstat(fd)
-        if st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        if st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o700:
             raise ValueError("private output directory required")
-        fcntl.flock(fd, fcntl.LOCK_EX)
+        if lock:
+            fcntl.flock(fd, fcntl.LOCK_EX)
         yield fd
     finally:
         os.close(fd)
@@ -192,24 +205,29 @@ def _validate(row):
         raise ValueError("invalid profile")
 
 
+def validate_private_file(st, limit):
+    if (not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not 0 < st.st_size <= limit
+            or st.st_uid != os.geteuid() or stat.S_IMODE(st.st_mode) != 0o600):
+        raise ValueError("private bounded file required")
+
+
 def _index(fd):
     try:
         index = os.open("index.json", os.O_NOFOLLOW | os.O_RDONLY | os.O_NONBLOCK, dir_fd=fd)
     except FileNotFoundError:
         return []
     with os.fdopen(index, "rb") as file:
-        st = os.fstat(index)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_INDEX:
-            raise ValueError("invalid index")
+        validate_private_file(os.fstat(index), MAX_INDEX)
         doc = json.loads(file.read(MAX_INDEX + 1).decode("utf-8"))
-    if set(doc) != {"version", "profiles"} or doc["version"] != 1 or not isinstance(doc["profiles"], list):
+    if (set(doc) != {"version", "profiles"} or type(doc["version"]) is not int
+            or doc["version"] != 1 or not isinstance(doc["profiles"], list)):
         raise ValueError("unsupported index")
     for row in doc["profiles"]:
         _validate(row)
     return doc["profiles"]
 
 
-def publish(path: Path, service: str, profile: Profile, *, offline=False) -> dict:
+def publish(path: Path, service: str, profile: Profile, *, offline=False, expected_dir=None) -> dict:
     """Publish files first and atomically replace the manifest last."""
     if profile.duration is None:
         profile.stop()
@@ -220,6 +238,8 @@ def publish(path: Path, service: str, profile: Profile, *, offline=False) -> dic
                duration_s=profile.duration, hotspots=hotspots, svg=ident + ".svg", html=ident + ".html")
     _validate(row)
     with private_directory(path) as fd:
+        if expected_dir is not None and not os.path.samestat(expected_dir, os.fstat(fd)):
+            raise ValueError("output directory changed")
         rows = _index(fd)
         data = json.dumps({"version": 1, "profiles": [row, *rows]}, allow_nan=False)
         if len(data) > MAX_INDEX or len(svg) > 2_000_000:
