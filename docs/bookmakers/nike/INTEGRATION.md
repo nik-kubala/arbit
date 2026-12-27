@@ -42,11 +42,12 @@ platnosť. Spracovanie boxov a tipov ostáva v `mapping.py` a `cdp_source.py`.
 Opakované kódy tipov nepreukazujú presný výber. Účastníci sa priradia pri šablóne `H2H` s dvojicou mien.
 
 `validationRules.minMultiple > 1` vylúči sólo stávku aj pri nezmenenom kurze a čase (`combo_only`).
-Obmedzenie platí pre obe časti rozdeleného trhu 1X2/dvojtip. Pri zhode časov alebo zhodnej podmnožine
-tipov možno zákaz sprísniť bez obnovenia cien. Ak sa čas zákazu líši od času ceny, nesie ho
-`extra.min_multiple_at`; `detail_confirmed_at` naďalej označuje pôvod detailu.
-Zákaz zruší až novší úplný detail tej istej stávky s celočíselným `minMultiple=1`. Chýbajúci či
-neplatný údaj ho neruší. Ponuky bez predchádzajúceho zákazu zostávajú v pôvodnom režime.
+Obmedzenie platí pre obe časti rozdeleného trhu 1X2/dvojtip. Tipy sa spájajú len pri zhode `betId`
+aj definície stávky (typ, parametre, variant a rozsah). Pri zhode časov alebo zhodnej podmnožine
+tipov možno zákaz sprísniť bez obnovenia cien. `extra.min_multiple_at` označuje posledný dôkaz
+zákazu, ak sa jeho čas líši od času ceny. `detail_confirmed_at` označuje pôvod detailu.
+Kým trh zostáva v ponuke, zákaz zruší až novší úplný detail s celočíselným `minMultiple=1`.
+Chýbajúci či neplatný údaj ho neruší.
 
 ## Konfigurácia, spustenie, testy
 
@@ -63,3 +64,7 @@ skontroluj `overview_reconfirmed_markets` a čas detailu.
 
 Menu sa striedajú po častiach. Zastavenie na limite strán, chýbajúci kurzor alebo opakovanie strany nedokazuje
 koniec ponuky. Ani úplný detail jedného zápasu nepotvrdzuje celé menu.
+
+Ak úplný detail vynechá trh, zberač s ním stratí aj dôkaz zákazu. Pri návrate rovnakého `betId`
+bez pravidla môžu čítačky povoliť sólo. Pri takejto ponuke treba vyčkať na výslovné potvrdenie
+v novšom úplnom detaile.

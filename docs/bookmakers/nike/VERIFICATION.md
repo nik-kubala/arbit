@@ -23,6 +23,19 @@ Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň re
   zachoval oproti `906539cd` všetky polia 4 zápasov, 178 trhov, 575 výberov a 3 dávok PREMATCH.
   Lokálny export má pevné hodiny, epocha producenta je konštantná, zápasy a trhy zoradené podľa ID.
 
+### Obmedzenie sólo stávky – syntetická kontrola
+
+Na strome `2c00448b` (`12e18ad2` + `33a7b306`) prešlo 19 cielených testov a 22 kontrol katalógu
+a spracovania odpovedí. Pri zmene samotného `min_multiple` pred kontrolnou snímkou odmietol Scanner
+starý tip a `Lane.apply` v Inspectore zaznamenal `blocked:native_combo_only`. Po novšom úplnom
+detaile s `1` a synchrónnej revalidácii `fresh_enough` sa obnovilo `publication_verified`.
+Zmena doručená až po snímke sa prejavila pri ďalšom `ArbSearch.state()`.
+
+Pri opätovnom použití `betId` medzi typmi `122` a `361` nový regresný test na tomto strome zlyhal.
+Po oddelení tipov podľa definície prešlo 20/20 cielených testov. V deväťkrokovom prehratí cez obe
+čítačky zostali po zákaze len na dvojtipe dva kurzy typu `122`; po zákaze aj na `122` nezostal žiadny.
+Išlo o prenos v pamäti bez externého zberu, používateľského rozhrania a odoslania.
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |

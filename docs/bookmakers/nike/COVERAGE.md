@@ -39,6 +39,10 @@ Nový zoznam neobnoví chýbajúce trhy. Príslušný test:
 Pravidlá v `mapping.py` rozlišujú napríklad futbalový výsledok `361` a výsledok prvého polčasu `223`. V hokeji
 je `363` riadny čas a `324` víťaz do rozhodnutia. Samotné ID typu nestačí bez zhody tipov.
 
+Syntetická kontrola `test_min_multiple_reused_bet_id_keeps_tip_sets_per_definition` pokrýva súbeh
+typu `122` (oba tímy dajú gól) a dvojtipu typu `361` po neúplnom detaile s rovnakým `betId`.
+Tip `52` z dvojtipu nedokazuje zákaz na type `122`. Tento prípad nie je súčasťou počtov vyššie.
+
 ## Neznáme, medzery a nepodporované
 
 Pri porovnaní s katalógom treba oddeliť neprejdené menu od nedokončených detailov a preveriť zápasy, pri

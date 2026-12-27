@@ -735,11 +735,11 @@ def merge_limits(markets: Iterable[Market], evidence: Iterable[Market], *,
     # Zoznam má jednu mriežku, detail môže rozdeliť tie isté tipy na dva trhy.
     # Zhodná podmnožina stačí na zákaz, zmenený tip alebo jeho názov už nie.
     markets = tuple(markets)
-    tips = {}
+    parts = {}
     for m in markets:
         bid = m.extra.get("bet_id")
         if bid in limits:
-            tips.setdefault(bid, set()).update(_tips(m))
+            parts.setdefault(bid, []).append(m)
     out = []
     for m in markets:
         bid = m.extra.get("bet_id")
@@ -749,8 +749,11 @@ def merge_limits(markets: Iterable[Market], evidence: Iterable[Market], *,
         for other in limits.get(bid, ()):
             if _limit_at(other) < cutoff or _bet_definition(m) != _bet_definition(other):
                 continue
+            # Pri opätovnom použití betId môže neúplný detail ponechať časť iného trhu.
+            tips = {tip for part in parts[bid] if _bet_definition(part) == _bet_definition(m)
+                    for tip in _tips(part)}
             observed = _tips(other)
-            if observed <= tips[bid] or observed >= tips[bid]:
+            if observed <= tips or observed >= tips:
                 m = _keep_limit(m, other)
         out.append(m)
     return tuple(out)

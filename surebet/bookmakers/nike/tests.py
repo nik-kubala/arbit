@@ -1891,6 +1891,24 @@ def test_min_multiple_partial_grid_blocks_both_parts_without_renewal():
     assert all(m.confirmed_at == AT + 1 and market_min_multiple(m) == 1 for m in other)
 
 
+def test_min_multiple_reused_bet_id_keeps_tip_sets_per_definition():
+    # Neúplný detail môže k pôvodnému BTTS pridať dvojtip iného typu s rovnakým betId.
+    cells = [_sel("49", "Axelion", 2.0), _sel("88", "remíza", 3.4), _sel("50", "Quorvantis", 3.6),
+             _sel("52", "1X", 1.30), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+            _limit_capture("detail", 2, 1, typ=361, cells=cells, count=2))
+    for typ, tip, expected in ((122, cells[3], (1, 1)), (361, cells[3], (1, 3)),
+                               (122, _sel("49", "áno", 1.94), (3, 1))):
+        main, double = _limit_markets(*seed, _limit_capture("list", 3, 3, typ=typ, cells=[tip]))
+        assert (main.id, main.type_id, double.id, double.type_id) == ("91", "122", "91/double", "361")
+        assert (market_min_multiple(main), market_min_multiple(double)) == expected
+        assert main.selections[0].price == 2.06 and selection_stamp(main.selections[0]) == AT + 1
+        assert main.confirmed_at == AT + 1 and double.confirmed_at == AT + 2
+    restricted = _limit_capture("list", 3, 3, cells=[_sel("49", "áno", 1.94)])
+    main, _ = _limit_markets(*seed, restricted, _limit_capture("list", 4, 1, cells=[cells[3]]))
+    assert market_min_multiple(main) == 3 and main.confirmed_at == AT + 1
+
+
 def test_min_multiple_list_rule_outlives_older_detail_and_missing_evidence():
     restricted = _limit_capture("list", 2, 2)
     for following in ((_limit_capture("detail", 3, None),),
@@ -2612,6 +2630,7 @@ def run():
     test_min_multiple_requires_newer_explicit_complete_detail_to_relax()
     test_min_multiple_late_list_and_concurrent_detail_keep_capture_order()
     test_min_multiple_partial_grid_blocks_both_parts_without_renewal()
+    test_min_multiple_reused_bet_id_keeps_tip_sets_per_definition()
     test_min_multiple_list_rule_outlives_older_detail_and_missing_evidence()
     test_min_multiple_first_partial_detail_cannot_release_list_restriction()
     test_min_multiple_concurrent_detail_can_clear_older_rule_without_reverting_newer_price()
