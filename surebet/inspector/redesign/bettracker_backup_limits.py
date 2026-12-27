@@ -31,11 +31,35 @@ def _check_file(st):
         raise _invalid()
 
 
-def _lock(fd):
+def _lock(fd, mode=fcntl.LOCK_EX):
     try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, mode | fcntl.LOCK_NB)
     except BlockingIOError as exc:
-        raise BackupError("backup_busy", 409, "Záloha už prebieha.") from exc
+        raise BackupError("backup_busy", 409, "Zálohu blokuje súbežný proces alebo starý Inspector.") from exc
+
+
+@contextmanager
+def _locked_file(path, mode=fcntl.LOCK_EX, *, create=True):
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    fd = os.open(path, flags | (os.O_CREAT if create else 0), 0o600)
+    try:
+        _check_file(os.fstat(fd))
+        _lock(fd, mode)
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _legacy_fence(source, *, create=True):
+    # Legacy Ledger holds EX here for its entire lifetime and ignores backup.lock.
+    return _locked_file(str(source) + ".lock", fcntl.LOCK_SH, create=create)
+
+
+@contextmanager
+def ledger_writer(source):
+    """Exclude old writers and serialize all new ones, including during startup."""
+    with _legacy_fence(source), _locked_file(str(source) + ".writer.lock"):
+        yield
 
 
 @contextmanager
@@ -44,7 +68,8 @@ def locked_destination(directory):
     fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         _lock(fd)
-        yield
+        st = os.fstat(fd)
+        yield [st.st_dev, st.st_ino]
     finally:
         os.close(fd)
 
@@ -63,14 +88,14 @@ def _load(path, first):
         st = path.lstat()
     except FileNotFoundError:
         if first:
-            return {"scheduled": None, "predeploy": [], "proof": None, "clock": None}
+            return {"scheduled": None, "predeploy": [], "proofs": [], "clock": None}
         raise _invalid() from None
     _check_file(st)
     if st.st_size > 4096:
         raise _invalid()
     try:
         state = json.loads(path.read_bytes())
-        scheduled, attempts, proof, clock = (state[k] for k in ("scheduled", "predeploy", "proof", "clock"))
+        scheduled, attempts, proofs, clock = (state[k] for k in ("scheduled", "predeploy", "proofs", "clock"))
         if scheduled is not None and (type(scheduled) is not int or scheduled < 0):
             raise _invalid()
         if (not isinstance(attempts, list) or len(attempts) > PREDEPLOY_LIMIT
@@ -78,9 +103,18 @@ def _load(path, first):
                 or any(b - a < COOLDOWN_US for a, b in zip(attempts, attempts[1:]))
                 or (scheduled is None and not attempts)):
             raise _invalid()
-        if proof is not None and (not isinstance(proof, dict) or type(proof.get("created_us")) is not int
-                                  or proof["created_us"] not in [scheduled, *attempts]):
+        if not isinstance(proofs, list) or len(proofs) > PREDEPLOY_LIMIT + 1:
             raise _invalid()
+        destinations = set()
+        for proof in proofs:
+            dest = proof["destination"]
+            if (not isinstance(dest, list) or len(dest) != 2 or not all(type(v) is int for v in dest)
+                    or tuple(dest) in destinations or type(proof["created_us"]) is not int
+                    or proof["created_us"] not in [scheduled, *attempts]
+                    or type(proof["device"]) is not int or type(proof["inode"]) is not int
+                    or not isinstance(proof["filename"], str) or not isinstance(proof["sha256"], str)):
+                raise _invalid()
+            destinations.add(tuple(dest))
         if clock is not None and (not isinstance(clock, list) or len(clock) != 2
                                   or not isinstance(clock[0], str) or type(clock[1]) is not int):
             raise _invalid()
@@ -107,7 +141,7 @@ def _save(path, state):
 
 
 @contextmanager
-def admission(source: Path, now: int, *, scheduled: bool):
+def admission(source: Path, destination: Path, now: int, *, scheduled: bool, recheck_only=False):
     """Reserve durably before any copy. Never replace the inode carrying flock.
 
     The lock also distinguishes first use from a missing attempt record.
@@ -115,11 +149,8 @@ def admission(source: Path, now: int, *, scheduled: bool):
     """
     path = source.with_name(source.name + ".backup.json")
     lock = source.with_name(source.name + ".backup.lock")
-    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CREAT
-    fd = os.open(lock, flags, 0o600)
-    try:
-        _check_file(os.fstat(fd))
-        _lock(fd)
+    with (_legacy_fence(source, create=not recheck_only),
+          _locked_file(lock, create=not recheck_only) as fd):
         # A concurrent opener can acquire flock before the creator. Initialize
         # under the lock and only mark it used after the first durable reservation.
         marker = os.read(fd, 2)
@@ -133,12 +164,16 @@ def admission(source: Path, now: int, *, scheduled: bool):
         if (now < max([daily or 0, *attempts])
                 or (clock and prev and clock[0] == prev[0] and abs(clock[1] - prev[1]) > 300_000_000)):
             raise BackupError("backup_clock", 409, "Čas sa posunul; pred zálohou over hodiny.")
-        proof = state["proof"]
-        if scheduled and proof is not None and proof["created_us"] >= start:
-            # Only daily readiness may re-verify a same-day proof. A deploy
-            # must always get a new snapshot or fail.
-            yield proof, None
-            return
+        # A receipt is local to the directory inode. Quotas remain source-wide.
+        proofs = [p for p in state["proofs"] if p["created_us"] >= start]
+        if scheduled and proofs and destination.exists():
+            st = destination.lstat()
+            for proof in proofs:
+                if proof["destination"] == [st.st_dev, st.st_ino]:
+                    yield proof, None
+                    return
+        if recheck_only:
+            raise BackupError("backup_unconfirmed", 409, "Chýba dnešný doklad pre tento adresár.")
         if scheduled:
             if daily is not None and daily >= start:
                 raise BackupError("backup_daily_limit", 409, "Dnešný plánovaný pokus už prebehol.")
@@ -149,8 +184,7 @@ def admission(source: Path, now: int, *, scheduled: bool):
             if attempts and now - attempts[-1] < COOLDOWN_US:
                 raise BackupError("backup_cooldown", 409, "Od pokusu o zálohu pred nasadením neprešla hodina.")
             state["predeploy"] = [*attempts, now][-PREDEPLOY_LIMIT:]
-        if proof and proof["created_us"] < start:
-            state["proof"] = None
+        state["proofs"] = proofs
         state["clock"] = clock
         _save(path, state)
         if first:
@@ -159,8 +193,7 @@ def admission(source: Path, now: int, *, scheduled: bool):
             os.fsync(fd)
 
         def confirm(receipt):
-            _save(path, dict(state, proof=receipt))
+            others = [p for p in proofs if p["destination"] != receipt["destination"]]
+            _save(path, dict(state, proofs=[*others, receipt]))
 
         yield None, confirm
-    finally:
-        os.close(fd)

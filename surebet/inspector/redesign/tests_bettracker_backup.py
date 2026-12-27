@@ -6,6 +6,7 @@ Run directly:
 from __future__ import annotations
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -1016,6 +1017,127 @@ class BackupPolicy(unittest.TestCase):
 
     def files(self):
         return {p.name: _sha(p) for p in self.dest.iterdir() if p.is_file()}
+
+    def test_legacy_writer_excluded_both_directions_and_one_new_writer(self):
+        lock = Path(str(self.db) + ".lock")
+        lock.touch(mode=0o600)
+        with lock.open("rb") as old:
+            fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            _expect_backup_error(lambda: self.take(), "backup_busy")
+            self.assertFalse(self.files())
+            with self.assertRaises(bt_backup.BetError):
+                Ledger(self.db)
+            fcntl.flock(old, fcntl.LOCK_UN)
+            with Ledger(self.db, backup_dir=self.dest) as ledger:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(old, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with self.assertRaises(bt_backup.BetError):
+                    Ledger(self.db)
+                ledger.daily_backup(NOW_US)
+                self.assertTrue(ledger.backed_up(NOW_US))
+            self.assertTrue(self.take(NOW_US + 1)["created"])
+
+    def test_immediate_read_after_online_predeploy_adopts_only_verified_receipt(self):
+        now = NOW_US + 400_000_000
+        with Ledger(self.db, backup_dir=self.dest, now=lambda: now) as ledger:
+            ledger.daily_backup(NOW_US)
+            old = ledger._backup
+            result = self.take(now)
+            self.assertFalse(old.exists())
+            before = self.files()
+            state = Path(str(self.db) + ".backup.json")
+            stamp = state.stat()
+            readiness = ledger.read("readiness")["backup"]
+            self.assertTrue(readiness["verified"])
+            self.assertEqual(readiness["latest_filename"], result["filename"])
+            self.assertTrue(ledger.backed_up(now))
+            self.assertEqual(ledger._backup.name, result["filename"])
+            self.assertFalse(ledger.backed_up(now - 1))
+            with patch.object(bt_backup, "verify_backup", side_effect=AssertionError("repeated restore")):
+                ledger.daily_backup(now)
+                self.assertTrue(ledger.backed_up(now + 1))
+            self.assertEqual(state.stat().st_ino, stamp.st_ino)
+            self.assertEqual(self.files(), before)
+            broken = self.take(now + HOUR_US)
+            Path(broken["backup_path"]).write_bytes(b"damaged")
+            self.assertFalse(ledger.backed_up(now + HOUR_US))
+            self.assertFalse(ledger.backed_up(now + DAY_US))
+            self.assertEqual(len(list(self.dest.glob("*.sqlite3"))), 1)
+
+    def test_busy_during_rotation_does_not_delay_adoption(self):
+        import threading
+        rotating, release = threading.Event(), threading.Event()
+        rotate = bt_backup._retention
+
+        def held(*args, **kwargs):
+            result = rotate(*args, **kwargs)
+            rotating.set()
+            self.assertTrue(release.wait(10))
+            return result
+
+        now = NOW_US + 5_000_000
+        with Ledger(self.db, backup_dir=self.dest) as ledger, ThreadPoolExecutor(1) as pool:
+            ledger.daily_backup(NOW_US)
+            with patch.object(bt_backup, "_retention", held):
+                future = pool.submit(self.take, now)
+                try:
+                    self.assertTrue(rotating.wait(5))
+                    ledger.daily_backup(now)
+                    self.assertFalse(ledger.backed_up(now))
+                finally:
+                    release.set()
+                fresh = future.result()
+            self.assertTrue(ledger.backed_up(now + 1))
+            self.assertEqual(ledger._backup.name, fresh["filename"])
+
+    def test_predeploy_in_other_target_preserves_both_receipts_and_one_budget(self):
+        first = self.take(scheduled=True)
+        primary = self.dest
+        self.dest = self.root / "other"
+        alternate = self.take(NOW_US + 1)
+        self.dest = primary
+        now = NOW_US + 2
+        _expect_backup_error(lambda: self.take(now), "backup_cooldown")
+        self.assertEqual(self.take(now, scheduled=True)["filename"], first["filename"])
+        self.dest = self.root / "other" / ".." / "other"
+        self.assertEqual(self.take(now, scheduled=True)["filename"], alternate["filename"])
+        self.dest = self.root / "empty"
+        _expect_backup_error(lambda: self.take(now, scheduled=True), "backup_daily_limit")
+        self.take(now + HOUR_US)
+        self.dest = primary
+        last = self.take(now + 2 * HOUR_US)
+        self.assertEqual(self.take(now + 2 * HOUR_US, scheduled=True)["filename"], last["filename"])
+        self.dest = self.root / "other"
+        _expect_backup_error(lambda: self.take(now + 3 * HOUR_US), "backup_daily_limit")
+        self.assertEqual(self.take(now + 3 * HOUR_US, scheduled=True)["filename"], alternate["filename"])
+
+    def test_directory_copy_cannot_inherit_receipt_but_rename_can(self):
+        first = self.take(scheduled=True)
+        original = self.dest.rename(self.root / "original")
+        shutil.copytree(original, self.dest)
+        _expect_backup_error(lambda: self.take(scheduled=True))
+        self.dest = original
+        self.assertEqual(self.take(scheduled=True)["filename"], first["filename"])
+
+    def test_unconfirmed_publication_does_not_unlock_ledger_or_prune(self):
+        with Ledger(self.db, backup_dir=self.dest) as ledger:
+            ledger.daily_backup(NOW_US)
+            original = self.files()
+            save = limits._save
+
+            def interrupt(path, state):
+                if len(list(self.dest.glob("*.sqlite3"))) == 2:
+                    raise OSError("interrupted before confirmation")
+                save(path, state)
+
+            with patch.object(limits, "_save", interrupt), self.assertRaises(OSError):
+                self.take(NOW_US + 1)
+            self.assertTrue(original.items() <= self.files().items())
+            self.assertFalse(ledger.backed_up(NOW_US + 2))
+            _expect_backup_error(lambda: self.take(NOW_US + 2, scheduled=True))
+            _expect_backup_error(lambda: self.take(NOW_US + 2), "backup_cooldown")
+            self.assertTrue(self.take(NOW_US + HOUR_US + 1)["created"])
+            self.assertTrue(ledger.backed_up(NOW_US + HOUR_US + 1))
 
     def test_daily_bound_across_restart_and_timer(self):
         now = time.time_ns() // 1000

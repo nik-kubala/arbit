@@ -15,7 +15,7 @@ import os
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -814,27 +814,25 @@ class Ledger:
     """Osobná v2. Jediný writer, krátke transakcie bez prístupu k zberačom."""
 
     def __init__(self, path, *, now=lambda: time.time_ns() // 1000, backup_dir=None):
-        import fcntl
-        import stat
         import threading
+        from .bettracker_backup_limits import ledger_writer
         from .bettracker_journal import unavailable, verify
 
         self._lock = threading.RLock()
-        self._file = self._db = None
+        self._locks = ExitStack()
+        self._db = None
         self.now = now
         self.path = Path(path).absolute()
         self.backup_dir = Path(backup_dir) if backup_dir else None
         self._day = None
         self._retry_after = 0
         self._backup = None
+        self._backup_created = 0
+        self._generation = self._failed_generation = None
         try:
             check_writer_path(self.path)
-            fd = os.open(str(self.path) + '.lock', os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
-            self._file = os.fdopen(fd, 'rb+')
-            info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-                raise unavailable()
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._locks.enter_context(ledger_writer(self.path))
+            self._source = self.path.lstat()
             self._db = open_writer(self.path)
             verify(self._db)
             from .bettracker_schema import _upgrade_account_books
@@ -858,9 +856,7 @@ class Ledger:
                     self._db.close()
             finally:
                 self._db = None
-                if self._file is not None:
-                    self._file.close()
-                    self._file = None
+                self._locks.close()
 
     @contextmanager
     def locked(self, *, write=False):
@@ -894,37 +890,63 @@ class Ledger:
         return tuple((s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
                      for s in (target.lstat(), manifest_path_for(target).lstat(), meta_path_for(target).lstat()))
 
+    def _proof_generation(self):
+        state = Path(str(self.path) + '.backup.json').lstat()
+        dest = self.backup_dir.lstat()
+        return (state.st_dev, state.st_ino, state.st_ctime_ns, state.st_mtime_ns, dest.st_dev, dest.st_ino)
+
+    def _accept_daily(self, now, *, recheck_only):
+        from .bettracker_backup import _locked_snapshot
+        from .bettracker_reports import boundaries
+        with _locked_snapshot(self.path, self.backup_dir, now, scheduled=True, recheck_only=recheck_only) as report:
+            if report['schema_version'] != 2 or not os.path.samestat(self.path.lstat(), self._source):
+                return False
+            target = Path(report['backup_path'])
+            stamp = self._backup_stamp(target)
+            self._generation = self._proof_generation()
+            self._stamp, self._backup = stamp, target
+            self._backup_created = report['created_us']
+            self._day = boundaries(now, 'day')[0]
+            self._failed_generation = None
+            self._retry_after = 0
+            return True
+
     def backed_up(self, now):
         from .bettracker_reports import boundaries
+        if not self.backup_dir or self._db is None:
+            return False
         try:
-            return (self._day == boundaries(now, 'day')[0] and self._backup is not None
-                    and self._backup_created <= now
-                    and self._backup_stamp(self._backup) == self._stamp)
-        except (OSError, BetError):
+            with self._lock:
+                generation = self._proof_generation()
+                if generation == self._generation:
+                    return (self._day == boundaries(now, 'day')[0] and self._backup_created <= now
+                            and os.path.samestat(self.path.lstat(), self._source)
+                            and self._backup_stamp(self._backup) == self._stamp)
+                # Predeploy atomically replaces the receipt before retiring the old
+                # file. Reads may recheck it immediately, never reserve or publish.
+                if generation == self._failed_generation:
+                    return False
+                try:
+                    return self._accept_daily(now, recheck_only=True)
+                except BetError as exc:
+                    if exc.code not in ('backup_busy', 'backup_clock'):
+                        self._failed_generation = generation
+                    return False
+        except (OSError, BetError, sqlite3.Error, ValueError):
             return False
 
     def daily_backup(self, now):
-        from .bettracker_backup import create_verified_backup
-        from .bettracker_reports import boundaries
-        day = boundaries(now, 'day')[0]
-        dest = self.backup_dir
-        if not dest or self.backed_up(now) or now < self._retry_after:
-            return
-        self._retry_after = now + 60_000_000
-        try:
-            if not dest.is_dir():
+        with self._lock:
+            if not self.backup_dir or self.backed_up(now) or now < self._retry_after:
                 return
-            report = create_verified_backup(self.path, dest, now_us=now, scheduled=True, create_dir=False)
-            if report['schema_version'] != 2:
+            self._retry_after = now + 60_000_000
+            try:
+                if (self._db is not None and self.backup_dir.is_dir()
+                        and os.path.samestat(self.path.lstat(), self._source)):
+                    self._accept_daily(now, recheck_only=False)
+            except (BetError, OSError, sqlite3.Error, ValueError):
+                # Neistá záloha blokuje nové riziko, nie príjem dokladov.
                 return
-            target = Path(report['backup_path'])
-            self._stamp = self._backup_stamp(target)
-            self._backup_created = report['created_us']
-            self._backup, self._day = target, day
-            self._retry_after = 0
-        except (BetError, OSError, sqlite3.Error, ValueError):
-            # Neistá záloha blokuje nové riziko, nie príjem dokladov.
-            return
 
     def report(self, filters: dict, *, as_of_us: int) -> dict:
         from .bettracker_reports import report

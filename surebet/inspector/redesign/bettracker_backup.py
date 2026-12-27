@@ -33,6 +33,7 @@ import sys
 import tempfile
 import time
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -835,6 +836,12 @@ def create_verified_backup(
     if not _is_exact_int(backup_pages) or backup_pages < -1 or backup_pages == 0:
         raise BackupError("invalid_backup_pages", 422, "backup_pages musí byť -1 alebo kladné celé číslo")
 
+    with _locked_snapshot(db_path, backup_dir, ts_us, scheduled=scheduled, create_dir=create_dir,
+                          busy_timeout_s=busy_timeout_s, backup_pages=backup_pages) as result:
+        return result
+
+
+def _backup_source(db_path, backup_dir):
     src = _reject_symlinks(Path(db_path), "Zdrojová DB")
     if not src.exists():
         raise BackupError("not_found", 404, f"Zdrojová databáza sa nenašla: {src.name}")
@@ -844,14 +851,22 @@ def create_verified_backup(
     if (_MANAGED.fullmatch(src.name) or _LEGACY_DAILY.fullmatch(src.name)
             or any(p.is_symlink() or p.exists() for p in (manifest_path_for(src), meta_path_for(src)))):
         raise BackupError("invalid_source_db", 422, "Ako zdroj je potrebná živá DB; zálohu nemožno predatovať.")
-    if _reject_symlinks(Path(backup_dir)).resolve() == src.parent.resolve():
+    dest = _reject_symlinks(Path(backup_dir))
+    if dest.resolve() == src.parent.resolve() or (dest.exists() and dest.samefile(src.parent)):
         raise BackupError("same_as_db_dir", 409, "Adresár záloh nesmie byť totožný s adresárom živej DB.")
+    return src, src_stat, dest
 
-    with admission(src, ts_us, scheduled=scheduled) as (proof, confirm):
-        dest_dir = _ensure_private_backup_dir(Path(backup_dir), create=create_dir)
+
+@contextmanager
+def _locked_snapshot(db_path, backup_dir, ts_us, *, scheduled, create_dir=False, recheck_only=False,
+                     busy_timeout_s=DEFAULT_BUSY_TIMEOUT_S, backup_pages=DEFAULT_BACKUP_PAGES):
+    """Keep both locks until Ledger has captured the verified artifact's stamp."""
+    src, src_stat, dest = _backup_source(db_path, backup_dir)
+    with admission(src, dest, ts_us, scheduled=scheduled, recheck_only=recheck_only) as (proof, confirm):
+        dest_dir = _ensure_private_backup_dir(dest, create=create_dir)
         if dest_dir.samefile(src.parent):
             raise BackupError("same_as_db_dir", 409, "Adresár záloh nesmie byť totožný s adresárom živej DB.")
-        with locked_destination(dest_dir):
+        with locked_destination(dest_dir) as destination:
             if _sidecars_in_dir(dest_dir):
                 raise BackupError("sidecar_present", 409, "Zálohy obsahujú neoverené SQLite sidecary.")
             if proof is None:
@@ -865,22 +880,30 @@ def create_verified_backup(
                             raise BackupError("backup_daily_limit", 409, "Dnešná záloha nemá spoločný doklad.")
                 result = _publish_snapshot(src, dest_dir, ts_us, busy_timeout_s, backup_pages)
                 proof = {"created_us": ts_us, "filename": result["filename"], "sha256": result["sha256"],
-                         "device": src_stat.st_dev, "inode": src_stat.st_ino}
+                         "device": src_stat.st_dev, "inode": src_stat.st_ino, "destination": destination}
             # Recheck the whole directory and the exact receipt, including
             # metadata. A stale/foreign latest file can never stand in for it.
+            if proof["destination"] != destination or not _MANAGED.fullmatch(proof["filename"]):
+                raise BackupError("backup_verification_failed", 409, "Cieľ zálohy nezodpovedá dokladu.")
+            target = dest_dir / proof["filename"]
+            stamp = _artifact_stamp(target)
             latest = verify_latest_backup(dest_dir, now_us=ts_us)
             source = src.lstat()
+            directory = dest_dir.lstat()
             if (not latest["ok"] or latest["filename"] != proof.get("filename")
                     or latest["sha256"] != proof.get("sha256")
+                    or [directory.st_dev, directory.st_ino] != destination
                     or (source.st_dev, source.st_ino) != (proof.get("device"), proof.get("inode"))
-                    or _managed_time(Path(latest["backup_path"]), latest, src) != proof["created_us"]):
+                    or _managed_time(target, latest, src) != proof["created_us"]
+                    or _artifact_stamp(target) != stamp):
                 raise BackupError("backup_verification_failed", 409, "Posledná záloha nezodpovedá overenému pokusu.")
             if confirm is None:
-                return dict(latest, verified=True, created=False, created_us=proof["created_us"], pruned=None)
+                yield dict(latest, verified=True, created=False, created_us=proof["created_us"], pruned=None)
+                return
             confirm(proof)
             result["created"] = True
             result["pruned"] = _retention(dest_dir, ts_us, new=result, source=src)
-            return result
+            yield result
 
 
 def _publish_snapshot(src, dest_dir, ts_us, busy_timeout_s, backup_pages):
