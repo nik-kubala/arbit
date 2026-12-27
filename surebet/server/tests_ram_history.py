@@ -359,6 +359,58 @@ def test_growth_survives_monitor_restart() -> None:
         assert snap["growth"][0]["unit"] == unit
 
 
+def test_missing_memory_breaks_growth_across_restart_and_cache_expiry() -> None:
+    """Výpadok MemoryCurrent preruší rast aj pri nezmenenom PID."""
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = DurableRamHistory(tmp)
+        unit = "surebet-server-scanner.service"
+        pids = {unit: 4242}
+        now = 1_700_000_000.0
+        for i in range(7):
+            hist.record_service(now - 3600 + i * 600, {unit: (100.0 + i * 20, None, 4242)})
+        assert len(hist.snapshot(now, pids)["growth"]) == 1
+
+        hist.record_service(now + 15, {unit: (None, 40.0, 4242)})
+        assert hist.snapshot(now + 15, pids)["growth"] == []
+        restarted = DurableRamHistory(tmp).snapshot(now + 15, pids)
+        assert restarted["growth"] == [], restarted["growth"]
+
+        # Prvá platná vzorka po výpadku ešte nedokazuje trvalý rast.
+        start = now + 30
+        hist.record_service(start, {unit: (240.0, None, 4242)})
+        assert hist.snapshot(start, pids)["growth"] == []
+        rebuilt = hist.snapshot(now + rh.ROLLUP_CACHE_SEC, pids)
+        assert rebuilt["growth"] == [], rebuilt["growth"]
+
+        for i in range(1, 7):
+            hist.record_service(start + i * 600, {unit: (240.0 + i * 20, None, 4242)})
+        growth = hist.snapshot(start + 3600, pids)["growth"]
+        assert growth == [
+            {"unit": unit, "pid": 4242, "from_mb": 240.0, "to_mb": 360.0, "since": start}
+        ], growth
+
+
+def test_growth_rebuild_distinguishes_zero_from_invalid_memory() -> None:
+    """Nula je platná vzorka. Neplatná pamäť preruší iba beh danej služby."""
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        now = 1_700_000_000.0
+        pids = {"zero": 111, "invalid": 222}
+        for i in range(7):
+            rh.append_service(d, now - 3600 + i * 600, {
+                "zero": (i * 20.0, None, 111),
+                "invalid": (100.0 + i * 20, None, 222),
+            })
+        # Neúplný záznam sa preskočí; bool v úplnej vzorke nie je číslo.
+        _write_stream(d, "svc", rh._day_stamp(now + 15), [
+            {"at": now + 15, "u": {"zero": [None], "invalid": [False, None, 222]}}
+        ])
+        growth = DurableRamHistory(d).snapshot(now + 15, pids)["growth"]
+        assert growth == [
+            {"unit": "zero", "pid": 111, "from_mb": 0.0, "to_mb": 120.0, "since": now - 3600}
+        ], growth
+
+
 def test_growth_fast_restart_no_stale_alert() -> None:
     """Rýchly reštart (sekundy) – starý PID growth sa okamžite nehlási."""
     with tempfile.TemporaryDirectory() as tmp:

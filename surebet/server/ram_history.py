@@ -482,7 +482,7 @@ class _GrowthTracker:
 
     Namiesto ukladania všetkých (at, mem) tuples sleduje len aktuálny
     kontinuálny beh: PID, štart, posledná hodnota, počty krokov.
-    Reset pri zmene PID, medzere > GROWTH_MAX_GAP_SEC alebo chýbajúcom PID.
+    Reset pri zmene PID, medzere > GROWTH_MAX_GAP_SEC alebo ak chýba PID či MemoryCurrent.
 
     Evikcia: `evict_absent()` odstráni jednotky, ktoré už nie sú v zozname
     služieb – monitor sám nesmie leakovať mená zaniknutých jednotiek.
@@ -494,10 +494,10 @@ class _GrowthTracker:
         # unit -> {pid, start_at, start_mb, last_at, last_mb, ups, steps}
         self._runs: dict[str, dict[str, Any]] = {}
 
-    def observe(self, unit: str, at: float, mem_mb: float, pid: int | None) -> None:
-        """Spracuj jednu vzorku. Reset pri PID zmene / medzere / chýbajúcom PID."""
-        if pid is None or pid <= 0:
-            self._runs.pop(unit, None)   # chýbajúci PID = reset
+    def observe(self, unit: str, at: float, mem_mb: float | None, pid: int | None) -> None:
+        """Spracuj vzorku rovnako pri zbere aj obnove z disku. Nula je platné meranie."""
+        if mem_mb is None or pid is None or pid <= 0:
+            self._runs.pop(unit, None)
             return
         run = self._runs.get(unit)
         if run is None or run["pid"] != pid or at - run["last_at"] > GROWTH_MAX_GAP_SEC:
@@ -539,8 +539,7 @@ class _GrowthTracker:
                     continue
                 mem = _safe_num(vals[0], 1)
                 pid = vals[2] if isinstance(vals[2], int) and not isinstance(vals[2], bool) and vals[2] > 0 else None
-                if mem is not None:
-                    self.observe(name, at, mem, pid)
+                self.observe(name, at, mem, pid)
 
     def growth(self, unit: str, now: float, live_pid: int | None) -> dict[str, Any] | None:
         """Vráti growth záznam ak aktuálny beh spĺňa kritériá A live_pid sedí.
@@ -792,10 +791,7 @@ class DurableRamHistory:
         # Online growth tracker – kŕmi sa pri každej service vzorke
         for name, (mem_mb, _anon_mb, pid) in units.items():
             mem = _safe_num(mem_mb, 1)
-            if mem is not None:
-                self._growth.observe(str(name), float(at), mem, pid)
-            else:
-                self._growth.observe(str(name), float(at), 0.0, None)  # reset pri missing
+            self._growth.observe(str(name), float(at), mem, pid)
         self._maybe_rollup(at)
 
     def record_rss(self, at: float,
