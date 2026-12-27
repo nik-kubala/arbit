@@ -12,10 +12,14 @@ import json
 import logging
 import os
 import re
+import sqlite3
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import requests
 
 from . import config, match_profiles, publication
 from .owner_stake import total_stake
@@ -549,12 +553,31 @@ def live_loop(providers, notifier, sent) -> None:
         _QUIESCE.wait(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
 
 
+# Poradie je dôležité: ConnectTimeout je aj ConnectionError a chyby requests sú OSError.
+_ERROR_CATEGORIES = (
+    (requests.Timeout, "requests.Timeout"),
+    (requests.ConnectionError, "requests.ConnectionError"),
+    (requests.HTTPError, "requests.HTTPError"),
+    (sqlite3.OperationalError, "sqlite3.OperationalError"),
+    (sqlite3.IntegrityError, "sqlite3.IntegrityError"),
+    (sqlite3.DatabaseError, "sqlite3.DatabaseError"),
+    (sqlite3.Error, "sqlite3.Error"),
+    (ValueError, "ValueError"),
+    (TypeError, "TypeError"),
+    (AttributeError, "AttributeError"),
+    (LookupError, "LookupError"),
+    (TimeoutError, "TimeoutError"),
+    (ConnectionError, "ConnectionError"),
+    (OSError, "OSError"),
+    (RuntimeError, "RuntimeError"),
+)
+
+
 def _error_category(exc: Exception) -> str:
     """Do logu patrí len známa kategória, nie vstup, názov vlastnej výnimky ani reťaz príčin."""
-    for category in (ValueError, TypeError, AttributeError, LookupError, TimeoutError,
-                     ConnectionError, OSError, RuntimeError):
-        if isinstance(exc, category):
-            return category.__name__
+    for category, label in _ERROR_CATEGORIES:
+        if issubclass(type(exc), category):
+            return label
     return "Exception"
 
 
@@ -580,6 +603,24 @@ def build_notifier(live: bool = False):
     return ConsoleNotifier()
 
 
+def _provider_label(provider, index: int) -> str:
+    # Iba presná trieda z už načítaného modulu. Pri chybe neimportuj voliteľné zdroje
+    # a nečítaj provider.name, ktorý môže obsahovať ľubovoľné vstupné dáta.
+    for module, cls, label in (
+        ("live", "TipsportLive", "Tipsport LIVE"),
+        ("live", "Bet365Live", "Bet365 LIVE"),
+        ("live_ws", "TipsportLiveWS", "Tipsport LIVE (WS)"),
+        ("live_ws", "Bet365LiveWS", "Bet365 LIVE (WS)"),
+        ("tipsport_sk_live", "TipsportSKLive", "Tipsport SK LIVE"),
+        ("tipsport", "Tipsport", "Tipsport"),
+        ("the_odds_api", "TheOddsAPI", "The Odds API"),
+    ):
+        loaded = sys.modules.get(f"{__package__}.providers.{module}")
+        if type(provider) is getattr(loaded, cls, None):
+            return label
+    return f"#{index}"
+
+
 def fetch_all(providers) -> list:
     """Sťahuje rôzne stávkovky paralelne; zdroje jednej stávkovky (rovnaká skupina) za sebou,
     aby sa neprekročil jej limit requestov."""
@@ -594,7 +635,7 @@ def fetch_all(providers) -> list:
             try:
                 results[i] = providers[i].fetch()
             except Exception as exc:
-                log.error("Zdroj #%d: sťahovanie zlyhalo (%s)", i, _error_category(exc))
+                log.error("Zdroj %s: sťahovanie zlyhalo (%s)", _provider_label(providers[i], i), _error_category(exc))
 
     with ThreadPoolExecutor(max_workers=len(groups) or 1) as pool:
         list(pool.map(run, groups.values()))
@@ -653,7 +694,8 @@ class BackgroundFeed:
                 try:
                     self._publish(i, self.providers[i].fetch())
                 except Exception as exc:
-                    log.error("Zdroj #%d: sťahovanie na pozadí zlyhalo (%s)", i, _error_category(exc))
+                    log.error("Zdroj %s: sťahovanie na pozadí zlyhalo (%s)",
+                              _provider_label(self.providers[i], i), _error_category(exc))
             self._done[g].set()
             with self._cond:
                 self._cond.notify_all()
@@ -2430,11 +2472,12 @@ def _build_tip(best, group, live: bool, notes: str, notifier, tag: str = "", pre
         return tc.render(parts, amount), parts
     except Exception as exc:  # noqa: BLE001
         log.error("Zloženie tipu cez kalkulačku zlyhalo (%s) – posielam pôvodný text", _error_category(exc))
-        text = prefix + tag + format_message(best, config.CURRENCY, config.WARN_ABOVE) + notes
-        text += "".join("\n\n" + format_alt(sb, t, config.CURRENCY) for t, sb in (alts or []))
-        if len(group) > 1:
-            text += format_others(group[1:4], config.CURRENCY)
-        return text, None
+    # Mimo except: prípadná chyba formátovania nesmie zdediť citlivý kontext kalkulačky.
+    text = prefix + tag + format_message(best, config.CURRENCY, config.WARN_ABOVE) + notes
+    text += "".join("\n\n" + format_alt(sb, t, config.CURRENCY) for t, sb in (alts or []))
+    if len(group) > 1:
+        text += format_others(group[1:4], config.CURRENCY)
+    return text, None
 
 
 def _has_private(sb) -> bool:

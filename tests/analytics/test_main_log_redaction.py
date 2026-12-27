@@ -1,5 +1,7 @@
 """Offline kontroly chybových hlásení scannera na hranici s externými dátami."""
 import json
+import sqlite3
+import traceback
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -7,6 +9,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from surebet import main, telegram_calc
+from surebet.providers.live import Bet365Live, TipsportLive
 from surebet.providers.the_odds_api import TheOddsAPI
 
 
@@ -75,6 +78,53 @@ class MainLogRedaction(unittest.TestCase):
         self.assertEqual(result, ("fallback: tip!", None))
         self.assert_safe(logs, "Zloženie tipu", "ValueError")
 
+    def test_fallback_error_propagates_without_calculator_context(self):
+        fallback = RuntimeError("formatting failed")
+        with (patch.object(telegram_calc, "make_parts", side_effect=ValueError(_MARKER)),
+              patch.object(main, "format_message", side_effect=fallback),
+              self.assertLogs("surebet", level="ERROR") as logs, self.assertRaises(RuntimeError) as raised):
+            main._build_tip(None, [], False, "", None)
+        self.assert_safe(logs, "Zloženie tipu", "ValueError")
+        self.assertTrue(raised.exception is fallback)
+        self.assertFalse(_MARKER in "".join(traceback.format_exception(raised.exception)), "marker present")
+        self.assertTrue(raised.exception.__context__ is None)
+
+    def test_fetch_distinguishes_builtin_sources_without_trusting_names(self):
+        providers = [TipsportLive("", ["soccer"]), Bet365Live("", ["soccer"])]
+        for provider in providers:
+            self.addCleanup(provider.session.close)
+            provider.name = _MARKER
+            self.enterContext(patch.object(provider, "_get", side_effect=ValueError(_MARKER)))
+        with self.assertLogs("surebet", level="ERROR") as logs:
+            self.assertEqual(main.fetch_all(providers), [[], []])
+        self.assert_safe(logs, "Tipsport LIVE", "ValueError")
+        self.assert_safe(logs, "Bet365 LIVE", "ValueError")
+
+    def test_unknown_provider_cannot_claim_a_trusted_label(self):
+        provider = SimpleNamespace(name="Tipsport LIVE", fetch=Mock(side_effect=RuntimeError(_MARKER)))
+        with self.assertLogs("surebet", level="ERROR") as logs:
+            self.assertEqual(main.fetch_all([provider]), [[]])
+        self.assert_safe(logs, "Zdroj #0", "RuntimeError")
+        self.assertFalse(any("Tipsport" in line for line in logs.output))
+
+    def test_transport_and_database_categories_are_distinct_and_closed(self):
+        for error, label in (
+            (requests.Timeout, "requests.Timeout"),
+            (requests.exceptions.ConnectTimeout, "requests.Timeout"),
+            (requests.ConnectionError, "requests.ConnectionError"),
+            (requests.HTTPError, "requests.HTTPError"),
+            (sqlite3.OperationalError, "sqlite3.OperationalError"),
+            (sqlite3.IntegrityError, "sqlite3.IntegrityError"),
+            (sqlite3.DatabaseError, "sqlite3.DatabaseError"),
+            (sqlite3.Error, "sqlite3.Error"),
+        ):
+            with self.subTest(category=label):
+                failure = type(_MARKER, (error,), {})(_MARKER)
+                provider = SimpleNamespace(name=_MARKER, fetch=Mock(side_effect=failure))
+                with self.assertLogs("surebet", level="ERROR") as logs:
+                    self.assertEqual(main.fetch_all([provider]), [[]])
+                self.assert_safe(logs, "Zdroj #0", label)
+
     def _invalid_date_provider(self):
         provider = TheOddsAPI("", ["soccer"])
         self.addCleanup(provider.session.close)
@@ -102,3 +152,4 @@ class MainLogRedaction(unittest.TestCase):
         self.assertTrue(feed._done["0"].is_set())
         self.assertEqual(feed.results, [["previous"]])
         self.assert_safe(logs, "Zdroj", "ValueError")
+        self.assertTrue(any("The Odds API" in line for line in logs.output))
