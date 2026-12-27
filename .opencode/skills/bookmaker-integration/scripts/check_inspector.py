@@ -43,8 +43,18 @@ from pathlib import Path
 
 CONTROL = "InspectorCheckControl"           # independent bookmaker in the same export (isolation check)
 WAIT_SEC = 20.0
-BOOT = """import socket, sys
+BOOT = """import os, socket, sys, threading
 channel = socket.socket(fileno=int(sys.argv.pop(1)))
+
+# The checker keeps its end open through normal shutdown. If killed, it cannot
+# reap us; exit this offline child only, without looking up or signalling any PID.
+def watch_owner():
+    try:
+        channel.recv(1)
+    finally:
+        os._exit(1)
+
+threading.Thread(target=watch_owner, daemon=True).start()
 extra = sys.argv.pop(1)
 import surebet.bookmakers as b
 if extra:
@@ -59,7 +69,6 @@ def report(name, factory):
         listeners[name] = server.fileno()
         if len(listeners) == 2:
             socket.send_fds(channel, [b"R"], [listeners["api"], listeners["ingest"]])
-            channel.close()
         return server
     return bind
 
@@ -330,6 +339,7 @@ class Trap(socketserver.TCPServer):
 class Inspector:
     def __init__(self, inspector_root: Path, extra_path: str, export_url: str, workdir: str, trap: Trap):
         self.listeners = []
+        self.owner = None
         self.args = [extra_path, "--only-export", "--export", export_url, "--host", LOOPBACK, "--port", "0",
                      "--ingest-host", LOOPBACK, "--ingest-port", "0", "--history-dir", os.path.join(workdir, "history")]
         self.env = {"HOME": workdir, "TMPDIR": tempfile.gettempdir(), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1",
@@ -346,15 +356,15 @@ class Inspector:
         # Pin the child's actual sockets until stop(): even a crash cannot redirect a request
         # to an unrelated process that acquired a previously advertised port.
         deadline = time.monotonic() + 30
-        parent, child = socket.socketpair()
+        self.owner, child = socket.socketpair()
         try:
-            with parent, child:
+            with child:
                 cmd = [sys.executable, "-c", BOOT, str(child.fileno()), *self.args]
                 self.proc = subprocess.Popen(cmd, cwd=self.workdir, env=self.env, pass_fds=(child.fileno(),),
                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 child.close()
-                parent.settimeout(max(0.001, deadline - time.monotonic()))
-                ready, self.listeners, _, _ = socket.recv_fds(parent, 1, 2)
+                self.owner.settimeout(max(0.001, deadline - time.monotonic()))
+                ready, self.listeners, _, _ = socket.recv_fds(self.owner, 1, 2)
             if ready != b"R" or len(self.listeners) != 2:
                 raise Fail("inspector did not start both listeners")
             self.port, self.ingest_port = map(self._port, self.listeners)
@@ -397,6 +407,9 @@ class Inspector:
                     raise Fail(f"inspector exited (rc {rc})")
         finally:
             self.proc = None
+            if self.owner is not None:
+                self.owner.close()
+                self.owner = None
             while self.listeners:
                 os.close(self.listeners.pop())
 
@@ -673,4 +686,5 @@ def main() -> int:
 
 if __name__ == "__main__":
     signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
+    signal.signal(signal.SIGHUP, lambda sig, _: sys.exit(128 + sig))
     sys.exit(main())

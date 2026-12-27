@@ -146,6 +146,27 @@ class InspectorIsolation(unittest.TestCase):
         self.assertIsNone(inspector.proc)
         self.assertFalse(inspector.listeners)
 
+    def test_inspector_exits_on_loss_of_its_private_owner_socket(self):
+        inspector = self.empty_inspector()
+        owner, child = socket.socketpair()
+        with owner, child:
+            cmd = [sys.executable, "-c", checker.BOOT, str(child.fileno()), *inspector.args]
+            proc = subprocess.Popen(cmd, cwd=inspector.workdir, env=inspector.env, pass_fds=(child.fileno(),),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                child.close()
+                owner.settimeout(10)
+                ready, listeners, _, _ = socket.recv_fds(owner, 1, 2)
+                for fd in listeners:
+                    os.close(fd)
+                self.assertEqual((ready, len(listeners)), (b"R", 2))
+                owner.close()  # Same EOF as the kernel closing the checker on SIGKILL.
+                self.assertNotEqual(proc.wait(timeout=3), 0)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=5)
+
     def test_shutdown_timeout_does_not_replace_startup_cancellation(self):
         inspector = self.inspector(self.trap.url)
         wait = subprocess.Popen.wait
@@ -166,6 +187,46 @@ class InspectorIsolation(unittest.TestCase):
 
 
 class IntegrationGate(unittest.TestCase):
+    def test_interrupt_after_communicate_is_delivered_after_stream_cleanup(self):
+        popen = subprocess.Popen
+        children = []
+
+        def launch(*args, **kwargs):
+            child = popen(*args, **kwargs)
+            children.append(child)
+            close = child.stdout.close
+
+            def close_output():
+                close()
+                if child.returncode is not None:
+                    signal.raise_signal(signal.SIGINT)
+
+            child.stdout.close = close_output
+            return child
+
+        previous = signal.getsignal(signal.SIGINT)
+        with patch.object(subprocess, "Popen", launch), self.assertRaises(KeyboardInterrupt):
+            gate.run_child([sys.executable, "-c", "pass"], capture_output=True, timeout=5)
+        self.assertIs(signal.getsignal(signal.SIGINT), previous)
+        self.assertEqual(children[0].returncode, 0)
+        self.assertTrue(children[0].stdout.closed and children[0].stderr.closed)
+
+    def test_darwin_group_permission_error_requires_confirmed_exit(self):
+        with patch.object(sys, "platform", "darwin"), patch.object(os, "killpg", side_effect=PermissionError):
+            with subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True) as exiting:
+                # The first non-blocking poll can miss a leader already exiting on Darwin.
+                with patch.object(exiting, "poll", return_value=None):
+                    gate._signal_group(exiting, signal.SIGKILL)
+                self.assertEqual(exiting.returncode, 0)
+            with subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE,
+                                  start_new_session=True) as running:
+                try:
+                    with self.assertRaises(PermissionError):
+                        gate._signal_group(running, signal.SIGKILL)
+                    self.assertIsNone(running.poll())
+                finally:
+                    running.communicate(b"\n", timeout=5)
+
     def test_timeout_and_repeated_interrupt_close_the_whole_worker_tree(self):
         # Both generations keep the connection open. EOF proves that neither still
         # holds it; closing our end also releases the fixture if the test fails.
@@ -194,11 +255,11 @@ gate.CHILD_GRACE = 0.4
 gate.WORKER_GRACE = 2
 mode = sys.argv[2]
 cmd = [sys.executable, '-c', *sys.argv[3:6]]
-if mode == 'nested':
+if mode in ('nested', 'hangup'):
     cmd = [sys.executable, '-c', sys.argv[6], sys.argv[1], 'inner', *sys.argv[3:6]]
 try:
-    gate.run_child(cmd, worker=mode == 'nested', capture_output=mode == 'exited',
-                   timeout={'timeout': 1, 'nested': None}.get(mode, 10))
+    gate.run_child(cmd, worker=mode in ('nested', 'hangup'), capture_output=mode == 'exited',
+                   timeout={'timeout': 1, 'cancel_timeout': 1, 'nested': None, 'hangup': None}.get(mode, 10))
 except subprocess.TimeoutExpired:
     sys.exit(41)
 except KeyboardInterrupt:
@@ -217,7 +278,7 @@ sock.sendall(b'R')
 sock.recv(1)
 ''', *sys.argv[1:], str(reader)], pass_fds=(reader,))
 """
-        for mode in ("timeout", "interrupt", "nested", "exited"):
+        for mode in ("timeout", "interrupt", "nested", "exited", "hangup", "cancel_timeout"):
             with self.subTest(mode=mode), socket.socket() as barrier:
                 barrier.bind((checker.LOOPBACK, 0))
                 barrier.listen()
@@ -229,11 +290,11 @@ sock.recv(1)
                     with barrier.accept()[0] as control:
                         control.settimeout(4)
                         self.assertEqual(control.recv(1), b"R")
-                        if mode != "timeout":
-                            proc.send_signal(signal.SIGINT)
+                        if mode not in ("timeout", "cancel_timeout"):
+                            proc.send_signal(signal.SIGHUP if mode == "hangup" else signal.SIGINT)
                         if mode != "exited":
                             self.assertEqual(control.recv(1), b"T")
-                        if mode in ("interrupt", "nested"):
+                        if mode in ("interrupt", "nested", "cancel_timeout"):
                             proc.send_signal(signal.SIGINT)
                         self.assertEqual(proc.wait(timeout=4), 41 if mode == "timeout" else 42)
                         self.assertEqual(control.recv(1), b"")

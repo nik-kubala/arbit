@@ -101,12 +101,16 @@ class _Cancellation:
 
     def __init__(self, stack):
         self.pending = self.armed = False
+        self.cancelled = False
+        self.command_timeout = None
         if threading.current_thread() is threading.main_thread():
-            for sig in (signal.SIGINT, signal.SIGTERM):
+            stack.push(self._finish)  # Runs after the streams close and handlers are restored.
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                 previous = signal.signal(sig, self)
                 stack.callback(signal.signal, sig, previous)
 
     def __call__(self, sig, frame):
+        self.cancelled = True
         self.pending = True
         if self.armed:
             self.armed = False
@@ -123,6 +127,11 @@ class _Cancellation:
             self.armed = False
             self.pending = False
 
+    def _finish(self, exc_type, exc, tb):
+        # A late signal overrides success or the original command timeout, never a cleanup failure.
+        if self.cancelled and (exc is None or exc is self.command_timeout):
+            raise KeyboardInterrupt from exc
+
 
 def _signal_group(proc, sig):
     if proc.returncode is not None:
@@ -132,9 +141,15 @@ def _signal_group(proc, sig):
     except ProcessLookupError:
         pass
     except PermissionError:
-        # Darwin returns EPERM for a group containing only its unreaped zombie leader.
-        if sys.platform != "darwin" or proc.poll() is None:
-            raise
+        # Darwin can return EPERM just before the exiting leader becomes waitable.
+        # Only a confirmed exit permits treating this as an empty group.
+        if sys.platform == "darwin":
+            try:
+                proc.wait(timeout=0.25)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        raise
 
 
 def _stop_group(proc, lifetime, cancellation, *, worker):
@@ -179,6 +194,8 @@ def run_child(cmd, *, capture_output=False, timeout=None, worker=False):
             with cancellation.interruptible():
                 out, err = proc.communicate(timeout=timeout)
         except BaseException as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                cancellation.command_timeout = exc
             _stop_group(proc, lifetime, cancellation, worker=worker)
             if isinstance(exc, _Cancelled):
                 raise KeyboardInterrupt from None
@@ -374,9 +391,10 @@ def main() -> int:
         return int(not keys or passed != len(keys))
     if not re.fullmatch(r"[a-z][a-z0-9_]*", args.key):
         ap.error("invalid package key")
-    with tempfile.TemporaryDirectory() as work:
+    # Keep the checker's temporary history under the key worker's cleanup even on SIGKILL.
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as scratch:
         os.environ.clear()
-        os.environ.update(HOME=work, TMPDIR=tempfile.gettempdir(), PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
+        os.environ.update(HOME=work, TMPDIR=scratch, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
                           PHASE_B_LIVE_EXECUTION="0", live_enabled="0", PATH=os.defpath)
         os.chdir(work)
         try:
@@ -389,6 +407,7 @@ def main() -> int:
 if __name__ == "__main__":
     # SystemExit is caught by the package checks; interruption must unwind the whole chain.
     signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.default_int_handler)
     try:
         sys.exit(main())
     except KeyboardInterrupt:
