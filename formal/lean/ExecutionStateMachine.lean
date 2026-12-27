@@ -4288,7 +4288,7 @@ theorem direct_refusal_requires_single_bound_answer (m : ExecMachine) (p : Pendi
       split at done
       · rename_i valid
         simp only [boundAnswer, Bool.and_eq_true, submit_selection_exact, decide_eq_true_eq] at valid
-        obtain ⟨⟨⟨key, hp, hr⟩, hi, lo, upper⟩, kind, terms, positive, timely⟩ := valid
+        have ⟨⟨⟨key, hp, hr⟩, hi, lo, upper⟩, kind, terms, positive, timely⟩ := valid
         exact ⟨r, key, rfl, hp, hr, kind, hi, terms, positive, lo, upper, timely⟩
       · exact False.elim (done manual)
 
