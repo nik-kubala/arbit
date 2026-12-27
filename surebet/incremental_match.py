@@ -143,9 +143,9 @@ class MatchMemo:
         return tok
 
     def verified_contexts(self, instance, items, evaluate) -> tuple:
-        """Dôkazy a skóre zneplatňujú iba príslušnú inštanciu, ceny nie."""
+        """Okrem FixtureEvidence číta _identity_claims_compatible aj skóre, ligu a titul hry."""
         sig_tok = self._sig_token
-        key = tuple((ev.id, sig_tok(sig), ev.score, ev.league) for ev, sig in items)
+        key = tuple((ev.id, sig_tok(sig), ev.score, ev.league, ev.esport_game) for ev, sig in items)
         old = self._verified.get(instance)
         self._verified_touched.add(instance)
         if old is not None and old[0] == key:
