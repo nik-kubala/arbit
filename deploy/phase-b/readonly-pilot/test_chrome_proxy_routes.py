@@ -1,5 +1,6 @@
 """Offline Chrome route contract: temporary files and loopback TCP only."""
 import contextlib
+import errno
 import io
 import json
 import os
@@ -84,6 +85,58 @@ commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {'Synottip': json.load(sy
                 self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
                 with self.assertRaises(ValueError):
                     self.commit(self.path, os.getuid(), stamp, {"fortuna": ROUTE})
+
+    def test_writer_accepts_read_induced_atime_change(self):
+        # Make the first read eligible to refresh atime on relatime filesystems.
+        mtime = self.path.stat().st_mtime_ns
+        os.utime(self.path, ns=(mtime - 86_400_000_000_000, mtime))
+        self.commit(self.path, os.getuid(), self.stamp(), {"Synottip": ROUTE})
+        self.assertEqual(json.loads(self.path.read_text())["Synottip"], ROUTE)
+
+    def test_writer_refuses_symlink_before_reading(self):
+        link = self.path.with_suffix(".link")
+        link.symlink_to(self.path)
+        with self.assertRaises(OSError) as exc:
+            self.commit(link, os.getuid(), self.stamp(), {"Synottip": ROUTE})
+        self.assertEqual(exc.exception.errno, errno.ELOOP)
+        self.assertTrue(link.is_symlink())
+
+    def test_writer_rejects_changes_between_read_and_replace(self):
+        loads = json.loads
+        for change in ("replace", "symlink", "chmod", "link", "rewrite", "mtime_ns"):
+            with self.subTest(change=change):
+                path = self.path.with_name(change)
+                path.write_bytes(b"{}")
+                path.chmod(0o600)
+                st = path.stat()
+                other = path.with_suffix(".other")
+
+                def concurrent_change(*args, **kwargs):
+                    config = loads(*args, **kwargs)
+                    if change == "replace":
+                        other.write_bytes(b"{}")
+                        other.chmod(0o600)
+                        other.replace(path)
+                    elif change == "symlink":
+                        path.rename(other)
+                        path.symlink_to(other)
+                    elif change == "chmod":
+                        path.chmod(0o400)
+                    elif change == "link":
+                        other.hardlink_to(path)
+                    elif change == "rewrite":
+                        path.write_bytes(b"[]")
+                    else:
+                        # Change one nanosecond without crossing a whole second.
+                        os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns ^ 1))
+                    return config
+
+                with patch.object(json, "loads", side_effect=concurrent_change) as read:
+                    with self.assertRaises(ValueError):
+                        self.commit(path, os.getuid(), [st.st_ino, st.st_ctime_ns], {"Synottip": ROUTE})
+                    read.assert_called_once()
+                self.assertEqual(path.read_bytes(), b"[]" if change == "rewrite" else b"{}")
+                self.assertEqual(path.is_symlink(), change == "symlink")
 
     def test_writer_rejects_bad_batch_without_replacing_file(self):
         for i, change in enumerate([

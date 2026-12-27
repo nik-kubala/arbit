@@ -47,6 +47,10 @@ použije register `REMOTE_ADAPTER` a Runner prázdnu adresu odmietne. Zber vyža
 samostatný automat v Chrome a Gateway; `serve` ich nespustí. Offline test z dočasného adresára s `PYTHONPATH`
 nastaveným na koreň repozitára: `python -m surebet.bookmakers.stake.tests`.
 
+Kooperácia je predvolene vypnutá. Pri vzniku `CaptureSource` overí `bookmaker_config`
+absolútnu cestu v `SUREBET_COOP_SOCKET`. Bez nej sa časové dôkazy kooperácie neprijmú.
+Samotná konfigurácia cesty neudeľuje povolenie na zber.
+
 ## Ladenie
 
 Pri `Health.state=syncing` hľadaj otvorený trh s čerstvou cenou. `Coverage.pending` počíta zápasy bez
