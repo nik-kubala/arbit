@@ -63,6 +63,88 @@ Bez overenej dennej zálohy sú nové záväzky blokované, doklady možno evido
 Cieľ záloh nesmie byť adresár DB. Operátor overuje pripojenie, šifrovanie a fyzické
 oddelenie disku. Nezálohuj samotný otvorený súbor SQLite kopírovaním.
 
+## Zálohy pred nasadením
+
+Ledger a `surebet-server-bettracker-backup.timer` (03:15 + najviac 10 minút, `Europe/Bratislava`)
+majú spolu jeden plánovaný pokus za deň. `backup --scheduled` môže znovu overiť dnešný doklad
+tej istej DB a cieľového adresára (`created=false`); nemení čas ani nerotuje súbory. Dnešná
+historická kópia bez dokladu spôsobí `backup_daily_limit`. `predeploy` a pôvodný `backup` bez
+príznaku vyžadujú novú kópiu. Všetky ciele zdieľajú tri pokusy denne, odstup aspoň hodinu
+aj cez polnoc. Pokus sa rezervuje až po kontrole a výlučnom zamknutí cieľa, pred kopírovaním.
+`backup_busy` pri súbehu s náhľadom ani odmietnutie práv 0755 limit nečerpajú. Po rezervácii
+sa počíta aj zlyhanie alebo prerušenie procesu. Po prvom pokuse v čase T zostávajú najviac
+dva: druhý najskôr T + 1 h a tretí hodinu po skutočnom druhom pokuse.
+Pri DB zachovaj `<DB>.lock`, `<DB>.writer.lock`, `<DB>.backup.lock` a `<DB>.backup.json`
+(0600). Pri zmene cieľa ani pri návrate verzie ich nepremiestňuj a nenuluj.
+
+1. Po schválení zaisti výlučný prístup, zaznamenaj revízie služieb, zálohuj konfiguráciu,
+   naučený stav, jednotky a drop-iny. Vyžaduj `rollback.py --check` rc=0.
+   **Pred prvým `predeploy`** zastav starý časovač, počkaj na dokončenie služby záloh,
+   odstav starý Inspector a over, že nebeží žiadny ďalší zapisovač záloh. Starý Ledger by
+   po rotácii vytvoril ďalšiu kópiu; blokuje ho zámok. Starý časovač tento zámok nepozná.
+   Nezapínaj ich počas prechodu ani pri chybe.
+2. Skopíruj celý pôvodný archív po karanténe na nezávislé súkromné úložisko mimo rotácie,
+   vrátane `.sha256` a existujúcich `.meta.json`. Zachovaj názvy, vlastníka, práva a `mtime`
+   (určuje deň starého Ledgera). Nepouži pevné odkazy. Porovnaj zoznam a SHA-256 všetkých
+   súborov a prvé dve kontroly nižšie zopakuj aj nad archívom. Pri prechode zo 67 DB za deväť
+   dní vyžaduj 67/67 na oboch miestach. Podľa záznamov služby označ posledné tri skutočné
+   plánované body vrátane dnešného o 03:20. Každý ďalší taký bod archivuj pred rotáciou;
+   opätovné overenie s `created=false` nový bod nevytvára. Karanténu ponechaj oddelene.
+3. V `/etc/surebet-server/bettracker-backup.env` (root:root 0600) zachovaj existujúce cesty,
+   nastav `BETTRACKER_BACKUP_RETENTION=3` (iná hodnota je chyba). Predvolené limity sú 36 h
+   a `BETTRACKER_BACKUP_BUSY_TIMEOUT=10`. DB i zálohy majú oddelené adresáre 0700 vlastníka služby.
+   Over, či `ReadWritePaths` služby záloh pokrývajú cieľ aj rodičovský adresár skutočnej DB
+   (zámky, doklady, dočasné `.bt-limit-*`).
+   Príkazy spusti z overeného vydania ako `surebet-server`. Vzor predpokladá `BT` ako absolútnu
+   cestu k `deploy/bin/surebet-bettracker-backup`, `DB` a `DIR` podľa skutočnej konfigurácie.
+   Súbor číta systemd; pri `runuser` výslovne odovzdaj cesty a prípadné vlastné nastavenia
+   `SUREBET_PYTHON`, `--busy-timeout` a `--max-age-hours`. Výstupy JSON uchovaj súkromne.
+
+   ```bash
+   runuser -u surebet-server -- "$BT" verify-latest --backup-dir "$DIR" --json
+   runuser -u surebet-server -- "$BT" status --db "$DB" --backup-dir "$DIR" --strict --verify-all --json
+   runuser -u surebet-server -- "$BT" prune --db "$DB" --backup-dir "$DIR" --dry-run --json
+   ```
+
+   Pri každej chybe zastav postup. Pri `history_verification_failed` prever `history_failures`;
+   úspešné overenie najnovšej kópie nestačí. Až po kontrole archívu a náhľadu spusti:
+
+   ```bash
+   runuser -u surebet-server -- "$BT" predeploy --db "$DB" --backup-dir "$DIR" --retention 3 --json
+   ```
+
+   Pri chybe zastav nasadenie. Pre `predeploy` vyžaduj rc=0, `created=true`, `verified=true`,
+   over rovnaký názov a digest opakovaním prvých dvoch kontrol. Doklad na návrat verzie
+   archivuj aj s `.sha256` a `.meta.json` mimo rotácie. Ďalšie automatické skripty musia
+   volať `predeploy`; `schema.backup` je určená na samostatnú offline migráciu.
+4. Použi spolu kód Inspectora, wrapper, službu a časovač z rovnakého vydania. Vykonaj `daemon-reload`,
+   skontroluj účinné `ReadWritePaths`, obnov iba dotknuté jednotky a over ďalší beh,
+   SHA-256 bežiaceho kódu a čerstvé dáta. LIVE zostáva vypnuté. Pri návrate po úspešnom
+   `rollback.py --check` vráť spolu pôvodné verzie, jednotky a pôvodnú retenciu zo zálohy env.
+   Zachovaj živú DB aj jej WAL, nové fakty, doklady, limity a karanténu. Obnovuj iba do nového cieľa.
+
+**Rotácia:** až po úplnej kontrole novej publikovanej kópie vrátane metadát a skúšobnej
+obnovy zostane najnovšia overená kópia z každého z posledných troch rôznych dní so zálohou.
+Platí aj bez zadanej retencie: `predeploy` môže nahradiť dnešnú plánovanú kópiu.
+Neplatné a nerozpoznané súbory ostanú na preverenie. Samostatný `prune` vyžaduje `--dry-run`
+a zdrojovú DB. Náhľad hodnotí aktuálne súbory, pred publikovaním ešte nezahŕňa novú kópiu.
+
+**Prerušenie:** pri rc≠0, `created=false`, nejasnom výsledku alebo prerušení procesu zastav
+nasadenie. Po publikovaní pred potvrdením môže zostať overiteľný súbor bez dokladu. Ledger
+ho neprevezme. Pri prerušení rotácie môžu zostať pomocné odkazy. Zastav zapisovače, zachovaj
+celý stav aj `.bt-backup-*` a `.bt-retire-*`. Porovnaj s externým archívom. Iba operátor po
+preverení zabezpečí úplné sady bez prepisu a odloží zvyšky mimo rotácie do vratnej karantény.
+Zopakuj kontroly. Na nasadenie treba nový úspešný `predeploy` po uplynutí limitov; samotný
+`verify-latest`, úspešný `status` ani existujúci doklad po chybe rotácie nestačia.
+
+**WAL/SHM:** obyčajné `mode=ro` môže pri historickej WAL hlavičke vytvoriť prázdny WAL a SHM.
+Overovač používa `mode=ro&immutable=1`; každý `-wal`, `-shm` aj `-journal` blokuje kontrolu
+adresára. Veľkosť sama nestačí. Pri incidente zastav ďalšie prístupy, over vlastníka, typ,
+manifest, digest a integritu samostatnej kópie mimo adresára, nulové otvorené deskriptory
+a neprítomnosť rámcov či aktívneho indexu. Až po schválení presuň dokázateľne neaktívne
+pomocné dvojice do súkromnej vratnej karantény mimo skenovania so zoznamom pôvodných ciest
+a odtlačkov. Nezasahuj do DB ani jej živého WAL. Pri neistote zastav postup. Zopakuj obe kontroly.
+
 ## Kontá a účtovanie
 
 Pre Fortuna (`fortuna`), Niké (`nike`), Tipos (`tipos`), SYNOTtip (`synottip`),
