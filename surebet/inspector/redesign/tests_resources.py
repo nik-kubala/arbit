@@ -1,0 +1,439 @@
+"""Offline tests: only synthetic files, an isolated proc tree and a loopback server."""
+import http.client
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+from ..server import make_server
+from .server import Upstream, _preview_upstream_get_spec, make_server as make_preview
+
+
+class Routes(unittest.TestCase):
+    def test_preview_has_one_exact_read_without_credentials(self):
+        self.assertEqual(_preview_upstream_get_spec("/api/resources"), ("/api/resources", 0, False))
+        with self.assertRaises(ValueError):
+            _preview_upstream_get_spec("/api/resources?path=anything")
+        with self.assertRaises(ValueError):
+            _preview_upstream_get_spec("/api/resources?")
+
+    def test_preview_rejects_cross_origin_before_proxy(self):
+        from .resources import ResourceDiagnostics
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        resources = ResourceDiagnostics(proc=root / "absent")
+        resources.sample(time.time())
+        inspector = make_server(None, None, port=0, operator_origin="http://localhost:9000", resources=resources)
+        worker = threading.Thread(target=inspector.serve_forever, args=(.01,), daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(inspector.server_close)
+        self.addCleanup(inspector.shutdown)
+        upstream = Upstream(f"http://127.0.0.1:{inspector.server_port}")
+        upstream.netloc = "localhost:9000"  # trusted Host, independent of the test socket
+        app = SimpleNamespace(mock=False, production=False, preview_tracker=True, upstream=upstream)
+        server = make_preview(app, port=0)
+        thread = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
+        thread.start()
+        try:
+            for headers, expected in (({"Origin": "https://invalid.example"}, 403),
+                                      ({"Sec-Fetch-Site": "cross-site"}, 403), ({}, 200)):
+                conn = http.client.HTTPConnection("localhost", server.server_port, timeout=2)
+                try:
+                    conn.request("GET", "/api/resources", headers=headers)
+                    response = conn.getresponse()
+                    body = json.loads(response.read())
+                    self.assertEqual(response.status, expected)
+                    if expected == 200:
+                        self.assertEqual(body["monitor_state"], "unavailable")
+                        self.assertIsNone(body["current"]["headroom_mb"])
+                        self.assertEqual(body["state"], "fresh")
+                finally:
+                    conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
+    def test_operator_only_cached_get(self):
+        for enabled in (False, True):
+            origin = "http://localhost:9000"
+            server = make_server(None, None, host="localhost", port=0,
+                                 operator_origin=origin if enabled else None,
+                                 resources=SimpleNamespace(snapshot=lambda: {"state": "unavailable"}))
+            thread = threading.Thread(target=server.serve_forever, args=(.01,), daemon=True)
+            thread.start()
+            try:
+                def get(target, source=origin):
+                    conn = http.client.HTTPConnection("localhost", server.server_port, timeout=2)
+                    try:
+                        conn.request("GET", target, headers={"Host": "localhost:9000", "Origin": source})
+                        response = conn.getresponse()
+                        self.assertEqual(response.getheader("Cache-Control"), "no-store")
+                        return response.status, json.loads(response.read())
+                    finally:
+                        conn.close()
+                self.assertEqual(get("/api/resources", "https://invalid.example")[0], 403)
+                self.assertEqual(get("/api/app/meta")[1]["resources"], enabled)
+                if enabled:
+                    self.assertEqual(get("/api/resources"), (200, {"state": "unavailable"}))
+                    self.assertEqual(get("/api/resources?file=../index.json")[0], 400)
+                else:
+                    self.assertEqual(get("/api/resources")[0], 403)
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join()
+
+
+class Files(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.now = 1_798_761_600
+        self.index = self.root / "index.json"
+        self.record = dict(id="cpu-A_01", service="gateway", kind="cpu",
+                           captured_at="2026-12-20T12:00:00Z", duration_s=10, unit="samples",
+                           hotspots=[{"label": "wait_readable", "value": 20}],
+                           svg="cpu-A_01.svg", html="cpu-A_01.html")
+        self.svg = self.root / self.record["svg"]
+        self.svg.write_text('<svg xmlns="http://www.w3.org/2000/svg"><g><title>wait_readable</title>'
+                            '<rect x="1" y="2" width="70" height="9" onclick="unsafe()"/></g>'
+                            '<script>unsafe()</script></svg>')
+        self.svg.chmod(0o600)
+        self.index.touch(mode=0o600)
+
+    def profiles(self, **changes):
+        from .resource_files import profile_summary
+        self.index.write_text(json.dumps({"version": 1, "profiles": [{**self.record, **changes}]}))
+        return profile_summary(self.root, self.now)["items"]
+
+    def test_only_numeric_geometry_and_safe_labels(self):
+        items = self.profiles(hotspots=self.record["hotspots"] + [
+            {"label": "<img onerror=unsafe()>", "value": 123},
+            {"label": "secret_marker", "value": 42}, {"label": "bad/path", "value": 123},
+            {"label": "bad", "value": True}, {"label": "read", "value": 25},
+            {"label": "unlisted_marker", "value": 5}, {"label": "write", "value": 1.1}])
+        self.assertEqual([x["label"] for x in items[0]["hotspots"]], ["read", "wait_readable"])
+        self.assertEqual(items[0]["frames"], [[1, 2, 70, 9, "wait_readable"]])
+        for text in ("unsafe", "secret", "bad", ".svg", ".html", "cpu-A_01", "<"):
+            self.assertNotIn(text, json.dumps(items))
+
+    def test_contract_rejects_bad_names_types_or_time(self):
+        for fields in ({"svg": "../other.svg"}, {"id": "../cpu"}, {"id": "a" * 65},
+                       {"html": "other.html"}, {"unit": "s"}, {"unit": "bytes"}, {"service": "other"},
+                       {"captured_at": "2026-12-20"}, {"captured_at": "2050-12-20T00:00:00Z"},
+                       {"duration_s": False}, {"kind": []}, {"duration_s": float("inf")}):
+            with self.subTest(fields=fields):
+                self.assertEqual(self.profiles(**fields), [])
+
+    def test_same_timestamp_captures_selectable_without_exposing_ids(self):
+        from .resource_files import profile_summary
+        other = dict(self.record, id="second", svg="second.svg", html="second.html")
+        self.index.write_text(json.dumps({"version": 1, "profiles": [self.record, other]}))
+        items = profile_summary(self.root, self.now)["items"]
+        self.assertNotEqual(items[0].get("key"), items[1].get("key"))
+        self.assertNotIn("second", json.dumps(items))
+
+    def test_nested_svg_label_and_entity_rejection(self):
+        self.svg.write_text('<svg><rect x="3" width="70" height="9"><title>wait_readable</title></rect></svg>')
+        self.assertEqual(self.profiles()[0]["frames"], [[3, 0, 70, 9, "wait_readable"]])
+        self.svg.write_text('<svg><g transform="scale(2)"><rect width="8" height="3"/></g></svg>')
+        self.assertFalse(self.profiles()[0]["frames"])
+
+    def test_s1_offline_graph_omits_background_and_unlisted_titles(self):
+        ident = "offline-gateway-network-synthetic"
+        self.svg.rename(self.root / f"{ident}.svg")
+        (self.root / f"{ident}.svg").write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg"><title>private_marker</title>'
+            '<rect width="1200" height="157" fill="#101620"/>'
+            '<text x="12" y="47">socket readability · elapsed select including timeouts'
+            ' · root below · frames under 1 px hidden</text>'
+            '<g><title>replay: 123 ns</title><rect x="12" y="124" width="1176" height="22"/></g>'
+            '<g><title>private_marker: 123 ns</title><rect x="12" y="101" width="1176" height="22"/></g>'
+            '<g><title>wait_readable: 123 ns</title><rect x="12" y="78" width="1176" height="22"/></g></svg>')
+        item, = self.profiles(id=ident, svg=f"{ident}.svg", html=f"{ident}.html", kind="network", unit="ns")
+        self.assertIs(item.get("offline"), True)
+        self.assertEqual(item.get("source"), "select")
+        self.assertEqual([f[-1] for f in item["frames"]], ["replay", None, "wait_readable"])
+        self.assertNotIn("socket readability", json.dumps(item))
+        self.assertNotIn("private_marker", json.dumps(item))
+        self.assertNotIn(ident, json.dumps(item))
+
+    def test_s1_ram_preserves_only_known_file_sites(self):
+        self.svg.write_text('<svg><g><title>wire.py:42: 610 bytes</title>'
+                            '<rect x="4" y="8" width="90" height="22"/></g></svg>')
+        item, = self.profiles(kind="ram", unit="bytes", hotspots=[{"label": k, "value": 610}
+                              for k in ("wire.py:42", "unlisted.py:42", "wire.py:123456")])
+        self.assertEqual(item["hotspots"], [{"label": "wire.py:42", "value": 610}])
+        self.assertEqual(item["frames"][0][-1], "wire.py:42")
+        self.assertIs(item["offline"], False)
+
+    def test_s1_unrecognized_or_conflicting_provenance_never_becomes_a_label(self):
+        for label in ("private_marker", "private_marker · SIGPROF", "tracemalloc · live Python allocations at end"):
+            self.svg.write_text(f'<svg><text>{label} · root below · frames under 1 px hidden</text>'
+                                '<g><title>read: 1 samples</title><rect width="20" height="22"/></g></svg>')
+            item, = self.profiles()
+            self.assertIsNone(item.get("source"))
+            self.assertNotIn(label, json.dumps(item))
+
+    def test_s1_index_version_type_and_hardlinks(self):
+        from .resource_files import profile_summary
+        for version in (True, 1.0, "1", 2):
+            self.index.write_text(json.dumps({"version": version, "profiles": [self.record]}))
+            self.assertEqual(profile_summary(self.root, self.now)["state"], "unavailable")
+        (self.root / "other.svg").hardlink_to(self.svg)
+        self.assertEqual(self.profiles()[0]["frames"], [])
+        (self.root / "other.json").hardlink_to(self.index)
+        self.assertEqual(profile_summary(self.root, self.now)["state"], "unavailable")
+
+    def test_graph_rejects_excess_frames_but_preserves_hotspots(self):
+        rect = '<rect width="1" height="22"/>'
+        for size, accepted in ((2048, 2048), (2049, 0)):
+            self.svg.write_text('<svg><g><title>wait_readable</title>' + rect * size + '</g></svg>')
+            item, = self.profiles()
+            self.assertEqual(len(item["frames"]), accepted)
+            self.assertEqual(item["hotspots"], self.record["hotspots"])
+
+    def test_s1_requires_private_files_and_no_git_markers(self):
+        self.root.chmod(0o755)
+        self.assertEqual(self.profiles(), [])
+        self.root.chmod(0o700)
+        self.index.chmod(0o644)
+        self.assertEqual(self.profiles(), [])
+        self.index.chmod(0o600)
+        self.svg.chmod(0o644)
+        self.assertFalse(self.profiles()[0]["frames"])
+        (self.root / "HEAD").symlink_to("missing")
+        self.assertEqual(self.profiles(), [])
+
+    def test_no_follow_size_caps_and_no_markup_fallback(self):
+        from .resource_files import profile_summary
+        self.svg.rename(self.root / "outside")
+        self.svg.symlink_to(self.root / "outside")
+        self.assertEqual(self.profiles()[0]["frames"], [])
+        self.svg.unlink()
+        self.svg.write_text('<!DOCTYPE svg [<!ENTITY x "x">]><svg>&x;</svg>')
+        self.svg.chmod(0o600)
+        self.assertEqual(self.profiles()[0]["frames"], [])
+        with self.svg.open("wb") as out:
+            out.truncate(3 * 1024**2)
+        self.assertEqual(self.profiles()[0]["frames"], [])
+        with self.index.open("wb") as out:
+            out.truncate(2 * 1024**2)
+        self.assertEqual(profile_summary(self.root, self.now)["state"], "unavailable")
+        self.index.unlink()
+        self.index.symlink_to(self.root / "outside")
+        self.assertEqual(profile_summary(self.root, self.now)["state"], "unavailable")
+        self.index.unlink()
+        self.index.touch(mode=0o600)
+        self.profiles()
+        (self.root / "link").symlink_to(self.root)
+        self.assertEqual(profile_summary(self.root / "link", self.now)["items"], [])
+        (self.root / ".git").mkdir()
+        self.assertEqual(profile_summary(self.root, self.now)["items"], [])
+
+    def test_full_fourteen_day_host_window_and_malformed_lines(self):
+        from .resource_files import host_history
+        for age in (15, 13, 3, 0):
+            at = self.now - age * 86400
+            path = self.root / time.strftime("host-%Y-%m-%d.ndjson", time.localtime(at))
+            path.write_text("invalid\n" + "\n".join(json.dumps({"at": at, "av": v, "cp": 1})
+                                                     for v in (8500, 9000, False)))
+        points = host_history(self.root, self.now)["14d"]
+        self.assertEqual(len(points), 3)
+        self.assertEqual(points[0]["minimum_mb"], 8500)
+        self.assertEqual(points[0]["available_mb"], 8750)
+        self.assertEqual(points[-1]["cpu_psi"], 1)
+
+    def test_48h_is_a_real_hourly_rollup_with_partial_coverage(self):
+        from .resource_files import host_history
+        for hours, value in [(49, 1), (48, 8100), (46.5, 9300), (46.25, 8300), (0, 10000), (-1, 20000)]:
+            at = self.now - hours * 3600
+            path = self.root / time.strftime("host-%Y-%m-%d.ndjson", time.localtime(at))
+            with path.open("a") as out:
+                out.write(json.dumps({"at": at, "av": value, "cp": 2}) + "\n")
+        series = host_history(self.root, self.now)["48h"]
+        self.assertEqual([p["available_mb"] for p in series], [8100, 8800, 10000])
+        self.assertEqual([p["minimum_mb"] for p in series], [8100, 8300, 10000])
+        self.assertEqual([p["samples"] for p in series], [1, 2, 1])
+        self.assertEqual(series[-1]["at"], self.now)
+
+
+class Samples(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.proc = self.root / "proc"
+        (self.proc / "net").mkdir(parents=True)
+        self.path = self.root / "status.json"
+        self.now = 1_798_761_600
+        self.body = {"schema": "surebet-host-status/1", "at": self.now,
+                     "host": {"mem_total_mb": 24000, "hostname": "private_marker",
+                              "disks": [{"total_mb": 75000, "free_mb": 35000, "path": "private_marker"}]},
+                     "memory": {"available_mb": 9000, "durable": {
+                         "ranges": {"24h": [{"at": self.now - 2000, "available_mb": 9400,
+                                             "units_mb": {"private_marker": 12}}]}}},
+                     "units": {"surebet-server-gateway.service": {"active": "active", "main_pid": 31,
+                                "cpu_pct": 131, "memory_mb": 200, "since": "private_marker"},
+                               "private_marker": {"active": "active"}}}
+
+    def diagnostics(self):
+        from .resources import ResourceDiagnostics
+        return ResourceDiagnostics(self.path, proc=self.proc,
+                                   quality_history=lambda minutes: {"points": [
+                                       {"at": self.now - 1200, "resources": {"cpu_pct": 13}}]})
+
+    def counters(self, n):
+        (self.proc / "stat").write_text(f"cpu {n} 0 0 {3*n} 0 0 0 0\n")
+        (self.proc / "net/dev").write_text(f"a\nb\n eth0: {n} 0 0 0 0 0 0 0 {2*n}\n")
+        dev = self.root.stat().st_dev
+        (self.proc / "diskstats").write_text(
+            f"{os.major(dev)} {os.minor(dev)} volume 0 0 {n} 0 0 0 {n*2} 0 0 0 0\n")
+
+    def test_cached_rates_history_reset_and_redaction(self):
+        d = self.diagnostics()
+        self.path.write_text(json.dumps(self.body))
+        self.counters(100)
+        d.sample(self.now)
+        self.assertIsNone(d.snapshot(self.now)["current"]["read_bps"])
+        self.counters(250)
+        d.sample(self.now + 15)
+        self.path.unlink()
+        view = d.snapshot(self.now + 16)
+        self.assertNotIn("private_marker", json.dumps(view))
+        self.assertEqual(view["current"]["headroom_mb"], 808)
+        self.assertEqual(view["current"]["cpu_pct"], 25)
+        self.assertEqual(view["current"]["rx_bps"], 10)
+        self.assertEqual(view["current"]["tx_bps"], 20)
+        self.assertEqual(view["current"]["read_bps"], 5120)
+        self.assertEqual(view["current"]["write_bps"], 10240)
+        self.assertEqual(view["current"]["disk_free_mb"], 35000)
+        self.assertEqual(view["series"][0]["cpu_pct"], 13)
+        self.assertEqual(view["ram"]["24h"][0]["available_mb"], 9400)
+        self.assertEqual(view["services"][0]["cpu_pct"], 131)
+        self.assertIsNone(view["services"][0]["commit"])
+        self.counters(5)
+        d.sample(self.now + 30)
+        current = d.snapshot(self.now + 30)["current"]
+        for key in ("cpu_pct", "rx_bps", "read_bps", "headroom_mb"):
+            self.assertIsNone(current[key])
+
+    def test_48h_in_cached_snapshot_without_reading_again(self):
+        directory = self.root / "ram-history"
+        directory.mkdir()
+        for hour in range(49):
+            at = self.now - hour * 3600
+            path = directory / time.strftime("host-%Y-%m-%d.ndjson", time.localtime(at))
+            with path.open("a") as f:
+                f.write(json.dumps({"at": at, "av": 10000, "cp": 2}) + "\n")
+        d = self.diagnostics()
+        d.sample(self.now)
+        directory.rename(self.root / "away")
+        view = d.snapshot(self.now + 3)
+        self.assertEqual(len(view["ram"]["48h"]), 48)
+        self.assertEqual(len(view["ram"]["14d"]), 8)
+
+    def test_wire_history_is_downsampled_at_source_without_changing_latest(self):
+        d = self.diagnostics()
+        for i in reversed(range(1, 1441)):
+            d._record(self.now - i * 60, {"cpu_pct": 12, "rx_bps": 60})
+        d.sample(self.now)
+        history = d.snapshot(self.now)["series"]
+        self.assertLessEqual(len(history), 271)
+        self.assertEqual(history[-1]["at"], self.now)
+        self.assertEqual(history[-60]["at"], self.now - 59 * 60)
+        self.assertEqual(history[0]["cpu_pct"], 12)
+
+    def test_stale_monitor_or_sampler_never_claims_headroom(self):
+        d = self.diagnostics()
+        for offset in (-46, 1):
+            self.path.write_text(json.dumps({**self.body, "at": self.now + offset}))
+            d.sample(self.now)
+            view = d.snapshot(self.now)
+            self.assertIsNone(view["current"]["headroom_mb"])
+            self.assertEqual(view["services"], [])
+        self.body["memory"]["available_mb"] = 8000
+        self.path.write_text(json.dumps(self.body))
+        d.sample(self.now)
+        self.assertEqual(d.snapshot(self.now)["current"]["headroom_mb"], -192)
+        stale = d.snapshot(self.now + 60)
+        self.assertEqual(stale["state"], "stale")
+        self.assertIsNone(stale["current"]["headroom_mb"])
+        self.assertEqual(stale["services"], [])
+        self.assertEqual(stale["backup"]["state"], "unavailable")
+
+    def test_redact_sensitive_unit_names_and_exclude_unknown_revisions(self):
+        self.body["units"]["surebet-server-secret-marker.service"] = {"active": "active"}
+        self.body["units"]["surebet-server-job-1234567.service"] = {"active": "active"}
+        self.path.write_text(json.dumps(self.body))
+        d = self.diagnostics()
+        d.sample(self.now)
+        view = d.snapshot(self.now)
+        self.assertEqual([s["name"] for s in view["services"]], ["gateway"])
+        self.assertIsNone(view["drift"])
+
+    def test_drift_requires_evidence_bound_to_a_live_unit(self):
+        d = self.diagnostics()
+        for i, unit in enumerate(("gateway", "scanner", "inspector"), 31):
+            name = f"surebet-server-{unit}.service"
+            self.body["units"][name] = {"active": "active", "main_pid": i}
+            pid = self.proc / str(i)
+            pid.mkdir()
+            (pid / "cgroup").write_text("0::/system.slice/" + (name if i != 33 else "other.service"))
+            sha = ("a" if i == 31 else "b") * 40
+            release = f"/opt/surebet-server/releases/{sha}"
+            target = pid / "root" / release[1:]
+            target.mkdir(parents=True)
+            (target / "REVISION").write_text(sha + "\n")
+            (pid / "environ").write_bytes(f"PYTHONPATH={release}\0OTHER=private_marker\0".encode())
+        self.path.write_text(json.dumps(self.body))
+        d.sample(self.now)
+        view = d.snapshot(self.now)
+        self.assertIs(view["drift"], True)
+        self.assertEqual({s["name"]: s["commit"] for s in view["services"]},
+                         {"gateway": "a"*12, "scanner": "b"*12, "inspector": None})
+        self.assertNotIn("private_marker", json.dumps(view))
+
+        # A short SHA that matches the prefix of a longer one is inconclusive.
+        revision = self.proc / "32/root/opt/surebet-server/releases" / ("b" * 40) / "REVISION"
+        revision.write_text("a" * 8 + "\n")
+        d.sample(self.now)
+        self.assertIsNone(d.snapshot(self.now)["drift"])
+        revision.write_text("a" * 40 + "\n")
+        d.sample(self.now)
+        self.assertIs(d.snapshot(self.now)["drift"], False)
+        (self.proc / "32/environ").write_bytes(b"PYTHONPATH=/opt/surebet-server/current\0")
+        d.sample(self.now)
+        self.assertIsNone(d.snapshot(self.now)["drift"])
+
+    def test_template_units_accept_only_matching_systemd_slice_and_release(self):
+        name = "surebet-server-browser@worker.service"
+        self.body["units"] = {name: {"active": "active", "main_pid": 31}}
+        self.path.write_text(json.dumps(self.body))
+        pid = self.proc / "31"
+        release = "/opt/surebet-server/releases/actual-release"
+        root = pid / "root" / release[1:]
+        root.mkdir(parents=True)
+        (root / "REVISION").write_text("a" * 40 + "\n")
+        (pid / "environ").write_bytes(f"PYTHONPATH={release}\0".encode())
+        d = self.diagnostics()
+        for slice_name, expected in ((r"system-surebet\x2dserver\x2dbrowser.slice", "a" * 12),
+                                     ("mismatch.slice", None)):
+            (pid / "cgroup").write_text(f"0::/system.slice/{slice_name}/{name}\n")
+            d.sample(self.now)
+            services = d.snapshot(self.now)["services"]
+            self.assertEqual([s["name"] for s in services], ["browser@worker"])
+            self.assertEqual(services[0]["commit"], expected)
+
+    def test_invalid_disk_free_does_not_exceed_capacity(self):
+        self.body["host"]["disks"][0]["free_mb"] = 99999
+        self.path.write_text(json.dumps(self.body))
+        d = self.diagnostics()
+        d.sample(self.now)
+        self.assertIsNone(d.snapshot(self.now)["current"]["disk_free_mb"])

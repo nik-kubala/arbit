@@ -1229,3 +1229,29 @@ s monitorom). Reader strana zapisuje cez `reader_memory.default_output_path(role
 - Platnosť: `at` ≤ 150 s, nie v budúcnosti, `pid` = `MainPID` bežiacej jednotky.
   Bez platného aktívneho MainPID sa vzorka zamietne. Bool `version` sa zamietne.
 - Dedup na zápise podľa (role, at, pid). Žiadne raw reader metriky v UI.
+
+### Diagnostika servera
+
+Obsidian `#server` používa iba operátorský `GET /api/resources` bez parametrov (`no-store`).
+Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta hotový súhrn.
+Časy sú v sekundách od epochy, `_mb` v MiB, `_bps` v bajtoch/s. Neznáma hodnota je `null`.
+
+- `state` a `monitor_state` rozlišujú `fresh`, `stale`, `unavailable`. Zber každých 15 s,
+  platnosť 45 s. `current` kombinuje lokálny `--host-status` (RAM, disk) s `/proc`
+  (CPU, sieť bez `lo`, I/O zariadenia so stavom monitora). Rezerva = dostupná RAM mínus
+  prah C14. Pri starom monitore sa rezerva a `services` skryjú. `drift` porovná iba
+  preukázané revízie (`MainPID`, cgroup jednotky, pripnutý `PYTHONPATH`, `REVISION`).
+- `series`: posledná vzorka za 1/3/10 min podľa veku do 1/6/24 h, najviac 271 bodov.
+  Po reštarte sa z histórie kvality doplní iba CPU. `ram` preberá krátke okná C14;
+  raz za 15 min číta susedný `ram-history/host-*.ndjson` pre 48 h (48 × 1 h)
+  a 14 dní (56 × 6 h). Zobrazuje priemer, minimum, počet meraní RAM a priemerné
+  čakanie na CPU (PSI `some avg10`). Medzery ostávajú viditeľné.
+- `backup` a `profiles` sa obnovujú každú minútu. Pre `--bettracker-backups` sa počítajú
+  súbory a úspešné potvrdenia po publikácii so zhodným manifestom a veľkosťou, bez
+  opätovného hashovania alebo obnovy. Staré po 36 h. Retenciu uvádza Inspector len
+  pri nastavenej `BETTRACKER_BACKUP_RETENTION` zhodnej s nastavením zálohovania.
+- `SUREBET_PROFILES_DIR`: absolútny súkromný adresár mimo Gitu (0700, súbory 0600,
+  vlastník procesu, bez odkazov). Voliteľný UTF-8 `index.json` v1 do 1 MiB, najviac
+  24 najnovších profilov. Z lokálnych SVG do 2 MB sa prenesie iba číselná geometria
+  (2 048 rámcov na profil, 4 096 spolu), povolené názvy a známy typ merania.
+  `offline-` označuje replay. HTML sa nečíta. Panel nespúšťa profilovanie.
