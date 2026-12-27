@@ -53,6 +53,10 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   reports, screenshots, fixtures, diffs and delegated prompts. Raw HAR files and production state never enter Git.
 - **Deploy** only with owner authorization. Before: identify the deployed revision per service, back up config and
   learned state, require `rollback.py --check` rc=0. Restart only affected units.
+- **BetTracker:** use [predeploy](docs/redesign-bettracker-api.md#zálohy-pred-nasadením) for a new snapshot.
+  Before the first rotation stop the legacy Inspector and timer, drain the backup service and verify a full
+  independent archive outside rotation, including the last three scheduled restore points.
+  A limit, failed check or `created=false` stops deployment. Never reset backup counters or discard SQLite sidecars.
 - **After deploy:** verify running code by SHA-256 through `/proc/<pid>/root`, then real data flow. An active
   systemd unit is not proof of collection.
 - **Collection guard:** `surebet/server/collection_guard.py` defines the thresholds; verify the running values, do
@@ -79,6 +83,7 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
   Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
+- [Profiling](tools/profiling/README.md): only an authorized operator may sample production; keep redacted profiles in a private directory outside Git.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
   actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.
 - Owner-facing reports and operational docs are in Slovak: root cause, changes, commit, tests actually run,

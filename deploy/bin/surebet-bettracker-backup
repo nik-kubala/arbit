@@ -1,11 +1,12 @@
 #!/bin/bash
 # Overená denná záloha a kontrola obnoviteľnosti BetTrackera (--bettracker-backups).
 # Použitie:
-#   surebet-bettracker-backup backup [--db PATH] [--backup-dir DIR] [--retention N] [--json]
+#   surebet-bettracker-backup backup [--scheduled] [--db PATH] [--backup-dir DIR] [--json]
+#   surebet-bettracker-backup predeploy [--db PATH] [--backup-dir DIR] [--json]
 #   surebet-bettracker-backup verify BACKUP_PATH [--manifest PATH] [--json]
 #   surebet-bettracker-backup verify-latest [--backup-dir DIR] [--json]
 #   surebet-bettracker-backup status [--backup-dir DIR] [--max-age-hours H] [--strict] [--json]
-#   surebet-bettracker-backup prune [--backup-dir DIR] [--keep N] [--dry-run] [--json]
+#   surebet-bettracker-backup prune --dry-run --db PATH [--backup-dir DIR] [--json]
 #
 # Bezpečnostné pravidlá:
 # - umask 077: všetky dočasné aj výsledné súbory sú súkromné (0600/0700).
@@ -66,7 +67,8 @@ if [ ! -x "$PY" ]; then
   exit 1
 fi
 
-export PYTHONPATH="${PYTHONPATH:-$REPO_ROOT}"
+export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONSAFEPATH=1
 export PYTHONUNBUFFERED=1
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -76,14 +78,14 @@ if [ "$#" -gt 0 ]; then
 fi
 
 case "$cmd" in
-  backup|verify|verify-latest|status|prune)
+  backup|predeploy|verify|verify-latest|status|prune)
     exec "$PY" -m surebet.inspector.redesign.bettracker_backup "$cmd" "$@"
     ;;
   -h|--help|help)
     exec "$PY" -m surebet.inspector.redesign.bettracker_backup --help
     ;;
   *)
-    echo "surebet-bettracker-backup: neznámy príkaz '$cmd' (povolené: backup | verify | verify-latest | status | prune)" >&2
+    echo "surebet-bettracker-backup: povolené: backup | predeploy | verify | verify-latest | status | prune" >&2
     exit 2
     ;;
 esac

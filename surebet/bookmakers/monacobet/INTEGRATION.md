@@ -38,7 +38,9 @@ V skúmanej zostave bol `/live/delta` iba pre LIVE. PREMATCH používa snímky. 
 
 ## Znovupoužité spoločné komponenty
 
-`registry` nájde `INFO` bez ručného zápisu. `PoliteHTTP`, `BatchBuilder`, `runtime.runner`, `OddsStore`, `bridge` a `wire` ostávajú spoločné. Balík rieši len API, časovanie cyklu, preklad a zdrojové chyby. Nenahrádza žiaden starší zdroj.
+`registry` nájde `INFO` bez ručného zápisu. `BaseHttpAdapter` spravuje jediný `BatchBuilder` pre
+`prematch`. Zostavenie dávky aj resync prebiehajú pod rovnakým zámkom. Iný názov prúdu
+nevyvolá novú snímku. Klient `PoliteHTTP`, časovanie cyklu a kontrola ACCESS-STOP ostávajú v adaptéri.
 
 ## Mapovanie na kontrakt
 
