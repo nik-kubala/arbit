@@ -567,7 +567,7 @@ def _source_sha_sqlite(db):
     return hashlib.sha256(_json(payload).encode()).hexdigest(), payload["balances"], payload["bets"], payload["ledger_log"], payload["migrations"]
 
 
-def _load_source(source):
+def _load_source(source, *, standalone=False):
     """Vráti (kind, sha256, rows, legacy_payload|None). Zdroj sa nikdy nemení."""
     if source is None:
         return "empty", hashlib.sha256(b"").hexdigest(), None, None
@@ -605,8 +605,12 @@ def _load_source(source):
                 raise _invalid("Dočasný v1 import nesedí s digestom JSON vstupu")
         return "json", digest, rows, (raw, data)
     # SQLite cesta: otvorenie iba na čítanie, overenie identity a integrity
+    uri = _uri(source, "ro")
+    if standalone:
+        _reject_sidecar_files(source)
+        uri += "&immutable=1"
     try:
-        db = sqlite3.connect(_uri(Path(source), "ro"), uri=True, timeout=2)
+        db = sqlite3.connect(uri, uri=True, timeout=2)
     except sqlite3.Error as exc:
         raise _invalid("Vstupný súbor nie je čitateľná SQLite databáza") from exc
     try:
@@ -1040,13 +1044,17 @@ def backup(source: Path, target: Path) -> dict:
         _copy_snapshot(src_db, dst_db)
         version = dst_db.execute("PRAGMA user_version").fetchone()[0]
         _checkpoint_truncate(dst_db)
+        # Aj mode=ro môže pri WAL hlavičke vytvoriť prázdny WAL a index SHM.
+        # Režim meníme iba na pracovnej kópii, nikdy na živej DB.
+        if dst_db.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower() != "delete":
+            raise _conflict("Zálohu sa nepodarilo uzavrieť bez WAL")
         dst_db.close()
         dst_db = None
         src_db.close()
         src_db = None
         if version == 1:
             # Overiť aj v1 vrátane súm a väzieb, nie iba SQLite hlavičku.
-            _, _, _, payload = _load_source(tmp_path)
+            _, _, _, payload = _load_source(tmp_path, standalone=True)
             ledger_log = payload[2]
             last_seq = ledger_log[-1][0] if ledger_log else 0
         else:

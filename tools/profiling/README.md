@@ -1,0 +1,130 @@
+# Profilovanie Gateway, Scannera a Inspectora
+
+**Publikum:** operátor a agenti. S2 číta iba súhrny z `index.json` v1. Nástroj
+nespúšťa služby, nevyhľadáva procesy a nemení konfiguráciu. Python 3.11+,
+POSIX, lokálny súborový systém s `flock`. Na replay treba aj `requirements.txt`.
+
+## Offline
+
+Z koreňa checkoutu, bez prevádzkového stavu:
+
+```bash
+set -eu
+repo=$PWD
+root=$(mktemp -d)
+root=$(cd "$root" && pwd -P)
+mkdir -m 700 "$root/work" "$root/tmp" "$root/profiles"
+export OUT="$root/profiles"
+cd "$root/work"
+profile() {
+  env -i PATH="$PATH" HOME="$PWD" TMPDIR="$root/tmp" PYTHONPATH="$repo" \
+    PHASE_B_LIVE_EXECUTION=0 PYTHONHASHSEED=0 nice -n 12 python3 -B -m tools.profiling "$@"
+}
+profile capabilities
+profile replay --service scanner --kind baseline --events 400 --cycles 8
+profile replay --service scanner --kind cpu --events 400 --cycles 8 --output "$OUT"
+profile replay --service inspector --kind ram --events 100 --cycles 2 --output "$OUT"
+profile replay --service gateway --kind disk --events 400 --cycles 4 --output "$OUT"
+profile replay --service gateway --kind network --events 400 --cycles 4 --output "$OUT"
+env -i PATH="$PATH" HOME="$PWD" TMPDIR="$root/tmp" PYTHONPATH="$repo" PHASE_B_LIVE_EXECUTION=0 \
+  python3 -B -m unittest tools.profiling.test_profiles tools.profiling.test_cli tools.profiling.test_imports
+```
+
+Jeden beh naraz. `--events` 10–400 (RAM do 120), `--cycles` 1–8.
+Pri nedostatku kapacity zastaviť. [Merania a rozsah replayu](RESULTS.md).
+`baseline` meria rovnaký výpočet ako CPU bez vzorkovania. Výstup JSON obsahuje
+procesorový a nástenný čas slučky v ms, RSS po každom cykle z Linux `statm`
+(inak `null`), maximum procesu z `getrusage` vrátane prípravy a spracovania
+profilu. Metódy OS sa môžu mierne líšiť. `results` je veľkosť posledného
+exportu v bajtoch, počet potvrdených skupín Scannera alebo udalostí Inspectora.
+
+| Druh | Pôvod a význam šírky |
+|---|---|
+| CPU | `ITIMER_PROF` 25 Hz v jednovláknovom replayi, počet doručených vzoriek Python zásobníka. Dlhé C volania oneskorujú signály. Obsadený časovač alebo prázdny profil spôsobí chybu. |
+| RAM | `tracemalloc`, živé bajty alokované počas okna, najviac 6 rámcov, snímka na konci. Zahŕňa držaný výsledok. Nezahŕňa všetku natívnu pamäť. Trasovanie je drahé, merať oddelene. Memray používa okamih maxima. |
+| Disk | `capture.IO.read/write`: počty a skutočne prečítané/zapísané bajty binárneho súboru vrátane page cache. Počet volaní API, fyzické IOPS neznáme. |
+| Sieť | `capture.IO.wait_readable`: monotónne ns v `select` vrátane plánovania a timeoutov. Prenesené bajty osobitne, bez odhadu RTT. |
+
+`capture.cpu()` a `capture.ram()` sú kontexty pre vlastný izolovaný Python
+replay. `IO()` meria len explicitne obalené volania. Po okne zavolať
+`io.disk.stop()` / `io.network.stop()` a `report.publish(out, service, profile, offline=True)`.
+Diskový a sieťový replay podporuje iba `--service gateway`: prenáša syntetický
+export cez dočasný súbor a lokálny `socketpair` bez externého spojenia.
+Pre Scanner a Inspector tento príkaz odmietne oba druhy. Oddeliť adresáre
+pre replay a prevádzku. Nikdy nezamieňať tieto prenosy za telemetriu služby.
+
+## Len pre povereného operátora
+
+Po samostatnom schválení, pri dostatočnej rezerve a bez aktívneho STOP:
+overiť revíziu, službu (`gateway`, `scanner`, `inspector`), jej aktuálny PID
+a existujúce oprávnenia. Použiť dôveryhodné nástroje v PATH, vyhradený prázdny
+absolútny `$OUT` režimu 0700 mimo Git, bez symlinkov, vo vlastníctve operátora.
+`capabilities` udáva prítomnosť binárky/modulu; prístup k procesu overuje OS.
+Bez pridávania oprávnení, reštartu, zníženia ochrany alebo opakovania po zamietnutí.
+
+```bash
+# V overenom checkoute; bez xtrace, py-spy 0.4.4 cez absolútnu cestu v PATH
+set -eu
+umask 077
+python3 -B -m tools.profiling capabilities
+python3 -B -m tools.profiling capture-cpu --pid "$PID" --duration 4 \
+  --service "$SERVICE" --output "$OUT"
+```
+
+`capture-cpu` používa py-spy `--nonblocking` s požadovanou frekvenciou 20 Hz.
+Vzorkuje aktívne vlákna. Nízky počet vzoriek sám osebe nerozlíši nečinnosť
+od nedostatku času CPU pre vzorkovač. Skutočnú frekvenciu z neho nemožno určiť.
+
+`--duration` určuje **minimum 1–14 celých sekúnd** (predvolene 10). Pre schválený
+zber v prevádzke odporúčame minimum **4 s** overené na syntetickom procese.
+Py-spy môže vrátiť dáta skôr, preto dostane sekundu navyše (`-d 5` pri 4 s).
+Celý beh vrátane štartu a ukončenia má limit `min(minimum + 5 s, 15 s)`.
+Pri minime 14 s vyčerpá `-d 15` celý limit bez rezervy na štart a ukončenie;
+aj riadny zber preto môže skončiť bez výsledku. Vyššie minimum sa odmietne pred štartom.
+
+`duration_s` je skutočne namerané okno od prijatia hlavičky po prvé neprázdne
+dáta. Py-spy neuvádza čas každej vzorky; rezerva nezaručuje úspech. Čakanie
+na záverečné hlásenie ani ukončenie procesu okno nepredĺži. Výstup sa spracuje
+v pamäti. Vyžaduje sa dosiahnutie minima, úspešný koniec, prázdny stderr
+a zhoda počtu vzoriek so záverečným hlásením bez chýb. Pri krátkom okne,
+strate, varovaní alebo neznámom formáte sa nič nepublikuje. Pri chýbajúcom
+nástroji ostáva offline replay.
+
+`import-cpu` je len pre **už dokončené a overené** záznamy. Vstupom sú čisté
+zbalené zásobníky bez diagnostiky. Živý proces doň nepripájať cez rúru:
+stdin neposkytuje stav producenta. Importovať len dôveryhodné súkromné
+záznamy mimo Git a mimo adresára pre S2:
+
+```bash
+python3 -B -m tools.profiling import-ram --input "$MEMRAY_FILE" --service "$SERVICE" --output "$OUT"
+python3 -B -m tools.profiling import-cpu --source perf --duration "$SECONDS_CAPTURED" \
+  --captured-at "$START_UTC" --service "$SERVICE" --output "$OUT" < "$FOLDED"
+```
+
+Memray: absolútna cesta bez `..` a symlinkov, samostatný adresár 0700,
+súbor 0600 s jediným odkazom do 256 MiB, oba vo vlastníctve operátora.
+`FileReader` číta cez otvorený deskriptor (`/proc/self/fd` alebo `/dev/fd`);
+výsledok zahŕňa iba alokácie s Python zásobníkom v maxime.
+Perf: iba **počty CPU vzoriek** zo `stackcollapse-perf.pl`
+(jeden event, bez váženia periódou), formát `root;leaf 12`. Nikdy nepripísať
+cykly, bajty či ns vzorkám. Pre staršie záznamy uviesť začiatok v UTC a reálne
+trvanie; bez `--captured-at` sa použije začiatok importu stdin. Disk/sieť nemajú
+režim pripojenia k bežiacemu PID. Chýbajúce meranie ostáva neznáme.
+
+## Výstup pre S2
+
+UTF-8 `{"version":1,"profiles":[...]}`, najnovší zápis prvý. Položka:
+`id`, `service`, `kind`, `captured_at` (ISO UTC), `duration_s`, `unit`
+(`samples`, `bytes`, `ns`), `hotspots` (do 10 dvojíc `label`, `value`),
+`svg` a `html` (`<id>.<prípona>`). ID je `[a-zA-Z0-9_-]{1,64}`, replay má
+prefix `offline-`. Hotspot sčíta váhu listov s rovnakým názvom; pri I/O ju
+pripíše známemu volajúcemu. V grafe zostáva aj samotná operácia. Šírka rámca
+zahŕňa potomkov. Korene sú dole, os X vyjadruje podiel. Popis a
+presná hodnota sú v titulku po prejdení myšou. Rámce pod 1 px sú skryté.
+
+Názvy mimo pevného zoznamu sa zmenia na `other`. Maximálne 24 koncových
+rámcov, 4 096 rôznych zásobníkov, vstup 8 MiB / riadok 16 KiB. Súbory 0600,
+index sa vymieňa atomicky po dokončení oboch statických grafov. Rotovať
+vyhradený adresár pred 1 MiB indexu; nástroj staré profily nemaže.
+S2 má overiť schému, vlastníctvo a cesty pri čítaní, zobrazovať len textové
+hodnoty a grafy ponúknuť samostatne. Nevkladať obsah súborov cez `innerHTML`.

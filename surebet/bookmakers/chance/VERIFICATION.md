@@ -1,6 +1,6 @@
 # Chance – správa o overení integrácie
 
-Záznamy: 25. 12. 2026 · Offline overenie: 26. 12. 2026 · Adaptér: `ChanceSK` · Kontrakt: `surebet-odds/1`
+Záznamy: 25. 12. 2026 · Offline overenie: 27. 12. 2026 · Adaptér: `ChanceSK` · Kontrakt: `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -35,20 +35,22 @@ určiť príčina troch rozdielov ani zaručiť trvalá zhoda cien.
 
 | Príkaz | Interpret | Výsledok (posledný riadok výstupu, návratový kód) |
 |---|---|---|
-| `python -m surebet.bookmakers.chance.tests` | 3.13 | `ChanceSK kontrakt a arbitráž: OK – 33 testov`, rc 0 |
+| `python -m surebet.bookmakers.chance.tests` | 3.11, 3.13, 3.15 | `ChanceSK kontrakt a arbitráž: OK – 34 testov`, rc 0 |
 | `python -m surebet.cdp_gateway.tests_chance` | 3.13 | `cdp_gateway chance: OK – 5 testov`, rc 0 |
 | `node tools/bet365-cdp/test-chance.mjs` | Node 22 | 14 skupín kontrol a 3 regresie vrátane 4200 krokov pri 1/s, rc 0 |
 | `node tools/bet365-cdp/test-tipsport-main-session.mjs` | Node 22 | pripravenosť relácie ChanceSK, vypnutie, zamietnutie, RPS, rc 0 |
 | `python -m surebet.tests` | 3.11 | `Všetky testy prešli`, rc 0 |
 | `python -m surebet.tests` | 3.14 | `Všetky testy prešli`, rc 0 |
 | `python -m surebet.ingestion evidence chance` | 3.13 | tabuľka 3 záznamov (1043/1/1 zápasov), rc 0 |
-| `python .opencode/skills/bookmaker-integration/scripts/check_integration.py chance` | 3.11 | po doplnení tohto súboru: viď posledný beh nižšie |
+| `check_integration.py --all` s opravou Stake z #53 | 3.13 | `TOTAL 10/10 passed`, rc 0 vrátane Inspector E2E. Pred #53 prešiel Chance tiež, celkovo 9/10 (rc 1 iba pre Stake). |
 | `python .opencode/skills/bookmaker-integration/scripts/check_inspector.py chance` | 3.11 | `OK: chance passes the Odds Inspector compatibility check (contract + inspector E2E)`, rc 0 |
 | izolované demo (`python -m surebet.main --demo --once`, mktemp + PYTHONPATH) | 3.11 | `Zápasov: 1, surebetov: 0, nových správ: 0`, rc 0 |
 | `capture_summary.py fixtures/*.json.gz --strict` | 3.11 | `nothing credential-like found`, rc 0 |
 
-Posledný beh `check_integration.py chance` po doplnení VERIFICATION.md: **OK, rc 0** (evidence rows: 3,
-stale: 0; inspector: contract + E2E).
+Oproti `aadd8eda` sa zhoduje všetkých 2 965 845 B z 3 záznamov (1 045 zápasov vrátane opakovaných
+ID medzi záznamami) aj 2 096 680 B zo 6 dávok čítačov. Test porovnáva `contract.iter_json` s pevnou
+epochou a hodinami. Predvolená brána aj explicitný export čítajú lokálnu snímku, prázdnu deltu
+a snímku po resyncu. Runner odmietne obe cesty pri `denied_403` aj s `enabled=true` v skúšobnej konfigurácii.
 
 ## Pokrytie
 
@@ -56,7 +58,7 @@ stale: 0; inspector: contract + E2E).
 |---|---|---|
 | Natívna prevádzková pripravenosť | NEPOUŽITÉ | Natívna cesta je nedostupná: anonymný curl 403 na oboch kanáloch platformy (25. 12. 2026, proxmox2 aj MacBook); detail chance.sk intermitentne za CF challenge. Zámerne sa nepoužíva – browser výnimka nižšie. |
 | Browser-dependent prevádzková pripravenosť | NEOVERENÉ | Kolektor `tools/bet365-cdp/chance.mjs` je implementovaný a offline otestovaný (`node tools/bet365-cdp/test-chance.mjs`: origin-check, stránkovanie, id poistka, blok 403/429/challenge/redirect/401 so STOP s Retry-After aj >30 min + `__surebet_blocked`, 200-HTML challenge, backoff pred dispatchom pri 503/malformed/štruktúre, wrongHost/pageFail fail-closed, explicitný rozpočet bez legacy fallbackov = žiadne fetche/navigácia, observe feedback, hot/wanted interleaving, beh discovery+detail zo plánu – všetko OK) a zapojený do `main.mjs` (site `chance` cez `siteLoop` s gate povolenej centrály, BUDGET_SITES izolácia, ORIGINS, SELF, telemetria). Gateway zapojenie je v tomto PR hotové a offline overené reálnym ingest→plan→export (`cdp_gateway/tests_chance.py`); živý beh zatiaľ nebežal a zber je default OFF (veto `denied_403` v `source_budgets.json`) – viď Obmedzenia. Live diagnostické fetche dokazujú dostupnosť endpointov z karty, nie prevádzku adaptéra. |
-| Offline implementačná správnosť | OVERENÉ | 33/33 testov adaptéra vrátane pozastavenej remízy, stavu zápasu, SRL, URL, výplní a času potvrdenia. Pri chýbajúcej remíze, `quarterLine` aj náhrade ID zostávajú trhy v OddsStore bez odmietnutí; do arbitráže prechádzajú iba aktuálne roly. Rozsah: záznamy vo fixtures + syntetické mutácie. |
+| Offline implementačná správnosť | OVERENÉ | 34/34 testov adaptéra vrátane veta, pozastavenej remízy, stavu zápasu, SRL, URL, výplní a času potvrdenia. Pri chýbajúcej remíze, `quarterLine` aj náhrade ID zostávajú trhy v OddsStore bez odmietnutí; do arbitráže prechádzajú iba aktuálne roly. Rozsah: záznamy vo fixtures + syntetické mutácie. |
 | Reálny PREMATCH zber | NEOVERENÉ | Live fetche overili identitu kanála a tvary odpovedí (1043/1043, 923/923); adaptér v živom behu nebežal (gateway aktivácia čaká). Tempo, pokrytie detailov v čase a obnova po bloku nie sú zmerané. |
 | Reálny LIVE zber | NEPOUŽITÉ | INFO.live=False – LIVE sa touto cestou zámerne nezbiera. |
 | Komplexné pokrytie dostupnej ponuky | NEOVERENÉ | Overený je len rozsah capture (1043 zápasov v 1 stránke, nextPage=false; 2 detaily). Celá ponuka v čase, stránkovanie nextPage=true a v3 pohľady nie sú overené. Čísla: COVERAGE.md. |
@@ -89,7 +91,7 @@ Checklist (references/inspector.md):
 10. Každý zozbieraný typ trhu zachovaný, neklasifikované s note – OVERENÉ (contract lossless + `recorded_problems` = 0 problémov).
 11. Trhy bez overenej sémantiky sa nedostanú do arbitráže – OVERENÉ (contract bridge check + E2E; evidence: overview 0/0/0 do arbitráže).
 12. Per-bookmaker streamy a perzistentná história (restart zachová históriu) – OVERENÉ (E2E inspector restart with history, control lane untouched).
-13. Inspector nespôsobí žiadnu požiadavku stávkovke – OVERENÉ (E2E proxy trap: 0 outbound connections; adapter build() je len RemoteAdapter, refresh/boost nemá).
+13. Inspector nespôsobí žiadnu požiadavku stávkovke – OVERENÉ (E2E: 0 odchádzajúcich spojení; `build()` vytvára iba čítač exportu `BaseChromeAdapter`).
 14. Vysoký objem, výpadky, reconnecty: žiadne stratené/vymyslené zmeny – OVERENÉ (E2E burst 40 rounds x 1033 fixtures, outage src_unreachable/src_reachable).
 15. Táto tabuľka a výstup skriptu sú vo VERIFICATION.md – OVERENÉ (tento súbor; `check_integration.py` rc 0).
 
