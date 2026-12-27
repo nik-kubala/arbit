@@ -1011,6 +1011,7 @@ Jednotný slovník metrík, jednotiek a významov pre všetky stávkovky, aby bo
 ### 2. Producent a konzument
 - **Producenti:** Natívne zberače (`ingest_status.json`), Gateway (`/api/status`), JS automat (`/__surebet_traffic`, `/__surebet_state`), Host monitor (`monitor/status.json`), Scanner (`revalidation` štatistiky).
 - **Konzument:** Inspector (`quality.py`, `bandwidth.py`, `quality_resources.py`, `/api/telemetry/summary` `[NOVÉ]`).
+- [Profily služieb v1](../tools/profiling/README.md#výstup-pre-s2): `python3 -m tools.profiling` zapisuje súkromný `index.json` (`{"version":1,"profiles":[...]}`); S2 číta súhrny CPU (`samples`), RAM a diskového I/O (`bytes`) a čakania na socket (`ns`). Prefix `offline-` označuje replay.
 
 ### 3. Štandardizovaný slovník metrík (`surebet-telemetry/1`) `[ROZŠÍRENIE]`
 
