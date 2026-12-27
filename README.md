@@ -25,6 +25,7 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) – tok dát a komponenty
 - [docs/SHARED_CONTRACTS.md](docs/SHARED_CONTRACTS.md) – spoločné kontrakty adaptérov
+- [Profilovanie Gateway, Scannera a Inspectora](tools/profiling/README.md) – `python3 -m tools.profiling --help`
 - [Kooperatívny PREMATCH](docs/COOPERATIVE_PREMATCH.md) – voliteľný `surebet.coop`, Mac mini a záloha proxmox2, lokálne Scannery; predvolene vypnuté
 - [Integrácia a offline dôkazy](docs/bookmakers/) podľa kľúča; niektoré balíky majú dokumenty priamo pri adaptéri. Prevádzkové poznámky sú v `docs/<Bookmaker>/`, párovanie v `docs/Matching/`.
 - prevádzka: [docs/Operations/](docs/Operations/), [deploy/production/README.md](deploy/production/README.md)
@@ -68,3 +69,6 @@ Zdroje sa spúšťajú/zastavujú a odmietnutia obnovujú aj z Inspectora (Prev�
 SSH tunel; obnova ide len cez `surebetctl resume` s review incidentu a nikdy neobchádza guard ani odmietnutie
 upstreamu. Postup je v [deploy/production/README.md](deploy/production/README.md).
 BetTracker: [denné zálohy, kontrola obnovy a postup pred nasadením](docs/redesign-bettracker-api.md#zálohy-pred-nasadením).
+
+V operátorskom Inspectore otvor **Server** (`#server`) pre rezervu RAM do STOP, grafy zdrojov,
+revízie služieb, stav záloh a uložené profily. [Zdroje a obmedzenia meraní](docs/SHARED_CONTRACTS.md#diagnostika-servera).
