@@ -69,6 +69,7 @@ jobs:
               surebet.execution.tests_state_machine
             cd "$(mktemp -d)"
             python3 "$GITHUB_WORKSPACE/deploy/test_systemd_graph.py"
+            python3 "$GITHUB_WORKSPACE/deploy/test_browser_launcher.py"
             python3 "$GITHUB_WORKSPACE/deploy/phase-b/test_deploy_phase_b.py"
             python3 "$GITHUB_WORKSPACE/deploy/phase-b/pilot-broker/test_pilot_broker.py"
           ) &
@@ -160,4 +161,4 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "22"
-      - run: node --test surebet/inspector/redesign/static/*.test.mjs surebet/inspector/static/*.test.mjs
+      - run: node --test surebet/inspector/redesign/static/*.test.mjs surebet/inspector/static/*.test.mjs tools/bet365-cdp/test-traffic-abort.mjs
