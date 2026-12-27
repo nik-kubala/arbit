@@ -33,6 +33,12 @@ jobs:
         with:
           node-version: "22"
       - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      - name: Overenie identity tiketu a dôkazov storna cez brokera
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          cd "$(mktemp -d)"
+          python3 -m unittest surebet.execution.tests_ticket_status_bridge
       - name: Settlement a analytika súbežne s registrom, exekúciou a nasadením
         shell: bash
         env:

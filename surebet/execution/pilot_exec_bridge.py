@@ -1096,6 +1096,8 @@ class UnixSocketBookmakerAdapter:
         *,
         audit: AuditStepRecorder | None = None,
     ) -> PilotTicketStatusResult:
+        if request.bookmaker != self._bookmaker or not request.ticket_id:
+            raise PilotUnavailableError("invalid_request", "Neplatná identita dotazu na tiket.")
         attempt_id = audit.attempt_id if audit is not None else None
         resp = self._client.call(
             {
@@ -1120,6 +1122,23 @@ class UnixSocketBookmakerAdapter:
             st = TicketStatus(str(raw.get("status") or "UNKNOWN").strip().upper())
         except ValueError:
             st = TicketStatus.UNKNOWN
+        # The broker echoes both identifiers. Only a non-final status without
+        # acceptance data or evidence can safely omit them in older replies.
+        needs_identity = st not in (TicketStatus.PENDING, TicketStatus.UNKNOWN) or any(
+            raw.get(key) is not None for key in ("accepted_stake_cents", "accepted_odds", "accepted_at", "evidence")
+        )
+        if (
+            ("bookmaker" in raw and raw["bookmaker"] != self._bookmaker)
+            or ("ticket_id" in raw and raw["ticket_id"] != request.ticket_id)
+            or (needs_identity and ("bookmaker" not in raw or "ticket_id" not in raw))
+        ):
+            return PilotTicketStatusResult(
+                status=TicketStatus.UNKNOWN,
+                bookmaker=self._bookmaker,
+                observed_at=request.queried_at,
+                anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                reason="ticket_status_identity_mismatch",
+            )
         return PilotTicketStatusResult(
             status=st,
             bookmaker=self._bookmaker,
