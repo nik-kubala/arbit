@@ -17,7 +17,7 @@ and NikeSK DOM selectors from ``/tmp/ag-main-r21-logged-in-dom.md``:
 - Safely ignores dormant hidden modal ``input[type="password"]`` on FortunaSK
   when positive logged-in header evidence is present, while failing closed on
   any visible password login modal.
-- Reads optional display-only balance using exact ``Decimal`` math ONLY when
+- Reads optional session balance using exact integer cents ONLY when
   authenticated; emits sanitized ``0600`` JSON with zero secrets/cookies/HTML.
 """
 from __future__ import annotations
@@ -37,7 +37,6 @@ import sys
 import time
 import unicodedata
 from contextlib import ExitStack, contextmanager
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -52,14 +51,6 @@ MAX_MEMINFO_BYTES = 65536
 MAX_PSI_BYTES = 65536
 PSI_AVG10_RE = re.compile(r"^avg10=([0-9]+(?:\.[0-9]+)?)$")
 HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
-EUR_AMOUNT_RE = re.compile(
-    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)\s*(?:€|EUR\b)",
-    re.IGNORECASE,
-)
-EUR_PREFIX_RE = re.compile(
-    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)(?!\s*b\.)",
-    re.IGNORECASE,
-)
 
 RESERVED_CDP_PORTS = frozenset({9222, 9223})
 RESERVED_DISPLAYS = frozenset({"91", "92", "93"})
@@ -130,6 +121,7 @@ from surebet.bookmaker_registry import (  # noqa: E402
     PROBE_URLS as DEFAULT_SESSION_URLS,
 )
 
+from surebet.session_balance import balance_fields, parse_session_eur, read_session_balance  # noqa: E402
 from surebet.session_evidence import check_navigation, failed_navigation_block, http_problem, marker_problem  # noqa: E402
 
 # Verified live R21/R21.2 FortunaSK & NikeSK DOM selectors (proxmox2 live logged-in capture).
@@ -1027,45 +1019,16 @@ def _tipsport_account_visible(page: Any) -> bool:
 
 
 def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str | None]:
-    if not text:
-        return None, None, None
-    cleaned = " ".join(text.split())
-    for pat in (EUR_AMOUNT_RE, EUR_PREFIX_RE):
-        for m in pat.finditer(cleaned):
-            if re.search(r"(?:^|:)\s*[\-\u2212]\s*$", cleaned[:m.start()]):
-                continue
-            raw_whole = m.group(1)
-            dec_sep = m.group(2)
-            frac = m.group(3) or "00"
-            if dec_sep and dec_sep in raw_whole:
-                continue
-            whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
-            if len(frac) == 1:
-                frac = frac + "0"
-            try:
-                dec = Decimal(f"{whole}.{frac}").quantize(Decimal("0.01"))
-            except InvalidOperation:
-                continue
-            if dec < 0:
-                continue
-            eur_str = f"{dec:.2f}"
-            return int(dec * 100), eur_str, f"{eur_str} EUR"
-    return None, None, None
+    return balance_fields(parse_session_eur(text), "EUR")
 
 
 def _extract_balance_from_selectors(page: Any, selectors: tuple[str, ...]) -> tuple[int | None, str | None, str | None]:
-    for sel in selectors:
+    def query_all(sel):
         loc = page.locator(sel)
-        cnt = min(loc.count(), 4)
-        for i in range(cnt):
-            node = loc.nth(i)
-            if not node.is_visible():
-                continue
-            txt = node.inner_text()
-            minor, eur, disp = _parse_eur_balance_from_text(txt)
-            if minor is not None:
-                return minor, eur, disp
-    return None, None, None
+        return (loc.nth(i) for i in range(loc.count()))
+
+    minor, _, _ = read_session_balance(query_all, selectors)
+    return balance_fields(minor, "EUR")
 
 
 def _inspect_live_page_session(page: Any, bookmaker: str, nav_meta: dict[str, Any], *, offline_fixture: bool = False) -> dict[str, Any]:

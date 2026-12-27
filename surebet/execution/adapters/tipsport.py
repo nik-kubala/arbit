@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from ..adapter import CancelTicketRequest
 from ..journal import LiveExecutionForbiddenError
+from ...session_balance import read_session_balance
 from ..readers.models import parse_eur_cents, parse_odds_decimal
 from ..readers.selectors import TIPSPORT_SELECTORS as R
 from .base import (ActiveSelectorMap, AdapterPrepareStatus, AnomalyCode, BaseBrowserExecutionAdapter,
@@ -197,12 +198,6 @@ _TIPSPORT_CLIENT_BALANCE_SELECTORS: tuple[str, ...] = (
     'div[class*="ClientMenu-styled__MoneyRow"] span[class*="AccountState"]',
     'header [data-atid="account-balance"]',
 )
-_TIPSPORT_EUR_RE = re.compile(
-    r"(?<![\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:([.,])(\d{1,2}))?\s*(?:€|EUR\b)(?!\s*b\.)",
-    re.IGNORECASE,
-)
-
-
 _TIPSPORT_PAYOUT_TEXT_RE = re.compile(
     r"Možná\s+výhra\s*([0-9][0-9\s\u00a0]*(?:[.,][0-9]{1,2})?)\s*(?:€|EUR\b)",
     re.IGNORECASE,
@@ -224,34 +219,6 @@ def _collapse_ws(text: str) -> str:
 
 def _nonempty_lines(text: str) -> list[str]:
     return [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
-
-
-def _extract_tipsport_balance_minor(driver) -> int | None:
-    for sel in _TIPSPORT_CLIENT_BALANCE_SELECTORS:
-        try:
-            els = driver.query_all(sel)
-        except Exception:
-            continue
-        for el in els[:4]:
-            try:
-                if not el.is_visible():
-                    continue
-                txt = " ".join((el.inner_text() or "").split())
-            except Exception:
-                continue
-            m = _TIPSPORT_EUR_RE.search(txt)
-            if not m or re.search(r"(?:^|:)\s*[\-\u2212]\s*$", txt[:m.start()]):
-                continue
-            raw_whole, dec_sep, frac = m.group(1), m.group(2), m.group(3) or "00"
-            if dec_sep and dec_sep in raw_whole:
-                continue
-            whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
-            if len(frac) == 1:
-                frac += "0"
-            cents = parse_eur_cents(f"{whole}.{frac} EUR")
-            if cents is not None and cents >= 0:
-                return cents
-    return None
 
 
 _SHELL = 'https://www.tipsport.sk/'
@@ -434,14 +401,15 @@ class TipsportDryRunAdapter(BaseBrowserExecutionAdapter):
     def _read_logged_in_and_balance(self):
         if not self._checking_shell and not self._on_event():
             return False, None, None, None
-        logged_in, cents, _txt, sel = super()._read_logged_in_and_balance()
-        if logged_in:
-            if cents is None:
-                cents = _extract_tipsport_balance_minor(self.driver)
-            return True, cents, None, sel
+        sel, _ = self._query_visible(self._selectors.logged_in_indicators)
+        # Client menu amounts are corroboration only, never a new login indicator.
+        primary = self._selectors.balance_display
+        cents, _, matched = read_session_balance(self.driver.query_all, (*primary, *_TIPSPORT_CLIENT_BALANCE_SELECTORS))
+        if sel or matched in primary:
+            return True, cents, None, sel or matched
         if (any(e.is_visible() for e in self.driver.query_all(_AVATAR))
                 and any(e.is_visible() for e in self.driver.query_all(_DEPOSIT))):
-            return True, _extract_tipsport_balance_minor(self.driver), None, _AVATAR
+            return True, cents, None, _AVATAR
         return False, None, None, None
 
     @_hit_proof_scope

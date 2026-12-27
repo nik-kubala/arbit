@@ -15,6 +15,7 @@ from decimal import Decimal, InvalidOperation
 from time import monotonic
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
+from ...session_balance import read_session_balance, resolve_session_balance
 from ..journal import LiveExecutionForbiddenError
 from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odds_decimal
 from ..readers.selectors import MONACOBET_ALLOWED_FRAME_ORIGINS, UNSAFE_ACTION_SELECTORS
@@ -25,13 +26,13 @@ from .base import (
     ActiveSelectorMap, AnomalyCode, BaseBrowserExecutionAdapter, SessionHealthResult,
     SessionHealthStatus, StornoResult, StornoStatus, _clean_ticket_id, _is_unsafe_control,
     _CDP_STAKE_FIELD_SNAPSHOT_JS, _CONTROL_ATTRS, _GATE_GROUPS, _MemoReadOnlyDriver, _TWO_FA_TEXT_MARKERS, _norm_ci,
-    _hit_proof_scope, _resolve_expected_refund_cents, _unsafe_control_values,
+    _SESSION_BALANCE_ROWS_JS, _hit_proof_scope, _resolve_expected_refund_cents, _unsafe_control_values,
 )
 from .driver import (
     ActiveCdpElement, ActiveCdpPageDriver, BrowserDriverError, ElementClickInterceptedError,
     NavigationResponse, PlaywrightElement, PlaywrightPageDriver, ReadOnlyDriverPageView,
 )
-from .tipos import _IS_VIS_JS, _JS_UNSUPPORTED, _eval_page_js, _evaluate, _extract_strict_eur_cents
+from .tipos import _IS_VIS_JS, _JS_UNSUPPORTED, _eval_page_js, _evaluate
 
 _PORTAL = 'https://kurzy.monacobet.sk/kurzy'
 _WRAPPER = 'https://kurzy.monacobet.sk/wrapper'
@@ -225,7 +226,8 @@ class MonacoBetSKAdapter(BaseBrowserExecutionAdapter):
                 or self.driver.query_all('[data-ds-otb]') or len(self.driver.query_all('[data-ds-betslip]')) != 1):
             return False, None, None, None
         logged_in, cents, text, selector = super()._read_logged_in_and_balance()
-        if cents is None or parse_eur_cents(portal.inner_text()) != cents:
+        portal_cents, _, _ = read_session_balance(lambda _: [portal], ("portal",))
+        if cents is None or portal_cents != cents:
             return False, None, None, None
         return logged_in, cents, text, selector
 
@@ -2033,13 +2035,12 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
         if not self._on_event():
             return None
         return _eval_page_js(self._composite.top_driver, '''([toggle, icon, sels]) => {
-          ''' + _IS_VIS_JS + '''
+          ''' + _IS_VIS_JS + _SESSION_BALANCE_ROWS_JS + '''
           const t = document.querySelectorAll(toggle), i = document.querySelectorAll(icon);
           if (t.length !== 1 || !isVis(t[0]) || t[0].hasAttribute('disabled')
             || (t[0].getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true'
             || i.length !== 1 || !isVis(i[0])) return null;
-          return sels.flatMap(sel => Array.from(document.querySelectorAll(sel)).slice(0,4)
-            .filter(isVis).map(e => e.innerText).filter(t => /€|EUR/i.test(t)));
+          return balanceRows(sels);
         }''', [_MONACOBET_PLAYER_TOGGLE, _MONACOBET_USER_ICON, selectors])
 
     def _top_account_visible(self) -> bool:
@@ -2234,27 +2235,10 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                 if (self._composite.health_reader is not None and self._composite.health_reader._driver is not frame
                         and not self._rebind_health_reader(frame)):
                     return False, None, None, None
-                if amounts is not _JS_UNSUPPORTED:
-                    balance_minor = next((v for t in amounts if (v := _extract_strict_eur_cents(t)) is not None), None)
-                    return True, balance_minor, None, _MONACOBET_USER_ICON
-                balance_minor = None
-                for sel in MONACOBET_BALANCE_SELECTORS:
-                    try:
-                        els = self._composite.top_query_all(sel)
-                    except Exception:
-                        continue
-                    for el in els[:4]:
-                        try:
-                            if not el.is_visible():
-                                continue
-                            parsed = _extract_strict_eur_cents(el.inner_text())
-                        except Exception:
-                            continue
-                        if parsed is not None:
-                            balance_minor = parsed
-                            break
-                    if balance_minor is not None:
-                        break
+                if amounts is _JS_UNSUPPORTED:
+                    balance_minor, _, _ = read_session_balance(self._composite.top_query_all, MONACOBET_BALANCE_SELECTORS)
+                else:
+                    balance_minor, _, _ = resolve_session_balance(amounts)
                 return True, balance_minor, None, _MONACOBET_USER_ICON
             if attempt < 69:
                 self._driver.wait_ms(40)

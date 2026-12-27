@@ -52,7 +52,7 @@ Recorded live host baseline before pilot rollout:
 | `bin/phaseb-session-probe` | Strictly read-only, zero-click live-DOM session probe CLI (pure stdlib + frozen `surebet.execution.readers.cdp` + `tools.prefill_proxy.relay`) used by `check-session --mode probe`. Bound to verified live FortunaSK & NikeSK DOM markers (safely ignores FortunaSK dormant hidden password modal while failing closed on visible login modals and guest/expired markers; extracts display-only EUR balance only when authenticated). |
 | `bin/vnc-login-profile` | 1-command owner VNC login & session management CLI (`start`/`stop`/`status`/`init-passwd`/`logout-profile`/`check-session`, `--json` support across `start`/`stop`/`status`/`logout-profile`/`check-session`). Starts isolated `surebet-phase-b-ro-login@<bookmaker>.service` (`127.0.0.1:5999` only, fail-closed `tools.prefill_proxy.relay`, persistent `0700` profile anchored via `O_NOFOLLOW`/`dir_fd`, shared single-flight `flock`, verified-stale `Singleton*` cleanup, graceful `SIGTERM` cookie flush -> 0 RAM on stop). |
 | `bin/logout-profile` | Dedicated per-bookmaker logout wrapper (`logout-profile <Bookmaker>`) delegating to `vnc-login-profile logout-profile`. Safely wipes only allowlisted Chromium cookie/session storage targets (incl. `Cookies-wal`/`Cookies-shm`) via `dir_fd` (`O_DIRECTORY\|O_NOFOLLOW`), refuses active locks/units/symlinks (`exit_code=14/15`, `error="profile_locked"`), preserves `0700` dir via `fchmod`/`fchown` & sibling profiles, and emits structured JSON. |
-| `bin/check-session` | Dedicated per-bookmaker session inspection wrapper (`check-session <Bookmaker>`) delegating to `vnc-login-profile check-session`. Supports zero-network `--mode offline` (default), `--probe-report PATH`, and `--mode probe` (via `phaseb-session-probe` with isolated fresh temp report); emits structured JSON (`status`: `logged_in` / `logged_out` / `needs_attention` / `login_in_progress`, `logged_in: bool`, `guest_detected: bool`, `observed_at`, display-only `balance_minor`/`balance_eur`/`balance_display` cleared whenever not `logged_in`). |
+| `bin/check-session` | `check-session <Bookmaker>` volá `vnc-login-profile check-session`. Podporuje `--mode offline` (predvolené, bez siete), `--probe-report PATH` a `--mode probe` (cez `phaseb-session-probe` s izolovaným dočasným reportom). Vracia stav relácie a voliteľný zostatok podľa pravidiel ručnej synchronizácie. |
 | `bin/xvfb-ro-run.sh` | Atomic `MIT-MAGIC-COOKIE-1` `Xvfb :99` launcher (`-nolisten tcp`) + `--wait-ready` startup-race guard. |
 | `bin/vnc-tunnel-helper.sh` | Prints owner SSH tunnel command, validates `0600` password file, initializes hashed VNC password via `x11vnc -storepasswd` without printing it, and checks `ss`/`netstat` for `127.0.0.1`-only binding. |
 | `verify-readonly-pilot.sh` & `test_readonly_pilot.py` | Full offline lint (`bash -n`, optional `shellcheck`, Python AST check, systemd structural lint), static safety audit, and behavioral subprocess test suite. |
@@ -172,6 +172,19 @@ Pravidelné kontroly sú postupné, štandardne s 25-sekundovým odstupom. Zaťa
   sa zopakuje najskôr po minúte a potom po ďalších piatich minútach, aj po reštarte. Neznámy dôvod sa pri uložení
   aj opakovanom odoslaní nahradí kódom `session_unconfirmed`. Potvrdené prihlásenie alebo odhlásenie sériu ukončí.
 
+#### Zostatok pri ručnej synchronizácii účtov v BetTrackeri
+
+Prihlásenie a zostatok sa overujú samostatne. `currency: "EUR"` označuje jednotku rozhrania.
+Na synchronizáciu treba aj čerstvý `balance_minor` s výslovným EUR alebo € pri peňažnej sume.
+Ak si viditeľné údaje odporujú, čítanie zlyhá alebo ide o bonus či nejasnú sumu, zostatok
+zostane neznámy. Pri nezávislom dôkaze prihlásenia relácia zostáva prihlásená.
+
+V hlavičke Tiposu a v účtovom menu MonacoBetu samotný selektor nerozlíši meno od názvu
+akcie. Za menom preto musí nasledovať oddeľovač `·` a výslovný popis zostatku. Samostatne
+označené body sa nezapočítajú. Neoverené popisy môžu znížiť pokrytie; živý DOM sa pri
+offline overení nekontroluje. Pred synchronizáciou po aktualizácii znovu overte reláciu:
+staré pozorovania ani už zapísané účty sa spätne nemenia.
+
 #### Prerušená ručná akcia
 
 Aktivuj **STOP**, skontroluj vypnutie LIVE aj DRY-RUN a over zánik pôvodného procesu aj jeho pomocného procesu.
@@ -236,7 +249,7 @@ polia, neznámy typ prekážky alebo HTTP kód mimo 100–599) skončí s kódom
 môže mať `ok: true` a `status: needs_attention`; prihlásenie tým nie je potvrdené.
 
 **JSON contracts (`ZERO` cookies/tokens/passwords ever read or emitted):**
-- `check-session` (`schema: "surebet.phase_b.check_session.v1"`): `ok`, `bookmaker`, `profile_exists`, `perms_ok`, `permissions_ok`, `status` (`"logged_in" | "logged_out" | "needs_attention" | "login_in_progress"`), `logged_in` (strict `bool`), `guest_detected` (`bool`), `needs_attention` (`bool`), `attention_reason`, `balance_minor` (EUR cents, display-only; `null` whenever `logged_in` is `false`), `balance_eur`, `balance_display`, `currency: "EUR"`, `observed_at` / `checked_at` (epoch float), `last_checked_at` (UTC ISO-8601), `detail`.
+- `check-session` (`schema: "surebet.phase_b.check_session.v1"`): `ok`, `bookmaker`, `profile_exists`, `perms_ok`, `permissions_ok`, `status` (`"logged_in" | "logged_out" | "needs_attention" | "login_in_progress"`), `logged_in` (strict `bool`), `guest_detected` (`bool`), `needs_attention` (`bool`), `attention_reason`, `balance_minor` (eurocenty; `null` bez prihlásenia alebo jednoznačného dôkazu o zostatku), `balance_eur`, `balance_display`, `currency: "EUR"`, `observed_at` / `checked_at` (epoch float), `last_checked_at` (UTC ISO-8601), `detail`.
 - `logout-profile` (`schema: "surebet.phase_b.logout_profile.v1"`): `ok`, `bookmaker`, `cookies_wiped`, `already_clean`, `status` (`"logged_out"` or `"dry_run_ok"`), `logged_in: false`, `checked_at`, `last_checked_at`, `removed_targets`, `removed_count`, `profile_mode`, `perms_ok`, `detail` (on active lock exit `14`/`15`: `ok: false`, `exit_code`, `error_code`, `error: "profile_locked"`, sanitized `detail`).
 - `vnc-login-profile start|stop|status --json`: `ok`, `bookmaker`, `active`, `bind: "127.0.0.1:5999"`, `port: 5999`, `vnc_url: "vnc://127.0.0.1:5999"`, `ssh_tunnel_cmd: "ssh -N -L 127.0.0.1:5999:127.0.0.1:5999 proxmox2"`, `started_at`, `idle_timeout_sec: 300`.
 

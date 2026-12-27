@@ -371,6 +371,10 @@ class TestTiposAndMonacoDryRunBalances(unittest.TestCase):
         )
         adapter = TiposDryRunAdapter(drv)
         with patch.object(adapter, "_wrapper", return_value=(True, False, None)):
+            # A broad header selector cannot distinguish a name from a promotion.
+            self.assertTrue(adapter._read_logged_in_and_balance() == (True, None, None, ".ticket-main-wrapper"))
+            cell, = drv.query_all(TIPOS_BALANCE_SELECTORS[0])
+            cell._text = cell._text.replace("TestUser ", "TestUser · Zostatok: ")
             logged_in, bal_minor, bal_text, sel = adapter._read_logged_in_and_balance()
         self.assertTrue(logged_in)
         self.assertEqual(bal_minor, 123450)
@@ -421,6 +425,11 @@ class TestTiposAndMonacoDryRunBalances(unittest.TestCase):
         )
         adapter = MonacoBetDryRunAdapter(top)
         with patch("surebet.execution.adapters.monacobet.ActiveCdpPageDriver", return_value=oopif):
+            logged_in, minor, text, selector = adapter._read_logged_in_and_balance()
+            self.assertTrue(logged_in and minor is None and text is None)
+            self.assertIn("monacobet-icon--user", selector)
+            cell, = top.query_all(MONACOBET_BALANCE_SELECTORS[-1])
+            cell._text = cell._text.replace("TestUser ", "TestUser · Zostatok: ")
             logged_in, bal_minor, bal_text, sel = adapter._read_logged_in_and_balance()
         self.assertTrue(logged_in)
         self.assertEqual(bal_minor, 6420)

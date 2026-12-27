@@ -72,6 +72,7 @@ from ..adapter import (
     cents_to_decimal_eur,
     coerce_exact_odds,
 )
+from ...session_balance import BALANCE_ATTRIBUTES, read_session_balance
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS
 from ..journal import BalanceDeltaInsufficientError, ExecutionError, StornoConfirmationError
 from ..readers.models import (
@@ -688,7 +689,7 @@ class SessionHealthResult:
     """Result of ``BaseBrowserExecutionAdapter.check_session_health``.
 
     Aligned 1:1 with ``AG-PILOT-CORE``, ``AG-UI-SESSIONS``, and ``check-session`` CLI.
-    Balance fields are strictly display/pre-check ONLY — NEVER for storno dual-proof!
+    A fresh EUR observation may feed manual account sync, never storno dual-proof.
     """
 
     bookmaker: str
@@ -1374,6 +1375,12 @@ _CDP_STAKE_FIELD_SNAPSHOT_JS = (
     "};"
     "}"
 )
+
+_SESSION_BALANCE_ROWS_JS = """
+    const balanceRows = selectors => selectors.flatMap(sel =>
+        Array.from(document.querySelectorAll(sel)).filter(isVis).slice(0, 2).map(el =>
+            [sel, el.innerText, Object.fromEntries(ATTRS.map(k => [k, el.getAttribute(k)]))]));
+""".replace("ATTRS", json.dumps(BALANCE_ATTRIBUTES))
 
 _CDP_TICKET_VISIBILITY = (
     "const isVis=el=>{"
@@ -2865,23 +2872,8 @@ class BaseBrowserExecutionAdapter:
                 logged_in_sel = sel
                 break
 
-        balance_minor: Optional[int] = None
-        balance_text: Optional[str] = None
-        balance_sel: Optional[str] = None
-        for sel in self._selectors.balance_display:
-            els = self._driver.query_all(sel)
-            vis = [el for el in els if el.is_visible()]
-            if not vis:
-                continue
-            txt = _norm_text(vis[0].inner_text())
-            if txt:
-                parsed = parse_eur_cents(txt)
-                if parsed is not None:
-                    balance_minor = parsed
-                    balance_text = sanitize_text(txt)
-                    balance_sel = sel
-                    break
-
+        balance_minor, text, balance_sel = read_session_balance(self._driver.query_all, self._selectors.balance_display)
+        balance_text = sanitize_text(_norm_text(text)) if text else None
         is_logged_in = bool(logged_in_sel is not None or balance_minor is not None)
         matched_sel = logged_in_sel or balance_sel
         return is_logged_in, balance_minor, balance_text, matched_sel

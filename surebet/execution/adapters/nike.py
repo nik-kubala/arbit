@@ -28,7 +28,8 @@ from types import MappingProxyType
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
-from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odds_decimal, sanitize_text
+from ...session_balance import read_session_balance
+from ..readers.models import parse_countdown_seconds, parse_odds_decimal, sanitize_text
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
 from .base import (
     ActiveSelectorMap,
@@ -475,15 +476,9 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             header = vis_headers[0]
             if (header.get_attribute("data-logged-in") or "").strip().lower() == "false":
                 return False, None, None, None
-            for sel in self._selectors.balance_display:
-                vis = [el for el in header.query_all(sel) if el.is_visible()]
-                if len(vis) > 1:
-                    return False, None, None, None
-                if vis:
-                    text = _norm_text(vis[0].inner_text())
-                    amount = parse_eur_cents(text)
-                    if amount is not None:
-                        return True, amount, sanitize_text(text), f"{NIKE_HEADER_CONTAINER} {sel}"
+            amount, text, sel = read_session_balance(header.query_all, self._selectors.balance_display)
+            if amount is not None:
+                return True, amount, sanitize_text(_norm_text(text)), f"{NIKE_HEADER_CONTAINER} {sel}"
             if (header.get_attribute("data-logged-in") or "").strip().lower() == "true":
                 return True, None, None, f'{NIKE_HEADER_CONTAINER}[data-logged-in="true"]'
             sel, users = self._query_visible(self._selectors.logged_in_indicators, container=header)

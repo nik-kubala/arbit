@@ -269,6 +269,10 @@ class FortunaGuardTests(unittest.TestCase):
         remove = FakeElement()
         leg = FakeElement(text=_OWNED_LEG_TEXT, attrs={'data-selection-id': _OWNED_LEG_ID}, children={REMOVE: [remove]})
         driver = FakeDriver(elements={'#user-box-view': [FakeElement(text='VKLAD 25,00 €')], LEG: [leg]})
+        # The real div matches both selectors. Its deposit caption is not cash evidence.
+        driver.elements['div#user-box-view'] = driver.elements['#user-box-view']
+        session = FortunaSKAdapter(driver).check_session_health(record_audit=False)
+        self.assertTrue(session.logged_in and session.balance_minor is None)
         waits = []
 
         def tick(ms):
@@ -291,6 +295,7 @@ class FortunaGuardTests(unittest.TestCase):
                 controls = [FakeElement() for _ in range(n)]
                 leg = FakeElement(text=_OWNED_LEG_TEXT, attrs={'data-selection-id': _OWNED_LEG_ID}, children={REMOVE: controls})
                 driver = FakeDriver(elements={'#user-box-view': [FakeElement(text='VKLAD 25,00 €')], LEG: [leg]})
+                driver.elements['div#user-box-view'] = driver.elements['#user-box-view']
                 audit = Mock(spec=['record_step'])
                 self.assertFalse(FortunaSKAdapter(driver).clear_betslip(mark=_OWNED_MARK, audit=audit))
                 self.assertEqual(sum(c.click_count for c in controls), 1 if n == 1 else 0)
