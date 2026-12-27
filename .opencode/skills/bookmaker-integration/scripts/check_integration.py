@@ -16,10 +16,13 @@ import gzip
 import importlib
 import os
 import re
+import select
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -85,19 +88,100 @@ def fixture_problem(path):
     return None
 
 
-def run_child(cmd, *, capture_output=False, timeout=None):
-    """Let the nested checker unwind its own Inspector and temporary state before escalating."""
-    pipe = subprocess.PIPE if capture_output else None
-    with subprocess.Popen(cmd, stdout=pipe, stderr=pipe, text=True, start_new_session=True) as proc:
+CHILD_GRACE = 20  # Includes the Inspector's 15 s history flush.
+WORKER_GRACE = 30  # --all must allow the per-key worker to finish its own escalation and reap.
+
+
+class _Cancelled(BaseException):
+    """KeyboardInterrupt makes Popen.communicate reap a leader before we can clean up its group."""
+
+
+class _Cancellation:
+    """Defer signals across spawn and final reap, including gaps between cleanup steps."""
+
+    def __init__(self, stack):
+        self.pending = self.armed = False
+        if threading.current_thread() is threading.main_thread():
+            for sig in (signal.SIGINT, signal.SIGTERM):
+                previous = signal.signal(sig, self)
+                stack.callback(signal.signal, sig, previous)
+
+    def __call__(self, sig, frame):
+        self.pending = True
+        if self.armed:
+            self.armed = False
+            raise _Cancelled
+
+    @contextmanager
+    def interruptible(self):
         try:
-            out, err = proc.communicate(timeout=timeout)
-        except BaseException:
-            # subprocess.run() would SIGKILL just the direct child, orphaning the Inspector.
-            proc.terminate()
-            try:
-                proc.wait(timeout=25)  # Inspector has 15 s to flush history.
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            self.armed = True
+            if self.pending:
+                raise _Cancelled
+            yield
+        finally:
+            self.armed = False
+            self.pending = False
+
+
+def _signal_group(proc, sig):
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin returns EPERM for a group containing only its unreaped zombie leader.
+        if sys.platform != "darwin" or proc.poll() is None:
+            raise
+
+
+def _stop_group(proc, lifetime, cancellation, *, worker):
+    if proc.returncode is not None:
+        return
+    # The leader keeps the pipe open until exit. Wait for EOF without reaping it:
+    # its PID cannot be reused as another group's ID before our final signal.
+    try:
+        _signal_group(proc, signal.SIGTERM)
+        if worker:
+            # A second Ctrl-C must not cut off the worker while it owns a nested session.
+            select.select([lifetime], [], [], WORKER_GRACE)
+        else:
+            with cancellation.interruptible():
+                select.select([lifetime], [], [], CHILD_GRACE)
+    except (_Cancelled, KeyboardInterrupt):
+        pass  # Repeated cancellation of a leaf escalates immediately.
+    finally:
+        # Even a cooperative leader may have left a TERM-ignoring descendant.
+        try:
+            _signal_group(proc, signal.SIGKILL)
+        finally:
+            proc.wait(timeout=5)
+
+
+def run_child(cmd, *, capture_output=False, timeout=None, worker=False):
+    """One owned session per key and per bounded check. Only the key owns nested sessions."""
+    pipe = subprocess.PIPE if capture_output else None
+    with ExitStack() as stack:
+        cancellation = _Cancellation(stack)
+        lifetime, writer = os.pipe()
+        stack.callback(os.close, lifetime)
+        try:
+            proc = subprocess.Popen(cmd, stdout=pipe, stderr=pipe, text=True, start_new_session=True,
+                                    pass_fds=(writer,))
+        finally:
+            os.close(writer)
+        if capture_output:
+            stack.callback(proc.stdout.close)
+            stack.callback(proc.stderr.close)
+        try:
+            with cancellation.interruptible():
+                out, err = proc.communicate(timeout=timeout)
+        except BaseException as exc:
+            _stop_group(proc, lifetime, cancellation, worker=worker)
+            if isinstance(exc, _Cancelled):
+                raise KeyboardInterrupt from None
             raise
         return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
@@ -284,7 +368,7 @@ def main() -> int:
             cmd = [sys.executable, __file__, key, "--root", str(root)]
             if inspector:
                 cmd.extend(["--inspector", str(inspector)])
-            result = run_child(cmd)
+            result = run_child(cmd, worker=True)
             passed += result.returncode == 0
         print(f"TOTAL {passed}/{len(keys)} passed")
         return int(not keys or passed != len(keys))

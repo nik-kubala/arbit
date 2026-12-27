@@ -3,6 +3,7 @@ import gzip
 import http.client
 import importlib.util
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -106,8 +107,141 @@ class InspectorIsolation(unittest.TestCase):
         self.assertIsNotNone(child.returncode)
         self.assertEqual(self.trap.hits, 0)
 
+    def empty_inspector(self):
+        with patch.object(sys, "path", [str(ROOT), *sys.path]):
+            from surebet.ingestion import wire
+
+        export = self.stack.enter_context(wire.serve(checker.Collector("Test").store, port=0))
+        self.stack.callback(export.shutdown)
+        return self.inspector(f"http://{checker.LOOPBACK}:{export.server_port}")
+
+    def test_api_startup_retries_a_transient_timeout_on_the_same_child(self):
+        inspector = self.empty_inspector()
+        attempts = []
+        request = http.client.HTTPConnection.request
+
+        def noisy(connection, *args, **kwargs):
+            attempts.append((inspector.proc.pid, connection.port))
+            if len(attempts) == 1:
+                raise TimeoutError
+            return request(connection, *args, **kwargs)
+
+        with patch.object(http.client.HTTPConnection, "request", noisy):
+            inspector.start()
+        self.assertEqual(attempts, [(inspector.proc.pid, inspector.port)] * 2)
+        self.assertIn("books", inspector.get("/api/books"))
+
+    def test_api_crash_keeps_the_exit_code_and_transport_error(self):
+        inspector = self.empty_inspector()
+
+        def crash(*args, **kwargs):
+            inspector.proc.kill()
+            inspector.proc.wait(timeout=5)
+            raise ConnectionResetError
+
+        with patch.object(http.client.HTTPConnection, "request", crash), \
+                self.assertRaisesRegex(checker.Fail, f"rc {-signal.SIGKILL}") as caught:
+            inspector.start()
+        self.assertIsInstance(caught.exception.__cause__, ConnectionResetError)
+        self.assertIsNone(inspector.proc)
+        self.assertFalse(inspector.listeners)
+
+    def test_shutdown_timeout_does_not_replace_startup_cancellation(self):
+        inspector = self.inspector(self.trap.url)
+        wait = subprocess.Popen.wait
+        killed = []
+
+        def stall(proc, timeout=None):
+            if timeout == 15:
+                killed.append(proc)
+                raise subprocess.TimeoutExpired("inspector", timeout)
+            return wait(proc, timeout)
+
+        with patch.object(socket, "recv_fds", side_effect=KeyboardInterrupt("cancelled")), \
+                patch.object(subprocess.Popen, "wait", stall), self.assertRaisesRegex(KeyboardInterrupt, "cancelled"):
+            inspector.start()
+        self.assertEqual(len(killed), 1)
+        self.assertIsNotNone(killed[0].returncode)
+        self.assertIsNone(inspector.proc)
+
 
 class IntegrationGate(unittest.TestCase):
+    def test_timeout_and_repeated_interrupt_close_the_whole_worker_tree(self):
+        # Both generations keep the connection open. EOF proves that neither still
+        # holds it; closing our end also releases the fixture if the test fails.
+        worker = """
+import signal, socket, subprocess, sys
+control = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)
+control.settimeout(12)
+signal.signal(signal.SIGTERM, lambda *_: control.sendall(b'T'))
+sleeper = subprocess.Popen([sys.executable, '-c', '''
+import signal, socket, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+sock = socket.socket(fileno=int(sys.argv[1]))
+sock.settimeout(12)
+sock.sendall(b'R')
+sock.recv(1)
+''', str(control.fileno())], pass_fds=(control.fileno(),))
+control.recv(1)
+sleeper.wait(timeout=2)
+"""
+        supervisor = """
+import signal, subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import check_integration as gate
+signal.signal(signal.SIGTERM, signal.default_int_handler)
+gate.CHILD_GRACE = 0.4
+gate.WORKER_GRACE = 2
+mode = sys.argv[2]
+cmd = [sys.executable, '-c', *sys.argv[3:6]]
+if mode == 'nested':
+    cmd = [sys.executable, '-c', sys.argv[6], sys.argv[1], 'inner', *sys.argv[3:6]]
+try:
+    gate.run_child(cmd, worker=mode == 'nested', capture_output=mode == 'exited',
+                   timeout={'timeout': 1, 'nested': None}.get(mode, 10))
+except subprocess.TimeoutExpired:
+    sys.exit(41)
+except KeyboardInterrupt:
+    sys.exit(42)
+"""
+        # A dead leader may still have a grandchild holding the captured stdout pipe.
+        exited = """
+import os, socket, subprocess, sys
+reader, writer = os.pipe()
+subprocess.Popen([sys.executable, '-c', '''
+import os, signal, socket, sys
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+os.read(int(sys.argv[3]), 1)
+sock = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=5)
+sock.sendall(b'R')
+sock.recv(1)
+''', *sys.argv[1:], str(reader)], pass_fds=(reader,))
+"""
+        for mode in ("timeout", "interrupt", "nested", "exited"):
+            with self.subTest(mode=mode), socket.socket() as barrier:
+                barrier.bind((checker.LOOPBACK, 0))
+                barrier.listen()
+                barrier.settimeout(5)
+                cmd = [sys.executable, "-c", supervisor, str(SCRIPTS), mode, exited if mode == "exited" else worker,
+                       checker.LOOPBACK, str(barrier.getsockname()[1]), supervisor]
+                proc = subprocess.Popen(cmd, start_new_session=True, stderr=subprocess.DEVNULL)
+                try:
+                    with barrier.accept()[0] as control:
+                        control.settimeout(4)
+                        self.assertEqual(control.recv(1), b"R")
+                        if mode != "timeout":
+                            proc.send_signal(signal.SIGINT)
+                        if mode != "exited":
+                            self.assertEqual(control.recv(1), b"T")
+                        if mode in ("interrupt", "nested"):
+                            proc.send_signal(signal.SIGINT)
+                        self.assertEqual(proc.wait(timeout=4), 41 if mode == "timeout" else 42)
+                        self.assertEqual(control.recv(1), b"")
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                    proc.wait(timeout=5)
+
     def test_scaffold_both_transports_and_no_overwrite(self):
         for mode, base in (("native", "BaseHttpAdapter"), ("cdp", "BaseChromeAdapter")):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:

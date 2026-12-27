@@ -345,6 +345,7 @@ class Inspector:
             raise Fail("inspector already started")
         # Pin the child's actual sockets until stop(): even a crash cannot redirect a request
         # to an unrelated process that acquired a previously advertised port.
+        deadline = time.monotonic() + 30
         parent, child = socket.socketpair()
         try:
             with parent, child:
@@ -352,12 +353,17 @@ class Inspector:
                 self.proc = subprocess.Popen(cmd, cwd=self.workdir, env=self.env, pass_fds=(child.fileno(),),
                                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                 child.close()
-                parent.settimeout(30)
+                parent.settimeout(max(0.001, deadline - time.monotonic()))
                 ready, self.listeners, _, _ = socket.recv_fds(parent, 1, 2)
             if ready != b"R" or len(self.listeners) != 2:
                 raise Fail("inspector did not start both listeners")
             self.port, self.ingest_port = map(self._port, self.listeners)
-            until(lambda: self.get("/api/books"), "inspector HTTP API", 30)
+
+            def ready_api():
+                remaining = deadline - time.monotonic()
+                return remaining > 0 and self.get("/api/books", timeout=min(5, remaining))
+
+            until(ready_api, "inspector HTTP API", deadline - time.monotonic())
         except BaseException:
             self.stop(check=False)
             raise
@@ -379,11 +385,13 @@ class Inspector:
                     rc = self.proc.wait(15)
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
-                    self.proc.wait()
-                    raise Fail("inspector shutdown timed out") from None
+                    self.proc.wait(timeout=5)
+                    if check:
+                        raise Fail("inspector shutdown timed out") from None
+                    return
                 except BaseException:
                     self.proc.kill()
-                    self.proc.wait()
+                    self.proc.wait(timeout=5)
                     raise
                 if check and rc:
                     raise Fail(f"inspector exited (rc {rc})")
@@ -392,16 +400,22 @@ class Inspector:
             while self.listeners:
                 os.close(self.listeners.pop())
 
-    def get(self, path: str, **params):
-        if not self.listeners or self.proc.poll() is not None:
+    def get(self, path: str, *, timeout=5, **params):
+        if not self.listeners:
             raise Fail("inspector is not running")
-        conn = http.client.HTTPConnection(LOOPBACK, self.port, timeout=5)
+        if self.proc.poll() is not None:
+            raise Fail(f"inspector exited (rc {self.proc.returncode})")
+        conn = http.client.HTTPConnection(LOOPBACK, self.port, timeout=timeout)
         try:
             conn.request("GET", f"{path}?{urllib.parse.urlencode(params)}")
             with conn.getresponse() as r:
                 if r.status != 200:
                     raise Fail(f"inspector HTTP {r.status}")
                 return json.loads(r.read())
+        except OSError as exc:
+            if self.proc.poll() is not None:
+                raise Fail(f"inspector exited (rc {self.proc.returncode})") from exc
+            raise
         finally:
             conn.close()
 
@@ -415,12 +429,16 @@ class Inspector:
 
 def until(fn, what: str, timeout: float = WAIT_SEC):
     end = time.monotonic() + timeout
+    last_error = None
     while time.monotonic() < end:
-        v = fn()
-        if v:
-            return v
-        time.sleep(0.2)
-    raise Fail(f"inspector: timed out waiting for {what}")
+        try:
+            v = fn()
+            if v:
+                return v
+        except OSError as exc:
+            last_error = exc
+        time.sleep(max(0, min(0.2, end - time.monotonic())))
+    raise Fail(f"inspector: timed out waiting for {what}") from last_error
 
 
 def control_fixture():
@@ -466,7 +484,7 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
         trap = Trap()
         stack.callback(trap.close)
         insp = Inspector(inspector_root, extra, f"http://{LOOPBACK}:{export.server_port}", work, trap)
-        stack.callback(insp.stop)
+        stack.push(lambda exc_type, *_: insp.stop(check=exc_type is None))
         declared = {src: len(f) for src, f in col.state.items()}
         for src in col.state:
             col.publish(src, coverage=Coverage(declared={"fixtures": declared[src]}, complete=True))
