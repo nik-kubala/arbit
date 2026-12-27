@@ -2363,6 +2363,17 @@ def _provisional_pair(a: Event, b: Event, reason: str, orientation_free: bool) -
     return ProvisionalGroup(event=ev, reasons=[reason], members=sorted([a.id, b.id]), orientation_free=orientation_free)
 
 
+def _esport_title(ev: Event) -> str | None:
+    if ev.live:
+        return ev.esport_game or _identity.esport_game(ev.league)
+    return _identity.esport_game(ev.league, {"esport_game": ev.esport_game})
+
+
+def _titles_compatible(titles) -> bool:
+    # Neznáma hra zakladateľa nesmie skryť rozpor dvoch ďalších členov.
+    return len({title for title in titles if title}) <= 1
+
+
 @dataclass(slots=True)
 class EventIdentityProof:
     """Natívne hlavičky a ich podpisy v čase rozhodnutia, nie verdikt legacy resolvera."""
@@ -2374,6 +2385,15 @@ class EventIdentityProof:
     anchor_dt_sec: float = 0.0
     fixture_scoped: bool = False
     _sig_key: tuple | None = None
+    # FixtureEvidence neobsahuje hru. Pri obnove kurzov sa cez replace() mení aj
+    # native, preto tvrdenie každého člena viažeme na okamih rozhodnutia.
+    esport_titles: frozenset[tuple[str, str | None]] | None = None
+
+    def __post_init__(self) -> None:
+        if self.esport_titles is None and self.native:
+            first = next(iter(self.native.values()))
+            if first.sport == "esports" and not first.live:
+                self.esport_titles = frozenset((mid, _esport_title(ev)) for mid, ev in self.native.items())
 
 
 def _verified_orientation(a, b) -> str | None:
@@ -2404,8 +2424,7 @@ def _anchor_bridge_orientation(ev_a: Event, sig_a: _identity.FixtureEvidence,
     if dt > max_dt:
         return None, 0, 0, dt
     if ev_a.sport == "esports":
-        ga = ev_a.esport_game or _identity.esport_game(ev_a.league)
-        gb = ev_b.esport_game or _identity.esport_game(ev_b.league)
+        ga, gb = _esport_title(ev_a), _esport_title(ev_b)
         if ga and gb and ga != gb:
             return None, 0, 0, dt
     ac, bc = _league_countries(ev_a.league), _league_countries(ev_b.league)
@@ -2501,7 +2520,7 @@ def _identity_claims_compatible(items) -> bool:
         if rel is None:
             return False
         if ev.sport == "esports":
-            g = ev.esport_game or _identity.esport_game(ev.league)
+            g = _esport_title(ev)
             if g:
                 games.add(g)
                 if len(games) > 1:
@@ -2723,6 +2742,15 @@ def verify_event_group(event: Event, evidence) -> bool:
         return False
     if _denied_members(sorted(proof.native), evidence.denied):
         return False
+    if event.sport == "esports" and not event.live:
+        titles = getattr(proof, "esport_titles", None)
+        # Aj zakladateľ môže mať po refreshi iný titul ako jeho zlúčená kópia.
+        if not titles or (event.id, _esport_title(event)) not in titles:
+            return False
+        if titles != frozenset((mid, _esport_title(ev)) for mid, ev in proof.native.items()):
+            return False
+        if not _titles_compatible(game for _, game in titles):
+            return False
     fx = bool(proof.fixture_scoped)
     if fx and proof.anchor_bridge:
         return False
@@ -2771,7 +2799,8 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
     if any(not sig.contexts for sig in proof.signatures.values()):
         return False
     fx = bool(proof.fixture_scoped)
-    if fx and not verify_event_group(event, evidence):
+    esports = event.sport == "esports" and not event.live
+    if (fx or proof.anchor_bridge or esports) and not verify_event_group(event, evidence):
         return False
     first = next(iter(proof.signatures.values()))
     proof_lineage = _identity.fixture_proof_lineage(first) if fx else None
@@ -2786,6 +2815,8 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
         sig = _identity.fixture_evidence(native, evidence, fixture_proof=fx)
         if native.id in proof.native:
             orig = proof.signatures[native.id]
+            if esports and (not proof.esport_titles or (native.id, _esport_title(native)) not in proof.esport_titles):
+                return False
             if fx and sig != orig:
                 return False
             if sig is None or sig.sides != orig.sides or sig.instance != orig.instance:
@@ -2824,7 +2855,7 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
         items.append((native, sig))
     if proof.anchor_bridge:
         return bool(not refs.intersection(outside) and observed == proof.native.keys()
-                    and verify_event_group(event, evidence)
+                    and (not esports or _titles_compatible(_esport_title(ev) for ev, _ in items))
                     and not _denied_members(sorted(ev.id for ev, _ in items), evidence.denied))
     if fx:
         proof_legacy_sigs = {ev.id: _identity.fixture_evidence(ev, evidence, fixture_proof=False)
@@ -2968,7 +2999,7 @@ def current_cohort(event: Event, evidence, now: float, lookup, *, spelling: bool
     from .ingestion.bridge import native_event
 
     proof = event.identity_proof
-    if not isinstance(proof, EventIdentityProof):
+    if not isinstance(proof, EventIdentityProof) or not proof.signatures:
         return False
     if proof.fixture_scoped and any(now >= sig.instance[2] for sig in proof.signatures.values()):
         return False
@@ -2986,10 +3017,21 @@ def current_cohort(event: Event, evidence, now: float, lookup, *, spelling: bool
     instance = first.instance
     names = _identity.candidate_names(first, evidence)
     candidates, incomplete, seen = [], [], set()
+    prematch_esports = event.sport == "esports" and not event.live
 
     def collect(ref_values):
-        for book, source, fx in lookup(event.sport, event.live, instance[2], ref_values, now,
-                                       native_ids=lookup_ids, names=names):
+        try:
+            rows = lookup(event.sport, event.live, instance[2], ref_values, now,
+                          native_ids=lookup_ids, names=names)
+            if prematch_esports:
+                # Hub číta index až pri iterácii. Neúplný výsledok nesmie potvrdiť
+                # tip ani prerušiť apply pred odvolaním predošlej priority.
+                rows = tuple(rows)
+        except Exception:
+            if not prematch_esports:
+                raise
+            return False
+        for book, source, fx in rows:
             key = book, source, fx.id
             if key in seen or (event.live and not fx.live):
                 continue
@@ -3301,6 +3343,8 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                                 break
                             orients[other_id] = rel
                             min_corrob = min(min_corrob, min_sc)
+                        if ok_all and founder_ev.sport == "esports" and not founder_ev.live:
+                            ok_all = _titles_compatible(_esport_title(by_id[m]) for m in mids)
                         if ok_all and (span_dt <= anchor_auto_dt or min_corrob >= 75):
                             anchor_cohorts.append(((namespace, ref), mids, orients, span_dt))
                         elif ok_all:
