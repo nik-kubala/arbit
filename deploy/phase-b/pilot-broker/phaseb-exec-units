@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 
 
 SOURCE = Path(__file__).resolve().parent / "systemd"
@@ -22,24 +23,42 @@ HOOK = Path(GUARD + ".d/60-phase-b-exec.conf")
 
 
 def ctl(*args):
-    return subprocess.check_output(["/usr/bin/systemctl", *args], text=True).strip()
+    return subprocess.check_output(["/usr/bin/systemctl", *args], text=True, timeout=30).strip()
 
 
 def prop(unit, key):
     return ctl("show", "--value", "-p", key, unit)
 
 
+def verify_stopped():
+    for unit in (SOCKET, SERVICE):
+        if prop(unit, "ActiveState") != "inactive":
+            raise SystemExit(f"STOP nepotvrdený: {unit} nemá stav inactive.")
+
+
 def stop():
-    units = [u for u in (SOCKET, SERVICE) if prop(u, "LoadState") not in ("not-found", "masked")]
+    # Masking or removing a fragment does not stop an already running unit.
+    units = [u for u in (SOCKET, SERVICE)
+             if prop(u, "LoadState") not in ("not-found", "masked") or prop(u, "ActiveState") != "inactive"]
     if units:
         ctl("stop", *units)
+    verify_stopped()
 
 
 def approved():
     return APPROVAL.is_file() and ACTIVE.is_dir() and prop(GUARD, "ActiveState") == "active"
 
 
-def start():
+def reject_pending_stop(pending):
+    try:
+        pending.lstat()
+    except FileNotFoundError:
+        return
+    raise SystemExit("Čaká STOP. Najprv dokonči a over stop --apply.")
+
+
+def start(pending):
+    reject_pending_stop(pending)
     if not BROKER.is_file() or BROKER.read_bytes() != (SOURCE.parent / BROKER.name).read_bytes():
         raise SystemExit("Nezhoduje sa verzia exec brokera.")
     for path in (HOOK, SOCKET, SERVICE):
@@ -58,10 +77,12 @@ def start():
         if prop(unit, "ActiveState") == "failed":
             ctl("reset-failed", unit)
     try:
+        reject_pending_stop(pending)
         ctl("start", SOCKET)
         if not approved() or prop(SOCKET, "ActiveState") != "active":
             raise SystemExit("Guard alebo socket nie je aktívny.")
-    except (subprocess.CalledProcessError, SystemExit):
+        reject_pending_stop(pending)
+    except (OSError, subprocess.SubprocessError, SystemExit):
         stop()
         raise
 
@@ -72,7 +93,7 @@ def replace_units(rollback):
     stop()
     hook = UNITS / HOOK
     if hook.is_symlink() or (hook.exists() and hook.read_bytes() != (SOURCE / HOOK).read_bytes()):
-        raise SystemExit("Cudzí drop-in guardu; skontroluj ho ručne.")
+        raise SystemExit("Cudzí drop-in guardu. Over pôvod; pri zmene verzie použi rollback z pôvodného vydania.")
     # Replace atomically, never follow an old mask or overwrite its target.
     with tempfile.TemporaryDirectory(dir=UNITS) as tmp:
         staged = Path(tmp) / "unit"
@@ -89,6 +110,26 @@ def replace_units(rollback):
                 staged.chmod(0o644)
             staged.replace(target)
     ctl("daemon-reload")
+    try:
+        verify_stopped()
+    except (OSError, subprocess.SubprocessError, SystemExit):
+        stop()
+        raise SystemExit("Po daemon-reload bolo nutné zopakovať STOP. Skontroluj jednotky.") from None
+
+
+def acquire(lock, *, stopping):
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if not stopping:
+                raise SystemExit("Obsadený zámok surebetctl. Príkaz sa nevykonal.") from None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SystemExit("STOP nepotvrdený: zámok surebetctl je stále obsadený.") from None
+            time.sleep(min(0.1, remaining))
 
 
 def main(argv=None):
@@ -101,14 +142,26 @@ def main(argv=None):
         return
     if os.geteuid() != 0:
         raise SystemExit("Vyžaduje root.")
-    with LOCK.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        if args.action == "stop":
-            stop()
-        elif args.action == "start":
-            start()
-        else:
-            replace_units(args.action == "rollback")
+    stopping = args.action == "stop"
+    pending = LOCK.with_name("surebet-phase-b-exec-stop.pending")
+    try:
+        # Publish before waiting, so even a timed-out STOP fences an in-flight
+        # start. Only a verified CLI stop may clear the request.
+        if stopping:
+            pending.mkdir(mode=0o700, exist_ok=True)
+        with LOCK.open("a") as lock:
+            acquire(lock, stopping=stopping)
+            if stopping:
+                # Another verified STOP may have cleared the request while we waited.
+                pending.mkdir(mode=0o700, exist_ok=True)
+                stop()
+                pending.rmdir()
+            elif args.action == "start":
+                start(pending)
+            else:
+                replace_units(args.action == "rollback")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Exec {args.action} zlyhal ({type(exc).__name__}). STOP nepotvrdený.") from None
 
 
 if __name__ == "__main__":

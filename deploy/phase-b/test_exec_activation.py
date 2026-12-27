@@ -1,6 +1,7 @@
 """Exec activation: isolated files, local socketpairs and a recording systemctl."""
 from __future__ import annotations
 
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
@@ -151,12 +152,15 @@ class ExecUnits(unittest.TestCase):
         shutil.copyfile(ROOT / "phaseb-exec-broker", self.ops.BROKER)
         self.commands = []
         self.states = {GUARD: "inactive"}
+        self.load_states = {}
         self.drift = ""
 
         def ctl(*args):
             self.commands.append(args)
             if args[0] == "show":
                 if "LoadState" in args:
+                    if args[-1] in self.load_states:
+                        return self.load_states[args[-1]]
                     return "loaded" if args[-1] in self.states or (self.units / args[-1]).exists() else "not-found"
                 if "ActiveState" in args:
                     return self.states.get(args[-1], "inactive")
@@ -240,6 +244,147 @@ class ExecUnits(unittest.TestCase):
         self.assertEqual(self.states, {SOCKET: "inactive", SERVICE: "inactive"})
         self.assertTrue(self.approval.exists())
 
+    def test_mask_or_missing_fragment_does_not_hide_running_units(self):
+        for action in ("stop", "install", "rollback"):
+            for socket_state, service_state in (("masked", "not-found"), ("not-found", "masked")):
+                with self.subTest(action=action, socket=socket_state):
+                    self.load_states = {SOCKET: socket_state, SERVICE: service_state}
+                    self.states.update({SOCKET: "active", SERVICE: "active"})
+                    self.apply(action)
+                    self.assertEqual((self.states[SOCKET], self.states[SERVICE]), ("inactive", "inactive"))
+
+    def test_unconfirmed_stop_prevents_success_and_unit_replacement(self):
+        original = self.ops.ctl
+
+        def stuck(*args):
+            if args[0] != "stop":
+                return original(*args)
+
+        self.ops.ctl = stuck
+        for action in ("stop", "install", "rollback"):
+            for unit, state in ((SOCKET, "active"), (SERVICE, "deactivating"), (SOCKET, ""), (SERVICE, "unknown")):
+                with self.subTest(action=action, unit=unit, state=state):
+                    self.states = {GUARD: "inactive", unit: state}
+                    with self.assertRaisesRegex(SystemExit, "STOP"):
+                        self.apply(action)
+                    self.assertFalse(list(self.units.iterdir()))
+                    self.assertNotIn(("daemon-reload",), self.commands)
+
+    def test_reload_must_leave_both_units_inactive(self):
+        original = self.ops.ctl
+
+        def reload(*args):
+            result = original(*args)
+            if args == ("daemon-reload",):
+                self.states[SERVICE] = "activating"
+            return result
+
+        self.ops.ctl = reload
+        for action in ("install", "rollback"):
+            with self.subTest(action=action):
+                with self.assertRaisesRegex(SystemExit, "STOP"):
+                    self.apply(action)
+                self.assertEqual(self.states[SERVICE], "inactive")
+
+    def test_unreadable_stop_result_is_a_controlled_error(self):
+        self.states[SOCKET] = "active"
+        original = self.ops.ctl
+
+        def unavailable(*args):
+            if args[0] == "show" and any(cmd[0] == "stop" for cmd in self.commands):
+                raise subprocess.CalledProcessError(1, ["systemctl", "show"])
+            return original(*args)
+
+        self.ops.ctl = unavailable
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("stop")
+
+    def test_stop_waits_for_mutation_then_stops_its_result(self):
+        with self.ops.LOCK.open("a") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+
+            def finish_start(_delay):
+                self.assertFalse(self.commands, "STOP bypassed the mutation lock")
+                self.states.update({SOCKET: "active", SERVICE: "active"})
+                fcntl.flock(owner, fcntl.LOCK_UN)
+
+            with patch("time.sleep", side_effect=finish_start) as wait:
+                self.apply("stop")
+                wait.assert_called_once()
+            self.assertEqual((self.states[SOCKET], self.states[SERVICE]), ("inactive", "inactive"))
+
+    def test_other_mutations_never_queue_behind_stop(self):
+        with self.ops.LOCK.open("a") as owner, patch("time.sleep", side_effect=AssertionError("queued")):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            for action in ("start", "install", "rollback"):
+                with self.subTest(action=action), self.assertRaisesRegex(SystemExit, "zámok"):
+                    self.apply(action)
+            self.assertFalse(self.commands)
+
+    def test_overlapping_stops_both_verify_the_final_state(self):
+        self.states.update({SOCKET: "active", SERVICE: "active"})
+        with self.ops.LOCK.open("a") as owner:
+            fcntl.flock(owner, fcntl.LOCK_EX)
+
+            def other_stop(_delay):
+                fcntl.flock(owner, fcntl.LOCK_UN)
+                self.apply("stop")
+
+            with patch("time.sleep", side_effect=other_stop):
+                self.apply("stop")
+        self.assertEqual((self.states[SOCKET], self.states[SERVICE]), ("inactive", "inactive"))
+        for unit in (SOCKET, SERVICE):
+            self.assertGreaterEqual(sum("ActiveState" in c and c[-1] == unit for c in self.commands), 2)
+
+    def test_stop_timeout_blocks_start_until_serialized_stop_succeeds(self):
+        self.apply("install")
+        self.approval.touch()
+        self.active.mkdir()
+        self.states[GUARD] = "active"
+        self.commands.clear()
+        with self.ops.LOCK.open("a") as owner, patch("time.monotonic", side_effect=[0, 60]):
+            fcntl.flock(owner, fcntl.LOCK_EX)
+            with self.assertRaisesRegex(SystemExit, "STOP nepotvrdený"):
+                self.apply("stop")
+        self.assertFalse(self.commands)
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+        self.assertNotIn(("start", SOCKET), self.commands)
+        self.apply("stop")
+        self.apply("start")
+        self.assertEqual(self.states[SOCKET], "active")
+
+    def test_stop_during_start_prevents_rearm_even_if_stop_times_out(self):
+        self.apply("install")
+        self.approval.touch()
+        self.active.mkdir()
+        self.states[GUARD] = "active"
+        original = self.ops.ctl
+
+        def race(*args):
+            if args == ("start", SOCKET):
+                with patch("time.monotonic", side_effect=[0, 60]):
+                    with self.assertRaisesRegex(SystemExit, "STOP nepotvrdený"):
+                        self.apply("stop")
+            return original(*args)
+
+        self.ops.ctl = race
+        with self.assertRaisesRegex(SystemExit, "STOP"):
+            self.apply("start")
+        self.assertEqual(self.states[SOCKET], "inactive")
+        self.assertEqual(self.states[SERVICE], "inactive")
+        self.assertEqual(self.states[GUARD], "active")
+
+    def test_manager_timeout_is_bounded_and_unconfirmed(self):
+        with patch.object(subprocess, "check_output", side_effect=subprocess.TimeoutExpired("systemctl", 30)) as run:
+            # Use the real wrapper, still entirely offline.
+            self.ops.ctl = load("phaseb-exec-units").ctl
+            with self.assertRaisesRegex(SystemExit, "STOP nepotvrdený"):
+                self.apply("stop")
+            self.assertIn("timeout", run.call_args.kwargs)
+            self.assertGreater(run.call_args.kwargs["timeout"], 0)
+            self.assertLessEqual(run.call_args.kwargs["timeout"], 30)
+
     def test_incomplete_rollback_must_not_arm_an_old_broker(self):
         self.apply("install")
         self.approval.touch()
@@ -249,6 +394,29 @@ class ExecUnits(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.apply("start")
         self.assertNotIn(("start", SOCKET), self.commands)
+
+    def test_hook_upgrade_requires_old_release_rollback_and_preserves_unknown_hook(self):
+        self.apply("install")
+        previous = self.ops.SOURCE
+        updated = self.units.parent / "new"
+        shutil.copytree(previous, updated)
+        with (updated / HOOK).open("a") as hook:
+            hook.write("# newer version\n")
+        self.ops.SOURCE = updated
+        for action in ("install", "rollback"):
+            with self.subTest(action=action), self.assertRaisesRegex(SystemExit, "rollback.*pôvodn"):
+                self.apply(action)
+            self.assertEqual((self.units / HOOK).read_bytes(), (previous / HOOK).read_bytes())
+        self.ops.SOURCE = previous
+        self.apply("rollback")
+        self.ops.SOURCE = updated
+        self.apply("install")
+        self.assertEqual((self.units / HOOK).read_bytes(), (updated / HOOK).read_bytes())
+        (self.units / HOOK).unlink()
+        (self.units / HOOK).symlink_to(updated / HOOK)
+        with self.assertRaises(SystemExit):
+            self.apply("rollback")
+        self.assertTrue((self.units / HOOK).is_symlink())
 
     def test_old_override_and_guard_loss_during_recovery_fail_closed(self):
         self.apply("install")

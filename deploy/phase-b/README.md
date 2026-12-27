@@ -92,16 +92,34 @@ už prijatá operácia dokončí pôvodné spracovanie. Session, audit a PREMATC
 Použi `pilot-broker/phaseb-exec-units AKCIA` z overenej verzie Phase B (systemd ≥ 249). Bez `--apply`
 je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu jednotiek a kontrolu návratu.
 
-1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví len exec pár aj bez guardu.
+1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví len exec pár aj bez guardu. Úspech vyžaduje
+   `ActiveState=inactive` pre socket aj službu vrátane maskovaných jednotiek a jednotiek bez súboru.
 2. `install --apply` pri odstavenom zbere nahradí obe jednotky a pridá guardu `60-phase-b-exec.conf`.
    Nespúšťa ich. Broker musí byť z rovnakého vydania v `/opt/surebet-phase-b/current`. Bežný
    `provision-phase-b.sh` ani `surebet-release` túto inštaláciu nespravujú.
+   **Pri zmene obsahu drop-inu** najprv over jeho zhodu s pôvodným vydaním, spusti `rollback --apply`
+   z pôvodného vydania a až potom `install --apply` z nového. Neznámy súbor ani symlink nemaž a neprepisuj.
 3. Až po diagnostike, samostatnom schválení zberu a overení všetkých STOP použi `start --apply`.
    Overí načítané väzby, odmietne dodatočné drop-iny exec páru, uvoľní prípadný `failed` iba na ňom
    a spustí len socket. Obnova zberu sama socket nespúšťa. LIVE ostáva vypnuté.
 4. Pred návratom staršieho brokera pri odstavenom zbere použi `rollback --apply`: zastaví a zamaskuje
    obe exec jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
    vyžaduje opätovnú inštaláciu opravenej verzie a samostatný štart.
+
+**Núdzový STOP pri súbežnej zmene:** najprv `stop --apply`. Na spoločný zámok `surebetctl` čaká najviac
+30 s; ostatné akcie pri obsadení končia ihneď. Každé volanie `systemctl` má limit 30 s. Nepotvrdený
+STOP považuj za stále možný beh. Značka `/run/surebet-phase-b-exec-stop.pending` blokuje štart cez CLI
+do úspešného `stop --apply`. Zámok ani značku neodstraňuj ručne.
+
+Ak treba priamo odstaviť jednotky, zachovaj rovnaký zámok aj pri núdzovom zásahu:
+
+```bash
+flock -w 30 /run/surebetctl.lock timeout 30s systemctl stop \
+  surebet-phase-b-exec-broker.socket surebet-phase-b-exec-broker.service
+```
+
+Pri obsadení zámku sa príkaz nemusí vykonať. Ak odstavenie nevieš potvrdiť, eskaluj ho operátorovi.
+Po skončení súbežnej zmeny zopakuj `stop --apply` na overenie oboch stavov. Neštartuj socket priamo.
 
 ## 4. On-demand Xvfb + SSH-tunelovaný VNC (manuálne prihlásenie / 2FA / CAPTCHA)
 
