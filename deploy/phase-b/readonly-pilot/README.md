@@ -284,7 +284,9 @@ for bk in FortunaSK NikeSK Tipos Synottip TipsportSK Stake MonacoBetSK; do
 done
 ```
 
-Sanitized `0600` JSON reports and PNG screenshots are written to `/var/lib/surebet-phase-b/reports/ro-probe-<Bookmaker>-<UTC>.{json,png}`.
+Do `/var/lib/surebet-phase-b/reports/ro-probe-<Bookmaker>-<UTC>.json` sa ukladá sanitizovaný report (`0600`).
+PNG môže vzniknúť iba pri `--offline-fixture` na lokálnej vzorke bez blokovania. Pri blokovaní alebo
+bežnom čítaní sa snímka nevytvorí ani s `--screenshot-out`: obsah stránky môže obsahovať súkromné údaje.
 
 Direct one-command headless CLI invocation from the host shell (runs inside the same `surebet-exec` user with canonical persistent profile `/var/lib/surebet-phase-b/profiles/MonacoBetSK`):
 

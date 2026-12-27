@@ -1484,6 +1484,17 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(report_out.stat().st_mode), 0o600)
         self.assertEqual(stat.S_IMODE(shot_out.stat().st_mode), 0o600)
 
+    def test_output_dir_does_not_request_a_page_image_by_default(self) -> None:
+        result = run_probe([
+            "--bookmaker", "fortuna", "--proxy-config", str(self.proxy_file),
+            "--allow-loopback-proxy-for-test", "--output-dir", str(self.tmp_dir / "reports"),
+            "--dry-run-preflight",
+        ], self.base_env)
+        self.assertEqual(result.returncode, 0)
+        preflight = json.loads(result.stdout)
+        self.assertTrue(preflight["report_out"].endswith(".json"))
+        self.assertIsNone(preflight["screenshot_out"])
+
     def test_succeeds_dry_run_preflight_for_all_7_bookmakers_without_leaking_secrets(self) -> None:
         out_dir = self.tmp_dir / "reports"
         aliases = (

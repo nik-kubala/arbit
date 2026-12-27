@@ -6,15 +6,14 @@ Usage::
       python3 -m surebet.execution.readers.cli \\
         --bookmaker FortunaSK \\
         --proxy-config /etc/surebet-phase-b/proxy.json \\
-        --report-out /var/lib/surebet-phase-b/reports/fortuna.json \\
-        --screenshot-out /var/lib/surebet-phase-b/reports/fortuna.png
+        --report-out /var/lib/surebet-phase-b/reports/fortuna.json
 
 Hard safety guarantees:
 - Enforces ``PHASE_B_LIVE_EXECUTION=0`` & ``PHASE_B_READONLY_ONLY=1`` BEFORE any I/O.
 - Fail-closed proxy routing (per-bookmaker ``0600``/``0400`` JSON, live TCP preflight,
   ``tools.prefill_proxy.relay`` loopback relay, exact Chromium anti-leak flags, ZERO direct fallback).
 - Zero-dependency pure-stdlib CDP backend by default (for ``proxmox2`` without pip/playwright).
-- Always writes ``0600`` sanitized JSON reports & screenshots, never prints secrets, and
+- Writes ``0600`` sanitized JSON reports (PNG only for clear offline fixtures), never prints secrets, and
   never disables Chromium's sandbox.
 """
 from __future__ import annotations
@@ -595,7 +594,7 @@ def _run_cdp_probe(
             response_meta=response_meta,
             allowed_frame_origins=allowed_frame_origins,
         )
-        if screenshot_out:
+        if screenshot_out and not report.gate.blocked and report.gate.kind is AccessGateKind.NONE:
             page.screenshot(path=screenshot_out, full_page=True)
         return report
 
@@ -681,7 +680,7 @@ def _run_playwright_probe(
                 response_meta=response,
                 allowed_frame_origins=allowed_frame_origins,
             )
-            if screenshot_out:
+            if screenshot_out and not report.gate.blocked and report.gate.kind is AccessGateKind.NONE:
                 png_bytes = page.screenshot(full_page=True)
                 _atomic_write_bytes_0600(screenshot_out, png_bytes)
             return report
@@ -738,7 +737,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--screenshot-out",
         default=None,
-        help="Optional path to write 0600 PNG screenshot.",
+        help="Optional 0600 PNG path, only for --offline-fixture with a clear access gate.",
     )
     parser.add_argument(
         "--proxy-config",
@@ -914,6 +913,9 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
             else:
                 extra_args = build_offline_fixture_chrome_args()
 
+            # Page pixels cannot be sanitized like JSON. In particular a relay failure may
+            # invalidate the apparent page verdict after the backend has already returned.
+            screenshot_out = args.screenshot_out if args.offline_fixture else None
             try:
                 if args.backend == "cdp":
                     report = _run_cdp_probe(
@@ -927,7 +929,7 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                         timeout_ms=int(args.timeout_ms),
                         ticket_id=args.ticket_id,
                         allowed_frame_origins=args.allowed_frame_origin,
-                        screenshot_out=args.screenshot_out,
+                        screenshot_out=screenshot_out,
                     )
                 else:
                     report = _run_playwright_probe(
@@ -940,7 +942,7 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                         timeout_ms=int(args.timeout_ms),
                         ticket_id=args.ticket_id,
                         allowed_frame_origins=args.allowed_frame_origin,
-                        screenshot_out=args.screenshot_out,
+                        screenshot_out=screenshot_out,
                     )
             except Exception as exc:
                 probe_exc = exc
