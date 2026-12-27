@@ -3,6 +3,7 @@
 // Pokrýva vypnutie, nezaručený STOP, startup cleanup, zmenu trasy, fencing publikácie, registráciu
 // epizód (pokračovanie vs posun), trvalé odvolanie, vytlačenie a legitímnu obnovu.
 import assert from 'node:assert/strict';
+import {TargetResources} from './target-resources.mjs';
 import {createStakeLifecycle, isStakeOddsItem, STAKE_HOST_RE, isServerGeneration, bindGeneration,
         isStaleGeneration, acceptOddsCapture, createEpisodeClaimer} from './stake-lifecycle.mjs';
 
@@ -159,6 +160,156 @@ function deps(w, over = {}) {
     _state: state,
     ...over,
   };
+}
+
+// Odpojenie môže predbehnúť STOP. V oboch prípadoch musí časovač uvoľniť aj reláciu a CPU vzorku.
+for (const disconnect of [true, false]) {
+  const lc = createStakeLifecycle(deps(world()));
+  const {session} = await lc.open();
+  session.send = async () => ({metrics: [
+    {name: 'Timestamp', value: 10}, {name: 'ThreadTime', value: 1}, {name: 'JSHeapUsedSize', value: 2048},
+  ]});
+  const sampler = new TargetResources();
+  let last;
+  const tick = () => lc.sampleResources(sampler, m => { last = m; });
+  await tick();
+  assert.equal(last.js_heap_bytes, 2048);
+  assert.ok(sampler.previous);
+  if (disconnect) {
+    session.close();
+    assert.equal(lc.phase, 'running');
+  } else await lc.close('disabled');
+  assert.equal(lc.resourceSession(), null);
+  await tick();
+  assert.equal(last, null);
+  assert.equal(sampler.session, null);
+  assert.equal(sampler.previous, null);
+  if (disconnect) await lc.close('disabled');
+  assert.equal(lc.stopProof.route, 'direct');
+}
+
+// Ani oneskorená chyba merania starej karty nesmie vymazať výsledok novej karty.
+for (const fail of [true, false]) {
+  const lc = createStakeLifecycle(deps(world()));
+  const {session} = await lc.open();
+  let finish, last;
+  const pending = new Promise((resolve, reject) => {
+    finish = () => fail ? reject(new Error('sample failed')) : resolve({js_heap_bytes: 1024});
+  });
+  const sampler = {sample: s => s === session ? pending : Promise.resolve({js_heap_bytes: 4096})};
+  const tick = () => lc.sampleResources(sampler, m => { last = m; });
+  const old = tick();
+  await lc.close('recycle');
+  await lc.open();
+  await tick();
+  assert.equal(last.js_heap_bytes, 4096);
+  finish();
+  await old;
+  assert.equal(last?.js_heap_bytes, 4096);
+  await lc.shutdown();
+}
+
+// Čiastočný lease drží kontext na upratanie; časovač nemá reláciu na meranie.
+{
+  const w = world();
+  w.failDispose = 1;
+  const lc = createStakeLifecycle(deps(w, {
+    openBrowserSession: async () => {
+      const bs = await w.openBrowserSession();
+      const send = bs.send;
+      bs.send = async (method, params) => {
+        if (method === 'Target.createTarget') throw new Error('create failed');
+        return send(method, params);
+      };
+      return bs;
+    },
+  }));
+  await assert.rejects(() => lc.open(), /create failed/);
+  assert.equal(lc.phase, 'incomplete');
+  await lc.enforce();
+  assert.equal(lc.phase, 'stopped');
+  assert.equal(w.contexts.length, 0);
+  assert.ok(!w.browserSessions[0].sends.includes('Target.closeTarget'), 'bez ID nezatváraj target');
+}
+
+{
+  const w = world();
+  w.failDispose = 1;
+  const lc = createStakeLifecycle(deps(w, {
+    openTabSession: async () => { throw new Error('attach failed'); },
+  }));
+  await assert.rejects(() => lc.open(), /attach failed/);
+  assert.equal(lc.phase, 'incomplete');
+  assert.equal(lc.lease().session, null);
+  assert.equal(lc.resourceSession(), null);
+  await assert.rejects(() => lc.open(), /nezaručen/);
+  await lc.enforce();
+  assert.equal(lc.resourceSession(), null);
+  assert.equal(lc.phase, 'stopped');
+  assert.equal(w.contexts.length, 0);
+}
+
+// Po pripojení môže zlyhať príprava karty. Udalosť odpojenia relácie ešte neprišla.
+for (const retry of [false, true]) {
+  const w = world();
+  if (retry) w.failClose = w.failDispose = 1;
+  const session = {closed: false, close() { this.closed = true; }};
+  const lc = createStakeLifecycle(deps(w, {
+    openTabSession: async () => session,
+    makeTab: async () => { throw new Error('prepare failed'); },
+  }));
+  await assert.rejects(() => lc.open(), /prepare failed/);
+  if (retry) {
+    assert.equal(lc.phase, 'incomplete');
+    assert.equal(lc.stopProof.route, null);
+    assert.equal(lc.resourceSession(), null);
+    assert.equal(session.closed, false);
+    assert.equal(w.browserSessions[0].closed, false);
+    await assert.rejects(() => lc.open(), /nezaručen/);
+    await lc.enforce();
+    assert.equal(lc.phase, 'stopped');
+    assert.equal(lc.stopProof.route, null);
+  }
+  assert.equal(lc.lease(), null);
+  assert.equal(w.tabs.length, 0);
+  assert.equal(w.contexts.length, 0);
+  assert.ok(w.browserSessions.every(s => s.closed));
+  assert.ok(session.closed, 'po potvrdení zániku kontextu zavri aj reláciu nepripravenej karty');
+}
+
+// STOP a zmena trasy smú zverejniť len režim – ani chyby CDP nemajú byť súčasťou hlásenia.
+{
+  const w = world();
+  let route = 'private-first';
+  const lc = createStakeLifecycle(deps(w, {
+    resolveProxy: () => ({enabled: true, effectiveRoute: route, chromeProxyServer: route}),
+    closeTab: async () => { throw new Error('private-fallback'); },
+  }));
+  const lease = await lc.open();
+  assert.ok(lc.resourceSession() === lease.session);
+  const send = lease.browserSession.send;
+  lease.browserSession.send = async (method, params) => {
+    if (method === 'Target.closeTarget') throw new Error('private-close');
+    return send(method, params);
+  };
+  w.failDispose = 1;
+  let failure;
+  try { await lc.close('disabled'); } catch (e) { failure = e; }
+  assert.ok(failure);
+  assert.equal(lc.stopProof.outcome, 'uncertain');
+  assert.equal(lc.resourceSession(), null);
+  const clean = () => !JSON.stringify([w.log, lc.lastError, lc.stopProof, failure.message]).includes('private-');
+  assert.ok(clean(), 'neistý STOP nesmie zverejniť trasu ani text výnimky');
+  assert.equal(lc.stopProof.route, 'proxy');
+  lease.browserSession.send = send;
+  await lc.enforce();
+  assert.equal(lc.stopProof.outcome, 'closed');
+  assert.equal(lc.stopProof.route, 'proxy');
+  await lc.open();
+  route = 'private-second';
+  await lc.enforce();
+  assert.equal(lc.phase, 'stopped');
+  assert.ok(clean(), 'zmena trasy nesmie zverejniť žiadnu z adries');
 }
 
 // 1. otvorenie vždy vytvorí izolovaný kontext s disposeOnDetach aj bez proxy (direct trasa); grant je z CAS
