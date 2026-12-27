@@ -318,6 +318,333 @@ class EsportIdentity(unittest.TestCase):
                             self.assertFalse(offered(visible))
 
 
+class HubRouting(unittest.TestCase):
+    def hub(self, key, *, source="prematch", export_only=False):
+        info = infos()[key]
+        book = info.bookmaker
+        clock = Clock(NOW)
+        store = OddsStore(clock)
+        fx = EsportIdentity.fixture(NOW - 1, {"game": "cs"})
+        batch = c.Batch(book, source, "routing", 1, "snapshot", NOW, c.Health(True, "ok"), fixtures=(fx,))
+        self.assertEqual(store.apply(batch).status, "applied")
+        http = Loopback(SimpleNamespace(store=store))
+        posts = []
+
+        def receiptless(url, *, json, **kwargs):
+            req = RefreshRequest.from_json(json)
+            posts.append(req.bookmaker)
+            response = requests.Response()
+            response.status_code = 200
+            response._content = dumps(RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                                    req.fixture_id, "refreshed").to_json()).encode()
+            return response
+
+        http.post = receiptless
+        ep = Endpoint("offline", "fixture")
+        hub = Hub([ep], {} if export_only else {book: info}, clock=clock, http=http)
+        self.addCleanup(hub.close)
+        hub.poll(ep)
+        lane = hub.lane(book, create=False)
+        self.assertTrue(offered(lane.store.find_fixture(book, "1")))
+        return hub, lane.store, posts, replace(REQUEST, bookmaker=book)
+
+    def test_native_variants_cannot_post_or_mask_another_lane(self):
+        for key in ("fortuna", "tipos", "monacobet"):
+            hub, store, posts, req = self.hub(key)
+            book = req.bookmaker
+            for route, src, body in ((book.lower(), "prematch", book), (book.upper(), "prematch", book.upper()),
+                                     (book.lower(), "live", book.lower()), (book.lower(), "prematch", book.lower()),
+                                     (key, "prematch", key), (book, "prematch", key), (book, "prematch", "NikeSK"),
+                                     (book, "live", book), (book, "", book)):
+                with self.subTest(route=route, source=src, body=body):
+                    posts.clear()
+                    result = hub.refresh_market(route, src, replace(req, bookmaker=body))
+                    self.assertEqual((result.ok, posts), (False, []))
+                    self.assertTrue(offered(store.refresh_fixture(book, "1")))
+            self.assertEqual(hub.refresh_market(book, "prematch", req).error, "missing_native_receipt")
+            self.assertFalse(offered(store.refresh_fixture(book, "1")))
+            self.assertTrue(store.refresh_fixture(book, "1").markets[0].selections[1].offered)
+
+    def test_export_only_uses_registered_native_contract_and_cdp_keeps_its_own(self):
+        hub, store, posts, req = self.hub("fortuna", export_only=True)
+        self.assertEqual(hub.refresh_market("FortunaSK", "prematch", req).error, "missing_native_receipt")
+        self.assertEqual(posts, ["FortunaSK"])
+        self.assertFalse(offered(store.refresh_fixture("FortunaSK", "1")))
+        hub, store, posts, req = self.hub("nike", source="prematch-cdp", export_only=True)
+        self.assertTrue(hub.refresh_market("NikeSK", "prematch", req).ok)
+        self.assertEqual(posts, ["NikeSK"])
+        self.assertTrue(offered(store.find_fixture("NikeSK", "1")))
+
+    def test_inconsistent_metadata_or_ambiguous_source_blocks_before_post(self):
+        for kind in ("missing_mode", "wrong_mode", "wrong_book", "wrong_key", "duplicate", "unlisted", "second_source",
+                     "missing_fixture", "non_prematch"):
+            with self.subTest(kind=kind):
+                source = "live" if kind == "non_prematch" else "prematch"
+                hub, store, posts, req = self.hub("tipos", source=source)
+                if kind == "missing_mode":
+                    hub.enabled["Tipos"] = SimpleNamespace(bookmaker="Tipos", key="tipos")
+                elif kind == "wrong_mode":
+                    hub.enabled["Tipos"] = replace(infos()["tipos"], collector_mode="cdp")
+                elif kind == "wrong_book":
+                    hub.enabled["Tipos"] = infos()["nike"]
+                elif kind == "wrong_key":
+                    hub.enabled["Tipos"] = replace(infos()["tipos"], key="other")
+                elif kind == "duplicate":
+                    ep = Endpoint("mirror", "fixture")
+                    hub.endpoints.append(ep)
+                    hub.poll(ep)
+                elif kind == "unlisted":
+                    hub.endpoints[0].listed.clear()
+                elif kind == "second_source":
+                    store.apply(replace(store.changes("Tipos", source), source="other"))
+                elif kind == "missing_fixture":
+                    req = replace(req, fixture_id="absent")
+                res = hub.refresh_market("Tipos", source, req)
+                self.assertEqual((res.ok, posts), (False, []))
+                self.assertTrue(offered(store.find_fixture("Tipos", "1")))
+
+    def test_producer_and_scanner_reject_foreign_requests_without_a_fetch(self):
+        race = Race()
+        self.addCleanup(race.runner.stop)
+        reader = Loopback(race).reader()
+        self.addCleanup(reader.stop)
+        with patch.dict(runtime._RUNNERS, {"tipos": race.runner}, clear=True):
+            for book in ("tipos", "etipos", "tipossk", "FortunaSK"):
+                req = replace(REQUEST, bookmaker=book)
+                self.assertFalse(runtime.refresh_local(req).ok or reader.refresh(req).ok)
+        self.assertEqual(race.calls, 0)
+        self.assertTrue(offered(race.store.refresh_fixture("Tipos", "1")))
+
+
+class MissingReceipt(unittest.TestCase):
+    req = replace(REQUEST, market_ids=(), selection_ids=())
+
+    @staticmethod
+    def prices(fx):
+        return tuple(s.price if s.offered else None for m in fx.markets for s in m.selections)
+
+    def test_missing_all_market_ack_withholds_until_each_selection_returns(self):
+        for path in ("local", "wire", "hub"):
+            for defect in (("absent",) if path == "local" else ("absent", "malformed", "empty", "wrong_id", "foreign")):
+                with self.subTest(path=path, defect=defect):
+                    race = Race("cut", interleave=False)
+                    self.addCleanup(race.runner.stop)
+                    race.put(NOW)
+                    race.runner.pump()
+                    loop = Loopback(race)
+                    if path == "local":
+                        race.adapter.refresh = lambda fid, **kwargs: True
+                        store, refresh = race.store, race.runner.refresh
+                    else:
+                        if path == "wire":
+                            reader = loop.reader()
+                            self.addCleanup(reader.stop)
+                            store, refresh = reader.store, reader.refresh
+                        else:
+                            ep = Endpoint("offline", "fixture")
+                            hub = Hub([ep], {"Tipos": race.adapter.info}, clock=race.clock, http=loop)
+                            self.addCleanup(hub.close)
+                            hub.poll(ep)
+                            store = hub.lane("Tipos").store
+                            refresh = lambda req: hub.refresh_market("Tipos", "prematch", req)
+                        post = loop.post
+
+                        def corrupt(*args, **kwargs):
+                            response = post(*args, **kwargs)
+                            body = response.json()
+                            self.assertEqual(body["status"], "refreshed")
+                            if defect == "absent":
+                                del body["receipt"]
+                            elif defect == "malformed":
+                                body["receipt"] = "invalid"
+                            elif defect == "empty":
+                                body["receipt"]["cells"] = []
+                            elif defect == "foreign":
+                                del body["receipt"]["scope"]
+                                body["receipt"]["cells"][0][0] = "other"
+                            else:
+                                body["request_id"] = "foreign"
+                            response._content = dumps(body).encode()
+                            return response
+
+                        loop.post = corrupt
+                        loop.drop = True
+                    with patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=race.clock)):
+                        res = refresh(self.req)
+                    self.assertFalse(res.ok or res.markets)
+                    self.assertEqual(self.prices(store.refresh_fixture("Tipos", "1")), (None, None))
+                    self.assertEqual(self.prices(store.changes("Tipos", "prematch").fixtures[0]), (None, None))
+                    self.assertEqual(self.prices(store.entry_fixture("Tipos", "prematch", "1")), (2.1, 1.8))
+                    epoch, seq = store.cursor("Tipos", "prematch")
+                    for i in (1, 2):
+                        race.clock.t += 1
+                        at = race.clock()
+                        batch = c.Batch("Tipos", "prematch", epoch, seq + i, "delta", at, c.Health(True, "ok"),
+                                        after=seq + i - 1, confirmed=(("1", at),),
+                                        selection_confirmed=(("1", "31", "12", 1.8, "away", at),) if i == 2 else ())
+                        self.assertEqual(store.apply(batch).status, "applied")
+                        self.assertEqual(self.prices(store.refresh_fixture("Tipos", "1")),
+                                         (None, None if i == 1 else 1.8))
+                    race.clock.t += 1
+                    race.put(race.clock(), "cut")
+                    # The reader missed the price change. A repeated compact confirmation
+                    # cannot replace its old price; recover from the adapter's full snapshot.
+                    race.adapter.resync("prematch")
+                    recovery, = race.collect()
+                    self.assertEqual(recovery.kind, "snapshot")
+                    # Continue the reader's synthetic sequence after both deltas.
+                    self.assertEqual(store.apply(replace(recovery, epoch=epoch, seq=seq + 3)).status, "applied")
+                    self.assertEqual(self.prices(store.refresh_fixture("Tipos", "1")), (1.5, 1.8))
+                self.doCleanups()
+
+    def test_unknown_targets_use_only_current_prematch_offers(self):
+        for mids, sids, expected in (((), (), (None, None, None, None)),
+                                     ((), ("11",), (None, 1.8, None, 1.8)),
+                                     (("31",), ("11",), (None, 1.8, 2.1, 1.8))):
+            with self.subTest(markets=mids, selections=sids):
+                clock = Clock(T1)
+                store = OddsStore(clock)
+                old = EsportIdentity.fixture(T0, {"game": "cs"})
+                fresh = EsportIdentity.fixture(TM, {"game": "cs"})
+                fx = replace(fresh, markets=old.markets + (replace(fresh.markets[0], id="32"),))
+                batch = c.Batch("Tipos", "prematch", "markets", 1, "snapshot", T1, c.Health(True, "ok"),
+                                fixtures=(fx,))
+                store.await_receipt(self.req, None)
+                for b in (batch, replace(batch, source="other"), replace(batch, bookmaker="FortunaSK")):
+                    self.assertEqual(store.apply(b).status, "applied")
+                store.await_receipt(replace(self.req, fixture_id="absent"), None)
+                self.assertEqual(self.prices(store.changes("Tipos", "prematch").fixtures[0]), (2.1, 1.8) * 2)
+                store.await_receipt(replace(self.req, market_ids=mids, selection_ids=sids), None)
+                self.assertEqual(self.prices(store.changes("Tipos", "prematch").fixtures[0]), expected)
+                for book, src in (("Tipos", "other"), ("FortunaSK", "prematch")):
+                    self.assertEqual(self.prices(store.changes(book, src).fixtures[0]), (2.1, 1.8) * 2)
+
+    def test_masked_prices_cannot_earn_fresh_enough_from_the_market_clock(self):
+        race = Race("cut", interleave=False)
+        self.addCleanup(race.runner.stop)
+        race.put(NOW)
+        race.runner.pump()
+        with patch.object(race.adapter, "refresh", return_value=True):
+            self.assertEqual(race.runner.refresh(self.req).error, "missing_native_receipt")
+        for mids in ((), ("31",)):
+            with self.subTest(markets=mids):
+                result = race.runner.refresh(replace(self.req, market_ids=mids, force_fresh=False))
+                self.assertFalse(result.ok or result.receipt)
+        self.assertEqual(race.calls, 0)
+        self.assertTrue(race.runner.refresh(self.req).ok)
+        result = race.runner.refresh(replace(self.req, force_fresh=False))
+        self.assertEqual(result.status, "fresh_enough")
+        self.assertEqual(result.markets["31"]["prices"], {"11": 1.5, "12": 1.8})
+        self.assertEqual(race.calls, 1)
+
+    def test_missing_evidence_is_distinct_from_filtered_omission_and_transport_error(self):
+        from .refresh import event_identity, reconcile_remote
+        req = self.req
+        for case in ("malformed", "lost_proof", "empty_legacy", "full", "partial", "transport"):
+            with self.subTest(case=case):
+                store = OddsStore(Clock(T1))
+                old = EsportIdentity.fixture(TM, {"game": "cs"})
+                batch = c.Batch("Tipos", "prematch", "negative", 1, "snapshot", TM, c.Health(True, "ok"),
+                                fixtures=(old,))
+                self.assertEqual(store.apply(batch).status, "applied")
+                detail = replace(old, confirmed_at=T1, complete=case != "partial", markets=())
+                proof = NativeReceipt.capture(req, detail, T1)
+                ack = RefreshResult(req.request_id, None, req.bookmaker, "1", "not_found",
+                                    fixture_confirmed_at=T1, receipt=proof).to_json()
+                if case == "malformed":
+                    ack.update(status="error", receipt="invalid", error="adapter_refresh_failed")
+                elif case in ("transport", "lost_proof"):
+                    del ack["receipt"]
+                    ack.update(status="error", error="adapter_refresh_failed" if case == "transport"
+                               else "native_receipt_not_applied")
+                elif case == "empty_legacy":
+                    del ack["receipt"]["scope"]
+                result = reconcile_remote(store, "prematch", req, RefreshResult.from_json(ack), NOW,
+                                          lambda: None, before=event_identity(old))
+                self.assertFalse(result.ok)
+                expected = (2.1, 1.8) if case in ("partial", "transport") else (None, None)
+                self.assertEqual(self.prices(store.refresh_fixture("Tipos", "1")), expected)
+
+    def test_only_complete_empty_detail_proves_absence(self):
+        empty = replace(EsportIdentity.fixture(T1, {"game": "cs"}), markets=())
+        for complete, full_detail in ((True, True), (False, True), (True, False)):
+            with self.subTest(complete=complete, full_detail=full_detail):
+                fx = replace(empty, complete=complete)
+                proof = NativeReceipt.capture(self.req, fx, T1, full_detail=full_detail)
+                self.assertEqual(native_status(self.req, fx, T1, receipt=proof, cutoff=NOW),
+                                 "not_found" if complete and full_detail else "error")
+
+    def test_untargeted_selection_request_never_reaches_native_transport(self):
+        race = Race()
+        self.addCleanup(race.runner.stop)
+        loop = Loopback(race)
+        reader = loop.reader()
+        self.addCleanup(reader.stop)
+        loop.post = lambda *a, **k: self.fail("ambiguous request reached transport")
+        for runner in (race.runner, reader):
+            res = runner.refresh(replace(self.req, selection_ids=("11",)))
+            self.assertEqual(res.error, "selection_ids_require_one_market")
+            self.assertEqual(self.prices(runner.store.refresh_fixture("Tipos", "1")), (2.1, 1.8))
+        self.assertEqual(race.calls, 0)
+
+    def test_receipt_limits_apply_before_dispatch_and_cross_product(self):
+        from . import refresh
+        race = Race()
+        self.addCleanup(race.runner.stop)
+        loop = Loopback(race)
+        reader = loop.reader()
+        self.addCleanup(reader.stop)
+        ep = Endpoint("offline", "fixture")
+        hub = Hub([ep], {"Tipos": race.adapter.info}, clock=race.clock, http=loop)
+        self.addCleanup(hub.close)
+        hub.poll(ep)
+        loop.post = lambda *a, **k: self.fail("oversized request reached transport")
+        req = replace(REQUEST, market_ids=("31",) * 3, selection_ids=("11", "12"))
+        with patch.object(refresh, "MAX_RECEIPT_ROWS", 4):
+            for fn in (race.runner.refresh, reader.refresh, lambda q: hub.refresh_market("Tipos", "prematch", q)):
+                with self.subTest(fn=fn):
+                    result = fn(req)
+                    self.assertEqual(result.error, "receipt_too_large")
+                    self.assertFalse(result.ok or result.markets or result.receipt)
+            self.assertEqual(race.calls, 0)
+            self.assertFalse(NativeReceipt.capture(REQUEST, race.fx, T0).targets(req))
+            self.assertIsNone(NativeReceipt.capture(req, race.fx, T0))
+            self.assertTrue(race.runner.refresh(replace(req, market_ids=("31",))).ok)
+
+    def test_detail_can_outgrow_an_untargeted_request_without_leaking_prices(self):
+        from . import refresh
+        race = Race(fail=True, interleave=False)
+        self.addCleanup(race.runner.stop)
+
+        def expanded(fid):
+            race.clock.t = T1
+            race.adapter.collect = race.broken
+            return {"Event": {"EventTree": _tree([(PATH, InvalidationScope.data("cut"))])}}, T1
+
+        race.event = expanded
+        with patch.object(refresh, "MAX_RECEIPT_ROWS", 2):
+            result = race.runner.refresh(self.req)
+        self.assertEqual(result.error, "receipt_too_large")
+        self.assertFalse(result.ok or result.markets or result.receipt)
+        self.assertEqual(self.prices(race.store.refresh_fixture("Tipos", "1")), (None, None))
+
+    def test_local_success_requires_an_encodable_proof(self):
+        from . import refresh
+        race = Race("cut", interleave=False)
+        self.addCleanup(race.runner.stop)
+        # One requested cell fits, but the observation includes the market and both offers.
+        with patch.object(refresh, "MAX_RECEIPT_ROWS", 2):
+            result = race.runner.refresh(REQUEST)
+        self.assertEqual(result.error, "receipt_too_large")
+        self.assertFalse(result.ok or result.markets or result.receipt)
+        self.assertEqual(self.prices(race.store.refresh_fixture("Tipos", "1")), (1.5, 1.8))
+        with patch.object(refresh, "MAX_RECEIPT_BYTES", 128):
+            cached = race.runner.refresh(replace(REQUEST, force_fresh=False))
+        self.assertEqual(cached.error, "receipt_too_large")
+        self.assertFalse(cached.ok or cached.markets or cached.receipt)
+        self.assertEqual(race.calls, 1)
+
+
 class WholeMarketReceipt(unittest.TestCase):
     def setUp(self):
         self.req = replace(EsportIdentity.req, selection_ids=())

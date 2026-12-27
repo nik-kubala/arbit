@@ -637,6 +637,8 @@ class Hub:
 
         if self._refresh_fn is not None:
             return self._refresh_fn(bookmaker, source, req)
+        if not isinstance(bookmaker, str) or not bookmaker or bookmaker != req.bookmaker:
+            return refresh_mod.unproven(req, "bookmaker_mismatch")
         with self._lock:
             ep = self._owner.get((bookmaker, source))
             pair = (bookmaker, source)
@@ -651,13 +653,29 @@ class Hub:
                 bookmaker=bookmaker, fixture_id=req.fixture_id,
                 status=refresh_mod.STATUS_SOURCE_UNAVAILABLE, error="no_owning_endpoint",
             )
+        # --only-export can discover a registered owner absent from enabled. A
+        # failed lookup must never select the receiptless Gateway path.
+        owner = pair[0]
+        registered = next((i for i in registry.infos().values() if i.bookmaker.casefold() == owner.casefold()), None)
+        info = self.enabled.get(owner, registered)
+        mode = getattr(info, "collector_mode", None)
+        if (mode not in ("native", "cdp") or getattr(info, "bookmaker", None) != owner
+                or (registered and (registered.bookmaker != owner or registered.collector_mode != mode
+                                    or registered.key != getattr(info, "key", None)))):
+            return refresh_mod.unproven(req, "collector_mismatch")
         started = self._clock()
         ln = None
-        if getattr(self.enabled.get(bookmaker), "collector_mode", None) == "native":
-            ln = self.lane(bookmaker, create=False)
-            if ln is None or pair != (bookmaker, source):
+        if mode == "native":
+            if (source != "prematch" or pair != (bookmaker, source) or pair not in ep.listed
+                    or len(self._mirrored(*pair)) != 1):
                 return refresh_mod.unproven(req, "source_mismatch")
-            before = refresh_mod.event_identity(ln.store.refresh_fixture(bookmaker, req.fixture_id))
+            ln = self.lane(bookmaker, create=False)
+            fx = ln.store.refresh_fixture(bookmaker, req.fixture_id) if ln is not None else None
+            if fx is None or fx.live or fx.identity_conflict:
+                return refresh_mod.unproven(req, "source_mismatch")
+            if error := refresh_mod.native_request_error(req, fx):
+                return refresh_mod.unproven(req, error)
+            before = refresh_mod.event_identity(fx)
         remaining = max(1.0, min(30.0, float(req.deadline_ms) / 1000.0))
         headers = {TOKEN_HEADER: ep.token} if ep.token else {}
         try:

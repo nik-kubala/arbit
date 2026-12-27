@@ -465,6 +465,7 @@ class OddsStore:
         Keep the raw entry intact: a later compact receipt must still match its original
         price and role. Never advance the producer cursor, health or confirmation clocks.
         """
+        from .refresh import native_request_error
         with self._lock:
             src = self._sources.get((req.bookmaker, "prematch"))
             fid = req.fixture_id
@@ -473,8 +474,20 @@ class OddsStore:
             now = self._clock()
             waiting = src.pending.setdefault(fid, _Pending())
             pending = waiting.cells
-            cells = receipt.cells if receipt else (
-                (mid, sid, "") for mid in req.market_ids for sid in req.selection_ids or ("",))
+            mids, sids = set(req.market_ids), set(req.selection_ids or ("",))
+            if receipt is not None:
+                cells = receipt.cells
+            elif mids and not native_request_error(req):
+                cells = ((mid, sid, "") for mid in mids for sid in sids)
+            else:
+                # Without an exact proof an untargeted request covers the raw
+                # PREMATCH offers here. Never expand an invalid ID cross product.
+                entry = src.entries.get(fid)
+                markets = entry.fixture.markets if entry else ()
+                if req.selection_ids:
+                    cells = ((m.id, s.id, "") for m in markets for s in m.selections if s.id in sids)
+                else:
+                    cells = ((m.id, "", "") for m in markets)
             at = receipt.at if receipt and receipt.at <= now + CLOCK_AHEAD_SEC else now
             if receipt and receipt.scope and at == receipt.at:
                 cells = receipt.scope.covered_cells(cells)
@@ -483,7 +496,7 @@ class OddsStore:
                 elif fid in src.entries:
                     waiting.observe(src.entries[fid].fixture, at, receipt.scope)
             for mid, sid, digest in cells:
-                if (req.market_ids and mid not in req.market_ids) or sid not in (req.selection_ids or ("",)):
+                if (mids and mid not in mids) or sid not in sids:
                     continue
                 old = pending.get((mid, sid))
                 if not old or old[0] < at:
@@ -541,7 +554,7 @@ class OddsStore:
             else:
                 stale = {(mid, sid)}
             if ((not m and full_market_list(fx) and at < fx.confirmed_at <= now)
-                    or cell_digest(src.bookmaker, src.source, fx, mid, sid, m) == digest):
+                    or (digest and cell_digest(src.bookmaker, src.source, fx, mid, sid, m) == digest)):
                 del pending[mid, sid]
             else:
                 blocked.update(stale)

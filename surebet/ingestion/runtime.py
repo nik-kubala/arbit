@@ -31,6 +31,7 @@ from .refresh import (
     call_adapter_refresh,
     event_identity,
     extract_market_confirmations,
+    native_request_error,
     native_status,
     reconcile_remote,
     unproven,
@@ -182,7 +183,11 @@ class Runner:
         if callable(remote_fn):
             started = self.store.now()
             native = getattr(self.adapter.info, "collector_mode", None) == "native"
-            before = event_identity(self.store.refresh_fixture(req.bookmaker, req.fixture_id)) if native else None
+            if native:
+                fx = self.store.refresh_fixture(req.bookmaker, req.fixture_id)
+                if error := native_request_error(req, fx):
+                    return unproven(req, error)
+                before = event_identity(fx)
             res = remote_fn(req)
             if native:
                 return reconcile_remote(self.store, "prematch", req, res, started, self.pump, before=before)
@@ -536,15 +541,22 @@ def _native_refresh(target, req, current, source_state):
     before_identity = event_identity(before)
     receipt = None
     claims = None
+    oversized = False
 
     def capture(fx, at, *, full_detail=True, retained=()):
-        nonlocal receipt, claims
+        nonlocal receipt, claims, oversized
         receipt = NativeReceipt.capture(req, fx, at, full_detail=full_detail, retained=retained)
         store.await_receipt(req, receipt)
+        if receipt is None or receipt.to_json() is None:
+            oversized = True
+            return
         # Structured adapters report the requested markets before selection filtering.
         claims = extract_market_confirmations(fx, market_ids=req.market_ids)
 
     out = call_adapter_refresh(target.adapter, req, capture=capture)
+    if oversized:
+        target.pump()
+        return unproven(req, "receipt_too_large")
     if isinstance(out, RefreshResult):
         if (out.bookmaker, out.fixture_id) != (req.bookmaker, req.fixture_id):
             return unproven(req, "adapter_identity_mismatch", receipt=receipt)
