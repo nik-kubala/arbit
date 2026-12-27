@@ -1,5 +1,5 @@
 #!/bin/bash
-# Headed Chromium pre jeden profil: surebet-browser INŠTANCIA (env z browser-INŠTANCIA.env).
+# Chromium pre jeden profil: surebet-browser INŠTANCIA (env z browser-INŠTANCIA.env).
 # Sandbox ostáva zapnutý (žiadne --no-sandbox). CDP len na 127.0.0.1 a len keď BROWSER_CDP_PORT > 0.
 set -euo pipefail
 inst="${1:?inštancia}"
@@ -7,6 +7,17 @@ LIB=/var/lib/surebet-server
 export DISPLAY=":${XVFB_DISPLAY:?XVFB_DISPLAY chýba v browser-$inst.env}"
 export XAUTHORITY="$LIB/x11/$inst.xauth"
 profile="$LIB/profiles/$inst"
+port="${BROWSER_CDP_PORT:-0}"
+# Debianský wrapper pridáva rozšírenia; preferujeme priamu binárku.
+bin="${BROWSER_BIN:-}"
+[ -n "$bin" ] || { [ -x /usr/lib/chromium/chromium ] && bin=/usr/lib/chromium/chromium || bin=/usr/bin/chromium; }
+is_shell() {
+  case "${1##*/}" in chromium-headless-shell|chrome-headless-shell|headless_shell) return 0 ;; *) return 1 ;; esac
+}
+if is_shell "$bin" || is_shell "$(readlink -f -- "$bin" 2>/dev/null || true)"; then
+  echo "BROWSER_BIN musí byť plné Chromium. Shell patrí iba do PREMATCH_BROWSER." >&2
+  exit 1
+fi
 if [ "$inst" = prematch ]; then
   # Starý profil má vlastné workery; nesmú odštartovať pred prvým rozpočtovým povolením.
   profile="$profile/controlled"
@@ -14,6 +25,26 @@ if [ "$inst" = prematch ]; then
     echo "PREMATCH vyžaduje about:blank, bez rozšírení a dodatočných prepínačov." >&2
     exit 1
   fi
+  # VNC potrebuje okno. Pri neznámom stave služby alebo bez CDP ostáva plný prehliadač.
+  case "${PREMATCH_BROWSER:-chromium}" in
+    chromium) ;;
+    chromium-headless-shell)
+      shell_bin="${PREMATCH_HEADLESS_SHELL_BIN:-/usr/lib/chromium/chromium-headless-shell}"
+      if [[ ! "$port" =~ ^[1-9][0-9]{0,4}$ ]] || (( port > 65535 )); then
+        echo "PREMATCH fallback: bez CDP používam plné Chromium." >&2
+      elif [[ "$shell_bin" != /* || ! -f "$shell_bin" || ! -x "$shell_bin" ]] ||
+           ! is_shell "$(readlink -f -- "$shell_bin" 2>/dev/null || true)"; then
+        echo "PREMATCH fallback: shell nie je dostupný, používam plné Chromium." >&2
+      elif ! vnc=$(systemctl show -p ActiveState --value surebet-server-vnc@prematch.service 2>/dev/null) ||
+           [ "$vnc" != inactive ]; then
+        echo "PREMATCH fallback: VNC nie je potvrdene vypnuté, používam plné Chromium." >&2
+      else
+        bin="$shell_bin"
+        profile="$profile-shell"
+        echo "PREMATCH: chromium-headless-shell, samostatný profil." >&2
+      fi ;;
+    *) echo "PREMATCH fallback: neznámy režim, používam plné Chromium." >&2 ;;
+  esac
 fi
 export HOME="$profile/home"
 mkdir -p "$HOME" "$profile/chromium"
@@ -25,7 +56,6 @@ args=(
   --disable-backgrounding-occluded-windows --disable-renderer-backgrounding
   --disable-background-timer-throttling
 )
-port="${BROWSER_CDP_PORT:-0}"
 if [ "$port" != 0 ]; then
   args+=(--remote-debugging-port="$port" --remote-debugging-address=127.0.0.1)
 fi
@@ -33,11 +63,12 @@ if [ -n "${BROWSER_EXTENSION:-}" ]; then
   [ -f "$BROWSER_EXTENSION/manifest.json" ] || { echo "Rozšírenie $BROWSER_EXTENSION chýba (surebet-release ho kopíruje)." >&2; exit 1; }
   args+=(--load-extension="$BROWSER_EXTENSION")
 fi
-# shellcheck disable=SC2206  # BROWSER_EXTRA_FLAGS = medzerami oddelené prepínače operátora
-extra=(${BROWSER_EXTRA_FLAGS:-})
+# Prázdne pole pri set -u na Bash 3.2 zlyhá; po prečítaní inštancie použijeme pozičné argumenty.
+# shellcheck disable=SC2086  # BROWSER_EXTRA_FLAGS = medzerami oddelené prepínače operátora
+set -- ${BROWSER_EXTRA_FLAGS:-}
 # Sandbox Chromia na Debiane = neprivilegované user namespaces (SUID chromium-sandbox pod NoNewPrivileges
 # nefunguje). Bez nich radšej nespustiť, než bežať bez sandboxu – a vypnutý sandbox neprijmeme vôbec.
-for a in "${extra[@]}"; do
+for a in "$@"; do
   case "$a" in
     --no-sandbox|--no-sandbox=*|--disable-setuid-sandbox|--disable-seccomp-filter-sandbox|--disable-namespace-sandbox)
       echo "Odmietam $a: prehliadač musí bežať so sandboxom (docs/remote-server-deployment.md)." >&2
@@ -50,8 +81,4 @@ if ! unshare -U true 2>/dev/null; then
   echo "kernel.unprivileged_userns_clone, AppArmor). Prehliadač sa nespustí; --no-sandbox nepoužívame." >&2
   exit 1
 fi
-# Debianský /usr/bin/chromium pridáva --load-extension= (prázdne), --enable-remote-extensions a Google kľúče
-# z /etc/chromium.d; preto priamo binárka, wrapper len ako záloha (iné distribúcie).
-bin="${BROWSER_BIN:-}"
-[ -n "$bin" ] || { [ -x /usr/lib/chromium/chromium ] && bin=/usr/lib/chromium/chromium || bin=/usr/bin/chromium; }
-exec "$bin" "${args[@]}" "${extra[@]}" "${BROWSER_START_URL:-about:blank}"
+exec "$bin" "${args[@]}" "$@" "${BROWSER_START_URL:-about:blank}"
