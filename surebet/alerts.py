@@ -90,16 +90,16 @@ def _targets() -> list:
 
 def _deliver(msg: str) -> None:
     import logging
+    from .providers import error_category
     log = logging.getLogger("surebet.alerts")
     targets = _targets()
     if not targets:
-        log.warning("Upozornenie zberača neodoslané (ALERT_CHAT_IDS nie je nastavené): %s", msg)
+        log.warning("Upozornenie zberača neodoslané (ALERT_CHAT_IDS nie je nastavené)")
         return
     for n in targets:
         try:
             n.send(msg)
         except Exception as exc:  # noqa: BLE001
-            from .providers import error_category
             log.warning("Upozornenie zberača sa neodoslalo (%s)", error_category(exc))
 
 

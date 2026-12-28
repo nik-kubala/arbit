@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import html
 import math
+import threading
 import time
 import logging
+from contextlib import contextmanager
 
 import requests
 from dataclasses import replace
@@ -402,6 +404,137 @@ def _calc_markup(chat_id, token: str = ""):
     return markup(chat_id, token)
 
 
+def telegram_retry_after(response: requests.Response, *, default: int = 3) -> int:
+    """Neskracuj pokyn servera. Ak sa nezmestí do limitu, volajúci musí pokus ukončiť."""
+    delays = []
+    header = (getattr(response, "headers", None) or {}).get("Retry-After")
+    if isinstance(header, str):
+        try:
+            if header.strip().isdecimal():
+                delays.append(int(header))
+            else:
+                from .ingestion.transport.http import retry_after
+                seconds = retry_after(header, time.time())
+                if seconds is not None:
+                    delays.append(math.ceil(seconds))
+        except (ValueError, OverflowError, OSError):
+            pass  # neplatný dátum alebo číslo; hodnotu hlavičky nelogovať
+    try:
+        raw = (response.json().get("parameters") or {}).get("retry_after")
+        if raw is not None:
+            if isinstance(raw, str):
+                raw = int(raw) if raw.strip().isdecimal() else float(raw)
+            if type(raw) not in (int, float) or raw < 0:
+                raise ValueError
+            delays.append(math.ceil(raw))  # NaN a nekonečno vyvolajú ValueError alebo OverflowError
+    except (AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
+        log.warning("Telegram HTTP 429: neplatný retry_after (%s)", type(exc).__name__)
+    return max(delays, default=default)
+
+
+# Koniec čakania po HTTP 429 podľa (ID bota, chat); spoločný pre všetky inštancie, vlákna a kalkulačku v procese.
+_RETRY_AT: dict[tuple[str, str], float] = {}
+_RETRY_LOCK = threading.Lock()
+SEND_WAIT_SEC = 30                              # najdlhšie čakanie na súbežné odoslanie do toho istého chatu
+SEND_ROUNDS = 10                                # koľkokrát smie súbežné odoslanie vynútiť nové overenie
+
+
+class TelegramLimited(Exception):
+    """Do chatu sa v povolenom čase nedá písať; nič sa neodoslalo."""
+
+
+class _SendGate:
+    __slots__ = ("lock", "sent", "users")
+
+    def __init__(self):
+        self.lock, self.sent, self.users = threading.Lock(), 0, 0
+
+
+_SEND_GATES: dict[tuple[str, str], _SendGate] = {}
+
+
+@contextmanager
+def _send_gate(key: tuple[str, str]):
+    """Spoločný zámok chatu; s posledným odosielateľom zanikne, aby zoznam nerástol s počtom chatov."""
+    with _RETRY_LOCK:
+        gate = _SEND_GATES.setdefault(key, _SendGate())
+        gate.users += 1
+    try:
+        yield gate
+    finally:
+        with _RETRY_LOCK:
+            gate.users -= 1
+            if not gate.users:
+                _SEND_GATES.pop(key, None)
+
+
+def _retry_key(token: str, chat_id) -> tuple[str, str]:
+    return str(token).split(":")[0], str(chat_id)
+
+
+def telegram_rate_limited(token: str, chat_id, response: requests.Response, *, default: int = 3) -> None:
+    """Zapíše čakanie z HTTP 429. Prebiehajúce dlhšie čakanie neskracuje."""
+    delay = min(telegram_retry_after(response, default=default), 10 ** 9)   # obrovské celé číslo sa nezmestí do float
+    key = _retry_key(token, chat_id)
+    with _RETRY_LOCK:
+        now = time.monotonic()
+        for old in [k for k, until in _RETRY_AT.items() if until <= now]:
+            del _RETRY_AT[old]
+        _RETRY_AT[key] = max(_RETRY_AT.get(key, 0.0), now + delay)
+
+
+def telegram_wait(token: str, chat_id, budget: float) -> bool:
+    """Počká, kým smie bot znova písať do chatu. Ak by čakanie presiahlo `budget` sekúnd, vráti False."""
+    return _wait_until(_retry_key(token, chat_id), time.monotonic() + budget)
+
+
+def _wait_until(key: tuple[str, str], limit: float) -> bool:
+    while True:                                 # iné vlákno môže čakanie medzitým predĺžiť
+        with _RETRY_LOCK:
+            until = _RETRY_AT.get(key, 0.0)
+        now = time.monotonic()
+        if until <= now:
+            return True
+        if until > limit:
+            return False
+        time.sleep(until - now)
+
+
+def telegram_send(token: str, chat_id, budget: float, post, *, allowed=None, default: int = 3):
+    """Zavolá `post()` mimo čakania po HTTP 429; do jedného chatu odosiela naraz len jedno vlákno.
+    Vráti odpoveď, None pri zamietnutí cez `allowed`, alebo vyvolá TelegramLimited.
+    `allowed` beží mimo zámku, aby nemohlo uviaznuť. Ak sa počas neho alebo počas čakania na zámok
+    zmenilo okno alebo prebehlo iné odoslanie, všetko sa overí znova.
+    Čakanie na zámok má jeden spoločný limit pre všetky kolá."""
+    key = _retry_key(token, chat_id)
+    start = time.monotonic()
+    limit, lock_limit = start + budget, start + max(budget, SEND_WAIT_SEC)
+    with _send_gate(key) as gate:
+        for _ in range(SEND_ROUNDS):
+            seen = gate.sent
+            if not _wait_until(key, limit):
+                raise TelegramLimited
+            if allowed is not None and not allowed():
+                return None
+            if not gate.lock.acquire(timeout=max(0, lock_limit - time.monotonic())):
+                raise TelegramLimited
+            try:
+                with _RETRY_LOCK:
+                    limited = _RETRY_AT.get(key, 0.0) > time.monotonic()
+                if limited or (allowed is not None and gate.sent != seen):
+                    continue
+                try:
+                    response = post()
+                finally:
+                    gate.sent += 1
+                if not response.ok and response.status_code == 429:
+                    telegram_rate_limited(token, chat_id, response, default=default)
+                return response
+            finally:
+                gate.lock.release()
+    raise TelegramLimited
+
+
 class TelegramNotifier:
     def __init__(self, token: str, chat_id: str):
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
@@ -423,33 +556,41 @@ class TelegramNotifier:
         text = fit_telegram(text)
         url = self.url.replace("/sendMessage", "/editMessageText") if message_id else self.url
         extra = {"message_id": message_id} if message_id else {}
+
+        def ready() -> bool:
+            nonlocal markup
+            markup = markup or ({"reply_markup": _calc_markup(self.chat_id, getattr(self, "token", ""))}
+                                if getattr(self, "calc_button", False) else {})
+            return allowed is None or allowed()
+
         for payload in ({"text": text, "parse_mode": "HTML"},
                         {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
             # Cena alebo identita sa počas čakania po 429 môže zmeniť.
             for attempt in range(3):
                 try:
-                    markup = markup or ({"reply_markup": _calc_markup(self.chat_id, getattr(self, "token", ""))}
-                                         if getattr(self, "calc_button", False) else {})
-                    if allowed is not None and not allowed():
-                        return False
-                    r = requests.post(url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
-                                                 **extra, **markup, **payload}, timeout=15)
+                    r = telegram_send(self.token, self.chat_id, 30, lambda: requests.post(
+                        url, json={"chat_id": self.chat_id, "disable_web_page_preview": True,
+                                   **extra, **markup, **payload}, timeout=15), allowed=ready)
+                except TelegramLimited:
+                    log.warning("Telegram HTTP 429: čakanie prekračuje limit doručenia")
+                    return False
                 except requests.RequestException as ex:
-                    log.error("Telegram nedostupný: %s", ex)
+                    # RequestException can include the complete bot URL.
+                    log.error("Telegram nedostupný: %s", type(ex).__name__)
                     time.sleep(2)
                     continue
+                if r is None:
+                    return False
                 if r.ok:
                     try:
                         return (r.json().get("result") or {}).get("message_id") or True
                     except ValueError:
                         return True
+                if r.status_code == 429:               # Telegram limit – ďalší pokus počká, koľko povie
+                    continue
                 if message_id and "not modified" in r.text:
                     return True                         # rovnaký text – nič sa nezmenilo
-                if r.status_code == 429:               # Telegram limit – počkaj, koľko povie
-                    wait = (r.json().get("parameters") or {}).get("retry_after", 3)
-                    time.sleep(min(int(wait), 30))
-                    continue
-                log.error("Telegram odmietol správu (%s): %s", r.status_code, r.text[:300])
+                log.error("Telegram odmietol správu (HTTP %s)", r.status_code)
                 break                                   # skús jednoduchý text
         return False
 
