@@ -10,6 +10,13 @@ proces správcu.** Tento adresár neobsahuje produkčné piny, správcu súhlaso
 ani spúšťač s oprávneniami. Bez nich STOP. Nevytváraj náhradný skript, ktorý
 iba odráža požiadavky volajúceho.
 
+**Zámky: STOP.** Skutočné režimy oboch súborov sú neznáme. Jediný režim
+pripustený v návrhu je `0600` zo syntetického testu. Pred použitím nezávisle
+over oba súbory, predkov, podporu a neprítomnosť ACL, pripojenia a účinnosť
+`protected_hardlinks`. Neznámy alebo nepodporovaný stav zastavuje postup.
+Nemeň režim ani vlastníka a nevytváraj náhradný zámok. Identity, hodnoty
+pinov a ACL neuvádzaj vo výstupe ani v protokoloch.
+
 ## Podmienky, ktoré dokladá správca
 
 - Vopred zaúčtuj jediný pokus vrátane zlyhania, pod samostatným súhlasom
@@ -32,6 +39,15 @@ iba odráža požiadavky volajúceho.
   pôvodné inventáre, ich väzbu na príslušné historické skripty a všetky
   kontrolované dáta pred zápisom a výmenou. Piny pochádzajú mimo nich.
   Potvrď bezpečné správanie historických `--check` a ich presný úspešný výstup.
+
+Rodič môže byť jednorazový proces správcu spustený len na schválené okno.
+Pred odpoveďou na `begin` overí nezávisle vydaný súhlas a atomicky ho
+spotrebuje v dôveryhodnej evidencii mimo tejto utility. Pokus zviaže s
+`nonce`, hostiteľom, účelom a časom. Počas pokusu samostatne kontroluje
+platnosť dôkazov vrátane časovača housekeeping a vypnutia LIVE vrátane
+socketu vykonávacieho brokera. Po prevzatí výsledku a potvrdení konca
+všetkých procesov skončí. Nevyžaduje sa trvalá služba. Pri nejasnom konci
+musí správca ďalej držať výlučnosť; súhlas už nemožno znovu použiť.
 
 ## Súkromné rozhranie
 
@@ -59,14 +75,20 @@ zostávajúceho limitu. SHA-256 sa zapisuje ako 64 malých hexadecimálnych znak
      existujúcich zámkov v poradí `/run/lock/surebet-shared-timing-deploy.lock`,
      `/opt/surebet-server/.release.lock`.
    - `guard`: samostatne pripnuté `ExecMainExitTimestamp` a
-     `InactiveEnterTimestamp`. `service`: `pid`, `start` (`ExecMainStartTimestamp`),
+     `StateChangeTimestamp`. `service`: `pid`, `start` (`ExecMainStartTimestamp`),
      `start_ticks` (pole 22 `/proc/PID/stat`), `code` (pin skutočného
      `surebet/server/collection_ops.py` v pohľade procesu).
      `off_units`: úplný zoznam požadovaných neaktívnych služieb vrátane
      Gateway, Scannera, housekeeping a zálohy BetTrackera. `timer` je
      pripnutý nasledujúci čas zálohy, `timer_margin` kladná rezerva
-     v sekundách po konci okna. Časy systemd sú celé unixové sekundy
-     (`--timestamp=unix`, `@…`), pre človeka zobrazuj `Europe/Bratislava`.
+     v sekundách po konci okna. Časové piny sú celé unixové sekundy.
+     Pre `*Timestamp` sa číta `systemctl show --timestamp=unix` (`@…`).
+     Pri časovači číta `/usr/bin/busctl` priamo `NextElapseUSecRealtime`
+     a `LastTriggerUSec` z `org.freedesktop.systemd1.Timer` v mikrosekundách
+     (`t <číslo>`). Nula a `UINT64_MAX` znamenajú STOP. Po odrezaní zlomku
+     sekundy musí byť ďalší termín zhodný s pinom a striktne za rezervou;
+     posledná aktivácia musí predchádzať `issued`. Lokálny dátum zo `show`
+     sa neparsuje. Pre človeka zobrazuj `Europe/Bratislava`.
    - `caller`, `identity`: piny súborov `{path, sha256}` s absolútnou
      fyzickou cestou. `marker`: rovnaký pin dnešného súboru a samostatné
      `off_sha256` pôvodného W0C. `w0b`, `w0c`: vždy vlastné piny `script`
@@ -82,8 +104,9 @@ zostávajúceho limitu. SHA-256 sa zapisuje ako 64 malých hexadecimálnych znak
 3. Posledná žiadosť `finish` má `phase`, `nonce`, `binding` a súkromné
    `proof` s `leaf`, `sha256` a `key` (dev/ino nového pinu). Rovnaké
    potvrdenie s `facts`. Rodič zapečatí výsledok až po overení tejto výmeny,
-   konca dieťaťa s rc 0, času a prevádzkových podmienok. Pri rc 2 ostalo
-   neprevzaté dieťa; zachovaj výlučnosť a prever jeho stav. Každý iný
+   konca dieťaťa s rc 0, času a prevádzkových podmienok. Pri rc 2 nie je
+   potvrdený koniec dieťaťa alebo jeho skupiny. Stav má prednosť aj pri
+   následnej chybe odomknutia. Zachovaj výlučnosť a prever stav. Každý iný
    neúspech, strata kanála či prerušenie znamená neplatný pokus. Zachovaj
    stopy bez čistenia, opakovania či otvorenia starého pinu.
 
@@ -99,12 +122,35 @@ watchdog 15 s, chýbajúci `live-approved`, aktívny broker, zhodu času,
 procesu, kódu a cesty auditu, neaktívne určené služby bez čakajúcej úlohy
 a dostatočný odstup od časovača.
 
+Výnimka pre zapisovateľného predka platí iba pri získaní prvého pevného
+zámku: `/run` musí byť `root:root 0755` na vlastnom tmpfs a `/run/lock`
+`root:root 01777` na tom istom pripojení. Všeobecná kontrola ciest ostáva
+prísna. Oba zámky musia byť existujúce regulárne súbory `root:root` s jediným
+odkazom a externe pripnutou dvojicou dev/ino. Vyžadujú sa lokálne dôveryhodné
+pripojenia bez aliasov a prekrytia, bez symlinkov a ďalších ACL. Pôvodné FD
+predkov zostávajú otvorené až do uvoľnenia. Kontroluj aj väzbu mien na FD,
+vlastníctvo, režim a pripojenia. Na súbore musí zostať zhodný aj počet
+odkazov, veľkosť, `mtime` a `ctime`; zmeny časov adresára pri práci so
+susednými položkami samy osebe zámok nezneplatnia.
+
+Historický postup vyžaduje pre oba zámky `O_RDWR|O_NOFOLLOW|O_CLOEXEC`.
+Volajúci najprv overí existujúci súbor cez FD iba na čítanie. Tento FD drží
+až do uvoľnenia. Iba overený súbor znova otvorí cez pôvodný FD rodiča
+s povinnými príznakmi, bez vytvorenia, skrátenia či zápisu. Pred `flock`
+porovná nový FD s pôvodnými metadátami a cestou. Vyžaduje nedediteľný FD
+s `O_RDWR`, `O_NOFOLLOW`, bez `O_APPEND`. [W0-F](IDENTITY.md) režim prístupu
+neurčuje. Obe kontroly vyžadujú v riadku `lock:` výlučný `FLOCK ADVISORY
+WRITE` pre vlastný PID, zhodné zariadenie a inode a celý rozsah súboru.
+Zlyhanie znamená STOP bez pokusu s iným režimom.
+
 Pod oboma `flock(LOCK_EX|LOCK_NB)` vyžaduje úspešný `inspect`, raz pôvodný
 W0B a potom W0C. Historické kontroly bežia z `/`, s presne
 `PATH=/usr/bin:/bin LC_ALL=C LANG=C.UTF-8 TZ=CET HOME=/nonexistent PYTHONDONTWRITEBYTECODE=1`,
 `/usr/bin/timeout -k 2s 240s python3 -I -B <absolútna cesta rollback.py> --check`,
-vonkajší limit 250 s, rc 0, presný stdout, prázdny stderr. `TZ=CET` sa
-používa iba pre tieto historické kontroly. Kontrolné body znovu overujú
+vonkajší limit 250 s, rc 0, presný stdout, prázdny stderr. Pri nútenom
+ukončení vlastnej skupiny majú prevzatie priameho dieťaťa aj potvrdenie
+zániku skupiny spoločný limit 2 s. `TZ=CET` sa používa iba pre tieto
+historické kontroly. Kontrolné body znovu overujú
 piny a prevádzkové podmienky bez opakovania príkazov.
 
 W0B dokladá iba `databases[absolútna cesta auditu].size`. W0C vyžaduje
@@ -119,8 +165,16 @@ Zámky sa uvoľňujú spätne aj pri chybe. Úspech vyžaduje nezávislé preč�
 nového pinu, presnú zhodu ôsmich polí, odtlačok a kontrolu odomknutia.
 
 **DEV:** neprivilegovaný súkromný export s overeným W0-F vedľa testu,
-prázdny pracovný adresár, oddelený súkromný `TMPDIR`.
-`python3.13 -ISB <absolútna cesta test_caller.py> -v` používa syntetické dáta.
-Iba v schválenom linuxovom prostredí pridaj `--linux-system` pre dvojité
-čítanie `_system()` bez výpisu hodnôt. Testy nedokladajú pripravenosť
-systemd, zámkov, ACL, ZFS, kvót, historických skriptov ani časových rezerv.
+prázdny pracovný adresár a samostatný `TMPDIR` mimo neho, oba vlastné
+fyzické adresáre s režimom `0700`.
+`python3.13 -ISB <absolútna cesta test_caller.py> -v TimingLock Cleanup Boundaries Contracts Controls SimulatedOperation Flow`
+používa syntetické dáta. Testy zahŕňajú aj zmenu počas druhého otvorenia,
+nesprávny režim FD, nezhodu zariadenia alebo inode v riadku `lock:`
+a nejednoznačné či zmenené pripojenie.
+Iba na osobitne schválenom Linuxe spusti
+`/usr/bin/python3.13 -ISB <absolútna cesta test_caller.py> --linux-system -v PrivateLinux`.
+Štyri testy overujú stabilitu `_system()` bez výpisu hodnôt, `flock`
+a `fdinfo` cez W0-F pred zamknutím, počas držby a po odomknutí vlastného
+súboru, anonymný `SOCK_SEQPACKET` a syntetického
+pozorovateľa cez memfd, rúry a `waitid`/`waitpid`. Nedokladajú pripravenosť
+systemd, produkčných zámkov, ACL, ZFS, kvót, historických skriptov ani časových rezerv.

@@ -26,6 +26,8 @@ LOCKS = ("/run/lock/surebet-shared-timing-deploy.lock", "/opt/surebet-server/.re
 GUARD = "surebet-server-collection-guard.service"
 OPS = "surebet-server-collection-ops.service"
 TIMER = "surebet-server-bettracker-backup.timer"
+TIMER_OBJECT = "/org/freedesktop/systemd1/unit/surebet_2dserver_2dbettracker_2dbackup_2etimer"
+GUARD_TIMES = ("ExecMainExitTimestamp", "StateChangeTimestamp")
 PY = "/usr/bin/python3.13"
 ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
 HISTORICAL = {**ENV, "LC_ALL": "C", "TZ": "CET", "HOME": "/nonexistent",
@@ -102,7 +104,7 @@ def guard(data, times):
     expected = dict(ActiveState="failed", SubState="failed", MainPID="0", WatchdogUSec="15s",
                     Result="exit-code", ExecMainCode="1", ExecMainStatus="1")
     require(all(row[k] == value for k, value in expected.items()))
-    require(set(times) == {"ExecMainExitTimestamp", "InactiveEnterTimestamp"})
+    require(set(times) == set(GUARD_TIMES))
     for key, stamp in times.items():
         require(type(stamp) is int and unix(row[key]) == stamp)
 
@@ -196,13 +198,30 @@ def completed(child, deadline, tick):
     finally:
         if child.returncode is None:
             try:
-                os.killpg(child.pid, signal.SIGKILL)
-                child.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                raise Unresolved from None
+                stop_group(child)
             finally:
                 child.stdout.close()
                 child.stderr.close()
+
+
+def stop_group(child):
+    """Only for our unreaped session leader. A reaped timeout can still have descendants."""
+    end = time.monotonic_ns() + 2 * NS
+    try:
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=max(0, end - time.monotonic_ns()) / NS)
+        while (left := end - time.monotonic_ns()) > 0:
+            try:
+                os.killpg(child.pid, 0)
+            except ProcessLookupError:
+                return
+            time.sleep(min(0.01, left / NS))
+    except (OSError, subprocess.TimeoutExpired):
+        raise Unresolved from None
+    raise Unresolved
 
 
 def packet_ok(request, pid, packet, receipt, after, before):
@@ -226,7 +245,12 @@ def exited(pid):
 
 
 class Unresolved(Exception):
-    pass
+    # One single-threaded attempt. Preserve the outcome through errors in later finally blocks.
+    pending = False
+
+    def __init__(self):
+        super().__init__()
+        Unresolved.pending = True
 
 
 def reap(pid, success):
@@ -277,10 +301,26 @@ def service_ok(data, service):
     require(type(service["start"]) is int and unix(row["ExecMainStartTimestamp"]) == service["start"])
 
 
-def timer_ok(data, at, until):
-    row = unit(data, TIMER)
+def timer_usec(prop, tick):
+    # systemd 257 formats *USec times as local dates even under --timestamp=unix.
+    require(prop in ("NextElapseUSecRealtime", "LastTriggerUSec"))
+    deadline = time.monotonic_ns() + min(3 * NS, tick())
+    proc = subprocess.Popen(
+        ["/usr/bin/busctl", "--system", "--no-pager", "get-property", "org.freedesktop.systemd1",
+         TIMER_OBJECT, "org.freedesktop.systemd1.Timer", prop],
+        cwd="/", env=ENV, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True, close_fds=True)
+    raw, _ = completed(proc, deadline, tick)
+    match = re.fullmatch(rb"t ([1-9][0-9]{0,19})\n", raw)
+    require(match and int(match[1]) < 2**64 - 1)
+    return int(match[1])
+
+
+def timer_ok(at, issued, until, tick):
+    row = unit(show(TIMER, (), tick), TIMER)
     require(row["ActiveState"] == "active" and row["SubState"] == "waiting")
-    require(type(at) is int and unix(row["NextElapseUSecRealtime"]) == at > until)
+    require(type(at) is int and timer_usec("NextElapseUSecRealtime", tick) // 1_000_000 == at > until)
+    require(timer_usec("LastTriggerUSec", tick) < issued * 1_000_000)
 
 
 def authorized(request, response, facts):
@@ -292,31 +332,67 @@ def stamp(s):
             s.st_size, s.st_mtime_ns, s.st_ctime_ns)
 
 
+def no_acl(fd, folder):
+    for kind in ("access", "default") if folder else ("access",):
+        try:
+            os.getxattr(fd, "system.posix_acl_" + kind)
+        except OSError as exc:
+            require(exc.errno == errno.ENODATA)
+        else:
+            raise ValueError
+
+
+def lock_node(path, i, s, pin):
+    """The sole writable ancestor is the exact sticky directory of the first lock."""
+    require(s.st_uid == s.st_gid == 0)
+    if i == 3:
+        require(stat.S_ISREG(s.st_mode) and s.st_nlink == 1 and [s.st_dev, s.st_ino] == pin)
+        require(stat.S_IMODE(s.st_mode) == 0o600)
+        return stamp(s)
+    require(stat.S_ISDIR(s.st_mode))
+    if path == LOCKS[0] and i in (1, 2):
+        require(stat.S_IMODE(s.st_mode) == (0o755 if i == 1 else 0o1777))
+    else:
+        require(not s.st_mode & 0o022)
+    # Sibling churn changes directory size, link count and times, not this identity.
+    return stamp(s)[:5]
+
+
 @contextmanager
-def secure(path, directory=False, pid=None):
-    """Only the fixed kernel reference to the authenticated service root may be followed."""
+def _walk(path, directory=False, pid=None, pin=None):
     parts = absolute(path).split("/")[1:]
+    if pin is not None:
+        require(path in LOCKS and len(parts) == 3 and not directory and pid is None)
     flags = os.O_RDONLY | os.O_NOATIME | os.O_NONBLOCK | os.O_CLOEXEC
     with ExitStack() as stack:
         fd = os.open("/" if pid is None else f"/proc/{pid}/root", flags | os.O_DIRECTORY)
         stack.callback(os.close, fd)
+        chain = []
         for i in range(len(parts) + 1):
             folder = i < len(parts) or directory
             if i:
                 before = os.stat(parts[i-1], dir_fd=fd, follow_symlinks=False)
                 require(stat.S_ISDIR(before.st_mode) if folder else stat.S_ISREG(before.st_mode))
+                if pin is not None:
+                    prior = lock_node(path, i, before, pin)
                 fd = os.open(parts[i-1], flags | os.O_NOFOLLOW | (os.O_DIRECTORY if folder else 0), dir_fd=fd)
                 stack.callback(os.close, fd)
-                require(stamp(before) == stamp(os.fstat(fd)))
             s = os.fstat(fd)
-            require(s.st_uid == s.st_gid == 0 and not s.st_mode & 0o022 and (folder or s.st_nlink == 1))
-            for kind in ("access", "default") if folder else ("access",):
-                try:
-                    os.getxattr(fd, "system.posix_acl_" + kind)
-                except OSError as exc:
-                    require(exc.errno == errno.ENODATA)
-                else:
-                    raise ValueError
+            if pin is None:
+                require(not i or stamp(before) == stamp(s))
+                require(s.st_uid == s.st_gid == 0 and not s.st_mode & 0o022 and (folder or s.st_nlink == 1))
+            else:
+                current = lock_node(path, i, s, pin)
+                require(not i or prior == current)
+                chain.append((fd, current))
+            no_acl(fd, folder)
+        yield fd, chain
+
+
+@contextmanager
+def secure(path, directory=False, pid=None):
+    """No sticky exception for ordinary paths, even when given a lock's name."""
+    with _walk(path, directory, pid) as (fd, _):
         yield fd
 
 
@@ -330,16 +406,88 @@ def pinned(spec, pid=None):
         return data, stamp(s)
 
 
+def lock_mounts(path, chain):
+    require(Path("/proc/sys/fs/protected_hardlinks").read_bytes() == b"1\n")
+    devices = {key[0] for _, key in chain}
+    mounts = {}
+    parts = path.split("/")[1:]
+    points = [b"/", *[("/" + "/".join(parts[:i])).encode() for i in range(1, 4)]]
+    for row in Path("/proc/self/mountinfo").read_bytes().splitlines():
+        left, right = row.split(b" - ", 1)
+        mid, parent, numbers, root, point, *_ = left.split()
+        dev = os.makedev(*map(int, numbers.split(b":")))
+        if dev in devices or point in points:
+            require(dev in devices and dev not in mounts and root == b"/" and point in points[:-1])
+            fs = right.split()[0]
+            require(fs in {b"tmpfs", b"ext4", b"xfs", b"btrfs", b"zfs"})
+            mounts[dev] = (int(mid), int(parent), point, fs)
+    require(mounts.keys() == devices and len({m[0] for m in mounts.values()}) == len(devices))
+    previous = None
+    for i, (fd, key) in enumerate(chain):
+        mid, parent, point, fs = mounts[key[0]]
+        # A mount must start at its exact first component on this walk.
+        if mid != previous:
+            require(point == points[i] and (i == 0 or parent == previous))
+        previous = mid
+        if path == LOCKS[0] and i:
+            require(point == b"/run" and fs == b"tmpfs")
+        entry, = [line for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
+                  if line.startswith("mnt_id:")]
+        require(int(entry.split()[1]) == mid)
+    return mounts
+
+
+# Single-threaded, one attempt. Only the original descriptors live here, until release.
+_chains = {}
+
+
+def check_lock_nodes(path, pin, chain):
+    parts = path.split("/")
+    for i, (node, key) in enumerate(chain):
+        require(lock_node(path, i, os.fstat(node), pin) == key)
+        no_acl(node, i < 3)
+        if i:
+            current = os.stat(parts[i], dir_fd=chain[i-1][0], follow_symlinks=False)
+            require(lock_node(path, i, current, pin) == key)
+
+
+@contextmanager
+def open_lock(path, pin):
+    require(path in LOCKS and pin is not None)
+    with _walk(path, pin=pin) as (_, chain), ExitStack() as opened:
+        # Keep the read-only probe and every ancestor open. Only a verified leaf
+        # is reopened for the historical lock protocol; retain its original stamp.
+        mounts = lock_mounts(path, chain)
+        check_lock_nodes(path, pin, chain)
+        fd = os.open(path.rsplit("/", 1)[1], os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     dir_fd=chain[-2][0])
+        opened.callback(os.close, fd)
+        require(fd not in _chains)
+        chain[-1] = fd, chain[-1][1]
+        _chains[fd] = path, chain, mounts
+        opened.callback(_chains.pop, fd)
+        yield fd
+
+
 def lock_ok(path, fd, pin, held):
-    require(fd >= 3 and not os.get_inheritable(fd) and fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NOFOLLOW)
-    with secure(path) as current:
-        s = os.fstat(fd)
-        require(stamp(s) == stamp(os.fstat(current)) and [s.st_dev, s.st_ino] == pin)
+    require(type(fd) is int and fd >= 3 and not os.get_inheritable(fd))
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    require(flags & os.O_ACCMODE == os.O_RDWR and flags & os.O_NOFOLLOW and not flags & os.O_APPEND)
+    if path in LOCKS:
+        original, chain, mounts = _chains[fd]
+        require(path == original and lock_mounts(path, chain) == mounts)
+        check_lock_nodes(path, pin, chain)
+    else:
+        with secure(path) as current:
+            s = os.fstat(fd)
+            require(stamp(s) == stamp(os.fstat(current)) and [s.st_dev, s.st_ino] == pin)
     rows = [line.split() for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
             if line.startswith("lock:")]
     if held:
         row, = rows
         require(row[2:6] == ["FLOCK", "ADVISORY", "WRITE", str(os.getpid())] and row[7:] == ["0", "EOF"])
+        major, minor, inode = row[6].split(":")
+        require([os.makedev(int(major, 16), int(minor, 16)), int(inode)] == pin)
     else:
         require(not rows)
 
@@ -359,7 +507,7 @@ def locks(pins):
     with ExitStack() as stack:
         for path, pin in zip(LOCKS, pins):
             require(type(pin) is list and len(pin) == 2 and all(type(n) is int and n > 0 for n in pin))
-            fd = stack.enter_context(secure(path))
+            fd = stack.enter_context(open_lock(path, pin))
             lock_ok(path, fd, pin, False)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             stack.callback(release, path, fd, pin)
@@ -527,7 +675,7 @@ def operational(p, tick):
     else:
         raise ValueError
     guard(show(GUARD, ("MainPID", "WatchdogUSec", "Result", "ExecMainCode", "ExecMainStatus",
-                       "ExecMainExitTimestamp", "InactiveEnterTimestamp"), tick), p["guard"])
+                       *GUARD_TIMES), tick), p["guard"])
     service_ok(show(OPS, ("MainPID", "ExecMainStartTimestamp"), tick), p["service"])
     pid = p["service"]["pid"]
     # Field 22, after the last ')' of comm. Bind the live process across PID reuse.
@@ -543,7 +691,7 @@ def operational(p, tick):
         off(show(name, ("MainPID",), tick), name)
     margin = p["timer_margin"]
     require(type(margin) is int and margin > 0)
-    timer_ok(show(TIMER, ("NextElapseUSecRealtime",), tick), p["timer"], p["expires"] + margin)
+    timer_ok(p["timer"], p["issued"], p["expires"] + margin, tick)
 
 
 def artifacts(plan):
@@ -672,6 +820,7 @@ class Attempt:
 
 
 def main():
+    Unresolved.pending = False
     try:
         runtime()
         with socket.socket(fileno=3) as peer:
@@ -680,11 +829,9 @@ def main():
             run.start(peer)
             run.finish(run.execute())
         run.left()
-        return 0
-    except Unresolved:
-        return 2
+        return 2 if Unresolved.pending else 0
     except BaseException:
-        return 1
+        return 2 if Unresolved.pending else 1
 
 
 if __name__ == "__main__":

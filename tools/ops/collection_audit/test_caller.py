@@ -1,5 +1,6 @@
-"""Serial, synthetic tests. Never call systemd or open operational paths."""
-from contextlib import ExitStack, contextmanager
+"""Serial fixtures. --linux-system also exercises private unprivileged primitives."""
+from contextlib import ExitStack, contextmanager, nullcontext
+import errno
 import hashlib
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import stat
 import struct
 import sys
+import tempfile
 import types
 import unittest
 from unittest.mock import patch
@@ -33,12 +35,31 @@ Id=surebet-server-collection-guard.service
 MainPID=0
 LoadState=loaded
 WatchdogUSec=15s
-InactiveEnterTimestamp=@1700000001
+StateChangeTimestamp=@1700000001
 ExecMainStatus=1
 ActiveState=failed
 Result=exit-code
 """
-TIMES = {"ExecMainExitTimestamp": 1700000000, "InactiveEnterTimestamp": 1700000001}
+TIMES = {"ExecMainExitTimestamp": 1700000000, "StateChangeTimestamp": 1700000001}
+# Synthetic values with the reported systemd 257 output shapes; no host captures.
+SERVICE = b"""SubState=running
+Job=
+ExecMainStartTimestamp=@1700000010
+MainPID=53
+Id=surebet-server-collection-ops.service
+LoadState=loaded
+ActiveState=active
+"""
+TIMER = b"""Id=surebet-server-bettracker-backup.timer
+Job=
+LoadState=loaded
+NextElapseUSecRealtime=Wed 2023-11-15 01:30:00 CET
+ActiveState=active
+SubState=waiting
+LastTriggerUSec=Tue 2023-11-14 01:30:00 CET
+"""
+OFF_UNITS = ["surebet-server-housekeeping.service", "surebet-server-bettracker-backup.service",
+             "surebet-server-gateway.service", "surebet-server-scanner.service"]
 LINUX = "--linux-system" in sys.argv
 if LINUX:
     sys.argv.remove("--linux-system")
@@ -49,6 +70,15 @@ def encoded(obj):
 
 
 class Contracts(unittest.TestCase):
+    def test_inactive_enter_does_not_prove_guard_state_change(self):
+        wrong = GUARD.replace(b"StateChangeTimestamp", b"InactiveEnterTimestamp")
+        with self.assertRaises((ValueError, KeyError)):
+            c.guard(wrong, {"ExecMainExitTimestamp": 1700000000, "InactiveEnterTimestamp": 1700000001})
+        with self.assertRaises((ValueError, KeyError)):
+            c.guard(wrong, TIMES)
+        with self.assertRaises(ValueError):
+            c.guard(wrong + b"StateChangeTimestamp=@1700000002\n", TIMES)
+
     def test_w0b_uses_only_unambiguous_absolute_size(self):
         good = {AUDIT: {"size": 8192}}
         self.assertEqual(c.audit_size({"databases": good}), 8192)
@@ -80,8 +110,11 @@ class Contracts(unittest.TestCase):
                 c.decode(data)
 
     def test_unordered_single_unit_exact_times(self):
-        c.guard(GUARD, TIMES)
-        c.guard(b"\n".join(reversed(GUARD.splitlines())) + b"\n", TIMES)
+        try:
+            c.guard(GUARD, TIMES)
+            c.guard(b"\n".join(reversed(GUARD.splitlines())) + b"\n", TIMES)
+        except (ValueError, KeyError):
+            self.fail("guard rejected independently pinned exit and state-change timestamps")
         for key in TIMES:
             with self.assertRaises(ValueError):
                 c.guard(GUARD, {**TIMES, key: TIMES[key] + 1})
@@ -263,8 +296,23 @@ class Controls(unittest.TestCase):
         with self.assertRaises(ValueError):
             c.Checkpoints(lambda _: 0, NS)("entry")
 
-    @unittest.skipUnless(LINUX and sys.platform == "linux" and os.geteuid() != 0,
-                         "requires explicitly allocated unprivileged Linux")
+
+@unittest.skipUnless(LINUX and sys.platform == "linux" and os.geteuid() != 0,
+                     "requires explicitly allocated unprivileged Linux")
+class PrivateLinux(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cwd, tmp = Path.cwd(), Path(os.environ["TMPDIR"])
+        if not (sys.flags.isolated and sys.flags.no_site and sys.flags.dont_write_bytecode
+                and os.getuid() == os.geteuid() and cwd != tmp and not list(cwd.iterdir())
+                and cwd not in tmp.parents and tmp not in cwd.parents):
+            raise RuntimeError("private isolated test directories required")
+        for directory in (cwd, tmp):
+            info = directory.lstat()
+            if not (directory.resolve() == directory and stat.S_ISDIR(info.st_mode)
+                    and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700):
+                raise RuntimeError("private test directory required")
+
     def test_native_system_shape_and_stability(self):
         identity = module("identity")
         first = identity._system()
@@ -272,26 +320,223 @@ class Controls(unittest.TestCase):
                         and all(type(v) is int and v > 0 for v in first[2:]))
         self.assertTrue(first == identity._system())
 
+    def test_real_private_lock_fdinfo_identity_contention_and_release(self):
+        # Substitute only path custody: this user cannot own a trusted root tree.
+        identity = module("identity")
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as home:
+            path = str(Path(home) / "fixture")
+            read_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK | os.O_NOATIME
+            lock_flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+            # Only fixture setup creates a file, separately from both lock opens.
+            os.close(os.open(path, read_flags | os.O_CREAT | os.O_EXCL, 0o600))
+
+            @contextmanager
+            def local(name, flags=read_flags):
+                self.assertEqual(name, path)
+                other = os.open(name, flags)
+                try:
+                    yield other
+                finally:
+                    os.close(other)
+
+            with local(path) as probe:
+                info = os.fstat(probe)
+                key = [info.st_dev, info.st_ino]
+            with patch.object(c, "secure", local), local(path, lock_flags) as fd, local(path, lock_flags) as other:
+                self.assertFalse(os.get_inheritable(fd))
+                self.assertEqual(c.fcntl.fcntl(fd, c.fcntl.F_GETFL) & os.O_ACCMODE, os.O_RDWR)
+                c.lock_ok(path, fd, key, False)
+                with self.assertRaises(ValueError):
+                    identity._lock(fd)
+                c.fcntl.flock(fd, c.fcntl.LOCK_EX | c.fcntl.LOCK_NB)
+                c.lock_ok(path, fd, key, True)
+                self.assertTrue(identity._lock(fd) == tuple(key))
+                with self.assertRaises(ValueError):
+                    c.lock_ok(path, fd, [info.st_dev, info.st_ino + 1], True)
+                with self.assertRaises(BlockingIOError):
+                    c.fcntl.flock(other, c.fcntl.LOCK_EX | c.fcntl.LOCK_NB)
+                c.release(path, fd, key)
+                with self.assertRaises(ValueError):
+                    identity._lock(fd)
+                c.fcntl.flock(other, c.fcntl.LOCK_EX | c.fcntl.LOCK_NB)
+                self.assertTrue(identity._lock(other) == tuple(key))
+                c.release(path, other, key)
+
+    def test_private_seqpacket_rejects_untrusted_peer_and_strips_no_trailing_data(self):
+        left, right = c.socket.socketpair(c.socket.AF_UNIX, c.socket.SOCK_SEQPACKET)
+        with left, right:
+            right.settimeout(1)
+            with self.assertRaises(ValueError):
+                c.check_parent(left)
+            # Only model the supervisor credential for the transport round trip.
+            with patch.object(c, "check_parent"):
+                message = {"phase": "fixture"}
+                right.send(encoded({"reply": "one"}))
+                self.assertEqual(c.exchange(left, message, lambda: NS), {"reply": "one"})
+                self.assertEqual(json.loads(right.recv(1024)), message)
+                right.send(b"{}" + b" "*65535)
+                with self.assertRaises(ValueError):
+                    c.exchange(left, message, lambda: NS)
+
+    def test_sealed_input_spawn_two_pipes_nonreaping_wait_and_reap(self):
+        source = b"""
+import hashlib, os, struct, time
+from types import SimpleNamespace
+def observe(request, packet_fd, receipt_fd):
+    for fd in range(3):
+        if not os.path.samestat(os.fstat(fd), os.stat('/dev/null')):
+            raise ValueError
+    packet = struct.pack('!32sIIQ8Q32s', request, os.getppid(), os.getpid(),
+                         time.monotonic_ns(), *range(1, 9), b'y'*32)
+    if os.write(packet_fd, packet) != 144 or os.write(receipt_fd, hashlib.sha256(packet).digest()) != 32:
+        raise ValueError
+    return SimpleNamespace(ok=True, stage='observe')
+"""
+        start = c.time.monotonic_ns()
+        def tick():
+            remaining = start + 5*NS - c.time.monotonic_ns()
+            if remaining <= 0:
+                raise TimeoutError
+            return remaining
+        with c.observation(source, b"x"*32, start, tick) as (pid, packet, receipt):
+            self.assertTrue(c.exited(pid))
+            self.assertTrue(packet[:32] == b"x"*32 and hashlib.sha256(packet).digest() == receipt)
+            self.assertTrue(struct.unpack_from("!8Q", packet, 48) == tuple(range(1, 9)))
+        with self.assertRaises(ChildProcessError):
+            os.waitpid(pid, os.WNOHANG)
+
+
+class Cleanup(unittest.TestCase):
+    def test_unreaped_observer_survives_second_error_in_unlock(self):
+        events = []
+
+        def unlock_error(path, fd, pin):
+            events.append(fd)
+            if fd == 12:
+                raise ValueError
+
+        def abort():
+            with c.locks([[10, 11], [10, 12]]):
+                c.reap(42, False)
+
+        with patch.object(c, "runtime"), patch.object(c.socket, "socket", return_value=nullcontext(object())), \
+             patch.object(c, "check_parent"), patch.object(c.Attempt, "start"), \
+             patch.object(c.Attempt, "execute", side_effect=abort), patch.object(c.Attempt, "finish") as finish, \
+             patch.object(c, "open_lock", side_effect=lambda path, pin: nullcontext(11 + c.LOCKS.index(path))), \
+             patch.object(c, "lock_ok"), patch.object(c.fcntl, "flock"), \
+             patch.object(c, "release", side_effect=unlock_error), patch.object(os, "waitpid", return_value=(0, 0)), \
+             patch.object(os, "kill"), patch.object(c.time, "monotonic_ns", side_effect=[0, 3*NS]):
+            rc = c.main()
+            self.assertEqual(events, [12, 11])
+            finish.assert_not_called()
+            self.assertEqual(rc, 2)
+
+    def test_timeout_checks_whole_group_with_one_shared_cleanup_budget(self):
+        for gone in (False, True):
+            clock, signals = [0], []
+
+            def wait(timeout):
+                self.assertGreater(timeout, 0)
+                self.assertLessEqual(timeout, 2)
+                clock[0] += 1750_000_000
+                child.returncode = -9
+                return -9
+
+            def signal_group(pid, sig):
+                self.assertEqual(pid, 42)
+                signals.append(sig)
+                if sig == 0 and gone:
+                    raise ProcessLookupError
+
+            def advance(seconds):
+                self.assertGreater(seconds, 0)
+                clock[0] += int(seconds * NS)
+                self.assertLessEqual(clock[0], 2*NS + NS//100)
+
+            pipe = types.SimpleNamespace(close=lambda: None)
+            child = types.SimpleNamespace(pid=42, returncode=None, wait=wait, stdout=pipe, stderr=pipe)
+            with self.subTest(gone=gone), patch.object(os, "killpg", signal_group), \
+                 patch.object(c.time, "monotonic_ns", lambda: clock[0]), patch.object(c.time, "sleep", advance):
+                with self.assertRaises((ValueError, c.Unresolved)) as failure:
+                    c.completed(child, 0, lambda: NS)
+                self.assertEqual(isinstance(failure.exception, c.Unresolved), not gone)
+                self.assertEqual(signals[0], c.signal.SIGKILL)
+                self.assertTrue(signals[1:] and all(sig == 0 for sig in signals[1:]))
+
 
 class Boundaries(unittest.TestCase):
-    def test_service_pid_boot_and_timer_are_not_display_strings(self):
+    def test_secure_keeps_root_chain_strict_even_for_sticky_run_lock(self):
+        path = "/run/lock/surebet-shared-timing-deploy.lock"
+        def entry(ino, mode):
+            return types.SimpleNamespace(st_mode=mode, st_uid=0, st_gid=0, st_dev=1, st_ino=ino,
+                                         st_nlink=1, st_size=0, st_mtime_ns=1, st_ctime_ns=1)
+        nodes = {fd: entry(fd, stat.S_IFDIR | 0o755) for fd in (10, 11, 12)}
+        nodes[13] = entry(13, stat.S_IFREG | 0o600)
+        def opened(name, flags, dir_fd=None):
+            self.assertFalse(flags & (os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_RDWR))
+            if dir_fd is None:
+                self.assertEqual(name, "/")
+                return 10
+            self.assertTrue(flags & os.O_NOFOLLOW)
+            return dir_fd + 1
+        fake_os = types.SimpleNamespace(**vars(os))
+        fake_os.O_NOATIME = 0
+        fake_os.open, fake_os.close, fake_os.fstat = opened, lambda fd: None, nodes.__getitem__
+        fake_os.stat = lambda name, dir_fd, follow_symlinks: nodes[dir_fd + 1]
+        def absent(*args):
+            raise OSError(errno.ENODATA, "no ACL")
+        fake_os.getxattr = absent
+        with patch.object(c, "os", fake_os):
+            with c.secure(path) as fd:
+                self.assertEqual(fd, 13)
+            for fd, field, value in ((12, "st_mode", stat.S_IFDIR | 0o1777), (12, "st_mode", stat.S_IFDIR | 0o777),
+                                     (12, "st_mode", stat.S_IFDIR | 0o775), (11, "st_mode", stat.S_IFDIR | 0o1777),
+                                     (12, "st_uid", 1), (13, "st_uid", 1), (13, "st_gid", 1),
+                                     (13, "st_nlink", 2), (13, "st_mode", stat.S_IFREG | 0o660),
+                                     (13, "st_mode", stat.S_IFLNK | 0o600)):
+                with self.subTest(fd=fd, field=field, value=value), patch.object(nodes[fd], field, value), \
+                     self.assertRaises(ValueError), c.secure(path):
+                    self.fail("unsafe lock chain accepted")
+            with patch.object(fake_os, "getxattr", return_value=b"acl"), self.assertRaises(ValueError), c.secure(path):
+                self.fail("ACL ignored")
+
+    def test_runtime_accepts_only_isolated_untraced_single_thread(self):
+        fake_sys = types.SimpleNamespace(platform="linux", implementation=types.SimpleNamespace(name="cpython"),
+                                         version_info=(3, 13), executable="/usr/bin/python3.13",
+                                         flags=types.SimpleNamespace(isolated=1, no_site=1, dont_write_bytecode=1),
+                                         orig_argv=["/usr/bin/python3.13", "-ISB", c.__file__, "w0g-once"])
+        null = types.SimpleNamespace(st_dev=1, st_ino=2)
+        fake_os = types.SimpleNamespace(uname=lambda: types.SimpleNamespace(machine="x86_64"), getcwd=lambda: "/",
+                                        environ={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"},
+                                        getresuid=lambda: (0, 0, 0), getresgid=lambda: (0, 0, 0), getgroups=lambda: [],
+                                        path=os.path, fstat=lambda fd: null, stat=lambda p: null,
+                                        listdir=lambda p: ["0", "1", "2", "3"], set_inheritable=lambda *a: None)
+        status = b"Umask:\t0077\nThreads:\t1\nTracerPid:\t0\n"
+        files = {"/etc/debian_version": b"13.1\n", "/proc/self/status": status}
+        with patch.object(c, "sys", fake_sys), patch.object(c, "os", fake_os), \
+             patch.object(Path, "read_bytes", lambda p: files[str(p)]), \
+             patch.object(c.resource, "getrlimit", return_value=(0, 0)), \
+             patch.object(c.signal, "getsignal", return_value=c.signal.SIG_DFL):
+            c.runtime()
+            for attr, change in (("getgroups", lambda: [33]), ("getcwd", lambda: "/fixture"),
+                                 ("listdir", lambda p: ["0", "1", "2", "3", "7"]),
+                                 ("environ", {**fake_os.environ, "PYTHONPATH": "/extra"})):
+                with patch.object(fake_os, attr, change), self.assertRaises(ValueError):
+                    c.runtime()
+            for bad in (status.replace(b"0077", b"0022"), status.replace(b"Pid:\t0", b"Pid:\t1"),
+                        status.replace(b"Threads:\t1", b"Threads:\t2")):
+                with patch.dict(files, {"/proc/self/status": bad}), self.assertRaises(ValueError):
+                    c.runtime()
+            with patch.object(fake_sys.flags, "isolated", 0), self.assertRaises(ValueError):
+                c.runtime()
+
+    def test_service_pid_start_and_status_are_pinned(self):
         service = {"pid": 53, "start": 1700000010}
-        sample = dict(Id="surebet-server-collection-ops.service", LoadState="loaded", Job="",
-                      ActiveState="active", SubState="running", MainPID="53",
-                      ExecMainStartTimestamp="@1700000010")
-        timer = dict(Id="surebet-server-bettracker-backup.timer", LoadState="loaded", Job="",
-                     ActiveState="active", SubState="waiting", NextElapseUSecRealtime="@1700001010")
-        def lines(data):
-            return "".join(f"{key}={value}\n" for key, value in data.items()).encode()
-        c.service_ok(lines(sample), service)
-        c.timer_ok(lines(timer), 1700001010, 1700001000)
-        for diff in ({"MainPID": "54"}, {"ExecMainStartTimestamp": "@1700000011"},
-                     {"ActiveState": "inactive"}, {"SubState": "starting"}):
-            with self.assertRaises(ValueError):
-                c.service_ok(lines({**sample, **diff}), service)
-        for at, until in ((1700001010, 1700001010), (1700001011, 1700001000)):
-            with self.assertRaises(ValueError):
-                c.timer_ok(lines(timer), at, until)
+        c.service_ok(SERVICE, service)
+        for old, new in ((b"MainPID=53", b"MainPID=54"), (b"@1700000010", b"@1700000011"),
+                         (b"active", b"inactive"), (b"running", b"starting"), (b"Job=", b"Job=1")):
+            with self.subTest(field=old), self.assertRaises(ValueError):
+                c.service_ok(SERVICE.replace(old, new), service)
 
     def test_custody_is_per_phase_per_attempt_and_not_an_approval_flag(self):
         request = {"nonce": "1"*64, "phase": "mkdir", "binding": "2"*64}
@@ -324,8 +569,9 @@ class Boundaries(unittest.TestCase):
         events = []
         paths = ("/run/lock/surebet-shared-timing-deploy.lock", "/opt/surebet-server/.release.lock")
         @contextmanager
-        def opening(path):
+        def opening(path, pin):
             i = paths.index(path)
+            self.assertTrue(pin == pins[i])
             try:
                 yield 10 + i
             finally:
@@ -339,7 +585,7 @@ class Boundaries(unittest.TestCase):
             self.assertEqual(pin, [42, fd])
             events.append(("verify", fd-10, held))
         pins = [[42, 10], [42, 11]]
-        with patch.object(c, "secure", opening), patch.object(c, "lock_ok", verify), \
+        with patch.object(c, "open_lock", opening), patch.object(c, "lock_ok", verify), \
              patch.object(c.fcntl, "flock", flock):
             fail = False
             with c.locks(pins) as fds:
@@ -373,6 +619,458 @@ class Boundaries(unittest.TestCase):
                 c.seal(result, packet, set())
 
 
+class TimingLock(unittest.TestCase):
+    """Only the fixed first lock may use the separately verified sticky parent.
+
+    All inodes, mounts and file modes below are synthetic. No real path lookups.
+    """
+    first = "/run/lock/surebet-shared-timing-deploy.lock"
+    second = "/opt/surebet-server/.release.lock"
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.tree, self.opened, self.held, self.acls = {}, {}, set(), set()
+        self.reported = {}
+        self.rw_opens = []
+        self.pins = [[2, 13], [1, 16]]
+        self.mounts = (b"10 9 0:1 / / rw - ext4 fixture rw\n"
+                       b"20 10 0:2 / /run rw,nosuid,nodev - tmpfs tmpfs rw\n")
+        self.protected = b"1\n"
+        for ino, path in enumerate(("/", "/run", "/run/lock", self.first,
+                                    "/opt", "/opt/surebet-server", self.second), 10):
+            mode = stat.S_IFDIR | (0o1777 if path == "/run/lock" else 0o755)
+            if path in (self.first, self.second):
+                mode = stat.S_IFREG | 0o600
+            self.tree[path] = types.SimpleNamespace(
+                st_ino=ino, st_dev=2 if path.startswith("/run") else 1, st_uid=0, st_gid=0, st_mode=mode,
+                st_nlink=1, st_size=0, st_ctime_ns=1, st_mtime_ns=1)
+
+        def locate(name, parent):
+            if parent is None:
+                self.assertEqual(name, "/")
+                return name
+            self.assertNotIn("/", name)
+            return self.opened[parent][0].rstrip("/") + "/" + name
+
+        def lookup(name, *, dir_fd=None, follow_symlinks=True):
+            self.assertFalse(follow_symlinks)
+            path = locate(name, dir_fd)
+            if path not in self.tree:
+                raise FileNotFoundError
+            return self.tree[path]
+
+        def opened(name, flags, *, dir_fd=None):
+            self.assertFalse(flags & (os.O_CREAT | os.O_TRUNC | os.O_WRONLY | os.O_APPEND))
+            self.assertTrue(flags & os.O_CLOEXEC)
+            if dir_fd is not None:
+                self.assertTrue(flags & os.O_NOFOLLOW)
+            path = locate(name, dir_fd)
+            if flags & os.O_ACCMODE == os.O_RDWR:
+                self.assertIn(path, (self.first, self.second))
+                self.assertEqual(flags, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+                self.rw_opens.append(path)
+            else:
+                self.assertEqual(flags & os.O_ACCMODE, os.O_RDONLY)
+            node = self.tree[path]
+            self.assertFalse(stat.S_ISLNK(node.st_mode) or stat.S_ISFIFO(node.st_mode))
+            fd = max(self.opened, default=20) + 1
+            self.opened[fd] = path, node, flags
+            return fd
+
+        def xattr(fd, key):
+            if (self.opened[fd][0], key) in self.acls:
+                return b"fixture"
+            raise OSError(errno.ENODATA, "no ACL")
+
+        def info(path):
+            if path == "/proc/self/mountinfo":
+                return self.mounts
+            if path == "/proc/sys/fs/protected_hardlinks":
+                return self.protected
+            self.assertTrue(path.startswith("/proc/self/fdinfo/"))
+            fd = int(path.rsplit("/", 1)[1])
+            _, s, _ = self.opened[fd]
+            rows = f"mnt_id:\t{s.st_dev*10}\nino:\t{s.st_ino}\n"
+            if fd in self.held:
+                dev, ino = self.reported.get(fd, (s.st_dev, s.st_ino))
+                rows += f"lock:\t1: FLOCK ADVISORY WRITE 41 00:{dev:02x}:{ino} 0 EOF\n"
+            return rows.encode()
+
+        def flock(fd, op):
+            if op == c.fcntl.LOCK_UN:
+                self.held.remove(fd)
+            else:
+                self.assertEqual(op, c.fcntl.LOCK_EX | c.fcntl.LOCK_NB)
+                self.held.add(fd)
+
+        fake_os = types.SimpleNamespace(path=os.path, open=opened, close=self.opened.pop,
+                                        stat=lookup, fstat=lambda fd: self.opened[fd][1], getxattr=xattr,
+                                        getpid=lambda: 41, get_inheritable=lambda fd: False,
+                                        makedev=lambda major, minor: (major << 8) | minor, O_NOATIME=0)
+        for name in ("O_RDONLY", "O_RDWR", "O_ACCMODE", "O_APPEND", "O_DIRECTORY", "O_NONBLOCK",
+                     "O_CLOEXEC", "O_NOFOLLOW"):
+            setattr(fake_os, name, getattr(os, name))
+        stack.enter_context(patch.object(c, "os", fake_os))
+        stack.enter_context(patch.object(c.fcntl, "fcntl", lambda fd, op: self.opened[fd][2]))
+        stack.enter_context(patch.object(c.fcntl, "flock", flock))
+        stack.enter_context(patch.object(c, "Path", lambda path: types.SimpleNamespace(
+            read_bytes=lambda: info(path), read_text=lambda: info(path).decode())))
+
+    def tearDown(self):
+        self.assertFalse(self.held)
+        self.assertFalse(self.opened)
+        self.assertFalse(bool(c._chains))
+
+    @contextmanager
+    def acquired(self):
+        entered = False
+        try:
+            with c.locks(self.pins) as fds:
+                entered = True
+                self.assertIs(type(fds), tuple)
+                self.assertTrue(all(type(fd) is int for fd in fds))
+                self.assertEqual([self.opened[fd][0] for fd in fds], [self.first, self.second])
+                self.assertEqual(self.held, set(fds))
+                yield fds
+        except ValueError:
+            if not entered:
+                self.fail("verified existing timing lock under the fixed sticky ancestor was refused")
+            raise
+
+    def test_pinned_lock_keeps_ancestors_while_unrelated_siblings_turn_over(self):
+        with self.acquired() as fds:
+            original = {path: fd for fd, (path, _, _) in self.opened.items() if path in ("/run", "/run/lock")}
+            self.assertEqual(set(original), {"/run", "/run/lock"})
+            for path in original:
+                parent = self.tree[path]
+                parent.st_size += 1
+                parent.st_nlink += 1
+                parent.st_ctime_ns += 1
+                parent.st_mtime_ns += 1
+            c.lock_ok(self.first, fds[0], self.pins[0], True)
+            for path, fd in original.items():
+                self.assertIs(self.opened[fd][1], self.tree[path])
+
+    def test_permission_is_not_transitive_to_siblings_or_second_lock(self):
+        self.tree["/run/lock/other"] = self.tree[self.first]
+        for path in (self.first, "/run/lock/other"):
+            with self.assertRaises(ValueError), c.secure(path):
+                self.fail("generic path walk accepted a writable parent")
+        for path, mode in (("/run", 0o1777), ("/run/lock", 0o777), ("/run/lock", 0o1775),
+                           ("/run/lock", 0o3777), ("/opt/surebet-server", 0o1777)):
+            with self.subTest(path=path, mode=mode), patch.object(self.tree[path], "st_mode", stat.S_IFDIR | mode), \
+                 self.assertRaises(ValueError), c.locks(self.pins):
+                self.fail("sticky exception escaped its exact path or mode")
+
+    def test_no_absent_unpinned_linked_writable_or_acl_lock(self):
+        with patch.dict(self.tree):
+            del self.tree[self.first]
+            with self.assertRaises((ValueError, FileNotFoundError)), c.locks(self.pins):
+                self.fail("missing entry accepted")
+        for path, key, value in (("/run", "st_gid", 1), ("/run/lock", "st_uid", 1),
+                                 ("/run/lock", "st_gid", 1), (self.first, "st_uid", 1),
+                                 (self.first, "st_gid", 1), (self.first, "st_nlink", 2),
+                                 (self.first, "st_ino", 999), (self.first, "st_mode", stat.S_IFREG | 0o620),
+                                 (self.first, "st_mode", stat.S_IFREG | 0o602),
+                                 (self.first, "st_mode", stat.S_IFLNK | 0o600),
+                                 (self.first, "st_mode", stat.S_IFIFO | 0o600)):
+            with self.subTest(path=path, key=key), patch.object(self.tree[path], key, value), \
+                 self.assertRaises(ValueError), c.locks(self.pins):
+                self.fail("untrusted lock accepted")
+        for path, kind in (("/run", "access"), ("/run/lock", "default"), (self.first, "access")):
+            self.acls = {(path, "system.posix_acl_" + kind)}
+            with self.subTest(path=path), self.assertRaises(ValueError), c.locks(self.pins):
+                self.fail("ACL ignored")
+
+    def test_mount_alias_overlay_and_missing_hardlink_protection_stop(self):
+        for table in (self.mounts.replace(b"tmpfs tmpfs", b"nfs fixture"),
+                      self.mounts + b"21 20 0:2 /lock /alias rw - tmpfs tmpfs rw\n",
+                      self.mounts + b"21 20 0:3 / /run/lock rw - tmpfs tmpfs rw\n",
+                      self.mounts + b"21 20 0:2 /lock/source " + self.first.encode() + b" rw - tmpfs tmpfs rw\n"):
+            with patch.object(self, "mounts", table), self.assertRaises(ValueError), c.locks(self.pins):
+                self.fail("ambiguous mount accepted")
+        with patch.object(self, "protected", b"0\n"), self.assertRaises(ValueError), c.locks(self.pins):
+            self.fail("unprotected hardlinks accepted")
+
+    def test_release_detects_path_swap_and_changed_inode_even_if_pin_still_matches(self):
+        for path in ("/run", "/run/lock", self.first):
+            with self.subTest(path=path), patch.dict(self.tree), self.assertRaises(ValueError), self.acquired():
+                self.tree[path] = types.SimpleNamespace(**{**vars(self.tree[path]), "st_ino": 888})
+        with self.assertRaises(ValueError), self.acquired():
+            # A transient hard link or truncate can leave size, nlink, dev and ino unchanged.
+            self.tree[self.first].st_ctime_ns += 1
+
+    def test_both_locks_reject_unapproved_modes_and_special_files(self):
+        # 0600 is the sole synthetic positive. No deployment modes are assumed.
+        bad = [stat.S_IFREG | mode for mode in (0o400, 0o640, 0o644, 0o620, 0o602, 0o700,
+                                               0o610, 0o601, 0o1600, 0o2600, 0o4600)]
+        bad.extend(kind | 0o600 for kind in (stat.S_IFLNK, stat.S_IFIFO, stat.S_IFSOCK,
+                                             stat.S_IFCHR, stat.S_IFBLK, stat.S_IFDIR))
+        for path in (self.first, self.second):
+            for case, mode in enumerate(bad):
+                with self.subTest(path=path, case=case), patch.object(self.tree[path], "st_mode", mode), \
+                     self.assertRaises(ValueError), c.locks(self.pins):
+                    self.fail("unsupported file accepted")
+
+    def test_unknown_acl_support_cannot_prove_absence(self):
+        for code in (errno.ENOTSUP, errno.EPERM):
+            with patch.object(c.os, "getxattr", side_effect=OSError(code, "unavailable")), \
+                 self.assertRaises(ValueError), c.locks(self.pins):
+                self.fail("unverified ACL state accepted")
+
+    def test_only_verified_leaves_are_opened_rdwr_once_for_the_actual_flock(self):
+        for path in (self.first, self.second):
+            for change in ("pin", "acl", "mount"):
+                self.rw_opens.clear()
+                with self.subTest(path=path, change=change), ExitStack() as edits:
+                    if change == "pin":
+                        edits.enter_context(patch.object(self.tree[path], "st_ino", 999))
+                    elif change == "acl":
+                        edits.enter_context(patch.object(self, "acls", {(path, "system.posix_acl_access")}))
+                    else:
+                        table = self.mounts + b"31 10 0:3 / " + path.encode() + b" rw - ext4 fixture rw\n"
+                        edits.enter_context(patch.object(self, "mounts", table))
+                    with self.assertRaises(ValueError), c.locks(self.pins):
+                        self.fail("unverified file admitted")
+                    self.assertNotIn(path, self.rw_opens)
+        self.rw_opens.clear()
+        with self.acquired() as fds:
+            self.assertEqual(self.rw_opens, [self.first, self.second])
+            for fd in fds:
+                self.assertEqual(self.opened[fd][2], os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+
+    def test_change_between_prevalidation_and_rdwr_open_stops_before_flock(self):
+        original = c.os.open
+        def changed(name, flags, *, dir_fd=None):
+            fd = original(name, flags, dir_fd=dir_fd)
+            if flags & os.O_ACCMODE == os.O_RDWR:
+                self.tree[self.first].st_ctime_ns += 1
+            return fd
+        with patch.object(c.os, "open", changed), patch.object(c.fcntl, "flock", side_effect=AssertionError), \
+             self.assertRaises(ValueError), c.locks(self.pins):
+            self.fail("lock changed during acquisition")
+
+    def test_lock_fd_must_remain_rdwr_nofollow_and_noninheritable(self):
+        with self.acquired() as fds:
+            for path, fd, pin in zip((self.first, self.second), fds, self.pins):
+                flags = self.opened[fd][2] & ~os.O_ACCMODE
+                for bad in ((flags & ~os.O_NOFOLLOW) | os.O_RDWR, flags | os.O_RDONLY,
+                            flags | os.O_WRONLY, flags | os.O_RDWR | os.O_APPEND):
+                    with self.subTest(path=path, flags=bad), patch.object(c.fcntl, "fcntl", return_value=bad), \
+                         self.assertRaises(ValueError):
+                        c.lock_ok(path, fd, pin, True)
+                with patch.object(c.os, "get_inheritable", return_value=True), self.assertRaises(ValueError):
+                    c.lock_ok(path, fd, pin, True)
+
+    def test_fdinfo_lock_row_must_match_device_and_inode_at_check_and_release(self):
+        for i, path in enumerate((self.first, self.second)):
+            dev, ino = self.pins[i]
+            for field, wrong in (("device", (dev + 1, ino)), ("inode", (dev, ino + 1))):
+                with self.subTest(path=path, field=field, stage="check"), self.acquired() as fds:
+                    with patch.dict(self.reported, {fds[i]: wrong}), self.assertRaises(ValueError):
+                        c.lock_ok(path, fds[i], self.pins[i], True)
+                with self.subTest(path=path, field=field, stage="release"), patch.dict(self.reported), \
+                     self.assertRaises(ValueError), self.acquired() as fds:
+                    self.reported[fds[i]] = wrong
+
+    def test_mount_must_cover_each_pinned_component(self):
+        # A matching device somewhere in the ancestry cannot justify a covered FD.
+        self.tree["/opt/surebet-server"].st_dev = self.tree[self.second].st_dev = 3
+        self.pins[1][0] = 3
+        for point in (b"/", b"/opt"):
+            table = self.mounts + b"30 10 0:3 / " + point + b" rw - ext4 fixture rw\n"
+            with self.subTest(point=point), patch.object(self, "mounts", table), \
+                 self.assertRaises(ValueError), c.locks(self.pins):
+                self.fail("stacked mount or wrong covering mount accepted")
+
+    def test_release_rechecks_original_stamp_permissions_and_mount_topology(self):
+        for path in (self.first, self.second):
+            for field in ("st_ctime_ns", "st_mtime_ns", "st_size", "st_mode", "st_nlink", "st_uid", "st_gid"):
+                with self.subTest(path=path, field=field), ExitStack() as edits, \
+                     self.assertRaises(ValueError), self.acquired():
+                    node = self.tree[path]
+                    edits.enter_context(patch.object(node, field, getattr(node, field) + 1))
+            with patch.object(self, "acls", set()), self.assertRaises(ValueError), self.acquired():
+                self.acls.add((path, "system.posix_acl_access"))
+        with patch.object(self, "protected", self.protected), self.assertRaises(ValueError), self.acquired():
+            self.protected = b"0\n"
+        with self.assertRaises(ValueError), self.acquired():
+            self.mounts = self.mounts.replace(b"20 10 ", b"20 99 ")
+
+
+class SimulatedOperation(unittest.TestCase):
+    """Keep the caller's checks; replace only external processes, custody and filesystem I/O."""
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.phases, self.commands, self.reads = [], [], []
+        self.units = {c.GUARD: GUARD, c.OPS: SERVICE, c.TIMER: TIMER}
+        for name in OFF_UNITS:
+            self.units[name] = (f"Id={name}\nLoadState=loaded\nActiveState=inactive\n"
+                                "SubState=dead\nMainPID=0\nJob=\n").encode()
+        self.raw = {"NextElapseUSecRealtime": b"t 1700001010123456\n",
+                    "LastTriggerUSec": b"t 1699999000123456\n"}
+        self.approved = False
+        self.audit = types.SimpleNamespace(st_dev=10, st_ino=12)
+        self.view = self.audit
+        self.proc = b"53 (ops (worker)) S " + b"0 " * 18 + b"456\n"
+        self.data = {}
+
+        def artifact(path, body=b"synthetic"):
+            self.data[path] = body
+            return {"path": path, "sha256": hashlib.sha256(body).hexdigest()}
+
+        identity = b"""
+from types import SimpleNamespace
+def Evidence(*args): return args
+def challenge(e): return b'x'*32
+def Witness(*args): return args
+def record(e, checkpoint, witness):
+    for phase in ('entry', 'mkdir', 'write', 'final'):
+        if checkpoint(phase) is not True: raise ValueError
+    return SimpleNamespace(ok=True, stage='record', leaf='w0f-identity-20300101T010000000001Z')
+"""
+        self.plan = {
+            "scope": "w0g.identity.once", "issued": 1700000100, "expires": 1700000900,
+            "nonce": "1"*64, "account": "2"*64, "facts": "3"*64,
+            "guard": TIMES.copy(), "timer": 1700001010, "timer_margin": 100, "reserve_ns": 2*NS,
+            "host": {"node": "local", "boot": "fixture", "namespace": [10, 12],
+                     "mounts": hashlib.sha256(b"table").hexdigest()},
+            "service": {"pid": 53, "start": 1700000010, "start_ticks": 456,
+                        "code": artifact("/fixture/surebet/server/collection_ops.py")},
+            "off_units": OFF_UNITS.copy(), "locks": [[10, 11], [10, 12]],
+            "identity": artifact("/fixture/identity.py", identity), "caller": artifact(c.__file__),
+            "marker": {**artifact("/fixture/marker", b"off\n"), "off_sha256": "4"*64},
+            "w0b": {"script": artifact("/fixture/b/rollback.py"), "stdout": "verified\n",
+                    "inventory": artifact("/fixture/b/inventory", encoded({"databases": {AUDIT: {"size": 8192}}}))},
+            "w0c": {"script": artifact("/fixture/c/rollback.py"), "stdout": "verified\n",
+                    "inventory": artifact("/fixture/c/inventory", encoded({
+                        "marker": {"path": "/fixture/marker", "target": "off", "present": False},
+                        "off_sha256": "4"*64}))},
+        }
+
+        def read(path):
+            return {"/proc/sys/kernel/random/boot_id": b"fixture\n", "/proc/self/mountinfo": b"table",
+                    "/proc/53/stat": self.proc}[str(path)]
+
+        def status(path, **kwargs):
+            return {"/proc/self/ns/mnt": self.audit, "/proc/53/root" + AUDIT: self.view, AUDIT: self.audit}[path]
+
+        def lstat(path):
+            if path == "/run/surebet-server/live-approved" and not self.approved:
+                raise FileNotFoundError
+            self.assertIn(path, ("/run/surebet-server", "/run/surebet-server/live-approved"))
+            return types.SimpleNamespace(st_mode=stat.S_IFDIR)
+
+        def pin(spec, pid=None):
+            path = spec["path"]
+            self.assertEqual(pid, 53 if path.endswith("collection_ops.py") else None)
+            return self.data[path], (1, list(self.data).index(path) + 1)
+
+        def answer(peer, request, tick):
+            self.phases.append(request["phase"])
+            if request["phase"] == "begin":
+                return self.plan
+            return {**request, "facts": self.plan["facts"]}
+
+        @contextmanager
+        def observed(source, request, after, tick):
+            self.assertEqual(request, b"x"*32)
+            packet = struct.pack("!32sIIQ8Q32s", request, 41, 42, after+1, *range(1, 9), b"y"*32)
+            yield 42, packet, hashlib.sha256(packet).digest()
+
+        fake_os = types.SimpleNamespace(path=os.path, stat=status, lstat=lstat, urandom=lambda n: b"\x11"*n,
+                                        uname=lambda: types.SimpleNamespace(nodename="local"))
+        for obj, name, replacement in (
+                (c, "os", fake_os), (c, "Path", lambda path: types.SimpleNamespace(read_bytes=lambda: read(path))),
+                (c.time, "time_ns", lambda: 1700000101*NS),
+                (c.subprocess, "Popen", self.process), (c, "pinned", pin), (c, "exchange", answer),
+                (c, "resources", lambda prev: ()), (c, "locks", lambda pins: nullcontext((11, 12))),
+                (c, "lock_ok", lambda *args: None), (c, "existing", set), (c, "observation", observed),
+                (c, "verify_new", lambda leaf: (b"1 2 3 4 5 6 7 8\n", (2, 3)))):
+            stack.enter_context(patch.object(obj, name, replacement))
+
+    def process(self, argv, **kw):
+        self.assertTrue(kw["close_fds"] and kw["cwd"] == "/")
+        if argv[0] == "/usr/bin/systemctl":
+            self.assertIn("--timestamp=unix", argv)
+            self.assertIn("show", argv)
+            fields = set(argv[argv.index("-p")+1].split(","))
+            name = argv[-1]
+            self.reads.append(name)
+            out = b"".join(line for line in self.units[name].splitlines(keepends=True)
+                           if line.split(b"=", 1)[0].decode() in fields)
+        elif argv[0] == "/usr/bin/busctl":
+            self.assertEqual(argv[-5:-1], ["get-property", "org.freedesktop.systemd1",
+                             "/org/freedesktop/systemd1/unit/surebet_2dserver_2dbettracker_2dbackup_2etimer",
+                             "org.freedesktop.systemd1.Timer"])
+            self.reads.append(argv[-1])
+            out = self.raw[argv[-1]]
+        elif argv[0] == "/usr/bin/python3.13":
+            self.assertEqual(argv[1:], ["-ISB", "/fixture/identity.py", "inspect"])
+            self.commands.append("inspect")
+            out = b"ok inspect\n"
+        else:
+            self.assertEqual((argv[0], argv[-1]), ("/usr/bin/timeout", "--check"))
+            self.commands.append(argv[-2])
+            out = b"verified\n"
+        return types.SimpleNamespace(returncode=0, communicate=lambda timeout: (out, b""))
+
+    def test_raw_timer_is_independent_of_human_display(self):
+        # Isolate timer RED from the separate guard timestamp mismatch.
+        with patch.object(c, "guard"):
+            try:
+                c.operational(self.plan, lambda: NS)
+            except (ValueError, KeyError):
+                self.fail("valid raw timer rejected when systemctl displays local dates")
+        self.assertIn("NextElapseUSecRealtime", self.reads)
+        self.assertIn("LastTriggerUSec", self.reads)
+        self.assertTrue(set(OFF_UNITS + [c.GUARD, c.OPS, c.TIMER]) <= set(self.reads))
+
+    def test_raw_timer_invalid_stale_changed_and_boundary(self):
+        for key in self.raw:
+            for value in (b"t 0\n", b"t 18446744073709551615\n", b"t 18446744073709551616\n",
+                          b"t -1\n", b"u 1700001010123456\n", b"t 123\nextra\n", b"@1700001010\n",
+                          b"t 1700001010000000\nt 1700001010000000\n", b"Wed 2023-11-15 01:30:00 CET\n"):
+                with self.subTest(key=key, value=value), patch.dict(self.raw, {key: value}), \
+                     self.assertRaises(ValueError):
+                    c.operational(self.plan, lambda: NS)
+        for key, value in (("timer", 1700001011), ("timer_margin", 110)):
+            with patch.dict(self.plan, {key: value}), self.assertRaises(ValueError):
+                c.operational(self.plan, lambda: NS)
+        with patch.dict(self.raw, {"LastTriggerUSec": b"t 1700000100000000\n"}), self.assertRaises(ValueError):
+            c.operational(self.plan, lambda: NS)
+
+    def test_operational_rejects_queue_state_marker_pid_and_view_changes(self):
+        for name, old, new in ((c.TIMER, b"Job=", b"Job=1"), (c.TIMER, b"waiting", b"running"),
+                               (c.TIMER, b"active", b"inactive"), (c.GUARD, b"Job=", b"Job=1"),
+                               (c.OPS, b"running", b"failed"), (c.OPS, b"PID=53", b"PID=54"),
+                               *((unit, b"dead", b"running") for unit in OFF_UNITS)):
+            with self.subTest(name=name, old=old), patch.dict(self.units, {name: self.units[name].replace(old, new)}), \
+                 self.assertRaises(ValueError):
+                c.operational(self.plan, lambda: NS)
+        for key, value in (("approved", True), ("proc", self.proc.replace(b"456", b"457")),
+                           ("view", types.SimpleNamespace(st_dev=10, st_ino=13))):
+            with patch.object(self, key, value), self.assertRaises(ValueError):
+                c.operational(self.plan, lambda: NS)
+
+    def test_start_to_finish_preserves_checks_and_no_history_replay(self):
+        attempt = c.Attempt()
+        try:
+            attempt.start(object())
+        except (ValueError, KeyError):
+            self.fail("valid supervised attempt rejected before inspect")
+        self.assertEqual(attempt.size, 8192)
+        attempt.finish(attempt.execute())
+        self.assertEqual(self.commands, ["inspect", "/fixture/b/rollback.py", "/fixture/c/rollback.py"])
+        self.assertEqual(self.phases, ["begin", "locked", "inspected", "checked_b", "checked_c", "approve",
+                                       "entry", "mkdir", "write", "final", "post", "released", "finish"])
+        for key in OFF_UNITS + [c.GUARD, c.OPS, c.TIMER, "NextElapseUSecRealtime", "LastTriggerUSec"]:
+            self.assertGreaterEqual(self.reads.count(key), 12)
+
+
 class Flow(unittest.TestCase):
     def test_approval_is_specific_to_observed_packet_and_is_single_use(self):
         run = c.Attempt()
@@ -393,14 +1091,6 @@ class Flow(unittest.TestCase):
         with patch.object(c, "locks", side_effect=AssertionError("re-acquired")):
             with self.assertRaises(ValueError):
                 run.execute()
-
-    def test_guard_and_timer_reject_queued_jobs(self):
-        timer = (b"Id=surebet-server-bettracker-backup.timer\nLoadState=loaded\nActiveState=active\n"
-                 b"SubState=waiting\nNextElapseUSecRealtime=@1700001010\nJob=1\n")
-        with self.assertRaises(ValueError):
-            c.timer_ok(timer, 1700001010, 1700001000)
-        with self.assertRaises(ValueError):
-            c.guard(GUARD.replace(b"Job=", b"Job=3"), TIMES)
 
     def test_history_rejects_outer_timeout_even_when_process_returns_success(self):
         with patch.object(c.subprocess, "Popen") as process, \
