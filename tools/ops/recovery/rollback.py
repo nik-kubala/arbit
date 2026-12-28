@@ -109,7 +109,7 @@ class Backup(NamedTuple):
     db: dict
     checksum: dict
     meta: dict | None
-    source: str
+    source: dict
     created_us: int | None
 
 
@@ -156,9 +156,9 @@ def extension(doc, items):
     check_archive(prior, frozen)
     require([p["date"] for p in prior] == HISTORY and doc["daily"][:2] == prior[1:], "daily")
 
-    source = inspector["source"]
-    require(any(r["role"] == "sqlite" and r["original"] == source for r in items.values()),
-            "source")
+    source = next((r for r in items.values()
+                   if r["role"] == "sqlite" and r["original"] == inspector["source"]), None)
+    require(source is not None, "source")
     fields = {"date", "timezone", "source", "snapshot_id", "baseline_sha256",
               "items", "writer", "revision", "evidence"}
     for proof, writer, revision in (
@@ -166,7 +166,7 @@ def extension(doc, items):
             (timer, "surebet-server-bettracker-backup.timer", "67f7d55f6ca09331488c68fc9f65c6267cf3643e")):
         require(set(proof) == (fields | {"created_us"} if proof is timer else fields)
                 and proof["writer"] == writer and proof["revision"] == revision
-                and proof["snapshot_id"] == doc["snapshot_id"] and proof["source"] == source
+                and proof["snapshot_id"] == doc["snapshot_id"] and proof["source"] == source["original"]
                 and proof["baseline_sha256"] == baseline_pin
                 and proof["timezone"] == LOCAL and proof["date"] == DAY, "writer")
 
@@ -411,9 +411,13 @@ def check_producer(backup, observed):
                         expected_sha256=db["sha256"], sidecars_found=[], error_codes=[], errors=[],
                         journal_rows=seq, control=control)
     meta = dict(**common, format_version=1, verified=True, created_at=stamp, created_us=us,
-                source_db_name=os.path.basename(backup.source), journal_mode="delete",
+                source_db_name=os.path.basename(backup.source["original"]), journal_mode="delete",
                 verify_result=verification)
     require(observed[backup.meta["id"]] == canonical(meta) + b"\n", "timer")
+    if backup.created_us is not None:
+        # The current capture follows the pinned timer on the same insert-only ledger.
+        source_seq, _, _ = observed[backup.source["id"]]
+        require(source_seq >= seq, "source")
 
 
 def restore(stream, size, unchanged, tracker):
@@ -514,7 +518,7 @@ def run(root, payload, seal):
     manifest_before, raw = control(root, "inventory.json", inventory_pin, 8 << 20)
     snapshot_id, items, daily_count, backups = inventory(raw, cwd)
     files = audit(root, payload, items)
-    selected = {row["id"] for b in backups for row in (b.db, b.checksum, b.meta) if row}
+    selected = {row["id"] for b in backups for row in (b.db, b.checksum, b.meta, b.source) if row}
     observed = {}
 
     def unchanged(key=None):

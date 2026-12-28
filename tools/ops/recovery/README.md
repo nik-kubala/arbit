@@ -133,6 +133,15 @@ kontrolovaných manifestov je 64 KiB. Týchto päť konkrétnych DB musí byť
 osobný BetTracker v2 (Inspector WAL, časovač DELETE). Kontrolujú sa aj údaje
 obnovenej DB o verzii, poradí a pri časovači o stave `control`.
 
+Pri `--seal` aj `--check` sa podľa spoločnej cesty `source` overí aj obnovená
+aktuálna kópia z roly `sqlite`: `application_id=0x42545452`, `user_version=2`,
+tabuľky `events` a `control`, poradie udalostí a riadok riadenia. Zachytenie
+musí nasledovať po bode časovača z 28. 12. v tej istej histórii. Udalosti sa
+iba pridávajú, preto `MAX(events.seq)` musí byť aspoň `last_seq` tohto bodu.
+Uzavretá kópia môže mať WAL aj DELETE (online postup #77 ju prepína na DELETE).
+Schéma a poradie samy nedokazujú zhodu histórie ani úplnosť účtovníctva.
+Pri výmene DB, prerušení histórie alebo neistej identite zdroja STOP.
+
 **Externé piny:** pred oboma spusteniami v2 exportuj okrem dvoch spoločných
 pinov aj `RECOVERY_W0B_SHA256` (pôvodné bajty) a `RECOVERY_BASELINE_SHA256`,
 `RECOVERY_INSPECTOR_SHA256`, `RECOVERY_TIMER_SHA256` (každý pre príslušný

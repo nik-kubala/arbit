@@ -661,9 +661,23 @@ class VersionTwo(Fixture):
                      meta_sha256=aux["sha256"])
         return [db, sha, aux], point
 
+    def online_source(self, seed, *, advance=False):
+        # Exercise SQLite backup from an open WAL ledger, closing a DELETE copy as in #77.
+        with tempfile.TemporaryDirectory() as tmp:
+            live, copy = Path(tmp) / "live", Path(tmp) / "closed"
+            shutil.copyfile(self.payload / seed, live)
+            with closing(sqlite3.connect(live)) as src, closing(sqlite3.connect(copy)) as dst:
+                self.assertEqual(src.execute("PRAGMA journal_mode=WAL").fetchone(), ("wal",))
+                if advance:
+                    src.execute("INSERT INTO events DEFAULT VALUES")
+                    src.commit()
+                src.backup(dst)
+                self.assertEqual(dst.execute("PRAGMA journal_mode=DELETE").fetchone(), ("delete",))
+                self.assertGreater(dst.execute("SELECT MAX(seq) FROM events").fetchone()[0], 0)
+            return copy.read_bytes()
+
     def setUp(self):
         super().setUp()
-        self.items["sqlite_0"]["original"] = "/source/tracker.db"
         for row in self.items.values():
             if row["role"] in {"legacy_db", "legacy_file"}:
                 row["original"] = row["original"].replace("/unmounted/", "/archive/")
@@ -685,6 +699,7 @@ class VersionTwo(Fixture):
         check = self.put("midnight_sha", "legacy_file", inspector["original"] + ".sha256",
                          canonical(report))
         timer, point = self.scheduled(28, 1798424345123456, 5, "timer_db", "timer_sha", "timer_meta")
+        self.put("sqlite_0", "sqlite", "/source/tracker.db", self.online_source("timer_db", advance=True))
         common = dict(snapshot_id=self.doc["snapshot_id"], baseline_sha256=digest(canonical(base)),
                       date="2026-12-28", timezone="Europe/Bratislava", source="/source/tracker.db")
         self.doc.update(
@@ -835,6 +850,105 @@ def command():
             if key == point["db"]:
                 point["sha256"] = row["sha256"]
         self.approve()
+
+    def test_swapping_two_current_sqlite_destinations_breaks_tracker_binding(self):
+        self.success()
+        tracker, other = self.items["sqlite_0"], self.items["sqlite_1"]
+        tracker["original"], other["original"] = other["original"], tracker["original"]
+        self.approve()
+        self.denied(check=True)
+
+    def test_online_source_cannot_predate_the_new_timer_point(self):
+        self.repin_file("sqlite_0", self.online_source("midnight"))  # seq 4 vs 5
+        self.denied()
+        self.assertFalse(self.installed.exists())
+
+    def test_closed_delete_copy_at_the_timer_sequence_is_accepted(self):
+        self.repin_file("sqlite_0", self.online_source("timer_db"))  # seq 5 vs 5
+        self.success()
+
+    def refused_as(self, reason):
+        result = self.invoke()
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (1, "", f"FAIL {reason}\n"))
+        self.assertFalse(self.installed.exists())
+
+    def revise_archive(self, keys, *changes):
+        # Keep names, embedded references, file digests, daily points and pins in sync.
+        for key in keys:
+            row = self.items[key]
+            data = (self.payload / key).read_bytes()
+            for old, new in changes:
+                row["original"] = row["original"].replace(old, new)
+                if row["role"] == "legacy_file":
+                    data = data.replace(old.encode(), new.encode())
+            self.repin_file(key, data)
+
+    def test_timer_one_second_late_even_with_consistent_name_and_both_manifests(self):
+        self.doc["timer"]["created_us"] = 1798424346123456
+        self.revise_archive(("timer_db", "timer_sha", "timer_meta"),
+                            ("1798424345123456", "1798424346123456"),
+                            ("T021905Z", "T021906Z"), ("T02:19:05Z", "T02:19:06Z"))
+        self.refused_as("daily")
+
+    def test_historical_timer_dated_25_utc_but_26_in_bratislava(self):
+        self.revise_archive(("legacy_db_0", "legacy_file_0", "legacy_file_67"),
+                            ("1798165145100000", "1798239600000000"),
+                            ("T021905Z", "T230000Z"), ("T02:19:05Z", "T23:00:00Z"))
+        self.refused_as("timer")
+
+    def test_timer_name_with_noncanonical_sequence_even_when_meta_agrees(self):
+        self.revise_archive(("timer_db", "timer_sha", "timer_meta"), ("-seq5-", "-seq05-"))
+        self.refused_as("timer")
+
+    def test_tracker_must_have_personal_application_id_and_schema_v2(self):
+        path = self.payload / "sqlite_0"
+        original = path.read_bytes()
+        for setting in ("application_id=0x4254444D", "user_version=1"):
+            with self.subTest(setting=setting):
+                with closing(sqlite3.connect(path)) as db:
+                    db.execute("PRAGMA " + setting)
+                self.repin_file("sqlite_0", path.read_bytes())
+                self.refused_as("tracker")
+                self.repin_file("sqlite_0", original)
+
+    def test_archived_journal_modes_cannot_be_interchanged_even_with_updated_digests(self):
+        for key, mode, sidecars, reason in (
+                ("midnight", "delete", ("midnight_sha",), "inspector"),
+                ("timer_db", "wal", ("timer_sha", "timer_meta"), "timer")):
+            with self.subTest(key=key):
+                path = self.payload / key
+                original, old = path.read_bytes(), self.items[key]["sha256"]
+                with closing(sqlite3.connect(path)) as db:
+                    self.assertEqual(db.execute("PRAGMA journal_mode=" + mode).fetchone(), (mode,))
+                self.assertEqual(path.stat().st_size, len(original))
+                self.repin_file(key, path.read_bytes())
+                new = self.items[key]["sha256"]
+                self.revise_archive(sidecars, (old, new), (old[:12], new[:12]))
+                self.refused_as(reason)
+                self.repin_file(key, original)
+                self.revise_archive(sidecars, (new, old), (new[:12], old[:12]))
+
+    def test_distinct_evidence_ids_cannot_share_the_same_bytes(self):
+        data = (self.payload / "inspector_record").read_bytes()
+        self.doc["timer"]["evidence"]["sha256"] = digest(data)
+        self.repin_file("timer_record", data)
+        self.refused_as("evidence")
+
+    def test_both_proofs_agreeing_on_absent_source_with_right_basename_is_insufficient(self):
+        for group in ("inspector", "timer"):
+            self.doc[group]["source"] = "/missing/tracker.db"
+        self.approve()
+        self.refused_as("source")
+
+    def test_manifest_size_cap_precedes_canonical_format_check(self):
+        for key in ("timer_sha", "timer_meta"):
+            raw = (self.payload / key).read_bytes()
+            for size, reason in ((65536, "timer"), (65537, "size")):
+                with self.subTest(key=key, size=size):
+                    self.repin_file(key, raw.ljust(size))
+                    self.refused_as(reason)
+            self.repin_file(key, raw)
 
     def test_timer_with_matching_digests_but_invalid_first_sequence_is_not_verified(self):
         old = self.items["timer_db"]["sha256"]
