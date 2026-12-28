@@ -55,7 +55,9 @@ Prázdny súpis teda spochybní jednotku z toho istého času. Kratší zoznam a
 do porovnania nevstupujú. Rozpor sám zákaz nevytvára. Zostáva najvyššie nezrušené minimum.
 Význam nuly nie je doložený. Hodnota minima sa podľa [C1](../../SHARED_CONTRACTS.md) exportuje iba
 v `extra.min_multiple`; pri nule chýba rovnako ako pri chýbajúcom pravidle.
-Výslovná `1` sa exportuje a sólo stávku neobmedzuje.
+Účinné minimum sa uplatní až pri exporte. Po uvoľnení zostane pri cene výslovná `1`, ak ju
+niesla pôvodná odpoveď. Pri rovnakom čase a zhodnej mriežke má uzamknutý tip prednosť
+pred otvoreným v oboch poradiach. Jeho potvrdenie obnoví až novšia otvorená ponuka.
 Nula, chýbajúce pravidlo, zoznam ani neúplný detail zákaz nezrušia. Bez známeho zákazu zostáva
 v platnosti pôvodný výpočet spoločného mosta.
 
@@ -85,7 +87,8 @@ podľa doručenia. Súpis starší alebo súčasný s vyradeným časom už neza
 môže však vyvrátiť poslednú uchovanú.
 
 Pravidlá sa vedú osobitne pre každý doložený štart zápasu; návrat na pôvodný termín obnoví jeho zákazy.
-Čiastočný detail s novým termínom zákaz uloží, ale ceny ani časy nemení: zápas čaká ako neúplný
-s `identity_conflict` na novší úplný detail. Pri prekročení limitu 64 sa pozastaví iba dotknutý
+Pri zhodnom ID zápasu, športe a tímoch môže zákaz z nového termínu čakať aj bez spoločnej
+referencie či ID súťaže. Rozporné identifikátory ho vylúčia. Ceny a časy pôvodného termínu
+sa nemenia, kým presun nepotvrdí úplný detail. Pri prekročení limitu 64 sa pozastaví iba dotknutý
 termín; ak ho nemožno určiť alebo pribudne druhý, zápas ostane pozastavený až do vymazania.
 Vymazaním zápasu pamäť zaniká.

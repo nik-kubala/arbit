@@ -216,9 +216,14 @@ def _contradicts(a: Fixture, b: Fixture) -> bool:
 
 
 def _same_limit_event(a: Fixture, b: Fixture) -> bool:
-    """Zákaz možno uložiť aj pre iný doložený termín toho istého zápasu."""
-    return (not _contradicts(a, b) and a.status == b.status
-            and (not _schedule_differs(a, b) or _same_schedule_identity(a, b)))
+    """Zákaz čaká pod svojím štartom aj bez spoločného ID súťaže či referencie.
+
+    Prijatie cien a uvoľnenie zákazu naďalej vyžadujú overenie zmeny termínu.
+    """
+    if a.id != b.id or a.status != b.status or _contradicts(a, b):
+        return False
+    return not _schedule_differs(a, b) or bool(
+        a.sport_raw == b.sport_raw and a.home and a.away and (a.home, a.away) == (b.home, b.away))
 
 
 def _with_header(detail: Fixture, header: Fixture) -> Fixture:
@@ -699,7 +704,7 @@ class CaptureSource:
         detail = self._details.get(eid)
         listed = self._listed.get(eid)
         if detail is None:
-            return self._listed[eid].fixture
+            return listed.limits.project(listed.fixture) if listed.limits else listed.fixture
         d_fx = detail.fixture
         l_fx = listed.fixture if listed is not None else None
         l_closed = listed.closed_at if listed is not None else 0.0
@@ -713,7 +718,7 @@ class CaptureSource:
                 and cached[4] == detail.schedule_pending
                 and cached[6] == l_closed):
             return cached[7]
-        fx = d_fx
+        fx = detail.limits.project(d_fx) if detail.limits else d_fx
         head = l_fx
         if max(detail.closed_at, l_closed) > detail.complete_at:
             fx = replace(fx, status=CLOSED)

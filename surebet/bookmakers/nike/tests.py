@@ -2348,6 +2348,93 @@ def _rescheduled(kind, at, minimum, *, start=14400, **kw):
     return item
 
 
+def test_min_multiple_delayed_release_keeps_locks():
+    failures = []
+    for kind in ("list", "partial"):
+        release = _order_capture("full", 3, 1)
+        for late in (False, True):
+            for locked_first in (False, True):
+                step, result = _roster_steps()
+                step(_order_capture("full", 2, 3))
+                if not late:
+                    step(release)
+                step(_order_capture(kind, 4, 0, price=2.10, locked=locked_first))
+                state = step(_order_capture(kind, 4, 0, price=2.10, locked=not locked_first))
+                if late:
+                    state = step(release)
+                (m,), events, report = state
+                assert m.confirmed_at == AT + 4 and "min_multiple" not in m.extra
+                assert m.selections[1].offered and selection_stamp(m.selections[1]) == AT + 4
+                rival = testkit.rival(events[0], "OtherBook", {"btts": {"no": 2.08}}, updated=AT + 6)
+                arbs = find_surebets(merge_sources([events, [rival]]), min_profit=0.5, now=AT + 6)
+                if m.selections[0].offered or selection_stamp(m.selections[0]) or report.quotes != 1 or arbs:
+                    failures.append((kind, late, locked_first, report.quotes, len(arbs)))
+                assert result(step(_order_capture(kind, 5, 0)), 5, 2.06) == (1, None, 2, 0, ["btts"])
+    assert not failures, failures
+
+
+def test_min_multiple_delayed_release_preserves_explicit_one_only():
+    failures = []
+    for kind in ("list", "partial"):
+        release = _order_capture("full", 3, 1)
+        for late in (False, True):
+            for native in (1, 0, None):
+                step = _retained_steps()
+                step(_order_capture("full", 1, 3))
+                price = _order_capture(kind, 4, native, price=2.10)
+                for item in ((price, release) if late else (release, price)):
+                    fx, quotes = step(item)
+                market, = fx.markets
+                assert market.confirmed_at == AT + 4 and market.selections[0].price == 2.10 and quotes == 2
+                assert not {"native_min_multiple", "min_multiple_at"} & market.extra.keys()
+                if market.extra.get("min_multiple") != (1 if native == 1 else None):
+                    failures.append((kind, late, native))
+    assert not failures, failures
+
+
+def test_min_multiple_reschedule_without_shared_identifier_waits_for_matching_start():
+    failures = []
+    for kind in ("list", "partial", "full"):
+        ban = _rescheduled(kind, 2, 4, price=1.88)
+        del ban["data"]["sportEvents"][0]["tournamentId"]
+        for start in (10800, 14400):
+            confirmed = _rescheduled("full", 3, 0, start=start, price=2.10)
+            for order in ((ban, confirmed), (confirmed, ban)):
+                step = _retained_steps()
+                step(_order_capture("full", 1, 3))
+                fx, quotes = step(order[0])
+                if order[0] is ban:
+                    assert fx.identity_conflict and not quotes and fx.start == AT + 7200
+                    assert fx.markets[0].confirmed_at == AT + 1 and market_min_multiple(fx.markets[0]) == 3
+                fx, quotes = step(order[1])
+                assert fx.start == AT + start and not fx.identity_conflict
+                m, = fx.markets
+                assert m.confirmed_at == selection_stamp(m.selections[0]) == AT + 3
+                assert m.selections[0].price == 2.10
+                expected = (4, AT + 2, 0) if start == 14400 else (None, None, 2)
+                if (m.extra.get("min_multiple"), m.extra.get("min_multiple_at"), quotes) != expected:
+                    failures.append((kind, start, order[0] is ban, quotes))
+                assert step(_rescheduled("full", 5, 1, start=start))[1] == 2
+    assert not failures, failures
+
+
+def test_min_multiple_pending_reference_must_not_cross_fixtures():
+    for kind in ("partial", "full"):
+        ban = _rescheduled(kind, 2, 4)
+        event, = ban["data"]["sportEvents"]
+        del event["tournamentId"]
+        event["statisticsId"] = "51"
+        for ref, expected in (("51", 0), ("52", 2)):
+            step = _retained_steps()
+            step(_order_capture("full", 1, 1))
+            step(ban)
+            confirmed = _rescheduled("full", 3, 0)
+            confirmed["data"]["sportEvents"][0]["statisticsId"] = ref
+            fx, quotes = step(confirmed)
+            assert fx.start == AT + 14400 and not fx.identity_conflict
+            assert quotes == expected, (kind, ref, quotes)
+
+
 def test_min_multiple_retained_new_start_before_and_after_confirmation():
     from itertools import permutations
 
@@ -3249,6 +3336,10 @@ def run():
     test_min_multiple_roster_release_survives_shorter_list()
     test_min_multiple_roster_ties_before_or_after_newer_detail()
     test_min_multiple_roster_repeated_prices_do_not_decide_a_release()
+    test_min_multiple_delayed_release_keeps_locks()
+    test_min_multiple_delayed_release_preserves_explicit_one_only()
+    test_min_multiple_reschedule_without_shared_identifier_waits_for_matching_start()
+    test_min_multiple_pending_reference_must_not_cross_fixtures()
     test_min_multiple_retained_new_start_before_and_after_confirmation()
     test_min_multiple_retained_pending_start_isolated_from_old_prices_and_other_grids()
     test_min_multiple_retained_missing_start_does_not_forget_a_ban()
