@@ -52,6 +52,7 @@ def _ts(s: str) -> datetime | None:
 
 
 class Polymarket:
+    _log_service = "Polymarket"
     name = "Polymarket"
     group = "polymarket"
 

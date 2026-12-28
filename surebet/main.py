@@ -24,7 +24,7 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
-from .providers import error_category as _error_category, provider_label as _provider_label
+from .providers import error_category as _error_category, provider_labels as _provider_labels
 from .scanner_arb_history import (begin_quiesce, detected, decided, drain_history, interrupt_run_history, quiesced,
                                   scan_admissible)
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
@@ -576,6 +576,7 @@ def fetch_all(providers) -> list:
     """Sťahuje rôzne stávkovky paralelne; zdroje jednej stávkovky (rovnaká skupina) za sebou,
     aby sa neprekročil jej limit requestov."""
     from concurrent.futures import ThreadPoolExecutor
+    labels = _provider_labels(providers)
     groups: dict[str, list[int]] = {}
     for i, p in enumerate(providers):
         groups.setdefault(getattr(p, "group", str(i)), []).append(i)
@@ -586,7 +587,7 @@ def fetch_all(providers) -> list:
             try:
                 results[i] = providers[i].fetch()
             except Exception as exc:
-                log.error("Zdroj %s: sťahovanie zlyhalo (%s)", _provider_label(providers[i], i), _error_category(exc))
+                log.error("Zdroj %s: sťahovanie zlyhalo (%s)", labels[i], _error_category(exc))
 
     with ThreadPoolExecutor(max_workers=len(groups) or 1) as pool:
         list(pool.map(run, groups.values()))
@@ -604,6 +605,7 @@ class BackgroundFeed:
 
     def __init__(self, providers):
         self.providers = providers
+        self._labels = _provider_labels(providers)
         self.results: list = [[] for _ in providers]
         self._cond = threading.Condition()
         self._changed = False
@@ -646,7 +648,7 @@ class BackgroundFeed:
                     self._publish(i, self.providers[i].fetch())
                 except Exception as exc:
                     log.error("Zdroj %s: sťahovanie na pozadí zlyhalo (%s)",
-                              _provider_label(self.providers[i], i), _error_category(exc))
+                              self._labels[i], _error_category(exc))
             self._done[g].set()
             with self._cond:
                 self._cond.notify_all()

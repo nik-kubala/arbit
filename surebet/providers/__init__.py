@@ -17,7 +17,7 @@ try:
 except ImportError:
     _requests = None
 
-from ..ingestion.registry import infos as _bookmaker_infos
+from ..ingestion import registry
 
 log = logging.getLogger(__name__)
 _ROOT_PKG = __package__.rpartition(".")[0] or "surebet"
@@ -50,73 +50,75 @@ def error_category(exc: BaseException) -> str:
     return "Exception"
 
 
-# Statické INFO z registra, nie názvy z bežiacich adaptérov. Pri chybe nespúšťaj discovery.
-_INGEST_LABELS = {key: info.bookmaker for key, info in _bookmaker_infos().items()
-                  if type(key) is str and type(info.bookmaker) is str}
+def _source_names() -> dict[str, str | None]:
+    """Zostav projekciu INFO vrátane starých ciest. Nejednoznačný alias nemá názov."""
+    names: dict[str, str | None] = {}
+    for info in registry.infos().values():
+        if type(info.bookmaker) is not str:
+            continue
+        for route in (info.key, info.bookmaker, *info.replaces):
+            if type(route) is str and names.setdefault(route, info.bookmaker) != info.bookmaker:
+                names[route] = None
+    return names
 
 
-def provider_label(provider, index: int | None = None) -> str:
-    """Bezpečný názov zdroja z už načítaných modulov bez čítania provider.name alebo importov."""
+def provider_labels(providers) -> list[str]:
+    """Pred spustením zdrojov oddeľ ich diagnostickú identitu od premenlivého stavu."""
+    names = _source_names()
+    labels = []
+    for i, provider in enumerate(providers):
+        label = provider_label(provider, i, names)
+        if type(provider) is Throttled:
+            # Obal spracuje chybu sám, preto potrebuje rovnaké číslo ako skener.
+            provider._log_label = label + " (neznámy)" if label == f"#{i}" else label
+        labels.append(label)
+    return labels
+
+
+def provider_label(provider, index: int | None = None, names=None) -> str:
+    """Iba trieda definovaná v balíku a známe metadáta, nikdy provider.name."""
     fallback = f"#{index}" if index is not None else "neznámy"
     try:
         if type(provider) is Throttled:
             provider = provider.provider
-    except Exception:  # noqa: BLE001 – pokazený obal nesmie prekryť pôvodnú chybu zdroja
-        return fallback
-
-    def matches(module, cls):
-        loaded = sys.modules.get(f"{_ROOT_PKG}.{module}")
-        return type(loaded) is ModuleType and type(provider) is vars(loaded).get(cls)
-
-    for module, cls, label in (
-        ("demo", "DemoSourceA", "Demo A"),
-        ("demo", "DemoSourceB", "Demo B"),
-        ("live", "TipsportLive", "Tipsport LIVE"),
-        ("live", "Bet365Live", "Bet365 LIVE"),
-        ("live_ws", "TipsportLiveWS", "Tipsport LIVE (WS)"),
-        ("live_ws", "Bet365LiveWS", "Bet365 LIVE (WS)"),
-        ("tipsport_sk_live", "TipsportSKLive", "Tipsport SK LIVE"),
-        ("tipsport", "Tipsport", "Tipsport"),
-        ("the_odds_api", "TheOddsAPI", "The Odds API"),
-        ("fortuna", "Fortuna", "Fortuna"),
-        ("oddspapi", "OddsPapi", "OddsPapi"),
-        ("pulsescore", "PulseScoreTipsport", "PulseScore"),
-        ("bet365_pulsescore", "Bet365Main", "Bet365"),
-        ("bet365_pulsescore", "Bet365HockeyDetail", "Bet365 hokej detail"),
-        ("bet365_pulsescore", "Bet365Detail", "Bet365 detail"),
-        ("polymarket", "Polymarket", "Polymarket"),
-    ):
-        if matches(f"providers.{module}", cls):
-            return label
-    try:
-        if matches("ingestion.runtime", "IngestProvider"):
+        cls = type(provider)
+        if type(cls) is not type:
+            return fallback
+        module = sys.modules.get(cls.__module__)
+        if type(module) is not ModuleType or vars(module).get(cls.__name__) is not cls:
+            return fallback
+        if names is None:
+            names = _source_names()
+        if cls.__module__ == f"{_ROOT_PKG}.ingestion.runtime" and cls.__name__ == "IngestProvider":
             key, live = provider.runner.adapter.info.key, provider.live
-            if type(key) is str and type(live) is bool and key in _INGEST_LABELS:
-                return _INGEST_LABELS[key] + (" LIVE" if live else " PREMATCH")
-        elif matches("providers.live_ws", "BookLiveWS"):
-            slug = provider.book
-            pulse = sys.modules.get(f"{_ROOT_PKG}.providers.pulsescore")
-            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
-            if type(slug) is str and type(names) is dict:
-                label = names.get(slug)
-                if type(label) is str:
-                    return label + " LIVE (WS)"
-        elif matches("providers.pulsescore", "PulseScoreBook"):
-            slug = provider.book
-            pulse = sys.modules.get(f"{_ROOT_PKG}.providers.pulsescore")
-            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
-            if type(slug) is str and type(names) is dict:
-                label = names.get(slug)
-                if type(label) is str:
-                    return label
-        elif matches("providers.extension", "ExtensionFeed"):
+            if type(key) is str and type(live) is bool and names.get(key):
+                return names[key] + (" LIVE" if live else " PREMATCH")
+            return fallback
+        if not cls.__module__.startswith(__package__ + "."):
+            return fallback
+        # Priame deklarácie triedy sa nededia do neznámych podtried.
+        fixed = vars(cls).get("_log_service")
+        if type(fixed) is str:
+            return fixed
+        route = vars(cls).get("_log_route")
+        if route:
+            key, suffix = route
+            label = names.get(key)
+            return label.removesuffix("SK") + suffix if label else fallback
+        if cls is vars(module).get("ExtensionFeed"):
             book = provider.book
-            ext = sys.modules.get(f"{_ROOT_PKG}.providers.extension")
-            names = vars(ext).get("BOOKS") if type(ext) is ModuleType else None
-            if type(book) is str and type(names) is dict:
-                label = names.get(book)
-                if type(label) is str:
+            if type(book) is str:
+                label = names.get(f"ext:{book}", names.get(book))
+                if label:
                     return label + " (rozšírenie)"
+        elif cls is vars(module).get("BookLiveWS") or cls is vars(module).get("PulseScoreBook"):
+            slug = provider.book
+            if type(slug) is str:
+                pulse = sys.modules.get(f"{__package__}.pulsescore")
+                legacy = vars(pulse).get("BOOK_NAMES", {}) if type(pulse) is ModuleType else {}
+                label = names.get(f"pulsescore:{slug}", legacy.get(slug))
+                if type(label) is str:
+                    return label + (" LIVE (WS)" if cls is vars(module).get("BookLiveWS") else "")
     except Exception:  # noqa: BLE001 – neúplné metadáta nesmú prekryť pôvodnú chybu zdroja
         pass
     return fallback
@@ -161,6 +163,7 @@ class Throttled:
 
     def __init__(self, provider, interval: int, name: str, group: str | None = None):
         self.provider, self.interval, self.name = provider, interval, name
+        self._log_label = provider_label(self)
         # Zdroje s rovnakou skupinou zdieľajú limit (napr. 1 req/s na Bet365) -> idú za sebou
         self.group = group or name
         self._last = 0.0
@@ -173,7 +176,7 @@ class Throttled:
             except Exception as exc:  # noqa: BLE001
                 log.error(
                     "Zdroj %s: sťahovanie zlyhalo (%s) – skúsim znova o 60 s",
-                    provider_label(self),
+                    self._log_label,
                     error_category(exc),
                 )
                 self._last = time.time() - self.interval + 60
@@ -184,7 +187,7 @@ class Throttled:
                 interval = self.provider.next_interval(interval)
             wait = interval if self._cache else min(interval, 300)
             self._last = time.time() - (self.interval - wait)
-            log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", self.name, len(self._cache), wait)
+            log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", self._log_label, len(self._cache), wait)
         return self._cache
 
 

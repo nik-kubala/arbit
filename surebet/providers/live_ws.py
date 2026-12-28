@@ -91,6 +91,7 @@ class WSRotator:
 
 
 class TipsportLiveWS:
+    _log_route = ("tipsport", " LIVE (WS)")
     name = "Tipsport LIVE"
     group = "tipsport-ws"
 
@@ -183,6 +184,7 @@ def _match_col(mg: dict) -> int:
 
 
 class Bet365LiveWS:
+    _log_route = ("bet365", " LIVE (WS)")
     name = "Bet365 LIVE"
     group = "bet365-ws"
 

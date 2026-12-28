@@ -47,6 +47,11 @@ _LOCK = threading.Lock()
 class Runner:
     def __init__(self, adapter: Adapter, store: OddsStore):
         self.adapter, self.store = adapter, store
+        try:
+            key = adapter.info.key
+            self._log_key = key if type(key) is str and key in registry.infos() else "neznámy"
+        except Exception:  # noqa: BLE001 – neúplné metadáta nesmú zastaviť zber
+            self._log_key = "neznámy"
         self.errors = 0
         self.reports: dict[bool, bridge.Report] = {}
         self._reports_lock = threading.Lock()
@@ -131,12 +136,7 @@ class Runner:
             self.pump()
         except Exception as exc:               # sem sa pump() nedostane, ale vlákno nesmie umrieť ticho
             self.errors += 1
-            try:
-                raw_key = self.adapter.info.key
-                key = raw_key if type(raw_key) is str and raw_key in _providers._INGEST_LABELS else "neznámy"
-            except Exception:  # noqa: BLE001
-                key = "neznámy"
-            log.error("%s: zber na pozadí zlyhal (%s)", key, _providers.error_category(exc))
+            log.error("%s: zber na pozadí zlyhal (%s)", self._log_key, _providers.error_category(exc))
         finally:
             with self._worker_lock:
                 self._worker = None

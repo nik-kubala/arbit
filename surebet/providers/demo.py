@@ -51,10 +51,14 @@ class DemoSource:
 
 
 class DemoSourceA(DemoSource):
+    _log_service = "Demo A"
+
     def __init__(self):
         super().__init__("Bet365", "Sardo, Gabriel", "Alfano, Filippo", 2.375, 1.55)
 
 
 class DemoSourceB(DemoSource):
+    _log_service = "Demo B"
+
     def __init__(self):
         super().__init__("Tipsport", "Alfano, Filippo", "Sardo, Gabriel", 1.86, 2.10)

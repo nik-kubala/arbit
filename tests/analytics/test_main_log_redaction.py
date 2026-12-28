@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 import requests
 
 from surebet import alerts, bookmaker_config, config, identity_recorder, main, providers as prov, scan_capture, telegram_calc
+from surebet import notifier
 from surebet.ingestion import registry, runtime
 from surebet.providers import Throttled, demo, extension, fortuna, live_ws, oddspapi, polymarket, pulsescore
 from surebet.providers import bet365_pulsescore
@@ -115,6 +116,132 @@ class MainLogRedaction(unittest.TestCase):
             self.assertEqual(main.fetch_all([provider]), [[]])
         self.assert_safe(logs, "Zdroj #0", "RuntimeError")
         self.assertFalse(any("Tipsport" in line for line in logs.output))
+
+    def test_labels_snapshot_registry_before_fetch_including_legacy_aliases(self):
+        info = registry.BookmakerInfo("local", "LocalBook", "Local", "",
+                                      replaces=("ext:old", "pulsescore:alternate"))
+        cases = []
+        for cls, slug in ((runtime.IngestProvider, "local"), (extension.ExtensionFeed, "old"),
+                          (pulsescore.PulseScoreBook, "alternate"), (live_ws.BookLiveWS, "alternate")):
+            source = object.__new__(cls)
+            source.book = slug
+            source.runner = SimpleNamespace(adapter=SimpleNamespace(info=SimpleNamespace(key=slug)))
+            source.live = False
+            source.group = "offline"
+            source.name = _MARKER
+            def fail(p=source):
+                p.book = _MARKER
+                p.runner = None
+                raise ValueError(_MARKER)
+            source.fetch = fail
+            cases.append(source)
+        with patch.object(registry, "infos", return_value={"local": info}), patch.object(main.threading, "Thread"):
+            feed = main.BackgroundFeed(cases)
+        with (patch.object(registry, "infos", side_effect=AssertionError("late discovery")),
+              patch.object(main.time, "sleep", side_effect=StopIteration),
+              self.assertLogs("surebet", "ERROR") as logs, self.assertRaises(StopIteration)):
+            feed._run("offline", range(len(cases)))
+        for suffix in (" PREMATCH", " (rozšírenie)", "", " LIVE (WS)"):
+            self.assert_safe(logs, f"Zdroj LocalBook{suffix}:", "ValueError")
+
+    def test_throttled_success_log_ignores_external_names(self):
+        provider = pulsescore.PulseScoreBook("", _MARKER, [])
+        self.addCleanup(provider.session.close)
+        with self.assertLogs("surebet", "INFO") as logs:
+            self.assertEqual(main.fetch_all([Throttled(provider, 2, _MARKER)]), [[]])
+        self.assert_safe(logs, "stiahnuté", "0 zápasov")
+
+    def test_unknown_wrapped_provider_uses_index_without_reading_name(self):
+        reads = []
+
+        class Unknown:
+            @property
+            def name(self):
+                reads.append(True)
+                raise ValueError(_MARKER)
+
+            def fetch(self):
+                raise RuntimeError(_MARKER)
+
+        with self.assertLogs("surebet", "ERROR") as logs:
+            self.assertEqual(main.fetch_all([Throttled(Unknown(), 2, _MARKER)]), [[]])
+        self.assertFalse(reads)
+        self.assert_safe(logs, "Zdroj #0", "RuntimeError")
+
+    def test_runner_error_uses_original_registry_key(self):
+        adapter = SimpleNamespace(info=registry.infos()["tipos"])
+        runner = runtime.Runner(adapter, SimpleNamespace(now=lambda: 0.0))
+        adapter.info = SimpleNamespace(key=_MARKER)
+        with (patch.object(runner, "pump", side_effect=RuntimeError(_MARKER)),
+              patch.object(registry, "infos", side_effect=AssertionError("late discovery")),
+              self.assertLogs("surebet.ingestion", "ERROR") as logs):
+            runner._pump_worker()
+        self.assert_safe(logs, "tipos: zber na pozadí zlyhal", "RuntimeError")
+
+    def test_pulsescore_get_redacts_transport_body_and_repeated_429(self):
+        self.enterContext(patch.object(prov.PulseScorePause, "wait"))
+        self.enterContext(patch.object(prov.RateLimiter, "wait"))
+        self.enterContext(patch.object(pulsescore.time, "sleep"))
+        failure = type(_MARKER, (requests.Timeout,), {})(_MARKER)
+        for source in (pulsescore.PulseScoreTipsport(""), pulsescore.PulseScoreBook("", _MARKER, [])):
+            self.addCleanup(source.session.close)
+            for replies, expected in (([failure], "Timeout"), ([_response(403, _MARKER)], "403"),
+                                      ([_response(429, _MARKER)] * 4, "429")):
+                with self.subTest(source=type(source).__name__, expected=expected):
+                    with (patch.object(source.session, "get", side_effect=replies) as get,
+                          self.assertLogs(pulsescore.log, "WARNING") as logs):
+                        self.assertIsNone(source._get("/" + _MARKER, page=_MARKER))
+                        self.assertEqual(get.call_count, len(replies))
+                    self.assert_safe(logs, "PulseScore", expected)
+
+    def test_pulsescore_fetch_redacts_league_sport_and_invalid_pages(self):
+        tips = pulsescore.PulseScoreTipsport("", [_MARKER], detail_leagues=[_MARKER])
+        self.addCleanup(tips.session.close)
+        with patch.object(tips, "_get", return_value={}), self.assertLogs(pulsescore.log, "DEBUG") as logs:
+            self.assertEqual(tips.fetch(), [])
+        with self.subTest(source="leagues"):
+            self.assert_safe(logs, "detail", "zápasov")
+        for status, data, expected in ((404, None, "404"), (200, {"events": _MARKER}, "štruktúra"),
+                                       (200, {"events": [{}]}, "záznam")):
+            with self.subTest(expected=expected):
+                source = pulsescore.PulseScoreBook("", _MARKER, ["soccer"])
+                self.addCleanup(source.session.close)
+                def page(*args, **kwargs):
+                    source._last_status = status
+                    return data
+                with (patch.object(source, "_get", side_effect=page), patch("surebet.tap.due", return_value=False),
+                      self.assertLogs(pulsescore.log, "INFO") as logs):
+                    self.assertEqual(source.fetch(), [])
+                self.assert_safe(logs, "PulseScore", expected)
+                self.assert_safe(logs, "PulseScore", "posledné známe")
+
+    def test_internal_handlers_never_log_custom_exception_names(self):
+        error = type(_MARKER, (requests.ConnectionError,), {})(_MARKER)
+        odds = TheOddsAPI("", [_MARKER])
+        self.addCleanup(odds.session.close)
+        with self.subTest(handler="odds"):
+            with patch.object(odds.session, "get", side_effect=error), self.assertLogs("surebet", "WARNING") as logs:
+                self.assertEqual(odds.fetch(), [])
+            self.assert_safe(logs, "The Odds API", "ConnectionError")
+        with self.subTest(handler="send"):
+            sender = notifier.TelegramNotifier("", _MARKER)
+            sender.calc_button = False
+            with (patch("requests.post", side_effect=error), patch("time.sleep"),
+                  self.assertLogs("surebet", "ERROR") as logs):
+                self.assertFalse(sender.send(_MARKER))
+            self.assert_safe(logs, "Telegram", "ConnectionError")
+        with self.subTest(handler="retry_after"):
+            response = _response(429, {})
+            response.json = Mock(side_effect=type(_MARKER, (ValueError,), {})(_MARKER))
+            with self.assertLogs("surebet", "WARNING") as logs:
+                self.assertEqual(notifier.telegram_retry_after(response), 3)
+            self.assert_safe(logs, "429", "ValueError")
+        with self.subTest(handler="alert"):
+            target = SimpleNamespace(send=Mock(side_effect=type(_MARKER, (RuntimeError,), {})(_MARKER)))
+            with (patch.object(alerts, "_targets", return_value=[target]),
+                  self.assertLogs("surebet", "WARNING") as logs):
+                alerts._deliver(_MARKER)
+            self.assert_safe(logs, "Upozornenie", "RuntimeError")
 
     def _check_sources(self, cases):
         # Jedna skupina zachová poradie aj vo fetch_all. Na pozadí vykonaj jediný cyklus.
@@ -491,10 +618,14 @@ class MainLogRedaction(unittest.TestCase):
               patch.object(main, "_publication_guard", return_value=lambda s: True),
               patch.object(main, "_build_tip", return_value=("tip", None)),
               patch.object(main.time, "time", return_value=1_800_000_000.0),
-              patch("requests.post", return_value=_response(429, {"parameters": {"retry_after": _MARKER}})),
-              patch("time.sleep"),
+              # #46 zachytí chybu retry_after vnútri notifikátora. Ďalší pokus zlyhá
+              # mimo obsluhy HTTP, aby sme preverili aj vonkajší handler _private_send.
+              patch.object(notifier, "_RETRY_AT", {}),
+              patch("requests.post", side_effect=[_response(429, {"parameters": {"retry_after": _MARKER}}),
+                                                  ValueError(_MARKER)]) as post,
               self.assertLogs("surebet", level="ERROR") as logs):
             main._private_send([sb], False)
+        self.assertEqual(post.call_count, 2)
         self.assert_safe(logs, "Súkromný tip Stake zlyhal", "ValueError")
 
         broken_target = SimpleNamespace(chat_id=_MARKER, send=Mock(side_effect=RuntimeError(_MARKER)))

@@ -9,6 +9,8 @@ import os
 import time
 from pathlib import Path
 
+from .providers import error_category
+
 NAMES = {"fortuna": "Fortuna", "nike": "Niké", "doxxbet": "DOXXbet", "tipsport": "Tipsport", "bet365": "Bet365", "tipos": "Tipos", "synottip": "Synottip", "stake": "Stake"}
 STATE_FILE = Path("alerts_state.json")
 REMIND_SEC = 3 * 3600
@@ -99,7 +101,6 @@ def _deliver(msg: str) -> None:
         try:
             n.send(msg)
         except Exception as exc:  # noqa: BLE001
-            from .providers import error_category
             log.warning("Upozornenie zberača sa neodoslalo: %s", error_category(exc))
 
 
