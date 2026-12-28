@@ -25,6 +25,8 @@ export PYTHONPATH="$PWD"
 
 Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
 nenájde. Testy epizód sú metódy `unittest.TestCase`.
+Redakciu logov a čakanie po HTTP 429 v Telegrame overuje
+`python3 -m unittest surebet.tests_log_redaction` vo vlastnom dočasnom adresári.
 V skupine `safety` spúšťaj aj `tests_adapter_replay`, `tests_pilot_engine`
 a `tests_pilot_warm_parallel`. `tests_leg_identity` potrebuje klienta Playwright
 a lokálny Chrome (`CHROME_FOR_TESTING`); stránky sú izolované offline.

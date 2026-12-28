@@ -44,6 +44,7 @@ POLL_SEC = 8                                   # dlhé čakanie getUpdates; klik
 MIN_AMOUNT, MAX_AMOUNT = 2.0, 1000000.0
 REWRITE_MAX_AGE_SEC = 6 * 3600                # ostatné tipy sa prepočítajú len čerstvé
 REWRITE_MAX_COUNT = 25
+EDIT_WAIT_SEC = 20                             # dlhšie čakanie po HTTP 429 úpravu tipu ukončí
 PROMPT = "✍️ Napíš sumu vkladu v € (napr. 250)"
 
 _LOCK = threading.Lock()
@@ -337,6 +338,11 @@ _SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, poo
 
 
 def _api(token: str, method: str, **payload):
+    from .notifier import telegram_rate_limited, telegram_wait
+    chat = payload.get("chat_id")
+    if chat is not None and not telegram_wait(token, chat, 0):
+        log.warning("Telegram %s neodoslaný: trvá čakanie po HTTP 429", method)
+        return None
     t0 = time.time()
     try:
         if method == "getUpdates":               # vlastné spojenie, krátky limit: zaseknuté spojenie sa obnoví do pár sekúnd
@@ -347,6 +353,8 @@ def _api(token: str, method: str, **payload):
     except requests.RequestException as ex:
         log.warning("Telegram %s nedostupný: %s", method, type(ex).__name__)
         return None
+    if chat is not None and r.status_code == 429:
+        telegram_rate_limited(token, chat, r, default=5 if method == "editMessageReplyMarkup" else 3)
     if not r.ok and (r.status_code == 429 or "not modified" not in r.text):
         log.warning("Telegram %s odmietol (HTTP %s, %.1f s)", method, r.status_code, time.time() - t0)
     elif method != "getUpdates" and time.time() - t0 > 2:
@@ -355,7 +363,7 @@ def _api(token: str, method: str, **payload):
 
 
 def _edit(token: str, tip: dict, amount: float) -> bool:
-    from .notifier import fit_telegram, telegram_retry_after
+    from .notifier import fit_telegram, telegram_wait
     try:
         if not _current_tip(tip):
             return False
@@ -366,21 +374,17 @@ def _edit(token: str, tip: dict, amount: float) -> bool:
     base = {"chat_id": tip["chat"], "message_id": tip["mid"], "disable_web_page_preview": True,
             "reply_markup": markup(tip["chat"])}
     for payload in ({"text": text, "parse_mode": "HTML"}, {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
-        if not _current_tip(tip):
+        if not telegram_wait(token, tip["chat"], EDIT_WAIT_SEC) or not _current_tip(tip):
             return False
         r = _api(token, "editMessageText", **base, **payload)
-        if r is not None and r.status_code == 429:
-            delay = telegram_retry_after(r)
-            if delay > 20:
-                return False
-            time.sleep(delay)
-        elif r is not None and (r.ok or "not modified" in r.text):
+        if r is not None and (r.ok or (r.status_code != 429 and "not modified" in r.text)):
             return True
     return False
 
 
 def apply_amount(token: str, chat_id, amount: float, first_mid=None, background: bool = True) -> None:
     """Nastaví sumu chatu, prepíše klikaný tip a (na pozadí) ostatné čerstvé tipy chatu."""
+    from .notifier import telegram_wait
     set_chat_amount(chat_id, amount)
     bot = token.split(":")[0]
     if first_mid is not None:
@@ -396,6 +400,9 @@ def apply_amount(token: str, chat_id, amount: float, first_mid=None, background:
                 and now - t.get("at", 0) < REWRITE_MAX_AGE_SEC and (not t.get("start") or t["start"] > now)]
         todo.sort(key=lambda t: t.get("at", 0), reverse=True)
         for t in todo[:REWRITE_MAX_COUNT]:
+            if not telegram_wait(token, chat_id, EDIT_WAIT_SEC):
+                log.warning("Prepočet ostatných tipov prerušený: dlhé čakanie po HTTP 429")
+                return
             _edit(token, t, amount)
             time.sleep(0.4)                       # Telegram limit úprav (~20/min v skupine)
 
@@ -729,7 +736,7 @@ OLD_V1_TIPS = Path("telegram_tipy.json")      # tipy z 1. verzie kalkulačky (tl
 def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -> int | None:
     """Jednorazovo odstráni tlačidlá kalkulačky zo starých tipov (staršie verzie: 50/100/200/500, 1. verzia)
     – tlačidlá ostanú len na nových tipoch. Vráti počet úprav, pri prerušení pre dlhé čakanie None."""
-    from .notifier import telegram_retry_after
+    from .notifier import telegram_wait
 
     bots = {t.split(":")[0]: t for t in tokens}
     targets = []
@@ -743,13 +750,13 @@ def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -
     done = 0
     for key, chat, mid, toks in targets:
         for tok in toks:
+            if not telegram_wait(tok, chat, 60):
+                return None
             for _ in range(2):
                 r = _api(tok, "editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": []})
                 if r is not None and r.status_code == 429:
-                    delay = telegram_retry_after(r, default=5)
-                    if delay > 60:
+                    if not telegram_wait(tok, chat, 60):
                         return None
-                    time.sleep(delay)
                     continue
                 break
             if r is not None and r.status_code != 429 and (r.ok or "not modified" in r.text):

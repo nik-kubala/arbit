@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import math
+import threading
 import time
 import logging
 
@@ -430,12 +431,46 @@ def telegram_retry_after(response: requests.Response, *, default: int = 3) -> in
     return max(delays, default=default)
 
 
+# Koniec čakania po HTTP 429 podľa (ID bota, chat); spoločný pre všetky inštancie, vlákna a kalkulačku v procese.
+_RETRY_AT: dict[tuple[str, str], float] = {}
+_RETRY_LOCK = threading.Lock()
+
+
+def _retry_key(token: str, chat_id) -> tuple[str, str]:
+    return str(token).split(":")[0], str(chat_id)
+
+
+def telegram_rate_limited(token: str, chat_id, response: requests.Response, *, default: int = 3) -> None:
+    """Zapíše čakanie z HTTP 429. Prebiehajúce dlhšie čakanie neskracuje."""
+    delay = min(telegram_retry_after(response, default=default), 10 ** 9)   # obrovské celé číslo sa nezmestí do float
+    key = _retry_key(token, chat_id)
+    with _RETRY_LOCK:
+        now = time.monotonic()
+        for old in [k for k, until in _RETRY_AT.items() if until <= now]:
+            del _RETRY_AT[old]
+        _RETRY_AT[key] = max(_RETRY_AT.get(key, 0.0), now + delay)
+
+
+def telegram_wait(token: str, chat_id, budget: float) -> bool:
+    """Počká, kým smie bot znova písať do chatu. Ak by čakanie presiahlo `budget` sekúnd, vráti False."""
+    key = _retry_key(token, chat_id)
+    limit = time.monotonic() + budget
+    while True:                                 # iné vlákno môže čakanie medzitým predĺžiť
+        with _RETRY_LOCK:
+            until = _RETRY_AT.get(key, 0.0)
+        now = time.monotonic()
+        if until <= now:
+            return True
+        if until > limit:
+            return False
+        time.sleep(until - now)
+
+
 class TelegramNotifier:
     def __init__(self, token: str, chat_id: str):
         self.url = f"https://api.telegram.org/bot{token}/sendMessage"
         self.chat_id = chat_id
         self.token = token
-        self._retry_at = 0.0
         self.bot = str(token).split(":")[0]                 # ID bota (úpravy správ smie len ten, čo ich poslal)
         from . import config
         self.calc_button = bool(config.TELEGRAM_VKLAD)      # tlačidlo „🧮 Môj vklad“ (aj pri úprave správy, inak zmizne)
@@ -456,7 +491,8 @@ class TelegramNotifier:
                         {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
             # Cena alebo identita sa počas čakania po 429 môže zmeniť.
             for attempt in range(3):
-                if time.monotonic() < self._retry_at:
+                if not telegram_wait(self.token, self.chat_id, 30):
+                    log.warning("Telegram HTTP 429: čakanie prekračuje limit doručenia")
                     return False
                 try:
                     markup = markup or ({"reply_markup": _calc_markup(self.chat_id, getattr(self, "token", ""))}
@@ -475,14 +511,8 @@ class TelegramNotifier:
                         return (r.json().get("result") or {}).get("message_id") or True
                     except ValueError:
                         return True
-                if r.status_code == 429:               # Telegram limit – počkaj, koľko povie
-                    delay = telegram_retry_after(r)
-                    if delay > 30:
-                        # Po neúspešnej úprave môže volajúci hneď skúsiť novú správu.
-                        self._retry_at = max(self._retry_at, math.ceil(time.monotonic()) + delay)
-                        log.warning("Telegram HTTP 429: čakanie prekračuje limit doručenia")
-                        return False
-                    time.sleep(delay)
+                if r.status_code == 429:               # Telegram limit – ďalší pokus počká, koľko povie
+                    telegram_rate_limited(self.token, self.chat_id, r)
                     continue
                 if message_id and "not modified" in r.text:
                     return True                         # rovnaký text – nič sa nezmenilo

@@ -1,4 +1,5 @@
 """Offline regresie: výnimka, telo odpovede ani identita nepatria do logu."""
+from contextlib import contextmanager
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -7,7 +8,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from . import alerts, notifier, telegram_calc as calc
+from . import alerts, info_channel, notifier, telegram_calc as calc
 from .providers.the_odds_api import TheOddsAPI
 
 
@@ -31,7 +32,52 @@ def rate_limit(body, header=None):
     return response
 
 
+class RateLimitedServer:
+    """Falošný Telegram so spoločnými hodinami: počíta požiadavky vo vnútri okna po HTTP 429."""
+
+    def __init__(self, limited_at, delay, repeat=False):
+        self.limited_at, self.delay, self.repeat = limited_at, delay, repeat
+        self.clock, self.calls, self.accepted, self.violations = 1000.0, 0, 0, 0
+        self.slept, self.until = [], {}
+
+    def post(self, url, json=None, timeout=None):
+        self.calls += 1
+        key = (url.split("/")[3], str(json["chat_id"]))
+        limited = self.calls % self.limited_at == 0 if self.repeat else self.calls == self.limited_at
+        if self.clock < self.until.get(key, 0):
+            self.violations += 1
+            limited = True
+        if limited:
+            self.until[key] = max(self.until.get(key, 0), self.clock + self.delay)
+            return rate_limit({"parameters": {"retry_after": self.until[key] - self.clock}})
+        self.accepted += 1
+        response = Mock(ok=True, status_code=200, text="")
+        response.json.return_value = {"result": {"message_id": 17}}
+        return response
+
+    def sleep(self, seconds):
+        self.slept.append(seconds)
+        self.clock += seconds
+
+    @contextmanager
+    def patched(self):
+        with patch.object(requests, "post", self.post), patch.object(calc._SESSION, "post", self.post), \
+                patch.object(notifier.time, "sleep", self.sleep), \
+                patch.object(notifier.time, "monotonic", lambda: self.clock):
+            yield
+
+
 class LogRedaction(unittest.TestCase):
+    def setUp(self):
+        self.clock = 1000.0
+        for patcher in (patch.dict(notifier._RETRY_AT, clear=True),
+                        patch.object(notifier.time, "monotonic", lambda: self.clock)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def advance(self, seconds):
+        self.clock += seconds
+
     def assert_clean(self, captured):
         # Pri regresii nevypisuj obsah zachytených záznamov ani traceback.
         self.assertFalse(any(MARK in line for line in captured.output))
@@ -43,7 +89,7 @@ class LogRedaction(unittest.TestCase):
         sender.calc_button = False
         denied = Mock(ok=False, status_code=400, text=MARK)
         with patch.object(requests, "post", side_effect=[transport_error(requests.Timeout), denied, denied]), \
-                patch.object(notifier.time, "sleep"), self.assertLogs(notifier.log, "ERROR") as logs:
+                patch.object(notifier.time, "sleep", side_effect=self.advance), self.assertLogs(notifier.log, "ERROR") as logs:
             self.assertFalse(sender.send(MARK))
         self.assert_clean(logs)
         self.assertTrue(any("Timeout" in line for line in logs.output))
@@ -59,7 +105,7 @@ class LogRedaction(unittest.TestCase):
                        (MARK, -1, -0.5, True, False, float("nan"), float("inf"), float("-inf"), {"value": MARK}))
         for case, body in enumerate(invalid):
             with self.subTest(case=case), patch.object(requests, "post", side_effect=[rate_limit(body, MARK), accepted]), \
-                    patch.object(notifier.time, "sleep") as sleep, self.assertLogs(notifier.log) as logs:
+                    patch.object(notifier.time, "sleep", side_effect=self.advance) as sleep, self.assertLogs(notifier.log) as logs:
                 self.assertEqual(notifier.send_checked(sender, MARK, lambda: True), 17)
                 sleep.assert_called_once_with(3)
                 self.assert_clean(logs)
@@ -80,7 +126,7 @@ class LogRedaction(unittest.TestCase):
         )
         with self.assertLogs(notifier.log) as logs, patch.object(notifier.time, "time", return_value=0):
             for case, (body, header, delay) in enumerate(cases):
-                with self.subTest(case=case), patch.object(notifier.time, "sleep") as sleep, \
+                with self.subTest(case=case), patch.object(notifier.time, "sleep", side_effect=self.advance) as sleep, \
                         patch.object(requests, "post", side_effect=[rate_limit(body, header), accepted]):
                     self.assertTrue(sender.send(MARK))
                     sleep.assert_called_once_with(delay)
@@ -90,37 +136,41 @@ class LogRedaction(unittest.TestCase):
         sender = notifier.TelegramNotifier(MARK, MARK)
         sender.calc_button = False
         with patch.object(requests, "post", return_value=rate_limit({}, "1")) as post, \
-                patch.object(notifier.time, "sleep"):
+                patch.object(notifier.time, "sleep", side_effect=self.advance):
             self.assertFalse(sender.send(MARK))
             self.assertEqual(post.call_count, 6)  # HTML aj čistý text, najviac tri pokusy pre každý
 
     def test_notifier_excess_wait_blocks_plain_text_and_immediate_new_send_after_edit(self):
         for response in (rate_limit({"parameters": {"retry_after": 45.0}}), rate_limit("not modified", "45")):
+            notifier._RETRY_AT.clear()
             sender = notifier.TelegramNotifier(MARK, MARK)
             sender.calc_button = False
             accepted = Mock(ok=True)
             accepted.json.return_value = {"result": {}}
             with patch.object(requests, "post", side_effect=[response, accepted]) as post, \
-                    patch.object(notifier.time, "sleep") as sleep, patch.object(notifier.time, "monotonic") as clock, \
+                    patch.object(notifier.time, "sleep", side_effect=self.advance) as sleep, \
                     self.assertLogs(notifier.log) as logs:
-                clock.return_value = 10
+                self.clock = 10
                 self.assertFalse(sender.edit(17, MARK))
-                clock.return_value = 54
+                self.clock = 24                     # zostáva 31 s, viac než limit doručenia
                 self.assertFalse(sender.send(MARK))
                 self.assertEqual(post.call_count, 1)
                 sleep.assert_not_called()
-                clock.return_value = 55
+                self.clock = 54                     # zvyšok okna sa zmestí do limitu: počká presne do jeho konca
                 self.assertTrue(sender.send(MARK))
+                sleep.assert_called_once_with(1)
+                self.assertEqual((post.call_count, self.clock), (2, 55))
             self.assert_clean(logs)
             self.assertTrue(any("HTTP 429" in line for line in logs.output))
 
     def test_notifier_large_integer_does_not_overflow_into_short_retry(self):
         delay = 10 ** 400  # platné celé číslo mimo rozsahu float
         for response in (rate_limit({"parameters": {"retry_after": delay}}), rate_limit({}, str(delay))):
+            notifier._RETRY_AT.clear()
             sender = notifier.TelegramNotifier(MARK, MARK)
             sender.calc_button = False
             with patch.object(requests, "post", return_value=response) as post, \
-                    patch.object(notifier.time, "sleep") as sleep, self.assertLogs(notifier.log) as logs:
+                    patch.object(notifier.time, "sleep", side_effect=self.advance) as sleep, self.assertLogs(notifier.log) as logs:
                 self.assertFalse(sender.send(MARK))
                 sleep.assert_not_called()
                 self.assertEqual(post.call_count, 1)
@@ -133,7 +183,7 @@ class LogRedaction(unittest.TestCase):
             limited = rate_limit({"parameters": {"retry_after": raw}})
             allowed = iter([True, False])
             with self.subTest(delay=delay), patch.object(requests, "post", side_effect=[limited, Mock(ok=True)]), \
-                    patch.object(notifier.time, "sleep") as sleep:
+                    patch.object(notifier.time, "sleep", side_effect=self.advance) as sleep:
                 self.assertFalse(notifier.send_checked(sender, MARK, lambda: next(allowed), message_id=17))
                 sleep.assert_called_once_with(delay)
 
@@ -154,7 +204,7 @@ class LogRedaction(unittest.TestCase):
         tip = {"chat": MARK, "mid": 17, "parts": {}}
         for body, delay in (({"parameters": [MARK]}, 3), ({"parameters": {"retry_after": 20.0}}, 20)):
             with self.subTest(delay=delay), patch.object(calc, "_current_tip", return_value=True), \
-                    patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "sleep") as sleep, \
+                    patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "sleep", side_effect=self.advance) as sleep, \
                     patch.object(calc._SESSION, "post", side_effect=[rate_limit(body), Mock(ok=True)]), \
                     self.assertLogs("surebet") as logs:
                 self.assertTrue(calc._edit(MARK, tip, 10))
@@ -165,8 +215,9 @@ class LogRedaction(unittest.TestCase):
     def test_calc_edit_does_not_retry_over_budget_or_after_tip_expires(self):
         tip = {"chat": MARK, "mid": 17, "parts": {}}
         for header, waits, still_current in (("25", [], True), ("15", [15], False)):
+            notifier._RETRY_AT.clear()
             with self.subTest(waits=waits), patch.object(calc, "_current_tip", side_effect=[True, True, still_current]), \
-                    patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "sleep") as sleep, \
+                    patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "sleep", side_effect=self.advance) as sleep, \
                     patch.object(calc._SESSION, "post", return_value=rate_limit(MARK, header)) as post, \
                     self.assertLogs("surebet") as logs:
                 self.assertFalse(calc._edit(MARK, tip, 10))
@@ -178,7 +229,7 @@ class LogRedaction(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.object(calc, "TIPS_FILE", Path(tmp) / "tips"), \
                 patch.object(calc, "OLD_V1_TIPS", Path(tmp) / "old"), patch.object(calc, "_TIPS", None), \
                 patch.object(calc._SESSION, "post", side_effect=[rate_limit(None), Mock(ok=True)]), \
-                patch.object(calc.time, "sleep") as sleep, self.assertLogs("surebet") as logs:
+                patch.object(calc.time, "sleep", side_effect=self.advance) as sleep, self.assertLogs("surebet") as logs:
             calc.OLD_V1_TIPS.write_text(json.dumps({f"{MARK}:17": {}}), encoding="utf-8")
             self.assertEqual(calc.strip_old_buttons([MARK], before=0, pause=0), 1)
             sleep.assert_any_call(5)
@@ -189,12 +240,76 @@ class LogRedaction(unittest.TestCase):
                 patch.object(calc, "OLD_V1_TIPS", Path(tmp) / "old"), patch.object(calc, "_TIPS", None), \
                 patch.object(calc, "CLEANUP_FLAG", Path(tmp) / "flag"), \
                 patch.object(calc._SESSION, "post", return_value=rate_limit({}, "61")) as post, \
-                patch.object(calc.time, "sleep") as sleep, self.assertLogs("surebet") as logs:
+                patch.object(calc.time, "sleep", side_effect=self.advance) as sleep, self.assertLogs("surebet") as logs:
             calc.OLD_V1_TIPS.write_text(json.dumps({f"{MARK}:17": {}, f"{MARK}:18": {}}), encoding="utf-8")
             calc._cleanup_once([MARK], before=0)
             self.assertFalse(calc.CLEANUP_FLAG.exists())
             self.assertEqual(post.call_count, 1)
             sleep.assert_not_called()
+        self.assert_clean(logs)
+
+    def test_calc_batch_stops_for_whole_retry_window(self):
+        """Prvé kliknutie, zvyšok dávky, ďalší klik aj potvrdenie zdieľajú jedno čakanie po HTTP 429."""
+        for limited_at in (1, 2):                 # limit príde pri kliknutom tipe alebo až v dávke
+            server, chat = RateLimitedServer(limited_at, 45), 9000 + limited_at
+            tips = {f"{chat}:{mid}": {"chat": str(chat), "mid": mid, "parts": {}, "at": 1000 + mid, "bot": ""}
+                    for mid in range(30)}
+            with self.subTest(limited_at=limited_at), TemporaryDirectory() as tmp, server.patched(), \
+                    patch.object(calc, "AMOUNTS_FILE", Path(tmp) / "amounts"), patch.object(calc, "_AMOUNTS", {}), \
+                    patch.object(calc, "_TIPS", tips), patch.object(calc, "_current_tip", return_value=True), \
+                    patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "time", return_value=2000), \
+                    self.assertLogs("surebet") as logs:
+                calc.apply_amount(MARK, chat, 10, first_mid=3, background=False)
+                self.assertEqual(server.calls, limited_at)
+                calc.apply_amount(MARK, chat, 20, first_mid=4, background=False)
+                calc._api(MARK, "sendMessage", chat_id=chat, text=MARK)
+                self.assertEqual(server.calls, limited_at)
+                self.assertTrue(calc._api(MARK, "sendMessage", chat_id=chat + 100, text=MARK).ok)
+                server.clock += 45
+                calc.apply_amount(MARK, chat, 30, first_mid=3, background=False)
+                self.assertEqual(server.calls, limited_at + 1 + 1 + calc.REWRITE_MAX_COUNT)
+                self.assertEqual(server.violations, 0)
+            self.assert_clean(logs)
+
+    def test_calc_batch_waits_out_short_windows(self):
+        server, chat = RateLimitedServer(3, 15, repeat=True), 9010
+        tips = {f"{chat}:{mid}": {"chat": str(chat), "mid": mid, "parts": {}, "at": 1000 + mid, "bot": ""}
+                for mid in range(9)}
+        with TemporaryDirectory() as tmp, server.patched(), \
+                patch.object(calc, "AMOUNTS_FILE", Path(tmp) / "amounts"), patch.object(calc, "_AMOUNTS", {}), \
+                patch.object(calc, "_TIPS", tips), patch.object(calc, "_current_tip", return_value=True), \
+                patch.object(calc, "render", return_value=MARK), patch.object(calc.time, "time", return_value=2000), \
+                self.assertLogs("surebet") as logs:
+            calc.apply_amount(MARK, chat, 10, first_mid=3, background=False)
+        self.assertEqual((server.accepted, server.violations), (9, 0))
+        self.assert_clean(logs)
+
+    def test_retry_window_is_shared_between_notifier_instances_and_calculator(self):
+        server, chat = RateLimitedServer(1, 45), "9020"
+        with server.patched(), patch("surebet.config.TELEGRAM_TOKEN", MARK), \
+                patch("surebet.config.TELEGRAM_VKLAD", False), patch("surebet.config.ALERT_CHAT_IDS", [chat]), \
+                patch("surebet.config.TELEGRAM_INFO_CHAT_ID", chat), self.assertLogs("surebet") as logs:
+            for _ in range(3):
+                alerts._deliver(MARK)
+            self.assertFalse(info_channel._send(MARK))
+            self.assertFalse(notifier.TelegramNotifier(MARK, chat).edit(17, MARK))
+            self.assertIsNone(calc._api(MARK, "sendMessage", chat_id=int(chat), text=MARK))
+            self.assertEqual((server.calls, server.violations), (1, 0))
+            self.assertTrue(notifier.TelegramNotifier(MARK, "9021").send(MARK))     # iný chat
+            self.assertTrue(notifier.TelegramNotifier("other", chat).send(MARK))    # iný bot
+            server.clock += 45
+            self.assertTrue(info_channel._send(MARK))
+        self.assert_clean(logs)
+
+    def test_new_notifier_waits_only_for_rest_of_short_window(self):
+        server, chat = RateLimitedServer(1, 20), 9030
+        with server.patched(), self.assertLogs("surebet") as logs:
+            self.assertEqual(calc._api(MARK, "sendMessage", chat_id=chat, text=MARK).status_code, 429)
+            server.clock += 5
+            sender = notifier.TelegramNotifier(MARK, str(chat))
+            sender.calc_button = False
+            self.assertTrue(sender.send(MARK))
+        self.assertEqual((server.slept, server.violations), ([15], 0))
         self.assert_clean(logs)
 
     def test_callback_and_unauthorized_verdict(self):
