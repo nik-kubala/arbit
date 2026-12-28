@@ -1,0 +1,314 @@
+#!/usr/bin/python3 -I
+"""Samostatná správa exec socketu. Bez --apply sa hostiteľ ani nečíta."""
+import argparse
+from contextlib import contextmanager, ExitStack
+import fcntl
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+
+
+SOURCE = Path(__file__).resolve().parent / "systemd"
+BROKER = Path("/opt/surebet-phase-b/current/deploy/phase-b/pilot-broker/phaseb-exec-broker")
+UNITS = Path("/etc/systemd/system")
+LOCK = Path("/run/surebetctl.lock")
+APPROVAL = Path("/run/surebet-server/live-approved")
+ACTIVE = Path("/run/surebet-phase-b-exec-guard/active")
+GUARD = "surebet-server-collection-guard.service"
+SOCKET = "surebet-phase-b-exec-broker.socket"
+SERVICE = "surebet-phase-b-exec-broker.service"
+HOOK = Path(GUARD + ".d/60-phase-b-exec.conf")
+SOCKET_PATH = Path("/run/surebet-phase-b-broker/exec-broker.sock")
+UNIX_TABLE = Path("/proc/1/net/unix")
+CGROUP_ROOT = Path("/sys/fs/cgroup")
+# system.slice (socket) and Slice=surebet-phase-b.slice (service). PID 1
+# can release ControlGroup on exit; still check the corresponding subtree.
+GROUPS = {SOCKET: "/system.slice/" + SOCKET,
+          SERVICE: "/surebet.slice/surebet-phase.slice/surebet-phase-b.slice/" + SERVICE}
+
+
+def ctl(*args):
+    return subprocess.check_output(["/usr/bin/systemctl", *args], text=True, timeout=30).strip()
+
+
+def prop(unit, key):
+    return ctl("show", "--value", "-p", key, unit)
+
+
+def stopped_state(unit):
+    keys = ["ActiveState", "Job", "ControlPID", "ControlGroup", "StateChangeTimestampMonotonic"]
+    if unit == SERVICE:
+        keys.append("MainPID")
+    # Keep property names: Job= means no job; a missing Job is not evidence.
+    output = ctl("show", "--all", *(arg for key in keys for arg in ("-p", key)), unit)
+    state = {}
+    for line in output.splitlines():
+        key, sep, value = line.partition("=")
+        if not sep or key not in keys or key in state:
+            raise SystemExit(f"STOP nepotvrdený: nejednoznačný stav {unit}.")
+        state[key] = value
+    if (len(state) != len(keys) or state["ActiveState"] not in ("inactive", "failed")
+            or state["Job"] not in ("", "0") or state["ControlPID"] != "0"
+            or (unit == SERVICE and state["MainPID"] != "0")
+            or state["ControlGroup"] not in ("", GROUPS[unit])
+            or not state["StateChangeTimestampMonotonic"].isdecimal()):
+        raise SystemExit(f"STOP nepotvrdený: {unit} nie je preukázateľne odstavená.")
+    return state
+
+
+def verify_kernel(states):
+    # Require the unified hierarchy. populated includes descendants, unlike cgroup.procs.
+    (CGROUP_ROOT / "cgroup.controllers").read_bytes()
+    groups = {}
+    for unit, group in GROUPS.items():
+        path = CGROUP_ROOT / group.lstrip("/")
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            if states[unit]["ControlGroup"]:
+                raise SystemExit(f"STOP nepotvrdený: nedostupná cgroup {unit}.") from None
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            raise SystemExit(f"STOP nepotvrdený: neočakávaná cesta cgroup {unit}.")
+        groups[unit] = (info.st_dev, info.st_ino)
+        rows = [line.split() for line in (path / "cgroup.events").read_bytes().splitlines()]
+        if [row for row in rows if row[:1] == [b"populated"]] != [[b"populated", b"0"]]:
+            raise SystemExit(f"STOP nepotvrdený: cgroup {unit} nie je prázdna.")
+
+    # Check PID 1's namespace as well as the directory entry: a listening
+    # descriptor can outlive unlink. Never connect to or remove the endpoint.
+    table = UNIX_TABLE.read_bytes()
+    header, _, rows = table.partition(b"\n")
+    if (header.split() != b"Num RefCount Protocol Flags Type St Inode Path".split()
+            or not table.endswith(b"\n") or os.fsencode(SOCKET_PATH) in rows
+            or any(not re.fullmatch(rb"[\da-fA-F]+:(?: +[\da-fA-F]+){5} +\d+(?: .*)?", row)
+                   for row in rows.splitlines())):
+        raise SystemExit("STOP nepotvrdený: nevylúčený exec socket.")
+    try:
+        SOCKET_PATH.lstat()
+    except FileNotFoundError:
+        return groups
+    raise SystemExit("STOP nepotvrdený: cesta exec socketu stále existuje.")
+
+
+def verify_stopped():
+    # A redundant stop job leaves failed units failed. Require stable evidence
+    # across both units, including a failed -> active -> failed transition.
+    before = {unit: stopped_state(unit) for unit in (SOCKET, SERVICE)}
+    groups = verify_kernel(before)
+    after = {unit: stopped_state(unit) for unit in (SERVICE, SOCKET)}
+    if after != before or verify_kernel(after) != groups:
+        raise SystemExit("STOP nepotvrdený: stav exec jednotiek sa zmenil.")
+
+
+def stop():
+    # Masking or removing a fragment does not stop an already running unit.
+    units = []
+    for unit in (SOCKET, SERVICE):
+        state = prop(unit, "ActiveState")
+        if state == "failed" or (state == "inactive" and prop(unit, "LoadState") in ("not-found", "masked")):
+            continue
+        units.append(unit)
+    if units:
+        ctl("stop", *units)
+    verify_stopped()
+
+
+def approved():
+    return APPROVAL.is_file() and ACTIVE.is_dir() and prop(GUARD, "ActiveState") == "active"
+
+
+def requests(pending):
+    # The legacy path, including a dangling symlink, inhibits start. Never
+    # create, traverse or remove it. Each new intent lives beside it.
+    for path in pending.parent.iterdir():
+        if path == pending or path.name.startswith(pending.name + "."):
+            yield path
+
+
+def reject_pending_stop(pending, own=None):
+    if any(path != own for path in requests(pending)):
+        raise SystemExit("Čaká STOP. Najprv dokonči a over stop --apply.")
+
+
+def matches_request(path, identity, *, idle):
+    info = path.lstat()
+    if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+            or not os.path.samestat(info, identity)):
+        return False
+    if info.st_nlink != 1:
+        # A caller can die in the link/unlink window. Only accept that exact
+        # staging alias; never follow or remove another hard link.
+        staging = path.name.rpartition("-")[2]
+        if (info.st_nlink != 2 or not staging.startswith("tmp")
+                or not os.path.samestat(info, path.with_name(staging).lstat())):
+            return False
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as file:
+        if idle:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return os.path.samestat(info, os.fstat(fd)) and file.read(256) == os.fsencode(path.name)
+
+
+def acknowledge(path, identity):
+    if not matches_request(path, identity, idle=False):
+        raise SystemExit("Zmenená značka STOP. Vyžaduje kontrolu operátora.")
+    path.unlink()
+
+
+@contextmanager
+def intent(pending):
+    # Lock before atomic publication. A timeout, exception or killed caller
+    # leaves a distinct request, unlocked only when the descriptor closes.
+    with tempfile.NamedTemporaryFile(dir=pending.parent, delete=False) as owner:
+        try:
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            identity = os.fstat(owner.fileno())
+            path = pending.with_name(f"{pending.name}.v1-{identity.st_ino}-{Path(owner.name).name}")
+            owner.write(os.fsencode(path.name))
+            owner.flush()
+            os.link(owner.name, path)
+        finally:
+            os.unlink(owner.name)
+        yield path
+        acknowledge(path, identity)
+
+
+def abandoned(pending, own):
+    # Only explicit STOP can acknowledge earlier *abandoned* requests.
+    # Unknown objects remain a start veto, never an obstacle to stopping.
+    for path in requests(pending):
+        if path == own or path == pending:
+            continue
+        try:
+            info = path.lstat()
+            if (path.name.startswith(f"{pending.name}.v1-{info.st_ino}-")
+                    and matches_request(path, info, idle=True)):
+                yield path, info
+        except OSError:
+            continue
+
+
+def start(pending):
+    reject_pending_stop(pending)
+    if not BROKER.is_file() or BROKER.read_bytes() != (SOURCE.parent / BROKER.name).read_bytes():
+        raise SystemExit("Nezhoduje sa verzia exec brokera.")
+    for path in (HOOK, SOCKET, SERVICE):
+        target = UNITS / path
+        if target.is_symlink() or not target.is_file() or target.read_bytes() != (SOURCE / path).read_bytes():
+            raise SystemExit("Chýba aktuálna inštalácia exec jednotiek.")
+    if str(UNITS / HOOK) not in prop(GUARD, "DropInPaths").split():
+        raise SystemExit("Guard nemá načítaný exec drop-in.")
+    for unit in (SOCKET, SERVICE):
+        if (prop(unit, "DropInPaths") or GUARD not in prop(unit, "Requisite").split()
+                or GUARD not in prop(unit, "StopPropagatedFrom").split()):
+            raise SystemExit("Neočakávané efektívne väzby alebo override exec jednotiek.")
+    if any(prop(u, "NeedDaemonReload") != "no" for u in (GUARD, SOCKET, SERVICE)) or not approved():
+        raise SystemExit("Chýba aktívny, schválený guard s aktuálnymi jednotkami.")
+    with intent(pending) as own:
+        failed = [unit for unit in (SOCKET, SERVICE) if prop(unit, "ActiveState") == "failed"]
+        if failed:
+            verify_stopped()
+            for unit in failed:
+                reject_pending_stop(pending, own)
+                if not approved() or prop(unit, "ActiveState") != "failed":
+                    raise SystemExit("Pred obnovou sa zmenil guard alebo stav exec jednotky.")
+                ctl("reset-failed", unit)
+        try:
+            if not approved():
+                raise SystemExit("Guard nie je aktívny a schválený.")
+            reject_pending_stop(pending, own)
+            ctl("start", SOCKET)
+            if not approved() or prop(SOCKET, "ActiveState") != "active":
+                raise SystemExit("Guard alebo socket nie je aktívny.")
+            reject_pending_stop(pending, own)
+        except BaseException:
+            stop()
+            raise
+
+
+def replace_units(rollback):
+    stop()
+    hook = UNITS / HOOK
+    if hook.is_symlink() or (hook.exists() and hook.read_bytes() != (SOURCE / HOOK).read_bytes()):
+        raise SystemExit("Cudzí drop-in guardu. Over pôvod; pri zmene verzie použi rollback z pôvodného vydania.")
+    # Replace atomically, never follow an old mask or overwrite its target.
+    with tempfile.TemporaryDirectory(dir=UNITS) as tmp:
+        staged = Path(tmp) / "unit"
+        for path in (SOCKET, SERVICE, HOOK):
+            target = UNITS / path
+            if rollback and path == HOOK:
+                target.unlink(missing_ok=True)
+                continue
+            if rollback:
+                staged.symlink_to("/dev/null")
+            else:
+                target.parent.mkdir(exist_ok=True)
+                shutil.copyfile(SOURCE / path, staged)
+                staged.chmod(0o644)
+            staged.replace(target)
+    ctl("daemon-reload")
+    try:
+        verify_stopped()
+    except (OSError, subprocess.SubprocessError, SystemExit):
+        stop()
+        raise SystemExit("Po daemon-reload bolo nutné zopakovať STOP. Skontroluj jednotky.") from None
+
+
+def acquire(lock, *, stopping):
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if not stopping:
+                raise SystemExit("Obsadený zámok surebetctl. Príkaz sa nevykonal.") from None
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise SystemExit("STOP nepotvrdený: zámok surebetctl je stále obsadený.") from None
+            time.sleep(min(0.1, remaining))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("install", "start", "stop", "rollback"))
+    parser.add_argument("--apply", action="store_true")
+    args = parser.parse_args(argv)
+    if not args.apply:
+        print(f"DRY-RUN: exec {args.action}; zmeny vyžadujú --apply.")
+        return
+    if os.geteuid() != 0:
+        raise SystemExit("Vyžaduje root.")
+    stopping = args.action == "stop"
+    pending = LOCK.with_name("surebet-phase-b-exec-stop.pending")
+    try:
+        with LOCK.open("a") as lock, ExitStack() as stack:
+            if stopping:
+                own = stack.enter_context(intent(pending))
+            acquire(lock, stopping=stopping)
+            if stopping:
+                previous = list(abandoned(pending, own))
+                stop()
+                for path, identity in previous:
+                    acknowledge(path, identity)
+                if any(path != own for path in requests(pending)):
+                    print("STOP overený, ďalšia alebo neznáma značka stále blokuje štart.")
+            elif args.action == "start":
+                start(pending)
+            else:
+                if APPROVAL.exists() or prop(GUARD, "ActiveState") not in ("inactive", "failed"):
+                    raise SystemExit("Inštalácia a rollback vyžadujú odstavený zber.")
+                with intent(pending):
+                    replace_units(args.action == "rollback")
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SystemExit(f"Exec {args.action} zlyhal ({type(exc).__name__}). STOP nepotvrdený.") from None
+
+
+if __name__ == "__main__":
+    main()
