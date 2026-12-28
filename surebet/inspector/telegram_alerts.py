@@ -367,6 +367,7 @@ def format_alert(
     now: float | None = None,
     policy=None,
     exec_policy: dict | None = None,
+    include_footer: bool = True,
 ) -> str:
     e = html.escape
     ev = row.get("event") if isinstance(row.get("event"), dict) else {}
@@ -482,6 +483,15 @@ def format_alert(
             if isinstance(row.get("match_confidence"), dict) else None
         if sc is not None:
             lines.append(f"<b>Istota zápasu:</b> {sc:.0f} %")
+    if include_footer:
+        lines.append(_alert_footer(row, now, policy))
+    return "\n".join(lines)
+
+
+def _alert_footer(row, now, policy) -> str:
+    rv = row.get("revalidation")
+    manual = isinstance(rv, dict) and rv.get("status") == "estimated"
+    lines = []
     until = _num(row.get("manual_review_until")) if manual else _num(row.get("actionable_until"))
     rem_sec = remaining_confirmation_sec(row, now, policy)
     if until:
@@ -835,7 +845,7 @@ class TelegramAlerter:
 
         `episode` je epizóda zachytená volajúcim POD _lock pred jeho uvoľnením;
         _deliver odmietne čerstvý riadok z inej epizódy (vrátane None).
-        `is_current` overí presne naformátovanú ponuku po potenciálne pomalých kontrolách."""
+        `is_current` overí ponuku po formátovaní a môže skrátiť platnosť súkromnej kópie riadku."""
         if not self.enabled:
             return False
         try:
@@ -948,13 +958,14 @@ class TelegramAlerter:
             delivered_roi = alertable_roi(fresh)
             rv = fresh.get("revalidation") if isinstance(fresh.get("revalidation"), dict) else {}
             delivered_proof = _num(rv.get("completed_at"))
-            text = format_alert(fresh, roi_from=roi_from, now=float(self._clock()),
-                                policy=self._policy, exec_policy=exec_pol)
-            cfg = self.config_snapshot()
+            text = format_alert(fresh, roi_from=roi_from, exec_policy=exec_pol, include_footer=False)
             if is_current is not None and not is_current(fresh):
                 self._record_gate("offer_changed")
                 return False
-            # The daily limit, formatting and native offer check can all consume TTL.
+            # The native offer may expire earlier than the revalidation proof.
+            text += "\n" + _alert_footer(fresh, float(self._clock()), self._policy)
+            # Policy and remaining TTL may have changed during the native checks.
+            cfg = self.config_snapshot()
             send_at = float(self._clock())
             reason = (self._pre_dedup_policy_reason(fresh, send_at, cfg, exec_pol)
                       or self._ttl_reason(fresh, send_at, cfg))

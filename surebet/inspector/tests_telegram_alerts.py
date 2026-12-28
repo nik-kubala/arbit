@@ -17,6 +17,7 @@ from . import arb as arb_mod
 from . import telegram_alerts as tg
 from .arb import ArbSearch, Lane
 from .devsource import _totals
+from .fleet import Fleet, PROTOCOL, StreamInfo
 from .hub import Endpoint, Hub
 from .revalidator import ArbRevalidator
 from .telegram_alerts import TelegramAlerter, alertable, format_alert, main
@@ -662,7 +663,8 @@ def test_manual_review_dedup_and_send_time_freshness() -> None:
 
 
 @contextmanager
-def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None):
+def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None, late_apply=False,
+                  market_only=False):
     """Real scan and revalidation. Hold only the Telegram worker's submission."""
     clock = _Clock()
     ep = Endpoint("offline", "synthetic")
@@ -672,11 +674,11 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
     books = ("FortunaSK", "Tipos")
     batches, originals, tokens = {}, {}, {}
 
-    def push(i, fx=None, *, remove=False):
+    def push(i, fx=None, *, remove=False, health=None):
         book = books[i]
         prev = batches.get(i)
         b = contract.Batch(book, "prematch", "test", prev.seq + 1 if prev else 1,
-                           contract.DELTA if prev else contract.SNAPSHOT, clock(), contract.Health(True, "ok"),
+                           contract.DELTA if prev else contract.SNAPSHOT, clock(), health or contract.Health(True, "ok"),
                            after=prev.seq if prev else None, fixtures=() if remove else (fx,),
                            removed=(originals[i].id,) if remove else ())
         assert hub.push(book, b.source, contract.to_json(b)).status == "applied"
@@ -696,7 +698,7 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             sel = originals[i].markets[0].selections[i]
             if (m.status != contract.OPEN or m.semantics.line != 2.5 or sel not in m.selections
                     or contract.market_min_multiple(m) > 1
-                    or not contract.selection_stamp(m.selections[i])
+                    or (not market_only and not contract.selection_stamp(m.selections[i]))
                     or clock() - m.confirmed_at > (m.max_age or hit[0].max_age)):
                 return False
         return True
@@ -709,6 +711,25 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             push(i, remove=True)
         elif kind == "removed":
             return push(i, remove=True)
+        elif kind == "unrelated":
+            return push(i, replace(fx, id="other-match", name="Gamma - Delta", home="Gamma", away="Delta", refs={}))
+        elif kind in ("interrupted", "short_health"):
+            other = replace(fx, id="other", refs={})
+            if kind == "short_health":
+                return push(i, other, health=contract.Health(True, "ok", ttl=2))
+            push(i, other, health=contract.Health(False, "stopped"))
+            return push(i, other)
+        elif kind == "epoch":
+            batch = replace(batches[i], epoch="next", kind=contract.SNAPSHOT, after=None, seq=1)
+            assert hub.push(books[i], batch.source, contract.to_json(batch)).status == "applied"
+            return
+        elif kind == "market_confirmed":
+            prev = batches[i]
+            batch = replace(prev, seq=prev.seq + 1, after=prev.seq, kind=contract.DELTA, at=clock(),
+                            fixtures=(), market_confirmed=((fx.id, m.id, clock()),))
+            assert hub.push(books[i], batch.source, contract.to_json(batch)).status == "applied"
+            batches[i] = batch
+            return
         elif kind == "no_market":
             return push(i, replace(fx, markets=()))
         elif kind == "source":
@@ -724,13 +745,14 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             m = replace(m, extra={"min_multiple": 2})
         elif kind == "duplicate":
             return push(i, replace(fx, markets=(m, replace(m, id="second-total"))))
-        elif kind == "competing":
+        elif kind in ("empty_stream", "competing"):
             # The original stream still has the same price and continuity,
             # but a newer stream now owns this market.
             ep.listed.add((books[i], "other"))
             newer = replace(fx, markets=(replace(m, confirmed_at=clock()),))
-            batch = contract.Batch(books[i], "other", "test", 1, contract.SNAPSHOT, clock(),
-                                   contract.Health(True, "ok"), fixtures=(newer,))
+            batch = contract.Batch(books[i], "other", "test", 1 if kind == "empty_stream" else 2,
+                                   contract.SNAPSHOT, clock(), contract.Health(True, "ok"),
+                                   fixtures=() if kind == "empty_stream" else (newer,))
             assert hub.push(books[i], "other", contract.to_json(batch)).status == "applied"
             return
         elif kind == "line":
@@ -739,6 +761,8 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             m = replace(m, max_age=0.5)
         elif kind == "expires_soon":
             m = replace(m, max_age=2)
+        elif kind == "six_seconds":
+            m = replace(m, max_age=6)
         elif kind == "missing":
             sels[i] = replace(sels[i], id="replacement")
         elif kind == "price":
@@ -754,9 +778,13 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
         elif kind == "retained":
             m = replace(m, confirmed_at=clock())
             sels[1-i] = replace(sels[1-i], extra={"confirmed_at": clock()})
-        elif kind == "reconfirm":
-            m = replace(m, confirmed_at=clock())
-            sels = [replace(s, extra={"confirmed_at": clock()}) for s in sels]
+        elif kind == "partial":
+            m = replace(m, confirmed_at=clock(), extra={"partial_source": "overview"})
+            fx = replace(fx, complete=False)
+        elif kind in ("reconfirm", "short_reconfirm"):
+            m = replace(m, confirmed_at=clock(), max_age=6 if kind == "short_reconfirm" else m.max_age)
+            if not market_only:
+                sels = [replace(s, extra={"confirmed_at": clock()}) for s in sels]
         else:
             raise AssertionError(kind)
         push(i, replace(fx, markets=(replace(m, selections=tuple(sels)),)))
@@ -806,7 +834,7 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
                 labels = ("Nad (2.5)", "Pod (2.5)") if i else ("Viac ako 2.5", "Menej ako 2.5")
                 m = replace(m, type_id="25" if i else "ufo:mtyp:00-0u", confirmed_at=NOW, observed_at=NOW,
                             name="Celkový počet gólov" if i else m.name,
-                            selections=tuple(replace(s, name=n, extra={"confirmed_at": NOW})
+                            selections=tuple(replace(s, name=n, extra={} if market_only else {"confirmed_at": NOW})
                                              for s, n in zip(m.selections, labels)))
                 if mode == "unknown":
                     m = replace(m, type_id="unknown")
@@ -820,6 +848,11 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             assert offered()
             scan((lambda: change(*before_apply)) if before_apply else None)
             row, = search.opps.values()
+            if late_apply:
+                # The next scan is already computing when this episode's proof arrives.
+                inp = search._input()
+                check = search._check(inp)
+                clock.t += 1
             if before_transition:
                 def transition(rec):
                     change(*before_transition)
@@ -833,6 +866,10 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             assert proof["status"] == ("confirmed" if mode == "confirmed" else "estimated")
             assert len(jobs) == 1 and not sent
             clock.t += 1
+            if late_apply:
+                assert inp.now < proof["completed_at"] < clock()
+                search._lane_run(search.lanes["A"], inp, check, search.compare.run["id"])
+                row, = search.opps.values()
             yield SimpleNamespace(clock=clock, search=search, alerts=alerts, rev=rev, row=row, proof=proof,
                                   change=change, offered=offered, scan=scan, deliver=deliver,
                                   sent=sent, jobs=jobs, locked=locked, five_seconds=five_seconds)
@@ -840,6 +877,182 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
         alerts.close()
         rev.close()
         hub.close()
+
+
+def _change_while_waiting(case, change):
+    """Block the real search lock between the bounded snapshot and final proof."""
+    search = case.search
+    lock, snapshot = search._lock, search._alert_snapshot
+    ready, held, waiting = threading.Event(), threading.Event(), threading.Event()
+    result = []
+
+    def capture(legs):
+        snap = snapshot(legs)
+        ready.set()
+        assert held.wait(5)
+        return snap
+
+    def enter():
+        if not lock.acquire(blocking=False):
+            waiting.set()
+            assert lock.acquire(timeout=5)
+
+    with patch.object(search, "_alert_snapshot", capture), patch.object(search, "_lock", wraps=lock) as observed:
+        observed.__enter__.side_effect = enter
+        observed.__exit__.side_effect = lock.__exit__
+        worker = threading.Thread(target=lambda: result.append(case.deliver()))
+        worker.start()
+        try:
+            assert ready.wait(5)
+            with lock:
+                held.set()
+                assert waiting.wait(5)
+                change()
+        finally:
+            worker.join(5)
+        assert not worker.is_alive() and len(result) == 1
+    return result[0]
+
+
+def test_telegram_late_apply_after_proof():
+    with _queued_alert("confirmed", late_apply=True) as case:
+        view, = case.search.lanes["A"].view(True)
+        assert view["publication_verified"] and case.offered()
+        delivered = case.deliver()
+        assert case.row["publication_verified"] and delivered and case.sent == [(True, False)]
+
+
+def test_telegram_late_apply_expired_proof():
+    with _queued_alert("confirmed") as case:
+        case.scan(lambda: setattr(case.clock, "t", NOW + 31))
+        row, = case.search.opps.values()
+        assert not row["publication_verified"]
+        assert not case.deliver() and not case.sent
+
+
+def test_telegram_lock_wait_unrelated_delta():
+    with _queued_alert("confirmed") as case:
+        delivered = _change_while_waiting(case, lambda: case.change(0, "unrelated"))
+        assert case.offered() and not any(case.locked)
+        assert delivered and case.sent == [(True, False)]
+
+
+def test_telegram_lock_wait_relevant_changes():
+    for kind in ("price", "removed", "continuity", "epoch", "source", "competing", "interrupted", "short_health"):
+        with _queued_alert("confirmed") as case:
+            if kind == "competing":
+                case.change(0, "empty_stream")  # already in catalogue, no copy of f0 yet
+            assert case.offered()
+            assert not _change_while_waiting(case, lambda: case.change(0, kind)), kind
+            assert not case.sent and case.alerts.stats_snapshot()["gate_rejections"] == {"offer_changed": 1}
+
+
+def test_telegram_identity_renewal():
+    with _queued_alert("confirmed") as case:
+        until = case.row["identity_valid_until"]
+
+        def renew():
+            case.change(0, "reconfirm")
+            case.change(1, "reconfirm")
+            case.search.state()
+
+        case.alerts._daily_limit_provider = renew
+        delivered = case.deliver()
+        assert case.row["identity_valid_until"] == until + 1 and case.offered()
+        assert delivered and case.sent == [(True, False)]
+
+
+def test_telegram_identity_revoked():
+    for kind in ("expired", "different", "missing", "unbacked"):
+        with _queued_alert("confirmed") as case:
+            def revoke():
+                if kind in ("different", "unbacked"):
+                    if kind == "different":
+                        case.row["event"] = dict(case.row["event"], home="Other")
+                    case.row["identity_valid_until"] += 1
+                else:
+                    case.row["identity_valid_until"] = case.clock() if kind == "expired" else None
+
+            case.alerts._daily_limit_provider = revoke
+            assert not case.deliver() and not case.sent, kind
+
+
+def test_telegram_native_ttl():
+    for mode in ("confirmed", "provisional"):
+        with _queued_alert(mode) as case:
+            case.change(1, "expires_soon")  # 2 s maximum age, 1 s left
+            assert case.offered()
+            assert not case.deliver() and not case.sent
+            assert case.alerts.stats_snapshot()["gate_rejections"] == {"window_too_short": 1}
+
+
+def test_telegram_native_ttl_boundary():
+    for delay, expected in ((0, True), (0.01, False)):
+        with _queued_alert("confirmed") as case:
+            case.change(0, "six_seconds")
+            delivered = _change_while_waiting(case, lambda: setattr(case.clock, "t", case.clock() + delay))
+            assert delivered == expected and len(case.sent) == int(expected)
+            if expected:
+                assert case.five_seconds == [True]
+
+
+def test_telegram_fleet_bye_while_waiting():
+    for kind in ("heartbeat", "bye", "withdrawn"):
+        with _queued_alert("confirmed") as case:
+            hub = case.search.hub
+            producers = SimpleNamespace(allowed=lambda *_: True, priority=lambda _: 0, producers=lambda: {"offline"})
+            fleet = Fleet(hub, producers, case.clock)
+            envelope = dict(protocol=PROTOCOL, instance="main", run="test", sent_at=case.clock())
+            assert fleet.receive("offline", envelope)[0] == 200
+            stream = "offline/main/prematch"
+            fleet.instances["offline", "main"].streams["FortunaSK", "prematch"] = StreamInfo(stream, "test")
+            available = fleet.available
+            reads, after_wait = [], []
+
+            def observe(book, source, now):
+                # Bind the queued leg's native source name to a real Fleet stream.
+                reads.append((case.search._lock.locked(), hub._stores_lock._is_owned()))
+                if kind == "withdrawn" and after_wait and book == "FortunaSK":
+                    case.change(0, "removed")
+                return available(book, stream if book == "FortunaSK" else source, now)
+
+            def heartbeat():
+                assert fleet.receive("offline", dict(envelope, bye=kind == "bye"))[0] == 200
+                after_wait.append(True)
+
+            with patch.object(fleet, "available", observe):
+                delivered = _change_while_waiting(case, heartbeat)
+            assert available("FortunaSK", stream, case.clock())[0] == ("producer_bye" if kind == "bye" else None)
+            assert delivered == (kind == "heartbeat") and len(case.sent) == int(kind == "heartbeat"), kind
+            assert reads and not any(search or store for search, store in reads)
+
+
+def test_telegram_disabled_while_waiting():
+    for update, reason in (({"alerts_enabled": False}, "alerts_disabled"),
+                           ({"min_ttl_sec": 6}, "window_too_short")):
+        with _queued_alert("confirmed") as case:
+            case.change(0, "six_seconds")
+            assert not _change_while_waiting(case, lambda: case.alerts.update_config(update))
+            assert not case.sent and case.alerts.stats_snapshot()["gate_rejections"] == {reason: 1}
+
+
+def test_telegram_market_only_confirmation():
+    for mode in ("confirmed", "provisional"):
+        for renewed in (None, "market_confirmed", "reconfirm"):
+            with _queued_alert(mode, market_only=True) as case:
+                assert all(leg["selection_confirmed_at"] is None for leg in case.proof["legs"])
+                if renewed:
+                    case.change(0, renewed)
+                assert case.offered() and not case.row["publication_verified"]
+                assert case.deliver() and case.sent == [(True, mode == "provisional")], (mode, renewed)
+
+
+def test_telegram_market_only_no_extension():
+    for kind in ("retained", "partial", "short_reconfirm", "price"):
+        with _queued_alert("confirmed", market_only=True) as case:
+            case.clock.t += 0.01
+            case.change(0, kind)
+            assert not case.deliver() and not case.sent, kind
 
 
 def test_telegram_native_changes_while_queued():
@@ -1040,6 +1253,18 @@ def run() -> None:
     test_manual_review_rejects_closed_gates()
     test_manual_review_strict_flag_and_env()
     test_manual_review_dedup_and_send_time_freshness()
+    test_telegram_late_apply_after_proof()
+    test_telegram_late_apply_expired_proof()
+    test_telegram_lock_wait_unrelated_delta()
+    test_telegram_lock_wait_relevant_changes()
+    test_telegram_identity_renewal()
+    test_telegram_identity_revoked()
+    test_telegram_native_ttl()
+    test_telegram_native_ttl_boundary()
+    test_telegram_fleet_bye_while_waiting()
+    test_telegram_disabled_while_waiting()
+    test_telegram_market_only_confirmation()
+    test_telegram_market_only_no_extension()
     test_telegram_native_changes_while_queued()
     test_telegram_late_delta_before_callback_or_apply()
     test_telegram_fresh_proof_after_continuity_break()
