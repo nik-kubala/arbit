@@ -88,7 +88,9 @@ môže však vyvrátiť poslednú uchovanú.
 
 Pravidlá sa vedú osobitne pre každý doložený štart zápasu; návrat na pôvodný termín obnoví jeho zákazy.
 Pri zhodnom ID zápasu, športe a tímoch môže zákaz z nového termínu čakať aj bez spoločnej
-referencie či ID súťaže. Rozporné identifikátory ho vylúčia. Ceny a časy pôvodného termínu
+referencie či ID súťaže. Ak pôvodnej hlavičke niektorý identifikátor chýba, zákaz si ho uchová
+z prichádzajúcej odpovede. Keď sa nový termín stane aktívnym, rozpor s jeho hlavičkou
+vyradí čakajúci zákaz. Ceny a časy pôvodného termínu
 sa nemenia, kým presun nepotvrdí úplný detail. Pri prekročení limitu 64 sa pozastaví iba dotknutý
 termín; ak ho nemožno určiť alebo pribudne druhý, zápas ostane pozastavený až do vymazania.
 Vymazaním zápasu pamäť zaniká.

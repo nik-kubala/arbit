@@ -19,7 +19,7 @@ from ...ingestion.store import OddsStore
 from ...matcher import merge_sources
 from . import INFO
 from .cdp_source import CaptureSource, _REFRESH_LEAD
-from .mapping import PRE_MAX_AGE, prematch_fixture
+from .mapping import PRE_MAX_AGE, prematch_fixture, retain_limits
 
 FIX = Path(__file__).with_name("fixtures")
 AT = 1795040765.0            # ~2026-11-18 22:26 UTC (HAR podľa zostavy stop) – čas zachytenia záznamov
@@ -2435,6 +2435,44 @@ def test_min_multiple_pending_reference_must_not_cross_fixtures():
             assert quotes == expected, (kind, ref, quotes)
 
 
+def _pending_fixture(kind, at, minimum, *, start=14400, **identity):
+    item = _rescheduled(kind, at, minimum, start=start)
+    event, = item["data"]["sportEvents"]
+    del event["tournamentId"]
+    event.update(identity)
+    return prematch_fixture(event, item["data"]["bets"], item["captured_at"], "/futbal",
+                            complete=kind == "full", classify=True, transport="CDP:detail")
+
+
+def test_min_multiple_pending_identity_checked_on_later_call():
+    # Priamo bez CaptureSource: stará hlavička pozná len jeden zo spoločných identifikátorov.
+    for shared, field, pending, other in (
+        ({"tournamentId": 81}, "statisticsId", "51", "52"),
+        ({"statisticsId": "51"}, "tournamentId", 81, 82),
+    ):
+        old = _pending_fixture("full", 1, None, start=7200, **shared)
+        ban = _pending_fixture("partial", 2, 4, **(shared | {field: pending}))
+        for value, expected in ((pending, (4, AT + 2)), (other, (None, None))):
+            held, current = retain_limits(None, old, ban)
+            assert market_min_multiple(held.project(current).markets[0]) == 1
+            confirmed = _pending_fixture("full", 3, None, **(shared | {field: value}))
+            held, current = retain_limits(held, confirmed, confirmed, proof=True)
+            market, = held.project(current).markets
+            assert market.confirmed_at == AT + 3
+            actual = market.extra.get("min_multiple"), market.extra.get("min_multiple_at")
+            assert actual == expected, (field, value, actual)
+
+
+def test_min_multiple_oversized_pending_identity_suspends_only_new_start():
+    old = _pending_fixture("full", 1, None, start=7200)
+    for field in ("statisticsId", "tournamentId"):
+        for size in (256, 257):
+            ban = _pending_fixture("partial", 2, 4, **{field: "7" * size})
+            held, _ = retain_limits(None, old, ban)
+            assert not held.suspended(old.start)
+            assert held.suspended(ban.start) == (size == 257), (field, size)
+
+
 def test_min_multiple_retained_new_start_before_and_after_confirmation():
     from itertools import permutations
 
@@ -3340,6 +3378,8 @@ def run():
     test_min_multiple_delayed_release_preserves_explicit_one_only()
     test_min_multiple_reschedule_without_shared_identifier_waits_for_matching_start()
     test_min_multiple_pending_reference_must_not_cross_fixtures()
+    test_min_multiple_pending_identity_checked_on_later_call()
+    test_min_multiple_oversized_pending_identity_suspends_only_new_start()
     test_min_multiple_retained_new_start_before_and_after_confirmation()
     test_min_multiple_retained_pending_start_isolated_from_old_prices_and_other_grids()
     test_min_multiple_retained_missing_start_does_not_forget_a_ban()
