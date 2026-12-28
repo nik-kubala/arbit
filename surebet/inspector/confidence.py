@@ -45,6 +45,11 @@ class Rules:
         defaults = {f.name: f.default for f in fields(cls)}
         return cls(**{f.name: params.get(f.name, defaults[f.name]) for f in fields(cls)})
 
+    def index_window(self, sport: str) -> int:
+        """Widest candidate window; assessment still enforces the actual pair's limit."""
+        return (matcher.sport_window_sec(sport, strong_both=True, base_sec=self.window_sec)
+                if self.adaptive_window else self.window_sec)
+
 
 DEFAULT_RULES = Rules()
 _FNS: "OrderedDict[Rules, tuple]" = OrderedDict()
@@ -254,8 +259,7 @@ def _assessment(a: Header, b: Header, *, witness_only: bool = False, rules: Rule
         return None
     delta = abs(x.instance[2] - y.instance[2])
     sport = x.instance[0]
-    max_possible_win = matcher.sport_window_sec(sport, strong_both=True, base_sec=rules.window_sec) if rules.adaptive_window else rules.window_sec
-    if delta > max_possible_win:
+    if delta > rules.index_window(sport):
         return None
     possible = []
     # Spoločná dôveryhodná kotva (napr. auditované sportradar ID) nahradí chýbajúcu zhodu mena jednej strany;
@@ -395,7 +399,6 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
     if not evidence.available:
         return result
     assess = _fns(rules)[1]
-    window = rules.window_sec
     events = [ev for source in sources for ev in source]
     multiplicity = Counter(ev.id for ev in events)
     verified = {mid: frozenset(gr.members) for gr in resolved.confirmed if gr.identity_proof for mid in gr.members}
@@ -505,7 +508,7 @@ def candidates(sources, evidence, resolved, family, now: float, *, witnesses=(),
                                      matcher._norm_score(ev.score) if ev.live else None, sig, game=game)
         if ev.live and head.score is None:
             block(mid, "live_no_score")      # LIVE hlavička bez skóre môže iba vylúčiť nejednoznačnosť
-        index_win = matcher.sport_window_sec(ev.sport, strong_both=True, base_sec=window) if rules.adaptive_window else window
+        index_win = rules.index_window(ev.sport)
         keys, sport, live, slot = _index_keys(head, index_win, enhanced=rules.enhanced_normalization)
         nearby = {other for key in keys for pos in (slot - 1, slot, slot + 1)
                   for other in index.get((sport, live, pos, key), ())}
@@ -926,8 +929,7 @@ class _IncCandidateGraph:
             self.node_blocks.pop(node, None)
             if head is not None:
                 sport, live_f, start_ts, _ = head.evidence.instance
-                index_win = (matcher.sport_window_sec(sport, strong_both=True, base_sec=rules.window_sec)
-                             if rules.adaptive_window else rules.window_sec)
+                index_win = rules.index_window(sport)
                 keys, _, _, slot = _index_keys(head, index_win, enhanced=rules.enhanced_normalization)
                 seen_other: set[tuple[str, int]] = set()
                 for key in keys:
@@ -988,7 +990,6 @@ class _IncCandidateGraph:
                  evidence, family, now: float, rules: Rules, assess,
                  dirty_nodes: set, dirty_cids: set) -> bool:
         """Pridá všetky uzly jedného `mid`. Vráti False pri prekročení `MAX_COMPARISONS`."""
-        window = rules.window_sec
         mid_anchors: set = set()
         mid_instances: set = set()
         local_blocks: dict[tuple[str, int], str] = {}
@@ -1095,8 +1096,7 @@ class _IncCandidateGraph:
                 self.node_blocks[node] = local_blocks[node]
             added_nodes.append(node)
 
-            index_win = (matcher.sport_window_sec(ev.sport, strong_both=True, base_sec=window)
-                         if rules.adaptive_window else window)
+            index_win = rules.index_window(ev.sport)
             keys, sport, live_f, slot = _index_keys(head, index_win, enhanced=rules.enhanced_normalization)
             nearby: set[tuple[str, int]] = set()
             index = self.index
