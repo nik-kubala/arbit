@@ -15,7 +15,7 @@ from datetime import datetime
 import requests
 
 from ..ingestion.contract import MATCH, NOT_APPLICABLE, OVERTIME, REGULATION, TOTALS, WINNER, Semantics
-from ..ingestion.semantics import engine_market
+from ..ingestion.semantics import SPORTS, engine_market
 from ..models import Event, Quote
 
 log = logging.getLogger(__name__)
@@ -23,6 +23,17 @@ BASE = "https://api.the-odds-api.com/v4"
 
 # Významy, ktoré scanner neporovnáva, sa nezverejňujú, ale POČÍTAJÚ (WP3.1/K6): dôvod -> počet.
 UNMAPPED: Counter = Counter()
+
+# SPORTS z prostredia je voľný text. Do logu patria len známe športy
+# a verejné kľúče súťaží z predvolieb a offline príkladov.
+_PUBLIC_SPORT_KEYS = frozenset({
+    *SPORTS, "soccer_epl", "soccer_germany_bundesliga", "basketball_euroleague",
+    "tennis_atp_paris", "basketball_nba", "icehockey_nhl", "tennis_atp", "handball_germany_bundesliga",
+})
+
+
+def _log_sport(sport: str) -> str:
+    return sport if sport in _PUBLIC_SPORT_KEYS else "–"
 
 
 def _key(sem: Semantics, sport: str, where: str) -> str | None:
@@ -50,7 +61,9 @@ class TheOddsAPI:
             try:
                 events.extend(self._fetch_sport(sport))
             except requests.RequestException as e:
-                log.warning("Chyba pri %s: %s", sport, e)
+                # raise_for_status() includes the API key in the URL. A 4xx response is falsy.
+                status = e.response.status_code if e.response is not None else None
+                log.warning("The Odds API [%s]: %s (HTTP %s)", _log_sport(sport), type(e).__name__, status or "–")
         return events
 
     def _fetch_sport(self, sport: str) -> list[Event]:
@@ -67,7 +80,10 @@ class TheOddsAPI:
             timeout=20,
         )
         r.raise_for_status()
-        log.info("%s: zostáva kreditov %s", sport, r.headers.get("x-requests-remaining"))
+        remaining = r.headers.get("x-requests-remaining")
+        if not isinstance(remaining, str) or not remaining.isascii() or not remaining.isdecimal():
+            remaining = "–"
+        log.info("%s: zostáva kreditov %s", _log_sport(sport), remaining)
         return [self._parse(raw) for raw in r.json()]
 
     @staticmethod
