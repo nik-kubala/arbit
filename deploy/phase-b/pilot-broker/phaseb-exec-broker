@@ -74,6 +74,9 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_blocking_reason,
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
+    submit_refusal_matches,
+    submit_selection_matches,
+    submit_selection_key,
 )
 from surebet.session_evidence import valid_http_status
 from surebet.bookmaker_registry import (  # noqa: E402
@@ -3176,8 +3179,13 @@ def _serialize_submit_result(res: Any) -> dict[str, Any]:
         "status": _enum_str(getattr(res, "status", "UNCERTAIN")),
         "bookmaker": str(getattr(res, "bookmaker", "")),
         "dry_run": bool(getattr(res, "dry_run", True)),
-        "observed_at": getattr(res, "observed_at", time.time()),
+        "observed_at": getattr(res, "observed_at", None),
         "ticket_id": getattr(res, "ticket_id", None),
+        "intent_id": getattr(res, "intent_id", None),
+        "fixture": getattr(res, "fixture", None),
+        "market_id": getattr(res, "market_id", None),
+        "selection_id": getattr(res, "selection_id", None),
+        "outcome": getattr(res, "outcome", None),
         "accepted_stake_cents": acc_cents,
         "accepted_cents": acc_cents,
         "accepted_odds": str(acc_odds) if acc_odds is not None else None,
@@ -3768,10 +3776,15 @@ class ExecBrokerHandler:
             prep, tab_count=self._slot_tab_count(bookmaker),
             browser_mode=browser_mode, browser_ready_ms=ready_ms,
         )
+        # Never accept a capability asserted by a page or a prepare response.
+        binding = getattr(adapter, "receipt_binding_verified", False) is True
+        result["metadata"]["receipt_binding_verified"] = binding
         if not self._active_dry_run and result['ready']:
             observed = getattr(prep, 'observed_at', getattr(prep, 'prepared_at', None))
             if type(observed) not in (int, float) or not 0 < observed <= time.time():
                 result.update(status='UNCERTAIN', ready=False, selection_open=False, reason='missing_observation')
+            elif not binding:
+                result.update(status='UNCERTAIN', ready=False, selection_open=False, reason='receipt_binding_unverified')
         if not self._active_dry_run and bookmaker == self._pair[0] and result['ready']:
             if adapter is None or result['storno_available'] is False:
                 result['storno_available'] = False
@@ -4780,10 +4793,15 @@ class ExecBrokerHandler:
             with self._state_lock:
                 if not eff_dry:
                     expected = 'LEG2' if self._first_accepted else 'LEG1'
+                    planned = {**p, "bookmaker": bookmaker}
                     if (req.get('dry_run') is not False or req.get('attempt_id') != self._active_attempt_id
                             or p.get('leg') != expected or bookmaker != self._pair[int(self._first_accepted)]
                             or not callable(req.get('_proof')) or not p.get('armed_token')):
                         return _json_err(409, 'submit_order', 'Chýba dôkaz alebo nesprávne poradie nôh.')
+                    if submit_selection_key(planned) is None:
+                        return _json_err(409, "invalid_submit_identity", "Chýba presná identita výberu.")
+                    if not self._first_accepted and self._pair[1] not in self._submit_ready:
+                        return _json_err(409, "not_prepared", "Druhá noha nie je pripravená.")
                 prep = self._submit_ready.get(bookmaker)
                 if prep is not self._prepared_cache.get(bookmaker):
                     prep = None
@@ -4805,6 +4823,10 @@ class ExecBrokerHandler:
                 if not eff_dry:
                     from surebet.execution.adapters.submit_trace import SubmitTrace
                     if (getattr(adapter,'_last_owned_prepared', None) is not prep
+                            or getattr(adapter, "receipt_binding_verified", False) is not True
+                            or getattr(prep, "bookmaker", None) != bookmaker
+                            or getattr(prep, "market_id", None) != p["market_id"]
+                            or getattr(prep, "selection_id", None) != p["selection_id"]
                             or (p['leg'] == 'LEG1' and not adapter.supervised_storno_evidence(prep))
                             or p.get('stake_eur') != prep.stake_eur
                             or _dec_or_none(p.get('expected_odds')) != prep.observed_odds):
@@ -4837,9 +4859,18 @@ class ExecBrokerHandler:
                 else:
                     result['metadata'] = {'timeline': timeline}
                     if trace.press is None and result['status'] == 'ABORTED':
-                        result.update(status='REJECTED', reason='pre_press_refused')
+                        result.update(status='UNCERTAIN', reason='pre_press_refused')
                     else:
                         result['reason'] = 'submit_' + result['status'].lower()
+                    if result["status"] == "REJECTED":
+                        presses = [event["at"] for event in timeline if event["kind"] == "submit_press"]
+                        received = time.time()
+                        if (trace.press is None or len(presses) != 1
+                                or not all(submit_refusal_matches(r, p.get("intent_id"), presses[0], received=received)
+                                           for r in (sub, result))):
+                            result.update(status="UNCERTAIN", reason="unbound_refusal")
+                    if result['status'] in ('ACCEPTED', 'CAPPED', 'REJECTED') and not submit_selection_matches(planned, result):
+                        result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_identity_mismatch")
                     if (p['leg'] == 'LEG1' and result['status'] in ('ACCEPTED','CAPPED') and result.get('ticket_id')
                             and result.get('accepted_cents') and result.get('accepted_odds') and trace.press is not None):
                         self._first_accepted = True

@@ -111,6 +111,8 @@ class _FakeWarmDriver:
 class _FakeWarmAdapter:
     """Deterministic instrumented mock adapter supporting parallel prep, recheck, clear_betslip, submit, cancel."""
 
+    receipt_binding_verified = True  # Simulated receipts only.
+
     def __init__(
         self,
         bookmaker: str,
@@ -151,6 +153,7 @@ class _FakeWarmAdapter:
         self.slip_empty = True
         self.submit_calls: list[dict[str, Any]] = []
         self.ticket_seq = 0
+        self.receipt_suffix = ""
         self.cancel_calls: list[dict[str, Any]] = []
         self.health_calls: int = 0
 
@@ -239,6 +242,7 @@ class _FakeWarmAdapter:
 
         self._last_owned_prepared = PrepareLegResult(
             storno_available=status == AdapterPrepareStatus.READY,
+            market_id=market_id, selection_id=selection_id,
             ready=(status == AdapterPrepareStatus.READY),
             status=status,
             bookmaker=self.bookmaker,
@@ -290,6 +294,7 @@ class _FakeWarmAdapter:
         status = AdapterPrepareStatus.READY if eff_odds >= eff_min else AdapterPrepareStatus.ODDS_DROPPED
         self._last_owned_prepared = PrepareLegResult(
             ready=(status == AdapterPrepareStatus.READY),
+            market_id=prepared.market_id, selection_id=prepared.selection_id,
             status=status,
             bookmaker=self.bookmaker,
             match_url=prepared.match_url,
@@ -367,12 +372,15 @@ class _FakeWarmAdapter:
         if self.on_submit_end is not None:
             self.on_submit_end(self.bookmaker)
         self.ticket_seq += 1
+        prefix = "fortuna" if self.bookmaker == "FortunaSK" else "nike"
         return SubmitLegResult(
             status=AdapterSubmitStatus.ACCEPTED,
             bookmaker=self.bookmaker,
             dry_run=False,
             observed_at=now,
             ticket_id=f"TKT-{self.bookmaker}-{self.ticket_seq:03d}",
+            fixture=f"{prefix}-fix-1{self.receipt_suffix}", market_id=f"{prefix}-mkt-1",
+            selection_id=f"{prefix}-sel-1", outcome="over" if prefix == "fortuna" else "under",
             accepted_stake_cents=prepared.stake_eur * 100,
             accepted_odds=prepared.observed_odds,
             accepted_at=now,
@@ -591,6 +599,116 @@ def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
 
 
 class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
+    def test_unverified_receipt_never_publishes_live_readiness(self):
+        from types import SimpleNamespace
+        from .adapters.fortuna import FortunaSKAdapter
+        from .adapters.nike import NikeSKAdapter
+        from .adapters.tipsport import TipsportDryRunAdapter
+
+        for cls in (FortunaSKAdapter, NikeSKAdapter, TipsportDryRunAdapter):
+            with self.subTest(adapter=cls.__name__):
+                adapter = cls.__new__(cls)
+                handler = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+                handler._pair = ("FortunaSK", cls.BOOKMAKER)
+                handler._state_lock = threading.RLock()
+                handler._active_audit_session = object()
+                handler._slot_tab_count = lambda _: 1
+                handler._active_dry_run = False
+                handler._owned_cleanup_cache, handler._prepared_cache, handler._submit_ready = {}, {}, {}
+                handler._prepare_blocked = {cls.BOOKMAKER}
+                prep = SimpleNamespace(ready=True, status="READY", bookmaker=cls.BOOKMAKER, prepared_at=time.time(),
+                                       selection_open=True, observed_odds=Decimal("2.10"), storno_available=False,
+                                       metadata={"receipt_binding_verified": True})
+                out = handler._publish_prepare(cls.BOOKMAKER, handler._active_audit_session, prep, "warm", 0,
+                                               adapter=adapter)["result"]
+                self.assertFalse(out["ready"])
+                self.assertEqual(out["reason"], "receipt_binding_unverified")
+                self.assertFalse(out["metadata"]["receipt_binding_verified"])
+                self.assertFalse(handler._submit_ready)
+
+    def test_submit_rechecks_prepared_native_ids_and_binding_before_adapter(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        for index, book in enumerate(("FortunaSK", "NikeSK")):
+            for change in ({"market_id": "different"}, {"selection_id": "different"},
+                           {"market_id": None}, {"selection_id": None}, {"verified": False}):
+                with self.subTest(book=book, change=change):
+                    handler = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+                    handler._active_dry_run = False
+                    handler._active_attempt_id = "offline"
+                    handler._pair = ("FortunaSK", "NikeSK")
+                    handler._env = {"PHASE_B_LIVE_EXECUTION": "1"}
+                    handler._first_accepted = bool(index)
+                    handler._state_lock = threading.RLock()
+                    handler._active_audit_session = Mock()
+                    prep = SimpleNamespace(ready=True, bookmaker=book, stake_eur=5, observed_odds=Decimal("2.10"),
+                                           market_id=change.get("market_id", "m"), selection_id=change.get("selection_id", "s"))
+                    adapter = Mock(_last_owned_prepared=prep, receipt_binding_verified=change.get("verified", True))
+                    handler._prepared_cache = {book: prep}
+                    handler._submit_ready = {book: prep}
+                    if not index:
+                        handler._submit_ready["NikeSK"] = object()
+                    handler._prepare_blocked = set()
+                    handler._bookmaker_slot_ready_for_submit = lambda _: True
+                    handler._make_live_guard_if_authorized = Mock()
+                    handler._acquire_bookmaker = Mock(return_value=(adapter, None, "warm", 0))
+                    request = dict(leg=f"LEG{index+1}", armed_token=True, stake_eur=5, expected_odds="2.10",
+                                   fixture="f", market_id="m", selection_id="s", outcome="home",
+                                   press_deadline=time.time() + 10)
+                    req = dict(attempt_id="offline", dry_run=False, request=request, _proof=Mock())
+                    result = handler._run_bookmaker_op("submit_leg", req, (book,), "offline", handler._active_audit_session)
+                    self.assertEqual(adapter.submit_leg.call_count, 0)
+                    self.assertEqual(result.get("error"), "submit_mismatch")
+                    req["_proof"].assert_not_called()
+
+    def test_submit_refusal_binds_to_one_observed_press_and_the_requested_native_selection(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        for index, book in enumerate(("FortunaSK", "NikeSK")):
+            for fault in ("foreign", "absent", "intent", "ticket", "missing_press", "late", "stale", "bound"):
+                with self.subTest(book=book, fault=fault):
+                    h = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+                    h._active_dry_run = False
+                    h._active_attempt_id = "offline"
+                    h._pair = ("FortunaSK", "NikeSK")
+                    h._env = {"PHASE_B_LIVE_EXECUTION": "1"}
+                    h._first_accepted = bool(index)
+                    h._state_lock = threading.RLock()
+                    h._active_audit_session = Mock()
+                    prep = SimpleNamespace(ready=True, bookmaker=book, stake_eur=5, observed_odds=Decimal("2.10"),
+                                           market_id="m", selection_id="s")
+                    adapter = Mock(_last_owned_prepared=prep, receipt_binding_verified=True)
+                    h._prepared_cache = {book: prep}
+                    h._submit_ready = dict.fromkeys(h._pair, prep)
+                    h._prepare_blocked = set()
+                    h._bookmaker_slot_ready_for_submit = lambda _: True
+                    h._make_live_guard_if_authorized = Mock()
+                    h._acquire_bookmaker = Mock(return_value=(adapter, None, "warm", 0))
+
+                    def refuse(*args, **kwargs):
+                        trace = adapter._submit_trace
+                        if fault != "missing_press":
+                            self.assertTrue(trace.authorize() and trace.before_press())
+                        return SimpleNamespace(status=AdapterSubmitStatus.REJECTED, bookmaker=book, dry_run=False,
+                            observed_at=time.time() + {"late": 60, "stale": -1}.get(fault, 0),
+                            fixture="f", market_id="m", outcome="home",
+                            selection_id={"foreign": "other", "absent": None}.get(fault, "s"),
+                            intent_id="other" if fault == "intent" else "intent",
+                            ticket_id="ticket" if fault == "ticket" else None)
+
+                    adapter.submit_leg.side_effect = refuse
+                    request = dict(leg=f"LEG{index+1}", armed_token=object(), stake_eur=5, expected_odds="2.10",
+                                   fixture="f", market_id="m", selection_id="s", outcome="home",
+                                   intent_id="intent", press_deadline=time.time() + 10)
+                    req = dict(attempt_id="offline", dry_run=False, request=request, _proof=lambda: True)
+                    out = h._run_bookmaker_op("submit_leg", req, (book,), "offline", h._active_audit_session)
+                    self.assertEqual(adapter.submit_leg.call_count, 1)
+                    self.assertEqual(out["result"]["status"], "REJECTED" if fault == "bound" else "UNCERTAIN")
+                    self.assertEqual(h._first_accepted, bool(index))
+                    self.assertNotIn(book, h._submit_ready)
+
     def _make_slot_launcher(
         self,
         profiles_dir: Path,
@@ -1591,6 +1709,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 prep_count_before = len(adapters_a["NikeSK"].prepare_calls)
                 recheck_count_before = len(adapters_a["NikeSK"].recheck_calls)
                 opp_a2 = _warm_request(now_ts + 2.0)
+                for adapter in adapters_a.values():
+                    adapter.receipt_suffix = "a2"
                 assert opp_a2 is not None
                 res_a2 = engine.execute_opportunity(replace(opp_a2, legs=tuple(replace(l, fixture=l.fixture+"a2") for l in opp_a2.legs), event={"canonical_id":"a2"}, opportunity_id="improved"), now_ts=now_ts + 2.0,
                                                      dispatch_claim=lambda at: True)
@@ -1609,6 +1729,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 adapters_a["FortunaSK"].cancel_calls.clear()
 
                 opp_b = _warm_request(now_ts + 5.0)
+                adapters_a["FortunaSK"].receipt_suffix = "b"
                 assert opp_b is not None
                 res_b = engine.execute_opportunity(replace(opp_b, legs=tuple(replace(l, fixture=l.fixture+"b") for l in opp_b.legs), event={"canonical_id":"b"}, opportunity_id="dropped"), now_ts=now_ts + 5.0,
                                                     dispatch_claim=lambda at: True)
@@ -1630,6 +1751,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 adapters_a["FortunaSK"].cancel_calls.clear()
 
                 opp_c = _warm_request(now_ts + 10.0)
+                adapters_a["FortunaSK"].receipt_suffix = "c"
                 assert opp_c is not None
                 res_c = engine.execute_opportunity(replace(opp_c, legs=tuple(replace(l, fixture=l.fixture+"c") for l in opp_c.legs), event={"canonical_id":"c"}, opportunity_id="stopped"), now_ts=now_ts + 10.0,
                                                     dispatch_claim=lambda at: True)
@@ -1962,6 +2084,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
 
             stake_el = _FakeEl(value="7", attrs={"data-atid": "te-input-stake"})
+            ad.receipt_binding_verified = True  # Simulated recheck on an owned slip.
             adapters = {"FortunaSK": _FakeWarmAdapter("FortunaSK"), "NikeSK": ad}
             pool = EXEC_BROKER._WarmBrowserPoolManager(
                 profiles_dir=profiles_dir,

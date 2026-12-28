@@ -1258,6 +1258,7 @@ class TestCdpTimeoutAdapterOutcomes(unittest.TestCase):
 
                 state["submit_btn"].on_click = after_press
                 adapter = adapter_cls(drv, pilot_guard=guard, poll_interval_s=0.01)
+                adapter.receipt_binding_verified = True
                 kwargs = {"selection_id": selection_id}
                 if market_id is not None:
                     kwargs["market_id"] = market_id

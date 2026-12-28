@@ -25,6 +25,10 @@ export PYTHONPATH="$PWD"
 
 Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
 nenájde. Testy epizód sú metódy `unittest.TestCase`.
+V skupine `safety` spúšťaj aj `tests_adapter_replay`, `tests_pilot_engine`
+a `tests_pilot_warm_parallel`. `tests_leg_identity` potrebuje klienta Playwright
+a lokálny Chrome (`CHROME_FOR_TESTING`); stránky sú izolované offline.
+Chýbajúci prehliadač musí ukončiť kontrolu chybou.
 Diagnostiku Servera spúšťa `unittest` v samostatnom dočasnom adresári cez
 `surebet.inspector.redesign.tests_resources` a `surebet.inspector.redesign.tests_resource_backups`.
 Výnimkou z dočasného pracovného adresára je

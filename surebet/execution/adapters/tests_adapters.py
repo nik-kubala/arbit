@@ -1119,6 +1119,11 @@ class TestSessionHealth(unittest.TestCase):
 
 
 class TestPrepareAndSubmitLeg(unittest.TestCase):
+    def setUp(self):
+        # Exercise the downstream click and receipt checks on synthetic DOMs.
+        for cls in (FortunaSKAdapter, NikeSKAdapter):
+            self.enterContext(patch.object(cls, "receipt_binding_verified", True))
+
     def test_fortuna_prepare_and_dry_run_halt_zero_submit_clicks_with_real_audit(self) -> None:
         drv, state = _build_fortuna_match_driver(odds="2.15")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1527,6 +1532,7 @@ class TestQueryTicketStatusAndCoreBridge(unittest.TestCase):
         self.assertIsNotNone(core_ts.dual_proof)
 
     def test_core_execution_adapter_bridge_protocol(self) -> None:
+        self.enterContext(patch.object(FortunaSKAdapter, "receipt_binding_verified", True))
         drv, state = _build_fortuna_match_driver(odds="2.15")
         guard = PilotArmGuard.armed(arm_token="bridge-tok", env={"PHASE_B_LIVE_EXECUTION": "1"})
         adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
@@ -1940,6 +1946,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
             self.assertIn("<REDACTED>", dom_text)
 
     def test_p1_1_static_slovak_accept_odds_change_checkbox_does_not_false_reject(self) -> None:
+        self.enterContext(patch.object(FortunaSKAdapter, "receipt_binding_verified", True))
         guard = PilotArmGuard.armed(arm_token="arm-p11", env={"PHASE_B_LIVE_EXECUTION": "1"})
         drv, state = _build_fortuna_match_driver(odds="2.15", submit_mode="accept")
         adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
@@ -1986,6 +1993,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertEqual(state2["submit_clicks"], 1)
 
     def test_p1_2_post_click_exceptions_return_uncertain_with_forensic_audit_and_zero_retry(self) -> None:
+        self.enterContext(patch.object(FortunaSKAdapter, "receipt_binding_verified", True))
         guard = PilotArmGuard.armed(arm_token="arm-p12", env={"PHASE_B_LIVE_EXECUTION": "1"})
 
         # 1. submit_leg post-click exceptions from _inspect_error_banner, check_session_health, wait_ms.
@@ -2075,6 +2083,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
                         self.assertTrue(any(s["state"] == "STORNO_UNCERTAIN" for s in steps))
 
     def test_p1_4_pilot_core_request_dtos_aliases_and_selection_open(self) -> None:
+        self.enterContext(patch.object(FortunaSKAdapter, "receipt_binding_verified", True))
         guard = PilotArmGuard.armed(arm_token="arm-p14", env={"PHASE_B_LIVE_EXECUTION": "1"})
 
         # 1. PrepareLegResult.selection_open semantics

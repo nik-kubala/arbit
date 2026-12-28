@@ -32,13 +32,15 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "22"
-      - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      # Len klient Playwright. Testy používajú lokálny Chrome z obrazu runnera.
+      - run: python3 -m pip install --disable-pip-version-check -r requirements.txt playwright==1.66.1
       - name: Settlement a analytika súbežne s registrom, exekúciou a nasadením
         shell: bash
         env:
           PYTHONPATH: ${{ github.workspace }}
           PYTHONPYCACHEPREFIX: ${{ runner.temp }}/python-cache
           PYTHONDONTWRITEBYTECODE: ""
+          PHASE_B_LIVE_EXECUTION: "0"
         run: |
           (
             cd "$(mktemp -d)"
@@ -71,6 +73,15 @@ jobs:
               surebet.execution.tests_pilot_exit \
               surebet.execution.tests_pilot_safety \
               surebet.execution.tests_state_machine
+            cd "$(mktemp -d)"
+            python3 -m unittest \
+              surebet.execution.tests_adapter_replay \
+              surebet.execution.tests_pilot_engine \
+              surebet.execution.tests_pilot_warm_parallel
+            cd "$(mktemp -d)"
+            CHROME_FOR_TESTING="$(command -v google-chrome)"
+            export CHROME_FOR_TESTING
+            python3 -m unittest surebet.execution.adapters.tests_leg_identity
             cd "$(mktemp -d)"
             python3 "$GITHUB_WORKSPACE/deploy/test_systemd_graph.py"
             python3 "$GITHUB_WORKSPACE/deploy/test_browser_launcher.py"
