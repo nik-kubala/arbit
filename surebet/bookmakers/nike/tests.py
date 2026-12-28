@@ -2300,6 +2300,190 @@ def test_min_multiple_roster_repeated_prices_do_not_decide_a_release():
     assert not failures, failures
 
 
+def _retained_steps():
+    from ...ingestion.store import APPLIED
+
+    now = AT
+    src = CaptureSource(clock=lambda: now)
+    store = OddsStore(clock=lambda: now)
+
+    def step(item):
+        nonlocal now
+        now = max(now, item["captured_at"])
+        assert src.accept(item) is None
+        batch, = src.collect()
+        assert store.apply(batch).status == APPLIED
+        view, = store.sources(INFO.bookmaker, now)
+        assert view.usable and not view.rejects
+        fx, = view.fixtures
+        events, report = bridge.export(store, INFO.bookmaker, False, now)
+        assert bool(events) == bool(report.quotes)
+        return fx, report.quotes
+
+    step(_limit_capture("list", 0, None))
+    return step
+
+
+def _rescheduled(kind, at, minimum, *, start=14400, **kw):
+    item = _order_capture(kind, at, minimum, **kw)
+    event, = item["data"]["sportEvents"]
+    event["expiration"] = datetime.fromtimestamp(AT + start, timezone.utc).isoformat()
+    return item
+
+
+def test_min_multiple_retained_new_start_before_and_after_confirmation():
+    from itertools import permutations
+
+    failures = []
+    for kind in ("partial", "list"):
+        ban = _rescheduled(kind, 12, 4, price=1.88)
+        page = _rescheduled("list", 16, 0, price=2.02)
+        full = _rescheduled("full", 18, 0, price=2.12)
+        for order in permutations((ban, page, full)):
+            step = _retained_steps()
+            step(_order_capture("full", 6, 0, price=2.03))
+            for item in order:
+                fx, quotes = step(item)
+            assert fx.start == AT + 14400 and not fx.identity_conflict
+            m, = fx.markets
+            assert m.confirmed_at == m.observed_at == AT + 18
+            assert [(s.price, selection_stamp(s)) for s in m.selections] == [(2.12, AT + 18), (1.72, AT + 18)]
+            if (market_min_multiple(m), m.extra.get("min_multiple_at"), quotes) != (4, AT + 12, 0):
+                failures.append((kind, [x["captured_at"] - AT for x in order]))
+            fx, quotes = step(_rescheduled("full", 23, 1, price=2.07))
+            assert market_min_multiple(fx.markets[0]) == 1 and quotes == 2
+            fx, quotes = step(ban)
+            assert quotes == 2 and fx.markets[0].confirmed_at == AT + 23
+    assert not failures, failures
+
+
+def test_min_multiple_retained_pending_start_isolated_from_old_prices_and_other_grids():
+    for kind in ("partial", "list"):
+        for kw in ({"start": 10800}, {"typ": 92}, {"cells": [_sel("99", "áno", 1.88)]}):
+            step = _retained_steps()
+            step(_order_capture("full", 6, 5, price=2.03))
+            pending, _ = step(_rescheduled(kind, 12, 4, price=1.88, **kw))
+            old, = pending.markets
+            assert pending.identity_conflict and pending.start == AT + 7200
+            assert old.confirmed_at == selection_stamp(old.selections[0]) == AT + 6
+            assert old.selections[0].price == 2.03 and market_min_multiple(old) == 5
+            fx, quotes = step(_rescheduled("full", 18, None, price=2.12))
+            assert not fx.identity_conflict and fx.start == AT + 14400 and quotes == 2
+            fx, quotes = step(_order_capture(kind, 9, 7, price=1.84))
+            assert quotes == 2 and market_min_multiple(fx.markets[0]) == 1
+
+    step = _retained_steps()
+    step(_order_capture("full", 6, 0))
+    step(_rescheduled("partial", 12, 4))
+    fx, _ = step(_rescheduled("full", 10, 1))
+    assert fx.identity_conflict and fx.confirmed_at == fx.markets[0].confirmed_at == AT + 6
+    fx, quotes = step(_rescheduled("full", 18, 0))
+    assert not fx.identity_conflict and market_min_multiple(fx.markets[0]) == 4 and not quotes
+
+
+def test_min_multiple_retained_missing_start_does_not_forget_a_ban():
+    ban = _order_capture("full", 4, 3)
+    del ban["data"]["sportEvents"][0]["expiration"]
+    # Aj keď štart ešte doložil iba zoznam, zákaz nesmie prejsť na iný termín.
+    step = _retained_steps()
+    step(ban)
+    assert step(_rescheduled("full", 8, 0))[1] == 2
+    assert step(_order_capture("full", 10, 0))[1] == 0
+
+    step = _retained_steps()
+    step(_order_capture("full", 2, 0))
+    step(ban)
+    fx, quotes = step(_order_capture("full", 6, 0))
+    assert market_min_multiple(fx.markets[0]) == 3 and not quotes
+    assert step(_rescheduled("full", 8, 0))[1] == 2
+    assert step(_order_capture("full", 10, None))[1] == 0
+    assert step(_order_capture("full", 12, 1))[1] == 2
+
+
+def _many_limits(at, limit, count, *, other_type=False):
+    item = _limit_capture("detail", at, limit, count=count)
+    data = item["data"]
+    for i in range(1, count):
+        bid = str(100 + (at if other_type else i))
+        data["bets"].append(dict(data["bets"][0], betId=bid, marketId=98761 if other_type else 122))
+        data["boxes"][0]["betIds"].append(bid)
+    return item
+
+
+def test_min_multiple_retained_capacity_loss_stays_with_affected_start():
+    # Pri presune sa všetky pôvodné mriežky stávajú históriou aj vtedy, keď už
+    # nový termín sám prekročil limit počtu tipov.
+    wide = _rescheduled("full", 4, 3, cells=[_sel(str(i), str(i), 2.0) for i in range(33)])
+    src = CaptureSource(clock=lambda: AT + 6)
+    for item in (_limit_capture("list", 0, None), _many_limits(2, 3, 65), wide):
+        assert src.accept(item) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.status == "suspended" and not fx.identity_conflict
+    limits = src._details["71"].limits
+    assert limits.rules is None or sum(max(1, len(r.bans)) for r in limits.rules.values()) <= 64
+
+    step = _retained_steps()
+    step(_many_limits(2, 3, 65))
+    fx, quotes = step(_limit_gap(4))
+    assert fx.status == "suspended" and not quotes and not fx.identity_conflict
+    # Ani po strate histórie pre prvý termín nemožno zahodiť zákaz na ďalšom.
+    step(_rescheduled("partial", 6, 4))
+    fx, quotes = step(_rescheduled("full", 8, 0))
+    assert fx.status == "open" and not quotes and market_min_multiple(fx.markets[0]) == 4
+    assert step(_rescheduled("full", 10, 1))[1] == 2
+    fx, quotes = step(_order_capture("full", 12, 0))
+    assert fx.status == "suspended" and not quotes and not fx.identity_conflict
+    assert step(_rescheduled("full", 14, 0))[1] == 2
+
+
+def test_min_multiple_retained_dispute_across_both_roster_caps():
+    ban = _order_capture("full", 2, 3)
+    proof, gap = _order_capture("full", 7, 1), _limit_gap(7)
+    failures = []
+    for count, width in ((4, 2), (64, 1)):
+        for early, late in (((ban, proof), (gap,)), ((ban, gap), (proof,)),
+                            ((ban, proof, gap), (proof,)), ((proof, gap), (proof, ban))):
+            step = _retained_steps()
+            for item in early:
+                step(item)
+            for t in range(8, 8 + count):
+                fx, quotes = step(_many_limits(t, 0, width, other_type=True))
+            if early == (ban, proof):
+                assert quotes == 2  # Samotné vytlačenie platnej jednotky zákaz neobnoví.
+            for item in late:
+                fx, quotes = step(item)
+            m = next(m for m in fx.markets if m.id == "91")
+            assert m.confirmed_at == AT + t and all(selection_stamp(s) == AT + t for s in m.selections)
+            if (market_min_multiple(m), m.extra.get("min_multiple_at"), quotes) != (3, AT + 2, 0):
+                failures.append((count, len(early), late[0] is gap))
+            assert step(proof)[1] == quotes
+            assert step(_order_capture("full", t + 1, 1, price=2.12))[1] == 2
+            assert step(gap)[1] == 2
+    assert not failures, failures
+
+
+def test_min_multiple_retained_hidden_bans_drop_only_dominated_evidence():
+    for count in (32, 33):
+        step = _retained_steps()
+        for at, minimum in ((5, 2), (11, 3), (17, 1), (23, 0)):
+            step(_many_limits(at, minimum, count))
+        absent, quotes = step(_limit_gap(29))
+        assert not absent.markets and not quotes and absent.status == "open"
+        fx, quotes = step(_order_capture("full", 35, 1, price=2.09))
+        assert fx.status == "open" and quotes == 2
+        assert step(_limit_gap(35))[1] == 2  # Ešte platí nezávislá jednotka zo 17.
+        fx, quotes = step(_limit_gap(17))
+        assert quotes == 0 and market_min_multiple(fx.markets[0]) == 3
+        assert fx.markets[0].extra["min_multiple_at"] == AT + 11
+    # Silnejší, ale starší zákaz sa musí zachovať až do doloženej jednotky medzi nimi.
+    step = _retained_steps()
+    step(_order_capture("full", 5, 3))
+    fx, quotes = step(_order_capture("full", 11, 2))
+    assert not quotes and market_min_multiple(fx.markets[0]) == 3
+    fx, quotes = step(_order_capture("full", 8, 1))
+    assert not quotes and market_min_multiple(fx.markets[0]) == 2
+
+
 def test_min_multiple_order_partial_double_keeps_unclassified_tips():
     with gzip.open(FIX / "prematch-extra.json.gz", "rt", encoding="utf-8") as f:
         raw = next(x for x in json.load(f)["fixtures"] if x["event"]["sportEventId"] == "1016350972")
@@ -3047,6 +3231,12 @@ def run():
     test_min_multiple_roster_release_survives_shorter_list()
     test_min_multiple_roster_ties_before_or_after_newer_detail()
     test_min_multiple_roster_repeated_prices_do_not_decide_a_release()
+    test_min_multiple_retained_new_start_before_and_after_confirmation()
+    test_min_multiple_retained_pending_start_isolated_from_old_prices_and_other_grids()
+    test_min_multiple_retained_missing_start_does_not_forget_a_ban()
+    test_min_multiple_retained_capacity_loss_stays_with_affected_start()
+    test_min_multiple_retained_dispute_across_both_roster_caps()
+    test_min_multiple_retained_hidden_bans_drop_only_dominated_evidence()
     test_min_multiple_order_partial_double_keeps_unclassified_tips()
     test_min_multiple_order_overflow_is_not_an_identity_conflict()
     test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2()

@@ -79,5 +79,11 @@ Pri prekročení sa výstup detailu pozastaví bez vytvorenia konfliktu identity
 
 Na porovnanie súpisov si zápas drží prieniky identít bez cien, najviac 64 časov a štyri rôzne
 množiny. Zhodné množiny zdieľajú pamäť. Pri prekročení sa vyradia najdlhšie nepoužité časy
-podľa doručenia. Platná jednotka z vyradeného času sa tým uzavrie; neskorší rozpor mimo okna
-už nemusí byť rozpoznateľný. Vymazaním zápasu alebo potvrdenou zmenou štartu pamäť zaniká.
+podľa doručenia. Súpis starší alebo súčasný s vyradeným časom už nezaloží nový dôkaz jednotky,
+môže však vyvrátiť poslednú uchovanú.
+
+Pravidlá sa vedú osobitne pre každý doložený štart zápasu; návrat na pôvodný termín obnoví jeho zákazy.
+Čiastočný detail s novým termínom zákaz uloží, ale ceny ani časy nemení: zápas čaká ako neúplný
+s `identity_conflict` na novší úplný detail. Pri prekročení limitu 64 sa pozastaví iba dotknutý
+termín; ak ho nemožno určiť alebo pribudne druhý, zápas ostane pozastavený až do vymazania.
+Vymazaním zápasu pamäť zaniká.

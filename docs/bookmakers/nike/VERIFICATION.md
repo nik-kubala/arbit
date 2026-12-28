@@ -82,6 +82,12 @@ Syntetické dávky prešli cez `OddsStore`, vektory, Scanner a Hub v pamäti:
   množiny. Graf `NativeLimits` pri siedmich prehratiach štyroch zápasov zo záznamu: 200 688 B
   (`sys.getsizeof`, každý objekt raz). Po 64 skrytých zákazoch 72 774 B, pri 65. pozastavenie.
 
+### Zmena štartu a uchovanie dôkazov – základ `86e34d3b`
+
+Python 3.13.17 a 3.15.1, sériovo bez siete. Zákaz doručený pred potvrdením nového štartu sa strácal
+a rozpor mimo okna súpisov sa nerozpoznal. `test_min_multiple_retained_*`: 0/6 → 6/6 (kód 1 → 0),
+`tests` 88/88 → 94/94 bez zmeny pôvodných testov, `tests_selection_evidence` 6/6, `tests_prematch` 27/27.
+
 **Hranica TTL:** na `64a3874b`, `df446173` aj po oprave prvý úplný prechod bez zápasu s úplným
 detailom pozastavil ponuku. Ďalší úplný prechod rovnakého rozsahu so začiatkom 119 s od
 `missing_at` ju ponechal pozastavenú, pri 120 a 121 s ju odstránil cez `Batch.removed`

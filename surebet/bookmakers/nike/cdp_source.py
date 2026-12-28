@@ -141,6 +141,7 @@ class _Detail:
     closed_at: float = 0.0
     missing_at: float = 0.0
     limits: NativeLimits | None = None
+    pending_at: float = 0.0
     _schedule: tuple[Fixture, float | None, list[float]] | None = None
 
     def timing(self) -> tuple[float | None, list[float]]:
@@ -212,6 +213,12 @@ def _contradicts(a: Fixture, b: Fixture) -> bool:
                 (a.home, b.home), (a.away, b.away), (a.competition_id, b.competition_id)))
             or bool(a.refs and b.refs and set(a.refs.values()) != set(b.refs.values()))
             or (_schedule_differs(a, b) and a.confirmed_at == b.confirmed_at))
+
+
+def _same_limit_event(a: Fixture, b: Fixture) -> bool:
+    """Zákaz možno uložiť aj pre iný doložený termín toho istého zápasu."""
+    return (not _contradicts(a, b) and a.status == b.status
+            and (not _schedule_differs(a, b) or _same_schedule_identity(a, b)))
 
 
 def _with_header(detail: Fixture, header: Fixture) -> Fixture:
@@ -464,13 +471,13 @@ class CaptureSource:
                         detail.fixture = _with_header(detail.fixture, fx)
                     # Staršia strana nenesie použiteľné ceny, môže však priniesť chýbajúci zákaz.
                     target = detail or old
-                    if not _contradicts(target.fixture, fx) and not _schedule_differs(target.fixture, fx):
+                    if _same_limit_event(target.fixture, fx):
                         target.limits, target.fixture = retain_limits(target.limits, target.fixture, fx)
                     continue
                 if old is not None and _contradicts(old.fixture, fx):
                     fx = _with_conflict(fx, old.fixture)
                 page = fx
-                limits = old.limits if old and not _schedule_differs(old.fixture, fx) else None
+                limits = None
                 if detail is not None:
                     if special_bets and (old is None or special_bets - old.special_bets):
                         detail.mark_special(special_bets)
@@ -479,17 +486,22 @@ class CaptureSource:
                     if changed and at >= detail.complete_at:
                         detail.schedule_pending = True
                     if not detail.fixture.identity_conflict and not changed:
-                        merged_fx, rc, rce = _merge_listing(detail.fixture, fx, detail.complete_at)
-                        detail.limits, detail.fixture = retain_limits(detail.limits, merged_fx, fx)
+                        detail.fixture, rc, rce = _merge_listing(detail.fixture, fx, detail.complete_at)
                         self._overview_reconfirmed += rc
                         self._overview_reconfirmed_eligible += rce
                         fx = replace(fx, markets=())
                     elif old is not None and not _schedule_differs(old.fixture, fx):
                         fx = replace(fx, markets=merge_markets(old.fixture.markets, fx.markets))
-                elif old is not None and old.fixture.markets and not _schedule_differs(old.fixture, fx):
-                    fx = replace(fx, markets=merge_markets(old.fixture.markets, fx.markets))
-                if fx.markets and not fx.identity_conflict:
-                    limits, fx = retain_limits(limits, fx, page)
+                    if _same_limit_event(detail.fixture, page):
+                        detail.limits, detail.fixture = retain_limits(detail.limits, detail.fixture, page)
+                elif not fx.identity_conflict:
+                    known_start = None
+                    if old is not None and _same_limit_event(old.fixture, fx):
+                        limits = old.limits
+                        known_start = old.fixture.start
+                        if old.fixture.markets and not _schedule_differs(old.fixture, fx):
+                            fx = replace(fx, markets=merge_markets(old.fixture.markets, fx.markets))
+                    limits, fx = retain_limits(limits, fx, page, known_start=known_start)
                 stored_day = day if day is not None else (old.day if old is not None and old.slug == ev_slug else None)
                 updates[eid] = _Listing(fx, ev_slug, special_bets, stored_day, closed_at, limits)
             self._listed.update(updates)
@@ -589,7 +601,8 @@ class CaptureSource:
                         and count == len(bets) and event.get("isLive") is not True)
             previous = self._details.get(eid)
             complete_at = previous.complete_at if previous is not None else 0.0
-            stale = previous is not None and previous.fixture.confirmed_at > at
+            pending_at = previous.pending_at if previous else 0.0
+            stale = previous is not None and (previous.fixture.confirmed_at > at or at <= pending_at)
             sid = str(event["sportId"])
             if listed is not None and listed.fixture.sport_raw == sid:
                 slug = listed.slug
@@ -622,19 +635,24 @@ class CaptureSource:
                     head is None or not _schedule_differs(fresh, head) or at > head.confirmed_at))
                 if not stale and not verified_schedule:
                     schedule_pending = True
+                    pending_at = at
             limits = previous.limits if previous else None
             if previous is None:
                 fixture = fresh
+                if listed and _same_limit_event(fresh, listed.fixture):
+                    limits = listed.limits
             elif stale or at <= complete_at or not same_matchup(previous.fixture, fresh) or not verified_schedule:
                 fixture = previous.fixture
             elif complete:
                 fixture = fresh                            # úplný a nie starší: autoritatívny zoznam trhov
+            elif _schedule_differs(previous.fixture, fresh):
+                # Čas čakajúceho detailu blokuje staršiu opravu bez potvrdenia starých cien.
+                schedule_pending = True
+                pending_at = at
+                fixture = replace(previous.fixture, complete=False)
             else:
-                schedule_pending |= _schedule_differs(previous.fixture, fresh)
                 # novší neúplný detail: obnoví len trhy, ktoré v ňom sú (a nie sú staršie)
                 fixture = merge_incomplete(previous.fixture, fresh)
-                if schedule_pending:
-                    fixture = replace(fixture, start=previous.fixture.start, status=previous.fixture.status)
             missing_at = previous.missing_at if previous else 0.0
             accepted_complete = complete and fixture is fresh
             if accepted_complete:
@@ -642,35 +660,38 @@ class CaptureSource:
                     missing_at = 0.0
                 complete_at = at
                 schedule_pending = False
+                pending_at = 0.0
                 prior = previous.fixture.markets if (
                     previous is not None and not _schedule_differs(previous.fixture, fresh)) else ()
-                if limits and fresh.start and limits.event[-1] and fresh.start != limits.event[-1]:
-                    limits = None  # prijatý úplný detail potvrdil iný termín
-                    prior = ()
                 fixture = replace(fresh, markets=merge_detail(fresh, prior, listed_markets))
-            elif (not complete and listed_markets
+            elif (not complete and listed_markets and not _schedule_differs(fixture, listed.fixture)
                   and same_matchup(fixture, listed.fixture)):   # ceny len z toho istého zápasu
                 fixture = replace(fixture, markets=merge_catalogue(fixture.markets, listed_markets))
             if previous is not None and _contradicts(previous.fixture, fresh):
                 fixture = _with_conflict(_with_conflict(fixture, previous.fixture), fresh)
             if listed is not None:
                 fixture = _with_header(fixture, listed.fixture)
-            if listed_markets and listed.limits is not None and limits is None:
-                limits = listed.limits
-            if not _contradicts(fixture, fresh) and not _schedule_differs(fixture, fresh):
+            if _same_limit_event(fixture, fresh):
                 # Čas detailu vyberá ceny a súpis. Aj staršia odpoveď môže byť najnovší dôkaz pravidla.
                 proof = (complete and verified_schedule and not schedule_pending and event.get("isLive") is False
                          and len({b["betId"] for b in bets}) == len(bets))
-                limits, fixture = retain_limits(limits, fixture, fresh, proof=proof)
+                known_start = None
+                if fixture.start is None:
+                    for anchor in (previous, listed):
+                        if anchor and anchor.fixture.start is not None and _same_limit_event(fixture, anchor.fixture):
+                            known_start = anchor.fixture.start
+                            break
+                limits, fixture = retain_limits(limits, fixture, fresh, proof=proof, known_start=known_start)
             if accepted_complete:
                 self._incomplete_attempts.pop(eid, None)
             elif not complete and not stale:
                 prev_cnt, prev_at = self._incomplete_attempts.get(eid, (0, 0.0))
                 self._incomplete_attempts[eid] = (prev_cnt + 1, max(prev_at, at))
-            self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at, missing_at, limits)
-            if listed is not None and listed.fixture.markets and not _schedule_differs(fixture, listed.fixture):
-                listed.fixture = replace(listed.fixture, markets=())
+            self._details[eid] = _Detail(fixture, complete_at, schedule_pending, closed_at, missing_at, limits, pending_at)
+            if listed is not None:
                 listed.limits = None
+                if listed.fixture.markets and not _schedule_differs(fixture, listed.fixture):
+                    listed.fixture = replace(listed.fixture, markets=())
             self._mutations += 1
         return self._ok(at)
     # ------------------------------------------------------------------------ výstup
@@ -705,7 +726,7 @@ class CaptureSource:
         else:
             out = replace(fx, identity_conflict=True) if detail.schedule_pending else fx
         # Lokálna ochrana pamäte nie je rozpor natívnych hlavičiek.
-        if detail.limits and detail.limits.rules is None and out.status != CLOSED:
+        if detail.limits and detail.limits.suspended(d_fx.start) and out.status != CLOSED:
             out = replace(out, status=SUSPENDED)
         self._fx_cache[eid] = (d_fx, detail.complete_at, detail.closed_at, detail.missing_at,
                                detail.schedule_pending, l_fx, l_closed, out)
