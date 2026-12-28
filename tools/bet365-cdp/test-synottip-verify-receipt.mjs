@@ -25,7 +25,8 @@ const detailRv = (eventId, details) => {
 const DET = detailRv(4321, [[111, ['1', 'x', '2']]]);
 
 function makeWorld(handler, extra = {}) {
-  const w = {t: 1000, sent: [], uploadOpts: [], calls: [], state: {catAt: 1000}, plan: {at: 1000, wanted: {}, hot: {}}};
+  const w = {t: 1000, sent: [], uploadOpts: [], calls: [], state: {catAt: 1000}, plan: {at: 1000, wanted: {}, hot: {},
+    generation: {synottip: 0}, capture_epoch: {synottip: '0123456789ab'}}};
   w.d = {
     now: () => w.t,
     sleep: ms => new Promise(r => setTimeout(() => { w.t += ms / 1000; r(); }, Math.min(ms, 20))),
