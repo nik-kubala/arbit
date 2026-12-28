@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import decimal
+import json
 import math
 import os
 import sqlite3
@@ -50,6 +51,8 @@ from surebet.execution.journal import (
     StornoConfirmationError,
     TERMINAL_STATES,
     UncertainOutcomeRetryForbiddenError,
+    canonical_json,
+    payload_sha256,
     recover_all_inflight,
     recover_execution,
 )
@@ -1019,6 +1022,235 @@ class ReceiptProtectionTests(unittest.TestCase):
             return sm.reconcile_leg1("fill", self.now + 1, outcome=route, proof=proof, **args, **evidence)
         accept = sm.confirm_leg1 if route == "confirm" else sm.cap_leg1
         return accept("fill", self.now + 1, ticket_id="receipt", **args, **evidence)
+
+    def test_refund_commands_replay_both_stored_encodings_and_new_typed_proofs(self) -> None:
+        for kind, action, slot in (
+            ("RECORD_LEDGER_REFUND", "record_ledger_refund_confirmation", "refund"),
+            ("STORNO_CONFIRM", "confirm_storno", "ledger_refund"),
+            ("RECONCILE_STORNO", "reconcile_storno", "ledger_refund"),
+        ):
+            for encoding in ("historical", "double-null", "new", "explicit", "direction-only", "type-only"):
+                with self.subTest(kind=kind, encoding=encoding):
+                    self._check_refund_replay(kind, action, slot, encoding)
+
+    def _check_refund_replay(self, kind, action, slot, encoding):
+        # Feed the previous writers' exact dictionaries to the real journal at commit
+        # time. All state, proof validation, intents and recovery use the public API.
+        class SeedJournal(ExecutionJournal):
+            def record_transition(self, *args, **kwargs):
+                if kwargs["command_kind"] == kind and encoding in ("historical", "double-null"):
+                    kwargs["payload"] = {**kwargs["payload"], slot: encoded}
+                return super().record_transition(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "journal.sqlite3"
+            with SeedJournal(path) as journal:
+                sm = self._submit(journal)
+                self._accept(sm, "confirm", storno_activated=True)
+                sm.fail_leg2_prepare("reject", self.now + 2)
+                self.assertTrue(sm.begin_storno("cancel", self.now + 3).external_submit_allowed)
+                if kind == "RECONCILE_STORNO":
+                    sm.mark_storno_uncertain("unknown", self.now + 4)
+                base = dict(ticket_id="receipt", bookmaker=sm.leg1.bookmaker, ledger_entry_id="credit",
+                            refunded_cents=sm.runtime["leg1_accepted_cents"], confirmed_at=self.now + 5,
+                            currency="EUR", source="ledger_payment", metadata={"nested": {"direction": None}})
+                nulls = dict(base, direction=None, entry_type=None)
+                explicit = dict(base, direction="credit", entry_type="storno_refund")
+                encoded = {
+                    "historical": base, "double-null": nulls, "new": base, "explicit": explicit,
+                    "direction-only": dict(nulls, direction="credit"),
+                    "type-only": dict(nulls, entry_type="storno_refund"),
+                }[encoding]
+                args = {slot: LedgerRefundConfirmation(**encoded)}
+                if slot == "ledger_refund":
+                    args["cancellation_proof"] = CancellationProof("receipt", sm.leg1.bookmaker, "proof", self.now + 4)
+                first = getattr(sm, action)("refund", self.now + 5, **args)
+                self.assertFalse(first.replayed)
+                journal.verify_execution_integrity("pair")
+
+            with ExecutionJournal(path) as journal:
+                sm, recovery = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 6)
+                self.assertEqual(recovery.recovered_from_inflight, slot == "refund")
+                entries = journal.list_entries("pair")
+                intents = journal.list_intents("pair")
+                record = journal.get_execution("pair")
+                row, = (e for e in entries if e.command_kind == kind)
+                self.assertEqual(row.payload[slot], encoded)
+                self.assertEqual(row.payload_sha256, payload_sha256(kind, "pair", row.payload))
+                before = journal.connection.total_changes
+
+                def check(payload):
+                    return journal.check_idempotency("refund", kind, "pair", payload)
+
+                def replay(payload):
+                    return journal.replay_if_committed("refund", {kind}, "pair", payload)
+
+                def duplicate(payload):
+                    return journal.record_transition(
+                        "refund", "pair", command_kind=kind, allowed_from={row.from_state},
+                        to_state=row.to_state, event_type=row.event_type, payload=payload, recorded_at=row.recorded_at,
+                    )
+
+                def duplicate_with_kinds(payload):
+                    return journal.record_transition(
+                        "refund", "pair", command_kind="OTHER", expected_kinds={"OTHER", kind},
+                        allowed_from={row.from_state}, to_state=row.to_state, event_type=row.event_type,
+                        payload=payload, recorded_at=row.recorded_at,
+                    )
+
+                def public(payload):
+                    return getattr(sm, action)("refund", self.now + 5, **{**args, slot: payload[slot]})
+
+                typed = {**row.payload, slot: LedgerRefundConfirmation(**row.payload[slot])}
+                for call in (check, replay, duplicate, duplicate_with_kinds, public):
+                    with self.subTest(api=call.__name__):
+                        out = call(typed)
+                        self.assertTrue(out.replayed)
+                        self.assertEqual((out.seq, out.state), (first.seq, first.state))
+                        if call is public:
+                            self.assertFalse(out.external_submit_allowed)
+                            self.assertEqual(out.details, first.details)
+                        else:
+                            self.assertEqual(out.result, first.details)
+                            self.assertTrue(call(row.payload).replayed)
+                            missing_metadata = {k: v for k, v in encoded.items() if k != "metadata"}
+                            for raw in (base, nulls, dict(base, direction=None), dict(base, entry_type=None), missing_metadata):
+                                if raw != encoded:
+                                    with self.assertRaises(IdempotencyConflictError):
+                                        call({**row.payload, slot: raw})
+                        for changed in (
+                            nulls, explicit, dict(nulls, direction="credit"), dict(nulls, entry_type="storno_refund"),
+                            dict(explicit, direction="debit"), dict(explicit, entry_type="bonus"),
+                            dict(encoded, metadata={}), dict(encoded, source="ledger_credit"),
+                            dict(encoded, ledger_entry_id="other"),
+                        ):
+                            if changed == {**nulls, **encoded}:
+                                continue
+                            with self.assertRaises(IdempotencyConflictError):
+                                call({**row.payload, slot: LedgerRefundConfirmation(**changed)})
+                self.assertEqual(journal.connection.total_changes, before)
+                self.assertEqual(journal.list_entries("pair"), entries)
+                self.assertEqual(journal.list_intents("pair"), intents)
+                self.assertEqual(journal.get_execution("pair"), record)
+                journal.verify_execution_integrity("pair")
+
+    def test_only_exact_refund_dto_at_its_command_slot_uses_the_historical_digest(self) -> None:
+        class DerivedRefund(LedgerRefundConfirmation):
+            pass
+
+        base = dict(ticket_id="receipt", bookmaker="FortunaSK", ledger_entry_id="credit", refunded_cents=1,
+                    confirmed_at=self.now, currency="EUR", source="ledger_payment", metadata={})
+        refund = LedgerRefundConfirmation(**base)
+        nulls = dict(base, direction=None, entry_type=None)
+        kind = "RECORD_LEDGER_REFUND"
+        self.assertEqual(canonical_json(refund), canonical_json(nulls))
+        for command, slot, value in (
+            ("OTHER", "refund", refund), (kind, "ledger_refund", refund), (kind, "refund", DerivedRefund(**base)),
+            (kind, "refund", nulls), (kind, "refund", replace(refund, direction="")),
+            (kind, "refund", replace(refund, entry_type="storno_refund")),
+        ):
+            with self.subTest(command=command, slot=slot, evidence=type(value).__name__):
+                payload = {"action": "record_ledger_refund_confirmation", slot: value}
+                raw = value if isinstance(value, dict) else asdict(value)
+                self.assertEqual(payload_sha256(command, "pair", payload),
+                                 payload_sha256(command, "pair", {**payload, slot: raw}))
+                self.assertNotEqual(payload_sha256(command, "pair", payload),
+                                    payload_sha256(command, "pair", {**payload, slot: base}))
+        typed = {"action": "record_ledger_refund_confirmation", "refund": refund}
+        self.assertEqual(payload_sha256(kind, "pair", typed), payload_sha256(kind, "pair", {**typed, "refund": base}))
+
+    def test_replay_checks_stored_payload_before_trusting_the_callers_digest(self) -> None:
+        with ExecutionJournal(":memory:") as journal:
+            sm = self._submit(journal)
+            self._accept(sm, "confirm", storno_activated=True)
+            sm.fail_leg2_prepare("reject", self.now + 2)
+            sm.begin_storno("cancel", self.now + 3)
+            refund = LedgerRefundConfirmation("receipt", sm.leg1.bookmaker, "credit",
+                                              sm.runtime["leg1_accepted_cents"], self.now + 4)
+            sm.record_ledger_refund_confirmation("refund", self.now + 4, refund)
+            entries = journal.list_entries("pair")
+            plan, row = entries[0], entries[-1]
+            typed = {**row.payload, "refund": refund}
+            before = journal.connection.total_changes
+
+            def duplicate(kind, expected=None):
+                return journal.record_transition(
+                    row.command_id, "pair", command_kind=kind, expected_kinds=expected,
+                    allowed_from={row.from_state}, to_state=row.to_state, event_type=row.event_type,
+                    payload=typed, recorded_at=row.recorded_at,
+                )
+
+            routes = {
+                "create": lambda: journal.create_execution(
+                    plan.command_id, "pair", snapshot={}, runtime={}, payload=plan.payload, recorded_at=plan.recorded_at),
+                "check": lambda: journal.check_idempotency(row.command_id, row.command_kind, "pair", row.payload),
+                "replay": lambda: journal.replay_if_committed(row.command_id, {row.command_kind}, "pair", typed),
+                "transaction": lambda: duplicate(row.command_kind),
+                "multiple kinds": lambda: duplicate("OTHER", {"OTHER", row.command_kind}),
+                "public": lambda: sm.record_ledger_refund_confirmation(row.command_id, self.now + 4, refund),
+            }
+            # Simulate damaged reads, including cases the SQLite constraints
+            # prohibit inserting. The real append-only records remain untouched.
+            def read_row(cursor, values):
+                stored = sqlite3.Row(cursor, values)
+                if "payload_json" not in stored.keys():
+                    return stored
+                data = dict(stored)
+                if fault == "missing":
+                    del data["payload_json"]
+                elif fault == "bytes":
+                    data["payload_json"] = data["payload_json"].encode()
+                elif fault == "digest":
+                    data["payload_sha256"] = None
+                elif fault == "formatted":
+                    data["payload_json"] = json.dumps(json.loads(data["payload_json"]), indent=2)
+                else:
+                    data["payload_json"] = replacement
+                return data
+
+            journal.connection.row_factory = read_row
+            try:
+                for fault, replacement in (
+                    ("missing", None), ("null column", None), ("bytes", None), ("digest", None),
+                    ("malformed", '{"private-test-marker":'), ("changed", '{"private-test-marker":true}'),
+                    ("nonfinite", '{"private-test-marker":1e999}'), ("array", "[]"), ("null", "null"),
+                ):
+                    for route, call in routes.items():
+                        with self.subTest(fault=fault, route=route):
+                            with self.assertRaises(JournalIntegrityError) as caught:
+                                call()
+                            self.assertNotIn("private-test-marker", str(caught.exception))
+                            self.assertFalse(journal.connection.in_transaction)
+                            self.assertEqual(journal.connection.total_changes, before)
+                fault = "formatted"
+                for route, call in routes.items():
+                    with self.subTest(formatted=route):
+                        self.assertTrue(call().replayed)
+            finally:
+                journal.connection.row_factory = sqlite3.Row
+            self.assertEqual(journal.list_entries("pair"), entries)
+            journal.verify_execution_integrity("pair")
+            for route, call in routes.items():
+                with self.subTest(valid=route):
+                    self.assertTrue(call().replayed)
+            self.assertEqual(journal.connection.total_changes, before)
+
+    def test_stored_command_must_be_an_object_even_when_its_digest_matches(self) -> None:
+        with ExecutionJournal(":memory:") as journal:
+            journal.create_execution("plan", "pair", snapshot={}, runtime={}, payload={}, recorded_at=self.now)
+            for value in (None, False, 0, "private-test-marker", []):
+                with self.subTest(value_type=type(value).__name__):
+                    def read_row(cursor, values):
+                        data = dict(sqlite3.Row(cursor, values))
+                        data["payload_json"] = canonical_json(value)
+                        data["payload_sha256"] = payload_sha256("PLAN", "pair", value)
+                        return data
+
+                    journal.connection.row_factory = read_row
+                    with self.assertRaises(JournalIntegrityError):
+                        journal.check_idempotency("plan", "PLAN", "pair", value)
+            journal.connection.row_factory = sqlite3.Row
+            journal.verify_execution_integrity("pair")
 
     def test_receipt_survives_early_rejection_reopen_and_conflicting_replay(self) -> None:
         for route in ("confirm", "cap", "confirmed", "capped"):

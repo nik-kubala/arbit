@@ -32,6 +32,7 @@ from urllib.parse import urlsplit
 
 from ..bookmaker_registry import account_access_stopped, account_destination_stopped
 from .adapter import CancelStatus, DualProofCancellationEvidence, LegRole, PrepareStatus, TicketStatus
+from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
 from .pilot_contracts import (
     NON_LIVE_BOOKMAKERS, LIVE_CAPABILITIES,
     PILOT_BOOKMAKERS,
@@ -277,37 +278,54 @@ def _safe_portal_https_url(raw: Any, host: str, path_prefix: str = "/") -> str |
     return s
 
 
-def _build_dual_proof_from_dict(raw_ev: Any) -> DualProofCancellationEvidence:
-    if not isinstance(raw_ev, Mapping):
-        return DualProofCancellationEvidence()
-    cp = None
+def _build_dual_proof_from_dict(
+    raw_ev: Any, *, observed_at: Any, completed_at: float,
+) -> DualProofCancellationEvidence | None:
+    if not isinstance(raw_ev, Mapping) or set(raw_ev) - {"cancellation_proof", "ledger_refund", "balance_delta"}:
+        return None
+    # A delayed credit may omit the receipt. Never discard a malformed
+    # receipt and silently pair the credit with a previously stored one.
     raw_cp = raw_ev.get("cancellation_proof")
-    if isinstance(raw_cp, Mapping):
-        try:
-            cp = CancellationProof(
-                ticket_id=str(raw_cp.get("ticket_id") or ""),
-                bookmaker=str(raw_cp.get("bookmaker") or ""),
-                cancellation_ref=str(raw_cp.get("cancellation_ref") or ""),
-                cancelled_at=float(raw_cp.get("cancelled_at")),
-                evidence_type=str(raw_cp.get("evidence_type") or "provider_cancellation_receipt"),
-            )
-        except Exception:
-            cp = None
-    lr = None
     raw_lr = raw_ev.get("ledger_refund")
-    if isinstance(raw_lr, Mapping):
-        try:
-            lr = LedgerRefundConfirmation(
-                ticket_id=str(raw_lr.get("ticket_id") or ""),
-                bookmaker=str(raw_lr.get("bookmaker") or ""),
-                ledger_entry_id=str(raw_lr.get("ledger_entry_id") or ""),
-                refunded_cents=int(raw_lr.get("refunded_cents")),
-                confirmed_at=float(raw_lr.get("confirmed_at")),
-                currency=str(raw_lr.get("currency") or "EUR"),
-                source=str(raw_lr.get("source") or "ledger_payment"),
+    cp = lr = None
+    try:
+        if raw_cp is not None:
+            if not isinstance(raw_cp, Mapping) or set(raw_cp) != {
+                "ticket_id", "bookmaker", "cancellation_ref", "cancelled_at", "evidence_type",
+            }:
+                return None
+            if raw_cp["bookmaker"] not in SESSION_BOOKMAKERS_SET:
+                return None
+            cp = CancellationProof(
+                ticket_id=raw_cp["ticket_id"],
+                bookmaker=raw_cp["bookmaker"],
+                cancellation_ref=raw_cp["cancellation_ref"],
+                cancelled_at=raw_cp["cancelled_at"],
+                evidence_type=raw_cp["evidence_type"],
             )
-        except Exception:
-            lr = None
+        if raw_lr is not None:
+            if not isinstance(raw_lr, Mapping) or set(raw_lr) != {
+                "ticket_id", "bookmaker", "ledger_entry_id", "refunded_cents", "confirmed_at",
+                "currency", "source", "direction", "entry_type",
+            }:
+                return None
+            if raw_lr["bookmaker"] not in SESSION_BOOKMAKERS_SET:
+                return None
+            # Let the domain type validate the original JSON values, including
+            # strict positive integer cents and explicit currency and source.
+            lr = LedgerRefundConfirmation(
+                ticket_id=raw_lr["ticket_id"],
+                bookmaker=raw_lr["bookmaker"],
+                ledger_entry_id=raw_lr["ledger_entry_id"],
+                refunded_cents=raw_lr["refunded_cents"],
+                confirmed_at=raw_lr["confirmed_at"],
+                currency=raw_lr["currency"],
+                source=raw_lr["source"],
+                direction=raw_lr["direction"],
+                entry_type=raw_lr["entry_type"],
+            )
+    except (KeyError, TypeError, StornoConfirmationError, BalanceDeltaInsufficientError):
+        return None
     bd = None
     raw_bd = raw_ev.get("balance_delta")
     if isinstance(raw_bd, Mapping):
@@ -320,7 +338,10 @@ def _build_dual_proof_from_dict(raw_ev: Any) -> DualProofCancellationEvidence:
             )
         except Exception:
             bd = None
-    return DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=lr, balance_delta=bd)
+    evidence = DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=lr, balance_delta=bd)
+    if not evidence.explicit_provider_evidence(observed_at=observed_at, completed_at=completed_at):
+        return None
+    return evidence
 
 
 def _deserialize_session_health(bookmaker: str, raw: Mapping[str, Any], *, now_ts: float | None = None) -> SessionHealthResult:
@@ -810,12 +831,13 @@ class UnixSocketExecAuditStore:
 class UnixSocketBookmakerAdapter:
     """``PilotBookmakerAdapter`` speaking exclusively to ``surebet-phase-b-exec-broker.service``."""
 
-    def __init__(self, bookmaker: str, client: UnixSocketExecClient) -> None:
+    def __init__(self, bookmaker: str, client: UnixSocketExecClient, *, clock: Callable[[], float] | None = None) -> None:
         canon = canonical_bookmaker(bookmaker)
         if canon not in SESSION_BOOKMAKERS_SET:
             raise ValueError(f"Unsupported pilot bookmaker: {bookmaker!r}")
         self._bookmaker = canon
         self._client = client
+        self._clock = clock or time.time
 
     @property
     def bookmaker(self) -> str:
@@ -1072,14 +1094,23 @@ class UnixSocketBookmakerAdapter:
         raw = resp.get("result")
         if not isinstance(raw, Mapping):
             raise PilotUnavailableError("invalid_broker_reply", "Chýba cancel_leg_online result.")
-        obs = _finite_float_or_none(raw.get("observed_at")) or request.requested_at
-        ev = _build_dual_proof_from_dict(raw.get("evidence"))
+        ev = _build_dual_proof_from_dict(
+            raw.get("evidence"), observed_at=raw.get("observed_at"), completed_at=self._clock(),
+        )
+        obs = request.requested_at if ev is None else raw["observed_at"]
         status = _coerce_cancel_status(raw.get("status") or PilotCancelStatus.UNCERTAIN)
         anom = _coerce_anomaly_code(raw.get("anomaly_code"))
         # Fail-closed: NEVER confirm storno on balance_delta_only or verified=False!
-        if raw.get("balance_delta_only") is True or (status == PilotCancelStatus.CANCELLED and raw.get("verified") is False):
+        if raw.get("balance_delta_only", False) is not False or (
+            status == PilotCancelStatus.CANCELLED and (
+                raw.get("verified") is not True or ev is None or not ev.has_cancellation_proof
+                or raw.get("bookmaker") != self._bookmaker or raw.get("ticket_id") != request.ticket_id
+            )
+        ):
             status = PilotCancelStatus.STORNO_UNVERIFIED
             anom = PilotAnomalyCode.STORNO_UNVERIFIED
+            ev = None
+            obs = request.requested_at
         if status == PilotCancelStatus.STORNO_UNVERIFIED and anom == PilotAnomalyCode.NONE:
             anom = PilotAnomalyCode.STORNO_UNVERIFIED
         elif status == PilotCancelStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
@@ -1089,7 +1120,7 @@ class UnixSocketBookmakerAdapter:
             bookmaker=self._bookmaker,
             ticket_id=request.ticket_id,
             observed_at=obs,
-            evidence=ev,
+            evidence=ev if ev is not None else DualProofCancellationEvidence(),
             anomaly_code=anom,
             reason=str(raw.get("reason") or ""),
             metadata=dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {},
@@ -1101,6 +1132,8 @@ class UnixSocketBookmakerAdapter:
         *,
         audit: AuditStepRecorder | None = None,
     ) -> PilotTicketStatusResult:
+        if request.bookmaker != self._bookmaker or not request.ticket_id:
+            raise PilotUnavailableError("invalid_request", "Neplatná identita dotazu na tiket.")
         attempt_id = audit.attempt_id if audit is not None else None
         resp = self._client.call(
             {
@@ -1109,7 +1142,7 @@ class UnixSocketBookmakerAdapter:
                 "bookmaker": self._bookmaker,
                 "request": {
                     "ticket_id": request.ticket_id,
-                    "expected_refund_cents": request.expected_refund_cents,
+                    "expected_refund_cents": request.expected_stake_cents,
                     "expected_stake_cents": request.expected_stake_cents,
                     "leg": request.leg_role.value if request.leg_role else None,
                 },
@@ -1120,20 +1153,48 @@ class UnixSocketBookmakerAdapter:
         raw = resp.get("result")
         if not isinstance(raw, Mapping):
             raise PilotUnavailableError("invalid_broker_reply", "Chýba query_ticket_status result.")
-        obs = _finite_float_or_none(raw.get("observed_at")) or request.queried_at
         try:
             st = TicketStatus(str(raw.get("status") or "UNKNOWN").strip().upper())
         except ValueError:
             st = TicketStatus.UNKNOWN
+        # The broker echoes both identifiers. Only a non-final status without
+        # acceptance data or evidence can safely omit them in older replies.
+        needs_identity = st not in (TicketStatus.PENDING, TicketStatus.UNKNOWN) or any(
+            raw.get(key) is not None for key in ("accepted_stake_cents", "accepted_odds", "accepted_at", "evidence")
+        )
+        if (
+            ("bookmaker" in raw and raw["bookmaker"] != self._bookmaker)
+            or ("ticket_id" in raw and raw["ticket_id"] != request.ticket_id)
+            or (needs_identity and ("bookmaker" not in raw or "ticket_id" not in raw))
+        ):
+            return PilotTicketStatusResult(
+                status=TicketStatus.UNKNOWN,
+                bookmaker=self._bookmaker,
+                observed_at=request.queried_at,
+                anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                reason="ticket_status_identity_mismatch",
+            )
+        raw_ev = raw.get("evidence")
+        ev = _build_dual_proof_from_dict(
+            raw_ev, observed_at=raw.get("observed_at"), completed_at=self._clock(),
+        )
+        if raw_ev is not None and (ev is None or raw.get("balance_delta_only", False) is not False):
+            return PilotTicketStatusResult(
+                status=TicketStatus.UNKNOWN,
+                bookmaker=self._bookmaker,
+                observed_at=request.queried_at,
+                anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                reason="invalid_ticket_status_evidence",
+            )
         return PilotTicketStatusResult(
             status=st,
             bookmaker=self._bookmaker,
-            observed_at=obs,
+            observed_at=_finite_float_or_none(raw.get("observed_at")) or request.queried_at,
             ticket_id=request.ticket_id,
             accepted_cents=_parse_minor_cents(raw.get("accepted_stake_cents")),
             accepted_odds=_dec_or_none(raw.get("accepted_odds")),
             accepted_at=_finite_float_or_none(raw.get("accepted_at")),
-            dual_proof=_build_dual_proof_from_dict(raw.get("evidence")) if raw.get("evidence") else None,
+            dual_proof=ev,
             anomaly_code=_coerce_anomaly_code(raw.get("anomaly_code")),
             reason=str(raw.get("reason") or ""),
         )

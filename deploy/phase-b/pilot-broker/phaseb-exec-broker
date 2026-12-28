@@ -71,6 +71,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     PERMANENT_SESSION_GATES as _PERMANENT_HEALTH_GATES,
     _coerce_access_gate_kind,
     _session_verdict,
+    provider_refund_evidence,
     session_blocking_reason,
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
@@ -3070,42 +3071,40 @@ def _serialize_session_health(h: Any) -> dict[str, Any]:
 
 
 def _serialize_dual_proof(res: Any) -> dict[str, Any] | None:
-    core_ev = None
-    to_core = getattr(res, "to_core_result", None)
-    if callable(to_core):
-        try:
-            core = to_core()
-            core_ev = getattr(core, "evidence", None) or getattr(core, "dual_proof", None)
-        except Exception:
-            core_ev = None
-    if core_ev is None:
-        core_ev = getattr(res, "dual_proof", None) or getattr(res, "evidence", None)
+    try:
+        core_ev = provider_refund_evidence(
+            res, bookmaker=res.bookmaker, ticket_id=res.ticket_id,
+            observed_at=res.observed_at, completed_at=time.time(),
+        )
+    except Exception:
+        # Never retry with a less strict representation or complete a partial proof.
+        return None
     if core_ev is None:
         return None
-    cp = getattr(core_ev, "cancellation_proof", None)
-    lr = getattr(core_ev, "ledger_refund", None)
-    bd = getattr(core_ev, "balance_delta", None)
+    cp, lr, bd = core_ev.cancellation_proof, core_ev.ledger_refund, core_ev.balance_delta
     return {
         "cancellation_proof": (
             {
-                "ticket_id": getattr(cp, "ticket_id", ""),
-                "bookmaker": getattr(cp, "bookmaker", ""),
-                "cancellation_ref": getattr(cp, "cancellation_ref", ""),
-                "cancelled_at": getattr(cp, "cancelled_at", None),
-                "evidence_type": getattr(cp, "evidence_type", "provider_cancellation_receipt"),
+                "ticket_id": cp.ticket_id,
+                "bookmaker": cp.bookmaker,
+                "cancellation_ref": cp.cancellation_ref,
+                "cancelled_at": cp.cancelled_at,
+                "evidence_type": cp.evidence_type,
             }
             if cp is not None
             else None
         ),
         "ledger_refund": (
             {
-                "ticket_id": getattr(lr, "ticket_id", ""),
-                "bookmaker": getattr(lr, "bookmaker", ""),
-                "ledger_entry_id": getattr(lr, "ledger_entry_id", ""),
-                "refunded_cents": getattr(lr, "refunded_cents", None),
-                "confirmed_at": getattr(lr, "confirmed_at", None),
-                "currency": getattr(lr, "currency", "EUR"),
-                "source": getattr(lr, "source", "ledger_payment"),
+                "ticket_id": lr.ticket_id,
+                "bookmaker": lr.bookmaker,
+                "ledger_entry_id": lr.ledger_entry_id,
+                "refunded_cents": lr.refunded_cents,
+                "confirmed_at": lr.confirmed_at,
+                "currency": lr.currency,
+                "source": lr.source,
+                "direction": lr.direction,
+                "entry_type": lr.entry_type,
             }
             if lr is not None
             else None
@@ -3195,16 +3194,17 @@ def _serialize_submit_result(res: Any) -> dict[str, Any]:
 
 
 def _serialize_cancel_result(res: Any) -> dict[str, Any]:
+    evidence = _serialize_dual_proof(res)
     return {
         "status": _enum_str(getattr(res, "status", "STORNO_FAILED")),
         "bookmaker": str(getattr(res, "bookmaker", "")),
         "ticket_id": getattr(res, "ticket_id", None),
         "dry_run": bool(getattr(res, "dry_run", True)),
-        "verified": bool(getattr(res, "verified", False)),
-        "observed_at": getattr(res, "observed_at", time.time()),
+        "verified": getattr(res, "verified", None) is True and evidence is not None,
+        "observed_at": getattr(res, "observed_at", None),
         "balance_delta_only": bool(getattr(res, "balance_delta_only", False)),
         "balance_delta_cents": getattr(res, "balance_delta_cents", None),
-        "evidence": _serialize_dual_proof(res),
+        "evidence": evidence,
         "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
         "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
         "metadata": dict(getattr(res, "metadata", None) or {}),
@@ -4903,20 +4903,27 @@ class ExecBrokerHandler:
                     leg=p.get("leg"),
                 )
                 acc_odds = getattr(res, "accepted_odds", None)
+                evidence = _serialize_dual_proof(res)
+                invalid_proof = evidence is None and any(
+                    getattr(res, field, None) is not None for field in (
+                        "dual_proof", "evidence", "ticket_id_cancelled_proof", "ledger_credit_proof",
+                        "cancellation_proof", "ledger_refund",
+                    )
+                )
                 return {
                     "ok": True,
                     "result": {
-                        "bookmaker": bookmaker,
-                        "ticket_id": ticket_id,
+                        "bookmaker": getattr(res, "bookmaker", None),
+                        "ticket_id": getattr(res, "ticket_id", None),
                         "status": _enum_str(getattr(res, "status", "UNKNOWN")),
-                        "observed_at": getattr(res, "observed_at", time.time()),
+                        "observed_at": getattr(res, "observed_at", None),
                         "accepted_stake_cents": getattr(res, "accepted_stake_cents", None),
                         "accepted_odds": str(acc_odds) if acc_odds is not None else None,
                         "accepted_at": getattr(res, "accepted_at", None),
-                        "dual_proof_confirmed": bool(getattr(res, "dual_proof_confirmed", False)),
+                        "dual_proof_confirmed": evidence is not None and getattr(res, "dual_proof_confirmed", None) is True,
                         "balance_delta_only": bool(getattr(res, "balance_delta_only", False)),
-                        "evidence": _serialize_dual_proof(res),
-                        "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
+                        "evidence": evidence,
+                        "anomaly_code": "UNCERTAIN" if invalid_proof else _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
                         "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
                     },
                 }

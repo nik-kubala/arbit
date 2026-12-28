@@ -1890,6 +1890,19 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
         self.assertIsNone(h2.balance_minor)
 
     def test_verifier_p1_1_p1_2_and_cross_branch_enum_first_attr_storno_guard_and_dom_audit(self) -> None:
+        self._check_storno_clock(advancing=True, explicit=True)
+
+    def test_storno_original_frozen_observation_cannot_confirm_future_refund(self) -> None:
+        self._check_storno_clock(advancing=False, explicit=False)
+
+    def test_storno_frozen_observation_rejects_even_fully_evidenced_refund(self) -> None:
+        self._check_storno_clock(advancing=False, explicit=True)
+
+    def _check_storno_clock(self, *, advancing: bool, explicit: bool) -> None:
+        # Synthetic positive: the independent clock advances during the provider calls.
+        elapsed = [0]
+        def clock() -> float:
+            return T0 + elapsed[0]
         from enum import Enum
         from surebet.execution.adapter import CancelTicketRequest, DualProofCancellationEvidence, TicketStatus, TicketStatusRequest
         from surebet.execution.state_machine import CancellationProof, LedgerRefundConfirmation
@@ -1937,7 +1950,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             bookmaker: str
             cancellation_ref: str
             cancelled_at: float
-            evidence_type: str = "provider_storno_receipt"
+            evidence_type: str
 
         @dataclass
         class _PlainLr:
@@ -1946,8 +1959,10 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             ledger_entry_id: str
             refunded_cents: int
             confirmed_at: float
-            currency: str = "EUR"
-            source: str = "ledger_refund"
+            currency: str
+            source: str
+            direction: str
+            entry_type: str
 
         @dataclass
         class _AgStornoResp:
@@ -1957,6 +1972,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             ticket_id_cancelled_proof: Any = None
             ledger_credit_proof: Any = None
             _core: Any = None
+            bookmaker: str | None = None
+            ticket_id: str | None = None
 
             def to_core_result(self) -> Any:
                 return self._core
@@ -1998,6 +2015,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 if dry_run:
                     return _ShadowSubmitResp(status=_AgSubmit.DRY_RUN_HALT, ticket_id=None, accepted_stake_cents=None)
                 assert pilot_guard is not None and pilot_guard["armed"]
+                if advancing:
+                    elapsed[0] = 2
                 return _ShadowSubmitResp(status=_AgSubmit.ACCEPTED, accepted_at=T0 + 2, observed_at=T0 + 2)
 
             def cancel_leg_online(
@@ -2022,6 +2041,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                         "leg": leg,
                     }
                 )
+                if advancing:
+                    elapsed[0] = 5
                 cp = CancellationProof(
                     ticket_id=str(ticket_id_or_request),
                     bookmaker=PILOT_LEG1_BOOKMAKER,
@@ -2037,10 +2058,12 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     confirmed_at=T0 + 5,
                     currency="EUR",
                     source="ledger_refund",
+                    **({"direction": "credit", "entry_type": "storno_refund"} if explicit else {}),
                 )
                 if self.use_core:
                     return _AgStornoResp(
                         status=_AgStorno.STORNO_CONFIRMED,
+                        **({"bookmaker": PILOT_LEG1_BOOKMAKER, "ticket_id": str(ticket_id_or_request)} if explicit else {}),
                         _core=_CoreStornoWrap(
                             status=_AgStorno.STORNO_CONFIRMED,
                             evidence=DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=lr),
@@ -2048,8 +2071,9 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     )
                 return _AgStornoResp(
                     status=_AgStorno.STORNO_CONFIRMED,
-                    ticket_id_cancelled_proof=_PlainCp(str(ticket_id_or_request), PILOT_LEG1_BOOKMAKER, "CREF-PLAIN-1", T0 + 5),
-                    ledger_credit_proof=_PlainLr(str(ticket_id_or_request), PILOT_LEG1_BOOKMAKER, "LREF-PLAIN-1", int(expected_refund_cents or 0), T0 + 5),
+                    bookmaker=PILOT_LEG1_BOOKMAKER, ticket_id=str(ticket_id_or_request),
+                    ticket_id_cancelled_proof=_PlainCp(str(ticket_id_or_request), PILOT_LEG1_BOOKMAKER, "CREF-PLAIN-1", T0 + 5, "provider_storno_receipt"),
+                    ledger_credit_proof=_PlainLr(str(ticket_id_or_request), PILOT_LEG1_BOOKMAKER, "LREF-PLAIN-1", int(expected_refund_cents or 0), T0 + 5, "EUR", "ledger_refund", "credit", "storno_refund"),
                 )
 
             def query_ticket_status(
@@ -2070,11 +2094,14 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                         "for_cancellation": for_cancellation,
                     }
                 )
+                if advancing:
+                    elapsed[0] = 8
                 return {
                     "status": _AgTicket.CANCELLED,
+                    "bookmaker": PILOT_LEG1_BOOKMAKER,
                     "ticket_id": str(ticket_id_or_request),
                     "observed_at": "2026-12-16T11:00:08Z",
-                    "ledger_credit_proof": _PlainLr(str(ticket_id_or_request), PILOT_LEG1_BOOKMAKER, "LREF-Q-1", 700, T0 + 8),
+                    "ledger_credit_proof": _PlainLr(str(ticket_id_or_request), PILOT_LEG1_BOOKMAKER, "LREF-Q-1", 700, T0 + 8, "EUR", "ledger_refund", "credit", "storno_refund"),
                 }
 
         ag = _AgFullAdapter()
@@ -2084,11 +2111,11 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             return {"armed": True, "token": tok}
 
         with _tmp_root() as tmp:
-            store = PilotStore(Path(tmp) / "s.sqlite3", env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=lambda: T0)
+            store = PilotStore(Path(tmp) / "s.sqlite3", env={PHASE_B_LIVE_EXECUTION_ENV: "1"}, clock=clock)
             journal = ExecutionJournal(Path(tmp) / "j.sqlite3")
             audit_store = PilotAuditStore(Path(tmp) / "audit", max_attempts=1)
             try:
-                ledger, bridge = _test_ledger(tmp, lambda: T0)
+                ledger, bridge = _test_ledger(tmp, clock)
                 self.addCleanup(ledger.close)
                 # Verify PilotEngine forwards pilot_guard_factory AND wraps kwarg-style adapter even though it defines bookmaker & query_ticket_status!
                 na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER, submit_status=PilotSubmitStatus.REJECTED)
@@ -2101,7 +2128,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     pilot_guard_factory=guard_factory,
                     ledger_bridge=bridge,
                     env={PHASE_B_LIVE_EXECUTION_ENV: "1"},
-                    clock=lambda: T0,
+                    clock=clock,
                 )
                 # ISO-8601 + StrEnum session update on PilotStore works cleanly
                 s_iso, _ = store.update_session_state(
@@ -2117,6 +2144,15 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 )
                 eng.update_config({"mode": "live"}, now_ts=T0)
                 res = eng.execute_opportunity(_make_opp(), now_ts=T0, dispatch_claim=lambda at: at >= T0)
+                if not advancing:
+                    self.assertEqual(res.status, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED)
+                    self.assertFalse(res.storno_confirmed)
+                    self.assertTrue(res.halt_triggered)
+                    self.assertEqual(len(guard_tokens), 2)
+                    self.assertEqual(cancel_seen["expected_refund_cents"], res.leg1_accepted_cents)
+                    # The original scenario enters storno before Leg 2 submission.
+                    self.assertEqual(len(na.submit_calls), 0)
+                    return
                 self.assertEqual(res.status, PilotAttemptStatus.STORNO_CONFIRMED)
                 self.assertTrue(res.storno_confirmed)
                 self.assertGreaterEqual(len(guard_tokens), 2)  # Leg 1 submit + storno guard

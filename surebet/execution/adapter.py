@@ -248,6 +248,46 @@ class DualProofCancellationEvidence:
             and self.ledger_refund is None
         )
 
+    def explicit_provider_evidence(self, *, observed_at: Any, completed_at: Any) -> bool:
+        """Check even a single provider proof before it can join a stored counterpart.
+
+        The producer's observation must itself be bounded by a local clock. Exact
+        primitive types exclude implicit labels on historical normalized proofs.
+        """
+        def timestamp(value: Any) -> bool:
+            return type(value) in (float, int) and 0 < value <= completed_at and math.isfinite(value)
+
+        if type(completed_at) not in (float, int) or not 0 < completed_at < math.inf or not timestamp(observed_at):
+            return False
+        cp, lr = self.cancellation_proof, self.ledger_refund
+        if cp is not None and (
+            type(cp) is not CancellationProof or type(cp.evidence_type) is not str
+            or cp.evidence_type not in ALLOWED_CANCELLATION_EVIDENCE_TYPES
+            or not timestamp(cp.cancelled_at) or cp.cancelled_at > observed_at
+        ):
+            return False
+        if lr is not None and (
+            type(lr) is not LedgerRefundConfirmation or type(lr.currency) is not str or lr.currency != "EUR"
+            or type(lr.source) is not str or lr.source not in ALLOWED_LEDGER_REFUND_SOURCES
+            or type(lr.direction) is not str or lr.direction != "credit"
+            or type(lr.entry_type) is not str or lr.entry_type != "storno_refund"
+            or type(lr.refunded_cents) is not int or lr.refunded_cents <= 0
+            or not timestamp(lr.confirmed_at) or lr.confirmed_at > observed_at
+        ):
+            return False
+        for proof in (cp, lr):
+            if proof is not None and (not isinstance(proof.metadata, Mapping) or any(
+                type(value) is not str or value != value.strip() or not value
+                for value in (proof.bookmaker, proof.ticket_id)
+            )):
+                return False
+        if lr is not None and any(
+            key in lr.metadata and lr.metadata[key] != getattr(lr, key)
+            for key in ("currency", "direction", "entry_type", "source", "refunded_cents")
+        ):
+            return False
+        return True
+
     def validate_complete(
         self,
         *,

@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, is_dataclass
 from decimal import Decimal
 from enum import Enum
@@ -36,6 +36,7 @@ from ..state_machine import (
     LedgerRefundConfirmation,
     PHASE_B_LIVE_EXECUTION_ENV,
     ProviderOutcomeProof,
+    _ImplicitProofLabel,
     assert_offline_only,
 )
 from ..storno import (
@@ -948,7 +949,7 @@ class TicketIdCancelledProof:
     bookmaker: str
     cancellation_ref: str
     cancelled_at: float
-    evidence_type: str = "provider_ticket_cancelled"
+    evidence_type: str = _ImplicitProofLabel("provider_ticket_cancelled")
     raw_status_text: str = ""
     source_url: str = ""
 
@@ -980,9 +981,11 @@ class LedgerCreditProof:
     ledger_entry_id: str
     refunded_cents: int
     confirmed_at: float
-    currency: str = "EUR"
-    source: str = "ledger_credit"
+    currency: str = _ImplicitProofLabel("EUR")
+    source: str = _ImplicitProofLabel("ledger_credit")
     raw_description: str = ""
+    direction: str | None = None
+    entry_type: str | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
@@ -1001,7 +1004,124 @@ class LedgerCreditProof:
             currency=self.currency,
             source=self.source,
             metadata={"raw_description": self.raw_description},
+            direction=self.direction,
+            entry_type=self.entry_type,
         )
+
+
+def uses_pilot_refund_contract(bookmaker: str) -> bool:
+    # pilot_contracts imports the reader DTOs.
+    from ..pilot_contracts import PILOT_BOOKMAKERS_SET
+    return bookmaker in PILOT_BOOKMAKERS_SET
+
+
+def _proof_time(raw: str | None, observed_at: float) -> float | None:
+    """Only explicit epoch seconds. Never convert milliseconds or redate a row."""
+    if (type(raw) is not str or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw)
+            or not _is_finite_number(observed_at)):
+        return None
+    value = Decimal(raw)
+    if not 0 < value <= Decimal(str(observed_at)) or Decimal(str(float(value))) != value:
+        return None
+    return float(value)
+
+
+def _cancelled_label(value: str) -> bool:
+    return type(value) is str and (value.lower() == "storno" or _CANCELLED_STRICT_RE.fullmatch(value) is not None)
+
+
+def pilot_cancelled_proof(
+    attr: Callable[[str], str | None], *, ticket_id: str, bookmaker: str, observed_at: float,
+    raw_status: str, page_url: str, visible_ref: str | None, visible_status: str | None, visible_ticket: str | None,
+) -> TicketIdCancelledProof | None:
+    """Shared F/N receipt contract. Missing provenance is not a cancellation."""
+    refs = [v for v in (attr("data-cancellation-ref"), attr("data-storno-ref"), visible_ref) if v is not None]
+    statuses = (raw_status, attr("data-ticket-status"), attr("data-status"), visible_status)
+    at = _proof_time(attr("data-cancelled-at"), observed_at)
+    kind = attr("data-evidence-type")
+    if (attr("data-ticket-id") != ticket_id or visible_ticket not in (None, ticket_id)
+            or not refs or not refs[0] or len(set(refs)) != 1
+            or at is None or not kind
+            or any(v is not None and not _cancelled_label(v) for v in statuses)):
+        return None
+    try:
+        proof = TicketIdCancelledProof(ticket_id, bookmaker, refs[0], at, kind, raw_status, page_url)
+        ev = DualProofCancellationEvidence(cancellation_proof=proof.to_cancellation_proof())
+        return proof if ev.explicit_provider_evidence(observed_at=observed_at, completed_at=observed_at) else None
+    except (ExecutionError, ValueError, TypeError):
+        return None
+
+
+def _matches_euro_amount(text: str, cents: int) -> bool:
+    # Corroboration only: a visible number can never replace an absent/bad cents field.
+    match = re.fullmatch(r"\+?\s*(?:(?:EUR|€)\s*([0-9]+[.,][0-9]{2})|([0-9]+[.,][0-9]{2})\s*(?:EUR|€))", text.strip())
+    return bool(match and (match[1] or match[2]).replace(",", "").replace(".", "").lstrip("0") == str(cents))
+
+
+def _consistent_credit_text(text: str, ticket_id: str, entry: str, cents: int) -> bool:
+    for identifier in (entry, ticket_id):
+        text = re.sub(r"(?<![\w-])" + re.escape(identifier) + r"(?![\w-])", " ", text)
+    if re.search(r"\b(?!EUR\b)[A-Z]{3}\b", text):
+        return False
+    if re.search(r"bonus|freebet|debit|wager|outflow|negative|minus|withdrawal|charge|bet.placed|"
+                 r"podanie tiketu|vklad na tiket|st[aá]vka podan[aá]|[$£]|[-−]\s*\d", text, re.IGNORECASE):
+        return False
+    tokens = re.findall(r"(?:[A-Z]{3}|€)\s*\+?[0-9.,]+|\+?[0-9.,]+\s*(?:[A-Z]{3}|€)|[0-9][0-9.,]*", text)
+    return all(_matches_euro_amount(token, cents) for token in tokens)
+
+
+def consistent_refund_metadata(ev: DualProofCancellationEvidence) -> bool:
+    """Reject contradictions before dropping diagnostic text on the wire."""
+    cp, lr = ev.cancellation_proof, ev.ledger_refund
+    if cp is not None:
+        status = cp.metadata.get("raw_status_text", "")
+        if status != "" and not _cancelled_label(status):
+            return False
+    if lr is not None:
+        description = lr.metadata.get("raw_description", "")
+        if type(description) is not str or not _consistent_credit_text(
+            description, lr.ticket_id, lr.ledger_entry_id, lr.refunded_cents,
+        ):
+            return False
+    return True
+
+
+def pilot_ledger_credit(
+    attr: Callable[[str], str | None], *, ticket_id: str, bookmaker: str, observed_at: float,
+    description: str, row_text: str, amount_text: str | None, visible_ticket: str | None,
+    visible_entry: str | None,
+) -> LedgerCreditProof | None:
+    """Validate the same evidence in the active adapter and read-only reader."""
+    entry = attr("data-ledger-entry-id")
+    raw = attr("data-refunded-cents")
+    at = _proof_time(attr("data-confirmed-at"), observed_at)
+    currency, source = attr("data-currency"), attr("data-ledger-source")
+    direction, kind = attr("data-direction"), attr("data-entry-type")
+    if (attr("data-ticket-id") != ticket_id or visible_ticket not in (None, ticket_id)
+            or not entry or visible_entry not in (None, entry) or attr("data-entry-id") not in (None, entry)
+            or at is None or not source or not currency or type(raw) is not str
+            or not re.fullmatch(r"[1-9][0-9]*", raw) or attr("data-amount-cents") not in (None, raw)
+            or attr("data-evidence-type") not in (None, source)
+            or any(attr(k) not in (None, "credit", "storno_refund") for k in ("data-tx-type", "data-type", "data-kind"))):
+        return None
+    try:
+        cents = int(raw)
+        for amount in (amount_text, attr("data-amount")):
+            if amount is not None and not _matches_euro_amount(amount, cents):
+                return None
+        # Adjacent inline identity fields can run together in innerText. Only
+        # remove the exact, separately verified pair; retain the amount and description.
+        if visible_entry and visible_ticket:
+            row_text = row_text.replace(visible_entry + visible_ticket, " ", 1)
+        # A description or CSS marker can contradict even complete machine fields.
+        if not _consistent_credit_text(f"{description} {row_text} {attr('class') or ''}", ticket_id, entry, cents):
+            return None
+        proof = LedgerCreditProof(ticket_id, bookmaker, entry, cents, at, currency, source,
+                                  sanitize_text(description), direction, kind)
+        ev = DualProofCancellationEvidence(ledger_refund=proof.to_ledger_refund_confirmation())
+        return proof if ev.explicit_provider_evidence(observed_at=observed_at, completed_at=observed_at) else None
+    except (ExecutionError, ValueError, TypeError):
+        return None
 
 
 @dataclass(frozen=True)
@@ -1050,11 +1170,17 @@ class DualProofRefundObservation:
             if self.balance_delta_cents is not None
             else None
         )
-        return DualProofCancellationEvidence(
+        evidence = DualProofCancellationEvidence(
             cancellation_proof=c_proof,
             ledger_refund=l_proof,
             balance_delta=b_delta,
         )
+        if uses_pilot_refund_contract(self.bookmaker):
+            if not evidence.explicit_provider_evidence(
+                observed_at=self.observed_at, completed_at=self.observed_at
+            ) or not consistent_refund_metadata(evidence):
+                raise StornoConfirmationError("Incomplete or out-of-time provider observation")
+        return evidence
 
     def validate_or_raise(
         self,

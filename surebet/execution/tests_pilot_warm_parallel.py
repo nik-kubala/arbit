@@ -415,6 +415,9 @@ class _FakeWarmAdapter:
                 confirmed_at=now,
                 currency="EUR",
                 source="ledger_payment",
+                # Synthetic refund; test clock is advanced separately from the result.
+                direction="credit",
+                entry_type="storno_refund",
             ),
             balance_delta=BalanceDeltaObservation(
                 bookmaker=self.bookmaker,
