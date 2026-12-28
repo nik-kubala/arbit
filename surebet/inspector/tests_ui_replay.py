@@ -28,6 +28,7 @@ import sys
 import tempfile
 import threading
 import time
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -40,8 +41,10 @@ DEFAULT_CHROME = ("/Users/nkubala/.agent-browser/browsers/chrome-149.0.7827.54/"
 
 from .. import config, match_store, settlement as _settlement
 from ..ingestion import contract, refresh as refresh_mod
-from ..ingestion.contract import Batch, Fixture, Health, Market, Selection, Semantics
+from ..ingestion.contract import Fixture, Market, Selection, Semantics
+from ..ingestion.registry import infos
 from ..ingestion.store import OddsStore
+from ..ingestion.tests import native_producer
 from ..review_queue import ReviewQueue
 from . import arb as arb_mod
 from . import hub as hub_mod
@@ -62,24 +65,15 @@ class _Clock:
 
 def _fx3(fid, *, now, start_at, ph, pd, pa, refs):
     m = Market(id="m1", name="1X2", type_id="winner", status="open",
-               selections=(Selection(id="m1:h", name="Home", price=ph, role="home", status="open"),
-                           Selection(id="m1:d", name="Draw", price=pd, role="draw", status="open"),
-                           Selection(id="m1:a", name="Away", price=pa, role="away", status="open")),
+               selections=(Selection("m1:h", "Home", ph, role="home", extra={"confirmed_at": now}),
+                           Selection("m1:d", "Draw", pd, role="draw", extra={"confirmed_at": now}),
+                           Selection("m1:a", "Away", pa, role="away", extra={"confirmed_at": now})),
                semantics=Semantics(family="winner", period="match", scope="regulation", way=3),
                observed_at=now, confirmed_at=now)
     return Fixture(id=fid, name="Home - Away", sport_raw="soccer", confirmed_at=now, max_age=300.0,
                    markets=(m,), sport="soccer", competition="Liga", home="Home", away="Away",
                    start=start_at, live=False, status="open", refs=dict(refs),
                    url=f"https://example.test/{fid}")
-
-
-_SEQ = [900]
-
-
-def _snap(bk, src, fixtures, at):
-    _SEQ[0] += 1
-    return Batch(bookmaker=bk, source=src, epoch="ep1", seq=_SEQ[0], kind=contract.SNAPSHOT,
-                 at=at, health=Health(True, "ok", (), 60.0), fixtures=fixtures)
 
 
 def _start_export(stores, on_refresh):
@@ -138,30 +132,25 @@ def build_frozen_payloads(evidence_dir: Path) -> dict:
             ms = match_store.MatchStore(reg)
             ms.close()
             rq = ReviewQueue(os.path.join(td, "rq.sqlite3"), registry_path=reg)
-            st_f = OddsStore(clock=clock)
-            st_t = OddsStore(clock=clock)
-            st_f.apply(_snap("FortunaSK", "prematch", (_fx3("f1", now=now - 30, start_at=start,
-                                                           ph=3.30, pd=2.10, pa=2.10, refs=refs),), now - 30))
-            st_t.apply(_snap("Tipos", "prematch", (_fx3("t1", now=now - 30, start_at=start,
-                                                        ph=2.10, pd=3.00, pa=3.00, refs=refs),), now - 30))
+            en = {"FortunaSK": infos()["fortuna"], "Tipos": infos()["tipos"]}
+            fixtures = {"FortunaSK": "f1", "Tipos": "t1"}
             prices_now = {"FortunaSK": (3.30, 2.10, 2.10), "Tipos": (2.10, 3.00, 3.00)}
 
-            def on_refresh(req):
-                t = clock.t
-                st = st_f if req.bookmaker == "FortunaSK" else st_t
-                ph, pd, pa = prices_now[req.bookmaker]
-                fx = _fx3(req.fixture_id, now=t, start_at=start, ph=ph, pd=pd, pa=pa, refs=refs)
-                st.apply(_snap(req.bookmaker, "prematch", (fx,), t))
-                return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
-                                                 req.fixture_id, refresh_mod.STATUS_REFRESHED,
-                                                 fixture_confirmed_at=t,
-                                                 markets={"m1": {"confirmed_at": t}},
-                                                 matched_requested_markets=True,
-                                                 matched_requested_selections=True)
+            def detail(book, at):
+                ph, pd, pa = prices_now[book]
+                return _fx3(fixtures[book], now=at, start_at=start, ph=ph, pd=pd, pa=pa, refs=refs)
 
-            srv, url = _start_export({("FortunaSK", "prematch"): st_f, ("Tipos", "prematch"): st_t}, on_refresh)
-            en = {"FortunaSK": hub_mod.BookmakerInfo("fortuna", "FortunaSK", "Fortuna", ""),
-                  "Tipos": hub_mod.BookmakerInfo("tipos", "Tipos", "Tipos", "")}
+            producers = {bk: native_producer(info, OddsStore(clock=clock), detail(bk, now - 30))
+                         for bk, info in en.items()}
+            receiptless = False
+
+            def on_refresh(req):
+                producer = producers[req.bookmaker]
+                producer.adapter.fresh[fixtures[req.bookmaker]] = detail(req.bookmaker, clock.t)
+                res = producer.refresh(req)
+                return replace(res, receipt=None) if receiptless else res
+
+            srv, url = _start_export({(bk, "prematch"): p.store for bk, p in producers.items()}, on_refresh)
             hub = hub_mod.Hub([hub_mod.Endpoint(url, "test")], en, clock=clock,
                               history_dir=os.path.join(td, "hist"))
             hist = ArbHistory(os.path.join(td, "arb.sqlite3"), clock=clock)
@@ -179,6 +168,18 @@ def build_frozen_payloads(evidence_dir: Path) -> dict:
                     key = state0["opportunities"][0]["key"]
                     expected["key"] = key
                     expected["detected_profit"] = state0["opportunities"][0]["profit"]
+                    # Both exports keep reporting health; a silent source could not be refreshed at all.
+                    clock.t = now + 35
+                    for producer in producers.values():
+                        producer.pump()
+                    hub.poll(hub.endpoints[0])
+                    # Negative control: a producer ACK without its native receipt confirms nothing.
+                    clock.t = now + 60
+                    receiptless = True
+                    refused = arb.revalidate_opportunity(key, force=True)["revalidation"]
+                    assert refused["status"] == "invalidated" and refused["allocation"] is None, refused
+                    assert {l["error"] for l in refused["legs"]} == {"missing_native_receipt"}, refused
+                    receiptless = False
                     # Button revalidate (force) with fresh observations.
                     clock.t = now + 70
                     out = arb.revalidate_opportunity(key, force=True)
@@ -188,10 +189,9 @@ def build_frozen_payloads(evidence_dir: Path) -> dict:
                     # Mid-snapshot: price move AFTER confirmation (history middle snapshot).
                     clock.t = now + 80
                     prices_now["Tipos"] = (2.10, 3.05, 3.05)
-                    st_t.apply(_snap("Tipos", "prematch", (_fx3("t1", now=clock.t, start_at=start,
-                                                                ph=2.10, pd=3.05, pa=3.05, refs=refs),), clock.t))
-                    st_f.apply(_snap("FortunaSK", "prematch", (_fx3("f1", now=clock.t, start_at=start,
-                                                                    ph=3.30, pd=2.10, pa=2.10, refs=refs),), clock.t))
+                    for bk, producer in producers.items():
+                        producer.adapter.put(detail(bk, clock.t))
+                        producer.pump()
                     hub.poll(hub.endpoints[0])
                     arb.run_once()
                     state1 = arb.state()
@@ -216,6 +216,8 @@ def build_frozen_payloads(evidence_dir: Path) -> dict:
                 srv.shutdown()
                 hub.close()
                 hist.close()
+                for producer in producers.values():
+                    producer.stop()
     finally:
         _settlement.EVIDENCE.clear()
         _settlement.EVIDENCE.update(_REAL_EVIDENCE)

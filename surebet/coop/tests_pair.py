@@ -1006,7 +1006,9 @@ class HealthBoundary(Loopback):
         worker.heartbeat()
         self.assertIsNotNone(worker.begin(None))
         adapter.cycle()
-        pump("ok")
+        self.assertEqual(pump("ok"), 0)
+        self.assertTrue(producer.cursor)
+        self.assertFalse(auth.store.sources("Tipos", clock()))
         clock.t += adapter.prematch_max_age + 1
         self.assertEqual(pump("stale"), 0)
         self.assertFalse(marker.exists())
@@ -1014,7 +1016,9 @@ class HealthBoundary(Loopback):
         worker.heartbeat()
         self.assertIsNotNone(worker.begin(None))
         adapter.cycle()
-        pump("ok")
+        self.assertEqual(pump("ok"), 0)
+        self.assertTrue(producer.cursor)
+        self.assertFalse(auth.store.sources("Tipos", clock()))
         self.assertFalse(marker.exists())
         adapter._blocked = "denied"
         self.assertEqual(pump("blocked"), 0)
