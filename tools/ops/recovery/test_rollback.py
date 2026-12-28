@@ -1,4 +1,4 @@
-"""Disposable, unprivileged integration tests; no project imports or live inputs."""
+"""Disposable unprivileged tests. Only the ENTRY fixture imports the offline Ledger."""
 
 import hashlib
 import io
@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import closing
 from copy import deepcopy
@@ -199,14 +200,14 @@ class Fixture(unittest.TestCase):
             data = json.dumps(self.doc).encode()
         self.pins["RECOVERY_INVENTORY_SHA256"] = write(self.root / "inventory.json", data)
 
-    def invoke(self, *, check=False, cli=False, inject="", action=None):
+    def invoke(self, *, check=False, cli=False, inject="", action=None, stdin=None):
         command = [sys.executable, "-ISB"]
         if not cli:
             command.extend(["-c", RUN % inject])
         command += ["rollback.py" if check else str(self.trusted),
                     action or ("--check" if check else "--seal")]
         return subprocess.run(command, cwd=self.root, env=self.pins, capture_output=True,
-                              text=True, timeout=15, check=False)
+                              text=True, timeout=15, check=False, stdin=stdin)
 
     def success(self, **kwargs):
         result = self.invoke(**kwargs)
@@ -223,6 +224,12 @@ class Fixture(unittest.TestCase):
 
 
 class Recovery(Fixture):
+    def test_entry_purpose_and_orphan_entry_pins_refuse_v1(self):
+        for key in ("RECOVERY_PURPOSE", "RECOVERY_ENTRY_AUTH_SHA256"):
+            with patch.dict(self.pins, {key: "ENTRY_ONLY"}):
+                self.denied()
+                self.assertFalse(self.installed.exists())
+
     def test_seal_then_fresh_standalone_restore_without_repository(self):
         self.success()
         self.assertEqual(self.installed.read_bytes(), SCRIPT.read_bytes())
@@ -606,7 +613,7 @@ def canonical(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
-class VersionTwo(Fixture):
+class V2Fixture(Fixture):
     """Synthetic evidence, including the two different deployed sidecar formats."""
 
     def put(self, key, role, original, data):
@@ -719,6 +726,13 @@ class VersionTwo(Fixture):
         for key in ("baseline", "inspector", "timer"):
             self.pins[f"RECOVERY_{key.upper()}_SHA256"] = digest(canonical(self.doc[key]))
         self.pin()
+
+class VersionTwo(V2Fixture):
+    def test_entry_context_cannot_authorize_v2(self):
+        self.success()
+        for key in ("RECOVERY_PURPOSE", "RECOVERY_ENTRY_CUT_SHA256"):
+            with patch.dict(self.pins, {key: "ENTRY_ONLY"}):
+                self.denied(check=True)
 
     def test_seal_then_standalone_check_reads_all_95_restores(self):
         self.assertEqual((self.doc["counts"]["legacy_db"], self.doc["counts"]["legacy_file"]), (69, 75))
@@ -1022,6 +1036,494 @@ def command():
             for row in self.doc["inspector"]["items"]:
                 row["original"] = row["original"].replace(new, old)
                 self.items[row["id"]].update(row)
+
+
+class EntryOnly(V2Fixture):
+    """Issue synthetic evidence independently, including a real backup/restore pair."""
+
+    @classmethod
+    def setUpClass(cls):
+        if os.getuid() == 0:
+            raise RuntimeError("unprivileged fixtures only")
+        sys.path.insert(0, str(SCRIPT.resolve().parents[3]))
+        try:
+            from surebet.inspector.redesign import bettracker_schema, bettracker_journal
+            cls.schema, cls.journal = bettracker_schema, bettracker_journal
+        finally:
+            sys.path.pop(0)
+
+    def tracker(self, key, name, seq, *, wal=False):
+        dbfile = self.root.parent / key
+        self.schema.migrate(None, dbfile, now=1)
+        with closing(sqlite3.connect(dbfile)) as db:
+            db.execute("PRAGMA journal_mode=" + ("WAL" if wal else "DELETE"))
+            db.execute("UPDATE control SET stopped=1,version=7")
+            req = db.execute("SELECT request_id FROM commands").fetchone()[0]
+            for n in range(seq):
+                db.execute("INSERT INTO events VALUES(?,?,?,?, 'stop','system',NULL,NULL,NULL,"
+                           "1,1,'{}','{}',NULL)", (n+1, f"event{n}", req, n))
+            db.commit()
+        return self.put(key, "legacy_db", "/archive/" + name, dbfile.read_bytes())
+
+    def online_source(self, seed, *, advance=False):
+        data = super().online_source(seed)
+        path = self.root.parent / "ledger"
+        write(path, data)
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("PRAGMA foreign_keys=ON")
+            db.execute("INSERT INTO operations(id,origin,state,version,created_us,snapshot,parent) "
+                       "VALUES('op','external','all_accepted',1,1,'{}',NULL),"
+                       "('second','external','all_accepted',1,1,'{}','op')")
+            req = db.execute("SELECT request_id FROM commands").fetchone()[0]
+            for n, book in enumerate(self.schema.V2_BOOK_KEYS[:2]):
+                op = "second" if n else "op"
+                db.execute("INSERT INTO accounts VALUES(?,?,'test','EUR',2,'active',1,NULL)",
+                           (str(n), book))
+                native = json.dumps(dict(conditions=f"pilot|attempt=a|unverified_pilot_override=0|leg{n+1}"))
+                db.execute("INSERT INTO tickets(id,op,ordinal,account,native,submission,result,"
+                           "external_id,accepted_us,accepted_minor,accepted_odds,version) "
+                           "VALUES(?,?,0,?,?,'accepted','open',?,1,1,'2',1)",
+                           (f"ticket{n}", op, str(n), native, f"ext{n}"))
+                event = dict(audit_attempt_id="a", phase="LEG1", external_id="ext0")
+                if n:
+                    event = dict(audit_attempt_id="a", leg1_op_id="op", leg1_bt_ticket_id="ticket0",
+                                 leg1_external_id="ext0", leg2_op_id=op, leg2_bt_ticket_id="ticket1",
+                                 leg2_external_id="ext1")
+                self.schema._event(db, req, 5+n, "pilot_arb_complete" if n else "pilot_meta",
+                                   "system", event, op=op, ticket=f"ticket{n}", account=str(n), effective_us=2+n)
+            db.commit()
+        return path.read_bytes()
+
+    def replace(self, key, data):
+        self.items[key].update(sha256=write(self.payload / key, data), size=len(data))
+
+    def edit_db(self, key, sql):
+        path = self.payload / key
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript(sql)
+        self.replace(key, path.read_bytes())
+
+    def graph(self):
+        self.edit_db("pilot_a_0", """
+            CREATE TABLE pilot_config(id,live_enabled,active_attempt_id);
+            INSERT INTO pilot_config VALUES(1,0,NULL);
+            CREATE TABLE pilot_attempts(attempt_id,execution_id,mode,status,execution_state,
+                finished_at,leg1_bt_op_id,leg1_bt_ticket_id,leg1_ticket_id,leg2_ticket_id);
+            INSERT INTO pilot_attempts VALUES('a','exec','LIVE','HEDGED','HEDGED',2,
+                'op','ticket0','ext0','ext1');
+            CREATE TABLE pilot_decisions(attempt_id,ledger_op_id);
+            INSERT INTO pilot_decisions VALUES('a','op');
+            CREATE TABLE pilot_submit_intents(attempt_id,phase,intent_id,outcome);
+            INSERT INTO pilot_submit_intents VALUES('a','LEG1','i','ACCEPTED');
+            INSERT INTO pilot_submit_intents VALUES('a','LEG2','j','ACCEPTED');
+        """)
+        self.edit_db("pilot_b_0", """
+            CREATE TABLE executions(execution_id,state,version);
+            INSERT INTO executions VALUES('exec','HEDGED',6);
+            CREATE TABLE journal_entries(seq,execution_id,from_state,to_state,recorded_at);
+            INSERT INTO journal_entries VALUES(1,'exec',NULL,'PLANNED',1),
+                (2,'exec','PLANNED','LEG1_SUBMITTING',1),(3,'exec','LEG1_SUBMITTING','LEG1_CONFIRMED',1),
+                (4,'exec','LEG1_CONFIRMED','LEG2_RECALC',1),(5,'exec','LEG2_RECALC','LEG2_SUBMITTING',2),
+                (6,'exec','LEG2_SUBMITTING','HEDGED',2);
+            CREATE TABLE intents(intent_id,execution_id,phase,status,created_seq,resolved_seq);
+            INSERT INTO intents VALUES('i','exec','LEG1','CONFIRMED',2,3),('j','exec','LEG2','CONFIRMED',5,6);
+        """)
+        self.edit_db("sqlite_1", """
+            CREATE TABLE archive_pending(op_id,kind,payload);
+            CREATE TABLE archive_quarantine(op_id);
+        """)
+        self.edit_db("sqlite_2", """
+            CREATE TABLE history_replays(batch_id PRIMARY KEY, applied_at);
+            INSERT INTO history_replays VALUES('batch',1);
+        """)
+        self.edit_db("sqlite_3", """
+            CREATE TABLE review_proposal(proposal_id,category,entity_type,bookmaker,source,sport,
+                native_identifiers_json,status,decision,decision_revision,decided_at,corrected_canonical);
+            INSERT INTO review_proposal VALUES('p','identity','participant','b','s','sport',
+                '{"native":"n"}','approved','approve',2,1,NULL);
+            CREATE TABLE review_audit(id,proposal_id,action,old_revision,new_revision,detail_json,at);
+            INSERT INTO review_audit VALUES(1,'p','import:approve',1,2,'{"target_canonical":"c"}',1);
+        """)
+        self.edit_db("sqlite_4", """
+            CREATE TABLE mapping_lifecycle(kind,bookmaker,source,sport,native,canonical,state,revision,
+                provenance,updated_at);
+            INSERT INTO mapping_lifecycle VALUES('participant','b','s','sport','n','c','VERIFIED',3,
+                'manual_review:xlsx_import',1);
+            CREATE TABLE verified_binding(kind,bookmaker,source,sport,native,canonical,revoked_at);
+            INSERT INTO verified_binding VALUES('participant','b','s','sport','n','c',NULL);
+        """)
+        return dict(tracker="sqlite_0", pending="sqlite_1", history="sqlite_2",
+                    review="sqlite_3", registry="sqlite_4",
+                    pilots=[dict(state="pilot_a_0", journal="pilot_b_0")])
+
+    def application(self):
+        private = self.root.parent / "app"
+        private.mkdir(mode=0o700)
+        src, bak, dst = (private / k for k in ("input", "backup", "restore"))
+        write(src, (self.payload / "sqlite_0").read_bytes())
+        backup = self.schema.backup(src, bak)
+        report = self.schema.restore(bak, dst, now=self.start + 5)
+        with closing(sqlite3.connect(dst)) as db:
+            self.journal.verify(db)
+        sidecar = self.put("real_sidecar", "metadata", None, (private / "backup.sha256").read_bytes())
+        return dict(snapshot_id=self.doc["snapshot_id"], source=self.ref("sqlite_0"),
+                    started_us=self.start+4, finished_us=self.start+6,
+                    manifest=self.ref(sidecar["id"]), backup=backup, restore=report,
+                    code=dict(backup=digest(Path(self.schema.__file__).read_bytes()),
+                              restore=digest(Path(self.schema.__file__).read_bytes()),
+                              journal=digest(Path(self.journal.__file__).read_bytes())),
+                    restored_sha256=digest(dst.read_bytes()), journal_verified=True,
+                    evidence=self.evidence("application_record"))
+
+    def ref(self, key):
+        return dict(id=key, sha256=self.items[key]["sha256"])
+
+    def setUp(self):
+        super().setUp()
+        self.pins = {"RECOVERY_VERIFIER_SHA256": write(self.installed, SCRIPT.read_bytes()),
+                     "RECOVERY_PURPOSE": "ENTRY_ONLY"}
+        d = self.doc
+        d.update(version="ENTRY_ONLY/1", pair=d.pop("inspector"), triple=d.pop("timer"))
+        d.pop("daily")
+        for name in ("pair", "triple"):
+            group = d[name]
+            group.update(writer="unknown", revision="unknown", scheduled="unknown")
+        d["items"].remove(self.items.pop("metadata_0"))
+        d["counts"]["metadata"] -= 1
+        (self.payload / "metadata_0").unlink()
+        self.items["midnight"]["mtime_ns"] = 1798412401000000000
+        for i in (3, 4):
+            self.scheduled(27-i, 1798337945300000-i*86400000000, 1, f"legacy_db_{i}",
+                           f"legacy_file_{i}", f"legacy_file_{67+i}")
+        for i in range(5, 67):
+            key = f"legacy_db_{i}"
+            self.replace(key, (self.payload / "midnight").read_bytes())
+            self.replace(f"legacy_file_{i}", (self.payload / "midnight_sha").read_bytes())
+        for role, n in (("config", 412), ("history", 51)):
+            for i in range(1, n):
+                self.put(f"{role}_{i}", role, f"/inputs/{role}_{i}", b"synthetic")
+        self.replace("artifact_0", b"")
+        self.start = time.time_ns() // 1000 - 20_000_000
+        identity = dict(uid=1, gid=1, mtime_ns=1, mode="0700", acl_sha256=digest(b"acl"))
+        d["map"] = dict(snapshot_id=d["snapshot_id"], graph=self.graph(), files={},
+                        directories=[dict(identity, path=f"/dir/{i}") for i in range(59)],
+                        symlinks=[dict(identity, path=f"/links/{i}", target=f"../inputs/config_{i%104+1}",
+                                       resolved=f"config_{i%104+1}") for i in range(122)])
+        self.replace("acl_0", b"acl records")
+        self.replace("link_0", b"link records")
+        self.replace("pin_0", b"revision pins")
+        d["map"].update(acl=self.ref("acl_0"), links=self.ref("link_0"), pin=self.ref("pin_0"))
+        for i, (k, r) in enumerate(list(self.items.items()), 1):
+            if not r["original"]:
+                continue
+            aliases = ["/outside/"+k] if r["role"] == "config" and int(k.split("_")[1]) < 46 else []
+            f = dict(device=1, inode=i, nlink=1+len(aliases), aliases=aliases, acl_sha256=digest(b"acl"))
+            if r["role"] in ("sqlite", "pilot_a", "pilot_b", "legacy_db"):
+                with closing(sqlite3.connect(f"file:{self.payload/k}?immutable=1&mode=ro", uri=True)) as db:
+                    schema = db.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name").fetchall()
+                    page_size = db.execute("PRAGMA page_size").fetchone()[0]
+                f["schema_sha256"] = digest(canonical(schema))
+                if r["role"] != "legacy_db":
+                    f.update(method="closed", proof=self.evidence("capture_"+k),
+                             from_us=self.start+1, to_us=self.start+2, page_size=page_size)
+            d["map"]["files"][k] = f
+        d["cut"] = dict(snapshot_id=d["snapshot_id"], window_us=self.start, quiet_us=self.start+1,
+                        captured_us=self.start+3, confirmed_us=self.start+7, ram_pending=0,
+                        in_flight=0, automatic_writers=0, manual_writers=0, live=False,
+                        replays_sha256=digest(b'["batch"]\n'),
+                        review_sha256=digest(b'["p",2,"approved"]\n'),
+                        registry_sha256=digest(b'["participant","b","s","sport","n","VERIFIED","c",3,'
+                                               b'"manual_review:xlsx_import",1,"c",null]\n'),
+                        inactive_artifact=self.ref("artifact_0"),
+                        proofs={k:self.evidence("proof_"+k) for k in
+                                ("before","after","drain","barrier","pilot","ledger","review","archive",
+                                 "quarantine","artifact","state")})
+        d["app"] = self.application()
+        self.auth = dict(snapshot_id=d["snapshot_id"], root=str(self.root), purpose="ENTRY_ONLY",
+                         authority="SHUTDOWN_ONLY", command="rollback.py --check", nonce="b"*32,
+                         start_us=self.start, start_mono_ns=time.monotonic_ns()-20_000_000_000,
+                         expires_us=self.start+900_000_000)
+        self.permit = self.root.parent / "authorization"
+        self.issue()
+
+    def issue(self, *, rows=True):
+        d = self.doc
+        if rows:
+            for k, f in d["map"]["files"].items():
+                f["row_sha256"] = digest(canonical(self.items[k]))
+                if "proof" in f:
+                    row = self.items[k]
+                    source = dict(device=f["device"], inode=f["inode"], uid=row["uid"], gid=row["gid"],
+                                  mtime_ns=row["mtime_ns"], permissions=int(row["mode"], 8), bytes=row["size"])
+                    proof = dict(source=source, source_after=source, output=dict(bytes=row["size"]),
+                                 page_size=f["page_size"], page_count=row["size"]//f["page_size"],
+                                 status="ok", rc=0, sha256=row["sha256"], integrity_check="ok",
+                                 foreign_key_errors=0, sidecars={}, mode="CLOSED")
+                    self.replace("capture_"+k, canonical(proof))
+                    f["proof"] = self.ref("capture_"+k)
+            for name in ("baseline", "pair", "triple"):
+                d[name]["items"] = [deepcopy(self.items[r["id"]]) for r in d[name]["items"]]
+        for name in ("pair", "triple"):
+            d[name]["baseline_sha256"] = digest(canonical(d["baseline"]))
+        d["cut"]["map_sha256"] = digest(canonical(d["map"]))
+        d["app"]["cut_sha256"] = digest(canonical(d["cut"]))
+        self.pin()
+        self.pins["RECOVERY_ENTRY_W0B_SHA256"] = d["baseline"]["evidence"]["sha256"]
+        for name in ("baseline", "pair", "triple", "map", "cut", "app"):
+            self.pins[f"RECOVERY_ENTRY_{name.upper()}_SHA256"] = digest(canonical(d[name]))
+        self.auth["pins"] = {k:v for k,v in self.pins.items() if k.endswith("_SHA256")
+                             and k != "RECOVERY_ENTRY_AUTH_SHA256"}
+        self.pins["RECOVERY_ENTRY_AUTH_SHA256"] = write(self.permit, canonical(self.auth))
+
+    def check(self, **kwargs):
+        with self.permit.open("rb") as stream:
+            return self.invoke(check=True, stdin=stream, **kwargs)
+
+    def refusal(self, reason=None, **kwargs):
+        result = self.check(**kwargs)
+        self.assertEqual((result.returncode, result.stdout), (1, ""))
+        self.assertRegex(result.stderr, r"\AFAIL [a-z_]+\n\Z")
+        if reason:
+            self.assertEqual(result.stderr, f"FAIL {reason}\n")
+
+    def test_entry_standalone_recovers_all_images_once_and_only_for_shutdown(self):
+        shutil.rmtree(self.trusted.parent)
+        result = self.check(inject="""
+import sqlite3
+count = 0
+class Traced(sqlite3.Connection):
+    def backup(self, target, **kw):
+        global count
+        super().backup(target, **kw)
+        count += 1
+connect = sqlite3.connect
+sqlite3.connect = lambda *a, **kw: connect(*a, factory=Traced, **kw)
+real = command
+def command():
+    rc = real()
+    return rc if rc or count == 95 else 2
+""")
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout, f"ENTRY_ONLY_CHECKED sqlite=95 files={len(self.items)} "
+                         "historical=3 additions=2 authority=SHUTDOWN_ONLY\n")
+
+    def test_entry_refuses_seal_missing_or_mixed_pins(self):
+        self.installed.unlink()
+        with self.permit.open("rb") as stream:
+            self.denied(stdin=stream)
+        self.assertFalse(self.installed.exists())
+        write(self.installed, SCRIPT.read_bytes())
+        for key in tuple(self.pins):
+            with self.subTest(key=key), patch.dict(self.pins):
+                del self.pins[key]
+                self.refusal()
+        with patch.dict(self.pins, RECOVERY_TIMER_SHA256="f"*64):
+            self.refusal()
+        self.denied(check=True, stdin=subprocess.DEVNULL)
+        with patch.dict(self.pins, RECOVERY_PURPOSE="SHUTDOWN_ONLY"):
+            self.refusal("authority")
+        for key in ("RECOVERY_VERIFIER_SHA256", "RECOVERY_INVENTORY_SHA256", "RECOVERY_ENTRY_APP_SHA256"):
+            with patch.dict(self.pins, {key:"c"*64}):
+                self.refusal("authority")
+
+    def test_entry_consumption_is_external_but_withdrawal_and_deadline_are_checked(self):
+        for field, value in (("expires_us", self.start+900_000_001), ("expires_us", self.start+10),
+                             ("authority", "DEPLOY"), ("nonce", ""), ("command", "rollback.py --seal"),
+                             ("start_mono_ns", time.monotonic_ns()-901_000_000_000)):
+            with self.subTest(field=field), patch.dict(self.auth, {field:value}):
+                self.issue()
+                self.refusal("authority")
+        self.issue()
+        self.refusal("authority", inject="""
+import os
+g = command.__globals__
+real = g['run']
+def run(*a, **kw):
+    result = real(*a, **kw)
+    os.unlink('../authorization')
+    return result
+g['run'] = run
+""")
+        self.issue()
+        self.refusal("authority", inject="""
+import time
+g = command.__globals__
+real = g['run']
+def run(*a, **kw):
+    result = real(*a, **kw)
+    now = time.monotonic_ns()
+    time.monotonic_ns = lambda: now + 901_000_000_000
+    return result
+g['run'] = run
+""")
+        self.refusal("authority", inject="""
+import time
+g = command.__globals__
+real = g['run']
+def run(*a, **kw):
+    result = real(*a, **kw)
+    now = time.time_ns()
+    time.time_ns = lambda: now - 10_000_000_000
+    return result
+g['run'] = run
+""")
+
+    def test_entry_reapproved_graph_or_proofs_cannot_be_ambiguous(self):
+        d = self.doc
+        m, c, app = d["map"], d["cut"], d["app"]
+        for record, changes, reason in (
+                (d["pair"], dict(writer="inspector"), "addition"),
+                (d["triple"], dict(scheduled=True), "addition"),
+                (d["pair"], dict(items=d["triple"]["items"][:2]), "partition"),
+                (d["pair"], dict(evidence=d["triple"]["evidence"]), "evidence"),
+                (m["graph"], dict(registry="sqlite_3"), "graph"),
+                (m, dict(directories=m["directories"][:-1]), "map"),
+                (m["symlinks"][0], dict(resolved="config_2"), "map"),
+                (m["symlinks"][0], dict(target="../links/1/../../inputs/config_1"), "map"),
+                (m["files"]["config_0"], dict(aliases=["/inputs/config_1"]), "map"),
+                (m["files"]["config_0"], dict(inode=m["files"]["config_1"]["inode"]), "map"),
+                (m["files"]["sqlite_0"], dict(proof=m["files"]["sqlite_1"]["proof"]), "evidence"),
+                (m["files"]["sqlite_0"], dict(to_us=self.start+4), "cut"),
+                (m["files"]["sqlite_0"], dict(schema_sha256="b"*64), "schema"),
+                (c, dict(ram_pending=False), "cut"), (c, dict(automatic_writers=1), "cut"),
+                (c, dict(inactive_artifact=None), "map"),
+                (c, dict(confirmed_us=self.start+4), "cut"),
+                (c, dict(replays_sha256=digest(b"")), "archive"),
+                (c, dict(review_sha256=digest(b"")), "review"),
+                (app, dict(source=self.ref("sqlite_1")), "app"),
+                (app["backup"], dict(size=1), "app"),
+                (app["restore"], dict(stopped=False), "app"),
+                (app["restore"], dict(last_seq=5), "app"),
+                (app, dict(journal_verified=False), "app")):
+            with self.subTest(reason=reason, fields=list(changes)), patch.dict(record, changes):
+                self.issue(rows=False)
+                self.refusal(reason)
+
+    def test_entry_private_image_and_sidecar_bound_to_actual_ledger(self):
+        self.replace("real_sidecar", (self.payload / "midnight_sha").read_bytes())
+        self.doc["app"]["manifest"] = self.ref("real_sidecar")
+        self.issue()
+        self.refusal("evidence")
+        src, dst = (self.root.parent / "app" / k for k in ("other", "other_backup"))
+        self.schema.migrate(None, src, now=2)
+        self.schema.backup(src, dst)
+        self.replace("real_sidecar", (self.root.parent / "app" / "other_backup.sha256").read_bytes())
+        self.doc["app"]["manifest"] = self.ref("real_sidecar")
+        self.issue()
+        self.refusal("app")
+
+    def test_entry_pinned_failed_or_reassigned_capture_is_refused(self):
+        key = "capture_sqlite_0"
+        original = json.loads((self.payload / key).read_bytes())
+        for changes in (dict(rc=1), dict(sha256="b"*64), dict(source_after={}),
+                        dict(foreign_key_errors=False), dict(sidecars={"wal": {}})):
+            self.replace(key, canonical(dict(original, **changes)))
+            self.doc["map"]["files"]["sqlite_0"]["proof"] = self.ref(key)
+            self.issue(rows=False)
+            self.refusal("capture")
+
+    def test_entry_online_capture_checks_source_and_wal_identity(self):
+        key = "capture_sqlite_0"
+        image = self.doc["map"]["files"]["sqlite_0"]
+        row = self.items["sqlite_0"]
+        row.update(uid=1, gid=1)
+        image.update(method="sqlite_snapshot", row_sha256=digest(canonical(row)))
+        data = json.loads((self.payload / key).read_bytes())
+        data.pop("source_after")
+        data["source"].update(uid=1, gid=1)
+        data.update(mode="WAL", sidecars={"wal":dict(device=1, inode=5000, uid=1, gid=1),
+                                          "shm":dict(device=1, inode=5001, uid=1, gid=1)})
+
+        def reissue():
+            self.replace(key, canonical(data))
+            image["proof"] = self.ref(key)
+            self.issue(rows=False)
+        reissue()
+        self.assertEqual(self.check().returncode, 0)
+        for inode in (5001, image["inode"], self.doc["map"]["files"]["sqlite_1"]["inode"]):
+            data["sidecars"]["wal"]["inode"] = inode
+            reissue()
+            self.refusal("capture")
+
+    def test_entry_without_explicitly_mapped_whole_state_is_refused(self):
+        del self.doc["map"]["files"]["history_1"]
+        self.issue()
+        self.refusal("map")
+
+    def test_entry_extra_source_and_invented_roles_are_not_permitted(self):
+        self.put("additional", "config", "/extra", b"extra")
+        self.issue()
+        self.refusal("map")
+
+    def test_entry_five_points_and_all_companions_are_checked(self):
+        for key in ("midnight_sha", "timer_meta", "legacy_file_2", "legacy_file_58"):
+            with self.subTest(key=key):
+                data = (self.payload / key).read_bytes()
+                try:
+                    self.replace(key, data+b" ")
+                    self.issue()
+                    self.refusal()
+                finally:
+                    self.replace(key, data)
+        self.doc["triple"]["created_us"] += 1_000_000
+        self.issue()
+        self.refusal("daily")
+
+    def test_entry_pair_cannot_advance_past_current_or_be_misdated(self):
+        self.items["midnight"]["mtime_ns"] = 1
+        self.issue()
+        self.refusal("daily")
+        self.items["midnight"]["mtime_ns"] = 1798412401000000000
+        self.edit_db("midnight", """
+            INSERT INTO events SELECT 5,'e5',request_id,4,'stop','system',NULL,NULL,NULL,
+                1,1,'{}','{}',NULL FROM commands;
+            INSERT INTO events SELECT 6,'e6',request_id,5,'stop','system',NULL,NULL,NULL,
+                1,1,'{}','{}',NULL FROM commands;
+            INSERT INTO events SELECT 7,'e7',request_id,6,'stop','system',NULL,NULL,NULL,
+                1,1,'{}','{}',NULL FROM commands;
+            INSERT INTO events SELECT 8,'e8',request_id,7,'stop','system',NULL,NULL,NULL,
+                1,1,'{}','{}',NULL FROM commands;
+        """)
+        checksum = json.loads((self.payload / "midnight_sha").read_bytes())
+        checksum.update(last_seq=8, sha256=self.items["midnight"]["sha256"],
+                        size=self.items["midnight"]["size"])
+        self.replace("midnight_sha", canonical(checksum))
+        self.issue()
+        self.refusal("source")
+
+    def test_entry_real_cross_database_inconsistencies_survive_repinning(self):
+        for key, sql, reason in (
+            ("pilot_a_0", "UPDATE pilot_config SET active_attempt_id='a'", "pilot"),
+            ("pilot_a_0", "UPDATE pilot_attempts SET leg1_bt_ticket_id='ticket1'", "pilot"),
+            ("pilot_b_0", "UPDATE executions SET version=3", "pilot"),
+            ("pilot_b_0", "UPDATE intents SET status='UNCERTAIN'", "pilot"),
+            ("pilot_b_0", "UPDATE intents SET resolved_seq=1", "pilot"),
+            ("pilot_b_0", "UPDATE journal_entries SET to_state='OTHER' WHERE seq=4;"
+             "UPDATE journal_entries SET from_state='OTHER' WHERE seq=5", "pilot"),
+            ("pilot_b_0", "UPDATE journal_entries SET to_state='OTHER' WHERE seq=1;"
+             "UPDATE journal_entries SET from_state='OTHER' WHERE seq=2", "pilot"),
+            ("sqlite_0", "UPDATE operations SET parent=NULL WHERE id='second'", "pilot"),
+            ("sqlite_0", "UPDATE tickets SET native='{}' WHERE id='ticket1'", "pilot"),
+            ("sqlite_1", "INSERT INTO archive_pending VALUES('batch','write','[]')", "archive"),
+            ("sqlite_2", "DELETE FROM history_replays", "archive"),
+            ("sqlite_3", "DELETE FROM review_proposal", "review"),
+            ("sqlite_4", "UPDATE mapping_lifecycle SET state='REJECTED'", "review"),
+            ("sqlite_4", "UPDATE mapping_lifecycle SET revision=4", "review"),
+            ("sqlite_4", "UPDATE verified_binding SET revoked_at=2", "review"),
+            ("sqlite_0", "UPDATE tickets SET accepted_us=NULL", "ledger"),
+            ("sqlite_0", "INSERT INTO holds VALUES('ticket0','reserved',1,1,NULL)", "ledger"),
+            ("sqlite_0", "DROP TRIGGER events_no_update; UPDATE events SET data='[1]' WHERE seq=2;"
+             "CREATE TRIGGER events_no_update BEFORE UPDATE ON events "
+             "BEGIN SELECT RAISE(ABORT, 'events je insert-only'); END;", "ledger")):
+            with self.subTest(key=key, sql=sql):
+                data = (self.payload / key).read_bytes()
+                try:
+                    self.edit_db(key, sql)
+                    self.doc["app"]["source"] = self.ref("sqlite_0")
+                    self.issue()
+                    self.refusal(reason)
+                finally:
+                    self.replace(key, data)
 
 
 if __name__ == "__main__":

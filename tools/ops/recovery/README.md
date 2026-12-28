@@ -1,11 +1,15 @@
-# Offline skúška obnovy v1 a v2
+# Offline skúška obnovy v1, v2 a jednorazová kontrola pred odstavením
 
 Len pre povereného operátora. Linux, Python 3.13 so štandardným `sqlite3`, reálne aj
 efektívne UID 0, efektívne GID 0. `rollback.py` pracuje v aktuálnom adresári
 **novej uzavretej snímky**.
-`--seal` po skúške pridá jediný súbor `rollback.py` bez prepisu. `--check` všetko
+Vo v1/v2 `--seal` po skúške pridá jediný súbor `rollback.py` bez prepisu. `--check` všetko
 zopakuje bez zápisu výsledku. Nástroj nezbiera dáta, neotvára pôvodné cesty,
 nespúšťa služby a nevykonáva návrat do prevádzky.
+
+**ENTRY_ONLY/1** má samostatný [kontrakt](#entry_only1). Dovoľuje iba kontrolu
+pred riadeným odstavením. Vo v1/v2 nesmie byť nastavené `RECOVERY_PURPOSE` ani
+žiadne `RECOVERY_ENTRY_*`. Neúspech nikdy neoprávňuje zmeniť režim alebo piny.
 
 ## Vstup od operátora
 
@@ -176,7 +180,7 @@ ani sadu pinov po neúspechu.
   `artifact` s veľkosťou 0. Taká položka sa nezapočíta do overených DB.
   Pri neistote, neúplnom mapovaní alebo nesúlade povinných rolí zastav postup.
 
-## Zapečatenie a kontrola
+## Zapečatenie a kontrola v1/v2
 
 V čistom privilegovanom shelli bez trasovania nastav `SNAPSHOT`, `TRUSTED`
 (absolútna cesta k `rollback.py` v inom súkromnom adresári, oba skripty `root:root 0600`)
@@ -242,7 +246,155 @@ stav služieb, chýbajúci WAL pri zbere ani fyzickú nezávislosť úložiska.
 Každá DB sa obnovuje samostatne. Spoločný časový rez, logickú konzistenciu
 medzi DB a aplikačnú obnovu musí koordinátor overiť osobitne.
 
-## Ručný návrat po samostatnom schválení
+## ENTRY_ONLY/1
+
+Iba po osobitnom schválení pre tento konkrétny archív. Platí ochrana ciest,
+oprávnení, dôvernosti, izolácie, nezávislého úložiska a limitov vyššie.
+Výsledok platí výlučne pre bezprostredné riadené odstavenie v tom istom stále
+chránenom okne. Nedovoľuje rotáciu, `predeploy`, nasadenie, spustenie ani návrat
+verzie. Definitívna skúška po odstavení má vlastné prísne požiadavky v1/v2.
+
+### Predpoklady a poradie
+
+1. **Pred prvým čítaním** vyžaduj externý dôkaz ohláseného okna najviac 900 s,
+   pauzy ručných zápisov, vylúčenia automatických zápisov a rotácie, ukončenia
+   rozbehnutých operácií a vyprázdnenia RAM frontov aj trvalého outboxu. Preukáž
+   totožnosť všetkých zdrojov vrátane oboch ciest Pilot podľa otvorených súborov
+   a ich väzbu na denníky. Časy, počty ani prázdna tabuľka spoločný rez nedokazujú.
+2. Počas bariéry porovnaj nezávislé úplné súpisy pred a po zachytení vrátane WAL,
+   metadát, atribútov, ACL, aliasov, adresárov, konfigurácie, učenia, histórie,
+   zámkov, počítadiel a dokladov. Over význam každého dôkazu, schémy podľa
+   pripnutého kódu a nulovú stratu dát vrátane dávok a potvrdení. Over vhodnosť
+   studeného alebo schváleného online postupu, úspešné ukončenie a uzavretie
+   každého výstupu. Zachovaj karanténu, reverzný manifest a pôvodné bajty.
+   Prázdny súbor musí byť preukázateľne neaktívny bez chýbajúceho sprievodného stavu.
+3. V samostatnej izolácii z presnej uzavretej kópie aktuálnej knihy vykonaj
+   `schema.backup` do nového súkromného cieľa a `schema.restore` zo skutočnej
+   dvojice DB + `.sha256` do ďalšieho nového cieľa. Vyžaduj `journal.verify`
+   nad obnovenou DB, neporušenú históriu, jeden nový marker a zablokovanú knihu.
+   Žiadne dopisovanie manifestov. Uchovaj dvojicu, výsledok a pôvodné doklady
+   mimo rotácie. Nevykonávaj aplikačné operácie v kontrolovanom payloade.
+4. Pred uzavretím vlož do koreňa pripnutý recenzovaný `rollback.py` bez prepisu.
+   Výsledný koreň obsahuje len tento skript, `inventory.json` a `payload/`.
+   Externý schvaľovateľ nezávisle porovná a pripne podklady, hotový inventár
+   aj skript a nakoniec vydá jednorazové oprávnenie. Ak dôkazy, čas alebo kapacita
+   nestačia, **STOP**. Bariéra musí trvať až po odstavenie; každá zmena ju ruší.
+
+### Inventár a väzby
+
+Presné polia koreňa: `version:"ENTRY_ONLY/1"`, `root`, `snapshot_id`, `items`,
+`counts`, `baseline`, `pair`, `triple`, `map`, `cut`, `app`. Typy riadkov ako vo v1.
+Kanonický JSON a odtlačky objektov ako vo v2. Časy `_us` sú celé µs UTC,
+`mtime_ns` celé ns; `start_mono_ns` používa monotónne hodiny rovnakého štartu OS.
+Odkaz znamená presne `{id,sha256}` na samostatnú položku. Pre každý doklad
+`metadata` vyžaduj vlastné ID a jedinečný odtlačok; každý sa použije práve raz.
+
+- `baseline` presne ako vo v2: pôvodný W0B, historický doklad služby, 232
+  nezmenených riadkov, `daily` len 25.–27. 12. 2026. **Žiadne ďalšie `daily`.**
+  `pair` a `triple` majú rovnaké polia, názvy, poradie 2 + 3, väzby, formáty
+  manifestov a dátum ako `inspector` a `timer` vo v2 s jediným prípustným
+  označením `writer:"unknown"`, `revision:"unknown"`, `scheduled:"unknown"`.
+  `evidence` potvrdzuje pozorované bajty, mená, atribúty a väzby. Žiadny
+  prírastok sa nepočíta ako doložená plánovaná záloha. Miestny deň pôvodného
+  `mtime` dvojice musí sedieť, `mtime` nepresiahne `created_us` trojice.
+  Skutočnú chronológiu potvrď externe; polnoc v názve nie je čas publikovania.
+- Presne 728 zdrojových riadkov: 26 aktuálnych DB, 69 archívnych DB, 75
+  sprievodných súborov, 92 `helper`, 1 `reverse`, 412 `config`, spolu 52
+  `history` + `learned`, 1 prázdny `artifact`. Ďalej po jednom `offline`
+  (opisuje iba snímku), `acl`, `link`, `pin` a 43 `metadata`. Žiadne ďalšie
+  súbory, zámenu rolí ani rast archívu nemožno prijať.
+- `map`: `snapshot_id`, `acl`, `links`, `pin` (odkazy na pôvodné záznamy
+  príslušných rolí), `files`, `directories`, `symlinks`, `graph`.
+  `files` je objekt podľa všetkých 728 ID, hodnoty majú `row_sha256` celého
+  riadka, `device`, `inode`, `nlink`, `aliases` (všetky ostatné absolútne cesty
+  toho inode; presne 46 konfigurácií má aliasy), `acl_sha256`. DB má aj
+  `schema_sha256` kanonického poľa riadkov
+  `SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name`.
+  Očakávané schémy **nezávisle** over podľa konkrétneho vydania a migrácií.
+- `directories`: 59 objektov `path,uid,gid,mode,mtime_ns,acl_sha256`;
+  `symlinks`: 122 rovnakých objektov navyše s pôvodným textom `target`
+  a `resolved` (ID súboru alebo absolútna cesta evidovaného adresára).
+  Presne 104 rozličných cieľov. Prípustné sú priame ciele vrátane úvodných
+  relatívnych `../`. Skript porovnáva cesty lexikálne. Skutočnú identitu,
+  ACL, obsah každého odkazu a úplnosť skupín musí overiť správca pri zbere.
+- `graph`: `tracker`, `pending`, `history`, `review`, `registry` sú rozdielne
+  ID `sqlite`; `pilots` obsahuje jednu alebo dve jednoznačné dvojice ID
+  `{state,journal}` vrátane oboch rolí Pilot. Zdieľané alebo neurčené väzby,
+  ďalšia nerozpoznaná kópia príslušnej schémy či nezhoda mapy znamenajú STOP.
+- Každý aktuálny DB riadok v `map.files` navyše obsahuje `from_us`, `to_us`
+  (kladný interval v rámci `quiet_us` až `captured_us`), `page_size`, `method`
+  a `proof` (odkaz na JSON do 64 KiB). `sqlite_snapshot` a `collection_audit`
+  vyžadujú pôvodné úspešné metadáta príslušného nástroja. Pri `closed` vyžaduj
+  nezávislý záznam `mode:"CLOSED"`, `sidecars:{}`, zhodné `source,source_after`
+  (`device,inode,uid,gid,permissions,mtime_ns,bytes`), `output.bytes`,
+  `sha256,page_size,page_count,status:"ok",rc:0,integrity_check:"ok",foreign_key_errors:0`.
+  Online zdroj môže mať inú veľkosť. WAL/SHM v doklade sa nesmú zameniť medzi
+  sebou ani so zdrojmi. Pri online postupe musí byť výsledná kópia DELETE.
+- `cut`: `snapshot_id,map_sha256,window_us,quiet_us,captured_us,confirmed_us`,
+  celé nuly `ram_pending,in_flight,automatic_writers,manual_writers`, `live:false`,
+  `inactive_artifact` (odkaz na prázdny súbor), `proofs` (odkazy na nezávislé
+  doklady `before,after,barrier,drain,pilot,ledger,archive,review,state,artifact,quarantine`)
+  a tri nezávisle určené SHA-256 projekcií. Každý riadok je kanonické pole JSON
+  s jedným LF, v poradí SQLite podľa uvedeného kľúča:
+  - `replays_sha256`: `[batch_id]` z `history_replays` podľa `batch_id`;
+  - `review_sha256`: `[proposal_id,decision_revision,status]` podľa `proposal_id`;
+  - `registry_sha256`: `[kind,bookmaker,source,sport,native,state,canonical,revision,provenance,updated_at,bound,revoked_at]`
+    z `mapping_lifecycle` zoradené podľa prvých piatich polí. Posledné dve sú
+    `canonical,revoked_at` z ľavého spojenia `verified_binding` tými istými kľúčmi.
+- `app`: `snapshot_id,cut_sha256,source` (odkaz na aktuálnu DB), `started_us,finished_us`,
+  `code` (SHA-256 použitých modulov pod kľúčmi `backup,restore,journal`),
+  `manifest` (odkaz na pravý sidecar do 64 KiB), `backup,restore` (presné návratové
+  objekty), `restored_sha256,journal_verified:true,evidence` (odkaz na nezávislý
+  protokol). Kontrola vyžaduje zhodu sidecaru, digestu a sekvencie, `last_seq`
+  a `control_version` zvýšené o jeden, `stopped:true,restore_pending:true`.
+  Časové poradie je prísne: začiatok okna, bariéra, koniec zachytenia, začiatok
+  a koniec aplikačnej skúšky, potvrdenie rezu, potom vstup do kontroly.
+
+### Externá autorizácia a výsledok
+
+V čistom prostredí nastav presne `RECOVERY_PURPOSE=ENTRY_ONLY`, spoločné
+`RECOVERY_VERIFIER_SHA256`, `RECOVERY_INVENTORY_SHA256` a
+`RECOVERY_ENTRY_{W0B,BASELINE,PAIR,TRIPLE,MAP,CUT,APP,AUTH}_SHA256`.
+W0B pripína pôvodné bajty; ostatné piny ENTRY pripínajú samostatne schválené
+kanonické objekty. Smer väzieb: W0B → baseline → prírastky, mapa → rez →
+aplikačný protokol, hotový inventár + skript + jednotlivé piny → AUTH.
+Do vnútorných dôkazov nikdy nevkladaj odtlačok výsledného inventára ani AUTH.
+
+AUTH je samostatný súkromný obyčajný súbor `root:root 0600` mimo snímky,
+bez odkazov, do 16 KiB, kanonický JSON bez LF. Presné polia:
+`purpose:"ENTRY_ONLY"`, `authority:"SHUTDOWN_ONLY"`, `command:"rollback.py --check"`,
+`root,snapshot_id,nonce` (nových 32 malých hex znakov pre nonce), `start_us`
+(zhodné s `window_us`), `start_mono_ns`, `expires_us` a `pins` (úplné názvy
+všetkých deviatich premenných s odtlačkami okrem samotného AUTH a ich hodnoty).
+
+Správca **externe atomicky spotrebuje nonce pred pokusom**, aj pri prerušení.
+Pred spustením over zvonka skript funkciou `authenticate` vyššie; po overení
+oprávnenia z uzavretého koreňa iba `python3.13 -ISB rollback.py --check < "$AUTH"`.
+Pri odvolaní správca zruší platnosť v externom registri a odstráni súbor AUTH.
+Kontrola číta otvorený deskriptor pri vstupe, medzi položkami a pri výstupe;
+zmena identity, obsahu, zánik odkazu, spätný skok času alebo dosiahnutie skoršej
+stenovej či monotónnej hranice zastavia postup. Bez dôveryhodného správcu,
+spoločných hodín, vynútenej jednorazovosti a overenia platnosti aj tesne pred
+odstavením je výsledok nepoužiteľný. Skript sám nespotrebúva oprávnenia.
+
+Prijmi výhradne aktuálne rc=0 a presný riadok
+`ENTRY_ONLY_CHECKED sqlite=95 files=775 historical=3 additions=2 authority=SHUTDOWN_ONLY`.
+Skript obnovuje každú DB zvlášť, kontroluje všetkých 75 sprievodných súborov,
+osobnú schému knihy v2, migračný doklad, účtovné invarianty a rovnaké prefixy
+udalostí, príkazov viazaných na udalosti a zápisov pri piatich bodoch. Sekvencie
+nesmú klesať a aktuálna musí dosiahnuť maximum. Porovnáva pokusy, stavy journalu,
+zámery, ID tiketov, rodičovské operácie a auditné udalosti, prázdny outbox
+a karanténu dávok, projekcie histórie a rozhodnutia identity s auditom a registrom.
+Chýbajúci riadok review nedokazuje odvolanie rozhodnutia.
+
+**Hranica overenia:** správca overuje pôvod a obsah externých dokladov, fyzické
+oddelenie kópie, zachytenie všetkých zdrojov, aktuálnosť kódu, celé pravidlá
+journalu a vecnú správnosť dokladov Pilot, nezávislú skúšku aplikácie, spoločný
+rez a jeho nepretržité udržanie. Skript nemá prístup k službám, RAM frontom
+ani samostatnej aplikačnej DB. Nepodporovaná historická schéma, nevysvetlený
+nesúlad alebo chýbajúci dôkaz znamenajú STOP aj pri platnom odtlačku.
+
+## Ručný návrat po samostatnom schválení (iba v1/v2)
 
 1. Zablokuj nasadenie a zápisy dotknutých komponentov, zachovaj STOP, vypnuté
    LIVE a vypnutý časovač, počkaj na dobeh zálohy. Zaznamenaj aktuálne revízie,
@@ -268,5 +420,8 @@ Potrebuje `/bin/sh`, `python3.13` v `PATH`, tento návod a oba skripty spolu,
 SQLite s `backup`, `setconfig`, FK a prístup cez `/dev/fd` (Mac) alebo
 `/proc/self/fd` (Linux). V2 vyžaduje systémové údaje pásma `Europe/Bratislava`.
 Na Linuxe treba aj `/proc/meminfo` a uvedenú rezervu.
-Test používa syntetické súbory, pri skúške funkcie `authenticate` simuluje
+Pre triedu `EntryOnly` zachovaj cestu `tools/ops/recovery` v izolovanej kópii
+repa s pôvodnými modulmi `surebet`. Iba syntetická príprava importuje schému
+a denník BetTrackera; spustený `rollback.py` ostáva samostatný. Test používa
+syntetické súbory, pri skúške funkcie `authenticate` simuluje
 vlastníctvo v údajoch `stat`. Produkčný vstup root vyžaduje samostatné overenie.
