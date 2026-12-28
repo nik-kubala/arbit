@@ -76,7 +76,7 @@ LEAN_ALLOWED_TRANSITIONS: dict[str, frozenset[str]] = {
     "LEG1_SUBMITTING": frozenset({"LEG1_CONFIRMED", "LEG1_CAPPED", "LEG1_REJECTED", "LEG1_UNCERTAIN"}),
     "LEG1_CONFIRMED": frozenset({"LEG2_RECALC", "LEG2_REJECTED_STORNO_NEEDED", "MANUAL_INTERVENTION_REQUIRED"}),
     "LEG1_CAPPED": frozenset({"LEG2_RECALC", "LEG2_REJECTED_STORNO_NEEDED", "MANUAL_INTERVENTION_REQUIRED"}),
-    "LEG1_REJECTED": frozenset({"ABORTED"}),
+    "LEG1_REJECTED": frozenset({"ABORTED", "MANUAL_INTERVENTION_REQUIRED"}),
     "LEG1_UNCERTAIN": frozenset({"LEG1_CONFIRMED", "LEG1_CAPPED", "LEG1_REJECTED", "MANUAL_INTERVENTION_REQUIRED"}),
     "LEG2_RECALC": frozenset({"LEG2_SUBMITTING", "LEG2_REJECTED_STORNO_NEEDED", "MANUAL_INTERVENTION_REQUIRED"}),
     "LEG2_SUBMITTING": frozenset({"HEDGED", "LEG2_UNCERTAIN", "LEG2_REJECTED_STORNO_NEEDED", "MANUAL_INTERVENTION_REQUIRED"}),
@@ -398,6 +398,14 @@ def _valid_ledger_refund(ex: Any, sm: Any, ts: float, *, entry_id: str = "LED-00
     )
 
 
+def _submission(ex, sm, phase, ref, observed, **fill):
+    leg = sm.leg1 if phase == 1 else sm.leg2
+    return ex.SubmissionProof(leg.bookmaker, ref, observed, intent_id=f"{sm.execution_id}:LEG{phase}",
+                              fixture=leg.fixture, market_id=leg.market_id, selection_id=leg.selection_id,
+                              outcome=leg.outcome, evidence_type="provider_ticket_query" if fill else "provider_rejection_receipt",
+                              **fill)
+
+
 def _reach_state(ex: Any, journal: Any, exec_id: str, target_state: str, *, now_ts: float = T0,
                  legs: tuple[Any, Any] | None = None) -> tuple[Any, dict[str, str]]:
     """Drive a genuine ExecutionStateMachine from PLANNED into any of the 16 states.
@@ -538,8 +546,8 @@ def suite_1_exhaustive_state_event_matrix(ex: Any, stats: VerifierStats) -> None
     py_unc = frozenset(s.value for s in ex.UNCERTAIN_STATES)
     stats.check(py_unc == LEAN_UNCERTAIN_STATES, suite, "3_uncertain_exact", f"py={py_unc}")
     py_trans = {k.value: frozenset(v.value for v in vs) for k, vs in ex.ALLOWED_TRANSITIONS.items()}
-    stats.check(py_trans == LEAN_ALLOWED_TRANSITIONS, suite, "34_edges_exact", f"diff in ALLOWED_TRANSITIONS")
-    stats.check(sum(len(v) for v in py_trans.values()) == 34, suite, "edge_count_34", "expected 34 edges")
+    stats.check(py_trans == LEAN_ALLOWED_TRANSITIONS, suite, "35_edges_exact", "diff in ALLOWED_TRANSITIONS")
+    stats.check(sum(len(v) for v in py_trans.values()) == 35, suite, "edge_count_35", "expected 35 edges")
 
     # Verify strict rank decrease on every Python ALLOWED_TRANSITIONS edge
     for src, dsts in py_trans.items():
@@ -570,27 +578,10 @@ def suite_1_exhaustive_state_event_matrix(ex: Any, stats: VerifierStats) -> None
             ticket_id="T1-REC",
             evidence_type="provider_ticket_query",
         )
-        proof1_rej = ex.ProviderOutcomeProof(
-            bookmaker=sm.runtime["leg1_bookmaker"],
-            proof_ref="P1-REJ",
-            observed_at=ts,
-            ticket_id=None,
-            evidence_type="provider_rejection_receipt",
-        )
-        proof2_acc = ex.ProviderOutcomeProof(
-            bookmaker=sm.runtime["leg2_bookmaker"],
-            proof_ref="P2-ACC",
-            observed_at=ts,
-            ticket_id="T2-REC",
-            evidence_type="provider_ticket_query",
-        )
-        proof2_rej = ex.ProviderOutcomeProof(
-            bookmaker=sm.runtime["leg2_bookmaker"],
-            proof_ref="P2-REJ",
-            observed_at=ts,
-            ticket_id=None,
-            evidence_type="provider_rejection_receipt",
-        )
+        proof1_rej = _submission(ex, sm, 1, "P1-REJ", ts)
+        proof2_acc = _submission(ex, sm, 2, "P2-ACC", ts, ticket_id="T2-REC", accepted_at=ts,
+                                 accepted_cents=s2_planned, accepted_odds="2.10")
+        proof2_rej = _submission(ex, sm, 2, "P2-REJ", ts)
         tid1 = sm.runtime.get("leg1_ticket_id") or "T1-DUMMY"
         acc1 = int(sm.runtime.get("leg1_accepted_cents") or p1)
         cp_ok = ex.CancellationProof(
@@ -663,7 +654,7 @@ def suite_1_exhaustive_state_event_matrix(ex: Any, stats: VerifierStats) -> None
              "LEG2_REJECTED_STORNO_NEEDED" if state_name == "LEG2_SUBMITTING" else None, inv_err),
             ("mark_leg2_uncertain", lambda c: sm.mark_leg2_uncertain(c, ts, reason="u2"),
              "LEG2_UNCERTAIN" if state_name == "LEG2_SUBMITTING" else None, inv_err),
-            ("reconcile_leg2_hedged", lambda c: sm.reconcile_leg2(c, ts, outcome="confirmed", proof=proof2_acc, accepted_cents=s2_planned, accepted_odds="2.10", accepted_at=ts),
+            ("reconcile_leg2_hedged", lambda c: sm.reconcile_leg2(c, ts, outcome="confirmed", proof=proof2_acc, ticket_id="T2-REC", accepted_cents=s2_planned, accepted_odds="2.10", accepted_at=ts),
              "HEDGED" if state_name == "LEG2_UNCERTAIN" else None, inv_err),
             ("reconcile_leg2_rejected", lambda c: sm.reconcile_leg2(c, ts, outcome="rejected", proof=proof2_rej, reason="rej2"),
              "LEG2_REJECTED_STORNO_NEEDED" if state_name == "LEG2_UNCERTAIN" else None, inv_err),
@@ -780,13 +771,17 @@ def suite_1_exhaustive_state_event_matrix(ex: Any, stats: VerifierStats) -> None
             p1 = int(sm.runtime["planned_leg1_cents"])
             sm.begin_leg1_submit(f"{eid}:s1", T0 + 1.0)
             sm.mark_leg1_uncertain(f"{eid}:s2", T0 + 2.0, reason="u1")
-            p1_prf = ex.ProviderOutcomeProof(sm.runtime["leg1_bookmaker"], "P1-10", T0 + 3.0, ticket_id="T1-10")
+            p1_prf = ex.Leg1ReceiptProof(
+                sm.runtime["leg1_bookmaker"], "P1-10", T0 + 3.0, ticket_id="T1-10",
+                intent_id=f"{eid}:LEG1",
+                fixture="fx-2", market_id="m-2", selection_id="s-2", outcome="away",
+                accepted_at=T0 + 3.0, storno_activated=True, ticket_storno_deadline_at=T0 + 60.0)
             sm.reconcile_leg1(f"{eid}:s3", T0 + 3.0, outcome="confirmed", proof=p1_prf, accepted_cents=p1, accepted_odds="2.10", accepted_at=T0 + 3.0)
             q2 = _fresh_leg2_quote(ex, sm, T0 + 4.0)
             sm.enter_leg2_recalc(f"{eid}:s4", T0 + 4.0, leg2_quote=q2)
             sm.evaluate_and_begin_leg2_submit(f"{eid}:s5", T0 + 5.0, leg2_quote=q2)
             sm.mark_leg2_uncertain(f"{eid}:s6", T0 + 6.0, reason="u2")
-            p2_rej = ex.ProviderOutcomeProof(sm.runtime["leg2_bookmaker"], "P2-10", T0 + 7.0, ticket_id=None, evidence_type="provider_rejection_receipt")
+            p2_rej = _submission(ex, sm, 2, "P2-10", T0 + 7.0)
             sm.reconcile_leg2(f"{eid}:s7", T0 + 7.0, outcome="rejected", proof=p2_rej, reason="rej2")
             sm.begin_storno(f"{eid}:s8", T0 + 8.0)
             sm.mark_storno_uncertain(f"{eid}:s9", T0 + 9.0, reason="us")
@@ -1912,7 +1907,7 @@ def suite_5_crash_journal_idempotency_fuzz(ex: Any, stats: VerifierStats) -> Non
                                 sm.reconcile_leg1(cid, tt, outcome="manual", reason="esc1", crash_hook=hk)
                                 committed_replays.append((br, lambda jj, c=cid, tt=tt: ex.ExecutionStateMachine(jj, eid).reconcile_leg1(c, tt, outcome="manual", reason="esc1")))
                             elif br == "rejected":
-                                prf = ex.ProviderOutcomeProof(sm.runtime["leg1_bookmaker"], f"PR1-{seed}", tt, ticket_id=None, evidence_type="provider_rejection_receipt")
+                                prf = _submission(ex, sm, 1, f"PR1-{seed}", tt)
                                 sm.reconcile_leg1(cid, tt, outcome="rejected", proof=prf, reason="rej", crash_hook=hk)
                                 committed_replays.append((br, lambda jj, c=cid, tt=tt, prf=prf: ex.ExecutionStateMachine(jj, eid).reconcile_leg1(c, tt, outcome="rejected", proof=prf, reason="rej")))
                             elif br == "confirmed":
@@ -1970,13 +1965,14 @@ def suite_5_crash_journal_idempotency_fuzz(ex: Any, stats: VerifierStats) -> Non
                                 sm.reconcile_leg2(cid, tt, outcome="manual", reason="esc2", crash_hook=hk)
                                 committed_replays.append((br, lambda jj, c=cid, tt=tt: ex.ExecutionStateMachine(jj, eid).reconcile_leg2(c, tt, outcome="manual", reason="esc2")))
                             elif br == "rejected":
-                                prf = ex.ProviderOutcomeProof(sm.runtime["leg2_bookmaker"], f"PR2-{seed}", tt, ticket_id=None, evidence_type="provider_rejection_receipt")
+                                prf = _submission(ex, sm, 2, f"PR2-{seed}", tt)
                                 sm.reconcile_leg2(cid, tt, outcome="rejected", proof=prf, reason="rej2", crash_hook=hk)
                                 committed_replays.append((br, lambda jj, c=cid, tt=tt, prf=prf: ex.ExecutionStateMachine(jj, eid).reconcile_leg2(c, tt, outcome="rejected", proof=prf, reason="rej2")))
                             else:
-                                prf = ex.ProviderOutcomeProof(sm.runtime["leg2_bookmaker"], f"PA2-{seed}", tt, ticket_id=f"T2-{eid}")
-                                sm.reconcile_leg2(cid, tt, outcome="confirmed", proof=prf, accepted_cents=s2, accepted_odds="2.10", accepted_at=tt, crash_hook=hk)
-                                committed_replays.append((br, lambda jj, c=cid, tt=tt, prf=prf, s2=s2: ex.ExecutionStateMachine(jj, eid).reconcile_leg2(c, tt, outcome="confirmed", proof=prf, accepted_cents=s2, accepted_odds="2.10", accepted_at=tt)))
+                                prf = _submission(ex, sm, 2, f"PA2-{seed}", tt, ticket_id=f"T2-{eid}",
+                                                  accepted_cents=s2, accepted_odds="2.10", accepted_at=tt)
+                                sm.reconcile_leg2(cid, tt, outcome="confirmed", proof=prf, ticket_id=f"T2-{eid}", accepted_cents=s2, accepted_odds="2.10", accepted_at=tt, crash_hook=hk)
+                                committed_replays.append((br, lambda jj, c=cid, tt=tt, prf=prf, s2=s2: ex.ExecutionStateMachine(jj, eid).reconcile_leg2(c, tt, outcome="confirmed", proof=prf, ticket_id=f"T2-{eid}", accepted_cents=s2, accepted_odds="2.10", accepted_at=tt)))
                         elif st == "LEG2_REJECTED_STORNO_NEEDED":
                             cid = next_cid("bs")
                             tt = t
@@ -2135,6 +2131,10 @@ def suite_6_replay_driver_end_to_end(ex: Any, stats: VerifierStats) -> None:
             leg1=ex.LegFaultSpec(submit_outcome="uncertain", uncertain_underlying="confirmed", delayed_accept_polls=1),
         ))
         scenarios.append(_sc("rep-leg1-unc-ok"))
+        adapter.register_plan("rep-leg1-bound-rejection", ex.ExecutionFaultPlan(
+            leg1=ex.LegFaultSpec(submit_outcome="uncertain", uncertain_underlying="rejected"),
+        ))
+        scenarios.append(_sc("rep-leg1-bound-rejection"))
         # 12. Full 10-step worst-case path (LEG1_UNCERTAIN -> LEG2_UNCERTAIN -> STORNO_UNCERTAIN -> STORNO_CONFIRMED)
         adapter.register_plan("rep-full-unc-storno", ex.ExecutionFaultPlan(
             leg1=ex.LegFaultSpec(submit_outcome="uncertain", uncertain_underlying="confirmed"),
@@ -2180,6 +2180,14 @@ def suite_6_replay_driver_end_to_end(ex: Any, stats: VerifierStats) -> None:
             )
 
         by_id = {r.execution_id: r for r in results}
+        refusal = by_id["rep-leg1-bound-rejection"]
+        stats.check(refusal.final_state == ex.ExecutionState.ABORTED
+                    and ex.ExecutionState.LEG1_REJECTED in refusal.states_visited
+                    and not refusal.cancel_calls_by_intent, suite, "bound_rejection", "refusal did not cleanly abort")
+        for eid in ("rep-jcrash-begin_leg1", "rep-jcrash-begin_leg2", "rep-crash-before_submit_leg"):
+            missing = by_id[eid]
+            stats.check(missing.final_state == ex.ExecutionState.MANUAL_INTERVENTION_REQUIRED
+                        and not missing.cancel_calls_by_intent, suite, eid, "absence was treated as a rejection")
         stats.check(by_id["rep-clean-hedge"].final_state == ex.ExecutionState.HEDGED, suite, "exp_clean_hedge", f"got {by_id['rep-clean-hedge'].final_state}")
         stats.check(by_id["rep-leg1-cap-hedge"].final_state == ex.ExecutionState.HEDGED, suite, "exp_cap_hedge", f"got {by_id['rep-leg1-cap-hedge'].final_state}")
         stats.check(by_id["rep-leg1-reject"].final_state == ex.ExecutionState.ABORTED, suite, "exp_leg1_rej", f"got {by_id['rep-leg1-reject'].final_state}")
@@ -2723,7 +2731,7 @@ def _run_spec_only_verification(stats: VerifierStats) -> None:
     stats.check(len(LEAN_UNCERTAIN_STATES) == 3, suite1, "card_3_uncertain", f"got {len(LEAN_UNCERTAIN_STATES)}")
     stats.check(len(LEAN_SUBMITTING_TO_UNCERTAIN) == 3, suite1, "card_3_submitting", f"got {len(LEAN_SUBMITTING_TO_UNCERTAIN)}")
     total_edges = sum(len(v) for v in LEAN_ALLOWED_TRANSITIONS.values())
-    stats.check(total_edges == 34, suite1, "card_34_edges", f"got {total_edges}")
+    stats.check(total_edges == 35, suite1, "card_35_edges", f"got {total_edges}")
 
     # Exhaustive 16x16 transition-relation rank/acyclicity/terminal checks (256 checks)
     for src in LEAN_16_STATES:
@@ -3358,6 +3366,173 @@ def verify_protected_hedge(ex: Any, stats: VerifierStats) -> None:
     stats.record_suite(suite, seqs, transitions, stats.assertions - start, divs)
 
 
+def verify_recovered_protection(ex: Any, stats: VerifierStats) -> None:
+    """Exercise both execStep intent branches after losing the original fill transaction."""
+    suite = "recovered_protection"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    accepted, queried = T0 + 2, T0 + 5
+
+    def interrupt(stage: str) -> None:
+        if stage == "before_commit":
+            raise _InjectedCrash(stage)
+
+    for (book, window), capped, hedge, case in itertools.product(
+        (("Tipos", 60), ("TipsportSK", 30)), (False, True), (False, True),
+        ("plain", "inactive", "rollback", "prepared", "ticket", "open", "endpoint"),
+    ):
+        sequences += 1
+        eid = f"{book}-{capped}-{hedge}-{case}"
+        prepared = accepted + (6 if case == "prepared" else 120)
+        reported = accepted + (6 if case == "ticket" else 120)
+        now = {"rollback": queried - 1, "open": accepted + window - 1,
+               "endpoint": accepted + window}.get(case, accepted + 6)
+        expected = case == "open"
+        with _tmp_dir() as tmp:
+            path = Path(tmp) / "restart.db"
+            with ex.ExecutionJournal(path) as journal:
+                sm, _ = _reach_state(ex, journal, eid, "PLANNED", legs=_make_arb_legs(ex, book1=book))
+                sm.begin_leg1_submit("begin", T0 + 1, prepared_deadline_at=prepared)
+                terms = dict(accepted_cents=sm.runtime["planned_leg1_cents"] - int(capped),
+                             accepted_at=accepted, accepted_odds="2.10")
+                try:
+                    (sm.cap_leg1 if capped else sm.confirm_leg1)(
+                        "accept", accepted, ticket_id="t", **terms, crash_hook=interrupt)
+                except _InjectedCrash:
+                    pass
+                else:
+                    stats.diverge(suite, eid, "missed fill crash")
+            with ex.ExecutionJournal(path) as journal:
+                sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=queried)
+                stats.check(sm.state == ex.ExecutionState.LEG1_UNCERTAIN, suite, eid, "lost fill not uncertain")
+                proof = ex.ProviderOutcomeProof(book, "query", queried, ticket_id="t")
+                if case != "plain":
+                    proof = ex.Leg1ReceiptProof(
+                        book, "query", queried, ticket_id="t", intent_id=eid + ":LEG1", accepted_at=accepted,
+                        fixture="fx-1", market_id="m-1", selection_id="s-1", outcome="home",
+                        storno_activated=case != "inactive", ticket_storno_deadline_at=reported)
+                sm.reconcile_leg1("query", queried, outcome="capped" if capped else "confirmed",
+                                  proof=proof, **terms, storno_activated=True, ticket_storno_deadline_at=T0 + 240)
+            with ex.ExecutionJournal(path) as journal:
+                sm = ex.ExecutionStateMachine(journal, eid)
+                stats.check(sm.runtime["leg1_storno_activated"] is (case not in ("plain", "inactive")),
+                            suite, eid, "revoked or unsupported protection restored")
+                if hedge:
+                    quote = _fresh_leg2_quote(ex, sm, now)
+                    sm.enter_leg2_recalc("recalc", now, leg2_quote=quote)
+                    out = sm.evaluate_and_begin_leg2_submit("hedge", now, leg2_quote=quote, storno_activated=True)
+                else:
+                    sm.fail_leg2_prepare("reject", now)
+                    out = sm.begin_storno("cancel", now, storno_activated=True, ticket_deadline_at=T0 + 240)
+                stats.check(out.external_submit_allowed is expected and len(journal.list_intents(eid)) == 1 + expected,
+                            suite, eid, "intent disagrees with bound receipt and original window")
+                transitions += len(journal.list_entries(eid))
+                journal.verify_execution_integrity(eid)
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
+def verify_submission_proofs(ex: Any, stats: VerifierStats) -> None:
+    """Exercise the structured answer predicates, including the no-ticket rejection case."""
+    suite = "bound_submission_proofs"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    with ex.ExecutionJournal(":memory:") as journal:
+        for phase, outcome in ((1, "rejected"), (2, "rejected"), (2, "confirmed")):
+            for case in ("valid", "absent", "plain", "wrong_kind", "intent", "ticket", "fixture", "market_id",
+                         "selection_id", "outcome", "bookmaker", "early", "future", "accepted_at", "amount", "odds"):
+                sequences += 1
+                eid = f"{phase}-{outcome}-{case}"
+                sm, _ = _reach_state(ex, journal, eid, f"LEG{phase}_UNCERTAIN")
+                reconcile = sm.reconcile_leg1 if phase == 1 else sm.reconcile_leg2
+                filled = outcome == "confirmed"
+                terms = dict(ticket_id="ticket", accepted_at=T0+5, accepted_cents=sm.runtime["leg2_recalc_cents"],
+                             accepted_odds="2.10") if filled else {}
+                proof = _submission(ex, sm, phase, "receipt", T0+6, **terms)
+                changes = {
+                    "wrong_kind": {"evidence_type": "provider_rejection_receipt" if filled else "provider_receipt"},
+                    "intent": {"intent_id": "unrelated"}, "ticket": {"ticket_id": "different"},
+                    "bookmaker": {"bookmaker": "Tipos"}, "early": {"observed_at": T0},
+                    "future": {"observed_at": T0+8}, "accepted_at": {"accepted_at": T0+3},
+                    "amount": {"accepted_cents": 1}, "odds": {"accepted_odds": "1.01"},
+                }
+                if case == "absent":
+                    proof = None
+                elif case == "plain":
+                    proof = ex.ProviderOutcomeProof(proof.bookmaker, "receipt", T0+6, ticket_id=proof.ticket_id)
+                elif case != "valid":
+                    proof = replace(proof, **changes.get(case, {case: "foreign"}))
+                try:
+                    reconcile("query:" + eid, T0+7, outcome=outcome, proof=proof, **terms)
+                except ex.ExecutionError:
+                    stats.check(sm.state.value == f"LEG{phase}_UNCERTAIN", suite, eid, "unbound response committed")
+                    reconcile("manual:" + eid, T0+7, outcome="manual")
+                expected = "MANUAL_INTERVENTION_REQUIRED"
+                if case == "valid":
+                    expected = "HEDGED" if filled else ("LEG1_REJECTED" if phase == 1 else "LEG2_REJECTED_STORNO_NEEDED")
+                stats.check(sm.state.value == expected, suite, eid, "wrong financial disposition")
+                stats.check(len(journal.list_intents(eid)) == phase, suite, eid, "unexpected new intent")
+                journal.verify_execution_integrity(eid)
+                transitions += len(journal.list_entries(eid))
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
+def verify_recorded_expiry(ex: Any, stats: VerifierStats) -> None:
+    suite = "recorded_expiry"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    with ex.ExecutionJournal(":memory:") as journal:
+        eid = "planned-expiry"
+        sm = ex.ExecutionStateMachine.plan(journal, "plan", eid, now_ts=T0+13, detected_at=T0-1,
+            legs=_make_arb_legs(ex, l1_kwargs={"ticket_storno_deadline_at": T0+12}), anchor_euros=10)
+        out = sm.begin_leg1_submit("begin", T0+4)
+        stats.check(not out.external_submit_allowed and out.state == ex.ExecutionState.ABORTED
+                    and not journal.list_intents(eid), suite, eid, "rollback reopened first submit")
+        journal.verify_execution_integrity(eid)
+        sequences += 1
+        transitions += len(journal.list_entries(eid))
+    for book, queried, point in itertools.product(
+            ("FortunaSK", "Tipos", "TipsportSK"), (True, False), ("recalc", "refused", "earlier")):
+        sequences += 1
+        eid = f"{book}-{queried}-{point}"
+        with _tmp_dir() as tmp:
+            db = Path(tmp) / "clock.db"
+            with ex.ExecutionJournal(db) as journal:
+                sm, _ = _reach_state(ex, journal, eid, "LEG1_UNCERTAIN" if queried else "LEG1_SUBMITTING",
+                                     legs=_make_arb_legs(ex, book1=book))
+                terms = dict(accepted_at=T0+2, accepted_odds="2.10", accepted_cents=sm.runtime["planned_leg1_cents"])
+                protection = dict(storno_activated=True, ticket_storno_deadline_at=T0+12)
+                if queried:
+                    proof = ex.Leg1ReceiptProof(book, "receipt", T0+3, ticket_id="t", intent_id=eid+":LEG1",
+                        fixture="fx-1", market_id="m-1", selection_id="s-1", outcome="home", accepted_at=T0+2, **protection)
+                    sm.reconcile_leg1("query", T0+3, outcome="confirmed", proof=proof, **terms)
+                else:
+                    sm.confirm_leg1("fill", T0+2, ticket_id="t", **terms, **protection)
+                at = T0 + (12 if point == "refused" else 13)
+                quote = _fresh_leg2_quote(ex, sm, at)
+                sm.enter_leg2_recalc("recalc", at, leg2_quote=quote)
+                if point == "refused":
+                    sm.evaluate_and_begin_leg2_submit("hedge", at, leg2_quote=quote)
+                    stats.check("storno_window_expired" in sm.runtime["leg2_reject_reasons"], suite, eid, "expiry missing")
+                if point == "earlier":
+                    sm.fail_leg2_prepare("failed", T0+3)
+            if point == "recalc":
+                with ex.ExecutionJournal(db) as journal:
+                    sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=T0+4)
+                    fresh = _fresh_leg2_quote(ex, sm, T0+4)
+                    out = sm.evaluate_and_begin_leg2_submit("hedge", T0+4, leg2_quote=fresh)
+                    stats.check(not out.external_submit_allowed and out.state == ex.ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+                                suite, eid, "clock rollback reopened hedge")
+            with ex.ExecutionJournal(db) as journal:
+                sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=T0+4)
+                out = sm.begin_storno("cancel", T0+4)
+                stats.check(not out.external_submit_allowed and out.state == ex.ExecutionState.MANUAL_INTERVENTION_REQUIRED,
+                            suite, eid, "clock rollback reopened protection")
+                stats.check(len(journal.list_intents(eid)) == 1, suite, eid, "unexpected new intent")
+                journal.verify_execution_integrity(eid)
+                transitions += len(journal.list_entries(eid))
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
 def verify_pilot_order(stats: VerifierStats) -> None:
     """Check the real pilot planner, independently of its capability registry."""
     from surebet.execution.pilot_contracts import PilotLegInput
@@ -3428,6 +3603,9 @@ def main(argv: list[str] | None = None) -> int:
                 fn(ex, stats)
             if source_label == "direct_import":
                 verify_protected_hedge(ex, stats)
+                verify_recovered_protection(ex, stats)
+                verify_submission_proofs(ex, stats)
+                verify_recorded_expiry(ex, stats)
                 verify_pilot_order(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():

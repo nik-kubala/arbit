@@ -49,7 +49,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 ## 3. Production and security invariants
 
 - **LIVE stays off:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0` on every deploy unless the owner explicitly
-  changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass.
+  changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass. Unbound submit
+  receipts (including refusals) require HALT. LIVE requires verified receipt binding on both legs. Recovery must never extend
+  cancellation protection or treat a missing provider record as a rejection (see the execution guide).
 - **Prefill:** `stake_prefill.filled=false` does not prove the field is empty. If `typing_started=true` and
   verification fails, warn the operator to check the stake manually and avoid submission. Never clear or retry.
 - **Secrets:** never print, log, commit or show unmasked in the UI numeric account balances, proxy
@@ -87,6 +89,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
   Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
+  `python -m surebet.tests` isolates each suite (default up to 6 workers); use `--jobs 1` for serial
+  diagnostics and `--list` for the same manifest. Keep the release self-test serial, including older launchers.
+  Test the runner via `python -m unittest surebet.tests_runner`.
 - [Profiling](tools/profiling/README.md): only an authorized operator may sample production; keep redacted profiles in a private directory outside Git.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
   actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.

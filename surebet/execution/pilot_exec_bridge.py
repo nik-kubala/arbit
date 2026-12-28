@@ -38,6 +38,7 @@ from .pilot_contracts import (
     SESSION_BOOKMAKERS_SET,
     pilot_pair,
     permits_leg,
+    submit_selection_key,
     PILOT_LEG1_BOOKMAKER,
     PILOT_LEG2_BOOKMAKER,
     AuditStepRecorder,
@@ -991,6 +992,8 @@ class UnixSocketBookmakerAdapter:
         if (request.bookmaker != self._bookmaker or not isinstance(request.leg_role, LegRole)
                 or not permits_leg(self._bookmaker, first=request.leg_role == LegRole.LEG1)):
             raise PilotUnavailableError("invalid_bookmaker", "Submit mimo pilotného páru")
+        if not dry_run and submit_selection_key(request) is None:
+            raise PilotUnavailableError("invalid_submit_identity", "Chýba presná identita výberu.")
         resp = self._client.call(
             {
                 "op": "submit_leg",
@@ -1000,6 +1003,10 @@ class UnixSocketBookmakerAdapter:
                 "request": {
                     "intent_id": request.intent_id,
                     "command_id": request.command_id,
+                    "fixture": request.fixture,
+                    "market_id": request.market_id,
+                    "selection_id": request.selection_id,
+                    "outcome": request.outcome,
                     "stake_eur": request.stake_eur,
                     "expected_odds": str(request.expected_odds),
                     "armed_token": request.armed_token,
@@ -1032,6 +1039,10 @@ class UnixSocketBookmakerAdapter:
             bookmaker=self._bookmaker,
             observed_at=obs,
             ticket_id=raw.get("ticket_id") if isinstance(raw.get("ticket_id"), str) else None,
+            fixture=raw.get("fixture"),
+            market_id=raw.get("market_id"),
+            selection_id=raw.get("selection_id"),
+            outcome=raw.get("outcome"),
             accepted_cents=acc_cents,
             accepted_odds=acc_odds,
             accepted_at=acc_at,
@@ -1040,7 +1051,7 @@ class UnixSocketBookmakerAdapter:
             anomaly_code=anom,
             reason=str(raw.get("reason") or ""),
             metadata=dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {},
-        )
+        ).bind(request, request.leg_role, raw=raw)
 
     def cancel_leg_online(
         self,

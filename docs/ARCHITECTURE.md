@@ -47,7 +47,9 @@ identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
   Ak je prípustné len opačné poradie, plán sa otočí; bez prípustného poradia
   sa pár vyradí. Ledger po sprísnení roly odmietne nové podanie, zachová však
   kontrolu zhody pri opakovaní zápisu, vyrovnanie, refundáciu a obnovu neistého
-  podania po páde bez opätovného podania.
+  podania po páde bez opätovného podania. Broker a pilot vyžadujú pred LIVE overenú
+  väzbu potvrdenia aj zamietnutia na výber pri oboch nohách. Pred každým podaním
+  a stornom sa overí aj najvyšší čas v žurnáli podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 
 Kontrola `check_integration.py --all` prejde fyzické balíky aj zdroje
 s neobmedzeným záznamom rozpočtu. Porovná kontrakt, dokumenty, tabuľku

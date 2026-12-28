@@ -406,8 +406,8 @@ if __name__ == "__main__":
 
 def run() -> None:
     """Suite entry: producer phase + frozen-payload sanity (browser/node are opt-in CLI)."""
-    ev = Path("/tmp/arb-ui-replay-suite")
-    frozen = build_frozen_payloads(ev)
+    with tempfile.TemporaryDirectory(prefix="arb-ui-replay-") as td:
+        frozen = build_frozen_payloads(Path(td))
     row = frozen["arb_state"]["opportunities"][0]
     assert row["actionable"] is True, row.get("actionable")
     alloc_legs = (row.get("allocation") or {}).get("legs") or []

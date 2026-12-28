@@ -243,6 +243,7 @@ class TestPrepareVeto(unittest.TestCase):
             with self.subTest(live=live, book=book, end=end, scene=scene):
                 self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
                 adapter, fields, foreign, legs, removed, counters = _slip_book(book)
+                adapter.receipt_binding_verified = True  # Simulated cleanup; submit raises unconditionally.
                 self.nike, self.fortuna = ((adapter, warm._FakeWarmAdapter(FORTUNA)) if book == NIKE
                                            else (warm._FakeWarmAdapter(NIKE), adapter))
                 if scene == "foreign_before":
@@ -279,6 +280,7 @@ class TestPrepareVeto(unittest.TestCase):
             with self.subTest(live=live, book=book, foreign_pick=foreign_pick):
                 self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
                 adapter, fields, foreign, legs, removed, counters = _slip_book(book)
+                adapter.receipt_binding_verified = True
                 self.nike, self.fortuna = ((adapter, warm._FakeWarmAdapter(FORTUNA)) if book == NIKE
                                            else (warm._FakeWarmAdapter(NIKE), adapter))
                 self.open()

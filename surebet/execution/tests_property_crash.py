@@ -49,6 +49,7 @@ from surebet.execution.state_machine import (
     ExecutionStateMachine,
     LedgerRefundConfirmation,
     ProviderOutcomeProof,
+    SubmissionProof,
 )
 from surebet.execution.storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker
 
@@ -66,6 +67,14 @@ def _crash_at(stage_name: str):
             raise _SimulatedCrash(f"simulated crash at {stage}")
 
     return _hook
+
+
+def _submission(sm, phase, ref, observed, **fill):
+    leg = sm.leg1 if phase == 1 else sm.leg2
+    return SubmissionProof(leg.bookmaker, ref, observed, intent_id=f"{sm.execution_id}:LEG{phase}",
+                           fixture=leg.fixture, market_id=leg.market_id, selection_id=leg.selection_id,
+                           outcome=leg.outcome, evidence_type="provider_ticket_query" if fill else "provider_rejection_receipt",
+                           **fill)
 
 
 class PropertyAndCrashSuiteTests(unittest.TestCase):
@@ -486,7 +495,7 @@ class PropertyAndCrashSuiteTests(unittest.TestCase):
                                 next_cmd("rec1"),
                                 t_step,
                                 outcome="rejected",
-                                proof=ProviderOutcomeProof(sm.leg1.bookmaker, f"PR-{idx}", t_step),
+                                proof=_submission(sm, 1, f"PR-{idx}", t_step),
                             )
                         elif l1_rec == "capped":
                             cap_c = rng.randint(101, planned1 - 1)
@@ -722,14 +731,17 @@ class PropertyAndCrashSuiteTests(unittest.TestCase):
                                     next_cmd("rec2"),
                                     t_l2_sub + 1.2,
                                     outcome="rejected",
-                                    proof=ProviderOutcomeProof(sm.leg2.bookmaker, f"PR2-{idx}", t_l2_sub + 1.2),
+                                    proof=_submission(sm, 2, f"PR2-{idx}", t_l2_sub + 1.2),
                                 )
                             else:
                                 sm.reconcile_leg2(
                                     next_cmd("rec2"),
                                     t_l2_sub + 1.2,
                                     outcome="confirmed",
-                                    proof=ProviderOutcomeProof(sm.leg2.bookmaker, f"PK2-{idx}", t_l2_sub + 1.2, ticket_id=f"T2-{idx}"),
+                                    ticket_id=f"T2-{idx}",
+                                    proof=_submission(sm, 2, f"PK2-{idx}", t_l2_sub + 1.2, ticket_id=f"T2-{idx}",
+                                        accepted_at=t_l2_sub + 0.8, accepted_odds=l2_quote_live.price,
+                                        accepted_cents=int(sm.runtime["leg2_recalc_cents"])),
                                     accepted_cents=int(sm.runtime["leg2_recalc_cents"]),
                                     accepted_odds=l2_quote_live.price,
                                     accepted_at=t_l2_sub + 0.8,
@@ -765,14 +777,17 @@ class PropertyAndCrashSuiteTests(unittest.TestCase):
                                         next_cmd("rec2r"),
                                         t_l2_sub + 2.0,
                                         outcome="rejected",
-                                        proof=ProviderOutcomeProof(sm.leg2.bookmaker, f"PR2b-{idx}", t_l2_sub + 2.0),
+                                        proof=_submission(sm, 2, f"PR2b-{idx}", t_l2_sub + 2.0),
                                     )
                                 else:
                                     sm.reconcile_leg2(
                                         next_cmd("rec2k"),
                                         t_l2_sub + 2.0,
                                         outcome="confirmed",
-                                        proof=ProviderOutcomeProof(sm.leg2.bookmaker, f"PK2b-{idx}", t_l2_sub + 2.0, ticket_id=f"T2-{idx}"),
+                                        ticket_id=f"T2-{idx}",
+                                        proof=_submission(sm, 2, f"PK2b-{idx}", t_l2_sub + 2.0, ticket_id=f"T2-{idx}",
+                                            accepted_at=t_l2_sub + 1.5, accepted_odds=l2_quote_live.price,
+                                            accepted_cents=int(sm.runtime["leg2_recalc_cents"])),
                                         accepted_cents=int(sm.runtime["leg2_recalc_cents"]),
                                         accepted_odds=l2_quote_live.price,
                                         accepted_at=t_l2_sub + 1.5,
