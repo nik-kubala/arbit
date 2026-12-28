@@ -129,9 +129,14 @@ class Runner:
     def _pump_worker(self) -> None:
         try:
             self.pump()
-        except Exception:               # sem sa pump() nedostane, ale vlákno nesmie umrieť ticho
+        except Exception as exc:               # sem sa pump() nedostane, ale vlákno nesmie umrieť ticho
             self.errors += 1
-            log.exception("%s: zber na pozadí zlyhal", self.adapter.info.key)
+            try:
+                raw_key = self.adapter.info.key
+                key = raw_key if type(raw_key) is str and raw_key in _providers._INGEST_LABELS else "neznámy"
+            except Exception:  # noqa: BLE001
+                key = "neznámy"
+            log.error("%s: zber na pozadí zlyhal (%s)", key, _providers.error_category(exc))
         finally:
             with self._worker_lock:
                 self._worker = None
@@ -573,5 +578,5 @@ def write_status(now: float, path: Path | None = None, force: bool = False) -> N
         try:
             tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
             os.replace(tmp, path)
-        except OSError:
-            log.exception("Zápis %s zlyhal", path)
+        except OSError as exc:
+            log.error("Zápis stavu zberu zlyhal (%s)", _providers.error_category(exc))

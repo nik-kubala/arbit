@@ -98,8 +98,9 @@ def _deliver(msg: str) -> None:
     for n in targets:
         try:
             n.send(msg)
-        except Exception:  # noqa: BLE001
-            log.warning("Upozornenie zberača pre %s sa neodoslalo", n.chat_id)
+        except Exception as exc:  # noqa: BLE001
+            from .providers import error_category
+            log.warning("Upozornenie zberača sa neodoslalo (%s)", error_category(exc))
 
 
 def deliver_report(msg: str) -> dict:

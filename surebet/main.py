@@ -12,15 +12,10 @@ import json
 import logging
 import os
 import re
-import sqlite3
-import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from types import ModuleType
-
-import requests
 
 from . import config, match_profiles, publication
 from .owner_stake import total_stake
@@ -29,7 +24,7 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
-from .ingestion.registry import infos as _bookmaker_infos
+from .providers import error_category as _error_category, provider_label as _provider_label
 from .scanner_arb_history import (begin_quiesce, detected, decided, drain_history, interrupt_run_history, quiesced,
                                   scan_admissible)
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
@@ -555,34 +550,6 @@ def live_loop(providers, notifier, sent) -> None:
         _QUIESCE.wait(max(1, config.LIVE_INTERVAL_SEC - (time.time() - started)))
 
 
-# Poradie je dôležité: ConnectTimeout je aj ConnectionError a chyby requests sú OSError.
-_ERROR_CATEGORIES = (
-    (requests.Timeout, "requests.Timeout"),
-    (requests.ConnectionError, "requests.ConnectionError"),
-    (requests.HTTPError, "requests.HTTPError"),
-    (sqlite3.OperationalError, "sqlite3.OperationalError"),
-    (sqlite3.IntegrityError, "sqlite3.IntegrityError"),
-    (sqlite3.DatabaseError, "sqlite3.DatabaseError"),
-    (sqlite3.Error, "sqlite3.Error"),
-    (ValueError, "ValueError"),
-    (TypeError, "TypeError"),
-    (AttributeError, "AttributeError"),
-    (LookupError, "LookupError"),
-    (TimeoutError, "TimeoutError"),
-    (ConnectionError, "ConnectionError"),
-    (OSError, "OSError"),
-    (RuntimeError, "RuntimeError"),
-)
-
-
-def _error_category(exc: Exception) -> str:
-    """Do logu patrí len známa kategória, nie vstup, názov vlastnej výnimky ani reťaz príčin."""
-    for category, label in _ERROR_CATEGORIES:
-        if issubclass(type(exc), category):
-            return label
-    return "Exception"
-
-
 def _calc_register(notifier, res, parts, best, live: bool = False, silent: bool = False) -> None:
     """Zapamätá tip pre tlačidlá kalkulačky (prepočet na sumu chatu). Chyba nesmie zhodiť odosielanie."""
     if silent or parts is None or not getattr(notifier, "calc_button", False):
@@ -603,48 +570,6 @@ def build_notifier(live: bool = False):
         return TelegramNotifier(config.TELEGRAM_TOKEN, config.TELEGRAM_CHAT_ID)
     log.info("Telegram nie je nastavený – výpis do konzoly.")
     return ConsoleNotifier()
-
-
-# Statické INFO z registra, nie názvy z bežiacich adaptérov. Pri chybe nespúšťaj discovery.
-_INGEST_LABELS = {key: info.bookmaker for key, info in _bookmaker_infos().items()
-                  if type(key) is str and type(info.bookmaker) is str}
-
-
-def _provider_label(provider, index: int) -> str:
-    # Iba presná trieda z už načítaného modulu. Nečítaj provider.name ani provider.label.
-    def matches(module, cls):
-        loaded = sys.modules.get(f"{__package__}.{module}")
-        return type(loaded) is ModuleType and type(provider) is vars(loaded).get(cls)
-
-    for module, cls, label in (
-        ("demo", "DemoSourceA", "Demo A"),
-        ("demo", "DemoSourceB", "Demo B"),
-        ("live", "TipsportLive", "Tipsport LIVE"),
-        ("live", "Bet365Live", "Bet365 LIVE"),
-        ("live_ws", "TipsportLiveWS", "Tipsport LIVE (WS)"),
-        ("live_ws", "Bet365LiveWS", "Bet365 LIVE (WS)"),
-        ("tipsport_sk_live", "TipsportSKLive", "Tipsport SK LIVE"),
-        ("tipsport", "Tipsport", "Tipsport"),
-        ("the_odds_api", "TheOddsAPI", "The Odds API"),
-    ):
-        if matches(f"providers.{module}", cls):
-            return label
-    try:
-        if matches("ingestion.runtime", "IngestProvider"):
-            key, live = provider.runner.adapter.info.key, provider.live
-            if type(key) is str and type(live) is bool and key in _INGEST_LABELS:
-                return _INGEST_LABELS[key] + (" LIVE" if live else " PREMATCH")
-        elif matches("providers.live_ws", "BookLiveWS"):
-            slug = provider.book
-            pulse = sys.modules.get(f"{__package__}.providers.pulsescore")
-            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
-            if type(slug) is str and type(names) is dict:
-                label = names.get(slug)
-                if type(label) is str:
-                    return label + " LIVE (WS)"
-    except Exception:  # noqa: BLE001 – neúplné metadáta nesmú prekryť pôvodnú chybu zdroja
-        pass
-    return f"#{index}"
 
 
 def fetch_all(providers) -> list:
@@ -2583,8 +2508,8 @@ def _private_send(group: list, live: bool) -> None:
         _priv_save()
         log.info("Súkromný tip Stake: %s – %s %s zisk %.2f %%", best.event.home, best.event.away,
                  best.market, best.profit_pct)
-    except Exception:  # noqa: BLE001
-        log.exception("Súkromný tip Stake zlyhal")
+    except Exception as exc:  # noqa: BLE001
+        log.error("Súkromný tip Stake zlyhal (%s)", _error_category(exc))
 
 
 def _all_crypto(sb) -> bool:
@@ -3543,14 +3468,14 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     # Zatvor príležitosti, ktoré už bránou publikovania neprejdú.
     try:
         _prov_reconcile(ops.provisional, live)
-    except Exception:  # noqa: BLE001 – zosúlaženie nesmie zhodiť sken
-        log.exception("Zosúlaženie neistých tipov zlyhalo")
+    except Exception as exc:  # noqa: BLE001 – zosúlaženie nesmie zhodiť sken
+        log.error("Zosúlaženie neistých tipov zlyhalo (%s)", _error_category(exc))
     # L2: odoslaný tip, ktorého príležitosť skončila (zisk preč / noha zmizla / zápas začal) –
     # jedna záverečná úprava pôvodnej správy; poistka `closed` zabraňuje opakovaniu.
     try:
         _close_stale_sent(sent, notifier, live, active_ekeys)
-    except Exception:  # noqa: BLE001 – zatváranie nesmie zhodiť sken
-        log.exception("Zatváranie odoslaných tipov zlyhalo")
+    except Exception as exc:  # noqa: BLE001 – zatváranie nesmie zhodiť sken
+        log.error("Zatváranie odoslaných tipov zlyhalo (%s)", _error_category(exc))
     if not live and config.CRYPTO_BOOKS:
         try:
             new += _crypto_scan(events, notifier, sent, first_seen, budget)
@@ -3598,8 +3523,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         try:
             from . import alerts
             alerts.check(notifier, config.ALERT_STALE_MIN, now)
-        except Exception:  # noqa: BLE001
-            log.exception("Upozornenia zberačov zlyhali")
+        except Exception as exc:  # noqa: BLE001
+            log.error("Upozornenia zberačov zlyhali (%s)", _error_category(exc))
     if not live and config.SEEN_LOG:           # trvalý záznam všetkých nájdených surebetov (aj neodoslaných) – /api/seen
         try:
             global _SEEN

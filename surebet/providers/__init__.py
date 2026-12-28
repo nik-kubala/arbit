@@ -6,10 +6,120 @@ a zaregistruješ ju v build_providers() v main.py.
 from __future__ import annotations
 
 import logging
+import sqlite3
+import sys
 import threading
 import time
+from types import ModuleType
+
+try:
+    import requests as _requests
+except ImportError:
+    _requests = None
+
+from ..ingestion.registry import infos as _bookmaker_infos
 
 log = logging.getLogger(__name__)
+_ROOT_PKG = __package__.rpartition(".")[0] or "surebet"
+
+# Poradie je dôležité: ConnectTimeout je aj ConnectionError a chyby requests sú OSError.
+_ERROR_CATEGORIES = (
+    *(((_requests.Timeout, "requests.Timeout"),
+       (_requests.ConnectionError, "requests.ConnectionError"),
+       (_requests.HTTPError, "requests.HTTPError")) if _requests is not None else ()),
+    (sqlite3.OperationalError, "sqlite3.OperationalError"),
+    (sqlite3.IntegrityError, "sqlite3.IntegrityError"),
+    (sqlite3.DatabaseError, "sqlite3.DatabaseError"),
+    (sqlite3.Error, "sqlite3.Error"),
+    (ValueError, "ValueError"),
+    (TypeError, "TypeError"),
+    (AttributeError, "AttributeError"),
+    (LookupError, "LookupError"),
+    (TimeoutError, "TimeoutError"),
+    (ConnectionError, "ConnectionError"),
+    (OSError, "OSError"),
+    (RuntimeError, "RuntimeError"),
+)
+
+
+def error_category(exc: BaseException) -> str:
+    """Do logu patrí len známa kategória, nie vstup, názov vlastnej výnimky ani reťaz príčin."""
+    for category, label in _ERROR_CATEGORIES:
+        if issubclass(type(exc), category):
+            return label
+    return "Exception"
+
+
+# Statické INFO z registra, nie názvy z bežiacich adaptérov. Pri chybe nespúšťaj discovery.
+_INGEST_LABELS = {key: info.bookmaker for key, info in _bookmaker_infos().items()
+                  if type(key) is str and type(info.bookmaker) is str}
+
+
+def provider_label(provider, index: int | None = None) -> str:
+    """Bezpečný názov zdroja z už načítaných modulov bez čítania provider.name alebo importov."""
+    fallback = f"#{index}" if index is not None else "neznámy"
+    try:
+        if type(provider) is Throttled:
+            provider = provider.provider
+    except Exception:  # noqa: BLE001 – pokazený obal nesmie prekryť pôvodnú chybu zdroja
+        return fallback
+
+    def matches(module, cls):
+        loaded = sys.modules.get(f"{_ROOT_PKG}.{module}")
+        return type(loaded) is ModuleType and type(provider) is vars(loaded).get(cls)
+
+    for module, cls, label in (
+        ("demo", "DemoSourceA", "Demo A"),
+        ("demo", "DemoSourceB", "Demo B"),
+        ("live", "TipsportLive", "Tipsport LIVE"),
+        ("live", "Bet365Live", "Bet365 LIVE"),
+        ("live_ws", "TipsportLiveWS", "Tipsport LIVE (WS)"),
+        ("live_ws", "Bet365LiveWS", "Bet365 LIVE (WS)"),
+        ("tipsport_sk_live", "TipsportSKLive", "Tipsport SK LIVE"),
+        ("tipsport", "Tipsport", "Tipsport"),
+        ("the_odds_api", "TheOddsAPI", "The Odds API"),
+        ("fortuna", "Fortuna", "Fortuna"),
+        ("oddspapi", "OddsPapi", "OddsPapi"),
+        ("pulsescore", "PulseScoreTipsport", "PulseScore"),
+        ("bet365_pulsescore", "Bet365Main", "Bet365"),
+        ("bet365_pulsescore", "Bet365HockeyDetail", "Bet365 hokej detail"),
+        ("bet365_pulsescore", "Bet365Detail", "Bet365 detail"),
+        ("polymarket", "Polymarket", "Polymarket"),
+    ):
+        if matches(f"providers.{module}", cls):
+            return label
+    try:
+        if matches("ingestion.runtime", "IngestProvider"):
+            key, live = provider.runner.adapter.info.key, provider.live
+            if type(key) is str and type(live) is bool and key in _INGEST_LABELS:
+                return _INGEST_LABELS[key] + (" LIVE" if live else " PREMATCH")
+        elif matches("providers.live_ws", "BookLiveWS"):
+            slug = provider.book
+            pulse = sys.modules.get(f"{_ROOT_PKG}.providers.pulsescore")
+            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
+            if type(slug) is str and type(names) is dict:
+                label = names.get(slug)
+                if type(label) is str:
+                    return label + " LIVE (WS)"
+        elif matches("providers.pulsescore", "PulseScoreBook"):
+            slug = provider.book
+            pulse = sys.modules.get(f"{_ROOT_PKG}.providers.pulsescore")
+            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
+            if type(slug) is str and type(names) is dict:
+                label = names.get(slug)
+                if type(label) is str:
+                    return label
+        elif matches("providers.extension", "ExtensionFeed"):
+            book = provider.book
+            ext = sys.modules.get(f"{_ROOT_PKG}.providers.extension")
+            names = vars(ext).get("BOOKS") if type(ext) is ModuleType else None
+            if type(book) is str and type(names) is dict:
+                label = names.get(book)
+                if type(label) is str:
+                    return label + " (rozšírenie)"
+    except Exception:  # noqa: BLE001 – neúplné metadáta nesmú prekryť pôvodnú chybu zdroja
+        pass
+    return fallback
 
 
 # Rodiny stávkoviek LEGACY zdrojov (WP3.4/K9): zdroje tej istej rodiny nesmú tvoriť surebet
@@ -60,8 +170,12 @@ class Throttled:
         if time.time() - self._last >= self.interval:
             try:
                 self._cache = self.provider.fetch()
-            except Exception:  # noqa: BLE001
-                log.exception("%s zlyhal – skúsim znova o 60 s", self.name)
+            except Exception as exc:  # noqa: BLE001
+                log.error(
+                    "Zdroj %s: sťahovanie zlyhalo (%s) – skúsim znova o 60 s",
+                    provider_label(self),
+                    error_category(exc),
+                )
                 self._last = time.time() - self.interval + 60
                 return self._cache
             # Keď nič neprišlo (chyba), skús znova o 5 min namiesto čakania na celý interval
