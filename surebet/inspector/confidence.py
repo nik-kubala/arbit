@@ -615,7 +615,6 @@ def for_legs(pairs: tuple[Pair, ...], selected: set[str]) -> tuple[int, tuple[Pa
 
 
 _ROW_MEMO_LOCK = threading.Lock()
-_STAMP_CUR: dict[tuple[str, str, bool], dict[int, tuple[object, tuple]]] = {}
 _WITNESS_CUR: dict[tuple[str, str, bool], dict[str, tuple[tuple, Event | None]]] = {}
 
 
@@ -680,45 +679,15 @@ def _witness_key(book: str, fx) -> tuple:
 
 
 def stamp(rows, *, prune_live: bool | None = None):
-    """Zápas/identita, nie revízia ceny. Zahŕňa aj dôkazy z vyradených hlavičiek."""
+    """Identita vrátane dôkazov z vyradených hlavičiek, bez revízie ceny.
+
+    Pečiatky zdieľajú Input a Check iba v rámci cyklu. Globálna cache podľa
+    identity Fixture by po poslednom čítaní držala aj všetky trhy. Parameter
+    prune_live ostáva pre kompatibilitu s volajúcimi; tu už niet čo prerezávať.
+    """
     if not rows:
-        if prune_live is not None:
-            pl = bool(prune_live)
-            with _ROW_MEMO_LOCK:
-                for scope in [s for s in _STAMP_CUR if s[2] == pl]:
-                    del _STAMP_CUR[scope]
         return frozenset()
-    with _ROW_MEMO_LOCK:
-        cur_snap = dict(_STAMP_CUR)
-    next_by_scope: dict[tuple[str, str, bool], dict[int, tuple[object, tuple]]] = {}
-    out = []
-    out_append = out.append
-    last_scope = None
-    cur_m = nxt = None
-    for book, source, fx in rows:
-        scope = (book, source, fx.live)
-        if scope != last_scope:
-            last_scope = scope
-            cur_m = cur_snap.get(scope)
-            nxt = next_by_scope.get(scope)
-            if nxt is None:
-                nxt = next_by_scope[scope] = {}
-        fid_obj = id(fx)
-        hit = cur_m.get(fid_obj) if cur_m is not None else None
-        if hit is not None and hit[0] is fx:
-            row = hit[1]
-        else:
-            row = _stamp_row(book, source, fx)
-        nxt[fid_obj] = (fx, row)
-        out_append(row)
-    with _ROW_MEMO_LOCK:
-        for scope, nxt in next_by_scope.items():
-            _STAMP_CUR[scope] = nxt
-        if prune_live is not None:
-            pl = bool(prune_live)
-            for scope in [s for s in _STAMP_CUR if s[2] == pl and s not in next_by_scope]:
-                del _STAMP_CUR[scope]
-    return frozenset(out)
+    return frozenset(_stamp_row(book, source, fx) for book, source, fx in rows)
 
 
 def stamp_index(rows_stamp) -> dict:
@@ -788,11 +757,9 @@ def witness_events(rows, *, prune_live: bool | None = None) -> tuple[list, list]
 
 
 def prune_row_caches(live: bool) -> None:
-    """Uvoľní zachytené snímky pre fázu `live`, keď v cykle už neexistujú žiadne prúdy tejto fázy."""
+    """Uvoľní svedkov fázy `live`, keď v cykle už neexistujú žiadne prúdy tejto fázy."""
     pl = bool(live)
     with _ROW_MEMO_LOCK:
-        for scope in [s for s in _STAMP_CUR if s[2] == pl]:
-            del _STAMP_CUR[scope]
         for scope in [s for s in _WITNESS_CUR if s[2] == pl]:
             del _WITNESS_CUR[scope]
 

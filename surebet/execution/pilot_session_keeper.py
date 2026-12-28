@@ -23,7 +23,9 @@ import threading
 import time
 from typing import Any, NamedTuple
 
-from ..session_evidence import valid_http_status
+from ..bookmaker_registry import account_access_stopped
+from ..session_balance import display_balance
+from ..session_evidence import http_problem, valid_http_status
 from .pilot_contracts import (
     PERMANENT_SESSION_GATES as _PERMANENT_GATE_KINDS,
     READ_ONLY_HOLDS as _READ_ONLY_HOLDS,
@@ -39,10 +41,10 @@ from .pilot_contracts import (
     PilotSessionStatus,
     SessionHealthResult,
     MAX_AUTO_LOGINS_PER_DAY,
+    _consistent_session_success,
     _session_verdict,
     effective_keepalive_interval_sec,
     login_safe_reason,
-    parse_timestamp_float,
     session_blocking_reason as _blocking_reason,
     session_observation_time,
     session_reason_code,
@@ -51,7 +53,7 @@ from .pilot_contracts import (
     validate_session_bookmaker,
 )
 from .pilot_exec_bridge import PilotDeferError
-from .pilot_store import PilotStore
+from .pilot_store import PilotStore, _SyncRead
 
 log = logging.getLogger("surebet.execution.pilot_session_keeper")
 
@@ -123,21 +125,149 @@ def _strip_gate_prefix(value: Any) -> str:
     return text
 
 
-def _parse_balance_minor(raw: Mapping[str, Any], now: float) -> int | None:
-    # Never attach the fallback keepalive clock to a balance without its own observation.
-    checked = parse_timestamp_float(raw.get("checked_at"))
-    if raw.get("currency") != "EUR" or not checked or checked > now + 60.0:
+# Only the adapter health wire and the two current session helpers carry cash.
+# Unknown fields (including nested account data and CLI provenance) fail closed.
+_HEALTH_FIELDS = frozenset({
+    "bookmaker", "status", "logged_in", "healthy", "checked_at", "observed_at", "balance_minor", "currency",
+    "ok", "needs_attention", "attention_reason", "gate", "gate_kind", "gate_blocked", "gate_reason",
+    "guest_detected", "http_status", "transient", "anomaly_code", "reason", "detail", "via_warm_pool",
+    "browser_mode", "manual_vnc_required", "relogin_attempted", "auto_relogin_status", "auto_relogin_reason",
+})
+_HELPER_FIELDS = _HEALTH_FIELDS | {
+    "schema", "action", "balance_eur", "balance_display", "tab_count", "submit_clicks",
+    "autofill_has_form", "autofill_user_filled", "autofill_pass_filled", "autofill_pass_pseudo",
+    "autofill_field_click_done",
+}
+
+
+def _parse_balance_minor(
+    raw: Mapping[str, Any], now: float, *, bookmaker: str | None = None, action: str = "check",
+    completed_at: float | None = None, max_age_sec: float = 600.0,
+) -> int | None:
+    """Require one typed EUR observation made during this read, independent of login freshness."""
+    owner = raw.get("bookmaker")
+    if (owner not in SESSION_BOOKMAKERS or (bookmaker is not None and owner != bookmaker)
+            or raw.get("currency") != "EUR" or type(raw.get("balance_minor")) is not int
+            or raw.get("status") != "logged_in" or raw.get("manual_vnc_required", False) is not False
+            or raw.get("gate") not in (None, "", "none") or raw.get("reason") == "probe_authenticated"
+            or _session_verdict(raw)[0] != PilotSessionStatus.LOGGED_IN):
         return None
-    val = raw.get("balance_minor", raw.get("balance_cents"))
-    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
-        return val
-    return None
+    if "auto_relogin_status" in raw or "auto_relogin_reason" in raw:
+        outcome = (raw.get("auto_relogin_status"), raw.get("auto_relogin_reason"))
+        if action != "relogin" or outcome not in (("idle", "already_logged_in"), ("ok", "ok")):
+            return None
+
+    # session_observation_time permits a missing clock and future skew for login.
+    # Neither is a cash observation. Helpers round their own clock to milliseconds.
+    end = now if completed_at is None else completed_at
+    if (type(raw.get("checked_at")) not in (int, float)
+            or ("observed_at" in raw and type(raw["observed_at"]) not in (int, float))
+            or not math.isfinite(end) or not now <= end
+            or not now - 0.001 <= raw["checked_at"] <= end
+            or session_observation_time(raw, end, max_age_sec) is None):
+        return None
+
+    if "schema" in raw or "action" in raw:
+        if (action not in ("keepalive", "relogin") or raw.get("action") != action
+                or raw.get("schema") != f"surebet.phase_b.session_{action}.v1"
+                or raw.get("ok") is not True or raw.get("observed_at") != raw["checked_at"]
+                or "via_warm_pool" in raw or not _HELPER_FIELDS.issuperset(raw)):
+            return None
+        minor, eur, display = display_balance(raw, "€")
+        # These are derived fields, never an alternate source of the amount.
+        return minor if (raw.get("balance_eur"), raw.get("balance_display")) == (eur, display) else None
+    if not _HEALTH_FIELDS.issuperset(raw):
+        return None
+    return display_balance(raw, "€")[0]
+
+
+class SessionObservation:
+    """Bind the unmodified reply to one completed call, before normalizing login state."""
+
+    def __init__(self, store: PilotStore, book: str, clock: Callable[[], float]):
+        self.store, self.book, self.clock = store, book, clock
+        self.read: _SyncRead | None = None
+        self.reply = None
+        self.claim_failed = False
+
+    def call(self, operation, *, warm=False, login_reserved=False, **kwargs):
+        # A fallback is a separate read. Its predecessor has already revoked the grant.
+        self.reply = None
+        self.claim_failed = True
+        self.read = (self.store.begin_sync_read(self.book, login_reserved=True) if login_reserved
+                     else self.store.begin_sync_read(self.book))
+        self.claim_failed = False
+        self.started = self.clock()
+        try:
+            response = operation(self.book, **kwargs)
+        except Exception as exc:
+            code = getattr(exc, "code", None)
+            self.read.clean_skip = (
+                code in ("single_flight_busy", "bookmaker_operation_busy", "lock_busy")
+                and getattr(exc, "detail", None) in (None, "", code)
+                and not getattr(exc, "extra", None) and not getattr(exc, "reasons", None)
+                and (isinstance(exc, PilotDeferError)
+                     or getattr(exc, "http_status", getattr(exc, "status", None)) == 409)
+            )
+            raise
+        self.completed = self.clock()
+        if isinstance(response, Mapping):
+            wire = response.get("health") if warm else response
+            if isinstance(wire, Mapping) and (not warm or (
+                    response.get("ok") is True and response.get("bookmaker", self.book) == self.book
+                    and _consistent_session_success(response, {}) and not _blocking_reason(response)
+                    and all(response.get(k, False) is False for k in (
+                        "manual_vnc_required", "login_active", "gate_blocked", "dry_run"))
+                    and all(response.get(k) in (None, "", "none") for k in ("gate", "gate_kind", "anomaly_code"))
+                    and not response.keys() & {"balance_minor", "balance_eur", "currency", "checked_at", "observed_at"}
+                    and all(response.get(k) is None or not http_problem(response[k])
+                            for k in ("http_status", "upstream_http_status")))):
+                self.reply = dict(wire)
+            reason = response.get("defer_reason") or response.get("error")
+            self.read.clean_skip = (
+                reason in ("single_flight_busy", "bookmaker_operation_busy", "lock_busy",
+                           "cpu_psi_guard", "cpu_psi_high", "mem_guard", "mem_low", "host_headroom_pause")
+                and response.get("bookmaker", self.book) == self.book
+                and (response.get("deferred") is True
+                     or ("deferred" not in response and response.get("error") == reason
+                         and response.get("ok", False) is False))
+                and response.get("error", reason) == reason
+                and response.get("detail", reason) == reason
+                and response.get("keepalive_status", "deferred_busy") in ("deferred_busy", "deferred_cpu_psi")
+                and response.keys() <= {"bookmaker", "ok", "deferred", "defer_reason", "error",
+                                        "detail", "keepalive_status", "http_status"}
+                and response.get("http_status", 409) == 409
+            )
+        return response
+
+    def verify(self, raw, action="check"):
+        if self.read is None or self.reply is None:
+            return None
+        # The warm keeper annotates the adapter reply with its transport.
+        wire, self.reply = self.reply, None
+        if any(key not in raw or raw[key] != value or type(raw[key]) is not type(value) for key, value in wire.items()):
+            return None
+        if raw.keys() - wire.keys() - {"via_warm_pool", "browser_mode"}:
+            return None
+        value = _parse_balance_minor(raw, self.started, bookmaker=self.book, action=action,
+                                     completed_at=self.completed, max_age_sec=self.store.max_session_age_sec)
+        if value is not None and self.read.revision >= 0 and self.store.session_io_owned():
+            self.read.verified = (raw["checked_at"], value)
+        return value
 
 
 class _Recheck(NamedTuple):
     checks: int
     due_at: float
     confirm_cold: bool = False
+
+    @classmethod
+    def after_inconclusive(cls, bookmaker: str, checks: int, now: float, *, warm: bool, gate_blocked: bool):
+        # A cold probe starts a fresh Chromium; Tipsport answered a quick repeat with a WAF page.
+        pause = SITE_DOWN_RETRY_SEC if bookmaker == "TipsportSK" and not warm else 60.0 * checks
+        confirm = (warm and not gate_blocked and bookmaker == "MonacoBetSK"
+                   and checks == MAX_INCONCLUSIVE_CHECKS - 1)
+        return cls(checks, now + pause, confirm)
 
 
 def vnc_receipt_time(reply: object, bookmaker: str, *, stopped: bool, start: float, end: float) -> float | None:
@@ -194,12 +324,15 @@ class PilotSessionKeeper:
         self._sleep_fn = sleep_fn
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
-        self.access_stopped = access_stopped or getattr(session_bridge, "access_stopped", lambda _: False)
+        self._access_check = access_stopped
         self._startup_reconciled_non_live: set[str] = set()
         self._parked_checks: dict[str, int] = {}
         self._site_down: dict[str, tuple[int, float]] = {}  # Logged-out book: (failures so far, next try at).
         self._inconclusive: dict[str, _Recheck] = {}
         self._last_cold_probe_at: dict[str, float] = {}  # bookmaker -> last via=session probe time
+
+    def access_stopped(self, bookmaker: str) -> bool:
+        return account_access_stopped(bookmaker, self._access_check, getattr(self._bridge, "access_stopped", None))
 
     @property
     def stagger_sec(self) -> float:
@@ -301,7 +434,7 @@ class PilotSessionKeeper:
             log.warning("Session alert unavailable: %s", type(exc).__name__)
         return False
 
-    def _try_warm_exec_keepalive(self, bookmaker: str) -> dict[str, Any] | None:
+    def _try_warm_exec_keepalive(self, bookmaker: str, observation: SessionObservation) -> dict[str, Any] | None:
         """If ``exec-broker`` holds a warm browser for ``bookmaker``, run keep-alive on it directly.
 
         Zero 2nd Chromium process, zero ``SingletonLock`` conflict, and ``exec-broker`` re-parks
@@ -342,9 +475,13 @@ class PilotSessionKeeper:
         if slot.get("state") not in ("ready", "busy") or slot.get("browser_mode") != "warm":
             return None
 
+        if self.access_stopped(bookmaker):
+            raise RuntimeError("access_stop")
         try:
-            resp = chk_fn(bookmaker)
+            resp = observation.call(chk_fn, warm=True)
         except Exception as exc:
+            if observation.claim_failed:
+                raise
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
             if is_def:
                 return {
@@ -376,27 +513,32 @@ class PilotSessionKeeper:
             }
         return None
 
-    def _call_bridge_keepalive(self, bookmaker: str) -> dict[str, Any]:
-        warm_res = self._try_warm_exec_keepalive(bookmaker)
+    def _call_bridge_keepalive(self, bookmaker: str, observation: SessionObservation | None = None) -> dict[str, Any]:
+        observation = observation or SessionObservation(self._store, bookmaker, self._clock)
+        warm_res = self._try_warm_exec_keepalive(bookmaker, observation)
         if warm_res is not None:
             return warm_res
+        if self.access_stopped(bookmaker):
+            raise RuntimeError("access_stop")
         if bookmaker not in PILOT_BOOKMAKERS_SET:
             # Fall back to the bounded read-only probe, never the login form.
-            res = self._bridge.check(bookmaker)
+            res = observation.call(self._bridge.check)
             if not isinstance(res, Mapping):
                 raise RuntimeError("invalid_keepalive_response")
             return dict(res)
         fn = getattr(self._bridge, "keepalive", None)
         if callable(fn):
-            res = fn(bookmaker)
+            res = observation.call(fn)
         else:
-            res = self._bridge.check(bookmaker)
+            res = observation.call(self._bridge.check)
         if not isinstance(res, Mapping):
             raise RuntimeError("invalid_keepalive_response")
         return dict(res)
 
     def _call_bridge_relogin(self, bookmaker: str) -> dict[str, Any]:
         bm = validate_auto_relogin_bookmaker(bookmaker)
+        if self.access_stopped(bm):
+            raise RuntimeError("access_stop")
         fn = getattr(self._bridge, "relogin", None)
         if not callable(fn):
             raise RuntimeError("relogin_unsupported")
@@ -676,7 +818,9 @@ class PilotSessionKeeper:
             )
         previous = prev_sess.auto_relogin_attempted_at
         try:
-            rel = self._call_bridge_relogin(bookmaker)
+            # The guest check may have started well before this separate read.
+            observation = SessionObservation(self._store, bookmaker, self._clock)
+            rel = observation.call(self._call_bridge_relogin, login_reserved=True)
         except Exception as exc:
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
             # A process or transport failure can also hit after the submit, so it never proves a clean deferral.
@@ -784,7 +928,7 @@ class PilotSessionKeeper:
                     "needs_attention": False,
                     "attention_reason": None,
                     "currency": rel.get("currency"),
-                    "balance_minor": _parse_balance_minor(rel, now),
+                    "balance_minor": observation.verify(rel, "relogin"),
                     "last_checked_at": checked_ts,
                     "last_login_at": now if attempted else prev_sess.last_login_at,
                     "login_active": False,
@@ -798,7 +942,7 @@ class PilotSessionKeeper:
                     "manual_vnc_required": False,
                     "detail": "auto_relogin_succeeded" if attempted else "already_logged_in",
                 },
-                now_ts=now,
+                now_ts=now, observation=observation.read,
             )
             self.clear_alerted(bookmaker)
             return (
@@ -932,13 +1076,18 @@ class PilotSessionKeeper:
         if not force and sess.auto_login_hold in _READ_ONLY_HOLDS and not self._store.claim_stopped_probe(
                 bookmaker, hold=sess.auto_login_hold, now=now, interval=_STOPPED_CHECK_SEC):
             return None, False
+        if self.access_stopped(bookmaker):
+            return None, False
+        observation = SessionObservation(self._store, bookmaker, self._clock)
         try:
             if confirm or sess.auto_login_hold in _READ_ONLY_HOLDS:
                 self._last_cold_probe_at[bookmaker] = now
-                raw = dict(self._bridge.check(bookmaker))
+                raw = dict(observation.call(self._bridge.check))
             else:
-                raw = self._call_bridge_keepalive(bookmaker)
+                raw = self._call_bridge_keepalive(bookmaker, observation)
         except Exception as exc:
+            if observation.claim_failed:
+                raise
             is_def, def_st, def_reason = self._classify_defer_exc(exc)
             def_reason = session_reason_code(def_reason)
             if is_def:
@@ -1061,11 +1210,8 @@ class PilotSessionKeeper:
             checks = (pending.checks if pending else 0) + 1
             if checks < MAX_INCONCLUSIVE_CHECKS:
                 # Keep the last proven state and its age: execution still expires it after 900 s.
-                # A cold probe starts a fresh Chromium; Tipsport answered a quick repeat with a WAF page.
-                pause = SITE_DOWN_RETRY_SEC if bookmaker == "TipsportSK" and not warm else 60.0 * checks
-                confirm_next = (warm and not gate_blocked and bookmaker == "MonacoBetSK"
-                                and checks == MAX_INCONCLUSIVE_CHECKS - 1)
-                self._inconclusive[bookmaker] = _Recheck(checks, now + pause, confirm_next)
+                self._inconclusive[bookmaker] = _Recheck.after_inconclusive(
+                    bookmaker, checks, now, warm=warm, gate_blocked=gate_blocked)
                 self._store.record_keepalive_defer(
                     bookmaker, status="deferred_busy", reason=f"recheck_{checks}:{token}", now_ts=now
                 )
@@ -1086,25 +1232,34 @@ class PilotSessionKeeper:
             if bookmaker not in PILOT_BOOKMAKERS_SET:
                 self._startup_reconciled_non_live.add(bookmaker)
             checked_ts = checked or now
-            self._store.update_session_state(
-                bookmaker,
-                {
-                    "status": "logged_in",
-                    "logged_in": True,
-                    "needs_attention": False,
-                    "attention_reason": None,
-                    "currency": raw.get("currency"),
-                    "balance_minor": _parse_balance_minor(raw, now),
-                    "last_checked_at": checked_ts,
-                    "login_active": False,
-                    "last_keepalive_at": now,
-                    "keepalive_status": "ok",
-                    "keepalive_reason": "ok",
-                    "manual_vnc_required": False,
-                    "detail": "keepalive_ok",
-                },
-                now_ts=now,
-            )
+            # A cold confirmation or a fallback check cannot attest a keepalive helper reply.
+            helper = (not warm and not confirm and sess.auto_login_hold not in _READ_ONLY_HOLDS
+                      and bookmaker in PILOT_BOOKMAKERS_SET and callable(getattr(self._bridge, "keepalive", None)))
+            snapshot = {
+                "status": "logged_in",
+                "logged_in": True,
+                "needs_attention": False,
+                "attention_reason": None,
+                "currency": raw.get("currency"),
+                "balance_minor": observation.verify(raw, "keepalive" if helper else "check"),
+                "last_checked_at": checked_ts,
+                "login_active": False,
+                "last_keepalive_at": now,
+                "keepalive_status": "ok",
+                "keepalive_reason": "ok",
+                "manual_vnc_required": False,
+                "detail": "keepalive_ok",
+            }
+            try:
+                self._store.update_session_state(bookmaker, snapshot, now_ts=now, observation=observation.read)
+            except PilotConflictError as exc:
+                if exc.code != "observation_superseded":
+                    raise
+                # Do not let a late response replace the newer writer's diagnostics.
+                current = self._store.get_session(bookmaker)
+                return dict(bookmaker=bookmaker, outcome="deferred_busy", logged_in=current.logged_in,
+                            relogin_attempted=False, manual_vnc_required=current.manual_vnc_required,
+                            detail="probe_inconclusive"), True
             self.clear_alerted(bookmaker)
             return (
                 {
@@ -1377,11 +1532,12 @@ class PilotSessionKeeper:
         now = float(self._clock())
         raw: Mapping[str, Any] = {}
         reason = "vnc_unverified"
+        observation = SessionObservation(self._store, bookmaker, self._clock)
         if self.access_stopped(bookmaker):
             reason = "access_stop"
         elif not self._store.session_action_active() and self._store.get_config().active_attempt_id is None:
             try:
-                reply = self._bridge.check(bookmaker)
+                reply = observation.call(self._bridge.check)
                 if isinstance(reply, Mapping) and reply.get("bookmaker") == bookmaker:
                     raw = reply
             except Exception as exc:
@@ -1407,10 +1563,11 @@ class PilotSessionKeeper:
             "status": status, "login_active": False, "logged_in": confirmed,
             "needs_attention": status == "needs_attention", "attention_reason": reason if status == "needs_attention" else None,
             "last_checked_at": checked if confirmed and checked else now,
-            "currency": raw.get("currency"), "balance_minor": _parse_balance_minor(raw, now) if confirmed else None,
+            "currency": raw.get("currency"),
+            "balance_minor": observation.verify(raw) if confirmed else None,
             "keepalive_status": "ok" if confirmed else status, "keepalive_reason": None if confirmed else reason,
             "manual_vnc_required": not confirmed, "detail": "vnc_verified" if confirmed else reason,
-        }, now_ts=now, confirmed_vnc_stop=True)
+        }, now_ts=now, confirmed_vnc_stop=True, observation=observation.read)
         if confirmed:
             self.clear_alerted(bookmaker)
         else:
@@ -1493,6 +1650,8 @@ class PilotSessionKeeper:
             for bm in targets:
                 if self._stop_event.is_set() and not force:
                     break
+                if self.access_stopped(bm):
+                    continue
                 if ran_browser and delay_between > 0:
                     if not force:
                         cfg = self._store.get_config()

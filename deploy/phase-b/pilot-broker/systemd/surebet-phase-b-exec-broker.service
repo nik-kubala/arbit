@@ -1,8 +1,12 @@
 [Unit]
 Description=Surebet Phase B Isolated Execution Broker (surebet-exec only, double-locked PHASE_B_LIVE_EXECUTION=0 default, Guard-bound)
-Requires=surebet-phase-b-exec-broker.socket
+RefuseManualStart=yes
+BindsTo=surebet-phase-b-exec-broker.socket
 After=surebet-phase-b-exec-broker.socket surebet-server-collection-guard.service
-BindsTo=surebet-server-collection-guard.service
+Requisite=surebet-server-collection-guard.service
+StopPropagatedFrom=surebet-server-collection-guard.service
+AssertPathExists=/run/surebet-server/live-approved
+AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/active
 
 [Service]
 Type=simple

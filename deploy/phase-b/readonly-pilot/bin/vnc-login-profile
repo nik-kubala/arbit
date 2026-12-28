@@ -47,7 +47,6 @@ import sys
 import tempfile
 import time
 import unicodedata
-from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 from urllib.parse import unquote, urlsplit
@@ -148,12 +147,14 @@ def _ensure_repo_on_syspath():
 
 
 _ensure_repo_on_syspath()
+from surebet.session_balance import display_balance  # noqa: E402
 from surebet.session_evidence import http_problem, is_session_gate_code, valid_http_status  # noqa: E402
 from surebet.bookmaker_registry import (  # noqa: E402
     CHROME_ALIASES as BOOKMAKER_ALIASES,
     DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
     SESSION_BOOKS as CANONICAL_BOOKMAKERS,
     LOGIN_URLS as DEFAULT_BOOKMAKER_URLS,
+    account_navigation_stopped,
 )
 
 SUBCOMMANDS = frozenset(
@@ -166,7 +167,6 @@ LOGOUT_SCHEMA = "surebet.phase_b.logout_profile.v1"
 CHECK_SESSION_SCHEMA = "surebet.phase_b.check_session.v1"
 BALANCE_NOTE_DISPLAY_ONLY = "display_only_never_for_settlement_or_storno_proof"
 MAX_PROBE_REPORT_BYTES = 524288  # 512 KiB safety cap
-DECIMAL_AMOUNT_RE = re.compile(r"^-?[0-9]+(?:\.[0-9]{1,2})?$")
 SENSITIVE_DISPLAY_RE = re.compile(r"(?i)(cookie|token|bearer|password|passwd|secret|authorization|sessionid)")
 _URL_CREDS_RE = re.compile(r"(\b(?:https?|socks5h?|socks4a?|ftp|ws|wss)://)([^\s/?#<>\"']+)@", re.IGNORECASE)
 _TELEGRAM_BOT_API_URL_RE = re.compile(r"(https?://api\.telegram\.org/(?:file/)?bot)[^\s/?#\"'<>]+", re.IGNORECASE)
@@ -1953,6 +1953,11 @@ def _wait_for_vnc_login_ready(
         do_sleep(min(poll_interval_sec, rem))
 
 
+def _require_account_access(bookmaker: str, url: str = "") -> None:
+    if account_navigation_stopped(bookmaker, url or DEFAULT_BOOKMAKER_URLS[bookmaker]):
+        raise VncLoginFailure("access_stop", exit_code=12)
+
+
 def _cmd_start(
     args: argparse.Namespace,
     env: dict[str, str],
@@ -1970,6 +1975,8 @@ def _cmd_start(
     listen_addr, vnc_port, display_str = verify_vnc_network_and_display(args.listen, str(args.vnc_port), args.display)
     verify_user_group_policy(args.user, args.group)
     bookmaker = normalize_bookmaker(args.bookmaker)
+    if not args.dry_run:  # preflight returns before starting any session
+        _require_account_access(bookmaker)
     profile_dir = resolve_persistent_profile_dir(args.profiles_root, bookmaker)
 
     mem_min_raw = env.get("PHASE_B_RO_MEM_MIN_GIB", str(HARD_MIN_MEM_GIB)).strip()
@@ -2075,6 +2082,7 @@ def _cmd_start(
 
     ensure_profile_dir_0700(profile_dir, owner_user=args.user, owner_group=args.group)
 
+    _require_account_access(bookmaker)
     res = do_run(["systemctl", "start", unit_name], capture_output=True, text=True, timeout=30, check=False)
     if res.returncode != 0:
         raise VncLoginFailure(f"Failed starting {unit_name}: {res.stderr.strip()}", exit_code=1)
@@ -2185,6 +2193,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
         env.get("DISPLAY", env.get("PHASE_B_RO_DISPLAY", DEFAULT_DISPLAY)).strip(),
     )
     bookmaker = normalize_bookmaker(args.bookmaker)
+    _require_account_access(bookmaker, args.url)
     target_url = _validate_login_url(args.url or DEFAULT_BOOKMAKER_URLS[bookmaker])
     profile_dir = resolve_persistent_profile_dir(args.profiles_root, bookmaker)
 
@@ -2329,6 +2338,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                         flush=True,
                     )
 
+                _require_account_access(bookmaker, target_url)
                 proc = subprocess.Popen(
                     chrome_cmd,
                     env=child_env,
@@ -3160,49 +3170,8 @@ def _read_sanitized_probe_report(report_path: str) -> dict[str, Any]:
 
 
 def _extract_display_balance(report: dict[str, Any]) -> tuple[int | None, str | None, str | None]:
-    """Extract optional display-only balance (`balance_minor`, `balance_eur`, `balance_display`) via Decimal."""
-    containers: list[dict[str, Any]] = [report]
-    for subkey in ("metadata", "session", "account"):
-        sub = report.get(subkey)
-        if isinstance(sub, dict):
-            containers.append(sub)
-
-    raw_display: str | None = None
-    for container in containers:
-        cand_disp = container.get("balance_display")
-        if isinstance(cand_disp, str):
-            s = _sanitize_short_text(cand_disp, max_len=48)
-            if s and not SENSITIVE_DISPLAY_RE.search(s):
-                raw_display = s
-                break
-
-    for container in containers:
-        for minor_key in ("balance_minor", "balance_cents"):
-            cents = container.get(minor_key)
-            if isinstance(cents, int) and not isinstance(cents, bool):
-                eur_dec = (Decimal(cents) / Decimal(100)).quantize(Decimal("0.01"))
-                eur_str = f"{eur_dec:.2f}"
-                return cents, eur_str, (raw_display or f"{eur_str} EUR")
-
-    for container in containers:
-        raw_eur = container.get("balance_eur")
-        if isinstance(raw_eur, int) and not isinstance(raw_eur, bool):
-            eur_dec = Decimal(raw_eur).quantize(Decimal("0.01"))
-            eur_str = f"{eur_dec:.2f}"
-            return int(eur_dec * 100), eur_str, (raw_display or f"{eur_str} EUR")
-        if isinstance(raw_eur, str):
-            cleaned_eur = raw_eur.strip()
-            if DECIMAL_AMOUNT_RE.fullmatch(cleaned_eur):
-                try:
-                    eur_dec = Decimal(cleaned_eur).quantize(Decimal("0.01"))
-                except InvalidOperation:
-                    continue
-                eur_str = f"{eur_dec:.2f}"
-                return int(eur_dec * 100), eur_str, (raw_display or f"{eur_str} EUR")
-
-    if raw_display is not None:
-        return None, None, raw_display
-    return None, None, None
+    """CLI display only. Contradictions suppress the amount, not independent login."""
+    return display_balance(report, "EUR")
 
 
 def _detect_guest_session_markers(report: dict[str, Any]) -> str | None:
@@ -3483,6 +3452,7 @@ def _evaluate_probe_report_session(
             "balance_minor": balance_minor,
             "balance_eur": balance_eur,
             "balance_display": balance_display,
+            "balance_note": BALANCE_NOTE_DISPLAY_ONLY,
             "detail": f"Probe verified authenticated session evidence for {bookmaker}.",
         }
 
@@ -3524,6 +3494,8 @@ def _cmd_check_session(
 ) -> int:
     """Return structured JSON session state for one canonical Phase B bookmaker."""
     bookmaker = normalize_bookmaker(args.bookmaker)
+    if args.mode == "probe":
+        _require_account_access(bookmaker, getattr(args, "url", ""))
     _root_real, profile_dir = _resolve_profile_strictly_inside_root(args.profiles_root, bookmaker)
 
     if args.probe_report and args.mode == "probe":
@@ -3721,6 +3693,7 @@ def _cmd_check_session(
             if args.headed:
                 cmd.append("--headed")
 
+            _require_account_access(bookmaker, args.url)
             try:
                 res = do_run(
                     cmd,

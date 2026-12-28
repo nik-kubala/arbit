@@ -476,7 +476,7 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
             header = vis_headers[0]
             if (header.get_attribute("data-logged-in") or "").strip().lower() == "false":
                 return False, None, None, None
-            amount, text, sel = read_session_balance(header.query_all, self._selectors.balance_display)
+            amount, text, sel = read_session_balance(header.query_all, self._selectors.balance_display, scope=header)
             if amount is not None:
                 return True, amount, sanitize_text(_norm_text(text)), f"{NIKE_HEADER_CONTAINER} {sel}"
             if (header.get_attribute("data-logged-in") or "").strip().lower() == "true":

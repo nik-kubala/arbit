@@ -80,10 +80,14 @@ class SynottipAdapter(BaseBrowserExecutionAdapter):
 
     def _inspect_receipt_modal(self):
         visible = [e for e in self._driver.query_all(','.join(R.ticket_receipt)) if e.is_visible()]
-        if len(visible) != 1:
+        if len(visible) > 1:
+            return self._ambiguous_receipt()
+        if not visible:
             return None
         tid = visible[0].get_attribute('data-ticket-id')
         receipt = super()._inspect_receipt_modal()
+        if receipt and receipt['raw_status'] == 'multiple_receipts':
+            return receipt
         if (receipt and tid and receipt['ticket_id'] == tid and _contains_exact_ticket_id(receipt['text'], tid)
                 and receipt['status'] in (TicketReadStatus.ACCEPTED, TicketReadStatus.OPEN)
                 and receipt['accepted_odds'] and (receipt['accepted_stake_cents'] or 0) > 0):

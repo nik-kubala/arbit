@@ -40,18 +40,20 @@ import re
 import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
 from typing import Any
 
-from ..bookmaker_registry import BOOK_KEYS, SK_BOOKS
+from ..bookmaker_registry import BOOK_KEYS, SK_BOOKS, account_access_stopped
 from ..inspector.redesign import bettracker_commands as _bt_cmd
 from ..inspector.redesign import bettracker_journal as _bt_journal
 from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
 from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
 from .pilot_contracts import LIVE_CAPABILITIES, permits_leg
+from .pilot_store import PilotStore, SyncProof
 from .storno import STORNO_MATRIX, canonical_bookmaker, get_storno_rule
 
 __all__ = [
@@ -972,24 +974,29 @@ class PilotLedgerBridge:
                     amounts[_BT_BOOK_TO_CANON[key]] = amount
         return amounts
 
-    def sync_live_account(self, session, *, max_age_sec=600):
+    def sync_live_account(self, session, *, max_age_sec=600, proof: SyncProof | None = None):
         """One observation, one atomic journal command. Never book over unresolved risk."""
         from ..inspector.redesign import bettracker_accounts as accounts
         from .pilot_contracts import PilotSessionStatus
 
         value, checked = session.balance_minor, session.checked_at
-        if (session.bookmaker not in LIVE_CAPABILITIES or not session.logged_in
+        if (type(proof) is not SyncProof or type(proof.store) is not PilotStore
+                or session.bookmaker not in LIVE_CAPABILITIES or not session.logged_in
                 or session.status != PilotSessionStatus.LOGGED_IN or session.needs_attention
                 or session.manual_vnc_required or session.login_active or session.currency != 'EUR'
                 or type(value) is not int or not 0 <= value <= _bt_cmd.MAX_INT
-                or type(checked) not in (float, int) or not math.isfinite(checked)):
+                or type(checked) not in (float, int) or not math.isfinite(checked)
+                or account_access_stopped(session.bookmaker)):
             raise ValueError('invalid_session')
         observed = round(checked * 1_000_000)
         book = _CANON_TO_BT_BOOK[session.bookmaker]
         source = 'live_session_sync'
         rid = deterministic_pilot_uuid4(book, f'{source}:{observed}')
         digest = _bt_cmd.digest([source, book, observed, value])
-        with self._ledger.locked(write=True) as db:
+        # Acquire journal first (as for submission_snapshot); keep the pilot writer
+        # until the journal's COMMIT/ROLLBACK has completed, including an early replay.
+        with ExitStack() as release, self._ledger.locked(write=True) as db:
+            release.enter_context(proof.store.sync_guard(proof, session))
             now = self._now_us()
             if not 0 <= now - observed <= min(600, max_age_sec) * 1_000_000:
                 raise ValueError('stale_session')

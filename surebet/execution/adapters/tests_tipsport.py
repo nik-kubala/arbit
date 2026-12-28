@@ -120,9 +120,13 @@ class TipsportTests(unittest.TestCase):
     def test_receipt_requires_one_visible_ticket_id(self):
         receipt = '<div data-atid="ticketReceipt" data-ticket-id="TS-12345" data-status="accepted" data-odds="2.10" data-stake-cents="500">Prijatý</div>'
         hidden = receipt.replace('<div ', '<div hidden ')
-        for html in (hidden, receipt.replace('TS-12345', '   '), receipt + receipt):
+        for html in (hidden, receipt.replace('TS-12345', '   ')):
             self.page.set_content(html)
             self.assertIsNone(self.adapter._inspect_receipt_modal())
+        self.page.set_content(receipt + receipt)
+        ambiguous = self.adapter._inspect_receipt_modal()
+        self.assertIsNone(ambiguous["ticket_id"])
+        self.assertEqual(ambiguous["raw_status"], "multiple_receipts")
         self.page.set_content(hidden + receipt)
         self.assertEqual(self.adapter._inspect_receipt_modal()['ticket_id'], 'TS-12345')
 

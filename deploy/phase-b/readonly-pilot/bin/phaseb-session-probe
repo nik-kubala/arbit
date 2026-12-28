@@ -119,9 +119,12 @@ from surebet.bookmaker_registry import (  # noqa: E402
     TOP_ORIGIN_HOSTS as BOOKMAKER_TOP_ORIGIN_HOSTS,
     SESSION_BOOKS as CANONICAL_BOOKMAKERS,
     PROBE_URLS as DEFAULT_SESSION_URLS,
+    account_navigation_stopped,
 )
 
-from surebet.session_balance import balance_fields, parse_session_eur, read_session_balance  # noqa: E402
+from surebet.session_balance import (  # noqa: E402
+    MAX_SESSION_NODES, balance_fields, parse_session_eur, read_session_balance, session_denied,
+)
 from surebet.session_evidence import check_navigation, failed_navigation_block, http_problem, marker_problem  # noqa: E402
 
 # Verified live R21/R21.2 FortunaSK & NikeSK DOM selectors (proxmox2 live logged-in capture).
@@ -1022,12 +1025,15 @@ def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str
     return balance_fields(parse_session_eur(text), "EUR")
 
 
-def _extract_balance_from_selectors(page: Any, selectors: tuple[str, ...]) -> tuple[int | None, str | None, str | None]:
-    def query_all(sel):
-        loc = page.locator(sel)
-        return (loc.nth(i) for i in range(loc.count()))
+def _session_nodes(page: Any, sel: str):
+    if hasattr(page, "session_nodes"):
+        return page.session_nodes(sel)
+    loc = page.locator(sel)
+    return (loc.nth(i) for i in range(loc.count()))
 
-    minor, _, _ = read_session_balance(query_all, selectors)
+
+def _extract_balance_from_selectors(page: Any, selectors: tuple[str, ...]) -> tuple[int | None, str | None, str | None]:
+    minor, _, _ = read_session_balance(lambda sel: _session_nodes(page, sel), selectors)
     return balance_fields(minor, "EUR")
 
 
@@ -1472,7 +1478,8 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
             if _any_visible(page, sel):
                 guest_markers.append(sel)
         headers = page.locator(NIKE_HEADER_CONTAINER)
-        if sum(headers.nth(i).is_visible() for i in range(headers.count())) != 1:
+        count = headers.count()
+        if count > MAX_SESSION_NODES or sum(headers.nth(i).is_visible() for i in range(count)) != 1:
             return _make_report(logged_in=False, status="needs_attention", reason="ambiguous_header",
                                 gate_blocked=False, gate_kind="none", gate_reason="ok")
         auth_markers.extend(sel for sel in NIKE_POSITIVE_AUTH_SELECTORS if _any_visible(page, sel))
@@ -1497,6 +1504,9 @@ def _inspect_session_dom(page: Any, bookmaker: str, final_url: str, redirect_cha
         if bookmaker == "TipsportSK" and host in ("www.tipsport.sk", "tipsport.sk") and _tipsport_account_visible(page):
             auth_markers.append("tipsport:client_menu_account")
 
+    if session_denied(lambda sel: _session_nodes(page, sel)):
+        return _make_report(logged_in=False, status="needs_attention", reason="conflicting_session",
+                            gate_blocked=False, gate_kind="none", gate_reason="ok")
     problem = marker_problem(bool(auth_markers), bool(guest_markers))
     if problem:
         return _make_report(
@@ -1814,6 +1824,11 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _require_account_access(bookmaker: str, url: str) -> None:
+    if account_navigation_stopped(bookmaker, url):
+        raise SessionProbeFailure("access_stop", exit_code=12)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     env = dict(os.environ)
@@ -1821,6 +1836,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         verify_safety_locks(env)
         bookmaker = normalize_bookmaker(args.bookmaker)
+        _require_account_access(bookmaker, args.url or DEFAULT_SESSION_URLS[bookmaker])
         target_url = _validate_target_url(args.url or DEFAULT_SESSION_URLS[bookmaker], offline_fixture=bool(args.offline_fixture))
         cdp_port = _validate_cdp_port(args.cdp_port)
         profile_dir = _resolve_profile_dir(bookmaker, args.user_data_dir, args.profiles_root)
@@ -1895,6 +1911,7 @@ def main(argv: list[str] | None = None) -> int:
                         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                     ]
                 )
+            _require_account_access(bookmaker, target_url)
             page = stack.enter_context(
                 launch_readonly_cdp_browser(
                     chrome_bin=args.chrome_bin or None,
@@ -1906,6 +1923,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             tab_count = _enforce_single_page_target(page)
+            _require_account_access(bookmaker, target_url)
             nav_meta = page.goto(target_url, timeout_ms=args.timeout_ms)
             if not args.offline_fixture and not nav_meta.get("javascript_dialog"):
                 _wait_for_session_header_hydration(page, bookmaker, args.settle_ms)

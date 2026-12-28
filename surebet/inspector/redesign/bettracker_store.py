@@ -185,11 +185,13 @@ def transaction(db):
     Rollback sa vydá len keď je transakcia skutočne otvorená, aby
     zlyhanie COMMIT-u nenechalo spojenie v neznámom stave.
     """
-    db.execute("BEGIN IMMEDIATE")
+    # Prerušenie môže prísť po získaní zámku, ešte pred návratom z execute().
+    already_open = db.in_transaction
     try:
+        db.execute("BEGIN IMMEDIATE")
         yield db
     except BaseException:
-        if db.in_transaction:
+        if not already_open and db.in_transaction:
             db.execute("ROLLBACK")
         raise
     else:

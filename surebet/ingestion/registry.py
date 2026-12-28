@@ -35,6 +35,9 @@ class SessionInfo:
     warm_order: int | None = None
     warm_shell_url: str = ""
     leg2_only: bool = False
+    account_access_stopped: bool = False
+    # Deny-only: never extend the allowed top-level session origins with these.
+    account_stop_domains: tuple[str, ...] = ()
 
     @property
     def execution_role(self) -> str:
@@ -85,12 +88,13 @@ def _identities(key: str, info: BookmakerInfo):
     names = (key.casefold(), info.bookmaker.casefold())
     if (not isinstance(session, SessionInfo) or type(session.order) is not int
             or any(type(v) is not bool for v in (session.sk, session.adapter_approved, session.leg2_only,
-                                                 session.allow_explicit_direct, session.headed_linux))
+                                                 session.allow_explicit_direct, session.headed_linux,
+                                                 session.account_access_stopped))
             or not all(isinstance(s, str) for s in (session.label, session.short_name, session.login_url,
                                                      session.probe_url, session.broker_url, session.warm_shell_url))
             or not all(isinstance(seq, tuple) and all(map(_identity, seq))
                        for seq in (session.aliases, session.chrome_aliases, session.legacy_aliases,
-                                   session.top_origin_hosts))
+                                   session.top_origin_hosts, session.account_stop_domains))
             or ("stake" in names and (session.sk or session.adapter_approved or session.allow_explicit_direct))
             or ("synottip" in names and session.execution_role == "EITHER")):
         raise ValueError("session")

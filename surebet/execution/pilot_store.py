@@ -35,6 +35,7 @@ from .pilot_contracts import (
     PILOT_ACTIVE_HOURS_SKIP_REASON,
     PILOT_BOOKMAKERS,
     LIVE_CAPABILITIES,
+    has_accessible_live_pair,
     PILOT_HARD_MAX_STAKE_CENTS,
     PILOT_DRY_PAIRS,
     PILOT_DEFAULT_KEEPALIVE_INTERVAL_SEC,
@@ -371,6 +372,46 @@ _REVALIDATION_PRUNE_INTERVAL = 256
 _REVALIDATION_TTL = 30 * 86400
 
 
+# A grant is useful only to the open store that verified the observation.
+# The counter survives DELETE/REPLACE and includes even byte-identical UPDATEs.
+_SYNC_SCHEMA = {
+    "pilot_sync_evidence_v1": """CREATE TABLE pilot_sync_evidence_v1(
+        bookmaker TEXT PRIMARY KEY, rev INTEGER NOT NULL CHECK(rev >= 0),
+        grant_rev INTEGER CHECK(grant_rev > 0 AND grant_rev <= rev)) STRICT""",
+    **{
+        f"pilot_sync_v1_{op}": f"""CREATE TRIGGER pilot_sync_v1_{op} AFTER {op} ON pilot_sessions
+        BEGIN
+            UPDATE pilot_sync_evidence_v1 SET rev=rev+1, grant_rev=NULL WHERE {books};
+            SELECT CASE WHEN changes() <> {expected} THEN RAISE(ABORT,'invalid sync revision') END;
+        END"""
+        for op, books, expected in (
+            ("insert", "bookmaker=NEW.bookmaker", "1"),
+            ("delete", "bookmaker=OLD.bookmaker", "1"),
+            ("update", "bookmaker IN (NEW.bookmaker,OLD.bookmaker)", "(1+(NEW.bookmaker<>OLD.bookmaker))"),
+        )
+    },
+}
+
+
+@dataclass(repr=False, slots=True)
+class _SyncRead:
+    book: str
+    revision: int
+    previous: int | None
+    verified: tuple[float, int] | None = None
+    clean_skip: bool = False
+    login_reserved: bool = False
+
+
+@dataclass(frozen=True, repr=False, slots=True)
+class SyncProof:
+    store: PilotStore
+    book: str
+    owner: str
+    grant: int
+    observed_after: float
+
+
 class PilotStore:
     """SQLite WAL durable state store for R21 micro-pilot configuration, sessions, halts, and daily cap."""
 
@@ -397,6 +438,9 @@ class PilotStore:
         self._lock = threading.RLock()
         self._memory_session_io = threading.Lock()
         self._session_io_owner: int | None = None
+        self._sync_pid = os.getpid()
+        self._sync_grants: dict[str, int] = {}
+        self._sync_pending: _SyncRead | None = None
         self._revalidation_writes = 0
 
         if not self._is_memory:
@@ -410,7 +454,11 @@ class PilotStore:
             check_same_thread=False,
         )
         self._conn.row_factory = sqlite3.Row
-        self._init_db(reset_live_on_boot=reset_live_on_boot)
+        try:
+            self._init_db(reset_live_on_boot=reset_live_on_boot)
+        except BaseException:
+            self.close()
+            raise
 
         if not self._is_memory:
             _chmod_private_db_files(Path(self.db_path))
@@ -593,6 +641,7 @@ class PilotStore:
 
                 self._ensure_active_hours_schedule_tx(now)
 
+                self._init_sync_evidence_tx()
                 for bm in SESSION_BOOKMAKERS:
                     existing = self._conn.execute(
                         "SELECT 1 FROM pilot_sessions WHERE bookmaker = ?", (bm,)
@@ -621,6 +670,124 @@ class PilotStore:
             finally:
                 self._conn.execute("PRAGMA foreign_keys=ON")
 
+    def _init_sync_evidence_tx(self) -> None:
+        db = self._conn
+        existing = dict(db.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE name GLOB 'pilot_sync_evidence_v*' "
+            "OR name GLOB 'pilot_sync_v*_*'"
+        ))
+        if not existing:
+            for ddl in _SYNC_SCHEMA.values():
+                db.execute(ddl)
+        elif existing != _SYNC_SCHEMA or db.execute(
+                "SELECT 1 FROM pilot_sessions s LEFT JOIN pilot_sync_evidence_v1 e USING(bookmaker) "
+                "WHERE e.bookmaker IS NULL LIMIT 1").fetchone():
+            raise PilotUnavailableError("unavailable", "Unexpected session evidence schema")
+        db.executemany("INSERT OR IGNORE INTO pilot_sync_evidence_v1 VALUES (?,0,NULL)",
+                       ((book,) for book in SESSION_BOOKMAKERS))
+        self._sync_schema_version = db.execute("PRAGMA main.schema_version").fetchone()[0]
+
+    def _sync_state_tx(self, book: str) -> tuple[int, int | None]:
+        db = self._conn
+        if (os.getpid() != self._sync_pid
+                or db.execute("PRAGMA main.schema_version").fetchone()[0] != self._sync_schema_version):
+            self._sync_grants.clear()
+            raise PilotUnavailableError("unavailable", "Session evidence changed; reopen required")
+        row = db.execute("SELECT rev,grant_rev FROM pilot_sync_evidence_v1 WHERE bookmaker=?", (book,)).fetchone()
+        if row is None:
+            raise PilotUnavailableError("unavailable", "Missing session evidence")
+        return row[0], row[1]
+
+    @contextmanager
+    def _sync_transaction(self, *, guard: bool = False):
+        """Only release our own transaction, including on an interrupted BEGIN/COMMIT."""
+        with self._lock:
+            db = self._conn
+            if db is None or db.in_transaction or os.getpid() != self._sync_pid:
+                raise PilotUnavailableError("unavailable", "Independent session transaction required")
+            timeout = db.execute("PRAGMA busy_timeout").fetchone()[0] if guard else None
+            try:
+                if guard:
+                    # Do not wait on a pilot writer while holding the journal writer.
+                    db.execute("PRAGMA busy_timeout=0")
+                db.execute("BEGIN IMMEDIATE")
+                yield
+                if not guard:
+                    db.execute("COMMIT")
+            finally:
+                try:
+                    if db.in_transaction:
+                        db.execute("ROLLBACK")
+                    if timeout is not None:
+                        db.execute(f"PRAGMA busy_timeout={int(timeout)}")
+                except BaseException:
+                    self.close()
+                    raise
+
+    def begin_sync_read(self, bookmaker: str, *, login_reserved: bool = False) -> _SyncRead:
+        """Revoke before dispatch. A failed or interrupted read needs no cleanup write."""
+        book = validate_session_bookmaker(bookmaker)
+        if login_reserved:
+            # The existing login reservation already revoked via the session trigger.
+            # Never introduce another fallible write between reservation and dispatch.
+            read = self._sync_pending
+            if self.session_io_owned() and read and read.book == book and read.login_reserved:
+                read.login_reserved = False
+                return read
+            return _SyncRead(book, -1, None)
+        with self._sync_transaction():
+            rev, prior = self._sync_state_tx(book)
+            self._conn.execute("UPDATE pilot_sync_evidence_v1 SET rev=rev+1,grant_rev=NULL WHERE bookmaker=?",
+                               (book,))
+            if self._sync_state_tx(book) != (rev + 1, None):
+                raise PilotUnavailableError("unavailable", "Session read not reserved")
+            read = _SyncRead(book, rev + 1, prior)
+        if self.session_io_owned():
+            self._sync_pending = read
+        return read
+
+    def _owns_read_tx(self, book: str, read: _SyncRead) -> bool:
+        return (self.session_io_owned() and self._sync_pending is read and book == read.book
+                and self._sync_state_tx(book) == (read.revision, None))
+
+    def skip_sync_read(self, read: _SyncRead) -> None:
+        """Only for a confirmed no-dispatch response without a diagnostic write."""
+        with self._sync_transaction():
+            if read.clean_skip and self._owns_read_tx(read.book, read):
+                self._conn.execute("UPDATE pilot_sync_evidence_v1 SET rev=rev+1,grant_rev=? WHERE bookmaker=?",
+                                   (read.previous, read.book))
+                self._sync_pending = None
+
+    def sync_proof(self, session: SessionHealthResult, owner: str, observed_after: float) -> SyncProof:
+        """Cheap route precheck. Only sync_guard authorizes a journal write."""
+        with self._lock:
+            book = session.bookmaker
+            grant = self._sync_grants.get(book)
+            if (grant is None or not self.session_io_owned() or not owner
+                    or not session.checked_at or type(observed_after) not in (int, float)
+                    or not math.isfinite(observed_after) or not session.checked_at > observed_after
+                    or self._sync_state_tx(book)[1] != grant):
+                raise ValueError("invalid_session")
+            return SyncProof(self, book, owner, grant, observed_after)
+
+    @contextmanager
+    def sync_guard(self, proof: SyncProof, session: SessionHealthResult):
+        """Enter after Ledger.locked(write=True), release only after its transaction exits."""
+        with self._sync_transaction(guard=True):
+            cfg = self._read_config_tx()
+            epoch = self._conn.execute("SELECT cutoff FROM pilot_sync_epoch WHERE id=1").fetchone()
+            if (proof != self.sync_proof(session, proof.owner, proof.observed_after)
+                    or not self._conn.execute("SELECT 1 FROM pilot_session_action WHERE id=1 AND owner=?",
+                                              (proof.owner,)).fetchone()
+                    or cfg.live_enabled or not cfg.dry_run or cfg.active_attempt_id is not None
+                    or self.pending_submits() or epoch is None or epoch[0] != self.sync_epoch
+                    or not session.checked_at > epoch[0] or session.auto_login_hold
+                    or self._read_session_tx(proof.book) != session
+                    or self._conn.execute("SELECT 1 FROM pilot_sessions WHERE login_active=1 "
+                                          "OR status='login_in_progress' LIMIT 1").fetchone()):
+                raise ValueError("invalid_session")
+            yield
+
     def _append_event_tx(self, event_type: str, recorded_at: float, details: Mapping[str, Any]) -> None:
         clean = sanitize_pilot_payload(dict(details))
         self._conn.execute(
@@ -635,6 +802,8 @@ class PilotStore:
 
     def close(self) -> None:
         with self._lock:
+            self._sync_grants.clear()
+            self._sync_pending = None
             if getattr(self, "_conn", None) is not None:
                 self._conn.close()
                 self._conn = None  # type: ignore[assignment]
@@ -875,6 +1044,11 @@ class PilotStore:
             _, count, _, _ = self._today_counts_tx(self._now(now_ts))
             return count
 
+    def _require_live_pair_tx(self, access_check: Callable[[str], bool] | None = None) -> None:
+        if not has_accessible_live_pair(live.enabled(self.live_policy()), access_check):
+            raise PilotPreconditionError("precondition_failed", "insufficient_live_books",
+                                         reasons=["insufficient_live_books"])
+
     def _compute_live_blockers_tx(
         self,
         cfg: PilotConfigState,
@@ -884,6 +1058,7 @@ class PilotStore:
         now_ts: float,
         session_action_active: bool,
         env: Mapping[str, str] | None = None,
+        access_check: Callable[[str], bool] | None = None,
     ) -> tuple[bool, list[str], str | None]:
         eff_env = self._env if env is None else env
         master_env_ok = is_pilot_env_live_allowed(eff_env)
@@ -903,10 +1078,12 @@ class PilotStore:
                 vnc_active_bm = bm
                 break
         enabled = live.enabled(self.live_policy())
-        if len(enabled) < 2:
+        if not has_accessible_live_pair(enabled, access_check):
             blockers.append("insufficient_live_books")
+        # STOP can only add a veto. Retain every configured freshness check.
         for bm in enabled:
             if bm not in sessions:
+                blockers.append(f"session_{bm}_not_logged_in")
                 continue
             s = sessions[bm]
             if not s.logged_in or s.status != PilotSessionStatus.LOGGED_IN or s.auto_login_hold:
@@ -942,6 +1119,7 @@ class PilotStore:
         now_ts: float | None = None,
         env: Mapping[str, str] | None = None,
         recent_audit_count: int | None = None,
+        access_check: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Build exact ``surebet.pilot.status.v1`` response dict (R21 locks #1-#4 + #10 §3.1)."""
         with self._lock:
@@ -956,6 +1134,7 @@ class PilotStore:
                 today_date, today_count, today_dry_count, today_storno_count = self._today_counts_tx(now)
             master_env_ok, blockers, vnc_active_bm = self._compute_live_blockers_tx(
                 cfg, sessions, today_count, now_ts=now, env=env, session_action_active=session_action_active,
+                access_check=access_check,
             )
             mode = self.effective_mode(cfg, master_env_live_allowed=master_env_ok)
             if recent_audit_count is None:
@@ -1020,6 +1199,7 @@ class PilotStore:
         now_ts: float | None = None,
         env: Mapping[str, str] | None = None,
         recent_audit_count: int | None = None,
+        access_check: Callable[[str], bool] | None = None,
     ) -> dict[str, Any]:
         """Validate & atomically persist ``POST /api/pilot/config`` updates (R21 locks #1-#4)."""
         if not isinstance(patch, Mapping) or len(patch) == 0:
@@ -1229,7 +1409,8 @@ class PilotStore:
                     )
 
                 # Enforce strict preconditions when arming live (or trying dry_run/live while halted)
-                if new_live and (wants_live or not cfg.live_enabled):
+                arming_live = new_live and (wants_live or not cfg.live_enabled)
+                if arming_live:
                     if new_halted:
                         raise PilotConflictError(
                             "pilot_halted",
@@ -1239,6 +1420,7 @@ class PilotStore:
                     master_env_ok, blockers, _ = self._compute_live_blockers_tx(
                         cfg, sessions, today_count, now_ts=now, env=env,
                         session_action_active=self._session_action_active_tx(),
+                        access_check=access_check,
                     )
                     if not master_env_ok:
                         raise PilotPreconditionError(
@@ -1302,13 +1484,17 @@ class PilotStore:
                         "acknowledge_reason": req_ack_reason,
                     },
                 )
+                # The filesystem veto can change independently of the SQLite lock.
+                if arming_live:
+                    self._require_live_pair_tx(access_check)
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
                 raise
 
-            return self.build_status(now_ts=now, env=env, recent_audit_count=recent_audit_count)
+            return self.build_status(now_ts=now, env=env, recent_audit_count=recent_audit_count,
+                                     access_check=access_check)
 
     def _write_halt_tx(self, code: str, reason: str, now: float, attempt_id: str | None) -> None:
         """Store a sanitized stop and its audit event in the same writer transaction."""
@@ -1433,6 +1619,7 @@ class PilotStore:
             try:
                 yield lock_id
             finally:
+                self._sync_pending = None
                 self._session_io_owner = None
 
     @contextmanager
@@ -1474,8 +1661,7 @@ class PilotStore:
         """Reserve check/logout/login-start. Pass the private token only when promoting to VNC."""
         with self.session_io() as lock_id:
             owner = lock_id + secrets.token_hex(16)
-            with self._lock, self._conn:
-                self._conn.execute("BEGIN IMMEDIATE")
+            with self._sync_transaction():
                 self._require_idle_tx(self._read_config_tx())
                 inserted = self._conn.execute(
                     "INSERT INTO pilot_session_action(id, owner, started_at) VALUES (1, ?, ?)", (owner, self._now())
@@ -1486,6 +1672,8 @@ class PilotStore:
                 yield owner
             finally:
                 with self._lock:
+                    if self._conn is None or self._conn.in_transaction:
+                        raise PilotUnavailableError("unavailable", "Session action release unavailable")
                     self._conn.execute("DELETE FROM pilot_session_action WHERE id = 1 AND owner = ?", (owner,))
 
     def recover_orphan_session_action(self, *, expected_started_at: float, operator_confirmed: bool) -> None:
@@ -1524,6 +1712,7 @@ class PilotStore:
         now_ts: float | None = None,
         session_action_owner: str | None = None,
         confirmed_vnc_stop: bool = False,
+        observation: _SyncRead | None = None,
     ) -> tuple[SessionHealthResult, bool]:
         """Persist per-bookmaker session snapshot.
 
@@ -1676,10 +1865,17 @@ class PilotStore:
                 )
 
             halt_triggered = False
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            grant = None
+            with self._sync_transaction():
                 prev = self._read_session_tx(bm)
                 cfg = self._read_config_tx()
+                verify_read = (observation is not None and observation.verified is not None
+                               and sess.logged_in and not sess.login_active and not sess.needs_attention
+                               and not sess.manual_vnc_required and sess.currency == "EUR"
+                               and (sess.checked_at, sess.balance_minor) == observation.verified)
+                if verify_read and not self._owns_read_tx(bm, observation):
+                    # A different writer superseded this read during I/O.
+                    raise PilotConflictError("observation_superseded", "Session observation superseded")
                 if (prev.auto_login_hold and sess.logged_in
                         and (sess.checked_at is None or not now - self.max_session_age_sec <= sess.checked_at <= now + 60)):
                     raise PilotConflictError("stale_session_observation", "Fresh evidence required to lift a hold")
@@ -1848,12 +2044,21 @@ class PilotStore:
                         {"bookmaker": bm, "status": sess.status.value, "code": anom},
                     )
 
-                self._conn.execute("COMMIT")
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
+                if verify_read and cfg.active_attempt_id is None:
+                    stored = self._read_session_tx(bm)
+                    rev, current = self._sync_state_tx(bm)
+                    if (updated.rowcount != 1 or current is not None or rev <= observation.revision
+                            or (stored.checked_at, stored.balance_minor) != observation.verified
+                            or stored.currency != "EUR" or not stored.logged_in or stored.auto_login_hold):
+                        raise PilotUnavailableError("unavailable", "Unconfirmed session write")
+                    self._conn.execute("UPDATE pilot_sync_evidence_v1 SET grant_rev=rev WHERE bookmaker=?", (bm,))
+                    if self._sync_state_tx(bm) != (rev, rev):
+                        raise PilotUnavailableError("unavailable", "Unconfirmed session evidence")
+                    grant = rev
 
+            if grant is not None:
+                self._sync_grants[bm] = grant
+                self._sync_pending = None
             return (self._read_session_tx(bm), halt_triggered)
 
     def record_keepalive_defer(
@@ -1875,18 +2080,23 @@ class PilotStore:
         clean_reason = session_reason_code(reason or st_clean)
         with self._lock:
             now = self._now(now_ts)
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
+            with self._sync_transaction():
+                read = self._sync_pending if self.session_io_owned() else None
+                prior = None
+                if read is not None and read.clean_skip and self._owns_read_tx(bm, read):
+                    prior = read.previous
+                elif read is None and st_clean == "deferred_busy" and clean_reason in (
+                        "execution_in_progress", "vnc_login_active", "lock_busy", "warm_slot_warming"):
+                    prior = self._sync_state_tx(bm)[1]
+                result = self._conn.execute(
                     "UPDATE pilot_sessions SET keepalive_status = ?, keepalive_reason = ?, updated_at = ? "
                     "WHERE bookmaker = ?",
                     (st_clean, clean_reason, now, bm),
                 )
-                self._conn.execute("COMMIT")
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
+                if prior is not None and result.rowcount == 1:
+                    self._conn.execute("UPDATE pilot_sync_evidence_v1 SET grant_rev=? WHERE bookmaker=?", (prior, bm))
+                if read is not None and read.book == bm:
+                    self._sync_pending = None
             return self._read_session_tx(bm)
 
     def claim_stopped_probe(self, bookmaker: str, *, hold: str, now: float, interval: float) -> bool:
@@ -1963,11 +2173,23 @@ class PilotStore:
                     return False
                 else:
                     hold = None
+                read = self._sync_pending
+                releasing = (event == "auto_login_released" and read is not None
+                             and self._owns_read_tx(bm, read))
                 self._conn.execute(
                     "UPDATE pilot_sessions SET auto_relogin_attempted_at = ?, auto_login_hold = ? WHERE bookmaker = ?",
                     (attempted_at, hold, bm))
                 self._append_event_tx(event, at, {"bookmaker": bm})
+                owned = self.session_io_owned()
+                if owned:
+                    rev, _ = self._sync_state_tx(bm)
                 self._conn.execute("COMMIT")
+                if owned:
+                    if event == "auto_login_reserved":
+                        self._sync_pending = _SyncRead(bm, rev, None, login_reserved=True)
+                    elif releasing:
+                        # The same attempt released its own hold after a proven no-submit.
+                        read.revision = rev
                 return True
             except BaseException:
                 if self._conn.in_transaction:

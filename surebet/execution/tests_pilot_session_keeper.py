@@ -262,12 +262,14 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
                 sleep_fn=sleeps.append,
             )
             res = keeper.run_cycle(now_ts=NOW, force=False)
-            self.assertEqual(tuple(res.keys()), SESSION_BOOKMAKERS)
-            self.assertTrue(all(res[bm]["outcome"] == "ok" for bm in SESSION_BOOKMAKERS))
+            admitted = tuple(b for b in SESSION_BOOKMAKERS if b != "MonacoBetSK")
+            self.assertEqual(tuple(res.keys()), admitted)
+            self.assertTrue(all(res[bm]["outcome"] == "ok" for bm in admitted))
             self.assertEqual(exec_client.warm_checks, ["FortunaSK", "NikeSK", "Tipos"])
-            self.assertEqual(bridge.calls, [("check", bm) for bm in NON_LIVE_BOOKS if bm != "Tipos"])
-            self.assertEqual(sleeps, [25.0] * (len(SESSION_BOOKMAKERS) - 1))
-            for bm in SESSION_BOOKMAKERS:
+            self.assertEqual(bridge.calls, [("check", bm) for bm in NON_LIVE_BOOKS if bm not in ("Tipos", "MonacoBetSK")])
+            self.assertEqual(sleeps, [25.0] * (len(admitted) - 1))
+            self.assertNotEqual(raw_store.get_session("MonacoBetSK").last_keepalive_at, NOW)
+            for bm in admitted:
                 sess = raw_store.get_session(bm)
                 self.assertTrue(sess.logged_in)
                 self.assertEqual(sess.last_keepalive_at, NOW)
@@ -340,7 +342,7 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             self.assertEqual(exec_client.warm_checks, ["FortunaSK", "NikeSK", "Tipos"])
             self.assertEqual(bridge.calls, [("check", "Synottip")])
 
-    def test_explicit_bookmakers_allow_all_7_while_preexec_relogin_stays_pilot_only(self) -> None:
+    def test_explicit_bookmakers_cannot_override_access_stop(self) -> None:
         bridge = _FakeSessionBridge()
         exec_client = _FakeExecClient()
         with PilotStore(":memory:", clock=lambda: NOW) as raw_store:
@@ -352,9 +354,9 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
                 sleep_fn=lambda _: None,
             )
             res = keeper.run_cycle(force=True, bookmakers=("Synottip", "MonacoBetSK"), now_ts=NOW)
-            self.assertEqual(tuple(res.keys()), ("Synottip", "MonacoBetSK"))
+            self.assertEqual(tuple(res.keys()), ("Synottip",))
             self.assertEqual(exec_client.warm_checks, [])
-            self.assertEqual(bridge.calls, [("check", "Synottip"), ("check", "MonacoBetSK")])
+            self.assertEqual(bridge.calls, [("check", "Synottip")])
             with self.assertRaises(PilotValidationError):
                 keeper.run_cycle(force=True, bookmakers=("UnknownBook",), now_ts=NOW)
             # R32b: Stake remains excluded from auto-relogin; 6 SK books are allowed.
@@ -375,9 +377,9 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             "logged_in": False,
             "guest_detected": True,
         }
-        bridge.check_replies["MonacoBetSK"] = {
+        bridge.check_replies["TipsportSK"] = {
             "ok": True,
-            "bookmaker": "MonacoBetSK",
+            "bookmaker": "TipsportSK",
             "status": "needs_attention",
             "logged_in": False,
             "gate_kind": "cloudflare_waf",
@@ -385,7 +387,7 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
         }
         with PilotStore(":memory:", env=env_live, clock=lambda: NOW) as raw_store:
             _seed_logged_in(raw_store, ("FortunaSK", "NikeSK"), NOW)
-            _seed_logged_in(raw_store, ("Synottip", "MonacoBetSK"), NOW - 1300.0)
+            _seed_logged_in(raw_store, ("Synottip", "TipsportSK"), NOW - 1300.0)
             raw_store.update_config({"mode": "live", "auto_relogin_enabled": False}, now_ts=NOW, env=env_live)
             store = _All7StoreContract(raw_store)
             keeper = PilotSessionKeeper(
@@ -396,17 +398,17 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
                 clock=lambda: NOW,
                 sleep_fn=lambda _: None,
             )
-            keeper._startup_reconciled_non_live.update(("Tipos", "TipsportSK", "Stake"))
+            keeper._startup_reconciled_non_live.update(("Tipos", "MonacoBetSK", "Stake"))
             res = keeper.run_cycle(now_ts=NOW, force=False)
             self.assertEqual(res["Synottip"]["outcome"], "logged_out")
             self.assertFalse(res["Synottip"]["relogin_attempted"])
-            self.assertEqual(res["MonacoBetSK"]["outcome"], "manual_vnc_required")
-            self.assertFalse(res["MonacoBetSK"]["relogin_attempted"])
+            self.assertEqual(res["TipsportSK"]["outcome"], "manual_vnc_required")
+            self.assertFalse(res["TipsportSK"]["relogin_attempted"])
             self.assertEqual(
                 store.failure_calls,
-                [("MonacoBetSK", "cloudflare_waf", False)],
+                [("TipsportSK", "cloudflare_waf", False)],
             )
-            self.assertEqual(bridge.calls, [("check", "Synottip"), ("check", "MonacoBetSK")])
+            self.assertEqual(bridge.calls, [("check", "TipsportSK"), ("check", "Synottip")])
             cfg = raw_store.get_config()
             self.assertFalse(cfg.halted)
             self.assertTrue(cfg.live_enabled)
@@ -414,7 +416,7 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             self.assertTrue(all(a["pilot_halted"] is False and a["auto_relogin_attempted"] is False for a in tg.alerts))
 
             # Repeat cycle -> zero duplicate alerts, zero relogin calls.
-            keeper.run_cycle(now_ts=NOW + 60.0, force=True, bookmakers=("Synottip", "MonacoBetSK"))
+            keeper.run_cycle(now_ts=NOW + 60.0, force=True, bookmakers=("Synottip", "TipsportSK"))
             self.assertEqual(len(tg.alerts), 2)
             self.assertTrue(all(op == "check" for op, _ in bridge.calls))
 
@@ -465,11 +467,12 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             )
             res1 = keeper.run_cycle(now_ts=NOW, force=False)
             self.assertEqual(res1["Synottip"]["outcome"], "ok")
-            self.assertEqual(res1["MonacoBetSK"]["outcome"], "ok")
+            self.assertNotIn("MonacoBetSK", res1)
+            self.assertNotIn(("check", "MonacoBetSK"), bridge.calls)
             self.assertEqual(res1["Stake"]["outcome"], "logged_out")
             self.assertEqual(res1["TipsportSK"]["outcome"], "needs_attention")
             self.assertTrue(raw_store.get_session("Synottip").logged_in)
-            self.assertTrue(raw_store.get_session("MonacoBetSK").logged_in)
+            self.assertFalse(raw_store.get_session("MonacoBetSK").logged_in)
             self.assertFalse(raw_store.get_session("Stake").logged_in)
             self.assertFalse(raw_store.get_session("TipsportSK").logged_in)
             self.assertEqual(raw_store.get_session("TipsportSK").attention_reason, "access_gate_blocked:http_403_forbidden")
@@ -482,12 +485,12 @@ class TestPilotSessionKeeperAllSeven(unittest.TestCase):
             keeper.run_cycle(now_ts=NOW + 60.0, force=False)
             self.assertEqual(bridge.calls, [])
 
-            # After interval elapses: warm Tipos uses exec-broker while newly logged_in Synottip & MonacoBetSK use bridge.check.
+            # After interval elapses only the newly logged-in, admitted book uses bridge.check.
             bridge.calls.clear()
             exec_client.warm_checks.clear()
             keeper.run_cycle(now_ts=NOW + 700.0, force=False)
             self.assertEqual(exec_client.warm_checks, ["FortunaSK", "NikeSK", "Tipos"])
-            self.assertEqual(bridge.calls, [("check", "Synottip"), ("check", "MonacoBetSK")])
+            self.assertEqual(bridge.calls, [("check", "Synottip")])
 
     def test_tipos_real_store_logout_never_halts_live_pilot(self) -> None:
         env_live = {"PHASE_B_LIVE_EXECUTION": "1"}

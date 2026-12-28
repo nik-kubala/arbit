@@ -313,42 +313,67 @@ def test_atexit_close_waits_for_producer():
             sink = inst.history
             sink.write([])
             entered, release = threading.Event(), threading.Event()
-            order = []
+            waiting = threading.Event()
+            order, errors = [], []
+            lock = inst.lock
+
+            class ObservedLock:
+                def __enter__(self):
+                    if not lock.acquire(blocking=False):
+                        waiting.set()
+                        lock.acquire()
+
+                def __exit__(self, *exc):
+                    # Po odomknutí môže close dobehnúť ešte pred návratom z detected().
+                    if threading.current_thread() is writer:
+                        order.append('producer-unlock')
+                    lock.release()
+
+            inst.lock = ObservedLock()
             original = sink.db.write
 
             def blocking(rows, batch_id=None):
                 entered.set()
-                release.wait(10)
+                assert release.wait(10), 'zápis nebol uvoľnený'
                 result = original(rows, batch_id=batch_id)
+                assert result is True
                 order.append('write-done')
                 return result
 
             sink.db.write = blocking
-
-            def produce():
-                inst.detected(False, [], [_sb()], 100.)
-                order.append('producer-done')
-
-            writer = threading.Thread(target=produce)
-            writer.start()
-            assert entered.wait(5), 'zápis sa nespustil'
             close_instance = getattr(sage, '_close_instance', None)
             assert close_instance is not None, 'atexit callback cez _instance.lock chýba'
+
+            def run(action, *args):
+                try:
+                    action(*args)
+                except BaseException as exc:
+                    errors.append(exc)
 
             def close():
                 close_instance()
                 order.append('close-done')
 
-            closer = threading.Thread(target=close)
-            closer.start()
-            time.sleep(0.3)
-            assert closer.is_alive(), 'atexit close prebehol počas aktívneho zápisu producenta'
-            release.set()
-            writer.join(10)
-            closer.join(10)
+            writer = threading.Thread(target=run, args=(inst.detected, False, [], [_sb()], 100.))
+            closer = threading.Thread(target=run, args=(close,))
+            writer.start()
+            try:
+                assert entered.wait(5), 'zápis sa nespustil'
+                closer.start()
+                assert waiting.wait(5), 'atexit close nečakal na zámok producenta'
+                assert closer.is_alive(), 'atexit close prebehol počas aktívneho zápisu producenta'
+            finally:
+                release.set()
+                writer.join(10)
+                if closer.ident is not None:
+                    closer.join(10)
             assert not writer.is_alive() and not closer.is_alive()
-            assert order.index('producer-done') < order.index('close-done'), order
-            assert sink.db is None and getattr(sink, '_closed', False)
+            assert not errors, errors
+            assert order == ['write-done', 'producer-unlock', 'close-done'], order
+            assert sink.db is sink.queue is None and sink._closed and sink.drain()
+            assert sink.lost_rows == 0 and sink.health()['last_error'] is None
+            key, = inst.rows[False]
+            assert _episodes(sink.path) == [(key, 'active', 'scanner')]
         finally:
             restore()
 

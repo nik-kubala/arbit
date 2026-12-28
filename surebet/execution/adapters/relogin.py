@@ -21,11 +21,12 @@ import time
 from typing import Any
 from urllib.parse import urlsplit
 
-from ...session_balance import balance_fields, parse_session_eur, read_session_balance
+from ...session_balance import MAX_SESSION_NODES, balance_fields, parse_session_eur, read_session_balance, session_denied
 from ...session_evidence import check_navigation, marker_problem
 
 from ..pilot_contracts import AUTO_RELOGIN_BOOKMAKERS_SET, PILOT_BOOKMAKERS_SET, sanitize_pilot_text
 from .driver import BrowserDriverError
+from ...bookmaker_registry import account_access_stopped, account_navigation_stopped
 
 RELOGIN_SCHEMA_VERSION = "surebet.phase_b.session_relogin.v1"
 KEEPALIVE_SCHEMA_VERSION = "surebet.phase_b.session_keepalive.v1"
@@ -800,7 +801,10 @@ def inspect_session_dom(
                 pass
         balances = FORTUNA_BALANCE_SELECTORS
     elif bookmaker == "NikeSK":
-        headers = [el for el in driver.query_all(NIKE_HEADER_CONTAINER) if _safe_visible(el)]
+        candidates = driver.query_all(NIKE_HEADER_CONTAINER)
+        if len(candidates) > MAX_SESSION_NODES:
+            return attention("ambiguous_header")
+        headers = [el for el in candidates if _safe_visible(el)]
         if len(headers) != 1:
             return attention("ambiguous_header")
         guest_markers.extend(sel for sel in NIKE_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
@@ -834,6 +838,8 @@ def inspect_session_dom(
             auth_markers.append("tipsport_client_menu")
         balances = TIPSPORT_BALANCE_SELECTORS
 
+    if session_denied(driver.query_all):
+        return attention("conflicting_session")
     problem = marker_problem(bool(auth_markers), bool(guest_markers))
     if problem:
         return attention(problem)
@@ -915,6 +921,8 @@ def wait_for_nike_account(driver: Any, *, deadline: float) -> None:
 
 def _initial_session(driver: Any, bookmaker: str, url: str, timeout_ms: int,
                      settle_sec: float, tab_count: int, *, keepalive: bool = False) -> dict[str, Any]:
+    if account_navigation_stopped(bookmaker, url):
+        raise RuntimeError("access_stop")
     origin = _session_origin(bookmaker, url)
     if not origin or tab_count != 1:
         return inspect_session_dom(driver, bookmaker, {"status": None})
@@ -1027,6 +1035,8 @@ def _guarded_click(driver: Any, bookmaker: str, origin: str, *, submit: bool,
             return "login_target_changed"
         if prior_handle is not None and not _field_target_unchanged(driver, prior_handle):
             return "login_target_changed"
+        if account_access_stopped(bookmaker):
+            return "access_stop"
         pressed = True
         for event in ("mousePressed", "mouseReleased"):
             driver._send("Input.dispatchMouseEvent", {"type": event, **xy, "button": "left", "clickCount": 1})
@@ -1090,6 +1100,8 @@ def _guarded_field_click(driver: Any, bookmaker: str, origin: str) -> tuple[str 
             return "unexpected_origin", None
         if point() != xy:
             return "login_target_changed", None
+        if account_access_stopped(bookmaker):
+            return "access_stop", None
         pressed = True
         for event in ("mousePressed", "mouseReleased"):
             driver._send("Input.dispatchMouseEvent", {"type": event, **xy, "button": "left", "clickCount": 1})
@@ -1320,6 +1332,8 @@ def run_autofill_relogin(
         return _fail_closed("autofill_empty", attempted=True)
 
     # 4. STRICTLY ONE submit click (ZERO retry loops!).
+    if account_access_stopped(bookmaker):
+        return _fail_closed("access_stop", attempted=False)
     handle, field_handle = field_handle, None
     if on_submit is not None:
         on_submit()

@@ -225,6 +225,39 @@ class _FakeSessionBridge:
         return dict(self.logout_responses[bookmaker])
 
 
+def _adapter_health(owner: str, minor: int) -> dict:
+    """Synthetic serialized adapter health. The source clock is independent of the test server."""
+    return {
+        "bookmaker": owner, "checked_at": 1797424200.0, "currency": "EUR", "balance_minor": minor,
+        "status": "logged_in", "logged_in": True, "healthy": True, "needs_attention": False,
+        "attention_reason": None, "gate": "none", "gate_reason": "ok", "http_status": None,
+        "transient": False, "anomaly_code": "none", "detail": "ok",
+    }
+
+
+def _health_samples() -> dict[str, dict]:
+    # Each source identifies itself before any request is made.
+    observations = (
+        _adapter_health("FortunaSK", 12450),
+        _adapter_health("NikeSK", 8500),
+        _adapter_health("Tipos", 5000),
+        _adapter_health("TipsportSK", 5000),
+        _adapter_health("Synottip", 5000),
+        _adapter_health("Stake", 5000),
+        _adapter_health("MonacoBetSK", 5000),
+    )
+    return {sample["bookmaker"]: sample for sample in observations}
+
+
+def _adapter_checks(bridge: _FakeSessionBridge) -> dict[str, dict]:
+    """Keep the original redaction probes on the positive checks only."""
+    samples = _health_samples()
+    for book, sample in samples.items():
+        original = bridge.check_responses[book]
+        sample.update({k: original[k] for k in ("cookie", "token") if k in original})
+    return samples
+
+
 class _RevokingPilotServiceWrapper:
     """Wraps a real PilotStore to trigger mid-request key rotation right before commit."""
 
@@ -784,6 +817,7 @@ class PilotRoutesTest(unittest.TestCase):
         self.assertEqual(result["legs"][0]["error"], "gateway_deadline_exceeded")
 
     def test_route_maintenance_and_sync(self):
+        from ..execution.tests_r46_sync import verified_check
         from unittest.mock import Mock
         client = Mock()
         client.call.return_value = dict(ok=True, routes={'NikeSK':dict(slot='ready',stopped=False, observed_after=0)})
@@ -812,7 +846,9 @@ class PilotRoutesTest(unittest.TestCase):
                 store.update_session_state('NikeSK',dict(status='logged_in',logged_in=True,
                     currency='EUR',checked_at=store.sync_epoch-1,balance_minor=1))
                 self.assertEqual(post('sync-accounts', {'book':'NikeSK'}), (200, {'results':{'NikeSK':'skipped'}}))
-                store.update_session_state('NikeSK',dict(status='logged_in',logged_in=True,
+                def seed(book, raw):
+                    verified_check(store, book, dict(raw, bookmaker=book), lambda: raw['checked_at'])
+                seed('NikeSK',dict(status='logged_in',logged_in=True,
                     currency='EUR',checked_at=1797424229.,balance_minor=1))
                 route = client.call.return_value['routes']['NikeSK']
                 for stopped, cutoff in [(True,0), (False,1797424230.)]:
@@ -1174,7 +1210,8 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertIsNone(json.loads(raw)["status"]["vnc_active_bookmaker"])
 
                 # Step 2 of "Hotovo / Skontrolovat": check (normalizes check-session v1 schema, strips secrets)
-                st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)
+                with patch.dict(bridge.check_responses, _adapter_checks(bridge)):
+                    st, _, raw = _call(port, "POST", "/api/pilot/session/FortunaSK/check", {}, headers=POST_CREDS)
                 self.assertEqual(st, 200, raw)
                 self.assertNotIn(b"SECRET-COOKIE-FORTUNA", raw)
                 fc = json.loads(raw)["session"]
@@ -1182,7 +1219,8 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertEqual((fc["balance_minor"], fc["balance_eur"], fc["balance_display"]), (12450, "124.50", "124.50 €"))
 
                 # Check NikeSK too
-                st, _, raw = _call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)
+                with patch.dict(bridge.check_responses, _adapter_checks(bridge)):
+                    st, _, raw = _call(port, "POST", "/api/pilot/session/NikeSK/check", {}, headers=POST_CREDS)
                 self.assertEqual(st, 200, raw)
                 self.assertNotIn(b"SECRET-NIKE-TOKEN", raw)
                 nc = json.loads(raw)["session"]
@@ -1604,7 +1642,8 @@ class PilotRoutesTest(unittest.TestCase):
                 for bk in SESSION_BOOKMAKERS:
                     for action in ("login-start", "check", "logout"):
                         st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/{action}", {}, headers=POST_CREDS)
-                        self.assertEqual((st, json.loads(raw)["error"]), (409, "execution_in_progress"), (bk, action))
+                        code = "access_stop" if bk == "MonacoBetSK" else "execution_in_progress"
+                        self.assertEqual((st, json.loads(raw)["error"]), (409, code), (bk, action))
                 self.assertEqual(bridge.calls, before_calls)
                 store.finalize_attempt(
                     attempt_id="20261216-151000_inflight",
@@ -1836,10 +1875,9 @@ class PilotRoutesTest(unittest.TestCase):
         enum_ok = normalize_check_session_payload(
             "FortunaSK",
             {
-                "logged_in": True,
+                **_adapter_health("FortunaSK", 1500),
                 "status": _FakeHealthStatus.HEALTHY,
                 "last_checked_at": "2026-12-16T12:30:00Z",
-                "currency": "EUR", "balance_cents": 1500,
             },
             now_ts=1797424230.0,
         )
@@ -3531,6 +3569,10 @@ class PilotRoutesTest(unittest.TestCase):
 
                 for bk in SESSION_BOOKMAKERS:
                     st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/login-start", {}, headers=POST_CREDS)
+                    if bk == "MonacoBetSK":
+                        self.assertEqual((st, json.loads(raw)["error"]), (409, "access_stop"))
+                        self.assertFalse(vnc(bk)["active"])
+                        continue
                     self.assertEqual(st, 200, raw)
                     self.assertEqual(vnc(bk)["port"], 5998, bk)
                     store.update_session_state(bk, {"status": "logged_out", "login_active": False}, confirmed_vnc_stop=True)
@@ -3540,7 +3582,7 @@ class PilotRoutesTest(unittest.TestCase):
                     store.update_session_state(bk, {"status": "logged_out", "login_active": False}, confirmed_vnc_stop=True)
 
     def test_seven_session_books_manual_actions_pair_guardrails(self) -> None:
-        """7 canonical books work on login-start/stop/check/logout only; warm/exec stays pair-only."""
+        """A registered account under STOP can still terminate VNC."""
         seven = ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"]
         with _tmp_dir() as td:
             td_p = Path(td).resolve()
@@ -3626,12 +3668,25 @@ class PilotRoutesTest(unittest.TestCase):
                 self.assertEqual(json.loads(raw_ka)["error"], "invalid_bookmaker")
 
                 # Non-pair books release the pool but never become a warm/exec target.
+                samples = _adapter_checks(bridge)
                 for bk in ("Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"):
+                    original = bridge.check_responses[bk]
+                    bridge.check_responses[bk] = samples[bk]
                     exec_calls.clear()
                     exec_health_calls.clear()
                     custom_store_calls.clear()
                     bridge.calls.clear()
                     st_c, _, raw_c = _call(port, "POST", f"/api/pilot/session/{bk}/check", body={}, headers=POST_CREDS)
+                    if bk == "MonacoBetSK":
+                        self.assertEqual((st_c, json.loads(raw_c)["error"]), (409, "access_stop"))
+                        for act in ("login-start", "logout"):
+                            code, _, body = _call(port, "POST", f"/api/pilot/session/{bk}/{act}", {}, headers=POST_CREDS)
+                            self.assertEqual((code, json.loads(body)["error"]), (409, "access_stop"))
+                        self.assertEqual((exec_calls, exec_health_calls, custom_store_calls, bridge.calls), ([], [], [], []))
+                        code, _, _ = _call(port, "POST", f"/api/pilot/session/{bk}/login-stop", {}, headers=POST_CREDS)
+                        self.assertEqual(code, 200)
+                        self.assertNotIn(("check", bk), bridge.calls)
+                        continue
                     self.assertEqual(st_c, 200, (bk, raw_c))
                     self.assertEqual(cleared.pop(), bk)
                     self.assertNotIn(f"SECRET-COOKIE-{bk.upper()}".encode(), raw_c)
@@ -3643,6 +3698,7 @@ class PilotRoutesTest(unittest.TestCase):
                     st_s, _, raw_s = _call(port, "GET", "/api/pilot/status", headers=GET_CREDS)
                     self.assertEqual(json.loads(raw_s)["sessions"][bk]["balance_minor"], 5000)
 
+                    bridge.check_responses[bk] = original
                     for act in ("login-start", "login-stop", "logout"):
                         exec_calls.clear()
                         stx, _, rawx = _call(port, "POST", f"/api/pilot/session/{bk}/{act}", body={}, headers=POST_CREDS)
@@ -3720,19 +3776,22 @@ class PilotRoutesTest(unittest.TestCase):
                 for other in ("FortunaSK", "NikeSK", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"):
                     st_x, _, raw_x = _call(port, "POST", f"/api/pilot/session/{other}/login-start", body={}, headers=POST_CREDS)
                     self.assertEqual(st_x, 409, (other, raw_x))
-                    self.assertEqual(json.loads(raw_x)["error"], "vnc_session_already_active")
-                    self.assertEqual(json.loads(raw_x)["active_bookmaker"], "Tipos")
+                    stopped = other == "MonacoBetSK"
+                    self.assertEqual(json.loads(raw_x)["error"], "access_stop" if stopped else "vnc_session_already_active")
+                    if not stopped:
+                        self.assertEqual(json.loads(raw_x)["active_bookmaker"], "Tipos")
                     st_chk, _, raw_chk = _call(port, "POST", f"/api/pilot/session/{other}/check", body={}, headers=POST_CREDS)
                     self.assertEqual(st_chk, 409, (other, raw_chk))
-                    self.assertEqual(json.loads(raw_chk)["error"], "vnc_login_active")
+                    self.assertEqual(json.loads(raw_chk)["error"], "access_stop" if stopped else "vnc_login_active")
                     st_stop, _, raw_stop = _call(port, "POST", f"/api/pilot/session/{other}/login-stop", body={}, headers=POST_CREDS)
                     self.assertEqual(st_stop, 409, (other, raw_stop))
                     self.assertEqual(json.loads(raw_stop)["error"], "vnc_session_active")
                     self.assertEqual(json.loads(raw_stop)["active_bookmaker"], "Tipos")
                     st_logout, _, raw_logout = _call(port, "POST", f"/api/pilot/session/{other}/logout", body={}, headers=POST_CREDS)
                     self.assertEqual(st_logout, 409, (other, raw_logout))
-                    self.assertEqual(json.loads(raw_logout)["error"], "vnc_login_active")
-                    self.assertEqual(json.loads(raw_logout)["active_bookmaker"], "Tipos")
+                    self.assertEqual(json.loads(raw_logout)["error"], "access_stop" if stopped else "vnc_login_active")
+                    if not stopped:
+                        self.assertEqual(json.loads(raw_logout)["active_bookmaker"], "Tipos")
                 st_k, _, raw_k = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers=POST_CREDS)
                 self.assertEqual(st_k, 409, raw_k)
                 self.assertEqual(json.loads(raw_k)["error"], "vnc_session_active")
@@ -4042,6 +4101,124 @@ class PilotRoutesTest(unittest.TestCase):
                                 self.assertTrue(any(c["clear_holdoff"] for c in calls))
                     finally:
                         store.close()
+
+
+    def _assert_check_cash(self, routes, store, book, *, expected=None, logged_in=True):
+        """Check the persisted result and both registered response paths without printing money."""
+        post = routes.post_handler(f"/api/pilot/session/{book}/check")[0]
+        code, wire, *_ = post(b"{}", {}, POST_CREDS)
+        self.assertEqual(code, 200)
+        result = json.loads(wire)
+        session = store.get_session(book)
+        self.assertEqual(session.logged_in, logged_in)
+        self.assertTrue(session.balance_minor == expected)
+        code, wire, *_ = routes.get_handler("/api/pilot/status")({}, GET_CREDS)
+        self.assertEqual(code, 200)
+        for item in (result["session"], result["status"]["sessions"][book], json.loads(wire)["sessions"][book]):
+            self.assertEqual(item["logged_in"], logged_in)
+            self.assertTrue(item["balance_minor"] == expected)
+            for key in ("balance_eur", "balance_display"):
+                self.assertEqual(item[key] is not None, expected is not None)
+
+    def test_ownerless_checks_preserve_login_without_account_cash(self):
+        from enum import Enum as _Enum
+        from ..execution.pilot_session_keeper import PilotSessionKeeper, _parse_balance_minor
+
+        class _FakeHealthStatus(str, _Enum):
+            HEALTHY = "HEALTHY"
+
+        enum_reply = {
+                "logged_in": True,
+                "status": _FakeHealthStatus.HEALTHY,
+                "last_checked_at": "2026-12-16T12:30:00Z",
+                "currency": "EUR", "balance_cents": 1500,
+            }
+        now = 1797424200.0
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _, store, _, bridge, _, routes = self._make_stack(root, clock=lambda: now)
+        self.assertEqual(set(bridge.check_responses), set(SESSION_BOOKMAKERS))
+        samples = _health_samples()
+        self.assertEqual(set(samples), set(SESSION_BOOKMAKERS))
+        cases = [("cli", book, reply) for book, reply in bridge.check_responses.items()]
+        cases.append(("enum", "FortunaSK", enum_reply))
+        for source, book, reply in cases:
+            with self.subTest(source=source, book=book), patch.dict(bridge.check_responses, {book: reply}):
+                self.assertNotIn("bookmaker", reply)
+                normalized = normalize_check_session_payload(book, reply, now_ts=now + 1)
+                self.assertTrue(normalized["logged_in"])
+                self.assertEqual(normalized["last_checked_at"], now)
+                self.assertTrue(normalized["balance_minor"] is None)
+                self.assertTrue(_parse_balance_minor(reply, now) is None)
+                amount = samples[book]["balance_minor"]
+                self.assertTrue(_parse_balance_minor(samples[book], now) == amount)
+                keeper = PilotSessionKeeper(store, bridge, clock=lambda: now)
+                if keeper.access_stopped(book):
+                    # A stopped session must reject the check before reading either fixture.
+                    before = store.get_session(book)
+                    post = routes.post_handler(f"/api/pilot/session/{book}/check")[0]
+                    code, wire, *_ = post(b"{}", {}, POST_CREDS)
+                    self.assertEqual((code, json.loads(wire)["error"]), (409, "access_stop"))
+                    with store.session_io():
+                        _, called = keeper._keepalive_one(book, now=now, force=True)
+                    self.assertFalse(called)
+                    self.assertTrue(store.get_session(book) == before and before.balance_minor is None)
+                    code, wire, *_ = routes.get_handler("/api/pilot/status")({}, GET_CREDS)
+                    self.assertEqual(code, 200)
+                    item = json.loads(wire)["sessions"][book]
+                    self.assertTrue(item["access_stopped"] and not item["logged_in"])
+                    self.assertTrue(all(item[k] is None for k in ("balance_minor", "balance_eur", "balance_display")))
+                    continue
+
+                # First prove this book can carry current cash, then replace it with the original reply.
+                with patch.dict(bridge.check_responses, samples):
+                    with store.session_io():
+                        _, called = keeper._keepalive_one(book, now=now, force=True)
+                    self.assertTrue(called)
+                    self.assertTrue(store.get_session(book).balance_minor == amount)
+                    self._assert_check_cash(routes, store, book, expected=amount)
+                self._assert_check_cash(routes, store, book)
+                # The ownerless recheck can neither refresh the independent login nor add cash.
+                keeper = PilotSessionKeeper(store, bridge, clock=lambda: now + 1)
+                with store.session_io():
+                    _, called = keeper._keepalive_one(book, now=now + 1, force=True)
+                self.assertTrue(called)
+                session = store.get_session(book)
+                self.assertTrue(session.logged_in and session.balance_minor is None)
+                self.assertEqual(session.checked_at, now)
+
+    def test_check_cash_requires_matching_source_owner_currency_and_clock(self):
+        now = 1797424230.0
+        book = "FortunaSK"
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        _, store, _, bridge, _, routes = self._make_stack(root, clock=lambda: now)
+        samples = _health_samples()
+        good = samples[book]
+        for field in ("bookmaker", "currency", "checked_at"):
+            with self.subTest(missing=field):
+                bridge.check_responses[book] = good
+                self._assert_check_cash(routes, store, book, expected=good["balance_minor"])
+                bridge.check_responses[book] = {k: v for k, v in good.items() if k != field}
+                self._assert_check_cash(routes, store, book)
+
+        # A reply for another book is a transport error and must not overwrite the previous state.
+        before = store.get_session(book)
+        bridge.check_responses[book] = samples["NikeSK"]
+        post = routes.post_handler(f"/api/pilot/session/{book}/check")[0]
+        code, wire, *_ = post(b"{}", {}, POST_CREDS)
+        self.assertEqual((code, json.loads(wire)["error"]), (503, "wrong_bookmaker_reply"))
+        self.assertTrue(store.get_session(book) == before)
+
+        for case, change, logged_in in (
+            ("foreign", {"currency": "USD"}, True),
+            ("conflicting_currency", {"balance_currency": "USD"}, True),
+            ("other_owner", {"metadata": {"bookmaker": "NikeSK"}}, True),
+            ("missing_check_clock", {"checked_at": None}, False),
+            ("conflicting_clocks", {"observed_at": now}, False),
+            ("stale", {"checked_at": now - store.max_session_age_sec - 1}, False),
+        ):
+            with self.subTest(case=case):
+                bridge.check_responses[book] = {**good, **change}
+                self._assert_check_cash(routes, store, book, logged_in=logged_in)
 
 
 def run() -> None:

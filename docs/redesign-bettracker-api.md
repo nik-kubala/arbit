@@ -227,6 +227,21 @@ samostatné rozhodnutie s dôvodom; neobnovuje staré pokyny. Pri návrate na st
 Inspector vypni finančné trasy a zachovaj celú v2 aj s novými faktmi. **Neotváraj
 v1 ako aktuálnu osobnú knihu.**
 
+### Ručný import relácie: offline prechod a návrat
+
+Pred prechodom zastav import aj všetkých zapisovateľov do PilotStore. Over spoločný
+bod obnovy PilotStore a žurnálu v2 vrátane SQLite sidecarov a pôvodných rezervácií.
+Na izolovanej kópii over otvorenie staršej schémy: pribudne `pilot_sync_evidence_v1`
+a tri triggery. História ani epocha nesmú založiť oprávnenie. Po otvorení, obnove
+alebo zmene verzie treba nové overené čítanie v tej istej inštancii.
+
+Používaj iba spoločne overené verzie Inspectora, zapisovateľov a zdrojov pozorovaní.
+Staré čítanie bez SQL triggery nezachytia a starý Inspector môže ochranu obísť.
+Pri návrate nechaj import zablokovaný, odstav dotknuté procesy a over obe databázy
+spolu. Zachovaj novšie príkazy aj otvorené rezervácie. Pri neistom výsledku over
+pôvodný príkaz v žurnále; neobnovuj jednostranne staršiu kópiu a neopakuj zápis
+s novým časom. Pri chýbajúcej ochrane alebo nejasnej zhode zostaň odstavený.
+
 ### Hranica budúceho AUTO (nie je implementované ani zapínateľné)
 
 Budúci oddelený vykonávateľ by musel garantovať `submit_once(intent_id, signed_permit)`
