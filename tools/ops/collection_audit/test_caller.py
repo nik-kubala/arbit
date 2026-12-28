@@ -69,6 +69,13 @@ def encoded(obj):
     return json.dumps(obj).encode()
 
 
+def gone_group(pid, sig):
+    """Reaped synthetic commands: only a group-existence probe is valid."""
+    if (pid, sig) != (42, 0):
+        raise AssertionError("unexpected process-group signal")
+    raise ProcessLookupError
+
+
 class Contracts(unittest.TestCase):
     def test_inactive_enter_does_not_prove_guard_state_change(self):
         wrong = GUARD.replace(b"StateChangeTimestamp", b"InactiveEnterTimestamp")
@@ -195,12 +202,14 @@ class Controls(unittest.TestCase):
         job = {"script": {"path": "/synthetic/b/rollback.py"}, "stdout": "verified\n"}
         calls = []
         class Fake:
+            pid = 42
+            stdout = stderr = None
             returncode = 0
             def __init__(self, argv, **kw):
                 calls.append((argv, kw))
             def communicate(self, timeout):
                 return b"verified\n", b""
-        with patch.object(c.subprocess, "Popen", Fake):
+        with patch.object(c.subprocess, "Popen", Fake), patch.object(os, "killpg", gone_group):
             c.history(job, lambda: 350*NS)
             for path in ("rollback.py", "/s/../rollback.py", "/s/restore", "//s/rollback.py"):
                 with self.assertRaises(ValueError):
@@ -362,6 +371,84 @@ class PrivateLinux(unittest.TestCase):
                 self.assertTrue(identity._lock(other) == tuple(key))
                 c.release(path, other, key)
 
+    def test_private_release_lock_walk_checks_real_descriptors_and_mount_ids(self):
+        # A private tree models / for the second lock. Only its own fdinfo is read
+        # from procfs; mount topology, hardlink policy and root ownership are fixtures.
+        identity = module("identity")
+        path = c.LOCKS[1]
+        with tempfile.TemporaryDirectory(dir=os.environ["TMPDIR"]) as home, ExitStack() as stack:
+            folder = Path(home) / "opt" / "surebet-server"
+            folder.parent.mkdir(mode=0o700)
+            folder.mkdir(mode=0o700)
+            leaf = folder / ".release.lock"
+            os.close(os.open(leaf, os.O_CREAT | os.O_EXCL | os.O_RDONLY | os.O_NOFOLLOW, 0o600))
+            before = leaf.lstat()
+            pin = [before.st_dev, before.st_ino]
+            root = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            stack.callback(os.close, root)
+            dev = os.fstat(root).st_dev
+            entry, = [line for line in Path(f"/proc/self/fdinfo/{root}").read_text().splitlines()
+                      if line.startswith("mnt_id:")]
+            mount_id = int(entry.split()[1])
+            active = set()
+
+            def relative(name, parent):
+                self.assertTrue(parent in active and name in ("opt", "surebet-server", ".release.lock"))
+
+            def opening(name, flags, *, dir_fd=None):
+                if dir_fd is None:
+                    self.assertEqual(name, "/")
+                    name, dir_fd = ".", root
+                else:
+                    relative(name, dir_fd)
+                fd = os.open(name, flags, dir_fd=dir_fd)
+                active.add(fd)
+                return fd
+
+            def closing(fd):
+                active.remove(fd)
+                os.close(fd)
+
+            def lookup(name, *, dir_fd, follow_symlinks):
+                relative(name, dir_fd)
+                self.assertFalse(follow_symlinks)
+                return os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+
+            node = c.lock_node
+            def owned(name, index, info, key):
+                self.assertTrue(info.st_uid == os.geteuid() and info.st_gid == os.getegid())
+                attrs = {k: getattr(info, k) for k in dir(info) if k.startswith("st_")}
+                attrs.update(st_uid=0, st_gid=0)
+                return node(name, index, types.SimpleNamespace(**attrs), key)
+
+            def proc(name):
+                if name == "/proc/sys/fs/protected_hardlinks":
+                    return types.SimpleNamespace(read_bytes=lambda: b"1\n")
+                if name == "/proc/self/mountinfo":
+                    row = f"{reported} 0 {os.major(dev)}:{os.minor(dev)} / / rw - tmpfs fixture rw\n"
+                    return types.SimpleNamespace(read_bytes=lambda: row.encode())
+                self.assertTrue(name in {f"/proc/self/fdinfo/{fd}" for fd in active})
+                return Path(name)
+
+            local = types.SimpleNamespace(**vars(os))
+            local.open, local.close, local.stat = opening, closing, lookup
+            with patch.object(c, "os", local), patch.object(c, "Path", proc), patch.object(c, "lock_node", owned):
+                reported = mount_id + 1
+                with self.assertRaises(ValueError), c.open_lock(path, pin):
+                    self.fail("wrong mount accepted")
+                self.assertFalse(bool(active))
+                reported = mount_id
+                with c.open_lock(path, pin) as fd:
+                    c.lock_ok(path, fd, pin, False)
+                    c.fcntl.flock(fd, c.fcntl.LOCK_EX | c.fcntl.LOCK_NB)
+                    try:
+                        c.lock_ok(path, fd, pin, True)
+                        self.assertTrue(identity._lock(fd) == tuple(pin))
+                    finally:
+                        c.release(path, fd, pin)
+                self.assertFalse(bool(active))
+                self.assertFalse(bool(c._chains))
+
     def test_private_seqpacket_rejects_untrusted_peer_and_strips_no_trailing_data(self):
         left, right = c.socket.socketpair(c.socket.AF_UNIX, c.socket.SOCK_SEQPACKET)
         with left, right:
@@ -407,6 +494,111 @@ def observe(request, packet_fd, receipt_fd):
 
 
 class Cleanup(unittest.TestCase):
+    def check_reaped_history(self, status, group, expected, fault=None):
+        # A descendant can outlive timeout without keeping either output pipe open.
+        now = 0
+        probes, waits, finished = [], [], []
+
+        def tick():
+            if fault == "tick" and child.returncode is not None:
+                raise TimeoutError
+            return 300*NS - now
+
+        def communicate(timeout):
+            child.returncode = status
+            if fault == "tick":
+                raise c.subprocess.TimeoutExpired("fixture", timeout)
+            if fault == "read":
+                raise OSError
+            if fault == "no-pipes":
+                return None, None
+            return b"verified\n", b""
+
+        def probe(pid, sig):
+            probes.append((pid, sig))
+            if len(probes) > 500:
+                raise AssertionError("unbounded group polling")
+            if group == "denied":
+                raise PermissionError
+            if group == "gone" or (group == "draining" and len(probes) >= 3):
+                raise ProcessLookupError
+
+        def advance(seconds):
+            nonlocal now
+            now += int(seconds * NS)
+            if seconds <= 0 or now > 2*NS:
+                raise AssertionError("cleanup budget exceeded")
+
+        pipe = None if fault == "no-pipes" else types.SimpleNamespace(closed=True, close=lambda: None)
+        child = types.SimpleNamespace(pid=42, returncode=None, stdout=pipe, stderr=pipe,
+                                      communicate=communicate, wait=lambda timeout=None: waits.append(timeout))
+        job = {"script": {"path": "/synthetic/b/rollback.py"}, "stdout": "verified\n"}
+        with patch.object(c, "runtime"), patch.object(c.socket, "socket", return_value=nullcontext(object())), \
+             patch.object(c, "check_parent"), patch.object(c.Attempt, "start"), patch.object(c.Attempt, "left"), \
+             patch.object(c.Attempt, "execute", side_effect=lambda: c.history(job, tick)), \
+             patch.object(c.Attempt, "finish", side_effect=lambda proof: finished.append(len(probes))), \
+             patch.object(c.subprocess, "Popen", return_value=child), \
+             patch.object(c, "os", types.SimpleNamespace(path=os.path, killpg=probe)), \
+             patch.object(c, "time", types.SimpleNamespace(monotonic_ns=lambda: now, sleep=advance)), \
+             patch.object(c.Unresolved, "pending", False):
+            rc = c.main()
+        self.assertEqual(rc, expected)
+        self.assertFalse(waits, "wait on already reaped process")
+        self.assertTrue(probes and all(call == (42, 0) for call in probes))
+        self.assertLessEqual(len(probes), 500)
+        self.assertLessEqual(now, 2*NS)
+        if group == "draining":
+            self.assertGreaterEqual(len(probes), 3)
+        self.assertEqual(finished, [len(probes)] if expected == 0 else [])
+
+    def test_reaped_timeout_or_success_never_finishes_with_survivors(self):
+        for status in (124, 137, -9, 1, 0):
+            with self.subTest(status=status):
+                self.check_reaped_history(status, "survivors", 2)
+
+    def test_reaped_group_must_disappear_before_reporting_the_command_result(self):
+        for group in ("gone", "draining"):
+            for status in (124, 137, 0):
+                with self.subTest(group=group, status=status):
+                    self.check_reaped_history(status, group, 1 if status else 0)
+
+    def test_reaped_group_uncertainty_survives_probe_tick_and_communication_errors(self):
+        with self.subTest(fault="denied"):
+            self.check_reaped_history(0, "denied", 2)
+        for fault in ("tick", "read", "no-pipes"):
+            with self.subTest(fault=fault):
+                self.check_reaped_history(0, "survivors", 2, fault)
+
+    def test_tick_failure_without_pipes_preserves_bounded_reap_and_cleanup_error(self):
+        for expired in (False, True):
+            calls = []
+
+            def wait(timeout):
+                self.assertTrue(0 < timeout <= 2)
+                if expired:
+                    raise c.subprocess.TimeoutExpired("fixture", timeout)
+                child.returncode = -9
+                return -9
+
+            def signal_group(pid, sig):
+                calls.append((pid, sig))
+                if sig == 0:
+                    raise ProcessLookupError
+
+            def tick():
+                raise TimeoutError
+
+            child = types.SimpleNamespace(pid=42, returncode=None, wait=wait, stdout=None, stderr=None)
+            with self.subTest(expired=expired), patch.object(os, "killpg", signal_group), \
+                 patch.object(c.Unresolved, "pending", False):
+                with self.assertRaises((TimeoutError, c.Unresolved, AttributeError)) as failure:
+                    c.completed(child, NS, tick)
+                self.assertIs(type(failure.exception), c.Unresolved if expired else TimeoutError)
+                self.assertEqual(c.Unresolved.pending, expired)
+                self.assertEqual(calls[0], (42, c.signal.SIGKILL))
+                if not expired:
+                    self.assertEqual(calls[1:], [(42, 0)])
+
     def test_unreaped_observer_survives_second_error_in_unlock(self):
         events = []
 
@@ -632,6 +824,7 @@ class TimingLock(unittest.TestCase):
         self.addCleanup(stack.close)
         self.tree, self.opened, self.held, self.acls = {}, {}, set(), set()
         self.reported = {}
+        self.mount_rows = {}
         self.rw_opens = []
         self.pins = [[2, 13], [1, 16]]
         self.mounts = (b"10 9 0:1 / / rw - ext4 fixture rw\n"
@@ -690,8 +883,8 @@ class TimingLock(unittest.TestCase):
                 return self.protected
             self.assertTrue(path.startswith("/proc/self/fdinfo/"))
             fd = int(path.rsplit("/", 1)[1])
-            _, s, _ = self.opened[fd]
-            rows = f"mnt_id:\t{s.st_dev*10}\nino:\t{s.st_ino}\n"
+            name, s, _ = self.opened[fd]
+            rows = self.mount_rows.get(name, f"mnt_id:\t{s.st_dev*10}\n") + f"ino:\t{s.st_ino}\n"
             if fd in self.held:
                 dev, ino = self.reported.get(fd, (s.st_dev, s.st_ino))
                 rows += f"lock:\t1: FLOCK ADVISORY WRITE 41 00:{dev:02x}:{ino} 0 EOF\n"
@@ -792,6 +985,73 @@ class TimingLock(unittest.TestCase):
                 self.fail("ambiguous mount accepted")
         with patch.object(self, "protected", b"0\n"), self.assertRaises(ValueError), c.locks(self.pins):
             self.fail("unprotected hardlinks accepted")
+
+    def separate_tmpfs(self):
+        # Mount table, fdinfo, stat and the external approval are independent fixtures.
+        self.mounts += b"73 20 0:3 / /run/lock rw,nosuid,nodev - tmpfs tmpfs rw\n"
+        self.mount_rows = {"/run": "mnt_id:\t20\n", "/run/lock": "mnt_id:\t73\n",
+                           self.first: "mnt_id:\t73\n"}
+        self.tree["/run/lock"].st_dev = self.tree[self.first].st_dev = 3
+        self.pins[0] = [3, 13]
+
+    def test_exact_separate_tmpfs_keeps_both_original_parents_through_release(self):
+        self.separate_tmpfs()
+        with self.acquired() as fds:
+            for name in ("/run", "/run/lock"):
+                self.assertTrue(any(path == name and node is self.tree[name]
+                                    for path, node, _ in self.opened.values()))
+            c.lock_ok(self.first, fds[0], self.pins[0], True)
+        self.assertEqual(self.rw_opens, [self.first, self.second])
+
+    def test_separate_tmpfs_rejects_bad_parent_device_root_alias_and_covering_mount(self):
+        self.separate_tmpfs()
+        tables = (
+            self.mounts.replace(b"73 20 ", b"73 10 "),
+            self.mounts.replace(b"73 20 ", b"20 20 "),
+            self.mounts.replace(b"0:3 / ", b"0:4 / "),
+            self.mounts.replace(b"0:3 / ", b"0:3 /subtree "),
+            self.mounts.replace(b" /run/lock ", b" /run/other "),
+            self.mounts.replace(b"tmpfs tmpfs", b"ext4 fixture", 1),
+            self.mounts.replace(b"/run/lock rw,nosuid,nodev - tmpfs", b"/run/lock rw,nosuid,nodev - ext4"),
+            self.mounts + b"74 10 0:3 / /alias rw - tmpfs tmpfs rw\n",
+            self.mounts + b"74 73 0:4 / /run/lock rw - tmpfs tmpfs rw\n",
+            self.mounts + b"74 73 0:4 / " + self.first.encode() + b" rw - tmpfs tmpfs rw\n",
+        )
+        for case, table in enumerate(tables):
+            with self.subTest(case=case), patch.object(self, "mounts", table):
+                with self.assertRaises(ValueError), c.locks(self.pins):
+                    self.fail("invalid separate mount accepted")
+                self.assertFalse(self.rw_opens)
+
+    def test_separate_tmpfs_needs_exact_fdinfo_at_entry_and_release(self):
+        self.separate_tmpfs()
+        for path, row in (("/run", "mnt_id:\t73\n"), ("/run/lock", "mnt_id:\t20\n"),
+                          (self.first, "mnt_id:\t20\n"), (self.first, ""),
+                          (self.first, "mnt_id:\t73\nmnt_id:\t73\n")):
+            with self.subTest(path=path), patch.dict(self.mount_rows, {path: row}):
+                with self.assertRaises(ValueError), c.locks(self.pins):
+                    self.fail("ambiguous or mismatched descriptor mount accepted")
+                self.assertFalse(self.rw_opens)
+        with self.assertRaises(ValueError), self.acquired():
+            self.mount_rows["/run/lock"] = "mnt_id:\t20\n"
+
+    def test_separate_tmpfs_does_not_authorize_another_pin_acl_owner_or_path(self):
+        self.separate_tmpfs()
+        with self.assertRaises(ValueError), c.locks([[2, 13], self.pins[1]]):
+            self.fail("approval for the other filesystem accepted")
+        for field, value in (("st_uid", 1), ("st_gid", 1), ("st_mode", stat.S_IFDIR | 0o777)):
+            with patch.object(self.tree["/run/lock"], field, value), self.assertRaises(ValueError), c.locks(self.pins):
+                self.fail("untrusted mount root accepted")
+        with patch.object(self, "acls", {("/run/lock", "system.posix_acl_default")}), \
+             self.assertRaises(ValueError), c.locks(self.pins):
+            self.fail("untrusted mount ACL accepted")
+        other = "/run/lock/other"
+        self.tree[other] = self.tree[self.first]
+        with self.assertRaises(ValueError), c.open_lock(other, self.pins[0]):
+            self.fail("sibling inherited the exception")
+        with self.assertRaises(ValueError), c.secure(self.first):
+            self.fail("ordinary open inherited the exception")
+        self.assertFalse(self.rw_opens)
 
     def test_release_detects_path_swap_and_changed_inode_even_if_pin_still_matches(self):
         for path in ("/run", "/run/lock", self.first):
@@ -982,7 +1242,7 @@ def record(e, checkpoint, witness):
             yield 42, packet, hashlib.sha256(packet).digest()
 
         fake_os = types.SimpleNamespace(path=os.path, stat=status, lstat=lstat, urandom=lambda n: b"\x11"*n,
-                                        uname=lambda: types.SimpleNamespace(nodename="local"))
+                                        uname=lambda: types.SimpleNamespace(nodename="local"), killpg=gone_group)
         for obj, name, replacement in (
                 (c, "os", fake_os), (c, "Path", lambda path: types.SimpleNamespace(read_bytes=lambda: read(path))),
                 (c.time, "time_ns", lambda: 1700000101*NS),
@@ -1016,7 +1276,8 @@ def record(e, checkpoint, witness):
             self.assertEqual((argv[0], argv[-1]), ("/usr/bin/timeout", "--check"))
             self.commands.append(argv[-2])
             out = b"verified\n"
-        return types.SimpleNamespace(returncode=0, communicate=lambda timeout: (out, b""))
+        return types.SimpleNamespace(pid=42, returncode=0, stdout=None, stderr=None,
+                                     communicate=lambda timeout: (out, b""))
 
     def test_raw_timer_is_independent_of_human_display(self):
         # Isolate timer RED from the separate guard timestamp mismatch.
@@ -1093,9 +1354,11 @@ class Flow(unittest.TestCase):
                 run.execute()
 
     def test_history_rejects_outer_timeout_even_when_process_returns_success(self):
-        with patch.object(c.subprocess, "Popen") as process, \
-             patch.object(c.time, "monotonic_ns", side_effect=[0, NS, 250*NS]):
+        times = iter((0, NS))
+        with patch.object(c.subprocess, "Popen") as process, patch.object(os, "killpg", gone_group), \
+             patch.object(c.time, "monotonic_ns", lambda: next(times, 250*NS)):
             proc = process.return_value
+            proc.pid = 42
             proc.returncode = 0
             proc.communicate.return_value = b"ok\n", b""
             with self.assertRaises(ValueError):
@@ -1190,8 +1453,9 @@ class Flow(unittest.TestCase):
             checks.complete()
 
     def test_inspect_requires_exact_success_without_stderr(self):
-        with patch.object(c.subprocess, "Popen") as process:
+        with patch.object(c.subprocess, "Popen") as process, patch.object(os, "killpg", gone_group):
             proc = process.return_value
+            proc.pid = 42
             for rc, out, err in ((0, b"ok inspect\n", b""), (1, b"ok inspect\n", b""),
                                  (0, b"ok inspect\n", b"warning"), (0, b"ok record\n", b"")):
                 proc.returncode = rc
@@ -1301,7 +1565,8 @@ class Flow(unittest.TestCase):
         self.assertEqual(events, [(41, False)])
 
     def test_systemd_query_has_exact_unit_fields_and_no_implicit_local_time(self):
-        with patch.object(c.subprocess, "Popen") as process:
+        with patch.object(c.subprocess, "Popen") as process, patch.object(os, "killpg", gone_group):
+            process.return_value.pid = 42
             process.return_value.communicate.return_value = (GUARD, b"")
             process.return_value.returncode = 0
             data = c.show(c.GUARD, ("MainPID", "ExecMainExitTimestamp"), lambda: 10*NS)

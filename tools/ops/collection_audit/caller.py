@@ -196,30 +196,33 @@ def completed(child, deadline, tick):
             except subprocess.TimeoutExpired:
                 continue
     finally:
-        if child.returncode is None:
-            try:
-                stop_group(child)
-            finally:
-                child.stdout.close()
-                child.stderr.close()
+        try:
+            stop_group(child)
+        finally:
+            with ExitStack() as pipes:
+                for pipe in (child.stdout, child.stderr):
+                    if pipe is not None:
+                        pipes.callback(pipe.close)
 
 
 def stop_group(child):
-    """Only for our unreaped session leader. A reaped timeout can still have descendants."""
-    end = time.monotonic_ns() + 2 * NS
+    """Reap if necessary and confirm group exit, including after a successful communicate."""
     try:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        child.wait(timeout=max(0, end - time.monotonic_ns()) / NS)
+        end = time.monotonic_ns() + 2 * NS
+        if child.returncode is None:
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=max(0, end - time.monotonic_ns()) / NS)
+        # A reaped leader's number may be reused. Only probe, never send a signal.
         while (left := end - time.monotonic_ns()) > 0:
             try:
                 os.killpg(child.pid, 0)
             except ProcessLookupError:
                 return
             time.sleep(min(0.01, left / NS))
-    except (OSError, subprocess.TimeoutExpired):
+    except BaseException:
         raise Unresolved from None
     raise Unresolved
 
@@ -430,7 +433,8 @@ def lock_mounts(path, chain):
             require(point == points[i] and (i == 0 or parent == previous))
         previous = mid
         if path == LOCKS[0] and i:
-            require(point == b"/run" and fs == b"tmpfs")
+            # /run must be its own tmpfs. Only /run/lock may start a second one.
+            require(fs == b"tmpfs" and (point == b"/run" or (i >= 2 and point == b"/run/lock")))
         entry, = [line for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
                   if line.startswith("mnt_id:")]
         require(int(entry.split()[1]) == mid)

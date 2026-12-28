@@ -123,9 +123,14 @@ procesu, kódu a cesty auditu, neaktívne určené služby bez čakajúcej úloh
 a dostatočný odstup od časovača.
 
 Výnimka pre zapisovateľného predka platí iba pri získaní prvého pevného
-zámku: `/run` musí byť `root:root 0755` na vlastnom tmpfs a `/run/lock`
-`root:root 01777` na tom istom pripojení. Všeobecná kontrola ciest ostáva
-prísna. Oba zámky musia byť existujúce regulárne súbory `root:root` s jediným
+zámku: `/run` musí byť `root:root 0755` na vlastnom tmpfs. Adresár
+`/run/lock` musí byť `root:root 01777` na tom istom tmpfs alebo na druhom
+tmpfs pripojenom presne na `/run/lock` priamo pod pripojením `/run`.
+Obe pripojenia musia mať koreň `/`, jednoznačné zariadenie a zhodu
+`mnt_id` s príslušnými FD. Režim adresára nedokazuje topológiu. Správca
+nezávisle overí pôvod pripojení a vylúči bind mounty aj mimo viditeľného
+stromu. Všeobecná kontrola ciest ostáva prísna.
+Oba zámky musia byť existujúce regulárne súbory `root:root` s jediným
 odkazom a externe pripnutou dvojicou dev/ino. Vyžadujú sa lokálne dôveryhodné
 pripojenia bez aliasov a prekrytia, bez symlinkov a ďalších ACL. Pôvodné FD
 predkov zostávajú otvorené až do uvoľnenia. Kontroluj aj väzbu mien na FD,
@@ -147,11 +152,17 @@ Pod oboma `flock(LOCK_EX|LOCK_NB)` vyžaduje úspešný `inspect`, raz pôvodný
 W0B a potom W0C. Historické kontroly bežia z `/`, s presne
 `PATH=/usr/bin:/bin LC_ALL=C LANG=C.UTF-8 TZ=CET HOME=/nonexistent PYTHONDONTWRITEBYTECODE=1`,
 `/usr/bin/timeout -k 2s 240s python3 -I -B <absolútna cesta rollback.py> --check`,
-vonkajší limit 250 s, rc 0, presný stdout, prázdny stderr. Pri nútenom
-ukončení vlastnej skupiny majú prevzatie priameho dieťaťa aj potvrdenie
-zániku skupiny spoločný limit 2 s. `TZ=CET` sa používa iba pre tieto
-historické kontroly. Kontrolné body znovu overujú
+vonkajší limit 250 s, rc 0, presný stdout, prázdny stderr. `TZ=CET`
+sa používa iba pre tieto historické kontroly. Kontrolné body znovu overujú
 piny a prevádzkové podmienky bez opakovania príkazov.
+
+Po každom príkaze (`systemctl`, `busctl`, `inspect`, historické kontroly)
+sa overí zánik celej skupiny aj pri rc 0, vnútornom limite (124/137)
+alebo chybe komunikácie či časovej kontroly. Nútené ukončenie a prevzatie
+ešte neprevzatého dieťaťa zdieľajú s overením skupiny jediný limit 2 s.
+Po prevzatí vedúceho procesu sa používa už len `killpg(pid, 0)`: číslo
+skupiny môže byť znova pridelené. Neistota vrátane chyby overenia znamená
+rc 2 aj pri neskoršej chybe upratovania.
 
 W0B dokladá iba `databases[absolútna cesta auditu].size`. W0C vyžaduje
 historické `marker.present=false`, zhodu `marker.path`, dnešné bajty
@@ -173,8 +184,11 @@ nesprávny režim FD, nezhodu zariadenia alebo inode v riadku `lock:`
 a nejednoznačné či zmenené pripojenie.
 Iba na osobitne schválenom Linuxe spusti
 `/usr/bin/python3.13 -ISB <absolútna cesta test_caller.py> --linux-system -v PrivateLinux`.
-Štyri testy overujú stabilitu `_system()` bez výpisu hodnôt, `flock`
+Päť testov overuje stabilitu `_system()` bez výpisu hodnôt, `flock`
 a `fdinfo` cez W0-F pred zamknutím, počas držby a po odomknutí vlastného
-súboru, anonymný `SOCK_SEQPACKET` a syntetického
-pozorovateľa cez memfd, rúry a `waitid`/`waitpid`. Nedokladajú pripravenosť
+súboru, anonymný `SOCK_SEQPACKET` a syntetického pozorovateľa cez memfd,
+rúry a `waitid`/`waitpid`. Pri druhom zámku prechádza `open_lock` aj
+`lock_mounts` súkromným stromom so skutočnými FD, kontrolou ACL a `mnt_id`.
+Koreň cesty je presmerovaný; vlastníctvo root, tabuľka pripojení a nastavenie
+`protected_hardlinks` sú simulované. Testy nedokladajú pripravenosť
 systemd, produkčných zámkov, ACL, ZFS, kvót, historických skriptov ani časových rezerv.
