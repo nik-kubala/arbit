@@ -45,6 +45,7 @@ unit_files = sorted(
         *root.glob("systemd/*"),
         *root.glob("readonly-pilot/systemd/*"),
         *root.glob("pilot-broker/systemd/*"),
+        *root.glob("pilot-broker/systemd/*.d/*.conf"),
     ]
 )
 assert unit_files, f"No systemd units found under {root}"
@@ -74,6 +75,7 @@ for broker_script in (
     root / "pilot-broker" / "phaseb-pilot-broker",
     root / "pilot-broker" / "phaseb-session-relogin",
     root / "pilot-broker" / "phaseb-exec-broker",
+    root / "pilot-broker" / "phaseb-exec-units",
 ):
     src = broker_script.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(broker_script))

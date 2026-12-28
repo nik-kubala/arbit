@@ -57,6 +57,9 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 | `surebet/execution/readers/` | strictly read-only readers |
 | `deploy/phase-b/pilot-broker/` | privileged execution, session, audit and route brokers |
 
+Exec socket installation, explicit recovery and rollback use `phaseb-exec-units` (see
+`deploy/phase-b/README.md`). Never pull the guard into an exec start or rearm exec on collection recovery.
+
 ## 3. Required checks
 
 All are offline. Never run them against production state or a real bookmaker. Setup, from the repository root:
