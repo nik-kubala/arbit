@@ -330,10 +330,11 @@ def _event_url(slug: str) -> str | None:
 
 
 def _min_multiple(bet: dict) -> int | None:
+    """Význam nuly nie je doložený: rovnako ako chýbajúce pravidlo nič nezakazuje ani neuvoľňuje."""
     vr = bet.get("validationRules")
     if isinstance(vr, dict):
         mm = vr.get("minMultiple")
-        if type(mm) is int and mm >= 0:
+        if type(mm) is int and mm >= 1:
             return mm
     return None
 
@@ -960,7 +961,7 @@ def _repriced(previous: Market, fresh: Market) -> Market:
     detail_at = previous.extra.get("detail_confirmed_at", previous.confirmed_at)
     extra = {**previous.extra, "detail_confirmed_at": detail_at,
              "promo_box": previous.extra.get("promo_box") or fresh.extra.get("promo_box")}
-    for key in ("min_multiple", "min_multiple_at", "native_min_multiple"):
+    for key in ("min_multiple", "min_multiple_at"):
         if key in fresh.extra:
             extra[key] = fresh.extra[key]
         else:
@@ -1126,9 +1127,7 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         base_extra = {"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
                       "params": params, "flags": extras, "special": special,
                       "betting_state": b.get("bettingState"), "promo_box": bid in special_bets}
-        if mm == 0:
-            base_extra["native_min_multiple"] = 0  # význam nuly nie je doložený
-        elif mm is not None:
+        if mm is not None:
             base_extra["min_multiple"] = mm
         if bet_num is not None:
             base_extra["bet_number"] = str(bet_num)

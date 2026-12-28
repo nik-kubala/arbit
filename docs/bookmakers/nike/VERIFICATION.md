@@ -98,6 +98,15 @@ minima po odstránení zápasu. Neúplný prechod nemaže. TTL sa riadi politiko
 **HOLD:** strata histórie po výmaze a súbeh `_check` → `Lane.apply` ostávajú bez zmeny.
 Inspector E2E, spoločná testovacia sada, produkcia ani aktivácia sa v tomto kroku neoverovali.
 
+### Nula mimo verejného exportu – základ `8ca49f05`
+
+Python 3.11.15, 3.13.17 a 3.15.1, bez siete. Pole `native_min_multiple=0` nepozná [C1](../../SHARED_CONTRACTS.md)
+ani žiadny konzument a menilo referenčný výstup `ReferenceParity` (kód 1). Po jeho odstránení sa výstup
+záznamu zhoduje s pôvodnou referenciou z `906539cd` bez jej zmeny (kód 0). Nula dáva rovnaké `extra` ako
+chýbajúce pravidlo a zákaz neruší ani zo zoznamu, čiastočného či úplného detailu:
+`test_min_multiple_order_before_first_detail_and_unknown_zero`,
+`test_min_multiple_zero_never_releases_a_ban_in_export` (kód 1 → 0).
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |

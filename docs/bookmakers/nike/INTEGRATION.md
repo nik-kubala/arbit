@@ -53,7 +53,9 @@ mriežkou pokrývajúcou obmedzené tipy. Nezaradená časť dvojtipu taký dôk
 Pri rovnakom `captured_at` musí byť daná mriežka vo všetkých úplných súpisoch vrátane oneskorených.
 Prázdny súpis teda spochybní jednotku z toho istého času. Kratší zoznam ani čiastočný detail
 do porovnania nevstupujú. Rozpor sám zákaz nevytvára. Zostáva najvyššie nezrušené minimum.
-Nula sa uchová ako `extra.native_min_multiple=0`; jej význam nie je doložený.
+Význam nuly nie je doložený. Hodnota minima sa podľa [C1](../../SHARED_CONTRACTS.md) exportuje iba
+v `extra.min_multiple`; pri nule chýba rovnako ako pri chýbajúcom pravidle.
+Výslovná `1` sa exportuje a sólo stávku neobmedzuje.
 Nula, chýbajúce pravidlo, zoznam ani neúplný detail zákaz nezrušia. Bez známeho zákazu zostáva
 v platnosti pôvodný výpočet spoločného mosta.
 

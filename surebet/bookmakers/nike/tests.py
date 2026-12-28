@@ -2121,16 +2121,23 @@ def test_min_multiple_order_gaps_keep_rules_and_release_proof_without_prices():
 
 
 def test_min_multiple_order_before_first_detail_and_unknown_zero():
+    # C1 pozná iba `min_multiple`. Nula sa neexportuje, výstup je zhodný s chýbajúcim pravidlom.
     ban = _limit_capture("list", 3, 2, price=1.94)
     newer = _limit_capture("list", 4, 0, price=2.19)
+    assert newer["data"]["bets"][0]["validationRules"] == {"minMultiple": 0}
+    detail = _limit_capture("detail", 1, 1)
+    unknown, = _limit_markets(ban, _limit_capture("list", 4, None, price=2.19), detail)
     for pair in ((ban, newer), (newer, ban)):
-        m, = _limit_markets(*pair, _limit_capture("detail", 1, 1))
+        m, = _limit_markets(*pair, detail)
         assert m.confirmed_at == AT + 4 and m.selections[0].price == 2.19
-        assert market_min_multiple(m) == 2 and m.extra.get("native_min_multiple") == 0
+        assert market_min_multiple(m) == 2 and m.extra["min_multiple_at"] == AT + 3
+        assert "native_min_multiple" not in m.extra and m.extra == unknown.extra
     for kind in ("list", "partial", "full"):
-        m, = _limit_markets(_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
-                            _order_capture(kind, 4, 0))
-        assert m.extra.get("native_min_multiple") == 0 and "min_multiple" not in m.extra
+        seed = (_limit_capture("list", 0, 1), detail)
+        m, = _limit_markets(*seed, _order_capture(kind, 4, 0))
+        unknown, = _limit_markets(*seed, _order_capture(kind, 4, None))
+        assert not {"min_multiple", "min_multiple_at", "native_min_multiple"} & m.extra.keys()
+        assert m.extra == unknown.extra
 
 
 def test_min_multiple_order_release_cuts_only_earlier_restrictions():
@@ -2221,6 +2228,16 @@ def _roster_steps():
                 report.market_rejections["combo_only"], [sb.market for sb in found])
 
     return step, result
+
+
+def test_min_multiple_zero_never_releases_a_ban_in_export():
+    for kind in ("list", "partial", "full"):
+        step, result = _roster_steps()
+        step(_limit_capture("detail", 2, 3))
+        state = step(_order_capture(kind, 4, 0, price=2.10))
+        assert "native_min_multiple" not in state[0][0].extra
+        assert result(state, 4, 2.10) == (3, AT + 2, 0, 1, [])
+        assert result(step(_limit_capture("detail", 5, 1, price=2.12)), 5, 2.12) == (1, None, 2, 0, ["btts"])
 
 
 def test_min_multiple_roster_conflict_survives_partial_return():
@@ -3227,6 +3244,7 @@ def run():
     test_min_multiple_order_different_picks_and_ids_are_independent()
     test_min_multiple_order_late_detail_does_not_replace_newer_grid()
     test_min_multiple_order_release_and_unknown_at_same_time()
+    test_min_multiple_zero_never_releases_a_ban_in_export()
     test_min_multiple_roster_conflict_survives_partial_return()
     test_min_multiple_roster_release_survives_shorter_list()
     test_min_multiple_roster_ties_before_or_after_newer_detail()
