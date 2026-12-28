@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import math
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Iterable
 
@@ -329,13 +329,14 @@ def _event_url(slug: str) -> str | None:
     return candidate if ok else None
 
 
-def _min_multiple(bet: dict) -> int:
+def _min_multiple(bet: dict) -> int | None:
+    """Význam nuly nie je doložený: rovnako ako chýbajúce pravidlo nič nezakazuje ani neuvoľňuje."""
     vr = bet.get("validationRules")
     if isinstance(vr, dict):
         mm = vr.get("minMultiple")
-        if type(mm) is int and mm > 1:
+        if type(mm) is int and mm >= 1:
             return mm
-    return 1
+    return None
 
 
 def _safe_price(price) -> float | None:
@@ -670,15 +671,290 @@ def _ot_scope(name: str) -> str:
     return "extra_time" if "vrátane predl" in low or "vrátane predĺ" in low else ""
 
 
-def _definition(market: Market) -> tuple:
-    """Natívna identita a definícia trhu: rovnaké ID nestačí, zhodovať sa musí aj typ, sada výberov,
-    parametre čiary a rozsah v hlavičke – inak môže ísť o iný trh pod znovupoužitým `betId`
-    (napr. totál riadneho času vs 'do rozhodnutia', ktorý nesie ten istý tvar)."""
+def _bet_definition(market: Market) -> tuple:
+    """Rozlíš aj opätovné použitie betId pre iný typ, čiaru, variant či rozsah."""
     raw_params = market.extra.get("params")
     params = tuple(raw_params) if isinstance(raw_params, (list, tuple)) else ()
-    return (market.type_id, frozenset((s.id, s.name) for s in market.selections),
-            params, bool(market.extra.get("special")),
+    return (market.type_id, params, bool(market.extra.get("special")),
             market.name if market.type_id in _TEAM_TOTAL_TYPES else _ot_scope(market.name))
+
+
+def _tips(market: Market) -> frozenset:
+    return frozenset((s.id, s.name) for s in market.selections)
+
+
+def _definition(market: Market) -> tuple:
+    return _bet_definition(market), _tips(market)
+
+
+def _merge_price(previous: Market, fresh: Market) -> Market:
+    """Pri zhodnom čase a definícii má blokácia tipu prednosť v oboch poradiach."""
+    at, prior = fresh.confirmed_at or 0.0, previous.confirmed_at or 0.0
+    if at != prior:
+        return previous if at < prior else fresh
+    # Pri spore o minimum ostáva prvá cena. Zákaz sólo však nesmie zakryť uzamknutie.
+    keep = previous.extra.get("min_multiple", 1) > 1 or fresh.extra.get("min_multiple", 1) > 1
+    chosen, other = (previous, fresh) if keep else (fresh, previous)
+    blocked = {s.id: s for s in other.selections if not s.offered}
+    if not blocked:
+        return chosen
+    return replace(chosen, selections=tuple(
+        replace(blocked[s.id], role=s.role) if s.offered and s.id in blocked else s
+        for s in chosen.selections))
+
+
+def _parts(markets: Iterable[Market], bids=None) -> dict[str, list[Market]]:
+    parts = {}
+    for m in markets:
+        bid = m.extra.get("bet_id")
+        if bids is None or bid in bids:
+            parts.setdefault(bid, []).append(m)
+    return parts
+
+
+def _bet_tips(parts: Iterable[Market], definition: tuple) -> frozenset:
+    return frozenset(tip for part in parts if _bet_definition(part) == definition for tip in _tips(part))
+
+
+@dataclass(slots=True)
+class _Rule:
+    bans: dict[int, float]
+    # Aj jednotku mimo okna súpisov môže dodatočne spochybniť súčasný detail.
+    released: float = 0.0
+    pending: set[float] = field(default_factory=set)
+
+    def restrict(self, minimum: int, at: float) -> None:
+        # Novší aspoň taký silný zákaz prekryje starší pre každý možný čas uvoľnenia.
+        if any(n >= minimum and t >= at for n, t in self.bans.items()):
+            return
+        self.bans = {n: t for n, t in self.bans.items() if n > minimum or t > at}
+        self.bans[minimum] = at
+
+    def effective(self, tips: frozenset, releases) -> tuple[int, float]:
+        """Zrušenie pokrýva všetky obmedzené tipy. Remízu vyhráva zákaz."""
+        released = 0.0
+        for grid, proof in releases:
+            if tips <= grid:
+                released = max(released, proof.released, max(proof.pending, default=0.0))
+        minimum, stamp = 1, 0.0
+        for limit, at in self.bans.items():
+            if at >= released:
+                minimum, stamp = max(minimum, limit), max(stamp, at)
+        return minimum, stamp
+
+
+_ROSTER_TIMES = 64
+_DISTINCT_ROSTERS = 4
+
+
+@dataclass(slots=True)
+class NativeLimits:
+    """Časy natívnych miním podľa stávky a mriežky. Bez trhov, kurzov či času ich potvrdenia."""
+    event: tuple
+    rules: dict[tuple, _Rule] | None
+    rosters: dict[float, frozenset] = field(default_factory=dict)
+    evicted_through: float = 0.0
+    lost_start: float | None = None
+    active: dict[str, tuple[int, float]] = field(default_factory=dict)
+
+    def project(self, fixture: Fixture) -> Fixture:
+        """Maskuj až výstup. Ďalšie zlúčenie potrebuje pôvodné minimum pri cene vrátane výslovnej 1."""
+        if not self.active:
+            return fixture
+        markets = tuple(_apply_limit(m, *self.active[m.id]) if m.id in self.active else m
+                        for m in fixture.markets)
+        if any(a is not b for a, b in zip(markets, fixture.markets)):
+            return replace(fixture, markets=markets)
+        return fixture
+
+    def observe_complete(self, at: float, grids: set[tuple], ones: set[tuple]) -> None:
+        """V rovnakom čase musí mriežku potvrdiť každý úplný súpis, aj oneskorený."""
+        previous = self.rosters.pop(at, None)
+        if previous is None and at <= self.evicted_through:
+            # Nevieme vylúčiť skorší rozpor. Opakovanie už nesmie založiť nový dôkaz,
+            # ale neprítomnosť mriežky vyvracia aj poslednú uchovanú jednotku.
+            for key, rule in self.rules.items():
+                if rule.released == at and key not in grids:
+                    rule.released = 0.0
+            return
+        if previous is not None:
+            grids.intersection_update(previous)
+            for key, rule in self.rules.items():
+                if key not in grids:
+                    rule.pending.discard(at)
+        for key in ones & grids:
+            self.rules.setdefault(key, _Rule({})).pending.add(at)
+
+        # Zhodné súpisy zdieľajú jedinú množinu identít. Poradie doručenia chráni aj
+        # práve doručený starší dôkaz pred okamžitým vyradením z okna.
+        unique = {roster: roster for roster in self.rosters.values()}
+        common = frozenset(grids)
+        self.rosters[at] = unique.get(common, common)
+        while len(self.rosters) > _ROSTER_TIMES or len(set(self.rosters.values())) > _DISTINCT_ROSTERS:
+            oldest = next(iter(self.rosters))
+            del self.rosters[oldest]
+            self.evicted_through = max(self.evicted_through, oldest)
+            for rule in self.rules.values():
+                if oldest in rule.pending:
+                    rule.pending.remove(oldest)
+                    rule.released = max(rule.released, oldest)
+
+    def suspended(self, start: float | None) -> bool:
+        return self.rules is None or (self.lost_start is not None and start in (None, self.lost_start))
+
+    def overflow(self, start: float | None) -> None:
+        # Jeden stratený termín vieme označiť aj pri návrate naň. Ak stratu nemožno
+        # ohraničiť naň, bez pravidiel nemôžeme overiť žiadny termín tohto zápasu.
+        if start is None or self.lost_start not in (None, start):
+            self.rules = None
+            self.rosters.clear()
+        else:
+            self.lost_start = start
+            self.rules = {key: rule for key, rule in self.rules.items() if key[0] != start}
+
+
+def _event_key(fx: Fixture) -> tuple:
+    return fx.id, fx.sport_raw, fx.home, fx.away, fx.start
+
+
+def _bounded_key(bid: str, definition: tuple, tips: frozenset) -> bool:
+    typ, params, _, scope = definition
+    return (len(params) <= 16 and len(tips) <= 32
+            and all(isinstance(v, (int, float, str, type(None))) and (not isinstance(v, str) or len(v) <= 256)
+                    for v in (bid, typ, scope, *params))
+            and all(len(code) <= 256 and len(name or "") <= 256 for code, name in tips))
+
+
+def _apply_limit(market: Market, minimum: int, stamp: float) -> Market:
+    extra = dict(market.extra)
+    if minimum > 1:
+        extra["min_multiple"] = minimum
+    elif extra.get("min_multiple", 1) > 1:
+        extra.pop("min_multiple")
+    if minimum > 1 and stamp != market.confirmed_at:
+        extra["min_multiple_at"] = stamp
+    else:
+        extra.pop("min_multiple_at", None)
+    return market if extra == market.extra else replace(market, extra=extra)
+
+
+def retain_limits(held: NativeLimits | None, fixture: Fixture, source: Fixture, *,
+                  proof: bool = False, known_start: float | None = None) -> tuple[NativeLimits | None, Fixture]:
+    """`source` je pôvodná odpoveď aj pri oneskorení, `fixture` už má vybrané ceny.
+
+    Jednotku dokazujú iba úplné detaily s overenou identitou a všetkými časťami stávky.
+    Jej čas potrebujeme aj po výpadku trhu: starší zákaz môže ešte len prísť.
+    """
+    if held and held.rules is None:
+        return held, fixture
+    event = _event_key(fixture)
+    proof = proof and all(event) and event == _event_key(source) and not fixture.identity_conflict
+    # Aj súpis bez pravidiel alebo bez jedinej stávky môže neskôr rozhodnúť o zhode.
+    observed = _parts(m for m in source.markets if source.complete or m.extra.get("min_multiple", 0) > 1)
+    if not held and not source.complete and not observed:
+        return None, fixture
+    if held is None:
+        held = NativeLimits(event, {})
+    rules = held.rules
+    # Chýbajúci štart nie je zmena termínu ani dôkaz uvoľnenia. Pred prvým známym
+    # termínom mohli pribudnúť iba zákazy; naviaž ich naň práve raz.
+    active_start = fixture.start if fixture.start is not None else held.event[-1]
+    if active_start is None:
+        active_start = known_start
+    if active_start is not None and held.event[-1] is None:
+        for key in tuple(rules):
+            if key[0] is None:
+                target = rules.setdefault((active_start, *key[1:]), _Rule({}))
+                for minimum, at in rules.pop(key).bans.items():
+                    target.restrict(minimum, at)
+    if active_start is not None and (not rules or active_start != held.event[-1]):
+        held.event = (*event[:-1], active_start)
+    start = source.start if source.start is not None else active_start
+    # Pri presune môže iba čakajúca odpoveď niesť ID súťaže či zápasu.
+    # Nezlúč jej zákaz s iným dôkazom, kým hlavička nového termínu tieto ID neoverí.
+    pending_id = None
+    oversized_id = False
+    if start != active_start:
+        competition = source.competition_id if not fixture.competition_id else None
+        refs = frozenset(source.refs.values()) if not fixture.refs else frozenset()
+        if competition or refs:
+            pending_id = competition, refs
+            oversized_id = len(competition or "") > 256 or any(len(ref) > 256 for ref in refs)
+    grids = set()
+    ones = set()
+    if held.suspended(start):
+        observed.clear()
+    for bid, parts in observed.items():
+        # V jednej natívnej odpovedi vzniknú obe časti z tej istej stávky.
+        definition = _bet_definition(parts[0])
+        tips = _bet_tips(parts, definition)
+        if not tips:
+            continue
+        limit = parts[0].extra.get("min_multiple", 0)
+        release = limit == 1 and proof and held.event == event and all(p.semantics for p in parts)
+        if oversized_id or not _bounded_key(bid, definition, tips):
+            if limit > 1 or release:
+                held.overflow(start)
+                fixture = replace(fixture)
+                # Po zmene štartu treba spočítať aj práve skryté pôvodné mriežky.
+                rules = held.rules
+                if rules is None:
+                    return held, fixture
+                break
+            continue
+        key = start, bid, definition, tips, None
+        if source.complete:
+            grids.add(key)
+        if limit > 1:
+            rule = rules.setdefault((start, bid, definition, tips, pending_id), _Rule({}))
+            rule.restrict(limit, source.confirmed_at)
+        elif release:
+            ones.add(key)
+    if source.complete and not held.suspended(start):
+        held.observe_complete(source.confirmed_at, grids, ones)
+    if not rules and not held.active:
+        return held, fixture
+
+    # Časy rôznych miním nezlievaj: po 3@t2, 1@t3, 2@t4 má zostať iba 2@t4.
+    current = _parts(fixture.markets, {key[1] for key in rules})
+    releases = {}
+    for (term, bid, definition, tips, _), rule in rules.items():
+        if term == active_start and (rule.released or rule.pending):
+            releases.setdefault((bid, definition), []).append((tips, rule))
+    history = {}
+    active = {}
+    for key, rule in tuple(rules.items()):
+        term, bid, definition, tips, pending = key
+        if pending and term == active_start:
+            competition, refs = pending
+            if ((competition and fixture.competition_id and competition != fixture.competition_id)
+                    or (refs and fixture.refs and refs != set(fixture.refs.values()))):
+                del rules[key]
+                continue
+        if not (rule.bans or rule.released or rule.pending):
+            del rules[key]
+            continue
+        parts = current.get(bid, ()) if term == active_start else ()
+        seen = _bet_tips(parts, definition)
+        # Jeden záznam na aktuálnu mriežku, navyše najviac 64 historických dôkazov na zápas.
+        history[term] = history.get(term, 0) + max(1, len(rule.bans)) - int(not pending and seen == tips)
+        if not rule.bans or not seen or not (seen <= tips or tips <= seen):
+            continue
+        minimum, stamp = rule.effective(tips, releases.get((bid, definition), ()))
+        for part in parts:
+            if _bet_definition(part) == definition and (minimum > 1 or part.extra.get("min_multiple", 1) > 1):
+                old, at = active.get(part.id, (1, 0.0))
+                active[part.id] = max(minimum, old), max(stamp, at)
+
+    total = sum(history.values())
+    if total > 64:
+        lost = next((term for term, n in history.items() if n > 64 and total - n <= 64), None)
+        held.overflow(lost)
+        fixture = replace(fixture)  # Zneplatni cache aj bez zmeny cien.
+    if held.active != active:
+        held.active = active
+        fixture = replace(fixture)  # Aj oneskorené pravidlo zneplatní cache výstupu.
+    return held, fixture
 
 
 def _consistent(previous: Market, fresh: Market) -> bool:
@@ -687,6 +963,26 @@ def _consistent(previous: Market, fresh: Market) -> bool:
     return (_definition(previous) == _definition(fresh) and
             (fresh.semantics == previous.semantics or
              (fresh.semantics is not None and previous.semantics is None)))
+
+
+def merge_detail(fresh: Fixture, prior: tuple[Market, ...], listed: tuple[Market, ...]) -> tuple[Market, ...]:
+    """Úplný detail určuje súpis k svojmu času. Ceny vyberáme tu, pravidlá v `retain_limits`."""
+    at = fresh.confirmed_at
+    markets = fresh.markets
+    tied = {m.id: m for m in prior if m.confirmed_at == at and m.semantics is not None}
+    if tied:
+        # Konflikt pri rovnakom čase smie zablokovať sólo, nie prepísať už dokázanú cenu.
+        markets = tuple(
+            _merge_price(tied[m.id], m) if m.id in tied and _consistent(tied[m.id], m) else m
+            for m in markets)
+    for catalogue in (prior, listed):
+        newer = {m.id: m for m in catalogue if (m.confirmed_at or 0) > at}
+        if newer:
+            markets = merge_catalogue(markets, newer.values())
+            # Pri rozdielnej mriežke sa nedajú preniesť roly. Ponechaj celý novší záznam.
+            markets = tuple(newer[m.id] if m.id in newer and newer[m.id].confirmed_at > m.confirmed_at
+                            else m for m in markets)
+    return markets
 
 
 def _repriced(previous: Market, fresh: Market) -> Market:
@@ -698,11 +994,16 @@ def _repriced(previous: Market, fresh: Market) -> Market:
     roles = {s.id: s.role for s in previous.selections}
     known = bool(fresh.extra.get("betting_state"))
     detail_at = previous.extra.get("detail_confirmed_at", previous.confirmed_at)
+    extra = {**previous.extra, "detail_confirmed_at": detail_at,
+             "promo_box": previous.extra.get("promo_box") or fresh.extra.get("promo_box")}
+    for key in ("min_multiple", "min_multiple_at"):
+        if key in fresh.extra:
+            extra[key] = fresh.extra[key]
+        else:
+            extra.pop(key, None)
     return replace(fresh, semantics=previous.semantics, note=previous.note,
                    selections=tuple(replace(s, role=roles.get(s.id)) for s in fresh.selections),
-                   status=fresh.status if known else previous.status,
-                   extra={**previous.extra, "detail_confirmed_at": detail_at,
-                          "promo_box": previous.extra.get("promo_box") or fresh.extra.get("promo_box")})
+                   status=fresh.status if known else previous.status, extra=extra)
 
 
 def merge_catalogue(previous: Iterable[Market], fresh: Iterable[Market]) -> tuple[Market, ...]:
@@ -728,12 +1029,12 @@ def merge_catalogue(previous: Iterable[Market], fresh: Iterable[Market]) -> tupl
             prev = old.get(part.id)
             if prev is None:
                 out.append(part)
-            elif ((part.confirmed_at or 0.0) < (prev.confirmed_at or 0.0)
-                  or _definition(prev) != _definition(part)):
+            elif (part.confirmed_at or 0) < (prev.confirmed_at or 0) or _definition(prev) != _definition(part):
                 out.append(prev)
+            elif prev.transport == "CDP:list" and "detail_confirmed_at" not in prev.extra:
+                out.append(_merge_price(prev, part))
             else:
-                out.append(part if prev.transport == "CDP:list" and "detail_confirmed_at" not in prev.extra
-                           else _repriced(prev, part))
+                out.append(_merge_price(prev, _repriced(prev, part)))
             seen.add(part.id)
     out.extend(m for m in old.values() if m.id not in seen)
     # Krížová kontrola 1X2 <-> dvojtip len pri rôznych časových pečiatkach (>30 s): staršiu časť pozastaví,
@@ -786,8 +1087,9 @@ def merge_markets(previous: Iterable[Market], fresh: Iterable[Market]) -> tuple[
     seen: set[str] = set()
     for m in fresh:
         prev = old.get(m.id)
-        stale = prev is not None and (m.confirmed_at or 0.0) < (prev.confirmed_at or 0.0)
-        out.append(prev if prev is not None and (stale or not _consistent(prev, m)) else m)
+        if prev is not None:
+            m = _merge_price(prev, m) if _consistent(prev, m) else prev
+        out.append(m)
         seen.add(m.id)
     out.extend(m for m in old.values() if m.id not in seen)
     return tuple(out)
@@ -860,7 +1162,7 @@ def _markets(bets: Iterable[dict], *, at: float, sport: str | None,
         base_extra = {"bet_id": bid, "channel": b.get("channelId"), "game": b.get("game"),
                       "params": params, "flags": extras, "special": special,
                       "betting_state": b.get("bettingState"), "promo_box": bid in special_bets}
-        if mm > 1:
+        if mm is not None:
             base_extra["min_multiple"] = mm
         if bet_num is not None:
             base_extra["bet_number"] = str(bet_num)
