@@ -76,11 +76,61 @@ Ochrana tohto rozpočtu pre Phase B má štyri vrstvy:
    - `phase-b-kill-switch-check.sh` kontroluje `MemAvailable:` v `/proc/meminfo` s tvrdým minimom `12 GiB` (zhodne s `MemoryMax=4G` a `PHASE_B_MIN_MEM_AVAILABLE_GIB=12`).
    - Pokus znížiť `PHASE_B_MIN_MEM_AVAILABLE_GIB` pod `12` alebo chýbajúce `/proc/meminfo` skončí fail-closed STOP (rovnaká zásada ako `collection_guard.py`: chýbajúca metrika je STOP).
 3. **Väzba na `surebet-server-collection-guard.service`:**
-   - Všetky Phase B služby (`exec`, `xvfb`, `vnc`) majú `BindsTo=surebet-server-collection-guard.service` a `After=surebet-server-collection-guard.service`. Ak guard na `proxmox2` spustí STOP, `systemd` okamžite zastaví aj Phase B.
+   - Služby `exec`, `xvfb`, `vnc` majú `BindsTo=surebet-server-collection-guard.service` a `After=surebet-server-collection-guard.service`. Exec **broker** má osobitný postup nižšie.
 4. **Žiadne automatické reštarty (`Restart=no`):**
    - Zabráni reštartovej slučke pod tlakom aj zakázanému opakovanému podaniu po `*_UNCERTAIN`.
 
 ---
+
+### Exec broker: samostatný postup operátora
+
+Socket aj služba vyžadujú už aktívny guard (`Requisite` + `After`), schválenie a živý proces guardu.
+`StopPropagatedFrom` pokrýva príkaz STOP. Pri samovoľnom zániku guardu jeho `ExecStopPost` zaradí
+zastavenie oboch jednotiek bez čakania. Broker kontroluje živý proces aj pred odovzdaním požiadavky.
+Pri ukončení čaká na rozpracované operácie, ale ich dokončenie nie je zaručené. Predvolený
+`KillMode=control-group` posiela SIGTERM aj podprocesom; po `TimeoutStopSec=15s` môže nasledovať
+SIGKILL. Pri neistom výsledku zachovaj HALT, over stav a podanie neopakuj.
+Session, audit a PREMATCH majú vlastný životný cyklus.
+
+Použi `pilot-broker/phaseb-exec-units AKCIA` z overenej verzie Phase B (systemd ≥ 249). Bez `--apply`
+je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu jednotiek a kontrolu návratu.
+
+1. Po STOP najprv uchovaj dôkazy. `stop --apply` odstaví len exec pár aj bez guardu. Zachová `failed`
+   aj pri `trigger-limit-hit`. Pri `inactive` aj `failed` vyžaduje pre obe jednotky stabilný stav bez
+   čakajúcej úlohy, riadiaceho PID, hlavného PID služby a procesov v cgroup v2. Cesta socketu musí
+   chýbať v súborovom systéme aj v `/proc/1/net/unix`. Platí aj po `daemon-reload`, pri maske či
+   chýbajúcej jednotke. Neúplný alebo meniaci sa dôkaz ponechá blokáciu štartu.
+2. `install --apply` pri odstavenom zbere nahradí obe jednotky a pridá guardu `60-phase-b-exec.conf`.
+   Nespúšťa ich. Broker musí byť z rovnakého vydania v `/opt/surebet-phase-b/current`. Bežný
+   `provision-phase-b.sh` ani `surebet-release` túto inštaláciu nespravujú.
+   **Pri zmene obsahu drop-inu** najprv over jeho zhodu s pôvodným vydaním, spusti `rollback --apply`
+   z pôvodného vydania a až potom `install --apply` z nového. Neznámy súbor ani symlink nemaž a neprepisuj.
+3. Až po diagnostike, samostatnom schválení zberu a overení všetkých STOP použi `start --apply`.
+   Overí načítané väzby a odmietne dodatočné drop-iny exec páru. Len tento príkaz po overení
+   odstavenia oboch jednotiek uvoľní prípadný `failed` na exec páre. Spustí len socket.
+   Obnova zberu sama socket nespúšťa. LIVE ostáva vypnuté.
+4. Pred návratom staršieho brokera pri odstavenom zbere použi `rollback --apply`: zastaví a zamaskuje
+   obe exec jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
+   vyžaduje opätovnú inštaláciu opravenej verzie a samostatný štart.
+
+**Núdzový STOP pri súbežnej zmene:** najprv `stop --apply`. Na spoločný zámok `surebetctl` čaká najviac
+30 s; ostatné akcie pri obsadení končia ihneď. Každé volanie `systemctl` má samostatný limit 30 s.
+Pri nepotvrdenom STOP môžu jednotky stále bežať. Každá operácia má vlastnú značku
+`/run/surebet-phase-b-exec-stop.pending.v1-*`. Prerušený štart, výmena jednotiek aj neúspešné
+odstavenie blokujú ďalší štart cez CLI. Po páde zopakuj `stop --apply`: po overení oboch stavov
+odstráni iba rozpoznané opustené požiadavky zachytené pred STOP. Súbežné požiadavky ostávajú chránené.
+Starú značku `.pending`, neznámy súbor alebo symlink ponechá na kontrolu operátorovi. Blokujú štart,
+odstavenie je naďalej možné. Zámok ani značky neodstraňuj ručne.
+
+Ak treba priamo odstaviť jednotky, zachovaj rovnaký zámok aj pri núdzovom zásahu:
+
+```bash
+flock -w 30 /run/surebetctl.lock timeout 30s systemctl stop \
+  surebet-phase-b-exec-broker.socket surebet-phase-b-exec-broker.service
+```
+
+Pri obsadení zámku sa príkaz nemusí vykonať. Ak odstavenie nevieš potvrdiť, eskaluj ho operátorovi.
+Po skončení súbežnej zmeny zopakuj `stop --apply` na overenie oboch stavov. Neštartuj socket priamo.
 
 ## 4. On-demand Xvfb + SSH-tunelovaný VNC (manuálne prihlásenie / 2FA / CAPTCHA)
 

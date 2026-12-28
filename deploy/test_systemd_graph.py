@@ -20,14 +20,15 @@ ROOT = Path(__file__).resolve().parent
 PROFILES = {"templates": ROOT / "systemd", "snapshot": ROOT / "production/systemd"}
 SUFFIXES = {".service", ".socket", ".timer", ".target", ".slice"}
 GUARD = "surebet-server-collection-guard.service"
-LINKS = {"BindsTo", "Requires", "Wants", "Upholds", "PartOf", "After", "Before", "JoinsNamespaceOf"}
+LINKS = {"BindsTo", "Requires", "Wants", "Upholds", "PartOf", "After", "Before", "JoinsNamespaceOf",
+         "Requisite", "StopPropagatedFrom"}
 MEMORY = {"MemoryHigh", "MemoryMax", "MemorySwapMax", "CPUQuota", "CPUWeight", "TasksMax"}
 FIELDS = {
-    "Unit": LINKS,
+    "Unit": LINKS | {"AssertPathExists", "AssertPathIsDirectory", "DefaultDependencies", "RefuseManualStart"},
     "Service": MEMORY | {"Type", "Slice", "KillMode", "KillSignal", "TimeoutStopSec", "Restart",
                          "ExecStart", "ExecStopPost", "WatchdogSec"},
     "Slice": MEMORY,
-    "Socket": {"Accept", "Service"},
+    "Socket": {"Accept", "Service", "RemoveOnStop", "FlushPending"},
     "Timer": {"Unit"},
 }
 
@@ -168,7 +169,7 @@ class ServiceGraph(unittest.TestCase):
                     count = len(stopped)
                     stopped.update(name for name, row in units.items()
                                    if any(stopped.intersection(row.get(key, ()))
-                                          for key in ("BindsTo", "Requires", "PartOf")))
+                                          for key in ("BindsTo", "Requires", "PartOf", "StopPropagatedFrom")))
                     if len(stopped) == count:
                         break
                 for service in ("server-inspector", "server-monitor", "phase-b-session-broker",
@@ -176,10 +177,45 @@ class ServiceGraph(unittest.TestCase):
                     name = f"surebet-{service}.service"
                     self.assertIn(name, units)
                     self.assertNotIn(name, stopped)
-                for service in ("server-scanner", "server-gateway", "server-browser@", "phase-b-exec-broker"):
+                for service in ("server-scanner", "server-gateway", "server-browser@"):
                     name = f"surebet-{service}.service"
                     self.assertIn(GUARD, units[name]["BindsTo"], name)
                     self.assertIn(name, stopped)
+                for suffix in ("socket", "service"):
+                    self.assertIn(f"surebet-phase-b-exec-broker.{suffix}", stopped)
+
+    def test_exec_activation_never_starts_guard_and_stops_on_guard_exit(self):
+        sock = "surebet-phase-b-exec-broker.socket"
+        svc = "surebet-phase-b-exec-broker.service"
+        for profile, units in self.profiles.items():
+            with self.subTest(profile=profile):
+                self.assertEqual(units[sock]["Activates"], svc)
+                # Socket activation and direct start must both leave even a stale approval inert.
+                pending = [sock, svc]
+                seen = set()
+                while pending:
+                    name = pending.pop()
+                    if name in seen:
+                        continue
+                    seen.add(name)
+                    for key in ("BindsTo", "Requires", "Wants", "Upholds"):
+                        pending.extend(units.get(name, {}).get(key, []))
+                self.assertNotIn(GUARD, seen)
+                for name in (sock, svc):
+                    for key in ("Requisite", "After", "StopPropagatedFrom"):
+                        self.assertIn(GUARD, units[name][key], name)
+                    self.assertEqual(units[name]["AssertPathExists"], "/run/surebet-server/live-approved")
+                    self.assertEqual(units[name]["AssertPathIsDirectory"], "/run/surebet-phase-b-exec-guard/active")
+                self.assertIn(sock, units[svc]["BindsTo"])
+                self.assertEqual(units[svc]["RefuseManualStart"], "yes")
+                self.assertEqual(units[svc]["Restart"], "no")
+                # A normal socket's Before=sockets.target would order it before the guard via basic.target.
+                self.assertEqual(units[sock]["DefaultDependencies"], "no")
+                self.assertIn("shutdown.target", units[sock]["Before"])
+                self.assertEqual(units[sock]["FlushPending"], "yes")
+                self.assertEqual(units[sock]["RemoveOnStop"], "yes")
+                # Spontaneous exit (including a watchdog kill) need not have a stop job.
+                self.assertIn(f"-/usr/bin/systemctl --no-block stop {sock} {svc}", units[GUARD]["ExecStopPost"])
 
     def test_resource_envelope(self):
         for profile, units in self.profiles.items():
