@@ -666,7 +666,12 @@ def test_ingest_http() -> None:
         assert call("POST", "/ingest/v1/batches", b"{}", Authorization="Bearer zly")[0] == 401
         assert call("POST", "/ingest/v1/batches", b"{}", **auth)[0] == 415
         assert call("POST", "/ingest/v1/batches", b"{", **js)[1]["error"] == "invalid_json"
-        assert call("POST", "/ingest/v1/batches", b"x" * 200_001, **js)[0] == 413
+        # Na hranici server prečíta celé telo. Nad limitom odmieta už hlavičku:
+        # súbežné odosielanie tela by pretekalo so zatvorením spojenia po 413.
+        code, out, _ = call("POST", "/ingest/v1/batches", b"x" * 200_000, **js)
+        assert code == 400 and out["error"] == "invalid_json"
+        code, out, r = call("POST", "/ingest/v1/batches", **js, **{"Content-Length": "200001"})
+        assert code == 413 and out["error"] == "too_large" and r.getheader("Connection") == "close"
         bomb = gzip.compress(b" " * 5_000_000)                     # malé telo, obrovské po rozbalení
         assert call("POST", "/ingest/v1/batches", bomb, **js, **{"Content-Encoding": "gzip"})[0] == 413
         assert call("GET", "/nic", **auth)[0] == 404

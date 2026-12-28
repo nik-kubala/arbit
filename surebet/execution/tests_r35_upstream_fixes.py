@@ -315,6 +315,9 @@ class TestUpstreamP15DirectClear(unittest.TestCase):
         state["betslip_wrapper"].children['[data-test="betslip-leg"]'][0].children[
             '[data-test="betslip-leg-remove-button"]'
         ] = [remove_btn]
+        self.assertEqual(ad.submit_leg(prep, dry_run=False).reason, "receipt_binding_unverified")
+        self.assertEqual(state["submit_clicks"], 0)
+        ad.receipt_binding_verified = True
         self.assertEqual(ad.submit_leg(prep, dry_run=False).reason, "pre_submit_odds_policy_unproven")
         self.assertEqual(state["submit_clicks"], 0)
         # Isolate dispatch in the fake driver; Fortuna's real allowlist stays empty.

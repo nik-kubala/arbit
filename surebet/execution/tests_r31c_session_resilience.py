@@ -96,6 +96,13 @@ class TestR31cSessionResilience(unittest.TestCase):
             )
             res = keeper.run_cycle(now_ts=run_ts, force=False)
             for bm, _op, _reply, expected_reason in cases:
+                if bm == "MonacoBetSK":
+                    self.assertNotIn(bm, res)
+                    self.assertNotIn((_op, bm), bridge.calls)
+                    sess = store.get_session(bm)
+                    self.assertEqual((sess.checked_at, sess.logged_in, sess.manual_vnc_required), (NOW, True, False))
+                    self.assertEqual(keeper._is_deferred(_reply), (True, "deferred_busy", expected_reason))
+                    continue
                 self.assertEqual(res[bm]["outcome"], "deferred_busy", (bm, res[bm]))
                 self.assertEqual(res[bm]["detail"], expected_reason, (bm, res[bm]))
                 sess = store.get_session(bm)
@@ -178,10 +185,10 @@ class TestR31cSessionResilience(unittest.TestCase):
             self.assertEqual(store.get_session("NikeSK").attention_reason, "http_403_forbidden")
             self.assertEqual(len(tg.alerts), 2)
 
-    def test_startup_reconcile_recovers_tipsport_and_monacobet_from_probe_failed_manual_vnc(self) -> None:
+    def test_startup_reconcile_recovers_tipsport_and_synottip_from_probe_failed_manual_vnc(self) -> None:
         tg = _FakeTelegram()
         bridge = _FakeSessionBridge()
-        # Cycle 1: TipsportSK defers transiently with fork_limit_busy; MonacoBetSK recovers immediately.
+        # Cycle 1: TipsportSK defers transiently with fork_limit_busy; Synottip recovers immediately.
         bridge.check_replies["TipsportSK"] = {
             "ok": False,
             "http_status": 503,
@@ -190,16 +197,16 @@ class TestR31cSessionResilience(unittest.TestCase):
             "defer_reason": "fork_limit_busy",
             "detail": "helper_rc_1",
         }
-        bridge.check_replies["MonacoBetSK"] = {
+        bridge.check_replies["Synottip"] = {
             "ok": True,
-            "bookmaker": "MonacoBetSK",
+            "bookmaker": "Synottip",
             "status": "logged_in",
             "logged_in": True,
             "guest_detected": False,
         }
         with PilotStore(":memory:", clock=lambda: NOW) as store:
             _seed_logged_in(store, ("FortunaSK", "NikeSK"), NOW)
-            for bm in ("TipsportSK", "MonacoBetSK"):
+            for bm in ("TipsportSK", "Synottip"):
                 store.update_session_state(
                     bm,
                     {
@@ -219,13 +226,13 @@ class TestR31cSessionResilience(unittest.TestCase):
                 clock=lambda: NOW,
                 sleep_fn=lambda _: None,
             )
-            keeper._startup_reconciled_non_live.update(("Tipos", "Synottip", "Stake"))
+            keeper._startup_reconciled_non_live.update(("Tipos", "MonacoBetSK", "Stake"))
 
             res1 = keeper.run_cycle(now_ts=NOW, force=False)
             self.assertEqual(res1["TipsportSK"]["outcome"], "deferred_busy")
             self.assertEqual(res1["TipsportSK"]["detail"], "fork_limit_busy")
-            self.assertEqual(res1["MonacoBetSK"]["outcome"], "ok")
-            mc1 = store.get_session("MonacoBetSK")
+            self.assertEqual(res1["Synottip"]["outcome"], "ok")
+            mc1 = store.get_session("Synottip")
             self.assertTrue(mc1.logged_in)
             self.assertFalse(mc1.needs_attention)
             self.assertFalse(mc1.manual_vnc_required)

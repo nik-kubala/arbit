@@ -332,20 +332,21 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                     "op": "warm_sync",
                     "desired_warm": True,
                     "blocking": True,
-                    "logged_in_bookmakers": ["MonacoBetSK", "Tipos", "Synottip", "UnknownBK"],
+                    "logged_in_bookmakers": ["MonacoBetSK", "Stake", "Tipos", "Synottip", "UnknownBK"],
                 })
                 self.assertTrue(res["ok"], res)
-                self.assertEqual(launch_log, ["FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK"])
+                self.assertEqual(launch_log, ["FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake"])
                 wp = res["warm_pool"]
                 self.assertEqual(wp["state"], "ready")
                 self.assertEqual(
                     set(wp["browsers"].keys()),
-                    {"FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK"},
+                    {"FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake"},
                 )
-                self.assertNotIn("Stake", wp["browsers"])
+                self.assertNotIn("MonacoBetSK", wp["browsers"])
                 self.assertNotIn("TipsportSK", wp["browsers"])
                 self.assertEqual(drvs["Synottip"].url, "https://sport.synottip.sk/")
-                self.assertEqual(drvs["MonacoBetSK"].url, "https://kurzy.monacobet.sk/kurzy")
+                self.assertEqual(drvs["Stake"].url, _SHELLS["Stake"])
+                self.assertNotIn("MonacoBetSK", drvs)
                 self.assertEqual(drvs["Synottip"].disable_net_calls, 1)
 
                 # 2) Logged-out books remain off even at 20 GiB free, and narrowing prunes newly logged-out idle slots.
@@ -357,7 +358,7 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                     "logged_in_bookmakers": ["FortunaSK", "NikeSK", "Tipos"],
                 })
                 self.assertTrue(res2["ok"], res2)
-                self.assertEqual(close_log, ["MonacoBetSK", "Synottip"])
+                self.assertEqual(close_log, ["Stake", "Synottip"])
                 self.assertEqual(set(res2["warm_pool"]["browsers"].keys()), {"FortunaSK", "NikeSK", "Tipos"})
 
                 # 3) Below 10.2 GiB skips all non-primary admissions cleanly while keeping FortunaSK/NikeSK ready.
@@ -373,7 +374,8 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 self.assertTrue(res3["ok"], res3)
                 self.assertEqual(launch_log, ["FortunaSK", "NikeSK"])
                 self.assertEqual(res3["warm_pool"]["state"], "ready")
-                for bk in ("Tipos", "Synottip", "MonacoBetSK", "Stake", "TipsportSK"):
+                self.assertNotIn("MonacoBetSK", res3["warm_pool"]["browsers"])
+                for bk in ("Tipos", "Synottip", "Stake", "TipsportSK"):
                     self.assertEqual(res3["warm_pool"]["browsers"][bk]["state"], "off")
                     self.assertIsNone(res3["warm_pool"]["browsers"][bk]["last_error"])
 
@@ -403,7 +405,8 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 self.assertEqual(launch_log, ["FortunaSK", "NikeSK", "Tipos"])
                 self.assertEqual(st["state"], "ready")
                 self.assertEqual(st["browsers"]["Tipos"]["state"], "ready")
-                for bk in TIER23:
+                self.assertNotIn("MonacoBetSK", st["browsers"])
+                for bk in ("Synottip", "Stake", "TipsportSK"):
                     self.assertEqual(st["browsers"][bk]["state"], "off")
             finally:
                 handler.cleanup_all(reason="test_done")
@@ -419,7 +422,8 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             try:
                 browsers = pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))["browsers"]
                 self.assertNotEqual(browsers["Tipos"]["state"], "ready")
-                self.assertEqual({browsers[bk]["state"] for bk in TIER23}, {"ready"})
+                self.assertNotIn("MonacoBetSK", browsers)
+                self.assertEqual({browsers[bk]["state"] for bk in ("Synottip", "Stake", "TipsportSK")}, {"ready"})
             finally:
                 handler.cleanup_all(reason="test_done")
 
@@ -474,17 +478,20 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 st = pool.warm_status()
                 self.assertEqual(closed_order, ["TipsportSK", "Stake"])
                 self.assertEqual(st["state"], "ready")
-                for kept in ("FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK"):
+                self.assertNotIn("MonacoBetSK", st["browsers"])
+                for kept in ("FortunaSK", "NikeSK", "Tipos", "Synottip"):
                     self.assertEqual(st["browsers"][kept]["state"], "ready", kept)
                 for shed_bk in ("TipsportSK", "Stake"):
                     self.assertEqual(st["browsers"][shed_bk]["state"], "off", shed_bk)
 
-                # 3) Persistent low RAM with MonacoBetSK busy in _bookmaker_op_in_flight & Synottip busy in active attempt:
+                # 3) Persistent low RAM with Stake in flight & Synottip busy in active attempt:
                 #    sheds Tipos ONLY; NEVER sheds busy or primary slots!
+                self._set_mem(mem_p, 16.0)
+                pool.warm_sync(True, blocking=True, logged_in_bookmakers=["Stake", "Tipos", "Synottip"])
                 closed_order.clear()
                 self._set_mem(mem_p, 9.1)
                 with handler._state_lock:
-                    handler._bookmaker_op_in_flight.add("MonacoBetSK")
+                    handler._bookmaker_op_in_flight.add("Stake")
                     handler._active_attempt_id = "att_shed_guard"
                     handler._touched_slots.add("Synottip")
                 try:
@@ -498,13 +505,14 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 self.assertEqual(closed_order, ["Tipos"])
                 self.assertTrue(pool.has_active_slot("FortunaSK"))
                 self.assertTrue(pool.has_active_slot("NikeSK"))
-                self.assertTrue(pool.has_active_slot("MonacoBetSK"))
+                self.assertTrue(pool.has_active_slot("Stake"))
                 self.assertTrue(pool.has_active_slot("Synottip"))
 
                 # 4) Once no longer busy, remaining non-primary slots shed in exact reverse order, never touching primary pair.
                 closed_order.clear()
+                mem_ref.clear()
                 shed2 = pool._maybe_shed_warm_slots()
-                self.assertEqual(shed2, ["MonacoBetSK", "Synottip"])
+                self.assertEqual(shed2, ["Stake", "Synottip"])
                 self.assertTrue(pool.has_active_slot("FortunaSK"))
                 self.assertTrue(pool.has_active_slot("NikeSK"))
             finally:
@@ -531,7 +539,7 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 }
                 prep = handler.handle({"op": "prepare_parallel", "attempt_id": "att_r30_shed_prep", "legs": legs})
                 self.assertTrue(prep["ok"], prep)
-                self.assertEqual(close_log, ["TipsportSK", "Stake", "MonacoBetSK", "Synottip", "Tipos"])
+                self.assertEqual(close_log, ["TipsportSK", "Stake", "Synottip", "Tipos"])
                 self.assertTrue(pool.has_active_slot("FortunaSK"))
                 self.assertTrue(pool.has_active_slot("NikeSK"))
                 handler.handle({"op": "finish_attempt", "attempt_id": "att_r30_shed_prep"})
@@ -546,12 +554,17 @@ class TestR30DynamicWarmPool(unittest.TestCase):
                 for bk in TIER23:
                     err = handler.handle({"op": "check_session_health", "bookmaker": bk})
                     self.assertFalse(err["ok"], (bk, err))
-                    self.assertEqual(err["error"], "invalid_bookmaker", (bk, err))
+                    self.assertEqual(err["error"], "access_stop" if bk == "MonacoBetSK" else "invalid_bookmaker")
 
                 pool.warm_sync(True, blocking=True, logged_in_bookmakers=list(ALL_7))
 
                 # Active Tier 2/3 slots allow standalone check_session_health with force_full=True + re-park.
                 for bk in TIER23:
+                    if bk == "MonacoBetSK":
+                        self.assertNotIn(bk, drvs)
+                        self.assertEqual(handler.handle({"op": "check_session_health", "bookmaker": bk})["error"],
+                                         "access_stop")
+                        continue
                     drvs[bk].goto_calls.clear()
                     drvs[bk].park_shell_calls.clear()
                     res = handler.handle({"op": "check_session_health", "bookmaker": bk})
@@ -660,14 +673,18 @@ class TestR30DynamicWarmPool(unittest.TestCase):
 
             with patch.object(self.mod, "_eval_driver_js", return_value=True):
                 parked = self.mod._park_warm_shell(drv, bk, super_goto=_super_goto, env={"PHASEB_WARM_SPA_SHELL": "1"})
+            if bk == "MonacoBetSK":
+                self.assertEqual((parked, called_super, drv.disable_net_calls), ("about:blank", [], 1))
+                continue
             self.assertEqual(parked, _SHELLS[bk])
             self.assertEqual(called_super, [_SHELLS[bk]])
             self.assertEqual(drv.disable_net_calls, 1)
 
-        # Warm reuse of real CDP-backed Tier 2/3 adapters yields a fresh adapter (and detaches MonacoBet OOPIF).
+        # Reuse detaches a previous OOPIF adapter; a stopped slot cannot even be acquired.
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            cdp_drv = ActiveCdpPageDriver(_FakeCdpClient(url="https://kurzy.monacobet.sk/kurzy"), session_id="s1")
+            cdp = _FakeCdpClient()
+            cdp_drv = ActiveCdpPageDriver(cdp, session_id="s1")
             alive: dict[str, bool] = {}
             cls_map = {
                 "Synottip": SynottipDryRunAdapter,
@@ -698,16 +715,25 @@ class TestR30DynamicWarmPool(unittest.TestCase):
             )
             try:
                 for bk, exp_cls in cls_map.items():
+                    if bk == "MonacoBetSK":
+                        with self.assertRaisesRegex(RuntimeError, "access_stop"):
+                            pool.acquire_slot_adapter(bk)
+                        self.assertNotIn(bk, alive)
+                        # Exercise the real frame cleanup offline, without admitting a stopped slot.
+                        previous = exp_cls(cdp_drv)
+                        previous._composite._oopif_session_id = "old-frame"
+                        previous._event_id = "12345"
+                        fresh = self.mod._build_dry_run_adapter(bk, cdp_drv, previous=previous)
+                        self.assertEqual(cdp.sent.count(("Target.detachFromTarget", {"sessionId": "old-frame"})), 1)
+                        self.assertIsInstance(fresh, exp_cls)
+                        self.assertIsNot(fresh, previous)
+                        self.assertIsNone(fresh._event_id)
+                        continue
                     ad1, _d1, m1, _ = pool.acquire_slot_adapter(bk)
                     self.assertEqual(m1, "cold_fallback")
                     self.assertIsInstance(ad1, exp_cls)
                     ad1._event_id = "12345"
-                    if bk == "MonacoBetSK":
-                        with patch.object(ad1, "detach_oopif") as m_det:
-                            ad2, _d2, m2, _ = pool.acquire_slot_adapter(bk)
-                        m_det.assert_called_once()
-                    else:
-                        ad2, _d2, m2, _ = pool.acquire_slot_adapter(bk)
+                    ad2, _d2, m2, _ = pool.acquire_slot_adapter(bk)
                     self.assertEqual(m2, "warm")
                     self.assertIsInstance(ad2, exp_cls)
                     self.assertIsNot(ad2, ad1)

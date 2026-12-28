@@ -1,5 +1,13 @@
 # Technické zdieľané kontrakty (`SHARED_CONTRACTS.md`)
 
+## Exekúcia – potvrdenie tiketu a obnova
+
+- Pred LIVE musia oba adaptéry preukázať `receipt_binding_verified` (predvolene `false`). Broker túto hodnotu zapisuje do metadát prípravy a pred podaním znova kontroluje adaptér, `market_id`, `selection_id`, vklad a kurz. Žiadny produkčný adaptér zatiaľ väzbu nepotvrdil.
+- `submit_leg` prenáša `bookmaker`, `fixture`, `market_id`, `selection_id`, `outcome`. Pri `ACCEPTED`, `CAPPED` aj `REJECTED` musia všetky polia pochádzať z jediného potvrdenia a zodpovedať plánu. Viac potvrdení alebo nezhoda znamená `UNCERTAIN` a HALT bez ďalšieho podania či storna. Audit `leg1/leg2.submit_identity` oddelí odtlačky plánovaných a pozorovaných polí a označí rozdiely. Ledger ponechá neznámy výber a pozorovaný tiket a sumu na ručné overenie.
+- Priame `REJECTED` musí uviesť zhodný `intent_id` z odpovede bez tiketu, prijatia či storno podmienok. Pilot vyžaduje `podanie ≤ observed_at < podanie + 15 s`. Broker navyše vyžaduje jediný stisk a `stisk ≤ observed_at ≤ prijatie odpovede < stisk + 15 s`. Banner ani chýbajúci čas nestačia. Pred oboma podaniami aj stornom musí byť aktuálny čas aspoň najvyšší čas záznamu danej exekúcie.
+- `begin_leg1_submit` ukladá termín z prípravy s pokynom. Po strate potvrdenia prvej nohy `ProviderOutcomeProof` dokladá iba prijatie. Ochranu preukazuje `Leg1ReceiptProof` s rovnakým pokynom, výberom, tiketom, pôvodným časom prijatia, výslovnou aktiváciou a absolútnym termínom. Skoršie obmedzenia platia ďalej. Okno plynie od prijatia, pri obnove sa použije najviac pevný limit alebo podmienené minimum. Návrat hodín neobnoví zaznamenané vypršanie.
+- `SubmissionProof` pri obnove vyžaduje zhodný pokyn, kanceláriu a výber. Pri prijatí druhej nohy musí sedieť aj samostatne hlásený tiket, vklad, kurz a čas (`podanie ≤ prijatie ≤ pozorovanie ≤ vyhodnotenie`). Zamietnutie oboch nôh vyžaduje `provider_rejection_receipt` bez tiketu a údajov o prijatí. Chýbajúci záznam ani staršie zamietnutie po obnove bez väzby na pokyn neoprávňuje na storno ani na uzavretie bez ručnej kontroly.
+
 ## PREMATCH – výpočet a história R5
 
 V druhom behu Scannera s `exclude=SILENT_BOOKS` sa využíva iba `confirmed`. Preto sa tu nepočítajú provizórne skupiny ani diagnostika `stale`. Vlastná kontrola platnosti a veku každej ceny v hľadaní zostáva aktívna, vrátane overenia po zmene ceny počas skenu. Prvý beh počíta celú diagnostiku.
@@ -1230,3 +1238,55 @@ s monitorom). Reader strana zapisuje cez `reader_memory.default_output_path(role
 - Platnosť: `at` ≤ 150 s, nie v budúcnosti, `pid` = `MainPID` bežiacej jednotky.
   Bez platného aktívneho MainPID sa vzorka zamietne. Bool `version` sa zamietne.
 - Dedup na zápise podľa (role, at, pid). Žiadne raw reader metriky v UI.
+
+### Diagnostika servera
+
+Obsidian `#server` používa iba operátorský `GET /api/resources` bez parametrov (`no-store`).
+Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta hotový súhrn.
+Časy sú v sekundách od epochy, `_mb` v MiB, `_bps` v bajtoch/s. Neznáma hodnota je `null`.
+
+- `state` a `monitor_state` rozlišujú `fresh`, `stale`, `unavailable`. Zber každých 15 s,
+  platnosť 45 s. `current` kombinuje lokálny `--host-status` (RAM, disk) s `/proc`
+  (CPU, sieť bez `lo`, I/O zariadenia so stavom monitora). Rezerva = dostupná RAM mínus
+  prah C14. Pri starom monitore sa rezerva a `services` skryjú. `drift` porovná iba
+  preukázané revízie (`MainPID`, cgroup jednotky, pripnutý `PYTHONPATH`, `REVISION`).
+- `series`: posledná vzorka v pevných intervaloch 1/3/10 min do 1/6/24 h, max. 271 bodov.
+  Po reštarte sa doplní iba využitie CPU. I/O a sieť potrebujú dve nové vzorky, preto
+  môžu chýbať aj v 24 h grafe. Súčet rozhraní bez `lo` môže cez virtuálne rozhrania
+  započítať rovnaký prenos viackrát.
+- `ram`: krátke okná C14 a raz za 15 min susedný `ram-history/host-*.ndjson` pre 48 h
+  (48 × 1 h) a 14 dní (56 × 6 h). Priemer, minimum a počet vzoriek RAM; PSI `some avg10`
+  meria čas čakania úloh na CPU, využitie jadier je samostatná metrika. Dlhé okná končia
+  v `ram_history_at`. `max_gap_s` je najdlhší odstup meraní RAM vrátane prechodu z predošlého
+  úseku a okrajov okna. UI hlási neúplnosť pri `incomplete.host`, chýbajúcom úseku,
+  neznámom pokrytí alebo odstupe nad 10 s (dva plánované intervaly). Počet vzoriek je skutočný.
+- `backup`: `BackupMonitor` raz za minútu číta súkromný `--bettracker-backups` (max. 1 024
+  položiek, DB do 64 MiB). `published/count` sú potvrdenia pri vzniku ku všetkým prítomným DB,
+  `published_days` rôzne dni v Bratislave. `missing_databases` počíta chýbajúce DB podľa
+  súkromných `.meta.json` alebo `.sha256` (bez odkazov, raz za DB). Archív ostáva `partial`
+  aj po overení poslednej dostupnej DB. Jej `latest_at` vychádza z manifestu, metadát alebo
+  mtime. `latest_stale` (vek nad 36 h) platí aj pri `partial`. `retention_unit=days`: aj bez premennej
+  `BETTRACKER_BACKUP_RETENTION` sa uchováva najnovšia overená kópia z každého z posledných
+  troch rôznych dní so zálohou (`Europe/Bratislava`). Pri rozpore nastavení je retencia neznáma.
+- `verify_status` (`ok/failed/unknown/stale`) a `checked_at` pochádzajú zo samostatnej
+  kontroly `verify_latest_backup` pri štarte, každú hodinu a po zmene (odstup min. 5 min).
+  Proces dostane cestu cez stdin, vracia iba návratový kód. Obnova prebieha v súkromnom
+  dočasnom adresári mimo archívu (20 s, 10 s CPU, Linux 256 MiB adresného priestoru).
+  Výsledok platí iba pri zhode kandidáta a nezmenenej identite adresára, DB, manifestov,
+  metadát a sprievodných súborov pred aj po kontrole. Zmena alebo limit → neznámy stav;
+  inventúra staršia ako 90 s alebo kontrola staršia ako 1 h 90 s → neaktuálny výsledok.
+  Na jednu inštanciu Inspectora beží najviac jeden proces tejto kontroly. GET ani obnova
+  karty ho nespúšťajú. Aj pri štarte môže čítanie, hashovanie a dočasná kópia zaťažiť disk
+  súbežne so zápisom zálohy alebo kontrolou pripravenosti. Počas publikácie či rotácie môže
+  overenie dočasne zlyhať. Po dokončení zápisu skontroluj nový výsledok a čas; pri trvalej
+  chybe zachovaj archív na diagnostiku. Kontrola nič nezapisuje do archívu a nerozhoduje
+  o povolení stávok.
+- `SUREBET_PROFILES_DIR`: absolútny súkromný adresár mimo Gitu (0700, súbory 0600,
+  vlastník procesu, bez odkazov). Voliteľný UTF-8 `index.json` v1 do 1 MiB, najviac
+  24 najnovších profilov. Každú minútu sa znova preverí identita a prístup k súborom.
+  Z lokálnych SVG do 2 MB sa prenesie iba číselná geometria (2 048 rámcov na profil,
+  4 096 spolu), povolené názvy a známy typ merania. Skryté názvy zachovajú poradie
+  a hodnotu. Pri vyčerpaní spoločného limitu ostanú hodnoty dostupné bez grafu.
+  `offline-` označuje replay. Prefix `synthetic Gateway export · ` sa uznáva iba pri offline
+  I/O Gateway so známou hlavičkou súboru alebo čakania na soket. Neznámy pôvod sa nezverejní.
+  HTML sa nečíta. Panel nespúšťa profilovanie.

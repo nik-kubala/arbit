@@ -1271,7 +1271,7 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             r_live = run_probe(
                 [
                     "--bookmaker",
-                    "MonacoBetSK",
+                    "NikeSK",
                     "--offline-fixture",
                     "--url",
                     "http://127.0.0.1:18080/fixture.html",
@@ -1444,11 +1444,18 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
             encoding="utf-8",
         )
 
-        report_out = self.tmp_dir / "delegated" / "monaco.json"
-        shot_out = self.tmp_dir / "images" / "monaco.png"
+        report_out = self.tmp_dir / "delegated" / "fortuna.json"
+        shot_out = self.tmp_dir / "images" / "fortuna.png"
         env = dict(self.base_env, PYTHONPATH=str(stub_root))
+        denied = run_probe(["--bookmaker", "monacobet", "--offline-fixture",
+                            "--url", "http://localhost/", "--report-out", str(report_out)], env, cwd=stub_root)
+        self.assertEqual(denied.returncode, 12)
+        self.assertIn("access_stop", denied.stderr)
+        self.assertFalse(capture_file.exists())
+        self.assertFalse(report_out.exists())
         common = [
-            "--bookmaker", "monacobet", "--report-out", str(report_out),
+            "--bookmaker", "fortuna", "--report-out", str(report_out),
+            "--allowed-frame-origin", "https://frame.invalid",
             "--screenshot-out", str(shot_out), "--cdp-port", "9299", "--headed",
         ]
         for backend, options in (("cdp", []), ("playwright", ["--backend", "playwright"])):
@@ -1466,10 +1473,10 @@ class TestPhaseBRoProbeFunctional(unittest.TestCase):
                 argv = captured["argv"]
                 self.assertIn("--backend", argv)
                 self.assertEqual(argv[argv.index("--backend") + 1], backend)
-                self.assertEqual(argv[argv.index("--bookmaker") + 1], "MonacoBetSK")
-                self.assertEqual(argv[argv.index("--url") + 1], "https://kurzy.monacobet.sk/kurzy")
+                self.assertEqual(argv[argv.index("--bookmaker") + 1], "FortunaSK")
+                self.assertEqual(argv[argv.index("--url") + 1], "https://www.ifortuna.sk/stavkovanie")
                 self.assertEqual(argv[argv.index("--cdp-port") + 1], "9299")
-                self.assertEqual(argv[argv.index("--allowed-frame-origin") + 1], "https://ibet-monaco.dualsoft.bet")
+                self.assertEqual(argv[argv.index("--allowed-frame-origin") + 1], "https://frame.invalid")
                 self.assertIn("--headed", argv)
                 self.assertIn("--allow-loopback-proxy-for-test", argv)
                 self.assertNotIn("--offline-fixture", argv)
@@ -4222,27 +4229,47 @@ class TestSessionLogoutAndCheckCLIs(unittest.TestCase):
                     self.assertTrue(verdict["gate_blocked"])
                     self.assertEqual(verdict["gate_kind"], fields["gate"]["kind"])
 
+    def test_stopped_probe_never_creates_profile_or_runs_child_even_offline(self) -> None:
+        stub = self.tmp_dir / "forbidden_probe.py"
+        started = self.tmp_dir / "probe_started"
+        stub.write_text("from pathlib import Path\nPath(__file__).with_name('probe_started').touch()\n",
+                        encoding="utf-8")
+        os.chmod(stub, 0o755)
+        r = run_check_session_cli(
+            ["MonacoBetSK", "--mode", "probe", "--probe-bin", str(stub), "--offline-fixture"],
+            self.base_env,
+        )
+        self.assertFalse(started.exists())
+        self.assertFalse((self.profiles_root / "MonacoBetSK").exists())
+        self.assertEqual(r.returncode, 12)
+        self.assertEqual(json.loads(r.stdout)["error"], "access_stop")
+
     def test_probe_check_creates_canonical_0700_profile_before_spawn(self) -> None:
         """--mode probe must create the canonical profile 0700 owned dir before any Chromium writes into it."""
         stub = self.tmp_dir / "stub_probe.py"
         stub.write_text(
             f"#!{sys.executable}\n"
-            "import json, sys\n"
+            "import json, os, stat, sys\n"
+            "from pathlib import Path\n"
             "out = sys.argv[sys.argv.index('--report-out') + 1]\n"
             "book = sys.argv[sys.argv.index('--bookmaker') + 1]\n"
+            "profile = Path(sys.argv[sys.argv.index('--profiles-root') + 1]) / book\n"
+            "assert profile.is_dir() and not profile.is_symlink()\n"
+            "assert profile.stat().st_uid == os.geteuid() and stat.S_IMODE(profile.stat().st_mode) == 0o700\n"
             "open(out, 'w', encoding='utf-8').write(json.dumps({'bookmaker': book, 'logged_in': False}))\n",
             encoding="utf-8",
         )
         os.chmod(stub, 0o755)
 
-        profile_dir = self.profiles_root / "MonacoBetSK"
+        profile_dir = self.profiles_root / "FortunaSK"
         self.assertFalse(profile_dir.exists())
         r = run_check_session_cli(
-            ["MonacoBetSK", "--mode", "probe", "--probe-bin", str(stub), "--offline-fixture"],
+            ["FortunaSK", "--mode", "probe", "--probe-bin", str(stub), "--offline-fixture"],
             self.base_env,
         )
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         payload = json.loads(r.stdout)
+        self.assertEqual(payload["bookmaker"], "FortunaSK")
         self.assertEqual(payload["status"], "needs_attention")
         self.assertEqual(payload["reason"], "probe_inconclusive")
         self.assertIs(payload["logged_in"], False)

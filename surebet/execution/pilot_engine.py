@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import arbitrage, identity, markets, settlement
+from ..bookmaker_registry import account_access_stopped, account_destination_stopped
 from ..settlement_tiers import settlement_tiers as eval_settlement_tiers
 from .adapter import (
     CancelTicketRequest,
@@ -140,7 +141,7 @@ from .pilot_store import (
     PilotStore,
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
-from .state_machine import ExecutionStateMachine
+from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
 
 log = logging.getLogger("surebet.execution.pilot_engine")
@@ -1740,6 +1741,7 @@ def _resolve_leg1_storno_deadline(
     *,
     event_start_at: float | None = None,
     ticket_deadline_at: float | None = None,
+    prior_deadline_at: float | None = None,
     storno_activated: bool | None = None,
 ) -> float | None:
     """Compute effective Leg 1 storno deadline without TypeError on conditional (`None`) windows."""
@@ -1747,38 +1749,17 @@ def _resolve_leg1_storno_deadline(
     cap = LIVE_CAPABILITIES.get(canon)
     if cap is None or not cap.online_cancel_supported:
         return None
-    if cap.cancel_window_sec is not None:
-        fixed_deadline = float(accepted_at) + float(cap.cancel_window_sec)
-        deadline = min(t for t in (ticket_deadline_at, fixed_deadline) if t is not None)
-        if (
-            event_start_at is not None
-            and not isinstance(event_start_at, bool)
-            and math.isfinite(float(event_start_at))
-            and float(event_start_at) < deadline
-        ):
-            return float(event_start_at)
-        return float(deadline)
-    # Conditional cancel books (TipsportSK / MonacoBetSK: cancel_window_sec is None)
-    if ticket_deadline_at is not None:
-        deadline = float(ticket_deadline_at)
-        if (
-            event_start_at is not None
-            and not isinstance(event_start_at, bool)
-            and math.isfinite(float(event_start_at))
-            and float(event_start_at) < deadline
-        ):
-            return float(event_start_at)
-        return deadline
-    if storno_activated is True:
-        sw = evaluate_storno_window(
-            canon,
-            float(accepted_at),
-            float(accepted_at),
-            event_start_at=event_start_at,
-            storno_activated=True,
-        )
-        return sw.deadline_at if sw.eligible else None
-    return None
+    # Resolve missing ticket terms before applying a plan/preparation bound.
+    if cap.cancel_conditional and ticket_deadline_at is None:
+        if storno_activated is not True or not evaluate_storno_window(
+                canon, accepted_at, accepted_at, event_start_at=event_start_at, storno_activated=True).eligible:
+            return None
+        ticket_deadline_at = _conditional_deadline(canon, accepted_at)
+    fixed = _deadline_after(accepted_at, cap.cancel_window_sec) if cap.cancel_window_sec is not None else None
+    if fixed is None and ticket_deadline_at is None:
+        return None
+    limits = (fixed, ticket_deadline_at, prior_deadline_at, event_start_at)
+    return min(require_finite_ts(t, "storno_limit") for t in limits if t is not None)
 
 
 def _remaining_storno_sec(
@@ -1872,6 +1853,13 @@ def _build_leg_fill_payload(
     }
 
 
+def _require_access_after_claim(access_stopped: Callable[[], bool]) -> None:
+    # A local veto is not a provider receipt. Once claimed, preserve the
+    # unresolved intent and use the existing uncertainty/HALT path.
+    if access_stopped():
+        raise PilotAdapterAnomalyError(PilotAnomalyCode.UNCERTAIN, "access_stop")
+
+
 def _logged_in_warm_bookmakers(status: Mapping[str, Any], session_keeper: Any = None) -> list[str]:
     """Return canonical session bookmakers marked ``logged_in is True`` in deterministic order."""
     sessions = status.get("sessions") if isinstance(status, Mapping) else None
@@ -1882,7 +1870,7 @@ def _logged_in_warm_bookmakers(status: Mapping[str, Any], session_keeper: Any = 
         bk
         for bk in SESSION_BOOKMAKERS
         if isinstance(sessions.get(bk), Mapping) and sessions[bk].get("logged_in") is True
-        and not sessions[bk].get("auto_login_hold") and not (callable(stopped) and stopped(bk))
+        and not sessions[bk].get("auto_login_hold") and not account_access_stopped(bk, stopped)
     ]
 
 
@@ -2011,7 +1999,8 @@ class PilotEngine:
         """Return exact ``surebet.pilot.status.v1`` dict."""
         now = self._now(now_ts)
         audit_cnt = self.audit_store.count_attempts()
-        status = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=audit_cnt)
+        status = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=audit_cnt,
+                                         access_check=getattr(self.session_keeper, "access_stopped", None))
         status['enabled_books'] = list(live.enabled(self.store.live_policy()))
         status['enable_live_blockers'].extend(self.ledger_blockers())
         status['can_enable_live'] = not status['enable_live_blockers']
@@ -2128,10 +2117,12 @@ class PilotEngine:
             want, why = bool(desired), str(reason)
             try:
                 send_halted = bool(halted) or bool(self.store.get_config().halted)
-                if want:  # The state may have changed since; only ever downgrade to closing the pool.
-                    want, why = compute_desired_warm(
-                        self.store.build_status(now_ts=self._now(), env=self._env, recent_audit_count=0)
-                    )
+                if want:  # A queued warm request must not restore a revoked session.
+                    current = self.store.build_status(now_ts=self._now(), env=self._env, recent_audit_count=0)
+                    want, why = compute_desired_warm(current)
+                    if bks is not None:
+                        eligible = _logged_in_warm_bookmakers(current, self.session_keeper)
+                        bks[:] = [b for b in bks if b in eligible]
             except Exception as exc:
                 log.warning("warm_sync state read failed, closing the pool: %s", type(exc).__name__)
                 want, why, send_halted = False, "state_unreadable", True
@@ -2185,6 +2176,7 @@ class PilotEngine:
             now_ts=now,
             env=self._env,
             recent_audit_count=audit_cnt,
+            access_check=getattr(self.session_keeper, "access_stopped", None),
         )
         desired, reason = compute_desired_warm(status)
         logged_in_bks = _logged_in_warm_bookmakers(status, self.session_keeper)
@@ -2443,11 +2435,14 @@ class PilotEngine:
         """Actively run read-only ``check_session_health()`` on BOTH FortunaSK & NikeSK before Leg 1 submit."""
         balances: dict[str, int | None] = dict.fromkeys(pair)
         for bm in pair:
+            if account_access_stopped(bm, getattr(self.session_keeper, "access_stopped", None)):
+                return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
+        for bm in pair:
             adapter = self.adapters.get(bm)
             if adapter is None:
                 return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, "missing_adapter", balances)
             stopped = getattr(self.session_keeper, "access_stopped", None)
-            if callable(stopped) and stopped(bm):
+            if account_access_stopped(bm, stopped):
                 return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
             try:
                 health = adapter.check_session_health()
@@ -2857,6 +2852,17 @@ class PilotEngine:
         leg1_in = gate.leg1
         leg2_in = gate.leg2
         book1, book2 = pair = (canonical_bookmaker(leg1_in.bookmaker), canonical_bookmaker(leg2_in.bookmaker))
+
+        def access_stopped() -> bool:
+            check = getattr(self.session_keeper, "access_stopped", None)
+            return (any(account_access_stopped(b, check) for b in pair)
+                    or any(account_destination_stopped(leg.match_url) for leg in (leg1_in, leg2_in)))
+
+        if access_stopped():
+            return PilotAttemptResult(
+                attempt_id="", execution_id="", mode=run_mode, status=PilotAttemptStatus.ABORTED,
+                execution_state=None, allowed=False, blocks=("access_stop",), reason="access_stop",
+            )
         first, second = self.adapters.get(book1), self.adapters.get(book2)
         dry_only_pair = is_dry_run and is_dry_only_pair(pair)
         if first is None or second is None or (dry_only_pair and not (
@@ -2974,6 +2980,8 @@ class PilotEngine:
         execution_id = f"pilot-{attempt_id}"
         planned_audit_dir = str(self.audit_store.audit_root / attempt_id)
         try:
+            if access_stopped():
+                raise PilotConflictError("access_stop", "access_stop")
             self.store.reserve_attempt(
                 attempt_id=attempt_id,
                 execution_id=execution_id,
@@ -3012,6 +3020,8 @@ class PilotEngine:
                 live_would_skip_reasons=gate.live_would_skip_reasons,
             )
         try:
+            if access_stopped():
+                raise PilotDeferError("access_stop")
             audit = self.audit_store.start_attempt(
                 attempt_id=attempt_id, started_at=now, dry_run=is_dry_run, **({"pair": pair} if pair != PILOT_BOOKMAKERS and self._exec_client is not None else {})
             )
@@ -3713,6 +3723,8 @@ class PilotEngine:
 
             prep1: PilotPrepareResult
             prep2: PilotPrepareResult
+            if access_stopped():
+                raise PilotDeferError("access_stop")
             if use_broker_parallel:
                 assert isinstance(first, UnixSocketBookmakerAdapter)
                 assert isinstance(second, UnixSocketBookmakerAdapter)
@@ -3791,6 +3803,8 @@ class PilotEngine:
                     t_start_wall = _wf_now()
                     t0 = time.monotonic()
                     try:
+                        if access_stopped():
+                            raise PilotDeferError("access_stop")
                         res_obj = ad.prepare_leg(req_obj, audit=audit)
                         return res_obj, None, t_start_wall, round((time.monotonic() - t0) * 1000.0, 2), _wf_now()
                     except Exception as exc_obj:  # noqa: BLE001
@@ -3868,8 +3882,18 @@ class PilotEngine:
                 if snapshot.active_attempt_id != attempt_id:
                     raise PilotConflictError("attempt_not_active", "Pilot attempt is no longer active")
                 reasons: list[str] = []
+                if access_stopped():
+                    reasons.append("access_stop")
                 if not is_dry_run and snapshot.dry_run:
                     reasons.append("dry_run_enabled")
+                if not is_dry_run:
+                    for adapter, prepared in ((first, prep1), (second, prep2)):
+                        verified = (prepared.metadata.get("receipt_binding_verified")
+                                    if isinstance(adapter, UnixSocketBookmakerAdapter)
+                                    else getattr(adapter, "receipt_binding_verified", False))
+                        if verified is not True:
+                            reasons.append("receipt_binding_unverified")
+                            break
                 if policy and (self.store.live_policy() != policy or snapshot.allow_unverified_pilot):
                     reasons.append('live_policy_changed')
                 if not policy and snapshot.max_stake_eur < eff_max_stake_eur:
@@ -4182,7 +4206,11 @@ class PilotEngine:
             # DRY-RUN BRANCH (BOTH legs already prepared — 0 submit clicks!)
             # ------------------------------------------------------------------
             if is_dry_run:
-                if dry_only_pair:
+                if access_stopped():
+                    final_status = PilotAttemptStatus.ABORTED
+                    final_reason = "access_stop"
+                    sm.abort(next_cmd("abort_dry_access_stop"), clock_now, reason=final_reason)
+                elif dry_only_pair:
                     # No submit RPC (even simulated) on either side of any dry-only rehearsal.
                     leg1_outcome_label = leg2_outcome_label = PilotSubmitStatus.DRY_RUN_STOPPED.value
                     final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
@@ -4237,6 +4265,10 @@ class PilotEngine:
                             ticket_id=sub1_dry.ticket_id,
                             match=match_name,
                         )
+                    elif access_stopped():
+                        final_status = PilotAttemptStatus.ABORTED
+                        final_reason = "access_stop"
+                        sm.abort(next_cmd("abort_dry_access_stop"), clock_now, reason=final_reason)
                     else:
                         sub2_dry = second.submit_leg(
                             PilotSubmitRequest(
@@ -4426,6 +4458,7 @@ class PilotEngine:
             out_b1 = sm.begin_leg1_submit(
                 next_cmd("begin_leg1"),
                 clock_now,
+                prepared_deadline_at=prep1.ticket_storno_deadline_at,
                 detected_at=opportunity.detected_at,
                 kill_switch_active=ks_now,
                 open_exposures=positions(),
@@ -4505,35 +4538,36 @@ class PilotEngine:
                 "leg2_submit_ms": None,
                 "leg1_to_leg2_gap_ms": None,
             }
+            _require_access_after_claim(access_stopped)
             if isinstance(first, UnixSocketBookmakerAdapter):
                 first.browser_proof = browser_proof
                 first.press_deadline = validity
-            sub1: PilotSubmitResult = fortuna.submit_leg(
-                PilotSubmitRequest(
-                    attempt_id=attempt_id,
-                    execution_id=execution_id,
-                    intent_id=intent1_id,
-                    command_id=next_cmd("submit_leg1"),
-                    leg_role=LegRole.LEG1,
-                    bookmaker=book1,
-                    stake_cents=planned_s1,
-                    expected_odds=eff_l1_odds,
-                    min_acceptable_odds=eff_l1_odds,
-                    submitted_at=leg1_submitted_at,
-                    prepare_token=prep1.prepare_token,
-                    armed_token=armed1,
-                    match_url=leg1_in.match_url,
-                    match_name=match_name,
-                    market=opportunity.market,
-                    selection=leg1_in.selection_name or leg1_in.outcome,
-                    outcome=leg1_in.outcome,
-                    fixture=leg1_in.fixture,
-                    market_id=leg1_in.market_id,
-                    selection_id=leg1_in.selection_id,
-                ),
-                dry_run=False,
-                audit=audit,
+            request1 = PilotSubmitRequest(
+                attempt_id=attempt_id,
+                execution_id=execution_id,
+                intent_id=intent1_id,
+                command_id=next_cmd("submit_leg1"),
+                leg_role=LegRole.LEG1,
+                bookmaker=book1,
+                stake_cents=planned_s1,
+                expected_odds=eff_l1_odds,
+                min_acceptable_odds=eff_l1_odds,
+                submitted_at=leg1_submitted_at,
+                prepare_token=prep1.prepare_token,
+                armed_token=armed1,
+                match_url=leg1_in.match_url,
+                match_name=match_name,
+                market=opportunity.market,
+                selection=leg1_in.selection_name or leg1_in.outcome,
+                outcome=leg1_in.outcome,
+                fixture=leg1_in.fixture,
+                market_id=leg1_in.market_id,
+                selection_id=leg1_in.selection_id,
             )
+            sub1: PilotSubmitResult = fortuna.submit_leg(request1, dry_run=False, audit=audit)
+            sub1 = sub1.bind(request1, LegRole.LEG1)
+            if sub1.status == PilotSubmitStatus.UNCERTAIN:
+                leg_details[0]["submit_identity"] = sub1.audit_identity(leg1_in)
             leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value)
             observed_s1 = sub1.accepted_cents
             self.store.observe_submit(attempt_id, "LEG1", observed_s1, leg_details[0]['timeline'])
@@ -4544,11 +4578,8 @@ class PilotEngine:
             if sub1.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub1.ticket_id:
                 wf_live_submit["leg1_confirmed_at"] = _wf_now()
             clock_now = max(clock_now, sub1.observed_at)
-            if sub1.storno_activated is not None:
-                leg1_storno_activated = sub1.storno_activated
-            if sub1.ticket_storno_deadline_at is not None:
-                leg1_ticket_deadline_at = min(t for t in (leg1_ticket_deadline_at, sub1.ticket_storno_deadline_at)
-                                              if t is not None)
+            if LIVE_CAPABILITIES[book1].cancel_conditional or sub1.storno_activated is not None:
+                leg1_storno_activated = leg1_storno_activated is True and sub1.storno_activated is True
 
             if sub1.status == PilotSubmitStatus.REJECTED:
                 self.store.resolve_submit(attempt_id, "LEG1", "REJECTED")
@@ -4651,12 +4682,9 @@ class PilotEngine:
                         "home": opportunity.home or leg1_in.home or "Home",
                         "away": opportunity.away or leg1_in.away or "Away",
                         "canonical_market": opportunity.market or "unknown",
-                        "outcome": leg1_in.outcome,
-                        "description": leg1_in.selection_name or leg1_in.outcome,
+                        "outcome": "unknown",
+                        "description": "Unconfirmed selection",
                         "unverified_pilot_override": gate.unverified_pilot_override,
-                        "fixture": leg1_in.fixture,
-                        "market_id": leg1_in.market_id,
-                        "selection_id": leg1_in.selection_id,
                         "observed_ticket_id": sub1.ticket_id,
                     },
                 )
@@ -4706,7 +4734,8 @@ class PilotEngine:
                 book1,
                 float(sub1.accepted_at),
                 event_start_at=ev_start_l1,
-                ticket_deadline_at=leg1_ticket_deadline_at,
+                ticket_deadline_at=sub1.ticket_storno_deadline_at,
+                prior_deadline_at=leg1_ticket_deadline_at,
                 storno_activated=leg1_storno_activated,
             )
             clock_now = max(clock_now, leg1_acc_at)
@@ -5312,6 +5341,7 @@ class PilotEngine:
                                             wf_live_submit["leg1_to_leg2_gap_ms"] = round(
                                                 max(0.0, (l2_submit_mono_t0 - l1_confirmed_mono) * 1000.0), 2
                                             )
+                                    _require_access_after_claim(access_stopped)
                                     if isinstance(nike, UnixSocketBookmakerAdapter):
                                         def hedge_proof(lease):
                                             cfg = self.store.get_config()
@@ -5327,32 +5357,32 @@ class PilotEngine:
                                                     and is_pilot_env_live_allowed(self._env))
                                         nike.browser_proof = hedge_proof
                                         nike.press_deadline = min(fresh_q2.confirmed_at + 15, ev_start_l2)
-                                    sub2: PilotSubmitResult = nike.submit_leg(
-                                        PilotSubmitRequest(
-                                            attempt_id=attempt_id,
-                                            execution_id=execution_id,
-                                            intent_id=intent2_id,
-                                            command_id=next_cmd("submit_leg2"),
-                                            leg_role=LegRole.LEG2,
-                                            bookmaker=book2,
-                                            stake_cents=s2_sub,
-                                            expected_odds=odds2_sub,
-                                            min_acceptable_odds=odds2_sub,
-                                            submitted_at=leg2_submitted_at,
-                                            prepare_token=prep2.prepare_token,
-                                            armed_token=armed2,
-                                            match_url=leg2_in.match_url,
-                                            match_name=match_name,
-                                            market=opportunity.market,
-                                            selection=leg2_in.selection_name or leg2_in.outcome,
-                                            outcome=leg2_in.outcome,
-                                            fixture=leg2_in.fixture,
-                                            market_id=leg2_in.market_id,
-                                            selection_id=leg2_in.selection_id,
-                                        ),
-                                        dry_run=False,
-                                        audit=audit,
+                                    request2 = PilotSubmitRequest(
+                                        attempt_id=attempt_id,
+                                        execution_id=execution_id,
+                                        intent_id=intent2_id,
+                                        command_id=next_cmd("submit_leg2"),
+                                        leg_role=LegRole.LEG2,
+                                        bookmaker=book2,
+                                        stake_cents=s2_sub,
+                                        expected_odds=odds2_sub,
+                                        min_acceptable_odds=odds2_sub,
+                                        submitted_at=leg2_submitted_at,
+                                        prepare_token=prep2.prepare_token,
+                                        armed_token=armed2,
+                                        match_url=leg2_in.match_url,
+                                        match_name=match_name,
+                                        market=opportunity.market,
+                                        selection=leg2_in.selection_name or leg2_in.outcome,
+                                        outcome=leg2_in.outcome,
+                                        fixture=leg2_in.fixture,
+                                        market_id=leg2_in.market_id,
+                                        selection_id=leg2_in.selection_id,
                                     )
+                                    sub2: PilotSubmitResult = nike.submit_leg(request2, dry_run=False, audit=audit)
+                                    sub2 = sub2.bind(request2, LegRole.LEG2)
+                                    if sub2.status == PilotSubmitStatus.UNCERTAIN:
+                                        leg_details[1]["submit_identity"] = sub2.audit_identity(leg2_in)
                                     leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value)
                                     observed_s2 = sub2.accepted_cents
                                     self.store.observe_submit(attempt_id, "LEG2", observed_s2, leg_details[1]['timeline'])
@@ -5624,13 +5654,10 @@ class PilotEngine:
                                                 "home": opportunity.home or leg2_in.home or "Home",
                                                 "away": opportunity.away or leg2_in.away or "Away",
                                                 "canonical_market": opportunity.market or "unknown",
-                                                "outcome": leg2_in.outcome,
-                                                "description": leg2_in.selection_name or leg2_in.outcome,
+                                                "outcome": "unknown",
+                                                "description": "Unconfirmed selection",
                                                 "leg1_op_id": leg1_bt_op_id,
                                                 "unverified_pilot_override": gate.unverified_pilot_override,
-                                                "fixture": leg2_in.fixture,
-                                                "market_id": leg2_in.market_id,
-                                                "selection_id": leg2_in.selection_id,
                                                 "observed_ticket_id": sub2.ticket_id,
                                             },
                                         )
@@ -6226,12 +6253,9 @@ class PilotEngine:
                         "home": opportunity.home or leg1_in.home or "Home",
                         "away": opportunity.away or leg1_in.away or "Away",
                         "canonical_market": opportunity.market or "unknown",
-                        "outcome": leg1_in.outcome,
-                        "description": leg1_in.selection_name or leg1_in.outcome,
+                        "outcome": "unknown",
+                        "description": "Unconfirmed selection",
                         "unverified_pilot_override": gate.unverified_pilot_override,
-                        "fixture": leg1_in.fixture,
-                        "market_id": leg1_in.market_id,
-                        "selection_id": leg1_in.selection_id,
                         "observed_ticket_id": leg1_ticket_id,
                     },
                 )
@@ -6251,13 +6275,10 @@ class PilotEngine:
                         "home": opportunity.home or leg2_in.home or "Home",
                         "away": opportunity.away or leg2_in.away or "Away",
                         "canonical_market": opportunity.market or "unknown",
-                        "outcome": leg2_in.outcome,
-                        "description": leg2_in.selection_name or leg2_in.outcome,
+                        "outcome": "unknown",
+                        "description": "Unconfirmed selection",
                         "leg1_op_id": leg1_bt_op_id,
                         "unverified_pilot_override": gate.unverified_pilot_override,
-                        "fixture": leg2_in.fixture,
-                        "market_id": leg2_in.market_id,
-                        "selection_id": leg2_in.selection_id,
                         "observed_ticket_id": leg2_ticket_id,
                     },
                 )
