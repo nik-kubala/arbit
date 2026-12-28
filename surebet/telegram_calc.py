@@ -40,6 +40,8 @@ MAX_TIPS = 300
 MAX_CHATS = 2000
 POPUP_LIMIT = 200                              # Telegram: text okna max 200 znakov
 TEMP_MSG_SEC = 45
+DELETE_MAX_SEC = 48 * 3600                     # staršiu správu už Telegram bota zmazať nenechá
+DELETE_TRIES = 10
 POLL_SEC = 8                                   # dlhé čakanie getUpdates; klik musí dôjsť do 15 s, inak ho Telegram zahodí                              # dočasná správa so vkladmi v skupine sa po čase zmaže
 MIN_AMOUNT, MAX_AMOUNT = 2.0, 1000000.0
 REWRITE_MAX_AGE_SEC = 6 * 3600                # ostatné tipy sa prepočítajú len čerstvé
@@ -337,24 +339,31 @@ _SESSION = requests.Session()                  # opakované spojenie (bez novéh
 _SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=WORKERS))
 
 
-def _api(token: str, method: str, **payload):
-    from .notifier import telegram_rate_limited, telegram_wait
+def _api(token: str, method: str, *, wait: float = 0, allowed=None, **payload):
+    """`wait` = koľko sekúnd smie čakať po HTTP 429, `allowed` = overenie tesne pred odoslaním."""
+    from .notifier import TelegramLimited, telegram_send
     chat = payload.get("chat_id")
-    if chat is not None and not telegram_wait(token, chat, 0):
+    t0 = time.time()
+
+    def post():
+        nonlocal t0
+        t0 = time.time()
+        if method == "getUpdates":               # vlastné spojenie, krátky limit: zaseknuté spojenie sa obnoví do pár sekúnd
+            return requests.post(f"https://api.telegram.org/bot{token}/{method}", json=payload,
+                                 timeout=(5, payload.get("timeout", 0) + 5))
+        return _SESSION.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=(5, 15))
+
+    try:
+        r = post() if chat is None else telegram_send(
+            token, chat, wait, post, allowed=allowed, default=5 if method == "editMessageReplyMarkup" else 3)
+    except TelegramLimited:
         log.warning("Telegram %s neodoslaný: trvá čakanie po HTTP 429", method)
         return None
-    t0 = time.time()
-    try:
-        if method == "getUpdates":               # vlastné spojenie, krátky limit: zaseknuté spojenie sa obnoví do pár sekúnd
-            r = requests.post(f"https://api.telegram.org/bot{token}/{method}", json=payload,
-                              timeout=(5, payload.get("timeout", 0) + 5))
-        else:
-            r = _SESSION.post(f"https://api.telegram.org/bot{token}/{method}", json=payload, timeout=(5, 15))
     except requests.RequestException as ex:
         log.warning("Telegram %s nedostupný: %s", method, type(ex).__name__)
         return None
-    if chat is not None and r.status_code == 429:
-        telegram_rate_limited(token, chat, r, default=5 if method == "editMessageReplyMarkup" else 3)
+    if r is None:
+        return None
     if not r.ok and (r.status_code == 429 or "not modified" not in r.text):
         log.warning("Telegram %s odmietol (HTTP %s, %.1f s)", method, r.status_code, time.time() - t0)
     elif method != "getUpdates" and time.time() - t0 > 2:
@@ -363,7 +372,7 @@ def _api(token: str, method: str, **payload):
 
 
 def _edit(token: str, tip: dict, amount: float) -> bool:
-    from .notifier import fit_telegram, telegram_wait
+    from .notifier import fit_telegram
     try:
         if not _current_tip(tip):
             return False
@@ -374,9 +383,7 @@ def _edit(token: str, tip: dict, amount: float) -> bool:
     base = {"chat_id": tip["chat"], "message_id": tip["mid"], "disable_web_page_preview": True,
             "reply_markup": markup(tip["chat"])}
     for payload in ({"text": text, "parse_mode": "HTML"}, {"text": html.unescape(re.sub(r"<[^>]+>", "", text))}):
-        if not telegram_wait(token, tip["chat"], EDIT_WAIT_SEC) or not _current_tip(tip):
-            return False
-        r = _api(token, "editMessageText", **base, **payload)
+        r = _api(token, "editMessageText", wait=EDIT_WAIT_SEC, allowed=lambda: _current_tip(tip), **base, **payload)
         if r is not None and (r.ok or (r.status_code != 429 and "not modified" in r.text)):
             return True
     return False
@@ -412,6 +419,23 @@ def apply_amount(token: str, chat_id, amount: float, first_mid=None, background:
         rest()
 
 
+def _delete(token: str, chat, mid, delay: float = 0, background: bool = True) -> None:
+    """Zmaže správu po `delay` s; čakanie po HTTP 429 mazanie odloží, nezahodí."""
+    def run():
+        limit = time.monotonic() + DELETE_MAX_SEC
+        for _ in range(DELETE_TRIES):
+            r = _api(token, "deleteMessage", wait=max(0, limit - time.monotonic()), chat_id=chat, message_id=mid)
+            if r is None or r.status_code != 429:
+                return
+
+    if not background:
+        run()
+        return
+    t = threading.Timer(delay, run)
+    t.daemon = True
+    t.start()
+
+
 def _temp(token: str, chat, text: str, reply_to=None, ttl: int = TEMP_MSG_SEC, background: bool = True, **extra) -> None:
     """Pošle krátku správu do skupiny a po `ttl` s ju zmaže (aby sa skupina nezaplnila potvrdeniami)."""
     r = _api(token, "sendMessage", chat_id=chat, text=text, reply_to_message_id=reply_to,
@@ -421,9 +445,7 @@ def _temp(token: str, chat, text: str, reply_to=None, ttl: int = TEMP_MSG_SEC, b
     except ValueError:
         mid = None
     if mid and background and ttl > 0:
-        t = threading.Timer(ttl, lambda: _api(token, "deleteMessage", chat_id=chat, message_id=mid))
-        t.daemon = True
-        t.start()
+        _delete(token, chat, mid, ttl)
 
 
 def _mention(user: dict) -> tuple[str, list]:
@@ -657,8 +679,8 @@ def _message(token: str, upd: dict, background: bool) -> None:
     elif uid is not None:
         set_user_amount(uid, v)
     if is_answer:                                # upratať: výzvu aj odpoveď (v skupine bot nemusí smieť zmazať cudzie)
-        _api(token, "deleteMessage", chat_id=chat, message_id=rt.get("message_id"))
-        _api(token, "deleteMessage", chat_id=chat, message_id=msg.get("message_id"))
+        _delete(token, chat, rt.get("message_id"), background=background)
+        _delete(token, chat, msg.get("message_id"), background=background)
         if not private:                          # skupina: ukáž vklady tomu, kto napísal (dočasná správa)
             tip = _tip(chat, tip_mid) if tip_mid else None
             name = (user.get("first_name") or "").strip()

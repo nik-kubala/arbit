@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -38,7 +39,7 @@ class RateLimitedServer:
     def __init__(self, limited_at, delay, repeat=False):
         self.limited_at, self.delay, self.repeat = limited_at, delay, repeat
         self.clock, self.calls, self.accepted, self.violations = 1000.0, 0, 0, 0
-        self.slept, self.until = [], {}
+        self.slept, self.until, self.methods = [], {}, []
 
     def post(self, url, json=None, timeout=None):
         self.calls += 1
@@ -51,6 +52,7 @@ class RateLimitedServer:
             self.until[key] = max(self.until.get(key, 0), self.clock + self.delay)
             return rate_limit({"parameters": {"retry_after": self.until[key] - self.clock}})
         self.accepted += 1
+        self.methods.append(url.rsplit("/", 1)[1])
         response = Mock(ok=True, status_code=200, text="")
         response.json.return_value = {"result": {"message_id": 17}}
         return response
@@ -310,6 +312,113 @@ class LogRedaction(unittest.TestCase):
             sender.calc_button = False
             self.assertTrue(sender.send(MARK))
         self.assertEqual((server.slept, server.violations), ([15], 0))
+        self.assert_clean(logs)
+
+    def run_in_thread(self, target):
+        thread = threading.Thread(target=target, daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+
+    def test_window_opened_during_permission_check_blocks_first_post(self):
+        """Iná inštancia dostane HTTP 429, kým prvé odoslanie overuje platnosť tipu."""
+        for delay, still_allowed, expected in ((45, True, False), (20, True, 17), (20, False, False)):
+            server, checks = RateLimitedServer(1, delay), []
+
+            def allowed():
+                checks.append(server.clock)
+                if len(checks) > 1:
+                    return still_allowed
+                self.run_in_thread(lambda: calc._api(MARK, "sendMessage", chat_id=9040, text=MARK))
+                return True
+
+            notifier._RETRY_AT.clear()
+            sender = notifier.TelegramNotifier(MARK, "9040")
+            sender.calc_button = False
+            with self.subTest(delay=delay, still_allowed=still_allowed), server.patched(), \
+                    self.assertLogs("surebet") as logs:
+                self.assertEqual(notifier.send_checked(sender, MARK, allowed), expected)
+                self.assertEqual((server.violations, server.calls), (0, 2 if expected else 1))
+                self.assertEqual(checks, [1000] if delay == 45 else [1000, 1020])
+            self.assert_clean(logs)
+
+    def test_concurrent_send_waits_for_result_and_rechecks_permission(self):
+        """Druhá inštancia nesmie odoslať, kým prvá nemá odpoveď; potom znova overí okno aj platnosť."""
+        for status in (429, 200):
+            server, checked, results = RateLimitedServer(1 if status == 429 else 99, 45), threading.Event(), []
+            fresh = [True]
+            first, second = (notifier.TelegramNotifier(MARK, "9041") for _ in range(2))
+            first.calc_button = second.calc_button = False
+
+            def allowed():
+                current = fresh[0]
+                checked.set()
+                return current
+
+            other = threading.Thread(target=lambda: results.append(notifier.send_checked(second, MARK, allowed)), daemon=True)
+            answer = server.post
+
+            def post(url, json=None, timeout=None):
+                if not other.ident:
+                    other.start()
+                    self.assertTrue(checked.wait(10))
+                    fresh[0] = False
+                return answer(url, json, timeout)
+
+            server.post = post
+            notifier._RETRY_AT.clear()
+            with self.subTest(status=status), server.patched(), self.assertLogs("surebet") as logs:
+                notifier.log.warning("začiatok")
+                self.assertEqual(first.send(MARK), 17 if status == 200 else False)
+                other.join(10)
+                self.assertFalse(other.is_alive())
+                self.assertEqual((results, server.calls, server.violations), ([False], 1, 0))
+            self.assert_clean(logs)
+
+    def test_temporary_message_is_deleted_after_retry_window(self):
+        """Čakanie po HTTP 429 mazanie odloží, aj keď limit spôsobí samotné mazanie."""
+        for limited_by_other in (True, False):
+            server = RateLimitedServer(2, 45)
+            notifier._RETRY_AT.clear()
+            with self.subTest(limited_by_other=limited_by_other), server.patched(), \
+                    patch.object(calc.threading, "Timer") as timer, self.assertLogs("surebet") as logs:
+                calc._temp(MARK, -9050, MARK)
+                (ttl, delete), _ = timer.call_args
+                self.assertEqual(ttl, calc.TEMP_MSG_SEC)
+                if limited_by_other:
+                    self.assertEqual(calc._api(MARK, "sendMessage", chat_id=-9050, text=MARK).status_code, 429)
+                delete()
+                self.assertEqual(server.methods, ["sendMessage", "deleteMessage"])
+                self.assertEqual((server.slept, server.violations), ([45], 0))
+            self.assert_clean(logs)
+
+    def test_deferred_delete_is_bounded(self):
+        for delay, posts in ((0, 10), (10 ** 6, 1)):
+            server = RateLimitedServer(99, delay)
+            notifier._RETRY_AT.clear()
+            with self.subTest(delay=delay), server.patched(), patch.object(calc.threading, "Timer") as timer, \
+                    self.assertLogs("surebet") as logs:
+                calc._temp(MARK, -9051, MARK)
+                server.limited_at, server.repeat = 1, True
+                timer.call_args.args[1]()
+                self.assertEqual((server.calls, server.slept, server.violations), (1 + posts, [], 0))
+            self.assert_clean(logs)
+
+    def test_group_answer_cleanup_is_deferred(self):
+        server, chat = RateLimitedServer(1, 45), -9052
+        prompt = {"message_id": 90, "text": "✍️ napíš sumu vkladu", "from": {"is_bot": True}}
+        update = {"message": {"message_id": 91, "text": "250", "chat": {"id": chat}, "from": {"id": 5},
+                              "reply_to_message": prompt}}
+        with TemporaryDirectory() as tmp, server.patched(), patch.object(calc, "AMOUNTS_FILE", Path(tmp) / "amounts"), \
+                patch.object(calc, "_AMOUNTS", {}), patch.object(calc, "_TIPS", {"tip": {"chat": str(chat)}}), \
+                patch.object(calc.threading, "Timer") as timer, self.assertLogs("surebet") as logs:
+            calc._api(MARK, "sendMessage", chat_id=chat, text=MARK)
+            calc.handle_update(MARK, update)
+            self.assertEqual((server.calls, server.slept), (1, []))   # obsluha kliknutí nečaká
+            for call in timer.call_args_list:
+                call.args[1]()
+            self.assertEqual(server.methods, ["deleteMessage", "deleteMessage"])
+            self.assertEqual((server.slept, server.violations), ([45], 0))
         self.assert_clean(logs)
 
     def test_callback_and_unauthorized_verdict(self):
