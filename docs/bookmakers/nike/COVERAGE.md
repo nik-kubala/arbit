@@ -45,6 +45,12 @@ Tip `52` z dvojtipu nedokazuje zákaz na type `122`. Testy `test_min_multiple_ga
 aj úplný a čiastočný návrat po prázdnom súpise či inom `betId`, rozdelený trh, opätovné použitie ID,
 poradie odpovedí a prekročenie limitu pamäte. Syntetické prípady nie sú súčasťou počtov vyššie.
 
+Pred rozdelením trhov malo zo 166 natívnych stávok v `prematch.json.gz` 165 hodnotu
+`minMultiple=0`, jedna `5`, žiadna `1`. V `prematch-extra.json.gz` chýbalo minimum vo všetkých
+79 stávkach. Z týchto záznamov nemožno odvodiť povolenie sólo pri nule. Jednotka v testoch
+`test_min_multiple_order_*` je syntetická. Test dvojtipu používa upravenú basketbalovú mriežku
+typu `365` zo záznamu: základ má význam, tipy `52` a `53` ostávajú bez klasifikácie.
+
 ## Neznáme, medzery a nepodporované
 
 Pri porovnaní s katalógom treba oddeliť neprejdené menu od nedokončených detailov a preveriť zápasy, pri

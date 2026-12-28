@@ -41,15 +41,19 @@ platnosť. Spracovanie boxov a tipov ostáva v `mapping.py` a `cdp_source.py`.
 `sportEventId` označuje zápas, `betId` trh a `marketId` jeho typ. Výber určuje `tip` v bunke `selectionGrid`.
 Opakované kódy tipov nepreukazujú presný výber. Účastníci sa priradia pri šablóne `H2H` s dvojicou mien.
 
-`validationRules.minMultiple > 1` vylúči sólo stávku aj pri nezmenenom kurze a čase (`combo_only`).
-Obmedzenie platí pre obe časti rozdeleného trhu 1X2/dvojtip. Tipy sa spájajú len pri zhode `betId`
-aj definície stávky (typ, parametre, variant a rozsah). Pri zhode časov alebo zhodnej podmnožine
-tipov možno zákaz sprísniť bez obnovenia cien. `extra.min_multiple_at` označuje posledný dôkaz
-zákazu, ak sa jeho čas líši od času ceny. `detail_confirmed_at` označuje pôvod detailu.
-Úplný detail môže odstrániť trh. V rámci toho istého zápasu si `_Detail` ponechá identitu,
-minimum a čas zákazu. Pri návrate sa použijú len aktuálne ceny a potvrdenia. Zákaz zruší až novší
-úplný detail s celočíselným `minMultiple=1`, zhodným zápasom, tímami, štartom a overenou
-mriežkou zahŕňajúcou všetky uložené tipy. Zoznam ani neúplný detail na zrušenie nestačia.
+`validationRules.minMultiple > 1` vylúči sólo stávku (`combo_only`). `NativeLimits` eviduje časy
+pravidiel oddelene od cien, najprv pri zozname, potom pri detaile zápasu. Aj oneskorený zoznam
+alebo detail môže doložiť zákaz. Sám tým nevráti odstránený trh ani neobnoví kurz. `extra.min_multiple_at`
+uvádza čas posledného zákazu, ak sa líši od času ceny. `detail_confirmed_at` označuje pôvod detailu.
+
+Zákaz platí pre obe časti 1X2/dvojtip pri zhode `betId`, typu, parametrov, variantu a rozsahu.
+Stačí zhodná podmnožina tipov vrátane názvov. Každý zákaz ruší iba striktne novší úplný detail
+s celočíselným `minMultiple=1`, jednoznačnou stávkou, zhodným zápasom, tímami, štartom a overenou
+mriežkou pokrývajúcou obmedzené tipy. Nezaradená časť dvojtipu taký dôkaz neumožňuje. Pri rozpore
+mriežok dvoch súčasných posledných úplných súpisov sa uvoľnenie neuplatní. Zostáva najvyššie
+nezrušené minimum. Nula sa uchová ako `extra.native_min_multiple=0`; jej význam nie je doložený.
+Nula, chýbajúce pravidlo, zoznam ani neúplný detail zákaz nezrušia. Bez známeho zákazu zostáva
+v platnosti pôvodný výpočet spoločného mosta.
 
 ## Konfigurácia, spustenie, testy
 
@@ -67,6 +71,7 @@ skontroluj `overview_reconfirmed_markets` a čas detailu.
 Menu sa striedajú po častiach. Zastavenie na limite strán, chýbajúci kurzor alebo opakovanie strany nedokazuje
 koniec ponuky. Ani úplný detail jedného zápasu nepotvrdzuje celé menu.
 
-Pamäť chýbajúcich trhov má limit 64 pravidiel na zápas, 32 tipov na kľúč, 16 parametrov
-a 256 znakov na textovú zložku kľúča. Pri prekročení sa pozastaví výstup zápasu do konca
-jeho životného cyklu. Vymazaním celého zápasu alebo potvrdenou zmenou štartu pamäť zaniká.
+Na aktuálnu mriežku sa ráta jeden záznam. Ďalšie minimá a chýbajúce mriežky majú spolu limit
+64 záznamov na zápas, 32 tipov na kľúč, 16 parametrov a 256 znakov na textovú zložku kľúča.
+Pri prekročení sa výstup detailu pozastaví bez vytvorenia konfliktu identity. Vymazaním celého
+zápasu alebo potvrdenou zmenou štartu pamäť zaniká. História súpisov sa nearchivuje.

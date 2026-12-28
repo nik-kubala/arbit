@@ -44,6 +44,33 @@ Po vymazaní celého zápasu pri TTL 120 s nový detail bez pravidla opäť vyda
 Zákaz prijatý až medzi `_check` a `apply` stále umožnil dočasné `publication_verified`;
 nasledujúce čítanie stavu príležitosť zneplatnilo. Doručenie mimo procesu sa netestovalo.
 
+### Poradie pravidiel – izolované overenie na základe `64a3874b`
+
+Python 3.13.17, sériovo a bez siete. Po zozname t0 a úplnom detaile s `1` v t1 nasledovali
+v oboch poradiach zákaz `2` z t3 a cena z t4 (bez minima, `0` alebo `1`). Každý vstup bol
+zoznam, čiastočný alebo úplný detail. V ceste `CaptureSource` → pamäťový `OddsStore` →
+`bridge.export` sa na základe líšilo 21/27 dvojíc (kód 1), po oprave 0/27 (kód 0).
+Všetkých 54 prehratí zachovalo novšiu cenu a potvrdenie; iba úplná `1` z t4 zrušila zákaz.
+
+- Nové testy `test_min_multiple_order_*`: 1/11 → 11/11 (kód 1 → 0). Navyše pokrývajú zhodu
+  časov, výpadok, zámenu ID a tipov, stav pred prvým detailom a 24 poradí štyroch správ.
+- `python -m surebet.bookmakers.nike.tests`: základ 73/73, upravená sada 84/84 (kód 0).
+  Pôvodný súbor na novom kóde: 72/73 (kód 1). V `test_min_multiple_gap_keeps_new_barriers_and_capture_order`
+  záviselo očakávané `3` od poradia: úplná `1` v t4 alebo t5 ruší `3` z t2, ostáva `2` z t5.
+  Druhý prípad používal dvakrát `betId=92`; jeho vlastný zákaz platí aj po čiastočnej `1`.
+  Skutočne odlišné ID sa testuje osobitne.
+- `tests_selection_evidence` 6/6 a `tests_prematch` 27/27 (kód 0). Po 32 výpadkoch a návratoch
+  tej istej stávky ostal jeden záznam. Graf objektov pri 1/64 skrytých zákazoch: 1 774/58 238 B
+  (`sys.getsizeof`, každý objekt raz). Pri 65. zákaze alebo 33 tipoch sa výstup pozastavil
+  bez `identity_conflict`. Ide o syntetické dáta, nie meranie prevádzkovej spotreby.
+
+**HOLD mimo adaptéra:** `_settle` pri prvom úplnom prechode bez zápasu pozastaví jeho detail;
+ďalší úplný prechod od `missing_at + TTL` (v režime `legacy` 120 s) môže zmazať aj pravidlá.
+Návrat rovnakého ID potom začína bez histórie. Samostatne `ArbSearch._check` vytvorí snímku,
+ktorú `Lane.apply` znovu použije. Neskorší zákaz nemusí zabrániť dočasnému overeniu a zápisu
+histórie pred ďalšou revalidáciou. Tieto hranice sa nemenili. Inspector E2E, spoločné integračné
+testy, produkcia a aktivácia neboli súčasťou tohto overenia.
+
 ## Pokrytie
 
 | Oblasť | Verdikt | Dôkaz, rozsah a medzery |
