@@ -1,9 +1,19 @@
-"""Rýchle testy: python -m surebet.tests"""
+"""Offline testy: python -m surebet.tests [--jobs 1..8] [--list]."""
+import argparse
+from importlib import import_module
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
 from .arbitrage import calc_stakes
 from .matcher import similarity
-
-
-import json
 
 
 def _test_near_misses_equivalence():
@@ -77,8 +87,7 @@ def _test_near_misses_equivalence():
         _m._NEAR.update(saved)
 
 
-def run():
-    _test_near_misses_equivalence()
+def _setup():
     # scan_once v starších testoch presmeruje len sent/history/state – neisté tipy (D2) by inak
     # zapisovali provisional_sent.json / surebets_provisional.jsonl do pracovného adresára
     import tempfile as _tfp
@@ -90,6 +99,11 @@ def run():
     # settlement_rules_tests s vlastným nastavením
     from . import settlement_rules as _sr
     _sr.REFERENCE_ONLY = frozenset()
+
+
+def _core():
+    _test_near_misses_equivalence()
+    _setup()
     # Hodnoty zo screenshotov BetBurger bota
     p, s = calc_stakes([2.375, 1.86], 100)
     assert round(p, 2) == 4.31 and s == [43.92, 56.08], (p, s)
@@ -583,121 +597,16 @@ def run():
     out = _live_filter([lv])
     assert [q.bookmaker for q in out[0].markets["h2h"]["home"]] == ["TipsportSK"], out[0].markets
     assert [q.bookmaker for q in out[0].markets["h2h"]["away"]] == ["TipsportCZ"], out[0].markets
-    # Tipsport live parser (LE/LMEG, JSON Patch, verzie) nad zaznamenanými dátami + živý receiver a provider
-    from .tipsport_feed.tests import run as run_tipsport_feed
-    from .tipsport_feed.tests_live import run as run_tipsport_live
-    from .tipsport_feed.tests_prematch import run as run_tipsport_prematch
-    from .tipsport_feed.tests_hub import run as run_tipsport_hub
-    from .tipsport_feed.tests_capacity import run as run_tipsport_capacity
-    from .tipsport_feed.tests_monitor import run as run_tipsport_monitor
-    from .tipsport_feed.tests_capacity_report import run as run_tipsport_capacity_report
-    from .tipsport_feed.tests_prematch_experiment import run as run_prematch_experiment
-    from .tipsport_feed.tests_prematch_export import run as run_prematch_export
-    from .tipsport_feed.tests_live_experiment import run as run_live_experiment
-    from .tipsport_feed.tests_live_export import run as run_live_export
-    from .tipsport_feed.tests_lmjpid_experiment import run as run_lmjpid_experiment
-    from .tipsport_feed.tests_lmjpid_stream import run as run_lmjpid_stream
-    run_tipsport_feed()
-    run_tipsport_live()
-    run_tipsport_prematch()
-    run_tipsport_hub()
-    run_tipsport_capacity()
-    run_tipsport_monitor()
-    run_tipsport_capacity_report()
-    run_prematch_experiment()
-    run_prematch_export()
-    run_live_experiment()
-    run_live_export()
-    run_lmjpid_experiment()
-    run_lmjpid_stream()
-    # Zberná vrstva stávkoviek: kontrakt, store, most do arbitráže + testy každého adaptéra v surebet/bookmakers
-    # (nový adaptér sa sem nedopisuje – registry nájde jeho tests.py / tests_*.py) a Fortuna pod adaptérom
-    from importlib import import_module as _imp
-    from .ingestion import registry as _reg
-    from .ingestion.tests import run as run_ingestion
-    from .fortuna.tests import run as run_fortuna
-    from .fortuna.tests_prematch import run as run_fortuna_prematch
-    from .fortuna.tests_live import run as run_fortuna_live
-    from .inspector.tests import run as run_inspector
-    from .inspector.tests_ingest import run as run_inspector_ingest
-    from .inspector.tests_quality import run as run_inspector_quality
-    from .inspector.tests_quality_resources import run as run_quality_resources
-    from .inspector.tests_revalidation import run as run_inspector_revalidation
-    from .inspector.tests_revalidation2 import run as run_inspector_revalidation2
-    from .inspector.tests_latency import run as run_inspector_latency
-    from .inspector.tests_publication_verified import run as run_inspector_publication
-    from .inspector.tests_blocked_capture import run as run_inspector_blocked
-    from .inspector.tests_proof_gates import run as run_inspector_proof_gates
-    from .inspector.tests_restart_profit import run as run_inspector_restart_profit
-    from .inspector.tests_revalidation_estimate import run as run_inspector_estimates
-    from .inspector.tests_ui_replay import run as run_inspector_ui_replay
-    from .inspector.redesign.tests_admin_mock import run as run_redesign_admin
-    from .inspector.redesign.tests_bettracker import run as run_redesign_bettracker
-    from .inspector.redesign.tests_redesign import run as run_redesign
-    from .inspector.redesign.tests_production_mode import run as run_redesign_production
-    from . import arbitrage_calc_tests
-    from . import tests_scanner_arb_history, tests_scanner_spool, tests_scanner_outcomes
-    from .ingestion.tests_publish import run as run_publish
-    from .release_tests import run as run_release
-    from .eval_tests import run as run_eval
-    from .engine_tests import run as run_engine
-    from .scanner_funnel_tests import run as run_funnel
-    from .market_coverage_tests import run as run_market_coverage
-    from .settlement_tests import run as run_settlement
-    from .settlement_rules_tests import run as run_settlement_rules
-    run_ingestion()
-    run_eval()
-    run_engine()
-    run_funnel()
-    run_market_coverage()
-    run_settlement()
-    run_settlement_rules()
 
-    for _name in _reg.test_modules():
-        _imp(_name).run()
-    run_fortuna()
-    run_fortuna_prematch()
-    run_fortuna_live()
-    run_inspector()
-    run_inspector_ingest()              # zjednotený dashboard: skladanie prúdov, producenti, príjem
-    run_inspector_quality()
-    run_quality_resources()
-    run_inspector_revalidation()        # exaktná revalidácia: Niké/15–30s force, live guard, race, pull serializácia
-    run_inspector_revalidation2()       # vláknové _pull+refresh, E2E button POST, stop-race, timestamps
-    run_inspector_latency()             # R38 pilot freshness + Hub wake deterministic latency regressions
-    run_inspector_publication()
-    run_inspector_blocked()             # blocked genuine detekcie: preliminary→invalid, last_seen/verification
-    run_inspector_proof_gates()       # genuine current proof, LIVE lane proof, coalescing/silent/1-leg gates
-    run_inspector_restart_profit()  # start() explicit->default: revalidator prah=MIN_PROFIT, repriced <min neconfirm
-    run_inspector_estimates()
-    run_inspector_ui_replay()         # producer frozen payloads (browser/node opt-in CLI)
-    run_redesign_bettracker()
-    run_redesign_admin()
-    run_redesign_production()           # explicit production mode: upstream GET-only + local ledger/current
-    run_redesign()                    # JS optimalizátor vs. allocation_presentation + JS testy modelov (node)
-    arbitrage_calc_tests.test_presentation_profit_floor_and_guarantee()
-    tests_scanner_arb_history.run()
-    tests_scanner_outcomes.run()
-    tests_scanner_spool.run()
-    from .inspector import tests_archive_worker
-    tests_archive_worker.run()
-    from .inspector import tests_archive_clear, tests_thread_gate
-    tests_archive_clear.run()
-    tests_thread_gate.run()
-    run_publish()
-    run_release()                       # deploy/bin/surebet-release: stage + publikácia/rollback Inspector app.js
-    from .cdp_gateway.tests import run as run_cdp_gateway
-    from .server.tests import run as run_server_monitor
-    from .server import tests_collection_ops, tests_memory_monitor, tests_ram_history
-    from .ingestion import tests_reader_memory
-    from .inspector import tests_collection_routes
-    run_cdp_gateway()                   # CDP brána: smerovanie, trvalé stavy stránok, plán, /odds/v1
-    run_server_monitor()                # monitor CPU/RAM jednotiek a hosta
-    tests_collection_ops.run()
-    tests_memory_monitor.run()
-    tests_ram_history.run()             # trvalá 14-dňová RAM história (C14)
-    tests_reader_memory.run()           # reader-memory.json telemetria
-    tests_collection_routes.run()
+
+def _scanner():
+    import time as _tl
+    from datetime import datetime, timedelta, timezone
+    from pathlib import Path as _P
+    from .arbitrage import find_surebets
+    from .models import Event, Quote
+
+    t = datetime(2030, 1, 1, tzinfo=timezone.utc)
     # Do Telegramu len od SEND_MIN_PROFIT (3 %): 2 % surebet nejde, 4 % ide
     import tempfile as _tf4
     from . import main as _m4, config as _c4
@@ -1430,15 +1339,9 @@ def run():
             _psm.RateLimiter.wait = _oldrl
     finally:
         _PSP.until, _PSP.hits = _oldp
-    # Záznam identít zápasov (WP0.7, plán 11.3) – validácia párovania bez jediného requestu
-    from .recorder_tests import run as run_recorder
-    run_recorder()
-    # Životný cyklus príležitostí (D2, plán 11.7): confirmed vs provisional, dedup, degradácia, zatváranie
-    from .lifecycle_tests import run as run_lifecycle
-    run_lifecycle()
-    # Adversariálne párovanie (WP0.1) + kurátorské sady test_matcher_* / test_match_* (T2, plán 11.10)
-    from .matching_tests import run as run_matching
-    run_matching()
+
+
+def _matching():
     from . import test_matcher_near, test_matcher_age, test_match_names_1211, test_match_pairs_1212
     from . import test_esport_publication
     import unittest as _u
@@ -1447,92 +1350,389 @@ def run():
         _suite.addTests(_u.TestLoader().loadTestsFromModule(_mod))
     _res = _u.TextTestRunner(verbosity=0).run(_suite)
     assert _res.wasSuccessful(), f"kurátorské testy párovania: {_res.errors + _res.failures}"
-    # Kotvy párovania (WP2.A, plán 6.A/8.1): tier 1 – spoločné ID tretej strany,
-    # sanity kontrola, duplicita v rámci jednej stávkovky, oddelené menné priestory
-    from .anchor_tests import run as run_anchors
-    run_anchors()
-    # Trvalý register párovania (WP2.B1, plán 8.5): schéma, migrácie, invalidácia,
-    # obnova zo zálohy, stateless zrkadlo, cudzie zápisy, retencia, výkonnosť
-    from .store_tests import run as run_store
-    run_store()
-    from .verified_registry_tests import run as run_verified_registry
-    from .verified_identity_tests import run as run_verified_identity
-    from .publication_tests import run as run_publication
-    run_verified_registry()
-    run_verified_identity()
-    run_publication()
-    # Legacy parsery cez engine_market (WP3.1, plán 11.9): oracle zmrznutých kľúčov + počítadlá
-    from .legacy_tests import run as run_legacy
-    run_legacy()
-    # Typový kľúč trhu + kodek (WP3.2, plán 11.9) + počítadlá WP3.4: roundtrip kľúčov
-    # RULES/legacy, jedna sada výsledkov a pravidlo prehodenia, vlastnosti calc_stakes,
-    # K2 stale regresia, rodiny z jedného registra, role-less výber sa počíta
-    from .market_key_tests import run as run_market_key
-    run_market_key()
-    # R19 taxonómia trhov, P0 combo reg+OT ochrana, soccer dc os, oddeven, rohy a esports mapy
-    from .r19_markets_tests import run as run_r19_markets
-    run_r19_markets()
-    # Revízie párov a tier 0 overrides (WP2.B2, plán 11.7): verdikty, idempotentný
-    # callback, autorizácia, cudzí zápis panelu, stateless fallback, panel review view
-    from .review_tests import run as run_review
-    # Aliasy účastníkov + vrstva 2 (WP2.B1/B3, plán 8.5/10.4): učenie len z MATCH,
-    # poisoning guard, zrušenie + re-resolve, koroborácia, identita skupín s cache,
-    # strata registra = stateless so zrkadlom override
-    from .alias_tests import run as run_alias
-    run_alias()
-    # Diagnostiky mimo skenovacieho vlákna (WP4.2, plán 10.3 bod 4): snapshot skenu,
-    # vlastný timer (DIAG_INTERVAL_SEC), zámok pri zápise do state.json
-    from .diag_tests import run as run_diag
-    run_diag()
-    # Jeden priechod hľadania main+near (WP4.3, plán 10.3 bod 5): sety identické s dvomi behmi
-    from .find_split_tests import run as run_find_split
-    run_find_split()
-    # Inkrementálna arbitráž: diferenciálne porovnanie s plným prepočtom po každom prechode stavu
-    from .incremental_tests import run as run_incremental
-    run_incremental()
-    from .tests_snapshot import run as run_snapshot
-    run_snapshot()
-    from .fixture_proof_tests import run as run_fixture_proof
-    run_fixture_proof()
-    # Popisy trhov (A3/WP3.2): labely cez markets.parse musia ostať bytovo rovnaké
-    from .label_tests import run as run_labels
-    run_labels()
-    # Nezávislé vyhodnotenie identity: zamrznutý korpus, holdout, incident a publikačná brána
-    from .identity_evaluation_tests import run as run_identity_evaluation
-    run_identity_evaluation()
-    # Wave 0 zdieľané kontrakty (C1–C7, C13 deep links, Inspector RouteRegistry)
-    from .ingestion.tests_shared_contracts import run as run_shared_contracts
-    run_shared_contracts()
-    from .ingestion.tests_rate_floor import run as run_rate_floor
-    from .ingestion.tests_refresh_health import run as run_refresh_health
-    run_rate_floor()
-    run_refresh_health()
-    # Wave 1 matching, identita, Sportradar kotvy, validácia, staleSister a Review Queue + XLSX
-    from .wave1_matching_tests import run as run_wave1_matching
-    run_wave1_matching()
-    # Wave 2A krížová integrácia všetkých 4 workstreamov nad zdieľanými kontraktmi
-    from .wave2a_integration_tests import run as run_wave2a_integration
-    run_wave2a_integration()
-    # Wave 2B end-to-end revalidácia, Incorrect match + XLSX, 3-stavový settlement, ROI>=20%, proxy, výpadky
-    from .wave2b_integration_tests import run as run_wave2b_integration
-    run_wave2b_integration()
-    # Doručenie overlap signálu surebet-overlap/1 do reálneho plánovania všetkých zdrojov:
-    # epoch reštart producenta, verified-only akcelerácia, reload v natívnych cestách,
-    # poradie Synottipu bez zmeny rozpočtu, imminence a rezerva pozadia
-    from .overlap_delivery_tests import run as run_overlap_delivery
-    run_overlap_delivery()
-    from .rate_activation_tests import run as run_rate_activation
-    run_rate_activation()
-    from .publication_freshness_tests import run as run_publication_freshness
-    run_publication_freshness()
-    from .reverify_selection_tests import run as run_reverify_selection
-    run_reverify_selection()
-    # Formálna verifikácia: Lean 4 statický audit (120/120 teorém) + plný 159 850-prípadový
-    # adversariálny gate bezpodmienečne (BUG-01..BUG-17 sú zahrnuté od int/r17-all-fixes).
+    # Pôvodný beh overoval iba import; samostatná sada má vlastný vstupný bod.
+    from .review_tests import run as run_review  # noqa: F401
+
+
+def _formal():
     from .formal_tests import run_adversarial as run_formal_adversarial, run_static as run_formal_static
     run_formal_static()
     run_formal_adversarial(quiet=True)
+
+
+def _manifest() -> list[str]:
+    """Pôvodné poradie. Modul bez prípony :funkcia má vlastné run() vrátane prípravy a čistenia."""
+    from .ingestion import registry
+
+    errors = registry.discovery_errors()
+    if errors:
+        raise RuntimeError("Neúplný register adaptérov: " + ", ".join(sorted(errors)))
+    adapters = registry.test_modules()
+    if not adapters:
+        raise RuntimeError("Register nenašiel žiadne testy adaptérov")
+    return [
+        "surebet.tests:_core",
+        "surebet.tipsport_feed.tests",
+        "surebet.tipsport_feed.tests_live",
+        "surebet.tipsport_feed.tests_prematch",
+        "surebet.tipsport_feed.tests_hub",
+        "surebet.tipsport_feed.tests_capacity",
+        "surebet.tipsport_feed.tests_monitor",
+        "surebet.tipsport_feed.tests_capacity_report",
+        "surebet.tipsport_feed.tests_prematch_experiment",
+        "surebet.tipsport_feed.tests_prematch_export",
+        "surebet.tipsport_feed.tests_live_experiment",
+        "surebet.tipsport_feed.tests_live_export",
+        "surebet.tipsport_feed.tests_lmjpid_experiment",
+        "surebet.tipsport_feed.tests_lmjpid_stream",
+        "surebet.ingestion.tests",
+        "surebet.eval_tests",
+        "surebet.engine_tests",
+        "surebet.scanner_funnel_tests",
+        "surebet.market_coverage_tests",
+        "surebet.settlement_tests",
+        "surebet.settlement_rules_tests",
+        *adapters,
+        "surebet.fortuna.tests",
+        "surebet.fortuna.tests_prematch",
+        "surebet.fortuna.tests_live",
+        "surebet.inspector.tests",
+        "surebet.inspector.tests_ingest",
+        "surebet.inspector.tests_quality",
+        "surebet.inspector.tests_quality_resources",
+        "surebet.inspector.tests_revalidation",
+        "surebet.inspector.tests_revalidation2",
+        "surebet.inspector.tests_latency",
+        "surebet.inspector.tests_publication_verified",
+        "surebet.inspector.tests_blocked_capture",
+        "surebet.inspector.tests_proof_gates",
+        "surebet.inspector.tests_restart_profit",
+        "surebet.inspector.tests_revalidation_estimate",
+        "surebet.inspector.tests_ui_replay",
+        "surebet.inspector.redesign.tests_bettracker",
+        "surebet.inspector.redesign.tests_admin_mock",
+        "surebet.inspector.redesign.tests_production_mode",
+        "surebet.inspector.redesign.tests_redesign",
+        "surebet.arbitrage_calc_tests:test_presentation_profit_floor_and_guarantee",
+        "surebet.tests_scanner_arb_history",
+        "surebet.tests_scanner_outcomes",
+        "surebet.tests_scanner_spool",
+        "surebet.inspector.tests_archive_worker",
+        "surebet.inspector.tests_archive_clear",
+        "surebet.inspector.tests_thread_gate",
+        "surebet.ingestion.tests_publish",
+        "surebet.release_tests",
+        "surebet.cdp_gateway.tests",
+        "surebet.server.tests",
+        "surebet.server.tests_collection_ops",
+        "surebet.server.tests_memory_monitor",
+        "surebet.server.tests_ram_history",
+        "surebet.ingestion.tests_reader_memory",
+        "surebet.inspector.tests_collection_routes",
+        "surebet.tests:_scanner",
+        "surebet.recorder_tests",
+        "surebet.lifecycle_tests",
+        "surebet.matching_tests",
+        "surebet.tests:_matching",
+        "surebet.anchor_tests",
+        "surebet.store_tests",
+        "surebet.verified_registry_tests",
+        "surebet.verified_identity_tests",
+        "surebet.publication_tests",
+        "surebet.legacy_tests",
+        "surebet.market_key_tests",
+        "surebet.r19_markets_tests",
+        "surebet.alias_tests",
+        "surebet.diag_tests",
+        "surebet.find_split_tests",
+        "surebet.incremental_tests",
+        "surebet.tests_snapshot",
+        "surebet.fixture_proof_tests",
+        "surebet.label_tests",
+        "surebet.identity_evaluation_tests",
+        "surebet.ingestion.tests_shared_contracts",
+        "surebet.ingestion.tests_rate_floor",
+        "surebet.ingestion.tests_refresh_health",
+        "surebet.wave1_matching_tests",
+        "surebet.wave2a_integration_tests",
+        "surebet.wave2b_integration_tests",
+        "surebet.overlap_delivery_tests",
+        "surebet.rate_activation_tests",
+        "surebet.publication_freshness_tests",
+        "surebet.reverify_selection_tests",
+        "surebet.tests:_formal",
+    ]
+
+
+# Iba poradie štartu: dlhé sady nesmú ostať na koniec. Zoznam testov určuje výlučne _manifest().
+_LONG = ("surebet.inspector.tests", "surebet.tests:_formal", "surebet.tests_scanner_spool",
+         "surebet.cdp_gateway.tests", "surebet.bookmakers.tipos.tests",
+         "surebet.bookmakers.tipsport.tests_cdp_source", "surebet.ingestion.tests",
+         "surebet.incremental_tests")
+_JOBS = range(1, 9)
+_DEFAULT_JOBS = min(6, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
+
+
+def _release_self_test() -> bool:
+    # Aj starší nainštalovaný surebet-release rozbaľuje nový balík do releases/.build-REV.
+    package = Path(__file__).parents[1]
+    return package.parent.name == "releases" and package.name.startswith(".build-")
+
+
+def _scratch_parent() -> str:
+    # Necháme priestor pre sbXXXXXXXX/NNN/t a názvy AF_UNIX soketov aj na macOS.
+    path = os.getenv("TMPDIR", "")
+    if os.path.isabs(path) and len(os.fsencode(path)) <= 40:
+        try:
+            mode = os.stat(path).st_mode
+            if (stat.S_ISDIR(mode) and (mode & stat.S_ISVTX or not mode & 0o022)
+                    and os.access(path, os.W_OK | os.X_OK)):
+                return path
+        except OSError:
+            pass
+    return "/tmp"
+
+
+def _worker():
+    name, done = sys.argv[1:]
+    del sys.argv[1:]
+    if name != "surebet.tests:_core":
+        _setup()
+    module, _, function = name.partition(":")
+    getattr(import_module(module), function or "run")()
+    # Ani sys.exit(0) uprostred testu nesmie znamenať úspech.
+    Path(done).touch()
+
+
+def _start(name: str, root: Path) -> subprocess.Popen:
+    work, tmp = root / "w", root / "t"
+    work.mkdir(parents=True)
+    tmp.mkdir()
+    repo = str(Path(__file__).resolve().parents[1])
+    paths = [repo] + [os.path.abspath(p) for p in os.getenv("PYTHONPATH", "").split(os.pathsep) if p]
+    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "PYTHONHASHSEED") if k in os.environ}
+    # CPython publikuje .pyc atómovo. Spoločná cache existuje iba počas tohto behu.
+    env.update(HOME=str(work), TMPDIR=str(tmp), PYTHONPATH=os.pathsep.join(paths),
+               PYTHONPYCACHEPREFIX=str(root.parent / "pyc"), PHASE_B_LIVE_EXECUTION="0", live_enabled="0")
+    command = [sys.executable, "-u", "-c", "from surebet.tests import _worker; _worker()",
+               name, str(root / "done")]
+    with (root / "log").open("wb") as log:
+        return subprocess.Popen(command, cwd=work, env=env, stdin=subprocess.DEVNULL,
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+
+
+def _can_waitid() -> bool:
+    return (callable(getattr(os, "waitid", None)) and hasattr(os, "P_PID")
+            and all(getattr(os, flag, 0) for flag in ("WEXITED", "WNOHANG", "WNOWAIT")))
+
+
+def _waitid(pid: int):
+    return os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+
+
+def _exited(proc: subprocess.Popen) -> bool:
+    """Zistíme koniec bez poll()/waitpid(): nezobratý líder drží číslo skupiny."""
+    if proc.returncode is not None or signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise ChildProcessError("Stratené vlastníctvo potomka")
+    if _can_waitid():
+        status = _waitid(proc.pid)
+        if status is None or not status.si_pid:
+            return False
+        if status.si_pid != proc.pid:
+            raise ChildProcessError("Neočakávaný PID potomka")
+        return True
+    # CPython 3.11 na macOS nemá waitid. Darwin už pri zombie vráti ESRCH.
+    if sys.platform != "darwin":
+        raise ChildProcessError("Nedostupné waitid s WNOWAIT")
+    try:
+        if os.getpgid(proc.pid) != proc.pid:
+            raise ChildProcessError("Neočakávaná skupina potomka")
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def _has_descendant(pgid: int) -> bool:
+    if sys.platform == "linux":
+        # Na Linuxe killpg(..., 0) uspeje aj so samotným zombie lídrom.
+        deadline = time.monotonic() + 1
+        leader_seen = False
+        with os.scandir("/proc") as entries:
+            for count, entry in enumerate(entries):
+                if count >= 65536 or time.monotonic() >= deadline:
+                    raise TimeoutError("Neúplný výpis /proc")
+                if not entry.name.isdecimal():
+                    continue
+                pid = int(entry.name)
+                if pid == pgid:
+                    leader_seen = True
+                    continue
+                try:
+                    if os.getpgid(pid) == pgid:
+                        return True
+                except ProcessLookupError:
+                    continue
+        if not leader_seen:
+            raise PermissionError("V /proc chýba vlastný líder")
+        return False
+    try:
+        os.killpg(pgid, 0)
+    except (ProcessLookupError, PermissionError):
+        # Darwin: pri samotnom zombie EPERM. Po wait() ešte vyžadujeme ESRCH.
+        return False
+    return True
+
+
+def _stop(proc: subprocess.Popen, *, cancel: bool) -> bool | None:
+    """None: ešte beží. Inak vrátime, či líder zanechal potomka."""
+    exited = _exited(proc)
+    if not exited and not cancel:
+        return None
+    inspection_error = None
+    leaked = False
+    if exited:
+        try:
+            leaked = _has_descendant(proc.pid)
+        except OSError as exc:
+            inspection_error = exc
+        # Aj po pomalom výpise musíme stále vlastniť nezobratého lídra.
+        if not _exited(proc):
+            raise ChildProcessError("Zmenil sa stav lídra")
+    try:
+        if not exited or leaked or inspection_error:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            except PermissionError:
+                if sys.platform != "darwin":
+                    raise
+    finally:
+        proc.wait(timeout=5)
+    # Po wait() sa číslo môže použiť znovu. Už iba kontrola, nikdy ďalší signál.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            os.killpg(proc.pid, 0)
+        except ProcessLookupError:
+            if inspection_error is not None:
+                raise inspection_error
+            return leaked
+        except PermissionError:
+            # macOS môže pri zániku skupiny krátko hlásiť EPERM. Čakáme na ESRCH.
+            pass
+        # Člen neviditeľný pri výpise alebo vzniknutý medzitým nesmie prejsť potichu.
+        leaked = True
+        if time.monotonic() >= deadline:
+            raise TimeoutError("Skupina procesov stále existuje")
+        time.sleep(0.01)
+
+
+def run(jobs: int = _DEFAULT_JOBS):
+    if type(jobs) is not int or jobs not in _JOBS:
+        raise ValueError("Počet procesov musí byť 1 až 8")
+    if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
+        raise RuntimeError("Spúšťač musí byť jediný, kto čaká na potomkov (SIGCHLD)")
+    if _can_waitid():
+        # Vlastný PID nemôže byť náš potomok. Overíme aj podporu príznakov v jadre.
+        try:
+            _waitid(os.getpid())
+        except ChildProcessError:
+            pass
+        except (OSError, NotImplementedError) as exc:
+            raise RuntimeError("Nedostupné waitid s WNOWAIT") from exc
+    elif sys.platform != "darwin":
+        raise RuntimeError("Spúšťač potrebuje waitid s WNOWAIT")
+    if _release_self_test():
+        jobs = 1
+    names = _manifest()
+    if not names:
+        raise RuntimeError("Nenašli sa žiadne testy")
+    if jobs > 1:
+        names.sort(key=lambda name: _LONG.index(name) if name in _LONG else len(_LONG))
+    pending = iter(enumerate(names))
+    active = {}
+    failed = []
+    undrained = []
+    interrupted = 0
+
+    def interrupt(signum, frame):
+        nonlocal interrupted
+        interrupted = interrupted or signum
+
+    def drain(proc, *, cancel=False):
+        try:
+            leaked = _stop(proc, cancel=cancel)
+            if leaked is None:
+                return None
+        except (OSError, NotImplementedError, subprocess.TimeoutExpired) as exc:
+            undrained.append(f"{active[proc][0]}: rc={proc.returncode} ({type(exc).__name__})")
+            leaked = None
+        del active[proc]
+        return leaked
+
+    previous = {}
+    try:
+        for sig in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.signal(sig, interrupt)
+        directory = Path(tempfile.mkdtemp(prefix="sb", dir=_scratch_parent()))
+        try:
+            while not interrupted and not undrained:
+                while len(active) < jobs and not interrupted:
+                    item = next(pending, None)
+                    if item is None:
+                        break
+                    index, name = item
+                    root = directory / str(index)
+                    active[_start(name, root)] = (name, root, time.monotonic())
+                if not active:
+                    break
+                for proc, (name, root, start) in list(active.items()):
+                    leaked = drain(proc)
+                    if undrained:
+                        break
+                    if leaked is None:
+                        continue
+                    print(f"--- {name} ({time.monotonic() - start:.2f} s)", flush=True)
+                    with (root / "log").open(encoding="utf-8", errors="replace") as log:
+                        shutil.copyfileobj(log, sys.stdout)
+                    sys.stdout.flush()
+                    if proc.returncode or leaked or not (root / "done").exists():
+                        reason = "zlyhanie" if proc.returncode else "neúplný beh"
+                        if leaked:
+                            reason = "zostal proces"
+                        failed.append(f"{name}: rc={proc.returncode} ({reason})")
+                    shutil.rmtree(root)
+                if active and not interrupted:
+                    time.sleep(0.02)
+        finally:
+            for proc in list(active):
+                drain(proc, cancel=True)
+            if undrained:
+                raise RuntimeError("Neukončené skupiny, dočasné dáta ponechané: " + ", ".join(undrained))
+            shutil.rmtree(directory)
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if interrupted:
+        raise SystemExit(128 + interrupted)
+    if failed:
+        print("Zlyhania:", *failed, sep="\n", file=sys.stderr)
+        raise SystemExit(1)
+    print(f"Počet sád: {len(names)}, limit procesov: {jobs}")
     print("Všetky testy prešli ✅")
 
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--jobs", "-j", type=int, choices=_JOBS, default=_DEFAULT_JOBS)
+    parser.add_argument("--list", action="store_true", help="vypíše sady bez spustenia")
+    args = parser.parse_args()
+    if args.list:
+        print(*_manifest(), sep="\n")
+    else:
+        run(args.jobs)
+
+
 if __name__ == "__main__":
-    run()
+    main()

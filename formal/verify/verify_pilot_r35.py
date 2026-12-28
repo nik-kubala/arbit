@@ -961,6 +961,133 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
     sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
 
 
+def _suite_submit_receipt(sa: _StatsAdapter) -> None:
+    """Compare wrong_submit_receipt_manual to actual pilot transitions and side effects."""
+    from surebet.execution import tests_pilot_engine as eng
+    from surebet.execution.pilot_contracts import MockPilotAdapter, PilotAttemptStatus, PilotSubmitStatus
+
+    suite = "native_submit_receipt"
+    a0, d0 = sa.assertions, sa.div_count()
+    seqs = trans = 0
+    for phase, status, field in itertools.product(
+        ("LEG1", "LEG2"), (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED),
+        ("bookmaker", "fixture", "market_id", "selection_id", "outcome"),
+    ):
+        for value in (("NikeSK" if phase == "LEG1" else "FortunaSK",) if field == "bookmaker" else (None, "other")):
+            seqs += 1
+            case = f"{phase}:{status.value}:{field}:{value}"
+            with _real_tmpdir("r35_receipt_") as td:
+                fa = MockPilotAdapter("FortunaSK", emit_screenshots=False)
+                na = MockPilotAdapter("NikeSK", emit_screenshots=False)
+                engine, store, journal, audits, _, ledger = eng._setup_live_engine(
+                    os.path.realpath(td), fortuna=fa, nike=na, with_real_ledger_and_telegram=True)
+                try:
+                    adapter = fa if phase == "LEG1" else na
+                    adapter.submit_status = status
+                    submit = adapter.submit_leg
+
+                    def wrong_receipt(*args: Any, **kwargs: Any) -> Any:
+                        return replace(submit(*args, **kwargs), **{field: value})
+
+                    with patch.object(adapter, "submit_leg", wrong_receipt):
+                        result = engine.execute_opportunity(eng._make_opp(), now_ts=eng.T0)
+                    entries = journal.list_entries(result.execution_id)
+                    trans += len(entries)
+                    sa.check(result.status == PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED and result.halt_triggered,
+                             suite, case, "unbound response did not halt")
+                    sa.check([e.to_state.value for e in entries[-2:]] == [
+                        phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"], suite, case, "wrong journal path")
+                    summary = json.loads((audits.audit_root / result.attempt_id / "attempt.json").read_text())
+                    identity = summary[phase.lower()].get("submit_identity", {})
+                    sa.check(field in identity.get("mismatches", ()) and identity["planned"][field] != identity["observed"][field]
+                             and "other" not in json.dumps(identity), suite, case, "receipt identity not separated")
+                    sa.check(len(fa.submit_calls) == 1 and len(na.submit_calls) == int(phase == "LEG2")
+                             and not fa.cancel_calls and not na.cancel_calls
+                             and len(journal.list_intents(result.execution_id)) == (1 if phase == "LEG1" else 2),
+                             suite, case, "additional submit or cancellation after ambiguous response")
+                    journal.verify_execution_integrity(result.execution_id)
+                finally:
+                    for obj in (store, journal, ledger):
+                        obj.close()
+    sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
+
+
+def _suite_direct_refusal(sa: _StatsAdapter) -> None:
+    """Direct refusal refinement: same selection alone does not close an intent."""
+    from surebet.execution import tests_pilot_engine as eng
+    from surebet.execution.pilot_contracts import MockPilotAdapter, PilotSubmitStatus
+
+    suite = "direct_refusal"
+    a0, d0 = sa.assertions, sa.div_count()
+    seqs = trans = 0
+    for phase, fault in itertools.product(("LEG1", "LEG2"), ("bound", "foreign", "absent", "early", "late", "terms")):
+        seqs += 1
+        case = f"{phase}:{fault}"
+        with _real_tmpdir("r35_refusal_") as td:
+            fa = MockPilotAdapter("FortunaSK", emit_screenshots=False)
+            na = MockPilotAdapter("NikeSK", emit_screenshots=False)
+            engine, store, journal, _, _, ledger = eng._setup_live_engine(
+                os.path.realpath(td), fortuna=fa, nike=na, with_real_ledger_and_telegram=True)
+            try:
+                adapter = fa if phase == "LEG1" else na
+                adapter.submit_status = PilotSubmitStatus.REJECTED
+                submit = adapter.submit_leg
+
+                def refuse(request: Any, **kwargs: Any) -> Any:
+                    reply = submit(request, **kwargs)
+                    change = {"foreign": dict(intent_id="other"), "absent": dict(intent_id=None),
+                              "early": dict(observed_at=request.submitted_at - 1),
+                              "late": dict(observed_at=request.submitted_at + 15),
+                              "terms": dict(storno_activated=True)}
+                    return replace(reply, **change.get(fault, {}))
+
+                with patch.object(adapter, "submit_leg", refuse):
+                    result = engine.execute_opportunity(eng._make_opp(), now_ts=eng.T0)
+                entries = journal.list_entries(result.execution_id)
+                trans += len(entries)
+                states = [entry.to_state.value for entry in entries]
+                bound = fault == "bound"
+                if bound:
+                    expected = "ABORTED" if phase == "LEG1" else "STORNO_CONFIRMED"
+                    sa.check(states[-1] == expected and not result.halt_triggered, suite, case, "lost bound refusal")
+                else:
+                    sa.check(states[-2:] == [phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"]
+                             and result.halt_triggered, suite, case, "unbound refusal authorized a transition")
+                sa.check(len(fa.submit_calls) == 1 and len(na.submit_calls) == int(phase == "LEG2")
+                         and len(fa.cancel_calls) == int(bound and phase == "LEG2") and not na.cancel_calls,
+                         suite, case, "unexpected external action")
+                journal.verify_execution_integrity(result.execution_id)
+            finally:
+                for obj in (store, journal, ledger):
+                    obj.close()
+    sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
+
+
+def _suite_multiple_receipts(sa: _StatsAdapter) -> None:
+    """Compare multiple_receipts_manual with actual post-press classification."""
+    from surebet.execution.adapters.tests_adapters import FakeElement
+    from surebet.execution.adapters.tests_r36_submit import leg
+    from surebet.execution.adapters.base import AdapterSubmitStatus
+
+    suite = "multiple_submit_receipts"
+    a0, d0 = sa.assertions, sa.div_count()
+    seqs = 0
+    for role, first, second in itertools.product(("LEG1", "LEG2"), ("accepted", "rejected"), ("accepted", "rejected")):
+        seqs += 1
+        case = f"{role}:{first}:{second}"
+        driver, state, adapter, prepared = leg("NikeSK")
+        adapter.receipt_binding_verified = True  # Simulated DOM only.
+        rows = [FakeElement(attrs={"data-ticket-status": status, "data-ticket-id": f"T-{idx}",
+                                   "data-stake-cents": "500", "data-odds": "1.95"})
+                for idx, status in enumerate((first, second))]
+        state["submit_btn"].on_click = lambda _: driver.elements.update({'[data-atid="ticket-receipt"]': rows})
+        result = adapter.submit_leg(prepared, dry_run=False, leg=role)
+        sa.check(result.status == AdapterSubmitStatus.UNCERTAIN and result.ticket_id is None,
+                 suite, case, "ambiguous receipts produced a definitive answer")
+        sa.check(state["submit_btn"].click_count == 1, suite, case, "expected exactly one simulated click")
+    sa.record_suite(suite, seqs, 0, sa.assertions - a0, d0)
+
+
 # ---------------------------------------------------------------------------
 # Suite R35-2: pilot_ledger Exposure, Settlement, Crash/Restart & Recovery
 # ---------------------------------------------------------------------------
@@ -982,7 +1109,7 @@ def _suite_refund_replay(sa: _StatsAdapter) -> None:
     accepted = now * 1_000_000 - 100
     seqs = 0
     for book, stage, (stake, offset) in itertools.product(
-        ("FortunaSK", "NikeSK"), ("decision", "credit"), ((413, 0), (700, 10), (1100, 20)),
+        ("FortunaSK", "NikeSK", "Tipos"), ("decision", "credit"), ((413, 0), (700, 10), (1100, 20)),
     ):
         seqs += 1
         label = f"{book}:{stage}:{seqs}"
@@ -1770,6 +1897,7 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
         other_bk = "FortunaSK" if book == "NikeSK" else "NikeSK"
         adapters = {book: adapter, other_bk: other}
         for ad in adapters.values():
+            ad.receipt_binding_verified = True  # Isolate cleanup on synthetic slips; no submit allowed.
             ad.submit_leg = Mock(side_effect=AssertionError("submit boundary reached"))
         pool, handler = fixture._make_clear_pool_and_handler(root, adapters)
         pool.warm_sync(True, reason="mode_dry_run", blocking=True)
@@ -2138,6 +2266,9 @@ def run_execution_r35_suites(
     _ensure_repo_on_path()
     sa = _StatsAdapter(stats, strict_upstream=strict_upstream)
     _suite_r35_1_capability(sa)
+    _suite_submit_receipt(sa)
+    _suite_direct_refusal(sa)
+    _suite_multiple_receipts(sa)
     _suite_r35_3_isolation(sa)
     _suite_r35_4_clear(sa)
     if findings is not None:

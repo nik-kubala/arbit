@@ -344,7 +344,7 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
                 True,
             ),
             (
-                ("MonacoBetSK", "NikeSK"),
+                ("TipsportSK", "NikeSK"),
                 "ah_+5.5",
                 "home",
                 "away",

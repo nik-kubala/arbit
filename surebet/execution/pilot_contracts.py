@@ -13,7 +13,7 @@ import re
 import secrets
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, field, is_dataclass
+from dataclasses import asdict, dataclass, field, is_dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from enum import Enum
@@ -24,7 +24,7 @@ from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 from urllib.parse import urlsplit, urlunsplit
 
-from ..bookmaker_registry import APPROVED_ADAPTERS, EXECUTION_ROLES, SESSION_BOOKS, SK_BOOKS
+from ..bookmaker_registry import APPROVED_ADAPTERS, EXECUTION_ROLES, SESSION_BOOKS, SK_BOOKS, account_access_stopped
 from .adapter import (
     CancelTicketRequest,
     DualProofCancellationEvidence,
@@ -122,6 +122,13 @@ def pilot_pair(books, *, dry_run: bool) -> tuple[str, str] | None:
         if pair[0] in books and pair[1] in books:
             return pair
     return None
+
+
+def has_accessible_live_pair(enabled, access_check: Callable[[str], bool] | None = None) -> bool:
+    """A policy entry is insufficient when the account cannot participate now."""
+    available = {book for book in enabled if not account_access_stopped(book, access_check)}
+    return any(pilot_pair(pair, dry_run=False) is not None for pair in combinations(available, 2))
+
 
 PILOT_MIN_STAKE_EUR: int = 2
 PILOT_HARD_MAX_STAKE_EUR: int = 15
@@ -1283,7 +1290,7 @@ class PilotSubmitRequest:
 
 @dataclass(frozen=True)
 class PilotSubmitResult:
-    """Typed immutable response from ``PilotBookmakerAdapter.submit_leg``."""
+    """Observed response. Only receipt-side identifiers may bind a fill or refusal."""
 
     status: PilotSubmitStatus
     bookmaker: str
@@ -1297,6 +1304,46 @@ class PilotSubmitResult:
     anomaly_code: PilotAnomalyCode = PilotAnomalyCode.NONE
     reason: str = ""
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    fixture: str | None = None
+    market_id: str | None = None
+    selection_id: str | None = None
+    outcome: str | None = None
+    missing_receipt_bookmaker: bool = False
+    intent_id: str | None = None
+
+    def bind(self, expected: PilotSubmitRequest | PilotLegInput, role: LegRole, *, raw: Any = None) -> PilotSubmitResult:
+        """Preserve possible exposure, but never book or cancel an unbound ticket."""
+        if self.status not in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED):
+            return self
+        response = self
+        if raw is not None and self.status == PilotSubmitStatus.REJECTED and self.intent_id is None:
+            response = replace(self, intent_id=_first_attr(raw, "intent_id"))
+        evidence = (response,) if raw is None else (response, raw)
+        same = not self.missing_receipt_bookmaker and all(submit_selection_matches(expected, r) for r in evidence)
+        if same and (self.status != PilotSubmitStatus.REJECTED or (
+                isinstance(expected, PilotSubmitRequest) and expected.leg_role == role
+                and all(_first_attr(r, "observed_at") == response.observed_at
+                        and submit_refusal_matches(r, expected.intent_id, expected.submitted_at) for r in evidence))):
+            return response
+        reason = "submit_refusal_unproven" if same else "submit_identity_mismatch"
+        return replace(response, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                       reason=f"{role.value.lower()}_{reason}",
+                       missing_receipt_bookmaker=self.missing_receipt_bookmaker or (
+                           raw is not None and not _first_attr(raw, "bookmaker")))
+
+    def audit_identity(self, expected: PilotLegInput) -> dict[str, Any]:
+        """Correlate a possible exposure without copying arbitrary receipt text to the audit."""
+        def fingerprint(value: Any) -> str | None:
+            if type(value) is not str or not value.strip():
+                return None
+            return hashlib.sha256(value.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+        planned = {key: fingerprint(getattr(expected, key)) for key in _SUBMIT_ID_FIELDS}
+        observed = {key: fingerprint(getattr(self, key)) for key in _SUBMIT_ID_FIELDS}
+        if self.missing_receipt_bookmaker:
+            observed["bookmaker"] = None
+        return {"planned": planned, "observed": observed, "ticket": fingerprint(self.ticket_id),
+                "mismatches": [key for key in planned if not observed[key] or observed[key] != planned[key]]}
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, PilotSubmitStatus):
@@ -1963,9 +2010,51 @@ def _first_attr(obj: Any, *names: str, default: Any = None) -> Any:
     return default
 
 
+_SUBMIT_ID_FIELDS = ("bookmaker", "fixture", "market_id", "selection_id", "outcome")
+
+
+def submit_selection_key(obj: Any) -> tuple[str, ...] | None:
+    """Only complete native identifiers form a key. Never infer one from labels or metadata."""
+    identity = tuple(_first_attr(obj, k) for k in _SUBMIT_ID_FIELDS)
+    return identity if all(type(part) is str and part.strip() for part in identity) else None
+
+
+def submit_selection_matches(expected: Any, receipt: Any) -> bool:
+    """Same native tuple for the broker RPC, adapter results and final pilot barrier."""
+    planned = submit_selection_key(expected)
+    return planned is not None and planned == submit_selection_key(receipt)
+
+
+def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, received: float | None = None) -> bool:
+    """Require one timely, explicit negative answer. No ticket, fill or cancellation terms.
+
+    Check the original wire values too: parsing must not replace a missing observation
+    with the submission time or turn a malformed fill into an empty one.
+    """
+    observed = _first_attr(receipt, "observed_at")
+    response_intent = _first_attr(receipt, "intent_id")
+    status = _first_attr(receipt, "status")
+    if isinstance(status, Enum):
+        status = status.value
+    return (type(status) is str and status == "REJECTED"
+            and type(intent) is str and bool(intent.strip())
+            and type(response_intent) is str and response_intent == intent
+            and _attr(receipt, "dry_run", default=False) is False
+            and type(submitted) in (float, int) and type(observed) in (float, int)
+            and 0 < submitted <= observed < submitted + 15
+            and (received is None or observed <= received < submitted + 15)
+            and _first_attr(receipt, "ticket_id", "accepted_at", "accepted_odds", "accepted_cents",
+                            "accepted_stake_cents", "accepted_stake_eur", "storno_activated",
+                            "ticket_storno_deadline_at", "storno_deadline_at") is None)
+
+
 def _submit_amount(raw: Any, status: PilotSubmitStatus, request: PilotSubmitRequest) -> int | None:
     """Never turn an invalid or contradictory fill into a clean rejection."""
     for field in ("bookmaker", "intent_id", "command_id", "attempt_id"):
+        # A foreign refusal is evidence of an unresolved submit. Keep its IDs
+        # for bind() and manual handling instead of discarding the entire reply.
+        if field == "intent_id" and status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.UNCERTAIN):
+            continue
         actual = _first_attr(raw, field)
         if actual is not None and actual != getattr(request, field):
             raise ValueError("Submit identity mismatch")
@@ -2208,6 +2297,10 @@ class KwargPilotAdapterWrapper:
     def is_offline_mock(self) -> bool:
         return bool(getattr(self._inner, "is_offline_mock", False))
 
+    @property
+    def receipt_binding_verified(self) -> bool:
+        return getattr(self._inner, "receipt_binding_verified", False) is True
+
     def _build_pilot_guard(self, armed_token: str | None) -> Any:
         if not armed_token:
             return None
@@ -2363,6 +2456,8 @@ class KwargPilotAdapterWrapper:
                     prep_stake_cents = _parse_eur_to_cents(prep_stake_eur)
         if prep_stake_cents is None and tok_key in self._prepared_stakes_cents:
             prep_stake_cents = self._prepared_stakes_cents[tok_key]
+        if not dry_run and (request.bookmaker != self._bookmaker or submit_selection_key(request) is None):
+            raise PilotPreconditionError("invalid_submit_identity", "Chýba presná identita výberu.")
         if prep_stake_cents is not None and prep_stake_cents != request.stake_cents:
             raise PilotPreconditionError(
                 "prepared_stake_mismatch",
@@ -2370,6 +2465,8 @@ class KwargPilotAdapterWrapper:
                 reasons=["prepared_stake_mismatch"],
             )
         pilot_guard = None if dry_run else self._build_pilot_guard(request.armed_token)
+        if not dry_run and not self.receipt_binding_verified:
+            raise PilotPreconditionError("receipt_binding_unverified", "Neoverená identita výberu na potvrdení.")
         kwargs = _filter_kwargs(
             self._inner.submit_leg,
             {
@@ -2386,7 +2483,7 @@ class KwargPilotAdapterWrapper:
         )
         raw = self._inner.submit_leg(**kwargs)
         if isinstance(raw, PilotSubmitResult):
-            return raw
+            return raw.bind(request, request.leg_role)
         acc_odds_raw = _first_attr(raw, "accepted_odds", default=None)
         acc_odds = coerce_exact_odds(acc_odds_raw, "accepted_odds") if acc_odds_raw is not None else None
         obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.submitted_at)
@@ -2407,6 +2504,10 @@ class KwargPilotAdapterWrapper:
             bookmaker=self._bookmaker,
             observed_at=obs,
             ticket_id=_first_attr(raw, "ticket_id", default=None),
+            fixture=_first_attr(raw, "fixture"),
+            market_id=_first_attr(raw, "market_id"),
+            selection_id=_first_attr(raw, "selection_id"),
+            outcome=_first_attr(raw, "outcome"),
             accepted_cents=acc_cents,
             accepted_odds=acc_odds,
             accepted_at=acc_at,
@@ -2415,7 +2516,7 @@ class KwargPilotAdapterWrapper:
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
             metadata=_first_attr(raw, "metadata", default=None) or {},
-        )
+        ).bind(request, request.leg_role, raw=raw)
 
     def cancel_leg_online(
         self,
@@ -2744,6 +2845,8 @@ TINY_VALID_PNG: bytes = (
 class MockPilotAdapter:
     """100% offline deterministic mock implementing ``PilotBookmakerAdapter``."""
 
+    receipt_binding_verified = True
+
     def __init__(
         self,
         bookmaker: str,
@@ -2993,6 +3096,10 @@ class MockPilotAdapter:
                 bookmaker=self._bookmaker,
                 observed_at=obs,
                 ticket_id=tid,
+                fixture=request.fixture,
+                market_id=request.market_id,
+                selection_id=request.selection_id,
+                outcome=request.outcome,
                 accepted_cents=acc_cents,
                 accepted_odds=acc_odds,
                 accepted_at=obs,
@@ -3000,10 +3107,19 @@ class MockPilotAdapter:
                 reason="ok",
             )
         if self.submit_status == PilotSubmitStatus.REJECTED:
+            # Scripted offline provider response for the standard two test fixtures.
+            # Never complete the receipt with the submit request's native fields.
+            first = self._bookmaker == PILOT_LEG1_BOOKMAKER
+            phase = "LEG1" if first else "LEG2"
             return PilotSubmitResult(
                 status=PilotSubmitStatus.REJECTED,
                 bookmaker=self._bookmaker,
                 observed_at=obs,
+                fixture="fx-f-101" if first else "fx-n-202",
+                market_id="mkt-f-1" if first else "mkt-n-1",
+                selection_id="sel-f-1" if first else "sel-n-2",
+                outcome="over" if first else "under",
+                intent_id=f"pilot-{audit.attempt_id}:{phase}" if audit is not None else None,
                 reason="mock_provider_rejected",
             )
         return PilotSubmitResult(

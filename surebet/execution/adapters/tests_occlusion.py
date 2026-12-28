@@ -496,6 +496,7 @@ class TestHitTargetObstruction(unittest.TestCase):
         self.assertEqual(audit.steps[0]["meta"]["occluder"]["tag"], "div")
 
     def test_live_prepress_interception_aborts_without_uncertain(self) -> None:
+        self.enterContext(patch.object(FortunaSKAdapter, "receipt_binding_verified", True))
         drv, state = _build_fortuna_match_driver(odds="2.15")
         guard = PilotArmGuard.armed(arm_token="arm-1", env={"PHASE_B_LIVE_EXECUTION": "1"})
         tmp = self.enterContext(tempfile.TemporaryDirectory())
@@ -520,6 +521,7 @@ class TestHitTargetObstruction(unittest.TestCase):
         self.assertEqual(state["submit_clicks"], 0, "pre-press interception never dispatches")
 
     def test_live_submit_covered_before_the_press_aborts_with_zero_clicks(self) -> None:
+        self.enterContext(patch.object(FortunaSKAdapter, "receipt_binding_verified", True))
         drv, state = _build_fortuna_match_driver(odds="2.15")
         guard = PilotArmGuard.armed(arm_token="arm-1", env={"PHASE_B_LIVE_EXECUTION": "1"})
         adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
@@ -534,6 +536,7 @@ class TestHitTargetObstruction(unittest.TestCase):
         self.assertEqual(state["submit_clicks"], 0)
 
     def test_postpress_driver_failure_stays_uncertain_single_click(self) -> None:
+        self.enterContext(patch.object(FortunaSKAdapter, "receipt_binding_verified", True))
         drv, state = _build_fortuna_match_driver(odds="2.15")
         guard = PilotArmGuard.armed(arm_token="arm-1", env={"PHASE_B_LIVE_EXECUTION": "1"})
         adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)

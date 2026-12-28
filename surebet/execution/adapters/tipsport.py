@@ -128,11 +128,13 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
     def _inspect_receipt_modal(self):
         receipts = [el for el in self._driver.query_all(','.join(self._selectors.ticket_receipt))
                     if el.is_visible()]
-        if len(receipts) != 1:
+        if len(receipts) > 1:
+            return self._ambiguous_receipt()
+        if not receipts:
             return None
         tid = _clean_ticket_id(receipts[0].get_attribute('data-ticket-id'))
         receipt = super()._inspect_receipt_modal() if tid else None
-        return receipt if receipt and receipt['ticket_id'] == tid else None
+        return receipt if receipt and (receipt['ticket_id'] == tid or receipt['raw_status'] == 'multiple_receipts') else None
 
     def _find_scoped_storno_button(self, ticket_row):
         if ticket_row.get_attribute('data-storno-activated') != 'true':

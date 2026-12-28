@@ -16,6 +16,7 @@ from surebet.execution.pilot_session_keeper import (
     MIN_PERIODIC_STAGGER_SEC,
     SITE_DOWN_RETRY_SEC,
     PilotSessionKeeper,
+    _Recheck,
 )
 from surebet.execution.pilot_store import PilotStore
 from surebet.execution.tests_r34c import GUEST, IN, NOW, _Bridge, unclear
@@ -304,7 +305,7 @@ class GuardedFieldClickCdpTests(unittest.TestCase):
         self.assertEqual([p["type"] for p in dispatches], ["mouseMoved", "mousePressed", "mouseReleased"])
 
 
-UNCLEAR_WARM = {"ok": True, "bookmaker": "MonacoBetSK", "status": "needs_attention", "logged_in": False,
+UNCLEAR_WARM = {"ok": True, "bookmaker": "Synottip", "status": "needs_attention", "logged_in": False,
                 "healthy": False, "needs_attention": True, "attention_reason": "logged_in_indicator_missing"}
 
 
@@ -316,7 +317,7 @@ class _WarmExec:
     def warm_status(self, *, timeout_sec=2.0):
         del timeout_sec
         return {"ok": True, "warm_pool": {"browsers": {
-            "MonacoBetSK": {"state": "ready", "browser_mode": "warm"}}}}
+            self.health["bookmaker"]: {"state": "ready", "browser_mode": "warm"}}}}
 
     def check_session_health(self, bookmaker):
         self.checks.append(bookmaker)
@@ -358,13 +359,13 @@ class KeeperColdProbeTests(_ColdProbeTestCase):
         self.assertTrue(self.store.get_session("TipsportSK").logged_in)
 
     def test_warm_inconclusive_keeps_its_cadence(self):
-        self.seed("MonacoBetSK")
+        self.seed("Synottip")
         bridge = _Bridge(IN)
         keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
-        keeper.run_cycle(bookmakers=("MonacoBetSK",))
+        keeper.run_cycle(bookmakers=("Synottip",))
         self.now += 61
-        keeper.run_cycle(bookmakers=("MonacoBetSK",))
-        self.assertEqual(keeper._inconclusive["MonacoBetSK"][0], 2)
+        keeper.run_cycle(bookmakers=("Synottip",))
+        self.assertEqual(keeper._inconclusive["Synottip"][0], 2)
         self.assertEqual(bridge.seen, 0, "warm checks never touch the cold bridge")
 
     def test_waf_is_a_permanent_stop_without_any_reprobe(self):
@@ -532,24 +533,43 @@ class AutoLoginHoldTests(_ColdProbeTestCase):
 
 
 class MonacoBetColdConfirmTests(_ColdProbeTestCase):
+    def test_stop_overrides_pending_confirmation_even_with_warm_slot(self):
+        self.seed("MonacoBetSK")
+        bridge = _Bridge(IN)
+        keeper = self.keeper(bridge, exec_client=_WarmExec({**UNCLEAR_WARM, "bookmaker": "MonacoBetSK"}))
+        pending = _Recheck.after_inconclusive(
+            "MonacoBetSK", MAX_INCONCLUSIVE_CHECKS - 1, NOW - 121, warm=True, gate_blocked=False)
+        self.assertEqual(pending, _Recheck(2, NOW - 1, True))
+        keeper._inconclusive["MonacoBetSK"] = pending
+        self.assertEqual(keeper.run_cycle(bookmakers=("MonacoBetSK",)), {})
+        self.assertEqual((keeper._exec_client.checks, bridge.seen, bridge.relogins), ([], 0, 0))
+        for n, warm, gate in ((1, True, False), (2, False, False), (2, True, True)):
+            self.assertFalse(_Recheck.after_inconclusive(
+                "MonacoBetSK", n, NOW, warm=warm, gate_blocked=gate).confirm_cold)
+
     def _cycle_to_parking_point(self, keeper, bridge):
-        keeper.run_cycle(bookmakers=("MonacoBetSK",))
+        # Exercise the cold-confirm state machine on an admitted session. The
+        # Monaco-specific scheduling decision is checked separately above.
+        keeper.run_cycle(bookmakers=("Synottip",))
         self.assertEqual(bridge.seen, 0)
         self.now += 61
-        keeper.run_cycle(bookmakers=("MonacoBetSK",))
+        keeper.run_cycle(bookmakers=("Synottip",))
+        pending = keeper._inconclusive["Synottip"]
+        self.assertEqual(pending, _Recheck(2, self.now + 120, False))
+        keeper._inconclusive["Synottip"] = pending._replace(confirm_cold=True)
         self.now += 121
-        return keeper.run_cycle(bookmakers=("MonacoBetSK",))
+        return keeper.run_cycle(bookmakers=("Synottip",))
 
     def test_positive_cold_proof_prevents_parking(self):
-        self.seed("MonacoBetSK")
+        self.seed("Synottip")
         bridge = _Bridge(IN)
         keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
         out = self._cycle_to_parking_point(keeper, bridge)
         self.assertEqual(bridge.seen, 1, "exactly one cold read-only confirmation")
-        self.assertEqual(keeper._exec_client.checks, ["MonacoBetSK"] * 2)
+        self.assertEqual(keeper._exec_client.checks, ["Synottip"] * 2)
         self.assertEqual(bridge.relogins, 0)
-        self.assertEqual(out["MonacoBetSK"]["outcome"], "ok")
-        sess = self.store.get_session("MonacoBetSK")
+        self.assertEqual(out["Synottip"]["outcome"], "ok")
+        sess = self.store.get_session("Synottip")
         self.assertTrue(sess.logged_in)
         self.assertFalse(sess.manual_vnc_required)
 
@@ -559,23 +579,23 @@ class MonacoBetColdConfirmTests(_ColdProbeTestCase):
                            {**IN, "bookmaker": "Tipos"}, {**IN, "healthy": False}, {**IN, "gate_kind": "cloudflare_waf"}):
             with self.subTest(reply=cold_reply):
                 self.setUp()
-                self.seed("MonacoBetSK")
+                self.seed("Synottip")
                 bridge = _Bridge(cold_reply)
                 keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
                 out = self._cycle_to_parking_point(keeper, bridge)
                 self.assertEqual(bridge.seen, 1)
-                self.assertEqual(out["MonacoBetSK"]["outcome"], "manual_vnc_required")
-                self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
+                self.assertEqual(out["Synottip"]["outcome"], "manual_vnc_required")
+                self.assertTrue(self.store.get_session("Synottip").manual_vnc_required)
 
     def test_confirmation_exception_cannot_leave_an_expired_session_logged_in(self):
-        self.seed("MonacoBetSK")
+        self.seed("Synottip")
         bridge = _Bridge(IN)
         keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
         with patch.object(bridge, "check", side_effect=RuntimeError("probe failed")) as check:
             out = self._cycle_to_parking_point(keeper, bridge)
-        check.assert_called_once_with("MonacoBetSK")
-        self.assertEqual(out["MonacoBetSK"]["outcome"], "manual_vnc_required")
-        self.assertFalse(self.store.get_session("MonacoBetSK").logged_in)
+        check.assert_called_once_with("Synottip")
+        self.assertEqual(out["Synottip"]["outcome"], "manual_vnc_required")
+        self.assertFalse(self.store.get_session("Synottip").logged_in)
         self.assertEqual(bridge.relogins, 0)
 
     def test_challenge_outranks_conflicting_success_and_busy(self):
@@ -593,45 +613,45 @@ class MonacoBetColdConfirmTests(_ColdProbeTestCase):
         for cold_reply, parked in ((IN, False), (unclear("probe_inconclusive"), True)):
             with self.subTest(parked=parked):
                 self.setUp()
-                self.seed("MonacoBetSK")
+                self.seed("Synottip")
                 bridge = _Bridge(cold_reply)
                 keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
-                keeper._last_cold_probe_at["MonacoBetSK"] = NOW - 100
+                keeper._last_cold_probe_at["Synottip"] = NOW - 100
                 out = self._cycle_to_parking_point(keeper, bridge)
                 self.assertEqual(bridge.seen, 0, "no cold call inside the pause between cold probes")
-                self.assertEqual(out["MonacoBetSK"]["outcome"], "deferred_busy")
-                self.assertFalse(self.store.get_session("MonacoBetSK").manual_vnc_required)
+                self.assertEqual(out["Synottip"]["outcome"], "deferred_busy")
+                self.assertFalse(self.store.get_session("Synottip").manual_vnc_required)
                 self.now += SITE_DOWN_RETRY_SEC
-                out = keeper.run_cycle(bookmakers=("MonacoBetSK",))
+                out = keeper.run_cycle(bookmakers=("Synottip",))
                 self.assertEqual(bridge.seen, 1, "exactly one confirm once the pause has expired")
-                sess = self.store.get_session("MonacoBetSK")
+                sess = self.store.get_session("Synottip")
                 self.assertEqual(sess.manual_vnc_required, parked)
                 self.assertEqual(sess.logged_in, not parked)
 
     def test_cold_gate_replaces_ambiguity_and_survives_restart(self):
-        self.seed("MonacoBetSK")
+        self.seed("Synottip")
         bridge = _Bridge({**IN, "gate": {"kind": "cloudflare_waf", "blocked": True}})
         keeper = self.keeper(bridge, exec_client=_WarmExec(UNCLEAR_WARM))
         self._cycle_to_parking_point(keeper, bridge)
-        sess = self.store.get_session("MonacoBetSK")
+        sess = self.store.get_session("Synottip")
         self.assertEqual(sess.attention_reason, "cloudflare_waf")
         self.assertEqual(sess.keepalive_status, "needs_attention")
         self.assertIsNone(sess.auto_relogin_attempted_at)
         self.assertFalse(sess.logged_in)
         self.now += 3600
-        self.keeper(bridge).run_cycle(bookmakers=("MonacoBetSK",))
+        self.keeper(bridge).run_cycle(bookmakers=("Synottip",))
         self.assertEqual((bridge.seen, bridge.relogins), (1, 0))
 
     def test_confirmation_never_happens_after_a_gate(self):
-        self.seed("MonacoBetSK")
+        self.seed("Synottip")
         bridge = _Bridge(IN)
         gated = {**UNCLEAR_WARM, "gate": "cloudflare_waf", "gate_blocked": True,
                  "attention_reason": "cloudflare_waf"}
         keeper = self.keeper(bridge, exec_client=_WarmExec(gated))
-        out = keeper.run_cycle(bookmakers=("MonacoBetSK",))
+        out = keeper.run_cycle(bookmakers=("Synottip",))
         self.assertEqual(bridge.seen, 0)
-        self.assertEqual(out["MonacoBetSK"]["outcome"], "manual_vnc_required")
-        self.assertEqual(self.store.get_session("MonacoBetSK").attention_reason, "cloudflare_waf")
+        self.assertEqual(out["Synottip"]["outcome"], "manual_vnc_required")
+        self.assertEqual(self.store.get_session("Synottip").attention_reason, "cloudflare_waf")
 
 
 if __name__ == "__main__":

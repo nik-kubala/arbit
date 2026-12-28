@@ -56,6 +56,7 @@ class AmountTests(unittest.TestCase):
         for book in BOOKS:
             with self.subTest(book=book), patch.object(FortunaSKAdapter, "_odds_policy", lambda self: None):
                 _, state, adapter, prep = leg(book)
+                adapter.receipt_binding_verified = True
                 self.assertTrue(prep.ready, prep.reason)
                 # Right on the first read inside submit_leg, wrong just before the click.
                 for dry in (True, False):
@@ -89,6 +90,7 @@ class OddsPolicyTests(unittest.TestCase):
         for text in (None, "Prijať všetky zmeny kurzov", "Neznáma voľba"):
             with self.subTest(text=text):
                 drv, state, adapter, prep = leg("FortunaSK")
+                adapter.receipt_binding_verified = True
                 self.assertTrue(prep.ready, prep.reason)
                 if text is not None:
                     drv.elements[POLICY] = [FakeElement(text=text)]

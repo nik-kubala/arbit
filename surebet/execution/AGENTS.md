@@ -18,7 +18,15 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   or blindly cancel. Leave the state only with definitive provider proof or manual intervention.
 - **Balance delta alone proves nothing.** A cancellation needs both `CancellationProof` and an independent
   `LedgerRefundConfirmation`.
-- **Crash recovery:** a submit in flight at restart becomes uncertain, never retried.
+- **Crash recovery:** a submit in flight at restart becomes uncertain, never retried. Only a bound `Leg1ReceiptProof`
+  can establish reconciled protection. Check the maximum journal timestamp before either submit or storno;
+  a backdated transition must never restore expired protection.
+  Leg 2 acceptance and both reconciled rejections require `SubmissionProof` for the exact intent and selection.
+  Missing provider records and legacy unbound rejections require manual handling.
+- **Submit identity:** both pilot legs require the receipt's exact bookmaker, fixture, market, selection and outcome.
+  Verify `receipt_binding_verified` on both legs before LIVE and recheck prepared native IDs at submit.
+  Multiple receipts or an unbound fill or refusal are uncertain. A direct refusal requires the observed intent,
+  timely observation and no ticket, fill or storno terms. Never infer receipt fields from the prepared slip or request.
 - **Ownership-verified clearing:** remove a betslip leg only when it is the single leg and proven ours, re-checked
   right before the click. Otherwise leave the slip intact and quarantine the slot. LIVE never accepts a DRY-RUN mark.
 - **Fresh barrier before submit:** re-check HALT, kill switch, policy, reservation, identity, odds and limits.
@@ -28,6 +36,10 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   rich diagnostics redacted, for agents only.
 - Money is integer cents and exact `Fraction`/`Decimal`, never float. Never raise a hard cap to make a test pass.
 - Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
+- Recheck `bookmaker_registry.account_access_stopped()` before dispatch, broker handoff, direct navigation,
+  WARM reuse, DRY preparation and route reopening. A keeper, prior login or validated route cannot lift an account
+  STOP. LIVE activation requires a policy pair without STOP through the final transaction check. Preserve all
+  freshness checks, mitigation, local diagnostics and teardown.
 - Serialize manual and keeper session I/O with `PilotStore.session_action()` or `session_io()`; keep SQLite
   transactions short. Manual VNC stop needs a fresh matching stop receipt and an independent inactive status under
   the same lock. Recovery requires fresh inactivity. Check authentication separately. Never redate imported evidence.
