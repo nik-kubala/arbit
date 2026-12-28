@@ -31,6 +31,8 @@ export const VERIFICATION_LABELS = {
 };
 
 const obj = (v) => (v && typeof v === "object" ? v : null);
+const FRESH_MS = 20000;
+const GUARD_STATES = { active: "Beží", inactive: "Vypnutá", failed: "Chyba", activating: "Štartuje" };
 
 export function collectionSourceKeys(sources) {
   const srcs = obj(sources);
@@ -133,13 +135,14 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
   root.replaceChildren(panel);
   const abort = new AbortController();
   let unmounted = false;
-  let timer = null;
+  let timer = null, expiry = null;
 
   const doFetch = fetchImpl ?? ((path, init) => fetch(path, init));
 
   function unmount() {
     unmounted = true;
     clearInterval(timer);
+    clearTimeout(expiry);
     timer = null;
     abort.abort();
     panel.remove();
@@ -162,12 +165,28 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
   }
 
   const collectionUrl = `${origin}/api/collection`;
-  let data = null, err = null, errStatus = null, fetchedAt = 0;
+  let data = null, err = null, errStatus = null, fetchedAt = null, revision = 0;
   let inflight = false, pending = null, confirmKey = null, reviewFor = null;
   let evidence = {}, incident = {}, msg = "", ok = true;
 
   const wrap = h("div");
   panel.append(wrap);
+
+  function current() {
+    const age = Date.now() - fetchedAt;
+    return data && !err && fetchedAt !== null && age >= 0 && age <= FRESH_MS;
+  }
+  function canRecover(src) {
+    const row = data?.sources?.[src];
+    return current() && guardReady(data) && actionAllowed(data, "recover") &&
+      !!row?.restriction?.incident && row.recovery?.allowed === true;
+  }
+  function confirmValid(c) {
+    if (c?.action === "start") return current() && sourceActionFlags(data, c.source).start;
+    if (c?.action === "start_all") return current() && globalActionFlags(data).start_all;
+    if (c?.action === "recover") return canRecover(c.source) && c.incident === data.sources[c.source].restriction.incident;
+    return true;
+  }
 
   const timeText = (v) => {
     if (isNum(v) && v > 0) return fmt.dateTime(v);
@@ -181,9 +200,9 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
     ? `${fmt.dateTime(v)} · ${fmt.ago(Math.max(0, Date.now() / 1000 - v))}`
     : timeText(v));
   const staleSpan = () => {
-    if (!data) return null;
-    const age = Math.max(0, Math.round(Date.now() / 1000 - fetchedAt));
-    return age > 20
+    if (!data || fetchedAt === null) return null;
+    const age = Math.ceil((Date.now() - fetchedAt) / 1000);
+    return age > FRESH_MS / 1000
       ? h("span", { class: "warn" }, ` Údaje môžu byť zastarané (posledný úspešný dotaz pred ${age} s).`)
       : null;
   };
@@ -259,7 +278,7 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
         onClick: () => { confirmKey = { action: "review", source: src, incident: r.incident }; msg = ""; ok = true; render(); },
       }));
     }
-    if (rec && rec.allowed) {
+    if (canRecover(src)) {
       actions.append(btn("Pokus o obnovu…", {
         cls: "danger", icon: "refresh", disabled: dis,
         onClick: () => { confirmKey = { action: "recover", source: src, incident: r.incident }; msg = ""; ok = true; render(); },
@@ -319,7 +338,7 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
       confirmKey = { action, source: action.startsWith("start_all") || action === "stop_all" ? null : src };
       msg = ""; ok = true; render();
     };
-    if (flags.start) acts.append(btn("Spustiť", { icon: "plus", disabled: dis, onClick: ask("start") }));
+    if (current() && flags.start) acts.append(btn("Spustiť", { icon: "plus", disabled: dis, onClick: ask("start") }));
     if (flags.stop) acts.append(btn("Zastaviť", { cls: "danger", icon: "x", disabled: dis, onClick: ask("stop") }));
     if (flags.reviewOpen) {
       acts.append(btn("Obnova…", {
@@ -355,15 +374,16 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
   }
 
   function dataBody() {
-    const g = obj(data.guard) || {};
+    const g = (current() && obj(data.guard)) || {};
+    const state = typeof g.state === "string" && Object.hasOwn(GUARD_STATES, g.state) ? GUARD_STATES[g.state] : "Neznámy";
+    const stop = g.last_stop_at;
     const keys = collectionSourceKeys(data.sources);
     const glob = globalActionFlags(data);
     const dis = !!pending;
 
     const guardLine = h("p", { style: { margin: "0 0 10px" } },
-      h("b", "Guard:"), ` ${g.state || "–"} · schválený: ${g.approved === true ? "áno" : g.approved === false ? "nie" : "–"}`,
-      g.last_stop_at != null ? ` · STOP ${timeText(g.last_stop_at)}` : "",
-      g.last_stop_reason ? ` (${g.last_stop_reason})` : "",
+      h("b", "Guard:"), ` ${state} · schválený: ${g.approved === true ? "áno" : g.approved === false ? "nie" : "neznáme"}`,
+      ` · STOP ${isNum(stop) && stop > 0 && stop <= fetchedAt / 1000 ? fmt.dateTime(stop) : "neznámy"}`,
       staleSpan());
 
     const nodes = [];
@@ -383,10 +403,11 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
           "Prebieha: ", h("b", pending),
           " — čakám na potvrdený stav zo servera (bez optimistickej zmeny zobrazenia).")));
     }
-    if (glob.start_all || glob.stop_all) {
+    const startAll = current() && glob.start_all;
+    if (startAll || glob.stop_all) {
       const askGlobal = (action) => () => { confirmKey = { action, source: null }; msg = ""; ok = true; render(); };
       nodes.push(h("div", { style: { display: "flex", gap: "8px", flexWrap: "wrap", margin: "10px 0" } },
-        glob.start_all ? btn("Spustiť dostupné zdroje", { cls: "primary", icon: "plus", disabled: dis, onClick: askGlobal("start_all") }) : null,
+        startAll ? btn("Spustiť dostupné zdroje", { cls: "primary", icon: "plus", disabled: dis, onClick: askGlobal("start_all") }) : null,
         glob.stop_all ? btn("Zastaviť všetko", { cls: "danger", icon: "x", disabled: dis, onClick: askGlobal("stop_all") }) : null));
     }
     const cb = confirmBanner();
@@ -456,6 +477,7 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
 
   function render() {
     if (unmounted) return;
+    if (!confirmValid(confirmKey)) confirmKey = null;
     // Polling každých 5 s premiestni fokus; obnov ho vo formulári review.
     const ae = document.activeElement;
     const fk = ae && wrap.contains(ae) ? ae.dataset?.focusKind : undefined, fkey = ae && wrap.contains(ae) ? ae.dataset?.focusKey : undefined;
@@ -476,6 +498,7 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
   async function load() {
     if (unmounted || inflight || pending) return;
     inflight = true;
+    const started = Date.now(), before = revision;
     let status = 0, body = null;
     try {
       const r = await doFetch(collectionUrl, { method: "GET", cache: "no-store", signal: abort.signal });
@@ -483,15 +506,17 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
       body = await r.json().catch(() => null);
     } catch (e) {
       inflight = false;
-      if (unmounted || abort.signal.aborted) return;
+      if (unmounted || abort.signal.aborted || before !== revision) return;
       err = e?.message || String(e);
       errStatus = null;
       render();
       return;
     }
     inflight = false;
-    if (unmounted) return;
+    if (unmounted || (before !== revision && status !== 401 && status !== 403)) return;
+    clearTimeout(expiry);
     if (status === 200 && body && typeof body === "object" && obj(body.sources)) {
+      if (!confirmValid(confirmKey)) confirmKey = null;
       for (const src of Object.keys(incident)) {
         if (data?.sources?.[src]?.restriction?.incident !== body.sources[src]?.restriction?.incident) {
           delete incident[src];
@@ -504,7 +529,10 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
           }
         }
       }
-      data = body; err = null; errStatus = null; fetchedAt = Date.now() / 1000;
+      data = body; err = null; errStatus = null; fetchedAt = started;
+      // The GET has no server timestamp. Its lifetime includes the wait for
+      // the broker and must expire even when the next poll stalls or is hidden.
+      if (current()) expiry = setTimeout(render, started + FRESH_MS + 1 - Date.now());
     } else if (status === 401 || status === 403) {
       data = null; confirmKey = null; reviewFor = null;
       err = "Prístup zamietnutý — broker očakáva proces Inspectora (uid surebet-server).";
@@ -521,6 +549,9 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
 
   async function post(body, label) {
     if (pending || unmounted) return;
+    revision++;
+    fetchedAt = null;
+    clearTimeout(expiry);
     pending = label; msg = ""; ok = true; confirmKey = null;
     render();
     let status = 0, resp = null;
@@ -561,6 +592,7 @@ export function mountOperatorCollection(root, { operator = false, inspectorOrigi
   function submitConfirm() {
     const c = confirmKey;
     if (!c || pending) return;
+    if (!confirmValid(c)) { confirmKey = null; render(); return; }
     const built = buildCollectionBody(c, {
       evidence: c.source ? (evidence[c.source] || "") : "",
       incident: c.source ? (incident[c.source] || "") : "",
