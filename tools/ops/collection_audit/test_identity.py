@@ -2,6 +2,7 @@
 import contextlib
 from dataclasses import replace
 import fcntl
+import hashlib
 import os
 from pathlib import Path
 import stat
@@ -73,6 +74,9 @@ class Fixture(unittest.TestCase):
         self.enterContext(patch.object(m, "_zfs_version", lambda: b"2.3.2-1\n"))
         self.enterContext(patch.object(m, "_magic", lambda fd: 0x2FC12FC1))
         self.enterContext(patch.object(m, "_mountinfo", self.table))
+        self.platform = ("synthetic", "boot", 1, 2)
+        self.enterContext(patch.object(m, "_system", lambda: self.platform))
+        self.prepare()
 
     def table(self):
         with contextlib.ExitStack() as stack:
@@ -98,19 +102,58 @@ class Fixture(unittest.TestCase):
                     s = replace(s, size=2 + int((path / "identity.pin").exists()), nlink=2)
         return self.alter(s)
 
-    def evidence(self, **overrides):
+    def observe(self, challenge, exit_code=0, alias_stdout=False):
+        packet_r, packet_w = os.pipe()
+        receipt_r, receipt_w = os.pipe()
+        pid = os.fork()
+        if not pid:
+            try:
+                # Only test fixtures cross fork. Close inherited copies without unlocking.
+                for fd in (*self.locks, packet_r, receipt_r):
+                    os.close(fd)
+                if alias_stdout:
+                    os.dup2(packet_w, 1)
+                result = self.m.observe(challenge, packet_w, receipt_w)
+                os.close(packet_w)
+                os.close(receipt_w)
+                os._exit(exit_code if result.ok else 1)
+            except BaseException:
+                os._exit(2)
+        self.addCleanup(os.waitpid, pid, 0)
+        os.close(packet_w)
+        os.close(receipt_w)
+        with os.fdopen(packet_r, "rb") as packet, os.fdopen(receipt_r, "rb") as receipt:
+            status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+            self.assertEqual(status.si_pid, pid)
+            self.assertEqual(status.si_code, os.CLD_EXITED)
+            payload, digest = packet.read(145), receipt.read(33)
+            return pid, status.si_status, payload, digest
+
+    def prepare(self, **overrides):
         now = time.monotonic_ns()
         fields = dict(locks=tuple(self.locks), locked_ns=now-3, w0b_ns=now-2,
                       w0c_ns=now-1, deadline_ns=now+10**10, original=SOURCE,
-                      db_dev=self.db_id[0], db_ino=self.db_id[1])
-        return self.m.Evidence(**(fields | overrides))
+                      size=512, inspect_rc=0, nonce=os.urandom(32), provenance=os.urandom(32))
+        self.attempt = self.m.Evidence(**(fields | overrides))
+        challenge = self.m.challenge(self.attempt)
+        self.assertIs(type(challenge), bytes)
+        pid, rc, packet, digest = self.observe(challenge)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(packet), 144)
+        self.assertTrue(hashlib.sha256(packet).digest() == digest)
+        self.assertTrue(packet[:32] == challenge)
+        self.assertTrue(struct.unpack_from("!II", packet, 32) == (os.getpid(), pid))
+        self.proof = self.m.Witness(pid, time.monotonic_ns(), packet, digest)
+
+    def evidence(self, **overrides):
+        return replace(self.attempt, **overrides)
 
     def check(self, phase):
         self.phases.append(phase)
         return True
 
     def record(self, **overrides):
-        return self.m.record(self.evidence(**overrides), self.check)
+        return self.m.record(self.evidence(**overrides), self.check, replace(self.proof))
 
     def leaves(self):
         return [path for path in self.base.iterdir() if path not in (self.old, self.hidden)]
@@ -137,6 +180,140 @@ class Fixture(unittest.TestCase):
         (self.db.parent / ".unexpected").touch()
         self.assertFalse(self.m.inspect().ok)
         self.assertEqual(self.leaves(), [])
+
+    def test_without_prior_observation_no_pin_can_be_created(self):
+        self.assertFalse(self.m.record(self.evidence(), self.check, None).ok)
+        self.assertFalse(self.m.record(self.evidence(), self.check, object()).ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_receipt_must_be_exact_and_previously_approved(self):
+        for change in (dict(receipt=None), dict(receipt=b""),
+                       dict(receipt=os.urandom(32)), dict(pid=os.getpid()),
+                       dict(approved_ns=True), dict(approved_ns=self.attempt.w0c_ns),
+                       dict(approved_ns=self.attempt.deadline_ns), dict(packet=self.proof.packet[:-1])):
+            proof = replace(self.proof, **change)
+            self.assertFalse(self.m.record(self.evidence(), self.check, proof).ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_swapped_attempt_even_with_matching_receipt_and_fresh_exit(self):
+        old = self.proof
+        self.prepare()
+        self.assertFalse(self.m.record(self.evidence(), self.check, old).ok)
+        for field in ("nonce", "provenance"):
+            e = self.evidence(**{field: os.urandom(32)})
+            self.assertFalse(self.m.record(e, self.check, replace(self.proof)).ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_substitute_descriptor_for_same_lock_is_not_the_original_attempt(self):
+        substitute = os.dup(self.locks[0])
+        self.addCleanup(os.close, substitute)
+        self.assertFalse(self.record(locks=(substitute, self.locks[1])).ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_nonzero_observer_exit_rejects_complete_packet(self):
+        pid, rc, packet, digest = self.observe(self.m.challenge(self.attempt), exit_code=3)
+        self.assertEqual(rc, 3)
+        self.assertEqual(len(packet), 144)
+        failed = self.m.Witness(pid, time.monotonic_ns(), packet, digest)
+        self.assertFalse(self.m.record(self.attempt, self.check, failed).ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_failed_observer_emits_no_usable_packet(self):
+        with patch.object(os, "getxattr", side_effect=OSError(95, "unsupported")):
+            self.assertFalse(self.m.inspect().ok)
+            _, rc, packet, digest = self.observe(self.m.challenge(self.attempt))
+        self.assertEqual(rc, 1)
+        self.assertFalse(packet or digest)
+        self.assertEqual(self.leaves(), [])
+
+    def test_observer_refuses_regular_files_or_aliased_channels(self):
+        challenge = self.m.challenge(self.attempt)
+        with tempfile.TemporaryFile() as f:
+            self.assertFalse(self.m.observe(challenge, f.fileno(), f.fileno()).ok)
+            self.assertEqual(f.tell(), 0)
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        self.assertFalse(self.m.observe(challenge, w, w).ok)
+
+    def test_observer_refuses_stdout_alias_before_sending_any_bytes(self):
+        _, rc, packet, digest = self.observe(self.m.challenge(self.attempt), alias_stdout=True)
+        self.assertEqual(rc, 1)
+        self.assertFalse(packet or digest)
+
+    def test_original_observation_expires_even_with_a_longer_operator_deadline(self):
+        self.prepare(deadline_ns=time.monotonic_ns() + 60_000_000_000)
+        with patch.object(time, "monotonic_ns", return_value=self.attempt.w0c_ns + 30_000_000_000):
+            self.assertFalse(self.record().ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_observer_rejection_is_read_only_even_before_approval(self):
+        _, rc, packet, digest = self.observe(None)
+        self.assertEqual(rc, 1)
+        self.assertFalse(packet or digest)
+        self.assertEqual(self.leaves(), [])
+
+    def test_validly_bound_wrong_w0b_size_stops(self):
+        self.prepare(size=1024)
+        result = self.record()
+        self.assertFalse(result.ok)
+        self.assertEqual(result.stage, "binding")
+        self.assertEqual(self.leaves(), [])
+
+    def test_origin_boot_mount_namespace_and_service_continuity(self):
+        original = self.platform
+        for index in range(len(original)):
+            self.platform = (*original[:index], "changed", *original[index+1:])
+            self.assertFalse(self.m.record(self.evidence(), self.check, replace(self.proof)).ok)
+        self.platform = original
+        with patch.object(self.m, "_mountinfo", return_value=self.table().replace(b"pool", b"pool2")):
+            self.assertFalse(self.m.record(self.evidence(), self.check, replace(self.proof)).ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_all_eight_observed_values_checked_even_with_matching_digest(self):
+        for index in range(8):
+            packet = bytearray(self.proof.packet)
+            packet[48 + 8 * index + 7] ^= 1
+            altered = replace(self.proof, packet=bytes(packet), receipt=hashlib.sha256(packet).digest())
+            self.assertFalse(self.m.record(self.evidence(), self.check, altered).ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_same_size_replacement_and_changed_source_metadata_refused(self):
+        self.alter = lambda s: replace(s, ctime=s.ctime + 1) if s.key == self.db_id else s
+        self.assertFalse(self.m.record(self.evidence(), self.check, replace(self.proof)).ok)
+        self.alter = lambda s: s
+        other = self.root / "replacement"
+        other.touch(mode=0o600)
+        with other.open("wb") as stream:
+            stream.truncate(512)
+        other.replace(self.db)
+        self.assertFalse(self.record().ok)
+        self.assertEqual(self.leaves(), [])
+
+    def test_transient_sibling_either_side_of_mkdir(self):
+        mkdir = os.mkdir
+        for before in (True, False):
+            def transient():
+                # Both events reach the real parent watch, but no sibling remains.
+                path = self.base / ".transient"
+                mkdir(path, 0o700)
+                path.rmdir()
+
+            def race(*args, **kwargs):
+                if before:
+                    transient()
+                mkdir(*args, **kwargs)
+                if not before:
+                    transient()
+
+            self.prepare()
+            with patch.object(os, "mkdir", race):
+                result = self.record()
+            self.assertFalse(result.ok)
+            self.assertEqual(result.stage, "delta")
+            leaf, = self.leaves()
+            self.assertEqual(list(leaf.iterdir()), [])
+            leaf.rmdir()
 
     def test_only_new_pin_is_read_and_old_directories_remain_opaque(self):
         forbidden = {identity(self.hidden), identity(self.old), self.db_id}
@@ -171,6 +348,7 @@ class Fixture(unittest.TestCase):
         for field, delta in (("size", -1), ("nlink", -1), ("size", 1), ("nlink", 1),
                              ("mtime", 1), ("ino", 1), ("btime", 1), ("mnt", 1), ("mask", 1)):
             with self.subTest(field=field, delta=delta):
+                self.prepare()
                 def alter(s):
                     if (s.dev, s.ino) == self.base_id and self.leaves():
                         return replace(s, **{field: getattr(s, field) + delta})
@@ -183,6 +361,7 @@ class Fixture(unittest.TestCase):
 
     def test_all_seven_paths_are_stable_across_mkdir(self):
         for name in PATHS:
+            self.prepare()
             key = identity(self.root / name[1:])
             def change(s):
                 if self.leaves() and (s.dev, s.ino) == key:
@@ -233,28 +412,30 @@ class Fixture(unittest.TestCase):
         for bad in (dict(locks=()), dict(locks=(self.locks[0],)*2), dict(locks=(False,)),
                     dict(locks=(self.locks[0],)),
                     dict(w0b_ns=0), dict(w0c_ns=1), dict(deadline_ns=time.monotonic_ns()),
-                    dict(db_ino=self.db_id[1]+1), dict(original="/elsewhere"), dict(db_dev=True)):
-            self.assertFalse(self.record(**bad).ok)
-        self.assertFalse(self.m.record(None, self.check).ok)
-        self.assertFalse(self.m.record(self.evidence(), None).ok)
+                    dict(size=True), dict(original="/elsewhere"), dict(inspect_rc=1),
+                    dict(inspect_rc=False), dict(nonce=bytes(32)), dict(provenance=b"")):
+            self.assertFalse(self.m.record(self.evidence(**bad), self.check, replace(self.proof)).ok)
+        self.assertFalse(self.m.record(None, self.check, replace(self.proof)).ok)
+        self.assertFalse(self.m.record(self.evidence(), None, replace(self.proof)).ok)
         self.assertEqual(self.leaves(), [])
 
     def test_stale_future_or_spent_attempt_after_runtime_failure(self):
         now = time.monotonic_ns()
         for completed in (now - 31_000_000_000, now + 5_000_000_000):
-            self.assertFalse(self.record(locked_ns=completed - 2, w0b_ns=completed - 1,
-                                         w0c_ns=completed).ok)
+            e = self.evidence(locked_ns=completed - 2, w0b_ns=completed - 1, w0c_ns=completed)
+            self.assertFalse(self.m.record(e, self.check, replace(self.proof)).ok)
         evidence = self.evidence()
         with patch.object(self.m, "_runtime", side_effect=ValueError):
-            self.assertFalse(self.m.record(evidence, self.check).ok)
-        self.assertFalse(self.m.record(evidence, self.check).ok)
+            self.assertFalse(self.m.record(evidence, self.check, self.proof).ok)
+        self.assertFalse(self.m.record(evidence, self.check, replace(self.proof)).ok)
+        self.assertFalse(self.m.record(self.evidence(), self.check, self.proof).ok)
         self.assertEqual(self.leaves(), [])
 
     def test_caller_must_succeed_explicitly_and_once(self):
         for value in (False, None, 1, "yes"):
             e = self.evidence()
-            self.assertFalse(self.m.record(e, lambda stage: value).ok)
-            self.assertFalse(self.m.record(e, self.check).ok)
+            self.assertFalse(self.m.record(e, lambda stage: value, replace(self.proof)).ok)
+            self.assertFalse(self.m.record(e, self.check, replace(self.proof)).ok)
         self.assertEqual(self.leaves(), [])
 
     def test_callback_failure_is_redacted_and_terminal(self):
@@ -262,7 +443,7 @@ class Fixture(unittest.TestCase):
             if phase == "final":
                 raise KeyboardInterrupt("sensitive")
             return True
-        result = self.m.record(self.evidence(), fail)
+        result = self.m.record(self.evidence(), fail, self.proof)
         self.assertFalse(result.ok)
         self.assertIsNone(result.leaf)
         self.assertNotIn("sensitive", repr(result))
@@ -274,7 +455,7 @@ class Fixture(unittest.TestCase):
             if phase == "mkdir":
                 fcntl.flock(self.locks[0], fcntl.LOCK_UN)
             return True
-        self.assertFalse(self.m.record(self.evidence(), lose).ok)
+        self.assertFalse(self.m.record(self.evidence(), lose, self.proof).ok)
         self.assertEqual(self.leaves(), [])
 
     def test_shared_or_following_fd_does_not_count_as_exclusive_nofollow(self):
@@ -291,15 +472,16 @@ class Fixture(unittest.TestCase):
             if phase == "final":
                 fcntl.flock(self.locks[0], fcntl.LOCK_UN)
             return True
-        self.assertFalse(self.m.record(self.evidence(), lose).ok)
+        self.assertFalse(self.m.record(self.evidence(), lose, self.proof).ok)
         leaf, = self.leaves()
         self.assertTrue((leaf / "identity.pin").is_file())
         fcntl.flock(self.locks[0], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.prepare()
         def change(phase):
             if phase == "final":
                 self.db.chmod(0o640)
             return True
-        self.assertFalse(self.m.record(self.evidence(), change).ok)
+        self.assertFalse(self.m.record(self.evidence(), change, self.proof).ok)
         self.assertEqual(len(self.leaves()), 2)
 
     def test_incomplete_or_wrong_fs_evidence(self):
@@ -357,7 +539,7 @@ class Fixture(unittest.TestCase):
                 (self.base / ".hidden").touch()
                 (self.base / ".hidden").unlink()
             return True
-        self.assertFalse(self.m.record(self.evidence(), extra).ok)
+        self.assertFalse(self.m.record(self.evidence(), extra, self.proof).ok)
         leaf, = self.leaves()
         self.assertTrue((leaf / "identity.pin").is_file())
 
@@ -369,12 +551,13 @@ class Fixture(unittest.TestCase):
                 self.alter = lambda s: (replace(s, mtime=s.mtime + 1, ctime=s.ctime + 1)
                                         if s.key == key else s)
             return True
-        self.assertFalse(self.m.record(self.evidence(), extra).ok)
+        self.assertFalse(self.m.record(self.evidence(), extra, self.proof).ok)
         leaf, = self.leaves()
         self.assertTrue((leaf / "identity.pin").is_file())
 
     def test_all_fsync_failures_leave_only_unconfirmed_record(self):
         for index in range(3):
+            self.prepare()
             sync = os.fsync
             calls = []
             def fail(fd):
@@ -393,6 +576,7 @@ class Fixture(unittest.TestCase):
 
     def test_parent_signature_during_sync_and_reopen(self):
         for index in range(1, 4):
+            self.prepare()
             calls = []
             sync = os.fsync
             def mark(fd):
@@ -414,6 +598,7 @@ class Fixture(unittest.TestCase):
     def test_short_write_and_reopen_digest_mismatch_are_terminal(self):
         for method in (patch.object(os, "write", return_value=0),
                        patch.object(os, "pread", return_value=b"wrong")):
+            self.prepare()
             with method:
                 self.assertFalse(self.record().ok)
             leaf, = self.leaves()
@@ -435,7 +620,7 @@ class Fixture(unittest.TestCase):
         self.assertTrue((leaf / "identity.pin").is_file())
 
     def test_no_write_cli(self):
-        for args in (["record"], ["inspect", "--record"], []):
+        for args in (["record"], ["observe"], ["inspect", "--record"], []):
             p = subprocess.run([sys.executable, "-ISB", TOOL, *args], capture_output=True)
             self.assertEqual((p.returncode, p.stdout, p.stderr), (1, b"failed cli\n", b""))
         p = subprocess.run([sys.executable, "-ISB", TOOL, "inspect"], capture_output=True)

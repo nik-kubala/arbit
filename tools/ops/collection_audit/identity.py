@@ -1,11 +1,12 @@
 """Metadata only. CLI: inspect. record() requires a trusted in-process caller."""
 from contextlib import ExitStack
 import ctypes
-from dataclasses import dataclass, field, replace
+from dataclasses import astuple, dataclass, field, replace
 from datetime import datetime, timezone
 import errno
 import fcntl
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -27,6 +28,7 @@ DIR = RO | os.O_DIRECTORY
 LIBC = ctypes.CDLL(None, use_errno=True)
 STATX = 0x1FFF  # BASIC_STATS | BTIME | MNT_ID
 CREATE_DIR = 0x40000100
+PACKET = struct.Struct("!32sIIQ8Q32s")  # challenge, parent, child, time, identity, view digest
 
 
 @dataclass(slots=True, repr=False)
@@ -38,8 +40,20 @@ class Evidence:
     w0c_ns: int
     deadline_ns: int
     original: str
-    db_dev: int
-    db_ino: int
+    size: int
+    inspect_rc: int
+    nonce: bytes
+    provenance: bytes
+    _spent: bool = field(default=False, init=False)
+
+
+@dataclass(slots=True, repr=False)
+class Witness:
+    """Private, independently accepted by the lock holder before record()."""
+    pid: int
+    approved_ns: int
+    packet: bytes
+    receipt: bytes
     _spent: bool = field(default=False, init=False)
 
 
@@ -81,19 +95,59 @@ def _lock(fd):
     return s.st_dev, s.st_ino
 
 
-def _guard(evidence, checkpoint):
-    e = replace(evidence)
-    _require(callable(checkpoint) and type(e.locks) is tuple and len(e.locks) >= 2)
+def _system():
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    _require(re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", boot))
+    ns = os.stat("/proc/self/ns/mnt")
+    return os.uname().nodename, boot, ns.st_dev, ns.st_ino
+
+
+def _digest(*parts):
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, separators=(",", ":")).encode()).digest()
+
+
+def _attempt(e):
+    _require(type(e.locks) is tuple and len(e.locks) >= 2)
     _require(type(e.original) is str and e.original == AUDIT)
+    _require(type(e.inspect_rc) is int and e.inspect_rc == 0)
+    _require(all(type(b) is bytes and len(b) == 32 and any(b) for b in (e.nonce, e.provenance)))
+    _require(e.nonce != e.provenance)
     _require(all(type(v) is int and v > 0 for v in
-                 (e.locked_ns, e.w0b_ns, e.w0c_ns, e.deadline_ns, e.db_dev, e.db_ino)))
+                 (e.locked_ns, e.w0b_ns, e.w0c_ns, e.deadline_ns, e.size)))
+    _require(512 <= e.size <= 8 * 1024**2)
     _require(e.locked_ns < e.w0b_ns < e.w0c_ns < e.deadline_ns)
     locks = tuple(map(_lock, e.locks))
     _require(len(set(locks)) == len(locks))
+    _require(e.w0c_ns <= time.monotonic_ns() < min(e.deadline_ns, e.w0c_ns + 30_000_000_000))
+    return _digest("W0F/2", os.getpid(), _system(), e.nonce.hex(), e.provenance.hex(), e.locks, locks,
+                   e.locked_ns, e.w0b_ns, e.w0c_ns, e.deadline_ns, e.original, e.size)
+
+
+def challenge(evidence):
+    """Lock holder only. Binds the request without observing any audit identity."""
+    try:
+        _runtime()
+        _require(type(evidence) is Evidence and evidence._spent is False)
+        return _attempt(evidence)
+    except BaseException:
+        return None
+
+
+def _guard(evidence, checkpoint, witness):
+    e, w = replace(evidence), replace(witness)
+    _require(callable(checkpoint) and type(w.pid) is int and w.pid > 0 and w.pid != os.getpid())
+    _require(type(w.packet) is bytes and len(w.packet) == PACKET.size)
+    _require(type(w.receipt) is bytes and w.receipt == hashlib.sha256(w.packet).digest())
+    request, parent, pid, observed, *fields, digest = PACKET.unpack(w.packet)
+    _require(parent == os.getpid() and pid == w.pid)
+    _require(type(w.approved_ns) is int and e.w0c_ns < observed < w.approved_ns < time.monotonic_ns())
+    # Check the exited direct child without starting, signalling or reaping any process.
+    status = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+    _require(status is not None and status.si_pid == pid
+             and status.si_code == os.CLD_EXITED and status.si_status == 0)
 
     def valid():
-        _require(tuple(map(_lock, e.locks)) == locks)
-        _require(e.w0c_ns <= time.monotonic_ns() < min(e.deadline_ns, e.w0c_ns + 30_000_000_000))
+        _require(_attempt(e) == request)
 
     def check(phase):
         valid()
@@ -101,7 +155,14 @@ def _guard(evidence, checkpoint):
         valid()
 
     check("entry")
-    return (e.db_dev, e.db_ino), check, valid
+
+    def bind(view):
+        _require(view.paths[AUDIT].size == e.size and digest == _fingerprint(view))
+        _require(tuple(fields) == _fields(view.paths))
+        # Serialize only the earlier witness; the fresh observation is a veto.
+        return (" ".join(map(str, fields)) + "\n").encode("ascii")
+
+    return bind, check, valid
 
 
 @dataclass(frozen=True, repr=False)
@@ -327,10 +388,47 @@ def _mkdir_delta(before, after, name):
     _require(after == replace(before, parent=expected, children={**before.children, name: child}))
 
 
-def _line(paths):
+def _fields(paths):
     service = paths[SERVICE]
-    fields = (*service.key, service.uid, service.gid, *paths[COLLECTION].key, *paths[AUDIT].key)
-    return (" ".join(map(str, fields)) + "\n").encode("ascii")
+    return (*service.key, service.uid, service.gid, *paths[COLLECTION].key, *paths[AUDIT].key)
+
+
+def _fingerprint(view):
+    return _digest("W0F/view/2", _system(), hashlib.sha256(view.mounts).hexdigest(),
+                   {path: astuple(s) for path, s in view.paths.items()}, BASE, astuple(view.parent),
+                   {name: astuple(s) for name, s in view.children.items()})
+
+
+def _channel(fd):
+    _require(type(fd) is int and fd >= 3)
+    _require(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_WRONLY)
+    _require(re.fullmatch(r"pipe:\[[0-9]+\]", os.readlink(f"/proc/self/fd/{fd}")))
+    s = os.fstat(fd)
+    _require(stat.S_ISFIFO(s.st_mode))
+    _require(all(not os.path.samestat(s, os.fstat(i)) for i in (0, 1, 2)))
+    return s.st_dev, s.st_ino
+
+
+def observe(request, packet_fd, receipt_fd):
+    """Dedicated child. No CLI, files or lock descriptors for the handoff."""
+    try:
+        _runtime()
+        _require(type(request) is bytes and len(request) == 32 and any(request))
+        _require(_channel(packet_fd) != _channel(receipt_fd))
+        with ExitStack() as stack:
+            held = _tree(stack)
+            watch = _watch(stack, held[BASE])
+            before = _view(held)
+            digest = _fingerprint(before)
+            _require(_view(held) == before and _fingerprint(before) == digest)
+            _drain(watch)
+        packet = PACKET.pack(request, os.getppid(), os.getpid(), time.monotonic_ns(),
+                             *_fields(before.paths), digest)
+        _require(os.write(packet_fd, packet) == len(packet))
+        _require(os.write(receipt_fd, hashlib.sha256(packet).digest()) == 32)
+        return Result(True, "observe")
+    except BaseException:
+        return Result(False, "observe")
 
 
 def _write(directory, child, data, stable):
@@ -364,17 +462,19 @@ def _write(directory, child, data, stable):
         return s, populated
 
 
-def _run(write, evidence=None, checkpoint=None):
+def _run(write, evidence=None, checkpoint=None, witness=None):
     stage = "evidence"
     try:
         if write:
             _require(type(evidence) is Evidence and evidence._spent is False)
             evidence._spent = True
+            _require(type(witness) is Witness and witness._spent is False)
+            witness._spent = True
         stage = "runtime"
         _runtime()
         if write:
             stage = "evidence"
-            source, check, valid = _guard(evidence, checkpoint)
+            bind, check, valid = _guard(evidence, checkpoint, witness)
         stage = "baseline"
         with ExitStack() as stack:
             held = _tree(stack)
@@ -386,7 +486,7 @@ def _run(write, evidence=None, checkpoint=None):
                 _drain(watch)
                 return Result(True, "inspect")
             stage = "binding"
-            _require(before.paths[AUDIT].key == source)
+            data = bind(before)
             name = _leaf()
             _require(re.fullmatch(r"w0f-identity-[0-9]{8}T[0-9]{12}Z", name))
             _require(name not in before.children)
@@ -413,7 +513,7 @@ def _run(write, evidence=None, checkpoint=None):
                 valid()
 
             stable()
-            pin, populated = _write(directory, child, _line(before.paths), stable)
+            pin, populated = _write(directory, child, data, stable)
             stage = "sync"
             os.fsync(directory)
             stable()
@@ -437,8 +537,8 @@ def inspect():
     return _run(False)
 
 
-def record(evidence, checkpoint):
-    return _run(True, evidence, checkpoint)
+def record(evidence, checkpoint, witness):
+    return _run(True, evidence, checkpoint, witness)
 
 
 if __name__ == "__main__":
