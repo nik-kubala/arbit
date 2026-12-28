@@ -64,6 +64,9 @@ from . import INFO, mapping
 SITE = "synottip"
 HOSTS = ("synottip.sk",)
 SOURCE = "prematch"
+REQUIRES_GENERATION = True
+REQUIRES_CAPTURE_EPOCH = True
+STRICT_MARKET_HEALTH = True
 # Natívna vetva: prematch_age = 2 × SYNOTTIP_CYCLE_SEC=180 -> 360 s (cycle_sec=180; adapter.py).
 # CDP zoznam ide každých `synottip_list_sec` (~10 s) + detaily horúcich zápasov; platnosť
 # 360 s je horná hranica: bránou prichádzajúce potvrdenie platí, kým nepríde nové.
@@ -271,6 +274,11 @@ class CaptureSource:
 
     info = INFO
 
+    @property
+    def capture_epoch(self) -> str:
+        """Identita zdroja pre plán Gateway. Resync mení iba ďalší typ dávky."""
+        return self._builder.epoch
+
     def __init__(self, clock: Callable[[], float] = time.time,
                  freshness_policy: PrematchFreshnessPolicy | None = None,
                  *, fast_path: bool = True) -> None:
@@ -282,6 +290,7 @@ class CaptureSource:
             freshness_policy = cfg.freshness if cfg is not None else DEFAULT_PREMATCH_POLICY
         self._freshness = freshness_policy
         self._builder = BatchBuilder(INFO.bookmaker, SOURCE, clock)
+        self.capture_started_at = clock()
         self._fixtures: dict[str, Fixture] = {}
         self._cats: dict[str, set[str]] = {}                 # Fixture.id -> CategoryID, v ktorých bol v zozname
         self._passes: dict[str, dict[str, Any]] = {}         # CategoryID -> posledná dávka stránok zoznamu

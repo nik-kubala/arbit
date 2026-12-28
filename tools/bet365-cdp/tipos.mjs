@@ -510,17 +510,22 @@ export class TiposCollector {
   // Transportné jadro jednej požiadavky (HTTP úroveň): pace drží sieťový permit karty; učenie výsledku
   // cez limiter rovnako ako doteraz. Vráti {j, settle} pri HTTP 200 s čitateľnou JSON obálkou – výsledkový
   // verdikt (ok/invalid) zaznamená volajúci. null = transient/redirect/challenge/zlý host/neodoslané.
-  async _issue(ep, body, kind, demand, mode = null) {
+  async _issue(ep, body, kind, demand, mode = null, capture = null) {
     const policy = this.d.auth401;
     if (policy && (this.blocked() || policy.held(ep, body))) return null;
     if (!this.networkPaced && !(await this.limiter.pace(() => this.blocked()))) return null;
+    // Po čakaní na bootstrap/tempo už plán nemusí patriť tejto práci.
+    if (capture && (this.blocked() || this._captureBinding() !== capture.binding)) return null;
     const startedAt = this.d.now();
     const admitted = this.admitted, refused = this.refused;
     const attempt = coopAttempt(this);
     const settle = (outcome, retry = 0) => this.limiter.observe(startedAt, outcome, kind, outcome === 'ok' && demand, retry);
     let r;
-    try { r = JSON.parse(await this.d.evalAsync(fetchExpression(ep, body, this.S.host))); }
-    catch (error) {
+    try {
+      const raw = await this.d.evalAsync(fetchExpression(ep, body, this.S.host));
+      if (capture) capture.at = this.d.now(); // príjem z CDP, ešte pred rozborom a čakaním na upload
+      r = JSON.parse(raw);
+    } catch (error) {
       if (attempt?.unsent) {
         if (ep === INIT_API) this.bootAt = 0;
         return null;
@@ -618,12 +623,13 @@ export class TiposCollector {
     this.session = {tok: j.Token, lang: 17};
     return this.session;
   }
-  async get(ep, body, mode = null, renewed = false) {
+  async get(ep, body, mode = null, renewed = false, capture = null) {
     if (this.blocked()) return null;
+    if (capture && this._captureBinding() !== capture.binding) return null;
     const kind = ep === 'GetWebStandardEventExt' ? 'refresh' : 'discovery';
     const t = await this._bootstrap(kind);      // relácia sa vydáva v triede prvej skutočnej požiadavky
     if (!t) return null;
-    const out = await this._issue(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, kind, this.pressure(), mode);
+    const out = await this._issue(ep, {LanguageID: t.lang || 17, Token: t.tok, ...body}, kind, this.pressure(), mode, capture);
     if (!out) return null;
     const j = out.j;
     if (this.paged && j?.Result === 2) {
@@ -636,7 +642,7 @@ export class TiposCollector {
       this.session = null;
       if (this.paged && !renewed && (j?.Result === 0 || j?.Result === 3)) {
         this.bootAt = -Infinity;  // Jedna obnova existujúcej relácie; _issue stále drží pacing a STOP.
-        return this.get(ep, body, mode, true);
+        return this.get(ep, body, mode, true, capture);
       }
       if (this.paged) this.d.say?.(`Synottip: API envelope denied; Result=${Number.isSafeInteger(j?.Result) ? j.Result : 'unknown'}`);
       await this.restrict(this.d.now(), kind, 'denied', 0);
@@ -735,7 +741,34 @@ export class TiposCollector {
     const q = this.d.uploadQueue;
     return q && (q.up.queue.length * 2 >= q.budget.keep || q.up.bytes * 2 >= q.budget.bytes);
   }
+  // SYNOTtip: obe hodnoty z jedinej snímky plánu, aj pri generácii 0.
+  // Hlásenie stavu iba číta plán, nesmie meniť rozpracované požiadavky.
+  _plannedCapture() {
+    const plan = this.d.plan?.();
+    const generation = plan?.generation?.synottip, epoch = plan?.capture_epoch?.synottip;
+    if (!Number.isSafeInteger(generation) || generation < 0 ||
+        typeof epoch !== 'string' || !/^[0-9a-f]{12}$/.test(epoch)) return null;
+    return {generation, capture_epoch: epoch};
+  }
+  // Pri rovnakej dvojici zostáva požiadavka zdieľaná. Rozpracovaná odpoveď si ponechá pôvodné značky.
+  _captureBinding() {
+    const planned = this._plannedCapture();
+    if (!planned) return null;
+    const prev = this.captureBinding;
+    if (prev?.generation === planned.generation && prev.capture_epoch === planned.capture_epoch) return prev;
+    if (prev) {
+      this.detailInflight.clear();
+      this.lastDetail.clear();
+      this.attempt.clear();
+      this.f2Last.clear();
+      this.f2FullDue.clear();
+    }
+    this.captureBinding = Object.freeze(planned);
+    return this.captureBinding;
+  }
   async list(id) {
+    const binding = this.paged ? this._captureBinding() : null;
+    if (this.paged && !binding) return null;
     const start = this.d.now(), pass = Math.round(start * 1000), dates = this.S.site === 'tipos';
     this.listAt.set(id, start);
     if (this._filteredAck(id) === 'fallback') this.f2BadCat.add(id);
@@ -781,7 +814,8 @@ export class TiposCollector {
       }
       const body = listBody(id, scoped ? pass : this.d.now() * 1000, scoped ? F2_HOURS : this.hours,
         this.full, skip, this.pageSize, scoped || dates, games);
-      const rv = await this.get('GetWebStandardEvents', body, scoped ? 'F2' : 'full');
+      const capture = binding && {binding};
+      const rv = await this.get('GetWebStandardEvents', body, scoped ? 'F2' : 'full', false, capture);
       if (!rv) {
         if (scoped && this.stat.lastStatus === 400) {   // 400 = server nepodporuje filter pre TÚTO kategóriu,
           this.f2BadCat.add(id);                        // nie prístupový zákaz: žiadny 30-min stop, najbližšie plné
@@ -790,7 +824,7 @@ export class TiposCollector {
         if (scoped) this._f2Count(id, 'response_abort');
         return null;
       }
-      const captured = this.d.now();
+      const captured = capture ? capture.at : this.d.now();
       const data = this.paged ? bytes(rv) : rv;
       const events = this.paged ? pageEventList(data) : null, n = events?.length ?? -1;
       if (!page) {
@@ -829,8 +863,9 @@ export class TiposCollector {
         scoped ? {From: body.From, To: body.To, full_pass: String(base.pass)} : {page, pass});
       // Lístky C4 vybavuj aj medzi stránkami, nie až po celom športe. Upload nečaká na poll.
       if (this.paged && !done) this.pollVerify();
-      await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', captured_at: this.paged ? captured : this.d.now(),
+      await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', ...binding, captured_at: this.paged ? captured : this.d.now(),
         data: {ReturnValue: rv}, body: JSON.stringify(meta)});
+      if (binding && this._captureBinding() !== binding) return null;
       if (!this.paged || done) {
         if (seen && !scoped && consistent && n >= 0) {
           const sample = {start, pass, pages: page + 1, duration: this.d.now() - start, seen};
@@ -851,13 +886,15 @@ export class TiposCollector {
   // zdieľajú jednu upstream požiadavku aj jeden upload na bránu (dedup podľa EventID počas letu).
   // Čas pozorovania sa zaznamená hneď pri prijatí (pred frontou uploadu) a protobuf sa rozborí raz
   // na skutočnú prácu – čakatelia len zdieľajú výsledok, nikdy neparzujú druhýkrát.
-  async _fetchDetail(id, waitForReceipt = false) {
-    const rv = await this.get('GetWebStandardEventExt', detailBody(id));
+  async _fetchDetail(id, waitForReceipt, binding) {
+    const capture = binding && {binding};
+    const rv = await this.get('GetWebStandardEventExt', detailBody(id), null, false, capture);
     if (!rv) return null;
-    const at = this.d.now();
+    const at = capture ? capture.at : this.d.now();
     const contents = detailContents(rv);
     const needReceipt = waitForReceipt || (this.verifyWanted.get(id) || 0) > 0;
-    const payload = {url: this.S.origin + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}), data: {ReturnValue: rv}, captured_at: at};
+    const payload = {url: this.S.origin + API + 'GetWebStandardEventExt', body: JSON.stringify({EventID: Number(id)}),
+      data: {ReturnValue: rv}, ...binding, captured_at: at};
     const delivered = needReceipt
       ? await this.d.upload(payload, {waitForReceipt: true})
       : await this.d.upload(payload);
@@ -865,15 +902,19 @@ export class TiposCollector {
     return {rv, at, contents, receiptConfirmed: needReceipt && delivered !== false};
   }
   async detail(id, opts) {
+    const binding = this.paged ? this._captureBinding() : null;
+    if (this.paged && !binding) return null;
     id = String(id);
     this.attempt.set(id, this.d.now());
     let job = this.detailInflight.get(id);
     if (!job) {
-      job = this._fetchDetail(id, Boolean(opts?.waitForReceipt)).finally(() => { if (this.detailInflight.get(id) === job) this.detailInflight.delete(id); });
+      job = this._fetchDetail(id, Boolean(opts?.waitForReceipt), binding).finally(() => {
+        if (this.detailInflight.get(id) === job) this.detailInflight.delete(id);
+      });
       this.detailInflight.set(id, job);
     }
     const out = await job;
-    if (!out) return null;
+    if (!out || (binding && this._captureBinding() !== binding)) return null;
     this.lastDetail.set(id, out.at); this.stat.details++;
     // Najnovší detail nahrádza čerstvosť nezávisle od obsahu: poškodený alebo cudzí záznam ruší
     // staré potvrdenie, aby ho nemohlo pokryť žiadne ďalšie verify. Ohraničené na VERIFY_CACHE_MAX.
@@ -1028,6 +1069,7 @@ export class TiposCollector {
   }
   async step() {
     if (this.blocked() || this.uploadFull()) return false;
+    if (this.paged && !this._captureBinding()) return false;
     const job = this.next();
     if (!job) return false;
     try { if (job[0] === 'cats') await this.catalogue(); else if (job[0] === 'list') await this.list(job[1]); else await this.detail(job[1]); }
@@ -1046,10 +1088,12 @@ export class TiposCollector {
         ack: last ? this._fullAck(id, last.pass) : false, bad: this.f2BadCat.has(id) ? 1 : 0,
         filtered_ack: this._filteredAck(id), ...this.f2Counts.get(id)};
     }
+    const blocked = this.blocked();
     return {site: this.S.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       ...(this.d.auth401 && {auth401: this.d.auth401.snapshot()}),
+      ...(this.paged && {waiting_for_current_plan: !blocked && !this._plannedCapture()}),
       adaptive_rate: this.limiter.snapshot(work),
-      blocked_for: this.blocked() ? Math.max(0, Math.round(Math.max(this.blockedUntil, this.limiter.backoff) - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
+      blocked_for: blocked ? Math.max(0, Math.round(Math.max(this.blockedUntil, this.limiter.backoff) - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       games: Object.fromEntries(this.games), available: Object.fromEntries(this.available),
       f2: f2slot, f2_sports: [...this.f2Sports].sort((a, b) => a - b),
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
