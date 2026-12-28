@@ -4,10 +4,13 @@ from __future__ import annotations
 import json
 import logging
 import os
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -711,6 +714,8 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             push(i, remove=True)
         elif kind == "removed":
             return push(i, remove=True)
+        elif kind == "original":
+            return push(i, fx)
         elif kind == "unrelated":
             return push(i, replace(fx, id="other-match", name="Gamma - Delta", home="Gamma", away="Delta", refs={}))
         elif kind in ("interrupted", "short_health"):
@@ -745,14 +750,15 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             m = replace(m, extra={"min_multiple": 2})
         elif kind == "duplicate":
             return push(i, replace(fx, markets=(m, replace(m, id="second-total"))))
-        elif kind in ("empty_stream", "competing"):
+        elif kind in ("empty_stream", "empty_epoch", "empty_health", "competing"):
             # The original stream still has the same price and continuity,
             # but a newer stream now owns this market.
             ep.listed.add((books[i], "other"))
             newer = replace(fx, markets=(replace(m, confirmed_at=clock()),))
-            batch = contract.Batch(books[i], "other", "test", 1 if kind == "empty_stream" else 2,
-                                   contract.SNAPSHOT, clock(), contract.Health(True, "ok"),
-                                   fixtures=() if kind == "empty_stream" else (newer,))
+            epoch = "next" if kind == "empty_epoch" else "test"
+            health = contract.Health(False, "stopped") if kind == "empty_health" else contract.Health(True, "ok")
+            batch = contract.Batch(books[i], "other", epoch, 1 if kind == "empty_stream" else 2,
+                                   contract.SNAPSHOT, clock(), health, fixtures=(newer,) if kind == "competing" else ())
             assert hub.push(books[i], "other", contract.to_json(batch)).status == "applied"
             return
         elif kind == "line":
@@ -775,6 +781,9 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             sels[0], sels[1] = replace(sels[0], role="under"), replace(sels[1], role="over")
         elif kind == "receipt":
             sels[i] = replace(sels[i], extra={})
+        elif kind == "lost_receipts":
+            m = replace(m, confirmed_at=clock())
+            sels = [replace(s, extra={}) for s in sels]
         elif kind == "retained":
             m = replace(m, confirmed_at=clock())
             sels[1-i] = replace(sels[1-i], extra={"confirmed_at": clock()})
@@ -886,19 +895,20 @@ def _change_while_waiting(case, change):
     ready, held, waiting = threading.Event(), threading.Event(), threading.Event()
     result = []
 
-    def capture(legs):
-        snap = snapshot(legs)
+    def capture(legs, *args):
+        snap = snapshot(legs, *args)
         ready.set()
         assert held.wait(5)
         return snap
 
-    def enter():
-        if not lock.acquire(blocking=False):
-            waiting.set()
-            assert lock.acquire(timeout=5)
+    def acquire(blocking=True, timeout=-1):
+        if lock.acquire(blocking=False):
+            return True
+        waiting.set()
+        return blocking and lock.acquire(timeout=timeout if timeout >= 0 else 5)
 
     with patch.object(search, "_alert_snapshot", capture), patch.object(search, "_lock", wraps=lock) as observed:
-        observed.__enter__.side_effect = enter
+        observed.__enter__.side_effect = observed.acquire.side_effect = acquire
         observed.__exit__.side_effect = lock.__exit__
         worker = threading.Thread(target=lambda: result.append(case.deliver()))
         worker.start()
@@ -912,6 +922,731 @@ def _change_while_waiting(case, change):
             worker.join(5)
         assert not worker.is_alive() and len(result) == 1
     return result[0]
+
+
+def test_telegram_absent_stream_churn():
+    failed = []
+    for kind in ("empty_stream", "empty_epoch", "empty_health"):
+        with _queued_alert("confirmed") as case:
+            if kind != "empty_stream":
+                case.change(0, "empty_stream")
+            delivered = _change_while_waiting(case, lambda: case.change(0, kind))
+            assert case.offered()
+            if not delivered or case.sent != [(True, False)]:
+                failed.append(kind)
+    assert not failed, failed
+
+
+def test_telegram_absent_stream_gains_target():
+    for existing in (True, False):
+        with _queued_alert("confirmed") as case:
+            if existing:
+                case.change(0, "empty_stream")
+            assert not _change_while_waiting(case, lambda: case.change(0, "competing"))
+            assert not case.offered() and not case.sent
+
+
+def _bind_fleet(case, source):
+    """Alias a synthetic Hub source to a Fleet stream without a producer file."""
+    producers = SimpleNamespace(allowed=lambda *_: True, priority=lambda _: 0, producers=lambda: {"offline"})
+    fleet = Fleet(case.search.hub, producers, case.clock)
+
+    def heartbeat(bye=False):
+        envelope = dict(protocol=PROTOCOL, instance="main", run="test", sent_at=case.clock(), bye=bye)
+        assert fleet.receive("offline", envelope)[0] == 200
+
+    heartbeat()
+    stream = f"offline/main/{source}"
+    instance = fleet.instances["offline", "main"]
+    instance.streams["FortunaSK", source] = StreamInfo(stream, "test")
+    available = fleet.available
+
+    def observe(book, name, now):
+        if (book, name) == ("FortunaSK", source):
+            return available(book, stream, now)
+        return available(book, name, now)
+
+    fleet.available = observe
+    return fleet, instance, heartbeat
+
+
+def test_telegram_silent_stream_elapsed_text():
+    failed = []
+    for kind in ("empty_stream", "competing"):
+        with _queued_alert("confirmed") as case:
+            case.change(0, kind)
+            fleet, instance, _ = _bind_fleet(case, "other")
+            instance.last_seen -= 40
+            assert fleet.available("FortunaSK", "other", case.clock())[0].startswith("producer_silent")
+            assert case.offered()
+            delivered = _change_while_waiting(case, lambda: setattr(case.clock, "t", case.clock() + 1))
+            assert case.offered()
+            if not delivered or case.sent != [(True, False)]:
+                failed.append(kind)
+    assert not failed, failed
+
+
+def test_telegram_silent_competitor_returns():
+    with _queued_alert("confirmed") as case:
+        case.change(0, "competing")
+        _, instance, heartbeat = _bind_fleet(case, "other")
+        instance.last_seen -= 40
+        assert case.offered()
+        assert not _change_while_waiting(case, heartbeat)
+        assert not case.offered() and not case.sent
+
+
+def _during_priority_read(case, change):
+    """Intervene inside Fleet.available, after its caller supplied the time."""
+    fleet, instance, _ = _bind_fleet(case, "prematch")
+    reads = []
+
+    def priority(_):
+        reads.append(case.clock())
+        case.locked.extend((case.search._lock.locked(), case.search.hub._stores_lock._is_owned(),
+                            case.alerts._lock.locked(), case.rev._lock._is_owned()))
+        if len(reads) == 2:  # snapshot, then the dispatch check
+            change()
+        return 0
+
+    fleet.producers.priority = priority
+    return instance, reads
+
+
+def test_telegram_qa_fleet_heartbeat():
+    for delay, expected in ((0.125, True), (0.25, False)):
+        with _queued_alert("confirmed") as case:
+            def advance():
+                case.clock.t += delay
+
+            instance, reads = _during_priority_read(case, advance)
+            instance.last_seen -= 14.875
+            delivered = case.deliver()
+            assert reads[1] - instance.last_seen == 14.875 and not any(case.locked)
+            assert case.clock() - instance.last_seen == 14.875 + delay
+            assert delivered == expected and case.sent == ([(True, False)] if expected else [])
+            assert case.alerts.stats_snapshot()["attempted"] == int(expected)
+
+
+def test_telegram_qa_owner_during_fleet_read():
+    errors = []
+    for update, reason in (({"blocked_pairs": ["FortunaSK × Tipos"]}, "pair_blocked"),
+                           ({"stake": 12}, "exec_policy_changed"), ({"leg_limit": 7}, "exec_policy_changed")):
+        with _queued_alert("confirmed") as case:
+            rules = {"stake": 18, "leg_limit": 11, "blocked_pairs": []}
+            case.alerts._exec_policy_provider = lambda: rules
+            _, reads = _during_priority_read(case, lambda: rules.update(update))
+            delivered = case.deliver()
+            stats = case.alerts.stats_snapshot()
+            assert len(reads) >= 2 and not any(case.locked)
+            if delivered or case.sent or stats["attempted"] or stats["gate_rejections"] != {reason: 1}:
+                errors.extend(update)
+    assert not errors, errors
+
+
+def test_telegram_qa_daily_during_fleet_read():
+    with _queued_alert("confirmed") as case:
+        daily = {"status": "unlocked", "daily_limit_reached": False}
+        case.alerts._daily_limit_provider = lambda: dict(daily)
+        _, reads = _during_priority_read(case, lambda: daily.update(daily_limit_reached=True))
+        assert not case.deliver() and not case.sent
+        assert len(reads) >= 2 and not any(case.locked)
+        assert case.alerts.stats_snapshot()["gate_rejections"] == {"daily_limit": 1}
+
+
+def _contend_after_fleet_read(case, kind, *, store=False):
+    """Release the lock only after a real failed acquisition following the producer read."""
+    search = case.search
+    owner, attr = (search.hub, "_stores_lock") if store else (search, "_lock")
+    lock = getattr(owner, attr)
+    fleet, _, heartbeat = _bind_fleet(case, "prematch")
+    available = fleet.available
+    ready, held, contended = threading.Event(), threading.Event(), threading.Event()
+    reads, results = [], []
+
+    def observe(book, source, now):
+        result = available(book, source, now)
+        if book == "FortunaSK":
+            reads.append((search._lock.locked(), search.hub._stores_lock._is_owned()))
+            if len(reads) == 2:
+                ready.set()
+                assert held.wait(5)
+        return result
+
+    def acquire(blocking=True, timeout=-1):
+        if lock.acquire(blocking=False):
+            return True
+        contended.set()
+        return blocking and lock.acquire(timeout=timeout if timeout >= 0 else 5)
+
+    with patch.object(fleet, "available", observe), patch.object(owner, attr, wraps=lock) as observed:
+        observed.__enter__.side_effect = observed.acquire.side_effect = acquire
+        observed.__exit__.side_effect = lock.__exit__
+        worker = threading.Thread(target=lambda: results.append(case.deliver()))
+        worker.start()
+        try:
+            assert ready.wait(5)
+            with lock:
+                held.set()
+                assert contended.wait(5)
+                if kind == "bye":
+                    heartbeat(bye=True)
+                elif kind == "blocked":
+                    case.alerts._exec_policy_provider = lambda: {"blocked_pairs": ["FortunaSK × Tipos"]}
+                elif kind == "daily_cap":
+                    case.alerts._daily_limit_provider = lambda: {"status": "unlocked", "daily_cap_reached": True}
+                elif kind == "priority":
+                    fleet.producers.priority = lambda _: 10
+                elif kind == "aba":
+                    native = search.hub.lane("FortunaSK").store
+                    old = native.fixture("FortunaSK", "prematch", "f0", case.clock())
+                    case.change(0, "price")
+                    case.change(0, "original")
+                    new = native.fixture("FortunaSK", "prematch", "f0", case.clock())
+                    assert old[0] == new[0] and old[0] is not new[0] and old[2] == new[2]
+                elif kind == "ttl":
+                    case.clock.t += 0.01
+                elif kind == "timeout":
+                    worker.join(2)
+                    assert not worker.is_alive()
+                elif kind != "release":
+                    case.change(0, kind)
+        finally:
+            worker.join(5)
+        assert not worker.is_alive() and len(results) == 1
+        assert not any(search_held or store_held for search_held, store_held in reads)
+    return results[0]
+
+
+def test_telegram_qa_daily_between_attempts():
+    for kind in ("release", "daily_cap"):
+        with _queued_alert("confirmed") as case:
+            case.alerts._daily_limit_provider = lambda: {"status": "unlocked", "daily_cap_reached": False}
+            delivered = _contend_after_fleet_read(case, kind, store=True)
+            stats = case.alerts.stats_snapshot()
+            assert delivered == (kind == "release") and len(case.sent) == int(delivered)
+            assert not any(case.locked) and stats["attempted"] == int(delivered)
+            assert stats["gate_rejections"] == ({} if delivered else {"daily_limit": 1})
+
+
+@contextmanager
+def _owner_window(*contention, fleet=True):
+    """Intervene on the first attempt free of contention, independent of provider call counts."""
+    from .telegram_digest import read_bettracker_daily_status
+
+    elapsed = _Clock(100.0)
+    with patch.object(arb_mod, "time", wraps=time) as timer, patch.object(tg, "time", timer):
+        timer.monotonic.side_effect = elapsed
+        with _queued_alert("confirmed") as case, ThreadPoolExecutor(max_workers=1) as writer:
+            search, alerts = case.search, case.alerts
+            locks = {"search": search._lock, "store": search.hub._stores_lock}
+            pending = [locks[name] for name in contention]
+            acquire, current, post = arb_mod._alert_lock, search._alert_snapshot_current, alerts._post
+            case.elapsed = elapsed
+            elapsed.t += 0.125  # queue time
+            case.rules = {"stake": 18, "leg_limit": 11, "daily_limit": 4, "daily_cap": 100}
+            case.reader = {"status": "unlocked", "tickets_placed": 2, "turnover_eur": 60}
+            case.attempts, case.statuses, case.posts = [], [], []
+            case.before_owner = case.during_owner = case.after_owner = None
+
+            @contextmanager
+            def contend(lock, until, *, wait=True):
+                # Only the final nonblocking acquisition can miss. The other
+                # thread owns and releases the real lock, including the RLock.
+                busy = not wait and bool(pending) and lock is pending[0]
+                if busy:
+                    acquired = writer.submit(lock.acquire, False).result(2)
+                    assert acquired
+                try:
+                    with acquire(lock, until, wait=wait) as held:
+                        if busy:
+                            assert not held
+                            pending.pop(0)
+                        yield held
+                finally:
+                    if busy:
+                        writer.submit(lock.release).result(2)
+
+            def check_snapshot(*args, wait):
+                valid = current(*args, wait=wait)
+                if wait and valid:  # native precheck succeeded; the next external reads belong to this attempt
+                    case.attempts.append([])
+                return valid
+
+            def record(step):
+                held = (search._lock.locked(), search.hub._stores_lock._is_owned(),
+                        case.rev._lock._is_owned(), alerts._lock.locked())
+                case.locked.extend(held)
+                assert not any(held)  # don't re-enter a held lock in a callback
+                if case.attempts:
+                    case.attempts[-1].append(step)
+
+            def priority(_):
+                if not case.posts:  # the transport's offered() oracle also reads Fleet
+                    record("fleet")
+                return 0
+
+            def daily():
+                record("daily")
+                if case.attempts and not pending:
+                    change = case.after_owner if "owner" in case.attempts[-1] else case.before_owner
+                    if change:
+                        change()
+                info = read_bettracker_daily_status(case.reader, now=case.clock(), policy_provider=lambda: case.rules)
+                case.statuses.append(info["status"])
+                return info
+
+            def owner():
+                record("owner")
+                elapsed.t += 0.125  # includes the worker's formatting read
+                if case.attempts and not pending and case.during_owner:
+                    case.during_owner()
+                return case.rules
+
+            def transport(text):
+                record("post")
+                case.posts.append(elapsed())
+                return post(text)
+
+            if fleet:
+                bound, case.instance, _ = _bind_fleet(case, "prematch")
+                bound.producers.priority = priority
+            alerts._exec_policy_provider, alerts._daily_limit_provider = owner, daily
+            with patch.object(arb_mod, "_alert_lock", contend), \
+                    patch.object(search, "_alert_snapshot_current", check_snapshot), \
+                    patch.object(alerts, "_post", transport):
+                yield case
+            assert not pending and not any(case.locked)
+
+
+def _expect_owner_dispatch(case, rejection=None, *, stopped_before_owner=False):
+    delivered = case.deliver()
+    stats = case.alerts.stats_snapshot()
+    expected = rejection is None
+    assert delivered is expected and len(case.posts) == int(expected), (case.attempts, stats)
+    assert case.sent == ([(True, False)] if expected else []) and not case.jobs
+    assert stats["attempted"] == stats["successes"] == int(expected) and not stats["cooldown"]
+    assert stats["gate_rejections"] == ({} if expected else {rejection: 1})
+    a = case.alerts
+    assert not a._active and not a._failed and len(a._sent) == int(expected)
+    assert not a._daily_notice_sent and not a._daily_notice_inflight and a._daily_notice_failed_at is None
+    assert case.attempts and all(steps.count("owner") == 1 for steps in case.attempts[:-1])
+    assert case.attempts[-1].count("owner") == int(not stopped_before_owner)
+
+
+def test_telegram_owner_window_cap_direct():
+    for fleet in (True, False):
+        with _owner_window(fleet=fleet) as case:
+            case.during_owner = lambda: case.reader.update(turnover_eur=100)
+            _expect_owner_dispatch(case, "daily_limit")
+            assert case.reader["turnover_eur"] == 100 and len(case.attempts) == 1
+
+
+def test_telegram_owner_window_cap_retry():
+    for contention in (("search", "store"), ("store",), ("search",)):
+        with _owner_window(*contention) as case:
+            case.during_owner = lambda: case.reader.update(turnover_eur=100)
+            _expect_owner_dispatch(case, "daily_limit")
+            assert case.reader["turnover_eur"] == 100 and len(case.attempts) == len(contention) + 1
+
+
+def test_telegram_owner_window_ticket_limit():
+    for contention in ((), ("store", "search")):
+        with _owner_window(*contention) as case:
+            # The aggregate's accounting day can roll over independently of the feed clock.
+            case.reader["date"] = "2027-01-15"
+            end_day = "2027-01-16" if contention else "2027-01-15"
+            case.during_owner = lambda: case.reader.update(date=end_day, tickets_placed=4)
+            _expect_owner_dispatch(case, "daily_limit")
+            assert case.reader["tickets_placed"] == 4
+
+
+def test_telegram_owner_window_below_cap():
+    for contention in ((), ("search", "store")):
+        with _owner_window(*contention) as case:
+            case.during_owner = lambda: case.reader.update(turnover_eur=99.99)
+            _expect_owner_dispatch(case)
+            assert case.reader["turnover_eur"] == 99.99 and len(case.attempts) == len(contention) + 1
+            assert all(steps.index("fleet") < steps.index("daily") < steps.index("owner")
+                       for steps in case.attempts)
+
+
+def test_telegram_owner_window_reverse_change():
+    # Moving the only daily read after the owner would miss this policy change.
+    for contention in ((), ("search", "store")):
+        with _owner_window(*contention) as case:
+            case.before_owner = lambda: case.rules.update(blocked_pairs=["FortunaSK × Tipos"])
+            _expect_owner_dispatch(case, "pair_blocked")
+            assert case.attempts[-1].index("fleet") < case.attempts[-1].index("daily")
+    with _owner_window("store") as case:
+        case.before_owner = lambda: case.reader.update(turnover_eur=100)
+        case.during_owner = lambda: case.reader.update(turnover_eur=60)
+        _expect_owner_dispatch(case, "daily_limit", stopped_before_owner=True)
+        assert case.reader["turnover_eur"] == 100
+
+
+def test_telegram_owner_window_fallbacks():
+    from .bettracker import Coordinator
+
+    for expected in ("locked", "unavailable"):
+        with _owner_window() as case:
+            # Same raw Coordinator as Inspector, never started, no database or authorisation.
+            case.reader = Coordinator(None, case.search, None, None, case.clock) if expected == "locked" else None
+            _expect_owner_dispatch(case)
+            assert case.statuses and set(case.statuses) == {expected}
+    with _owner_window("store") as case:
+        case.alerts.update_config({"enforce_daily_limit": False})
+        case.reader.update(turnover_eur=100)
+        _expect_owner_dispatch(case)
+        assert not case.statuses and all("daily" not in steps for steps in case.attempts)
+
+
+def test_telegram_owner_window_daily_source_changes():
+    with _owner_window("search") as case:
+        unlocked = case.reader
+        unlocked.update(turnover_eur=100)
+        case.reader = {"status": "locked"}
+        case.during_owner = lambda: setattr(case, "reader", unlocked)
+        _expect_owner_dispatch(case, "daily_limit")
+        assert case.statuses[0] == "locked" and case.statuses[-1] == "unlocked"
+    with _owner_window() as case:
+        def unavailable():
+            raise OSError("offline")
+
+        case.after_owner = unavailable
+        _expect_owner_dispatch(case)
+        steps = case.attempts[-1]
+        assert "daily" in steps[steps.index("owner") + 1:steps.index("post")]
+
+
+def test_telegram_owner_window_enforcement_changes():
+    for turnover, reason in ((99.99, None), (100, "daily_limit")):
+        with _owner_window() as case:
+            case.alerts.update_config({"enforce_daily_limit": False})
+            case.reader.update(turnover_eur=turnover)
+            case.during_owner = lambda: case.alerts.update_config({"enforce_daily_limit": True})
+            _expect_owner_dispatch(case, reason)
+            steps = case.attempts[-1]
+            assert case.statuses and steps.index("fleet") < steps.index("owner") < steps.index("daily")
+
+
+def test_telegram_owner_window_shared_budget():
+    # 125 ms queue + 125 ms formatting + three 125 ms owner reads = 625 ms.
+    for delay, reason in ((0.375, "offer_changed"), (0.374, None)):
+        with _owner_window("search", "store") as case:
+            def slow_daily():
+                case.elapsed.t += delay
+
+            case.after_owner = slow_daily
+            _expect_owner_dispatch(case, reason)
+            assert case.elapsed() == 100.625 + delay
+            assert case.posts == ([] if reason else [case.elapsed()])
+            assert len(case.attempts) == 3
+            for steps in case.attempts:
+                owner = steps.index("owner")
+                assert steps.index("fleet") < steps.index("daily") < owner and "daily" in steps[owner + 1:]
+    with _owner_window("search", "store", "search") as case:
+        _expect_owner_dispatch(case, "offer_changed")
+        assert len(case.attempts) == 3
+
+
+def test_telegram_owner_window_no_reads_after_deadline():
+    for step in ("daily", "owner"):
+        with _owner_window() as case:
+            def expire():
+                case.elapsed.t = 101.0
+
+            if step == "daily":
+                case.before_owner = expire
+            else:
+                case.during_owner = expire
+            _expect_owner_dispatch(case, "offer_changed", stopped_before_owner=step == "daily")
+            assert case.attempts[-1][-1] == step
+
+
+def test_telegram_owner_window_native_recheck():
+    for kind in ("withdrawn", "aba", "run", "proof", "disabled"):
+        with _owner_window() as case:
+            def invalidate():
+                if kind == "run":
+                    case.search.compare.run["id"] = "next"
+                elif kind == "proof":
+                    case.rev.prune(set())
+                elif kind == "disabled":
+                    case.alerts.update_config({"alerts_enabled": False})
+                elif kind == "aba":
+                    case.change(0, "price")
+                    case.change(0, "original")
+                else:
+                    case.change(0, "removed")
+
+            case.after_owner = invalidate
+            _expect_owner_dispatch(case, "alerts_disabled" if kind == "disabled" else "offer_changed")
+            if kind == "aba":
+                assert case.offered()
+
+
+def test_telegram_owner_window_age():
+    for target, reason in (("heartbeat", "offer_changed"), ("ttl", "window_too_short")):
+        for delay in (1.125, 1):
+            with _owner_window() as case:
+                if target == "heartbeat":
+                    case.instance.last_seen -= 14
+                else:
+                    case.change(0, "short_reconfirm")  # six seconds left at the start of this read
+                start = case.clock()
+                case.after_owner = lambda: setattr(case.clock, "t", start + delay)
+                _expect_owner_dispatch(case, None if delay == 1 else reason)
+                assert case.clock() == start + delay
+                if target == "ttl" and delay == 1:
+                    assert case.five_seconds == [True]
+
+
+def test_telegram_fleet_retry_release():
+    for kind in ("release", "unrelated"):
+        with _queued_alert("confirmed") as case:
+            delivered = _contend_after_fleet_read(case, kind)
+            assert case.offered() and delivered and case.sent == [(True, False)] and not any(case.locked)
+
+
+def test_telegram_fleet_retry_change():
+    for kind in ("bye", "priority", "aba", "continuity", "removed", "competing", "price"):
+        with _queued_alert("confirmed") as case:
+            assert not _contend_after_fleet_read(case, kind) and not case.sent, kind
+            assert case.alerts.stats_snapshot()["gate_rejections"] == {"offer_changed": 1}
+            if kind == "aba":
+                assert case.offered()
+
+
+def test_telegram_fleet_retry_time_limit():
+    with _queued_alert("confirmed") as case:
+        assert not _contend_after_fleet_read(case, "timeout") and not case.sent
+    with _queued_alert("confirmed") as case:
+        case.change(0, "six_seconds")
+        assert not _contend_after_fleet_read(case, "ttl") and not case.sent
+        assert case.alerts.stats_snapshot()["gate_rejections"] == {"window_too_short": 1}
+
+
+def test_telegram_fleet_retry_store_wait():
+    for kind in ("release", "bye"):
+        with _queued_alert("confirmed") as case:
+            delivered = _contend_after_fleet_read(case, kind, store=True)
+            assert delivered == (kind == "release") and len(case.sent) == int(delivered), kind
+
+
+def test_telegram_final_wait_shared_budget():
+    # External reads and queue time count even when the feed clock is frozen.
+    for queued, read_sec, expected in ((0.25, 0.24, True), (0.25, 0.25, False), (1.01, 0, False)):
+        elapsed = _Clock(100.0)
+        with patch.object(arb_mod, "time", wraps=time) as timer, patch.object(tg, "time", timer):
+            timer.monotonic.side_effect = elapsed
+            with _queued_alert("confirmed") as case:
+                reads = []
+
+                def policy():
+                    reads.append(elapsed())
+                    elapsed.t += read_sec
+                    return {"stake": 25}
+
+                case.alerts._exec_policy_provider = policy
+                elapsed.t += queued
+                delivered = _contend_after_fleet_read(case, "release") if queued < 1 else case.deliver()
+                assert delivered == expected and len(case.sent) == int(expected), (queued, read_sec)
+                assert len(reads) == (3 if queued < 1 else 0)
+
+
+def test_telegram_final_wait_is_bounded():
+    with _queued_alert("confirmed") as case:
+        # A frozen feed clock must not allow the first lock wait to last forever.
+        completed = threading.Event()
+        deliver = case.deliver
+
+        def tracked():
+            try:
+                return deliver()
+            finally:
+                completed.set()
+
+        case.deliver = tracked
+        stopped = []
+        delivered = _change_while_waiting(case, lambda: stopped.append(completed.wait(2)))
+        assert stopped == [True] and not delivered and not case.sent
+
+
+def test_telegram_final_wait_after_verification():
+    elapsed = _Clock(100.0)
+    with patch.object(arb_mod, "time", wraps=time) as timer, patch.object(tg, "time", timer):
+        timer.monotonic.side_effect = elapsed
+        with _queued_alert("confirmed") as case:
+            footer = tg._alert_footer
+
+            def slow_footer(*args, **kwargs):
+                elapsed.t += 1.01
+                return footer(*args, **kwargs)
+
+            with patch.object(tg, "_alert_footer", slow_footer):
+                assert not case.deliver() and not case.sent
+            assert elapsed.t > 101 and case.offered()
+
+
+def test_telegram_exec_policy_block_while_waiting():
+    for preblocked in (True, False):
+        with _queued_alert("confirmed") as case:
+            rules = {"blocked_pairs": []}
+            pair = "FortunaSK × Tipos"
+            case.alerts._exec_policy_provider = lambda: {"blocked_pairs": list(rules["blocked_pairs"])}
+            if preblocked:
+                rules["blocked_pairs"].append(pair)
+                delivered = case.deliver()
+            else:
+                delivered = _change_while_waiting(case, lambda: rules["blocked_pairs"].append(pair))
+            assert not delivered and not case.sent, preblocked
+            assert case.alerts.stats_snapshot()["gate_rejections"] == {"pair_blocked": 1}
+    for store in (False, True):
+        with _queued_alert("confirmed") as case:
+            assert not _contend_after_fleet_read(case, "blocked", store=store) and not case.sent
+            assert case.alerts.stats_snapshot()["gate_rejections"] == {"pair_blocked": 1}
+
+
+def test_telegram_exec_policy_owner_file():
+    for change in ("same", "stake", "unreadable"):
+        with _queued_alert("confirmed") as case, tempfile.TemporaryDirectory() as tmp:
+            rules = Path(tmp) / "owner.json"
+            rules.write_text(json.dumps({"total_stake": 25}))
+
+            def update():
+                if change == "stake":
+                    rules.write_text(json.dumps({"total_stake": 20}))
+                elif change == "unreadable":
+                    rules.unlink()
+
+            with patch.dict(os.environ, {"SUREBET_OWNER_STAKE_FILE": str(rules)}):
+                delivered = _change_while_waiting(case, update)
+            assert delivered == (change == "same") and len(case.sent) == int(delivered), change
+
+
+def test_telegram_exec_policy_stale_stakes():
+    for kind in ("same", "stake", "missing", "unavailable"):
+        with _queued_alert("confirmed") as case:
+            rules = {"stake": 25, "leg_limit": 15}
+            case.alerts._exec_policy_provider = lambda: rules
+            if kind == "unavailable":
+                case.alerts._exec_policy_provider = lambda: None
+                assert not case.deliver() and not case.sent
+                continue
+
+            def change():
+                if kind == "stake":
+                    rules["stake"] = 20  # provider reuses its mutable object
+                elif kind == "missing":
+                    case.alerts._exec_policy_provider = lambda: None
+
+            delivered = _change_while_waiting(case, change)
+            assert delivered == (kind == "same") and len(case.sent) == int(kind == "same"), kind
+
+
+def test_telegram_exec_policy_final_read_delay():
+    for kind in ("withdrawn", "expired"):
+        with _queued_alert("confirmed") as case:
+            checks, waiting = [], []
+
+            def policy():
+                checks.append((case.search._lock.locked(), case.search.hub._stores_lock._is_owned(),
+                               case.alerts._lock.locked()))
+                if waiting:
+                    if kind == "withdrawn":
+                        case.change(0, "removed")
+                    else:
+                        case.clock.t += 25
+                return {"stake": 25}
+
+            case.alerts._exec_policy_provider = policy
+            assert not _change_while_waiting(case, lambda: waiting.append(True)) and not case.sent
+            assert len(checks) >= 2 and not any(any(row) for row in checks)
+
+
+def test_telegram_exec_policy_without_inspector():
+    with _queued_alert("confirmed") as case:
+        row, = case.search.lanes["A"].view(True)
+        policy = {"blocked_pairs": []}
+        http = _FakeHTTP()
+        alerts = TelegramAlerter(TOKEN, "offline", background=False, clock=case.clock, opener=http,
+                                 config={"quiet_hours_enabled": False}, exec_policy_provider=lambda: dict(policy))
+
+        def block(_):
+            policy["blocked_pairs"] = ["FortunaSK × Tipos"]
+            return True
+
+        try:
+            assert not alerts.notify(row, is_current=block) and not http.calls
+            assert alerts.stats_snapshot()["gate_rejections"] == {"pair_blocked": 1}
+        finally:
+            alerts.close()
+
+
+def test_telegram_forced_market_only_unchanged():
+    failed = []
+    for mode in ("confirmed", "provisional"):
+        for price in (2.20, 2.40, 2.50):
+            for kind in (None, "market_confirmed", "reconfirm"):
+                with _queued_alert(mode, price=price, market_only=True) as case:
+                    proof = case.proof
+                    assert proof["force_fresh"] and proof["requested_at"] > case.row["active_since"]
+                    assert all(p["status"] == "refreshed" and p["selection_confirmed_at"] is None
+                               and p["confirmed_at"] == proof["requested_at"] for p in proof["legs"])
+                    if kind:
+                        case.change(0, kind)
+                    assert case.offered()
+                    if not case.deliver() or case.sent != [(True, mode == "provisional")]:
+                        failed.append((mode, price, kind))
+    assert not failed, failed
+
+
+def test_telegram_forced_market_only_keeps_original_deadline():
+    for delay in (10, 10.01):
+        with _queued_alert("confirmed", price=2.50, market_only=True) as case:
+            case.clock.t = case.proof["completed_at"] + delay
+            for i in range(2):
+                case.change(i, "market_confirmed")
+            assert case.deliver() == (delay == 10)
+            assert case.five_seconds == ([True] if delay == 10 else [])
+    for delay in (1, 1.01):
+        # A longer max_age on the replacement must not extend the original six seconds.
+        with _queued_alert("confirmed", price=2.50, market_only=True,
+                           before_transition=(0, "short_reconfirm")) as case:
+            case.clock.t = case.proof["completed_at"] + delay
+            case.change(0, "reconfirm")
+            assert case.deliver() == (delay == 1)
+            assert case.five_seconds == ([True] if delay == 1 else [])
+
+
+def test_telegram_forced_market_only_missing_evidence():
+    for kind in ("partial", "retained", "lost_receipts", "short_reconfirm", "continuity", "price"):
+        with _queued_alert("confirmed", price=2.50, market_only=kind != "lost_receipts") as case:
+            case.clock.t += 0.01
+            case.change(0, kind)
+            assert not case.deliver() and not case.sent, kind
+    for kind in ("not_refreshed", "other_leg", "at_detection", "before_request", "missing"):
+        with _queued_alert("confirmed", price=2.40, market_only=True) as case:
+            record = case.rev._records[case.row["key"]]
+            if kind in ("not_refreshed", "other_leg"):
+                record.legs[int(kind == "other_leg")]["status"] = "fresh_enough"
+            elif kind == "at_detection":
+                record.requested_at = record.legs[0]["confirmed_at"] = case.row["active_since"]
+            elif kind == "before_request":
+                record.legs[0]["confirmed_at"] = record.requested_at - 0.5
+            else:
+                record.legs[0]["confirmed_at"] = None
+            case.change(0, "reconfirm")
+            assert not case.deliver() and not case.sent, kind
+
+
+def test_telegram_forced_market_only_lost_at_same_time():
+    for kind in ("lost_receipts", "partial", "retained"):
+        with _queued_alert("confirmed", price=2.50, market_only=kind != "lost_receipts") as case:
+            case.clock.t = case.proof["completed_at"]
+            case.change(0, kind)
+            assert not case.deliver() and not case.sent, kind
 
 
 def test_telegram_late_apply_after_proof():
@@ -1053,6 +1788,45 @@ def test_telegram_market_only_no_extension():
             case.clock.t += 0.01
             case.change(0, kind)
             assert not case.deliver() and not case.sent, kind
+
+
+@contextmanager
+def _short_market_alert(mode, age):
+    # The scan saw a long-lived market, but the proof saw only six seconds.
+    with _queued_alert(mode, market_only=True, before_apply=(1, "six_seconds")) as case:
+        store = case.search.hub.lane("Tipos").store
+        before, _, token = store.fixture("Tipos", "prematch", "f1", case.clock())
+        market, = before.markets
+        assert not case.proof["force_fresh"] and market.max_age == 6
+        assert market.confirmed_at == case.proof["completed_at"]
+        assert all(p["selection_confirmed_at"] is None for p in case.proof["legs"])
+        case.clock.t = market.confirmed_at + age
+        case.change(1, "reconfirm")
+        after, _, current = store.fixture("Tipos", "prematch", "f1", case.clock())
+        renewed, = after.markets
+        assert current == token and renewed.selections == market.selections
+        assert (renewed.max_age or after.max_age) > 6 and case.offered()
+        yield case
+
+
+def test_telegram_qa_ordinary_market_footer():
+    for mode in ("confirmed", "provisional"):
+        with _short_market_alert(mode, 1) as case:
+            assert case.deliver() and case.sent == [(True, mode == "provisional")]
+            assert case.five_seconds == [True]
+
+
+def test_telegram_qa_ordinary_market_under_five():
+    for mode in ("confirmed", "provisional"):
+        with _short_market_alert(mode, 1.125) as case:
+            assert not case.deliver() and not case.sent
+            assert case.alerts.stats_snapshot()["gate_rejections"] == {"window_too_short": 1}
+
+
+def test_telegram_qa_ordinary_market_expired():
+    with _short_market_alert("confirmed", 6.125) as case:
+        assert not case.deliver() and not case.sent
+        assert case.alerts.stats_snapshot()["gate_rejections"] == {"offer_changed": 1}
 
 
 def test_telegram_native_changes_while_queued():
@@ -1253,6 +2027,42 @@ def run() -> None:
     test_manual_review_rejects_closed_gates()
     test_manual_review_strict_flag_and_env()
     test_manual_review_dedup_and_send_time_freshness()
+    test_telegram_absent_stream_churn()
+    test_telegram_absent_stream_gains_target()
+    test_telegram_silent_stream_elapsed_text()
+    test_telegram_silent_competitor_returns()
+    test_telegram_qa_fleet_heartbeat()
+    test_telegram_qa_owner_during_fleet_read()
+    test_telegram_qa_daily_during_fleet_read()
+    test_telegram_qa_daily_between_attempts()
+    test_telegram_owner_window_cap_direct()
+    test_telegram_owner_window_cap_retry()
+    test_telegram_owner_window_ticket_limit()
+    test_telegram_owner_window_below_cap()
+    test_telegram_owner_window_reverse_change()
+    test_telegram_owner_window_fallbacks()
+    test_telegram_owner_window_daily_source_changes()
+    test_telegram_owner_window_enforcement_changes()
+    test_telegram_owner_window_shared_budget()
+    test_telegram_owner_window_no_reads_after_deadline()
+    test_telegram_owner_window_native_recheck()
+    test_telegram_owner_window_age()
+    test_telegram_fleet_retry_release()
+    test_telegram_fleet_retry_change()
+    test_telegram_fleet_retry_time_limit()
+    test_telegram_fleet_retry_store_wait()
+    test_telegram_final_wait_shared_budget()
+    test_telegram_final_wait_is_bounded()
+    test_telegram_final_wait_after_verification()
+    test_telegram_exec_policy_block_while_waiting()
+    test_telegram_exec_policy_owner_file()
+    test_telegram_exec_policy_stale_stakes()
+    test_telegram_exec_policy_final_read_delay()
+    test_telegram_exec_policy_without_inspector()
+    test_telegram_forced_market_only_unchanged()
+    test_telegram_forced_market_only_keeps_original_deadline()
+    test_telegram_forced_market_only_missing_evidence()
+    test_telegram_forced_market_only_lost_at_same_time()
     test_telegram_late_apply_after_proof()
     test_telegram_late_apply_expired_proof()
     test_telegram_lock_wait_unrelated_delta()
@@ -1265,6 +2075,9 @@ def run() -> None:
     test_telegram_disabled_while_waiting()
     test_telegram_market_only_confirmation()
     test_telegram_market_only_no_extension()
+    test_telegram_qa_ordinary_market_footer()
+    test_telegram_qa_ordinary_market_under_five()
+    test_telegram_qa_ordinary_market_expired()
     test_telegram_native_changes_while_queued()
     test_telegram_late_delta_before_callback_or_apply()
     test_telegram_fresh_proof_after_continuity_break()

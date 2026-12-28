@@ -18,6 +18,7 @@ Anonymné countery doručenia/gate zamietnutí: `TelegramAlerter.stats_snapshot(
 from __future__ import annotations
 
 import argparse
+import copy
 import html
 import json
 import logging
@@ -31,6 +32,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from .. import execution_policy
 from ..ingestion import freshness
 from ..notifier import SPORT_NAMES, market_label
 from .arb_history import group_key as _history_group_key
@@ -652,19 +654,16 @@ class TelegramAlerter:
 
     def _current_exec_policy(self) -> dict | None:
         provider = self._exec_policy_provider
-        if provider is not None:
-            try:
-                pol = provider()
-                return pol if isinstance(pol, dict) else None
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Telegram exec_policy provider zlyhal: %s", type(exc).__name__)
+        if provider is None:
+            if not os.environ.get("SUREBET_OWNER_STAKE_FILE"):
                 return None
-        if os.environ.get("SUREBET_OWNER_STAKE_FILE"):
-            try:
-                return load_effective_exec_policy(None)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Telegram owner-stake načítanie zlyhalo: %s", type(exc).__name__)
-        return None
+            provider = execution_policy.policy
+        # A configured policy must be readable. The formatter's fallback is
+        # not evidence that the owner still allows this pair or these stakes.
+        pol = provider()
+        if not isinstance(pol, dict):
+            raise ValueError("unavailable execution policy")
+        return copy.deepcopy(pol)
 
     def _check_daily_limit(self, cfg: dict) -> tuple[bool, dict | None]:
         if not cfg.get("enforce_daily_limit", True) or self._daily_limit_provider is None:
@@ -674,8 +673,10 @@ class TelegramAlerter:
         except Exception as exc:  # noqa: BLE001
             log.warning("Telegram daily_limit provider zlyhal: %s", type(exc).__name__)
             return False, None
-        if not isinstance(info, dict) or info.get("status") != "unlocked":
+        if not isinstance(info, dict):
             return False, None
+        if info.get("status") != "unlocked":
+            return False, info
         reached = bool(info.get("daily_limit_reached") or info.get("daily_cap_reached"))
         return reached, info
 
@@ -840,12 +841,15 @@ class TelegramAlerter:
             return "window_too_short"
         return None
 
-    def notify(self, row=None, fresh_row=None, refresh=None, *, episode=None, is_current=None) -> bool:
+    def notify(self, row=None, fresh_row=None, refresh=None, *, episode=None, is_current=None,
+               verify_offer=None, decision_until=None) -> bool:
         """Rýchla brána teraz + finálny refresh vo worker-i tesne pred HTTP.
 
         `episode` je epizóda zachytená volajúcim POD _lock pred jeho uvoľnením;
         _deliver odmietne čerstvý riadok z inej epizódy (vrátane None).
-        `is_current` overí ponuku po formátovaní a môže skrátiť platnosť súkromnej kópie riadku."""
+        `is_current` je jednoduchá kontrola po formátovaní. Inspector cez `verify_offer`
+        overí ponuku aj po čítaní externej politiky a môže skrátiť platnosť súkromnej kópie.
+        `decision_until` je absolútny monotónny limit Inspectora vrátane čakania vo fronte."""
         if not self.enabled:
             return False
         try:
@@ -891,14 +895,15 @@ class TelegramAlerter:
             if not self._claim(key, now, jump=jump, cooldown_sec=cooldown_sec):
                 return False
             if not self._background:
-                return self._deliver(first, key, leg_ids, refresh, episode, is_current)
+                return self._deliver(first, key, leg_ids, refresh, episode, is_current, verify_offer, decision_until)
             pool = self._pool
             if pool is None or not self._inflight.acquire(blocking=False):
                 self._release(key, success=False, now=now)   # backlog odmietnutie = žiadny claim
                 self._record_gate("backlog_full")
                 return False
             try:
-                pool.submit(self._deliver, first, key, leg_ids, refresh, episode, is_current)
+                pool.submit(self._deliver, first, key, leg_ids, refresh, episode, is_current, verify_offer,
+                            decision_until)
             except Exception:
                 self._inflight.release()
                 self._release(key, success=False, now=now)
@@ -910,11 +915,15 @@ class TelegramAlerter:
             self._record_gate("notify_error")
             return False
 
-    def _deliver(self, row, key, leg_ids, refresh=None, episode=None, is_current=None):
+    def _deliver(self, row, key, leg_ids, refresh=None, episode=None, is_current=None, verify_offer=None,
+                 decision_until=None):
         success = False
         delivered_roi = None
         delivered_proof = None
         try:
+            if decision_until is not None and time.monotonic() >= decision_until:
+                self._record_gate("offer_changed")
+                return False
             fresh = refresh(row["key"]) if refresh is not None else row
             ep_fresh = (_num(fresh.get("active_since")) or _num(fresh.get("first_seen"))) \
                 if isinstance(fresh, dict) else None
@@ -962,15 +971,61 @@ class TelegramAlerter:
             if is_current is not None and not is_current(fresh):
                 self._record_gate("offer_changed")
                 return False
+            final_pol = exec_pol
+            checked_daily = cfg.get("enforce_daily_limit", True)
+
+            def daily_current(stop_at, *, force):
+                nonlocal checked_daily, limit_reached
+                current_cfg = self.config_snapshot()
+                enforce = current_cfg.get("enforce_daily_limit", True)
+                if stop_at is not None and time.monotonic() >= stop_at:
+                    return False
+                if force or limit_info is not None or enforce != checked_daily:
+                    limit_reached, _ = self._check_daily_limit(current_cfg)
+                checked_daily = enforce
+                return not limit_reached and (stop_at is None or time.monotonic() < stop_at)
+
+            def policy_unchanged(*, stop_at=decision_until, recheck_limits=False):
+                nonlocal final_pol
+                # On each Inspector attempt, sample daily status after Fleet
+                # and on both sides of external owner I/O. These independent
+                # reads cannot detect ABA or changes after the last sample.
+                if verify_offer is not None and not daily_current(
+                        stop_at, force=recheck_limits or exec_pol is not None):
+                    return False
+                final_pol = self._current_exec_policy()
+                if final_pol != exec_pol:
+                    return False
+                if verify_offer is not None and final_pol is not None:
+                    return daily_current(stop_at, force=True)
+                return True
+
+            # The text is bound to the policy used for the whole-euro plan.
+            # Inspector also fences any native changes during the provider read.
+            current = (verify_offer(fresh, policy_unchanged) if verify_offer is not None
+                       else policy_unchanged())
+            if not current:
+                reason = "daily_limit" if limit_reached else "offer_changed"
+                if final_pol != exec_pol:
+                    reason = ("pair_blocked" if evaluate_pair_block(fresh["legs"], cfg, exec_policy=final_pol)
+                              else "exec_policy_changed")
+                self._record_gate(reason)
+                return False
             # The native offer may expire earlier than the revalidation proof.
             text += "\n" + _alert_footer(fresh, float(self._clock()), self._policy)
             # Policy and remaining TTL may have changed during the native checks.
             cfg = self.config_snapshot()
+            if cfg.get("enforce_daily_limit", True) and not checked_daily:
+                self._record_gate("daily_limit")
+                return False
             send_at = float(self._clock())
-            reason = (self._pre_dedup_policy_reason(fresh, send_at, cfg, exec_pol)
+            reason = (self._pre_dedup_policy_reason(fresh, send_at, cfg, final_pol)
                       or self._ttl_reason(fresh, send_at, cfg))
             if reason is not None:
                 self._record_gate(reason)
+                return False
+            if decision_until is not None and time.monotonic() >= decision_until:
+                self._record_gate("offer_changed")
                 return False
             kind, ok = self._post(text)
             self._record_attempt(kind)
