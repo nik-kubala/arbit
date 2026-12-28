@@ -17,12 +17,13 @@ from pathlib import Path
 from ..bookmaker_config import load_bookmaker_config
 from .. import providers as _providers   # legacy UNMAPPED počítadlá do ingest_status.json (WP3.4/K6)
 from . import am01, bridge, coverage, locks, registry
-from .adapter import Adapter
+from .adapter import Adapter, BaseHttpAdapter
 from .refresh import (
     NativeReceipt,
     RefreshCoordinator,
     RefreshRequest,
     RefreshResult,
+    SourceRead,
     STATUS_ERROR,
     STATUS_NOT_FOUND,
     STATUS_REFRESHED,
@@ -34,6 +35,8 @@ from .refresh import (
     native_request_error,
     native_status,
     reconcile_remote,
+    refresh_mode,
+    remote_target,
     unproven,
 )
 from .store import APPLIED, OddsStore
@@ -67,9 +70,9 @@ class Runner:
         self._worker_lock = threading.Lock()
         self._refresh_coord = RefreshCoordinator(clock=store.now)
 
-    def pump(self) -> None:
+    def pump(self, *, read_source: str | None = None) -> SourceRead | None:
         """Prenesie pripravené dávky do store; pri strate kontinuity vyžiada od adaptéra snapshot
-        a hneď ho raz prevezme (zdroj tak nie je nepoužiteľný až do ďalšieho kola scannera)."""
+        a hneď ho raz prevezme. Pre vzdialený C4 vráti kurzor iba po úplnom čítaní bez resyncu."""
         with self._lock:
             if self._start_failed:
                 return
@@ -98,6 +101,7 @@ class Runner:
                 self._started = True
                 self._start_done.set()
             for _ in range(2):
+                read = None
                 again = False
                 try:
                     stream = getattr(self.adapter, "stream", None)
@@ -109,6 +113,13 @@ class Runner:
                                 not (info.live if fx.live else info.prematch) for fx in b.fixtures):
                             raise ValueError("undeclared fixture mode")
                         res = self.store.apply(b)   # vzdialený adaptér dávky vydáva priebežne, ako prúdy dorazia
+                        if read_source == b.source:
+                            if read is None and res.status == APPLIED and b.health.usable:
+                                read = SourceRead(b.bookmaker, b.source, (b.epoch, b.seq))
+                            else:
+                                # A resync or producer change cannot repair this invocation's continuity.
+                                read_source = None
+                                read = None
                         if am01.active(b.bookmaker, b.source):
                             am01.emit('apply', b.epoch, b.seq, b.at, end=time.time(), accepted=res.status == APPLIED,
                                       status=res.status, usable=b.health.usable, state=am01.state(b.health.state))
@@ -117,11 +128,15 @@ class Runner:
                                         res.detail)
                             self.adapter.resync(b.source)
                             again = True
+                    if not again:
+                        # RemoteAdapter finalizes catalogue/transport errors only at stream exhaustion.
+                        if read is not None and not self.adapter.status().get("error"):
+                            return read
+                        return None
+                    read_source = None  # still resync the store, but never combine two partial reads
                 except (Exception, SystemExit) as exc:
                     self.errors += 1    # zdroj nedostane dávku a po health.ttl ho store sám označí za stale
                     log.error("%s: collect() zlyhal (%s)", self.adapter.info.key, type(exc).__name__)
-                    return
-                if not again:
                     return
 
     def pump_background(self) -> None:
@@ -174,23 +189,29 @@ class Runner:
 
     def refresh(self, req: RefreshRequest) -> RefreshResult:
         """C4 cielená revalidácia cez lokálny alebo vzdialený adaptér bez zdvojeného dotazu."""
-        if self.adapter.info.bookmaker != req.bookmaker:
+        info = getattr(self.adapter, "info", None)
+        if getattr(info, "bookmaker", None) != req.bookmaker:
             return unproven(req, "bookmaker_mismatch")
         if self._start_failed:
             return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
                                  STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="start_failed")
         remote_fn = getattr(self.adapter, "refresh_request", None)
         if callable(remote_fn):
+            mode = refresh_mode(req.bookmaker, info)
+            if mode is None:
+                return unproven(req, "collector_mismatch")
             started = self.store.now()
-            native = getattr(self.adapter.info, "collector_mode", None) == "native"
+            native = mode == "native"
             if native:
-                fx = self.store.refresh_fixture(req.bookmaker, req.fixture_id)
+                fx, before = remote_target(self.store, "prematch", req)
                 if error := native_request_error(req, fx):
                     return unproven(req, error)
-                before = event_identity(fx)
+                if fx is None:
+                    return unproven(req, "source_mismatch")
             res = remote_fn(req)
             if native:
-                return reconcile_remote(self.store, "prematch", req, res, started, self.pump, before=before)
+                return reconcile_remote(self.store, "prematch", req, res, started,
+                                        lambda: self.pump(read_source="prematch"), before=before)
             # not_found = autoritatívne potvrdená neprítomnosť (chýbajúci trh/výber/zápas v čerstvom capture):
             # vzdialená delta už môže obsahovať odstránenie, takže ju treba prebrať do store rovnako ako pri ok.
             # Nejde o chybu ani neúplnosť – tie vracajú error/cooldown/source_unavailable a pump sa nespúšťa.
@@ -433,7 +454,7 @@ def refresh_local(req):
 
     with _LOCK:
         runners = list(_RUNNERS.values())
-    owners = [r for r in runners if r.adapter.info.bookmaker == req.bookmaker
+    owners = [r for r in runners if getattr(getattr(r.adapter, "info", None), "bookmaker", None) == req.bookmaker
               and not isinstance(r.adapter, RemoteAdapter)]
     if len(owners) > 1:
         return unproven(req, "ambiguous_adapter")
@@ -449,7 +470,13 @@ def refresh_local(req):
 
 
 def _local_refresh(target, req, coordinator, *, allow_empty=False):
-    native = getattr(target.adapter.info, "collector_mode", None) == "native"
+    adapter = target.adapter
+    mode = refresh_mode(req.bookmaker, adapter.info)
+    # registry.build accepts Adapter instances only. Legacy in-process
+    # providers outside that interface retain their own refresh contract.
+    if isinstance(adapter, Adapter) and (mode is None or (isinstance(adapter, BaseHttpAdapter) and mode != "native")):
+        return unproven(req, "collector_mismatch")
+    native = mode == "native"
 
     def _current():
         if isinstance(target.store, OddsStore):

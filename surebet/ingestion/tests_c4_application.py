@@ -4,6 +4,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from json import dumps, loads
+from pathlib import Path
 from types import MappingProxyType, SimpleNamespace
 from unittest.mock import patch
 
@@ -12,11 +13,14 @@ import requests
 from .. import config, main, publication
 from ..bookmakers.tipos.adapter import TiposAdapter, _PrematchHTTP
 from ..bookmakers.tipos.tests import Clock, _tree
+from ..identity import exact_name
 from ..inspector.arb import ArbSearch, Lane
-from ..inspector.hub import Endpoint, Hub
+from ..inspector.fleet import PROTOCOL, Fleet
+from ..inspector.hub import Endpoint, Hub, enabled_from_config
 from ..inspector.revalidator import ArbRevalidator
+from ..match_store import MatchStore, evidence_snapshot
 from ..publication_tests import NOW, START, _case, _duo
-from . import bridge, contract as c, runtime, wire
+from . import bridge, contract as c, registry, runtime, wire
 from .refresh import NativeReceipt, RefreshCoordinator, RefreshRequest, RefreshResult, call_adapter_refresh, native_status
 from .registry import infos
 from .store import OddsStore
@@ -88,6 +92,7 @@ class Race:
 class Loopback:
     """Only transport is synthetic. Use the real C4 producer, deltas and wire decoders."""
     drop = False
+    fault = None
 
     def __init__(self, race):
         self.race = race
@@ -320,8 +325,8 @@ class EsportIdentity(unittest.TestCase):
 
 class HubRouting(unittest.TestCase):
     def hub(self, key, *, source="prematch", export_only=False):
-        info = infos()[key]
-        book = info.bookmaker
+        info = infos().get(key)
+        book = info.bookmaker if info else key
         clock = Clock(NOW)
         store = OddsStore(clock)
         fx = EsportIdentity.fixture(NOW - 1, {"game": "cs"})
@@ -341,7 +346,9 @@ class HubRouting(unittest.TestCase):
 
         http.post = receiptless
         ep = Endpoint("offline", "fixture")
-        hub = Hub([ep], {} if export_only else {book: info}, clock=clock, http=http)
+        with patch.object(config, "BOOKMAKERS", (key,)):
+            enabled = enabled_from_config(central_only=export_only)
+        hub = Hub([ep], enabled, clock=clock, http=http)
         self.addCleanup(hub.close)
         hub.poll(ep)
         lane = hub.lane(book, create=False)
@@ -374,6 +381,25 @@ class HubRouting(unittest.TestCase):
         self.assertTrue(hub.refresh_market("NikeSK", "prematch", req).ok)
         self.assertEqual(posts, ["NikeSK"])
         self.assertTrue(offered(store.find_fixture("NikeSK", "1")))
+
+    def test_unknown_config_key_does_not_grant_receiptless_refresh(self):
+        for export_only in (True, False):
+            with self.subTest(export_only=export_only):
+                hub, store, posts, req = self.hub("unregistered", export_only=export_only)
+                result = hub.refresh_market(req.bookmaker, "prematch", req)
+                self.assertEqual((result.ok, posts), (False, []))
+                self.assertTrue(offered(store.find_fixture(req.bookmaker, "1")))
+
+    def test_bad_mode_or_disabled_prematch_is_not_an_absent_export_entry(self):
+        for key in ("tipos", "nike"):
+            info = infos()[key]
+            for bad in (None, replace(info, collector_mode="invalid"), replace(info, prematch=False),
+                        replace(info, collector_mode="native" if key == "nike" else "cdp")):
+                with self.subTest(key=key, mode=getattr(bad, "collector_mode", None)):
+                    hub, _, posts, req = self.hub(key)
+                    hub.enabled[req.bookmaker] = bad
+                    result = hub.refresh_market(req.bookmaker, "prematch", req)
+                    self.assertEqual((result.ok, posts), (False, []))
 
     def test_inconsistent_metadata_or_ambiguous_source_blocks_before_post(self):
         for kind in ("missing_mode", "wrong_mode", "wrong_book", "wrong_key", "duplicate", "unlisted", "second_source",
@@ -414,6 +440,212 @@ class HubRouting(unittest.TestCase):
                 self.assertFalse(runtime.refresh_local(req).ok or reader.refresh(req).ok)
         self.assertEqual(race.calls, 0)
         self.assertTrue(offered(race.store.refresh_fixture("Tipos", "1")))
+
+
+class ScannerRouting(unittest.TestCase):
+    def test_bad_native_metadata_cannot_bypass_proof_or_take_a_shortcut(self):
+        for path in ("local", "producer", "remote"):
+            for defect in ("missing", "invalid", "cdp", "foreign", "disabled"):
+                with self.subTest(path=path, defect=defect):
+                    race = Race("cut", fail=path != "remote")
+                    self.addCleanup(race.runner.stop)
+                    race.put(NOW - 1)
+                    race.runner.pump()
+                    loop = Loopback(race)
+                    runner = loop.reader() if path == "remote" else race.runner
+                    if path == "remote":
+                        self.addCleanup(runner.stop)
+                        loop.drop = True
+                    info = runner.adapter.info
+                    if defect == "missing":
+                        bad = SimpleNamespace(key=info.key, bookmaker=info.bookmaker, prematch=True, live=False)
+                    elif defect == "foreign":
+                        bad = replace(info, key="nike")
+                    elif defect == "disabled":
+                        bad = replace(info, prematch=False)
+                    else:
+                        bad = replace(info, collector_mode=defect)
+                    runner.adapter.info = bad
+                    call = runtime.refresh_local if path == "producer" else runner.refresh
+                    with (patch.dict(runtime._RUNNERS, {"tipos": runner}, clear=True),
+                          patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=race.clock))):
+                        forced = call(REQUEST)
+                        cached = call(replace(REQUEST, force_fresh=False))
+                    self.assertEqual((forced.ok, cached.ok, race.calls), (False, False, 0))
+                    self.assertTrue(offered(runner.store.refresh_fixture("Tipos", "1")))
+
+    def test_registry_reader_requires_native_proof_but_preserves_gateway(self):
+        for key in ("fortuna", "tipos", "monacobet", "nike"):
+            with self.subTest(key=key):
+                adapter = registry.build_remote(key, "offline", "")
+                info = infos()[key]
+                req = replace(REQUEST, bookmaker=info.bookmaker)
+                clock = Clock(NOW)
+                store = OddsStore(clock)
+                batch = c.Batch(req.bookmaker, "prematch", "test", 1, "snapshot", NOW,
+                                c.Health(True, "ok"), fixtures=(EsportIdentity.fixture(TM, {"game": "cs"}),))
+                clock.t = TM
+                self.assertEqual(store.apply(batch).status, "applied")
+                loop = Loopback(SimpleNamespace(store=store))
+                replies = []
+
+                def post(url, *, json, **kwargs):
+                    replies.append(RefreshRequest.from_json(json).bookmaker)
+                    response = requests.Response()
+                    response.status_code = 200
+                    response._content = dumps(RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
+                                                            req.fixture_id, "refreshed").to_json()).encode()
+                    return response
+
+                loop.post = post
+                adapter._clock, adapter._http = clock, loop
+                reader = runtime.Runner(adapter, OddsStore(clock))
+                self.addCleanup(reader.stop)
+                reader.pump()
+                self.assertTrue(offered(reader.store.find_fixture(req.bookmaker, "1")))
+                result = reader.refresh(req)
+                self.assertEqual(replies, [req.bookmaker])
+                self.assertEqual(result.ok, key == "nike")
+                self.assertEqual(offered(reader.store.find_fixture(req.bookmaker, "1")), key == "nike")
+
+
+class ExportPublication(unittest.TestCase):
+    """A fresh peer must not make an undelivered native detail publishable in the same episode."""
+
+    def test_other_leg_reprice_after_lost_detail(self):
+        for key in ("fortuna", "tipos", "monacobet"):
+            for mode in ("empty", "partial", "populated", "receiptless", "delivered"):
+                with self.subTest(key=key, mode=mode):
+                    self.episode(key, mode)
+
+    def episode(self, key, mode):
+        from .tests import FakeAdapter
+
+        clock = Clock(NOW)
+        info, peer = infos()[key], infos()["nike"]
+        book = info.bookmaker
+        enabled = enabled_from_config(central_only=True)
+        self.assertEqual(enabled, {})
+        if mode in ("partial", "populated"):
+            enabled[peer.bookmaker] = peer
+        if mode == "populated":
+            enabled[book] = info
+        store = OddsStore(clock)
+        adapter = FakeAdapter(book, clock)
+        adapter.info = info
+        runner = runtime.Runner(adapter, store)
+        self.addCleanup(runner.stop)
+        loop = Loopback(SimpleNamespace(adapter=adapter, store=store, runner=runner, clock=clock))
+        ep = Endpoint("offline", "fixture")
+        hub = Hub([ep], enabled, clock=clock, http=loop)
+        self.addCleanup(hub.close)
+        rev = ArbRevalidator(hub, clock=clock, max_workers=1)
+        self.addCleanup(rev.close)
+        search = ArbSearch(hub, clock=clock, revalidator=rev)
+        lane = search.lanes["A"]
+        first, other = _duo().values()
+
+        def quote(fx, at, home, away):
+            m, = fx.markets
+            kind = {"fortuna": "ufo:mtyp:0m-00", "tipos": "2", "monacobet": "1213"}[key] if fx is first else "366"
+            labels = ("1", "2") if fx is first else (fx.home, fx.away)
+            if kind == "1213":
+                labels = ("$h vyhráva", "$a vyhráva")
+            sels = tuple(replace(s, id=sid, name=name, price=p, extra={"confirmed_at": at})
+                         for s, sid, name, p in zip(m.selections, ("1", "3"), labels, (home, away)))
+            m = replace(m, id=kind + ":NULL", confirmed_at=at, observed_at=at, selections=sels,
+                        name="Winner" if kind == "1213" else "Víťaz zápasu", type_id=kind)
+            return replace(fx, sport="volleyball", sport_raw="volleyball", complete=True,
+                           confirmed_at=at, observed_at=at, markets=(m,))
+
+        def second(seq, price):
+            fx = quote(other, clock(), 1.8, price)
+            batch = c.Batch(peer.bookmaker, "prematch", "peer", seq, "snapshot", clock(),
+                            c.Health(True, "ok"), fixtures=(fx,))
+            self.assertEqual(store.apply(batch).status, "applied")
+            return fx
+
+        initial = quote(first, T0, 2.1, 1.8)
+        adapter.put(initial)
+        runner.pump()
+        second(1, 2.1)
+        path = str(Path(hub.history_dir) / "registry.sqlite3")
+        bindings = MatchStore(path=path)
+        try:
+            for bk in (book, peer.bookmaker):
+                for kind, name in (("competition", "atp-1"), ("participant", exact_name(first.home)),
+                                   ("participant", exact_name(first.away))):
+                    bindings.record_verified_binding(kind, bk, "prematch", "volleyball", name, name,
+                                                     provenance="c4", author="test")
+        finally:
+            bindings.close()
+        evidence = evidence_snapshot(path=path, now=NOW)
+        hub.poll(ep)
+        target = hub.lane(book).store
+        pair = (book, "prematch")
+        replies = []
+        post = loop.post
+
+        def refresh(fid, *, capture, force_fresh, **kw):
+            self.assertTrue(force_fresh)
+            clock.t = TM
+            adapter.put(quote(first, TM, 2.1, 1.8))
+            runner.pump()
+            hub._pull(ep, pair)
+            clock.t = T1
+            detail = quote(first, T1, 2.1 if mode == "delivered" else 1.5, 1.8)
+            capture(detail, T1)
+            adapter.put(detail)
+            return True
+
+        def answer(url, **kw):
+            response = post(url, **kw)
+            replies.append(RefreshResult.from_json(response.json()))
+            if mode == "receiptless":
+                response._content = dumps(replace(replies[-1], receipt=None).to_json()).encode()
+            loop.drop = mode != "delivered"
+            return response
+
+        def cycle():
+            search._lane_run(lane, search._input(), None, None)
+            # One worker: the preceding trigger and its transition have both finished.
+            rev._pool.submit(lambda: None).result(timeout=3)
+
+        adapter.refresh, loop.post = refresh, answer
+        with (patch("time.time", clock), patch("surebet.inspector.arb.evidence_snapshot", return_value=evidence),
+              patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=clock))):
+            cycle()
+            row, = lane.opps.values()
+            self.assertEqual((row["state"], row["active_since"]), ("active", NOW))
+            self.assertEqual(row["settlement"], "verified")
+            result, = replies
+            self.assertTrue(result.ok and result.receipt)
+            delivered = mode == "delivered"
+            self.assertEqual(target.entry_fixture(book, "prematch", "1").confirmed_at, T1 if delivered else TM)
+            state = rev.state_for(row["key"])
+            self.assertEqual(lane._publication_proof(row, state, state["allocation"], now=clock()), delivered)
+            cycle()
+            self.assertEqual(lane.opps[row["key"]]["publication_verified"], delivered)
+            loop.drop = False
+            clock.t += .1
+            second(2, 2.12)
+            hub._pull(ep, (peer.bookmaker, "prematch"))
+            cycle()
+            cycle()
+            current = lane.opps[row["key"]]
+            self.assertEqual(len(replies), 1)
+            state = rev.state_for(row["key"])
+            if current["publication_verified"]:
+                self.assertEqual(current["active_since"], NOW)
+                self.assertEqual(current["revalidation"]["generation"], 2)
+                self.assertEqual(current["revalidation"]["reason"], "fresh_enough")
+            self.assertEqual(current["publication_verified"], delivered, (state["reason"], state["generation"]))
+            if not delivered:
+                self.assertEqual(len(lane._active), 0)
+                hub._pull(ep, pair)
+                self.assertEqual(target.entry_fixture(book, "prematch", "1").markets[0].selections[0].price, 1.5)
+                cycle()
+                self.assertEqual(len(lane._active), 0)
 
 
 class MissingReceipt(unittest.TestCase):
@@ -960,13 +1192,252 @@ class InvalidationScope(unittest.TestCase):
         self.assertTrue(offered(store.refresh_fixture(req.bookmaker, "1")))
 
 
+class ReadLoop(Loopback):
+    """Deliver the exact detail to a competing poller before the refresh ACK returns."""
+    ack = poll = None
+    missing = 0
+
+    def __init__(self, race, fault):
+        super().__init__(race)
+        self.fault = fault
+
+    def post(self, url, **kw):
+        response = super().post(url, **kw)
+        if url.endswith("refresh"):
+            if self.poll:
+                self.poll()
+            self.ack = RefreshResult.from_json(response.json())
+        return response
+
+    def get(self, url, *, params, **kw):
+        if self.ack is None:
+            return super().get(url, params=params, **kw)
+        if url.endswith("sources"):
+            if self.fault == "catalogue":
+                raise requests.Timeout()
+            return super().get(url, params=params, **kw)
+        store = self.race.store
+        if self.fault == "gone":
+            store.drop_source("Tipos", "prematch")
+            code, data = wire.respond(store, wire.PREFIX + "changes", params)
+            assert (code, data) == (404, {"error": "unknown_source"})
+            self.missing += 1
+            response = requests.Response()
+            response.status_code = code
+            response._content = dumps(data).encode()
+            return response
+        if self.fault == "timeout":
+            raise requests.Timeout()
+        if self.fault == "truncated":
+            raise requests.exceptions.ChunkedEncodingError()
+        response = super().get(url, params=params, **kw)
+        if self.fault in ("epoch", "readd", "foreign", "duplicate", "gap"):
+            batch = c.from_json(response.json())
+            snapshot = store.changes("Tipos", "prematch")
+            if self.fault == "epoch":
+                batch = replace(snapshot, epoch="replacement")
+            elif self.fault == "readd":
+                batch = replace(batch, seq=batch.seq + 1, removed=("1",), fixtures=snapshot.fixtures)
+            elif self.fault == "foreign":
+                batch = replace(batch, source="other")
+            elif self.fault == "duplicate":
+                batch = replace(snapshot, seq=batch.seq - 1)
+            else:
+                batch = replace(batch, after=batch.seq + 1, seq=batch.seq + 2)
+            data = c.to_json(batch)
+            response.json, response.content = lambda: data, dumps(data).encode()
+        return response
+
+
+class RemoteRead(unittest.TestCase):
+    def exercise(self, path, fault, mode):
+        race = Race(interleave=False)
+        self.addCleanup(race.runner.stop)
+        race.put(NOW - 1)
+        race.runner.pump()
+        loop = ReadLoop(race, fault)
+        if path == "hub":
+            ep = Endpoint("offline", "fixture")
+            hub = Hub([ep], {}, clock=race.clock, http=loop)
+            self.addCleanup(hub.close)
+            fleet = Fleet(hub, None, clock=race.clock)
+            poll = lambda: hub.poll(ep)
+            poll()
+            store = hub.lane("Tipos").store
+            refresh = lambda req: hub.refresh_market("Tipos", "prematch", req)
+            if fault == "fleet":
+                fleet.available = lambda *a: ("producer_removed", 0) if loop.ack else None
+            if fault in ("unlisted", "relisted", "catalogue"):
+                def unlist():
+                    poll()
+                    if fault == "catalogue":
+                        with patch.object(loop, "get", side_effect=requests.Timeout()):
+                            hub._list(ep)
+                    else:
+                        with patch.object(hub, "_get", return_value=([], 0)):
+                            hub._list(ep)
+                        if fault == "relisted":
+                            hub._list(ep)
+                loop.poll = unlist
+        else:
+            reader = loop.reader()
+            self.addCleanup(reader.stop)
+            store, refresh, poll = reader.store, reader.refresh, reader.pump
+            if fault in ("partial", "resync"):
+                stream = reader.adapter.stream
+                retry = False
+
+                def partial():
+                    nonlocal retry
+                    if retry:
+                        return  # the resync pass delivers no PREMATCH batch
+                    yield from stream()
+                    if loop.ack and fault == "partial":
+                        raise ValueError("failed after the target batch")
+                    if loop.ack:
+                        retry = True
+                        yield c.Batch("Tipos", "other", "gap", 2, "delta", T1, c.Health(True, "ok"), after=1)
+
+                reader.adapter.stream = partial
+        if mode == "preapplied" and not loop.poll:
+            loop.poll = poll
+        req = replace(REQUEST, force_fresh=mode != "fresh")
+        with patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=race.clock)):
+            result = refresh(req)
+        self.assertEqual(loop.ack.status, "fresh_enough" if mode == "fresh" else "refreshed")
+        self.assertEqual(race.calls, int(mode != "fresh"))
+        self.assertEqual(loop.missing, int(fault == "gone"))
+        fx = store.refresh_fixture("Tipos", "1")
+        if not fault:
+            self.assertEqual(result.status, loop.ack.status)
+            self.assertEqual(result.markets["31"]["prices"], {"11": 2.1})
+            self.assertTrue(result.matched_requested_selections and offered(fx))
+            return
+        self.assertFalse(result.ok or result.markets or result.matched_requested_selections)
+        self.assertEqual((result.error, result.source_state), ("source_read_failed", "UNKNOWN"))
+        self.assertFalse(offered(fx))
+        if fault in ("gone", "timeout", "truncated", "partial", "catalogue"):
+            self.assertTrue(fx.markets[0].selections[1].offered)
+            self.assertFalse(offered(store.changes("Tipos", "prematch").fixtures[0]))
+        if fault == "timeout":
+            loop.fault = None
+            poll()
+            self.assertFalse(offered(store.refresh_fixture("Tipos", "1")))
+            race.clock.t += 1
+            race.put(race.clock())
+            race.runner.pump()
+            poll()
+            self.assertTrue(offered(store.refresh_fixture("Tipos", "1")))
+
+    def test_exact_delivery_and_healthy_empty_delta(self):
+        for path in ("scanner", "hub"):
+            for mode in ("fresh", "preapplied", "delivered"):
+                with self.subTest(path=path, mode=mode):
+                    self.exercise(path, None, mode)
+                self.doCleanups()
+
+    def test_cached_matches_cannot_survive_failed_read(self):
+        for path in ("scanner", "hub"):
+            for fault in ("gone", "timeout", "truncated", "epoch", "readd", "foreign", "duplicate", "gap"):
+                for mode in ("fresh", "preapplied"):
+                    with self.subTest(path=path, fault=fault, mode=mode):
+                        self.exercise(path, fault, mode)
+                    self.doCleanups()
+
+    def test_target_yield_does_not_prove_a_complete_read_or_current_owner(self):
+        for path, fault in (("scanner", "partial"), ("scanner", "resync"), ("scanner", "catalogue"), ("hub", "unlisted"),
+                            ("hub", "relisted"), ("hub", "catalogue"), ("hub", "fleet")):
+            with self.subTest(path=path, fault=fault):
+                self.exercise(path, fault, "preapplied")
+            self.doCleanups()
+
+    def test_failed_read_cannot_hide_a_newer_independent_observation(self):
+        race = Race(interleave=False)
+        self.addCleanup(race.runner.stop)
+        loop = ReadLoop(race, "timeout")
+        reader = loop.reader()
+        self.addCleanup(reader.stop)
+
+        def newer():
+            race.clock.t += 1
+            race.put(race.clock())
+            race.runner.pump()
+            reader.pump()
+
+        loop.poll = newer
+        with patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=race.clock)):
+            result = reader.refresh(REQUEST)
+        self.assertEqual(result.error, "source_read_failed")
+        fx = reader.store.refresh_fixture("Tipos", "1")
+        self.assertEqual(fx.confirmed_at, T1 + 1)
+        self.assertTrue(offered(fx))
+
+    def test_legacy_withdrawal_is_not_authoritative_after_a_lost_read(self):
+        race = Race("remove", interleave=False)
+        self.addCleanup(race.runner.stop)
+        loop = ReadLoop(race, "gone")
+        reader = loop.reader()
+        self.addCleanup(reader.stop)
+        post = loop.post
+
+        def legacy(*args, **kwargs):
+            response = post(*args, **kwargs)
+            response._content = dumps(replace(loop.ack, receipt=None).to_json()).encode()
+            return response
+
+        loop.post = legacy
+        with patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=race.clock)):
+            result = reader.refresh(REQUEST)
+        self.assertEqual((loop.ack.status, loop.missing), ("not_found", 1))
+        self.assertEqual((result.status, result.error), ("error", "source_read_failed"))
+        self.assertFalse(result.markets or offered(reader.store.refresh_fixture("Tipos", "1")))
+
+    def test_scanner_exports_the_veto_to_fleet_after_preapplication(self):
+        for fault in (None, "gone", "timeout"):
+            with self.subTest(fault=fault):
+                race = Race(interleave=False)
+                self.addCleanup(race.runner.stop)
+                loop = ReadLoop(race, fault)
+                reader = loop.reader()
+                self.addCleanup(reader.stop)
+                hub = Hub([], {}, clock=race.clock)
+                self.addCleanup(hub.close)
+                producers = SimpleNamespace(allowed=lambda *a: True, priority=lambda s: 0, producers=lambda: {"test"})
+                fleet = Fleet(hub, producers, clock=race.clock)
+                stream = "test/main/prematch"
+                delivered = []
+
+                def push():
+                    cursor = hub.lane("Tipos").store.cursor("Tipos", stream)
+                    batch = reader.store.changes("Tipos", "prematch", *(cursor or ()))
+                    env = dict(protocol=PROTOCOL, instance="main", run="test", sent_at=race.clock(),
+                               batches=[c.to_json(batch)])
+                    code, response = fleet.receive("test", env)
+                    self.assertEqual((code, response["results"][0]["status"]), (200, "applied"))
+                    point = hub.current_fixture("Tipos", stream, "1", race.clock())
+                    delivered.append(offered(point[0] if point else None))
+
+                def preapply():
+                    reader.pump()
+                    push()
+
+                loop.poll = preapply
+                with patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=race.clock)):
+                    result = reader.refresh(REQUEST)
+                push()
+                self.assertEqual(delivered, [True, fault is None])
+                self.assertEqual(result.ok, fault is None)
+            self.doCleanups()
+
+
 class Application(unittest.TestCase):
-    def scanner(self, race, remote, drop):
+    def scanner(self, race, remote, drop, *, loop=None):
         fixtures = race.pair()
-        loop = Loopback(race)
+        loop = loop or Loopback(race)
         runner = loop.reader() if remote else race.runner
         store = runner.store
         if remote:
+            loop.poll = runner.pump
             self.assertEqual(store.apply(race.store.changes("NikeSK", "prematch")).status, "applied")
         loop.drop = drop
         tokens = {bk: store.authoritative_fixture(bk, "prematch", fx.id, NOW)[2] for bk, fx in fixtures.items()}
@@ -984,18 +1455,19 @@ class Application(unittest.TestCase):
             proofs = {}
             out = main._verify_ingest([sb], compute, proofs)
             allowed = bool(out) and main._publication_guard(None, proofs)(*out)
-            if race.fail or drop:
+            if race.fail or drop or loop.fault:
                 self.assertFalse(allowed, "Scanner published the old price")
                 self.assertFalse(main._publication_guard(None, {})(sb), "next cycle reused Tm")
                 self.assertFalse(offered(store.find_fixture("Tipos", "1")))
             return allowed
 
-    def inspector(self, race, drop):
+    def inspector(self, race, drop, *, loop=None):
         fixtures = race.pair()
-        loop, ep = Loopback(race), Endpoint("offline", "fixture")
+        loop, ep = loop or Loopback(race), Endpoint("offline", "fixture")
         hub = Hub([ep], {k: infos()[k.lower().replace("sk", "")] for k in fixtures}, clock=race.clock, http=loop)
         rev = ArbRevalidator(hub, clock=race.clock, auto_enabled=False, parallel_legs=False)
         try:
+            loop.poll = lambda: hub.poll(ep)
             hub.poll(ep)
             loop.drop = drop
             tokens = {bk: hub.current_fixture(bk, "prematch", fx.id, NOW)[2] for bk, fx in fixtures.items()}
@@ -1011,7 +1483,7 @@ class Application(unittest.TestCase):
             lane.search = search
             result = rev.revalidate_sync(row, sb, now=NOW)
             allowed = lane._publication_proof(row, result, result["allocation"], now=race.clock())
-            if race.fail or drop:
+            if race.fail or drop or loop.fault:
                 self.assertFalse(allowed, "Inspector confirmed the old price")
                 self.assertNotEqual(result["status"], "confirmed")
                 self.assertIsNotNone(search._block_reason(sb, evidence, race.clock(), 300., family))
@@ -1019,6 +1491,22 @@ class Application(unittest.TestCase):
         finally:
             rev.close()
             hub.close()
+
+    def test_preapplied_publication(self):
+        for path in ("scanner", "inspector"):
+            for fault in (None, "gone", "timeout"):
+                with self.subTest(path=path, fault=fault):
+                    race = Race(interleave=False)
+                    self.addCleanup(race.runner.stop)
+                    loop = ReadLoop(race, fault)
+                    with (patch("time.time", race.clock),
+                          patch.object(runtime, "_REFRESH_COORDINATOR", RefreshCoordinator(clock=race.clock))):
+                        allowed = (self.inspector(race, False, loop=loop) if path == "inspector"
+                                   else self.scanner(race, True, False, loop=loop))
+                    self.assertTrue(loop.ack.ok and loop.ack.receipt)
+                    self.assertEqual((race.calls, loop.missing), (1, int(fault == "gone")))
+                    self.assertEqual(allowed, fault is None)
+                self.doCleanups()
 
     def paths(self, changes, *, fail=False, drop=False, interleave=True):
         for path in ("local", "remote", "inspector"):

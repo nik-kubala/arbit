@@ -20,6 +20,7 @@ import uuid
 from dataclasses import astuple, dataclass, field, replace
 from typing import Any, Callable, Iterable, Mapping
 
+from . import registry
 from .contract import (OPEN, Fixture, is_srl_fixture, market_confirmation_trusted, market_confirmed_at,
                        market_min_multiple, selection_min_multiple, selection_stamp, valid_price)
 
@@ -208,6 +209,26 @@ class RefreshRequest:
             force_fresh=bool(body.get("force_fresh", False)),
             anomaly_reasons=tuple(anoms),
         )
+
+
+def refresh_mode(bookmaker: str, info: registry.BookmakerInfo | None) -> str | None:
+    """Validate an explicit PREMATCH contract. C7's default for unknown keys is not C4 evidence."""
+    if (not isinstance(info, registry.BookmakerInfo) or info.bookmaker != bookmaker
+            or not isinstance(info.key, str) or not info.key or info.prematch is not True
+            or info.collector_mode not in ("native", "cdp")):
+        return None
+    known = registry.infos()
+    owner = known.get(info.key)
+    if owner is None:
+        # An embedding caller can supply its own BookmakerInfo. It cannot
+        # shadow a registered name, nor replace a failed package discovery.
+        if (info.key in registry.discovery_errors()
+                or any(i.bookmaker.casefold() == bookmaker.casefold() for i in known.values())):
+            return None
+    elif (owner.bookmaker != bookmaker or owner.prematch is not True
+          or owner.collector_mode != info.collector_mode):
+        return None
+    return info.collector_mode
 
 
 def native_request_error(req: RefreshRequest, fx: Fixture | None = None) -> str | None:
@@ -653,8 +674,48 @@ def unproven(req, error, *, receipt=None, source_state="HEALTHY"):
                          STATUS_ERROR, source_state=source_state, error=error, receipt=receipt)
 
 
-def reconcile_remote(store, source, req, res, started, pull, *, before):
+@dataclass(frozen=True, slots=True)
+class SourceRead:
+    """Local evidence from one completed pull, including an applied empty delta."""
+    bookmaker: str
+    source: str
+    cursor: tuple[str, int]
+
+
+def remote_target(store, source, req):
+    """Freeze both identity and continuity before dispatch. A re-add can have identical prices."""
+    with store.read_lock():
+        fx = store.refresh_fixture(req.bookmaker, req.fixture_id)
+        point = store.fixture(req.bookmaker, source, req.fixture_id, store.now())
+        if fx is None or point is None or fx.live or fx.identity_conflict:
+            return None, None
+        return fx, (event_identity(fx), point[2])
+
+
+def _withhold_cached_matches(store, source, req, receipt):
+    # await_receipt already protects undelivered cells and releases an exact match immediately.
+    # On a failed read only those matches need a new observation. Keep the original digests
+    # for late delivery, and leave independent newer observations and filtered omissions alone.
+    fx = store.entry_fixture(req.bookmaker, source, req.fixture_id)
+    if fx is None:
+        return
+    markets = {m.id: m for m in fx.markets}
+    cells = receipt.scope.covered_cells(receipt.cells) if receipt.scope else receipt.cells
+    matches = [(mid, sid) for mid, sid, digest in cells
+               if mid in markets and cell_digest(req.bookmaker, source, fx, mid, sid, markets[mid]) == digest]
+    if matches:
+        # A selection request is always scoped to one market; otherwise each cell is a market.
+        mids = req.market_ids if req.selection_ids else tuple(mid for mid, _ in matches)
+        sids = tuple(sid for _, sid in matches if sid)
+        store.await_receipt(replace(req, market_ids=mids, selection_ids=sids), None)
+
+
+def reconcile_remote(store, source, req, res, started, pull: Callable[[], SourceRead | None], *, before):
     """A producer ACK cannot stand in for delivery to this Scanner/Hub."""
+    def accepted(read):
+        return (isinstance(read, SourceRead) and (read.bookmaker, read.source) == (req.bookmaker, source)
+                and read.cursor == store.cursor(req.bookmaker, source))
+
     if (res.request_id, res.candidate_id, res.bookmaker, res.fixture_id) != (
             req.request_id, req.candidate_id, req.bookmaker, req.fixture_id):
         store.await_receipt(req, None)
@@ -666,7 +727,8 @@ def reconcile_remote(store, source, req, res, started, pull, *, before):
                                  "adapter_receipt_mismatch", "receipt_too_large")):
             store.await_receipt(req, None)
         if res.status == STATUS_NOT_FOUND or res.error == "receipt_too_large":
-            pull()
+            if not accepted(pull()) and res.status == STATUS_NOT_FOUND:
+                return unproven(req, "source_read_failed", source_state="UNKNOWN")
         return unproven(req, "missing_native_receipt") if res.ok or res._malformed_receipt else res
     if (receipt.source != source or not receipt.targets(req)
             or (not req.market_ids and res.ok
@@ -676,16 +738,20 @@ def reconcile_remote(store, source, req, res, started, pull, *, before):
     store.await_receipt(req, receipt)
     if not res.ok and res.status != STATUS_NOT_FOUND:
         return res
-    pull()
-    fx = store.refresh_fixture(req.bookmaker, req.fixture_id)
-    now = store.now()
+    read = pull()
+    with store.read_lock():
+        fx, current = remote_target(store, source, req)
+        if not accepted(read) or current is None or before is None or before[1] != current[1]:
+            _withhold_cached_matches(store, source, req, receipt)
+            return unproven(req, "source_read_failed", source_state="UNKNOWN")
+        now = store.now()
     if res.status == STATUS_FRESH_ENOUGH:
         valid = (fixture_satisfies_fresh_enough(fx, req, now)
                  and native_status(req, fx, now) == STATUS_REFRESHED
                   and receipt == NativeReceipt.capture(req, fx, fx.confirmed_at, observation=False))
     else:
         valid = native_status(req, fx, now, receipt=receipt, cutoff=started) == res.status
-    if (not valid or (before is not None and before != event_identity(fx))
+    if (not valid or before != current
             or res.fixture_confirmed_at != fx.confirmed_at or res.source_state != "HEALTHY"
             or (res.markets, res.matched_requested_markets, res.matched_requested_selections)
             != extract_market_confirmations(fx, market_ids=req.market_ids, selection_ids=req.selection_ids)):
