@@ -61,6 +61,10 @@ jobs:
             python3 -m surebet.inspector.tests_publication_verified
             cd "$(mktemp -d)"
             python3 -m unittest surebet.inspector.tests_episode_verification
+            cd "$(mktemp -d)"
+            python3 -m unittest \
+              surebet.inspector.redesign.tests_resources \
+              surebet.inspector.redesign.tests_resource_backups
           ) &
           core=$!
           (
@@ -85,6 +89,13 @@ jobs:
           wait "$core" || rc=1
           wait "$safety" || rc=1
           exit "$rc"
+      - name: Izolácia testov, ukončenie procesov a sériový test vydania
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          cd "$(mktemp -d)"
+          python3 -m unittest surebet.tests_runner
       - name: Testy nezapísali nič do repozitára
         run: test -z "$(git status --porcelain | tee /dev/stderr)"
 

@@ -38,8 +38,11 @@ def _event(id_="e1"):
 
 def _scanner_profile():
     # Samostatný proces: cProfile na 3.13 zasahuje aj iné vlákna a main mení globálny stav.
-    env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1]), "DIAG_INTERVAL_SEC": "0"}
     with tempfile.TemporaryDirectory() as tmp:
+        env = {"PYTHONPATH": str(Path(__file__).resolve().parents[1]), "DIAG_INTERVAL_SEC": "0",
+               "PYTHONPYCACHEPREFIX": str(Path(tmp) / "pyc"), "HOME": tmp, "TMPDIR": tempfile.gettempdir(),
+               "PHASE_B_LIVE_EXECUTION": "0", "live_enabled": "0"}
+
         def cli(code, *flags):
             return subprocess.run([sys.executable, "-c", code, "--demo", *flags],
                                   cwd=tmp, env=env, capture_output=True, text=True, timeout=30)

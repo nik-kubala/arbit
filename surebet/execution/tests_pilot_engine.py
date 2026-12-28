@@ -3581,11 +3581,11 @@ class TestRound2ReviewRegressions(unittest.TestCase):
         self.assertIsNone(o_ts_bad.legs[0].match_url)
         self.assertIsNone(arb_opp_to_pilot_opportunity(_raw_pair("TipsportSK", "Stake")))
 
-        # End-to-end PilotEngine registers all 7 UnixSocketBookmakerAdapters and executes Synottip x MonacoBetSK (Synottip has no storno, so it moves to leg 2) with 0 submits
+        # All seven adapters register, but only admitted pairs prepare. Synottip moves to leg 2.
         with _tmp_root() as tmp:
             ads = {b: warm._FakeWarmAdapter(b, clock=lambda: T0) for b in SESSION_BOOKMAKERS}
             ads["Synottip"].live_odds = Decimal("1.85")
-            ads["MonacoBetSK"].live_odds = Decimal("2.35")
+            ads["TipsportSK"].live_odds = Decimal("2.35")
             fixture = warm.TestPilotWarmParallelAndWaterfall()
             pool, handler = fixture._make_clear_pool_and_handler(Path(tmp), ads)
             try:
@@ -3609,6 +3609,10 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     for bm in SESSION_BOOKMAKERS:
                         self.assertIsInstance(engine.adapters[bm], UnixSocketBookmakerAdapter)
                     opp_sm = _make_opp(book1="Synottip", book2="MonacoBetSK", price1="1.85", price2="2.35")
+                    self.assertEqual(engine.execute_opportunity(opp_sm, now_ts=T0).blocks, ("access_stop",))
+                    self.assertFalse(ads["MonacoBetSK"].prepare_calls)
+                    self.assertNotIn("start_attempt", client.ops)
+                    opp_sm = _make_opp(book1="Synottip", book2="TipsportSK", price1="1.85", price2="2.35")
                     legs_sm = tuple(
                         PilotLegInput(**{**lg.__dict__, "storno_verified": False, "storno_activated": False})
                         for lg in opp_sm.legs
@@ -3619,13 +3623,14 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     self.assertNotIn("submit_leg", client.ops)
                     # Verify stake alignment matches each bookmaker's own odds despite select_leg_order swap!
                     self.assertEqual(ads["Synottip"].prepare_calls[0]["expected_odds"], "1.85")
-                    self.assertEqual(ads["MonacoBetSK"].prepare_calls[0]["expected_odds"], "2.35")
+                    self.assertEqual(ads["TipsportSK"].prepare_calls[0]["expected_odds"], "2.35")
                     self.assertGreater(
                         ads["Synottip"].prepare_calls[0]["stake_eur"],
-                        ads["MonacoBetSK"].prepare_calls[0]["stake_eur"],
+                        ads["TipsportSK"].prepare_calls[0]["stake_eur"],
                     )
                     self.assertFalse(pool.has_active_slot("Synottip"))
                     self.assertFalse(pool.has_active_slot("MonacoBetSK"))
+                    self.assertFalse(pool.has_active_slot("TipsportSK"))
                 finally:
                     store.close()
                     journal.close()
@@ -3645,12 +3650,12 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             ("TipsportSK", "Synottip", "2.46", "1.85", False, 15, 6, 8, 76, True),
             # #03/#05 pair: Tipos + Synottip (Synottip sorts before Tipos when unverified)
             ("Tipos", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, True),
-            # Equal-rank tie-break swap even when BOTH legs have storno_verified=True (MonacoBetSK < TipsportSK)
-            ("TipsportSK", "MonacoBetSK", "1.85", "2.46", True, 15, 8, 6, 76, True),
+            # Equal-rank tie-break swap even when BOTH legs have storno_verified=True.
+            ("TipsportSK", "Tipos", "1.85", "2.46", True, 15, 8, 6, 76, True),
             # Tight cap (max_stake_eur=5): 3 EUR @ 1.70 + 2 EUR @ 2.80 -> w=+10c (buggy swap gave -160c)
             ("TipsportSK", "Synottip", "1.70", "2.80", False, 5, 3, 2, 10, True),
-            # Non-swapped dry-only control pair: MonacoBetSK + Synottip (MonacoBetSK < Synottip)
-            ("MonacoBetSK", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, False),
+            # Non-swapped dry-only control pair.
+            ("Tipos", "TipsportSK", "1.85", "2.46", False, 15, 8, 6, 76, False),
         )
         for b1, b2, p1, p2, storno_ver, max_eur, exp_s1_eur, exp_s2_eur, exp_w, expect_swap in cases:
             with self.subTest(pair=(b1, b2), odds=(p1, p2), storno_ver=storno_ver, max_eur=max_eur):

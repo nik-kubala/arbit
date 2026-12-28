@@ -265,7 +265,7 @@ class TestWarmSyncLoggedInBookmakers(unittest.TestCase):
         }
         self.assertEqual(
             _logged_in_warm_bookmakers(status),
-            [bk for bk in SESSION_BOOKMAKERS if bk in {"NikeSK", "Synottip", "MonacoBetSK"}],
+            [bk for bk in SESSION_BOOKMAKERS if bk in {"NikeSK", "Synottip"}],
         )
 
     def test_sync_warm_pool_and_update_config_forward_logged_in_bookmakers(self) -> None:
@@ -282,7 +282,7 @@ class TestWarmSyncLoggedInBookmakers(unittest.TestCase):
                 "desired_warm": False,
                 "reason": "mode_off",
                 "blocking": True,
-                "logged_in_bookmakers": ["FortunaSK", "Tipos", "Synottip", "MonacoBetSK"],
+                "logged_in_bookmakers": ["FortunaSK", "Tipos", "Synottip"],
             },
         )
 
@@ -296,7 +296,7 @@ class TestWarmSyncLoggedInBookmakers(unittest.TestCase):
                 "desired_warm": True,
                 "reason": "mode_dry_run",
                 "blocking": False,
-                "logged_in_bookmakers": ["FortunaSK", "Tipos", "Synottip", "MonacoBetSK"],
+                "logged_in_bookmakers": ["FortunaSK", "Tipos", "Synottip"],
             },
         )
 

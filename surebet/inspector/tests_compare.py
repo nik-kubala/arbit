@@ -346,6 +346,7 @@ def test_history_switching_and_clearing() -> None:
             assert old_run["ended"] is not None and old_run["lanes"]["B"]["inputs"] == 2
             assert old_run["profiles"]["B"]["version"] == 1 and old_run["comparison"]["common_inputs"] == 2
             # reštart: história ostáva, aktívny výskyt sa označí ako prerušený
+            arb.revalidator.close()  # aj run_once() môže mať rozpracovaný zápis prechodu
             history.close()
             reopened = ArbHistory(db, clock=clock)
             assert reopened.page("A")[0]["state"] == "interrupted"    # JSON aj stĺpec súhlasí (baseline #1; regresia v tests_arb_history)
@@ -445,6 +446,7 @@ def _assert_profile_race(lane: str, moment: str, outbox: bool = False) -> None:
             for row in history.page(lane, run=new_run["id"]):
                 assert row["meta"]["profile"]["digest"] == arb.lanes[lane].profile["digest"]
                 assert row["meta"]["config_revision"] == new_run["config_revision"]
+            arb.revalidator.close()
             history.close()
 
 
@@ -487,6 +489,7 @@ def test_closed_lifetime_stays_in_its_run() -> None:
                 (row,) = history.page(lane, run=old_run)
                 assert row["state"] == "invalid" and not row.get("censored")
                 assert history.page(lane, run=arb.compare.run["id"]) == []
+                arb.revalidator.close()
                 history.close()
 
 
@@ -514,6 +517,7 @@ def test_close_in_next_run_does_not_rewrite_previous_run() -> None:
                 (old_row,), (new_row,) = history.page(lane, run=old_run), history.page(lane, run=arb.compare.run["id"])
                 assert (old_row["state"], new_row["state"]) == ("active", "invalid"), lane
                 assert arb.compare.lanes[lane].closed == 1, lane
+                arb.revalidator.close()
                 history.close()
 
 
@@ -532,6 +536,7 @@ def test_shadow_error_is_counted_with_its_close() -> None:
             assert (stats["errors"], stats["lifetimes"]["censored"]) == (1, 1), stats
             assert record["comparison"]["gaps"][-1]["kind"] == "error"
             assert (fresh.errors, fresh.censored) == (0, 0)
+            arb.revalidator.close()
             history.close()
 
 
@@ -563,6 +568,7 @@ def test_shadow_pause_or_error_across_run_change_is_dropped() -> None:
                 _tick(clock, hub, ep, dev, 1)
                 arb.run_once()
                 assert stats.inputs == 1 and stats.errors == 0 and len(lane_b._active) == 1
+                arb.revalidator.close()
                 history.close()
 
 
@@ -700,6 +706,7 @@ def test_compare_api() -> None:
             finally:
                 srv.shutdown()
                 srv.server_close()
+                arb.revalidator.close()
                 history.close()
 
 

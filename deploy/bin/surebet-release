@@ -84,9 +84,12 @@ build() (
   if [ "$self_test" = 1 ]; then
     # offline testy ako služobný používateľ v prázdnom adresári, bez .env a bez tajomstiev
     st=$(mktemp -d); chown "$APP:$APP" "$st"
-    echo "Offline testy (python -m surebet.tests)…"
+    # Staršie balíky bez samostatných testov spúšťača sú už sériové a nemajú --jobs.
+    set --
+    if [ -f "$tmp/surebet/tests_runner.py" ]; then set -- --jobs 1; fi
+    echo "Offline testy sériovo (python -m surebet.tests)…"
     (cd "$st" && runuser -u "$APP" -- env -i PATH="$ROOT/node/current/bin:/usr/bin:/bin" HOME="$st" LANG=C.UTF-8 PYTHONPATH="$tmp" \
-        PYTHONDONTWRITEBYTECODE=1 "$tmp/venv/bin/python" -m surebet.tests) > "$st.log" 2>&1 \
+        PYTHONDONTWRITEBYTECODE=1 "$tmp/venv/bin/python" -m surebet.tests "$@") > "$st.log" 2>&1 \
       || { tail -n 40 "$st.log" >&2; rm -rf "$st"; fail "testy zlyhali – verzia $rev sa neaktivuje (log $st.log)"; }
     tail -n 1 "$st.log"; rm -rf "$st" "$st.log"
   fi

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BROKER_DIR = Path(__file__).resolve().parent
@@ -502,6 +503,14 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertEqual(res["http_status"], 200)
                 self.assertTrue(res["logged_in"])
                 self.assertEqual(len(calls), 2)
+                from surebet import bookmaker_registry
+                calls.clear()
+                with mock.patch.object(bookmaker_registry, "ACCOUNT_STOP_DIR", Path(td)):
+                    marker = Path(td) / bookmaker_registry.BOOK_KEYS["FortunaSK"]
+                    BROKER.time.sleep = lambda _s: marker.touch()
+                    res = handler.handle({"action": "check", "bookmaker": "FortunaSK", "mode": "probe"})
+                    self.assertEqual((res["http_status"], res["error"]), (409, "access_stop"))
+                    self.assertEqual(len(calls), 1)
             finally:
                 BROKER.time.sleep = orig_sleep
 
@@ -1117,7 +1126,7 @@ class TestPilotBroker(unittest.TestCase):
 
 
     def test_seven_canonical_books_cli_mapping_no_warm_and_fail_closed(self) -> None:
-        """7 canonical books x manual actions map to vnc-login-profile; all 7 request warm_teardown before profile-touching ops; bad input fails closed."""
+        """Only admitted actions reach the helper. Local status, stop, offline check and logout stay available."""
         books = ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK")
         self.assertEqual(BROKER.CANONICAL_SESSION_BOOKMAKERS, books)
         self.assertEqual(BROKER.ALLOWED_BOOKMAKERS, frozenset(books))
@@ -1162,7 +1171,7 @@ class TestPilotBroker(unittest.TestCase):
                     meminfo_path=str(mem_ok),
                     exec_broker_socket=exec_sock,
                 )
-                # 7 books x 4 manual actions: exact helper argv, canonical name verbatim.
+                # All canonical names, including a stopped account, with exact helper argv.
                 expect_sub = {
                     "login-status": "status",
                     "login-start": "start",
@@ -1174,6 +1183,10 @@ class TestPilotBroker(unittest.TestCase):
                     for act, sub in expect_sub.items():
                         events.clear()
                         resp = h.handle({"action": act, "bookmaker": bk, "mode": "probe"})
+                        if bk == "MonacoBetSK" and act in ("login-start", "check"):
+                            self.assertEqual((resp["http_status"], resp.get("error")), (409, "access_stop"))
+                            self.assertEqual(events, [])
+                            continue
                         self.assertEqual(resp["http_status"], 200, (act, bk, resp))
                         runs = [ev[1] for ev in events if ev[0] == "helper_run"]
                         self.assertEqual(len(runs), 1, (act, bk, events))
@@ -1197,11 +1210,20 @@ class TestPilotBroker(unittest.TestCase):
                             self.assertEqual(rpcs[0].get("bookmaker"), bk, (act, bk, rpcs))
                         else:  # login-stop and login-status never tear down
                             self.assertEqual(rpcs, [], (act, bk, events))
-                # keepalive/relogin: all 6 SK auto-relogin books allowed; Stake strictly rejected.
+                events.clear()
+                offline = h.handle({"action": "check", "bookmaker": "MonacoBetSK", "mode": "offline"})
+                self.assertEqual(offline["http_status"], 200)
+                self.assertEqual([ev[0] for ev in events], ["helper_run"])
+                self.assertEqual(events[0][1][3:7], ["check-session", "MonacoBetSK", "--mode", "offline"])
+                # Account STOP also vetoes automation, independently of the relogin allowlist.
                 for act in ("keepalive", "relogin"):
                     for ok_bk in ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "MonacoBetSK"):
                         events.clear()
                         resp = h.handle({"action": act, "bookmaker": ok_bk})
+                        if ok_bk == "MonacoBetSK":
+                            self.assertEqual((resp["http_status"], resp.get("error")), (409, "access_stop"))
+                            self.assertEqual(events, [])
+                            continue
                         self.assertEqual(resp["http_status"], 200, (act, ok_bk, resp))
                         self.assertEqual(len([ev for ev in events if ev[0] == "exec_rpc"]), 1, (act, ok_bk, events))
                     events.clear()
@@ -1357,7 +1379,7 @@ class TestPilotBroker(unittest.TestCase):
                         cmd, 1, stdout=_s if _i % 2 == 0 else "", stderr="" if _i % 2 == 0 else _s
                     )
                 )
-                resp_cr = h_chk_raw.handle({"action": "check", "bookmaker": "MonacoBetSK", "mode": "probe"})
+                resp_cr = h_chk_raw.handle({"action": "check", "bookmaker": "Synottip", "mode": "probe"})
                 self.assertEqual(resp_cr["http_status"], 503, (tok, resp_cr))
                 self.assertFalse(resp_cr["ok"], (tok, resp_cr))
                 self.assertEqual(resp_cr["error"], "probe_failed", (tok, resp_cr))
@@ -1523,6 +1545,10 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                         "dry_run": True,
                         "pair": pair_list,
                     })
+                    if "MonacoBetSK" in pair:
+                        self.assertEqual((res_ok["ok"], res_ok.get("error")), (False, "access_stop"))
+                        self.assertIsNone(handler._active_attempt_id)
+                        continue
                     self.assertTrue(res_ok["ok"], (pair, res_ok))
                     if pair != ("FortunaSK", "NikeSK"):
                         for bk in pair:
@@ -1535,7 +1561,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                                 })
                                 self.assertFalse(denied["ok"], (pair, forbidden_op, denied))
                         # Second prepare_parallel (retry) must be blocked.
-                        if pair in (("FortunaSK", "Synottip"), ("TipsportSK", "MonacoBetSK"), ("Tipos", "Synottip")):
+                        if pair in (("FortunaSK", "Synottip"), ("TipsportSK", "Synottip"), ("Tipos", "Synottip")):
                             legs = {
                                 bk: {
                                     "match_url": self.exec_mod.DEFAULT_SESSION_URLS[bk],
@@ -1599,6 +1625,14 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
             pool, handler = fixture._make_clear_pool_and_handler(Path(td), ads)
             try:
                 for bk in active_books:
+                    if bk == "MonacoBetSK":
+                        # Teardown must still handle a slot left by an earlier admission.
+                        old = pool._slot_launcher(bk)
+                        slot = pool._slots[bk]
+                        slot.adapter, slot.driver = old["adapter"], old["driver"]
+                        slot.custom_alive_fn, slot.custom_close_fn = old["alive_fn"], old["close_fn"]
+                        slot.browser_mode, slot.state = "warm", "ready"
+                        continue
                     pool.acquire_slot_adapter(bk)
                     pool.park_slot(bk, clear_betslip=False)
                 # Ensure Stake stays off and is not reported as torn down.

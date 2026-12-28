@@ -128,6 +128,7 @@ from surebet.bookmaker_registry import (  # noqa: E402
     TOP_ORIGIN_HOSTS as BOOKMAKER_TOP_ORIGIN_HOSTS,
     SESSION_BOOKS as CANONICAL_BOOKMAKERS,
     PROBE_URLS as DEFAULT_SESSION_URLS,
+    account_navigation_stopped,
 )
 
 from surebet.session_evidence import check_navigation, failed_navigation_block, http_problem, marker_problem  # noqa: E402
@@ -1851,6 +1852,11 @@ def _build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _require_account_access(bookmaker: str, url: str) -> None:
+    if account_navigation_stopped(bookmaker, url):
+        raise SessionProbeFailure("access_stop", exit_code=12)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     env = dict(os.environ)
@@ -1858,6 +1864,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         verify_safety_locks(env)
         bookmaker = normalize_bookmaker(args.bookmaker)
+        _require_account_access(bookmaker, args.url or DEFAULT_SESSION_URLS[bookmaker])
         target_url = _validate_target_url(args.url or DEFAULT_SESSION_URLS[bookmaker], offline_fixture=bool(args.offline_fixture))
         cdp_port = _validate_cdp_port(args.cdp_port)
         profile_dir = _resolve_profile_dir(bookmaker, args.user_data_dir, args.profiles_root)
@@ -1932,6 +1939,7 @@ def main(argv: list[str] | None = None) -> int:
                         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
                     ]
                 )
+            _require_account_access(bookmaker, target_url)
             page = stack.enter_context(
                 launch_readonly_cdp_browser(
                     chrome_bin=args.chrome_bin or None,
@@ -1943,6 +1951,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
             )
             tab_count = _enforce_single_page_target(page)
+            _require_account_access(bookmaker, target_url)
             nav_meta = page.goto(target_url, timeout_ms=args.timeout_ms)
             if not args.offline_fixture and not nav_meta.get("javascript_dialog"):
                 _wait_for_session_header_hydration(page, bookmaker, args.settle_ms)

@@ -609,6 +609,7 @@ def main(argv: list[str] | None = None) -> int:
         action = args.action
 
         _ensure_repo_on_syspath()
+        from surebet.bookmaker_registry import account_navigation_stopped
         from surebet.execution.adapters.driver import (
             ActiveCdpClient,
             ActiveCdpPageDriver,
@@ -624,10 +625,10 @@ def main(argv: list[str] | None = None) -> int:
         )
         from tools.prefill_proxy import relay as prefill_relay
 
-        target_url = _validate_target_url(
-            args.url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker],
-            offline_fixture=bool(args.offline_fixture),
-        )
+        target_url = args.url or DEFAULT_BOOKMAKER_SESSION_URLS[bookmaker]
+        if account_navigation_stopped(bookmaker, target_url):
+            raise SessionReloginFailure("access_stop", code="access_stop")
+        target_url = _validate_target_url(target_url, offline_fixture=bool(args.offline_fixture))
         profile_dir = _resolve_profile_dir(bookmaker, args.user_data_dir, args.profiles_root)
         if not args.offline_fixture and not profile_dir.is_dir():
             raise SessionReloginFailure(
@@ -736,6 +737,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.append("--headless=new")
             cmd.append("about:blank")
 
+            if account_navigation_stopped(bookmaker, target_url):
+                raise SessionReloginFailure("access_stop", code="access_stop")
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,

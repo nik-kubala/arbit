@@ -25,6 +25,7 @@ Pravidlá práce pre ľudí aj agentov sú v [AGENTS.md](AGENTS.md); ten má pre
 
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) – tok dát a komponenty
 - [docs/SHARED_CONTRACTS.md](docs/SHARED_CONTRACTS.md) – spoločné kontrakty adaptérov
+- [Profilovanie Gateway, Scannera a Inspectora](tools/profiling/README.md) – `python3 -m tools.profiling --help`
 - [Kooperatívny PREMATCH](docs/COOPERATIVE_PREMATCH.md) – voliteľný `surebet.coop`, Mac mini a záloha proxmox2, lokálne Scannery; predvolene vypnuté
 - [Integrácia a offline dôkazy](docs/bookmakers/) podľa kľúča; niektoré balíky majú dokumenty priamo pri adaptéri. Prevádzkové poznámky sú v `docs/<Bookmaker>/`, párovanie v `docs/Matching/`.
 - prevádzka: [docs/Operations/](docs/Operations/), [deploy/production/README.md](deploy/production/README.md)
@@ -44,9 +45,19 @@ python -m unittest surebet.ingestion.tests_registry surebet.ingestion.tests_adap
 python -m unittest tests.analytics.test_registry_roles surebet.execution.tests_r45_live surebet.execution.tests_pilot_ledger
 python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/test_gate.py"
 python "$PYTHONPATH/.opencode/skills/bookmaker-integration/scripts/check_integration.py" --all
-python -m surebet.tests
+python -m surebet.tests           # celá offline sada, predvolene najviac 6 súbežných sád
+python -m unittest surebet.tests_runner  # izolácia, návratové kódy a ukončenie spúšťača
 node "$PYTHONPATH/tools/bet365-cdp/test-tipos.mjs"
 ```
+
+`python -m surebet.tests --list` vypíše vstupné body vrátane adaptérov z registra.
+`--jobs 1` ich spustí sériovo v uvedenom poradí, `--jobs 2` až `--jobs 8` súbežne.
+Na macOS a Linuxe dostane každá sada vlastný proces, pracovný adresár, `HOME` a krátky
+súrodenecký `TMPDIR`. Spúšťač použije bezpečný absolútny `TMPDIR` do 40 bajtov,
+inak `/tmp`. Po ukončení skupiny procesov vypíše výstup a zmaže dáta sady. Cache `.pyc`
+sa zdieľa iba počas jedného behu. Neúplný register, chyba, predčasný koniec alebo
+ponechaný podproces znamenajú neúspech. `surebet-release` testuje balík vždy sériovo;
+platí to aj pri staršom skripte vďaka rozpoznaniu adresára `releases/.build-REV`.
 
 CI na každom PR spúšťa aj `surebet.arbitrage_calc_tests`, `surebet.arbitrage_alt_tests` a testy v `tests/analytics/`.
 Pri zmene výpočtov spusti tieto moduly aj lokálne z dočasného adresára.
@@ -68,3 +79,6 @@ Zdroje sa spúšťajú/zastavujú a odmietnutia obnovujú aj z Inspectora (Prev�
 SSH tunel; obnova ide len cez `surebetctl resume` s review incidentu a nikdy neobchádza guard ani odmietnutie
 upstreamu. Postup je v [deploy/production/README.md](deploy/production/README.md).
 BetTracker: [denné zálohy, kontrola obnovy a postup pred nasadením](docs/redesign-bettracker-api.md#zálohy-pred-nasadením).
+
+V operátorskom Inspectore otvor **Server** (`#server`) pre rezervu RAM do STOP, grafy zdrojov,
+revízie služieb, stav záloh a uložené profily. [Zdroje a obmedzenia meraní](docs/SHARED_CONTRACTS.md#diagnostika-servera).
