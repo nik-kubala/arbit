@@ -43,6 +43,7 @@ from pathlib import Path
 from typing import Any
 
 from .. import arbitrage, identity, markets, settlement
+from ..bookmaker_registry import account_access_stopped, account_destination_stopped
 from ..settlement_tiers import settlement_tiers as eval_settlement_tiers
 from .adapter import (
     CancelTicketRequest,
@@ -1852,6 +1853,13 @@ def _build_leg_fill_payload(
     }
 
 
+def _require_access_after_claim(access_stopped: Callable[[], bool]) -> None:
+    # A local veto is not a provider receipt. Once claimed, preserve the
+    # unresolved intent and use the existing uncertainty/HALT path.
+    if access_stopped():
+        raise PilotAdapterAnomalyError(PilotAnomalyCode.UNCERTAIN, "access_stop")
+
+
 def _logged_in_warm_bookmakers(status: Mapping[str, Any], session_keeper: Any = None) -> list[str]:
     """Return canonical session bookmakers marked ``logged_in is True`` in deterministic order."""
     sessions = status.get("sessions") if isinstance(status, Mapping) else None
@@ -1862,7 +1870,7 @@ def _logged_in_warm_bookmakers(status: Mapping[str, Any], session_keeper: Any = 
         bk
         for bk in SESSION_BOOKMAKERS
         if isinstance(sessions.get(bk), Mapping) and sessions[bk].get("logged_in") is True
-        and not sessions[bk].get("auto_login_hold") and not (callable(stopped) and stopped(bk))
+        and not sessions[bk].get("auto_login_hold") and not account_access_stopped(bk, stopped)
     ]
 
 
@@ -1991,7 +1999,8 @@ class PilotEngine:
         """Return exact ``surebet.pilot.status.v1`` dict."""
         now = self._now(now_ts)
         audit_cnt = self.audit_store.count_attempts()
-        status = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=audit_cnt)
+        status = self.store.build_status(now_ts=now, env=self._env, recent_audit_count=audit_cnt,
+                                         access_check=getattr(self.session_keeper, "access_stopped", None))
         status['enabled_books'] = list(live.enabled(self.store.live_policy()))
         status['enable_live_blockers'].extend(self.ledger_blockers())
         status['can_enable_live'] = not status['enable_live_blockers']
@@ -2108,10 +2117,12 @@ class PilotEngine:
             want, why = bool(desired), str(reason)
             try:
                 send_halted = bool(halted) or bool(self.store.get_config().halted)
-                if want:  # The state may have changed since; only ever downgrade to closing the pool.
-                    want, why = compute_desired_warm(
-                        self.store.build_status(now_ts=self._now(), env=self._env, recent_audit_count=0)
-                    )
+                if want:  # A queued warm request must not restore a revoked session.
+                    current = self.store.build_status(now_ts=self._now(), env=self._env, recent_audit_count=0)
+                    want, why = compute_desired_warm(current)
+                    if bks is not None:
+                        eligible = _logged_in_warm_bookmakers(current, self.session_keeper)
+                        bks[:] = [b for b in bks if b in eligible]
             except Exception as exc:
                 log.warning("warm_sync state read failed, closing the pool: %s", type(exc).__name__)
                 want, why, send_halted = False, "state_unreadable", True
@@ -2165,6 +2176,7 @@ class PilotEngine:
             now_ts=now,
             env=self._env,
             recent_audit_count=audit_cnt,
+            access_check=getattr(self.session_keeper, "access_stopped", None),
         )
         desired, reason = compute_desired_warm(status)
         logged_in_bks = _logged_in_warm_bookmakers(status, self.session_keeper)
@@ -2423,11 +2435,14 @@ class PilotEngine:
         """Actively run read-only ``check_session_health()`` on BOTH FortunaSK & NikeSK before Leg 1 submit."""
         balances: dict[str, int | None] = dict.fromkeys(pair)
         for bm in pair:
+            if account_access_stopped(bm, getattr(self.session_keeper, "access_stopped", None)):
+                return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
+        for bm in pair:
             adapter = self.adapters.get(bm)
             if adapter is None:
                 return (False, PilotAnomalyCode.UNHANDLED_EXCEPTION, bm, "missing_adapter", balances)
             stopped = getattr(self.session_keeper, "access_stopped", None)
-            if callable(stopped) and stopped(bm):
+            if account_access_stopped(bm, stopped):
                 return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
             try:
                 health = adapter.check_session_health()
@@ -2837,6 +2852,17 @@ class PilotEngine:
         leg1_in = gate.leg1
         leg2_in = gate.leg2
         book1, book2 = pair = (canonical_bookmaker(leg1_in.bookmaker), canonical_bookmaker(leg2_in.bookmaker))
+
+        def access_stopped() -> bool:
+            check = getattr(self.session_keeper, "access_stopped", None)
+            return (any(account_access_stopped(b, check) for b in pair)
+                    or any(account_destination_stopped(leg.match_url) for leg in (leg1_in, leg2_in)))
+
+        if access_stopped():
+            return PilotAttemptResult(
+                attempt_id="", execution_id="", mode=run_mode, status=PilotAttemptStatus.ABORTED,
+                execution_state=None, allowed=False, blocks=("access_stop",), reason="access_stop",
+            )
         first, second = self.adapters.get(book1), self.adapters.get(book2)
         dry_only_pair = is_dry_run and is_dry_only_pair(pair)
         if first is None or second is None or (dry_only_pair and not (
@@ -2954,6 +2980,8 @@ class PilotEngine:
         execution_id = f"pilot-{attempt_id}"
         planned_audit_dir = str(self.audit_store.audit_root / attempt_id)
         try:
+            if access_stopped():
+                raise PilotConflictError("access_stop", "access_stop")
             self.store.reserve_attempt(
                 attempt_id=attempt_id,
                 execution_id=execution_id,
@@ -2992,6 +3020,8 @@ class PilotEngine:
                 live_would_skip_reasons=gate.live_would_skip_reasons,
             )
         try:
+            if access_stopped():
+                raise PilotDeferError("access_stop")
             audit = self.audit_store.start_attempt(
                 attempt_id=attempt_id, started_at=now, dry_run=is_dry_run, **({"pair": pair} if pair != PILOT_BOOKMAKERS and self._exec_client is not None else {})
             )
@@ -3693,6 +3723,8 @@ class PilotEngine:
 
             prep1: PilotPrepareResult
             prep2: PilotPrepareResult
+            if access_stopped():
+                raise PilotDeferError("access_stop")
             if use_broker_parallel:
                 assert isinstance(first, UnixSocketBookmakerAdapter)
                 assert isinstance(second, UnixSocketBookmakerAdapter)
@@ -3771,6 +3803,8 @@ class PilotEngine:
                     t_start_wall = _wf_now()
                     t0 = time.monotonic()
                     try:
+                        if access_stopped():
+                            raise PilotDeferError("access_stop")
                         res_obj = ad.prepare_leg(req_obj, audit=audit)
                         return res_obj, None, t_start_wall, round((time.monotonic() - t0) * 1000.0, 2), _wf_now()
                     except Exception as exc_obj:  # noqa: BLE001
@@ -3848,6 +3882,8 @@ class PilotEngine:
                 if snapshot.active_attempt_id != attempt_id:
                     raise PilotConflictError("attempt_not_active", "Pilot attempt is no longer active")
                 reasons: list[str] = []
+                if access_stopped():
+                    reasons.append("access_stop")
                 if not is_dry_run and snapshot.dry_run:
                     reasons.append("dry_run_enabled")
                 if not is_dry_run:
@@ -4170,7 +4206,11 @@ class PilotEngine:
             # DRY-RUN BRANCH (BOTH legs already prepared — 0 submit clicks!)
             # ------------------------------------------------------------------
             if is_dry_run:
-                if dry_only_pair:
+                if access_stopped():
+                    final_status = PilotAttemptStatus.ABORTED
+                    final_reason = "access_stop"
+                    sm.abort(next_cmd("abort_dry_access_stop"), clock_now, reason=final_reason)
+                elif dry_only_pair:
                     # No submit RPC (even simulated) on either side of any dry-only rehearsal.
                     leg1_outcome_label = leg2_outcome_label = PilotSubmitStatus.DRY_RUN_STOPPED.value
                     final_status = PilotAttemptStatus.DRY_RUN_COMPLETE
@@ -4225,6 +4265,10 @@ class PilotEngine:
                             ticket_id=sub1_dry.ticket_id,
                             match=match_name,
                         )
+                    elif access_stopped():
+                        final_status = PilotAttemptStatus.ABORTED
+                        final_reason = "access_stop"
+                        sm.abort(next_cmd("abort_dry_access_stop"), clock_now, reason=final_reason)
                     else:
                         sub2_dry = second.submit_leg(
                             PilotSubmitRequest(
@@ -4494,6 +4538,7 @@ class PilotEngine:
                 "leg2_submit_ms": None,
                 "leg1_to_leg2_gap_ms": None,
             }
+            _require_access_after_claim(access_stopped)
             if isinstance(first, UnixSocketBookmakerAdapter):
                 first.browser_proof = browser_proof
                 first.press_deadline = validity
@@ -5296,6 +5341,7 @@ class PilotEngine:
                                             wf_live_submit["leg1_to_leg2_gap_ms"] = round(
                                                 max(0.0, (l2_submit_mono_t0 - l1_confirmed_mono) * 1000.0), 2
                                             )
+                                    _require_access_after_claim(access_stopped)
                                     if isinstance(nike, UnixSocketBookmakerAdapter):
                                         def hedge_proof(lease):
                                             cfg = self.store.get_config()

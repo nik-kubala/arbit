@@ -1421,6 +1421,18 @@ def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
         pass
 
 
+def _account_stopped(bookmaker: str, url: str) -> bool:
+    # This wrapper can run directly from a checkout or a pinned release.
+    for parent in Path(__file__).resolve().parents:
+        if (parent / "surebet").is_dir():
+            if str(parent) not in sys.path:
+                sys.path.insert(0, str(parent))
+            break
+    from surebet.bookmaker_registry import account_navigation_stopped
+
+    return account_navigation_stopped(bookmaker, url)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -1436,6 +1448,8 @@ def main(argv: list[str] | None = None) -> int:
             # 2. Canonical bookmaker & target URL & collision-free CDP port & isolated profile dir.
             bookmaker = normalize_bookmaker(args.bookmaker)
             target_url = _validate_target_url(args.url or DEFAULT_BOOKMAKER_URLS[bookmaker], args.offline_fixture)
+            if not args.dry_run_preflight and _account_stopped(bookmaker, target_url):
+                raise PreflightFailure("access_stop", exit_code=12)
             cdp_port = _validate_cdp_port(args.cdp_port)
             user_data_dir, profile_mode = resolve_profile_dir(
                 bookmaker=bookmaker,
@@ -1575,6 +1589,10 @@ def main(argv: list[str] | None = None) -> int:
                 _write_sanitized_0600_json(report_path, preflight_report)
             print(json.dumps(preflight_report, sort_keys=True))
             return 0
+
+        if _account_stopped(bookmaker, target_url):
+            print("PHASEB-RO-PROBE FAIL-CLOSED: access_stop", file=sys.stderr)
+            return 12
 
         # Prepare child environment with immutable fail-closed locks and repo root on PYTHONPATH.
         child_env = dict(env)

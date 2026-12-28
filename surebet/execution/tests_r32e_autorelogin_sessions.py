@@ -144,7 +144,7 @@ class _FakeAudit:
 
 
 class TestR32eBridgeAllowlists(unittest.TestCase):
-    def test_keepalive_and_relogin_allow_6_sk_books_and_reject_stake(self) -> None:
+    def test_keepalive_and_relogin_obey_access_stop_and_reject_stake(self) -> None:
         # Live allowlist stays strictly FortunaSK & NikeSK.
         self.assertEqual(ALLOWED_BOOKMAKERS, ("FortunaSK", "NikeSK"))
         self.assertEqual(ALLOWED_BOOKMAKER_SET, frozenset(("FortunaSK", "NikeSK")))
@@ -185,7 +185,7 @@ class TestR32eBridgeAllowlists(unittest.TestCase):
             # Verify Stake was never sent on the wire for relogin/keepalive.
             for sent in broker.received:
                 if sent.get("action") in ("relogin", "keepalive"):
-                    self.assertNotEqual(sent.get("bookmaker"), "Stake")
+                    self.assertNotIn(sent.get("bookmaker"), ("Stake", "MonacoBetSK"))
         finally:
             broker.close()
 
@@ -465,7 +465,7 @@ class TestR32eSessionKeeperWarmLoggedOutRelogin(unittest.TestCase):
             try:
                 now = 1_800_001_000.0
                 store.update_config({"auto_keepalive_enabled": True, "auto_relogin_enabled": True}, now_ts=now)
-                for bm in ("Tipos", "MonacoBetSK"):
+                for bm in ("Tipos", "MonacoBetSK", "Synottip"):
                     store.update_session_state(
                         bm,
                         {
@@ -489,8 +489,8 @@ class TestR32eSessionKeeperWarmLoggedOutRelogin(unittest.TestCase):
                             "healthy": False,
                             "detail": "tipos_guest_detected",
                         },
-                        "MonacoBetSK": {
-                            "bookmaker": "MonacoBetSK",
+                        "Synottip": {
+                            "bookmaker": "Synottip",
                             "status": "logged_out",
                             "logged_in": False,
                             "healthy": False,
@@ -536,13 +536,14 @@ class TestR32eSessionKeeperWarmLoggedOutRelogin(unittest.TestCase):
                 self.assertTrue(res_t["relogin_attempted"])
                 self.assertTrue(store.get_all_sessions()["Tipos"].logged_in)
 
-                res_m, _ran_m = keeper._keepalive_one("MonacoBetSK", now=now, force=True)
+                self.assertEqual(keeper._keepalive_one("MonacoBetSK", now=now, force=True), (None, False))
+                res_m, _ran_m = keeper._keepalive_one("Synottip", now=now, force=True)
                 self.assertTrue(_ran_m)
                 self.assertEqual(res_m["outcome"], "manual_vnc_required")
                 self.assertFalse(res_m["logged_in"])
                 self.assertTrue(res_m["relogin_attempted"])
                 self.assertTrue(res_m["manual_vnc_required"])
-                m_sess = store.get_all_sessions()["MonacoBetSK"]
+                m_sess = store.get_all_sessions()["Synottip"]
                 self.assertTrue(m_sess.manual_vnc_required)
                 self.assertIsNotNone(m_sess.auto_relogin_cooldown_until)
                 self.assertGreater(m_sess.auto_relogin_cooldown_until, now)
@@ -551,7 +552,7 @@ class TestR32eSessionKeeperWarmLoggedOutRelogin(unittest.TestCase):
                 self.assertEqual(bridge.relogin.call_count, 2)
                 self.assertEqual(
                     [c.args[0] for c in bridge.relogin.call_args_list],
-                    ["Tipos", "MonacoBetSK"],
+                    ["Tipos", "Synottip"],
                 )
             finally:
                 store.close()
