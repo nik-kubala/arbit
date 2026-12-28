@@ -14,7 +14,7 @@
    -> `pilot_attempts` SQLite table:
    - Pietraszko (`tabletennis`, 2-leg `h2h`, `FortunaSK x NikeSK`, confirmed + spelling peers)
    - Panczyk (`tabletennis`, 2-leg `h2h`, `NikeSK x FortunaSK`, both confirmed+peers & pure diagnostic)
-   - Verona (`volleyball`, `pts_totals_180.5`, `FortunaSK x MonacoBetSK`, both confirmed+peers & pure diagnostic)
+   - Verona (`volleyball`, `pts_totals_180.5`): MonacoBetSK stays visible under STOP; NikeSK positive control
    - BK Lokomotiva Plzen (`basketball`, 3-leg `h2h_regtime`, `way=3`) rejected in BOTH DRY-RUN and LIVE.
 """
 from __future__ import annotations
@@ -902,21 +902,39 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
         }
         _, blocked, _, _, _ = self._run_replay(confirmed_fx, mode="LIVE", conflict=True)
         self.assertEqual(blocked, [])
-        _, dry, _, _, _ = self._run_replay(confirmed_fx, conflict=True,
-            live_odds={"FortunaSK": "2.03", "MonacoBetSK": "2.10"})
+
+        def stopped_replay(fixtures, **kwargs):
+            lane, attempts, skips, audits, manager = self._run_replay(
+                fixtures, live_odds={"FortunaSK": "2.03", "MonacoBetSK": "2.10"}, **kwargs)
+            self.assertTrue(any(o.get("state") == "active" and o["market"] == "pts_totals_180.5"
+                                and {l["bookmaker"] for l in o["legs"]} == {"FortunaSK", "MonacoBetSK"}
+                                for o in lane))
+            self.assertEqual({s["reason_code"] for s in skips}, {"access_stop"})
+            self.assertEqual((attempts, audits), ([], []))
+            for adapter in manager.adapters.values():
+                self.assertEqual((adapter.prepare_calls, adapter.submit_calls), ([], []))
+
+        def admitted_pair(fixtures):
+            # Keep full positive totals and diagnostic replay coverage on an admitted pair.
+            peer = replace(fixtures["MonacoBetSK"][0], id="1017022037", refs={"nike-betradar": "999002"},
+                           url="https://www.nike.sk/tipovanie/zapas/1017022037")
+            return {"FortunaSK": fixtures["FortunaSK"], "NikeSK": [peer]}
+
+        stopped_replay(confirmed_fx, conflict=True)
+        odds = {"FortunaSK": "2.03", "NikeSK": "2.10"}
+        _, dry, _, _, _ = self._run_replay(admitted_pair(confirmed_fx), conflict=True, live_odds=odds)
         self.assertEqual([a["status"] for a in dry], [PilotAttemptStatus.DRY_RUN_COMPLETE.value])
         # Keep the independent unverified-rule replay without overriding a completed-match verdict.
         self.enterContext(mock.patch.dict("surebet.settlement_profiles.POSTPONEMENT", {}, clear=True))
-        lane_opps, attempts, skips, _, bm_mgr = self._run_replay(
-            confirmed_fx, mode="DRY_RUN", live_odds={"FortunaSK": "2.03", "MonacoBetSK": "2.10"},
-        )
+        stopped_replay(confirmed_fx)
+        lane_opps, attempts, skips, _, bm_mgr = self._run_replay(admitted_pair(confirmed_fx), live_odds=odds)
         self.assertTrue([o for o in lane_opps if o.get("state") == "active"], skips)
         self.assertEqual(len(attempts), 1, f"Verona confirmed attempts={attempts} skips={skips}")
         self.assertEqual(attempts[0]["status"], PilotAttemptStatus.DRY_RUN_COMPLETE.value)
         self.assertEqual(attempts[0]["market"], "pts_totals_180.5")
-        self.assertEqual({attempts[0]["leg1_bookmaker"], attempts[0]["leg2_bookmaker"]}, {"FortunaSK", "MonacoBetSK"})
+        self.assertEqual({attempts[0]["leg1_bookmaker"], attempts[0]["leg2_bookmaker"]}, {"FortunaSK", "NikeSK"})
         self.assertTrue(all(c["dry_run"] and not c["has_guard"] for c in bm_mgr.adapters["FortunaSK"].submit_calls))
-        self.assertTrue(all(c["dry_run"] and not c["has_guard"] for c in bm_mgr.adapters["MonacoBetSK"].submit_calls))
+        self.assertTrue(all(c["dry_run"] and not c["has_guard"] for c in bm_mgr.adapters["NikeSK"].submit_calls))
 
         # Pure diagnostic Verona (spelling mismatch directly between FortunaSK & MonacoBetSK)
         diag_fx = {
@@ -935,9 +953,8 @@ class TestR31dEndToEndFeederReplay(unittest.TestCase):
                 )
             ],
         }
-        diag_opps, diag_attempts, diag_skips, _, _ = self._run_replay(
-            diag_fx, mode="DRY_RUN", live_odds={"FortunaSK": "2.03", "MonacoBetSK": "2.10"},
-        )
+        stopped_replay(diag_fx)
+        diag_opps, diag_attempts, diag_skips, _, _ = self._run_replay(admitted_pair(diag_fx), live_odds=odds)
         self.assertTrue([o for o in diag_opps if o.get("state") == "active"], diag_opps)
         self.assertEqual(len(diag_attempts), 1, f"Verona diag attempts={diag_attempts} skips={diag_skips}")
         self.assertEqual(diag_attempts[0]["status"], PilotAttemptStatus.DRY_RUN_COMPLETE.value)

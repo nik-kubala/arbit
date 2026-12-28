@@ -111,7 +111,7 @@ class SessionTests(unittest.TestCase):
     def test_guest_after_uncertainty_gets_exactly_one_login(self):
         bridge = _Bridge(*[unclear("logged_in_indicator_missing")] * MAX_INCONCLUSIVE_CHECKS, GUEST,
                          relogin=RuntimeError("submit result unknown"))
-        keeper = self.keeper(bridge, "MonacoBetSK")
+        keeper = self.keeper(bridge, "Tipos")
         for _ in range(MAX_INCONCLUSIVE_CHECKS):
             keeper.run_cycle()
             self.now += 130
@@ -119,7 +119,7 @@ class SessionTests(unittest.TestCase):
             self.now += 1300
             keeper.run_cycle()
         self.assertEqual(bridge.relogins, 1)
-        self.assertTrue(self.store.get_session("MonacoBetSK").manual_vnc_required)
+        self.assertTrue(self.store.get_session("Tipos").manual_vnc_required)
 
     def test_gates_stop_at_once_and_are_never_rechecked(self):
         for gate in ("captcha", "challenge_2fa", "cloudflare_waf", "http_403_forbidden"):
@@ -161,7 +161,7 @@ class SessionTests(unittest.TestCase):
 
     def test_site_down_during_login_is_retried_later_not_parked(self):
         # 2026-12-22 12:21:33: Synottip answered HTTP 500 to the login page and stayed logged out for good.
-        for reason, book in (("http_5xx", "Synottip"), ("cpu_psi_high", "MonacoBetSK")):
+        for reason, book in (("http_5xx", "Synottip"), ("cpu_psi_high", "Tipos")):
             with self.subTest(reason=reason):
                 bridge = _Bridge(GUEST, relogin=[{"ok": True, "deferred": True, "defer_reason": reason, "relogin_attempted": False}])
                 keeper = self.keeper(bridge, book)
@@ -191,7 +191,7 @@ class SessionTests(unittest.TestCase):
     def test_long_outage_is_bounded_and_ends_visible(self):
         down = {"ok": True, "deferred": True, "defer_reason": "http_5xx", "relogin_attempted": False}
         for book, bridge in (("Synottip", _Bridge(GUEST, relogin=[dict(down) for _ in range(99)])),
-                             ("MonacoBetSK", _Bridge(GUEST, unclear("http_5xx", transient=True), relogin=[dict(down)]))):
+                             ("Tipos", _Bridge(GUEST, unclear("http_5xx", transient=True), relogin=[dict(down)]))):
             with self.subTest(book=book):
                 keeper = self.keeper(bridge, book)
                 for _ in range(200):
@@ -205,7 +205,7 @@ class SessionTests(unittest.TestCase):
     def test_deferral_after_or_without_certainty_about_submit_is_never_repeated(self):
         for n, reply in enumerate(({"deferred": True, "defer_reason": "http_5xx", "relogin_attempted": True},
                                    {"deferred": True, "defer_reason": "http_5xx", "submit_clicks": 1})):
-            book = ("Synottip", "MonacoBetSK")[n]
+            book = ("Synottip", "Tipos")[n]
             bridge = _Bridge(GUEST, relogin=[{"ok": True, **reply}])
             keeper = self.keeper(bridge, book)
             for _ in range(8):

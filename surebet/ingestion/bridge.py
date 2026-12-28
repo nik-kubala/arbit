@@ -24,7 +24,7 @@ from math import inf
 
 from ..models import Event, Quote, SnapshotMarkets
 from . import am01
-from .contract import (CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market, Selection, is_srl_fixture,
+from .contract import (CLOCK_AHEAD_SEC, INTERVAL, OPEN, Fixture, Market, Selection, Semantics, is_srl_fixture,
                        market_confirmed_at, market_min_multiple, selection_min_multiple)
 from .semantics import engine_market
 from .store import OddsStore
@@ -111,11 +111,25 @@ def _fixture_reason(fx: Fixture, now: float) -> str | None:
     return None
 
 
-def _classify(fx: Fixture, m: Market) -> tuple[str | None, str | None, str | None]:
+_MarketKeys = dict[tuple[str | None, Semantics], str]
+
+
+def _classify(fx: Fixture, m: Market, market_keys: _MarketKeys | None = None) -> tuple[str | None, str | None, str | None]:
     """-> (kľúč scannera, dôvod, detail dôvodu). Len význam; dostupnosť a čerstvosť rieši _availability."""
     if m.semantics is None:
         return None, "unclassified", f"{m.type_id or '-'} | {m.name}" + (f" | {m.note}" if m.note else "")
+    if market_keys is not None:
+        meaning = (fx.sport, m.semantics)
+        try:
+            key = market_keys.get(meaning)
+        except TypeError:  # Nehashovateľný vstup posúdi pôvodná cesta.
+            market_keys = None
+        else:
+            if key:
+                return key, None, None
     key, why = engine_market(fx.sport, m.semantics)
+    if key and market_keys is not None and len(market_keys) < 1024:
+        market_keys[meaning] = key
     return (key, None, None) if key else (None, "engine_unsupported", why)
 
 
@@ -171,11 +185,11 @@ def _availability(fx: Fixture, m: Market, now: float) -> str | None:
     return _availability_at(fx, m, now)[0]
 
 
-def _rows(fx: Fixture) -> list[tuple[Market, str | None, str | None, str | None]]:
+def _rows(fx: Fixture, market_keys: _MarketKeys | None = None) -> list[tuple[Market, str | None, str | None, str | None]]:
     """Význam každého trhu zápasu: (trh, kľúč, dôvod vyradenia, detail). Nezávisí od času.
     Dva trhy s jedným kľúčom sa vyradia oba – okrem intervalových (multigóly + presný počet gólov): rovnaký
     kľúč aj interval znamená rovnaké vyhodnotenie, zlúčia sa a pri spoločnom výsledku ostane vyšší kurz (`_event`)."""
-    rows = [(m, *_classify(fx, m)) for m in fx.markets]
+    rows = [(m, *_classify(fx, m, market_keys)) for m in fx.markets]
     count: dict[str, int] = {}
     for _, key, _, _ in rows:
         if key:
@@ -218,7 +232,7 @@ def _same_classification(before: tuple[Market, ...], after: tuple[Market, ...]) 
     return True
 
 
-def _static(fx: Fixture, old: _Static | None = None) -> _Static:
+def _static(fx: Fixture, old: _Static | None = None, market_keys: _MarketKeys | None = None) -> _Static:
     if old is not None and old.sport == fx.sport:
         if old.markets is fx.markets:
             return old
@@ -228,7 +242,7 @@ def _static(fx: Fixture, old: _Static | None = None) -> _Static:
     uncls: dict[str, int] | None = None
     unsup: dict[str, int] | None = None
     supported = []
-    for i, (_, key, why, detail) in enumerate(_rows(fx)):
+    for i, (_, key, why, detail) in enumerate(_rows(fx, market_keys)):
         if key:
             supported.append((i, key))
             continue
@@ -524,7 +538,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
            deadline: float | None = None, origin: dict[str, tuple] | None = None,
            *, token: tuple[str, int, int] | None = None,
            revision: tuple | None = None,
-           cache: tuple[_Memo, _Memo] | None = None) -> Event | None:
+           cache: tuple[_Memo, _Memo] | None = None, market_keys: _MarketKeys | None = None) -> Event | None:
     """`deadline` = dokedy je použiteľný samotný zdroj. Kurz v zozname, ktorý si scanner drží v cache,
     nesmie platiť dlhšie než zdroj, z ktorého prišiel (mlčiaci zdroj = stiahnuté kurzy).
     `origin` (dashboard: zápas zložený z viacerých prúdov) = trh -> (prúd, jeho deadline[, token spojitosti]);
@@ -571,7 +585,7 @@ def _event(fx: Fixture, source: str, bookmaker: str, now: float, rep: Report,
         markets = _retime_markets(old, deadline)
         id_src = old.id_src if old.id_src is not None else (bookmaker, source)
         return _make_event(fx, old.meta, markets, id_src)
-    st = _static(fx, old.static if old else previous)
+    st = _static(fx, old.static if old else previous, market_keys)
     if cache:
         cache[1][fx.id] = st  # aj neexportovateľné zápasy si ponechajú klasifikáciu
     if st.rejections:

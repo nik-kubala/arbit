@@ -32,13 +32,15 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "22"
-      - run: python3 -m pip install --disable-pip-version-check -r requirements.txt
+      # Len klient Playwright. Testy používajú lokálny Chrome z obrazu runnera.
+      - run: python3 -m pip install --disable-pip-version-check -r requirements.txt playwright==1.66.1
       - name: Settlement a analytika súbežne s registrom, exekúciou a nasadením
         shell: bash
         env:
           PYTHONPATH: ${{ github.workspace }}
           PYTHONPYCACHEPREFIX: ${{ runner.temp }}/python-cache
           PYTHONDONTWRITEBYTECODE: ""
+          PHASE_B_LIVE_EXECUTION: "0"
         run: |
           (
             cd "$(mktemp -d)"
@@ -57,6 +59,10 @@ jobs:
             python3 -m unittest surebet.inspector.tests_episode_verification
             cd "$(mktemp -d)"
             python3 -m unittest surebet.tests_log_redaction
+            cd "$(mktemp -d)"
+            python3 -m unittest \
+              surebet.inspector.redesign.tests_resources \
+              surebet.inspector.redesign.tests_resource_backups
           ) &
           core=$!
           (
@@ -70,6 +76,15 @@ jobs:
               surebet.execution.tests_pilot_safety \
               surebet.execution.tests_state_machine
             cd "$(mktemp -d)"
+            python3 -m unittest \
+              surebet.execution.tests_adapter_replay \
+              surebet.execution.tests_pilot_engine \
+              surebet.execution.tests_pilot_warm_parallel
+            cd "$(mktemp -d)"
+            CHROME_FOR_TESTING="$(command -v google-chrome)"
+            export CHROME_FOR_TESTING
+            python3 -m unittest surebet.execution.adapters.tests_leg_identity
+            cd "$(mktemp -d)"
             python3 "$GITHUB_WORKSPACE/deploy/test_systemd_graph.py"
             python3 "$GITHUB_WORKSPACE/deploy/test_browser_launcher.py"
             python3 "$GITHUB_WORKSPACE/deploy/phase-b/test_deploy_phase_b.py"
@@ -81,6 +96,13 @@ jobs:
           wait "$core" || rc=1
           wait "$safety" || rc=1
           exit "$rc"
+      - name: Izolácia testov, ukončenie procesov a sériový test vydania
+        shell: bash
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: |
+          cd "$(mktemp -d)"
+          python3 -m unittest surebet.tests_runner
       - name: Testy nezapísali nič do repozitára
         run: test -z "$(git status --porcelain | tee /dev/stderr)"
 

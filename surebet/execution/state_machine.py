@@ -248,6 +248,47 @@ class ProviderOutcomeProof:
             )
 
 
+@dataclass(frozen=True, kw_only=True)
+class SubmissionProof(ProviderOutcomeProof):
+    """One provider response to a specific intent. A rejection issues no ticket."""
+
+    intent_id: str
+    fixture: str
+    market_id: str
+    selection_id: str
+    outcome: str
+    accepted_at: float | None = None
+    accepted_cents: int | None = None
+    accepted_odds: Any = None
+
+
+@dataclass(frozen=True, kw_only=True)
+class Leg1ReceiptProof(ProviderOutcomeProof):
+    """Original ticket terms observed together in one provider response.
+
+    A plain ProviderOutcomeProof proves only the fill. Keep its serialized
+    shape unchanged for replay of commands written before receipt binding.
+    """
+
+    intent_id: str
+    fixture: str
+    market_id: str
+    selection_id: str
+    outcome: str
+    accepted_at: float
+    storno_activated: bool
+    ticket_storno_deadline_at: float
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if (not isinstance(self.ticket_id, str) or not self.ticket_id.strip()
+                or type(self.intent_id) is not str or not self.intent_id.strip()
+                or type(self.storno_activated) is not bool
+                or any(type(t) not in (int, float) or not _is_finite_num(t)
+                       for t in (self.accepted_at, self.observed_at, self.ticket_storno_deadline_at))):
+            raise ExecutionError("Invalid Leg 1 receipt evidence")
+
+
 @dataclass(frozen=True)
 class TransitionOutcome:
     """Return value from state machine operations, including replay flag and submit allowance."""
@@ -286,15 +327,40 @@ def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
     )
 
 
-def _selection_identity(leg: LegQuote) -> tuple[str, ...] | None:
+def _selection_identity(leg: LegQuote | Leg1ReceiptProof | SubmissionProof) -> tuple[str, ...] | None:
     """Bookmaker is checked separately. A price refresh cannot retarget the hedge."""
     identity = (leg.fixture, leg.market_id, leg.selection_id, leg.outcome)
-    return identity if all(isinstance(part, str) and part.strip() for part in identity) else None
+    return identity if all(type(part) is str and part.strip() for part in identity) else None
 
 
-def _same_selection(planned: LegQuote, quote: LegQuote) -> bool:
+def _same_selection(planned: LegQuote, quote: LegQuote | Leg1ReceiptProof | SubmissionProof) -> bool:
     expected = _selection_identity(planned)
     return expected is not None and expected == _selection_identity(quote)
+
+
+def _require_submission_proof(proof: ProviderOutcomeProof, leg: LegQuote, intent_id: str,
+                              submitted: float | None, now: float, *, rejected: bool,
+                              ticket_id: str | None, accepted_at: float | None,
+                              accepted_cents: int | None, accepted_odds: Any) -> None:
+    if (not isinstance(proof, SubmissionProof) or proof.intent_id != intent_id
+            or not _same_selection(leg, proof) or not _is_finite_num(submitted)
+            or not submitted <= proof.observed_at <= now):
+        raise ExecutionError("Unbound or stale provider response")
+    kind = proof.evidence_type.strip().lower()
+    if rejected:
+        if (kind != "provider_rejection_receipt" or any(v is not None for v in (
+                ticket_id, accepted_at, accepted_cents, accepted_odds, proof.ticket_id,
+                proof.accepted_at, proof.accepted_cents, proof.accepted_odds))):
+            raise ExecutionError("Expected an explicit rejection without a fill")
+        return
+    if (kind not in {"provider_ticket_query", "provider_order_status", "provider_receipt", "account_history_ticket"}
+            or type(ticket_id) is not str or not ticket_id.strip()
+            or ticket_id != proof.ticket_id or ticket_id != ticket_id.strip()
+            or not _is_finite_num(accepted_at) or not _is_finite_num(proof.accepted_at)
+            or proof.accepted_at != accepted_at or not submitted <= accepted_at <= proof.observed_at
+            or not _is_strict_int(proof.accepted_cents) or proof.accepted_cents != accepted_cents
+            or parse_price_fraction(proof.accepted_odds) != parse_price_fraction(accepted_odds)):
+        raise ExecutionError("Provider response does not establish this fill")
 
 
 def _same_future_start(planned: Any, observed: Any, now: float) -> bool:
@@ -306,6 +372,10 @@ def _conditional_deadline(bookmaker: str, accepted_at: float) -> float | None:
     seconds = get_storno_rule(bookmaker).min_window_seconds
     if seconds is None:
         return None
+    return _deadline_after(accepted_at, seconds)
+
+
+def _deadline_after(accepted_at: float, seconds: int) -> float:
     # Match the decimal window check without rounding the stored upper bound up.
     bound = Decimal(str(accepted_at)) + seconds
     deadline = min(float(bound), accepted_at + seconds)
@@ -313,21 +383,35 @@ def _conditional_deadline(bookmaker: str, accepted_at: float) -> float | None:
 
 
 def _protected_leg1(leg: LegQuote, runtime: Mapping[str, Any], activated: bool | None,
-                    deadline: float | None) -> LegQuote:
+                    deadline: float | None, *, now_ts: float | None = None) -> LegQuote:
     """A later receipt or a restart cannot extend or reactivate prior protection."""
     prior = runtime.get("leg1_storno_deadline_at")
-    if prior is None and leg.ticket_storno_deadline_at is None and runtime.get("leg1_accepted_at") is not None:
-        # Older accepted rows may predate persistence of the conditional window.
-        prior = _conditional_deadline(leg.bookmaker, runtime["leg1_accepted_at"])
-    deadlines = (leg.ticket_storno_deadline_at, prior, deadline)
+    deadlines = (leg.ticket_storno_deadline_at, runtime.get("leg1_prepared_deadline_at"), prior, deadline)
     if any(t is not None and not _is_finite_num(t) for t in deadlines):
         raise ValueError("Invalid Leg 1 storno deadline")
+    # Legacy rows can contain a True copied from the plan, even following a
+    # crash. Only a new acceptance transition can establish provenance.
+    accepted = runtime.get("leg1_accepted_at") is not None
+    source = runtime.get("leg1_protection_source")
+    queried = runtime.get("leg1_reconciled_at")
+    proven = (not accepted or (source == "submit" and
+              (prior is not None or not get_storno_rule(leg.bookmaker).online_conditional)) or
+              (source == "ticket" and now_ts is not None and _is_finite_num(queried)
+               and queried <= now_ts and prior is not None))
     return replace(
         leg,
-        storno_activated=(leg.storno_activated is True and runtime.get("leg1_storno_activated", True) is True
+        storno_activated=(proven and leg.storno_activated is True
+                          and runtime.get("leg1_storno_activated", not accepted) is True
                           and (activated is None or activated is True)),
         ticket_storno_deadline_at=min((t for t in deadlines if t is not None), default=None),
     )
+
+
+def _deadline_value(deadline: float) -> int | float:
+    """Equivalent integer/float seconds must replay without rounding a deadline up."""
+    if type(deadline) not in (int, float) or not _is_finite_num(deadline):
+        raise ValueError("Storno deadline must be a finite timestamp")
+    return int(deadline) if deadline == int(deadline) else deadline
 
 
 def _receipt_evidence(activated: bool | None, deadline: float | None) -> dict[str, Any]:
@@ -338,10 +422,7 @@ def _receipt_evidence(activated: bool | None, deadline: float | None) -> dict[st
             raise ValueError("storno_activated must be a bool or None")
         evidence["storno_activated"] = activated
     if deadline is not None:
-        if type(deadline) not in (int, float) or not _is_finite_num(deadline):
-            raise ValueError("ticket_storno_deadline_at must be a finite timestamp")
-        # Equivalent integer/float seconds must replay without rounding a deadline up.
-        evidence["ticket_storno_deadline_at"] = int(deadline) if deadline == int(deadline) else deadline
+        evidence["ticket_storno_deadline_at"] = _deadline_value(deadline)
     return evidence
 
 
@@ -862,7 +943,7 @@ class ExecutionStateMachine:
         details: Mapping[str, Any] | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
-        """Transition PLANNED or LEG1_REJECTED cleanly to terminal ABORTED."""
+        """Abort a clean refusal or quarantine a legacy unproven rejection."""
         if not _is_finite_num(now_ts):
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "abort", "reason": reason, "details": dict(details or {})}
@@ -874,6 +955,11 @@ class ExecutionStateMachine:
         self.refresh()
         self._assert_state_in({ExecutionState.PLANNED, ExecutionState.LEG1_REJECTED}, "abort")
 
+        # Older reconciliations could mark an unrelated rejection as definitive.
+        manual = self.state == ExecutionState.LEG1_REJECTED and not self._safe_refusal("LEG1")
+        if manual:
+            reason = "unbound_leg1_rejection"
+
         def _upd(rt: dict[str, Any]) -> dict[str, Any]:
             rt["terminal_reason"] = reason
             return rt
@@ -883,8 +969,8 @@ class ExecutionStateMachine:
             self.execution_id,
             command_kind="ABORT",
             allowed_from={ExecutionState.PLANNED, ExecutionState.LEG1_REJECTED},
-            to_state=ExecutionState.ABORTED,
-            event_type="EXECUTION_ABORTED",
+            to_state=ExecutionState.MANUAL_INTERVENTION_REQUIRED if manual else ExecutionState.ABORTED,
+            event_type="LEG1_REJECTION_UNPROVEN" if manual else "EXECUTION_ABORTED",
             payload=payload,
             runtime_updater=_upd,
             result_builder=lambda st, rt: {"state": st.value, "reason": reason},
@@ -893,6 +979,24 @@ class ExecutionStateMachine:
         )
         self.refresh()
         return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
+
+    def _clock_rolled_back(self, now_ts: float) -> bool:
+        # A later non-financial transition (e.g. failed preparation) can have
+        # an earlier timestamp. updated_at alone loses the prior observation.
+        return any(entry.recorded_at > now_ts for entry in self.journal.list_entries(self.execution_id))
+
+    def _safe_refusal(self, phase: str) -> bool:
+        # Direct refusals are distinct from uncertain intents resolved by a
+        # later query. Old RECONCILED rows lack the bound rejection marker.
+        intent = next((i for i in self.journal.list_intents(self.execution_id) if i.phase == phase), None)
+        if intent is None:
+            # A failed preparation can legitimately have no Leg 2 intent.
+            return (phase == "LEG2" and self.runtime.get("leg2_submitted_at") is None
+                    and self.runtime.get("uncertain_phase") != phase)
+        if intent.status == "REJECTED":
+            return True
+        return (intent.status == "RECONCILED"
+                and self.runtime.get(f"{phase.lower()}_rejection_intent") == intent.intent_id)
 
     def begin_leg1_submit(
         self,
@@ -906,6 +1010,7 @@ class ExecutionStateMachine:
         roi_pct: float | int | Decimal | Fraction | None = None,
         review_approved: bool = False,
         kill_switch_active: bool = False,
+        prepared_deadline_at: float | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Gate pre-submit invariants and persist durable LEG1 intent BEFORE external submit."""
@@ -931,6 +1036,8 @@ class ExecutionStateMachine:
             "review_approved": bool(review_approved),
             "kill_switch_active": kill_switch_active,
         }
+        if prepared_deadline_at is not None:
+            req_payload["prepared_deadline_at"] = _deadline_value(prepared_deadline_at)
         expected_kinds = {"LEG1_PRE_SUBMIT_INTENT", "PRE_SUBMIT_ABORT"}
         replay = self.journal.replay_if_committed(
             command_id,
@@ -955,8 +1062,15 @@ class ExecutionStateMachine:
             review_approved=review_approved,
             kill_switch_active=kill_switch_active,
         )
-        if not eval_res.allowed or w is None or w <= 0:
+        expired = (prepared_deadline_at is not None and
+                   (prepared_deadline_at <= now_ts or prepared_deadline_at - now_ts < self.policy.storno_safety_margin_sec))
+        rollback = self._clock_rolled_back(now_ts)
+        if not eval_res.allowed or w is None or w <= 0 or expired or rollback:
             reasons = list(eval_res.block_codes)
+            if rollback:
+                reasons.append("storno_clock_rollback")
+            if expired:
+                reasons.append("storno_window_expired")
             if w is None or w <= 0:
                 reasons.append("non_positive_worst_net")
             reasons = list(dict.fromkeys(reasons))
@@ -994,6 +1108,8 @@ class ExecutionStateMachine:
 
         def _upd_sub(r: dict[str, Any]) -> dict[str, Any]:
             r["leg1_submitted_at"] = float(now_ts)
+            if prepared_deadline_at is not None:
+                r["leg1_prepared_deadline_at"] = prepared_deadline_at
             return r
 
         res = self.journal.record_transition(
@@ -1039,20 +1155,39 @@ class ExecutionStateMachine:
 
     def _record_leg1_acceptance(
         self, runtime: dict[str, Any], ticket_id: str, cents: int, odds: str, accepted_at: float,
-        activated: bool | None, deadline: float | None,
+        activated: bool | None, deadline: float | None, *, reconciliation: ProviderOutcomeProof | None = None,
     ) -> dict[str, Any]:
         # A failed Leg 2 prepare can lead straight to cancellation, bypassing the hedge gate.
-        protected = _protected_leg1(self.leg1, runtime, activated, deadline)
-        limit = protected.ticket_storno_deadline_at
-        if limit is None:
-            limit = _conditional_deadline(protected.bookmaker, float(accepted_at))
+        leg = self.leg1
+        rule = get_storno_rule(leg.bookmaker)
+        source = "submit"
+        if reconciliation is not None:
+            # Hints can revoke or shorten the provider terms, never establish
+            # protection. In particular, never restart a window at query time.
+            if isinstance(reconciliation, Leg1ReceiptProof):
+                source = "ticket"
+                activated = reconciliation.storno_activated and activated is not False
+                limits = [reconciliation.ticket_storno_deadline_at, deadline, leg.event_start_at]
+                seconds = rule.window_seconds or rule.min_window_seconds
+                if seconds is not None:
+                    limits.append(_deadline_after(float(accepted_at), seconds))
+                deadline = min(t for t in limits if t is not None)
+            else:
+                source = None
+                activated = False
+        elif rule.online_conditional:
+            activated = activated is True
+            if deadline is None:
+                deadline = _conditional_deadline(leg.bookmaker, float(accepted_at))
+        protected = _protected_leg1(leg, runtime, activated, deadline)
         runtime.update(
             leg1_ticket_id=ticket_id.strip(),
             leg1_accepted_cents=cents,
             leg1_accepted_odds=odds,
             leg1_accepted_at=float(accepted_at),
+            leg1_protection_source=source,
             leg1_storno_activated=protected.storno_activated,
-            leg1_storno_deadline_at=limit,
+            leg1_storno_deadline_at=protected.ticket_storno_deadline_at,
         )
         return runtime
 
@@ -1316,6 +1451,7 @@ class ExecutionStateMachine:
         *,
         outcome: str,
         proof: ProviderOutcomeProof | None = None,
+        ticket_id: str | None = None,
         accepted_cents: int | None = None,
         accepted_odds: Any = None,
         accepted_at: float | None = None,
@@ -1334,6 +1470,7 @@ class ExecutionStateMachine:
         odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg1",
+            **({"ticket_id": ticket_id} if ticket_id is not None else {}),
             "outcome": outcome,
             "proof": proof,
             "accepted_cents": accepted_cents,
@@ -1379,7 +1516,13 @@ class ExecutionStateMachine:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 1")
 
         if outcome == "rejected":
+            _require_submission_proof(proof, self.leg1, f"{self.execution_id}:LEG1",
+                                      self.runtime.get("leg1_submitted_at"), now_ts, rejected=True,
+                                      ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
+                                      accepted_odds=accepted_odds)
+
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
+                r["leg1_rejection_intent"] = proof.intent_id
                 r["leg1_reject_reason"] = reason or "reconciled_rejected"
                 return r
 
@@ -1399,11 +1542,19 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
-        if not proof.ticket_id or not proof.ticket_id.strip():
+        if (not isinstance(proof.ticket_id, str) or not proof.ticket_id.strip()
+                or (ticket_id is not None and proof.ticket_id != ticket_id)):
             raise ExecutionError("ProviderOutcomeProof.ticket_id required for confirmed/capped Leg 1")
         f_odds = parse_price_fraction(accepted_odds)
         if f_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
             raise ValueError("reconcile_leg1 confirmed/capped requires valid accepted_cents, accepted_odds, accepted_at")
+        if (proof.evidence_type.strip().lower() == "provider_rejection_receipt"
+                or not accepted_at <= proof.observed_at <= now_ts):
+            raise ExecutionError("Provider evidence does not establish this Leg 1 acceptance")
+        if isinstance(proof, Leg1ReceiptProof) and (
+                proof.intent_id != f"{self.execution_id}:LEG1" or proof.accepted_at != accepted_at
+                or not _same_selection(self.leg1, proof)):
+            raise ExecutionError("Leg 1 receipt does not match the fill")
         sub_at = self.runtime.get("leg1_submitted_at")
         if sub_at is not None and float(accepted_at) < float(sub_at):
             raise ValueError("accepted_at cannot precede leg1_submitted_at")
@@ -1417,8 +1568,9 @@ class ExecutionStateMachine:
         odds_str = _format_exact_price(accepted_odds)
 
         def _upd_acc(r: dict[str, Any]) -> dict[str, Any]:
+            r["leg1_reconciled_at"] = float(now_ts)
             return self._record_leg1_acceptance(r, proof.ticket_id, accepted_cents, odds_str, accepted_at,
-                                                storno_activated, ticket_storno_deadline_at)
+                                                storno_activated, ticket_storno_deadline_at, reconciliation=proof)
 
         res = self.journal.record_transition(
             command_id,
@@ -1700,7 +1852,7 @@ class ExecutionStateMachine:
         assert leg1_odds_frac is not None
         leg1_accepted_at = float(rt["leg1_accepted_at"])
         l1 = replace(
-            _protected_leg1(self.leg1, rt, storno_activated, ticket_storno_deadline_at),
+            _protected_leg1(self.leg1, rt, storno_activated, ticket_storno_deadline_at, now_ts=now_ts),
             price=leg1_odds_frac,
             confirmed_at=leg1_accepted_at,
             status="open",
@@ -1741,6 +1893,8 @@ class ExecutionStateMachine:
         from .live_policy import fresh_hedge
 
         planned_leg2 = self.leg2
+        if self._clock_rolled_back(now_ts):
+            reasons.append("storno_clock_rollback")
         if not _same_selection(planned_leg2, l2_q):
             reasons.append("leg2_identity_mismatch")
         # A replacement quote must not erase a conflicting recalc stored before restart.
@@ -1790,7 +1944,8 @@ class ExecutionStateMachine:
         check_storno = pol.enforce_storno_window_before_leg2 and (
             pol.require_online_cancellable_leg1 or l1_rule.is_verified_online_cancellable
         )
-        if check_storno:
+        if (check_storno or rt.get("leg1_protection_source") != "submit" or l1_rule.online_conditional
+                or l1.ticket_storno_deadline_at is not None):
             margin = pol.storno_safety_margin_sec if storno_safety_margin_sec is None else storno_safety_margin_sec
             block = _protection_block(l1, leg1_accepted_at, float(now_ts), bool(snap["is_live"]), margin)
             if block:
@@ -2048,6 +2203,7 @@ class ExecutionStateMachine:
         *,
         outcome: str,
         proof: ProviderOutcomeProof | None = None,
+        ticket_id: str | None = None,
         accepted_cents: int | None = None,
         accepted_odds: Any = None,
         accepted_at: float | None = None,
@@ -2062,6 +2218,7 @@ class ExecutionStateMachine:
         odds_norm = _format_exact_price(accepted_odds) if accepted_odds is not None and parse_price_fraction(accepted_odds) is not None else accepted_odds
         payload = {
             "action": "reconcile_leg2",
+            **({"ticket_id": ticket_id} if ticket_id is not None else {}),
             "outcome": outcome,
             "proof": proof,
             "accepted_cents": accepted_cents,
@@ -2105,8 +2262,13 @@ class ExecutionStateMachine:
         if canonical_bookmaker(proof.bookmaker) != self.runtime["leg2_bookmaker"]:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 2")
 
+        _require_submission_proof(proof, self.leg2, f"{self.execution_id}:LEG2",
+                                  self.runtime.get("leg2_submitted_at"), now_ts, rejected=outcome == "rejected",
+                                  ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
+                                  accepted_odds=accepted_odds)
         if outcome == "rejected":
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
+                r["leg2_rejection_intent"] = proof.intent_id
                 r["leg2_reject_reasons"] = [reason or "reconciled_rejected"]
                 return r
 
@@ -2126,16 +2288,11 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
-        if not proof.ticket_id or not proof.ticket_id.strip():
-            raise ExecutionError("ProviderOutcomeProof.ticket_id required for confirmed Leg 2")
         f_odds = parse_price_fraction(accepted_odds)
         if f_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
             raise ValueError("reconcile_leg2 confirmed requires valid accepted_cents, accepted_odds, accepted_at")
 
         rt = self.runtime
-        sub_at = rt.get("leg2_submitted_at")
-        if sub_at is not None and float(accepted_at) < float(sub_at):
-            raise ValueError("accepted_at cannot precede leg2_submitted_at")
         leg1_cents = int(rt["leg1_accepted_cents"])
         leg1_odds_frac = _parse_stored_price(rt["leg1_accepted_odds"])
         assert leg1_odds_frac is not None
@@ -2230,8 +2387,14 @@ class ExecutionStateMachine:
         if leg1_accepted_at is None or leg1_cents is None or not leg1_ticket_id:
             raise InvalidStateTransitionError("Leg 1 acceptance details required before storno")
 
-        protected = _protected_leg1(l1, rt, storno_activated, ticket_deadline_at)
+        protected = _protected_leg1(l1, rt, storno_activated, ticket_deadline_at, now_ts=now_ts)
         reason = _protection_block(protected, float(leg1_accepted_at), float(now_ts), bool(snap["is_live"]), eff_margin)
+        if not self._safe_refusal("LEG2"):
+            reason = "unbound_leg2_rejection"
+        elif "storno_window_expired" in rt.get("leg2_reject_reasons", ()):
+            reason = "storno_window_expired"
+        elif self._clock_rolled_back(now_ts):
+            reason = "storno_clock_rollback"
         if reason:
 
             def _upd_man(r: dict[str, Any]) -> dict[str, Any]:

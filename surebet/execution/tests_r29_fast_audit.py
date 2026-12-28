@@ -318,6 +318,7 @@ class TestFastVisualAuditPrepareLeg(unittest.TestCase):
                 prep = _prepare_fortuna(adapter)
                 self.assertTrue(prep.ready)
                 self.assertEqual(len(calls_live), 2)
+                adapter.receipt_binding_verified = True
                 sub = adapter.submit_leg(prep, dry_run=False, leg="LEG1")
                 self.assertEqual(sub.status, AdapterSubmitStatus.ACCEPTED)
                 self.assertEqual(state_live["submit_clicks"], 1)

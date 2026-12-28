@@ -13,6 +13,7 @@ import {
 import { createArchiveSummaryBar, renderArchiveReturnBadge } from './preview_archive.js';
 import { createBetTrackerV2Controller } from './preview_bt.js';
 import { drawArtwork, updateTelemetry } from './obsidian.js';
+import { mountResources } from './resources.js';
 
 const $ = selector => document.querySelector(selector);
 const notice = $('#notice'), list = $('#list'), detail = $('#detail');
@@ -45,7 +46,7 @@ const BT_V2_VIEW_MAP = {
 };
 const pagePath = () => (typeof location !== 'undefined' && location?.pathname ? location.pathname : 'static/preview.html');
 const href = key => pagePath() + '#' + key;
-let analytics, closeProxy;
+let analytics, closeProxy, closeResources;
 let page, tracker, selected, shown, snapshot, arbPayload, liveSource = null;
 let rows = [], total, cursor, historyMode;
 let twoLegOnly = false, realizableOnly = false, presetsLoaded = false;
@@ -595,6 +596,7 @@ search.oninput = order.onchange = $('#advanced').oninput = change;
 if (!trackerEnabled) delete pages.tracker;
 if (liveArbEnabled) {
   pages.analytika = ['Analytika', 'trend'];
+  if (meta?.resources) pages.server = ['Server', 'database'];
   pages.proxy = ['Proxy', 'server'];
 }
 $('#wallet').hidden = !trackerEnabled;
@@ -622,7 +624,7 @@ async function route() {
   const key = location.hash.slice(1);
   page = (trackerEnabled && personal.includes(key)) || Object.hasOwn(pages, key) ? key : 'ponuky';
   const tab = personal.includes(page) ? 'tracker' : page;
-  const title = pages[tab][0];
+  const title = tab === 'server' ? 'Zdroje servera a diagnostika' : pages[tab][0];
   document.title = title + ' · Surebet';
   $('h1').textContent = title;
   $('#instrument').hidden = tab !== 'ponuky';
@@ -637,6 +639,8 @@ async function route() {
   helperCtrl?.stop();
   analytics?.unmount();
   analytics = null;
+  closeResources?.();
+  closeResources = null;
   closeProxy?.();
   closeProxy = null;
   tracker?.unmount();
@@ -651,6 +655,7 @@ async function route() {
   $('#calculator').hidden = tab !== 'vypocet';
   $('#tracker').hidden = tab !== 'tracker';
   $('#analytics').hidden = tab !== 'analytika';
+  $('#resources').hidden = tab !== 'server';
   $('#proxy').hidden = tab !== 'proxy';
   $('#proxy').replaceChildren();
   $('#stamp').hidden = notice.hidden = page !== 'ponuky';
@@ -661,6 +666,10 @@ async function route() {
   } else {
     archiveSummary.hide();
     archiveSummarySlot.hidden = true;
+  }
+  if (tab === 'server') {
+    closeResources = mountResources($('#resources'));
+    return;
   }
   if (tab === 'proxy') {
     closeProxy = mountOperatorProxy($('#proxy'), { operator: liveArbEnabled });

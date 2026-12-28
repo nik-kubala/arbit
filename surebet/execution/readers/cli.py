@@ -33,7 +33,7 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
-from urllib.parse import unquote, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 from ... import bookmaker_registry
 from ...proxy_probe import preflight_tcp
@@ -64,6 +64,7 @@ from .models import (
 )
 from .registry import probe_readonly_page
 from .selectors import get_selector_spec
+from .waf import _extract_response_meta
 
 PHASE_B_PROXY_CONFIG_ENV: str = "PHASE_B_PROXY_CONFIG"
 PHASE_B_RO_PROXY_CONFIG_ENV: str = "PHASE_B_RO_PROXY_CONFIG"
@@ -565,6 +566,27 @@ def _load_prefill_relay():
     return relay
 
 
+def _require_account_access(bookmaker: str, url: str) -> None:
+    if bookmaker_registry.account_navigation_stopped(bookmaker, url):
+        raise ReadOnlyLockViolationError("access_stop")
+
+
+def _require_observed_access(bookmaker: str, page: Any, response: Any) -> None:
+    """Reject observed redirects before inspecting the page or taking a screenshot."""
+    current = page.url
+    _require_account_access(bookmaker, current)
+    meta = _extract_response_meta(response)
+    reported = meta.get("url") or current
+    _require_account_access(bookmaker, reported)
+    for hop in meta.get("redirect_chain", ()):
+        if not isinstance(hop, Mapping):
+            raise ReadOnlyLockViolationError("access_stop")
+        source = hop.get("url") or reported
+        _require_account_access(bookmaker, source)
+        if hop.get("location"):
+            _require_account_access(bookmaker, urljoin(source, hop["location"]))
+
+
 def _run_cdp_probe(
     *,
     bookmaker: str,
@@ -580,6 +602,7 @@ def _run_cdp_probe(
     screenshot_out: Optional[str],
 ) -> ReadOnlyProbeReport:
     assert_safe_navigation_url(url, allow_about_blank=False)
+    _require_account_access(bookmaker, url)
     with launch_readonly_cdp_browser(
         chrome_bin=chrome_bin,
         cdp_port=cdp_port,
@@ -588,7 +611,9 @@ def _run_cdp_probe(
         extra_args=extra_args,
         timeout_ms=timeout_ms,
     ) as page:
+        _require_account_access(bookmaker, url)
         response_meta = page.goto(url, timeout_ms=timeout_ms)
+        _require_observed_access(bookmaker, page, response_meta)
         report = probe_readonly_page(
             bookmaker,
             page,
@@ -615,6 +640,7 @@ def _run_playwright_probe(
     screenshot_out: Optional[str],
 ) -> ReadOnlyProbeReport:
     assert_safe_navigation_url(url, allow_about_blank=False)
+    _require_account_access(bookmaker, url)
     from playwright.sync_api import sync_playwright
 
     binary = detect_chrome_binary(chrome_bin)
@@ -674,7 +700,9 @@ def _run_playwright_probe(
                 context = browser.new_context(viewport={"width": 1280, "height": 920})
                 page = context.new_page()
 
+            _require_account_access(bookmaker, url)
             response = page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+            _require_observed_access(bookmaker, page, response)
             report = probe_readonly_page(
                 bookmaker,
                 page,
@@ -822,6 +850,8 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
         target_url = args.url if args.url is not None else spec.default_probe_url
         # 2. Enforce strict http(s):// navigation URL in ALL modes (including --dry-run-preflight & --offline-fixture).
         assert_safe_navigation_url(target_url, allow_about_blank=False)
+        if not args.dry_run_preflight:
+            _require_account_access(canonical_book, target_url)
 
         if args.cdp_port is not None:
             cdp_port = assert_cdp_port_allowed(int(args.cdp_port))

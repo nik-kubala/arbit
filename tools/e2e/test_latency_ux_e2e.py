@@ -346,13 +346,19 @@ def _leg(
 @contextmanager
 def _latency_ux_server(td: Path):
     td.mkdir(parents=True, exist_ok=True)
+    # One snapshot for both viewports. Loading a slow page must not age the passive legs.
+    now = time.time()
+
+    def clock():
+        return now
+
     reg = str(td / "reg.sqlite3")
     match_store.MatchStore(reg).close()
     rq = ReviewQueue(td / "rq.sqlite3", registry_path=reg)
-    hist = ArbHistory(str(td / "arb_history.sqlite3"), clock=time.time)
+    hist = ArbHistory(str(td / "arb_history.sqlite3"), clock=clock)
     telemetry = PrefillTelemetryStore(td / "prefill_telemetry.jsonl")
-    hub = Hub([], {}, clock=time.time, history_dir=str(td / "hub_hist"))
-    arb = ArbSearch(hub, clock=time.time, review_queue=rq, registry_path=reg, history=hist)
+    hub = Hub([], {}, clock=clock, history_dir=str(td / "hub_hist"))
+    arb = ArbSearch(hub, clock=clock, review_queue=rq, registry_path=reg, history=hist)
 
     stake_file = td / "owner_stake.json"
     stake_file.write_text(
@@ -378,7 +384,6 @@ def _latency_ux_server(td: Path):
         encoding="utf-8",
     )
 
-    now = time.time()
     # Scenario 1: passive un-revalidated 150.34 s Tipos + 12 s Niké with 100 % match identity
     opp_passive = _base_opp(
         key="r20:passive:150s",
@@ -480,10 +485,10 @@ def _latency_ux_server(td: Path):
             opp_mixed["key"]: (opp_mixed, "mixed", 4.0),
             opp_timeout["key"]: (opp_timeout, "invalidated_timeout", 0.0),
         },
-        time.time,
+        clock,
     )
 
-    outage = OutageMonitor(hub, state_path=td / "outages.json", clock=time.time, max_history=10)
+    outage = OutageMonitor(hub, state_path=td / "outages.json", clock=clock, max_history=10)
     routes = RouteRegistry()
     register_review_routes(routes, rq, registry_path=reg)
     register_outage_routes(routes, outage)
@@ -504,9 +509,10 @@ def _latency_ux_server(td: Path):
         thread = threading.Thread(target=srv.serve_forever, daemon=True)
         thread.start()
         try:
-            yield origin
+            yield origin, now
         finally:
             srv.shutdown()
+            thread.join()
             srv.server_close()
             hub.close()
             hist.close()
@@ -559,7 +565,7 @@ class LatencyUxBrowserE2ETest(unittest.TestCase):
 
     def test_four_latency_freshness_scenarios_desktop_and_mobile(self) -> None:
         with tempfile.TemporaryDirectory(prefix="r20-latency-ux-") as td:
-            with _latency_ux_server(Path(td)) as origin:
+            with _latency_ux_server(Path(td)) as (origin, now):
                 for vp_name, vp_size in VIEWPORTS:
                     with self.subTest(viewport=vp_name):
                         console_errors: list[str] = []
@@ -569,6 +575,7 @@ class LatencyUxBrowserE2ETest(unittest.TestCase):
 
                         with self._browser.new_context(viewport=vp_size, color_scheme="dark") as ctx:
                             page = ctx.new_page()
+                            page.clock.set_fixed_time(now)
                             page.set_default_timeout(12000)
 
                             def _route(route):

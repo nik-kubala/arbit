@@ -21,7 +21,7 @@ from typing import Any, Callable
 from .memory_monitor import (GUARD_UNIT, compute_growth as _sustained_growth,
                              guard_info, read_guard_journal)
 from .ram_history import (DurableRamHistory, READER_ROLES, RESERVE_BASELINE_MB,
-                          RESERVE_WARN_HEADROOM_MB, read_reader_memory)
+                          RESERVE_WARN_HEADROOM_MB, compute_reserve, read_reader_memory)
 
 SCHEMA = "surebet-host-status/1"
 HISTORY_MAX_BYTES = 256 * 1024
@@ -41,25 +41,46 @@ MEMORY_JOURNAL_CHECK_SEC = 300.0   # žurnál guardu sa pýta najviac raz za 5 m
 MEMORY_STATUS_SAMPLES = 80        # riadky memory.samples v statusovom súbore (~20 min pri 15 s); plná história ostáva v history.json
 
 _SYSTEMCTL_PROPS = ("MemoryCurrent", "MemoryPeak", "MemoryMax", "CPUUsageNSec",
-                    "NRestarts", "ActiveState", "SubState", "MainPID", "ControlGroup",
+                    "NRestarts", "LoadState", "ActiveState", "SubState", "MainPID", "ControlGroup",
                     "ActiveEnterTimestamp", "TasksCurrent")
 
 
 def read_meminfo(path: str = "/proc/meminfo") -> dict[str, int]:
-    """KB → MB. Chýbajúci /proc (macOS) = nulový host, nie pád."""
+    """KiB → MiB. Chýbajúce alebo neplatné MemAvailable ostáva neznáme."""
     out: dict[str, int] = {}
     try:
         lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return out
+    available = []
     for line in lines:
         parts = line.split()
-        if len(parts) >= 2 and parts[0].rstrip(":") in ("MemTotal", "MemAvailable", "SwapTotal", "SwapFree"):
+        if parts and parts[0] == "MemAvailable:":
+            available.append(parts)
+        elif len(parts) >= 2 and parts[0].rstrip(":") in ("MemTotal", "SwapTotal", "SwapFree"):
             try:
-                out[parts[0].rstrip(":")] = int(parts[1]) // 1024
+                out[parts[0].rstrip(":")] = int(parts[1])
             except ValueError:
                 pass
-    return out
+    # Compare before rounding: an impossible value may round down to MemTotal.
+    if len(available) == 1:
+        parts = available[0]
+        if len(parts) == 3 and parts[2] == "kB" and re.fullmatch(r"[0-9]{1,17}", parts[1]):
+            kb = int(parts[1])
+            if "MemTotal" not in out or kb <= out["MemTotal"]:
+                out["MemAvailable"] = kb
+    return {key: kb // 1024 for key, kb in out.items()}
+
+
+def _available_mb(meminfo: dict[str, int]) -> float | None:
+    value = meminfo.get("MemAvailable")
+    total = meminfo.get("MemTotal")
+    # Bound byte counts before conversion to float, including synthetic inputs.
+    if type(value) not in (int, float) or not 0 <= value <= (2**64 - 1) // 1048576:
+        return None
+    if total is not None and (type(total) not in (int, float) or not value <= total):
+        return None
+    return round(float(value), 1)
 
 
 def read_loadavg(path: str = "/proc/loadavg") -> list[float]:
@@ -206,6 +227,14 @@ def _status_rss(path: Path) -> float | None:
     return None
 
 
+def _known_threads(directory: Path) -> int:
+    """A verified PID accounts for at least one task, even without status."""
+    for line in _read_lines(directory / "status") or ():
+        if match := re.fullmatch(r"Threads:\s+([1-9][0-9]{0,9})", line):
+            return int(match[1])
+    return 1
+
+
 def _comm(path: Path) -> str:
     lines = _read_lines(path)
     name = lines[0].strip()[:64] if lines else ""
@@ -213,10 +242,21 @@ def _comm(path: Path) -> str:
 
 
 def _cgroup_paths(proc_root: Path, pid: int) -> list[str] | None:
-    lines = _read_lines(proc_root / str(pid) / "cgroup")
+    directory = proc_root / str(pid)
+    lines = _read_lines(directory / "cgroup")
     if lines is None:
+        # A PID can exit between enumeration and lookup. Only a confirmed
+        # disappearance is safe to omit without losing coverage.
+        try:
+            directory.stat()
+        except FileNotFoundError:
+            return []
+        except OSError:
+            pass
         return None
-    return [p for p in (line.rsplit(":", 1)[-1].strip().rstrip("/") for line in lines) if p]
+    paths = [fields[2].rstrip("/") or "/" for line in lines
+             if len(fields := line.split(":", 2)) == 3 and fields[2].startswith("/")]
+    return paths or None
 
 
 def _pid_matches(paths: list[str] | None, unit: str, rel: str) -> bool:
@@ -224,38 +264,54 @@ def _pid_matches(paths: list[str] | None, unit: str, rel: str) -> bool:
     return bool(paths and any(p == target or p.startswith(target + "/") for p in paths))
 
 
-def _unit_pids(proc_root: Path, unit: str, rel: str) -> list[int]:
-    d = _cgroup_dir(str(proc_root), rel)
-    if d is not None:
-        lines = _read_lines(d / "cgroup.procs")
-        if lines is not None:
-            pids = []
-            for line in lines[:PROCESS_CANDIDATE_MAX]:
-                try:
-                    pid = int(line.strip())
-                except ValueError:
-                    continue
-                if pid > 0 and _pid_matches(_cgroup_paths(proc_root, pid), unit, rel):
-                    pids.append(pid)
-            return pids
-    # fallback: ohraničený prechod /proc podľa cgroup členstva
+def _cgroup_may_have_children(directory: Path) -> bool:
+    # cgroup.procs lists only direct members. Check one level, never walk a
+    # delegated subtree or assume that a missing TasksCurrent means zero.
     try:
-        names = sorted(e.name for e in proc_root.iterdir() if e.name.isdigit())
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= PROCESS_CANDIDATE_MAX or entry.is_symlink() or entry.is_dir(follow_symlinks=False):
+                    return True
     except OSError:
-        return []
+        return True
+    return False
+
+
+def _unit_pids(proc_root: Path, unit: str, rel: str) -> tuple[list[int], bool]:
+    d = _cgroup_dir(str(proc_root), rel)
+    names = _read_lines(d / "cgroup.procs") if d is not None else None
+    limit = PROCESS_CANDIDATE_MAX
+    nested = False
+    if names is None:
+        # fallback: ohraničený prechod /proc podľa cgroup členstva
+        try:
+            names = sorted(e.name for e in proc_root.iterdir() if e.name.isdigit())
+        except OSError:
+            return [], True
+        limit = PROCESS_WALK_MAX
+    elif d is not None:
+        nested = _cgroup_may_have_children(d)
+    incomplete = len(names) > limit or nested
     pids = []
-    for name in names[:PROCESS_WALK_MAX]:
-        paths = _cgroup_paths(proc_root, int(name))
-        if paths and _pid_matches(paths, unit, rel):
-            pids.append(int(name))
-    return pids[:PROCESS_CANDIDATE_MAX]
+    for name in names[:limit]:
+        if not re.fullmatch(r"[1-9][0-9]{0,9}", name):
+            incomplete = True
+            continue
+        pid = int(name)
+        paths = _cgroup_paths(proc_root, pid)
+        if paths is None:
+            incomplete = True
+        elif _pid_matches(paths, unit, rel):
+            pids.append(pid)
+    return pids[:PROCESS_CANDIDATE_MAX], incomplete or len(pids) > PROCESS_CANDIDATE_MAX
 
 
 def scan_processes(proc_root: str, units: list[str], now: float,
-                   control_groups: dict[str, Any] | None = None) -> tuple[list[dict[str, Any]], float | None, bool]:
+                   control_groups: dict[str, Any] | None = None, *,
+                   task_counts: dict[str, int | None] | None = None) -> tuple[list[dict[str, Any]], float | None, bool]:
     """PID z cgroup.procs queried jednotiek + smaps_rollup; volá collect_once najviac 1×/minútu.
     Nečitateľný proces = riadok s null hodnotami (permission explicit), nie vynechanie.
-    Tretia hodnota = či bol zoznam orezaný stropmi (unknown/truncated explicit).
+    Tretia hodnota = neúplný zoznam (strop alebo neoveriteľné členstvo).
     Bez /proc vracia ([], None, False). Čísla sú snímka, nie dôkaz úniku pamäte."""
     root = Path(proc_root)
     if not root.is_dir():
@@ -265,9 +321,10 @@ def scan_processes(proc_root: str, units: list[str], now: float,
     for unit in sorted(set(units)):
         rel = _cg_rel((control_groups or {}).get(unit), unit)
         if rel is None:
+            truncated = True
             continue
-        pids = _unit_pids(root, unit, rel)
-        if len(pids) > PROCESS_MAX_PER_UNIT:
+        pids, incomplete = _unit_pids(root, unit, rel)
+        if incomplete or len(pids) > PROCESS_MAX_PER_UNIT:
             truncated = True
         unit_rows: list[dict[str, Any]] = []
         seen: set[int] = set()
@@ -278,10 +335,19 @@ def scan_processes(proc_root: str, units: list[str], now: float,
             rss, pss = _smaps_mb(root / str(pid) / "smaps_rollup")
             if rss is None:
                 rss = _status_rss(root / str(pid) / "status")
-            if not _pid_matches(_cgroup_paths(root, pid), unit, rel):
+            paths = _cgroup_paths(root, pid)
+            if paths is None:
+                truncated = True
+            if not _pid_matches(paths, unit, rel):
                 continue
             unit_rows.append({"unit": unit, "pid": pid, "name": _comm(root / str(pid) / "comm"),
                               "rss_mb": rss, "pss_mb": pss})
+        # TasksCurrent counts threads. Resolve a discrepancy without attributing
+        # memory to a PID whose membership could not be verified.
+        tasks = (task_counts or {}).get(unit)
+        if not truncated and tasks and tasks > len(unit_rows):
+            if sum(_known_threads(root / str(row["pid"])) for row in unit_rows) < tasks:
+                truncated = True
         unit_rows.sort(key=lambda r: (r["pss_mb"] is None, -(r["pss_mb"] or 0.0), r["pid"]))
         if len(unit_rows) > PROCESS_MAX_PER_UNIT:
             truncated = True
@@ -407,6 +473,15 @@ def statvfs_mb(path: str) -> dict[str, Any]:
             "used_pct": round(used / total * 100.0, 1) if total else 0.0}
 
 
+def _counter(value: Any) -> int | None:
+    """Nezáporná hodnota systemd; UINT64_MAX označuje nedostupný údaj."""
+    return value if type(value) is int and 0 <= value < 2**64 - 1 else None
+
+
+def _memory_mb(value: Any) -> float | None:
+    return round(value / 1048576.0, 1) if _counter(value) is not None else None
+
+
 def parse_systemctl_show(text: str) -> dict[str, Any]:
     props: dict[str, Any] = {}
     for line in text.splitlines():
@@ -416,9 +491,7 @@ def parse_systemctl_show(text: str) -> dict[str, Any]:
         key, val = key.strip(), val.strip()
         if key in ("MemoryCurrent", "MemoryPeak", "MemoryMax", "CPUUsageNSec",
                    "NRestarts", "MainPID", "TasksCurrent"):
-            props[key] = int(val) if val.lstrip("-").isdigit() else None
-        elif key == "ActiveEnterTimestamp":
-            props[key] = val
+            props[key] = _counter(int(val)) if re.fullmatch(r"[0-9]{1,20}", val) else None
         else:
             props[key] = val
     return props
@@ -437,9 +510,10 @@ def query_units(units: list[str], runner: Callable[[list[str]], str] | None = No
                 r = subprocess.run(["systemctl", "show", unit,
                                     "--property=" + ",".join(_SYSTEMCTL_PROPS)],
                                    capture_output=True, text=True, timeout=10)
-                text = r.stdout
-            out[unit] = parse_systemctl_show(text)
-        except (OSError, subprocess.SubprocessError):
+                text = r.stdout if r.returncode == 0 else ""
+            props = parse_systemctl_show(text)
+            out[unit] = {} if props.get("LoadState") == "not-found" else props
+        except (OSError, subprocess.SubprocessError, UnicodeError):
             out[unit] = {}
     return out
 
@@ -458,33 +532,25 @@ def list_units(prefix: str, runner: Callable[[list[str]], str] | None = None) ->
 
 def unit_entry(props: dict[str, Any], prev_cpu_ns: int | None, prev_at: float | None,
                now: float) -> dict[str, Any]:
-    mem = props.get("MemoryCurrent")
-    mem_mb = round(mem / 1048576.0, 1) if isinstance(mem, int) and mem >= 0 else 0.0
-    peak = props.get("MemoryPeak")
-    peak_mb = round(peak / 1048576.0, 1) if isinstance(peak, int) and peak > 0 else None
-    mx = props.get("MemoryMax")
-    max_mb = round(mx / 1048576.0, 1) if isinstance(mx, int) and mx > 0 else None
-    cpu_ns = props.get("CPUUsageNSec")
-    cpu_sec = round(cpu_ns / 1e9, 1) if isinstance(cpu_ns, int) and cpu_ns >= 0 else 0.0
+    cpu_ns = _counter(props.get("CPUUsageNSec"))
+    prev_cpu_ns = _counter(prev_cpu_ns)
     cpu_pct: float | None = None    # % jedného jadra ako top a CPUQuota= (150 % = 1,5 jadra)
-    if (isinstance(cpu_ns, int) and isinstance(prev_cpu_ns, int) and prev_at is not None
+    if (cpu_ns is not None and prev_cpu_ns is not None and type(prev_at) in (int, float)
             and now > prev_at and cpu_ns >= prev_cpu_ns):
         cpu_pct = round((cpu_ns - prev_cpu_ns) / 1e9 / (now - prev_at) * 100.0, 1)
     since = str(props.get("ActiveEnterTimestamp") or "")   # text systemd, len na zobrazenie
-    pid = props.get("MainPID")
-    tasks = props.get("TasksCurrent")
     return {
-        "active": str(props.get("ActiveState") or "inactive"),
+        "active": str(props.get("ActiveState") or "unknown"),
         "sub": str(props.get("SubState") or ""),
-        "main_pid": pid if isinstance(pid, int) else 0,
+        "main_pid": _counter(props.get("MainPID")),
         "since": since,
-        "restarts": props.get("NRestarts") if isinstance(props.get("NRestarts"), int) else 0,
-        "memory_mb": mem_mb,
-        "memory_peak_mb": peak_mb,
-        "memory_max_mb": max_mb,
+        "restarts": _counter(props.get("NRestarts")),
+        "memory_mb": _memory_mb(props.get("MemoryCurrent")),
+        "memory_peak_mb": _memory_mb(props.get("MemoryPeak")),
+        "memory_max_mb": _memory_mb(props.get("MemoryMax")),
         "cpu_pct": cpu_pct,
-        "cpu_seconds": cpu_sec,
-        "tasks": tasks if isinstance(tasks, int) else 0,
+        "cpu_seconds": round(cpu_ns / 1e9, 1) if cpu_ns is not None else None,
+        "tasks": _counter(props.get("TasksCurrent")),
     }
 
 
@@ -554,12 +620,13 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
         entry = unit_entry(props, prev_cpu.get(name) if isinstance(prev_cpu, dict) else None,
                            prev_at, now)
         units[name] = entry
-        if entry["memory_max_mb"] and entry["memory_mb"] > MEM_ALERT_RATIO * entry["memory_max_mb"]:
+        if (entry["memory_max_mb"] and entry["memory_mb"] is not None
+                and entry["memory_mb"] > MEM_ALERT_RATIO * entry["memory_max_mb"]):
             alerts.append(f"{name}: pamäť {entry['memory_mb']:.0f} MB > 90 % MemoryMax {entry['memory_max_mb']:.0f} MB")
         if entry["active"] == "failed":
             alerts.append(f"{name}: jednotka failed (sub={entry['sub']})")
-        prev_n = prev_restarts.get(name) if isinstance(prev_restarts, dict) else None
-        if isinstance(prev_n, int) and entry["restarts"] > prev_n:
+        prev_n = _counter(prev_restarts.get(name)) if isinstance(prev_restarts, dict) else None
+        if prev_n is not None and entry["restarts"] is not None and entry["restarts"] > prev_n:
             alerts.append(f"{name}: reštartov {prev_n} → {entry['restarts']}")
         ev = _clean_events(events_in.get(name))
         if ev is not None:
@@ -617,7 +684,7 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
     if scanned:
         trend_series.append({"at": float(now), "rss": rss_now})
     growth = _sustained_growth(trend_series)
-    avail_val = _num_or_none(meminfo.get("MemAvailable"), 1) if isinstance(meminfo, dict) else None
+    avail_val = _available_mb(meminfo)
     cur_units_mb = {k: units[k]["memory_mb"] for k in sorted(units)}
     status_samples = [{"at": float(s["at"]), "available_mb": _num_or_none(s.get("available_mb"), 1),
                        "units": s.get("units_mb") or {}, "swap_in_pages": s.get("swap_in"),
@@ -628,8 +695,9 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
                            "swap_in_pages": _pages(in_pages), "swap_out_pages": _pages(out_pages)})
     status_samples = status_samples[-MEMORY_STATUS_SAMPLES:]
     guard_in = guard if isinstance(guard, dict) else {}
-    guard_state = str(guard_in.get("state") or history.get("guard_state") or "unknown")
-    guard_approved = guard_in.get("approved") if "approved" in guard_in else history.get("guard_approved")
+    # History can date an earlier STOP, but cannot confirm current approval.
+    guard_state = str(guard_in.get("state") or "unknown")
+    guard_approved = guard_in.get("approved")
     if not isinstance(guard_approved, bool):
         guard_approved = None
     guard_stop_at = guard_in.get("last_stop_at") if guard_in.get("last_stop_at") is not None else history.get("guard_stop_at")
@@ -655,6 +723,8 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             if failed:
                 alerts.append(f"RAM história neúplná: {', '.join(failed)}")
         if durable.get("available"):
+            if avail_val is None:
+                durable = {**durable, "reserve": compute_reserve(None, now=now)}
             durable_out = durable
             reserve = durable.get("reserve")
             if isinstance(reserve, dict):
@@ -696,7 +766,7 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
             "cpu_count": cpu_count,
             "load": load,
             "mem_total_mb": meminfo.get("MemTotal", 0),
-            "mem_available_mb": meminfo.get("MemAvailable", 0),
+            "mem_available_mb": avail_val,
             "swap_used_mb": max(0, meminfo.get("SwapTotal", 0) - meminfo.get("SwapFree", 0)),
             "disks": [{"path": disk_path, **disk}],
         },
@@ -723,7 +793,7 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
               "units_mb": {k: units[k]["memory_mb"] for k in sorted(units)},
               "rss": rss_now, "swap_in": _pages(in_pages), "swap_out": _pages(out_pages),
               "enter": {k: str(units_raw.get(k, {}).get("ActiveEnterTimestamp") or "") for k in units},
-              "cpu": {k: (v.get("CPUUsageNSec") if isinstance(v, dict) else None) for k, v in units_raw.items()},
+              "cpu": {k: _counter(v.get("CPUUsageNSec")) for k, v in units_raw.items()},
               "restarts": {k: units[k]["restarts"] for k in units}}
     history.setdefault("samples", []).append(sample)
     return status, alerts
@@ -749,7 +819,8 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
     fresh_trunc = False
     if due:
         cgroups = {u: (raw.get(u) or {}).get("ControlGroup") for u in names}
-        fresh, fresh_at, fresh_trunc = scan_processes(proc_root, names, float(now), cgroups)
+        tasks = {unit: props.get("TasksCurrent") for unit, props in raw.items()}
+        fresh, fresh_at, fresh_trunc = scan_processes(proc_root, names, float(now), cgroups, task_counts=tasks)
     events = {u: read_memory_events(proc_root, u, (raw.get(u) or {}).get("ControlGroup")) for u in names}
     checked_at = history.get("guard_checked_at")
     journal_due = not (isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool)
@@ -768,11 +839,11 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
     # ---- durable RAM history: host 5s + service 15s + rss 60s + readers ----
     # Celý blok je v try/except – chyba durable nesmie zhodiť normal status.
     durable_snapshot: dict[str, Any] | None = None
+    meminfo_now = read_meminfo(str(Path(proc_root) / "meminfo"))
     if ram_history is not None:
         try:
-            meminfo_now = read_meminfo(str(Path(proc_root) / "meminfo"))
             psi_now = read_psi(proc_root)
-            avail_now = _num_or_none(meminfo_now.get("MemAvailable"), 1)
+            avail_now = _available_mb(meminfo_now)
             cpu_psi_now = _num_or_none((psi_now.get("cpu") or {}).get("some"), 2) if isinstance(psi_now.get("cpu"), dict) else None
             mem_psi_now = _num_or_none((psi_now.get("memory") or {}).get("some"), 2) if isinstance(psi_now.get("memory"), dict) else None
             # Host vzorka (5 s cadencia – lacné čítanie /proc, bez systemctl)
@@ -781,8 +852,7 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
             svc_units: dict[str, tuple[float | None, float | None, int | None]] = {}
             for name in names:
                 props = raw.get(name) or {}
-                mem = props.get("MemoryCurrent")
-                mem_mb = round(mem / 1048576.0, 1) if isinstance(mem, int) and not isinstance(mem, bool) and mem >= 0 else None
+                mem_mb = _memory_mb(props.get("MemoryCurrent"))
                 anon_mb = read_memory_stat_anon(proc_root, name, props.get("ControlGroup"))
                 main_pid = props.get("MainPID")
                 pid_val = main_pid if isinstance(main_pid, int) and not isinstance(main_pid, bool) and main_pid > 0 else None
@@ -839,7 +909,7 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
         except Exception:
             durable_snapshot = None   # durable zlyhanie nikdy nezhodí status
     status, _ = build_status(now, raw, history, disk_path=disk_path,
-                             meminfo=read_meminfo(str(Path(proc_root) / "meminfo")),
+                             meminfo=meminfo_now,
                              psi=read_psi(proc_root), swap_counters=read_vmstat(proc_root),
                              memory_events=events,
                              processes=fresh if fresh_at is not None else None,
@@ -867,7 +937,7 @@ def collect_host_only(now: float, proc_root: str = "/proc",
         return
     meminfo = read_meminfo(str(Path(proc_root) / "meminfo"))
     psi = read_psi(proc_root)
-    avail = _num_or_none(meminfo.get("MemAvailable"), 1)
+    avail = _available_mb(meminfo)
     cpu_psi = _num_or_none((psi.get("cpu") or {}).get("some"), 2) if isinstance(psi.get("cpu"), dict) else None
     mem_psi = _num_or_none((psi.get("memory") or {}).get("some"), 2) if isinstance(psi.get("memory"), dict) else None
     ram_history.record_host(float(now), avail, cpu_psi, mem_psi)
