@@ -48,7 +48,9 @@ poradie odpovedí a prekročenie limitu pamäte. Syntetické prípady nie sú s�
 Pred rozdelením trhov malo zo 166 natívnych stávok v `prematch.json.gz` 165 hodnotu
 `minMultiple=0`, jedna `5`, žiadna `1`. V `prematch-extra.json.gz` chýbalo minimum vo všetkých
 79 stávkach. Z týchto záznamov nemožno odvodiť povolenie sólo pri nule. Jednotka v testoch
-`test_min_multiple_order_*` je syntetická. Test dvojtipu používa upravenú basketbalovú mriežku
+`test_min_multiple_order_*` a `test_min_multiple_roster_*` je syntetická. Druhá skupina overuje
+aj všetky poradia prázdneho a plného súpisu z rovnakého času s čiastočným návratom, kratšiu
+mriežku zo zoznamu a skutočný výpočet príležitosti z exportu. Test dvojtipu používa upravenú basketbalovú mriežku
 typu `365` zo záznamu: základ má význam, tipy `52` a `53` ostávajú bez klasifikácie.
 
 ## Neznáme, medzery a nepodporované

@@ -49,9 +49,11 @@ uvádza čas posledného zákazu, ak sa líši od času ceny. `detail_confirmed_
 Zákaz platí pre obe časti 1X2/dvojtip pri zhode `betId`, typu, parametrov, variantu a rozsahu.
 Stačí zhodná podmnožina tipov vrátane názvov. Každý zákaz ruší iba striktne novší úplný detail
 s celočíselným `minMultiple=1`, jednoznačnou stávkou, zhodným zápasom, tímami, štartom a overenou
-mriežkou pokrývajúcou obmedzené tipy. Nezaradená časť dvojtipu taký dôkaz neumožňuje. Pri rozpore
-mriežok dvoch súčasných posledných úplných súpisov sa uvoľnenie neuplatní. Zostáva najvyššie
-nezrušené minimum. Nula sa uchová ako `extra.native_min_multiple=0`; jej význam nie je doložený.
+mriežkou pokrývajúcou obmedzené tipy. Nezaradená časť dvojtipu taký dôkaz neumožňuje.
+Pri rovnakom `captured_at` musí byť daná mriežka vo všetkých úplných súpisoch vrátane oneskorených.
+Prázdny súpis teda spochybní jednotku z toho istého času. Kratší zoznam ani čiastočný detail
+do porovnania nevstupujú. Rozpor sám zákaz nevytvára. Zostáva najvyššie nezrušené minimum.
+Nula sa uchová ako `extra.native_min_multiple=0`; jej význam nie je doložený.
 Nula, chýbajúce pravidlo, zoznam ani neúplný detail zákaz nezrušia. Bez známeho zákazu zostáva
 v platnosti pôvodný výpočet spoločného mosta.
 
@@ -73,5 +75,9 @@ koniec ponuky. Ani úplný detail jedného zápasu nepotvrdzuje celé menu.
 
 Na aktuálnu mriežku sa ráta jeden záznam. Ďalšie minimá a chýbajúce mriežky majú spolu limit
 64 záznamov na zápas, 32 tipov na kľúč, 16 parametrov a 256 znakov na textovú zložku kľúča.
-Pri prekročení sa výstup detailu pozastaví bez vytvorenia konfliktu identity. Vymazaním celého
-zápasu alebo potvrdenou zmenou štartu pamäť zaniká. História súpisov sa nearchivuje.
+Pri prekročení sa výstup detailu pozastaví bez vytvorenia konfliktu identity.
+
+Na porovnanie súpisov si zápas drží prieniky identít bez cien, najviac 64 časov a štyri rôzne
+množiny. Zhodné množiny zdieľajú pamäť. Pri prekročení sa vyradia najdlhšie nepoužité časy
+podľa doručenia. Platná jednotka z vyradeného času sa tým uzavrie; neskorší rozpor mimo okna
+už nemusí byť rozpoznateľný. Vymazaním zápasu alebo potvrdenou zmenou štartu pamäť zaniká.

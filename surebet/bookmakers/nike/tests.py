@@ -2188,6 +2188,118 @@ def test_min_multiple_order_release_and_unknown_at_same_time():
         assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 4
 
 
+def _roster_steps():
+    """Každá správa prejde ako samostatná dávka vrátane zmien samotného minima."""
+    from ...ingestion.store import APPLIED
+
+    def clock():
+        return AT + 6
+
+    src, store = CaptureSource(clock=clock), OddsStore(clock)
+
+    def step(item):
+        assert src.accept(item) is None
+        batch, = src.collect()
+        assert store.apply(batch).status == APPLIED
+        view, = store.sources(INFO.bookmaker, clock())
+        assert view.usable and not view.rejects
+        fx, = view.fixtures
+        events, report = bridge.export(store, INFO.bookmaker, False, clock())
+        return fx.markets, events, report
+
+    step(_limit_capture("list", 0, 1))
+    _, (ev,), _ = step(_limit_capture("detail", 1, 1))
+    rival = testkit.rival(ev, "OtherBook", {"btts": {"no": 2.08}}, updated=clock())
+
+    def result(state, at, price):
+        (m,), events, report = state
+        assert m.id == "91" and m.confirmed_at == m.observed_at == AT + at
+        assert [(s.id, s.role, s.price, selection_stamp(s)) for s in m.selections] == [
+            ("49", "yes", price, AT + at), ("50", "no", 1.72, AT + at)]
+        found = find_surebets(merge_sources([events, [rival]]), min_profit=0.5, now=clock())
+        return (market_min_multiple(m), m.extra.get("min_multiple_at"), report.quotes,
+                report.market_rejections["combo_only"], [sb.market for sb in found])
+
+    return step, result
+
+
+def test_min_multiple_roster_conflict_survives_partial_return():
+    from itertools import permutations
+
+    messages = {"F": _limit_capture("detail", 3, 1), "G": _limit_gap(3),
+                "P": _order_capture("partial", 4, 0, price=2.10)}
+    blocked = (3, AT + 2, 0, 1, [])
+    failures = []
+    for order in permutations(messages):
+        step, result = _roster_steps()
+        step(_limit_capture("detail", 2, 3))
+        for key in order:
+            state = step(messages[key])
+        partial = result(state, 4, 2.10)
+        back = result(step(_limit_capture("detail", 5, None, price=2.13)), 5, 2.13)
+        if partial != blocked or back != blocked:
+            failures.append(("".join(order), partial, back))
+        assert result(step(_limit_capture("detail", 6, 1, price=2.12)), 6, 2.12) == (1, None, 2, 0, ["btts"])
+    assert not failures, failures
+
+
+def test_min_multiple_roster_release_survives_shorter_list():
+    half = _limit_capture("list", 5, 0, cells=[_sel("49", "áno", 1.93)])
+    full = _limit_capture("detail", 4, 1, price=2.07)
+    failures = []
+    for first, second in ((half, full), (full, half)):
+        for minimum in (None, 0, 1):
+            step, result = _roster_steps()
+            step(_limit_capture("detail", 2, 3))
+            assert not step(_limit_gap(3))[0]
+            step(first)
+            state = step(second)
+            if first is half:
+                m, = state[0]
+                assert m.confirmed_at == m.observed_at == AT + 5 and m.semantics is None
+                assert [(s.id, s.price, selection_stamp(s)) for s in m.selections] == [("49", 1.93, AT + 5)]
+                assert not state[1] and state[2].quotes == 0
+            else:
+                assert result(state, 4, 2.07) == (1, None, 2, 0, ["btts"])
+            back = result(step(_limit_capture("detail", 6, minimum, price=2.10)), 6, 2.10)
+            if back != (1, None, 2, 0, ["btts"]):
+                failures.append((first is half, minimum, back))
+    assert not failures, failures
+
+
+def test_min_multiple_roster_ties_before_or_after_newer_detail():
+    from itertools import permutations
+
+    # Aj zákaz môže prísť posledný. Nula pri rovnakej mriežke jednotke neprotirečí.
+    ban = _limit_capture("detail", 2, 3)
+    release = _limit_capture("detail", 3, 1)
+    back = _limit_capture("detail", 5, None, price=2.13)
+    short = _limit_capture("detail", 3, 0, cells=[_sel("49", "áno", 1.93)])
+    failures = []
+    for other, expected in ((_limit_gap(3), 3), (short, 3), (_limit_capture("detail", 3, 0), 1)):
+        for order in permutations((ban, release, other, back)):
+            m, = _limit_markets(_limit_capture("list", 0, None), *order)
+            assert m.confirmed_at == AT + 5 and m.selections[0].price == 2.13
+            if market_min_multiple(m) != expected:
+                failures.append((expected, tuple(order.index(row) for row in (ban, release, other, back))))
+    assert not failures, failures
+
+
+def test_min_multiple_roster_repeated_prices_do_not_decide_a_release():
+    seed = (_limit_capture("list", 0, None), _limit_capture("detail", 2, 3))
+    one, gap = _limit_capture("detail", 3, 1), _limit_gap(3)
+    prices = tuple(_limit_capture("detail", t, 0, price=2.10 + t / 100) for t in range(4, 11))
+    failures = []
+    for pair, expected in (((one,), 1), ((one, gap), 3), ((gap, one), 3)):
+        for i in range(len(pair) + 1):
+            m, = _limit_markets(*seed, *pair[:i], *prices, *pair[i:])
+            assert m.confirmed_at == selection_stamp(m.selections[0]) == AT + 10
+            assert m.selections[0].price == 2.20
+            if market_min_multiple(m) != expected:
+                failures.append((expected, i, market_min_multiple(m)))
+    assert not failures, failures
+
+
 def test_min_multiple_order_partial_double_keeps_unclassified_tips():
     with gzip.open(FIX / "prematch-extra.json.gz", "rt", encoding="utf-8") as f:
         raw = next(x for x in json.load(f)["fixtures"] if x["event"]["sportEventId"] == "1016350972")
@@ -2931,6 +3043,10 @@ def run():
     test_min_multiple_order_different_picks_and_ids_are_independent()
     test_min_multiple_order_late_detail_does_not_replace_newer_grid()
     test_min_multiple_order_release_and_unknown_at_same_time()
+    test_min_multiple_roster_conflict_survives_partial_return()
+    test_min_multiple_roster_release_survives_shorter_list()
+    test_min_multiple_roster_ties_before_or_after_newer_detail()
+    test_min_multiple_roster_repeated_prices_do_not_decide_a_release()
     test_min_multiple_order_partial_double_keeps_unclassified_tips()
     test_min_multiple_order_overflow_is_not_an_identity_conflict()
     test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2()

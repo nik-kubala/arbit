@@ -64,12 +64,33 @@ Všetkých 54 prehratí zachovalo novšiu cenu a potvrdenie; iba úplná `1` z t
   (`sys.getsizeof`, každý objekt raz). Pri 65. zákaze alebo 33 tipoch sa výstup pozastavil
   bez `identity_conflict`. Ide o syntetické dáta, nie meranie prevádzkovej spotreby.
 
-**HOLD mimo adaptéra:** `_settle` pri prvom úplnom prechode bez zápasu pozastaví jeho detail;
-ďalší úplný prechod od `missing_at + TTL` (v režime `legacy` 120 s) môže zmazať aj pravidlá.
-Návrat rovnakého ID potom začína bez histórie. Samostatne `ArbSearch._check` vytvorí snímku,
-ktorú `Lane.apply` znovu použije. Neskorší zákaz nemusí zabrániť dočasnému overeniu a zápisu
-histórie pred ďalšou revalidáciou. Tieto hranice sa nemenili. Inspector E2E, spoločné integračné
-testy, produkcia a aktivácia neboli súčasťou tohto overenia.
+### Súčasné úplné súpisy – základ `df446173`
+
+Pri oneskorení sa jednotka porovnávala so zlúčenou cenovou mriežkou alebo sa uzavrela hneď.
+Python 3.13.17, sériovo bez siete: `test_min_multiple_roster_*` 0/4 → 4/4 (kód 1 → 0),
+`tests.run()` 84/84 → 88/88, `tests_selection_evidence` 6/6, `tests_prematch` 27/27 (kód 0).
+Syntetické dávky prešli cez `OddsStore`, vektory, Scanner a Hub v pamäti:
+
+- Po zákaze `3` v t2: úplná `1` a prázdny úplný súpis z t3, čiastočný návrat `0` z t4.
+  V troch zo šiestich poradí vznikla overená príležitosť. Po oprave v žiadnom; aj po detaile
+  bez minima z t5 zostalo `combo_only`, nula kurzov a dve prázdne čítania `state()`.
+- Po výpadku v t3: jednotipový zoznam z t5 a úplná `1` z t4 v oboch poradiach, potom detail
+  z t6 bez minima, s `0` alebo `1`. Stratené príležitosti 2/6 → 0/6. Všetkých šesť vrátilo
+  dva kurzy a overenú použiteľnú príležitosť. Matica 273/273 na oboch verziách zachovala
+  ceny a časy trhov aj výberov vo všetkých 692 krokoch po úvode.
+- Po 256 zhodných súpisoch zostalo 64 časov a jedna množina identít, po 256 rôznych štyri
+  množiny. Graf `NativeLimits` pri siedmich prehratiach štyroch zápasov zo záznamu: 200 688 B
+  (`sys.getsizeof`, každý objekt raz). Po 64 skrytých zákazoch 72 774 B, pri 65. pozastavenie.
+
+**Hranica TTL:** na `64a3874b`, `df446173` aj po oprave prvý úplný prechod bez zápasu s úplným
+detailom pozastavil ponuku. Ďalší úplný prechod rovnakého rozsahu so začiatkom 119 s od
+`missing_at` ju ponechal pozastavenú, pri 120 a 121 s ju odstránil cez `Batch.removed`
+(`legacy`, 3/3 na verziu, kód 0). Návrat rovnakého ID bez minima vydal 0/2/2 kurzy.
+[C1](../../SHARED_CONTRACTS.md) vyžaduje dokončený autoritatívny prechod, nevyžaduje uchovanie
+minima po odstránení zápasu. Neúplný prechod nemaže. TTL sa riadi politikou čerstvosti.
+
+**HOLD:** strata histórie po výmaze a súbeh `_check` → `Lane.apply` ostávajú bez zmeny.
+Inspector E2E, spoločná testovacia sada, produkcia ani aktivácia sa v tomto kroku neoverovali.
 
 ## Pokrytie
 

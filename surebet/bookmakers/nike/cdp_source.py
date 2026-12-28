@@ -661,7 +661,7 @@ class CaptureSource:
                 # Čas detailu vyberá ceny a súpis. Aj staršia odpoveď môže byť najnovší dôkaz pravidla.
                 proof = (complete and verified_schedule and not schedule_pending and event.get("isLive") is False
                          and len({b["betId"] for b in bets}) == len(bets))
-                limits, fixture = retain_limits(limits, fixture, fresh, proof=proof, complete_at=complete_at)
+                limits, fixture = retain_limits(limits, fixture, fresh, proof=proof)
             if accepted_complete:
                 self._incomplete_attempts.pop(eid, None)
             elif not complete and not stale:
