@@ -11,6 +11,7 @@ Fortuna, Nike, Tipos) nad zdieľanými kontraktmi Wave 0 (C1–C7, C10, C13):
   5. Štart integrovaného Inspectora (`/review.js`, `/api/review/*`, `/api/overlap/v1`) a migrácia
      SQLite registra `match_store` (v28 -> v29) bez straty dát.
   6. C13 Deep-Link schopnosti + `TiposAdapter.refresh()` fail-closed pri `ACCESS-STOP`.
+  7. Zmena esports titulu pri rovnakom ID v Scanneri, Inspectore a overenom prekryve.
 """
 from __future__ import annotations
 
@@ -81,6 +82,73 @@ def test_esports_canonical_game_propagation() -> None:
     assert not plan_cross.groups, "CS a LoL na rovnakej nejednoznačnej súťaži sa nesmú spárovať"
     plan_same = confidence.candidates([[f_ev], [n_ev]], empty_ev, matcher.Resolution([]), fam_map, now, rules=w1_rules)
     assert len(plan_same.groups) == 1, f"CS (Fortuna) a CS2 (Nike) sa musia spárovať: {plan_same.groups}"
+
+
+def test_esports_title_change_in_scanner_and_inspector() -> None:
+    """Zmena titulu pri rovnakom ID: delta, odstránenie a nová snímka; rovnaké ceny aj časy."""
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from . import main, match_profiles
+    from .ingestion.contract import DELTA
+    from .ingestion.tests import fix, two
+    from .inspector import arb
+    from .inspector.hub import Endpoint
+
+    now = 1_924_992_000.0
+    evidence = match_store.EvidenceSnapshot(now, True, (), frozenset())
+    books = ("FortunaSK", "NikeSK")
+    endpoint = Endpoint("offline", "test", listed={(b, "prematch") for b in books})
+    hub = Hub([endpoint], {}, clock=lambda: now)
+    overlap = OverlapProducer(clock=lambda: now)
+    search = ArbSearch(hub, clock=lambda: now, overlap_producer=overlap)
+    search.params.update(stake=100, min_profit=0)
+    lane = search.lanes["A"]
+    winner = Semantics("winner", 2, "match", "na")
+
+    def fixture(namespace, game, prices):
+        market = two("m", winner, *prices, confirmed_at=now)
+        return fix("cup", [market], now, "Coral Falcons", "Silver Pines", "esports",
+                   refs={namespace: "853331"}, extra={"esport_game": game})
+
+    def apply(book, seq, fx, *, snapshot=False):
+        batch = Batch(book, "prematch", "series", seq, SNAPSHOT if snapshot else DELTA, now,
+                      Health(True, "ok"), after=None if snapshot else seq - 1,
+                      fixtures=(fx,) if fx else (), removed=() if fx else ("cup",))
+        assert hub.lane(book).store.apply(batch).status == "applied"
+
+    try:
+        cs = fixture("sportradar", "cs", (2.08, 1.86))
+        lol = replace(cs, extra={"esport_game": "lol"})
+        apply("NikeSK", 1, fixture("nike-statistics", "cs2", (1.86, 2.08)), snapshot=True)
+        with (patch.object(bridge, "_STATIC", {}), patch.object(main, "_MATCH_MEMO", []),
+              patch.object(main.config, "MATCH_INCREMENTAL", True),
+              patch.object(match_profiles, "scanner_production", return_value=lane.params),
+              patch.object(arb, "evidence_snapshot", return_value=evidence)):
+            for seq, fx in enumerate((cs, lol, cs, None, lol, cs), 1):
+                apply("FortunaSK", seq, fx, snapshot=seq in (1, 6))
+                sources = [bridge.export(hub.lane(b).store, b, False, now)[0] for b in books]
+                full = matcher.resolve_verified(sources, evidence=evidence)
+                scan = main._resolve(sources, False, None, evidence)
+                inp = search._input()
+                comp = lane.compute(inp)
+                lane.apply(comp, inp, search._check(inp))
+                if fx is None:
+                    assert scan == full and not comp.resolved
+                else:
+                    assert [s[0].esport_game for s in sources] == [fx.extra["esport_game"], "cs"]
+                    assert len(full.confirmed) == (1 if fx is cs else 2)
+                    assert scan == full and comp.resolved[False] == full, seq
+                assert len(comp.found) == len(lane._active) == (1 if fx is cs else 0)
+                assert overlap.latest()["stats"]["verified_entries"] == (2 if fx is cs else 0)
+                if fx is cs:
+                    sb, _, _, diagnostic = comp.found[0]
+                    assert diagnostic is None and sb.identity_verified
+                    assert all(leg.quote.updated == now for leg in sb.legs)
+    finally:
+        search.stop()
+        search.revalidator.close()
+        hub.close()
 
 
 def test_overlap_producer_to_consumers_and_gateway() -> None:
@@ -298,12 +366,13 @@ def test_adapters_deep_link_and_tipos_access_stop_refresh() -> None:
 
 def run() -> None:
     test_esports_canonical_game_propagation()
+    test_esports_title_change_in_scanner_and_inspector()
     test_overlap_producer_to_consumers_and_gateway()
     test_shared_market_review_evidence_and_xlsx()
     test_rate_metadata_and_tipos_proxy_authorization()
     test_inspector_startup_review_js_and_v28_upgrade()
     test_adapters_deep_link_and_tipos_access_stop_refresh()
-    print("wave2a_integration_tests: OK – 6 krížových integračných scenárov offline")
+    print("wave2a_integration_tests: OK – 7 krížových integračných scenárov offline")
 
 
 if __name__ == "__main__":

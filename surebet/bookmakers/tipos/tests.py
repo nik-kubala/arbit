@@ -1566,24 +1566,32 @@ def test_c4_fixture_flight_only_before_send():
     from ...ingestion.refresh import RefreshRequest, RefreshCoordinator, call_adapter_refresh
 
     sent, release = threading.Event(), threading.Event()
+    second_sent, release_second = threading.Event(), threading.Event()
+    clock = Clock(CAPTURE_AT)
     ext = load(f"event_{HOCKEY_MATCH}")["response"]
 
     def post(url, **kwargs):
         assert url.endswith(api.EVENT)
         sent.set()
         assert release.wait(5)
+        if h.total == 2:
+            # Druhý POST už beží. Jeho odpoveď smie prepísať _items až po prevzatí prvého výsledku.
+            second_sent.set()
+            assert release_second.wait(5)
+        clock.t += 1
         return SimpleNamespace(status_code=200, headers={}, json=lambda: ext)
 
     h = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="flight", min_interval=.01,
-                                    session=SimpleNamespace(headers={}, post=post), max_in_flight=1)
+                                    session=SimpleNamespace(headers={}, post=post), max_in_flight=1, clock=clock)
     client = api.TiposClient(h)
     client._tokens[api.PREMATCH_APP] = "offline"
-    ad = TiposAdapter(client, live_sec=0, threads=False)
-    coord = RefreshCoordinator()
+    ad = TiposAdapter(client, live_sec=0, threads=False, clock=clock)
+    coord = RefreshCoordinator(clock=clock)
 
     def perform(req):
         if not call_adapter_refresh(ad, req):
             return "error", None, "failed"
+        assert second_sent.wait(2)
         return "refreshed", ad._items["prematch"][HOCKEY_MATCH].make(), None
 
     def run(mid, sid):
@@ -1605,10 +1613,16 @@ def test_c4_fixture_flight_only_before_send():
             assert h.total == 1
         finally:
             release.set()
-        early = first.result()
+        try:
+            early = first.result()
+            assert second_sent.is_set() and h.in_flight == 1
+        finally:
+            release_second.set()
         results = [f.result() for f in later]
     assert early.ok and [r.status for r in results] == ["refreshed"] * 3 + ["not_found"]
     assert results[0].fixture_confirmed_at > early.fixture_confirmed_at
+    assert early.fixture_confirmed_at == CAPTURE_AT + 1
+    assert all(r.fixture_confirmed_at == CAPTURE_AT + 2 for r in results[:3])
     assert h.total == 2 and h.c4_stats().get("rejected", 0) == 0
 
     def other_fixture():
@@ -1665,7 +1679,13 @@ def test_c4_stale_ext_cannot_confirm_stored_market():
     ad = adapter_for(client, clock, live_sec=0)
     mid = ("429529976",)
     assert ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
+    assert not ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)  # nezmenený čas aj obsah
     clock.t -= 1
+    assert not ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
+    assert ad._items["prematch"][HOCKEY_MATCH].confirmed_at == CAPTURE_AT
+    # Oneskorený Ext začal skôr, hoci jeho odpoveď prišla neskôr.
+    client.last_request_started_at = lambda: CAPTURE_AT - 1
+    clock.t = CAPTURE_AT + 1
     assert not ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
     assert ad._items["prematch"][HOCKEY_MATCH].confirmed_at == CAPTURE_AT
 

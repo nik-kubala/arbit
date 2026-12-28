@@ -125,6 +125,12 @@ class LivePolicyTests(unittest.TestCase):
                         status=sim.PilotSessionStatus.LOGGED_IN,logged_in=True,checked_at=sim.T0),now_ts=sim.T0)
                 engine.update_config({'mode':'live'},now_ts=sim.T0)
                 result = engine.execute_opportunity(sim._make_opp(book1=a,book2=b),now_ts=sim.T0)
+                if "MonacoBetSK" in (a,b):
+                    self.assertEqual(result.blocks, ("access_stop",))
+                    self.assertFalse(result.allowed)
+                    self.assertFalse(result.attempt_id)
+                    self.assertFalse(engine.ledger_bridge.open_positions([a,b]))
+                    continue
                 self.assertEqual(result.status,sim.PilotAttemptStatus.HEDGED,result.reason)
                 from .live_policy import open_first_leg
                 tickets = engine.ledger_bridge.open_positions([a,b])

@@ -36,7 +36,11 @@ identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
   bez schválenej exekúcie je v štatistikách s rolou `FORBIDDEN`. Rola `LEG2_ONLY`
   vylučuje prvú nohu aj pri dostupnom storne. SYNOTtip je iba druhá noha,
   Stake je trvalo zakázaný. `INFO.live` označuje kurzy počas zápasu.
-  LIVE exekúcia má samostatné brány a ostáva vypnutá.
+  LIVE exekúcia má samostatné brány a ostáva vypnutá. `account_access_stopped()`
+  kontroluje zákaz z `INFO.session` aj aktuálny zákaz účtu pred odoslaním požiadavky
+  a znova v oboch brokeroch aj priamych nástrojoch. Na zapnutie LIVE musí politika obsahovať prípustnú
+  dvojicu bez zákazu aj tesne pred potvrdením transakcie. Kontroly čerstvosti všetkých povolených relácií
+  zostávajú v platnosti. Zber PREMATCH má vlastné obmedzenia.
 - **Analytika a exekúcia:** oba extraktory SQLite zachovajú súhrny registrovaných
   SK relácií. Párové štatistiky, odporúčania a alokácie vychádzajú z `PILOT_DRY_PAIRS`.
   `permits_leg()` vyžaduje na prvú nohu `EITHER` a overené online storno.
@@ -335,6 +339,12 @@ kurzov, nie samotný posun času potvrdenia. Výsledok vždy viaže na aktuálne
 nohy. Zmena rodín ruší pamäť výpočtu. Samostatný zdroj s datovanými kurzami
 sa preskočí len v numerickom hľadaní; evidencia identity a jej veto zostávajú.
 `modes.last_batch` používa čas z aktívnej dráhy, nie staršiu vzorku kvality.
+
+**Inspector → Server** (`#server`, Obsidian): pri `--operator-origin` zbiera
+`ResourceDiagnostics` na pozadí stav hosta, služby a profily. `BackupMonitor`
+nezávisle sleduje zmeny archívu a v izolovanom procese overuje najnovšiu zálohu.
+`GET /api/resources` vráti poslednú vzorku aj pri viacerých otvorených kartách.
+Panel obnovuje údaje iba počas zobrazenia. [Kontrakt a konfigurácia](SHARED_CONTRACTS.md#diagnostika-servera).
 
 ### 5.1 Aktívne arbitráže vs. História (Inspector, záložka Arbitráž)
 

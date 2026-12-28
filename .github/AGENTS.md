@@ -25,6 +25,8 @@ export PYTHONPATH="$PWD"
 
 Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
 nenájde. Testy epizód sú metódy `unittest.TestCase`.
+Diagnostiku Servera spúšťa `unittest` v samostatnom dočasnom adresári cez
+`surebet.inspector.redesign.tests_resources` a `surebet.inspector.redesign.tests_resource_backups`.
 Výnimkou z dočasného pracovného adresára je
 `bash deploy/phase-b/verify-offline.sh`, ktorý potrebuje koreň repozitára.
 

@@ -1343,9 +1343,10 @@ def _scanner():
 
 def _matching():
     from . import test_matcher_near, test_matcher_age, test_match_names_1211, test_match_pairs_1212
+    from . import test_esport_publication
     import unittest as _u
     _suite = _u.TestLoader().loadTestsFromModule(test_matcher_near)
-    for _mod in (test_matcher_age, test_match_names_1211, test_match_pairs_1212):
+    for _mod in (test_matcher_age, test_match_names_1211, test_match_pairs_1212, test_esport_publication):
         _suite.addTests(_u.TestLoader().loadTestsFromModule(_mod))
     _res = _u.TextTestRunner(verbosity=0).run(_suite)
     assert _res.wasSuccessful(), f"kurátorské testy párovania: {_res.errors + _res.failures}"
