@@ -6,21 +6,31 @@ import re
 import secrets
 import threading
 import time
-from dataclasses import replace
+from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
+from types import MappingProxyType
 
 import requests
 
 from ..bookmaker_config import load_bookmaker_config
 from ..ingestion import wire
-from ..ingestion.refresh import RefreshRequest, STATUS_REFRESHED, extract_market_confirmations
+from ..ingestion.refresh import (
+    RefreshRequest, RefreshResult, SourceRead, STATUS_REFRESHED, extract_market_confirmations,
+    reconcile_remote, refresh_mode, remote_target, unproven,
+)
 from ..ingestion.registry import infos
 from ..ingestion.store import APPLIED, OddsStore
-from .authority import MAX_LAG_MS, PRIMARY_ADVANTAGE_MS, SEND_WINDOW, policy
+from ..ingestion.transport.http import PaidResponse, PaidStart
+from .authority import (
+    Authority, BACKSTOP, GRANT_TTL, MAX_LAG_MS, MAX_STARTS, PRIMARY, PRIMARY_ADVANTAGE_MS, SEND_WINDOW, policy,
+)
 from .health import READY, public_state
-from .markets import Catalogue, MAX_AGE, cell_key, project
-from .schema import number, registered, require
+from .markets import Catalogue, MAX_AGE, cell_key, fixture_key, market_key, project
+from .protocol import _unique, socket_time
+from .schema import identifier, native, number, registered, require, validate
 
 
 class Gate:
@@ -91,6 +101,24 @@ class _Loopback(requests.Session):
         return super().request(*args, **kwargs)
 
 
+def _freeze(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze(v) for k, v in value.items()})
+    if isinstance(value, (tuple, list)):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeAttempt:
+    """Local only. Never infer the producer's response from a later projected price."""
+    request: RefreshRequest
+    response: RefreshResult
+    before: tuple
+    started: float
+    ticket: Mapping
+
+
 class Producer:
     """Talk to a fixed local wire export. Neither URLs nor its credentials leave this host."""
     def __init__(self, book, port, source, token):
@@ -105,16 +133,30 @@ class Producer:
         self.cursor = {}
         self._native = OddsStore()
 
+    def coop_info(self):
+        require(self.source == "prematch" and self.info.collector_mode == "native")
+        # A fresh connection also covers producer restarts. Do not share the
+        # data pump's session with heartbeat and concurrent permit handlers.
+        with _Loopback() as http, http.get(
+            self.url + wire.COOP_INFO, params={"bookmaker": self.info.bookmaker},
+            headers={**self.headers, "Accept-Encoding": "identity"}, stream=True,
+            timeout=(.04, .06),
+        ) as response:
+            require(response.status_code == 200 and not response.history)
+            require(response.headers.get("Content-Type", "").partition(";")[0] == "application/json")
+            require(response.headers.get("Content-Encoding", "identity") == "identity")
+            raw = response.raw.read(1025)
+            require(0 < len(raw) <= 1024)
+            return response.status_code, json.loads(raw.decode("utf8"), object_pairs_hook=_unique)
+
     def changes(self):
         params = dict(bookmaker=self.info.bookmaker, source=self.source, coop_health=1, **self.cursor)
+        self.cursor = {}  # on any loss the next read must start with a snapshot
         batch, _ = wire.read_changes(self.http, self.url + wire.PREFIX + "changes",
                                      params, self.headers, (.25, 2.))
         require(batch.bookmaker == self.info.bookmaker and batch.source == self.source)
-        if batch.kind != "snapshot" and (batch.epoch != self.cursor.get("epoch")
-                                         or batch.after != self.cursor.get("after")):
-            self.cursor = {}
+        if batch.kind != "snapshot" and (batch.epoch != params.get("epoch") or batch.after != params.get("after")):
             raise ValueError("gap")
-        self.cursor = {}
         if batch.health.usable:
             # Unchanged prices arrive as exact selection receipts without a
             # fixture. Reuse the native ID/role/price checks and merge order.
@@ -129,6 +171,7 @@ class Producer:
         return batch
 
     def refresh(self, ticket, catalogue, remaining):
+        self._pending = None
         fx, m = catalogue.lookup(ticket["fixture"], ticket["market"])
         if not m or remaining < .15:
             return False
@@ -137,6 +180,21 @@ class Producer:
             return False
         req = RefreshRequest(self.info.bookmaker, fx.id, market_ids=(m.id,), selection_ids=ids,
                              deadline_ms=min(30000, int(remaining * 1000)), force_fresh=True)
+        mode = refresh_mode(req.bookmaker, self.info)
+        if mode == "native":
+            target, before = remote_target(self._native, self.source, req)
+            if (not self.cursor or self.source != "prematch" or target is None
+                    or fixture_key(target) != ticket["fixture"]
+                    or not any(x.id == m.id and market_key(x) == ticket["market"] for x in target.markets)):
+                return None
+            frozen = _freeze(ticket)
+            started = self._native.now()
+            response = self.adapter.refresh_request(req, ticket=frozen["id"])
+            self._pending = NativeAttempt(req, replace(response, markets=_freeze(response.markets)),
+                                          before, started, frozen)
+            return self._pending
+        if mode != "cdp":
+            return None
         receipt = self.adapter.refresh_request(req)
         if (receipt.status == STATUS_REFRESHED and receipt.request_id == req.request_id
                 and receipt.bookmaker == req.bookmaker and receipt.fixture_id == fx.id
@@ -144,17 +202,69 @@ class Producer:
             return receipt.markets.get(m.id)
         return None
 
+    def read_native(self, attempt):
+        """One read per native dispatch, including on failure (health and withdrawals still apply)."""
+        req, res = attempt.request, attempt.response
+        pending, self._pending = self._pending, None
+        batch = self.changes()
+        now = self._native.now()
+        read = None
+        if (attempt is pending and batch.health.usable and public_state(batch.health) in READY
+                and 0 <= now - batch.at < batch.health.ttl and attempt.started <= now < attempt.ticket["deadline"]
+                and now - attempt.started < req.deadline_ms / 1000):
+            read = SourceRead(batch.bookmaker, batch.source, (batch.epoch, batch.seq))
+        if res.binding and (res.binding.request is not req or res.binding.receipt is not res.receipt):
+            self._native.await_receipt(req, None)
+            res = unproven(req, "native_binding_mismatch")
+        elif res.ok and res.receipt and res.receipt.scope is None:
+            self._native.await_receipt(req, None)
+            res = unproven(req, "missing_native_scope")
+        elif res.ok and (res.status != STATUS_REFRESHED or res.error):
+            res = unproven(req, "native_receipt_mismatch")
+        result = reconcile_remote(self._native, self.source, req, res, attempt.started,
+                                  lambda: read, before=attempt.before)
+        if result.ok:
+            fx = self._native.refresh_fixture(req.bookmaker, req.fixture_id)
+            market = next((m for m in fx.markets if (m.id,) == req.market_ids), None) if fx else None
+            if (not market or not fx.start or fixture_key(fx) != attempt.ticket["fixture"]
+                    or market_key(market) != attempt.ticket["market"]
+                    or {cell_key(s) for s in market.selections if s.id in req.selection_ids}
+                    != set(attempt.ticket["selections"])):
+                result = unproven(req, "native_target_changed")
+        # A compact update can have been materialized before await_receipt applied its vetoes.
+        if any(f.id == req.fixture_id for f in batch.fixtures):
+            current = self._native.refresh_fixture(req.bookmaker, req.fixture_id)
+            batch = replace(batch, fixtures=tuple(f if f.id != req.fixture_id else current
+                                                  for f in batch.fixtures if f.id != req.fixture_id or current))
+        return batch, result
+
     def close(self):
         self.http.close()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Issued:
+    start: PaidStart
+    tick: float
+    target: Mapping | None
+    submitted: bool = False
+    completion: Mapping | None = None
 
 
 class Worker:
     """One heartbeat and a single ordered data pump per book; permits never wait on a batch."""
     def __init__(self, book, gate, call, producer, *, authority=None, clock=time.time, can_refresh=None,
-                 state=None):
+                 state=None, monotonic=time.monotonic):
         require(registered(book))
         self.book, self.gate, self.call, self.clock = book, gate, call, clock
         self.producer, self.authority = producer, authority
+        self._native = native(book)
+        self._native_fence = None
+        self._admission_lock = threading.RLock()
+        self._mono = monotonic
+        self._issued: OrderedDict[str, _Issued] = OrderedDict()
+        if self._native:
+            self._boot, self._origin = self._mono(), self.clock()
         self.can_refresh = can_refresh or gate
         self.instance = secrets.token_hex(16)
         self.catalogue = Catalogue()
@@ -177,8 +287,39 @@ class Worker:
             return cap
         return None
 
+    def _compatible(self):
+        try:
+            reply = self.producer.coop_info()
+            return (type(reply) is tuple and len(reply) == 2 and type(reply[0]) is int and reply[0] == 200
+                    and type(reply[1]) is dict and reply[1] == wire.coop_info(infos()[self.book].bookmaker))
+        except Exception:
+            # Missing method, failed connection, unparseable or truncated reply.
+            return False
+
     def heartbeat(self):
+        with self._admission_lock:
+            self._heartbeat()
+
+    def _stable(self, now, tick):
+        return number(now) and tick >= self._boot and abs((now - self._origin) - (tick - self._boot)) <= .25
+
+    def _check_clock(self, now, tick, issued=None):
+        if self._stable(now, tick) and (issued is None or
+                abs((now - issued.start.at) - (tick - issued.tick)) <= .25):
+            return True
+        self._heartbeat(incompatible=True)
+        return False
+
+    def _heartbeat(self, *, incompatible=False):
+        # A failed heartbeat must not leave the previous admission open.
+        previous = self._native_fence
+        self._native_fence = None
         cap, now = self._allowed(), self.clock()
+        if self._native and (incompatible or not cap or not self._stable(now, self._mono())
+                             or not self._compatible() or not self._stable(self.clock(), self._mono())):
+            self._issued.clear()
+            self.lease = {"fence": None}
+            cap = None
         lag = int(max(0, now - self._last_data) * 1000) if cap and self.lease.get("fence") else 0
         if lag >= MAX_LAG_MS:
             self._withdraw_until = now + 15
@@ -187,6 +328,8 @@ class Worker:
             status = "stop" if self._stop.is_set() else "hold"
         body = {"book": self.book, "instance": self.instance, "status": status,
                 "ceiling": cap or 1., "lag_ms": min(lag, 3600000)}
+        if self._native:
+            body["handled"] = None
         if self._handled and self._epoch and self._epoch == self.lease.get("fence"):
             body["handled"] = self._handled
         lease = self.call("lease", body)
@@ -195,9 +338,15 @@ class Worker:
             self._withdraw_until = now + 15
         if lease["fence"] and self.lease.get("fence") != lease["fence"]:
             self._last_data = now
-        self.lease = lease
+        self.lease = lease if status == "ready" else {"fence": None}
+        if self._native:
+            self._native_fence = self.lease.get("fence")
+            if not self._native_fence or self._native_fence != previous:
+                self._issued.clear()
 
     def permit(self):
+        if self._native:
+            return False
         lease = self.lease
         if (not lease.get("fence") or not self._allowed()
                 or self.clock() + SEND_WINDOW >= lease["until"]):
@@ -210,14 +359,145 @@ class Worker:
             self._admitted = lease["fence"], self.clock()
         return True
 
-    def valid(self, fence):
-        return (fence == self.lease.get("fence") and self._allowed()
-                and self.clock() < self.lease["until"]
-                and self.call("valid", {"book": self.book, "fence": fence})["ok"] is True)
+    def _native_ready(self, fence):
+        if (not self._native or not identifier(fence) or fence != self._native_fence
+                or not self._check_clock(self.clock(), self._mono())
+                or fence != self.lease.get("fence") or not self._allowed()
+                or not number(self.lease.get("until")) or self.clock() + SEND_WINDOW >= self.lease["until"]):
+            return False
+        if not self._compatible():
+            self._heartbeat(incompatible=True)
+            return False
+        return bool(self._allowed() and self._check_clock(self.clock(), self._mono())
+                    and self.clock() + SEND_WINDOW < self.lease["until"])
+
+    def begin(self, ticket, *, deadline=None):
+        """Only Authority.begin can spend; recheck local compatibility on each start."""
+        due = time.monotonic() + SEND_WINDOW if deadline is None else deadline
+        with self._admission_lock:
+            return self._begin(ticket, due)
+
+    def _begin(self, ticket, deadline):
+        lease = self.lease
+        fence = lease.get("fence")
+        if (not self._native_ready(fence)
+                or ticket is not None and (not identifier(ticket) or not self.can_refresh(self.book)
+                                           or ticket != (lease.get("verify") or {}).get("id")
+                                           or self.clock() >= lease["verify"]["deadline"])
+                or time.monotonic() >= deadline):
+            return None
+        sent, tick = self.clock(), self._mono()
+        while self._issued and next(iter(self._issued.values())).tick <= tick - GRANT_TTL:
+            self._issued.popitem(last=False)
+        if len(self._issued) >= MAX_STARTS or not self._check_clock(sent, tick):
+            return None
+        purpose = "verify" if ticket else "collect"
+        target = _freeze(lease["verify"]) if ticket else None
+        result = self.call("permit", dict(book=self.book, instance=self.instance, fence=fence,
+                                          purpose=purpose, ticket=ticket))
+        admitted, received_tick = self.clock(), self._mono()
+        if (not self._check_clock(admitted, received_tick)
+                or not sent <= admitted < sent + SEND_WINDOW or not tick <= received_tick < tick + SEND_WINDOW
+                or result.get("ok") is not True or not identifier(result.get("grant_id"))
+                or result["grant_id"] in self._issued
+                or not number(result.get("granted_at")) or abs(admitted - result["granted_at"]) > .5
+                or not self._allowed() or fence != self.lease.get("fence")
+                or ticket is not None and admitted >= lease["verify"]["deadline"]
+                or admitted >= lease["until"] or time.monotonic() >= deadline):
+            return None
+        node = BACKSTOP if isinstance(self.authority, Authority) else PRIMARY
+        if node == BACKSTOP and not sent <= result["granted_at"] <= admitted:
+            return None
+        start = PaidStart(result["grant_id"], self.book, node, self.instance, fence, purpose, ticket,
+                          admitted, result["granted_at"])
+        self._issued[start.id] = _Issued(start, received_tick, target)
+        return start
+
+    def valid(self, fence, *, paid=None):
+        if self._native:
+            if not identifier(fence):
+                return False
+            if paid is None:
+                return self.native_valid(fence, grant_id=None, outcome=None)
+            if not isinstance(paid, PaidResponse) or not isinstance(paid.start, PaidStart):
+                return False
+            start = paid.start
+            if (start.book, start.instance, start.fence) != (self.book, self.instance, fence):
+                return False
+            return self.native_valid(fence, original=start, grant_id=start.id, admitted_at=start.at,
+                                     started_at=paid.started_at, finished_at=paid.finished_at,
+                                     outcome=paid.outcome, payload_hash=paid.payload_hash)
+        if (not fence or fence != self.lease.get("fence") or not self._allowed()
+                or self.clock() >= self.lease["until"]
+                or self.call("valid", {"book": self.book, "fence": fence})["ok"] is not True):
+            return False
+        return paid is None
+
+    def native_valid(self, fence, *, original=None, **completion):
+        body = dict(book=self.book, instance=self.instance, fence=fence, **completion)
+        validate("valid", body)
+        with self._admission_lock:
+            if not self._native_ready(fence):
+                return False
+            gid = body["grant_id"]
+            deadline = self.lease["until"]
+            issued = None
+            if gid is not None:
+                issued = self._issued.get(gid)
+                if not issued or issued.submitted:
+                    return False
+                start = issued.start
+                if ((start.book, start.instance, start.fence, start.at)
+                        != (self.book, self.instance, fence, body["admitted_at"])
+                        or original is not None and original is not start):
+                    return False
+                # Retire before calling out, even on a lost reply. Replacing in
+                # place preserves the original grant order for bounded eviction.
+                issued = replace(issued, submitted=True)
+                self._issued[gid] = issued
+                if issued.target is not None:
+                    deadline = min(deadline, issued.target["deadline"])
+                    if not self.can_refresh(self.book):
+                        return False
+                now, current_tick = self.clock(), self._mono()
+                if (not self._check_clock(now, current_tick, issued)
+                        or not issued.tick <= current_tick < issued.tick + GRANT_TTL
+                        or not start.at <= body["started_at"] < start.at + SEND_WINDOW
+                        or not body["started_at"] <= body["finished_at"] <= now < deadline):
+                    return False
+            completed = _freeze(body) if body["outcome"] == "ok" else None
+            ok = self.call("valid", body)["ok"]
+            now, tick = self.clock(), self._mono()
+            if (not self._check_clock(now, tick, issued) or ok is not True or not now < deadline
+                    or not self._allowed() or fence != self._native_fence
+                    or issued is not None and (self._issued.get(gid) is not issued
+                                               or not issued.tick <= tick < issued.tick + GRANT_TTL)):
+                return False
+            if completed is not None:
+                # Transport only. Do not send bind until the producer supplies
+                # its original receipt, scope, decoder coverage and verified write cursor.
+                self._issued[gid] = replace(issued, completion=completed)
+            return True
+
+    def _close_native(self, attempt, result):
+        """Only reconcile_remote's unchanged successful response can retire this local grant."""
+        binding = result.binding
+        if (not self.authority or not result.ok or result is not attempt.response or not binding
+                or not self._allowed() or not self.can_refresh(self.book)):
+            return False
+        paid = binding.paid
+        start = paid.start
+        if ((start.book, start.node, start.instance, start.fence, start.purpose, start.ticket)
+                != (self.book, BACKSTOP, self.instance, self.lease.get("fence"), "verify", attempt.ticket["id"])
+                or not attempt.started <= start.at <= paid.started_at <= paid.finished_at == result.receipt.at):
+            return False
+        return self.authority.consume_response(paid, attempt.ticket)
 
     def _upload(self, rows, ticket=None):
         if not self._allowed() or self._epoch != self.lease.get("fence"):
             return 0
+        if self._native:
+            return 0  # No native projection or downgrade to the CDP row interface.
         body = {"book": self.book, "fence": self._epoch, "seq": self._seq + 1,
                 "rows": rows, "ticket": ticket}
         if self.call("ingest", body)["ok"] is not True:
@@ -246,6 +526,13 @@ class Worker:
         lease = self.lease
         if not self._allowed(poll=True) or not (lease.get("fence") or self.authority or self._backoff):
             return 0
+        if self._native:
+            with self._admission_lock:
+                if not self._compatible():
+                    self._heartbeat(incompatible=True)
+                    return 0
+                if lease.get("fence") != self._native_fence:
+                    return 0
         if self._epoch != lease.get("fence"):
             self._sent.clear()
             self._retired.clear()
@@ -258,9 +545,22 @@ class Worker:
         ticket = lease.get("verify") if not self._backoff else None
         receipt = None
         if ticket and ticket["id"] != self._handled and self.can_refresh(self.book):
-            self._handled = ticket["id"]
-            receipt = self.producer.refresh(ticket, self.catalogue, ticket["deadline"] - self.clock())
-        batch = self.producer.changes()
+            if self._native and not self.valid(lease["fence"]):
+                return 0
+            try:
+                receipt = self.producer.refresh(ticket, self.catalogue, ticket["deadline"] - self.clock())
+                if isinstance(receipt, NativeAttempt):
+                    batch, native = self.producer.read_native(receipt)
+                    self._close_native(receipt, native)
+                    # A native attempt can never take the CDP receipt branch.
+                    receipt = None
+                else:
+                    batch = self.producer.changes()
+            finally:
+                # Heartbeats during dispatch must not retire the ticket before begin or fallback.
+                self._handled = ticket["id"]
+        else:
+            batch = self.producer.changes()
         now = self.clock()
         state = public_state(batch.health)
         if state == "backoff":
@@ -325,16 +625,58 @@ class Worker:
         return count + (self._upload(rows) if rows else 0)
 
 
+def _native_reply(worker, command, args, deadline):
+    fence = worker.lease.get("fence")
+    if not fence:
+        return
+    if command == "ready" and not args:
+        if worker.valid(fence):
+            return b"v3 ok\n"
+    elif command == "begin" and len(args) == 1:
+        ticket = args[0]
+        if ticket != "-" and not identifier(ticket):
+            return
+        start = worker.begin(None if ticket == "-" else ticket, deadline=deadline)
+        if start and start.fence == fence:
+            return (f"v3 ok {start.id} {start.node} {start.instance} {fence} "
+                    f"{start.granted_at} {start.at}\n").encode("ascii")
+    elif command == "valid" and len(args) == 7:
+        owner, gid, admitted, started, finished, outcome, payload = args
+        if owner == fence and worker.native_valid(
+            fence, grant_id=gid, admitted_at=socket_time(admitted), started_at=socket_time(started),
+            finished_at=socket_time(finished), outcome=outcome, payload_hash=None if payload == "-" else payload,
+        ):
+            return b"v3 ok\n"
+
+
 def admit(conn, workers):
     deadline = time.monotonic() + SEND_WINDOW
     data = b""
-    while len(data) < 72 and not data.endswith(b"\n"):
+    while len(data) < 320 and not data.endswith(b"\n"):
         conn.settimeout(max(0., deadline - time.monotonic()))
-        part = conn.recv(72 - len(data))
-        require(part)
+        part = conn.recv(320 - len(data))
+        if not part:
+            return
         data += part
+    if time.monotonic() >= deadline:
+        return
+    if data.startswith(b"v3 "):
+        if not re.fullmatch(rb"v3 [a-z]+ [a-z][a-z0-9_]{0,31}(?: [a-z0-9.-]+)*\n", data):
+            return
+        _, command, book, *args = data[:-1].decode("ascii").split(" ")
+        worker = workers.get(book)
+        if not worker or worker.book != book or not native(book):
+            return
+        try:
+            reply = _native_reply(worker, command, args, deadline)
+        except ValueError:
+            return
+        if reply and time.monotonic() < deadline:
+            conn.settimeout(max(0., deadline - time.monotonic()))
+            conn.sendall(reply)
+        return
     match = re.fullmatch(rb"(permit|begin|valid|ready) ([a-z][a-z0-9_]{0,31})(?: ([a-f0-9]{32}))?\n", data)
-    if not match or not (worker := workers.get(match[2].decode("ascii"))):
+    if not match or not (worker := workers.get(match[2].decode("ascii"))) or native(worker.book):
         return
     fence = worker.lease.get("fence")
     if match[1] == b"ready":

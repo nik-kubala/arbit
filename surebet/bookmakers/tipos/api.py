@@ -317,13 +317,14 @@ class TiposClient:
         return token
 
     def call(self, path: str, body: dict, endpoint: str, app: int = PREMATCH_APP, *,
-             retry_session: bool = True) -> tuple[dict, float]:
+             retry_session: bool = True, ticket=None, on_paid=None) -> tuple[dict, float]:
         """-> (obálka odpovede, čas prijatia). Vypršaná (Result 3) alebo odmietnutá (Result 0) session sa raz
         obnoví novým tokenom, aby token nemusel čakať na reštart procesu."""
         for attempt in (0, 1):
             token = self._token(app)
             headers = {"Verify": f"sport {token}"} if app == LIVE_APP else None   # LIVE API to vyžaduje
-            r = self._lane(app).post(path, {**body, "LanguageID": LANGUAGE, "Token": token}, endpoint, headers)
+            r = self._lane(app).post(path, {**body, "LanguageID": LANGUAGE, "Token": token}, endpoint, headers,
+                                     **({"ticket": ticket} if ticket is not None else {}))
             data = self._body(r, endpoint)
             result = data.get("Result")
             if result in (SESSION_EXPIRED, FAILED) and attempt == 0:
@@ -335,6 +336,8 @@ class TiposClient:
             if result not in (SUCCESS, NO_CHANGE):
                 raise ApiError(f"{endpoint}: Result {result!r}")
             self._tls.started_at = getattr(r, "started_at", r.finished_at)
+            if on_paid is not None and result == SUCCESS and getattr(r, "paid", None) is not None:
+                on_paid(r.paid)
             return data, r.finished_at
         raise ApiError(f"{endpoint}: session opakovane neplatná")
 
@@ -356,11 +359,11 @@ class TiposClient:
         return categories, at
 
     def events(self, category: str, games: list[int] | None, top: int, skip: int,
-               *, endpoint: str = "events") -> tuple[dict, float]:
+               *, endpoint: str = "events", on_paid=None) -> tuple[dict, float]:
         body: dict[str, Any] = {"CategoryID": str(category), "Top": top, "Skip": skip, "IncludeLiveCategories": False}
         if games:
             body["GameIds"] = games
-        data, at = self.call(EVENTS, body, endpoint)
+        data, at = self.call(EVENTS, body, endpoint, on_paid=on_paid)
         decoded, size = decode_with_size(data, "Events")
         self._record_decoded(endpoint, size)
         if data["Result"] != SUCCESS or not decoded or (
@@ -368,9 +371,9 @@ class TiposClient:
             raise ApiError(f"{endpoint}: chýba snímka zápasov")
         return decoded, at
 
-    def event(self, event_id: str, *, retry_session: bool = True) -> tuple[dict, float]:
+    def event(self, event_id: str, *, retry_session: bool = True, ticket=None, on_paid=None) -> tuple[dict, float]:
         data, at = self.call(EVENT, {"EventID": int(event_id), "UseLongPolling": False, "TimeStamp": 0},
-                             "event", retry_session=retry_session)
+                             "event", retry_session=retry_session, ticket=ticket, on_paid=on_paid)
         if data["Result"] != SUCCESS:
             raise ApiError("event: chýba snímka zápasu")
         decoded, size = decode_with_size(data, "Ext")

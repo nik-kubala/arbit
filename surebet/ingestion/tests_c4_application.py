@@ -1,4 +1,5 @@
 """C4: an independent Tm receipt must not stand in for the requested T1 detail."""
+import os
 import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -24,6 +25,7 @@ from . import bridge, contract as c, registry, runtime, wire
 from .refresh import NativeReceipt, RefreshCoordinator, RefreshRequest, RefreshResult, call_adapter_refresh, native_status
 from .registry import infos
 from .store import OddsStore
+from .transport.http import PaidStart, Result
 
 T0, TM, T1 = NOW - 20, NOW + .1, NOW + .2
 PATH = ({"Id": 2}, {"Id": "atp-1", "Name": "ATP"})
@@ -129,6 +131,549 @@ def offered(fx, sid="11"):
     return fx is not None and fx.status == c.OPEN and any(
         m.id == "31" and m.status == c.OPEN and any(s.id == sid and s.offered and s.price == 2.1
                                                    for s in m.selections) for m in fx.markets)
+
+
+class PaidSource(unittest.TestCase):
+    """Local only: real native queues and adapters, synthetic authority and provider."""
+    ticket = "d"*32
+
+    def setUp(self):
+        self.starts, self.completed = [], []
+        self.env = {"SUREBET_COOP_SOCKET": "/offline", "SUREBET_NATIVE_STOP_FILE": "offline.stop"}
+        self.enterContext(patch("surebet.coop.protocol.local_permit", side_effect=self.permit))
+
+    def permit(self, path, book, *, op, ticket=None, fence=None, paid=None):
+        if op == "valid":
+            if paid is not None:
+                self.completed.append(paid)
+            return fence == "f"*32
+        self.assertEqual(op, "begin")
+        start = PaidStart(f"{len(self.starts)+1:032x}", book, "proxmox2", "b"*32, "f"*32,
+                          "collect" if ticket is None else "verify", ticket, self.clock())
+        self.starts.append(start)
+        return start
+
+    def bound(self, runner, req, ticket):
+        import inspect
+        self.assertIn("ticket", inspect.signature(runner.refresh).parameters, "no local dispatch context")
+        return runner.refresh(req, ticket=ticket)
+
+    def check_detail(self, req, result):
+        self.assertTrue(result.ok, result.error)
+        self.assertEqual(result.status, "refreshed")
+        self.assertIs(result.binding.request, req)
+        self.assertIs(result.binding.receipt, result.receipt)
+        self.assertIs(result.binding.paid, self.completed[-1])
+        self.assertIs(result.binding.paid.start, self.starts[-1])
+        self.assertEqual(result.binding.paid.start.ticket, self.ticket)
+        self.assertEqual(result.receipt.at, result.binding.paid.finished_at)
+        body = dumps(result.to_json())
+        self.assertNotIn(self.ticket, body)
+        self.assertNotIn(self.starts[-1].id, body)
+        restored = RefreshResult.from_json(loads(body))
+        self.assertIsNone(restored.binding)
+        self.assertEqual(restored.receipt.scope, result.receipt.scope)
+
+    def fortuna(self):
+        from ..bookmakers.fortuna.adapter import _PriorityFortunaHTTP
+        self.clock, fake, engine, runner, req = Application.fortuna(self)
+        fake.clock, fake.tick = self.clock, .03125
+        with patch.dict(os.environ, self.env, clear=True):
+            engine.http = _PriorityFortunaHTTP(engine.http.base, min_interval=0., session=fake, clock=self.clock,
+                                               rate_wait=lambda *a: None)
+        return fake, engine, runner, req
+
+    def test_fortuna_detail(self):
+        _, _, runner, req = self.fortuna()
+        result = self.bound(runner, req, self.ticket)
+        self.check_detail(req, result)
+        self.assertTrue(result.receipt.scope.complete)
+        self.assertEqual(len(self.starts), 1)
+
+    def test_fortuna_404_overview_has_its_own_paid_start(self):
+        fake, _, runner, req = self.fortuna()
+        fake.overview[req.fixture_id] = fake.detail.pop(req.fixture_id)
+        result = self.bound(runner, req, self.ticket)
+        self.check_detail(req, result)
+        self.assertEqual([s.ticket for s in self.starts], [self.ticket, self.ticket])
+        self.assertEqual(len(self.completed), 1)
+        self.assertFalse(result.receipt.scope.complete)
+
+    def tipos(self, *, retry=False):
+        from ..bookmakers.tipos import api
+        race = Race(interleave=False)
+        self.clock = race.clock
+        with patch.dict(os.environ, self.env, clear=True):
+            http = _PrematchHTTP("offline", {}, "tipos", min_interval=0., clock=self.clock,
+                                 session=SimpleNamespace(headers={}))
+        client = race.adapter.client = api.TiposClient(http)
+        self.enterContext(patch("surebet.bookmakers.tipos.adapter.RateLimiter.wait", lambda *a: None))
+        self.enterContext(patch.object(client, "_token", return_value=object()))
+        self.sent = []
+
+        def send(send, endpoint, started, *args, **kwargs):
+            self.sent.append(endpoint)
+            self.clock.t += .03125
+            code = api.SESSION_EXPIRED if retry and len(self.sent) == 1 else api.SUCCESS
+            return Result(True, 200, {"Result": code}, started_at=started, finished_at=self.clock())
+
+        def decoded(data, kind):
+            tree = _tree([(PATH, event())])
+            if kind == "Events":
+                return {"EventTree": tree, "UnpaginatedEventCount": 1}, 1
+            return {"Event": {"EventTree": tree}}, 1
+
+        self.enterContext(patch.object(http, "_send", side_effect=send))
+        self.enterContext(patch.object(api, "decode_with_size", side_effect=decoded))
+        return race, http
+
+    def test_tipos_retry_uses_only_the_decoded_response(self):
+        race, _ = self.tipos(retry=True)
+        result = self.bound(race.runner, REQUEST, self.ticket)
+        self.check_detail(REQUEST, result)
+        self.assertEqual(self.sent, ["event", "event"])
+        self.assertEqual([s.ticket for s in self.starts], [self.ticket, self.ticket])
+        self.assertEqual(len(self.completed), 2)
+
+    def check_collection(self, runner, req, *, compact):
+        req = replace(req, force_fresh=False)
+        self.assertTrue(hasattr(runner, "collection_evidence"), "ordinary collection lost its original evidence")
+        self.assertIsNone(runner.collection_evidence(req))
+        batch, = runner.adapter.collect()
+        self.assertTrue(batch.health.usable)
+        self.assertEqual(bool(batch.selection_confirmed and not batch.fixtures), compact)
+        observation, = batch.observations
+        self.assertIs(observation.paid, self.completed[-1])
+        self.assertIsNone(observation.paid.start.ticket)
+        self.assertEqual(observation.paid.start.purpose, "collect")
+        self.assertTrue(observation.receipt.scope.complete)
+        self.assertNotIn(observation.paid.start.id, dumps(c.to_json(batch)))
+        self.assertFalse(hasattr(replace(batch), "observations"))
+        with patch.object(runner.adapter, "collect", return_value=[batch]):
+            runner.pump()
+        hit = runner.collection_evidence(req)
+        self.assertIsNotNone(hit)
+        self.assertIs(hit.observation, observation)
+        self.assertEqual(hit.read.cursor, (batch.epoch, batch.seq))
+        self.assertEqual(hit.receipt.at, self.completed[-1].finished_at)
+        self.assertEqual([x[:2] for x in hit.receipt.cells], [(req.market_ids[0], req.selection_ids[0])])
+        self.assertIs(hit.receipt.scope, observation.receipt.scope)
+        runner.pump()
+        self.assertIs(runner.collection_evidence(req).observation, observation)
+        self.assertIsNone(runner.collection_evidence(replace(req, selection_ids=("absent",))))
+        self.assertIsNone(runner.collection_evidence(replace(req, force_fresh=True)))
+        self.assertEqual(len(self.starts), 1)
+        self.clock.t += 16
+        self.assertIsNone(runner.collection_evidence(req))
+
+    def test_tipos_ordinary_page_to_compact_receipt(self):
+        race, _ = self.tipos()
+        self.assertTrue(race.adapter._fetch_sport_pages("2", [2], deferred=[]))
+        self.assertEqual(self.sent, ["events"])
+        self.check_collection(race.runner, REQUEST, compact=True)
+
+    def test_resync_cannot_reattach_the_previous_collection_to_a_new_snapshot(self):
+        race, _ = self.tipos()
+        req = replace(REQUEST, force_fresh=False)
+        self.assertTrue(race.adapter._fetch_sport_pages("2", [2], deferred=[]))
+        race.runner.pump()
+        self.assertIsNotNone(race.runner.collection_evidence(req))
+        race.adapter.resync("prematch")
+        race.runner.pump()
+        self.assertIsNone(race.runner.collection_evidence(req))
+        self.assertEqual(self.sent, ["events"])
+
+    def test_late_tipos_follower_needs_a_distinct_send(self):
+        race, http = self.tipos()
+        sent, release = threading.Event(), threading.Event()
+        send = http._send
+
+        def held(*args, **kwargs):
+            result = send(*args, **kwargs)
+            if len(self.sent) == 1:
+                sent.set()
+                self.assertTrue(release.wait(2))
+            return result
+
+        with patch.object(http, "_send", held), ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.bound, race.runner, REQUEST, self.ticket)
+            try:
+                self.assertTrue(sent.wait(1))
+                self.clock.t += .25
+                later = self.bound(race.runner, replace(REQUEST, request_id="later"), "e"*32)
+            finally:
+                release.set()
+            old = first.result()
+        self.assertFalse(old.ok or old.binding)
+        self.assertTrue(later.ok, later.error)
+        self.assertIs(later.binding.paid.start, self.starts[1])
+        self.assertEqual([s.ticket for s in self.starts], [self.ticket, "e"*32])
+        self.assertEqual(self.sent, ["event", "event"])
+
+    def test_fortuna_ordinary_detail_to_fixture(self):
+        _, engine, runner, req = self.fortuna()
+        outcomes = engine._fetch_detail(req.fixture_id)
+        self.assertEqual(engine._apply_outcomes(outcomes)[0], 1)
+        self.check_collection(runner, req, compact=False)
+
+    def test_unpaid_or_undelivered_batch_cannot_create_collection_evidence(self):
+        race, _ = self.tipos()
+        req = replace(REQUEST, force_fresh=False)
+        self.assertTrue(hasattr(race.runner, "collection_evidence"))
+        self.assertTrue(race.adapter._fetch_sport_pages("2", [2], deferred=[]))
+        batch, = race.collect()
+        self.assertTrue(batch.observations)
+        for fault in ("stripped", "missing", "stale"):
+            with self.subTest(fault=fault):
+                if fault == "stripped":
+                    batches = [replace(batch)]
+                elif fault == "missing":
+                    batches = []
+                else:
+                    batches = [batch]  # duplicate after the stripped batch was applied
+                with patch.object(race.adapter, "collect", return_value=batches):
+                    race.runner.pump()
+                self.assertIsNone(race.runner.collection_evidence(req))
+        self.assertEqual(self.sent, ["events"])
+
+    def test_tipos_waiter_does_not_inherit_owner_grant(self):
+        race, http = self.tipos()
+        ready, release = threading.Event(), threading.Event()
+        fetch = race.adapter.client.event
+
+        def hold(*args, **kwargs):
+            ready.set()
+            self.assertTrue(release.wait(2))
+            return fetch(*args, **kwargs)
+
+        with patch.object(race.adapter.client, "event", hold), ThreadPoolExecutor(2) as pool:
+            owner = pool.submit(self.bound, race.runner, REQUEST, self.ticket)
+            try:
+                if not ready.wait(.5):
+                    owner.result()
+                    self.fail("owner did not dispatch")
+                follower = pool.submit(self.bound, race.runner, replace(REQUEST, request_id="other"), "e"*32)
+                with http._turn:
+                    self.assertTrue(http._turn.wait_for(lambda: http._stats["joined"] == 1, 1))
+            finally:
+                release.set()
+            first, second = owner.result(), follower.result()
+        self.check_detail(REQUEST, first)
+        self.assertFalse(second.ok or second.markets or second.binding)
+        self.assertEqual(self.sent, ["event"])
+
+    def test_no_downgrade_to_legacy_or_unpaid_response(self):
+        race = Race(interleave=False)
+        result = self.bound(race.runner, REQUEST, self.ticket)
+        self.assertFalse(result.ok or result.markets or result.binding)
+        self.assertEqual(race.calls, 0)
+        race, http = self.tipos()
+        post = http.post
+        with patch.object(http, "post", side_effect=lambda *a, **k: replace(post(*a, **k), paid=None)):
+            result = self.bound(race.runner, REQUEST, self.ticket)
+        self.assertEqual(self.sent, ["event"])
+        self.assertFalse(result.ok or result.markets or result.binding)
+
+    def test_worker_closes_only_the_verified_invocation(self):
+        import tempfile
+        from ..coop.authority import Authority, BACKSTOP, PRIMARY
+        from ..coop.markets import project
+        from ..coop.worker import Producer, Worker
+
+        for fault in ("", "receipt", "binding", "request", "scope", "older", "newer", "heartbeat"):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
+                race, _ = self.tipos()
+                race.put(NOW)
+                race.runner.pump()
+                fx = race.store.refresh_fixture("Tipos", "1")
+                row = project(fx, fx.markets[0])
+                self.clock.t -= 22
+                cap = {"tipos": 5.}.get
+                authority = Authority(Path(root), cap, clock=self.clock, monotonic=self.clock)
+                self.clock.t += 22
+                producer = Producer.__new__(Producer)
+                producer.info, producer.source, producer.cursor = infos()["tipos"], "prematch", {}
+                producer.url, producer.http, producer.headers = "offline", None, {}
+                producer._native = OddsStore(self.clock)
+                worker = Worker("tipos", cap, lambda op, body: authority.call(BACKSTOP, op, body),
+                                producer, authority=authority, clock=self.clock)
+                worker.heartbeat()
+                self.assertTrue(worker.permit())
+                seen = []
+
+                def permit(path, book, *, op, ticket=None, fence=None, paid=None):
+                    if op == "valid":
+                        return worker.valid(fence, paid=paid)
+                    return worker.begin(ticket)
+
+                def dispatch(req, *, ticket=None):
+                    seen.append(ticket)
+                    if fault == "heartbeat":
+                        worker.heartbeat()
+                    out = race.runner.refresh(req, ticket=ticket)
+                    if fault in ("older", "newer"):
+                        # Race.put models a 250 ms request. A late reply can still predate the detail.
+                        self.clock.t += .03125 if fault == "older" else .3125
+                        race.put(self.clock())
+                        race.runner.pump()
+                        self.assertEqual(race.store.refresh_fixture("Tipos", "1").confirmed_at,
+                                         out.receipt.at if fault == "older" else self.clock())
+                    if fault in ("receipt", "binding"):
+                        return replace(out, **{fault: None})
+                    if fault == "scope":
+                        return replace(out, receipt=replace(out.receipt, scope=replace(out.receipt.scope, complete=False)))
+                    if fault == "request" and out.binding:
+                        return replace(out, binding=replace(out.binding, request=replace(req)))
+                    return out
+
+                producer.adapter = SimpleNamespace(refresh_request=dispatch)
+                with patch.object(wire, "read_changes", side_effect=lambda http, url, params, *args: (
+                        race.store.changes(**params), 0)), patch("surebet.coop.protocol.local_permit", permit):
+                    self.assertEqual(worker.pump(), 1)
+                    self.clock.t += .25
+                    ticket = dict(id=self.ticket, fixture=row["fixture"], market=row["market"],
+                                  selections=[row["cells"][0]["id"]], deadline=self.clock()+2)
+                    self.assertTrue(authority.call(PRIMARY, "verify", dict(
+                        book="tipos", fence=worker.lease["fence"], ticket=ticket))["ok"])
+                    self.clock.t += .25
+                    worker.heartbeat()
+                    worker.pump()
+                self.assertEqual(seen, [self.ticket])
+                job = authority._tickets[self.ticket]
+                self.assertEqual(job.closed, fault in ("", "older", "heartbeat"))
+                self.assertIsNone(job.proof)
+                self.assertEqual(authority._lanes["tipos"].paid, 2)
+                self.assertEqual(self.sent, ["event"])
+            self.doCleanups()
+
+
+class CollectionResync(unittest.TestCase):
+    ticket, setUp, permit = PaidSource.ticket, PaidSource.setUp, PaidSource.permit
+    fortuna, tipos = PaidSource.fortuna, PaidSource.tipos
+
+    def test_fortuna_snapshot_cannot_reattach_the_previous_collection(self):
+        _, engine, runner, req = self.fortuna()
+        req = replace(req, force_fresh=False)
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+        runner.pump()
+        self.assertIsNotNone(runner.collection_evidence(req))
+        runner.adapter.resync("prematch")
+        runner.pump()
+        self.assertIsNone(runner.collection_evidence(req))
+        self.assertEqual(len(self.starts), 1)
+
+    def test_fresh_tipos_response_after_resync_has_its_own_evidence(self):
+        race, _ = self.tipos()
+        req = replace(REQUEST, force_fresh=False)
+        for resync_after_fetch in (False, True):
+            with self.subTest(resync_after_fetch=resync_after_fetch):
+                self.assertTrue(race.adapter._fetch_sport_pages("2", [2], deferred=[]))
+                race.runner.pump()
+                self.assertIsNotNone(race.runner.collection_evidence(req))
+                self.clock.t += .25
+                if not resync_after_fetch:
+                    race.adapter.resync("prematch")
+                    race.runner.pump()
+                    self.assertIsNone(race.runner.collection_evidence(req))
+                self.assertTrue(race.adapter._fetch_sport_pages("2", [2], deferred=[]))
+                if resync_after_fetch:
+                    race.adapter.resync("prematch")
+                race.runner.pump()
+                hit = race.runner.collection_evidence(req)
+                self.assertIsNotNone(hit)
+                self.assertIs(hit.observation.paid.start, self.starts[-1])
+                self.clock.t += .25
+        self.assertEqual(self.sent, ["events"] * 4)
+
+    def test_fresh_fortuna_response_after_resync_has_its_own_evidence(self):
+        _, engine, runner, req = self.fortuna()
+        req = replace(req, force_fresh=False)
+        for resync_after_fetch in (False, True):
+            with self.subTest(resync_after_fetch=resync_after_fetch):
+                self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+                self.assertIsNotNone(engine.view(req.fixture_id).observation)
+                runner.pump()
+                self.assertIsNone(engine.view(req.fixture_id).observation)
+                first = runner.collection_evidence(req)
+                self.assertIsNotNone(first)
+                self.assertIs(first.observation.paid.start, self.starts[-1])
+                self.clock.t += .25
+                if not resync_after_fetch:
+                    runner.adapter.resync("prematch")
+                    runner.pump()
+                    self.assertIsNone(runner.collection_evidence(req))
+                # Fresh detail with identical prices must still emit and bind its own grant.
+                self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+                if resync_after_fetch:
+                    runner.adapter.resync("prematch")
+                runner.pump()
+                hit = runner.collection_evidence(req)
+                self.assertIsNotNone(hit)
+                self.assertIs(hit.observation.paid.start, self.starts[-1])
+                self.assertIsNot(hit.observation.paid.start, first.observation.paid.start)
+                self.assertIsNone(engine.view(req.fixture_id).observation)
+                runner.adapter.resync("prematch")
+                runner.pump()
+                self.assertIsNone(runner.collection_evidence(req))
+                self.clock.t += .25
+        self.assertEqual(len(self.starts), 4)
+
+    def test_fortuna_unusable_and_noop_batches_preserve_unbound_proof(self):
+        _, engine, runner, req = self.fortuna()
+        req = replace(req, force_fresh=False)
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+        pending = engine.view(req.fixture_id).observation
+        self.assertIsNotNone(pending)
+        # Unusable batch cannot attach or consume the pending observation.
+        engine.http.paused_until = self.clock() + 10
+        runner.pump()
+        self.assertIsNone(runner.collection_evidence(req))
+        self.assertIs(engine.view(req.fixture_id).observation, pending)
+        # Healthy empty/no-op delta and market_confirmed-only batch neither propagate nor consume it.
+        engine.http.paused_until = 0.0
+        noop, = runner.adapter.collect()
+        self.assertTrue(noop.health.usable)
+        self.assertEqual(noop.fixtures, ())
+        self.assertEqual(noop.selection_confirmed, ())
+        self.assertFalse(hasattr(noop, "observations"))
+        self.assertIs(engine.view(req.fixture_id).observation, pending)
+        mc_only = replace(noop, market_confirmed=((req.fixture_id, "m1", self.clock()),))
+        with patch.object(runner.adapter._prematch, "build", return_value=mc_only):
+            out, = runner.adapter.collect()
+        self.assertFalse(hasattr(out, "observations"))
+        self.assertIs(engine.view(req.fixture_id).observation, pending)
+        runner.pump()
+        self.assertIsNone(runner.collection_evidence(req))
+        self.assertIs(engine.view(req.fixture_id).observation, pending)
+        # First actual usable attachment via resync claims and releases the pending proof once.
+        runner.adapter.resync("prematch")
+        runner.pump()
+        self.assertIsNone(engine.view(req.fixture_id).observation)
+        hit = runner.collection_evidence(req)
+        self.assertIsNotNone(hit)
+        self.assertIs(hit.observation, pending)
+        self.assertIs(hit.observation.paid.start, self.starts[-1])
+        runner.pump()
+        self.assertIs(runner.collection_evidence(req).observation, pending)
+        runner.adapter.resync("prematch")
+        runner.pump()
+        self.assertIsNone(runner.collection_evidence(req))
+        self.assertEqual(len(self.starts), 1)
+
+    def test_fortuna_eviction_reappearance_and_overwrite_drop_old_proof(self):
+        from ..fortuna import tests_prematch as f
+        _, engine, runner, req = self.fortuna()
+        req = replace(req, force_fresh=False)
+        tid, fid = "ufo:tour:test-c4", req.fixture_id
+        # A verify overwrite replaces the cached view and drops an uncollected collect observation.
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(fid))[0], 1)
+        self.assertIsNotNone(engine.view(fid).observation)
+        self.clock.t += .25
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(fid, ticket=self.ticket))[0], 1)
+        self.assertIsNone(engine.view(fid).observation)
+        runner.pump()
+        self.assertIsNone(runner.collection_evidence(req))
+        # Eviction and reappearance with identical ID/prices cannot revive an older pending proof.
+        self.clock.t += .25
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(fid))[0], 1)
+        self.assertIsNotNone(engine.view(fid).observation)
+        self.clock.t += .25
+        with engine._lock:
+            self.assertTrue(engine._apply_listing(
+                "matches", tid, Result(True, 200, f._matches_payload(tid, []),
+                                       started_at=self.clock(), finished_at=self.clock())))
+        self.assertIsNone(engine.view(fid))
+        runner.pump()
+        self.assertIsNone(runner.collection_evidence(req))
+        self.clock.t += .25
+        fx_row = f._fixture(fid, "A - B", "A", "B", int(START * 1000), tid)
+        with engine._lock:
+            self.assertTrue(engine._apply_listing(
+                "matches", tid, Result(True, 200, f._matches_payload(tid, [fx_row]),
+                                       started_at=self.clock(), finished_at=self.clock())))
+        self.assertIsNone(engine.view(fid).observation)
+        self.clock.t += .25
+        unpaid = [replace(o, paid=None) for o in engine._fetch_detail(fid)]
+        self.assertEqual(engine._apply_outcomes(unpaid)[0], 1)
+        self.assertIsNone(engine.view(fid).observation)
+        runner.pump()
+        self.assertIsNone(runner.collection_evidence(req))
+        # A genuine fresh collect after reappearance binds its own grant.
+        self.clock.t += .25
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(fid))[0], 1)
+        runner.pump()
+        hit = runner.collection_evidence(req)
+        self.assertIsNotNone(hit)
+        self.assertIs(hit.observation.paid.start, self.starts[-1])
+        self.assertIsNone(engine.view(fid).observation)
+        self.assertEqual(len(self.starts), 5)
+
+    def test_fortuna_observation_slot_concurrent_claim_and_replacement_lifetime(self):
+        from ..bookmakers.fortuna.adapter import FortunaAdapter
+        _, engine, runner, req = self.fortuna()
+        req = replace(req, force_fresh=False)
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+        view = engine.view(req.fixture_id)
+        obs = view.observation
+        self.assertIsNotNone(obs)
+        before_hash = hash(view)
+        barrier = threading.Barrier(8)
+
+        def claim():
+            barrier.wait(timeout=2)
+            return view.claim_observation()
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            results = list(pool.map(lambda _: claim(), range(8)))
+        winners = [r for r in results if r is not None]
+        self.assertEqual(len(winners), 1)
+        self.assertIs(winners[0], obs)
+        self.assertIsNone(view.observation)
+        self.assertIsNone(view._observation._observation)
+        self.assertEqual(hash(view), before_hash)
+        self.assertEqual(view, replace(view, _observation=None))
+
+        # Newer capture gets an independent slot; claiming an old view snapshot cannot affect it.
+        self.clock.t += .25
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+        old_view = engine.view(req.fixture_id)
+        old_obs = old_view.observation
+        self.assertIsNotNone(old_obs)
+        self.clock.t += .25
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+        new_view = engine.view(req.fixture_id)
+        self.assertIsNot(old_view, new_view)
+        self.assertIsNot(old_view._observation, new_view._observation)
+        self.assertIs(old_view.claim_observation(), old_obs)
+        self.assertIsNone(old_view.observation)
+        self.assertIsNotNone(new_view.observation)
+        runner.pump()
+        self.assertIsNone(new_view.observation)
+        hit = runner.collection_evidence(req)
+        self.assertIsNotNone(hit)
+        self.assertIs(hit.observation.paid.start, self.starts[-1])
+
+        # Concurrent collect() across two adapters reading the same cached view delivers at most once.
+        self.clock.t += .25
+        self.assertEqual(engine._apply_outcomes(engine._fetch_detail(req.fixture_id))[0], 1)
+        shared_obs = engine.view(req.fixture_id).observation
+        self.assertIsNotNone(shared_obs)
+        peer = FortunaAdapter(engine, clock=self.clock, threads=False)
+        peer.start()
+        self.addCleanup(peer.stop)
+        gate = threading.Barrier(2)
+
+        def collect(adapter):
+            gate.wait(timeout=2)
+            batch, = adapter.collect()
+            return batch
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            b1, b2 = list(pool.map(collect, (runner.adapter, peer)))
+        attached = [b.observations for b in (b1, b2) if hasattr(b, "observations")]
+        self.assertEqual(attached, [(shared_obs,)])
+        self.assertIsNone(engine.view(req.fixture_id).observation)
+        self.assertEqual(len(self.starts), 4)
 
 
 class EsportIdentity(unittest.TestCase):

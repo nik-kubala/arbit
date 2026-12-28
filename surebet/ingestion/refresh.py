@@ -17,12 +17,15 @@ import math
 import threading
 import time
 import uuid
-from dataclasses import astuple, dataclass, field, replace
-from typing import Any, Callable, Iterable, Mapping
+from dataclasses import astuple, dataclass, field, fields, replace
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
 from . import registry
-from .contract import (OPEN, Fixture, is_srl_fixture, market_confirmation_trusted, market_confirmed_at,
+from .contract import (OPEN, Batch, Fixture, is_srl_fixture, market_confirmation_trusted, market_confirmed_at,
                        market_min_multiple, selection_min_multiple, selection_stamp, valid_price)
+
+if TYPE_CHECKING:
+    from .transport.http import PaidResponse
 
 BOOST_SCHEMA = "surebet-boost/2"
 REFRESH_SCHEMA = "surebet-refresh/1"
@@ -432,6 +435,14 @@ class NativeReceipt:
         return cls("prematch", at, tuple(tuple(r) for r in rows), scope)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeBinding:
+    """Local identity of the invocation and observation, never part of refresh/1."""
+    request: RefreshRequest
+    receipt: NativeReceipt
+    paid: PaidResponse
+
+
 @dataclass(frozen=True)
 class RefreshResult:
     request_id: str
@@ -450,6 +461,7 @@ class RefreshResult:
     schema: str = REFRESH_RESULT_SCHEMA
     receipt: NativeReceipt | None = None
     _malformed_receipt: bool = field(default=False, compare=False, repr=False)
+    binding: NativeBinding | None = field(default=None, compare=False, repr=False)
 
     @property
     def ok(self) -> bool:
@@ -682,6 +694,67 @@ class SourceRead:
     cursor: tuple[str, int]
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class CollectionObservation:
+    """Local source evidence taken before batch construction, including filtered coverage."""
+    fixture_id: str
+    receipt: NativeReceipt
+    paid: PaidResponse
+
+    @classmethod
+    def capture(cls, info, fx, paid, *, full_detail, retained=()):
+        if (paid is None or paid.start.book != info.key or paid.start.purpose != "collect"
+                or paid.start.ticket is not None or fx.live or fx.identity_conflict
+                or not paid.start.at <= paid.started_at <= paid.finished_at
+                or len(fx.markets) != len({m.id for m in fx.markets})
+                or sum(1 + len(m.selections) for m in fx.markets) > MAX_RECEIPT_ROWS):
+            return None
+        at = paid.finished_at
+        scope = OfferScope.capture(fx, at, full_detail, retained)
+        observed = {mid for mid, mode, _ in scope.markets if mode in ("full", "partial")}
+        cells = []
+        for m in fx.markets:
+            if m.id not in observed:
+                continue
+            if len(m.selections) != len({s.id for s in m.selections}):
+                return None
+            for s in m.selections:
+                if s.offered and selection_stamp(s) == at:
+                    cells.append((m.id, s.id, cell_digest(info.bookmaker, "prematch", fx, m.id, s.id, m)))
+        receipt = NativeReceipt("prematch", at, tuple(cells), scope)
+        if not cells or receipt.to_json() is None:
+            return None
+        return cls(fx.id, receipt, paid)
+
+
+class _CollectedBatch(Batch):
+    # Like Batch._local_selections this is neither serialized nor inherited by replace().
+    __slots__ = ("observations",)
+
+
+def bind_collection(batch, observations):
+    """Attach originals to this batch only. Never infer a grant from a timestamp."""
+    if not batch.health.usable or not observations:
+        return batch
+    sent = {fx.id for fx in batch.fixtures}
+    sent.update(row[0] for row in batch.selection_confirmed)
+    attached = tuple(observations[fid] for fid in sent if fid in observations)
+    if not attached:
+        return batch
+    out = _CollectedBatch(**{f.name: getattr(batch, f.name) for f in fields(Batch)})
+    if hasattr(batch, "_local_selections"):
+        object.__setattr__(out, "_local_selections", batch._local_selections)
+    object.__setattr__(out, "observations", attached)
+    return out
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CollectionEvidence:
+    observation: CollectionObservation
+    read: SourceRead
+    receipt: NativeReceipt
+
+
 def remote_target(store, source, req):
     """Freeze both identity and continuity before dispatch. A re-add can have identical prices."""
     with store.read_lock():
@@ -759,7 +832,7 @@ def reconcile_remote(store, source, req, res, started, pull: Callable[[], Source
     return res
 
 
-def call_adapter_refresh(adapter: Any, req: RefreshRequest, *, capture=None) -> bool | RefreshResult:
+def call_adapter_refresh(adapter: Any, req: RefreshRequest, *, capture=None, ticket=None) -> bool | RefreshResult:
     """Spätnokompatibilné volanie `adapter.refresh(...)` pre staré 1-argumentové aj nové rozhrania."""
     fn = getattr(adapter, "refresh", None)
     if fn is None:
@@ -769,9 +842,15 @@ def call_adapter_refresh(adapter: Any, req: RefreshRequest, *, capture=None) -> 
     signature = inspect.signature(fn)
     if capture is not None and "capture" in signature.parameters:
         kwargs["capture"] = capture
+    if ticket is not None:
+        if "ticket" not in signature.parameters or "capture" not in kwargs:
+            return False
+        kwargs["ticket"] = ticket
     try:
         signature.bind(req.fixture_id, **kwargs)
     except TypeError:
+        if ticket is not None:
+            return False
         signature.bind(req.fixture_id)
         return fn(req.fixture_id)
     return fn(req.fixture_id, **kwargs)

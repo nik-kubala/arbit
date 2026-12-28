@@ -31,6 +31,7 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -39,7 +40,7 @@ import re
 import threading
 import time
 from collections import Counter, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Callable, Iterable
@@ -84,6 +85,29 @@ def body_hint(r, body: bytes | bytearray, e: Exception) -> str:
             + f"začiatok {head!r})")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class PaidStart:
+    """at is local admission time; granted_at preserves the authority clock on RPC."""
+    id: str
+    book: str
+    node: str
+    instance: str
+    fence: str
+    purpose: str
+    ticket: str | None
+    at: float
+    granted_at: float | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PaidResponse:
+    start: PaidStart
+    started_at: float
+    finished_at: float
+    payload_hash: str | None = None
+    outcome: str = "ok"
+
+
 @dataclass(frozen=True)
 class Result:
     ok: bool
@@ -97,6 +121,8 @@ class Result:
     bytes_body: int = 0             # dekódované telo
     challenge: bool = False         # explicitná HTTP výzva (bez tela/hlavičiek v diagnostike)
     coop_refused: bool = False      # miestna strata prenájmu; žiadny signál o zdraví poskytovateľa
+    paid: PaidResponse | None = field(default=None, repr=False, compare=False)
+    payload_hash: str | None = field(default=None, repr=False, compare=False)
 
     @property
     def not_found(self) -> bool:
@@ -453,18 +479,21 @@ class PoliteHTTP:
             self._traffic_ep.setdefault(endpoint, Counter()).update(c)
 
     # ------------------------------------------------------------------ požiadavka
-    def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
+    def get(self, path: str, params: dict | list | None = None, endpoint: str = "other", *, ticket=None) -> Result:
         return self._request(endpoint, lambda: self.session.get(self.base + path, params=params,
-                                                                timeout=self.timeout, stream=True, **self._redirects))
+                                                                timeout=self.timeout, stream=True, **self._redirects),
+                             ticket=ticket)
 
-    def post(self, path: str, body: Any, endpoint: str = "other", headers: dict | None = None) -> Result:
+    def post(self, path: str, body: Any, endpoint: str = "other", headers: dict | None = None, *, ticket=None) -> Result:
         """POST s JSON telom (API, ktoré čítanie ponuky robí POSTom); rovnaké limity, pauzy a stropy ako get()."""
         return self._request(endpoint, lambda: self.session.post(self.base + path, json=body, headers=headers,
                                                                  timeout=self.timeout, stream=True,
-                                                                 **self._redirects))
+                                                                 **self._redirects), ticket=ticket)
 
-    def _request(self, endpoint: str, send) -> Result:
+    def _request(self, endpoint: str, send, *, ticket=None) -> Result:
         now = self.clock()
+        if ticket is not None and self._coop is None:
+            return self._standby(endpoint)
         if self._proxy_error is not None:
             self.last_error = f"proxy_config_error: {_proxy.redact_proxy_text(self._proxy_error)}"
             return Result(False, error="proxy_config_error", started_at=now, finished_at=now)
@@ -475,17 +504,41 @@ class PoliteHTTP:
         kind, demand = ("discovery" if endpoint in DISCOVERY_ENDPOINTS else "refresh"), self._demand
         with self._slots:
             self._rate_wait(f"{self.name}-{self.lane}", self.interval)
+            grant = None
             if self._coop is not None:
+                from ...coop.authority import BACKSTOP, PRIMARY, SEND_WINDOW
                 from ...coop.protocol import local_permit
+                from ...coop.schema import identifier, native, number
                 if self._stop_file is None:
                     return self._paused(endpoint, self.clock())
-                if not (fence := local_permit(self._coop, self.name, op="begin")):
+                began = time.monotonic()
+                admission = local_permit(self._coop, self.name, op="begin",
+                                         **({"ticket": ticket} if ticket is not None else {}))
+                if native(self.name) and isinstance(admission, PaidStart):
+                    grant = admission
+                    fence = grant.fence
+                    if (grant.book != self.name or grant.ticket != ticket or not identifier(grant.id)
+                            or not identifier(grant.instance) or grant.node not in (PRIMARY, BACKSTOP)
+                            or not number(grant.at) or not number(grant.granted_at)
+                            or abs(grant.at - grant.granted_at) > .5
+                            or grant.node == BACKSTOP and not 0 <= grant.at - grant.granted_at < SEND_WINDOW
+                            or grant.purpose != ("collect" if ticket is None else "verify")):
+                        return self._standby(endpoint)
+                elif not native(self.name) and ticket is None:
+                    fence = admission
+                else:
+                    return self._standby(endpoint)
+                if not identifier(fence):
                     return self._standby(endpoint)
             started = self.clock()
             if self._access_stopped():
                 return Result(False, error="blocked", started_at=started, finished_at=started)
             if started < self.paused_until or self.rate.paused():   # pauza počas čakania v limiteri
                 return self._paused(endpoint, started)
+            if self._coop is not None and time.monotonic() - began >= SEND_WINDOW:
+                return self._standby(endpoint)
+            if grant is not None and not 0 <= started - grant.at < SEND_WINDOW:
+                return self._standby(endpoint)
             with self._lock:
                 self.total += 1
                 self.in_flight += 1
@@ -493,10 +546,23 @@ class PoliteHTTP:
                 result = self._send(send, endpoint, started, kind, demand, enqueued=now)
                 # Preserve actual denial/backoff handling, but never let a late response
                 # create or retire a fixture after another collector took ownership.
-                if self._coop is not None and (result.ok or result.not_found) and (
-                        self._access_stopped() or not local_permit(self._coop, self.name, op="valid", fence=fence)):
-                    return self._standby(endpoint)
-                return result
+                paid = None
+                if self._coop is not None and (result.ok or result.not_found):
+                    if grant is not None:
+                        if not grant.at <= started == result.started_at <= result.finished_at <= self.clock():
+                            return self._standby(endpoint)
+                        if result.ok and result.status == 200 and result.error is None:
+                            paid = PaidResponse(grant, started, result.finished_at, result.payload_hash)
+                        elif result.not_found and not result.ok and result.error == "not_found":
+                            paid = PaidResponse(grant, started, result.finished_at, outcome="not_found")
+                        else:
+                            return self._standby(endpoint)
+                    if (self._access_stopped() or local_permit(self._coop, self.name, op="valid", fence=fence,
+                                                              **({"paid": paid} if paid else {})) is not True):
+                        return self._standby(endpoint)
+                    if result.not_found:
+                        paid = None
+                return replace(result, paid=paid) if paid or result.paid else result
             finally:
                 with self._lock:
                     self.in_flight -= 1
@@ -623,6 +689,7 @@ class PoliteHTTP:
 
     def _ok(self, r, endpoint: str, started: float, kind: str, demand: bool, timing) -> Result:
         wire = body_len = 0
+        payload_hash = None
         if hasattr(r, "iter_content"):
             try:
                 body, wire, body_len = self._read_body(r)
@@ -637,6 +704,8 @@ class PoliteHTTP:
                 log.warning("%s %s %s: odpoveď väčšia než %d B – zahodená", self.name, self.lane, endpoint,
                             self.max_bytes)
                 return Result(False, 200, None, "too_large", finished - started, started, finished, wire, body_len)
+            if self._coop is not None:
+                payload_hash = hashlib.sha256(body).hexdigest()
             try:
                 data = json.loads(body)
             except ValueError as e:
@@ -661,7 +730,8 @@ class PoliteHTTP:
         self._record(endpoint, "ok", started, finished, wire, body_len, 200, timing)
         self.rate.observe(started, "ok", kind, demand)
         self._sync_rate()
-        return Result(True, 200, data, None, finished - started, started, finished, wire, body_len)
+        return Result(True, 200, data, None, finished - started, started, finished, wire, body_len,
+                      payload_hash=payload_hash)
 
     def _read_body(self, r) -> tuple[bytearray | None, int, int]:
         """Streamované čítanie so stropom veľkosti -> (telo alebo None pri prekročení, prenos, telo).

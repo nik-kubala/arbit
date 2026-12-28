@@ -19,6 +19,8 @@ from .. import providers as _providers   # legacy UNMAPPED počítadlá do inges
 from . import am01, bridge, coverage, locks, registry
 from .adapter import Adapter, BaseHttpAdapter
 from .refresh import (
+    CollectionEvidence,
+    NativeBinding,
     NativeReceipt,
     RefreshCoordinator,
     RefreshRequest,
@@ -32,6 +34,7 @@ from .refresh import (
     call_adapter_refresh,
     event_identity,
     extract_market_confirmations,
+    fixture_satisfies_fresh_enough,
     native_request_error,
     native_status,
     reconcile_remote,
@@ -69,6 +72,60 @@ class Runner:
         self._worker: threading.Thread | None = None   # prebiehajúci zber na pozadí (vzdialený adaptér)
         self._worker_lock = threading.Lock()
         self._refresh_coord = RefreshCoordinator(clock=store.now)
+        self._collection = {}
+
+    def _record_collection(self, batch, applied):
+        """Only delivered fixture or selection rows can bind an ordinary paid response."""
+        if not applied or not batch.health.usable or batch.kind == "snapshot":
+            self._collection.clear()
+        if not applied or not batch.health.usable:
+            return
+        whole = {fx.id for fx in batch.fixtures}
+        changed = whole.union(batch.removed)
+        for rows in (batch.confirmed, batch.market_confirmed, batch.selection_confirmed):
+            changed.update(row[0] for row in rows)
+        for fid in changed:
+            self._collection.pop(fid, None)
+        observations = getattr(batch, "observations", ())
+        if not observations:
+            return
+        read = SourceRead(batch.bookmaker, batch.source, (batch.epoch, batch.seq))
+        if self.store.cursor(batch.bookmaker, batch.source) != read.cursor:
+            return
+        delivered = {(fid, mid, sid, at) for fid, mid, sid, _, _, at in batch.selection_confirmed}
+        for observation in observations:
+            fid, receipt = observation.fixture_id, observation.receipt
+            if fid not in whole:
+                cells = tuple(row for row in receipt.cells if (fid, row[0], row[1], receipt.at) in delivered)
+                if not cells:
+                    continue
+                receipt = replace(receipt, cells=cells)
+            point = self.store.fixture(batch.bookmaker, batch.source, fid, self.store.now())
+            if point and len(self._collection) < 20000:
+                self._collection[fid] = CollectionEvidence(observation, read, receipt), point[2]
+
+    def collection_evidence(self, req):
+        """Local evidence only; does not issue a cooperative ACK or dispatch a detail."""
+        if (req.requires_new_source_confirmation or not req.selection_ids or len(req.market_ids) != 1
+                or req.bookmaker != self.adapter.info.bookmaker or native_request_error(req)):
+            return None
+        with self._lock, self.store.read_lock():
+            saved = self._collection.get(req.fixture_id)
+            if not saved:
+                return None
+            evidence, continuity = saved
+            fx, current = remote_target(self.store, "prematch", req)
+            now = self.store.now()
+            if (not current or current[1] != continuity or not fixture_satisfies_fresh_enough(fx, req, now)
+                    or _adapter_access_state(self.adapter) is not None):
+                return None
+            cells = tuple(sorted(row for row in evidence.receipt.cells
+                                 if row[0] == req.market_ids[0] and row[1] in req.selection_ids))
+            receipt = replace(evidence.receipt, cells=cells)
+            if (receipt.targets(req) and native_status(req, fx, now, receipt=receipt,
+                                                       cutoff=evidence.observation.paid.started_at) == STATUS_REFRESHED):
+                return replace(evidence, receipt=receipt)
+            return None
 
     def pump(self, *, read_source: str | None = None) -> SourceRead | None:
         """Prenesie pripravené dávky do store; pri strate kontinuity vyžiada od adaptéra snapshot
@@ -103,6 +160,7 @@ class Runner:
             for _ in range(2):
                 read = None
                 again = False
+                received = False
                 try:
                     stream = getattr(self.adapter, "stream", None)
                     for b in (stream() if stream else self.adapter.collect()):
@@ -113,6 +171,9 @@ class Runner:
                                 not (info.live if fx.live else info.prematch) for fx in b.fixtures):
                             raise ValueError("undeclared fixture mode")
                         res = self.store.apply(b)   # vzdialený adaptér dávky vydáva priebežne, ako prúdy dorazia
+                        if b.source == "prematch" and (self._collection or hasattr(b, "observations")):
+                            received = True
+                            self._record_collection(b, res.status == APPLIED)
                         if read_source == b.source:
                             if read is None and res.status == APPLIED and b.health.usable:
                                 read = SourceRead(b.bookmaker, b.source, (b.epoch, b.seq))
@@ -129,12 +190,15 @@ class Runner:
                             self.adapter.resync(b.source)
                             again = True
                     if not again:
+                        if not received:
+                            self._collection.clear()
                         # RemoteAdapter finalizes catalogue/transport errors only at stream exhaustion.
                         if read is not None and not self.adapter.status().get("error"):
                             return read
                         return None
                     read_source = None  # still resync the store, but never combine two partial reads
                 except (Exception, SystemExit) as exc:
+                    self._collection.clear()
                     self.errors += 1    # zdroj nedostane dávku a po health.ttl ho store sám označí za stale
                     log.error("%s: collect() zlyhal (%s)", self.adapter.info.key, type(exc).__name__)
                     return
@@ -187,7 +251,7 @@ class Runner:
         self.pump()
         return True, bridge.one(self.store, self.adapter.info.bookmaker, fixture_id, live, self.store.now())
 
-    def refresh(self, req: RefreshRequest) -> RefreshResult:
+    def refresh(self, req: RefreshRequest, *, ticket=None) -> RefreshResult:
         """C4 cielená revalidácia cez lokálny alebo vzdialený adaptér bez zdvojeného dotazu."""
         info = getattr(self.adapter, "info", None)
         if getattr(info, "bookmaker", None) != req.bookmaker:
@@ -196,6 +260,9 @@ class Runner:
             return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
                                  STATUS_SOURCE_UNAVAILABLE, source_state="DISABLED", error="start_failed")
         remote_fn = getattr(self.adapter, "refresh_request", None)
+        if ticket is not None and (callable(remote_fn) or refresh_mode(req.bookmaker, info) != "native"
+                                   or not req.requires_new_source_confirmation):
+            return unproven(req, "unsupported_native_ticket")
         if callable(remote_fn):
             mode = refresh_mode(req.bookmaker, info)
             if mode is None:
@@ -219,7 +286,7 @@ class Runner:
                 self.pump()
             return res
 
-        return _local_refresh(self, req, self._refresh_coord, allow_empty=True)
+        return _local_refresh(self, req, self._refresh_coord, allow_empty=True, ticket=ticket)
 
     def status(self, now: float) -> dict:
         info = self.adapter.info
@@ -469,7 +536,7 @@ def refresh_local(req):
     return _local_refresh(target, req, _refresh_coordinator())
 
 
-def _local_refresh(target, req, coordinator, *, allow_empty=False):
+def _local_refresh(target, req, coordinator, *, allow_empty=False, ticket=None):
     adapter = target.adapter
     mode = refresh_mode(req.bookmaker, adapter.info)
     # registry.build accepts Adapter instances only. Legacy in-process
@@ -540,7 +607,7 @@ def _local_refresh(target, req, coordinator, *, allow_empty=False):
 
     def _perform(r_req):
         if native:
-            return _native_refresh(target, r_req, _current, _source_state)
+            return _native_refresh(target, r_req, _current, _source_state, ticket=ticket)
         res = call_adapter_refresh(target.adapter, r_req)
         if isinstance(res, RefreshResult):
             target.pump()
@@ -560,18 +627,21 @@ def _local_refresh(target, req, coordinator, *, allow_empty=False):
     )
 
 
-def _native_refresh(target, req, current, source_state):
+def _native_refresh(target, req, current, source_state, *, ticket=None):
     """Only the invocation that accepted the detail can supply its receipt."""
     store = target.store
     started = store.now()
     before = current()
     before_identity = event_identity(before)
     receipt = None
+    binding = None
     claims = None
     oversized = False
 
-    def capture(fx, at, *, full_detail=True, retained=()):
-        nonlocal receipt, claims, oversized
+    def capture(fx, at, *, full_detail=True, retained=(), paid=None):
+        nonlocal receipt, claims, oversized, binding
+        if ticket is not None and receipt is not None:
+            raise ValueError("ambiguous_native_receipt")
         receipt = NativeReceipt.capture(req, fx, at, full_detail=full_detail, retained=retained)
         store.await_receipt(req, receipt)
         if receipt is None or receipt.to_json() is None:
@@ -579,8 +649,12 @@ def _native_refresh(target, req, current, source_state):
             return
         # Structured adapters report the requested markets before selection filtering.
         claims = extract_market_confirmations(fx, market_ids=req.market_ids)
+        if (ticket is not None and paid is not None and paid.start.ticket == ticket
+                and paid.start.purpose == "verify" and paid.start.book == target.adapter.info.key
+                and started <= paid.start.at <= paid.started_at <= paid.finished_at == at):
+            binding = NativeBinding(req, receipt, paid)
 
-    out = call_adapter_refresh(target.adapter, req, capture=capture)
+    out = call_adapter_refresh(target.adapter, req, capture=capture, ticket=ticket)
     if oversized:
         target.pump()
         return unproven(req, "receipt_too_large")
@@ -620,8 +694,12 @@ def _native_refresh(target, req, current, source_state):
                 != claims)):
         return unproven(req, "adapter_receipt_mismatch", receipt=receipt)
     markets, ok_m, ok_s = extract_market_confirmations(fx, market_ids=req.market_ids, selection_ids=req.selection_ids)
+    if ticket is not None and status == STATUS_REFRESHED and (
+            binding is None or store.now() - started >= req.deadline_ms / 1000):
+        return unproven(req, "missing_paid_response", receipt=receipt)
     return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id, status,
                          source_state=state, receipt=receipt, fixture_confirmed_at=fx.confirmed_at,
+                         binding=binding if status == STATUS_REFRESHED else None,
                          markets=markets, matched_requested_markets=ok_m, matched_requested_selections=ok_s,
                          error="requested_markets_or_selections_missing" if status == STATUS_NOT_FOUND else None)
 

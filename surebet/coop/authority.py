@@ -12,8 +12,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+from ..ingestion.registry import infos
+from ..ingestion.transport.http import PaidResponse, PaidStart
 from .markets import MAX_AGE, Catalogue, bounds, conflicts, translate
-from .schema import number, registered, require, validate
+from .schema import identifier, native, number, registered, require, validate
 from .view import Check, LocalView
 
 PRIMARY, BACKSTOP = "mac-mini", "proxmox2"
@@ -21,6 +23,8 @@ LEASE = 3.0
 SEND_WINDOW = .15  # maximum from starting a permit call to transport admission
 MAX_LAG_MS = 8000
 PRIMARY_ADVANTAGE_MS = 2000
+GRANT_TTL = 31.
+MAX_STARTS = 4096
 
 
 def policy(gate, book):
@@ -28,11 +32,63 @@ def policy(gate, book):
     return decision(book) if callable(decision) else ("ready", gate(book))
 
 
+def _target(job):
+    ticket = job.ticket
+    return (job.book, job.fence, job.started, ticket["id"], ticket["fixture"], ticket["market"],
+            tuple(ticket["selections"]), ticket["deadline"])
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Grant:
+    # None denotes an in-process exchange on the authority's own clock.
+    permit_sent: float | None
+    target: tuple | None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Completion:
+    """Transport evidence only. Keep original producer stamps for subsequent binding."""
+    admitted_at: float
+    started_at: float
+    finished_at: float
+    payload_hash: str
+    delta_min: float
+    delta_max: float
+    valid_sent: float | None
+    received_at: float
+    accepted_at: float
+    accepted_tick: float
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Binding:
+    """Pre-projection commitment from the holder. Does not authorize publication."""
+    obs_hash: str
+    cov_hash: str
+    read_epoch: str
+    read_seq: int
+    delivery_mode: str
+
+
+@dataclass(slots=True, repr=False)
+class _Admission:
+    start: PaidStart
+    tick: float
+    job: Check | None
+    response: PaidResponse | None = None
+    closed: bool = False
+    rpc: _Grant | None = None
+    completion: _Completion | None = None
+    binding: _Binding | None = None
+
+
 @dataclass
 class Lane:
     node: str = ""
     instance: str = ""
     fence: str = ""
+    local_only: bool = False
+    peer: bool = False
     since: float = 0.
     until: float = 0.
     next_send: float = 0.
@@ -40,6 +96,7 @@ class Lane:
     peer_anchor: float | None = None
     paid: int = 0
     grants: deque = field(default_factory=deque)
+    starts: OrderedDict[str, _Admission] = field(default_factory=OrderedDict)
     health: dict = field(default_factory=dict)
     seq: int = 0
     missing: dict = field(default_factory=dict)
@@ -164,6 +221,7 @@ class Authority(LocalView):
     def _revoke(self, book):
         lane = self._lanes.get(book)
         if lane and lane.until:
+            lane.starts.clear()
             lane.until = 0
             lane.fence = ""
             self.feed.clear(book)
@@ -175,7 +233,7 @@ class Authority(LocalView):
         if not path.exists():
             path.touch(exist_ok=False)
 
-    def _lease(self, lane, node, body, now, cap):
+    def _lease(self, lane, node, body, now, cap, *, peer=False):
         book = body["book"]
         status, lag, instance = body["status"], body["lag_ms"], body["instance"]
         if status == "stop":
@@ -196,7 +254,7 @@ class Authority(LocalView):
             cap = self._active(book, now)
         if not cap:
             return {"fence": None}
-        if lane.until > now and node == lane.node and instance != lane.instance:
+        if lane.until > now and node == lane.node and (instance != lane.instance or peer != lane.peer):
             return {"fence": None}
         lane.health[node] = now, lag if status == "ready" else MAX_LAG_MS, body["ceiling"]
         missing = lane.needs_turn(now, self.feed.templates.get(book))
@@ -212,39 +270,318 @@ class Authority(LocalView):
                 lane.seed_until = 0.
             self.feed.clear(book)
             lane.node, lane.instance, lane.fence = node, instance, secrets.token_hex(16)
+            # Only direct in-process callers can acquire an unversioned lease.
+            # Channel validates the v3 envelope before reaching this API.
+            lane.local_only = native(book) and "handled" not in body
+            lane.peer = peer
             lane.first_send, lane.since, lane.seq = math.inf, now, 0
+            lane.starts.clear()
             lane.peer_anchor = None
             lane.history.clear()
             lane.history_size = lane.data_until = 0
         if node == preferred:
             lane.until = now + LEASE
+        if "handled" in body:
+            lane.local_only = False
         result = {"fence": lane.fence, "since": lane.since, "until": lane.until, "seq": lane.seq}
+        if native(book) and not lane.local_only:
+            result["verify"] = None
         if self.pending.is_set():
             # Only the current owner gets this far. An attempted native check
             # remains eligible to deliver proof, but must not block other jobs.
             previous = self._tickets.get(body.get("handled"))
-            if previous and previous.fence == lane.fence:
+            if previous and previous.book == book and previous.fence == lane.fence:
                 previous.attempted = True
             for check in self._tickets.values():
-                if (check.fence == lane.fence and not check.attempted and check.ticket["deadline"] > now
+                if (check.book == book and check.fence == lane.fence and not check.attempted
+                        and check.ticket["deadline"] > now
                         and not (check.done and check.done.is_set())):
-                    result["verify"] = check.ticket
+                    result["verify"] = dict(check.ticket, selections=list(check.ticket["selections"]))
                     break
         return result
 
-    def call(self, node: str, op: str, body: dict, *, peer_anchor=None) -> dict:
-        require(node in (PRIMARY, BACKSTOP))
-        validate(op, body)
-        book = body["book"]
+    def _holder(self, node, book, instance, fence, now):
+        lane = self._lanes.get(book)
+        cap = self._active(book, now)
+        if (cap and lane and lane.since <= now < lane.until
+                and (lane.node, lane.instance, lane.fence) == (node, instance, fence)
+                and lane.health[node][1] < MAX_LAG_MS):
+            return lane, min(cap, lane.health[node][2])
+        return None, None
+
+    def _pending_check(self, book, lane, ticket, now, *, issued=False):
+        job = self._tickets.get(ticket)
+        if (job and job.book == book and job.fence == lane.fence and job.ticket["id"] == ticket
+                and not job.closed and (issued or not job.attempted)
+                and not (job.done and job.done.is_set()) and self.can_refresh(book)
+                and job.started < now < job.ticket["deadline"]):
+            return job
+        return None
+
+    def begin(self, node, book, instance, fence, ticket=None, *, rpc=False, peer_sent=None):
+        """One native admission ledger for local starts and authenticated grants."""
+        if (node not in (PRIMARY, BACKSTOP) or not registered(book) or infos()[book].collector_mode != "native"
+                or not identifier(instance) or not identifier(fence) or ticket is not None and not identifier(ticket)):
+            return None
         with self._lock:
+            now = self.clock()
+            lane, cap = self._holder(node, book, instance, fence, now)
+            if not lane or lane.peer != (peer_sent is not None) or (not rpc and not lane.local_only):
+                return None
+            job = self._pending_check(book, lane, ticket, now) if ticket else None
+            if ticket and not job:
+                return None
+            tick = self._mono()
+            while lane.starts and next(iter(lane.starts.values())).tick <= tick - GRANT_TTL:
+                lane.starts.popitem(last=False)
+            if rpc and job and any(e.job is job and not e.closed for e in lane.starts.values()):
+                return None
+            gid = secrets.token_hex(16)
+            if gid in lane.starts or len(lane.starts) >= MAX_STARTS:
+                return None
+            grant = _Grant(peer_sent, _target(job) if job else None) if rpc else None
+            # Sample the actual grant after the gate checks. A slow gate cannot
+            # extend the lease or a verification deadline.
+            now, tick = self.clock(), self._mono()
+            if (not lane.since <= now < lane.until or job and not job.started < now < job.ticket["deadline"]
+                    or abs((now - self._origin) - (tick - self._boot)) > .25
+                    or peer_sent is not None and (not rpc or node != PRIMARY or not number(peer_sent)
+                                                  or abs(now - peer_sent) > .5)):
+                return None
+            if not lane.grant(now, tick, cap):
+                return None
+            start = PaidStart(gid, book, node, instance, fence, "verify" if ticket else "collect", ticket, now, now)
+            lane.starts[gid] = _Admission(start, tick, job, rpc=grant)
+            return start
+
+    def _admission(self, start, now):
+        if not isinstance(start, PaidStart) or not registered(start.book) or not identifier(start.id):
+            return None
+        lane, _ = self._holder(start.node, start.book, start.instance, start.fence, now)
+        entry = lane.starts.get(start.id) if lane else None
+        if (not entry or entry.rpc is not None or entry.start is not start or entry.closed
+                or not (start.at <= now and 0 <= self._mono() - entry.tick < GRANT_TTL)
+                or entry.job and self._pending_check(start.book, lane, start.ticket, now) is not entry.job):
+            return None
+        return entry
+
+    def complete(self, response):
+        """Register only the successful transport's original local completion at valid()."""
+        if not isinstance(response, PaidResponse) or response.outcome != "ok":
+            return False
+        with self._lock:
+            now = self.clock()
+            entry = self._admission(response.start, now)
+            if (not entry or entry.response is not None
+                    or not number(response.started_at) or not number(response.finished_at)
+                    or not entry.start.at <= response.started_at <= response.finished_at <= now
+                    or response.started_at - entry.start.at >= SEND_WINDOW):
+                return False
+            entry.response = response
+            return True
+
+    def consume_response(self, response, ticket):
+        """Consume the exact completed start, never an equivalent price, time or copied ID."""
+        if not isinstance(response, PaidResponse):
+            return False
+        with self._lock:
+            entry = self._admission(response.start, self.clock())
+            if not entry or entry.response is not response:
+                return False
+            if entry.job:
+                if (not ticket or not isinstance(ticket.get("selections"), (tuple, list))
+                        or dict(ticket, selections=list(ticket["selections"])) != entry.job.ticket):
+                    return False
+            elif ticket is not None:
+                return False
+            if not self.consume(response.start):
+                return False
+            if entry.job:
+                entry.job.closed = True
+            return True
+
+    def consume(self, start):
+        """Retire only this admission. Keep its ID until expiry; the ticket stays pending."""
+        with self._lock:
+            entry = self._admission(start, self.clock())
+            if not entry:
+                return False
+            entry.closed = True
+            return True
+
+    @staticmethod
+    def _completion_bounds(entry, body, sent, received, tick):
+        granted = entry.start.granted_at
+        admitted, started, finished = body["admitted_at"], body["started_at"], body["finished_at"]
+        elapsed = tick - entry.tick
+        if (not admitted <= started < admitted + SEND_WINDOW or finished < started
+                or not 0 <= elapsed < GRANT_TTL or not granted <= received < granted + GRANT_TTL
+                or abs(elapsed - (received - granted)) > .25):
+            return None
+
+        permit_sent = entry.rpc.permit_sent
+        if permit_sent is None:
+            # A direct call shares the authority clock, regardless of the role.
+            if sent is not None or admitted < granted:
+                return None
+            lower = upper = 0.
+        else:
+            # S_p and S_v are authenticated sends. E_p is the worker's actual
+            # admission. R_p is the grant; R_v precedes waiting for our lock.
+            if (sent is None or not permit_sent <= admitted <= started < permit_sent + SEND_WINDOW
+                    or finished > sent or abs(received - sent) > .5):
+                return None
+            lower = granted - admitted
+            upper = min(granted - permit_sent, received - sent)
+            if (not -.5 <= lower <= upper <= .5 or upper - lower > .5
+                    or max(abs(lower), abs(upper)) + (admitted - permit_sent) > .5
+                    or abs(elapsed - (sent - admitted)) > .25 + (upper - lower)):
+                return None
+
+        if (started + lower < granted or started + upper >= granted + SEND_WINDOW
+                or finished + upper > received):
+            return None
+        return lower, upper
+
+    def _rpc_entry(self, node, body, sent):
+        book, instance, fence = body["book"], body["instance"], body["fence"]
+        lane, _ = self._holder(node, book, instance, fence, self.clock())
+        if not lane or lane.local_only or lane.peer != (sent is not None):
+            return None, None
+        entry = lane.starts.get(body["grant_id"])
+        if not entry or not entry.rpc or entry.closed:
+            return None, None
+        start = entry.start
+        if ((start.book, start.node, start.instance, start.fence, start.id)
+                != (book, node, instance, fence, body["grant_id"])
+                or (entry.rpc.permit_sent is None) != (sent is None)):
+            return None, None
+        return lane, entry
+
+    def _rpc_deadline(self, lane, entry, received, earliest_start):
+        start = entry.start
+        if start.purpose == "verify":
+            job = self._pending_check(start.book, lane, start.ticket, received, issued=True)
+            if (not job or job is not entry.job or _target(job) != entry.rpc.target
+                    or start.granted_at <= job.started or earliest_start <= job.started):
+                return None
+            return min(lane.until, job.ticket["deadline"])
+        if start.purpose == "collect" and start.ticket is None and entry.job is None and entry.rpc.target is None:
+            return lane.until
+        return None
+
+    def _complete_rpc(self, node, body, sent, receipt):
+        """One completion per issued RPC grant. Never spend, publish or acknowledge a ticket here."""
+        received, tick = receipt
+        lane, entry = self._rpc_entry(node, body, sent)
+        if not entry or entry.completion is not None:
+            return False
+        start = entry.start
+
+        # A matched attempt with invalid evidence burns this grant. Keep its ID
+        # in the bounded ledger, including after a 404, to exclude replay.
+        entry.closed = True
+        interval = self._completion_bounds(entry, body, sent, received, tick)
+        if interval is None:
+            return False
+        lower, upper = interval
+        deadline = self._rpc_deadline(lane, entry, received, body["started_at"] + lower)
+        if deadline is None:
+            return False
+        now, current_tick = self.clock(), self._mono()
+        if (not received <= now < deadline or body["finished_at"] + upper >= deadline
+                or not tick <= current_tick < entry.tick + GRANT_TTL or now >= start.granted_at + GRANT_TTL
+                or abs((now - self._origin) - (current_tick - self._boot)) > .25):
+            return False
+        if body["outcome"] == "ok":
+            # Market TTL is unavailable until ingestion; the global age limit
+            # already rules out a delayed completion at its oldest possible time.
+            if not 0 <= now - (body["finished_at"] + lower) < MAX_AGE:
+                return False
+            entry.completion = _Completion(body["admitted_at"], body["started_at"], body["finished_at"],
+                                           body["payload_hash"], lower, upper, sent, received, now, current_tick)
+            entry.closed = False  # Still requires a separate binding and verified ingestion.
+        return True
+
+    def _bind_rpc(self, node, body, sent, receipt):
+        """Latch once under the grant lock. Only the producer can attest the original decode."""
+        received, tick = receipt
+        lane, entry = self._rpc_entry(node, body, sent)
+        if not entry or entry.binding is not None or entry.completion is None:
+            return False
+        done = entry.completion
+        if (received < done.accepted_at or tick < done.accepted_tick
+                or type(body["delivery_mode"]) is not str
+                or done.payload_hash in (body["obs_hash"], body["cov_hash"])):
+            return False
+        if sent is not None and (sent < done.valid_sent or abs(received - sent) > .5
+                                 or sent + done.delta_max < done.accepted_at
+                                 or sent + done.delta_min > received):
+            return False
+        deadline = self._rpc_deadline(lane, entry, received, done.started_at + done.delta_min)
+        if deadline is None:
+            return False
+
+        # A batch may cover several grants. Only the original observation is
+        # exclusive, even across books. Reuse the bounded ledgers for replay protection.
+        binding = _Binding(body["obs_hash"], body["cov_hash"], body["read_epoch"],
+                           body["read_seq"], body["delivery_mode"])
+        if any(other.binding is not None and other.binding.obs_hash == binding.obs_hash
+               and other.tick > tick - GRANT_TTL
+               for owner in self._lanes.values() for other in owner.starts.values()):
+            return False
+
+        now, current_tick = self.clock(), self._mono()
+        granted = entry.start.granted_at
+        if (not received <= now < min(deadline, granted + GRANT_TTL)
+                or not tick <= current_tick < entry.tick + GRANT_TTL
+                or abs((now - self._origin) - (current_tick - self._boot)) > .25
+                or abs((now - granted) - (current_tick - entry.tick)) > .25
+                or not 0 <= now - (done.finished_at + done.delta_min) < MAX_AGE
+                or done.finished_at + done.delta_max > done.received_at):
+            return False
+        entry.binding = binding
+        return True
+
+    def call(self, node: str, op: str, body: dict, *, peer_anchor=None, peer_sent=None) -> dict:
+        require(node in (PRIMARY, BACKSTOP))
+        require(type(body) is dict and registered(body.get("book")))
+        if op in ("valid", "bind"):
+            body = body.copy()  # Snapshot the scalar envelope before waiting on the ledger.
+        book = body["book"]
+        peer = peer_sent is not None
+        require(not peer or (node == PRIMARY and native(book) and number(peer_sent) and peer_anchor is None))
+        receipt = (self.clock(), self._mono()) if op in ("valid", "bind") and native(book) else None
+        with self._lock:
+            current = self._lanes.get(book)
+            local = not peer and peer_anchor is None and (op == "lease" or (current is not None and current.local_only))
+            validate(op, body, local=local)
             now = self.clock()
             for key, check in tuple(self._tickets.items()):
                 if check.done is None and check.ticket["deadline"] <= now:
                     self._remove(key)
             lane = self._lanes.setdefault(book, Lane())
+            if native(book) and op in ("permit", "valid", "bind", "ingest") and "instance" in body:
+                require(peer_anchor is None)
+                if op == "permit":
+                    start = self.begin(node, book, body["instance"], body["fence"], body["ticket"],
+                                       rpc=True, peer_sent=peer_sent)
+                    if start:
+                        lane.local_only = False
+                    return {"ok": start is not None, "grant_id": start.id if start else None,
+                            "granted_at": start.at if start else None}
+                if op == "valid":
+                    if body["grant_id"] is not None:
+                        return {"ok": self._complete_rpc(node, body, peer_sent, receipt)}
+                    holder, _ = self._holder(node, book, body["instance"], body["fence"], now)
+                    return {"ok": holder is not None and holder.peer == peer}
+                if op == "bind":
+                    return {"ok": self._bind_rpc(node, body, peer_sent, receipt)}
+                # Native ingest still requires projection validation and store readback.
+                return {"ok": False}
             cap = self._active(book, now)
             if op == "lease":
-                return self._lease(lane, node, body, now, cap)
+                return self._lease(lane, node, body, now, cap, peer=peer)
             active = (cap and lane.since <= now < lane.until and lane.health[lane.node][1] < MAX_LAG_MS)
             if op == "pull":
                 if node == PRIMARY and active and now < lane.data_until:
@@ -259,7 +596,8 @@ class Authority(LocalView):
                         or ticket["id"] in self._tickets
                         or not self.feed.observed(book, ticket["fixture"], ticket["market"])):
                     return {"ok": False}
-                self._tickets[ticket["id"]] = Check(lane.fence, ticket, now, lane.paid, None)
+                frozen = dict(ticket, selections=list(ticket["selections"]))
+                self._tickets[ticket["id"]] = Check(lane.fence, frozen, now, lane.paid, None, book=book)
                 self.pending.set()
                 return {"ok": True}
             if node != lane.node:
@@ -286,6 +624,9 @@ class Authority(LocalView):
                 require(all(bounds(r)[0] >= peer_anchor for r in rows))
                 rows = [translate(r, peer_anchor, lane.first_send) for r in rows]
             if ticket_id:
+                # Only a CDP ticket can be confirmed using this row interface.
+                if infos()[book].collector_mode != "cdp":
+                    return {"ok": False}
                 job = self._tickets.get(ticket_id)
                 if not job or job.fence != lane.fence or len(rows) != 1 or not self.can_refresh(book):
                     return {"ok": False}

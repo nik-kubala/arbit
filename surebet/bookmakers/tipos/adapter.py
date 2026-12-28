@@ -33,9 +33,9 @@ from typing import Any, Callable, Iterable, NamedTuple
 from ...ingestion.adapter import BaseHttpAdapter, Item, market_times, same_selection_metadata
 from ...ingestion.contract import OPEN, Batch, Coverage, Fixture, Health, Market, market_confirmed_at
 from ...ingestion.freshness import LEGACY_MODE, PrematchFreshnessPolicy
-from ...ingestion.refresh import RefreshResult, STATUS_NOT_FOUND
+from ...ingestion.refresh import CollectionObservation, RefreshResult, STATUS_NOT_FOUND, bind_collection
 from ...ingestion.overlap import OverlapConsumer, ScheduledTask, select_capacity_aware_batch
-from ...ingestion.transport.http import PoliteHTTP, Result
+from ...ingestion.transport.http import PaidResponse, PoliteHTTP, Result
 from ...ingestion.transport.pool import (MarketObservation, PacedWorkerPool, SourceCapabilities,
                                          merge_partial_and_authoritative)
 from ...providers import RateLimiter
@@ -79,6 +79,7 @@ class _PrematchState:
     last_auth_started_at: float
     last_auth_at: float
     has_partial: bool = False
+    observation: CollectionObservation | None = None
 
 
 def _content_signature(fx: Fixture) -> bytes:
@@ -257,9 +258,9 @@ class _PrematchHTTP(PoliteHTTP):
             self._local.expired = True
             raise api.ApiError("C4: vypršal čas pred odoslaním")
 
-    def post(self, path, body, endpoint="other", headers=None):
+    def post(self, path, body, endpoint="other", headers=None, *, ticket=None):
         if self._proxy_error is not None:
-            return super().post(path, body, endpoint, headers)
+            return super().post(path, body, endpoint, headers, ticket=ticket)
         self._local.start = time.monotonic()
         self._local.endpoint = endpoint
         self._local.head = None
@@ -267,7 +268,7 @@ class _PrematchHTTP(PoliteHTTP):
         deadline = getattr(self._local, "deadline", math.inf)
         urgent = deadline != math.inf
         queue = self._urgent if urgent else self._pages
-        ticket = object()
+        slot = object()
         with self._turn:
             unavailable = self._unavailable(endpoint)
             if unavailable is not None:
@@ -283,7 +284,7 @@ class _PrematchHTTP(PoliteHTTP):
                     self._burst += 1
             elif not urgent and not self._pages:
                 self._burst = len(self._urgent)
-            queue.append(ticket)
+            queue.append(slot)
             self._turn.notify_all()
         try:
             while True:
@@ -296,19 +297,19 @@ class _PrematchHTTP(PoliteHTTP):
                         self._check_deadline(now)
                         wait = deadline - now
                         if (self._dispatch is None and self._active < self.max_in_flight
-                                and (self._urgent or self._pages)[0] is ticket):
+                                and (self._urgent or self._pages)[0] is slot):
                             if self._local.head is None:
                                 self._local.head = now
                             delay = self._last + self.interval - now
                             if delay <= 0:
-                                self._dispatch = ticket
+                                self._dispatch = slot
                                 break
                             wait = min(wait, delay)
                         # Externý ACCESS-STOP môže vzniknúť aj bez notify od HTTP vlákna.
                         self._turn.wait(min(wait, .25) if self._stop_file is not None else
                                         (None if wait == math.inf else wait))
                 try:
-                    result = super().post(path, body, endpoint, headers)
+                    result = super().post(path, body, endpoint, headers, ticket=ticket)
                 except _YieldPage:
                     with self._turn:
                         self._dispatch = None
@@ -320,11 +321,11 @@ class _PrematchHTTP(PoliteHTTP):
                 return result
         finally:
             with self._turn:
-                if self._dispatch is ticket:
+                if self._dispatch is slot:
                     self._dispatch = None
                 for pending in (self._urgent, self._waiting, self._pages):
-                    if ticket in pending:
-                        pending.remove(ticket)
+                    if slot in pending:
+                        pending.remove(slot)
                         if pending is self._urgent and self._pages:
                             # Uvoľnenú rezerváciu má prvý čakajúci C4, nie novší príchod.
                             if self._waiting:
@@ -575,18 +576,19 @@ class TiposAdapter(BaseHttpAdapter):
             setter(elapsed > target or missed, pending=pending, overdue=overdue)
 
     def _call_events(self, sport: str, games: list[int] | None, top: int, skip: int,
-                     endpoint: str = "events") -> tuple[dict, float, float]:
-        """Zavolá `client.events` a vráti `(data, finished_at, request_started_at)` (kompatibilné s test doubles)."""
+                     endpoint: str = "events") -> tuple[dict, float, float, PaidResponse | None]:
+        """Only this page's accepted response may travel with its decoded events."""
         before = self.clock()
-        if endpoint != "events" and isinstance(self.client, api.TiposClient):
-            data, at = self.client.events(sport, games, top, skip, endpoint=endpoint)
+        paid = []
+        if isinstance(self.client, api.TiposClient):
+            data, at = self.client.events(sport, games, top, skip, endpoint=endpoint, on_paid=paid.append)
         else:
             data, at = self.client.events(sport, games, top, skip)
         getter = getattr(self.client, "last_request_started_at", None)
         started = getter() if callable(getter) else None
         if started is None or started > at:
             started = min(before, at)
-        return data, at, float(started)
+        return data, at, float(started), paid[0] if len(paid) == 1 else None
 
     def _ordered_sports(self, sports: Iterable[str], *,
                         targets: dict[str, set[str]] | None = None) -> list[str]:
@@ -731,7 +733,7 @@ class TiposAdapter(BaseHttpAdapter):
         for sport in ready:                      # typy trhov všetkých športov skôr, než sa stiahne prvý
             if sport not in self._probed and not self._stop.is_set():
                 try:
-                    data, _at, _req_at = self._call_events(sport, None, 1, 0, endpoint="events")
+                    data, _at, _req_at, _ = self._call_events(sport, None, 1, 0, endpoint="events")
                 except api.ApiError as e:
                     self._sport_error(sport, e)
                     continue
@@ -833,7 +835,9 @@ class TiposAdapter(BaseHttpAdapter):
                 self._repair_result = {**result, "reason": reason}
 
         try:
-            data, at = self.client.event(fid, retry_session=False)
+            paid = []
+            data, at = self.client.event(fid, retry_session=False,
+                                         **({"on_paid": paid.append} if isinstance(self.client, api.TiposClient) else {}))
         except api.ApiError as e:
             record("blocked" if e.blocked else "paused" if e.paused else "api_error")
             if e.blocked or e.paused:
@@ -895,7 +899,7 @@ class TiposAdapter(BaseHttpAdapter):
                 self._repair_result = {**result, "reason": "state_changed"}
                 return
             self._put_prematch(fid, sport, path, event, at, req_started=started,
-                               authoritative=True, transport="rest:event")
+                               authoritative=True, transport="rest:event", paid=paid[0] if len(paid) == 1 else None)
             n, markets, pending = self._declared[sport]
             self._declared[sport] = (n, markets + count - gap["declared"], pending)
             del self._short[sport][fid]
@@ -913,7 +917,7 @@ class TiposAdapter(BaseHttpAdapter):
         return {key for key in TiposAdapter._detail_keys(event) if key is not None}
 
     def _fetch_sport_pages(self, sport: str, games: list[int], *,
-                           deferred: list[tuple[str, tuple, dict, float, float]] | None,
+                           deferred: list[tuple[str, tuple, dict, float, float, PaidResponse | None]] | None,
                            targets: set[str] | None = None) -> bool:
         """Potvrdenia patria stránke, odstránenia úplnému športu. False žiada širší filter."""
         fast = deferred is None
@@ -925,7 +929,7 @@ class TiposAdapter(BaseHttpAdapter):
         end = False
         short_details = {}
         while True:
-            data, at, req_started = self._call_events(sport, games, self.page, skip, endpoint=endpoint)
+            data, at, req_started, paid = self._call_events(sport, games, self.page, skip, endpoint=endpoint)
             if not fast:
                 self._games |= api.game_ids(data)
             widen = not fast and not api.available(data).issubset(games)
@@ -972,11 +976,11 @@ class TiposAdapter(BaseHttpAdapter):
                     old = self._prematch_state.get(fid)
                     if deferred is not None and details is not None and old and not old.obs.keys() <= details:
                         # Len zápasy s možným odobratím trhu čakajú na výsledok stránkovania.
-                        deferred.append((fid, path, event, at, req_started))
+                        deferred.append((fid, path, event, at, req_started, paid))
                         continue
                     self._put_prematch(fid, sport, path, event, at, req_started=req_started,
                                        authoritative=details is not None, transport=f"rest:{endpoint}",
-                                       overview_request_id=req_id)
+                                       overview_request_id=req_id, paid=paid)
             if not fast:
                 with self._lock:
                     if seen:
@@ -1004,10 +1008,10 @@ class TiposAdapter(BaseHttpAdapter):
                 self._short[sport] = short_details if pages_ok else {}
             # Úplný sused má vlastnú autoritu až po stabilnom stránkovaní.
             if pages_ok and not self._stop.is_set():
-                for fid, path, event, at, req_started in deferred:
+                for fid, path, event, at, req_started, paid in deferred:
                     with self._lock:
                         self._put_prematch(fid, sport, path, event, at, req_started=req_started,
-                                           authoritative=True, transport="rest:events")
+                                           authoritative=True, transport="rest:events", paid=paid)
                 deferred.clear()
                 with self._lock:
                     items = self._items["prematch"]
@@ -1021,16 +1025,16 @@ class TiposAdapter(BaseHttpAdapter):
 
     def _sport(self, sport: str) -> None:
         for _ in range(2):
-            deferred: list[tuple[str, tuple, dict, float, float]] = []
+            deferred: list[tuple[str, tuple, dict, float, float, PaidResponse | None]] = []
             try:
                 if self._fetch_sport_pages(sport, sorted(self._games), deferred=deferred):
                     return
             finally:
                 # Výpadok, zmena počtu aj rozšírenie filtra: neprítomnosť nie je odobratie.
-                for fid, path, event, at, req_started in deferred:
+                for fid, path, event, at, req_started, paid in deferred:
                     with self._lock:
                         self._put_prematch(fid, sport, path, event, at, req_started=req_started,
-                                           authoritative=False, transport="rest:events")
+                                           authoritative=False, transport="rest:events", paid=paid)
         raise api.ApiError("events: filter trhov sa opakovane zmenil")
 
     def _sport_fast(self, sport: str, targets: set[str] | None = None) -> None:
@@ -1054,7 +1058,7 @@ class TiposAdapter(BaseHttpAdapter):
 
     def _put_prematch(self, fid: str, sport: str, path: tuple, event: dict, at: float, *,
                       req_started: float, authoritative: bool, transport: str,
-                      overview_request_id: str | None = None) -> None:
+                      overview_request_id: str | None = None, paid: PaidResponse | None = None) -> None:
         """Pod zámkom. Aditívne per-market zlučovanie (C5) bez držania surových slovníkov v pamäti.
         - Plný prechod (`authoritative=True`) nahrádza celú sadu trhov, ale zachová novšie rýchle trhy a zahodí
           oneskorenú odpoveď spustenú pred posledným autoritatívnym prechodom.
@@ -1064,6 +1068,8 @@ class TiposAdapter(BaseHttpAdapter):
         old_item = items.get(fid)
         old_state = self._prematch_state.get(fid)
         league = tuple((str(b.get("Id") or ""), str(b.get("Name") or "")) for b in path)
+        if paid and (paid.started_at != req_started or paid.finished_at != at):
+            paid = None
 
         if authoritative:
             if old_state is not None and (req_started < old_state.last_auth_started_at or old_state.last_auth_at > at):
@@ -1073,11 +1079,12 @@ class TiposAdapter(BaseHttpAdapter):
                 sport, path, event, confirmed_at=at, max_age=self.prematch_max_age,
                 observed_at=at, transport=transport, complete=True, market_confirmed_at=None,
             )
+            proof = CollectionObservation.capture(INFO, incoming, paid, full_detail=True) if paid else None
             if old_state is None:
                 obs = {m.id: MarketObservation(m, req_started, True) for m in incoming.markets}
                 sig = _content_signature(incoming)
                 token = (sport, league, sig)
-                self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, req_started, at, False)
+                self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, req_started, at, False, proof)
                 self._state_version += 1
                 items[fid] = Item(fid, token, at, lambda fx=incoming: fx, evidence=incoming)
                 self._scheduler_stats["full_markets_confirmed"] += len(incoming.markets)
@@ -1126,14 +1133,14 @@ class TiposAdapter(BaseHttpAdapter):
                         replace(m, selections=n.selections) for m, n in zip(old_state.fixture.markets, merged_markets)))
                     kept_obs = {m.id: MarketObservation(m, req_started, True) for m in kept_fx.markets}
                     self._prematch_state[fid] = _PrematchState(sport, league, kept_fx, kept_obs,
-                                                               new_auth_started, at, False)
+                                                               new_auth_started, at, False, proof)
                     self._state_version += 1
                     items[fid] = Item(fid, old_item.token, at, lambda fx=kept_fx: fx, evidence=kept_fx)
                     self._scheduler_stats["full_markets_confirmed"] += len(kept_fx.markets)
                 return
             token = (sport, league, sig)
             self._prematch_state[fid] = _PrematchState(sport, league, merged_fx, merged_obs,
-                                                       new_auth_started, at, False)
+                                                       new_auth_started, at, False, proof)
             self._state_version += 1
             items[fid] = Item(fid, token, at, lambda fx=merged_fx: fx, evidence=merged_fx)
             self._scheduler_stats["full_markets_confirmed"] += len(merged_fx.markets)
@@ -1150,10 +1157,11 @@ class TiposAdapter(BaseHttpAdapter):
             observed_at=at, transport=transport, complete=False,
             market_confirmed_at=at, overview_request_id=overview_request_id,
         )
+        proof = CollectionObservation.capture(INFO, incoming, paid, full_detail=False) if paid else None
         if old_state is None:
             obs = {m.id: MarketObservation(m, req_started, False) for m in incoming.markets}
             token = (sport, league, object())
-            self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, 0.0, 0.0, True)
+            self._prematch_state[fid] = _PrematchState(sport, league, incoming, obs, 0.0, 0.0, True, proof)
             self._state_version += 1
             items[fid] = Item(fid, token, at, lambda fx=incoming: fx, market_times(incoming), incoming)
             self._scheduler_stats[counter] += len(incoming.markets)
@@ -1223,6 +1231,7 @@ class TiposAdapter(BaseHttpAdapter):
         self._prematch_state[fid] = _PrematchState(
             sport, league, merged_fx, merged_obs,
             old_state.last_auth_started_at, old_state.last_auth_at, True,
+            proof if updated_count == len(incoming.markets) else None,
         )
         self._state_version += 1
         items[fid] = Item(fid, token, fx_confirmed, lambda fx=merged_fx: fx, market_times(merged_fx), merged_fx)
@@ -1476,6 +1485,16 @@ class TiposAdapter(BaseHttpAdapter):
         with self._lock:
             pre = [it for it in self._items["prematch"].values() if now <= it.confirmed_at + self.prematch_max_age]
             out = [self._prematch.build(pre, self._prematch_health(now), self._prematch_coverage())]
+            if getattr(getattr(self.client, "http", None), "_coop", None) is not None:
+                observations = {fid: st.observation for fid, st in self._prematch_state.items() if st.observation}
+                batch = out[0]
+                out[0] = bind_collection(batch, observations)
+                # One delivery per original response: a resync snapshot is not a new observation.
+                sent = {fx.id for fx in batch.fixtures}
+                for rows in (batch.confirmed, batch.market_confirmed, batch.selection_confirmed):
+                    sent.update(row[0] for row in rows)
+                for fid in sent.intersection(observations):
+                    self._prematch_state[fid].observation = None
             if self._live_batches is not None:
                 out.append(self._live_batches.build(self._live_items(now), self._live_health(now),
                                                     self._live_coverage(now)))
@@ -1533,12 +1552,16 @@ class TiposAdapter(BaseHttpAdapter):
         """Spoločné rozhranie `Adapter.review_evidence()` pre C10 Review Queue."""
         return self.market_review_evidence(max_groups=limit)
     def refresh(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
-                deadline_ms: int | None = None, force_fresh: bool = False, capture=None) -> bool | RefreshResult:
+                deadline_ms: int | None = None, force_fresh: bool = False, capture=None,
+                ticket=None) -> bool | RefreshResult:
         """C4 overenie jedného zápasu pred upozornením: fail-closed pri ACCESS-STOP/blokovaní/pauze,
         LIVE = nová LIVE odpoveď, PRE-MATCH = `GetWebStandardEventExt`."""
         if self._blocked or self._is_access_stopped() or self._is_paused():
             return False
         if deadline_ms is not None and deadline_ms <= 0:
+            return False
+        if ticket is not None and (not force_fresh or fixture_id in self._list
+                                   or not isinstance(self.client, api.TiposClient)):
             return False
         try:
             if fixture_id in self._list:
@@ -1549,17 +1572,24 @@ class TiposAdapter(BaseHttpAdapter):
             if not known and not (force_fresh and str(fixture_id).isdigit()):
                 return False
             http = getattr(self.client, "http", None)
+            # Only the flight owner runs fetch. Followers can share the merged state,
+            # but a grant must never travel in the shared Future.
+            paid = []
+            fetch = self._refresh_detail
+            if ticket is not None:
+                fetch = functools.partial(fetch, ticket=ticket, on_paid=paid.append)
             if isinstance(http, _PrematchHTTP):
-                state = http.detail(fixture_id, deadline_ms, self._refresh_detail)
+                state = http.detail(fixture_id, deadline_ms, fetch)
             else:
-                state = self._refresh_detail(fixture_id)
+                state = fetch(fixture_id)
             if not state or self._blocked or self._stop.is_set():
                 return False
             if capture is not None:
                 # A newer fast response can survive the detail merge even at the same timestamp.
                 retained = {mid for mid, obs in state.obs.items() if not obs.authoritative
                             or obs.request_started_at != state.last_auth_started_at}
-                capture(state.fixture, state.last_auth_at, retained=retained)
+                capture(state.fixture, state.last_auth_at, retained=retained,
+                        **({"paid": paid[0]} if len(paid) == 1 else {}))
             for mid in market_ids or ():
                 obs = state.obs.get(mid)
                 if obs is None:
@@ -1575,9 +1605,10 @@ class TiposAdapter(BaseHttpAdapter):
             log.warning("Tipos refresh %s: %s", fixture_id, e)
             return False
 
-    def _refresh_detail(self, fixture_id: str) -> _PrematchState | None:
+    def _refresh_detail(self, fixture_id: str, *, ticket=None, on_paid=None) -> _PrematchState | None:
         before = self.clock()
-        data, at = self.client.event(fixture_id)
+        data, at = self.client.event(fixture_id, **({"ticket": ticket, "on_paid": on_paid}
+                                                    if ticket is not None else {}))
         getter = getattr(self.client, "last_request_started_at", None)
         req_started = getter() if callable(getter) else None
         if req_started is None or req_started > at:
