@@ -1604,7 +1604,8 @@ class PilotRoutesTest(unittest.TestCase):
                 for bk in SESSION_BOOKMAKERS:
                     for action in ("login-start", "check", "logout"):
                         st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/{action}", {}, headers=POST_CREDS)
-                        self.assertEqual((st, json.loads(raw)["error"]), (409, "execution_in_progress"), (bk, action))
+                        code = "access_stop" if bk == "MonacoBetSK" else "execution_in_progress"
+                        self.assertEqual((st, json.loads(raw)["error"]), (409, code), (bk, action))
                 self.assertEqual(bridge.calls, before_calls)
                 store.finalize_attempt(
                     attempt_id="20261216-151000_inflight",
@@ -3531,6 +3532,10 @@ class PilotRoutesTest(unittest.TestCase):
 
                 for bk in SESSION_BOOKMAKERS:
                     st, _, raw = _call(port, "POST", f"/api/pilot/session/{bk}/login-start", {}, headers=POST_CREDS)
+                    if bk == "MonacoBetSK":
+                        self.assertEqual((st, json.loads(raw)["error"]), (409, "access_stop"))
+                        self.assertFalse(vnc(bk)["active"])
+                        continue
                     self.assertEqual(st, 200, raw)
                     self.assertEqual(vnc(bk)["port"], 5998, bk)
                     store.update_session_state(bk, {"status": "logged_out", "login_active": False}, confirmed_vnc_stop=True)
@@ -3540,7 +3545,7 @@ class PilotRoutesTest(unittest.TestCase):
                     store.update_session_state(bk, {"status": "logged_out", "login_active": False}, confirmed_vnc_stop=True)
 
     def test_seven_session_books_manual_actions_pair_guardrails(self) -> None:
-        """7 canonical books work on login-start/stop/check/logout only; warm/exec stays pair-only."""
+        """A registered account under STOP can still terminate VNC."""
         seven = ["FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"]
         with _tmp_dir() as td:
             td_p = Path(td).resolve()
@@ -3632,6 +3637,16 @@ class PilotRoutesTest(unittest.TestCase):
                     custom_store_calls.clear()
                     bridge.calls.clear()
                     st_c, _, raw_c = _call(port, "POST", f"/api/pilot/session/{bk}/check", body={}, headers=POST_CREDS)
+                    if bk == "MonacoBetSK":
+                        self.assertEqual((st_c, json.loads(raw_c)["error"]), (409, "access_stop"))
+                        for act in ("login-start", "logout"):
+                            code, _, body = _call(port, "POST", f"/api/pilot/session/{bk}/{act}", {}, headers=POST_CREDS)
+                            self.assertEqual((code, json.loads(body)["error"]), (409, "access_stop"))
+                        self.assertEqual((exec_calls, exec_health_calls, custom_store_calls, bridge.calls), ([], [], [], []))
+                        code, _, _ = _call(port, "POST", f"/api/pilot/session/{bk}/login-stop", {}, headers=POST_CREDS)
+                        self.assertEqual(code, 200)
+                        self.assertNotIn(("check", bk), bridge.calls)
+                        continue
                     self.assertEqual(st_c, 200, (bk, raw_c))
                     self.assertEqual(cleared.pop(), bk)
                     self.assertNotIn(f"SECRET-COOKIE-{bk.upper()}".encode(), raw_c)
@@ -3720,19 +3735,22 @@ class PilotRoutesTest(unittest.TestCase):
                 for other in ("FortunaSK", "NikeSK", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"):
                     st_x, _, raw_x = _call(port, "POST", f"/api/pilot/session/{other}/login-start", body={}, headers=POST_CREDS)
                     self.assertEqual(st_x, 409, (other, raw_x))
-                    self.assertEqual(json.loads(raw_x)["error"], "vnc_session_already_active")
-                    self.assertEqual(json.loads(raw_x)["active_bookmaker"], "Tipos")
+                    stopped = other == "MonacoBetSK"
+                    self.assertEqual(json.loads(raw_x)["error"], "access_stop" if stopped else "vnc_session_already_active")
+                    if not stopped:
+                        self.assertEqual(json.loads(raw_x)["active_bookmaker"], "Tipos")
                     st_chk, _, raw_chk = _call(port, "POST", f"/api/pilot/session/{other}/check", body={}, headers=POST_CREDS)
                     self.assertEqual(st_chk, 409, (other, raw_chk))
-                    self.assertEqual(json.loads(raw_chk)["error"], "vnc_login_active")
+                    self.assertEqual(json.loads(raw_chk)["error"], "access_stop" if stopped else "vnc_login_active")
                     st_stop, _, raw_stop = _call(port, "POST", f"/api/pilot/session/{other}/login-stop", body={}, headers=POST_CREDS)
                     self.assertEqual(st_stop, 409, (other, raw_stop))
                     self.assertEqual(json.loads(raw_stop)["error"], "vnc_session_active")
                     self.assertEqual(json.loads(raw_stop)["active_bookmaker"], "Tipos")
                     st_logout, _, raw_logout = _call(port, "POST", f"/api/pilot/session/{other}/logout", body={}, headers=POST_CREDS)
                     self.assertEqual(st_logout, 409, (other, raw_logout))
-                    self.assertEqual(json.loads(raw_logout)["error"], "vnc_login_active")
-                    self.assertEqual(json.loads(raw_logout)["active_bookmaker"], "Tipos")
+                    self.assertEqual(json.loads(raw_logout)["error"], "access_stop" if stopped else "vnc_login_active")
+                    if not stopped:
+                        self.assertEqual(json.loads(raw_logout)["active_bookmaker"], "Tipos")
                 st_k, _, raw_k = _call(port, "POST", "/api/pilot/sessions/keepalive", body={}, headers=POST_CREDS)
                 self.assertEqual(st_k, 409, raw_k)
                 self.assertEqual(json.loads(raw_k)["error"], "vnc_session_active")

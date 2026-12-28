@@ -829,6 +829,7 @@ class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
             raise ElementClickInterceptedError("Click target changed", reason="target-changed")
 
         sub_btn.assert_hit_target = sub_hit
+        ad2.receipt_binding_verified = True
         sub_res = ad2.submit_leg(prep, dry_run=False)
         self.assertEqual(sub_res.status, AdapterSubmitStatus.ABORTED)
         self.assertEqual(sub_checks["n"], 1)
@@ -951,10 +952,8 @@ class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
             return None
 
         drv = _Drv()
-        with (
-            patch("surebet.execution.adapters.tipos.ActiveCdpPageDriver", object),
-            patch("surebet.execution.adapters.tipos._evaluate", side_effect=_fake_eval),
-        ):
+        # This element-only driver exercises the DOM fallback and has no CDP transport.
+        with patch("surebet.execution.adapters.tipos._evaluate", side_effect=_fake_eval):
             ad = TiposDryRunAdapter.__new__(TiposDryRunAdapter)
             ad._driver = drv
             ad._event_id = "3066369"
@@ -985,10 +984,7 @@ class TestFortunaPrePressTargetChangedRetry(unittest.TestCase):
                 if sel == RATE_SEL: return [main_rate]
                 return super().query_all(sel)
 
-        with (
-            patch("surebet.execution.adapters.tipos.ActiveCdpPageDriver", object),
-            patch("surebet.execution.adapters.tipos._evaluate", side_effect=_fake_eval),
-        ):
+        with patch("surebet.execution.adapters.tipos._evaluate", side_effect=_fake_eval):
             ad2 = TiposDryRunAdapter.__new__(TiposDryRunAdapter)
             ad2._driver = _DrvFail()
             ad2._event_id = "3066369"

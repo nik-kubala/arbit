@@ -1003,6 +1003,119 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
 
 
 class TestPilotEngineExecutionFlows(unittest.TestCase):
+    def test_unverified_receipt_on_either_adapter_prevents_both_live_submits(self):
+        for phase in (1, 2):
+            with self.subTest(phase=phase), _tmp_root() as tmp:
+                fa, na = MockPilotAdapter("FortunaSK"), MockPilotAdapter("NikeSK")
+                (fa if phase == 1 else na).receipt_binding_verified = False
+                engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                try:
+                    result = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                    self.assertFalse(fa.submit_calls or na.submit_calls or fa.cancel_calls)
+                    self.assertEqual(result.status, PilotAttemptStatus.ABORTED)
+                    self.assertEqual(result.reason, "receipt_binding_unverified")
+                finally:
+                    store.close()
+                    journal.close()
+                    ledger.close()
+
+    def test_prepared_deadline_only_limits_the_conditional_receipt(self):
+        from .pilot_engine import _resolve_leg1_storno_deadline
+
+        for prior, receipt, expected in ((90, None, 30), (10, None, 10), (90, 45, 45), (8, 45, 8)):
+            self.assertEqual(_resolve_leg1_storno_deadline(
+                "TipsportSK", T0, prior_deadline_at=T0 + prior, storno_activated=True,
+                ticket_deadline_at=None if receipt is None else T0 + receipt), T0 + expected)
+
+    def test_submit_receipt_requires_same_native_selection_on_both_legs(self):
+        class WrongReceipt(MockPilotAdapter):
+            def submit_leg(self, request, *, dry_run=True, audit=None):
+                result = super().submit_leg(request, dry_run=dry_run, audit=audit)
+                if field is None:
+                    # Legacy reply, same ticket/price/stake, no native evidence.
+                    return PilotSubmitResult(result.status, result.bookmaker, result.observed_at,
+                                             result.ticket_id, result.accepted_cents, result.accepted_odds,
+                                             result.accepted_at, result.storno_activated,
+                                             metadata={"selection_id": request.selection_id})
+                return replace(result, **{field: value})
+
+        for phase in ("LEG1", "LEG2"):
+            for status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED):
+                for field, value in ((None, None), ("fixture", "other"), ("market_id", "other"),
+                                     ("selection_id", "other"), ("selection_id", " "), ("outcome", "other")):
+                    with self.subTest(phase=phase, status=status, field=field, value=value), _tmp_root() as tmp:
+                        fa = (WrongReceipt("FortunaSK", submit_status=status) if phase == "LEG1"
+                              else MockPilotAdapter("FortunaSK"))
+                        na = (WrongReceipt("NikeSK", submit_status=status) if phase == "LEG2"
+                              else MockPilotAdapter("NikeSK"))
+                        engine, store, journal, audits, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                        try:
+                            result = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                            self.assertEqual(result.status, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED)
+                            self.assertTrue(result.halt_triggered)
+                            self.assertEqual(engine.get_status()["mode"], "halted")
+                            self.assertEqual(result.reason, phase.lower() + "_submit_identity_mismatch")
+                            summary = json.loads((audits.audit_root / result.attempt_id / "attempt.json").read_text())
+                            evidence = summary[phase.lower()].get("submit_identity")
+                            self.assertIsInstance(evidence, dict)
+                            key = field or "selection_id"
+                            self.assertTrue(evidence["planned"][key])
+                            self.assertNotEqual(evidence["planned"][key], evidence["observed"][key])
+                            self.assertNotIn("other", json.dumps(evidence))
+                            if not value or not value.strip():
+                                self.assertIsNone(evidence["observed"][key])
+                            claim = store._conn.execute(
+                                "SELECT outcome FROM pilot_submit_intents WHERE attempt_id=? AND phase=?",
+                                (result.attempt_id, phase)).fetchone()
+                            self.assertEqual(claim[0], "AMBIGUOUS_SUBMIT")
+                            self.assertEqual(len(fa.submit_calls), 1)
+                            self.assertEqual(len(na.submit_calls), int(phase == "LEG2"))
+                            self.assertFalse(fa.cancel_calls or na.cancel_calls)
+                            self.assertIn(phase + "_UNCERTAIN",
+                                          [e.to_state.value for e in journal.list_entries(result.execution_id)])
+                            self.assertIn("submission_unknown", [op["state"] for op in ledger.read("operations", {})["items"]])
+                            journal.verify_execution_integrity(result.execution_id)
+                        finally:
+                            store.close()
+                            journal.close()
+                            ledger.close()
+
+    def test_refusal_requires_current_intent_and_ordered_evidence_before_abort_or_cancel(self):
+        for phase in ("LEG1", "LEG2"):
+            for fault in ("intent", "absent", "stale", "late", "deadline", "activation", "bound"):
+                with self.subTest(phase=phase, fault=fault), _tmp_root() as tmp:
+                    class Refusal(MockPilotAdapter):
+                        def submit_leg(self, request, *, dry_run=True, audit=None):
+                            self.submit_calls.append((request, dry_run))
+                            ids = (("fx-f-101", "mkt-f-1", "sel-f-1", "over") if phase == "LEG1"
+                                   else ("fx-n-202", "mkt-n-1", "sel-n-2", "under"))
+                            return PilotSubmitResult(PilotSubmitStatus.REJECTED, self.bookmaker,
+                                request.submitted_at + {"stale": -1, "late": 60}.get(fault, 0.1),
+                                fixture=ids[0], market_id=ids[1], selection_id=ids[2], outcome=ids[3],
+                                intent_id={"absent": None, "intent": "foreign"}.get(fault, f"pilot-{audit.attempt_id}:{phase}"),
+                                ticket_storno_deadline_at=T0 + 100 if fault == "deadline" else None,
+                                storno_activated=True if fault == "activation" else None)
+
+                    fa = (Refusal if phase == "LEG1" else MockPilotAdapter)("FortunaSK")
+                    na = (Refusal if phase == "LEG2" else MockPilotAdapter)("NikeSK")
+                    engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                    try:
+                        res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                        states = [e.to_state.value for e in journal.list_entries(res.execution_id)]
+                        if fault == "bound":
+                            self.assertEqual(states[-1], "ABORTED" if phase == "LEG1" else "STORNO_CONFIRMED")
+                            self.assertEqual(len(fa.cancel_calls), int(phase == "LEG2"))
+                        else:
+                            self.assertEqual(states[-2:], [phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"])
+                            self.assertTrue(res.halt_triggered)
+                            self.assertFalse(fa.cancel_calls or na.cancel_calls)
+                            self.assertNotIn("STORNO_SUBMITTING", states)
+                        self.assertEqual(len(na.submit_calls), int(phase == "LEG2"))
+                    finally:
+                        store.close()
+                        journal.close()
+                        ledger.close()
+
     def test_dry_run_stops_before_submit_records_audit_and_does_not_consume_daily_cap(self) -> None:
         with _tmp_root() as tmp:
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
@@ -1919,6 +2032,11 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
         @dataclass
         class _ShadowSubmitResp:
             status: Any
+            bookmaker: str = "FortunaSK"
+            fixture: str = "fx-f-101"
+            market_id: str = "mkt-f-1"
+            selection_id: str = "sel-f-1"
+            outcome: str = "over"
             accepted_cents: int | None = None
             accepted_stake_cents: int | None = 700
             accepted_odds: Decimal | None = Decimal("2.15")
@@ -1969,6 +2087,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             bookmaker = PILOT_LEG1_BOOKMAKER
             adapter_name = "ag_full_mock"
             is_offline_mock = True
+            receipt_binding_verified = True
 
             def __init__(self) -> None:
                 self.use_core = True
@@ -2306,6 +2425,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                         accepted_cents=request.stake_cents,  # == planned!
                         accepted_odds=request.expected_odds,
                         accepted_at=request.submitted_at - 2.5,  # Bookmaker clock 2.5s behind!
+                        fixture=request.fixture, market_id=request.market_id,
+                        selection_id=request.selection_id, outcome=request.outcome,
                         storno_activated=True,
                         reason="capped_at_requested",
                     )
@@ -2341,6 +2462,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                         status=PilotSubmitStatus.REJECTED,
                         bookmaker=self._bookmaker,
                         observed_at=request.submitted_at + 0.1,
+                        fixture="fx-f-101", market_id="mkt-f-1", selection_id="sel-f-1", outcome="over",
+                        intent_id=f"pilot-{audit.attempt_id}:LEG1",
                         anomaly_code=PilotAnomalyCode.LOGGED_OUT,
                         reason="session_expired_on_submit",
                     )
@@ -3300,6 +3423,8 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                         accepted_odds=request.expected_odds,
                         accepted_at=obs,
                         storno_activated=True,
+                        fixture=request.fixture, market_id=request.market_id,
+                        selection_id=request.selection_id, outcome=request.outcome,
                         reason="accepted",
                     )
 
@@ -3338,6 +3463,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             class _KwargNikeBetslipAdapter:
                 adapter_name = "nike_kwarg_betslip_sim"
                 is_offline_mock = True
+                receipt_binding_verified = True
 
                 def __init__(self) -> None:
                     self._call_idx = 0
@@ -3383,6 +3509,8 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     return {
                         "status": "ACCEPTED",
                         "ticket_id": "NK-REPREP-1",
+                        "bookmaker": "NikeSK", "fixture": "fx-n-202", "market_id": "mkt-n-1",
+                        "selection_id": "sel-n-2", "outcome": "under",
                         "accepted_stake_cents": stake_eur * 100,
                         "accepted_odds": "2.50",
                         "accepted_at": T0 + 0.5,
@@ -3545,11 +3673,11 @@ class TestRound2ReviewRegressions(unittest.TestCase):
         self.assertIsNone(o_ts_bad.legs[0].match_url)
         self.assertIsNone(arb_opp_to_pilot_opportunity(_raw_pair("TipsportSK", "Stake")))
 
-        # End-to-end PilotEngine registers all 7 UnixSocketBookmakerAdapters and executes Synottip x MonacoBetSK (Synottip has no storno, so it moves to leg 2) with 0 submits
+        # All seven adapters register, but only admitted pairs prepare. Synottip moves to leg 2.
         with _tmp_root() as tmp:
             ads = {b: warm._FakeWarmAdapter(b, clock=lambda: T0) for b in SESSION_BOOKMAKERS}
             ads["Synottip"].live_odds = Decimal("1.85")
-            ads["MonacoBetSK"].live_odds = Decimal("2.35")
+            ads["TipsportSK"].live_odds = Decimal("2.35")
             fixture = warm.TestPilotWarmParallelAndWaterfall()
             pool, handler = fixture._make_clear_pool_and_handler(Path(tmp), ads)
             try:
@@ -3573,6 +3701,10 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     for bm in SESSION_BOOKMAKERS:
                         self.assertIsInstance(engine.adapters[bm], UnixSocketBookmakerAdapter)
                     opp_sm = _make_opp(book1="Synottip", book2="MonacoBetSK", price1="1.85", price2="2.35")
+                    self.assertEqual(engine.execute_opportunity(opp_sm, now_ts=T0).blocks, ("access_stop",))
+                    self.assertFalse(ads["MonacoBetSK"].prepare_calls)
+                    self.assertNotIn("start_attempt", client.ops)
+                    opp_sm = _make_opp(book1="Synottip", book2="TipsportSK", price1="1.85", price2="2.35")
                     legs_sm = tuple(
                         PilotLegInput(**{**lg.__dict__, "storno_verified": False, "storno_activated": False})
                         for lg in opp_sm.legs
@@ -3583,13 +3715,14 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     self.assertNotIn("submit_leg", client.ops)
                     # Verify stake alignment matches each bookmaker's own odds despite select_leg_order swap!
                     self.assertEqual(ads["Synottip"].prepare_calls[0]["expected_odds"], "1.85")
-                    self.assertEqual(ads["MonacoBetSK"].prepare_calls[0]["expected_odds"], "2.35")
+                    self.assertEqual(ads["TipsportSK"].prepare_calls[0]["expected_odds"], "2.35")
                     self.assertGreater(
                         ads["Synottip"].prepare_calls[0]["stake_eur"],
-                        ads["MonacoBetSK"].prepare_calls[0]["stake_eur"],
+                        ads["TipsportSK"].prepare_calls[0]["stake_eur"],
                     )
                     self.assertFalse(pool.has_active_slot("Synottip"))
                     self.assertFalse(pool.has_active_slot("MonacoBetSK"))
+                    self.assertFalse(pool.has_active_slot("TipsportSK"))
                 finally:
                     store.close()
                     journal.close()
@@ -3609,12 +3742,12 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             ("TipsportSK", "Synottip", "2.46", "1.85", False, 15, 6, 8, 76, True),
             # #03/#05 pair: Tipos + Synottip (Synottip sorts before Tipos when unverified)
             ("Tipos", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, True),
-            # Equal-rank tie-break swap even when BOTH legs have storno_verified=True (MonacoBetSK < TipsportSK)
-            ("TipsportSK", "MonacoBetSK", "1.85", "2.46", True, 15, 8, 6, 76, True),
+            # Equal-rank tie-break swap even when BOTH legs have storno_verified=True.
+            ("TipsportSK", "Tipos", "1.85", "2.46", True, 15, 8, 6, 76, True),
             # Tight cap (max_stake_eur=5): 3 EUR @ 1.70 + 2 EUR @ 2.80 -> w=+10c (buggy swap gave -160c)
             ("TipsportSK", "Synottip", "1.70", "2.80", False, 5, 3, 2, 10, True),
-            # Non-swapped dry-only control pair: MonacoBetSK + Synottip (MonacoBetSK < Synottip)
-            ("MonacoBetSK", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, False),
+            # Non-swapped dry-only control pair.
+            ("Tipos", "TipsportSK", "1.85", "2.46", False, 15, 8, 6, 76, False),
         )
         for b1, b2, p1, p2, storno_ver, max_eur, exp_s1_eur, exp_s2_eur, exp_w, expect_swap in cases:
             with self.subTest(pair=(b1, b2), odds=(p1, p2), storno_ver=storno_ver, max_eur=max_eur):

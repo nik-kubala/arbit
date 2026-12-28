@@ -113,6 +113,7 @@ from .driver import (
     ActiveCdpElement,
     ActiveCdpPageDriver,
     PlaywrightElement,
+    PlaywrightPageDriver,
     BrowserDriver,
     BrowserDriverError,
     BrowserElement,
@@ -981,6 +982,11 @@ class SubmitLegResult:
     session_health: Optional[SessionHealthResult] = None
     audit_step_seq: Optional[int] = None
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    fixture: Optional[str] = None
+    market_id: Optional[str] = None
+    selection_id: Optional[str] = None
+    outcome: Optional[str] = None
+    intent_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, AdapterSubmitStatus):
@@ -1032,7 +1038,7 @@ class SubmitLegResult:
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
                 accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=rule.is_verified_online_cancellable,
+                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
                 ticket_storno_deadline_at=self.storno_deadline_at,
                 reason=self.reason or "accepted",
                 metadata=meta,
@@ -1046,12 +1052,14 @@ class SubmitLegResult:
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
                 accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=rule.is_verified_online_cancellable,
+                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
                 ticket_storno_deadline_at=self.storno_deadline_at,
                 reason=self.reason or "capped",
                 metadata=meta,
             )
-        if self.status in (AdapterSubmitStatus.REJECTED, AdapterSubmitStatus.ABORTED, AdapterSubmitStatus.DRY_RUN_HALT):
+        # This conversion has no request to bind a provider refusal against.
+        # Only a local stop before pressing can be classified as a clean refusal.
+        if self.status in (AdapterSubmitStatus.ABORTED, AdapterSubmitStatus.DRY_RUN_HALT):
             return CoreSubmitLegResult(
                 status=SubmitStatus.REJECTED,
                 bookmaker=self.bookmaker,
@@ -1785,9 +1793,11 @@ class _LegMark:
                 and set(self.lines) <= set(_slip_lines(info.get("raw_text"))))
 
 
-def _native_ids(el: BrowserElement) -> Optional[tuple]:
+def _native_ids(el: BrowserElement, *, receipt: bool = False) -> Optional[tuple]:
     """Record both sources: losing a child ID is a change even if the row still agrees."""
     names = ("data-event-id", "data-market-id", "data-selection-id")
+    if receipt:
+        names += ("data-outcome", "data-ticket-id")
     if type(el) is ActiveCdpElement:
         try:
             rows = el._call_on_remote("""function(names) {
@@ -2181,6 +2191,9 @@ class BaseBrowserExecutionAdapter:
     """Shared active browser execution engine for logged-in Phase B bookmakers."""
 
     BOOKMAKER: str = ""
+    # No production receipt selector has yet been verified to bind the full
+    # native tuple. Neither preparation nor network status establishes this.
+    receipt_binding_verified = False
     _payout_may_blur = False
     _safe_odds_policies: frozenset[str] = frozenset()
     _submit_label_shows_stake = False  # True: the button reads "Staviť 5,00 €" and that amount must be our stake.
@@ -5552,12 +5565,28 @@ class BaseBrowserExecutionAdapter:
     # Receipt & rejection parsers (overridable by bookmaker subclasses)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _ambiguous_receipt() -> dict[str, Any]:
+        # Stop polling before a rejection banner or one of the tickets can win.
+        return {"status": TicketReadStatus.UNKNOWN, "ticket_id": None, "selector": None,
+                "accepted_stake_cents": None, "accepted_odds": None, "raw_status": "multiple_receipts",
+                "outer_html": "", "text": ""}
+
     def _inspect_receipt_modal(self) -> Optional[dict[str, Any]]:
-        for sel in self._selectors.ticket_receipt:
+        selectors = self._selectors.ticket_receipt
+        if selectors and type(self._driver) in (ActiveCdpPageDriver, PlaywrightPageDriver):
+            # A single DOM node can match several selectors. A CSS union
+            # deduplicates those nodes before checking receipt cardinality.
+            selectors = (", ".join(selectors),)
+        for sel in selectors:
             els = self._driver.query_all(sel)
             vis = [el for el in els if el.is_visible()]
             if not vis:
                 continue
+            if len(vis) != 1 or any(other.is_visible() and other is not vis[0]
+                                    for alt in selectors if alt != sel
+                                    for other in self._driver.query_all(alt)):
+                return self._ambiguous_receipt()
             el = vis[0]
             tid = _clean_ticket_id(
                 el.get_attribute("data-ticket-id")
@@ -5573,6 +5602,15 @@ class BaseBrowserExecutionAdapter:
             parsed_status = parse_ticket_status(raw_status)
             if parsed_status == TicketReadStatus.UNKNOWN:
                 parsed_status = parse_ticket_status(el.inner_text())
+            if parsed_status in (TicketReadStatus.ACCEPTED, TicketReadStatus.OPEN):
+                # Another status source on the same row can contradict the first.
+                signals = [el.get_attribute("data-status"), el.inner_text()]
+                for selector in ("[data-ticket-status]", "[data-status]", *TICKET_STATUS_SUBSELECTORS):
+                    for child in el.query_all(selector):
+                        signals.extend((child.get_attribute("data-ticket-status"),
+                                        child.get_attribute("data-status"), child.inner_text()))
+                if any(parse_ticket_status(signal) == TicketReadStatus.REJECTED for signal in signals):
+                    parsed_status = TicketReadStatus.UNKNOWN
 
             raw_odds = el.get_attribute("data-odds") or _first_element_text(el, TICKET_ODDS_SUBSELECTORS)
             odds = parse_odds_decimal(raw_odds) if raw_odds else _extract_odds_from_text(el.inner_text())
@@ -5582,7 +5620,36 @@ class BaseBrowserExecutionAdapter:
                 raw_stake = el.get_attribute("data-stake") or _first_element_text(el, TICKET_STAKE_SUBSELECTORS)
                 stake_cents = parse_eur_cents(raw_stake)
 
+            # A refusal has no ticket. Keep the receipt's own native fields even
+            # if they differ from the slip. A banner or display text cannot bind it.
+            identity = {}
+            native = _native_ids(el, receipt=True)
+            if native and (parsed_status == TicketReadStatus.REJECTED or (tid and native[4][0] == tid)):
+                for key, (own, _) in zip(("fixture", "market_id", "selection_id", "outcome"), native):
+                    if own and len(own) <= 256 and not own.startswith(("{", "[")):
+                        identity[key] = own
+            if parsed_status == TicketReadStatus.REJECTED:
+                # Only a single explicit negative acknowledgement can carry
+                # an intent. Reject contradictory or unparseable fill fields too.
+                intent = el.get_attribute("data-intent-id")
+                if (not native or any(native[4]) or tid or odds is not None or stake_cents is not None
+                        or not intent or not intent.strip() or len(intent) > 256 or len(identity) != 4
+                        or el.get_attribute("data-ticket-status") != "rejected"
+                        or el.get_attribute("data-status") not in (None, "rejected")
+                        or _norm_ci(el.inner_text()) not in ("", "rejected")
+                        or any(el.get_attribute(k) is not None for k in (
+                            "data-id", "data-stake-cents", "data-stake", "data-odds", "data-accepted-at",
+                            "data-storno-activated", "data-storno-deadline"))
+                        or any(el.query_all(sel) for sel in (
+                            "[data-intent-id]", "[data-ticket-status]", "[data-status]", "[data-stake-cents]",
+                            "[data-stake]", "[data-odds]", "[data-accepted-at]",
+                            *TICKET_ID_SUBSELECTORS, *TICKET_ODDS_SUBSELECTORS,
+                            *TICKET_STAKE_SUBSELECTORS, *TICKET_STATUS_SUBSELECTORS))):
+                    parsed_status = TicketReadStatus.UNKNOWN
+                else:
+                    identity["intent_id"] = intent
             return {
+                **identity,
                 "selector": sel,
                 "ticket_id": tid,
                 "status": parsed_status,
@@ -5741,6 +5808,13 @@ class BaseBrowserExecutionAdapter:
                     error=str(exc),
                 )
                 raise
+
+            if self.receipt_binding_verified is not True:
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker, dry_run=False,
+                    observed_at=now, anomaly_code=AnomalyCode.DOM_SELECTOR_MISSING,
+                    reason="receipt_binding_unverified",
+                )
 
         # Immediate pre-submit session health & live betslip verification.
         health = self.check_session_health(
@@ -6136,9 +6210,9 @@ class BaseBrowserExecutionAdapter:
         # LIVE SUBMIT: click Submit EXACTLY ONCE — STRICTLY ZERO BLIND RETRY!
         if trace:
             trace.begin(sub_btn, self._selectors)
-            if self._inspect_receipt_modal() is not None:
-                return SubmitLegResult(status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker,
-                                       dry_run=False, observed_at=self._now(), reason='preexisting_receipt')
+        if self._inspect_receipt_modal() is not None:
+            return SubmitLegResult(status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker,
+                                   dry_run=False, observed_at=self._now(), reason='preexisting_receipt')
         pre_click_alerts = self._snapshot_visible_alert_texts()
         click_timeout_ms = max(1000, min(int(receipt_timeout_s * 1000), 10000))
         click_exc: Optional[Exception] = None
@@ -6433,6 +6507,11 @@ class BaseBrowserExecutionAdapter:
                     dry_run=False,
                     observed_at=self._now(now_ts),
                     ticket_id=tid,
+                    fixture=receipt.get("fixture"),
+                    market_id=receipt.get("market_id"),
+                    selection_id=receipt.get("selection_id"),
+                    outcome=receipt.get("outcome"),
+                    intent_id=receipt.get("intent_id"),
                     observed_odds=live_odds,
                     storno_window_seconds=self.storno_window_seconds,
                     submit_selector=sub_sel,
@@ -6474,6 +6553,10 @@ class BaseBrowserExecutionAdapter:
                     dry_run=False,
                     observed_at=self._now(now_ts),
                     ticket_id=tid,
+                    fixture=receipt.get("fixture"),
+                    market_id=receipt.get("market_id"),
+                    selection_id=receipt.get("selection_id"),
+                    outcome=receipt.get("outcome"),
                     observed_odds=acc_odds or live_odds,
                     storno_window_seconds=self.storno_window_seconds,
                     submit_selector=sub_sel,
@@ -6526,6 +6609,10 @@ class BaseBrowserExecutionAdapter:
                 accepted_odds=acc_odds,
                 observed_odds=live_odds,
                 accepted_at=accepted_ts,
+                fixture=receipt.get("fixture"),
+                market_id=receipt.get("market_id"),
+                selection_id=receipt.get("selection_id"),
+                outcome=receipt.get("outcome"),
                 storno_window_seconds=self.storno_window_seconds,
                 storno_deadline_at=storno_deadline,
                 submit_selector=sub_sel,

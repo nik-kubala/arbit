@@ -383,30 +383,21 @@ def test_semantics_rules():
     assert team.semantics.side == "away"
 
 
-def _first(tid, sport, name=None):
-    """(fixture, market) prvého zaznamenaného trhu typu `tid` športu `sport` s obsahom `name`."""
-    for _label, fixtures in recorded():
-        for f in fixtures:
-            if f.sport_raw != sport:
-                continue
-            for m in f.markets:
-                if m.type_id == tid and m.semantics is not None and (name is None or m.name == name):
-                    return f, m
-    raise AssertionError((tid, sport, name))
+def _market_lookup():
+    """Čítanie mnohých trhov nad jednou čerstvou sadou záznamov pre konkrétny test."""
+    rows = recorded()
 
+    def markets(tid, sport, name=None):
+        out = [(f, m) for _, fixtures in rows for f in fixtures if f.sport_raw == sport
+               for m in f.markets if m.type_id == tid and m.semantics is not None
+               and (name is None or m.name == name)]
+        assert out, (tid, sport, name)
+        return out
 
-def _markets(tid, sport, name=None):
-    """Všetky zaznamenané trhy typu `tid` športu `sport` so sémantikou (voliteľne s obsahom `name`)."""
-    out = []
-    for _label, fixtures in recorded():
-        for f in fixtures:
-            if f.sport_raw != sport:
-                continue
-            for m in f.markets:
-                if m.type_id == tid and m.semantics is not None and (name is None or m.name == name):
-                    out.append((f, m))
-    assert out, (tid, sport, name)
-    return out
+    def first(tid, sport, name=None):
+        return markets(tid, sport, name)[0]
+
+    return first, markets
 
 
 def _odds(names):
@@ -416,6 +407,7 @@ def _odds(names):
 def test_new_market_families():
     """Nové pravidlá 2026-11-23: skutočný zaznamenaný trh -> očakávaný Semantics a kľúč scannera;
     pozmenené trhy -> bez významu s dôvodom (obdobie/čiara/rozsah/verzia názvu)."""
+    _first, _ = _market_lookup()
     _B = BTTS
 
 
@@ -575,6 +567,8 @@ def test_period_team_totals_and_htft():
     """Pravidlá 2026-11-26: tímový počet v tretine/štvrtine, gemy hráča, počet setov, polčas/zápas, rozdiel
     1. štvrtiny. Zaznamenaný trh -> presný kľúč scannera; trh iného významu (iná strana/obdobie, jednosmerný
     počet, presný počet setov) -> bez významu."""
+    _first, _ = _market_lookup()
+
     def key(f, m):
         return engine_market(f.sport, m.semantics)[0]
 
@@ -656,6 +650,8 @@ def test_period_team_totals_and_htft():
 def test_intervals_dnb_dc_markets():
     """Nové intervalové/DNB/dvojtipové pravidlá 2026-11-24: zaznamenané trhy -> presné Semantics, roly
     „od:do“ a kľúč scannera; reziduálny výber bez roly; pozmenené trhy -> bez významu s dôvodom."""
+    _first, _markets = _market_lookup()
+
     def key(f, m):
         return engine_market(f.sport, m.semantics)[0]
 
@@ -789,6 +785,7 @@ def test_combo_markets():
     """Kombinované trhy (jeden trh ponuky, nie BetBuilder): každý zaznamenaný trh dá kľúč scannera a presne
     možné výsledky (Tipos vynecháva nemožné, napr. 484 s 14 výsledkami); pozmenené trhy -> bez významu."""
     from ...markets import combo_outcomes
+    _first, _markets = _market_lookup()
     seen = set()
     for (sport, tid), prefix in _COMBO_KEYS.items():
         for f, m in _markets(tid, sport):
@@ -1569,24 +1566,32 @@ def test_c4_fixture_flight_only_before_send():
     from ...ingestion.refresh import RefreshRequest, RefreshCoordinator, call_adapter_refresh
 
     sent, release = threading.Event(), threading.Event()
+    second_sent, release_second = threading.Event(), threading.Event()
+    clock = Clock(CAPTURE_AT)
     ext = load(f"event_{HOCKEY_MATCH}")["response"]
 
     def post(url, **kwargs):
         assert url.endswith(api.EVENT)
         sent.set()
         assert release.wait(5)
+        if h.total == 2:
+            # Druhý POST už beží. Jeho odpoveď smie prepísať _items až po prevzatí prvého výsledku.
+            second_sent.set()
+            assert release_second.wait(5)
+        clock.t += 1
         return SimpleNamespace(status_code=200, headers={}, json=lambda: ext)
 
     h = tipos_adapter._PrematchHTTP(api.BASE, api.HEADERS, name="flight", min_interval=.01,
-                                    session=SimpleNamespace(headers={}, post=post), max_in_flight=1)
+                                    session=SimpleNamespace(headers={}, post=post), max_in_flight=1, clock=clock)
     client = api.TiposClient(h)
     client._tokens[api.PREMATCH_APP] = "offline"
-    ad = TiposAdapter(client, live_sec=0, threads=False)
-    coord = RefreshCoordinator()
+    ad = TiposAdapter(client, live_sec=0, threads=False, clock=clock)
+    coord = RefreshCoordinator(clock=clock)
 
     def perform(req):
         if not call_adapter_refresh(ad, req):
             return "error", None, "failed"
+        assert second_sent.wait(2)
         return "refreshed", ad._items["prematch"][HOCKEY_MATCH].make(), None
 
     def run(mid, sid):
@@ -1608,10 +1613,16 @@ def test_c4_fixture_flight_only_before_send():
             assert h.total == 1
         finally:
             release.set()
-        early = first.result()
+        try:
+            early = first.result()
+            assert second_sent.is_set() and h.in_flight == 1
+        finally:
+            release_second.set()
         results = [f.result() for f in later]
     assert early.ok and [r.status for r in results] == ["refreshed"] * 3 + ["not_found"]
     assert results[0].fixture_confirmed_at > early.fixture_confirmed_at
+    assert early.fixture_confirmed_at == CAPTURE_AT + 1
+    assert all(r.fixture_confirmed_at == CAPTURE_AT + 2 for r in results[:3])
     assert h.total == 2 and h.c4_stats().get("rejected", 0) == 0
 
     def other_fixture():
@@ -1668,7 +1679,13 @@ def test_c4_stale_ext_cannot_confirm_stored_market():
     ad = adapter_for(client, clock, live_sec=0)
     mid = ("429529976",)
     assert ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
+    assert not ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)  # nezmenený čas aj obsah
     clock.t -= 1
+    assert not ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
+    assert ad._items["prematch"][HOCKEY_MATCH].confirmed_at == CAPTURE_AT
+    # Oneskorený Ext začal skôr, hoci jeho odpoveď prišla neskôr.
+    client.last_request_started_at = lambda: CAPTURE_AT - 1
+    clock.t = CAPTURE_AT + 1
     assert not ad.refresh(HOCKEY_MATCH, market_ids=mid, force_fresh=True)
     assert ad._items["prematch"][HOCKEY_MATCH].confirmed_at == CAPTURE_AT
 
@@ -2554,12 +2571,13 @@ def test_equivalence_with_legacy_source():
     from ...providers import tipos as legacy
 
     compared = keys = 0
+    by_name = dict(recorded())
     for name in LISTS + (f"event_{HOCKEY_MATCH}",):
         rec = load(name)
         url = api.BASE + rec["path"]
         old = legacy.parse([{"url": url, "data": legacy.compact(url, rec["response"]), "ts": rec["t"],
                              "body": legacy.safe_body(rec["body"]) or json.dumps({"EventID": rec["body"].get("EventID")})}])
-        fixtures = dict(recorded())[f"{name}.json.gz"]
+        fixtures = by_name[f"{name}.json.gz"]
         store = OddsStore(clock=lambda: rec["t"])
         from ...ingestion.adapter import BatchBuilder, Item
         store.apply(BatchBuilder("Tipos", "prematch", clock=lambda: rec["t"]).build(

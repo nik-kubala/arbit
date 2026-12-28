@@ -1197,7 +1197,28 @@ class Lane:
         self.last_input = {"seq": inp.seq, "digest": inp.revision["digest"], "at": inp.now}
         if self.key == "A" and search.overlap_producer is not None:
             try:
-                verified_events = [ev for r in comp.resolved.values() for ev in r.confirmed]
+                # comp.resolved vzniklo pred kontrolnou snímkou. Aj skupina bez
+                # arbitráže môže mať medzičasom iný titul pri rovnakých ID.
+                verified_events = []
+                verified_esports = set()
+                verification_errors = 0
+                for resolved in comp.resolved.values():
+                    for ev in resolved.confirmed:
+                        if ev.identity_proof is None:
+                            continue
+                        if not ev.live and ev.sport == "esports":
+                            try:
+                                if not current_cohort(ev, check.evidence, check.at, search.hub.identity_candidates,
+                                                      spelling=self.params["spelling_tolerance"]):
+                                    continue
+                            except Exception:
+                                # Dokonči novú generáciu bez tejto skupiny, aby nezostal starý boost.
+                                verification_errors += 1
+                                continue
+                            verified_esports.add(id(ev))
+                        verified_events.append(ev)
+                if verification_errors:
+                    log.warning("Overenie identity esportu pre overlap zlyhalo pri %d skupinách", verification_errors)
                 diag_cands = []
                 for live_flag, p in comp.plans.items():
                     ph = inp.phases.get(live_flag)
@@ -1207,7 +1228,9 @@ class Lane:
                         if len(evs) >= 2:
                             sc = min((float(getattr(pr, "score", 0.0) or 0.0) for pr in pairs), default=0.0)
                             diag_cands.append(_DiagOverlapGroup(events=evs, score=sc))
-                active_sbs = [sb for sb, _live, _max_age, _diag in comp.found]
+                active_sbs = [sb for sb, live, _, _ in comp.found if live or sb.event.sport != "esports"]
+                active_sbs.extend(sb for sb, _, native in self._active.values()
+                                  if native is None and sb.identity_verified and id(sb.event) in verified_esports)
                 search.overlap_producer.build_and_publish(
                     verified_events=verified_events,
                     diagnostic_candidates=diag_cands,

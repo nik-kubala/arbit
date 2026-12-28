@@ -123,7 +123,7 @@ ALLOWED_TRANSITIONS: dict[ExecutionState, frozenset[ExecutionState]] = {
             ExecutionState.MANUAL_INTERVENTION_REQUIRED,
         }
     ),
-    ExecutionState.LEG1_REJECTED: frozenset({ExecutionState.ABORTED}),
+    ExecutionState.LEG1_REJECTED: frozenset({ExecutionState.ABORTED, ExecutionState.MANUAL_INTERVENTION_REQUIRED}),
     ExecutionState.LEG1_UNCERTAIN: frozenset(
         {
             ExecutionState.LEG1_CONFIRMED,

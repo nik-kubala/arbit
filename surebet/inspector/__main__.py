@@ -639,7 +639,12 @@ def main(argv: list[str] | None = None) -> int:
         digest=tg_digest,
         operator_origin=operator_origin,
     )
-    server = make_server(hub, arb, a.host, a.port, routes=routes,
+    resources = None
+    if operator_origin:
+        from .redesign.resources import ResourceDiagnostics
+        resources = ResourceDiagnostics(a.host_status, quality_history=hub.quality_history,
+                                        backups=a.bettracker_backups, profiles=os.getenv("SUREBET_PROFILES_DIR"))
+    server = make_server(hub, arb, a.host, a.port, routes=routes, resources=resources,
                          operator_origin=operator_origin,
                          bettracker_enabled=bettracker_enabled)
     ingest = None
@@ -697,12 +702,16 @@ def main(argv: list[str] | None = None) -> int:
     replay = threading.Thread(target=_archive_replay, args=(archive_writer, replay_stop, 3.0, journal_path, arb._im_drain_pending),
                               daemon=True, name="inspector-history-replay")
     replay.start()
+    if resources:
+        resources.start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()            # najprv prestať prijímať príkazy (§13.1)
+        if resources:
+            resources.stop()
         if _rm_reporter is not None:
             try:
                 _rm_reporter.stop()

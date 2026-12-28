@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import stat
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -18,13 +19,15 @@ class ProbeScreenshots(unittest.TestCase):
     def _run_fixture(self, backend, gate, output):
         url = "http://localhost/fixture"
         report = ReadOnlyProbeReport(bookmaker="FortunaSK", page_url=url, observed_at=1, gate=gate)
-        page = MagicMock()
+        page = MagicMock(url=url)
         if backend == "cdp":
+            page.goto.return_value = {"url": url, "status": 200, "redirect_chain": []}
             # Use the real CDP screenshot writer with an in-memory protocol response.
             client = MagicMock()
             client.send.return_value = {"data": base64.b64encode(b"fixture").decode("ascii")}
             page.screenshot.side_effect = ReadOnlyCdpPage(client, target_id="test", session_id="test").screenshot
         else:
+            page.goto.return_value = SimpleNamespace(url=url, status=200, headers={}, request=None)
             page.screenshot.return_value = b"fixture"
         pw = MagicMock()
         browser = pw.sync_playwright.return_value.__enter__.return_value.chromium.launch.return_value
