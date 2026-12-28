@@ -1,6 +1,6 @@
 # SYNOTtip – správa o overení integrácie
 
-26. 12. 2026 · [`synottip`](../../../surebet/bookmakers/synottip/) · `surebet-odds/1`
+[`synottip`](../../../surebet/bookmakers/synottip/) · `surebet-odds/1`
 
 ## Rozsah a vstupy
 
@@ -14,7 +14,22 @@ nevyžiadala žiadna stránka zo servera kancelárie.
 
 ## Spustené overenia
 
-Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára.
+### Prehratie po reštarte
+
+Izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára. Python 3.13, Node 22:
+
+- `python -m unittest surebet.bookmakers.synottip.tests_replay_generation surebet.bookmakers.synottip.tests_capture_epoch`:
+  Gateway → OddsStore → export, kontrola publikácie bez odoslania. Overené sú aj generácia 0, zámena epochy
+  počas spracovania, rovnaký čas starej a novej odpovede, `IsLive`, obnova po strate delty a expirácia
+  trhu pri čerstvej hlavičke zápasu.
+- `node "$PYTHONPATH/tools/bet365-cdp/test-synottip-capture-epoch.mjs"`: syntetické odpovede CDP,
+  skutočný plánovač, spoločný detail, front a gzip. Pri zmene plánu zostávajú pôvodné značky aj čas.
+
+Pre túto zmenu nebežali HTTP, Chrome ani Inspector E2E. Nasledujúce výsledky sú východiskové.
+
+### Východisková kontrola z 26. 12. 2026
+
+Python 3.13 v izolovanom pracovnom adresári.
 
 - `python -m surebet.ingestion evidence synottip`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
 - `check_integration.py --all`: kód 0 vrátane Inspectora E2E, 5 riadkov dôkazov pre SYNOTtip.
