@@ -449,7 +449,7 @@ class MonitorPipeline(unittest.TestCase):
         self.now = 1_798_761_600
         self.d = ResourceDiagnostics(self.path, proc=self.proc)
 
-    def collect(self, shows, journal=""):
+    def collect(self, shows, journal="", *, ram_history=None):
         from ...server import monitor
         units = {f"surebet-server-{key}.service": value for key, value in shows.items()}
 
@@ -467,7 +467,7 @@ class MonitorPipeline(unittest.TestCase):
             self.status = monitor.collect_once(
                 self.now, str(self.path), str(self.history), units=list(units),
                 proc_root=str(self.proc), disk_path=str(self.root), approval_path=str(self.approval),
-                journal_runner=lambda _: journal)
+                journal_runner=lambda _: journal, ram_history=ram_history)
         return self.view()
 
     def view(self):
@@ -586,11 +586,11 @@ class MonitorPipeline(unittest.TestCase):
                 self.assertFalse(view["incomplete"])
         self.assertNotEqual(self.d.snapshot(self.now + 46).get("pss_state"), "available")
 
-    def render(self, view):
+    def render(self, view, *, elapsed=0):
         if not shutil.which("node"):
             self.skipTest("Node required for the synthetic Server tab")
         dom = Path(__file__).with_name("tests_resources_dom.mjs")
-        result = subprocess.run(["node", str(dom)], input=json.dumps(view), text=True,
+        result = subprocess.run(["node", str(dom), str(elapsed)], input=json.dumps(view), text=True,
                                 capture_output=True, timeout=5, check=True)
         self.assertNotIn("private_marker", result.stdout)
         return json.loads(result.stdout)
@@ -645,6 +645,168 @@ class MonitorPipeline(unittest.TestCase):
         self.assertEqual(rendered["rows"][0][0], "collection-guard")
         self.assertIn("Schválenie: neznáme", rendered["text"])
         self.assertNotIn("Upozornenia monitora: 0", rendered["text"])
+
+    def scanner_process(self, pid):
+        directory = self.proc / str(pid)
+        directory.mkdir()
+        (directory / "cgroup").write_text("0::/system.slice/surebet-server-scanner.service\n")
+        (directory / "smaps_rollup").write_text("Pss: 0 kB\n")
+        return directory
+
+    def test_safety_unknown_second_membership_prevents_complete_pss(self):
+        self.scanner_process(31)
+        second = self.scanner_process(32)
+        group = self.root / "sys/fs/cgroup/system.slice/surebet-server-scanner.service"
+        group.mkdir(parents=True)
+        shows = {"scanner": "ActiveState=active\nTasksCurrent=2\nMemoryCurrent=1048576"}
+        (second / "cgroup").unlink()
+        for source in ("proc", "cgroup.procs"):
+            with self.subTest(source=source):
+                if source == "cgroup.procs":
+                    (group / source).write_text("31\n32\n")
+                self.now += 60
+                view = self.collect(shows)
+                self.assertEqual(view["pss_state"], "partial")
+                self.assertEqual(view["services"][0]["memory_mb"], 1)
+                self.assertEqual([p["pid"] for p in self.status["memory"]["processes"]], [31])
+                self.now += 15
+                self.assertEqual(self.collect(shows)["pss_state"], "partial")
+        (second / "cgroup").write_text("0::/system.slice/surebet-server-scanner.service\n")
+        self.now += 60
+        self.assertEqual(self.collect(shows)["pss_state"], "available")
+
+    def test_safety_incomplete_pid_enumeration_is_not_full_coverage(self):
+        first = self.scanner_process(31)
+        (first / "status").write_text("Threads: 2\n")
+        group = self.root / "sys/fs/cgroup/system.slice/surebet-server-scanner.service"
+        group.mkdir(parents=True)
+        (group / "cgroup.procs").write_text("31\ninvalid\n")
+        shows = {"scanner": "ActiveState=active\nTasksCurrent=2"}
+        with self.subTest(source="invalid"):
+            self.assertEqual(self.collect(shows)["pss_state"], "partial")
+        (group / "cgroup.procs").write_text("31\n")
+        self.now += 60
+        # TasksCurrent counts threads. Another unit reporting tasks but no visible PID is a gap.
+        self.assertEqual(self.collect(shows)["pss_state"], "available")
+        self.now += 60
+        shows["gateway"] = "ActiveState=active\nTasksCurrent=1"
+        self.assertEqual(self.collect(shows)["pss_state"], "partial")
+
+    def test_safety_unaccounted_tasks_prevent_full_pss_even_with_a_readable_pid(self):
+        first = self.scanner_process(31)
+        shows = {"scanner": "ActiveState=active\nTasksCurrent=2"}
+        for threads in (None, 1, 2):
+            with self.subTest(threads=threads):
+                if threads:
+                    (first / "status").write_text(f"Threads: {threads}\n")
+                self.now += 60
+                self.assertEqual(self.collect(shows)["pss_state"], "available" if threads == 2 else "partial")
+
+    def test_safety_pss_expires_while_newer_host_sample_is_still_fresh(self):
+        self.scanner_process(31)
+        shows = {"scanner": "ActiveState=active"}
+        self.collect(shows)
+        self.now += 45
+        self.assertEqual(self.collect(shows)["pss_state"], "available")
+        self.assertEqual(self.d.snapshot(self.now + 14)["pss_state"], "available")
+        view = self.d.snapshot(self.now + 15)
+        self.assertEqual(view["monitor_state"], "fresh")
+        self.assertEqual(view["pss_state"], "unavailable")
+        self.assertIn("PSS: nedostupné", self.render(view)["text"])
+        self.d.sample(self.now + 20)
+        self.assertEqual(self.d.snapshot(self.now + 20)["pss_state"], "unavailable")
+
+    def test_safety_pss_expires_between_polls_without_expiring_the_guard(self):
+        self.scanner_process(31)
+        self.approval.touch()
+        shows = {"scanner": "ActiveState=active", "collection-guard": "ActiveState=active"}
+        self.collect(shows)
+        self.now += 45
+        self.collect(shows)
+        view = self.d.snapshot(self.now + 14)
+        self.assertIn("PSS: dostupné", self.render(view)["text"])
+        text = self.render(view, elapsed=2)["text"]
+        self.assertIn("PSS: nedostupné", text)
+        self.assertIn("Schválenie: áno", text)
+
+    def test_safety_history_cannot_renew_guard_approval(self):
+        from ...server.monitor import build_status
+        history = dict(guard_state="active", guard_approved=True, guard_stop_at=self.now - 100)
+        with patch("platform.node", return_value="synthetic"):
+            status, _ = build_status(self.now, {}, history, meminfo={}, load=[], disk={"free_mb": 2048},
+                                     psi={}, swap_counters=(None, None), sizes=[])
+        guard = status["memory"]["guard"]
+        self.assertIsNone(guard["approved"])
+        self.assertEqual(guard["state"], "unknown")
+        self.assertEqual(guard["last_stop_at"], self.now - 100)
+
+    def test_safety_old_monitor_cannot_show_current_approval_or_zero_alerts(self):
+        self.approval.touch()
+        view = self.collect({"collection-guard": "ActiveState=active"})
+        for key in ("host_at", "sampled_at"):
+            with self.subTest(key=key):
+                text = self.render({**view, key: self.now - 46})["text"]
+                self.assertIn("Schválenie: neznáme", text)
+                self.assertNotIn("Upozornenia monitora: 0", text)
+                self.assertNotIn("Dostatočná rezerva RAM", text)
+
+    def test_safety_guard_expires_on_screen_before_the_next_poll(self):
+        self.approval.touch()
+        self.collect({"collection-guard": "ActiveState=active"})
+        view = self.d.snapshot(self.now + 44)
+        self.assertIn("Schválenie: áno", self.render(view)["text"])
+        text = self.render(view, elapsed=2)["text"]
+        self.assertIn("Schválenie: neznáme", text)
+        self.assertNotIn("Upozornenia monitora: 0", text)
+
+    def test_safety_unmeasured_ram_is_unknown_in_both_host_views(self):
+        for field in ("", "MemAvailable: bad kB", "MemAvailable: -1 kB", "MemAvailable: 16384001 kB"):
+            with self.subTest(field=field):
+                (self.proc / "meminfo").write_text(f"MemTotal: 16384000 kB\n{field}\n")
+                view = self.collect({})
+                self.assertIsNone(self.status["host"]["mem_available_mb"])
+                self.assertIsNone(self.status["memory"]["available_mb"])
+                self.assertIsNone(json.loads(self.history.read_text())["samples"][-1]["available_mb"])
+                self.assertIsNone(view["current"]["headroom_mb"])
+                self.assertNotIn("available_mb", view["series"][-1])
+
+    def test_safety_invalid_ram_cannot_reuse_a_cached_low_reserve(self):
+        from ...server.monitor import build_status
+        durable = {"available": True, "reserve": {"level": "critical", "headroom_mb": -1}}
+        for value in (None, False, -1, float("nan"), 16001):
+            with self.subTest(value=value), patch("platform.node", return_value="synthetic"):
+                history = {}
+                status, alerts = build_status(
+                    self.now, {}, history, meminfo={"MemTotal": 16000, "MemAvailable": value},
+                    load=[], disk={"free_mb": 2048}, psi={}, swap_counters=(None, None), sizes=[],
+                    durable=durable)
+                self.assertFalse(alerts)
+                self.assertIsNone(status["host"]["mem_available_mb"])
+                self.assertIsNone(history["samples"][-1]["available_mb"])
+                self.assertEqual(status["memory"]["durable"]["reserve"]["level"], "unknown")
+
+    def test_safety_invalid_ram_cannot_trigger_low_reserve_or_enter_durable_history(self):
+        from ...server.monitor import collect_host_only
+        from ...server.ram_history import DurableRamHistory
+        directory = self.root / "ram-history"
+        history = DurableRamHistory(directory)
+        (self.proc / "pressure").mkdir()
+        (self.proc / "pressure/cpu").write_text("some avg10=1.00\n")
+        self.scanner_process(31)
+        shows = {"scanner": "ActiveState=active\nMemoryCurrent=1048576"}
+        for value in ("0 MB", "0", "0 kB\nMemAvailable: 0 kB", "16384001 kB", "0 kB"):
+            with self.subTest(value=value):
+                self.now += 15
+                (self.proc / "meminfo").write_text(f"MemTotal: 16384000 kB\nMemAvailable: {value}\n")
+                collect_host_only(self.now - 5, str(self.proc), history)
+                view = self.collect(shows, ram_history=history)
+                measured = value == "0 kB"
+                self.assertEqual(view["alert_count"], 1 if measured else 0)
+                self.assertEqual(self.status["memory"]["durable"]["reserve"]["level"],
+                                 "critical" if measured else "unknown")
+                path, = directory.glob("host-*.ndjson")
+                for line in path.read_text().splitlines()[-2:]:
+                    self.assertEqual(json.loads(line).get("av"), 0 if measured else None)
 
 
 class Samples(unittest.TestCase):

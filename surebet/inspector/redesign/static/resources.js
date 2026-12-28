@@ -9,6 +9,7 @@ const historyEnd = (data, range) => longRange(range) && isNum(data.ram_history_a
   ? Math.min(data.ram_history_at, data.now) : data.now;
 const metrics = { cpu: 'CPU', disk: 'Disk', io: 'I/O', network: 'Sieť' };
 const localGap = { '1h': 105, '6h': 270, '24h': 900 };
+const monitorFreshSec = 45;
 const kind = { cpu: 'CPU', ram: 'RAM', disk: 'Disk', network: 'Sieť' };
 const byTime = (a, b) => a[0] - b[0];
 export function memorySize(n) {
@@ -305,7 +306,18 @@ async function loadSnapshot(signal) {
 
 export function mountResources(root, { doc = document, load = loadSnapshot } = {}) {
   const state = { range: '1h', metric: 'cpu', expanded: false, profile: null };
-  let closed = false, timer, request, data, live, profilePanel, profileKey;
+  let closed = false, timer, expiry, pssExpiry, request, data, live, profilePanel, profileKey;
+  function clearExpiry() {
+    clearTimeout(expiry);
+    clearTimeout(pssExpiry);
+  }
+  function expireMonitor() {
+    clearExpiry();
+    data = { ...data, monitor_state: 'stale', services: [], drift: null,
+      current: { ...data.current, available_mb: null, total_mb: null, headroom_mb: null,
+        disk_free_mb: null, disk_total_mb: null } };
+    draw();
+  }
   function draw() {
     const focus = doc.activeElement?.dataset?.focus;
     const width = Math.max(240, (root.clientWidth > 790 ? (root.clientWidth - 16) / 2 : root.clientWidth) - 42);
@@ -343,10 +355,30 @@ export function mountResources(root, { doc = document, load = loadSnapshot } = {
     try {
       const next = await load(ctrl.signal);
       if (closed || ctrl !== request || doc.hidden) return;
+      clearExpiry();
       data = next;
+      if (data.state === 'fresh' && data.monitor_state === 'fresh') {
+        // Either sample can expire before the next response.
+        const times = [data.sampled_at, data.host_at];
+        if (!isNum(data.now) || times.some(t => !isNum(t) || t <= 0 || t > data.now)) {
+          return expireMonitor();
+        }
+        const validFor = monitorFreshSec - (data.now - Math.min(...times));
+        if (validFor < 0) return expireMonitor();
+        expiry = setTimeout(expireMonitor, validFor * 1000 + 1);
+        if (isNum(data.pss_expires_at)) {
+          const remaining = data.pss_expires_at - data.now;
+          if (remaining <= 0) data = { ...data, pss_state: 'unavailable' };
+          else pssExpiry = setTimeout(() => {
+            data = { ...data, pss_state: 'unavailable' };
+            draw();
+          }, remaining * 1000);
+        }
+      }
       draw();
     } catch {
       if (!closed && ctrl === request && !doc.hidden) {
+        clearExpiry();
         live = profilePanel = profileKey = null;
         root.replaceChildren(panel(h('h2', 'Diagnostika je nedostupná'), note('Ďalší pokus o 15 sekúnd.')));
       }
@@ -362,6 +394,7 @@ export function mountResources(root, { doc = document, load = loadSnapshot } = {
     closed = true;
     doc.removeEventListener('visibilitychange', refresh);
     clearTimeout(timer);
+    clearExpiry();
     request?.abort();
     root.replaceChildren();
   };

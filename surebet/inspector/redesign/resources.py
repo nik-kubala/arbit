@@ -111,10 +111,9 @@ def _guard(memory, at):
                 approved=approved if isinstance(approved, bool) else None, last_stop_at=stop or None)
 
 
-def _pss_state(memory, at):
+def _pss_state(memory):
     rows = memory.get("processes")
-    scanned = number(memory.get("processes_at"), at)
-    if not isinstance(rows, list) or not scanned or at - scanned >= PROCESS_SCAN_SEC:
+    if not isinstance(rows, list):
         return "unavailable"
     measured = sum(number(mapping(row).get("pss_mb")) is not None for row in rows)
     if not measured:
@@ -259,7 +258,8 @@ class ResourceDiagnostics:
             self._next_history = now + 900
         self._view = dict(sampled_at=now, host_at=at, current=current, services=services, drift=drift,
                           guard=_guard(memory, at) if fresh else None, alert_count=alert_count,
-                          pss_state=_pss_state(memory, at) if fresh else "unavailable",
+                          processes_at=number(memory.get("processes_at"), at) if fresh else None,
+                          pss_state=_pss_state(memory) if fresh else "unavailable",
                           series=_series_for_wire(self._series, now), ram={**ram, **self._long},
                           ram_history_at=self._long_at, incomplete=incomplete, profiles=self._profiles)
 
@@ -272,12 +272,17 @@ class ResourceDiagnostics:
         out = dict(view, now=now, baseline_mb=RESERVE_BASELINE_MB,
                    state="fresh" if fresh else "stale" if sampled else "unavailable",
                    monitor_state="fresh" if monitor else "stale" if at else "unavailable")
+        # A newer host status may still carry the previous minute's process scan.
+        scanned = out.pop("processes_at", None)
+        if not monitor or not scanned or not 0 <= now - scanned < PROCESS_SCAN_SEC:
+            out["pss_state"] = "unavailable"
+        elif out["pss_state"] != "unavailable":
+            out["pss_expires_at"] = scanned + PROCESS_SCAN_SEC
         if not monitor:
             current = _EMPTY.copy()
             if fresh:
                 for key in ("cpu_pct", "rx_bps", "tx_bps", "read_bps", "write_bps"):
                     current[key] = view["current"][key]
-            out.update(current=current, services=[], drift=None, guard=None, alert_count=None,
-                       pss_state="unavailable")
+            out.update(current=current, services=[], drift=None, guard=None, alert_count=None)
         out["backup"] = self._backups.snapshot(now) if fresh else {"state": "unavailable"}
         return out

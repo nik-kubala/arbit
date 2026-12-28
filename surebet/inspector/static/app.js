@@ -771,6 +771,10 @@ function renderOpsBody(d) {
   if (!d || !el) return;
   const host = d.host || {};
   const h = host.host || {};
+  const collectionGuard = opsCollectionGuard();
+  const memoryGuard = collectionGuard || opsGuardSample(h.memory?.guard, h.at, 45);
+  // Expire the displayed guard even if the next request never completes.
+  OPS.guardUntil = memoryGuard?.until;
   const units = Object.entries(h.units || {}).map(([n, u]) => `<div><span>${esc(n)}</span><b>${esc(u.active || "")} ${esc(u.sub || "")} · ${esc(u.cpu_pct ?? "–")} % · ${esc(u.memory_mb ?? "–")} MB · ${esc(u.cpu_seconds ?? "")} s</b></div>`).join("");
   // h = telo surebet-host-status/1; samotný host je h.host. null = stav sa nedá zistiť (nie 0 MB!)
   const disks = ((h.host && h.host.disks) || []).map((x) => x.free_mb == null
@@ -839,8 +843,8 @@ function renderOpsBody(d) {
     <div class="card"><h3>Konflikty producentov</h3>${conf || '<p class="note">Žiadny duplicate_producer ani multiple_producers.</p>'}</div>
     ${renderOpsTelegramCard(d.telegram)}
     <div class="card"><h3>Host (--host-status)</h3>${host.error ? `<div class="banner bad">${esc(host.error)}</div>` : h.host ? `<div class="kv"><div><span>Hostname</span><b>${esc(h.host.hostname || "")}</b></div><div><span>CPU</span><b>${esc(h.host.cpu_count ?? "–")} · load ${esc((h.host.load || []).join(", "))}</b></div><div><span>RAM</span><b>voľných ${esc(h.host.mem_available_mb ?? "–")} / ${esc(h.host.mem_total_mb ?? "–")} MB</b></div>${disks}</div>${units}` : '<p class="note">--host-status nenakonfigurovaný.</p>'}${(h.alerts || []).length ? `<div class="banner warn">${esc(h.alerts.join(" · "))}</div>` : ""}</div>
-    ${collHtml(d)}
-    ${memCardHtml(d.host && d.host.host && d.host.host.memory)}`;
+    ${collHtml(d, collectionGuard)}
+    ${memCardHtml(h.memory, memoryGuard)}`;
   wireOpsControls();
 }
 
@@ -876,10 +880,27 @@ function opsAllowed(act) {
   if (Array.isArray(OPS.data.allowed_actions)) return OPS.data.allowed_actions.includes(act);
   return true; // server zatiaľ allowed_actions neposiela – akcie odvodíme z kontraktu/stavu
 }
+const OPS_FRESH_SEC = 20;
+function opsGuardSample(guard, at, maxAge) {
+  const t = now();
+  if (!guard || !(opsNum(at) > 0 && at <= t && t - at <= maxAge)) return null;
+  return { guard, at, until: at + maxAge };
+}
+function opsCollectionGuard() {
+  return opsGuardSample(OPS.data?.guard, OPS.fetchedAt, OPS_FRESH_SEC);
+}
+function opsGuardHtml(sample) {
+  const g = sample?.guard;
+  const labels = { active: "Beží", inactive: "Vypnutá", failed: "Chyba", activating: "Štartuje" };
+  const state = typeof g?.state === "string" && Object.hasOwn(labels, g.state) ? labels[g.state] : "Neznámy";
+  const approved = g?.approved === true ? "áno" : g?.approved === false ? "nie" : "neznáme";
+  const stop = opsNum(g?.last_stop_at);
+  return `<b>Guard:</b> ${state} · schválený: ${approved} · posledný STOP: ${stop > 0 && stop <= sample.at ? esc(fmtFull(stop)) : "neznámy"}`;
+}
 function opsStaleText() {
   if (!OPS.data) return "";
   const age = Math.max(0, Math.round(now() - OPS.fetchedAt));
-  return age > 20 ? ` <span class="warn">Údaje môžu byť zastarané (posledný úspešný dotaz pred ${age} s).</span>` : "";
+  return age > OPS_FRESH_SEC ? ` <span class="warn">Údaje môžu byť zastarané (posledný úspešný dotaz pred ${age} s).</span>` : "";
 }
 function opsConfirmHtml() {
   const c = OPS.confirmKey;
@@ -893,7 +914,7 @@ function opsConfirmHtml() {
   const dis = OPS.pending ? " disabled" : "";
   return `<div class="banner warn" style="margin-top:8px" role="alertdialog"><div><b>${esc(opsActionLabel(c.action, c.source))}:</b> ${esc(texts[c.action] || "Potvrdiť akciu?")}</div><div class="ops-glob"><button class="btn danger" type="button" data-opsconfirm${dis}>Potvrdiť</button><button class="btn" type="button" data-opscancel${dis}>Zrušiť</button></div></div>`;
 }
-function collHtml(d) {
+function collHtml(d, sample = opsCollectionGuard()) {
   const stale = opsStaleText();
   const retry = `<p class="note">Obnovenie po STOP guardu: cez SSH \`surebetctl collection on\` (po diagnostike príčiny). <button class="btn" type="button" data-opsretry>Obnoviť stav</button></p>`;
   let body = "";
@@ -902,8 +923,8 @@ function collHtml(d) {
   } else if (OPS.errStatus === 403) {
     body = `<div class="banner bad">Prístup zamietnutý (HTTP 403) – broker očakáva proces Inspectora (uid surebet-server).${stale}</div>${retry}`;
   } else if (OPS.data) {
-    const g = OPS.data.guard && typeof OPS.data.guard === "object" ? OPS.data.guard : {};
-    const guardReady = g.state === "active" && g.approved === true;
+    const g = sample?.guard;
+    const guardReady = g?.state === "active" && g.approved === true;
     const srcs = OPS.data.sources && typeof OPS.data.sources === "object" ? OPS.data.sources : {};
     const keys = [...OPS_SOURCES.filter((k) => srcs[k]), ...Object.keys(srcs).filter((k) => !OPS_SOURCES.includes(k))];
     const dis = OPS.pending ? " disabled" : "";
@@ -954,7 +975,7 @@ function collHtml(d) {
     if (guardReady && keys.some(k => srcs[k].enabled && !srcs[k].restriction) && opsAllowed("start_all")) glob.push(`<button class="btn primary" type="button" data-opsact="start_all"${dis}>Spustiť dostupné zdroje</button>`);
     if (opsAllowed("stop_all")) glob.push(`<button class="btn danger" type="button" data-opsact="stop_all"${dis}>Zastaviť všetko</button>`);
     body = `${OPS.err ? `<div class="banner warn" style="margin-top:8px">${esc(OPS.err)}</div>` : ""}`
-      + `<div class="ops-guard"><b>Guard:</b> ${esc(g.state || "–")} · schválený: ${g.approved === true ? "áno" : g.approved === false ? "nie" : "–"}${g.last_stop_at != null ? ` · STOP ${esc(opsTime(g.last_stop_at))}` : ""}${g.last_stop_reason ? ` (${esc(g.last_stop_reason)})` : ""}</div>${stale}`
+      + `<div class="ops-guard">${opsGuardHtml(sample)}</div>${stale}`
       + (OPS.data.other_browser_sites?.length && keys.every(k => srcs[k].unit_state !== "active" || k === "fortuna" || k === "tipos")
         ? `<div class="banner warn">Studený štart prehliadačových zdrojov je blokovaný: spoločný automat má aj stránky mimo panela (${esc(OPS.data.other_browser_sites.join(", "))}).</div>` : "")
       + `${OPS.msg && !OPS.pending ? `<div class="banner ${OPS.ok ? "info" : "bad"}" style="margin-top:8px" role="status"><div>${esc(OPS.msg)}</div></div>` : ""}`
@@ -1113,7 +1134,7 @@ function memNumText(v, unit = "", d = 1) {
   const n = opsNum(v);
   return n == null ? "neznáme" : `${qnum(n, d).replace(/\u00a0/g, " ")}${unit ? " " + unit : ""}`;
 }
-function memCardHtml(mem) {
+function memCardHtml(mem, sample = opsCollectionGuard()) {
   if (!mem || typeof mem !== "object") {
     return `<div class="card"><h3>Pamäť hosta a procesy</h3><p class="note">Podrobné merania pamäte hosta (RSS/PSS procesov, história dostupnosti, rast jednotiek, PSI, swap, veľkosti DB) tu server neposiela – zobrazuje sa len aktuálny stav z karty Host vyššie.</p></div>`;
   }
@@ -1141,8 +1162,7 @@ function memCardHtml(mem) {
     return `<tr><td class="mono">${esc(s.label)}</td><td class="num mono">${b == null ? "neznáme" : esc(bytes(b) + " (" + qnum(b, 0) + " B)")}</td></tr>`;
   }).join("");
   const procAt = opsNum(mem.processes_at) != null ? fmtFull(mem.processes_at) : "–";
-  const g = OPS.data?.guard && now() - OPS.fetchedAt <= 20 ? OPS.data.guard : mem.guard;
-  const guardHtml = g ? `<p class="ops-guard"><b>Guard:</b> ${esc(g.state || "–")} · schválený: ${g.approved === true ? "áno" : g.approved === false ? "nie" : "–"}${g.last_stop_at != null ? ` · posledný STOP ${esc(fmtFull(g.last_stop_at))}` : ""}${g.last_stop_reason ? ` (${esc(g.last_stop_reason)})` : ""}</p>` : "";
+  const guardHtml = `<p class="ops-guard">${opsGuardHtml(sample)}</p>`;
   const first = samples[0], last = samples.at(-1);
   const trendHtml = samples.length >= 2 ? `<p class="note">Dostupná RAM v okne ${esc(fmtFull(first.at))} – ${esc(fmtFull(last.at))}: <b>${memNumText(first.available_mb, "MiB")}</b> → <b>${memNumText(last.available_mb, "MiB")}</b> · ${samples.length} vzoriek.</p>` : "";
   return `<div class="card ops-card"><h3>Pamäť hosta a procesy</h3>
@@ -5752,6 +5772,7 @@ function updateFreshnessOnTick(n) {
 }
 function tick() {
   const n = now();
+  if (S.route.view === "ops" && OPS.guardUntil && n > OPS.guardUntil) renderOpsBody(S.opsData);
   if (S.arb) $('#manual-calc')?.refresh?.(S.arb,n);
   const expiredProofs = $$("[data-proof-until]").filter((el) => {
     const pu = +(el.dataset?.proofUntil ?? el.getAttribute?.("data-proof-until"));
