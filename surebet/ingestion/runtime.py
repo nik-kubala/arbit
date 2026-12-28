@@ -132,8 +132,7 @@ class Runner:
         except Exception as exc:               # sem sa pump() nedostane, ale vlákno nesmie umrieť ticho
             self.errors += 1
             try:
-                raw_key = self.adapter.info.key
-                key = raw_key if type(raw_key) is str and raw_key in _providers._INGEST_LABELS else "neznámy"
+                key = _providers.registered_bookmaker_key(self.adapter.info.key) or "neznámy"
             except Exception:  # noqa: BLE001
                 key = "neznámy"
             log.error("%s: zber na pozadí zlyhal (%s)", key, _providers.error_category(exc))

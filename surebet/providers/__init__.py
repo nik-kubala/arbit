@@ -17,7 +17,7 @@ try:
 except ImportError:
     _requests = None
 
-from ..ingestion.registry import infos as _bookmaker_infos
+from ..ingestion.registry import BookmakerInfo, infos as _bookmaker_infos
 
 log = logging.getLogger(__name__)
 _ROOT_PKG = __package__.rpartition(".")[0] or "surebet"
@@ -26,7 +26,10 @@ _ROOT_PKG = __package__.rpartition(".")[0] or "surebet"
 _ERROR_CATEGORIES = (
     *(((_requests.Timeout, "requests.Timeout"),
        (_requests.ConnectionError, "requests.ConnectionError"),
-       (_requests.HTTPError, "requests.HTTPError")) if _requests is not None else ()),
+       (_requests.HTTPError, "requests.HTTPError"),
+       *(((_requests.JSONDecodeError, "requests.JSONDecodeError"),)
+         if hasattr(_requests, "JSONDecodeError") else ()),
+       (_requests.RequestException, "requests.RequestException")) if _requests is not None else ()),
     (sqlite3.OperationalError, "sqlite3.OperationalError"),
     (sqlite3.IntegrityError, "sqlite3.IntegrityError"),
     (sqlite3.DatabaseError, "sqlite3.DatabaseError"),
@@ -35,6 +38,8 @@ _ERROR_CATEGORIES = (
     (TypeError, "TypeError"),
     (AttributeError, "AttributeError"),
     (LookupError, "LookupError"),
+    (OverflowError, "OverflowError"),
+    (RecursionError, "RecursionError"),
     (TimeoutError, "TimeoutError"),
     (ConnectionError, "ConnectionError"),
     (OSError, "OSError"),
@@ -50,13 +55,54 @@ def error_category(exc: BaseException) -> str:
     return "Exception"
 
 
-# Statické INFO z registra, nie názvy z bežiacich adaptérov. Pri chybe nespúšťaj discovery.
-_INGEST_LABELS = {key: info.bookmaker for key, info in _bookmaker_infos().items()
-                  if type(key) is str and type(info.bookmaker) is str}
+# Predhriatie registra bez statického snapshotu a bez discovery počas logovania.
+_bookmaker_infos()
+
+
+def registered_bookmaker_key(key: object) -> str | None:
+    if type(key) is not str:
+        return None
+    info = _bookmaker_infos().get(key)
+    if isinstance(info, BookmakerInfo) and type(info.key) is str and info.key == key:
+        return info.key
+    return None
+
+
+def registered_bookmaker_label(key: object) -> str | None:
+    if type(key) is not str:
+        return None
+    info = _bookmaker_infos().get(key)
+    if isinstance(info, BookmakerInfo) and type(info.bookmaker) is str:
+        return info.bookmaker
+    return None
+
+
+def _replaced_bookmaker_label(legacy_ref: str) -> str | None:
+    for info in _bookmaker_infos().values():
+        if (isinstance(info, BookmakerInfo) and type(info.bookmaker) is str
+                and isinstance(info.replaces, tuple)
+                and any(type(ref) is str and ref == legacy_ref for ref in info.replaces)):
+            return info.bookmaker
+    return None
+
+
+def pulsescore_book_label(slug: object) -> str | None:
+    if type(slug) is not str:
+        return None
+    label = _replaced_bookmaker_label(f"pulsescore:{slug}")
+    if label is not None:
+        return label
+    pulse = sys.modules.get(f"{_ROOT_PKG}.providers.pulsescore")
+    names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
+    if type(names) is dict:
+        label = names.get(slug)
+        if type(label) is str:
+            return label
+    return None
 
 
 def provider_label(provider, index: int | None = None) -> str:
-    """Bezpečný názov zdroja z už načítaných modulov bez čítania provider.name alebo importov."""
+    """Bezpečný názov zdroja z registra a už načítaných modulov bez čítania provider.name alebo importov."""
     fallback = f"#{index}" if index is not None else "neznámy"
     try:
         if type(provider) is Throttled:
@@ -64,59 +110,43 @@ def provider_label(provider, index: int | None = None) -> str:
     except Exception:  # noqa: BLE001 – pokazený obal nesmie prekryť pôvodnú chybu zdroja
         return fallback
 
-    def matches(module, cls):
-        loaded = sys.modules.get(f"{_ROOT_PKG}.{module}")
-        return type(loaded) is ModuleType and type(provider) is vars(loaded).get(cls)
+    cls = type(provider)
+    if type(cls) is not type:
+        return fallback
+    mod_name = getattr(cls, "__module__", None)
+    cls_name = getattr(cls, "__name__", None)
+    if (type(mod_name) is not str or type(cls_name) is not str
+            or cls_name.startswith("_") or getattr(cls, "__qualname__", None) != cls_name):
+        return fallback
+    loaded = sys.modules.get(mod_name)
+    if type(loaded) is not ModuleType or vars(loaded).get(cls_name) is not cls:
+        return fallback
 
-    for module, cls, label in (
-        ("demo", "DemoSourceA", "Demo A"),
-        ("demo", "DemoSourceB", "Demo B"),
-        ("live", "TipsportLive", "Tipsport LIVE"),
-        ("live", "Bet365Live", "Bet365 LIVE"),
-        ("live_ws", "TipsportLiveWS", "Tipsport LIVE (WS)"),
-        ("live_ws", "Bet365LiveWS", "Bet365 LIVE (WS)"),
-        ("tipsport_sk_live", "TipsportSKLive", "Tipsport SK LIVE"),
-        ("tipsport", "Tipsport", "Tipsport"),
-        ("the_odds_api", "TheOddsAPI", "The Odds API"),
-        ("fortuna", "Fortuna", "Fortuna"),
-        ("oddspapi", "OddsPapi", "OddsPapi"),
-        ("pulsescore", "PulseScoreTipsport", "PulseScore"),
-        ("bet365_pulsescore", "Bet365Main", "Bet365"),
-        ("bet365_pulsescore", "Bet365HockeyDetail", "Bet365 hokej detail"),
-        ("bet365_pulsescore", "Bet365Detail", "Bet365 detail"),
-        ("polymarket", "Polymarket", "Polymarket"),
-    ):
-        if matches(f"providers.{module}", cls):
-            return label
     try:
-        if matches("ingestion.runtime", "IngestProvider"):
-            key, live = provider.runner.adapter.info.key, provider.live
-            if type(key) is str and type(live) is bool and key in _INGEST_LABELS:
-                return _INGEST_LABELS[key] + (" LIVE" if live else " PREMATCH")
-        elif matches("providers.live_ws", "BookLiveWS"):
-            slug = provider.book
-            pulse = sys.modules.get(f"{_ROOT_PKG}.providers.pulsescore")
-            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
-            if type(slug) is str and type(names) is dict:
-                label = names.get(slug)
-                if type(label) is str:
-                    return label + " LIVE (WS)"
-        elif matches("providers.pulsescore", "PulseScoreBook"):
-            slug = provider.book
-            pulse = sys.modules.get(f"{_ROOT_PKG}.providers.pulsescore")
-            names = vars(pulse).get("BOOK_NAMES") if type(pulse) is ModuleType else None
-            if type(slug) is str and type(names) is dict:
-                label = names.get(slug)
-                if type(label) is str:
-                    return label
-        elif matches("providers.extension", "ExtensionFeed"):
-            book = provider.book
-            ext = sys.modules.get(f"{_ROOT_PKG}.providers.extension")
-            names = vars(ext).get("BOOKS") if type(ext) is ModuleType else None
-            if type(book) is str and type(names) is dict:
-                label = names.get(book)
-                if type(label) is str:
-                    return label + " (rozšírenie)"
+        if mod_name == f"{_ROOT_PKG}.ingestion.runtime":
+            if cls_name != "IngestProvider":
+                return fallback
+            label = registered_bookmaker_label(provider.runner.adapter.info.key)
+            live = provider.live
+            if label is not None and type(live) is bool:
+                return label + (" LIVE" if live else " PREMATCH")
+            return fallback
+        prefix = f"{_ROOT_PKG}.providers."
+        if mod_name.startswith(prefix):
+            submod = mod_name[len(prefix):]
+            if "." in submod or submod.startswith("_"):
+                return fallback
+            if (submod, cls_name) == ("extension", "ExtensionFeed"):
+                label = registered_bookmaker_label(provider.book)
+                return f"{label} (rozšírenie)" if label is not None else fallback
+            if (submod, cls_name) == ("pulsescore", "PulseScoreBook"):
+                label = pulsescore_book_label(provider.book)
+                return label if label is not None else fallback
+            if (submod, cls_name) == ("live_ws", "BookLiveWS"):
+                label = pulsescore_book_label(provider.book)
+                return f"{label} LIVE (WS)" if label is not None else fallback
+            if callable(getattr(cls, "fetch", None)):
+                return cls_name
     except Exception:  # noqa: BLE001 – neúplné metadáta nesmú prekryť pôvodnú chybu zdroja
         pass
     return fallback
@@ -184,7 +214,7 @@ class Throttled:
                 interval = self.provider.next_interval(interval)
             wait = interval if self._cache else min(interval, 300)
             self._last = time.time() - (self.interval - wait)
-            log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", self.name, len(self._cache), wait)
+            log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", provider_label(self), len(self._cache), wait)
         return self._cache
 
 

@@ -12,7 +12,7 @@ from unittest.mock import Mock, patch
 
 import requests
 
-from surebet import alerts, bookmaker_config, config, identity_recorder, main, providers as prov, scan_capture, telegram_calc
+from surebet import alerts, bookmaker_config, config, identity_recorder, main, notifier, providers as prov, scan_capture, telegram_calc
 from surebet.ingestion import registry, runtime
 from surebet.providers import Throttled, demo, extension, fortuna, live_ws, oddspapi, polymarket, pulsescore
 from surebet.providers import bet365_pulsescore
@@ -106,8 +106,8 @@ class MainLogRedaction(unittest.TestCase):
             self.enterContext(patch.object(provider, "_get", side_effect=ValueError(_MARKER)))
         with self.assertLogs("surebet", level="ERROR") as logs:
             self.assertEqual(main.fetch_all(providers), [[], []])
-        self.assert_safe(logs, "Tipsport LIVE", "ValueError")
-        self.assert_safe(logs, "Bet365 LIVE", "ValueError")
+        self.assert_safe(logs, "TipsportLive", "ValueError")
+        self.assert_safe(logs, "Bet365Live", "ValueError")
 
     def test_unknown_provider_cannot_claim_a_trusted_label(self):
         provider = SimpleNamespace(name="Tipsport LIVE", fetch=Mock(side_effect=RuntimeError(_MARKER)))
@@ -167,10 +167,10 @@ class MainLogRedaction(unittest.TestCase):
     def test_fixed_source_labels_in_both_fetch_paths(self):
         cases = []
         for cls, label in (
-            (demo.DemoSourceA, "Demo A"), (demo.DemoSourceB, "Demo B"),
-            (Tipsport, "Tipsport"), (TheOddsAPI, "The Odds API"),
-            (TipsportSKLive, "Tipsport SK LIVE"), (TipsportLive, "Tipsport LIVE"), (Bet365Live, "Bet365 LIVE"),
-            (live_ws.TipsportLiveWS, "Tipsport LIVE (WS)"), (live_ws.Bet365LiveWS, "Bet365 LIVE (WS)"),
+            (demo.DemoSourceA, "DemoSourceA"), (demo.DemoSourceB, "DemoSourceB"),
+            (Tipsport, "Tipsport"), (TheOddsAPI, "TheOddsAPI"),
+            (TipsportSKLive, "TipsportSKLive"), (TipsportLive, "TipsportLive"), (Bet365Live, "Bet365Live"),
+            (live_ws.TipsportLiveWS, "TipsportLiveWS"), (live_ws.Bet365LiveWS, "Bet365LiveWS"),
         ):
             provider = object.__new__(cls)
             provider.fetch = Mock(side_effect=ValueError(_MARKER))
@@ -244,7 +244,7 @@ class MainLogRedaction(unittest.TestCase):
         self.assertTrue(feed._done["0"].is_set())
         self.assertEqual(feed.results, [["previous"]])
         self.assert_safe(logs, "Zdroj", "ValueError")
-        self.assertTrue(any("The Odds API" in line for line in logs.output))
+        self.assertTrue(any("TheOddsAPI" in line for line in logs.output))
 
     def _permitted_bookmaker_config(self, keys):
         base = bookmaker_config.load_bookmaker_config(env={})
@@ -338,11 +338,11 @@ class MainLogRedaction(unittest.TestCase):
             (extension.ExtensionFeed, lambda o: setattr(o, "book", "nike"), "NikeSK (rozšírenie)"),
             (fortuna.Fortuna, None, "Fortuna"),
             (oddspapi.OddsPapi, None, "OddsPapi"),
-            (pulsescore.PulseScoreTipsport, None, "PulseScore"),
+            (pulsescore.PulseScoreTipsport, None, "PulseScoreTipsport"),
             (pulsescore.PulseScoreBook, lambda o: setattr(o, "book", "ps3838"), "Pinnacle (PS3838)"),
-            (bet365_pulsescore.Bet365Main, None, "Bet365"),
-            (bet365_pulsescore.Bet365HockeyDetail, None, "Bet365 hokej detail"),
-            (bet365_pulsescore.Bet365Detail, None, "Bet365 detail"),
+            (bet365_pulsescore.Bet365Main, None, "Bet365Main"),
+            (bet365_pulsescore.Bet365HockeyDetail, None, "Bet365HockeyDetail"),
+            (bet365_pulsescore.Bet365Detail, None, "Bet365Detail"),
             (polymarket.Polymarket, None, "Polymarket"),
         ]
 
@@ -484,20 +484,37 @@ class MainLogRedaction(unittest.TestCase):
         with (patch.multiple(config, ALERT_CHAT_IDS=[_MARKER], TELEGRAM_TOKEN="tok",
                              PRIVATE_BOOKS=["Stake"], STAKE_MAX_AGE_SEC=600, STAKE_MIN_PROFIT=0.0,
                              MAX_PROFIT=100.0, RESEND_DELTA=0.5, MAX_ODDS_AGE_MIN=0),
+              patch.dict(notifier._RETRY_AT, clear=True),
               patch.object(main, "_priv_load"),
               patch.object(main, "_PRIV_SENT", {}),
               patch.object(main, "_PRIV_NOTIFIERS", {}),
               patch.object(main, "_has_private", return_value=True),
               patch.object(main, "_publication_guard", return_value=lambda s: True),
               patch.object(main, "_build_tip", return_value=("tip", None)),
-              patch.object(main.time, "time", return_value=1_800_000_000.0),
-              patch("requests.post", return_value=_response(429, {"parameters": {"retry_after": _MARKER}})),
-              patch("time.sleep"),
-              self.assertLogs("surebet", level="ERROR") as logs):
-            main._private_send([sb], False)
-        self.assert_safe(logs, "Súkromný tip Stake zlyhal", "ValueError")
+              patch.object(main.time, "time", return_value=1_800_000_000.0)):
+            with (patch("requests.post", return_value=_response(200, [])),
+                  patch("time.sleep"),
+                  self.assertLogs("surebet", level="ERROR") as logs):
+                main._private_send([sb], False)
+            self.assert_safe(logs, "Súkromný tip Stake zlyhal", "AttributeError")
 
-        broken_target = SimpleNamespace(chat_id=_MARKER, send=Mock(side_effect=RuntimeError(_MARKER)))
+            # Merged #46 zachytí neplatný 429 priamo v notifikátore na úrovni WARNING.
+            with (patch("requests.post", side_effect=[_response(429, {"parameters": {"retry_after": _MARKER}}),
+                                                      _response(200, {"result": {"message_id": 1}})]),
+                  patch.object(main, "_priv_save"),
+                  patch.object(notifier.time, "sleep"),
+                  self.assertLogs("surebet", level="WARNING") as logs):
+                main._private_send([sb], False)
+            self.assert_safe(logs, "HTTP 429", "ValueError")
+
+        # Zachovanie #46 (prázdny zoznam bez obsahu správy) aj #68 (uzavretá kategória bez chat_id a podtriedy).
+        with (patch.object(alerts, "_targets", return_value=[]),
+              self.assertLogs("surebet.alerts", level="WARNING") as logs):
+            alerts._deliver(_MARKER)
+        self.assert_safe(logs, "ALERT_CHAT_IDS nie je nastavené", "Upozornenie zberača neodoslané")
+
+        custom_err = type(_MARKER, (RuntimeError,), {})(_MARKER)
+        broken_target = SimpleNamespace(chat_id=_MARKER, send=Mock(side_effect=custom_err))
         with (patch.object(alerts, "_targets", return_value=[broken_target]),
               self.assertLogs("surebet.alerts", level="WARNING") as logs):
             alerts._deliver("msg")
@@ -536,3 +553,185 @@ class MainLogRedaction(unittest.TestCase):
         self.assert_safe(logs, "Zosúlaženie neistých tipov zlyhalo", "RuntimeError")
         self.assert_safe(logs, "Zatváranie odoslaných tipov zlyhalo", "ValueError")
         self.assert_safe(logs, "Upozornenia zberačov zlyhali", "RuntimeError")
+
+    def test_provider_label_derives_new_bookmaker_from_canonical_registry(self):
+        self.assertFalse(hasattr(prov, "_INGEST_LABELS"))
+        source = Path(prov.__file__).read_text(encoding="utf-8")
+        for forbidden in ("Demo A", "Bet365 hokej detail", "Tipsport SK LIVE"):
+            self.assertNotIn(forbidden, source)
+
+        infos = registry.infos()
+        infos["testbook"] = registry.BookmakerInfo(
+            "testbook", "TestBookSK", "TestBook", "https://testbook.invalid",
+            replaces=("ext:testbook", "pulsescore:testbook-sk"),
+        )
+        self.addCleanup(infos.pop, "testbook", None)
+
+        def make(cls, **attrs):
+            obj = object.__new__(cls)
+            obj.name = _MARKER
+            for k, v in attrs.items():
+                setattr(obj, k, v)
+            return obj
+
+        with patch.object(builtins, "__import__", side_effect=AssertionError("unexpected import")):
+            for live_flag, suffix in ((False, "PREMATCH"), (True, "LIVE")):
+                runner = SimpleNamespace(adapter=SimpleNamespace(info=SimpleNamespace(key="testbook", bookmaker=_MARKER)))
+                ingest = make(runtime.IngestProvider, runner=runner, live=live_flag)
+                self.assertEqual(prov.provider_label(ingest), f"TestBookSK {suffix}")
+            self.assertEqual(prov.provider_label(make(extension.ExtensionFeed, book="testbook")), "TestBookSK (rozšírenie)")
+            self.assertEqual(prov.provider_label(make(pulsescore.PulseScoreBook, book="testbook-sk")), "TestBookSK")
+            self.assertEqual(prov.provider_label(make(live_ws.BookLiveWS, book="testbook-sk")), "TestBookSK LIVE (WS)")
+
+            # Podtrieda s podvrhnutým __module__ ani pomocné triedy bez fetch() nesmú prejsť.
+            impostor = type("TipsportLive", (TipsportLive,), {"__module__": TipsportLive.__module__})
+            self.assertEqual(prov.provider_label(make(impostor), 0), "#0")
+            self.assertEqual(prov.provider_label(make(pulsescore.PulseScoreEventDetail), 0), "#0")
+            self.assertEqual(prov.provider_label(make(live_ws.WSRotator), 0), "#0")
+
+        runner = runtime.Runner(SimpleNamespace(info=infos["testbook"]), SimpleNamespace(now=lambda: 0.0))
+        with (patch.object(runner, "pump", side_effect=RuntimeError(_MARKER)),
+              self.assertLogs("surebet.ingestion", level="ERROR") as logs):
+            runner._pump_worker()
+        self.assert_safe(logs, "testbook: zber na pozadí zlyhal", "RuntimeError")
+
+        inner = make(fortuna.Fortuna, fetch=Mock(return_value=["ok"]))
+        wrapped = Throttled(inner, 2, _MARKER, group="offline")
+        with self.assertLogs("surebet.providers", level="INFO") as logs:
+            self.assertEqual(wrapped.fetch(), ["ok"])
+        self.assert_safe(logs, "Fortuna: stiahnuté 1 zápasov", "Fortuna")
+
+    def test_pulsescore_pre_throttled_transport_and_http_errors_redact(self):
+        with (patch.multiple(config, BOOKMAKERS=[], PROVIDERS=[], PULSESCORE_KEY=_MARKER,
+                             PULSESCORE_OFF=False, PULSESCORE_BOOKS=["ps3838", "fortuna-sk"],
+                             CRYPTO_BOOKS=[], MARKET_FETCH={}, MARKET_SPORTS=["soccer"],
+                             PULSESCORE_BOOKS_SPORTS=["soccer"], PULSESCORE_NEAR_HOURS=0,
+                             PULSESCORE_FAR_INTERVAL_SEC=0, PULSESCORE_BOOKS_INTERVAL_SEC=2,
+                             HYBRID_ENABLED=False, HYBRID_SHADOW=False, BET365_CHROME_HYBRID=False,
+                             MAX_HOURS_AHEAD=0)):
+            built = main.build_providers(False)
+        self.assertEqual(len(built), 2)
+        for p in built:
+            self.assertIs(type(p), Throttled)
+            self.assertIs(type(p.provider), pulsescore.PulseScoreBook)
+            self.addCleanup(p.provider.session.close)
+
+        ps_book = built[0].provider
+        timeout_sub = type(_MARKER, (requests.Timeout,), {})(_MARKER)
+        conn_err = requests.ConnectionError(f"https://{_MARKER}/api?k={_MARKER}")
+        for exc, category in ((conn_err, "requests.ConnectionError"), (timeout_sub, "requests.Timeout")):
+            with (patch.object(pulsescore.PulseScorePause, "wait"),
+                  patch.object(pulsescore.RateLimiter, "wait"),
+                  patch.object(ps_book.session, "get", side_effect=exc),
+                  self.assertLogs("surebet.providers.pulsescore", level="WARNING") as logs):
+                self.assertIsNone(ps_book._get("/soccer/events"))
+            self.assert_safe(logs, "Pinnacle (PS3838)", category)
+
+        for status in (500, 403):
+            resp = requests.Response()
+            resp.status_code = status
+            resp._content = f"error {_MARKER} secret".encode()
+            with (patch.object(pulsescore.PulseScorePause, "wait"),
+                  patch.object(pulsescore.RateLimiter, "wait"),
+                  patch.object(ps_book.session, "get", return_value=resp),
+                  self.assertLogs("surebet.providers.pulsescore", level="WARNING") as logs):
+                self.assertIsNone(ps_book._get("/soccer/events"))
+            self.assert_safe(logs, "Pinnacle (PS3838)", f"HTTP {status}")
+
+        unknown = pulsescore.PulseScoreBook(_MARKER, _MARKER, ["soccer"])
+        self.addCleanup(unknown.session.close)
+        resp = requests.Response()
+        resp.status_code = 500
+        resp._content = f"error {_MARKER}".encode()
+        with (patch.object(pulsescore.PulseScorePause, "wait"),
+              patch.object(pulsescore.RateLimiter, "wait"),
+              patch.object(unknown.session, "get", return_value=resp),
+              self.assertLogs("surebet.providers.pulsescore", level="WARNING") as logs):
+            self.assertIsNone(unknown._get(f"/soccer/events/{_MARKER}"))
+        self.assert_safe(logs, "neznámy /soccer/events/<id>", "HTTP 500")
+
+        tipsport_ps = pulsescore.PulseScoreTipsport(_MARKER, ["soccer"], detail_leagues=[f"soccer:{_MARKER}"])
+        self.addCleanup(tipsport_ps.session.close)
+        wrapped_ps = Throttled(tipsport_ps, 2, _MARKER, group="pulsescore")
+        with (patch.object(pulsescore.PulseScorePause, "wait"),
+              patch.object(pulsescore.RateLimiter, "wait"),
+              patch.object(pulsescore.time, "sleep"),
+              patch.object(tipsport_ps.session, "get", side_effect=conn_err),
+              self.assertLogs("surebet.providers.pulsescore", level="DEBUG") as logs):
+            self.assertEqual(main.fetch_all([wrapped_ps]), [[]])
+        self.assert_safe(logs, "/soccer/leagues/<league>/events", "requests.ConnectionError")
+
+        detail_resp = requests.Response()
+        detail_resp.status_code = 403
+        detail_resp._content = f"error {_MARKER} secret".encode()
+        detail = pulsescore.PulseScoreEventDetail(_MARKER)
+        with (patch.object(pulsescore.PulseScorePause, "wait"),
+              patch.object(pulsescore.RateLimiter, "wait"),
+              patch.object(requests.Session, "get", return_value=detail_resp),
+              self.assertLogs("surebet.providers.pulsescore", level="WARNING") as logs):
+            self.assertIs(detail.get("Pinnacle (PS3838)", "soccer", _MARKER), False)
+        self.assert_safe(logs, "Pinnacle (PS3838) /soccer/events/<id>", "HTTP 403")
+
+    def test_the_odds_api_pre_throttled_subclass_and_untrusted_sport_redact(self):
+        class EvilStr(str):
+            def __str__(self):
+                return _MARKER
+
+        for raw_status, expected_http in ((502, "HTTP 502"), (_MARKER, "HTTP –")):
+            with self.subTest(raw_status=type(raw_status).__name__):
+                resp = SimpleNamespace(status_code=raw_status)
+                err = type(_MARKER, (requests.ConnectionError,), {})(_MARKER, response=resp)
+                api = TheOddsAPI(_MARKER, [EvilStr("soccer")])
+                self.addCleanup(api.session.close)
+                for provider in (api, Throttled(api, 2, _MARKER, group="odds")):
+                    with (patch.object(api.session, "get", side_effect=err),
+                          self.assertLogs("surebet.providers.the_odds_api", level="WARNING") as logs):
+                        self.assertEqual(main.fetch_all([provider]), [[]])
+                    self.assert_safe(logs, "requests.ConnectionError", expected_http)
+                    self.assertTrue(any("[–]" in line for line in logs.output))
+
+        api = TheOddsAPI(_MARKER, ["soccer"])
+        self.addCleanup(api.session.close)
+        ok = Mock(headers={"x-requests-remaining": EvilStr("42")})
+        ok.json.return_value = []
+        with (patch.object(api.session, "get", return_value=ok),
+              self.assertLogs("surebet.providers.the_odds_api", level="INFO") as logs):
+            self.assertEqual(api.fetch(), [])
+        self.assert_safe(logs, "zostáva kreditov", "–")
+
+    def test_notifier_pre_caller_transport_rejection_and_retry_subclass_redact(self):
+        conn_sub = type(_MARKER, (requests.ConnectionError,), {})(
+            f"https://api.telegram.org/bot{_MARKER}/sendMessage"
+        )
+        sender = notifier.TelegramNotifier(_MARKER, _MARKER)
+        sender.calc_button = False
+
+        with (patch.dict(notifier._RETRY_AT, clear=True),
+              patch.object(notifier.time, "sleep"),
+              patch("requests.post", side_effect=conn_sub),
+              self.assertLogs("surebet.notifier", level="ERROR") as logs):
+            self.assertFalse(sender.send(_MARKER, allowed=iter([True, False]).__next__))
+        self.assert_safe(logs, "Telegram nedostupný: requests.ConnectionError", "requests.ConnectionError")
+
+        for status, expected in ((400, "HTTP 400"), (_MARKER, "HTTP –")):
+            with self.subTest(status=type(status).__name__):
+                denied = SimpleNamespace(ok=False, status_code=status, text=_MARKER)
+                with (patch.dict(notifier._RETRY_AT, clear=True),
+                      patch.object(main, "_PROV_NOTIFIERS", {_MARKER: sender}),
+                      patch.object(notifier.time, "sleep"),
+                      patch("requests.post", return_value=denied),
+                      self.assertLogs("surebet.notifier", level="ERROR") as logs):
+                    self.assertIs(main._prov_deliver_chat(_MARKER, "tip", None, lambda: True), False)
+                self.assert_safe(logs, "Telegram odmietol správu", expected)
+
+        bad_429 = requests.Response()
+        bad_429.status_code = 429
+        bad_429._content = b"{}"
+        json_sub = type(_MARKER, (ValueError,), {})(_MARKER)
+        with (patch.dict(notifier._RETRY_AT, clear=True),
+              patch.object(bad_429, "json", side_effect=json_sub),
+              patch.object(notifier.time, "sleep"),
+              patch("requests.post", return_value=bad_429),
+              self.assertLogs("surebet.notifier", level="WARNING") as logs):
+            self.assertFalse(sender.send(_MARKER, allowed=iter([True, False]).__next__))
+        self.assert_safe(logs, "HTTP 429", "ValueError")

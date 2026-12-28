@@ -29,7 +29,7 @@ from collections import Counter
 from ..ingestion.contract import BTTS, DOUBLE_CHANCE, HANDICAP, MATCH, NOT_APPLICABLE, OVERTIME, REGULATION, \
     TOTALS, WINNER, Semantics
 from ..ingestion.semantics import engine_market
-from . import PulseScorePause, RateLimiter, fast_json
+from . import PulseScorePause, RateLimiter, error_category, fast_json, pulsescore_book_label
 from .. import config
 from ..models import Event, Quote
 
@@ -39,6 +39,37 @@ BASE = "https://api.pulsescore.net/api/tipsport"
 SPORTS = {"soccer": "soccer", "tennis": "tennis", "basketball": "basketball",
           "table-tennis": "tabletennis", "volleyball": "volleyball", "esports": "esports",
           "ice-hockey": "icehockey", "handball": "handball"}
+_SPORT_KEYS = {k: k for k in SPORTS}
+
+
+def _safe_sport(sport: object) -> str:
+    return _SPORT_KEYS[sport] if type(sport) is str and sport in _SPORT_KEYS else "–"
+
+
+def _safe_book(book: object) -> str:
+    return pulsescore_book_label(book) or "neznámy"
+
+
+def _safe_status(status: object) -> int | str:
+    return status if type(status) is int else "–"
+
+
+def _safe_path(path: object) -> str:
+    if type(path) is not str or not path.startswith("/"):
+        return "–"
+    parts = path[1:].split("/")
+    if not parts or type(parts[0]) is not str or parts[0] not in _SPORT_KEYS:
+        return "–"
+    sport = _SPORT_KEYS[parts[0]]
+    if parts[1:] == ["events"]:
+        return f"/{sport}/events"
+    if len(parts) == 3 and parts[1] == "events" and parts[2]:
+        return f"/{sport}/events/<id>"
+    if parts[1:] == ["leagues"]:
+        return f"/{sport}/leagues"
+    if len(parts) == 4 and parts[1] == "leagues" and parts[2] and parts[3] == "events":
+        return f"/{sport}/leagues/<league>/events"
+    return "–"
 DC = {"HOME_DRAW": "1X", "DRAW_AWAY": "X2", "HOME_AWAY": "12"}
 HOME_VIEW_BOOKS = {"Cloudbet"}   # ázijský handicap: obe strany s čiarou domácich aj v rebríku čiar
 OUTCOME = {"HOME": "home", "DRAW": "draw", "AWAY": "away", "OVER": "over", "UNDER": "under"}
@@ -104,17 +135,17 @@ class PulseScoreTipsport:
             try:
                 r = self.session.get(BASE + path, params=params, timeout=60)
             except requests.RequestException as e:
-                log.warning("PulseScore %s: %s", path, e)
+                log.warning("PulseScore %s: %s", _safe_path(path), error_category(e))
                 return None
             if r.status_code == 429:
                 if PulseScorePause.note(r):
                     return None               # kľúč pozastavený: vzdať, zdroj ponechá posledné známe zápasy
                 continue
             if r.status_code != 200:
-                log.warning("PulseScore %s: %s %s", path, r.status_code, r.text[:200])
+                log.warning("PulseScore %s: HTTP %s", _safe_path(path), _safe_status(r.status_code))
                 return None
             return fast_json(r)
-        log.warning("PulseScore %s: opakovane 429 (iný scanner na rovnakom kľúči?)", path)
+        log.warning("PulseScore %s: opakovane 429 (iný scanner na rovnakom kľúči?)", _safe_path(path))
         return None
 
     on_partial = None      # nastaví BackgroundFeed – priebežné zverejnenie dát počas sťahovania
@@ -140,7 +171,7 @@ class PulseScoreTipsport:
             if data is not None:
                 self._detail[league] = [ev for ev in (self._parse(r, SPORTS.get(sport, sport))
                                                       for r in data.get("events", [])) if ev]
-            log.debug("PulseScore detail '%s': %d zápasov", league, len(self._detail.get(league, [])))
+            log.debug("PulseScore detail: %d zápasov", len(self._detail.get(league, [])))
             if self.on_partial and n_league % 10 == 0:
                 self.on_partial(self._combined(main))
         log.info("PulseScore: %d hlavných zápasov, detail %d líg", len(main), len(self.detail_leagues))
@@ -164,7 +195,7 @@ class PulseScoreTipsport:
                             usable += 1
                 if not data.get("hasNextPage"):
                     break
-            log.info("PulseScore %s: %d zápasov, použiteľných %d", sport, total, usable)
+            log.info("PulseScore %s: %d zápasov, použiteľných %d", _safe_sport(sport), total, usable)
         return events
 
     @staticmethod
@@ -437,7 +468,7 @@ class PulseScoreBook:
             try:
                 r = self.session.get(f"https://api.pulsescore.net/api/{self.book}{path}", params=params, timeout=90)
             except requests.RequestException as e:
-                log.warning("%s %s: %s", self.name, path, e)
+                log.warning("%s %s: %s", _safe_book(self.book), _safe_path(path), error_category(e))
                 return None
             if r.status_code == 429:
                 self._last_status = 429
@@ -446,7 +477,7 @@ class PulseScoreBook:
                 continue
             self._last_status = r.status_code
             if r.status_code != 200:
-                log.warning("%s %s: %s %s", self.name, path, r.status_code, r.text[:150])
+                log.warning("%s %s: HTTP %s", _safe_book(self.book), _safe_path(path), _safe_status(r.status_code))
                 return None
             return fast_json(r)
         return None
@@ -481,12 +512,12 @@ class PulseScoreBook:
                     if self._last_status == 404:
                         skip[sport] = now + 3600
                         log.warning("%s %s: PulseScore 404 – vynechávam na 1 h (zlý názov stávkovky/šport?)",
-                                    self.name, sport)
+                                    _safe_book(self.book), _safe_sport(sport))
                     complete = False      # strana zlyhala – zvyšok športu ostane z minulého cyklu
                     break
                 if not isinstance(data, dict) or not isinstance(data.get("events"), list):
                     complete = False
-                    log.warning("%s %s: neplatná štruktúra strany %d", self.name, sport, page)
+                    log.warning("%s %s: neplatná štruktúra strany %d", _safe_book(self.book), _safe_sport(sport), page)
                     break
                 if tap_pages is not None:
                     tap_pages.append([sport, page, data])
@@ -508,7 +539,7 @@ class PulseScoreBook:
                             ev = PulseScoreTipsport._parse(raw, SPORTS[sport], self.name, f"ps-{self.book}")
                     except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
                         complete = False
-                        log.warning("%s %s: preskakujem chybný záznam na strane %d", self.name, sport, page)
+                        log.warning("%s %s: preskakujem chybný záznam na strane %d", _safe_book(self.book), _safe_sport(sport), page)
                         continue
                     known_id = f"ps-{self.book}:{raw['eventId']}"
                     # API už tento zápas ukázalo bez aktívnych trhov / ako live: nesmie sa vrátiť
@@ -541,7 +572,7 @@ class PulseScoreBook:
                         break                 # ďalej sú vzdialené zápasy – tie v tomto kole nie
             else:
                 complete = False              # limit strán nie je úspešné úplné kolo
-            log.info("%s %s: %d zápasov%s", self.name, sport, n, "" if full else " (blízke)")
+            log.info("%s %s: %d zápasov%s", _safe_book(self.book), _safe_sport(sport), n, "" if full else " (blízke)")
         if tap_pages:
             _tap.save(self.book, self.name, now, tap_pages, full, complete)
         if complete and full:
@@ -554,7 +585,7 @@ class PulseScoreBook:
             self._known = {**keep, **fresh}
         else:
             self._known = {**self._known, **fresh}
-            log.warning("%s: niektoré strany zlyhali – nechávam posledné známe zápasy", self.name)
+            log.warning("%s: niektoré strany zlyhali – nechávam posledné známe zápasy", _safe_book(self.book))
             if full:
                 self._far_retry_after = time.time() + 60  # neblokovať blízke kolá opakovaným plným pokusom
         return list(self._known.values())

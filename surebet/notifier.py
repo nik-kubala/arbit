@@ -15,6 +15,7 @@ from . import settlement_rules
 from .ingestion.semantics import SPORTS
 from .markets import MarketKey, combo_parts, format, is_half, leg_key, line_text, parse, role_interval
 from .models import Surebet
+from .providers import error_category
 
 log = logging.getLogger(__name__)
 
@@ -428,7 +429,7 @@ def telegram_retry_after(response: requests.Response, *, default: int = 3) -> in
                 raise ValueError
             delays.append(math.ceil(raw))  # NaN a nekonečno vyvolajú ValueError alebo OverflowError
     except (AttributeError, TypeError, ValueError, OverflowError, RecursionError) as exc:
-        log.warning("Telegram HTTP 429: neplatný retry_after (%s)", type(exc).__name__)
+        log.warning("Telegram HTTP 429: neplatný retry_after (%s)", error_category(exc))
     return max(delays, default=default)
 
 
@@ -576,7 +577,7 @@ class TelegramNotifier:
                     return False
                 except requests.RequestException as ex:
                     # RequestException can include the complete bot URL.
-                    log.error("Telegram nedostupný: %s", type(ex).__name__)
+                    log.error("Telegram nedostupný: %s", error_category(ex))
                     time.sleep(2)
                     continue
                 if r is None:
@@ -590,7 +591,7 @@ class TelegramNotifier:
                     continue
                 if message_id and "not modified" in r.text:
                     return True                         # rovnaký text – nič sa nezmenilo
-                log.error("Telegram odmietol správu (HTTP %s)", r.status_code)
+                log.error("Telegram odmietol správu (HTTP %s)", r.status_code if type(r.status_code) is int else "–")
                 break                                   # skús jednoduchý text
         return False
 
