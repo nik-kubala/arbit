@@ -222,3 +222,78 @@ test('zmena obsahu plánu počas letu spätne neoznačí prijatú odpoveď', asy
   await w.col.detail('42');
   assert.deepEqual(stamps(w.attempts.flat()), [[0, A, 1000], [1, B, 1000]]);
 });
+
+test('prvé hlásenie oznamuje čakanie na plán, po obnove generácie 0 ho ďalšie zruší', async () => {
+  const w = world();
+  delete w.plan.generation;
+  delete w.plan.capture_epoch;
+  const sleeps = [];
+  w.col.d.sleep = async ms => {
+    sleeps.push(ms);
+    w.t += 20;
+    w.install(0, B);
+  };
+  await w.col.run(() => sleeps.length > 1 || w.requests.length > 0);
+  await nextTurn();
+  const items = w.attempts.flat();
+  const states = items.filter(i => i.url.endsWith('/__surebet_state')).map(i => i.data);
+  assert.deepEqual(states.map(s => s.waiting_for_current_plan), [true, false]);
+  assert.deepEqual(states.map(s => [s.err, s.requests, s.last_ok]), [['', 0, -1], ['', 0, -1]]);
+  assert.deepEqual(sleeps, [500]);
+  assert.deepEqual(w.requests, ['list']);
+  assert.deepEqual(stamps(items.slice(2)), [[0, B, 1020]]);
+});
+
+test('čakanie pri neplatnej dvojici nezmení chybu, počítadlá ani rozpracovaný detail', async () => {
+  const w = world();
+  let release;
+  w.hold = new Promise(resolve => { release = resolve; });
+  const pending = w.col.detail('42');
+  await nextTurn();
+  const job = w.col.detailInflight.get('42');
+  assert.ok(job);
+  w.col.stat.err = 'chyba spracovania';
+  const before = {...w.col.stat};
+  for (const [generation, epoch] of [[undefined, A], ['0', A], [-1, A], [0, undefined], [0, 'bad']]) {
+    w.install(generation, epoch);
+    assert.equal(await w.col.step(), false);
+    const waiting = w.col.state();
+    assert.equal(waiting.waiting_for_current_plan, true);
+    assert.equal(waiting.err, before.err);
+  }
+  w.install(1, B);
+  const state = w.col.state();
+  assert.equal(state.waiting_for_current_plan, false);
+  assert.equal(state.err, before.err);
+  assert.deepEqual(w.col.stat, before);
+  assert.equal(w.col.detailInflight.get('42'), job);
+  assert.deepEqual(w.requests, ['detail']);
+  assert.deepEqual(w.attempts, []);
+  release();
+  assert.equal(await pending, null);
+  assert.deepEqual(stamps(w.attempts.flat()), [[0, A, 1000]]);
+});
+
+test('čakanie na plán nemá prednosť pred STOP, blokovaním ani vypnutím zdroja', () => {
+  const w = world();
+  w.install(0, undefined);
+  w.col.stat.err = 'auth_required: HTTP 401';
+  w.col.d.auth401 = {stopped: true, snapshot: () => ({stopped: true})};
+  const stopped = w.col.state();
+  assert.equal(stopped.waiting_for_current_plan, false);
+  assert.deepEqual(stopped.auth401, {stopped: true});
+  assert.equal(stopped.err, 'auth_required: HTTP 401');
+  delete w.col.d.auth401;
+  w.col.blockedUntil = w.t + 420;
+  const paused = w.col.state();
+  assert.equal(paused.blocked_for, 420);
+  assert.equal(paused.waiting_for_current_plan, false);
+  w.t += 420;
+  w.install(0, undefined, true);
+  assert.equal(w.col.state().waiting_for_current_plan, false);
+});
+
+test('Tipos nehlási čakanie na plán SYNOTtip', () => {
+  const col = new TiposCollector({site: SITES.tipos, now: () => 1000, plan: () => ({})});
+  assert.equal('waiting_for_current_plan' in col.state(), false);
+});

@@ -22,8 +22,11 @@ stránky podľa `CategoryID` a identifikátora prechodu `pass`.
 Pre každý zoznam aj detail vrátane generácie 0 platí:
 
 - Pred požiadavkou zberač prečíta z jedného plánu `/api/ingest-wanted` dvojicu `generation.synottip`
-  a `capture_epoch.synottip` (epocha `BatchBuilder`). Bez nej čaká na platný plán. Odpoveď aj pri
-  opakovaní uploadu odovzdá s pôvodnými poľami `generation`, `capture_epoch` a `captured_at`.
+  a `capture_epoch.synottip` (epocha `BatchBuilder`). Odpoveď aj pri opakovaní uploadu odovzdá
+  s pôvodnými poľami `generation`, `capture_epoch` a `captured_at`.
+- Ak dvojica chýba alebo je neplatná, neblokovaný zberač v `/api/status` hlási
+  `collector_state.waiting_for_current_plan=true`. Po obnove plánu ďalšie hlásenie vráti `false`.
+  Hlásenie obnovuje `contact_at` bez potvrdenia čerstvosti kurzov. Príznak neprepisuje chyby ani STOP.
 - `captured_at` je čas prijatia z CDP v unixových sekundách. Gateway normalizuje aj milisekundy.
   Hodiny musia byť zosúladené: platí `vznik zdroja ≤ captured_at ≤ príjem v Gateway`.
   Čas príjmu nenahrádza chýbajúci čas pozorovania.

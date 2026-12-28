@@ -742,14 +742,20 @@ export class TiposCollector {
     return q && (q.up.queue.length * 2 >= q.budget.keep || q.up.bytes * 2 >= q.budget.bytes);
   }
   // SYNOTtip: obe hodnoty z jedinej snímky plánu, aj pri generácii 0.
-  // Pri rovnakej dvojici zostáva požiadavka zdieľaná. Rozpracovaná odpoveď si ponechá pôvodné značky.
-  _captureBinding() {
+  // Hlásenie stavu iba číta plán, nesmie meniť rozpracované požiadavky.
+  _plannedCapture() {
     const plan = this.d.plan?.();
     const generation = plan?.generation?.synottip, epoch = plan?.capture_epoch?.synottip;
     if (!Number.isSafeInteger(generation) || generation < 0 ||
         typeof epoch !== 'string' || !/^[0-9a-f]{12}$/.test(epoch)) return null;
+    return {generation, capture_epoch: epoch};
+  }
+  // Pri rovnakej dvojici zostáva požiadavka zdieľaná. Rozpracovaná odpoveď si ponechá pôvodné značky.
+  _captureBinding() {
+    const planned = this._plannedCapture();
+    if (!planned) return null;
     const prev = this.captureBinding;
-    if (prev?.generation === generation && prev.capture_epoch === epoch) return prev;
+    if (prev?.generation === planned.generation && prev.capture_epoch === planned.capture_epoch) return prev;
     if (prev) {
       this.detailInflight.clear();
       this.lastDetail.clear();
@@ -757,7 +763,7 @@ export class TiposCollector {
       this.f2Last.clear();
       this.f2FullDue.clear();
     }
-    this.captureBinding = Object.freeze({generation, capture_epoch: epoch});
+    this.captureBinding = Object.freeze(planned);
     return this.captureBinding;
   }
   async list(id) {
@@ -1082,10 +1088,12 @@ export class TiposCollector {
         ack: last ? this._fullAck(id, last.pass) : false, bad: this.f2BadCat.has(id) ? 1 : 0,
         filtered_ack: this._filteredAck(id), ...this.f2Counts.get(id)};
     }
+    const blocked = this.blocked();
     return {site: this.S.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       ...(this.d.auth401 && {auth401: this.d.auth401.snapshot()}),
+      ...(this.paged && {waiting_for_current_plan: !blocked && !this._plannedCapture()}),
       adaptive_rate: this.limiter.snapshot(work),
-      blocked_for: this.blocked() ? Math.max(0, Math.round(Math.max(this.blockedUntil, this.limiter.backoff) - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
+      blocked_for: blocked ? Math.max(0, Math.round(Math.max(this.blockedUntil, this.limiter.backoff) - n)) : 0, wanted: this.ids('wanted').length, hot: this.ids('hot').length, hybrid: false, fill: 0,
       games: Object.fromEntries(this.games), available: Object.fromEntries(this.available),
       f2: f2slot, f2_sports: [...this.f2Sports].sort((a, b) => a - b),
       rounds: s.rounds, round_start: ago(this.last), round_end: ago(this.last), running: true, ok: s.ok, fail: s.fail, timeout: s.timeout,
