@@ -1,4 +1,4 @@
-"""Offline snapshot v1. Authenticate this script externally before executing it."""
+"""Offline snapshots v1/v2. Authenticate this script externally before executing it."""
 
 import hashlib
 import json
@@ -13,7 +13,9 @@ import time
 import unicodedata
 from collections import Counter
 from contextlib import closing, contextmanager
-from datetime import date
+from datetime import date, datetime, timezone
+from typing import NamedTuple
+from zoneinfo import ZoneInfo
 
 
 GIB = 1 << 30
@@ -24,6 +26,13 @@ DB_ROLES = {"sqlite", "pilot_a", "pilot_b", "legacy_db"}
 DERIVED = {"metadata", "pin", "acl", "link", "offline"}
 FIXED = dict(sqlite=24, pilot_a=1, pilot_b=1, legacy_db=67, legacy_file=72,
              helper=92, reverse=1, offline=1)
+V2_FIXED = dict(FIXED, legacy_db=69, legacy_file=75)
+V2_PINS = {key: f"RECOVERY_{key.upper()}_SHA256"
+           for key in ("w0b", "baseline", "inspector", "timer")}
+LOCAL = "Europe/Bratislava"
+HISTORY = ["2026-12-25", "2026-12-26", "2026-12-27"]
+DAY = "2026-12-28"
+APP_ID = 0x42545452
 REQUIRED = set(FIXED) | DERIVED | {"config", "learned", "history"}
 MAGIC = b"SQLite format 3\0"
 
@@ -45,6 +54,11 @@ def unique(pairs):
 
 def decode(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=unique)
+
+
+def canonical(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+                      allow_nan=False).encode()
 
 
 def number(value, maximum):
@@ -90,15 +104,121 @@ def check_archive(daily, items):
     return len(seen)
 
 
+class Backup(NamedTuple):
+    day: str
+    db: dict
+    checksum: dict
+    meta: dict | None
+    source: str
+    created_us: int | None
+
+
+def check_evidence(doc, items):
+    """Verify the externally approved projections and their source evidence."""
+    pins = {key: os.environ[name] for key, name in V2_PINS.items()}
+    for key in ("baseline", "inspector", "timer"):
+        require(hashlib.sha256(canonical(doc[key])).hexdigest() == pins[key], "pin")
+    base, inspector, timer = doc["baseline"], doc["inspector"], doc["timer"]
+    require(set(base) == {"date", "timezone", "items", "daily", "evidence", "schedule"}
+            and base["date"] == HISTORY[-1] and base["timezone"] == LOCAL, "baseline")
+    # Source evidence is opaque. Its authenticity and interpretation require the
+    # independent operator handoff. Never derive any of these pins from the copy.
+    digests = Counter(row["sha256"] for row in items.values())
+    seen = set()
+    for ref in (base["evidence"], base["schedule"], inspector["evidence"], timer["evidence"]):
+        require(set(ref) == {"id", "sha256"} and ref["id"] not in seen, "evidence")
+        row = items[ref["id"]]
+        require(row["role"] == "metadata" and row["sha256"] == ref["sha256"]
+                and digests[row["sha256"]] == 1, "evidence")
+        seen.add(row["id"])
+    require(base["evidence"]["sha256"] == pins["w0b"], "pin")
+    return pins["baseline"]
+
+
+def extension(doc, items):
+    baseline_pin = check_evidence(doc, items)
+    base, inspector, timer = doc["baseline"], doc["inspector"], doc["timer"]
+    roles = {"legacy_db", "legacy_file", "helper", "reverse"}
+    remaining = {k: r for k, r in items.items() if r["role"] in roles}
+
+    def partition(proof, count):
+        rows = proof["items"]
+        require(type(rows) is list and len(rows) == count, "partition")
+        for row in rows:
+            # Compare exact JSON types as well (True == 1 in Python).
+            require(canonical(remaining.pop(row["id"], None)) == canonical(row), "partition")
+        return rows
+
+    expected = {role: FIXED[role] for role in roles}
+    frozen = {r["id"]: r for r in partition(base, sum(expected.values()))}
+    require(Counter(r["role"] for r in frozen.values()) == expected, "baseline")
+    prior = base["daily"]
+    check_archive(prior, frozen)
+    require([p["date"] for p in prior] == HISTORY and doc["daily"][:2] == prior[1:], "daily")
+
+    source = inspector["source"]
+    require(any(r["role"] == "sqlite" and r["original"] == source for r in items.values()),
+            "source")
+    fields = {"date", "timezone", "source", "snapshot_id", "baseline_sha256",
+              "items", "writer", "revision", "evidence"}
+    for proof, writer, revision in (
+            (inspector, "inspector", "ad37de08e4dbf666de8a57cb6d772682dfa7c59b"),
+            (timer, "surebet-server-bettracker-backup.timer", "67f7d55f6ca09331488c68fc9f65c6267cf3643e")):
+        require(set(proof) == (fields | {"created_us"} if proof is timer else fields)
+                and proof["writer"] == writer and proof["revision"] == revision
+                and proof["snapshot_id"] == doc["snapshot_id"] and proof["source"] == source
+                and proof["baseline_sha256"] == baseline_pin
+                and proof["timezone"] == LOCAL and proof["date"] == DAY, "writer")
+
+    pair, triple = partition(inspector, 2), partition(timer, 3)
+    require(not remaining, "partition")
+    for group in (pair, triple):
+        db = group[0]
+        require(db["role"] == "legacy_db", "archive")
+        for row, suffix in zip(group[1:], (".sha256", ".meta.json")):
+            require(row["role"] == "legacy_file" and row["original"] == db["original"] + suffix,
+                    "archive")
+    folder = os.path.dirname(pair[0]["original"])
+    for row in items.values():
+        if row["role"] in {"legacy_db", "legacy_file"}:
+            require(os.path.dirname(row["original"]) == folder, "archive")
+        elif row["original"] and row["role"] != "helper":
+            require(not row["original"].casefold().startswith(folder.casefold() + "/"), "archive")
+    last = doc["daily"][-1]
+    require(last["date"] == DAY and last["db"] == triple[0]["id"]
+            and last["meta"] == triple[2]["id"], "daily")
+    us = timer["created_us"]
+    require(number(us, 2**63 - 1), "daily")
+    local = datetime.fromtimestamp(us // 1_000_000, ZoneInfo(LOCAL))
+    require(local.isoformat() == "2026-12-28T03:19:05+01:00", "daily")
+    paths = {r["original"]: r for r in frozen.values() if r["role"] == "legacy_file"}
+    backups = [Backup(DAY, *pair, None, source, None), Backup(DAY, *triple, source, us)]
+    for point in prior:
+        db = frozen[point["db"]]
+        backups.append(Backup(point["date"], db, paths[db["original"] + ".sha256"],
+                              frozen[point["meta"]], source, None))
+    require(all(b.checksum["size"] <= 65536 and (not b.meta or b.meta["size"] <= 65536)
+                for b in backups), "size")
+    return backups
+
+
 def inventory(data, root):
     doc = decode(data)
-    require(set(doc) == {"version", "root", "snapshot_id", "counts", "items", "daily"})
-    require(type(doc["version"]) is int and doc["version"] == 1 and doc["root"] == root)
+    fields = {"version", "root", "snapshot_id", "counts", "items", "daily"}
+    version = doc["version"]
+    require(type(version) is int and version in (1, 2) and doc["root"] == root)
+    if version == 1:
+        require(not any(name in os.environ for name in V2_PINS.values()), "pin")
+        fixed = FIXED
+    else:
+        fields.update(("baseline", "inspector", "timer"))
+        fixed = V2_FIXED
+    require(set(doc) == fields)
     require(re.fullmatch("[a-f0-9]{32}", doc["snapshot_id"]))
     counts = doc["counts"]
     require(REQUIRED <= counts.keys() <= REQUIRED | {"artifact"})
     require(all(number(n, MAX_FILES) and n > 0 for n in counts.values()))
-    require(all(counts[k] == n for k, n in FIXED.items()))
+    require(all(counts[k] == n for k, n in fixed.items()))
     rows = doc["items"]
     require(type(rows) is list and len(rows) == sum(counts.values()) <= MAX_FILES)
     items, names, targets = {}, set(), set()
@@ -133,7 +253,7 @@ def inventory(data, root):
             require(parent not in targets)
             parent = os.path.dirname(parent)
     daily_count = check_archive(doc["daily"], items)
-    return doc["snapshot_id"], items, daily_count
+    return doc["snapshot_id"], items, daily_count, extension(doc, items) if version == 2 else []
 
 
 def stamp(s):
@@ -235,7 +355,68 @@ def integrity(db, size):
     return page_size
 
 
-def restore(stream, size, unchanged):
+def tracker_state(db, journal):
+    """Read the fields recorded by the two producers from the restored image."""
+    require(db.execute("PRAGMA application_id").fetchone() == (APP_ID,) and
+            db.execute("PRAGMA user_version").fetchone() == (2,), "tracker")
+    tables = {r[1] for r in db.execute("PRAGMA main.table_list") if r[2] == "table"}
+    require({"events", "control"} <= tables, "tracker")
+    count, first, seq = db.execute(
+        "SELECT COUNT(*), MIN(seq), COALESCE(MAX(seq), 0) FROM events"
+    ).fetchone()
+    require(type(seq) is int and count == seq and (not count or first == 1), "tracker")
+    rows = db.execute("SELECT id, stopped, version, restore_pending FROM control").fetchmany(2)
+    require(len(rows) == 1, "tracker")
+    key, stopped, version, pending = rows[0]
+    require(key == 1 and stopped in (0, 1) and pending in (0, 1) and number(version, 2**63 - 1),
+            "tracker")
+    return seq, dict(stopped=bool(stopped), version=version, restore_pending=bool(pending)), journal
+
+
+def check_producer(backup, observed):
+    """Only the deployed ad37de08 pair and 67f7d55f triplet wire formats."""
+    db = backup.db
+    seq, control, journal = observed[db["id"]]
+    path = db["original"]
+    name = os.path.basename(path)
+    checksum = observed[backup.checksum["id"]]
+    report = dict(sha256=db["sha256"], size=db["size"], last_seq=seq,
+                  user_version=2, application_id=APP_ID)
+    zone = ZoneInfo(LOCAL)
+    if backup.meta is None:
+        midnight = datetime.fromisoformat(backup.day).replace(tzinfo=zone)
+        day_us = int(midnight.timestamp()) * 1_000_000
+        uuid4 = r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
+        require(re.fullmatch(rf"bettracker-{day_us}-{uuid4}\.sqlite", name)
+                and journal == b"\2\2" and checksum == canonical(report), "inspector")
+        return
+
+    us = decode(checksum)["created_us"]
+    require(number(us, 2**63 - 1) and (backup.created_us is None or us == backup.created_us),
+            "timer")
+    utc = datetime.fromtimestamp(us // 1_000_000, timezone.utc)
+    stamp = utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    prefix = f"bettracker-{utc:%Y%m%dT%H%M%SZ}-seq{seq}-"
+    require(utc.astimezone(zone).date().isoformat() == backup.day and journal == b"\1\1"
+            and re.fullmatch(prefix + r"[0-9a-f]{8}\.sqlite3", name), "timer")
+    report.update(created_us=us, created_at=stamp, size_bytes=db["size"], schema_version=2, seq=seq)
+    require(checksum == canonical(report) + b"\n", "timer")
+    common = dict(filename=name, backup_path=path, manifest_path=backup.checksum["original"],
+                  verified_at=stamp, verified_at_us=us, sha256=db["sha256"],
+                  sha256_prefix=db["sha256"][:12], size_bytes=db["size"], seq=seq,
+                  last_seq=seq, schema_version=2, application_id=APP_ID)
+    checks = dict.fromkeys(("path", "no_sidecars", "manifest", "size", "sha256", "restore_stage",
+                            "sqlite_integrity", "foreign_keys", "schema", "ledger_continuity"), True)
+    verification = dict(**common, ok=True, checks=checks, immutable_open=True,
+                        expected_sha256=db["sha256"], sidecars_found=[], error_codes=[], errors=[],
+                        journal_rows=seq, control=control)
+    meta = dict(**common, format_version=1, verified=True, created_at=stamp, created_us=us,
+                source_db_name=os.path.basename(backup.source), journal_mode="delete",
+                verify_result=verification)
+    require(observed[backup.meta["id"]] == canonical(meta) + b"\n", "timer")
+
+
+def restore(stream, size, unchanged, tracker):
     # Only the already authenticated, closed, private snapshot is eligible.
     fd = stream.fileno()
     header = os.pread(fd, 100, 0)
@@ -258,10 +439,12 @@ def restore(stream, size, unchanged):
 
             source.backup(target, pages=2048, progress=progress, sleep=0)
             require(integrity(target, size) == page_size, "backup")
+            result = tracker_state(target, header[18:20]) if tracker else None
     unchanged()
+    return result
 
 
-def verify_item(stream, row, snapshot_id, unchanged):
+def verify_item(stream, row, snapshot_id, unchanged, selected):
     size = row["size"]
     reserve(size + GIB // 2)
     if row["role"] in DB_ROLES:
@@ -273,8 +456,7 @@ def verify_item(stream, row, snapshot_id, unchanged):
             digest.update(block)
             remaining -= len(block)
         require(not stream.read(1) and digest.hexdigest() == row["sha256"], "digest")
-        restore(stream, size, unchanged)
-        return
+        return restore(stream, size, unchanged, selected)
     # An individual file is the entire restoration unit. Materialize it in
     # private memory, without interpreting paths, unpacking or executing it.
     data = stream.read(size)
@@ -287,6 +469,7 @@ def verify_item(stream, row, snapshot_id, unchanged):
                 and marker["snapshot_id"] == snapshot_id and marker["closed"] is True
                 and marker["offline"] is True and marker["collection"] is False
                 and marker["live"] is False, "offline")
+    return data if selected else None
 
 
 def audit(root, payload, items):
@@ -329,8 +512,10 @@ def run(root, payload, seal):
         script_before, _ = control(root, "rollback.py", verifier_pin, 1 << 18)
     listing(root, layout)
     manifest_before, raw = control(root, "inventory.json", inventory_pin, 8 << 20)
-    snapshot_id, items, daily_count = inventory(raw, cwd)
+    snapshot_id, items, daily_count, backups = inventory(raw, cwd)
     files = audit(root, payload, items)
+    selected = {row["id"] for b in backups for row in (b.db, b.checksum, b.meta) if row}
+    observed = {}
 
     def unchanged(key=None):
         require(stamp(os.fstat(root)) == root_before and os.getcwd() == cwd, "race")
@@ -345,8 +530,13 @@ def run(root, payload, seal):
     for key, row in items.items():
         unchanged()
         with reading(payload, key, files[key]) as stream:
-            verify_item(stream, row, snapshot_id, lambda key=key: unchanged(key))
+            result = verify_item(stream, row, snapshot_id, lambda key=key: unchanged(key),
+                                 key in selected)
+            if key in selected:
+                observed[key] = result
         restored += row["role"] in DB_ROLES
+    for backup in backups:
+        check_producer(backup, observed)
     require(audit(root, payload, items) == files, "race")
     unchanged()
     if seal:

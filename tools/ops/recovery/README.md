@@ -1,4 +1,4 @@
-# Offline skúška obnovy v1
+# Offline skúška obnovy v1 a v2
 
 Len pre povereného operátora. Linux, Python 3.13 so štandardným `sqlite3`, reálne aj
 efektívne UID 0, efektívne GID 0. `rollback.py` pracuje v aktuálnom adresári
@@ -25,7 +25,7 @@ nespúšťa služby a nevykonáva návrat do prevádzky.
    recenzovaného skriptu ulož **mimo snímky** spolu s jej ID, cestou a účelom.
    Neodvodzuj ich pri kontrole zo snímky ani z indexu záloh.
 
-### Formát `inventory.json`
+### Formát `inventory.json` v1
 
 UTF-8, presné kľúče bez duplicít. Všetky SHA-256 sú 64 malých hexadecimálnych znakov.
 
@@ -58,6 +58,91 @@ UTF-8, presné kľúče bez duplicít. Všetky SHA-256 sú 64 malých hexadecim�
   za `.sha256`), `meta_sha256` (odtlačok tohto súboru).
   Žiadne duplicitné kópie. Pôvod a výber posledných troch plánovaných bodov
   potvrď podľa služby, samotná zhodnosť bajtov ich nerozlišuje.
+
+### V2: uzavretý stav z 28. 12. 2026
+
+V2 vyžaduje presne pôvodných 139 súborov a päť nových. Pred zachytením musí
+poverený operátor nezávisle overiť a súkromne uložiť:
+
+1. Autentizovaný inventár W0B z 27. 12. s jeho pôvodným externým SHA-256,
+   karanténu, reverzný manifest a doklad služby o plánovaných bodoch 25.–27. 12.
+   Každému bodu priraď konkrétnu DB, `.sha256` a `.meta.json`.
+2. Pre každého nového zapisovača osobitne: skutočne bežiacu revíziu a odtlačky
+   kódu, identitu procesu, zdrojovej DB, cieľového adresára a publikovaných
+   súborov, miestny deň a pásmo. Z nezávislého záznamu musí byť jasné, kto
+   vytvoril práve tieto položky. Pri časovači dolož aktiváciu časovačom, účinnú
+   jednotku, wrapper, konfiguráciu, úspech `backup` aj `verify-latest` a väzbu
+   na tú istú publikáciu. Službu možno spustiť aj ručne. Názov, `mtime`,
+   čas štartu služby ani manifest samy pôvod nedokazujú.
+3. Výlučnosť po odstavení starého Inspectora a časovača a dobehnutí zálohy
+   podľa schváleného postupu; žiadny ďalší zapisovač ani rotácia. Porovnaj
+   úplný súpis pred aj po kopírovaní, identity, vlastníctvo, práva, časy, veľkosti
+   a celé SHA-256 vrátane sprievodných súborov. Over aj 26 aktuálnych DB,
+   mapovanie Pilot a stav WAL. Zachovaj celý archív aj karanténu mimo rotácie.
+
+**STOP** pri chýbajúcom alebo rozpornom dôkaze. Stav 68/73, ďalší deň, nové
+súbory, zmenený pôvodný materiál alebo iný formát vyžadujú nové posúdenie.
+Nič nevynechaj ani spätne nedopĺňaj. Pôvodnú uzavretú snímku možno skontrolovať
+aj neskôr s jej pôvodnými pinmi.
+
+#### Presný kontrakt odovzdania
+
+Zachovaj polia a pravidlá v1 s týmito zmenami: `version:2`, `legacy_db:69`,
+`legacy_file:75` (69 `.sha256`, 6 `.meta.json`), `daily` pre 26.–28. 12.
+a tri povinné objekty `baseline`, `inspector`, `timer`. Všetky archívne cesty
+majú jedného priameho rodiča; z iných rolí pod ním smú byť iba pôvodné cesty
+`helper`. Všetky dátumy sú `YYYY-MM-DD`, `timezone` vždy `Europe/Bratislava`.
+
+- `baseline` má presne `date` (`2026-12-27`), `timezone`, `evidence` (W0B),
+  `schedule` (historický doklad služby), `items` a `daily` (pôvodné tri
+  referencie 25.–27. v tvare v1). `items` je nezávisle schválené mapovanie
+  pôvodného súpisu na 232 úplných riadkov v1: 67 `legacy_db`, 72 `legacy_file`,
+  92 `helper`, 1 `reverse`. Zachovaj ich ID. Prvé dva body nového `daily`
+  sú presne posledné dva z `baseline.daily`, tretí odkazuje na DB a metadáta
+  nového časovača. Inspector sa medzi plánované body nezapočíta.
+- `inspector` aj `timer` majú `snapshot_id` tejto snímky, `baseline_sha256`
+  (externý pin objektu `baseline`), `date` (`2026-12-28`), `timezone`, `source`
+  (zhodná absolútna `original` aktuálneho BetTrackera v `sqlite`), `writer`,
+  `revision`, `evidence` a `items`. V `items` sú v poradí DB (`legacy_db`),
+  jej `.sha256` a iba pri časovači jej `.meta.json` (obe `legacy_file`).
+  Všetky tri zoznamy `items` sa vzájomne vylučujú a každý riadok vrátane ID,
+  roly, pôvodnej cesty, atribútov, veľkosti a digestu musí byť totožný
+  s riadkom v hlavnom `items`.
+  - `writer: "inspector"`, `revision: "ad37de08e4dbf666de8a57cb6d772682dfa7c59b"`.
+    Presný názov `bettracker-1798412400000000-<uuid4>.sqlite`, malé písmená
+    a pomlčky. Číslo je začiatok bratislavského dňa v µs od epochy
+    (27. 12. 23:00 UTC). Skutočný čas zápisu dolož osobitne. `.sha256` je
+    kanonický JSON bez LF: `application_id`, `last_seq`, `sha256`, `size`,
+    `user_version`. Žiadne dopísané časové polia.
+  - `writer: "surebet-server-bettracker-backup.timer"`,
+    `revision: "67f7d55f6ca09331488c68fc9f65c6267cf3643e"`. Navyše len `timer`
+    má `created_us`: presné celé µs z oboch autentizovaných manifestov.
+    Musia spadať do sekundy 03:19:05 CET, teda názov
+    `bettracker-20261228T021905Z-seq<last_seq>-<8 malých hex>.sqlite3`.
+    Ak je známy iba štart služby alebo nesedí sekunda, STOP. Neodhaduj µs.
+- Každé `evidence` a `schedule` je presne `{"id":"…","sha256":"…"}` pre
+  samostatný neprázdny `metadata` s jedinečným digestom. Použi pôvodné bajty
+  W0B, historického dokladu a dvoch nezávislých dokladov zapisovačov. Ich obsah
+  a správnosť mapovania overuje externý schvaľovateľ. Skript kontroluje väzbu
+  na autentizované bajty, nevydáva doklady o pôvode.
+
+Pri všetkých štyroch plánovaných bodoch ponechaj pôvodné kanonické JSON oboch
+manifestov s jedným LF podľa `67f7d55f`, vrátane absolútnych ciest, UTC,
+`source_db_name` a celého úspešného `verify_result`. Limit jednotlivých
+kontrolovaných manifestov je 64 KiB. Týchto päť konkrétnych DB musí byť
+osobný BetTracker v2 (Inspector WAL, časovač DELETE). Kontrolujú sa aj údaje
+obnovenej DB o verzii, poradí a pri časovači o stave `control`.
+
+**Externé piny:** pred oboma spusteniami v2 exportuj okrem dvoch spoločných
+pinov aj `RECOVERY_W0B_SHA256` (pôvodné bajty) a `RECOVERY_BASELINE_SHA256`,
+`RECOVERY_INSPECTOR_SHA256`, `RECOVERY_TIMER_SHA256` (každý pre príslušný
+samostatne schválený objekt). Pre tieto tri objekty sa SHA-256 počíta z
+`json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")`
+bez LF, so zachovaním poradia v zoznamoch. Schvaľovateľ vychádza z nezávislých
+podkladov, viaže všetky piny na verziu, snímku a účel; uschová ich dôveryhodným
+kanálom mimo snímky. Až potom schváli presné bajty celého inventára.
+Pri v1 nesmie byť nastavený žiadny zo štyroch pinov v2. Nikdy nemeň verziu
+ani sadu pinov po neúspechu.
 
 ### Prevod podkladov na položky
 
@@ -130,7 +215,8 @@ authenticate rollback.py || exit 1
 python3.13 -ISB rollback.py --check
 ```
 
-Vyžaduj aktuálne rc=0 a `CHECKED sqlite=93 files=N daily=3` s očakávaným N.
+Vyžaduj aktuálne rc=0 a `CHECKED sqlite=93 files=N daily=3` pre v1 alebo
+`CHECKED sqlite=95 files=N daily=3` pre v2 s očakávaným N zo súčtu `counts`.
 `SEALED` iba potvrdí inštaláciu po skúške. Pri chybe, signáli, chýbajúcom
 výsledku alebo prerušení zastav postup, uchovaj stav, nepouži staré potvrdenie
 ani čiastočnú inštaláciu. Nové zapečatenie patrí do novej snímky.
@@ -144,6 +230,8 @@ rozmer, `integrity_check` aj `foreign_key_check` na oboch stranách, po jednej D
 Pri ostatných súboroch overí načítanie celej kópie do RAM a odtlačok. Nepotvrdzuje
 význam pôvodných dokladov, platnosť konfigurácie, aktuálnosť externých pinov,
 stav služieb, chýbajúci WAL pri zbere ani fyzickú nezávislosť úložiska.
+Každá DB sa obnovuje samostatne. Spoločný časový rez, logickú konzistenciu
+medzi DB a aplikačnú obnovu musí koordinátor overiť osobitne.
 
 ## Ručný návrat po samostatnom schválení
 
@@ -169,6 +257,7 @@ Ako neprivilegovaný používateľ v prázdnom pracovnom adresári so samostatn�
 súkromným `TMPDIR` spusti `python3.13 -ISB /cesta/test_rollback.py -v`.
 Potrebuje `/bin/sh`, `python3.13` v `PATH`, tento návod a oba skripty spolu,
 SQLite s `backup`, `setconfig`, FK a prístup cez `/dev/fd` (Mac) alebo
-`/proc/self/fd` (Linux). Na Linuxe treba aj `/proc/meminfo` a uvedenú rezervu.
+`/proc/self/fd` (Linux). V2 vyžaduje systémové údaje pásma `Europe/Bratislava`.
+Na Linuxe treba aj `/proc/meminfo` a uvedenú rezervu.
 Test používa syntetické súbory, pri skúške funkcie `authenticate` simuluje
 vlastníctvo v údajoch `stat`. Produkčný vstup root vyžaduje samostatné overenie.

@@ -13,6 +13,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import closing
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import patch
 
@@ -140,7 +141,7 @@ os.read = exchange
 """), 0)
 
 
-class Recovery(unittest.TestCase):
+class Fixture(unittest.TestCase):
     def setUp(self):
         self.assertNotEqual(os.getuid(), 0, "only unprivileged disposable fixtures")
         self.assertTrue(SCRIPT.is_file(), "missing standalone verifier")
@@ -220,6 +221,8 @@ class Recovery(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertRegex(result.stderr, r"\AFAIL [a-z_]+\n\Z")
 
+
+class Recovery(Fixture):
     def test_seal_then_fresh_standalone_restore_without_repository(self):
         self.success()
         self.assertEqual(self.installed.read_bytes(), SCRIPT.read_bytes())
@@ -253,6 +256,13 @@ class Recovery(unittest.TestCase):
         self.doc["items"][-1]["uid"] = 1
         write(self.root / "inventory.json", json.dumps(self.doc).encode())
         self.denied(check=True)
+
+    def test_v2_trust_context_cannot_authorize_a_valid_v1_snapshot(self):
+        for key in ("W0B", "BASELINE", "INSPECTOR", "TIMER"):
+            pin = f"RECOVERY_{key}_SHA256"
+            self.pins[pin] = "d" * 64
+            self.denied()
+            del self.pins[pin]
 
     def test_inventory_can_only_describe_this_snapshot(self):
         raw = json.dumps(self.doc).encode()
@@ -590,6 +600,314 @@ command.__globals__["integrity"] = unexpected
 """)
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stderr, "FAIL race\n")
+
+
+def canonical(obj):
+    return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+class VersionTwo(Fixture):
+    """Synthetic evidence, including the two different deployed sidecar formats."""
+
+    def put(self, key, role, original, data):
+        row = self.items.get(key)
+        if row is None:
+            row = self.items[key] = dict(id=key, role=role, uid=1, gid=1, mode="0600", mtime_ns=1)
+            self.doc["items"].append(row)
+            self.doc["counts"][role] += 1
+        if role == "metadata":
+            row.update(uid=None, gid=None, mode=None, mtime_ns=None)
+        row.update(original=original, size=len(data), sha256=write(self.payload / key, data))
+        return row
+
+    def evidence(self, key):
+        row = self.put(key, "metadata", None, b"synthetic independent record: " + key.encode())
+        return dict(id=key, sha256=row["sha256"])
+
+    def tracker(self, key, name, seq, *, wal=False):
+        path = self.root.parent / key
+        database(path, wal=wal)
+        with closing(sqlite3.connect(path)) as db:
+            db.executescript("""
+                PRAGMA application_id=0x42545452;
+                PRAGMA user_version=2;
+                CREATE TABLE events(seq INTEGER PRIMARY KEY);
+                CREATE TABLE control(id INTEGER PRIMARY KEY, stopped, version, restore_pending);
+                INSERT INTO control VALUES(1,1,7,0);
+            """)
+            db.executemany("INSERT INTO events VALUES(?)", ((i,) for i in range(1, seq + 1)))
+            db.commit()
+        return self.put(key, "legacy_db", "/archive/" + name, path.read_bytes())
+
+    def scheduled(self, day, us, seq, db_id, sha_id, meta_id):
+        name = f"bettracker-202612{day}T021905Z-seq{seq}-a123b456.sqlite3"
+        db = self.tracker(db_id, name, seq)
+        stamp = f"2026-12-{day}T02:19:05Z"
+        shared = dict(application_id=0x42545452, schema_version=2, seq=seq, last_seq=seq,
+                      sha256=db["sha256"], size_bytes=db["size"])
+        manifest = dict(**shared, user_version=2, created_at=stamp, created_us=us, size=db["size"])
+        sha = self.put(sha_id, "legacy_file", db["original"] + ".sha256", canonical(manifest) + b"\n")
+        common = dict(**shared, filename=name, backup_path=db["original"], manifest_path=sha["original"],
+                      verified_at=stamp, verified_at_us=us, sha256_prefix=db["sha256"][:12])
+        verify = dict(**common, ok=True, immutable_open=True, expected_sha256=db["sha256"],
+                      sidecars_found=[], error_codes=[], errors=[], journal_rows=seq,
+                      control=dict(stopped=True, version=7, restore_pending=False),
+                      checks=dict.fromkeys("path no_sidecars manifest size sha256 restore_stage "
+                                           "sqlite_integrity foreign_keys schema ledger_continuity".split(), True))
+        meta = dict(**common, format_version=1, verified=True, created_at=stamp, created_us=us,
+                    source_db_name="tracker.db", journal_mode="delete", verify_result=verify)
+        aux = self.put(meta_id, "legacy_file", db["original"] + ".meta.json", canonical(meta) + b"\n")
+        point = dict(date=f"2026-12-{day}", db=db_id, meta=meta_id, sha256=db["sha256"],
+                     meta_sha256=aux["sha256"])
+        return [db, sha, aux], point
+
+    def setUp(self):
+        super().setUp()
+        self.items["sqlite_0"]["original"] = "/source/tracker.db"
+        for row in self.items.values():
+            if row["role"] in {"legacy_db", "legacy_file"}:
+                row["original"] = row["original"].replace("/unmounted/", "/archive/")
+        prior = []
+        for i, us in enumerate((1798165145100000, 1798251545200000, 1798337945300000)):
+            _, point = self.scheduled(25 + i, us, i + 1, f"legacy_db_{i}", f"legacy_file_{i}",
+                                      f"legacy_file_{67 + i}")
+            prior.append(point)
+        frozen = [r for r in self.items.values()
+                  if r["role"] in {"legacy_db", "legacy_file", "helper", "reverse"}]
+        base = dict(date="2026-12-27", timezone="Europe/Bratislava", items=deepcopy(frozen),
+                    daily=prior, evidence=self.evidence("w0b"), schedule=self.evidence("historical"))
+        self.pins["RECOVERY_W0B_SHA256"] = base["evidence"]["sha256"]
+        inspector = self.tracker(
+            "midnight", "bettracker-1798412400000000-a1234567-89ab-4cde-8fed-0123456789ab.sqlite",
+            4, wal=True)
+        report = dict(sha256=inspector["sha256"], size=inspector["size"],
+                      application_id=0x42545452, user_version=2, last_seq=4)
+        check = self.put("midnight_sha", "legacy_file", inspector["original"] + ".sha256",
+                         canonical(report))
+        timer, point = self.scheduled(28, 1798424345123456, 5, "timer_db", "timer_sha", "timer_meta")
+        common = dict(snapshot_id=self.doc["snapshot_id"], baseline_sha256=digest(canonical(base)),
+                      date="2026-12-28", timezone="Europe/Bratislava", source="/source/tracker.db")
+        self.doc.update(
+            version=2, baseline=base, daily=deepcopy(prior[1:] + [point]),
+            inspector=dict(**common, writer="inspector", revision="ad37de08e4dbf666de8a57cb6d772682dfa7c59b",
+                           evidence=self.evidence("inspector_record"), items=deepcopy([inspector, check])),
+            timer=dict(**common, writer="surebet-server-bettracker-backup.timer",
+                       revision="67f7d55f6ca09331488c68fc9f65c6267cf3643e", created_us=1798424345123456,
+                       evidence=self.evidence("timer_record"), items=deepcopy(timer)))
+        self.approve()
+
+    def approve(self, *, link_baseline=True):
+        # Test-only issuer. Negative cases can independently re-pin malformed input.
+        if link_baseline:
+            for group in ("inspector", "timer"):
+                self.doc[group]["baseline_sha256"] = digest(canonical(self.doc["baseline"]))
+        for key in ("baseline", "inspector", "timer"):
+            self.pins[f"RECOVERY_{key.upper()}_SHA256"] = digest(canonical(self.doc[key]))
+        self.pin()
+
+    def test_seal_then_standalone_check_reads_all_95_restores(self):
+        self.assertEqual((self.doc["counts"]["legacy_db"], self.doc["counts"]["legacy_file"]), (69, 75))
+        for check in (False, True):
+            if check:
+                shutil.rmtree(self.trusted.parent)
+            result = self.invoke(check=check, inject="""
+import sqlite3
+connect = sqlite3.connect
+readbacks = []
+class Observed(sqlite3.Connection):
+    def backup(self, target, **kw):
+        super().backup(target, **kw)
+        if target.execute("SELECT k FROM child").fetchall() != [("fixture",)]:
+            raise RuntimeError
+        calls = []
+        target.set_trace_callback(calls.append)
+        readbacks.append(calls)
+sqlite3.connect = lambda *a, **kw: connect(*a, **kw, factory=Observed)
+invoke = command
+def command():
+    rc = invoke()
+    if rc == 0 and (len(readbacks) != 95 or not all("PRAGMA integrity_check" in c and
+                         "PRAGMA foreign_key_check" in c for c in readbacks)):
+        return 2
+    return rc
+""")
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(result.stdout, "CHECKED sqlite=95 files=276 daily=3\n"
+                             if check else "SEALED\n")
+
+    def test_no_extension_authorized_by_inventory_alone_or_stale_pins(self):
+        for check in (False, True):
+            if check:
+                self.success()
+            for name in ("W0B", "BASELINE", "INSPECTOR", "TIMER"):
+                key = f"RECOVERY_{name}_SHA256"
+                trusted = self.pins.pop(key)
+                self.denied(check=check)
+                self.pins[key] = "b" * 64
+                self.denied(check=check)
+                self.pins[key] = trusted
+            for key in ("baseline", "inspector", "timer"):
+                self.doc[key]["items"].reverse()
+                self.pin()  # only authorize the new inventory
+                self.denied(check=check)
+                self.doc[key]["items"].reverse()
+                self.pin()
+
+    def test_pinned_partitions_dates_writers_and_references_are_exact(self):
+        self.success()
+        base, inspector, timer = (self.doc[k] for k in ("baseline", "inspector", "timer"))
+        prior = base["daily"]
+        for obj, key, wrong in (
+                (self.doc, "daily", prior), (self.doc, "daily", [prior[0], *self.doc["daily"][1:]]),
+                (prior[0], "date", "2026-12-24"), (prior[1], "db", prior[0]["db"]),
+                (prior[0], "meta", prior[1]["meta"]), (prior[0], "sha256", prior[1]["sha256"]),
+                (self.doc["daily"][2], "date", "2026-12-29"),
+                (self.doc["daily"][2], "meta", "timer_sha"),
+                (self.doc["daily"][2], "meta_sha256", "0" * 64),
+                (base, "items", base["items"][:-1]), (base, "items", base["items"] + base["items"][:1]),
+                (base, "schedule", base["evidence"]), (base, "date", "2026-12-26"),
+                (inspector, "writer", timer["writer"]), (timer, "revision", inspector["revision"]),
+                (inspector, "date", "2026-12-27"), (timer, "timezone", "UTC"),
+                (timer, "source", "/unmounted/sqlite_1"), (timer, "items", inspector["items"]),
+                (inspector, "items", [inspector["items"][0], timer["items"][1]]),
+                (timer, "created_us", 1798424345123457), (timer, "baseline_sha256", "0" * 64),
+                (inspector, "snapshot_id", "b" * 32), (inspector, "evidence", timer["evidence"]),
+                (timer["evidence"], "sha256", "1" * 64), (inspector["evidence"], "id", "config_0"),
+                (timer["items"][0], "size", True), (timer["items"][0], "role", "sqlite"),
+                (inspector["items"][1], "sha256", timer["items"][1]["sha256"])):
+            with self.subTest(field=key):
+                old = obj[key]
+                obj[key] = wrong
+                self.approve(link_baseline=key != "baseline_sha256")
+                self.denied(check=True)
+                obj[key] = old
+
+    def test_inventory_cannot_replace_frozen_files_or_either_extension(self):
+        self.success()
+        for key in ("legacy_db_66", "legacy_file_70", "helper_0", "reverse_0", "midnight",
+                    "midnight_sha", "timer_db", "timer_sha", "timer_meta"):
+            self.items[key]["uid"] += 1
+            self.pin()
+            self.denied(check=True)
+            self.items[key]["uid"] -= 1
+        self.pin()
+        for key in ("w0b", "historical", "inspector_record", "timer_record", "timer_meta"):
+            path = self.payload / key
+            data = path.read_bytes()
+            write(path, b"x" * len(data))
+            self.denied(check=True)
+            write(path, data)
+        path = self.payload / "midnight"
+        path.unlink()
+        os.link(self.payload / "timer_db", path)
+        self.denied(check=True)
+
+    def test_no_omissions_extra_files_or_partial_day(self):
+        self.success()
+        extra = self.put("extra", "artifact", "/archive/unlisted.sha256", b"unlisted")
+        self.pin()
+        self.denied(check=True)
+        (self.payload / "extra").unlink()
+        self.doc["items"].remove(extra)
+        self.doc["counts"]["artifact"] -= 1
+        for row in reversed(self.doc["timer"]["items"]):
+            (self.payload / row["id"]).unlink()
+            self.doc["items"].remove(row)
+            self.doc["counts"][row["role"]] -= 1
+            self.pin()
+            self.denied(check=True)
+        del self.doc["timer"]
+        self.doc["daily"] = self.doc["baseline"]["daily"]
+        self.pins.pop("RECOVERY_TIMER_SHA256")
+        self.pin()
+        self.denied(check=True)
+
+    def repin_file(self, key, data):
+        row = self.items[key]
+        self.put(key, row["role"], row["original"], data)
+        for group in ("baseline", "inspector", "timer"):
+            for member in self.doc[group]["items"]:
+                if member["id"] == key:
+                    member.update(row)
+        for point in self.doc["daily"] + self.doc["baseline"]["daily"]:
+            if key == point["meta"]:
+                point["meta_sha256"] = row["sha256"]
+            if key == point["db"]:
+                point["sha256"] = row["sha256"]
+        self.approve()
+
+    def test_timer_with_matching_digests_but_invalid_first_sequence_is_not_verified(self):
+        old = self.items["timer_db"]["sha256"]
+        path = self.payload / "timer_db"
+        with closing(sqlite3.connect(path)) as db:
+            db.execute("UPDATE events SET seq=0 WHERE seq=1")
+            db.commit()
+        self.repin_file("timer_db", path.read_bytes())
+        new = self.items["timer_db"]["sha256"]
+        self.assertNotEqual(old, new)
+        for key in ("timer_sha", "timer_meta"):
+            raw = (self.payload / key).read_bytes()
+            self.repin_file(key, raw.replace(old.encode(), new.encode())
+                            .replace(old[:12].encode(), new[:12].encode()))
+        self.denied()
+        self.assertFalse(self.installed.exists())
+
+    def test_swapping_pinned_files_or_relabeling_current_inventory_cannot_recombine_evidence(self):
+        for left, right in (("timer_db", "midnight"), ("midnight_sha", "timer_sha"),
+                            ("legacy_file_68", "timer_meta")):
+            first, second = self.payload / left, self.payload / right
+            a, b = first.read_bytes(), second.read_bytes()
+            self.repin_file(left, b)
+            self.repin_file(right, a)
+            self.denied()
+            self.repin_file(left, a)
+            self.repin_file(right, b)
+        self.doc["version"] = 1
+        self.pin()
+        self.denied()
+        self.assertFalse(self.installed.exists())
+
+    def test_even_reapproved_sidecars_must_match_real_producer_and_db(self):
+        self.success()
+        for key, path, value in (
+                ("midnight_sha", "last_seq", 3), ("midnight_sha", "user_version", 1),
+                ("midnight_sha", "sha256", self.items["timer_db"]["sha256"]),
+                ("midnight_sha", "size", 1), ("midnight_sha", "created_us", 1798412400000000),
+                ("timer_sha", "size_bytes", 1), ("timer_sha", "seq", 4),
+                ("timer_sha", "created_at", "2026-12-28T03:19:05Z"),
+                ("timer_meta", "verified", 1), ("timer_meta", "source_db_name", "other.db"),
+                ("timer_meta", "verify_result.checks.schema", False),
+                ("timer_meta", "verify_result.control.version", 8),
+                ("timer_meta", "verify_result.ok", False),
+                ("timer_meta", "verify_result.sha256", self.items["midnight"]["sha256"]),
+                ("timer_meta", "manifest_path", self.items["midnight_sha"]["original"]),
+                ("legacy_file_67", "verified", False), ("legacy_file_68", "created_us", 1)):
+            with self.subTest(key=key, field=path):
+                data = (self.payload / key).read_bytes()
+                obj = dest = json.loads(data)
+                *parents, field = path.split(".")
+                for parent in parents:
+                    dest = dest[parent]
+                dest[field] = value
+                self.repin_file(key, canonical(obj) + (b"" if key == "midnight_sha" else b"\n"))
+                self.denied(check=True)
+                self.repin_file(key, data)
+        raw = (self.payload / "midnight_sha").read_bytes()
+        self.repin_file("midnight_sha", b'{"last_seq":4,' + raw[1:])
+        self.denied(check=True)
+
+    def test_no_midnight_aliases_wrong_uuid_or_recombined_directory(self):
+        self.success()
+        for old, new in (("1798412400000000", "1798416000000000"), ("-4cde-", "-1cde-"),
+                         ("/archive/", "/other/"), (".sqlite", ".sqlite3")):
+            for row in self.doc["inspector"]["items"]:
+                row["original"] = row["original"].replace(old, new)
+                self.items[row["id"]].update(row)
+            self.approve()
+            self.denied(check=True)
+            for row in self.doc["inspector"]["items"]:
+                row["original"] = row["original"].replace(new, old)
+                self.items[row["id"]].update(row)
 
 
 if __name__ == "__main__":
