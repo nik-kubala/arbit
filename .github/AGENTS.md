@@ -11,6 +11,8 @@ v `runner.temp`, mimo repozitára.
 na tom istom runneri. Každá má vlastný dočasný pracovný adresár.
 Pri zmene skupín over, že chyba v ktorejkoľvek z nich ukončí úlohu
 s nenulovým kódom. Samotné `wait` bez PID túto záruku nedáva.
+Po oboch skupinách v **Python testy** spusti `python3 -m unittest surebet.tests_runner`
+v novom dočasnom adresári pred kontrolou čistoty repozitára.
 
 Lokálne spúšťaj jednotlivé príkazy z workflow s Pythonom 3.13 a Node 22.
 Kontroly publikácie a overenia epizód spusti z koreňa repozitára takto:

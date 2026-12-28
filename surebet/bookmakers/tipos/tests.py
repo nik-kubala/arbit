@@ -383,30 +383,21 @@ def test_semantics_rules():
     assert team.semantics.side == "away"
 
 
-def _first(tid, sport, name=None):
-    """(fixture, market) prvého zaznamenaného trhu typu `tid` športu `sport` s obsahom `name`."""
-    for _label, fixtures in recorded():
-        for f in fixtures:
-            if f.sport_raw != sport:
-                continue
-            for m in f.markets:
-                if m.type_id == tid and m.semantics is not None and (name is None or m.name == name):
-                    return f, m
-    raise AssertionError((tid, sport, name))
+def _market_lookup():
+    """Čítanie mnohých trhov nad jednou čerstvou sadou záznamov pre konkrétny test."""
+    rows = recorded()
 
+    def markets(tid, sport, name=None):
+        out = [(f, m) for _, fixtures in rows for f in fixtures if f.sport_raw == sport
+               for m in f.markets if m.type_id == tid and m.semantics is not None
+               and (name is None or m.name == name)]
+        assert out, (tid, sport, name)
+        return out
 
-def _markets(tid, sport, name=None):
-    """Všetky zaznamenané trhy typu `tid` športu `sport` so sémantikou (voliteľne s obsahom `name`)."""
-    out = []
-    for _label, fixtures in recorded():
-        for f in fixtures:
-            if f.sport_raw != sport:
-                continue
-            for m in f.markets:
-                if m.type_id == tid and m.semantics is not None and (name is None or m.name == name):
-                    out.append((f, m))
-    assert out, (tid, sport, name)
-    return out
+    def first(tid, sport, name=None):
+        return markets(tid, sport, name)[0]
+
+    return first, markets
 
 
 def _odds(names):
@@ -416,6 +407,7 @@ def _odds(names):
 def test_new_market_families():
     """Nové pravidlá 2026-11-23: skutočný zaznamenaný trh -> očakávaný Semantics a kľúč scannera;
     pozmenené trhy -> bez významu s dôvodom (obdobie/čiara/rozsah/verzia názvu)."""
+    _first, _ = _market_lookup()
     _B = BTTS
 
 
@@ -575,6 +567,8 @@ def test_period_team_totals_and_htft():
     """Pravidlá 2026-11-26: tímový počet v tretine/štvrtine, gemy hráča, počet setov, polčas/zápas, rozdiel
     1. štvrtiny. Zaznamenaný trh -> presný kľúč scannera; trh iného významu (iná strana/obdobie, jednosmerný
     počet, presný počet setov) -> bez významu."""
+    _first, _ = _market_lookup()
+
     def key(f, m):
         return engine_market(f.sport, m.semantics)[0]
 
@@ -656,6 +650,8 @@ def test_period_team_totals_and_htft():
 def test_intervals_dnb_dc_markets():
     """Nové intervalové/DNB/dvojtipové pravidlá 2026-11-24: zaznamenané trhy -> presné Semantics, roly
     „od:do“ a kľúč scannera; reziduálny výber bez roly; pozmenené trhy -> bez významu s dôvodom."""
+    _first, _markets = _market_lookup()
+
     def key(f, m):
         return engine_market(f.sport, m.semantics)[0]
 
@@ -789,6 +785,7 @@ def test_combo_markets():
     """Kombinované trhy (jeden trh ponuky, nie BetBuilder): každý zaznamenaný trh dá kľúč scannera a presne
     možné výsledky (Tipos vynecháva nemožné, napr. 484 s 14 výsledkami); pozmenené trhy -> bez významu."""
     from ...markets import combo_outcomes
+    _first, _markets = _market_lookup()
     seen = set()
     for (sport, tid), prefix in _COMBO_KEYS.items():
         for f, m in _markets(tid, sport):
@@ -2574,12 +2571,13 @@ def test_equivalence_with_legacy_source():
     from ...providers import tipos as legacy
 
     compared = keys = 0
+    by_name = dict(recorded())
     for name in LISTS + (f"event_{HOCKEY_MATCH}",):
         rec = load(name)
         url = api.BASE + rec["path"]
         old = legacy.parse([{"url": url, "data": legacy.compact(url, rec["response"]), "ts": rec["t"],
                              "body": legacy.safe_body(rec["body"]) or json.dumps({"EventID": rec["body"].get("EventID")})}])
-        fixtures = dict(recorded())[f"{name}.json.gz"]
+        fixtures = by_name[f"{name}.json.gz"]
         store = OddsStore(clock=lambda: rec["t"])
         from ...ingestion.adapter import BatchBuilder, Item
         store.apply(BatchBuilder("Tipos", "prematch", clock=lambda: rec["t"]).build(
