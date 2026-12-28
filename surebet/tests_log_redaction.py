@@ -421,6 +421,132 @@ class LogRedaction(unittest.TestCase):
             self.assertEqual((server.slept, server.violations), ([45], 0))
         self.assert_clean(logs)
 
+    def test_group_stakes_are_revalidated_after_concurrent_delete(self):
+        """Tip platí v t0, vyprší v t3, súbežné mazanie uvoľní chat v t6: vklady sa už nesmú odoslať."""
+        chat, stakes = -9053, "stakes-body"
+        prompt = {"message_id": 90, "text": "✍️ napíš sumu vkladu", "from": {"is_bot": True},
+                  "reply_to_message": {"message_id": 11}}
+        update = {"message": {"message_id": 91, "text": "250", "chat": {"id": chat}, "from": {"id": 5},
+                              "reply_to_message": prompt}}
+        for expires in (1003, 2000):
+            server, holding, validated = RateLimitedServer(99, 0), threading.Event(), threading.Event()
+            answer, checks, sent, threads = server.post, [], [], []
+
+            def current(_tip):
+                valid = server.clock < expires
+                checks.append(valid)
+                if len(checks) == 2:              # druhé overenie v t0; mazanie ešte drží chat
+                    validated.set()
+                return valid
+
+            def post(url, json=None, timeout=None):
+                if url.endswith("/deleteMessage") and not holding.is_set():
+                    holding.set()
+                    self.assertTrue(validated.wait(10))
+                    server.clock = 1006
+                elif url.endswith("/sendMessage"):
+                    sent.append(json["text"])
+                return answer(url, json, timeout)
+
+            def timer(delay, run):
+                def start():
+                    if not delay:
+                        threads.append(threading.Thread(target=run, daemon=True))
+                        threads[-1].start()
+                        self.assertTrue(holding.wait(10))
+                return Mock(start=start)
+
+            server.post = post
+            notifier._RETRY_AT.clear()
+            with self.subTest(expires=expires), TemporaryDirectory() as tmp, server.patched(), \
+                    patch.object(calc, "AMOUNTS_FILE", Path(tmp) / "amounts"), patch.object(calc, "_AMOUNTS", {}), \
+                    patch.object(calc, "_TIPS", {f"{chat}:11": {"chat": str(chat), "mid": 11, "parts": {}}}), \
+                    patch.object(calc, "_current_tip", current), patch.object(calc, "stakes_text", return_value=stakes), \
+                    patch.object(calc.threading, "Timer", timer):
+                calc.handle_update(MARK, update)
+                for thread in threads:
+                    thread.join(10)
+                    self.assertFalse(thread.is_alive())
+                self.assertEqual(len(sent), 1)
+                self.assertEqual(sent[0] == stakes, expires == 2000)
+                self.assertEqual("uložený" in sent[0], expires == 1003)
+                self.assertEqual(server.methods.count("deleteMessage"), 2)
+
+    def test_button_cleanup_keeps_record_when_limited(self):
+        """Čakanie otvorené súbežným odoslaním ani opakované HTTP 429 nesmú zahodiť neupravený tip."""
+        chat, wait_until = -9054, notifier._wait_until
+        for concurrent in (True, False):
+            server, opened = RateLimitedServer(1, 75 if concurrent else 5, repeat=True), []
+
+            def race(key, limit):
+                ready = wait_until(key, limit)
+                if concurrent and not opened:
+                    opened.append(True)
+                    self.run_in_thread(lambda: calc._api(MARK, "sendMessage", chat_id=chat, text=MARK))
+                return ready
+
+            notifier._RETRY_AT.clear()
+            with self.subTest(concurrent=concurrent), TemporaryDirectory() as tmp, server.patched(), \
+                    patch.object(calc, "TIPS_FILE", Path(tmp) / "tips"), patch.object(calc, "OLD_V1_TIPS", Path(tmp) / "old"), \
+                    patch.object(calc, "CLEANUP_FLAG", Path(tmp) / "flag"), patch.object(calc, "_TIPS", None), \
+                    patch.object(notifier, "_wait_until", race), self.assertLogs("surebet") as logs:
+                calc.register(chat, 21, {})
+                calc._cleanup_once([MARK], before=float("inf"))
+                self.assertFalse(calc.CLEANUP_FLAG.exists())
+                self.assertIn(f"{chat}:21", calc._TIPS)
+                self.assertIn(f"{chat}:21", calc._load_tips())
+                self.assertEqual((server.calls, server.accepted, server.violations), (1 if concurrent else 2, 0, 0))
+            self.assert_clean(logs)
+
+    def test_delete_lock_wait_stays_within_deadline(self):
+        server, key = RateLimitedServer(99, 0), notifier._retry_key(MARK, -9055)
+
+        class BusyLock:
+            def acquire(self, timeout):
+                server.clock += min(timeout, 47 * 3600)
+                notifier._RETRY_AT[key] = server.clock + 60
+                return True
+
+            def release(self):
+                pass
+
+        gate = notifier._SendGate()
+        gate.lock = BusyLock()
+        with server.patched(), patch.dict(notifier._SEND_GATES, {key: gate}, clear=True), self.assertLogs("surebet") as logs:
+            calc._delete(MARK, -9055, 17, background=False)
+        self.assertLessEqual(server.clock, 1000 + calc.DELETE_MAX_SEC)
+        self.assertEqual(server.calls, 0)
+        self.assert_clean(logs)
+
+    def test_deferred_deletes_share_one_waiting_thread(self):
+        server, chat, slept = RateLimitedServer(1, 45), -9056, []
+        with server.patched(), patch.object(calc.threading, "Timer") as timer, self.assertLogs("surebet") as logs:
+            calc._api(MARK, "sendMessage", chat_id=chat, text=MARK)
+            for mid in range(20):
+                calc._delete(MARK, chat, mid)
+            first, *others = [call.args[1] for call in timer.call_args_list]
+
+            def sleep(seconds):
+                slept.append(seconds)
+                if len(slept) == 1:
+                    for run in others:
+                        self.run_in_thread(run)
+                    self.assertEqual(server.methods, [])
+                server.sleep(seconds)
+
+            with patch.object(notifier.time, "sleep", sleep):
+                first()
+        self.assertEqual((slept, server.violations), ([45], 0))
+        self.assertEqual(server.methods, ["deleteMessage"] * 20)
+        self.assert_clean(logs)
+
+    def test_send_gates_are_released_with_last_sender(self):
+        server = RateLimitedServer(99999, 0)
+        with server.patched(), patch.dict(notifier._SEND_GATES, clear=True):
+            for chat in range(100):
+                self.assertTrue(calc._api(MARK, "sendMessage", chat_id=chat, text=MARK).ok)
+            self.assertEqual(len(notifier._SEND_GATES), 0)
+
     def test_callback_and_unauthorized_verdict(self):
         cb = {"from": {"id": MARK}, "message": {"chat": {"id": MARK}}, "data": MARK}
         with patch.object(calc, "_api"), patch.object(calc, "_tip", return_value=None), \

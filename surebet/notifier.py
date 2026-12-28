@@ -6,6 +6,7 @@ import math
 import threading
 import time
 import logging
+from contextlib import contextmanager
 
 import requests
 from dataclasses import replace
@@ -443,13 +444,28 @@ class TelegramLimited(Exception):
 
 
 class _SendGate:
-    __slots__ = ("lock", "sent")
+    __slots__ = ("lock", "sent", "users")
 
     def __init__(self):
-        self.lock, self.sent = threading.Lock(), 0
+        self.lock, self.sent, self.users = threading.Lock(), 0, 0
 
 
 _SEND_GATES: dict[tuple[str, str], _SendGate] = {}
+
+
+@contextmanager
+def _send_gate(key: tuple[str, str]):
+    """Spoločný zámok chatu; s posledným odosielateľom zanikne, aby zoznam nerástol s počtom chatov."""
+    with _RETRY_LOCK:
+        gate = _SEND_GATES.setdefault(key, _SendGate())
+        gate.users += 1
+    try:
+        yield gate
+    finally:
+        with _RETRY_LOCK:
+            gate.users -= 1
+            if not gate.users:
+                _SEND_GATES.pop(key, None)
 
 
 def _retry_key(token: str, chat_id) -> tuple[str, str]:
@@ -488,33 +504,34 @@ def telegram_send(token: str, chat_id, budget: float, post, *, allowed=None, def
     """Zavolá `post()` mimo čakania po HTTP 429; do jedného chatu odosiela naraz len jedno vlákno.
     Vráti odpoveď, None pri zamietnutí cez `allowed`, alebo vyvolá TelegramLimited.
     `allowed` beží mimo zámku, aby nemohlo uviaznuť. Ak sa počas neho alebo počas čakania na zámok
-    zmenilo okno alebo prebehlo iné odoslanie, všetko sa overí znova."""
+    zmenilo okno alebo prebehlo iné odoslanie, všetko sa overí znova.
+    Čakanie na zámok má jeden spoločný limit pre všetky kolá."""
     key = _retry_key(token, chat_id)
-    with _RETRY_LOCK:
-        gate = _SEND_GATES.setdefault(key, _SendGate())
-    limit = time.monotonic() + budget
-    for _ in range(SEND_ROUNDS):
-        seen = gate.sent
-        if not _wait_until(key, limit):
-            raise TelegramLimited
-        if allowed is not None and not allowed():
-            return None
-        if not gate.lock.acquire(timeout=max(budget, SEND_WAIT_SEC)):
-            raise TelegramLimited
-        try:
-            with _RETRY_LOCK:
-                limited = _RETRY_AT.get(key, 0.0) > time.monotonic()
-            if limited or (allowed is not None and gate.sent != seen):
-                continue
+    start = time.monotonic()
+    limit, lock_limit = start + budget, start + max(budget, SEND_WAIT_SEC)
+    with _send_gate(key) as gate:
+        for _ in range(SEND_ROUNDS):
+            seen = gate.sent
+            if not _wait_until(key, limit):
+                raise TelegramLimited
+            if allowed is not None and not allowed():
+                return None
+            if not gate.lock.acquire(timeout=max(0, lock_limit - time.monotonic())):
+                raise TelegramLimited
             try:
-                response = post()
+                with _RETRY_LOCK:
+                    limited = _RETRY_AT.get(key, 0.0) > time.monotonic()
+                if limited or (allowed is not None and gate.sent != seen):
+                    continue
+                try:
+                    response = post()
+                finally:
+                    gate.sent += 1
+                if not response.ok and response.status_code == 429:
+                    telegram_rate_limited(token, chat_id, response, default=default)
+                return response
             finally:
-                gate.sent += 1
-            if not response.ok and response.status_code == 429:
-                telegram_rate_limited(token, chat_id, response, default=default)
-            return response
-        finally:
-            gate.lock.release()
+                gate.lock.release()
     raise TelegramLimited
 
 

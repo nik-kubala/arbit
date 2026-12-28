@@ -24,6 +24,7 @@ import pickle
 import re
 import threading
 import time
+from collections import deque
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
@@ -339,8 +340,9 @@ _SESSION = requests.Session()                  # opakované spojenie (bez novéh
 _SESSION.mount("https://", requests.adapters.HTTPAdapter(pool_connections=4, pool_maxsize=WORKERS))
 
 
-def _api(token: str, method: str, *, wait: float = 0, allowed=None, **payload):
-    """`wait` = koľko sekúnd smie čakať po HTTP 429, `allowed` = overenie tesne pred odoslaním."""
+def _api(token: str, method: str, *, wait: float = 0, allowed=None, raise_limited: bool = False, **payload):
+    """`wait` = koľko sekúnd smie čakať po HTTP 429, `allowed` = overenie tesne pred odoslaním.
+    `raise_limited` = neodoslané pre čakanie ohlási výnimkou TelegramLimited namiesto None."""
     from .notifier import TelegramLimited, telegram_send
     chat = payload.get("chat_id")
     t0 = time.time()
@@ -358,6 +360,8 @@ def _api(token: str, method: str, *, wait: float = 0, allowed=None, **payload):
             token, chat, wait, post, allowed=allowed, default=5 if method == "editMessageReplyMarkup" else 3)
     except TelegramLimited:
         log.warning("Telegram %s neodoslaný: trvá čakanie po HTTP 429", method)
+        if raise_limited:
+            raise
         return None
     except requests.RequestException as ex:
         log.warning("Telegram %s nedostupný: %s", method, type(ex).__name__)
@@ -419,14 +423,42 @@ def apply_amount(token: str, chat_id, amount: float, first_mid=None, background:
         rest()
 
 
+_DELETES: dict = {}                            # čakajúce mazania podľa (ID bota, chat); každý chat obsluhuje jedno vlákno
+_DELETES_LOCK = threading.Lock()
+
+
+def _delete_now(token: str, chat, mid, limit: float) -> None:
+    for _ in range(DELETE_TRIES):
+        left = limit - time.monotonic()
+        if left <= 0:
+            return
+        r = _api(token, "deleteMessage", wait=left, chat_id=chat, message_id=mid)
+        if r is None or r.status_code != 429:
+            return
+
+
 def _delete(token: str, chat, mid, delay: float = 0, background: bool = True) -> None:
     """Zmaže správu po `delay` s; čakanie po HTTP 429 mazanie odloží, nezahodí."""
+    from .notifier import _retry_key
+    key, limit = _retry_key(token, chat), time.monotonic() + DELETE_MAX_SEC
+
     def run():
-        limit = time.monotonic() + DELETE_MAX_SEC
-        for _ in range(DELETE_TRIES):
-            r = _api(token, "deleteMessage", wait=max(0, limit - time.monotonic()), chat_id=chat, message_id=mid)
-            if r is None or r.status_code != 429:
+        with _DELETES_LOCK:
+            queue = _DELETES.get(key)
+            if queue is not None:                 # chat už obsluhuje iné vlákno, dokončí aj toto mazanie
+                queue.append((mid, limit))
                 return
+            queue = _DELETES[key] = deque([(mid, limit)])
+        while True:
+            with _DELETES_LOCK:
+                if not queue:
+                    del _DELETES[key]
+                    return
+                item = queue.popleft()
+            try:
+                _delete_now(token, chat, *item)
+            except Exception as exc:  # noqa: BLE001 – chyba jedného mazania nesmie zablokovať ďalšie
+                log.error("Mazanie správy zlyhalo: %s", type(exc).__name__)
 
     if not background:
         run()
@@ -437,7 +469,8 @@ def _delete(token: str, chat, mid, delay: float = 0, background: bool = True) ->
 
 
 def _temp(token: str, chat, text: str, reply_to=None, ttl: int = TEMP_MSG_SEC, background: bool = True, **extra) -> None:
-    """Pošle krátku správu do skupiny a po `ttl` s ju zmaže (aby sa skupina nezaplnila potvrdeniami)."""
+    """Pošle krátku správu do skupiny a po `ttl` s ju zmaže (aby sa skupina nezaplnila potvrdeniami).
+    `extra` ide do `_api`, teda aj `allowed`."""
     r = _api(token, "sendMessage", chat_id=chat, text=text, reply_to_message_id=reply_to,
              allow_sending_without_reply=True, disable_notification=True, **extra)
     try:
@@ -684,9 +717,21 @@ def _message(token: str, upd: dict, background: bool) -> None:
         if not private:                          # skupina: ukáž vklady tomu, kto napísal (dočasná správa)
             tip = _tip(chat, tip_mid) if tip_mid else None
             name = (user.get("first_name") or "").strip()
-            body = (stakes_text(tip["parts"], v) if tip and _current_tip(tip)
-                    else f"Vklad {_n(v)} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom.")
-            _temp(token, chat, f"{name}: {body}" if name else body, tip_mid, background=background)
+            stale = []
+
+            def allowed() -> bool:                # tip môže vypršať počas čakania na súbežné mazanie
+                if _current_tip(tip):
+                    return True
+                stale.append(True)
+                return False
+
+            def show(body: str, **extra) -> None:
+                _temp(token, chat, f"{name}: {body}" if name else body, tip_mid, background=background, **extra)
+
+            if tip:
+                show(stakes_text(tip["parts"], v), allowed=allowed)
+            if not tip or stale:
+                show(f"Vklad {_n(v)} {config.CURRENCY} uložený – klikni 🧮 Môj vklad pod tipom.")
     elif private:
         _api(token, "sendMessage", chat_id=chat, parse_mode="HTML", **reply,
              text=f"✅ Vklad: <b>{_n(v)} {config.CURRENCY}</b> – tipy prepočítané.")
@@ -758,7 +803,7 @@ OLD_V1_TIPS = Path("telegram_tipy.json")      # tipy z 1. verzie kalkulačky (tl
 def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -> int | None:
     """Jednorazovo odstráni tlačidlá kalkulačky zo starých tipov (staršie verzie: 50/100/200/500, 1. verzia)
     – tlačidlá ostanú len na nových tipoch. Vráti počet úprav, pri prerušení pre dlhé čakanie None."""
-    from .notifier import telegram_wait
+    from .notifier import TelegramLimited
 
     bots = {t.split(":")[0]: t for t in tokens}
     targets = []
@@ -772,16 +817,17 @@ def strip_old_buttons(tokens: list, before: float, pause: float | None = None) -
     done = 0
     for key, chat, mid, toks in targets:
         for tok in toks:
-            if not telegram_wait(tok, chat, 60):
-                return None
             for _ in range(2):
-                r = _api(tok, "editMessageReplyMarkup", chat_id=chat, message_id=mid, reply_markup={"inline_keyboard": []})
-                if r is not None and r.status_code == 429:
-                    if not telegram_wait(tok, chat, 60):
-                        return None
-                    continue
-                break
-            if r is not None and r.status_code != 429 and (r.ok or "not modified" in r.text):
+                try:
+                    r = _api(tok, "editMessageReplyMarkup", wait=60, raise_limited=True, chat_id=chat, message_id=mid,
+                             reply_markup={"inline_keyboard": []})
+                except TelegramLimited:
+                    return None
+                if r is None or r.status_code != 429:
+                    break
+            else:
+                return None                       # správa sa neupravila, záznam ponechať na ďalší štart
+            if r is not None and (r.ok or "not modified" in r.text):
                 done += 1
                 break
         if key:
