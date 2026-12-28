@@ -1,6 +1,8 @@
-// Node test čistej logiky operator_collection (bez DOM/siete). Spustenie:
+// Node test logiky operator_collection a syntetického DOM bez siete. Spustenie:
 //   node surebet/inspector/redesign/static/operator_collection.test.mjs
 import assert from "node:assert/strict";
+import { test } from "node:test";
+import { fmt } from "./core.js";
 import {
   actionAllowed,
   actionLabel,
@@ -10,6 +12,7 @@ import {
   confirmText,
   globalActionFlags,
   guardReady,
+  mountOperatorCollection,
   otherBrowserBlocked,
   sourceActionFlags,
 } from "./operator_collection.js";
@@ -123,3 +126,130 @@ for (const action of ["recover", "review"]) {
 }
 
 console.log("operator_collection.test.mjs OK");
+
+class Element extends EventTarget {
+  constructor(tag) {
+    super();
+    Object.assign(this, { tag, childNodes: [], style: { setProperty() {} } });
+  }
+  append(...nodes) { this.childNodes.push(...nodes); }
+  appendChild(node) { this.append(node); }
+  replaceChildren(...nodes) { this.childNodes = nodes; }
+  setAttribute() {}
+  remove() { this.replaceChildren(); }
+  get text() { return this.childNodes.map(n => n.text ?? n).join(""); }
+  button(label) {
+    if (this.tag === "button" && this.text === label) return this;
+    return this.childNodes.map(n => n.button?.(label)).find(Boolean);
+  }
+  click() { this.dispatchEvent(new Event("click")); }
+}
+
+const epoch = 1798761600;
+const body = { ...base, guard: { ...guardOn, last_stop_reason: "private_marker", last_stop_at: epoch - 60 },
+  sources: { ...base.sources, stake: { ...base.sources.stake, recovery: { allowed: true } } } };
+
+function panel(t) {
+  const root = new Element("main"), gets = [], writes = [], timers = new Map();
+  let time = epoch * 1000, poll;
+  const replacements = {
+    Node: Element, location: { protocol: "https:", origin: "https://synthetic.invalid" },
+    document: { createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: s => s },
+    setInterval(fn) { poll = fn; return fn; }, clearInterval() { poll = null; },
+    setTimeout(fn, delay) { timers.set(fn, time + delay); return fn; }, clearTimeout(fn) { timers.delete(fn); },
+  };
+  const original = Object.fromEntries(Object.keys(replacements).map(k => [k, globalThis[k]]));
+  Object.assign(globalThis, replacements);
+  const now = Date.now;
+  Date.now = () => time;
+  const close = mountOperatorCollection(root, { operator: true, fetchImpl: (_, opts) => new Promise(resolve => {
+    if (opts.method !== "GET") { writes.push(opts.method); return; }
+    gets.push(async (data = body, status = 200) => {
+      resolve({ status, json: async () => data });
+      await new Promise(done => setImmediate(done));
+    });
+  }) });
+  t.after(() => {
+    close();
+    Date.now = now;
+    Object.assign(globalThis, original);
+    assert.equal(timers.size, 0);
+    assert.equal(writes.length, 0);
+  });
+  return { root, gets, poll, advance(ms, run = true) {
+    time += ms;
+    if (run) for (const [fn, at] of timers) if (at <= time) { timers.delete(fn); fn(); }
+  } };
+}
+
+test("STOP uses only a numeric historical time and known state labels", async t => {
+  const x = panel(t);
+  await x.gets[0]();
+  assert.ok(x.root.text.includes("STOP " + fmt.dateTime(epoch - 60)));
+  assert.ok(!x.root.text.includes("private_marker"));
+  for (const last_stop_at of ["private_marker", epoch + 1, 0, -1]) {
+    x.poll();
+    await x.gets.at(-1)({ ...body, guard: { state: "private_marker", last_stop_at } });
+    assert.ok(!x.root.text.includes("private_marker"));
+    assert.ok(x.root.text.includes("STOP neznámy"));
+  }
+});
+
+test("expiry during a stalled refresh removes starts, recovery and confirmation, keeping STOP", async t => {
+  const x = panel(t);
+  await x.gets[0]();
+  x.root.button("Obnova…").click();
+  x.root.button("Pokus o obnovu…").click();
+  x.advance(5000);
+  x.poll();
+  x.advance(15000);
+  assert.ok(x.root.button("Potvrdiť") && x.root.button("Spustiť") && x.root.button("Spustiť dostupné zdroje"));
+  x.advance(1);
+  assert.ok(!x.root.text.includes("schválený: áno"));
+  for (const label of ["Spustiť", "Spustiť dostupné zdroje", "Pokus o obnovu…", "Potvrdiť"])
+    assert.ok(!x.root.button(label));
+  assert.ok(x.root.button("Zastaviť všetko") && x.root.button("Zastaviť"));
+});
+
+test("delayed GET cannot reset the lifetime at receipt", async t => {
+  const x = panel(t);
+  x.advance(21000);
+  await x.gets[0]();
+  assert.ok(!x.root.button("Spustiť") && !x.root.text.includes("schválený: áno"));
+});
+
+test("confirmation rechecks time even before a delayed timer can run", async t => {
+  const x = panel(t);
+  await x.gets[0]();
+  x.root.button("Spustiť dostupné zdroje").click();
+  x.advance(21000, false);
+  x.root.button("Potvrdiť").click();
+  assert.ok(!x.root.button("Potvrdiť"));
+});
+
+test("a fresh poll after a gap requires a new confirmation", async t => {
+  const x = panel(t);
+  await x.gets[0]();
+  x.root.button("Spustiť").click();
+  x.advance(5000);
+  x.poll();
+  x.advance(16000, false);
+  await x.gets[1]();
+  assert.ok(x.root.button("Spustiť") && !x.root.button("Potvrdiť"));
+});
+
+for (const status of [200, 503, 403]) {
+  test(`refresh removes outstanding start after denial or unavailability (${status})`, async t => {
+    const x = panel(t);
+    await x.gets[0]();
+    x.root.button("Spustiť").click();
+    assert.ok(x.root.button("Potvrdiť"));
+    x.poll();
+    await x.gets[1]({ ...body, guard: guardOff }, status);
+    assert.ok(!x.root.button("Potvrdiť") && !x.root.button("Spustiť"));
+    assert.equal(!!x.root.button("Zastaviť všetko"), status !== 403);
+    x.poll();
+    await x.gets[2]();
+    assert.ok(x.root.button("Spustiť") && !x.root.button("Potvrdiť"));
+  });
+}

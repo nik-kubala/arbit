@@ -307,6 +307,8 @@ async function loadSnapshot(signal) {
 export function mountResources(root, { doc = document, load = loadSnapshot } = {}) {
   const state = { range: '1h', metric: 'cpu', expanded: false, profile: null };
   let closed = false, timer, expiry, pssExpiry, request, data, live, profilePanel, profileKey;
+  let latestHost = 0, latestSample = 0, latestNow = 0, deniedThrough = 0;
+  let serverOffset = -Infinity;
   function clearExpiry() {
     clearTimeout(expiry);
     clearTimeout(pssExpiry);
@@ -351,34 +353,51 @@ export function mountResources(root, { doc = document, load = loadSnapshot } = {
     request?.abort();
     if (closed || doc.hidden) return;
     const ctrl = request = new AbortController();
+    const started = Date.now();
     const timeout = setTimeout(() => ctrl.abort(), 8000);
+    ctrl.signal.addEventListener('abort', () => clearTimeout(timeout), { once: true });
     try {
       const next = await load(ctrl.signal);
       if (closed || ctrl !== request || doc.hidden) return;
+      if (ctrl.signal.aborted) throw ctrl.signal.reason;
       clearExpiry();
       data = next;
+      const { now, host_at: host, sampled_at: sampled } = data;
+      const regressed = now < latestNow || host < latestHost || sampled < latestSample;
+      if (isNum(now) && now > 0) {
+        latestNow = Math.max(latestNow, now);
+        // Keep server time advancing between polls, including time spent waiting
+        // for the response. Replaying a snapshot must never move it backwards.
+        serverOffset = Math.max(serverOffset, now * 1000 - started);
+        if (isNum(host) && host <= now) latestHost = Math.max(latestHost, host);
+        if (isNum(sampled) && sampled <= now) latestSample = Math.max(latestSample, sampled);
+      }
+      if (data.state !== 'fresh' || data.monitor_state !== 'fresh' || data.guard?.approved !== true) {
+        deniedThrough = latestNow;
+      }
       if (data.state === 'fresh' && data.monitor_state === 'fresh') {
-        // Either sample can expire before the next response.
-        const times = [data.sampled_at, data.host_at];
-        if (!isNum(data.now) || times.some(t => !isNum(t) || t <= 0 || t > data.now)) {
+        if (regressed || !isNum(now) || !isNum(host) || !isNum(sampled) ||
+            host <= 0 || host > sampled || sampled > now) {
+          deniedThrough = latestNow;
           return expireMonitor();
         }
-        const validFor = monitorFreshSec - (data.now - Math.min(...times));
+        if (data.guard?.approved === true && now <= deniedThrough) data = { ...data, guard: null };
+        const current = Date.now() + serverOffset;
+        const validFor = (host + monitorFreshSec) * 1000 - current;
         if (validFor < 0) return expireMonitor();
-        expiry = setTimeout(expireMonitor, validFor * 1000 + 1);
-        if (isNum(data.pss_expires_at)) {
-          const remaining = data.pss_expires_at - data.now;
-          if (remaining <= 0) data = { ...data, pss_state: 'unavailable' };
-          else pssExpiry = setTimeout(() => {
-            data = { ...data, pss_state: 'unavailable' };
-            draw();
-          }, remaining * 1000);
-        }
+        expiry = setTimeout(expireMonitor, Math.floor(validFor) + 1);
+        const remaining = isNum(data.pss_expires_at) ? data.pss_expires_at * 1000 - current : 0;
+        if (remaining <= 0) data = { ...data, pss_state: 'unavailable' };
+        else pssExpiry = setTimeout(() => {
+          data = { ...data, pss_state: 'unavailable' };
+          draw();
+        }, Math.ceil(remaining));
       }
       draw();
     } catch {
       if (!closed && ctrl === request && !doc.hidden) {
         clearExpiry();
+        deniedThrough = latestNow;
         live = profilePanel = profileKey = null;
         root.replaceChildren(panel(h('h2', 'Diagnostika je nedostupná'), note('Ďalší pokus o 15 sekúnd.')));
       }

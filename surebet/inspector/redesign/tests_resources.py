@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -701,6 +702,85 @@ class MonitorPipeline(unittest.TestCase):
                     (first / "status").write_text(f"Threads: {threads}\n")
                 self.now += 60
                 self.assertEqual(self.collect(shows)["pss_state"], "available" if threads == 2 else "partial")
+
+    def test_safety_nested_cgroup_without_tasks_cannot_certify_parent_only_pss(self):
+        self.scanner_process(31)
+        child = self.scanner_process(32)
+        rel = "system.slice/nested.slice/surebet-server-scanner.service"
+        (self.proc / "31/cgroup").write_text(f"0::/{rel}\n")
+        (child / "cgroup").write_text(f"0::/{rel}/part/sub\n")
+        group = self.root / "sys/fs/cgroup" / rel
+        (group / "part/sub").mkdir(parents=True)
+        (group / "part/sub/cgroup.procs").write_text("32\n")
+        (group / "cgroup.procs").write_text("31\n")
+        shows = {"scanner": f"ActiveState=active\nControlGroup=/{rel}"}
+        for elapsed in (0, 15):
+            self.now += elapsed
+            with self.subTest(elapsed=elapsed):
+                self.assertEqual(self.collect(shows)["pss_state"], "partial")
+                self.assertEqual([p["pid"] for p in self.status["memory"]["processes"]], [31])
+        (group / "cgroup.procs").unlink()
+        self.now += 60
+        self.assertEqual(self.collect(shows)["pss_state"], "available")
+        self.assertEqual([p["pid"] for p in self.status["memory"]["processes"]], [31, 32])
+
+    def test_safety_replayed_snapshot_cannot_renew_approval(self):
+        self.approval.touch()
+        view = self.collect({"collection-guard": "ActiveState=active"})
+        self.assertIn("Schválenie: áno", self.render([view] * 4, elapsed=45)["text"])
+        self.assertIn("Schválenie: neznáme", self.render([view] * 4, elapsed=46)["text"])
+
+    def test_safety_unmount_clears_the_timeout_of_a_stalled_poll(self):
+        rendered = self.render(self.incident(), elapsed=16)
+        self.assertIn("Schválenie: nie", rendered["text"])
+        self.assertEqual(rendered["pendingTimers"], 0)
+
+    def test_safety_uncertain_cgroup_directory_does_not_trigger_a_subtree_walk(self):
+        from ...server import monitor
+        self.scanner_process(31)
+        unit = "surebet-server-scanner.service"
+        group = self.root / "sys/fs/cgroup/system.slice" / unit
+        group.mkdir(parents=True)
+        (group / "cgroup.procs").write_text("31\n")
+        for error in (False, True):
+            with self.subTest(error=error):
+                def entries(directory):
+                    self.assertEqual(directory, group)
+                    if error:
+                        raise PermissionError
+                    for _ in range(monitor.PROCESS_CANDIDATE_MAX + 1):
+                        yield SimpleNamespace(is_dir=lambda **kw: False, is_symlink=lambda: False)
+                    self.fail("unbounded directory scan")
+
+                with patch.object(monitor.os, "scandir", lambda d: nullcontext(entries(d))):
+                    rows, _, incomplete = monitor.scan_processes(str(self.proc), [unit], self.now)
+                self.assertEqual([r["pid"] for r in rows], [31])
+                self.assertTrue(incomplete)
+
+    def test_safety_older_host_or_replayed_approval_after_loss_of_evidence(self):
+        self.approval.touch()
+        view = self.collect({"collection-guard": "ActiveState=active"})
+        denied = {**view, "guard": {**view["guard"], "approved": False}}
+        newer = {**view, "now": self.now + 15}
+        older = {**newer, "sampled_at": self.now + 15, "host_at": self.now - 1}
+        for prior in (denied, {**view, "monitor_state": "unavailable"}, {**view, "state": "stale"}):
+            for after in (older, view):
+                with self.subTest(state=prior["monitor_state"], host=after["host_at"]):
+                    self.assertNotIn("Schválenie: áno", self.render([prior, after], elapsed=15)["text"])
+        self.assertIn("Schválenie: áno", self.render([denied, newer], elapsed=15)["text"])
+
+    def test_safety_response_latency_consumes_pss_and_monitor_lifetime(self):
+        self.scanner_process(31)
+        self.approval.touch()
+        shows = {"scanner": "ActiveState=active", "collection-guard": "ActiveState=active"}
+        self.collect(shows)
+        self.now += 45
+        self.collect(shows)
+        for age, expected in ((14, "áno"), (44, "neznáme")):
+            with self.subTest(age=age):
+                text = self.render({"delay": 2, "view": self.d.snapshot(self.now + age)})["text"]
+                self.assertIn("PSS: nedostupné", text)
+                self.assertIn("Schválenie: " + expected, text)
 
     def test_safety_pss_expires_while_newer_host_sample_is_still_fresh(self):
         self.scanner_process(31)

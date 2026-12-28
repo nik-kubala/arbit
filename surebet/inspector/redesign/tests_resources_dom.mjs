@@ -18,22 +18,34 @@ globalThis.Node = Element;
 globalThis.document = Object.assign(new EventTarget(), {
   createElement: tag => new Element(tag), createElementNS: (_, tag) => new Element(tag), createTextNode: s => s,
 });
-const data = JSON.parse(readFileSync(0, 'utf8'));
-// Advance only the requested interval, without waiting for a real poll.
+const input = JSON.parse(readFileSync(0, 'utf8'));
+const responses = Array.isArray(input) ? input : [input.view ?? input];
 const elapsed = Number(process.argv[2] || 0);
 const timers = new Map();
-if (elapsed) {
-  globalThis.setTimeout = (fn, delay) => { timers.set(fn, delay); return fn; };
-  globalThis.clearTimeout = fn => timers.delete(fn);
-}
+let ms = 0;
+Date.now = () => 1800000000000 + ms;
+globalThis.setTimeout = (fn, delay) => { timers.set(fn, ms + delay); return fn; };
+globalThis.clearTimeout = fn => timers.delete(fn);
 const root = new Element('main');
 root.clientWidth = 1000;
-const stop = mountResources(root, { load: async () => data });
+const stop = mountResources(root, { load: async () => {
+  ms += (input.delay || 0) * 1000;
+  return responses.shift() ?? new Promise(() => {});
+} });
+let result;
 try {
   await new Promise(resolve => setImmediate(resolve));
-  for (const [fn, delay] of [...timers]) if (delay <= elapsed * 1000) fn();
+  while (timers.size) {
+    const [fn, at] = [...timers].sort((a, b) => a[1] - b[1])[0];
+    if (at > elapsed * 1000) break;
+    ms = at;
+    timers.delete(fn);
+    fn();
+    await new Promise(resolve => setImmediate(resolve));
+  }
   const rows = (root.find('tbody')?.children || []).map(row => row.children.map(cell => cell.text));
-  process.stdout.write(JSON.stringify({ rows, text: root.text, dom: root }));
+  result = { rows, text: root.text, dom: { ...root } };
 } finally {
   stop();
 }
+process.stdout.write(JSON.stringify({ ...result, pendingTimers: timers.size }));

@@ -702,13 +702,28 @@ function renderServers() {
 
 async function loadOps() {
   if (S.route.view !== "ops") return;
+  const id = ++OPS.requestId, started = Date.now() / 1000;
   try {
     const d = await api("/api/ops");
+    if (S.route.view !== "ops" || id < OPS.applied) return;
+    OPS.applied = id;
+    const h = d.host?.host;
+    if (opsNum(d.now) > 0) OPS.offset = Math.max(OPS.offset, d.now - started);
+    const sample = opsGuardSample(h?.memory?.guard, h?.at, 45);
+    if (!sample || h.at < OPS.latestHost || (d.now != null && (!Number.isFinite(d.now) || h.at > d.now))) {
+      opsRevoke(opsNow());
+    } else {
+      OPS.latestHost = h.at;
+      if (!opsReady(sample) && h.at > OPS.deniedAt) opsRevoke(h.at);
+    }
     S.opsData = d;
     wireOpsControls();
     renderOpsBody(d);
     loadCollection();
   } catch (e) {
+    if (S.route.view !== "ops" || id < OPS.applied) return;
+    OPS.applied = id;
+    opsRevoke(opsNow());
     const el = $("#opsbody"); if (el) el.innerHTML = `<div class="banner bad">Prevádzku sa nepodarilo načítať: ${esc(e.message)}</div>`;
   }
 }
@@ -772,7 +787,9 @@ function renderOpsBody(d) {
   const host = d.host || {};
   const h = host.host || {};
   const collectionGuard = opsCollectionGuard();
-  const memoryGuard = collectionGuard || opsGuardSample(h.memory?.guard, h.at, 45);
+  const hostGuard = opsGuardSample(h.memory?.guard, h.at, 45);
+  const memoryGuard = collectionGuard || (hostGuard?.guard.approved === true && h.at <= OPS.deniedAt ? null : hostGuard);
+  if (!opsConfirmValid(collectionGuard)) OPS.confirmKey = null;
   // Expire the displayed guard even if the next request never completes.
   OPS.guardUntil = memoryGuard?.until;
   const units = Object.entries(h.units || {}).map(([n, u]) => `<div><span>${esc(n)}</span><b>${esc(u.active || "")} ${esc(u.sub || "")} · ${esc(u.cpu_pct ?? "–")} % · ${esc(u.memory_mb ?? "–")} MB · ${esc(u.cpu_seconds ?? "")} s</b></div>`).join("");
@@ -856,7 +873,10 @@ function renderOpsBody(d) {
    Úspech = HTTP 200 {ok,message}; stav sa po akcii vždy znovu načíta, nikdy optimisticky. */
 const OPS_SOURCES = ["fortuna", "tipos", "nike", "synottip", "stake", "tipsport", "monacobet"];
 const OPS_BOOK = { fortuna: "FortunaSK", tipos: "Tipos", nike: "NikeSK", synottip: "Synottip", stake: "Stake", tipsport: "TipsportSK", monacobet: "MonacoBetSK" };
-const OPS = { data: null, err: null, errStatus: null, fetchedAt: 0, inflight: false, pending: null, confirmKey: null, reviewFor: null, evidence: {}, incident: {}, msg: "", ok: true };
+const OPS = {
+  data: null, err: null, errStatus: null, fetchedAt: 0, inflight: false, pending: null,
+  confirmKey: null, reviewFor: null, evidence: {}, incident: {}, msg: "", ok: true,
+  requestId: 0, applied: 0, collectionId: 0, postId: 0, revoked: -1, deniedAt: 0, latestHost: 0, offset: -Infinity };
 const opsNum = (v) => (typeof v === "number" && Number.isFinite(v) ? v : null);
 function opsTime(v) {
   if (v == null || v === "") return "–";
@@ -881,13 +901,37 @@ function opsAllowed(act) {
   return true; // server zatiaľ allowed_actions neposiela – akcie odvodíme z kontraktu/stavu
 }
 const OPS_FRESH_SEC = 20;
+const opsNow = () => Math.max(now(), Date.now() / 1000 + OPS.offset);
+const opsReady = sample => sample?.guard?.state === "active" && sample.guard.approved === true;
+function opsRevoke(at) {
+  // Keep the rejection after its display expires. Only a later broker GET
+  // can grant actions; a newer host sample can update the memory card alone.
+  OPS.deniedAt = Math.max(OPS.deniedAt, at);
+  OPS.revoked = OPS.requestId;
+  if (!opsConfirmValid(null)) OPS.confirmKey = null;
+}
 function opsGuardSample(guard, at, maxAge) {
-  const t = now();
+  const t = opsNow();
   if (!guard || !(opsNum(at) > 0 && at <= t && t - at <= maxAge)) return null;
   return { guard, at, until: at + maxAge };
 }
 function opsCollectionGuard() {
+  if (OPS.err || (OPS.collectionId <= OPS.revoked && OPS.data?.guard?.approved === true)) return null;
   return opsGuardSample(OPS.data?.guard, OPS.fetchedAt, OPS_FRESH_SEC);
+}
+function opsCanStart(action, src, sample) {
+  if (!opsReady(sample) || !opsAllowed(action)) return false;
+  const sources = OPS.data.sources;
+  if (action === "start_all") return Object.values(sources).some(s => s?.enabled && !s.restriction);
+  const row = sources[src];
+  if (action === "recover") return !!row?.restriction?.incident && row.recovery?.allowed === true;
+  return row?.enabled === true && !row.restriction && row.running === false;
+}
+function opsConfirmValid(sample) {
+  const c = OPS.confirmKey;
+  if (!c || !["start", "start_all", "recover"].includes(c.action)) return true;
+  return opsCanStart(c.action, c.source, sample) &&
+    (c.action !== "recover" || c.incident === OPS.data.sources[c.source].restriction.incident);
 }
 function opsGuardHtml(sample) {
   const g = sample?.guard;
@@ -899,7 +943,7 @@ function opsGuardHtml(sample) {
 }
 function opsStaleText() {
   if (!OPS.data) return "";
-  const age = Math.max(0, Math.round(now() - OPS.fetchedAt));
+  const age = Math.max(0, Math.ceil(opsNow() - OPS.fetchedAt));
   return age > OPS_FRESH_SEC ? ` <span class="warn">Údaje môžu byť zastarané (posledný úspešný dotaz pred ${age} s).</span>` : "";
 }
 function opsConfirmHtml() {
@@ -923,8 +967,6 @@ function collHtml(d, sample = opsCollectionGuard()) {
   } else if (OPS.errStatus === 403) {
     body = `<div class="banner bad">Prístup zamietnutý (HTTP 403) – broker očakáva proces Inspectora (uid surebet-server).${stale}</div>${retry}`;
   } else if (OPS.data) {
-    const g = sample?.guard;
-    const guardReady = g?.state === "active" && g.approved === true;
     const srcs = OPS.data.sources && typeof OPS.data.sources === "object" ? OPS.data.sources : {};
     const keys = [...OPS_SOURCES.filter((k) => srcs[k]), ...Object.keys(srcs).filter((k) => !OPS_SOURCES.includes(k))];
     const dis = OPS.pending ? " disabled" : "";
@@ -951,13 +993,13 @@ function collHtml(d, sample = opsCollectionGuard()) {
           + `<div class="note"><span data-ev-count>${ev.trim().length} / 500 znakov (min. 12)</span> · Review len zapíše dôkaz do auditu; marker ostáva.</div>` : "")
           + `<div class="ops-glob">`
           + (canReview && !(rec && rec.reviewed) ? `<button class="btn" type="button" data-opsact="review-submit" data-src="${esc(src)}"${dis}>Odoslať review…</button>` : "")
-          + (rec && rec.allowed ? `<button class="btn danger" type="button" data-opsact="recover" data-src="${esc(src)}"${dis}>Pokus o obnovu…</button>` : "")
+          + (opsCanStart("recover", src, sample) ? `<button class="btn danger" type="button" data-opsact="recover" data-src="${esc(src)}"${dis}>Pokus o obnovu…</button>` : "")
           + `<button class="btn" type="button" data-opsact="review-close"${dis}>Zavrieť</button></div></div></div>`;
       }
       const run = s.running == null ? "–" : (s.running ? '<span class="tag ok">beží</span>' : '<span class="tag bad">nebeží</span>');
       const en = s.enabled == null ? "–" : (s.enabled ? '<span class="tag ok">zapnutý</span>' : '<span class="tag">vypnutý</span>');
       const acts = [];
-      if (guardReady && s.enabled === true && !r && s.running === false && opsAllowed("start")) acts.push(`<button class="btn" type="button" data-opsact="start" data-src="${esc(src)}"${dis}>Spustiť</button>`);
+      if (opsCanStart("start", src, sample)) acts.push(`<button class="btn" type="button" data-opsact="start" data-src="${esc(src)}"${dis}>Spustiť</button>`);
       if (opsAllowed("stop") && s.running !== false) acts.push(`<button class="btn danger" type="button" data-opsact="stop" data-src="${esc(src)}"${dis}>Zastaviť</button>`);
       if (r) acts.push(`<button class="btn" type="button" data-opsact="review-open" data-src="${esc(src)}"${dis}>Obnova…</button>`);
       const verify = rec && rec.verification ? `<div>${OPS_VERIFY[rec.verification] || esc(rec.verification)}</div>` : "";
@@ -972,7 +1014,7 @@ function collHtml(d, sample = opsCollectionGuard()) {
       return `<tr><td class="mono">${esc(opsTime(a.at))}</td><td>${esc(a.actor || "")}</td><td class="mono">${esc(a.action || "")}</td><td>${esc(a.source || "")}</td><td>${esc(a.result == null ? "" : String(a.result))}</td></tr>`;
     }).join("");
     const glob = [];
-    if (guardReady && keys.some(k => srcs[k].enabled && !srcs[k].restriction) && opsAllowed("start_all")) glob.push(`<button class="btn primary" type="button" data-opsact="start_all"${dis}>Spustiť dostupné zdroje</button>`);
+    if (opsCanStart("start_all", null, sample)) glob.push(`<button class="btn primary" type="button" data-opsact="start_all"${dis}>Spustiť dostupné zdroje</button>`);
     if (opsAllowed("stop_all")) glob.push(`<button class="btn danger" type="button" data-opsact="stop_all"${dis}>Zastaviť všetko</button>`);
     body = `${OPS.err ? `<div class="banner warn" style="margin-top:8px">${esc(OPS.err)}</div>` : ""}`
       + `<div class="ops-guard">${opsGuardHtml(sample)}</div>${stale}`
@@ -997,13 +1039,17 @@ function collHtml(d, sample = opsCollectionGuard()) {
 async function loadCollection() {
   if (S.route.view !== "ops" || OPS.inflight || OPS.pending) return;
   OPS.inflight = true;
+  // The broker has no sample timestamp. Receipt time would renew a stalled GET.
+  const id = ++OPS.requestId, started = opsNow();
   try {
     const r = await fetch("/api/collection", { method: "GET", cache: "no-store" });
     let data = null;
     try { data = await r.json(); } catch { data = null; }
-    if (S.route.view !== "ops") return;
+    if (S.route.view !== "ops" || (id < OPS.postId && r.status !== 401 && r.status !== 403)) return;
     if (r.status === 200 && data && typeof data === "object" && data.sources && typeof data.sources === "object") {
-      OPS.data = data; OPS.err = null; OPS.errStatus = null; OPS.fetchedAt = now();
+      if (!opsConfirmValid(opsCollectionGuard())) OPS.confirmKey = null;
+      OPS.data = data; OPS.err = null; OPS.errStatus = null; OPS.fetchedAt = started; OPS.collectionId = id;
+      if (!opsReady(data)) opsRevoke(opsNow());
     } else if (r.status === 401 || r.status === 403) {
       OPS.data = null; OPS.confirmKey = null; OPS.reviewFor = null;
       OPS.err = "Prístup zamietnutý — broker očakáva proces Inspectora (uid surebet-server)."; OPS.errStatus = 403;
@@ -1013,14 +1059,17 @@ async function loadCollection() {
       OPS.err = (data && (data.message || data.error)) || `HTTP ${r.status}`; OPS.errStatus = r.status;
     }
   } catch (e) {
-    if (S.route.view === "ops") { OPS.err = e.message || String(e); OPS.errStatus = null; }
+    if (S.route.view === "ops" && id > OPS.postId) { OPS.err = e.message || String(e); OPS.errStatus = null; }
   } finally {
     OPS.inflight = false;
+    if (OPS.err) opsRevoke(opsNow());
     if (S.route.view === "ops") renderOpsBody(S.opsData || {});
   }
 }
 async function opsPost(body, label) {
   if (OPS.pending) return;
+  OPS.postId = ++OPS.requestId;
+  opsRevoke(opsNow());
   OPS.pending = label; OPS.msg = ""; OPS.ok = true; OPS.confirmKey = null;
   if (S.route.view === "ops") renderOpsBody(S.opsData || {});
   let status = 0, data = null;
@@ -1054,6 +1103,11 @@ async function opsPost(body, label) {
 function opsSubmitAction() {
   const c = OPS.confirmKey;
   if (!c || OPS.pending) return;
+  if (!opsConfirmValid(opsCollectionGuard())) {
+    OPS.confirmKey = null;
+    renderOpsBody(S.opsData || {});
+    return;
+  }
   const body = { action: c.action, confirm: true };
   if (c.source) body.source = c.source;
   if (c.action === "review") {
@@ -1116,6 +1170,7 @@ function wireOpsControls() {
       }
       const global = act === "start_all" || act === "stop_all";
       OPS.confirmKey = { action: act, source: global ? null : src };
+      if (act === "recover") OPS.confirmKey.incident = OPS.data?.sources?.[src]?.restriction?.incident;
       OPS.msg = ""; OPS.ok = true;
       renderOpsBody(S.opsData || {});
       return;
@@ -5772,7 +5827,7 @@ function updateFreshnessOnTick(n) {
 }
 function tick() {
   const n = now();
-  if (S.route.view === "ops" && OPS.guardUntil && n > OPS.guardUntil) renderOpsBody(S.opsData);
+  if (S.route.view === "ops" && OPS.guardUntil && opsNow() > OPS.guardUntil) renderOpsBody(S.opsData);
   if (S.arb) $('#manual-calc')?.refresh?.(S.arb,n);
   const expiredProofs = $$("[data-proof-until]").filter((el) => {
     const pu = +(el.dataset?.proofUntil ?? el.getAttribute?.("data-proof-until"));

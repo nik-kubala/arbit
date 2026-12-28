@@ -264,10 +264,24 @@ def _pid_matches(paths: list[str] | None, unit: str, rel: str) -> bool:
     return bool(paths and any(p == target or p.startswith(target + "/") for p in paths))
 
 
+def _cgroup_may_have_children(directory: Path) -> bool:
+    # cgroup.procs lists only direct members. Check one level, never walk a
+    # delegated subtree or assume that a missing TasksCurrent means zero.
+    try:
+        with os.scandir(directory) as entries:
+            for index, entry in enumerate(entries):
+                if index >= PROCESS_CANDIDATE_MAX or entry.is_symlink() or entry.is_dir(follow_symlinks=False):
+                    return True
+    except OSError:
+        return True
+    return False
+
+
 def _unit_pids(proc_root: Path, unit: str, rel: str) -> tuple[list[int], bool]:
     d = _cgroup_dir(str(proc_root), rel)
     names = _read_lines(d / "cgroup.procs") if d is not None else None
     limit = PROCESS_CANDIDATE_MAX
+    nested = False
     if names is None:
         # fallback: ohraničený prechod /proc podľa cgroup členstva
         try:
@@ -275,7 +289,9 @@ def _unit_pids(proc_root: Path, unit: str, rel: str) -> tuple[list[int], bool]:
         except OSError:
             return [], True
         limit = PROCESS_WALK_MAX
-    incomplete = len(names) > limit
+    elif d is not None:
+        nested = _cgroup_may_have_children(d)
+    incomplete = len(names) > limit or nested
     pids = []
     for name in names[:limit]:
         if not re.fullmatch(r"[1-9][0-9]{0,9}", name):
