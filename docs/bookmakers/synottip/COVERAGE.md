@@ -35,8 +35,10 @@ bráni použitiu staršej predzápasovej kópie.
 ## Čerstvosť a obnova
 
 `CaptureSource._ttl()` používa 360 s v režime `legacy` alebo spoločný limit v `unified_300s`. Užší zoznam
-neposúva čas chýbajúcich trhov. Scenár opisuje
-`tests_wave2b_source.py::test_wave2b_partial_list_never_inflates_held_market`.
+neposúva čas chýbajúcich trhov. Gateway vyžaduje aspoň jeden otvorený trh s ponúkaným výberom
+a vlastným platným potvrdením pred štartom zápasu. Pri expirácii posledného takého trhu je zdroj
+`stale` už na hranici TTL, aj keď prišla hlavička zápasu alebo hlásenie zberača. Vek presného výberu
+sa pri publikácii posudzuje samostatne. [Scenáre obnovy](VERIFICATION.md#prehratie-po-reštarte).
 
 ## Sémantika trhov
 

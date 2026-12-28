@@ -572,10 +572,11 @@ class _Site:
     disabled_contact_at: float | None = None
     enabled_seen: bool | None = None       # posledná známa povolenosť zo súboru stavov (detekcia prechodov)
     gen_seen: int = -1                     # posledná známa generácia zo súboru stavov (detekcia inkarnácie)
+    capture_blocked: bool = False           # zlyhala výmena zdroja s povinnou epochou
     collector_state_gen: int | None = None  # root generácia uploadu posledného prijatého __surebet_state
     last_accepted_capture_at: float | None = None  # captured_at poslednej prijatej položky (len telemetria)
     fresh_exp: dict = field(default_factory=dict)      # fixture_id -> najneskoršia expirácia čerstvého trhu
-    fresh_fixtures: dict = field(default_factory=dict)  # Niké: odkazy na validované zápasy aj počas pauzy
+    fresh_fixtures: dict = field(default_factory=dict)  # odkazy na validované zápasy aj počas pauzy
     fresh_smax: float = 0.0                            # max(fresh_exp.values()) – strop čerstvosti zdroja
     fresh_min_exp: float = math.inf                    # min(fresh_exp.values()) – rýchly test expirácie
     traffic: dict = field(default_factory=dict)     # automat -> (captured_at, surebet-traffic/1)
@@ -780,7 +781,7 @@ class Gateway:
             self.sites[name] = _Site(name, mod, src)
             self._bookmaker_to_site[name] = name
             self._bookmaker_to_site[bookmaker] = name
-            if getattr(mod, "PERSIST_STRUCTURE", False):
+            if getattr(mod, "PERSIST_STRUCTURE", False) or getattr(mod, "REQUIRES_CAPTURE_EPOCH", False):
                 self.sites[name].gen_seen = self.states.generation(name)
         for host, (aux, parent) in AUX.items():
             # First-class stránka s rovnakým menom má prednosť: legacy aux kanál sa neregistruje,
@@ -856,14 +857,21 @@ class Gateway:
         self.store.drop_source(site.source.info.bookmaker, site.module.SOURCE)
         try:
             site.source = self._new_source(site.module)
+            if site.capture_blocked:
+                site.capture_blocked, site.error = False, None
         except Exception as e:      # konštruktor je triviálny; aj tak fail closed log, nie tiché staré dáta
             log.exception("%s: reinštalácia zdroja po re-enable zlyhala", site.name)
             site.error = f"{type(e).__name__}: {e}"
+            if getattr(site.module, "REQUIRES_CAPTURE_EPOCH", False):
+                # Starý zdroj nesmie po drop_source znovu vystaviť trhy pod novou generáciou.
+                site.capture_blocked = True
         with self._boosts_lock:
             self._boosts.pop(site.name, None)
         site.plan_frag = None
         site.plan_at = -math.inf
         site.plan_gen += 1
+        if site.capture_blocked:
+            return
         log.info("%s: prechod do enabled – nová inkarnácia kolekcie (generácia %d), export zahodený",
                  site.name, self.states.generation(site.name))
 
@@ -1047,10 +1055,11 @@ class Gateway:
         if name := self._site_for_host(host):
             site = self.sites[name]
             with site.lock:
-                self._sync_site_locked(site, reload_states=False)
+                epoch_required = not marker and getattr(site.module, "REQUIRES_CAPTURE_EPOCH", False)
+                self._sync_site_locked(site, reload_states=epoch_required)
                 strict = _generation_fenced(site.module)
                 gen = raw.get(GEN_KEY)
-                if isinstance(gen, float) and gen.is_integer():
+                if not epoch_required and isinstance(gen, float) and gen.is_integer():
                     gen = int(gen)                  # JSON serializácia niektorých klientov posiela integrály ako float
                 current, is_claimed, site_st = self.states.gate_check(name)
                 # Striktná stránka (GENERATION_FENCED_MARKERS): jediná platná generácia je generácia aktuálne
@@ -1090,9 +1099,8 @@ class Gateway:
                     site.disabled_contacts += 1           # epizodický leak signál: upload napriek zákazu zberu
                     site.disabled_contact_at = now
                     return "site_disabled"
-                # Inkarnácia kolekcie: capture zo zrevokovanej epizódy (pred re-enable) ani od zastaralého
-                # zberača nikdy neprejde. Položka bez `generation` = legacy zberač – neprísné stránky ju prijímajú
-                # ako doteraz, striktná stránka ju odmietne (bez grantu nemá producenta).
+                # Dáta bez generácie pripúšťajú iba zdroje, ktoré ju nevyžadujú.
+                # Striktné stránky vyžadujú aj grant; SYNOTtip kontroluje epochu zdroja.
                 has_gen = GEN_KEY in raw and raw[GEN_KEY] is not None
                 if strict:
                     ok = granted
@@ -1102,7 +1110,18 @@ class Gateway:
                 if not ok:
                     site.rejected["stale_generation"] += 1
                     return "stale_generation"
-                site.contact_at = now
+                if epoch_required:
+                    # Iba dáta. Markery vrátane STOP majú vyššie vlastný kontrakt.
+                    source = site.source
+                    if (site.capture_blocked or gen != site.gen_seen
+                            or raw.get("capture_epoch") != source.capture_epoch):
+                        site.rejected["stale_epoch"] += 1
+                        return "stale_epoch"
+                    if "captured_at" not in raw or not source.capture_started_at <= at <= now:
+                        site.rejected["bad_captured_at"] += 1
+                        return "bad_captured_at"
+                else:
+                    site.contact_at = now
                 if via:
                     with self._lock:
                         self.aux[via].contact_at = now
@@ -1116,6 +1135,17 @@ class Gateway:
                 except Exception as e:      # balík nesmie zhodiť bránu; položka sa počíta ako odmietnutá
                     log.exception("%s: accept zlyhal", name)
                     site.error, code = f"{type(e).__name__}: {e}", "package_error"
+                if epoch_required:
+                    # Počas dekódovania mohol operátor zmeniť sites.json mimo procesu.
+                    # Rotácia zahodí starý zdroj ešte pod site.lock, pred pumpou a ACK.
+                    self._sync_site_locked(site)
+                    head, _, state = self.states.gate_check(name)
+                    if state != ENABLED:
+                        code = "site_disabled"
+                    elif head != gen or site.source is not source:
+                        code = "stale_generation"
+                    elif not code:
+                        site.contact_at = now
                 if code:
                     site.rejected[str(code)] += 1
                     return str(code)
@@ -1211,7 +1241,7 @@ class Gateway:
         2. čerstvosť trhov: zdroj bez neexpirovaného potvrdeného trhu je stale. Dôkaz sa udržiava
            inkrementálne z obsahu dávok v `_freshness_update` – žiadny periodický scan store."""
         phase = None
-        if site.collector_state_gen == self.states.generation(name):
+        if name == "nike" and site.collector_state_gen == self.states.generation(name):
             state = site.collector_state
             if isinstance(state, dict):
                 phase = state.get("nike_lifecycle")
@@ -1373,25 +1403,27 @@ class Gateway:
 
     def _pump_site_locked(self, name: str, site: _Site, now: float) -> None:
         """Zozbiera dávky jednej stránky do store; volajúci drží `site.lock` (bez globálneho `_lock`)."""
+        if site.capture_blocked:
+            return
         state, reason = self.site_state(name, now)
-        nike_health = name == "nike"
+        strict_health = name == "nike" or getattr(site.module, "STRICT_MARKET_HEALTH", False)
         try:
             for _ in range(2):                  # strata dávky -> resync -> hneď nová snímka
                 lost = []
                 for b in site.source.collect():
                     if state != ENABLED:
                         b = wire._with_health(b, Health(False, state, (f"{state}: {reason or name}",), b.health.ttl))
-                    elif nike_health and b.health.usable:
+                    elif strict_health and b.health.usable:
                         preview_smax = self._freshness_update(site, b, now, commit=False)
                         verdict = self._strict_health(name, site, now, fresh_smax=preview_smax)
                         if verdict is not None:
                             why, detail = verdict
                             b = wire._with_health(b, Health(False, why, (f"{why}: {detail}",), b.health.ttl))
-                    validated = {} if nike_health else None
+                    validated = {} if strict_health else None
                     applied = self.store.apply(b, validated=validated)
                     if applied.resync:
                         lost.append(b.source)
-                    elif nike_health and applied.status == APPLIED:
+                    elif strict_health and applied.status == APPLIED:
                         self._freshness_update(site, b, now, validated=validated, commit=True)
                 if not lost:
                     break
@@ -1574,7 +1606,16 @@ class Gateway:
                 if site_filter is None:
                     self._plan_at = -math.inf
         for name in valid:
-            frag = self.sites[name].plan_frag
+            site = self.sites[name]
+            if getattr(site.module, "REQUIRES_CAPTURE_EPOCH", False):
+                # Fragment a epochu odčítaj spolu pod zámkom výmeny zdroja.
+                with self._control_lock:
+                    frag = site.plan_frag
+                    if site.capture_blocked or site.gen_seen != heads[name] or not frag:
+                        continue
+                    plan.setdefault("capture_epoch", {})[name] = site.source.capture_epoch
+            else:
+                frag = site.plan_frag
             if not frag:
                 continue
             for kind, value in frag.items():

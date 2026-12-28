@@ -154,6 +154,7 @@ from surebet.bookmaker_registry import (  # noqa: E402
     DIRECT_EGRESS_ALLOWED_BOOKMAKERS,
     SESSION_BOOKS as CANONICAL_BOOKMAKERS,
     LOGIN_URLS as DEFAULT_BOOKMAKER_URLS,
+    account_navigation_stopped,
 )
 
 SUBCOMMANDS = frozenset(
@@ -1953,6 +1954,11 @@ def _wait_for_vnc_login_ready(
         do_sleep(min(poll_interval_sec, rem))
 
 
+def _require_account_access(bookmaker: str, url: str = "") -> None:
+    if account_navigation_stopped(bookmaker, url or DEFAULT_BOOKMAKER_URLS[bookmaker]):
+        raise VncLoginFailure("access_stop", exit_code=12)
+
+
 def _cmd_start(
     args: argparse.Namespace,
     env: dict[str, str],
@@ -1970,6 +1976,8 @@ def _cmd_start(
     listen_addr, vnc_port, display_str = verify_vnc_network_and_display(args.listen, str(args.vnc_port), args.display)
     verify_user_group_policy(args.user, args.group)
     bookmaker = normalize_bookmaker(args.bookmaker)
+    if not args.dry_run:  # preflight returns before starting any session
+        _require_account_access(bookmaker)
     profile_dir = resolve_persistent_profile_dir(args.profiles_root, bookmaker)
 
     mem_min_raw = env.get("PHASE_B_RO_MEM_MIN_GIB", str(HARD_MIN_MEM_GIB)).strip()
@@ -2075,6 +2083,7 @@ def _cmd_start(
 
     ensure_profile_dir_0700(profile_dir, owner_user=args.user, owner_group=args.group)
 
+    _require_account_access(bookmaker)
     res = do_run(["systemctl", "start", unit_name], capture_output=True, text=True, timeout=30, check=False)
     if res.returncode != 0:
         raise VncLoginFailure(f"Failed starting {unit_name}: {res.stderr.strip()}", exit_code=1)
@@ -2185,6 +2194,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
         env.get("DISPLAY", env.get("PHASE_B_RO_DISPLAY", DEFAULT_DISPLAY)).strip(),
     )
     bookmaker = normalize_bookmaker(args.bookmaker)
+    _require_account_access(bookmaker, args.url)
     target_url = _validate_login_url(args.url or DEFAULT_BOOKMAKER_URLS[bookmaker])
     profile_dir = resolve_persistent_profile_dir(args.profiles_root, bookmaker)
 
@@ -2329,6 +2339,7 @@ def _cmd_run_session(args: argparse.Namespace, env: dict[str, str]) -> int:
                         flush=True,
                     )
 
+                _require_account_access(bookmaker, target_url)
                 proc = subprocess.Popen(
                     chrome_cmd,
                     env=child_env,
@@ -3524,6 +3535,8 @@ def _cmd_check_session(
 ) -> int:
     """Return structured JSON session state for one canonical Phase B bookmaker."""
     bookmaker = normalize_bookmaker(args.bookmaker)
+    if args.mode == "probe":
+        _require_account_access(bookmaker, getattr(args, "url", ""))
     _root_real, profile_dir = _resolve_profile_strictly_inside_root(args.profiles_root, bookmaker)
 
     if args.probe_report and args.mode == "probe":
@@ -3721,6 +3734,7 @@ def _cmd_check_session(
             if args.headed:
                 cmd.append("--headed")
 
+            _require_account_access(bookmaker, args.url)
             try:
                 res = do_run(
                     cmd,

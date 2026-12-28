@@ -5,6 +5,9 @@ Scanner, Inspector and BetTracker. Architecture: `docs/ARCHITECTURE.md`, contrac
 `docs/SHARED_CONTRACTS.md`, deployment: `deploy/production/README.md`.
 Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARED_CONTRACTS.md`,
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
+Operátorská diagnostika (`#server`, `GET /api/resources`): `surebet/inspector/redesign/resources.py`,
+`resource_files.py`, `resource_backup.py`. HTTP číta iba hotový súhrn; overenie obnovy patrí
+do izolovaného procesu. Cesty, protokoly overenia a surové profily ostávajú lokálne.
 
 **Read the subsystem guide before touching its area, even if your tool did not load it:**
 
@@ -40,12 +43,15 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - **Current state:** `surebet/ingestion/registry.py` discovers `INFO` in `surebet/bookmakers/<key>/__init__.py`.
   Extend its `collector_mode` and optional `SessionInfo` metadata. `surebet/bookmaker_registry.py` projects
   session, proxy and execution constraints; verified cancellation and runtime gates narrow them further.
+  `account_access_stopped()` gates account navigation independently of PREMATCH and saved logins.
   Migrate remaining legacy lists when touched. Check all packages with `check_integration.py --all`.
 
 ## 3. Production and security invariants
 
 - **LIVE stays off:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0` on every deploy unless the owner explicitly
-  changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass.
+  changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass. Unbound submit
+  receipts (including refusals) require HALT. LIVE requires verified receipt binding on both legs. Recovery must never extend
+  cancellation protection or treat a missing provider record as a rejection (see the execution guide).
 - **Prefill:** `stake_prefill.filled=false` does not prove the field is empty. If `typing_started=true` and
   verification fails, warn the operator to check the stake manually and avoid submission. Never clear or retry.
 - **Secrets:** never print, log, commit or show unmasked in the UI numeric account balances, proxy
@@ -83,6 +89,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
   Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
+  `python -m surebet.tests` isolates each suite (default up to 6 workers); use `--jobs 1` for serial
+  diagnostics and `--list` for the same manifest. Keep the release self-test serial, including older launchers.
+  Test the runner via `python -m unittest surebet.tests_runner`.
 - [Profiling](tools/profiling/README.md): only an authorized operator may sample production; keep redacted profiles in a private directory outside Git.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
   actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.

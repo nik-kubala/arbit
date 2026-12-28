@@ -281,7 +281,7 @@ class DispatchTests(unittest.TestCase):
         raw["revalidation"].pop("pilot")
         self.disp.process_batch([raw], is_current=lambda k: True)
         other = candidate("dry")
-        other["legs"][0].update(bookmaker="MonacoBetSK")
+        other["legs"][0].update(bookmaker="Synottip")
         self.disp.process_batch([other])
         self.assertFalse(self.engine.executed)
         self.assertEqual(self.reasons(), {"a": "publication_unverified", "dry": "book_disabled"})
@@ -430,7 +430,7 @@ class DispatchTests(unittest.TestCase):
         self.assertIsNone(converted()[0].confirmed_at)
         self.assertEqual(converted()[0].observed_at, NOW - 7.49)
 
-    def test_all_15_dry_pairs_are_delivered_without_upgrading_proof(self):
+    def test_all_15_dry_pairs_obey_access_stop_without_upgrading_proof(self):
         for first, second in PILOT_DRY_PAIRS:
             with self.subTest(pair=(first, second)):
                 eng = _StubEngine()
@@ -442,7 +442,11 @@ class DispatchTests(unittest.TestCase):
                            "TipsportSK": "https://www.tipsport.sk/kurzy/zapas/123"}.get(book, leg["hud_event_url"])
                     leg.update(bookmaker=book, fixture="123", hud_event_url=url)
                 disp.process_batch([synthetic_pair(raw, NOW - 1)], now_ts=NOW)
-                self.assertEqual(eng.executed, [("a", NOW)])
+                if "MonacoBetSK" in (first, second):
+                    self.assertEqual(eng.executed, [])
+                    self.assertEqual([s["reason_code"] for s in eng.skips], ["access_stop"])
+                else:
+                    self.assertEqual(eng.executed, [("a", NOW)])
                 self.assertIs(arb_opp_to_pilot_opportunity(raw, now_ts=NOW).identity_verified, False)
 
     def test_skip_write_failure_not_deduped_as_success(self):

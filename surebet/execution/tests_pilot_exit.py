@@ -279,7 +279,7 @@ class TestFinishOwnership(unittest.TestCase):
         self.adapter.check_session_health.return_value = object()
 
         def _launch(*a, **kw):
-            drv = Mock(park_blank=self.park)
+            drv = Mock(url="about:blank", park_blank=self.park)
             nav = Mock()
             nav.to_response_meta.return_value = {"status": 200, "error_text": ""}
             drv.goto.return_value = nav
@@ -998,7 +998,7 @@ class TestPrepareConnectionLost(unittest.TestCase):
         self.client.is_broken = False
         self.client._broken_method = ""
         self.client._broken_elapsed_ms = 0
-        self.driver = Mock(park_blank=self.park)
+        self.driver = Mock(url="about:blank", park_blank=self.park)
         self.driver._client = self.client
         self.adapter._driver = self.driver
         self.pool = _pool(lambda *a, **kw: {"adapter": self.adapter, "driver": self.driver})
@@ -1258,6 +1258,7 @@ class TestCdpTimeoutAdapterOutcomes(unittest.TestCase):
 
                 state["submit_btn"].on_click = after_press
                 adapter = adapter_cls(drv, pilot_guard=guard, poll_interval_s=0.01)
+                adapter.receipt_binding_verified = True
                 kwargs = {"selection_id": selection_id}
                 if market_id is not None:
                     kwargs["market_id"] = market_id
@@ -1353,7 +1354,7 @@ class TestBrokerHaltedFlag(unittest.TestCase):
         self.adapter.check_session_health.return_value = object()
 
         def _launch(*args, **kwargs):
-            drv = Mock(park_blank=self.park)
+            drv = Mock(url="about:blank", park_blank=self.park)
             nav = Mock()
             nav.to_response_meta.return_value = {"status": 200, "error_text": ""}
             drv.goto.return_value = nav

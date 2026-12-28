@@ -1,5 +1,16 @@
 [Unit]
 Description=Surebet Phase B Isolated Execution Broker Socket (dedicated root-owned dir, FortunaSK x NikeSK)
+# Never pull in (or restart with) the guard. This late, manual socket cannot
+# also order itself before sockets.target -> basic.target -> guard.
+DefaultDependencies=no
+Requires=sysinit.target
+After=sysinit.target surebet-server-collection-guard.service
+Before=shutdown.target
+Conflicts=shutdown.target
+Requisite=surebet-server-collection-guard.service
+StopPropagatedFrom=surebet-server-collection-guard.service
+AssertPathExists=/run/surebet-server/live-approved
+AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/active
 
 [Socket]
 ListenStream=/run/surebet-phase-b-broker/exec-broker.sock
@@ -8,4 +19,5 @@ SocketGroup=surebet-server
 SocketMode=0660
 DirectoryMode=0755
 Backlog=8
+FlushPending=yes
 RemoveOnStop=yes
