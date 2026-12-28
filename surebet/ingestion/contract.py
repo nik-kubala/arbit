@@ -20,12 +20,19 @@ významu existujúceho poľa = nový major a `store` takú dávku odmietne.
 from __future__ import annotations
 
 import itertools
+import json
 import math
 import re
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Any
+
+try:
+    import orjson
+except ImportError:
+    orjson = None
 
 _INF = math.inf
 _NEG_INF = -math.inf
@@ -725,16 +732,138 @@ def to_json(b: Batch) -> dict:
     return {**_batch_out(b), "fixtures": [_fixture_out(f) for f in b.fixtures]}
 
 
+# V 3.11 zdieľa JSON limit rekurzie s volajúcim (vrátane C rámcov).
+# Vyskúšame ho na malej nemennej hodnote hlbšej než všetky povolené riadky:
+# zápas/trhy/trh/výbery/výber/extra + najviac 16 vnorených kontajnerov.
+_JSON_STACK_PROBE = ()
+if sys.version_info < (3, 12):
+    for _ in range(24):
+        _JSON_STACK_PROBE = (_JSON_STACK_PROBE,)
+
+
+class _JsonGuard:
+    """Kontrola jedného riadka. Pôvodnú projekciu potrebujeme aj po neskorej chybe.
+
+    Počas exportu sa dáta nemajú meniť. Kópie chránia overené hodnoty pred
+    zmenou pred dumps; netvoria atómovú snímku viacerých rôznych objektov.
+    """
+
+    def __init__(self, framed):
+        self.framed = framed
+        self.seen = set()
+        self.undo = []
+        self.nested = 0
+
+    def prepare(self, obj, level=0, private=False):
+        # level 0: súkromné obaly _fixture_out, _market_out a _sem_out.
+        # level 1+: natívne dáta, aj keď náhodou používajú rovnaké názvy polí.
+        if level and not private:
+            if type(obj) is not dict and type(obj) is not list and type(obj) is not tuple:
+                if obj is None or type(obj) is str or type(obj) is bool:
+                    return obj
+                if type(obj) is int and -(2**63) <= obj < 2**64:
+                    return obj
+                if type(obj) is float and (1e-4 <= abs(obj) < 1e16 or obj == 0.0):
+                    return obj
+                raise ValueError
+            # Pri opakovanom odkaze by dve kópie mohli zachytiť rôzne okamihy.
+            if len(obj) > 64 or id(obj) in self.seen:
+                raise ValueError
+            self.seen.add(id(obj))
+            if level > 1:
+                self.nested += 1
+                if self.nested > 16:
+                    raise ValueError
+            if type(obj) is not dict:
+                return [self.prepare(v, level + 1) for v in tuple(obj)]
+            obj = obj.copy()
+        for key, value in obj.items():
+            if level and type(key) is not str:
+                raise ValueError
+            if type(value) is str or value is None:
+                continue
+            # orjson mení NaN/Inf na null a inak píše exponenty.
+            if type(value) is float and (1e-4 <= abs(value) < 1e16 or value == 0.0):
+                continue
+            if type(value) is bool or type(value) is int and -(2**63) <= value < 2**64:
+                continue
+            if level:
+                # Kopírovanie natívnych máp v extra je drahšie než pôvodný JSON.
+                if level == 1 and type(value) is dict:
+                    raise ValueError
+                copy = self.prepare(value, level + 1)
+                if private:
+                    self.undo.append((obj, key, value))
+                obj[key] = copy
+            elif key in ("markets", "selections"):
+                # Obmedz počet kópií extra aj pri jedinom nevhodnom kurze na konci.
+                if key == "selections" and len(value) > 16:
+                    raise ValueError
+                for child in value:
+                    self.prepare(child)
+            elif key == "parts":
+                raise ValueError  # rekurzívne kombinácie necháme pôvodnému enkodéru
+            elif key == "semantics":
+                self.prepare(value)
+            elif (key == "extra" and (not self.framed or private)) or key in ("refs", "squad"):
+                # Hlavička aj plný JSON majú vlastné slovníky už z _fixture_out.
+                if value:
+                    self.prepare(value, 1, private=True)
+            else:
+                copy = self.prepare(value, 1)
+                self.undo.append((obj, key, value))
+                obj[key] = copy
+        return obj
+
+
+def _fast_json(row: dict, *, framed: bool = False) -> bytes | None:
+    if orjson is None:
+        return None
+    guard = None
+    try:
+        if len(row["markets"]) > 64:
+            return None
+        for value in row["extra"].values():
+            if type(value) is dict:
+                return None
+        if _JSON_STACK_PROBE:
+            json.dumps(_JSON_STACK_PROBE)
+        guard = _JsonGuard(framed)
+        guard.prepare(row, private=True)
+        return orjson.dumps(row, option=orjson.OPT_APPEND_NEWLINE if framed else 0)
+    except (ValueError, orjson.JSONEncodeError, RecursionError):
+        # Aj pri hlbokom zásobníku rozhoduje pôvodný enkodér v generátore.
+        return None
+    finally:
+        # Vektorový generátor drží projekciu aj počas yield.
+        if guard is not None:
+            for obj, key, value in guard.undo:
+                obj[key] = value
+
+
 def iter_json(b: Batch, *, framed: bool = False):
     """JSON dávka po zápasoch, voliteľne s oddelenými riadkami pre čítačku."""
-    import json
-
     encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
     header = encode(_batch_out(b))
     yield (header + "\n" if framed else header[:-1] + ',"fixtures":[').encode()
     sep = ""
     for f in b.fixtures:
-        yield (sep + encode(_fixture_out(f, compact=framed)) + ("\n" if framed else "")).encode()
+        row = _fixture_out(f, compact=framed)
+        body = _fast_json(row, framed=framed)
+        if body is None:
+            # Priame volanie zachová hranicu rekurzie v 3.11. Veľkú projekciu
+            # uvoľníme pred skladaním textu a UTF-8 rovnako ako pri encode(_fixture_out(...)).
+            text = encode(row)
+            del row
+            text = sep + text + ("\n" if framed else "")
+            body = text.encode()
+            del text
+        else:
+            del row
+            if sep:
+                body = b"," + body
+        yield body
+        del body
         sep = "" if framed else ","
     yield b"null\n" if framed else b"]}"
 

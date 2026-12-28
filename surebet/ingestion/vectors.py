@@ -93,7 +93,7 @@ def encode(batch, basis):
                 _reorder_market_row(row)
                 index[_market_key(m)] = i
             basis[fixture.id] = index
-            yield (_encode(head) + '\n').encode()
+            yield c._fast_json(head, framed=True) or (_encode(head) + '\n').encode()
             continue
         # Na delte s hitom nevytvárame _market_out slovníky; výstup ostáva byte-for-byte rovnaký.
         # Pôvodný replace() znovu normalizoval refs. Rýchla cesta je preto len pre už normalizovaný dict;
