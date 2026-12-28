@@ -93,13 +93,13 @@ def _deliver(msg: str) -> None:
     log = logging.getLogger("surebet.alerts")
     targets = _targets()
     if not targets:
-        log.warning("Upozornenie zberača neodoslané (ALERT_CHAT_IDS nie je nastavené): %s", msg)
+        log.warning("Upozornenie zberača neodoslané (ALERT_CHAT_IDS nie je nastavené)")
         return
     for n in targets:
         try:
             n.send(msg)
-        except Exception:  # noqa: BLE001
-            log.warning("Upozornenie zberača pre %s sa neodoslalo", n.chat_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Upozornenie zberača sa neodoslalo: %s", type(exc).__name__)
 
 
 def deliver_report(msg: str) -> dict:
