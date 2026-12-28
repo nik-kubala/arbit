@@ -114,6 +114,8 @@ class Runner:
             if not saved:
                 return None
             evidence, continuity = saved
+            if not evidence.observation.intact("collect"):
+                return None
             fx, current = remote_target(self.store, "prematch", req)
             now = self.store.now()
             if (not current or current[1] != continuity or not fixture_satisfies_fresh_enough(fx, req, now)
@@ -652,7 +654,7 @@ def _native_refresh(target, req, current, source_state, *, ticket=None):
         if (ticket is not None and paid is not None and paid.start.ticket == ticket
                 and paid.start.purpose == "verify" and paid.start.book == target.adapter.info.key
                 and started <= paid.start.at <= paid.started_at <= paid.finished_at == at):
-            binding = NativeBinding(req, receipt, paid)
+            binding = NativeBinding.capture(req, fx, receipt, paid)
 
     out = call_adapter_refresh(target.adapter, req, capture=capture, ticket=ticket)
     if oversized:
@@ -673,7 +675,10 @@ def _native_refresh(target, req, current, source_state, *, ticket=None):
     if not available:
         return replace(unproven(req, "source_unavailable", receipt=receipt, source_state=state),
                        status=STATUS_SOURCE_UNAVAILABLE)
-    fx = current()
+    with store.read_lock():
+        fx = current()
+        reads = tuple(SourceRead(req.bookmaker, "prematch", cursor)
+                      for name in (store.cursor, store.export_cursor) if (cursor := name(req.bookmaker, "prematch")))
     if receipt is None:
         # A legacy producer can still withdraw a market via a complete replacement.
         # This is strictly negative evidence; never promote the remaining cache to an ACK.
@@ -699,7 +704,7 @@ def _native_refresh(target, req, current, source_state, *, ticket=None):
         return unproven(req, "missing_paid_response", receipt=receipt)
     return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id, status,
                          source_state=state, receipt=receipt, fixture_confirmed_at=fx.confirmed_at,
-                         binding=binding if status == STATUS_REFRESHED else None,
+                         binding=replace(binding, reads=reads) if binding and status == STATUS_REFRESHED else None,
                          markets=markets, matched_requested_markets=ok_m, matched_requested_selections=ok_s,
                          error="requested_markets_or_selections_missing" if status == STATUS_NOT_FOUND else None)
 

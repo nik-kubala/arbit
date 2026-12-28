@@ -1,12 +1,13 @@
 """Local PREMATCH sidecar: permissions and public evidence only."""
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from itertools import islice
@@ -28,7 +29,7 @@ from .authority import (
     Authority, BACKSTOP, GRANT_TTL, MAX_LAG_MS, MAX_STARTS, PRIMARY, PRIMARY_ADVANTAGE_MS, SEND_WINDOW, policy,
 )
 from .health import READY, public_state
-from .markets import Catalogue, MAX_AGE, cell_key, fixture_key, market_key, project
+from .markets import Catalogue, MAX_AGE, cell_key, coverage_hash, fixture_key, market_key, project
 from .protocol import _unique, socket_time
 from .schema import identifier, native, number, registered, require, validate
 
@@ -119,8 +120,27 @@ class NativeAttempt:
     ticket: Mapping
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _Write:
+    """The last content applied to the local store. An empty delta keeps it as the preapplied write."""
+    read: SourceRead
+    fixtures: frozenset
+    selections: tuple
+    observations: tuple
+
+    def delivered(self, req, at):
+        fid = req.fixture_id
+        if fid in self.fixtures:
+            return True
+        rows = {(mid, sid) for f, mid, sid, _, _, stamp in self.selections if f == fid and stamp == at}
+        return bool(req.selection_ids) and all((req.market_ids[0], sid) in rows for sid in req.selection_ids)
+
+
 class Producer:
     """Talk to a fixed local wire export. Neither URLs nor its credentials leave this host."""
+    _write: _Write | None = None
+    _fresh = False
+
     def __init__(self, book, port, source, token):
         require(registered(book) and type(port) is int and 0 < port < 65536)
         require(source in ("prematch", "prematch-cdp") and token)
@@ -150,6 +170,7 @@ class Producer:
             return response.status_code, json.loads(raw.decode("utf8"), object_pairs_hook=_unique)
 
     def changes(self):
+        write, self._write, self._fresh = self._write, None, False
         params = dict(bookmaker=self.info.bookmaker, source=self.source, coop_health=1, **self.cursor)
         self.cursor = {}  # on any loss the next read must start with a snapshot
         batch, _ = wire.read_changes(self.http, self.url + wire.PREFIX + "changes",
@@ -161,6 +182,14 @@ class Producer:
             # Unchanged prices arrive as exact selection receipts without a
             # fixture. Reuse the native ID/role/price checks and merge order.
             require(self._native.apply(batch).status == APPLIED)
+            if self.info.collector_mode == "native":
+                read = SourceRead(batch.bookmaker, batch.source, (batch.epoch, batch.seq))
+                if batch.kind == "delta" and batch.after == batch.seq:
+                    self._write = write if write and write.read == read else None
+                else:
+                    self._write, self._fresh = _Write(read, frozenset(fx.id for fx in batch.fixtures),
+                                                      batch.selection_confirmed,
+                                                      getattr(batch, "observations", ())), True
             touched = dict.fromkeys(fid for fid, *_ in batch.selection_confirmed)
             if touched:
                 complete = {fx.id for fx in batch.fixtures}
@@ -213,7 +242,8 @@ class Producer:
                 and 0 <= now - batch.at < batch.health.ttl and attempt.started <= now < attempt.ticket["deadline"]
                 and now - attempt.started < req.deadline_ms / 1000):
             read = SourceRead(batch.bookmaker, batch.source, (batch.epoch, batch.seq))
-        if res.binding and (res.binding.request is not req or res.binding.receipt is not res.receipt):
+        if res.binding and (res.binding.request is not req or res.binding.receipt is not res.receipt
+                            or not res.binding.intact("verify", attempt.ticket["id"])):
             self._native.await_receipt(req, None)
             res = unproven(req, "native_binding_mismatch")
         elif res.ok and res.receipt and res.receipt.scope is None:
@@ -238,6 +268,40 @@ class Producer:
                                                   for f in batch.fixtures if f.id != req.fixture_id or current))
         return batch, result
 
+    def verified(self, attempt, result):
+        """(original, read, delivery mode) if this result's own write reached the local store, else None.
+
+        A collection that owns the same write has equal prices and times, but a different grant.
+        The producer checked one exact cursor; a merged later read proves nothing about that write.
+        """
+        write, binding = self._write, result.binding
+        if (not result.ok or result is not attempt.response or binding is None or binding.cov_hash is None
+                or write is None or write.read not in binding.reads
+                or not write.delivered(attempt.request, result.receipt.at)
+                or any(o.fixture_id == attempt.request.fixture_id for o in write.observations)):
+            return None
+        return binding, write.read, "applied" if self._fresh else "preapplied_empty_delta"
+
+    def collected(self):
+        """Originals attached to the last read whose complete coverage is in the local store.
+
+        One grant has one binding. Until a multi-fixture commitment exists, a shared page stays unbound.
+        """
+        write = self._write
+        if not self._fresh or not write.observations:
+            return []
+        grants = Counter(o.paid.start.id for o in write.observations)
+        out = []
+        with self._native.read_lock():
+            if self._native.cursor(write.read.bookmaker, write.read.source) != write.read.cursor:
+                return []
+            for o in write.observations:
+                fx = self._native.refresh_fixture(write.read.bookmaker, o.fixture_id)
+                if (grants[o.paid.start.id] == 1 and fx is not None and o.cov_hash is not None
+                        and o.intact("collect") and coverage_hash(fx, o.receipt) == o.cov_hash):
+                    out.append((o, write.read, "applied"))
+        return out
+
     def close(self):
         self.http.close()
 
@@ -249,6 +313,7 @@ class _Issued:
     target: Mapping | None
     submitted: bool = False
     completion: Mapping | None = None
+    bound: bool = False
 
 
 class Worker:
@@ -479,6 +544,35 @@ class Worker:
                 self._issued[gid] = replace(issued, completion=completed)
             return True
 
+    def _bind(self, originals, ticket=None):
+        """Commit each original once, after its checked local write and before any projection."""
+        with self._admission_lock:
+            if not originals or not self._native_ready(self._epoch):
+                return
+            for original, read, mode in originals:
+                paid, start = original.paid, original.paid.start
+                issued = self._issued.get(start.id)
+                if issued is None or issued.bound or issued.completion is None or issued.start != start:
+                    continue
+                done, target = issued.completion, issued.target
+                if ((done["started_at"], done["finished_at"], done["payload_hash"])
+                        != (paid.started_at, paid.finished_at, paid.payload_hash)
+                        or (dict(target) if target else None) != (dict(ticket) if ticket else None)):
+                    continue
+                now, tick = self.clock(), self._mono()
+                deadline = min(self.lease["until"], target["deadline"]) if target else self.lease["until"]
+                if (not self._check_clock(now, tick, issued) or not paid.finished_at <= now < deadline
+                        or not issued.tick <= tick < issued.tick + GRANT_TTL
+                        or not self._allowed() or target and not self.can_refresh(self.book)):
+                    return
+                # Retire before calling out. A lost reply must not allow a second commitment.
+                self._issued[start.id] = replace(issued, bound=True)
+                self.call("bind", dict(
+                    book=self.book, instance=self.instance, fence=start.fence, grant_id=start.id,
+                    obs_hash=original.obs_hash, cov_hash=original.cov_hash, delivery_mode=mode,
+                    read_epoch=hashlib.blake2s(read.cursor[0].encode(), digest_size=16).hexdigest(),
+                    read_seq=read.cursor[1]))
+
     def _close_native(self, attempt, result):
         """Only reconcile_remote's unchanged successful response can retire this local grant."""
         binding = result.binding
@@ -543,7 +637,7 @@ class Worker:
         if not self._withdraw():
             return 0
         ticket = lease.get("verify") if not self._backoff else None
-        receipt = None
+        receipt = verified = asked = None
         if ticket and ticket["id"] != self._handled and self.can_refresh(self.book):
             if self._native and not self.valid(lease["fence"]):
                 return 0
@@ -552,6 +646,8 @@ class Worker:
                 if isinstance(receipt, NativeAttempt):
                     batch, native = self.producer.read_native(receipt)
                     self._close_native(receipt, native)
+                    verified = self.producer.verified(receipt, native)
+                    asked = receipt.ticket
                     # A native attempt can never take the CDP receipt branch.
                     receipt = None
                 else:
@@ -592,6 +688,11 @@ class Worker:
             self._retired.update(retired)
             if not self._withdraw():
                 return 0
+        # A lost reply must not discard the batch already read, so the catalogue comes first.
+        if self._native and self._epoch:
+            if verified:
+                self._bind([verified], asked)
+            self._bind(self.producer.collected())
         count, rows = 0, []
         fence, admitted = self._admitted
         if not fence or fence != self._epoch:

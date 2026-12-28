@@ -39,7 +39,7 @@ Každé rozhranie je označené štítkom:
 
 ## PREMATCH – lokálny stav pre koordináciu
 
-Voliteľný `python -m surebet.coop` spája lokálne exporty cez [protokol `coop/2`](COOPERATIVE_PREMATCH.md).
+Voliteľný `python -m surebet.coop` spája lokálne exporty cez [protokol `coop/3`](COOPERATIVE_PREMATCH.md).
 Proxmox2 prideľuje prenájom po stávkovkách. Každý štart potrebuje povolenie; verejné pozorovania a stiahnutia
 majú spoločné poradie v rámci prenájmu. Mac číta prijaté zmeny cez `pull`. Každý uzol klasifikuje lokálne
 a používa vlastný C4 `refresh`. Cez VPN idú len odtlačky identít, ceny, časy, zdravie a riadenie práce.

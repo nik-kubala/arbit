@@ -138,18 +138,18 @@ class PaidSource(unittest.TestCase):
     ticket = "d"*32
 
     def setUp(self):
-        self.starts, self.completed = [], []
+        self.starts, self.completed, self.missed = [], [], []
         self.env = {"SUREBET_COOP_SOCKET": "/offline", "SUREBET_NATIVE_STOP_FILE": "offline.stop"}
         self.enterContext(patch("surebet.coop.protocol.local_permit", side_effect=self.permit))
 
     def permit(self, path, book, *, op, ticket=None, fence=None, paid=None):
         if op == "valid":
             if paid is not None:
-                self.completed.append(paid)
+                (self.completed if paid.outcome == "ok" else self.missed).append(paid)
             return fence == "f"*32
         self.assertEqual(op, "begin")
         start = PaidStart(f"{len(self.starts)+1:032x}", book, "proxmox2", "b"*32, "f"*32,
-                          "collect" if ticket is None else "verify", ticket, self.clock())
+                          "collect" if ticket is None else "verify", ticket, self.clock(), self.clock())
         self.starts.append(start)
         return start
 
@@ -197,6 +197,7 @@ class PaidSource(unittest.TestCase):
         self.check_detail(req, result)
         self.assertEqual([s.ticket for s in self.starts], [self.ticket, self.ticket])
         self.assertEqual(len(self.completed), 1)
+        self.assertEqual([p.start for p in self.missed], self.starts[:1])
         self.assertFalse(result.receipt.scope.complete)
 
     def tipos(self, *, retry=False):
@@ -215,7 +216,8 @@ class PaidSource(unittest.TestCase):
             self.sent.append(endpoint)
             self.clock.t += .03125
             code = api.SESSION_EXPIRED if retry and len(self.sent) == 1 else api.SUCCESS
-            return Result(True, 200, {"Result": code}, started_at=started, finished_at=self.clock())
+            return Result(True, 200, {"Result": code}, started_at=started, finished_at=self.clock(),
+                          payload_hash=f"{len(self.sent):064x}")
 
         def decoded(data, kind):
             tree = _tree([(PATH, event())])
@@ -374,7 +376,7 @@ class PaidSource(unittest.TestCase):
         self.assertEqual(self.sent, ["event"])
         self.assertFalse(result.ok or result.markets or result.binding)
 
-    def test_worker_closes_only_the_verified_invocation(self):
+    def test_worker_binds_only_the_verified_invocation(self):
         import tempfile
         from ..coop.authority import Authority, BACKSTOP, PRIMARY
         from ..coop.markets import project
@@ -383,22 +385,31 @@ class PaidSource(unittest.TestCase):
         for fault in ("", "receipt", "binding", "request", "scope", "older", "newer", "heartbeat"):
             with self.subTest(fault=fault), tempfile.TemporaryDirectory() as root:
                 race, _ = self.tipos()
-                race.put(NOW)
-                race.runner.pump()
-                fx = race.store.refresh_fixture("Tipos", "1")
-                row = project(fx, fx.markets[0])
                 self.clock.t -= 22
                 cap = {"tipos": 5.}.get
                 authority = Authority(Path(root), cap, clock=self.clock, monotonic=self.clock)
-                self.clock.t += 22
+                self.clock.t += 21.75
+                owner = dict(book="tipos", instance="b"*32, lag_ms=0, status="ready", ceiling=5.)
+                fence = authority.call(BACKSTOP, "lease", owner)["fence"]
+                self.assertTrue(authority.call(BACKSTOP, "permit", dict(book="tipos", fence=fence))["ok"])
+                self.clock.t += .25
+                race.put(NOW)
+                race.runner.pump()
+                fx = race.store.refresh_fixture("Tipos", "1")
+                authority.catalogue("tipos", fx)
+                row = project(replace(fx, confirmed_at=NOW), fx.markets[0])
+                self.assertTrue(authority.call(BACKSTOP, "ingest", dict(
+                    book="tipos", fence=fence, seq=1, ticket=None, rows=[row]))["ok"])
                 producer = Producer.__new__(Producer)
                 producer.info, producer.source, producer.cursor = infos()["tipos"], "prematch", {}
                 producer.url, producer.http, producer.headers = "offline", None, {}
                 producer._native = OddsStore(self.clock)
+                producer.coop_info = lambda: (200, wire.coop_info("Tipos"))
                 worker = Worker("tipos", cap, lambda op, body: authority.call(BACKSTOP, op, body),
-                                producer, authority=authority, clock=self.clock)
+                                producer, authority=authority, clock=self.clock, monotonic=self.clock)
+                worker.instance = owner["instance"]
                 worker.heartbeat()
-                self.assertTrue(worker.permit())
+                worker.catalogue.add(fx)
                 seen = []
 
                 def permit(path, book, *, op, ticket=None, fence=None, paid=None):
@@ -429,7 +440,7 @@ class PaidSource(unittest.TestCase):
                 producer.adapter = SimpleNamespace(refresh_request=dispatch)
                 with patch.object(wire, "read_changes", side_effect=lambda http, url, params, *args: (
                         race.store.changes(**params), 0)), patch("surebet.coop.protocol.local_permit", permit):
-                    self.assertEqual(worker.pump(), 1)
+                    producer.changes()
                     self.clock.t += .25
                     ticket = dict(id=self.ticket, fixture=row["fixture"], market=row["market"],
                                   selections=[row["cells"][0]["id"]], deadline=self.clock()+2)
@@ -440,8 +451,10 @@ class PaidSource(unittest.TestCase):
                     worker.pump()
                 self.assertEqual(seen, [self.ticket])
                 job = authority._tickets[self.ticket]
-                self.assertEqual(job.closed, fault in ("", "older", "heartbeat"))
-                self.assertIsNone(job.proof)
+                entry, = authority._lanes["tipos"].starts.values()
+                self.assertIsNotNone(entry.completion)
+                self.assertEqual(entry.binding is not None, fault in ("", "older", "heartbeat"))
+                self.assertFalse(job.closed or job.proof)
                 self.assertEqual(authority._lanes["tipos"].paid, 2)
                 self.assertEqual(self.sent, ["event"])
             self.doCleanups()

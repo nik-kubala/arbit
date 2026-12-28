@@ -1118,6 +1118,11 @@ class OddsStore:
             src = self._sources.get((bookmaker, source))
             return None if src is None or src.gap or src.epoch is None else (src.epoch, src.seq)
 
+    def export_cursor(self, bookmaker: str, source: str) -> tuple[str, int] | None:
+        """Kurzor, ktorý by teraz niesla dávka z `changes()`; na rozdiel od `cursor()` patrí tomuto store."""
+        with self._lock:
+            return None if self.cursor(bookmaker, source) is None else (self.id, self._rev)
+
     def catalogue(self) -> list[tuple[str, str]]:
         """(stávkovka, zdroj) pre katalóg `/odds/v1/sources`. Nezoskladá `SourceView` ani nespája zápasy:
         katalóg sa číta každé kolo a tuplovanie všetkých zápasov všetkých zdrojov pod zámkom je O(B²·E)."""

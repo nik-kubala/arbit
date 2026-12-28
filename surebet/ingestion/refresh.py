@@ -435,12 +435,46 @@ class NativeReceipt:
         return cls("prematch", at, tuple(tuple(r) for r in rows), scope)
 
 
+def observation_hash(paid, receipt):
+    """Commit one paid response to the receipt decoded from it, including the scope that __eq__ ignores."""
+    native = receipt.to_json()
+    if native is None or receipt.scope is None:
+        return None
+    scope, start = native.pop("scope"), paid.start
+    data = (start.book, start.id, paid.payload_hash, start.purpose, start.ticket,
+            paid.started_at, paid.finished_at, native, scope)
+    return hashlib.sha256(json.dumps(data, sort_keys=True, allow_nan=False,
+                                     separators=(",", ":")).encode()).hexdigest()
+
+
+class _Committed:
+    """The digests are taken at decode time. A later swap of the response, receipt or scope cannot match."""
+    __slots__ = ()
+
+    def intact(self, purpose, ticket=None):
+        start = self.paid.start
+        return (self.obs_hash is not None and (start.purpose, start.ticket) == (purpose, ticket)
+                and self.receipt.at == self.paid.finished_at
+                and self.obs_hash == observation_hash(self.paid, self.receipt))
+
+
 @dataclass(frozen=True, slots=True, repr=False)
-class NativeBinding:
+class NativeBinding(_Committed):
     """Local identity of the invocation and observation, never part of refresh/1."""
     request: RefreshRequest
     receipt: NativeReceipt
     paid: PaidResponse
+    obs_hash: str | None = None
+    cov_hash: str | None = None
+    # The checked OddsStore write, named by the adapter's batch and by the export that readers pull.
+    reads: tuple[SourceRead, ...] = ()
+
+    @classmethod
+    def capture(cls, req, fx, receipt, paid):
+        from ..coop.markets import coverage_hash
+        target = req.market_ids[0] if len(req.market_ids) == 1 else None
+        return cls(req, receipt, paid, observation_hash(paid, receipt),
+                   coverage_hash(fx, receipt, target=target) if target else None)
 
 
 @dataclass(frozen=True)
@@ -695,11 +729,13 @@ class SourceRead:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
-class CollectionObservation:
+class CollectionObservation(_Committed):
     """Local source evidence taken before batch construction, including filtered coverage."""
     fixture_id: str
     receipt: NativeReceipt
     paid: PaidResponse
+    obs_hash: str | None = None
+    cov_hash: str | None = None
 
     @classmethod
     def capture(cls, info, fx, paid, *, full_detail, retained=()):
@@ -724,7 +760,8 @@ class CollectionObservation:
         receipt = NativeReceipt("prematch", at, tuple(cells), scope)
         if not cells or receipt.to_json() is None:
             return None
-        return cls(fx.id, receipt, paid)
+        from ..coop.markets import coverage_hash
+        return cls(fx.id, receipt, paid, observation_hash(paid, receipt), coverage_hash(fx, receipt))
 
 
 class _CollectedBatch(Batch):

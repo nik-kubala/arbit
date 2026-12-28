@@ -333,7 +333,8 @@ class PaidTransport(NativeOwner):
         super().setUp()
         self.owner(BACK)
         self.worker = Worker("tipos", self.cap.get, lambda op, body: self.auth.call(BACK, op, body),
-                             SimpleNamespace(), authority=self.auth, clock=lambda: self.t)
+                             SimpleNamespace(coop_info=lambda: (200, wire.coop_info("Tipos"))),
+                             authority=self.auth, clock=lambda: self.t, monotonic=lambda: self.t)
         self.worker.instance = self.lane.instance
         self.worker.heartbeat()
         with patch.dict(os.environ, {"SUREBET_COOP_SOCKET": str(self.root / "offline"),
@@ -349,7 +350,9 @@ class PaidTransport(NativeOwner):
     def send(self, send, endpoint, started, *args, **kwargs):
         self.steps.append("send")
         self.t += 4 if self.lose else .03125
-        return Result(self.status == 200, self.status, started_at=started, finished_at=self.t)
+        ok = self.status == 200
+        return Result(ok, self.status, error=None if ok else "not_found", started_at=started, finished_at=self.t,
+                      payload_hash="a"*64 if ok else None)
 
     def admit(self, path, book, *, op, fence=None, ticket=None, paid=None):
         self.steps.append(op)
@@ -375,10 +378,15 @@ class PaidTransport(NativeOwner):
         self.assertEqual(bulk.paid.start.purpose, "collect")
         self.assertNotEqual(bulk.paid.start.id, result.paid.start.id)
         self.assertEqual(self.lane.paid, 3)
-        self.assertTrue(hasattr(self.auth, "consume_response"))
-        self.assertTrue(self.auth.consume_response(result.paid, self.ticket))
+        for paid in (result.paid, bulk.paid):
+            entry = self.lane.starts[paid.start.id]
+            self.assertEqual((entry.completion.started_at, entry.completion.finished_at, entry.completion.payload_hash),
+                             (paid.started_at, paid.finished_at, paid.payload_hash))
+            self.assertFalse(self.worker.valid(self.fence, paid=paid))
+            # A completed transport is not proof of the applied receipt and cannot retire the ticket.
+            self.assertIsNone(entry.binding)
         self.assertFalse(self.auth.consume_response(result.paid, self.ticket))
-        self.assertTrue(self.auth.consume_response(bulk.paid, None))
+        self.assertFalse(self.auth._tickets[self.ticket_id].closed)
 
     def test_refused_or_foreign_ticket_never_sends(self):
         for ticket in ("e"*32, ""):
@@ -977,10 +985,11 @@ class HealthBoundary(Loopback):
         self.addCleanup(adapter.stop)
         store = OddsStore(clock=clock)
         producer = self.endpoint("tipos", store, "prematch")
+        producer.coop_info = lambda: (200, wire.coop_info("Tipos"))
         cap = {"tipos": 1.}.get
         auth = Authority(self.root, cap, clock=clock, monotonic=clock)
         worker = Worker("tipos", cap, lambda op, body: auth.call(BACK, op, body), producer,
-                        authority=auth, clock=clock)
+                        authority=auth, clock=clock, monotonic=clock)
         marker = self.root / "tipos.stop"
 
         def pump(state):
@@ -992,10 +1001,10 @@ class HealthBoundary(Loopback):
 
         self.assertEqual(pump("syncing"), 0)
         self.assertFalse(marker.exists())
-        self.assertFalse(worker.permit())
+        self.assertIsNone(worker.begin(None))
         clock.t += 22
         worker.heartbeat()
-        self.assertTrue(worker.permit())
+        self.assertIsNotNone(worker.begin(None))
         adapter.cycle()
         pump("ok")
         clock.t += adapter.prematch_max_age + 1
@@ -1003,7 +1012,7 @@ class HealthBoundary(Loopback):
         self.assertFalse(marker.exists())
         clock.t += 16
         worker.heartbeat()
-        self.assertTrue(worker.permit())
+        self.assertIsNotNone(worker.begin(None))
         adapter.cycle()
         pump("ok")
         self.assertFalse(marker.exists())
@@ -1013,9 +1022,10 @@ class HealthBoundary(Loopback):
         auth = Authority(self.root, cap, clock=clock, monotonic=clock)
         clock.t += 22
         for node in (MAC, BACK):
-            restarted = Worker("tipos", cap, lambda op, body: auth.call(node, op, body), producer, clock=clock)
+            restarted = Worker("tipos", cap, lambda op, body: auth.call(node, op, body), producer, clock=clock,
+                               monotonic=clock)
             restarted.heartbeat()
-            self.assertFalse(restarted.permit())
+            self.assertIsNone(restarted.begin(None))
 
     def test_structured_veto_wins_over_usable_and_transient_state(self):
         for i, health in enumerate((Health(True, "denied"), Health(True, "ok", ("access_stop",)),
@@ -2144,3 +2154,114 @@ class Step3ProducerBinding(NativeOwner):
             self.assertIs(ok, allowed)
             self.assertIs(entry.completion is not None, allowed)
             self.assertEqual(lane.paid, 1)
+
+
+class CollectionBinding(NativeOwner):
+    """Several ordinary responses in one read, through the local call or the authenticated pair."""
+    def _worker(self, node):
+        self.cap["tipos"] = 5.
+        self.auth = self.reset()
+        self.t += 22.
+        channel = Channel(secrets.token_bytes(32), lambda: self.t)
+        self.bodies = []
+
+        def rpc(op, body):
+            if op == "bind":
+                self.bodies.append(body)
+            if node == BACK:
+                return self.auth.call(BACK, op, body)
+            raw = channel.request(op, body)
+            return channel.reply(raw, channel.receive(raw, self.auth))
+
+        p = self.producer = Producer.__new__(Producer)
+        p.info, p.source, p.cursor = infos()["tipos"], "prematch", {}
+        p.url, p.http, p.headers = "offline", None, {}
+        p._native = OddsStore(lambda: self.t)
+        p.coop_info = lambda: (200, wire.coop_info("Tipos"))
+        self.worker = Worker("tipos", self.cap.get, rpc, p, authority=self.auth if node == BACK else None,
+                             clock=lambda: self.t, monotonic=lambda: self.t)
+        self.worker.heartbeat()
+        self.lane = self.auth._lanes["tipos"]
+        self.assertEqual(self.lane.node, node)
+
+    def _response(self, *fids):
+        from ..ingestion.refresh import CollectionObservation
+
+        start = self.worker.begin(None)
+        self.assertIsNotNone(start)
+        self.t += .25
+        paid = PaidResponse(start, start.at, self.t, "a"*64)
+        self.assertTrue(self.worker.valid(start.fence, paid=paid))
+        fixtures = [replace(fixture(self.t), id=fid) for fid in fids]
+        return fixtures, [CollectionObservation.capture(infos()["tipos"], fx, paid, full_detail=True)
+                          for fx in fixtures]
+
+    def _pump(self, fixtures, observations):
+        from ..ingestion.refresh import bind_collection
+
+        batch = Batch("Tipos", "prematch", "native", 1, "snapshot", self.t, Health(True, "ok"),
+                      fixtures=tuple(fixtures))
+        batch = bind_collection(batch, {o.fixture_id: o for o in observations})
+        self.assertEqual(len(batch.observations), len(observations))
+        with patch.object(wire, "read_changes", return_value=(batch, 0)), \
+                patch("surebet.coop.worker.project", side_effect=AssertionError("premature projection")):
+            self.worker.pump()
+
+    def _bound(self):
+        return [e.binding is not None for e in self.lane.starts.values()]
+
+    def test_each_grant_binds_its_own_response_on_both_nodes(self):
+        for node in (MAC, BACK):
+            with self.subTest(node=node):
+                self._worker(node)
+                (a,), (first,) = self._response("1")
+                (b,), (second,) = self._response("2")
+                self._pump((a, b), (first, second))
+                self.assertEqual({(x["grant_id"], x["obs_hash"], x["cov_hash"]) for x in self.bodies},
+                                 {(o.paid.start.id, o.obs_hash, o.cov_hash) for o in (first, second)})
+                self.assertEqual(self._bound(), [True, True])
+                self.assertEqual(self.lane.paid, 2)
+
+    def test_swapped_collections_and_changed_delivery_never_bind(self):
+        for node in (MAC, BACK):
+            for fault in ("swap", "price", "time", "shared"):
+                with self.subTest(node=node, fault=fault):
+                    self._worker(node)
+                    if fault == "shared":
+                        fixtures, observations = self._response("1", "2")
+                    else:
+                        (a,), (first,) = self._response("1")
+                        (b,), (second,) = self._response("2")
+                        fixtures, observations = [a, b], [first, second]
+                    if fault == "swap":
+                        observations = [replace(first, paid=second.paid), replace(second, paid=first.paid)]
+                    elif fault in ("price", "time"):
+                        for i, fx in enumerate(fixtures):
+                            m, = fx.markets
+                            s = m.selections[0]
+                            s = (replace(s, price=2.2) if fault == "price" else
+                                 replace(s, extra={"confirmed_at": fx.confirmed_at - .125}))
+                            fixtures[i] = replace(fx, markets=(replace(m, selections=(s, *m.selections[1:])),))
+                    self._pump(fixtures, observations)
+                    self.assertEqual(self.bodies, [])
+                    self.assertFalse(any(self._bound()))
+
+    def test_lost_bind_reply_keeps_the_batch_and_never_retries(self):
+        self._worker(BACK)
+        (fx,), (original,) = self._response("1")
+        call = self.worker.call
+
+        def lost(op, body):
+            result = call(op, body)
+            if op == "bind":
+                raise TimeoutError
+            return result
+
+        self.worker.call = lost
+        with self.assertRaises(TimeoutError):
+            self._pump((fx,), (original,))
+        row = project(fx, fx.markets[0])
+        self.assertIsNotNone(self.worker.catalogue.lookup(row["fixture"], row["market"])[1])
+        self.worker._bind(self.producer.collected())
+        self.assertEqual(len(self.bodies), 1)
+        self.assertEqual(self._bound(), [True])

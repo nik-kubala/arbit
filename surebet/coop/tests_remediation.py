@@ -7,6 +7,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from ..ingestion import wire
 from ..ingestion.contract import Batch, Health, selection_stamp
 from ..ingestion.refresh import RefreshRequest
 from ..ingestion.store import OddsStore
@@ -203,6 +204,10 @@ class Standby(Harness):
         self.addCleanup(engine.close)
         return engine
 
+    def start(self, digit):
+        from ..ingestion.transport.http import PaidStart
+        return PaidStart(digit*32, "fortuna", BACKSTOP, "b"*32, "f"*32, "collect", None, self.t, self.t)
+
     def test_native_standby_does_not_spoil_discovery_or_pay(self):
         from ..ingestion.transport.http import Result
         engine = self.native()
@@ -226,7 +231,7 @@ class Standby(Harness):
             self.assertFalse(engine._inflight_structure)
             self.assertEqual(http._active, 0)
         # Discovery is still due on the very next turn.
-        with patch("surebet.coop.protocol.local_permit", side_effect=["a"*32, True]) as permit, \
+        with patch("surebet.coop.protocol.local_permit", side_effect=[self.start("a"), True]) as permit, \
                 patch.object(http, "_send", return_value=Result(True, 200, [], started_at=self.t,
                                                                  finished_at=self.t)) as send:
             engine.run_cycle(self.t + 1)
@@ -246,8 +251,9 @@ class Standby(Harness):
                 self.assertEqual(report["stopped"], "standby")
                 self.assertEqual(report["markets"]["failed"], 0)
                 self.assertFalse(engine._inflight_fx)
-        with patch("surebet.coop.protocol.local_permit", side_effect=["b"*32, False]), \
-                patch.object(engine.http, "_send", return_value=Result(True, 200, [])):
+        with patch("surebet.coop.protocol.local_permit", side_effect=[self.start("b"), False]), \
+                patch.object(engine.http, "_send", return_value=Result(True, 200, [], started_at=self.t,
+                                                                       finished_at=self.t)):
             report = engine.run_cycle(self.t + 1)
             self.assertEqual(report["stopped"], "standby")
             self.assertIsNone(engine._sports_attempt_at)
@@ -463,22 +469,24 @@ class ProducerHealth(Harness):
         self.cap["fortuna"] = 5.
         def start():
             return Worker("fortuna", self.cap.get, lambda op, body: self.auth.call(MAC, op, body),
-                          SimpleNamespace(changes=changes), clock=lambda: self.t, state=self.root)
+                          SimpleNamespace(changes=changes,
+                                          coop_info=lambda: (200, wire.coop_info("FortunaSK"))),
+                          clock=lambda: self.t, monotonic=lambda: self.t, state=self.root)
         worker = start()
         worker.heartbeat()
-        self.assertTrue(worker.permit())
+        self.assertIsNotNone(worker.begin(None))
         worker.pump()
-        self.assertFalse(worker.permit())
+        self.assertIsNone(worker.begin(None))
         self.t += 35
         worker = start()
         worker.heartbeat()
-        self.assertFalse(worker.permit())
+        self.assertIsNone(worker.begin(None))
         self.assertFalse(self.lease(BACKSTOP, "fortuna")["fence"])
         self.assertFalse((self.root / "fortuna.stop").exists())
         health = Health(True, "connected")
         worker.pump()
         worker.heartbeat()
-        self.assertTrue(worker.permit())
+        self.assertIsNotNone(worker.begin(None))
 
 
 class ReverseJournal(Harness):
