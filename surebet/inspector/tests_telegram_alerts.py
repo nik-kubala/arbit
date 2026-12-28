@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 from ..ingestion import contract, refresh as refresh_mod
 from ..match_store import EvidenceSnapshot
+from ..matcher import current_cohort
 from . import arb as arb_mod
 from . import telegram_alerts as tg
 from .arb import ArbSearch, Lane
@@ -665,6 +666,13 @@ def test_manual_review_dedup_and_send_time_freshness() -> None:
     assert alertable(ghost, NOW) is False
 
 
+RIVALS = {
+    "near_name": dict(home="Alfa", away="Beta Utd"), "swapped": dict(home="Beta United", away="Alfa FC"),
+    "near_start": dict(start=NOW + 3720), "window_start": dict(start=NOW + 3900),
+    "later_start": dict(start=NOW + 3960), "other_opponent": dict(home="Alfa FC", away="Gamma"),
+}
+
+
 @contextmanager
 def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None, late_apply=False,
                   market_only=False):
@@ -706,7 +714,7 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
                 return False
         return True
 
-    def change(i, kind):
+    def change(i, kind, **header):
         fx = originals[i]
         m, = fx.markets
         sels = list(m.selections)
@@ -718,6 +726,31 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             return push(i, fx)
         elif kind == "unrelated":
             return push(i, replace(fx, id="other-match", name="Gamma - Delta", home="Gamma", away="Delta", refs={}))
+        elif kind == "second_id":
+            return push(i, replace(fx, id="second"))
+        elif kind in RIVALS:
+            # The same match under another spelling or kickoff, or a different one.
+            return push(i, replace(fx, id="second", name="Rival", **RIVALS[kind], **header))
+        elif kind in ("second_stream", "silent_second_stream"):
+            # Another native ID of the same match, in a stream without the queued fixture.
+            ep.listed.add((books[i], "other"))
+            batch = contract.Batch(books[i], "other", "test", 1, contract.SNAPSHOT, clock(),
+                                   contract.Health(kind == "second_stream", "ok"), fixtures=(replace(fx, id="second"),))
+            assert hub.push(books[i], "other", contract.to_json(batch)).status == "applied"
+            return
+        elif kind == "third_book":
+            ep.listed.add(("NikeSK", "prematch"))
+            other = replace(fx, id="n1", name="Gamma - Delta", home="Gamma", away="Delta")
+            batch = contract.Batch("NikeSK", "prematch", "test", 1, contract.SNAPSHOT, clock(),
+                                   contract.Health(True, "ok"), fixtures=(other,))
+            assert hub.push("NikeSK", "prematch", contract.to_json(batch)).status == "applied"
+            return
+        elif kind == "event_text":
+            fx = replace(fx, name="Alfa FC - Beta United (bez predĺženia)")
+        elif kind == "market_text":
+            m = replace(m, name=f"{m.name} vrátane predĺženia")
+        elif kind == "selection_text":
+            sels[i] = replace(sels[i], name=f"{sels[i].name} vrátane predĺženia")
         elif kind in ("interrupted", "short_health"):
             other = replace(fx, id="other", refs={})
             if kind == "short_health":
@@ -2009,6 +2042,184 @@ def test_telegram_final_ttl_and_high_roi():
                         assert case.five_seconds == [True]
 
 
+def _same_native_offer(case, i):
+    """The queued selection keeps its ID, price, meaning and continuity."""
+    book, fid = ("FortunaSK", "Tipos")[i], f"f{i}"
+    fx, _, token = case.search.hub.lane(book).store.fixture(book, "prematch", fid, case.clock())
+    leg = next(l for l in case.row["legs"] if l["bookmaker"] == book)
+    proof = next(l for l in case.proof["legs"] if l["bookmaker"] == book)
+    sel = next(s for s in fx.markets[0].selections if s.id == leg["selection_id"])
+    return (token == proof["continuity"] and fx.markets[0].id == leg["market_id"]
+            and fx.markets[0].type_id == leg["type_id"] and sel.offered
+            and (sel.price, sel.role) == (leg["price"], leg["native_role"]))
+
+
+@contextmanager
+def _short_stamped_alert(mode, age, renewal="reconfirm"):
+    # The proof saw a stamped selection valid for six seconds. Its later
+    # confirmation has a longer max_age.
+    with _queued_alert(mode, before_apply=(1, "six_seconds")) as case:
+        assert all(p["selection_confirmed_at"] for p in case.proof["legs"])
+        case.clock.t = NOW + age
+        case.change(1, renewal)
+        assert case.offered() and _same_native_offer(case, 1)
+        yield case
+
+
+def test_telegram_stamped_proof_keeps_native_expiry():
+    failed = []
+    for mode in ("confirmed", "provisional"):
+        for renewal in ("reconfirm", "original"):
+            for age, reason in ((1, None), (1.125, "window_too_short"), (6, "offer_changed"), (6.125, "offer_changed")):
+                with _short_stamped_alert(mode, age, renewal) as case:
+                    delivered = case.deliver()
+                    rejected = case.alerts.stats_snapshot()["gate_rejections"]
+                    if (delivered != (reason is None) or rejected != ({reason: 1} if reason else {})
+                            or case.five_seconds != ([True] if reason is None else [])):
+                        failed.append((mode, renewal, age, delivered, rejected))
+    assert not failed, failed
+
+
+def test_telegram_forced_stamped_proof_keeps_native_expiry():
+    # Replaced after the proof, but before the alert is queued.
+    with _queued_alert("confirmed", before_apply=(1, "six_seconds"), before_transition=(1, "original")) as case:
+        case.clock.t = NOW + 1.125
+        assert case.offered() and not case.deliver() and not case.sent
+
+
+def test_telegram_settlement_text_changed_while_queued():
+    stale = []
+    for mode in ("confirmed", "provisional"):
+        for i in range(2):
+            for kind in ("event_text", "market_text", "selection_text"):
+                for queued in (True, False):
+                    with _queued_alert(mode, before_transition=None if queued else (i, kind)) as case:
+                        if queued:
+                            case.change(i, kind)
+                        assert _same_native_offer(case, i), (mode, i, kind)
+                        if case.deliver() or case.sent:
+                            stale.append((mode, i, kind, queued))
+                        else:
+                            assert case.alerts.stats_snapshot()["gate_rejections"] == {"offer_changed": 1}
+    assert not stale, stale
+
+
+def test_telegram_settlement_text_revokes_verdict():
+    # The same edit makes the next scan withdraw the verified settlement.
+    # Totals ignore team names, so the event label alone does not.
+    for kind in ("market_text", "selection_text"):
+        with _queued_alert("confirmed") as case:
+            assert case.row["settlement"] == "verified"
+            case.change(0, kind)
+            assert not case.deliver() and not case.sent, kind
+            case.scan()
+            row, = case.search.opps.values()
+            assert row["settlement"] == "unverified", kind
+
+
+def test_telegram_settlement_total_pair_changed():
+    with _queued_alert("confirmed") as case:
+        # The scan proved a paired total. The current native market does not.
+        case.row["legs"][0]["tipsport_total_pair"] = True
+        assert not case.deliver() and not case.sent
+
+
+def test_telegram_second_native_id_while_queued():
+    stale = []
+    for mode in ("confirmed", "provisional"):
+        for i in range(2):
+            for kind in ("second_id", "second_stream"):
+                with _queued_alert(mode) as case:
+                    case.change(i, kind)
+                    assert case.offered() and _same_native_offer(case, i)
+                    if case.deliver() or case.sent:
+                        stale.append((mode, i, kind))
+                    else:
+                        assert case.alerts.stats_snapshot()["gate_rejections"] == {"offer_changed": 1}
+                    case.scan()  # the scan withdraws the same pair
+                    row, = case.search.opps.values()
+                    assert row["state"] == "invalid", (mode, i, kind)
+    assert not stale, stale
+
+
+def test_telegram_identity_rival_matches_scan():
+    # A verified pair rests on its external ID. A second native ID of the same
+    # book under that ID is a conflict whatever its names or kickoff say. Without
+    # the shared ID only the same teams at the same kickoff conflict.
+    # A diagnostic pair has no such proof, so any plausible rival blocks it.
+    separate = {"near_name", "near_start", "window_start", "later_start", "other_opponent"}
+    shared, missing, different = {"sportradar": "999"}, {}, {"sportradar": "1000"}
+    unproven = {"later_start", "other_opponent"}
+    cases = (("confirmed", shared, set()), ("confirmed", missing, separate), ("confirmed", different, separate),
+             ("provisional", shared, unproven), ("provisional", missing, unproven),
+             ("provisional", different, unproven))
+    for mode, refs, valid in cases:
+        for kind in RIVALS:
+            with _queued_alert(mode) as case:
+                label = mode, refs, kind
+                search, expected = case.search, kind in valid
+                (sb, _, native), = search.lanes["A"]._active.values()
+                case.change(0, kind, refs=refs)
+                assert case.offered() and _same_native_offer(case, 0), label
+                assert (native is None) == (mode == "confirmed"), label
+                if native is None:  # the matcher's own verdict, without the alert gate
+                    assert current_cohort(sb.event, arb_mod.evidence_snapshot(), case.clock(),
+                                          search.hub.identity_candidates) is expected, label
+                delivered = case.deliver()
+                assert case.sent == ([(True, mode == "provisional")] if delivered else []), label
+                rejected = case.alerts.stats_snapshot()["gate_rejections"]
+                assert rejected == ({} if expected else {"offer_changed": 1}), (label, rejected)
+                case.scan()
+                row, = search.opps.values()
+                assert row["state"] == ("active" if expected else "invalid"), (label, row["state"])
+                assert delivered is expected, (label, delivered)
+
+
+def test_telegram_identity_conflict_during_waits():
+    for kind in ("second_id", "second_stream"):
+        for mode in ("confirmed", "provisional"):
+            with _queued_alert(mode) as case:
+                assert not _change_while_waiting(case, lambda: case.change(0, kind)) and not case.sent, (kind, mode)
+        for store in (False, True):
+            with _queued_alert("confirmed") as case:
+                assert not _contend_after_fleet_read(case, kind, store=store) and not case.sent, (kind, store)
+        for contention in ((), ("search", "store")):
+            with _owner_window(*contention) as case:
+                case.after_owner = lambda: case.change(0, kind)
+                _expect_owner_dispatch(case, "offer_changed")
+
+
+def test_telegram_identity_registry_revoked():
+    for kind in ("denied", "unavailable"):
+        for waiting in (False, True):
+            with _queued_alert("confirmed") as case:
+                def revoke():
+                    case.search.identity_evidence = EvidenceSnapshot(
+                        NOW, kind != "unavailable", (),
+                        frozenset({"FortunaSK:f0|Tipos:f1"} if kind == "denied" else ()))
+
+                with patch.object(arb_mod, "evidence_snapshot",
+                                  side_effect=lambda **_: getattr(case.search, "identity_evidence", None)
+                                  or EvidenceSnapshot(NOW, True, (), frozenset())):
+                    if waiting:
+                        delivered = _change_while_waiting(case, revoke)
+                    else:
+                        revoke()
+                        delivered = case.deliver()
+                assert not delivered and not case.sent, (kind, waiting)
+
+
+def test_telegram_identity_unrelated_stays_valid():
+    for mode in ("confirmed", "provisional"):
+        for kind in ("unrelated", "silent_second_stream", "third_book"):
+            with _queued_alert(mode) as case:
+                case.change(0, kind)
+                assert case.offered() and case.deliver(), (mode, kind)
+                case.scan()  # the scan keeps the same pair
+                assert [row["state"] for row in case.search.opps.values()] == ["active"], (mode, kind)
+                assert case.sent == [(True, mode == "provisional")]
+
+
 def run() -> None:
     test_send_format_and_links()
     test_disabled_no_network()
@@ -2091,6 +2302,16 @@ def run() -> None:
     test_telegram_proof_revoked_during_format()
     test_telegram_final_boundary_and_retry()
     test_telegram_final_ttl_and_high_roi()
+    test_telegram_stamped_proof_keeps_native_expiry()
+    test_telegram_forced_stamped_proof_keeps_native_expiry()
+    test_telegram_settlement_text_changed_while_queued()
+    test_telegram_settlement_text_revokes_verdict()
+    test_telegram_settlement_total_pair_changed()
+    test_telegram_second_native_id_while_queued()
+    test_telegram_identity_rival_matches_scan()
+    test_telegram_identity_conflict_during_waits()
+    test_telegram_identity_registry_revoked()
+    test_telegram_identity_unrelated_stays_valid()
     print("telegram_alerts: OK")
 
 

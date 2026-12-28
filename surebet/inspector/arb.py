@@ -25,6 +25,7 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 from itertools import combinations
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 from .. import config, consistency, match_profiles, settlement
@@ -36,7 +37,7 @@ from ..ingestion import bridge, deeplink, freshness
 from ..ingestion.contract import market_confirmed_at, selection_min_multiple, selection_stamp
 from ..incremental import ArbMemo
 from ..incremental_match import MatchMemo
-from ..matcher import current_cohort, resolve_verified
+from ..matcher import current_cohort, resolve_verified, verify_event_group
 from ..match_store import MatchStore, evidence_snapshot
 from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
@@ -2283,7 +2284,62 @@ class ArbSearch:
                 streams[src.source] = replace(src, fixtures=fixtures, fixture_tokens=tokens)
         return streams
 
-    def _alert_snapshot(self, legs, until) -> Snapshot | None:
+    def _alert_identity(self, active, lane, lanes, evidence, cleared, now, *, snap=None, seen=None) -> bool:
+        """Under the store lock, repeat the scan's identity verdict from the native header index.
+
+        A rival can have an ID outside the queued legs. `seen` collects the
+        streams of all candidates; `snap` then drops the unavailable ones.
+        """
+        def usable(pair):
+            if pair not in snap.owners:
+                return True  # appeared after the producer read, so it cannot be excused
+            state, owners = snap.avail.get(pair), self.hub._mirrored(*pair)
+            return len(owners) == 1 if state is None else state[0] is None and len(owners) <= 1
+
+        def lookup(*args, books=lanes, **kwargs):
+            for name in books:
+                for book, source, fx in lanes[name].store.identity_candidates(*args, **kwargs):
+                    if seen is not None:
+                        seen[book, source] = None
+                    elif not usable((book, source)):
+                        continue
+                    yield book, source, fx
+
+        sb, _, native = active
+        if native is None:
+            return (verify_event_group(sb.event, evidence)
+                    and current_cohort(sb.event, evidence, now, lookup,
+                                       spelling=bool(lane.params.get("spelling_tolerance", True))))
+
+        # A diagnostic pair has no proof. Put every other header of its books
+        # through the scan's own ambiguity rules, one at a time to stay linear.
+        books = {event.identity_source[0]: event.identity_source[0] for event in native.values()}
+        members, resolved = [[event] for event in native.values()], SimpleNamespace(confirmed=(), decisions=())
+
+        def paired(**rival):
+            plan = confidence.candidates(members, evidence, resolved, books, now, rules=lane.rules, **rival)
+            return any(set(ids) == native.keys() for ids, _ in plan.groups)
+
+        if not paired():
+            return False
+        window = int(lane.rules.window_sec // 60)
+        for event in native.values():
+            for minute in range(-window, window + 1):  # the index has exact kickoffs only
+                for book, source, fx in lookup(event.sport, event.live, event.native_start + 60 * minute,
+                                               () if minute else event.refs.values(), now, books=books):
+                    head = bridge.native_event(fx, book, source)
+                    if head is None:
+                        if not paired(incomplete=[(book, source, fx)]):
+                            return False
+                        continue
+                    key = evidence.revision, source, confidence.header_key(head)
+                    if key not in cleared:
+                        if not paired(witnesses=[head]):
+                            return False
+                        cleared.add(key)
+        return True
+
+    def _alert_snapshot(self, legs, until, active, identity) -> Snapshot | None:
         """Use Hub authority for just these fixtures, including competing streams.
 
         Hub.snapshot() can inherit an enclosing scan's old Check. A full new
@@ -2292,16 +2348,19 @@ class ArbSearch:
         targets = {}
         for leg in legs:
             targets.setdefault(leg["bookmaker"], set()).add(leg["fixture"])
-        lanes = {bk: self.hub.lane(bk, create=False) for bk in targets}
-        if not all(lanes.values()):
+        with self.hub._lock:
+            lanes = dict(self.hub._lanes)
+        if not targets.keys() <= lanes.keys():
             return None
+        rivals = {}
         with _alert_lock(self.hub._stores_lock, until) as acquired:
             if not acquired:
                 return None
             now = self._clock()
-            views = {bk: tuple(self._alert_streams(lane.store, bk, targets[bk], now).values())
-                     for bk, lane in lanes.items()}
-        pairs = [(bk, src.source) for bk, streams in views.items() for src in streams]
+            views = {bk: tuple(self._alert_streams(lanes[bk].store, bk, fixtures, now).values())
+                     for bk, fixtures in targets.items()}
+            identity(active, lanes, now, seen=rivals)
+        pairs = list(dict.fromkeys([(bk, src.source) for bk, streams in views.items() for src in streams] + [*rivals]))
         avail = self.hub._available(pairs, self._clock())  # Fleet I/O outside shared locks
         owners = {pair: self.hub._mirrored(*pair) for pair in pairs}
         return Snapshot(now, views, owners, avail, lanes)
@@ -2329,12 +2388,13 @@ class ArbSearch:
                 return False
         return True
 
-    def _alert_snapshot_current(self, snap: Snapshot, until, *, wait) -> bool | None:
+    def _alert_snapshot_current(self, snap: Snapshot, until, active, identity, *, wait) -> bool | None:
         """Fence updates during authority resolution or a wait for the search lock.
 
         A source cursor also advances on unrelated matches. Compare each target
         across all streams, including absent copies. Immutable objects catch
         price changes; continuity catches interruptions without a new object.
+        Rival fixtures have other IDs, so look them up again as well.
         Only a busy lock can return None and permit another external read.
         """
         with _alert_lock(self.hub._stores_lock, until, wait=wait) as acquired:
@@ -2358,7 +2418,7 @@ class ArbSearch:
                     before = {fx.id: fx for fx in old.fixtures}
                     if any(before.get(fx.id) is not fx for fx in new.fixtures):
                         return False
-        return True
+            return identity(active, snap.lanes, now, snap=snap)
 
     @staticmethod
     def _market_only(fx, market):
@@ -2420,6 +2480,10 @@ class ArbSearch:
             fx = hit[0]
             if fx.live or fx.identity_conflict or bridge._fixture_reason(fx, now):
                 return None
+            until = _num(proof.get("native_valid_until"))
+            if until is None:
+                return None
+            deadline = min(deadline, until)
             market = next((m for m in fx.markets if m.id == mid), None)
             if (not market or market.status != OPEN or market.type_id != leg.get("type_id")
                     or _sem_dict(market.semantics) != leg.get("semantics")):
@@ -2430,6 +2494,12 @@ class ArbSearch:
             sel = next((s for s in market.selections if s.id == leg["selection_id"]), None)
             if (not sel or not sel.offered or selection_min_multiple(sel) > 1 or sel.price != leg["price"]
                     or sel.role != proof["native_role"] or sel.role != leg.get("native_role")):
+                return None
+            # The settlement verdict was derived from these native labels, not only from IDs.
+            if snap is not None and (
+                    (fx.name, market.name, sel.name) != tuple(
+                        leg.get(k) for k in ("event_name", "market_name", "selection_name"))
+                    or leg.get("tipsport_total_pair") and market.extra.get("tipsport_total_pair") is not True):
                 return None
             at, _ = market_confirmed_at(fx, market, strict=True)
             if at is None or not proof["confirmed_at"] <= at <= now + revalidator.policy.clock_ahead_sec:
@@ -2494,9 +2564,18 @@ class ArbSearch:
                 return False
             window = "manual_review_until" if prior["status"] == "estimated" else "actionable_until"
             stop_at = min(decision_until, time.monotonic() + (view[window] - self._clock()))
-            snap = None
+            snap, evidence, cleared = None, None, set()
+
+            def identity(active, lanes, now, **view):  # with the latest registry read
+                return self._alert_identity(active, lane, lanes, evidence, cleared, now, **view)
+
             if isinstance(self.hub, Hub):
-                snap = self._alert_snapshot(view["legs"], stop_at)
+                evidence = evidence_snapshot(now=self._clock())
+                with _alert_lock(self._lock, stop_at) as acquired:
+                    scanned = lane._active.get(key) if acquired else None
+                if scanned is None:
+                    return False
+                snap = self._alert_snapshot(view["legs"], stop_at, scanned, identity)
                 if snap is None:
                     return False
             deadline = self._alert_offer_deadline(view, proofs, revalidator, snap, market_deadlines)
@@ -2541,7 +2620,7 @@ class ArbSearch:
                         "allocation", "force_fresh", "quotes_fresh", "guarantee_verified")):
                     return False
                 if snap is not None:
-                    same = self._alert_snapshot_current(snap, stop_at, wait=wait)
+                    same = self._alert_snapshot_current(snap, stop_at, active, identity, wait=wait)
                     if not same:
                         return same
                 now = self._clock()
@@ -2572,6 +2651,8 @@ class ArbSearch:
                 if time.monotonic() >= stop_at or not read_policy(
                         stop_at=stop_at, recheck_limits=bool(producers or attempt)):
                     return False
+                if snap is not None:
+                    evidence = evidence_snapshot(now=self._clock())
                 # If a writer intervenes, wait within the same budget and
                 # repeat the external reads before attempting the final check.
                 with _alert_lock(self._lock, stop_at, wait=False) as acquired:
