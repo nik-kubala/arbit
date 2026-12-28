@@ -23,7 +23,8 @@ function make(st = {}) {
   if (!existsSync(path)) writeFileSync(path,JSON.stringify(initial401State()),{flag:'wx'});
   const auth401 = new SynottipAuth401(path, now);
   return new TiposCollector({site: SITES.synottip, networkPaced: true, auth401, now, sleep: async () => {},
-    cfg: {}, load: () => st, save() {}, plan: () => ({}), upload: async x => {
+    cfg: {}, load: () => st, save() {},
+    plan: () => ({at: now(), generation: {synottip: 0}, capture_epoch: {synottip: '0123456789ab'}}), upload: async x => {
       if (rejectUpload) throw Error('localhost gateway: 401'); uploaded.push(x);
     }, evalAsync: e => runInNewContext(e, {fetch: (url, opts) => {
       const target = new URL(url, origin); assert.equal(target.origin, origin); return fetch(target, opts);

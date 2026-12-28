@@ -27,7 +27,8 @@ const api = http.createServer(async (req, res) => {
     const {items} = JSON.parse(gunzipSync(Buffer.concat(chunks)));
     markers.push(...items.filter(i => i.url.endsWith('/__surebet_blocked')));
   }
-  res.end(JSON.stringify({at: Date.now()/1000, wanted:{}, hot:{}, accepted:1, ok:true}));
+  res.end(JSON.stringify({at: Date.now()/1000, wanted:{}, hot:{},
+    generation: {synottip: 0}, capture_epoch: {synottip: '0123456789ab'}, accepted:1, ok:true}));
 });
 async function until(ok) {
   for (let i = 0; i < 250 && !ok(); i++) await wait(100);

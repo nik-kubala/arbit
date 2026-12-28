@@ -12,7 +12,8 @@ function world(handler, extra = {}) {
   // Bootstrap: server vydá anonymný kľúč cez GetLiveInitData (tie požiadavky sedia v w.boots); API volania
   // (w.calls) ho nesú. Staré počty tým zostávajú čisté – bootstrap je len obstaranie relácie.
   const w = {t: 1000, sent: [], calls: [], boots: [], saved: [], busy: 0, maxBusy: 0, said: [], issued: {tok: 'abcdef0123456789abcdef0123456789', lang: 17},
-    state: {catAt: 1000, ...(extra.state || {})}, plan: {at: 1000, wanted: {tipos: []}, hot: {tipos: []}}};   // catAt: katalóg Synottipu je čerstvý
+    state: {catAt: 1000, ...(extra.state || {})}, plan: {at: 1000, wanted: {tipos: []}, hot: {tipos: []},
+      generation: {synottip: 0}, capture_epoch: {synottip: '0123456789ab'}}};   // catAt: katalóg Synottipu je čerstvý
   w.d = {now: () => w.t, sleep: async ms => { w.t += ms / 1000; }, upload: async item => { w.sent.push(item); }, plan: () => w.plan, say: (...a) => w.said.push(a.join(' ')),
     cfg: {tipos_details: true, ...extra.cfg}, load: () => w.state, save: o => { w.saved.push(o); w.state = {...w.state, ...o}; },
     evalAsync: async expr => {

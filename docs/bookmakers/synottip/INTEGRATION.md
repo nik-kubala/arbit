@@ -2,7 +2,7 @@
 
 [Balík `synottip`](../../../surebet/bookmakers/synottip/) · `INFO.bookmaker=Synottip` · rodina `Synottip` · [web](https://sport.synottip.sk/)
 
-Stav k 26. 12. 2026: [offline meranie](COVERAGE.md) a [rozsah overenia](VERIFICATION.md).
+[Offline meranie](COVERAGE.md) a [rozsah overenia](VERIFICATION.md).
 
 ## Čo adaptér zbiera
 
@@ -18,6 +18,21 @@ s `GameIds`, `Top` a `Skip`. Cielený `GetWebStandardEventExt` dopĺňa trhy kon
 
 Zberač v Chrome posiela Gateway odpovede s dátami protobuf v poli `ReturnValue`. `cdp_source.py` rozlišuje
 stránky podľa `CategoryID` a identifikátora prechodu `pass`.
+
+Pre každý zoznam aj detail vrátane generácie 0 platí:
+
+- Pred požiadavkou zberač prečíta z jedného plánu `/api/ingest-wanted` dvojicu `generation.synottip`
+  a `capture_epoch.synottip` (epocha `BatchBuilder`). Odpoveď aj pri opakovaní uploadu odovzdá
+  s pôvodnými poľami `generation`, `capture_epoch` a `captured_at`.
+- Ak dvojica chýba alebo je neplatná, neblokovaný zberač v `/api/status` hlási
+  `collector_state.waiting_for_current_plan=true`. Po obnove plánu ďalšie hlásenie vráti `false`.
+  Hlásenie obnovuje `contact_at` bez potvrdenia čerstvosti kurzov. Príznak neprepisuje chyby ani STOP.
+- `captured_at` je čas prijatia z CDP v unixových sekundách. Gateway normalizuje aj milisekundy.
+  Hodiny musia byť zosúladené: platí `vznik zdroja ≤ captured_at ≤ príjem v Gateway`.
+  Čas príjmu nenahrádza chýbajúci čas pozorovania.
+- Reštart Gateway a výmena zdroja po opätovnom povolení menia epochu; `resync` ju zachováva.
+  Pri zlyhaní výmeny sa starý zdroj nepoužije. Brána odmieta neplatné položky samostatne.
+  Prevádzkové hlásenia vrátane STOP majú pôvodné pravidlá.
 
 ## Úvodný stav a priebežné aktualizácie
 
@@ -49,10 +64,21 @@ použije register `REMOTE_ADAPTER` a Runner prázdnu adresu odmietne. Zber vyža
 samostatný automat v Chrome a Gateway; `serve` ich nespustí. Offline test z dočasného adresára s `PYTHONPATH`
 nastaveným na koreň repozitára: `python -m surebet.bookmakers.synottip.tests`.
 
+### Spoločný prechod a návrat
+
+Pri schválenom prechode ponechaj zber SYNOTtip zastavený. Odstav starého producenta a izoluj jeho
+rozpracované požiadavky, dátový front aj staré snímky. Zachovaj hlásenia zákazov, konfiguráciu a naučený stav.
+Najprv vymeň Gateway, potom zberač. Pri samostatne povolenom štarte vyžaduj nový plán a nové pozorovanie.
+Nová Gateway odmietne staré dáta bez dvojice; nový zberač so starou Gateway nedostane epochu.
+Pri návrate zastav zber, znova izoluj dáta a vráť obe súčasti spolu. Starý front neprehrávaj ani
+nepreznačuj. SYNOTtip nechaj vypnutý: pôvodná dvojica verzií nechráni pred prehratím po reštarte.
+
 ## Ladenie
 
 V `CaptureSource.status()` porovnaj `requested_games`, `available_games` a `held_markets`. Ak chýbajú zápasy,
 `Coverage.gaps` odlíši chýbajúcu stránku od zmeny počtu počas prechodu.
+Pri `stale_generation` alebo `stale_epoch` skontroluj verzie a pôvod plánu, pri `bad_captured_at`
+alebo `future_capture` čas pozorovania, jeho jednotky a hodiny oboch procesov.
 
 ## Známe obmedzenia
 

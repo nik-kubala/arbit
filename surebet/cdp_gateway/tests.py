@@ -1960,7 +1960,10 @@ def test_concurrent_selection_requests_exact_publication_proof() -> None:
             eid = "3925289"
 
             def detail_item(at):
-                return synot_item(ext, {"EventID": 3925289}, body_rv, at=at)
+                plan = gw.plan(site_filter=synot_mod.SITE)
+                return {**synot_item(ext, {"EventID": 3925289}, body_rv, at=at),
+                        "generation": plan["generation"][synot_mod.SITE],
+                        "capture_epoch": plan["capture_epoch"][synot_mod.SITE]}
 
             # počiatočná publikácia: zápas v store, trhy z reálneho detailu
             assert gw.ingest([detail_item(t0)], "prematch")["accepted"] == 1
