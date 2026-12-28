@@ -973,6 +973,7 @@ class TelegramAlerter:
                 return False
             final_pol = exec_pol
             checked_daily = cfg.get("enforce_daily_limit", True)
+            footer = None
 
             def daily_current(stop_at, *, force):
                 nonlocal checked_daily, limit_reached
@@ -986,7 +987,7 @@ class TelegramAlerter:
                 return not limit_reached and (stop_at is None or time.monotonic() < stop_at)
 
             def policy_unchanged(*, stop_at=decision_until, recheck_limits=False):
-                nonlocal final_pol
+                nonlocal final_pol, footer, cfg
                 # On each Inspector attempt, sample daily status after Fleet
                 # and on both sides of external owner I/O. These independent
                 # reads cannot detect ABA or changes after the last sample.
@@ -996,25 +997,27 @@ class TelegramAlerter:
                 final_pol = self._current_exec_policy()
                 if final_pol != exec_pol:
                     return False
-                if verify_offer is not None and final_pol is not None:
-                    return daily_current(stop_at, force=True)
+                if verify_offer is not None and final_pol is not None and not daily_current(stop_at, force=True):
+                    return False
+                # Inspector has already tightened the native deadline. Finish
+                # formatting and the config lock wait before its final check,
+                # including on a retry after contention.
+                footer = _alert_footer(fresh, float(self._clock()), self._policy)
+                cfg = self.config_snapshot()
                 return True
 
             # The text is bound to the policy used for the whole-euro plan.
             # Inspector also fences any native changes during the provider read.
             current = (verify_offer(fresh, policy_unchanged) if verify_offer is not None
                        else policy_unchanged())
-            if not current:
+            if not current or footer is None:
                 reason = "daily_limit" if limit_reached else "offer_changed"
                 if final_pol != exec_pol:
                     reason = ("pair_blocked" if evaluate_pair_block(fresh["legs"], cfg, exec_policy=final_pol)
                               else "exec_policy_changed")
                 self._record_gate(reason)
                 return False
-            # The native offer may expire earlier than the revalidation proof.
-            text += "\n" + _alert_footer(fresh, float(self._clock()), self._policy)
             # Policy and remaining TTL may have changed during the native checks.
-            cfg = self.config_snapshot()
             if cfg.get("enforce_daily_limit", True) and not checked_daily:
                 self._record_gate("daily_limit")
                 return False
@@ -1027,7 +1030,7 @@ class TelegramAlerter:
             if decision_until is not None and time.monotonic() >= decision_until:
                 self._record_gate("offer_changed")
                 return False
-            kind, ok = self._post(text)
+            kind, ok = self._post(text + "\n" + footer)
             self._record_attempt(kind)
             success = ok
             if not success:

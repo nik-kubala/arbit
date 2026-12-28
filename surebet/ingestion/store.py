@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from collections import Counter, deque
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 
 from ..identity import exact_name, participant_parts
@@ -123,9 +124,21 @@ def identity_index_keys(bookmaker: str, fx: Fixture):
                 yield ("ref", fx.live, str(value))
 
 
-def candidate_index_keys(sport, live, start, refs, native_ids, names):
+def _store_index_keys(bookmaker, fx):
+    # Keep exact keys for verified cohorts. Diagnostic lookups also need
+    # kickoffs between those timestamps, including alternate native headers.
+    for key in identity_index_keys(bookmaker, fx):
+        yield key
+        if key[0] == "start" and key[3] is not None:
+            yield ("minute", key[1], key[2], math.floor(key[3] / 60))
+
+
+def candidate_index_keys(sport, live, start, refs, native_ids, names, *, window_sec=None):
     # Invertované mená zužujú IBA časový blok. Kotva a natívne zrkadlá musia nájsť aj úplne iné mená.
-    if names:
+    if window_sec is not None:
+        for minute in range(math.floor((start - window_sec) / 60), math.floor((start + window_sec) / 60) + 1):
+            yield ("minute", sport, live, minute)
+    elif names:
         for kind, value in names:
             yield (kind, sport, live, start, value)
     else:
@@ -158,6 +171,28 @@ class _Entry:
     mconf: dict[str, int] | None = None   # ID trhu -> revízia jeho posledného potvrdenia
     safe_markets: bool = False  # True = tuple(Market) s tuple(Selection), hĺbkovo nemenné pre bad_markets
     receipts: dict[tuple[int, int], int] | None = None  # positions within this immutable content revision
+    tracked_revision: tuple[int, str, int] | None = None  # lazy, survives only exact retransmissions
+
+
+def _same_extra(a, b):
+    """Proof metadata distinguishes booleans from numbers, even inside CDP receipts."""
+    if a is b:
+        return True
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, Mapping):
+        return len(a) == len(b) and all(k in b and _same_extra(v, b[k]) for k, v in a.items())
+    if isinstance(a, (tuple, list)):
+        return len(a) == len(b) and all(_same_extra(x, y) for x, y in zip(a, b))
+    return a == b
+
+
+def _identical_fixture(a, b):
+    # Dataclass equality excludes `extra` at all three levels.
+    return (a == b and _same_extra(a.extra, b.extra)
+            and all(_same_extra(m.extra, n.extra)
+                    and all(_same_extra(s.extra, t.extra) for s, t in zip(m.selections, n.selections))
+                    for m, n in zip(a.markets, b.markets)))
 
 
 def _bad_markets_inc(fx: Fixture, old: _Entry | None) -> tuple[dict[str, list[str]], bool]:
@@ -380,6 +415,7 @@ class OddsStore:
                         crev = self._bump()
                         e.fixture, e.crev = _clone_fixture(e.fixture, confirmed_at=at), crev
                         e.revision = (crev, b.epoch, b.seq)
+                        e.tracked_revision = None
                         src._changed.pop(fid, None)
                         src._changed[fid] = crev
                         src._last_rev = crev
@@ -468,6 +504,7 @@ class OddsStore:
             rev = self._bump()
             e.fixture, e.mrev = _clone_fixture(e.fixture, markets=tuple(markets)), rev
             e.revision = (rev, batch.epoch, batch.seq)
+            e.tracked_revision = None
             mconf = e.mconf
             if mconf is None:
                 mconf = e.mconf = {}
@@ -542,6 +579,7 @@ class OddsStore:
             if markets is not None:
                 entry.fixture = _clone_fixture(fx, markets=tuple(markets))
                 entry.revision = (rev, batch.epoch, batch.seq)
+                entry.tracked_revision = None
                 src._changed.pop(fid, None)
                 src._changed[fid] = src._last_rev = rev
                 self._dirty(src)
@@ -694,8 +732,10 @@ class OddsStore:
                 continuity = old.continuity
             else:
                 self._tomb(src, fx.id, now)  # konflikt a oprava sa nesmú zliať do tej istej identity na drôte
-        src.entries[fx.id] = _Entry(fx, rev, rev, continuity, (rev, batch.epoch, batch.seq),
-                                    safe_markets=safe_markets)
+        entry = _Entry(fx, rev, rev, continuity, (rev, batch.epoch, batch.seq), safe_markets=safe_markets)
+        if old is not None and old.tracked_revision is not None and _identical_fixture(old.fixture, fx):
+            entry.tracked_revision = old.tracked_revision
+        src.entries[fx.id] = entry
         src._mconf_entries.pop(fx.id, None)
         src._changed.pop(fx.id, None)
         src._changed[fx.id] = rev
@@ -712,7 +752,7 @@ class OddsStore:
             return
         key = (src.bookmaker, src.source, fx.id)
         if add:
-            for bucket in identity_index_keys(src.bookmaker, fx):
+            for bucket in _store_index_keys(src.bookmaker, fx):
                 cur = ident.get(bucket)
                 if cur is None:
                     ident[bucket] = key
@@ -722,7 +762,7 @@ class OddsStore:
                 else:
                     cur.add(key)
         else:
-            for bucket in identity_index_keys(src.bookmaker, fx):
+            for bucket in _store_index_keys(src.bookmaker, fx):
                 cur = ident.get(bucket)
                 if cur is None:
                     continue
@@ -738,7 +778,7 @@ class OddsStore:
                         del ident[bucket]
 
     def identity_candidates(self, sport: str, live: bool, start: float, refs, now: float,
-                            *, native_ids=(), names=()) -> list[tuple[str, str, Fixture]]:
+                            *, native_ids=(), names=(), window_sec=None) -> list[tuple[str, str, Fixture]]:
         """Natívne hlavičky zo súbehu, externých ID a kópií natívneho ID v iných prúdoch.
         Zámerne bez filtra veku hlavičky: vypršaná hlavička nesmie skryť čerstvý trh ani rozpor
         v externom ID (konzervatívne – viac kandidátov, menej overení)."""
@@ -747,7 +787,7 @@ class OddsStore:
             if ident is None:
                 return []
             keys = set()
-            for key in candidate_index_keys(sport, live, start, refs, native_ids, names):
+            for key in candidate_index_keys(sport, live, start, refs, native_ids, names, window_sec=window_sec):
                 cur = ident.get(key)
                 if cur is not None:
                     if type(cur) is tuple:
@@ -874,6 +914,18 @@ class OddsStore:
                 return None
             entry = src.entries.get(fixture_id)
             return None if entry is None else entry.fixture
+
+    def track_content(self, bookmaker: str, source: str, fixture_id: str) -> tuple[int, str, int]:
+        """Under read_lock, pin the revision until content or confirmation changes.
+
+        A change followed by a restoration must still invalidate the reader.
+        Normal store/wire revisions advance even for identical replacements.
+        """
+        with self._lock:
+            entry = self._sources[bookmaker, source].entries[fixture_id]
+            if entry.tracked_revision is None:
+                entry.tracked_revision = entry.revision
+            return entry.tracked_revision
 
     def source_health(self, bookmaker: str, now: float | None = None) -> tuple[bool, str] | None:
         """Stav použiteľnosti stávkovky bez kopírovania zápasov a počítadiel."""

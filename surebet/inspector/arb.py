@@ -2281,7 +2281,8 @@ class ArbSearch:
             if fixtures:
                 tokens = {fx.id: hit[2] for fx in fixtures
                           if (hit := store.fixture(bk, src.source, fx.id, now)) is not None}
-                streams[src.source] = replace(src, fixtures=fixtures, fixture_tokens=tokens)
+                revisions = {fx.id: store.track_content(bk, src.source, fx.id) for fx in fixtures}
+                streams[src.source] = replace(src, fixtures=fixtures, fixture_tokens=tokens, fixture_revisions=revisions)
         return streams
 
     def _alert_identity(self, active, lane, lanes, evidence, cleared, now, *, snap=None, seen=None) -> bool:
@@ -2322,21 +2323,19 @@ class ArbSearch:
 
         if not paired():
             return False
-        window = int(lane.rules.window_sec // 60)
         for event in native.values():
-            for minute in range(-window, window + 1):  # the index has exact kickoffs only
-                for book, source, fx in lookup(event.sport, event.live, event.native_start + 60 * minute,
-                                               () if minute else event.refs.values(), now, books=books):
-                    head = bridge.native_event(fx, book, source)
-                    if head is None:
-                        if not paired(incomplete=[(book, source, fx)]):
-                            return False
-                        continue
-                    key = evidence.revision, source, confidence.header_key(head)
-                    if key not in cleared:
-                        if not paired(witnesses=[head]):
-                            return False
-                        cleared.add(key)
+            for book, source, fx in lookup(event.sport, event.live, event.native_start, event.refs.values(),
+                                           now, books=books, window_sec=lane.rules.index_window(event.sport)):
+                head = bridge.native_event(fx, book, source)
+                if head is None:
+                    if not paired(incomplete=[(book, source, fx)]):
+                        return False
+                    continue
+                key = evidence.revision, source, confidence.header_key(head)
+                if key not in cleared:
+                    if not paired(witnesses=[head]):
+                        return False
+                    cleared.add(key)
         return True
 
     def _alert_snapshot(self, legs, until, active, identity) -> Snapshot | None:
@@ -2348,14 +2347,14 @@ class ArbSearch:
         targets = {}
         for leg in legs:
             targets.setdefault(leg["bookmaker"], set()).add(leg["fixture"])
-        with self.hub._lock:
-            lanes = dict(self.hub._lanes)
-        if not targets.keys() <= lanes.keys():
-            return None
         rivals = {}
         with _alert_lock(self.hub._stores_lock, until) as acquired:
             if not acquired:
                 return None
+            with _alert_lock(self.hub._lock, until) as acquired:
+                if not acquired or not targets.keys() <= self.hub._lanes.keys():
+                    return None
+                lanes = dict(self.hub._lanes)
             now = self._clock()
             views = {bk: tuple(self._alert_streams(lanes[bk].store, bk, fixtures, now).values())
                      for bk, fixtures in targets.items()}
@@ -2392,17 +2391,26 @@ class ArbSearch:
         """Fence updates during authority resolution or a wait for the search lock.
 
         A source cursor also advances on unrelated matches. Compare each target
-        across all streams, including absent copies. Immutable objects catch
-        price changes; continuity catches interruptions without a new object.
+        across all streams, including absent copies. Tracked revisions catch
+        price changes and reversals; continuity catches interruptions.
         Rival fixtures have other IDs, so look them up again as well.
         Only a busy lock can return None and permit another external read.
         """
         with _alert_lock(self.hub._stores_lock, until, wait=wait) as acquired:
             if not acquired:
                 return None
+            # A new book can now carry a conflicting audited reference. Copy
+            # the lane map under the shared store lock so even a newly created
+            # lane cannot receive data between this read and the identity check.
+            with _alert_lock(self.hub._lock, until, wait=wait) as acquired:
+                if not acquired:
+                    return None
+                lanes = dict(self.hub._lanes)
             now = self._clock()
             for bk, streams in snap.views.items():
-                store = snap.lanes[bk].store
+                if lanes.get(bk) is not snap.lanes[bk]:
+                    return False
+                store = lanes[bk].store
                 targets = {fx.id for stream in streams for fx in stream.fixtures}
                 current = self._alert_streams(store, bk, targets, now)
                 if len(current) != len(streams):
@@ -2413,12 +2421,9 @@ class ArbSearch:
                             or snap.owners[bk, old.source] != self.hub._mirrored(bk, old.source)
                             or (old.usable and new.deadline < old.deadline)
                             or new.fixture_tokens != old.fixture_tokens
-                            or len(new.fixtures) != len(old.fixtures)):
+                            or new.fixture_revisions != old.fixture_revisions):
                         return False
-                    before = {fx.id: fx for fx in old.fixtures}
-                    if any(before.get(fx.id) is not fx for fx in new.fixtures):
-                        return False
-            return identity(active, snap.lanes, now, snap=snap)
+            return identity(active, lanes, now, snap=snap)
 
     @staticmethod
     def _market_only(fx, market):

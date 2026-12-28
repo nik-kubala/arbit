@@ -675,7 +675,7 @@ RIVALS = {
 
 @contextmanager
 def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None, late_apply=False,
-                  market_only=False):
+                  market_only=False, adaptive=False):
     """Real scan and revalidation. Hold only the Telegram worker's submission."""
     clock = _Clock()
     ep = Endpoint("offline", "synthetic")
@@ -727,7 +727,7 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
         elif kind == "unrelated":
             return push(i, replace(fx, id="other-match", name="Gamma - Delta", home="Gamma", away="Delta", refs={}))
         elif kind == "second_id":
-            return push(i, replace(fx, id="second"))
+            return push(i, replace(fx, id="second", **header))
         elif kind in RIVALS:
             # The same match under another spelling or kickoff, or a different one.
             return push(i, replace(fx, id="second", name="Rival", **RIVALS[kind], **header))
@@ -740,7 +740,7 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
             return
         elif kind == "third_book":
             ep.listed.add(("NikeSK", "prematch"))
-            other = replace(fx, id="n1", name="Gamma - Delta", home="Gamma", away="Delta")
+            other = replace(fx, id="n1", name="Gamma - Delta", home="Gamma", away="Delta", **header)
             batch = contract.Batch("NikeSK", "prematch", "test", 1, contract.SNAPSHOT, clock(),
                                    contract.Health(True, "ok"), fixtures=(other,))
             assert hub.push("NikeSK", "prematch", contract.to_json(batch)).status == "applied"
@@ -887,6 +887,9 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
                 push(i, originals[i])
                 tokens[i] = current(i)[2]
             search._begin_run(search.profiles.snapshot(), NOW)
+            if adaptive:
+                lane = search.lanes["A"]
+                lane.rules = replace(lane.rules, adaptive_window=True)
             assert offered()
             scan((lambda: change(*before_apply)) if before_apply else None)
             row, = search.opps.values()
@@ -2175,6 +2178,83 @@ def test_telegram_identity_rival_matches_scan():
                 assert delivered is expected, (label, delivered)
 
 
+def test_telegram_diagnostic_kickoff_window():
+    stale = []
+    for adaptive, offset, valid in (
+            (False, 30, False), (False, 90, False), (False, 299, False),
+            (False, -29.5, False), (False, 300.5, True), (False, 600, True),
+            (True, 600, False), (True, -600, False)):
+        with _queued_alert("provisional", adaptive=adaptive) as case:
+            case.change(0, "second_id", start=NOW + 3600 + offset)
+            sent = case.deliver()
+            case.scan()
+            row, = case.search.opps.values()
+            assert row["state"] == ("active" if valid else "invalid"), (adaptive, offset)
+            if sent != valid or len(case.sent) != int(valid):
+                stale.append((adaptive, offset))
+    assert not stale, stale
+
+
+def test_telegram_new_lane_during_policy_read():
+    for namespace, valid in (("sportradar", True), ("nike-betradar", False)):
+        with _owner_window(fleet=False) as case:
+            case.during_owner = lambda: case.change(0, "third_book", refs={namespace: "999"})
+            sent = case.deliver()
+            (sb, _, _), = case.search.lanes["A"]._active.values()
+            assert current_cohort(sb.event, arb_mod.evidence_snapshot(), case.clock(),
+                                  case.search.hub.identity_candidates) is valid
+            assert sent == valid and len(case.sent) == int(valid), namespace
+
+
+def test_telegram_identical_replacement_during_policy_read():
+    for changes, valid in ((("receipt",), False), (("combo_only",), False),
+                           (("receipt", "original"), False), (("original",), True),
+                           (("original", "unrelated", "original"), True)):
+        with _owner_window(fleet=False) as case:
+            def replace_offer():
+                for kind in changes:
+                    case.change(0, kind)
+
+            case.during_owner = replace_offer
+            _expect_owner_dispatch(case, None if valid else "offer_changed")
+
+
+def test_telegram_change_during_footer_or_final_config():
+    stale = []
+    for mode in ("confirmed", "provisional"):
+        for step in ("footer", "config"):
+            for kind in ("removed", "price", "market_text", "second_id"):
+                with _queued_alert(mode) as case:
+                    footer, config = tg._alert_footer, case.alerts.config_snapshot
+                    formatted = changed = False
+
+                    def format_footer(*args):
+                        nonlocal formatted, changed
+                        result = footer(*args)
+                        formatted = True
+                        if step == "footer" and not changed:
+                            case.change(0, kind)
+                            changed = True
+                        return result
+
+                    def read_config():
+                        nonlocal changed
+                        if step == "config" and formatted and not changed:
+                            case.change(0, kind)
+                            changed = True
+                        return config()
+
+                    with patch.object(tg, "_alert_footer", format_footer), \
+                            patch.object(case.alerts, "config_snapshot", read_config):
+                        sent = case.deliver()
+                    assert changed and not any(case.locked)
+                    if sent or case.sent:
+                        stale.append((mode, step, kind))
+                    else:
+                        assert case.alerts.stats_snapshot()["gate_rejections"] == {"offer_changed": 1}
+    assert not stale, stale
+
+
 def test_telegram_identity_conflict_during_waits():
     for kind in ("second_id", "second_stream"):
         for mode in ("confirmed", "provisional"):
@@ -2309,6 +2389,10 @@ def run() -> None:
     test_telegram_settlement_total_pair_changed()
     test_telegram_second_native_id_while_queued()
     test_telegram_identity_rival_matches_scan()
+    test_telegram_diagnostic_kickoff_window()
+    test_telegram_new_lane_during_policy_read()
+    test_telegram_identical_replacement_during_policy_read()
+    test_telegram_change_during_footer_or_final_config()
     test_telegram_identity_conflict_during_waits()
     test_telegram_identity_registry_revoked()
     test_telegram_identity_unrelated_stays_valid()
