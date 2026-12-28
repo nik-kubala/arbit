@@ -830,11 +830,12 @@ class TelegramAlerter:
             return "window_too_short"
         return None
 
-    def notify(self, row=None, fresh_row=None, refresh=None, *, episode=None) -> bool:
+    def notify(self, row=None, fresh_row=None, refresh=None, *, episode=None, is_current=None) -> bool:
         """Rýchla brána teraz + finálny refresh vo worker-i tesne pred HTTP.
 
         `episode` je epizóda zachytená volajúcim POD _lock pred jeho uvoľnením;
-        _deliver odmietne čerstvý riadok z inej epizódy (vrátane None)."""
+        _deliver odmietne čerstvý riadok z inej epizódy (vrátane None).
+        `is_current` overí presne naformátovanú ponuku po potenciálne pomalých kontrolách."""
         if not self.enabled:
             return False
         try:
@@ -880,14 +881,14 @@ class TelegramAlerter:
             if not self._claim(key, now, jump=jump, cooldown_sec=cooldown_sec):
                 return False
             if not self._background:
-                return self._deliver(first, key, leg_ids, refresh, episode)
+                return self._deliver(first, key, leg_ids, refresh, episode, is_current)
             pool = self._pool
             if pool is None or not self._inflight.acquire(blocking=False):
                 self._release(key, success=False, now=now)   # backlog odmietnutie = žiadny claim
                 self._record_gate("backlog_full")
                 return False
             try:
-                pool.submit(self._deliver, first, key, leg_ids, refresh, episode)
+                pool.submit(self._deliver, first, key, leg_ids, refresh, episode, is_current)
             except Exception:
                 self._inflight.release()
                 self._release(key, success=False, now=now)
@@ -899,7 +900,7 @@ class TelegramAlerter:
             self._record_gate("notify_error")
             return False
 
-    def _deliver(self, row, key, leg_ids, refresh=None, episode=None):
+    def _deliver(self, row, key, leg_ids, refresh=None, episode=None, is_current=None):
         success = False
         delivered_roi = None
         delivered_proof = None
@@ -947,9 +948,20 @@ class TelegramAlerter:
             delivered_roi = alertable_roi(fresh)
             rv = fresh.get("revalidation") if isinstance(fresh.get("revalidation"), dict) else {}
             delivered_proof = _num(rv.get("completed_at"))
-            kind, ok = self._post(format_alert(
-                fresh, roi_from=roi_from, now=now, policy=self._policy, exec_policy=exec_pol,
-            ))
+            text = format_alert(fresh, roi_from=roi_from, now=float(self._clock()),
+                                policy=self._policy, exec_policy=exec_pol)
+            cfg = self.config_snapshot()
+            if is_current is not None and not is_current(fresh):
+                self._record_gate("offer_changed")
+                return False
+            # The daily limit, formatting and native offer check can all consume TTL.
+            send_at = float(self._clock())
+            reason = (self._pre_dedup_policy_reason(fresh, send_at, cfg, exec_pol)
+                      or self._ttl_reason(fresh, send_at, cfg))
+            if reason is not None:
+                self._record_gate(reason)
+                return False
+            kind, ok = self._post(text)
             self._record_attempt(kind)
             success = ok
             if not success:

@@ -6,12 +6,18 @@ import logging
 import os
 import threading
 import time
+from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
 from ..ingestion import contract, refresh as refresh_mod
+from ..match_store import EvidenceSnapshot
+from . import arb as arb_mod
 from . import telegram_alerts as tg
 from .arb import ArbSearch, Lane
+from .devsource import _totals
+from .hub import Endpoint, Hub
 from .revalidator import ArbRevalidator
 from .telegram_alerts import TelegramAlerter, alertable, format_alert, main
 
@@ -263,6 +269,23 @@ def test_send_time_recheck_sync() -> None:
     # failed refresh nesmie otráviť 1h cooldown — rovnaký alerter smie skúsiť znova
     assert a.notify(_row(), _row(), refresh=lambda k: _row()) is True
     assert len(http.calls) == 1
+
+
+def test_daily_limit_delay_without_inspector_callback():
+    for remaining in (5.0, 4.99):
+        clock, http = [NOW], _FakeHTTP()
+        checks = []
+
+        def limit():
+            checks.append(clock[0])
+            if len(checks) == 2:
+                clock[0] += 8 - remaining
+
+        alerts = _alerter(clock, http, daily_limit_provider=limit)
+        assert alerts.notify(_row(actionable_until=NOW + 8)) == (remaining == 5)
+        assert len(checks) == 2 and len(http.calls) == int(remaining == 5)
+        if remaining < 5:
+            assert alerts.stats_snapshot()["gate_rejections"] == {"window_too_short": 1}
 
 
 def test_exception_never_raises_or_leaks() -> None:
@@ -638,6 +661,367 @@ def test_manual_review_dedup_and_send_time_freshness() -> None:
     assert alertable(ghost, NOW) is False
 
 
+@contextmanager
+def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None):
+    """Real scan and revalidation. Hold only the Telegram worker's submission."""
+    clock = _Clock()
+    ep = Endpoint("offline", "synthetic")
+    hub = Hub([ep], {}, clock, min_free_mb=0)
+    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False, max_workers=1)
+    jobs, sent, locked, five_seconds = [], [], [], []
+    books = ("FortunaSK", "Tipos")
+    batches, originals, tokens = {}, {}, {}
+
+    def push(i, fx=None, *, remove=False):
+        book = books[i]
+        prev = batches.get(i)
+        b = contract.Batch(book, "prematch", "test", prev.seq + 1 if prev else 1,
+                           contract.DELTA if prev else contract.SNAPSHOT, clock(), contract.Health(True, "ok"),
+                           after=prev.seq if prev else None, fixtures=() if remove else (fx,),
+                           removed=(originals[i].id,) if remove else ())
+        assert hub.push(book, b.source, contract.to_json(b)).status == "applied"
+        batches[i] = b
+
+    def current(i):
+        return hub.current_fixture(books[i], "prematch", originals[i].id, clock(), market_id="ou2.5")
+
+    def offered():
+        for i in range(2):
+            hit = current(i)
+            if not hit or hit[2] != tokens[i] or hit[0].live or hit[0].status != contract.OPEN:
+                return False
+            if len(hit[0].markets) != 1:
+                return False
+            m, = hit[0].markets
+            sel = originals[i].markets[0].selections[i]
+            if (m.status != contract.OPEN or m.semantics.line != 2.5 or sel not in m.selections
+                    or contract.market_min_multiple(m) > 1
+                    or not contract.selection_stamp(m.selections[i])
+                    or clock() - m.confirmed_at > (m.max_age or hit[0].max_age)):
+                return False
+        return True
+
+    def change(i, kind):
+        fx = originals[i]
+        m, = fx.markets
+        sels = list(m.selections)
+        if kind == "continuity":
+            push(i, remove=True)
+        elif kind == "removed":
+            return push(i, remove=True)
+        elif kind == "no_market":
+            return push(i, replace(fx, markets=()))
+        elif kind == "source":
+            ep.listed.remove((books[i], "prematch"))
+            return
+        elif kind == "live":
+            fx = replace(fx, live=True)
+        elif kind == "fixture":
+            fx = replace(fx, status=contract.SUSPENDED)
+        elif kind == "market":
+            m = replace(m, status=contract.SUSPENDED)
+        elif kind == "combo_only":
+            m = replace(m, extra={"min_multiple": 2})
+        elif kind == "duplicate":
+            return push(i, replace(fx, markets=(m, replace(m, id="second-total"))))
+        elif kind == "competing":
+            # The original stream still has the same price and continuity,
+            # but a newer stream now owns this market.
+            ep.listed.add((books[i], "other"))
+            newer = replace(fx, markets=(replace(m, confirmed_at=clock()),))
+            batch = contract.Batch(books[i], "other", "test", 1, contract.SNAPSHOT, clock(),
+                                   contract.Health(True, "ok"), fixtures=(newer,))
+            assert hub.push(books[i], "other", contract.to_json(batch)).status == "applied"
+            return
+        elif kind == "line":
+            m = replace(m, semantics=replace(m.semantics, line=3.5))
+        elif kind == "expired":
+            m = replace(m, max_age=0.5)
+        elif kind == "expires_soon":
+            m = replace(m, max_age=2)
+        elif kind == "missing":
+            sels[i] = replace(sels[i], id="replacement")
+        elif kind == "price":
+            sels[i] = replace(sels[i], price=1.50)
+        elif kind == "neighbor":
+            sels[1-i] = replace(sels[1-i], price=1.50)
+        elif kind == "selection":
+            sels[i] = replace(sels[i], status=contract.SUSPENDED)
+        elif kind == "role":
+            sels[0], sels[1] = replace(sels[0], role="under"), replace(sels[1], role="over")
+        elif kind == "receipt":
+            sels[i] = replace(sels[i], extra={})
+        elif kind == "retained":
+            m = replace(m, confirmed_at=clock())
+            sels[1-i] = replace(sels[1-i], extra={"confirmed_at": clock()})
+        elif kind == "reconfirm":
+            m = replace(m, confirmed_at=clock())
+            sels = [replace(s, extra={"confirmed_at": clock()}) for s in sels]
+        else:
+            raise AssertionError(kind)
+        push(i, replace(fx, markets=(replace(m, selections=tuple(sels)),)))
+
+    def opener(req, **kwargs):
+        locked.extend((search._lock.locked(), alerts._lock.locked(), hub._stores_lock._is_owned()))
+        text = json.loads(req.data)["text"]
+        sent.append((offered(), "RUČNÁ KONTROLA" in text))
+        five_seconds.append("zostáva 5 s" in text)
+        return _Resp()
+
+    def context(*args, **kwargs):
+        locked.append(search._lock.locked())
+        return {}
+
+    def refresh(book, source, req):
+        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, book, req.fixture_id,
+                                         refresh_mod.STATUS_REFRESHED, matched_requested_markets=True,
+                                         matched_requested_selections=True)
+
+    def scan(interrupt=None):
+        inp = search._input()
+        check = search._check(inp)
+        if interrupt:
+            interrupt()
+        search._lane_run(search.lanes["A"], inp, check, search.compare.run["id"])
+
+    def deliver():
+        assert len(jobs) == 1
+        fn, args = jobs.pop()
+        return fn(*args)
+
+    hub._refresh_fn = refresh
+    alerts = TelegramAlerter(TOKEN, "offline", clock=clock, opener=opener, config={"quiet_hours_enabled": False})
+    history = SimpleNamespace(write=lambda rows: True, save_run=lambda record: True, active_episode_context=context,
+                              active_records=lambda *a, **kw: [], stats=lambda: {})
+    search = ArbSearch(hub, clock, revalidator=rev, history=history, telegram_alerter=alerts)
+    search.params["stake"] = 100.0
+    search.running = search._hub_computing = True  # no background wake or scan
+    try:
+        evidence = EvidenceSnapshot(NOW, True, (), frozenset())
+        with patch.object(arb_mod, "evidence_snapshot", return_value=evidence), \
+                patch.object(alerts._pool, "submit", lambda fn, *args: jobs.append((fn, args))):
+            for i, book in enumerate(books):
+                ep.listed.add((book, "prematch"))
+                m = _totals(2.5, 1.8 if i else price, price if i else 1.8)
+                labels = ("Nad (2.5)", "Pod (2.5)") if i else ("Viac ako 2.5", "Menej ako 2.5")
+                m = replace(m, type_id="25" if i else "ufo:mtyp:00-0u", confirmed_at=NOW, observed_at=NOW,
+                            name="Celkový počet gólov" if i else m.name,
+                            selections=tuple(replace(s, name=n, extra={"confirmed_at": NOW})
+                                             for s, n in zip(m.selections, labels)))
+                if mode == "unknown":
+                    m = replace(m, type_id="unknown")
+                originals[i] = contract.Fixture(
+                    f"f{i}", "Alfa FC - Beta United", "soccer", NOW, 300.0, (m,), sport="soccer",
+                    home="Alfa FC", away="Beta United", start=NOW + 3600, competition="Liga",
+                    refs={} if mode == "provisional" else {"sportradar": "999"})
+                push(i, originals[i])
+                tokens[i] = current(i)[2]
+            search._begin_run(search.profiles.snapshot(), NOW)
+            assert offered()
+            scan((lambda: change(*before_apply)) if before_apply else None)
+            row, = search.opps.values()
+            if before_transition:
+                def transition(rec):
+                    change(*before_transition)
+                    search._on_revalidation_transition(rec)
+                rev.set_transition_hook(transition)
+            if price >= 2.2:
+                clock.t += 1
+                for i in range(2):
+                    change(i, "reconfirm")
+            proof = rev.revalidate_sync(row)
+            assert proof["status"] == ("confirmed" if mode == "confirmed" else "estimated")
+            assert len(jobs) == 1 and not sent
+            clock.t += 1
+            yield SimpleNamespace(clock=clock, search=search, alerts=alerts, rev=rev, row=row, proof=proof,
+                                  change=change, offered=offered, scan=scan, deliver=deliver,
+                                  sent=sent, jobs=jobs, locked=locked, five_seconds=five_seconds)
+    finally:
+        alerts.close()
+        rev.close()
+        hub.close()
+
+
+def test_telegram_native_changes_while_queued():
+    stale = []
+    for mode in ("confirmed", "provisional"):
+        for i in range(2):
+            for kind in ("selection", "market", "fixture", "live", "price", "missing", "removed",
+                         "line", "source", "continuity", "expired", "role", "receipt", "no_market"):
+                with _queued_alert(mode) as case:
+                    case.change(i, kind)
+                    assert not case.offered(), (mode, i, kind)
+                    if case.deliver() or case.sent or case.alerts.stats_snapshot()["attempted"]:
+                        stale.append((mode, i, kind))
+                    else:
+                        assert case.alerts.stats_snapshot()["gate_rejections"] == {"offer_changed": 1}
+    assert not stale, stale
+
+
+def test_telegram_late_delta_before_callback_or_apply():
+    for mode in ("confirmed", "provisional"):
+        with _queued_alert(mode, before_transition=(1, "market")) as case:
+            assert not case.offered()
+            assert not case.deliver() and not case.sent
+        with _queued_alert(mode) as case:
+            case.scan(lambda: case.change(1, "neighbor"))
+            assert case.rev.stats()["deduped_opp"] == 1
+            assert case.offered() and case.deliver()
+            assert case.sent == [(True, mode == "provisional")]
+        with _queued_alert(mode) as case:
+            case.scan(lambda: case.change(0, "selection"))
+            assert case.rev.stats()["deduped_opp"] == 1
+            assert not case.offered()
+            assert not case.deliver() and not case.sent
+
+
+def test_telegram_fresh_proof_after_continuity_break():
+    # Same IDs/price reappear between _check and first apply: the new proof
+    # alone cannot attest continuity with the detected offer.
+    for mode in ("confirmed", "provisional"):
+        with _queued_alert(mode, before_apply=(0, "continuity")) as case:
+            assert not case.offered()
+            assert not case.deliver() and not case.sent
+
+
+def test_telegram_late_delta_and_state_while_queued():
+    # apply reuses _check. A subsequent state() can withdraw the publication
+    # while the original Telegram job and the revalidator's proof still exist.
+    for kind in ("price", "market", "removed", "combo_only", "duplicate"):
+        with _queued_alert("confirmed") as case:
+            case.scan(lambda: case.change(0, kind))
+            row, = case.search.opps.values()
+            assert row["publication_verified"] and row["state"] == "active", kind
+            observed = []
+
+            def read_state():
+                view, = case.search.state()["opportunities"]
+                observed.append((view["state"], view["publication_verified"]))
+
+            case.alerts._daily_limit_provider = read_state
+            assert not case.deliver() and not case.sent, kind
+            assert observed == [("invalid", False)], kind
+            assert not row["publication_verified"] and row["state"] == "invalid"
+            assert case.rev.state_for(row["key"])["status"] == "confirmed"
+            assert case.alerts.stats_snapshot()["attempted"] == 0
+
+
+def test_telegram_withdrawn_scan_or_publication():
+    for kind in ("publication", "active"):
+        with _queued_alert("confirmed") as case:
+            assert case.row["publication_verified"]
+            if kind == "publication":
+                case.row["publication_verified"] = False
+            else:
+                case.search.lanes["A"]._active.pop(case.row["key"])
+            assert not case.deliver() and not case.sent, kind
+
+
+def test_telegram_market_excluded_without_state_read():
+    for kind in ("combo_only", "duplicate", "competing"):
+        with _queued_alert("confirmed") as case:
+            case.change(0, kind)
+            assert not case.deliver() and not case.sent, kind
+            assert case.alerts.stats_snapshot()["attempted"] == 0
+
+
+def test_telegram_retained_selection_does_not_inherit_market_refresh():
+    for mode in ("confirmed", "provisional"):
+        for price in (2.1, 2.5):
+            with _queued_alert(mode, price=price) as case:
+                case.change(0, "retained")
+                assert not case.deliver() and not case.sent, (mode, price)
+
+
+def test_telegram_dispatch_ignores_enclosing_check_snapshot():
+    with _queued_alert("confirmed") as case:
+        with case.search.hub.snapshot(case.clock()):
+            case.change(1, "market")
+            assert not case.deliver() and not case.sent
+
+
+def test_telegram_valid_dispatch_reads_only_target_fixtures():
+    with _queued_alert("confirmed") as case:
+        # Observe until the transport boundary; the test's own offered() oracle
+        # uses a full Hub snapshot after that boundary.
+        hub = case.search.hub
+        opener = case.alerts._opener
+        reads = []
+        with patch.object(hub, "lanes", wraps=hub.lanes) as all_lanes:
+            def send(*args, **kwargs):
+                reads.append(all_lanes.call_count)
+                return opener(*args, **kwargs)
+
+            case.alerts._opener = send
+            assert case.deliver() and case.sent == [(True, False)]
+        assert reads == [0] and not any(case.locked)
+
+
+def test_telegram_delta_during_final_proof_read():
+    for kind in ("removed", "expires_soon"):
+        with _queued_alert("confirmed") as case:
+            if kind == "expires_soon":
+                case.change(1, kind)
+            assert case.offered()
+            state_for = case.rev.state_for
+
+            def revoke(key):
+                proof = state_for(key)
+                if kind == "removed":
+                    case.change(1, kind)
+                else:
+                    case.clock.t += 2
+                return proof
+
+            def after_format(*args, **kwargs):
+                text = format_alert(*args, **kwargs)
+                case.rev.state_for = revoke
+                return text
+
+            with patch.object(tg, "format_alert", after_format):
+                assert not case.deliver() and not case.sent, kind
+                assert not case.offered()
+
+
+def test_telegram_proof_revoked_during_format():
+    with _queued_alert("confirmed") as case:
+        def revoke(*args, **kwargs):
+            text = format_alert(*args, **kwargs)
+            case.rev.prune(set())
+            return text
+        with patch.object(tg, "format_alert", revoke):
+            assert not case.deliver() and case.offered() and not case.sent
+
+
+def test_telegram_final_boundary_and_retry():
+    for mode in ("confirmed", "provisional", "unknown"):
+        with _queued_alert(mode) as case:
+            case.alerts._daily_limit_provider = lambda: case.change(1, "line")
+            assert not case.deliver() and not case.offered() and not case.sent
+            case.alerts._daily_limit_provider = None
+            case.change(0, "reconfirm")
+            case.change(1, "reconfirm")
+            case.rev.revalidate_sync(case.row, force=True)
+            assert case.deliver()
+            case.search._alert(case.row["key"], case.row["active_since"])
+            assert not case.jobs and case.sent == [(True, mode != "confirmed")]
+            assert not any(case.locked)
+
+
+def test_telegram_final_ttl_and_high_roi():
+    for mode in ("confirmed", "provisional"):
+        for price, limit in ((2.10, 30), (2.20, 15), (2.50, 15)):
+            for margin in (5, 4):
+                with _queued_alert(mode, price=price) as case:
+                    def delayed_limit():
+                        case.clock.t = case.proof["completed_at"] + limit - margin
+                    case.alerts._daily_limit_provider = delayed_limit
+                    assert case.deliver() == (margin == 5), (mode, price, margin)
+                    assert len(case.sent) == int(margin == 5)
+                    if margin == 5:
+                        assert case.five_seconds == [True]
+
+
 def run() -> None:
     test_send_format_and_links()
     test_disabled_no_network()
@@ -645,6 +1029,7 @@ def run() -> None:
     test_dedup_identity_only_and_episode_recheck()
     test_worker_recheck_and_backlog_reject()
     test_send_time_recheck_sync()
+    test_daily_limit_delay_without_inspector_callback()
     test_exception_never_raises_or_leaks()
     test_cli_test_sends_once()
     test_format_direct()
@@ -655,6 +1040,19 @@ def run() -> None:
     test_manual_review_rejects_closed_gates()
     test_manual_review_strict_flag_and_env()
     test_manual_review_dedup_and_send_time_freshness()
+    test_telegram_native_changes_while_queued()
+    test_telegram_late_delta_before_callback_or_apply()
+    test_telegram_fresh_proof_after_continuity_break()
+    test_telegram_late_delta_and_state_while_queued()
+    test_telegram_withdrawn_scan_or_publication()
+    test_telegram_market_excluded_without_state_read()
+    test_telegram_retained_selection_does_not_inherit_market_refresh()
+    test_telegram_dispatch_ignores_enclosing_check_snapshot()
+    test_telegram_valid_dispatch_reads_only_target_fixtures()
+    test_telegram_delta_during_final_proof_read()
+    test_telegram_proof_revoked_during_format()
+    test_telegram_final_boundary_and_retry()
+    test_telegram_final_ttl_and_high_roi()
     print("telegram_alerts: OK")
 
 
