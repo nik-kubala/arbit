@@ -14,6 +14,23 @@ nevyžiadala žiadna stránka zo servera kancelárie.
 
 ## Spustené overenia
 
+### Poradie kategórií
+
+`node "$PYTHONPATH/tools/bet365-cdp/test-tipos.mjs"`: `step()` nad 24 kategóriami, 29 strán na obeh.
+Veľkosti dávok, prekryv, odpovede CDP aj potvrdenia brány sú syntetické. Granty zahŕňajú aj
+úvodnú požiadavku, katalóg a vynútené detaily C4. Porovnanie s `d82f8d67`:
+
+- Vstupné veky plných kôl 25–2 223 s, časy pokusov modelované osobitne (1 294 udalostí,
+  1 235 grantov pri 0,528/s). Pôvodne mali štyri prioritné kategórie 135–136 nových plných kôl,
+  ostatné nulu. Po úprave mali 50 a 15–16 kôl; všetky sa obnovili za 58,7 s. Najvyšší vek
+  plného kola na konci klesol zo 4 562,0 na 151,5 s. Najdlhší odstup medzi novými plnými kolami
+  prioritnej kategórie stúpol z 18,9 na 73,9 s. Všetkých 12 C4 v oboch behoch trvalo 1,9–3,8 s.
+- Studený štart bez vložených časov (1 297 udalostí, 702 grantov pri 0,616/s). Po siedmich obehoch
+  dostalo 12 kategórií prekryv. Zvyšných 12 malo na konci najstaršie plné kolo 850,6 → 90,9 s
+  a najstarší začiatok posledného pokusu 852,3 → 92,5 s. Všetkých 7 C4 trvalo 1,6–3,2 s.
+
+Čas C4 zahŕňa dobehnutie dávky. Vek kategórie nedokladá čerstvosť konkrétneho výberu.
+
 ### Prehratie po reštarte
 
 Izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára. Python 3.13, Node 22:

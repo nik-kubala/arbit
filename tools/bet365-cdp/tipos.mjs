@@ -1033,13 +1033,18 @@ export class TiposCollector {
     let dueId = null;
     for (const [id, due] of this.f2FullDue) if (n + FETCH_TIMEOUT >= due && this.sports.includes(id) && (!dueId || due < this.f2FullDue.get(dueId))) dueId = id;
     if (dueId) return ['list', dueId];
-    let best = null;
+    let best = null, oldest = null;
     if (this.paged && n - this.catAt >= CATALOGUE_SEC) return ['cats'];
     const snap = overlapSnapshot(this.d.plan(), this.S.site);
     for (const id of this.sports) {
       const age = n - (this.listAt.get(id) || 0);
       if (age < this.listSec) continue;
-      // Len preusporiadať splatné dávky v rámci jedného intervalu. Plný termín F2 vyššie má prednosť.
+      // SYNOTtip: od polovice TTL má prednosť najstarší pokus aj bez platnej vzorky F2.
+      // Neúplná dávka tak príde znova na rad, ale nemôže okamžite obsadiť ďalší grant.
+      if (this.paged && age >= F2_TTL / 2) {
+        if (!oldest || age > oldest.age) oldest = {id, age};
+        continue;
+      }
       let factor = 1;
       const sample = this.paged && this.f2Timing.get(id);
       let priority = 0;
@@ -1052,6 +1057,7 @@ export class TiposCollector {
       const score = age + Math.min(this.listSec, 10) * (1 - factor);
       if (!best || priority > best[2] || (priority === best[2] && score > best[1])) best = [id, score, priority];
     }
+    if (oldest) return ['list', oldest.id];
     if (best) return ['list', best[0]];
     if (!this.details) return null;                 // plné zoznamy: detaily netreba
     const hot = this.ids('hot'), hs = new Set(hot);
