@@ -109,6 +109,14 @@ class SyncWalEvidenceTests(_SyncImportCase):
         self._reopen()
         self._assert_blocked()
 
+    def test_restart_with_persisted_dry_run_skips_expired_evidence(self):
+        self._check()
+        observed = self._logged_in().checked_at
+        self.now += 601
+        self._reopen()
+        self.assertEqual(self._logged_in().checked_at, observed)
+        self._assert_blocked()
+
     def test_restoring_pre_failure_backup_cannot_resurrect_permission(self):
         self._check()
         original, epoch = self._row(), self.store.sync_epoch

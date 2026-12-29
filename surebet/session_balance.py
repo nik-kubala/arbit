@@ -76,6 +76,8 @@ _WRAPPERS = {
     f"{_NIKE_HEADER} {_DEPOSIT}": (_VALUE, f"{_NIKE_HEADER} {_VALUE}"),
 }
 _ROOTS = ("header", "div#user-box", "div#user-box-view", "div#my-account-app", _NIKE_HEADER)
+_DENIED = '[data-logged-in="false" i]'
+SESSION_DENIAL_SELECTORS = (_DENIED, *_ROOTS)
 _Balance = tuple[int | None, str | None, str | None]
 _EMPTY = (None, None, None)
 
@@ -226,13 +228,12 @@ def session_denied(query_all: Callable[[str], Iterable[Any]]) -> bool:
     """Contradictory header evidence cannot prove login or justify automatic relogin."""
     try:
         query_all = _session_query(query_all)
-        denied = '[data-logged-in="false" i]'
-        for sel in (denied, *_ROOTS):
+        for sel in SESSION_DENIAL_SELECTORS:
             for index, node in enumerate(query_all(sel)):
                 if index >= MAX_SESSION_NODES:
                     return True
                 flag = node.get_attribute("data-logged-in")
-                if sel == denied or (isinstance(flag, str) and flag.strip().lower() == "false"):
+                if sel == _DENIED or (isinstance(flag, str) and flag.strip().lower() == "false"):
                     if any(_visible((node,))):
                         return True
     except Exception:

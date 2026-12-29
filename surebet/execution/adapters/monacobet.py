@@ -15,7 +15,7 @@ from decimal import Decimal, InvalidOperation
 from time import monotonic
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
-from ...session_balance import read_session_balance, resolve_session_balance
+from ...session_balance import SESSION_DENIAL_SELECTORS, read_session_balance, resolve_session_balance
 from ..journal import LiveExecutionForbiddenError
 from ..readers.models import parse_countdown_seconds, parse_eur_cents, parse_odds_decimal
 from ..readers.selectors import MONACOBET_ALLOWED_FRAME_ORIGINS, UNSAFE_ACTION_SELECTORS
@@ -1424,6 +1424,7 @@ _NATIVE_URL = ActiveCdpPageDriver.url
 _GATE_PROBES = ('#main-frame-error', 'body.neterror', 'input[type="password"]',
                 *(sel for group, _ in _GATE_GROUPS.values() for sel in group))
 _GATE_UNION = ','.join(_GATE_PROBES)
+_SESSION_UNION = ','.join(SESSION_DENIAL_SELECTORS)
 
 
 def _current_url(driver):
@@ -1648,15 +1649,18 @@ def _gate_reader(driver, url=None):
     status = 0
     # Negative proof only, scoped to this gate. Hits use the original reader's ordering/visibility.
     if type(driver).query_all is ActiveCdpPageDriver.query_all:
-        title, text, status, clear, no_otp, no_guest, ticket = _eval_page_js(driver, '''([gate, otp, guest]) => {
+        title, text, status, clear, no_otp, no_guest, ticket, no_session_nodes = _eval_page_js(
+            driver, '''([gate, otp, guest, session]) => {
           ''' + _IS_VIS_JS + '''
           const title = document.querySelector('title'), body = document.querySelector('body');
           return [title?.innerText ?? title?.textContent ?? '', body?.innerText,
                   performance.getEntriesByType('navigation')[0]?.responseStatus || 0,
                   !document.querySelector(gate), !document.querySelector(otp), !document.querySelector(guest),
-                  Array.from(document.querySelectorAll('ds-ticket .ticket-wrapper')).filter(isVis).length === 1];
-        }''', [_GATE_UNION, _TWO_FA, _MONACOBET_LOGIN_TOGGLE])
+                  Array.from(document.querySelectorAll('ds-ticket .ticket-wrapper')).filter(isVis).length === 1,
+                  document.querySelector(session) === null];
+        }''', [_GATE_UNION, _TWO_FA, _MONACOBET_LOGIN_TOGGLE, _SESSION_UNION])
         reader._cache['ticket_ready'] = ticket
+        reader._cache['no_session_nodes'] = no_session_nodes is True
         if clear is True:
             for sel in _GATE_PROBES:
                 reader._cache['qsa', sel] = []
@@ -1684,6 +1688,7 @@ class _MonacoCdpCompositeDriver:
         self._owner_handle = None
         self.preparing = False
         self.health_reader = None
+        self.health_portal = None
         self.bound_frame = None
         self.frame_loss = None
         self.frame_diagnostics = []
@@ -1884,6 +1889,16 @@ class _MonacoCdpCompositeDriver:
         frame = self.read_frame()
         return frame.query_all(selector) if frame is not None else []
 
+    def session_nodes(self, selector: str):
+        # Login comes from the portal, ticket readiness from the frame. Either
+        # document can contradict it. Only a proven empty union avoids a strict read.
+        for reader in (self.health_portal, self.health_reader):
+            if reader is None:
+                raise BrowserDriverError('Missing MonacoBet session gate')
+            if selector in SESSION_DENIAL_SELECTORS and reader._cache.get('no_session_nodes') is True:
+                continue
+            yield from reader.session_nodes(selector)
+
     def outer_html(self, selector: str | None = None) -> str:
         frame = self.read_frame()
         if frame is None and self.bound_frame is not None:
@@ -1894,6 +1909,9 @@ class _MonacoCdpCompositeDriver:
         return self._top.screenshot(full_page=full_page)
 
     def wait_ms(self, ms: int) -> None:
+        for reader in (self.health_portal, self.health_reader):
+            if reader is not None:
+                reader._cache.pop('no_session_nodes', None)
         self._top.wait_ms(ms)
 
     def readonly_page_view(self):
@@ -2156,11 +2174,12 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                     reader, frame_status = _gate_reader(frame, verified_url)
                     if frame_status >= 400:
                         kwargs['response_meta'] = {**meta, 'status': frame_status}
+                    self._composite.health_portal = top_reader
                     self._composite.health_reader = reader
                     try:
                         return super().check_session_health(**kwargs)
                     finally:
-                        self._composite.health_reader = None
+                        self._composite.health_portal = self._composite.health_reader = None
         seq = None
         if kwargs.get('record_audit', True):
             prev_suppress = self._suppress_audit_io
@@ -2236,7 +2255,7 @@ class MonacoBetDryRunAdapter(BaseBrowserExecutionAdapter):
                         and not self._rebind_health_reader(frame)):
                     return False, None, None, None
                 if amounts is _JS_UNSUPPORTED:
-                    balance_minor, _, _ = read_session_balance(self._composite.top_query_all, MONACOBET_BALANCE_SELECTORS)
+                    balance_minor, _, _ = read_session_balance(self._composite.top_driver.query_all, MONACOBET_BALANCE_SELECTORS)
                 else:
                     balance_minor, _, _ = resolve_session_balance(amounts)
                 return True, balance_minor, None, _MONACOBET_USER_ICON

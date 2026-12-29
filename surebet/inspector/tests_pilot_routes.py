@@ -816,6 +816,24 @@ class PilotRoutesTest(unittest.TestCase):
         self.assertEqual((result["reason"], result["timings"]["total_ms"]), ("Tipos:timeout", 4000))
         self.assertEqual(result["legs"][0]["error"], "gateway_deadline_exceeded")
 
+    def test_authorized_sync_on_clean_boot_stops_before_proxy_and_ledger(self):
+        from unittest.mock import Mock
+
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        client = Mock()
+        _, store, service, _, _, routes = self._make_stack(Path(root), exec_client=client)
+        service.ledger_bridge = Mock()
+        cfg = store.get_config()
+        self.assertFalse(cfg.dry_run or cfg.live_enabled or cfg.auto_relogin_enabled)
+        self.assertFalse(store.pending_submits())
+        with _running_server(routes) as port:
+            for body in ({}, {"book": "NikeSK"}):
+                status, _, raw = _call(port, "POST", "/api/pilot/sync-accounts", body, headers=POST_CREDS)
+                self.assertEqual(status, 409)
+                self.assertEqual(json.loads(raw)["error"], "live_armed")
+        self.assertFalse(client.call.called)
+        self.assertFalse(service.ledger_bridge.sync_live_account.called)
+
     def test_route_maintenance_and_sync(self):
         from ..execution.tests_r46_sync import verified_check
         from unittest.mock import Mock
