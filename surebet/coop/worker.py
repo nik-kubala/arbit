@@ -371,6 +371,8 @@ class Worker:
         try:
             at, *pause = json.loads(self._pause_file.read_bytes())
             require(number(at) and at > 0 and len(pause) <= 1 and all(map(identified, pause)))
+            if self._budget_wait and self.book == "fortuna":
+                require(len(pause) == 1)
             return at, *(pause or (None,))
         except (OSError, ValueError, TypeError, RecursionError):
             return math.inf, None
@@ -766,10 +768,11 @@ class Worker:
                        and clear[0] <= now < clear[1] <= batch.at + 300)
         if not self._budget_wait:
             recovered = state in READY | {"stale", "syncing"}
-        elif self._pause_id:
+        elif self.book == "fortuna" or self._pause_id:
+            # An unidentified Fortuna hold cannot be cleared by two missing identities.
             recovered = cleared and pause_covers(generation(batch.health), self._pause_id)
         else:
-            recovered = (state in READY or cleared) and not generation(batch.health)
+            recovered = state in READY and not generation(batch.health)
         if (self._backoff and recovered and self._backoff_at <= batch.at
                 and 0 <= now - batch.at < batch.health.ttl):
             # Only a current producer report can end a transport pause.

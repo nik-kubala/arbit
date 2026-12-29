@@ -434,21 +434,19 @@ class PoliteHTTP:
         log.warning("%s %s: %s (%s)", self.name, self.lane, self.pause_reason, self._stop_file)
 
     def coop_pause(self, reported_until=None):
-        """Only evidence for this exact pause; never derive scope from an error string."""
+        return self.coop_pause_snapshot(reported_until)[0]
+
+    def coop_pause_snapshot(self, reported_until=None):
+        """Read scope and generation together, even if AdaptiveRate has yet to be mirrored."""
         with self._lock:
+            until, generation = self.rate.pause()
+            if self._terminal or until < self.paused_until:
+                return None, None
             proof = self._pause_proof
-            if (proof and not self._terminal and self.paused_until == proof[2]
-                    and self.rate.backoff <= proof[2] and (self.clock() < proof[2] or reported_until == proof[2])):
-                return proof
-
-    def _pause_id(self):
-        until, pause = self.rate.pause()
-        return pause if max(until, self.clock()) >= self.paused_until else None
-
-    def coop_generation(self):
-        """Identity of the latest pause, never of an earlier one it has extended."""
-        with self._lock:
-            return self._pause_id()
+            if (generation and proof and self.paused_until == until == proof[2]
+                    and (self.clock() < until or reported_until == until)):
+                return proof, generation
+            return None, generation
 
     def coop_unpaused(self, http_stat=None, now=None):
         """Positive proof that a pause known to this coop transport has ended.
@@ -462,9 +460,10 @@ class PoliteHTTP:
             return None
         with self._lock:
             t = self.clock() if now is None else now
+            until, pause = self.rate.pause()
             if (type(t) not in (int, float) or not math.isfinite(t) or t <= 0
-                    or self._terminal or t < self.paused_until or self.clock() < self.paused_until
-                    or t < self.rate.backoff or self.rate.paused()):
+                    or self._terminal or not pause or until <= 0 or until < self.paused_until
+                    or t < until or self.clock() < until):
                 return None
             if not isinstance(http_stat, dict):
                 return None
@@ -476,14 +475,11 @@ class PoliteHTTP:
             proxy = http_stat.get("proxy")
             if isinstance(proxy, dict) and proxy.get("error"):
                 return None
-            pause = self._pause_id()
-            if not pause:
-                return None
             if self.paused_until > 0:
                 return float(t), pause
             # Ended before this start: date it by its own deadline, so that the
             # sidecar rejects a record older than the pause it has seen.
-            return (self.rate.backoff, pause) if self.rate.backoff > 0 else None
+            return until, pause
 
     def _pause(self, seconds: float, reason: str, *, scope=None) -> None:
         with self._lock:

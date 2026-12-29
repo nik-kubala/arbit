@@ -725,8 +725,8 @@ class FortunaAdapter(BaseHttpAdapter):
             if (cooperative and not http._access_stopped()
                     and reason in ("uložený backoff", "adaptívne spomalenie", "HTTP 503")):
                 from ...coop.health import TransportPause
-                proof = http.coop_pause(http_stat.get("paused_until")) or ("hold", 0., 0.)
-                return TransportPause(False, "backoff", (), HEALTH_TTL, *proof, http.coop_generation())
+                proof, generation = http.coop_pause_snapshot(http_stat.get("paused_until"))
+                return TransportPause(False, "backoff", (), HEALTH_TTL, *(proof or ("hold", 0., 0.)), generation)
             return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
         if http_stat.get("terminal"):
             reason = http_stat.get("pause_reason") or "HTTP klient je zastavený"

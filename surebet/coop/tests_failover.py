@@ -11,7 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -809,6 +809,61 @@ class Failover(PairHarness):
 class FortunaTransport(PairHarness):
     primary = "fortuna"
 
+    def test_pause_generation_is_captured_before_unlock(self):
+        from ..bookmakers.fortuna.adapter import FortunaAdapter
+
+        http = self.fortuna_transport(MAC, [])
+        adapter = FortunaAdapter(SimpleNamespace(http=http), threads=False, clock=http.clock)
+        adapter.start()
+        self.addCleanup(adapter.stop)
+        http._pause(5., "HTTP 503", scope="pair")
+        status = {"state": "PAUSED", "http": http.stats()}
+        until, first = http.rate.pause()
+        lock = http._lock
+
+        @contextmanager
+        def extend_on_unlock():
+            # Schedule a second response exactly between the two former reads.
+            with lock:
+                yield
+            http._lock = lock
+            http._pause(90000., "HTTP 503")
+
+        with patch.object(http, "_lock", extend_on_unlock()):
+            health = adapter._prematch_health(status)
+        self.assertNotEqual(first, http.rate.pause()[1])
+        self.assertEqual((health.scope, health.until, health.generation), ("pair", until, first))
+        latest = adapter._prematch_health(status)
+        self.assertEqual((latest.scope, latest.generation), ("hold", http.rate.pause()[1]))
+
+    def test_rate_extension_cannot_borrow_old_scope_or_clear(self):
+        from ..bookmakers.fortuna.adapter import FortunaAdapter
+
+        for active in (True, False):
+            with self.subTest(active=active):
+                http = self.fortuna_transport(MAC, [])
+                adapter = FortunaAdapter(SimpleNamespace(http=http), threads=False, clock=http.clock)
+                adapter.start()
+                self.addCleanup(adapter.stop)
+                http._pause(5., "HTTP 503", scope="pair")
+                if not active:
+                    self.now += 6.
+                status = {"state": "PAUSED" if active else "ERROR", "http": http.stats()}
+                pause = http.rate.pause
+
+                def extend_before_sample():
+                    # AdaptiveRate can brake before the transport mirrors it in _sync_rate.
+                    http.rate.note_pause(self.now + 90.)
+                    return pause()
+
+                with patch.object(http.rate, "pause", side_effect=extend_before_sample) as read:
+                    health = adapter._prematch_health(status)
+                read.assert_called_once_with()
+                if active:
+                    self.assertEqual((health.scope, health.generation), ("hold", pause()[1]))
+                else:
+                    self.assertNotEqual(getattr(health, "scope", None), "clear")
+
     def test_native_export_without_evidence_blocks_both_peers(self):
         self.paired()
         worker = self.workers[MAC]["fortuna"]
@@ -1352,6 +1407,32 @@ class PairProtocol(PairHarness):
 
 class FortunaRecovery(PairHarness):
     primary = "fortuna"
+
+    def test_unidentified_fortuna_hold_survives_healthy_and_unbound_clear(self):
+        self.paired()
+        marker = self.root / MAC / "fortuna.backoff"
+        report = self.workers[MAC]["fortuna"].producer.changes()
+        for restart, state in itertools.product((False, True), ("ok", "degraded", "syncing", "stale")):
+            with self.subTest(restart=restart, state=state):
+                marker.unlink(missing_ok=True)
+                self.boot(MAC)
+                worker = self.workers[MAC]["fortuna"]
+                if restart:
+                    marker.write_text(json.dumps([self.now]))
+                    self.boot(MAC)
+                    worker = self.workers[MAC]["fortuna"]
+                else:
+                    self.bound(worker, report, Health(False, "backoff"), "hold", None)
+                self.assertTrue(marker.exists())
+                reasons = () if state in ("ok", "degraded") else ("clear", str(self.now), str(self.now + 30.))
+                health = Health(state != "stale", state, reasons, 30.)
+                with patch.object(worker.producer, "changes", return_value=replace(report, at=self.now, health=health)):
+                    worker.pump()
+                self.assertTrue(marker.exists())
+                self.assertTrue(worker._backoff)
+                self.now += 23.
+                for _ in range(12):
+                    self.assertNotIn("fortuna", self.step())
 
     def _isolated_coop_pair(self, seq):
         """Fresh two-node coop/3 pair in its own directory (no leftover holds/backoffs)."""
@@ -2043,19 +2124,16 @@ class FortunaRecovery(PairHarness):
         marker = self.root / MAC / "fortuna.backoff"
         worker = self.workers[MAC]["fortuna"]
         report = worker.producer.changes()
+        pause = "a" * 32 + ".1"
         for _ in range(2):
             self.now += 10.
-            with patch.object(worker.producer, "changes", return_value=replace(
-                    report, at=self.now, health=Health(False, "backoff", ttl=30.))):
-                worker.pump()
+            self.bound(worker, report, Health(False, "backoff"), "hold", pause)
         last = self.now
         self.now += 5.
         self.boot(MAC)
         worker = self.workers[MAC]["fortuna"]
         for started, held in ((last - 1., True), (last, False)):
-            health = Health(True, "syncing", ("clear", str(started), str(self.now + 30.)), 30.)
-            with patch.object(worker.producer, "changes", return_value=replace(report, at=self.now, health=health)):
-                worker.pump()
+            self.bound(worker, report, Health(True, "syncing"), "clear", pause, started=started)
             self.assertEqual(marker.exists(), held)
 
     def test_fortuna_restored_deadline_that_ended_while_down_still_recovers(self):

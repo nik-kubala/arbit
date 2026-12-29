@@ -110,9 +110,10 @@ výlučné vlastníctvo, plný výkon aj automatické prevzatie v oboch smeroch.
   (najviac 24 h starý) a nesmie predchádzať poslednému uloženému hláseniu `backoff`, ani keď sa
   reštartuje producent aj sidecar. Po strate alebo poškodení
   stavu AdaptiveRate zostanú oba uzly zablokované do ručného vyriešenia.
-- Čas hlásenia sám nestačí. Každé predĺženie pauzy má novú identitu: náhodný identifikátor procesu
-  a poradie. Producent ju ukladá spolu s presným termínom v stave AdaptiveRate (`pause`), sidecar
-  v `fortuna.backoff`. Známu pauzu ukončí iba `clear` tej istej alebo neskoršej pauzy toho istého
+- Pri voliteľnom prevzatí zostáva `fortuna.backoff` so samotným časom zablokovaný aj po reštarte.
+  Každé predĺženie má novú identitu zloženú z identifikátora procesu a poradia. Producent číta
+  rozsah, termín a identitu naraz. Pri nesúlade termínov HTTP a AdaptiveRate rozsah nepotvrdí.
+  Známu pauzu ukončí iba `clear` tej istej alebo neskoršej pauzy toho istého
   procesu, aj pri `ok` a `degraded`. Keď sa zápis predĺženia u producenta nepodarí a oba procesy
   sa reštartujú, koniec staršej uloženej pauzy nič neuvoľní. Chýbajúca, poškodená alebo nesúvisiaca
   identita ostáva zablokovaná do ručného vyriešenia. Aktívna obnovená pauza bez identity dostane novú.
