@@ -20,7 +20,7 @@ import time
 import uuid
 from collections import Counter, deque
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
 
 from ..identity import exact_name, participant_parts
 from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Market,
@@ -35,6 +35,12 @@ NO_SNAPSHOT = "no_snapshot"
 _TOMB_MIN_KEEP = 16
 _TOMB_TTL_SEC = 100.0
 _FIXTURE_SLOTS = Fixture.__slots__
+# Raz pri importe over aj poradie pozičných argumentov. Nové voliteľné pole nesmie pri kópii zmiznúť.
+_MARKET_FIELDS = ("id", "name", "selections", "type_id", "status", "semantics", "note", "observed_at",
+                  "source_ts", "transport", "confirmed_at", "max_age", "extra")
+_FAST_MARKET = Market if (
+    tuple(f.name for f in fields(Market)) == _MARKET_FIELDS == getattr(Market, "__match_args__", ())
+) else None
 _SENTINEL = object()
 _OBJ_NEW = object.__new__
 _OBJ_SET = object.__setattr__
@@ -56,6 +62,14 @@ def _clone_fixture(fx: Fixture, *, confirmed_at=_SENTINEL, markets=_SENTINEL) ->
     if markets is not _SENTINEL:
         _OBJ_SET(out, "markets", markets)
     return out
+
+
+def _clone_market(m: Market, selections: tuple[Selection, ...], confirmed_at: float | None) -> Market:
+    """Pri známom type a rozložení neprechádzaj polia dataclass pre každý trh."""
+    if type(m) is not _FAST_MARKET:
+        return replace(m, selections=selections, confirmed_at=confirmed_at)
+    return Market(m.id, m.name, selections, m.type_id, m.status, m.semantics, m.note, m.observed_at,
+                  m.source_ts, m.transport, confirmed_at, m.max_age, m.extra)
 
 
 def _matches_receipts(current, candidate, wanted):
@@ -648,14 +662,10 @@ class OddsStore:
                 if current is None:      # neznámy trh alebo trh bez vlastného času: nič sa nedomýšľa
                     src.counters["market_confirmed_unknown"] += 1
                 elif at > current:
-                    # Aj 50-tisíc potvrdení v jednej dávke. Neskúmaj polia dataclass pre každý trh.
                     if markets is None:
                         markets = list(mkts)
-                    if type(m) is Market:
-                        markets[i] = Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics,
-                                            m.note, m.observed_at, m.source_ts, m.transport, at, m.max_age, m.extra)
-                    else:
-                        markets[i] = replace(m, confirmed_at=at)
+                    markets[i] = _clone_market(m, m.selections, at)
+                    if type(m) is not Market:
                         e.safe_markets = False
                     moved.append(mid)
                 else:
@@ -739,7 +749,7 @@ class OddsStore:
                             entry.receipts = {}
                     entry.receipts[i, j] = rev
                 if sels is not None:
-                    markets[i] = replace(m, selections=tuple(sels))
+                    markets[i] = _clone_market(m, tuple(sels), m.confirmed_at)
             if markets is not None:
                 entry.fixture = _clone_fixture(fx, markets=tuple(markets))
                 entry.revision = (rev, batch.epoch, batch.seq)

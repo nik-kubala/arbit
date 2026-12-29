@@ -2970,11 +2970,11 @@ def test_local_adapter_refusal_is_not_unsupported():
 
 def test_adapter_contracts():
     import unittest
-    from . import tests_adapter_parity, tests_registry
+    from . import tests_adapter_parity, tests_r39_selection, tests_registry
     suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromModule(mod)
-                               for mod in (tests_registry, tests_adapter_parity))
+                               for mod in (tests_registry, tests_adapter_parity, tests_r39_selection))
     result = unittest.TextTestRunner().run(suite)
-    assert result.wasSuccessful(), "adapter registry or reference replay regression"
+    assert result.wasSuccessful(), "adapter registry, reference replay or selection receipt regression"
 
 
 def run() -> None:
