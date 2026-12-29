@@ -19,6 +19,7 @@ import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from .. import match_store
 from ..ingestion import bridge
@@ -39,6 +40,7 @@ from ..ingestion.contract import (
 )
 from ..ingestion.store import OddsStore
 from ..review_queue import ReviewQueue
+from . import market_prioritizer
 from .hub import Hub, Snapshot
 from .market_prioritizer import (
     DEFAULT_FRESH_THRESHOLD_SEC,
@@ -166,6 +168,50 @@ def _apply_snapshot(hub: Hub, bookmaker: str, fixtures: tuple[Fixture, ...], *, 
 
 
 class MarketPrioritizerTests(unittest.TestCase):
+    def test_repeated_labels_across_events_bound_normalization_not_observations(self) -> None:
+        rows = {"Tipos": [
+            _fixture(
+                f"f{i}", home=f"Alpha {i}", away=f"Beta {i}",
+                markets=(_raw_market(f"m{i}", "Počet rohov", type_id="501", note=f"note {i}",
+                                     confirmed_at=NOW - i * 10),),
+            )
+            for i in range(12)
+        ]}
+        before = copy.deepcopy(rows)
+        with patch.object(market_prioritizer, "normalize_raw_market_family",
+                          wraps=normalize_raw_market_family) as normalize:
+            result = prioritize_unclassified_markets(rows, now=NOW)
+        self.assertEqual(rows, before)
+        cand, = result["candidates"]
+        self.assertEqual(cand["market_family_key"], "soccer:corners_total")
+        self.assertEqual(cand["observation_count"], 12)
+        self.assertEqual(cand["freshness"]["fresh_count"], 4)
+        self.assertEqual(cand["freshness"]["stale_count"], 8)
+        self.assertEqual(len(cand["native_types"]), 12)
+        self.assertEqual(normalize.call_count, 1)
+
+    def test_reused_labels_keep_participant_boundaries_sport_and_fallback_type(self) -> None:
+        # The same label is a participant on only some fixtures. Keep exact word
+        # boundaries, including after accent folding and whitespace normalization.
+        rows = {"Tipos": [
+            _fixture("1", home="Rohy FC", markets=(
+                _raw_market("a", "Róhy  FC", type_id="a"),
+                _raw_market("b", "Róhy  FC", type_id="b"),
+            )),
+            _fixture("2", away="RÓHY FC", markets=(_raw_market("b", "Róhy  FC", type_id="b"),)),
+            _fixture("3", home="Roh", markets=(_raw_market("c", "Róhy  FC", type_id="a"),)),
+            _fixture("4", sport=None, sport_raw="Futsal", markets=(_raw_market("d", "Róhy  FC", type_id="a"),)),
+            _fixture("5", sport=None, sport_raw="Florbal", markets=(_raw_market("e", "Róhy  FC", type_id="a"),)),
+            _fixture("6", sport="icehockey", markets=(_raw_market("f", "Róhy  FC", type_id="a"),)),
+        ]}
+        result = prioritize_unclassified_markets(rows, now=NOW)
+        self.assertEqual([c["market_family_key"] for c in result["candidates"]], [
+            "soccer:raw_type_b", "icehockey:corners_total", "soccer:corners_total", "soccer:raw_type_a",
+            "unmapped_florbal:corners_total", "unmapped_futsal:corners_total",
+        ])
+        self.assertEqual(result["candidates"][0]["display_label"], "Soccer: Róhy  FC")
+        self.assertEqual(result, prioritize_unclassified_markets({"Tipos": rows["Tipos"][::-1]}, now=NOW))
+
     def test_raw_family_normalization_bilingual_and_no_shadowing(self) -> None:
         # Corners cluster consistently across Slovak & English labels and team names
         k1, _ = normalize_raw_market_family("soccer", "Počet rohov 9.5", "ufo:mtyp:00-corn")

@@ -29,6 +29,7 @@ import urllib.parse
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -1183,25 +1184,33 @@ def prioritize_unclassified_markets(
     buckets: dict[str, _CandidateAcc] = {}
     total_unclassified_obs = 0
 
+    # Bound reuse to this request. Notes and freshness belong to each observation,
+    # not to the family key (normalize_raw_market_family ignores note).
+    clean_label = lru_cache(maxsize=1024)(_clean_text)
+    normalize = lru_cache(maxsize=1024)(normalize_raw_market_family)
     for it in items:
         fx = it.fixture
         eid, id_status = member_event[it.member_id]
         fx_sport = (fx.sport or "").strip() or (f"unmapped:{fx.sport_raw}" if fx.sport_raw else "unmapped")
         fx_ttl = float(fx.max_age) if isinstance(fx.max_age, (int, float)) and math.isfinite(fx.max_age) and fx.max_age > 0 else None
+        home, away = _clean_text(fx.home or ""), _clean_text(fx.away or "")
 
         for m in fx.markets:
             # Strictly only unclassified raw markets; classified markets stay out of this backlog.
             if not isinstance(m, Market) or m.semantics is not None:
                 continue
             total_unclassified_obs += 1
-            fkey, display = normalize_raw_market_family(
+            # _replace_participant matches escaped literals in the cleaned label.
+            # If either might match, preserve both names and the original order.
+            label = clean_label(m.name)
+            mentions_side = (home and home in label) or (away and away in label)
+            fkey, display = normalize(
                 fx.sport,
                 m.name,
-                m.type_id,
-                sport_raw=fx.sport_raw,
-                home=fx.home,
-                away=fx.away,
-                note=m.note,
+                str(m.type_id or ""),
+                sport_raw=str(fx.sport_raw or ""),
+                home=fx.home if mentions_side else None,
+                away=fx.away if mentions_side else None,
             )
             acc = buckets.get(fkey)
             if acc is None:
@@ -1262,6 +1271,8 @@ def prioritize_unclassified_markets(
                         acc.fresh_count += 1
                     else:
                         acc.stale_count += 1
+
+    del clean_label, normalize
 
     # Score and assemble candidate rows
     all_candidates: list[dict[str, Any]] = []
