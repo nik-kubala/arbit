@@ -943,6 +943,126 @@ class MonitorPipeline(unittest.TestCase):
         self.assertTrue(all(row["http_403"] is None for row in self.d.snapshot(self.now + 8)["http_sources"]))
         self.assertFalse(self.d.snapshot(self.now + 46)["http_sources"])
 
+    def test_http_written_during_monitor_io_reaches_inspector_without_redating_host(self):
+        from ...server import http_status, monitor
+        native = self.root / "fortuna"
+        cdp = self.root / "automat/prematch"
+        native.mkdir()
+        cdp.mkdir(parents=True)
+        units = {"surebet-server-fortuna.service": 72, "surebet-server-automat@prematch.service": 73}
+        read = http_status._read
+        clock = SimpleNamespace(time=lambda: self.now)
+
+        def finish_tick(_):
+            raise StopIteration
+
+        clock.sleep = finish_tick
+
+        def systemctl(argv, **kwargs):
+            self.now += 1
+            return subprocess.CompletedProcess(argv, 0, f"ActiveState=active\nMainPID={units[argv[2]]}", "")
+
+        def window(at, code, pid=73):
+            return dict(pid=pid, at=at, since=at - 10, responses=1,
+                        http_403=int(code == 403), http_429=int(code == 429))
+
+        def read_during_publication(root, *parts):
+            if parts[-1] == "ingest_status.json":
+                http = {"metrics": {"http_window": window(self.now, 403, 72)}}
+                (native / parts[-1]).write_text(json.dumps({"bookmakers": {"fortuna": {
+                    "bookmaker": "FortunaSK", "adapter": {"prematch": {"http": http}}}}}))
+            else:
+                self.now += 2
+                (cdp / parts[-1]).write_text(json.dumps({"http_windows": {
+                    "nike": window(self.now, 429), "chance": window(self.now + .25, 403),
+                    "doxxbet": window(self.now - 60, 403), "synottip": window(self.now - 59, 200)}}))
+            return read(root, *parts)
+
+        baseline = self.now
+        for interval in (0, 15):
+            with self.subTest(interval=interval), patch.object(monitor, "time", clock), \
+                    patch.object(monitor, "list_units", return_value=list(units)), \
+                    patch.object(monitor.subprocess, "run", systemctl), \
+                    patch.object(monitor, "read_guard_journal", return_value=(None, None)), \
+                    patch.object(http_status, "_read", read_during_publication):
+                start = self.now = baseline + interval * 10
+                args = ["--interval", str(interval), "--out", str(self.path), "--history", str(self.history),
+                        "--proc-root", str(self.proc), "--disk-path", str(self.root)]
+                if interval:
+                    with self.assertRaises(StopIteration):
+                        monitor.main(args)
+                else:
+                    self.assertEqual(monitor.main(args), 0)
+                raw = json.loads(self.path.read_text())
+                self.assertEqual((raw["at"], raw["memory"]["processes_at"]), (start, start))
+                self.now += .5
+                view = self.view()
+                rows = {r["key"]: r for r in view["http_sources"]}
+                self.assertEqual(rows["fortuna"]["http_403"], 1)
+                self.assertEqual(rows["nike"]["http_429"], 1)
+                self.assertIsNone(raw["http_sources"]["chance"])  # future at read, past at Inspector
+                self.assertIsNone(raw["http_sources"]["doxxbet"])  # exactly 60 s old
+                self.assertEqual(rows["nike"]["expires_at"], start + 64)
+                self.assertEqual(rows["synottip"]["http_429"], 0)
+                self.assertEqual(view["pss_expires_at"], start + 60)
+                later = self.d.snapshot(start + 5)
+                self.assertIsNone(next(r for r in later["http_sources"] if r["key"] == "synottip")["http_429"])
+                self.assertEqual(self.d.snapshot(start + 45.1)["monitor_state"], "stale")
+                # A modified timestamp after the monitor's final read stays invalid
+                # even if it is in the past by the time the Inspector reads it.
+                raw["http_sources"]["nike"]["at"] = start + 4.25
+                self.path.write_text(json.dumps(raw))
+                self.assertIsNone(next(r for r in self.view()["http_sources"] if r["key"] == "nike")["http_429"])
+
+    def test_inspector_timestamps_its_status_read_after_concurrent_publication(self):
+        from . import resources
+        directory = self.root / "automat/prematch"
+        directory.mkdir(parents=True)
+        at = self.now
+        window = dict(at=at, since=at - 1, pid=73, responses=1, http_403=0, http_429=1)
+        (directory / "status.json").write_text(json.dumps({"http_windows": {"nike": window}}))
+        self.collect({"automat@prematch": "ActiveState=active\nMainPID=73"})
+        d = resources.ResourceDiagnostics(self.path, proc=self.proc)
+        read = resources.read_json
+
+        def read_status(*args):
+            self.now = at + .5
+            d._stop.set()  # run exactly one real worker iteration
+            return read(*args)
+
+        self.now = at - 1
+        with patch.object(resources, "time", SimpleNamespace(time=lambda: self.now)), \
+                patch.object(resources, "read_json", read_status):
+            d._run()
+        view = d.snapshot(self.now)
+        self.assertEqual(view["monitor_state"], "fresh")
+        self.assertIn(("nike", 1), [(r["key"], r["http_429"]) for r in view["http_sources"]])
+        self.assertEqual(view["host_at"], at)
+        self.assertEqual(d.snapshot(at + 45.1)["monitor_state"], "stale")
+        d.sample(at - 1)  # explicit clocks must not consult the wall clock
+        self.assertFalse(d.snapshot(at - 1)["http_sources"])
+        self.assertNotEqual(d.snapshot(at + 1)["monitor_state"], "fresh")
+
+    def test_atomic_replacement_between_open_and_stat_reads_complete_new_status(self):
+        directory = self.root / "automat/prematch"
+        directory.mkdir(parents=True)
+        target = directory / "status.json"
+        target.write_text("{}")
+        window = dict(at=self.now, since=self.now - 1, pid=73, responses=1, http_403=1, http_429=0)
+        replacement = directory / "next"
+        replacement.write_text(json.dumps({"http_windows": {"nike": window}}))
+        original = os.open
+
+        def replace_on_open(name, *args, **kwargs):
+            fd = original(name, *args, **kwargs)
+            if name == "status.json" and replacement.exists():
+                replacement.replace(target)
+            return fd
+
+        with patch.object(os, "open", replace_on_open):
+            view = self.collect({"automat@prematch": "ActiveState=active\nMainPID=73"})
+        self.assertEqual(next(r for r in view["http_sources"] if r["key"] == "nike")["http_403"], 1)
+
     def test_window_rejects_bad_counts_stale_data_old_process_and_ambiguous_meters(self):
         base = self.root / "automat"
         (base / "one").mkdir(parents=True)
