@@ -1,7 +1,8 @@
 """Offline native receipt deltas: market age and exact selection age are independent."""
 import json
 import unittest
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, fields, replace
+from unittest.mock import patch
 
 from . import contract as c, vectors, wire, refresh
 from .adapter import restamp_identical
@@ -62,6 +63,56 @@ class Receipts(unittest.TestCase):
         self.assertEqual(stamps(store), (1008.,) * 3)
         self.assertEqual(store.apply(delta).status, 'duplicate')
         self.assertFalse(hasattr(store.changes(delta.bookmaker, delta.source), '_local_selections'))
+
+    def test_repeated_detail_preserves_market_fields_without_per_market_reflection(self):
+        from ..bookmakers.synottip.tests_wave2b_source import CaptureSource, T0, _full_detail_item
+        from . import store as storage
+
+        clock = Clock(T0)
+        source = CaptureSource(clock=clock)
+        store = OddsStore(clock)
+        self.assertIsNone(source.accept(_full_detail_item(T0)))
+        first, = source.collect()
+        self.assertEqual(store.apply(first).status, 'applied')
+        original, = first.fixtures
+        before = b''.join(c.iter_json(first))
+        clock.t += 1.
+        self.assertIsNone(source.accept(_full_detail_item(clock.t)))
+        delta, = source.collect()
+        self.assertEqual((len(delta.market_confirmed), len(delta.selection_confirmed)), (194, 754))
+        validated = {}
+        with patch.object(storage, 'replace', wraps=replace) as copies:
+            self.assertEqual(store.apply(delta, validated=validated).status, 'applied')
+        updated, = store.changes(first.bookmaker, first.source).fixtures
+        self.assertEqual(b''.join(c.iter_json(first)), before)
+        for old, checked, new in zip(original.markets, validated[original.id].markets, updated.markets, strict=True):
+            self.assertIs(checked.selections, old.selections)
+            self.assertIs(new.selections, delta._local_selections[original.id, old.id])
+            self.assertEqual(new.confirmed_at, clock.t)
+            for field in fields(c.Market):
+                if field.name not in ('selections', 'confirmed_at'):
+                    self.assertIs(getattr(new, field.name), getattr(old, field.name), field.name)
+        # Count actual generic copies, independent of CPU speed or load on the test host.
+        self.assertEqual(sum(type(call.args[0]) is c.Market for call in copies.call_args_list), 0)
+
+    def test_selection_receipt_preserves_market_subclass_and_untouched_siblings(self):
+        @dataclass(frozen=True, slots=True)
+        class ExtendedMarket(c.Market):
+            tag: str = ''
+
+        fx, = self.a.fixtures
+        m, = fx.markets
+        extended = ExtendedMarket(**{f.name: getattr(m, f.name) for f in fields(m)}, tag='detail')
+        store = OddsStore(self.clock)
+        self.assertEqual(store.apply(replace(self.a, fixtures=(replace(fx, markets=(extended,)),))).status, 'applied')
+        self.assertEqual(store.apply(self.b).status, 'applied')
+        updated, = store.changes(self.a.bookmaker, self.a.source).fixtures[0].markets
+        self.assertIs(type(updated), ExtendedMarket)
+        self.assertEqual(updated.tag, 'detail')
+        self.assertEqual(stamps(store), (1000., 1002., 1004.))
+        self.assertIs(updated.selections[0], extended.selections[0])
+        self.assertIs(updated.selections[2], extended.selections[2])
+        self.assertEqual(extended.selections[1].extra, {'confirmed_at': 1000.})
 
     def test_wrong_local_hint_cannot_override_validated_receipts(self):
         for change in (dict(price=9.), dict(role='away'), dict(id='sibling'), dict(name='other'),

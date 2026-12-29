@@ -58,6 +58,12 @@ def _clone_fixture(fx: Fixture, *, confirmed_at=_SENTINEL, markets=_SENTINEL) ->
     return out
 
 
+def _clone_market(m: Market, selections: tuple[Selection, ...], confirmed_at: float | None) -> Market:
+    """Iba pre presný typ Market. Pri hromadných potvrdeniach neprechádzaj polia dataclass pre každý trh."""
+    return Market(m.id, m.name, selections, m.type_id, m.status, m.semantics, m.note, m.observed_at,
+                  m.source_ts, m.transport, confirmed_at, m.max_age, m.extra)
+
+
 def _matches_receipts(current, candidate, wanted):
     """A local tuple may only replace the exact result of applying this market's valid receipts."""
     if type(candidate) is not tuple or len(candidate) != len(current):
@@ -648,12 +654,10 @@ class OddsStore:
                 if current is None:      # neznámy trh alebo trh bez vlastného času: nič sa nedomýšľa
                     src.counters["market_confirmed_unknown"] += 1
                 elif at > current:
-                    # Aj 50-tisíc potvrdení v jednej dávke. Neskúmaj polia dataclass pre každý trh.
                     if markets is None:
                         markets = list(mkts)
                     if type(m) is Market:
-                        markets[i] = Market(m.id, m.name, m.selections, m.type_id, m.status, m.semantics,
-                                            m.note, m.observed_at, m.source_ts, m.transport, at, m.max_age, m.extra)
+                        markets[i] = _clone_market(m, m.selections, at)
                     else:
                         markets[i] = replace(m, confirmed_at=at)
                         e.safe_markets = False
@@ -739,7 +743,10 @@ class OddsStore:
                             entry.receipts = {}
                     entry.receipts[i, j] = rev
                 if sels is not None:
-                    markets[i] = replace(m, selections=tuple(sels))
+                    if type(m) is Market:
+                        markets[i] = _clone_market(m, tuple(sels), m.confirmed_at)
+                    else:
+                        markets[i] = replace(m, selections=tuple(sels))
             if markets is not None:
                 entry.fixture = _clone_fixture(fx, markets=tuple(markets))
                 entry.revision = (rev, batch.epoch, batch.seq)
