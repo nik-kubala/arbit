@@ -20,12 +20,13 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   `LedgerRefundConfirmation`.
 - **Crash recovery:** a submit in flight at restart becomes uncertain, never retried. Only a bound `Leg1ReceiptProof`
   can establish reconciled protection. Check the maximum journal timestamp before either submit or storno;
-  a backdated transition must never restore expired protection.
+  a backdated transition must never restore expired protection. Pass the effective `begin_storno` deadline
+  unchanged to the adapter and recheck it at both the trigger and confirmation. No retry after an uncertain press.
   Leg 2 acceptance and both reconciled rejections require `SubmissionProof` for the exact intent and selection.
   Missing provider records and legacy unbound rejections require manual handling.
 - **Submit identity:** both pilot legs require the receipt's exact bookmaker, fixture, market, selection and outcome.
   Verify `receipt_binding_verified` on both legs before LIVE and recheck prepared native IDs at submit.
-  Multiple receipts or an unbound fill or refusal are uncertain. A direct refusal requires the observed intent,
+  Multiple receipts, a conflicting fill intent or an unbound fill or refusal are uncertain. A direct refusal requires the observed intent,
   timely observation and no ticket, fill or storno terms. Never infer receipt fields from the prepared slip or request.
 - **Ownership-verified clearing:** remove a betslip leg only when it is the single leg and proven ours, re-checked
   right before the click. Otherwise leave the slip intact and quarantine the slot. LIVE never accepts a DRY-RUN mark.

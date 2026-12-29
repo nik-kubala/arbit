@@ -1324,11 +1324,7 @@ class OfflineReplayDriver:
                                 accepted_at=float(rt["leg1_accepted_at"]),
                                 requested_at=clock.now,
                                 event_start_at=sm.leg1.event_start_at,
-                                ticket_storno_deadline_at=(
-                                    leg1_ticket_deadline_at
-                                    if leg1_ticket_deadline_at is not None
-                                    else sm.leg1.ticket_storno_deadline_at
-                                ),
+                                ticket_storno_deadline_at=out_st.details["ticket_storno_deadline_at"],
                             )
                         )
                         clock.advance_to(cres.observed_at)

@@ -5844,6 +5844,7 @@ class PilotEngine:
                     )
 
                 intent_st_id = str(out_st.details.get("intent_id") or f"{execution_id}:STORNO")
+                leg1_ticket_deadline_at = out_st.details["ticket_storno_deadline_at"]
                 cres: PilotCancelResult = fortuna.cancel_leg_online(
                     CancelTicketRequest(
                         execution_id=execution_id,

@@ -971,9 +971,14 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
     seqs = trans = 0
     for phase, status, field in itertools.product(
         ("LEG1", "LEG2"), (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED),
-        ("bookmaker", "fixture", "market_id", "selection_id", "outcome"),
+        ("bookmaker", "fixture", "market_id", "selection_id", "outcome", "intent_id"),
     ):
-        for value in (("NikeSK" if phase == "LEG1" else "FortunaSK",) if field == "bookmaker" else (None, "other")):
+        values = (None, "other")
+        if field == "bookmaker":
+            values = ("NikeSK" if phase == "LEG1" else "FortunaSK",)
+        elif field == "intent_id":
+            values = ("other",)  # Absence on refusals is tested in direct_refusal.
+        for value in values:
             seqs += 1
             case = f"{phase}:{status.value}:{field}:{value}"
             with _real_tmpdir("r35_receipt_") as td:
@@ -999,8 +1004,12 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
                         phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"], suite, case, "wrong journal path")
                     summary = json.loads((audits.audit_root / result.attempt_id / "attempt.json").read_text())
                     identity = summary[phase.lower()].get("submit_identity", {})
-                    sa.check(field in identity.get("mismatches", ()) and identity["planned"][field] != identity["observed"][field]
-                             and "other" not in json.dumps(identity), suite, case, "receipt identity not separated")
+                    if field == "intent_id":
+                        sa.check(identity.get("mismatches") == [] and "other" not in json.dumps(identity),
+                                 suite, case, "foreign intent misreported as a different selection")
+                    else:
+                        sa.check(field in identity.get("mismatches", ()) and identity["planned"][field] != identity["observed"][field]
+                                 and "other" not in json.dumps(identity), suite, case, "receipt identity not separated")
                     sa.check(len(fa.submit_calls) == 1 and len(na.submit_calls) == int(phase == "LEG2")
                              and not fa.cancel_calls and not na.cancel_calls
                              and len(journal.list_intents(result.execution_id)) == (1 if phase == "LEG1" else 2),

@@ -397,6 +397,8 @@ class _FakeWarmAdapter:
         expected_stake_cents: int | None = None,
         accepted_at: float | None = None,
         event_start_at: float | None = None,
+        requested_at: float | None = None,
+        ticket_storno_deadline_at: float | None = None,
         dry_run: bool = True,
         pilot_guard: Any = None,
         audit=None,
@@ -405,7 +407,9 @@ class _FakeWarmAdapter:
         del accepted_at, event_start_at, dry_run, pilot_guard, audit, leg
         refund = int(expected_refund_cents or expected_stake_cents or 700)
         now = float(self._clock())
-        self.cancel_calls.append({"ticket_id": ticket_id, "expected_stake_cents": refund})
+        self.cancel_calls.append({"ticket_id": ticket_id, "expected_stake_cents": refund,
+                                  "requested_at": requested_at,
+                                  "deadline": ticket_storno_deadline_at})
         self.event_log.append(("cancel_leg_online", self.bookmaker, time.monotonic()))
         ev = DualProofCancellationEvidence(
             cancellation_proof=CancellationProof(
@@ -667,7 +671,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         from unittest.mock import Mock
 
         for index, book in enumerate(("FortunaSK", "NikeSK")):
-            for fault in ("foreign", "absent", "intent", "ticket", "missing_press", "late", "stale", "bound"):
+            for fault in ("foreign", "absent", "intent", "ticket", "missing_press", "late", "stale", "bound", "old_fill"):
                 with self.subTest(book=book, fault=fault):
                     h = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
                     h._active_dry_run = False
@@ -691,6 +695,11 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                         trace = adapter._submit_trace
                         if fault != "missing_press":
                             self.assertTrue(trace.authorize() and trace.before_press())
+                        if fault == "old_fill":
+                            return SubmitLegResult(AdapterSubmitStatus.ACCEPTED, book, False, time.time(),
+                                ticket_id="ticket", accepted_stake_cents=500, accepted_odds=Decimal("2.10"),
+                                accepted_at=time.time(), fixture="f", market_id="m", selection_id="s",
+                                outcome="home", intent_id="other")
                         return SimpleNamespace(status=AdapterSubmitStatus.REJECTED, bookmaker=book, dry_run=False,
                             observed_at=time.time() + {"late": 60, "stale": -1}.get(fault, 0),
                             fixture="f", market_id="m", outcome="home",
@@ -708,6 +717,24 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     self.assertEqual(out["result"]["status"], "REJECTED" if fault == "bound" else "UNCERTAIN")
                     self.assertEqual(h._first_accepted, bool(index))
                     self.assertNotIn(book, h._submit_ready)
+
+    def test_expired_or_backdated_storno_never_reaches_adapter(self):
+        from unittest.mock import Mock, patch
+        h = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
+        h._active_dry_run = False
+        h._pair = ("FortunaSK", "NikeSK")
+        h._env = {"PHASE_B_LIVE_EXECUTION": "1"}
+        h._make_live_guard_if_authorized = Mock()
+        h._acquire_bookmaker = Mock()
+        for requested, deadline in ((1001., None), (1001., 1002.), (1001., 1101.), (1003., 1005.)):
+            with self.subTest(requested=requested, deadline=deadline), patch.object(EXEC_BROKER.time, "time", return_value=1002.):
+                request = dict(ticket_id="ticket", accepted_at=1000., requested_at=requested,
+                               ticket_storno_deadline_at=deadline, event_start_at=1100.)
+                req = dict(attempt_id="offline", dry_run=False, request=request)
+                out = h._run_bookmaker_op("cancel_leg_online", req, ("FortunaSK",), "offline", Mock())
+                self.assertEqual(out.get("error"), "invalid_storno_window")
+        h._make_live_guard_if_authorized.assert_not_called()
+        h._acquire_bookmaker.assert_not_called()
 
     def _make_slot_launcher(
         self,
@@ -1737,6 +1764,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
                 self.assertEqual(len(adapters_a["NikeSK"].submit_calls), 0)
                 self.assertEqual(len(adapters_a["FortunaSK"].cancel_calls), 1)
+                self.assertEqual(adapters_a["FortunaSK"].cancel_calls[0]["deadline"], t_live[0] + 300)
+                self.assertEqual(adapters_a["FortunaSK"].cancel_calls[0]["requested_at"], t_live[0])
                 self.assertTrue(res_b.storno_triggered)
                 self.assertTrue(res_b.storno_confirmed)
 

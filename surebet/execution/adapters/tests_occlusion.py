@@ -571,6 +571,48 @@ class TestHitTargetObstruction(unittest.TestCase):
 
 @unittest.skipUnless(_find_chrome(), "no chromium binary on this host")
 class TestProofLifetime(unittest.TestCase):
+    def test_storno_deadline_during_hover_or_press_blocks_browser_click(self):
+        from playwright.sync_api import sync_playwright
+        from surebet.execution.adapters.driver import ActiveCdpPageDriver, PlaywrightElement
+
+        pw = self.enterContext(sync_playwright())
+        browser = pw.chromium.launch(executable_path=_find_chrome(), args=["--disable-background-networking"])
+        self.addCleanup(browser.close)
+        page = browser.new_page(offline=True, service_workers="block")
+        session = page.context.new_cdp_session(page)
+
+        class Client:
+            def send(self, method, params, **kwargs):
+                return session.send(method, params)
+
+        guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        for backend in ("playwright", "cdp"):
+            for expire_on in ("pointermove", "pointerdown", "never"):
+                with self.subTest(backend=backend, expire_on=expire_on):
+                    page.set_content('<button type="button">Storno</button>')
+                    page.evaluate("""event => {
+                        window.clicks = 0;
+                        const button = document.querySelector('button');
+                        Date.now = () => 1001000;
+                        button.addEventListener(event, () => { Date.now = () => 1005000; });
+                        button.addEventListener('click', () => clicks++);
+                    }""", expire_on)
+                    if backend == "playwright":
+                        button = PlaywrightElement(page.locator("button"))
+                    else:
+                        button = ActiveCdpPageDriver(Client(), session_id="offline").query_all("button")[0]
+                    drv, _ = _build_storno_driver()
+                    row = drv.elements['[data-test="open-ticket-row"]'][-1]
+                    row.children['[data-test="storno-button"]'] = [button]
+                    adapter = FortunaSKAdapter(drv, pilot_guard=guard, clock=lambda: 1001., poll_interval_s=0.01)
+                    result = adapter.cancel_leg_online("FT-9001", accepted_at=1000., ticket_storno_deadline_at=1005.,
+                                                       expected_stake_eur=5, dry_run=False, confirm_timeout_s=0.05)
+                    self.assertEqual(page.evaluate("clicks"), int(expire_on == "never"))
+                    if expire_on == "pointerdown":
+                        self.assertEqual(result.status, StornoStatus.UNCERTAIN)
+                    if expire_on == "pointermove":
+                        self.assertEqual(result.status, StornoStatus.STORNO_FAILED)
+
     def test_terminal_proofs_on_one_document(self) -> None:
         from playwright.sync_api import Error, sync_playwright
         from surebet.execution.adapters.base import BaseBrowserExecutionAdapter

@@ -1316,16 +1316,22 @@ class PilotSubmitResult:
         if self.status not in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED):
             return self
         response = self
-        if raw is not None and self.status == PilotSubmitStatus.REJECTED and self.intent_id is None:
+        if raw is not None and self.intent_id is None:
             response = replace(self, intent_id=_first_attr(raw, "intent_id"))
         evidence = (response,) if raw is None else (response, raw)
         same = not self.missing_receipt_bookmaker and all(submit_selection_matches(expected, r) for r in evidence)
-        if same and (self.status != PilotSubmitStatus.REJECTED or (
-                isinstance(expected, PilotSubmitRequest) and expected.leg_role == role
-                and all(_first_attr(r, "observed_at") == response.observed_at
-                        and submit_refusal_matches(r, expected.intent_id, expected.submitted_at) for r in evidence))):
-            return response
-        reason = "submit_refusal_unproven" if same else "submit_identity_mismatch"
+        reason = "submit_identity_mismatch"
+        if same and (not isinstance(expected, PilotSubmitRequest) or expected.leg_role == role):
+            if self.status == PilotSubmitStatus.REJECTED:
+                if isinstance(expected, PilotSubmitRequest) and all(
+                        _first_attr(r, "observed_at") == response.observed_at
+                        and submit_refusal_matches(r, expected.intent_id, expected.submitted_at) for r in evidence):
+                    return response
+                reason = "submit_refusal_unproven"
+            elif all(submit_fill_intent_matches(expected, r) for r in evidence):
+                return response
+            else:
+                reason = "submit_intent_mismatch"
         return replace(response, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
                        reason=f"{role.value.lower()}_{reason}",
                        missing_receipt_bookmaker=self.missing_receipt_bookmaker or (
@@ -2025,6 +2031,13 @@ def submit_selection_matches(expected: Any, receipt: Any) -> bool:
     return planned is not None and planned == submit_selection_key(receipt)
 
 
+def submit_fill_intent_matches(expected: Any, receipt: Any) -> bool:
+    """A ticket may omit the intent; an explicit foreign intent rules out this fill."""
+    observed = _first_attr(receipt, "intent_id")
+    return observed is None or (type(observed) is str and bool(observed.strip())
+                                and observed == _first_attr(expected, "intent_id"))
+
+
 def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, received: float | None = None) -> bool:
     """Require one timely, explicit negative answer. No ticket, fill or cancellation terms.
 
@@ -2050,10 +2063,10 @@ def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, receive
 
 def _submit_amount(raw: Any, status: PilotSubmitStatus, request: PilotSubmitRequest) -> int | None:
     """Never turn an invalid or contradictory fill into a clean rejection."""
+    # bind() checks the provider intent against both raw and typed evidence.
+    # Keep a foreign ticket and its amount available for manual reconciliation.
     for field in ("bookmaker", "intent_id", "command_id", "attempt_id"):
-        # A foreign refusal is evidence of an unresolved submit. Keep its IDs
-        # for bind() and manual handling instead of discarding the entire reply.
-        if field == "intent_id" and status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.UNCERTAIN):
+        if field == "intent_id" and status != PilotSubmitStatus.DRY_RUN_STOPPED:
             continue
         actual = _first_attr(raw, field)
         if actual is not None and actual != getattr(request, field):
@@ -2532,8 +2545,6 @@ class KwargPilotAdapterWrapper:
                 "invalid_refund_cents",
                 f"expected_refund_cents must be a strict positive integer, got {exp_refund!r}",
             )
-        storno_arm_token = f"armed:{request.execution_id}:STORNO:{secrets.token_hex(8)}"
-        pilot_guard = None if dry_run else self._build_pilot_guard(storno_arm_token)
         cancel_fn = self._inner.cancel_leg_online
         try:
             c_params = list(inspect.signature(cancel_fn).parameters.values())
@@ -2541,12 +2552,20 @@ class KwargPilotAdapterWrapper:
         except (TypeError, ValueError):
             c_params = []
             c_names = set()
+        takes_request = bool(c_params and c_params[0].name == "request")
+        if (not dry_run and request.ticket_storno_deadline_at is not None and not takes_request
+                and "ticket_storno_deadline_at" not in c_names):
+            raise PilotPreconditionError("storno_deadline_unsupported", "Adaptér nevie overiť termín storna.")
+        storno_arm_token = f"armed:{request.execution_id}:STORNO:{secrets.token_hex(8)}"
+        pilot_guard = None if dry_run else self._build_pilot_guard(storno_arm_token)
         kw_pool = {
             "expected_refund_cents": exp_refund,
             "expected_stake_cents": exp_refund,
             "accepted_at": request.accepted_at,
             "placed_at": request.accepted_at,
+            "requested_at": request.requested_at,
             "event_start_at": request.event_start_at,
+            "ticket_storno_deadline_at": request.ticket_storno_deadline_at,
             "dry_run": dry_run,
             "pilot_guard": pilot_guard,
             "audit": audit,
@@ -2554,7 +2573,7 @@ class KwargPilotAdapterWrapper:
         }
         if c_params and c_params[0].name == "ticket_id_or_request":
             raw = cancel_fn(request.ticket_id, **_filter_kwargs(cancel_fn, kw_pool))
-        elif c_params and c_params[0].name == "request":
+        elif takes_request:
             raw = cancel_fn(request, **_filter_kwargs(cancel_fn, kw_pool))
         elif "ticket_id" in c_names:
             kw_pool["ticket_id"] = request.ticket_id

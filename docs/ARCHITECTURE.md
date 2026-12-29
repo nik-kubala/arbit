@@ -49,7 +49,8 @@ identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
   kontrolu zhody pri opakovaní zápisu, vyrovnanie, refundáciu a obnovu neistého
   podania po páde bez opätovného podania. Broker a pilot vyžadujú pred LIVE overenú
   väzbu potvrdenia aj zamietnutia na výber pri oboch nohách. Pred každým podaním
-  a stornom sa overí aj najvyšší čas v žurnáli podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
+  a stornom sa overí aj najvyšší čas v žurnáli. Termín storna z automatu platí až po potvrdenie
+  v prehliadači podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 
 Kontrola `check_integration.py --all` prejde fyzické balíky aj zdroje
 s neobmedzeným záznamom rozpočtu. Porovná kontrakt, dokumenty, tabuľku

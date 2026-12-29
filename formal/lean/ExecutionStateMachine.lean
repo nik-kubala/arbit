@@ -4252,6 +4252,30 @@ structure PendingOrder where
   selection : Option NativeSelection
   submitted : Nat
 
+/-- A fill may omit the provider intent. A different explicit intent cannot
+    identify this order, even if a previous bet used the same selection. -/
+def applyFillReceipt (m : ExecMachine) (p : PendingOrder) (observed : Option NativeSelection)
+    (reported : Option Nat) (fill : ExecEvent) : Option ExecMachine :=
+  if reported = none ∨ reported = some p.intent then applySubmitReceipt m p.selection observed fill
+  else ambiguousSubmit m
+
+theorem fill_requires_consistent_intent (m : ExecMachine) (p : PendingOrder)
+    (observed : Option NativeSelection) (reported : Option Nat) (fill : ExecEvent)
+    (phase : m.state = .leg1Submitting ∨ m.state = .leg2Submitting)
+    (done : applyFillReceipt m p observed reported fill ≠ some { m with state := .manualInterventionRequired }) :
+    (reported = none ∨ reported = some p.intent) ∧
+      ∃ key, p.selection = some key ∧ observed = some key := by
+  have manual : ambiguousSubmit m = some { m with state := .manualInterventionRequired } := by
+    cases phase <;> simp_all [ambiguousSubmit, execStep]
+  unfold applyFillReceipt at done
+  split at done
+  · rename_i consistent
+    refine ⟨consistent, (submit_selection_exact _ _).mp ?_⟩
+    cases h : sameSelection p.selection observed with
+    | true => rfl
+    | false => simp [applySubmitReceipt, h, manual] at done
+  · exact False.elim (done manual)
+
 def boundAnswer (p : PendingOrder) (r : ProviderAnswer) (now : Nat) : Bool :=
   sameSelection p.selection r.selection &&
     decide (r.intent = p.intent ∧ p.submitted ≤ r.observed ∧ r.observed ≤ now)
@@ -4457,6 +4481,32 @@ theorem recovered_step_requires_receipt (m m' : ExecMachine) (planned : Option N
     exact ⟨passed.1.1, by omega, recovered_intent_limits planned intent accepted queried prior kickoff
       window now d active receipt h (by omega)⟩
 
+/-- Check the transmitted deadline again before both the trigger and the
+    confirmation. A slower wall clock cannot add time to the original budget. -/
+def cancelPressAllowed (limit : Option Nat) (queried dispatched wall elapsed hint : Nat) : Bool :=
+  recoveredGate limit queried (max wall (dispatched + elapsed)) hint
+    (decide (queried ≤ dispatched ∧ dispatched ≤ wall))
+
+theorem recovered_cancel_press_limits (planned : Option NativeSelection)
+    (intent accepted queried prior kickoff window dispatched wall elapsed hint : Nat)
+    (active : Bool) (receipt : Option Leg1Receipt)
+    (allowed : cancelPressAllowed
+      (recoveredProtection planned intent accepted queried prior kickoff window active receipt)
+      queried dispatched wall elapsed hint = true) :
+    let t := max wall (dispatched + elapsed)
+    queried ≤ dispatched ∧ dispatched ≤ wall ∧ t < hint ∧ active = true ∧
+      t < prior ∧ t < kickoff ∧ t < accepted + window ∧
+      ∃ r key, receipt = some r ∧ planned = some key ∧ r.selection = some key ∧
+        r.intent = intent ∧ r.accepted = accepted ∧ accepted ≤ r.observed ∧ r.observed ≤ queried ∧
+        r.activated = true ∧ t < r.deadline := by
+  cases h : recoveredProtection planned intent accepted queried prior kickoff window active receipt with
+  | none => simp [cancelPressAllowed, recoveredGate, h] at allowed
+  | some d =>
+    simp only [cancelPressAllowed, recoveredGate, h, Option.any, Bool.and_eq_true, decide_eq_true_eq] at allowed
+    exact ⟨allowed.2.1, allowed.2.2, by omega,
+      recovered_intent_limits planned intent accepted queried prior kickoff window
+        (max wall (dispatched + elapsed)) d active receipt h (by omega)⟩
+
 /-- `recorded` is the maximum durable timestamp over the execution's journal,
     not just its newest entry. Expiry is also latched for a tighter earlier hint. -/
 def stornoAfterRejection (m : ExecMachine) (recorded now limit : Nat)
@@ -4614,6 +4664,7 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.conditional_no_ticket_limit
 #print axioms Surebet.ExecutionStateMachine.submit_selection_exact
 #print axioms Surebet.ExecutionStateMachine.wrong_submit_receipt_manual
+#print axioms Surebet.ExecutionStateMachine.fill_requires_consistent_intent
 #print axioms Surebet.ExecutionStateMachine.direct_refusal_requires_single_bound_answer
 #print axioms Surebet.ExecutionStateMachine.multiple_receipts_manual
 #print axioms Surebet.ExecutionStateMachine.reconciled_hedge_requires_bound_fill
@@ -4625,6 +4676,7 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.recovered_intent_limits
 #print axioms Surebet.ExecutionStateMachine.missing_protection_no_intents
 #print axioms Surebet.ExecutionStateMachine.recovered_step_requires_receipt
+#print axioms Surebet.ExecutionStateMachine.recovered_cancel_press_limits
 #print axioms Surebet.ExecutionStateMachine.tipos_plan_exact
 #print axioms Surebet.ExecutionStateMachine.tipos_expired_order_mismatch
 #print axioms Surebet.ExecutionStateMachine.fixed_protection_limits

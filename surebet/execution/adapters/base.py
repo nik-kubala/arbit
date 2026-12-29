@@ -1851,7 +1851,7 @@ def _native_ids(el: BrowserElement, *, receipt: bool = False) -> Optional[tuple]
     """Record both sources: losing a child ID is a change even if the row still agrees."""
     names = ("data-event-id", "data-market-id", "data-selection-id")
     if receipt:
-        names += ("data-outcome", "data-ticket-id")
+        names += ("data-outcome", "data-ticket-id", "data-intent-id")
     if type(el) is ActiveCdpElement:
         try:
             rows = el._call_on_remote("""function(names) {
@@ -5665,14 +5665,16 @@ class BaseBrowserExecutionAdapter:
             # if they differ from the slip. A banner or display text cannot bind it.
             identity = {}
             native = _native_ids(el, receipt=True)
-            if native and (parsed_status == TicketReadStatus.REJECTED or (tid and native[4][0] == tid)):
+            intent, child_intent = native[5] if native else (None, None)
+            if (native and (not child_intent or intent) and (intent is None or len(intent) <= 256)
+                    and (parsed_status == TicketReadStatus.REJECTED or (tid and native[4][0] == tid))):
                 for key, (own, _) in zip(("fixture", "market_id", "selection_id", "outcome"), native):
                     if own and len(own) <= 256 and not own.startswith(("{", "[")):
                         identity[key] = own
+                if parsed_status != TicketReadStatus.REJECTED:
+                    identity["intent_id"] = intent
             if parsed_status == TicketReadStatus.REJECTED:
-                # Only a single explicit negative acknowledgement can carry
-                # an intent. Reject contradictory or unparseable fill fields too.
-                intent = el.get_attribute("data-intent-id")
+                # Require a single explicit negative acknowledgement without fill fields.
                 if (not native or any(native[4]) or tid or odds is not None or stake_cents is not None
                         or not intent or not intent.strip() or len(intent) > 256 or len(identity) != 4
                         or el.get_attribute("data-ticket-status") != "rejected"
@@ -6654,6 +6656,7 @@ class BaseBrowserExecutionAdapter:
                 market_id=receipt.get("market_id"),
                 selection_id=receipt.get("selection_id"),
                 outcome=receipt.get("outcome"),
+                intent_id=receipt.get("intent_id"),
                 storno_window_seconds=self.storno_window_seconds,
                 storno_deadline_at=storno_deadline,
                 submit_selector=sub_sel,
@@ -6977,6 +6980,8 @@ class BaseBrowserExecutionAdapter:
         expected_stake_cents: Optional[int] = None,
         expected_stake_eur: Optional[int] = None,
         event_start_at: Optional[float] = None,
+        requested_at: Optional[float] = None,
+        ticket_storno_deadline_at: Optional[float] = None,
         tickets_url: Optional[str] = None,
         ledger_url: Optional[str] = None,
         dry_run: bool = True,
@@ -7009,15 +7014,18 @@ class BaseBrowserExecutionAdapter:
             if req_acc is not None:
                 if accepted_at is not None and float(accepted_at) != float(req_acc):
                     raise ValueError("CancelTicketRequest.accepted_at disagrees with kwarg accepted_at")
-                if accepted_at is None and placed_at is None:
-                    accepted_at = float(req_acc)
-            if event_start_at is None:
-                req_ev_start = getattr(ticket_id, "event_start_at", None)
-                if req_ev_start is not None:
-                    event_start_at = float(req_ev_start)
-            if now_ts is None:
-                req_ts = getattr(ticket_id, "requested_at", None)
-                if req_ts is not None:
+                accepted_at = float(req_acc)
+            req_ev_start = getattr(ticket_id, "event_start_at", None)
+            if req_ev_start is not None:
+                event_start_at = req_ev_start if event_start_at is None else min(req_ev_start, event_start_at)
+            req_limit = getattr(ticket_id, "ticket_storno_deadline_at", None)
+            if req_limit is not None:
+                ticket_storno_deadline_at = (req_limit if ticket_storno_deadline_at is None
+                                             else min(req_limit, ticket_storno_deadline_at))
+            req_ts = getattr(ticket_id, "requested_at", None)
+            if req_ts is not None:
+                requested_at = req_ts if requested_at is None else max(req_ts, requested_at)
+                if dry_run and now_ts is None:
                     now_ts = float(req_ts)
             req_meta = getattr(ticket_id, "metadata", None)
             if isinstance(req_meta, Mapping):
@@ -7032,6 +7040,7 @@ class BaseBrowserExecutionAdapter:
             float(accepted_at) if accepted_at is not None else (float(placed_at) if placed_at is not None else None)
         )
 
+        entered = time.monotonic()
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
         clean_tid = _clean_ticket_id(raw_ticket_id) if isinstance(raw_ticket_id, str) else None
@@ -7069,6 +7078,10 @@ class BaseBrowserExecutionAdapter:
                 audit_step_seq=seq,
             )
 
+        deadline = ticket_storno_deadline_at
+        if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)
+                                     or eff_accepted_at_arg is None):
+            raise ValueError("Invalid ticket cancellation limit")
         if eff_accepted_at_arg is not None:
             win_status = evaluate_storno_window(
                 self._bookmaker,
@@ -7076,7 +7089,12 @@ class BaseBrowserExecutionAdapter:
                 now,
                 event_start_at=event_start_at,
             )
-            if not win_status.eligible:
+            # Evaluate the book's window independently: an explicit ticket
+            # deadline in evaluate_storno_window would override its hard cap.
+            if win_status.deadline_at is not None:
+                deadline = win_status.deadline_at if deadline is None else min(deadline, win_status.deadline_at)
+            ordered = requested_at is None or eff_accepted_at_arg <= requested_at <= now
+            if not ordered or not win_status.eligible or deadline is None or now >= deadline:
                 seq = self._record_audit(
                     audit=eff_audit,
                     leg=leg,
@@ -7085,7 +7103,7 @@ class BaseBrowserExecutionAdapter:
                     ticket_id=clean_tid,
                     outcome="storno_window_expired",
                     error_code=AnomalyCode.STORNO_WINDOW_EXPIRED.value,
-                    error=win_status.reason or "storno_window_ineligible",
+                    error=win_status.reason or ("storno_window_expired" if ordered else "storno_clock_rollback"),
                     meta={"remaining_sec": win_status.remaining_sec, "window_seconds": self.storno_window_seconds},
                 )
                 return StornoResult(
@@ -7383,8 +7401,34 @@ class BaseBrowserExecutionAdapter:
         # 6. LIVE STORNO: click storno trigger ONCE (ZERO blind retry!).
         pre_storno_alerts = self._snapshot_visible_alert_texts()
         click_timeout_ms = max(1000, min(int(confirm_timeout_s * 1000), 10000))
+        last_wall = now
+
+        def remaining_click_ms(button: BrowserElement) -> int:
+            nonlocal last_wall
+            if deadline is None:
+                return click_timeout_ms
+            current = self._now(now_ts)
+            if not math.isfinite(current) or current < last_wall:
+                return 0
+            last_wall = current
+            remaining = min(deadline - current, deadline - now - (time.monotonic() - entered))
+            budget = min(click_timeout_ms, int(remaining * 1000))
+            # Hover, target checks and dispatch can outlive a driver timeout.
+            # The pinned browser target must reject late trusted events too.
+            if budget > 0 and isinstance(button, (PlaywrightElement, ActiveCdpElement)):
+                if not button.bind_storno_deadline(deadline, budget):
+                    return 0
+            return budget
+
+        trigger_ms = remaining_click_ms(storno_btn)
+        if trigger_ms <= 0:
+            return StornoResult(
+                status=StornoStatus.STORNO_FAILED, bookmaker=self._bookmaker, ticket_id=clean_tid,
+                dry_run=False, verified=False, observed_at=self._now(now_ts),
+                anomaly_code=AnomalyCode.STORNO_WINDOW_EXPIRED, reason="storno_window_expired",
+            )
         try:
-            storno_btn.click(timeout_ms=click_timeout_ms)
+            storno_btn.click(timeout_ms=trigger_ms)
         except ElementClickInterceptedError as exc:
             after_err_png = self._safe_screenshot()
             seq = self._record_audit(
@@ -7572,6 +7616,7 @@ class BaseBrowserExecutionAdapter:
                     conf_label = _norm_text(conf_btn.inner_text())
                     before_conf_png = self._safe_screenshot()
                     dispatching = False
+                    confirm_ms = None
                     late_hit = None
                     try:
                         current = visible_confirmations()
@@ -7589,12 +7634,15 @@ class BaseBrowserExecutionAdapter:
                             # Only this check resets and captures the post-screenshot interception.
                             late_hit = self._last_hit_error
                             raise BrowserDriverError("storno_confirm_target_changed")
+                        confirm_ms = remaining_click_ms(conf_btn)
+                        if confirm_ms <= 0:
+                            raise BrowserDriverError("storno_window_expired")
                         dispatching = True
-                        conf_btn.click(timeout_ms=click_timeout_ms)
+                        conf_btn.click(timeout_ms=confirm_ms)
                     except Exception as exc:
                         # The trigger was already pressed, even if confirmation was intercepted before dispatch.
                         intercepted = isinstance(exc, ElementClickInterceptedError)
-                        if not dispatching:
+                        if not dispatching and confirm_ms is None:
                             exc = BrowserDriverError("storno_confirm_target_unverified")
                         meta = {"zero_retry": True, "dual_proof_confirmed": False}
                         if intercepted:

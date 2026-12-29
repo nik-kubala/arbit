@@ -732,6 +732,27 @@ class FaultModeReplayTests(unittest.TestCase):
                     self.assertEqual(len(journal.list_intents("early")), 2 if allowed else 1)
                     journal.verify_execution_integrity("early")
 
+    def test_recovered_cancel_uses_the_journal_limit_during_adapter_latency(self):
+        for book, ticket, latency, allowed in (
+            ("FortunaSK", 5, 1, True), ("FortunaSK", 5, 6, False),
+            ("Tipos", 120, 61, False), ("TipsportSK", 120, 31, False),
+        ):
+            with self.subTest(book=book, latency=latency):
+                scenario = _make_pair_scenario("lost", book1=book, book2="Synottip",
+                                               leg1_ticket_deadline_offset=120)
+                plan = ExecutionFaultPlan(
+                    leg1=LegFaultSpec(storno_activated=True, ticket_storno_deadline_offset_sec=ticket),
+                    leg2=LegFaultSpec(prepare_outcome="rejected"),
+                    cancel=CancelFaultSpec(cancel_latency_sec=latency),
+                    crash_rules=(AdapterCrashRule(AdapterBoundary.AFTER_SUBMIT_LEG, leg_role=LegRole.LEG1),),
+                )
+                result, adapter = self._run_one(scenario, plan)
+                self.assertEqual(result.crash_recoveries, 1)
+                self.assertEqual(adapter.submit_attempts_by_intent, {"lost:LEG1": 1})
+                self.assertEqual(adapter.cancel_attempts_by_intent, {"lost:STORNO": 1})
+                self.assertEqual(result.final_state, ExecutionState.STORNO_CONFIRMED if allowed
+                                 else ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+
     def test_storno_window_expiry_and_conditional_revocation(self) -> None:
         # 1. Tipos 60s window expires during cancel latency -> MANUAL_INTERVENTION_REQUIRED
         sc1 = _make_pair_scenario("storno-exp-tipos", book1="Tipos", book2="Synottip")
