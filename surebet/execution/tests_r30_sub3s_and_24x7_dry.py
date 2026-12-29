@@ -549,9 +549,11 @@ class TestR30BaseAtomicBatching(unittest.TestCase):
 
         ad2 = BaseBrowserExecutionAdapter(drv2, bookmaker="FortunaSK", selectors=selectors)
         with patch.object(adapter_base, "detect_access_gate", side_effect=_fake_gate):
+            # The BrowserDriver protocol check can read the URL during adapter construction.
+            url_reads_before = drv2.url_reads
             health2 = ad2.check_session_health(record_audit=False)
         self.assertTrue(health2.healthy)
-        self.assertEqual(drv2.url_reads, 1)
+        self.assertEqual(drv2.url_reads - url_reads_before, 1)
         self.assertEqual(drv2.qsa_calls.count("body"), 1)
         self.assertEqual(body_el2.text_calls, 1)
         self.assertIn(".cap-a,.cap-b", drv2.qsa_calls)
@@ -799,6 +801,7 @@ class TestR30ActiveHours24x7DryAndWarmSync(unittest.TestCase):
 
         # Strict dry-run only -> bypasses outside_active_hours!
         eng = MagicMock()
+        eng.session_keeper.access_stopped.return_value = False
         eng.get_status.return_value = {
             "mode": "dry_run",
             "dry_run": True,
