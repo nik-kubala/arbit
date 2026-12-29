@@ -190,7 +190,7 @@ class LegIdentityTest(unittest.TestCase):
                                      selection_id="777", outcome="away")
         # A foreign receipt must not inherit the requested selection from the RPC.
         for kind in ("missing", "foreign", "conflict", "outcome_conflict", "multiple",
-                     "second_modal", "no_book", "match"):
+                     "second_modal", "no_book", "match", "bound_intent", "old_intent", "mixed_intent"):
             with self.subTest(kind=kind):
                 driver, state, adapter, prep = leg("NikeSK")
                 adapter.receipt_binding_verified = True
@@ -205,6 +205,10 @@ class LegIdentityTest(unittest.TestCase):
                     row.children["[data-selection-id]"] = [FakeElement(attrs={"data-selection-id": "999"})]
                 if kind == "outcome_conflict":
                     row.children["[data-outcome]"] = [FakeElement(attrs={"data-outcome": "home"})]
+                if kind in ("bound_intent", "mixed_intent", "old_intent"):
+                    row.attrs["data-intent-id"] = "old" if kind == "old_intent" else "intent"
+                if kind == "mixed_intent":
+                    row.children["[data-intent-id]"] = [FakeElement(attrs={"data-intent-id": "old"})]
 
                 def receipt_after_click(_):
                     driver.elements['[data-atid="ticket-receipt"]'] = [row, row] if kind == "multiple" else [row]
@@ -221,8 +225,10 @@ class LegIdentityTest(unittest.TestCase):
                 client = Mock()
                 client.call.return_value = {"ok": True, "result": payload}
                 observed = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(request, dry_run=False)
-                expected = PilotSubmitStatus.ACCEPTED if kind == "match" else PilotSubmitStatus.UNCERTAIN
+                expected = PilotSubmitStatus.ACCEPTED if kind in ("match", "bound_intent") else PilotSubmitStatus.UNCERTAIN
                 self.assertEqual(observed.status, expected)
+                if kind == "bound_intent":
+                    self.assertEqual(observed.intent_id, "intent")
                 self.assertEqual((observed.ticket_id, observed.accepted_cents), (None, None) if ambiguous else ("NK-1", 500))
                 self.assertNotIn("777", observed.reason)
                 if kind in ("foreign", "match"):

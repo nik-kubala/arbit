@@ -2418,6 +2418,13 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, False, res.result)
 
+        # Hand off the same upper bound we just checked, even if the caller
+        # lost the receipt in a crash or supplied a later estimate.
+        limits = [protected.ticket_storno_deadline_at, protected.event_start_at]
+        fixed = get_storno_rule(protected.bookmaker).window_seconds
+        if fixed is not None:
+            limits.append(_deadline_after(float(leg1_accepted_at), fixed))
+        deadline = min(t for t in limits if t is not None)
         intent = IntentSpec(
             intent_id=f"{self.execution_id}:STORNO",
             phase="STORNO",
@@ -2446,6 +2453,7 @@ class ExecutionStateMachine:
                 "intent_id": intent.intent_id,
                 "ticket_id": leg1_ticket_id,
                 "refund_expected_cents": int(leg1_cents),
+                "ticket_storno_deadline_at": deadline,
             },
             recorded_at=float(now_ts),
             crash_hook=crash_hook,

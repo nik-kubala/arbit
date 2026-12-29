@@ -148,10 +148,11 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
         return super().submit_leg(prepared_leg, dry_run=True, **kwargs)
 
     def cancel_leg_online(self, ticket_id, *, dry_run=True, accepted_at=None, placed_at=None,
-                          event_start_at=None, now_ts=None, **kwargs):
+                          event_start_at=None, requested_at=None, ticket_storno_deadline_at=None,
+                          now_ts=None, **kwargs):
         if dry_run is not True:
             raise PilotLockError('Tipsport offline only')
-        deadline = None
+        request_limit = None
         if isinstance(ticket_id, CancelTicketRequest):
             req = ticket_id
             if req.bookmaker != self.BOOKMAKER:
@@ -167,29 +168,36 @@ class TipsportSKAdapter(BaseBrowserExecutionAdapter):
                 now_ts = req.requested_at
             if req.event_start_at is not None:
                 event_start_at = min(event_start_at, req.event_start_at) if event_start_at is not None else req.event_start_at
-            deadline = req.ticket_storno_deadline_at
+            request_limit = req.ticket_storno_deadline_at
+            requested_at = req.requested_at if requested_at is None else max(requested_at, req.requested_at)
         if not isinstance(ticket_id, str) or not _clean_ticket_id(ticket_id):
             raise ValueError('Expected ticket ID or CancelTicketRequest')
         if accepted_at is not None and placed_at is not None and accepted_at != placed_at:
             raise ValueError('accepted_at and placed_at disagree')
         accepted = accepted_at if accepted_at is not None else placed_at
         now = self._now(now_ts)
-        # Base treats min_window_seconds as a deadline. Enforce actual bounds here;
-        # base still requires an active ticket control and checks the displayed countdown.
+        # Consume both ticket bounds here. Passing accepted_at to the base would
+        # turn the conditional 30 s minimum into an upper bound.
+        limits = [t for t in (request_limit, ticket_storno_deadline_at) if t is not None]
         reason = None
         if not math.isfinite(now) or (accepted is not None and (not math.isfinite(accepted) or now < accepted)):
             reason = 'invalid_timestamps'
+        elif requested_at is not None and (accepted is None or not accepted <= requested_at <= now):
+            reason = 'storno_clock_rollback'
         elif event_start_at is not None and not math.isfinite(event_start_at):
             reason = 'invalid_event_start'
         elif event_start_at is not None and now >= event_start_at:
             reason = 'event_already_started'
-        elif deadline is not None and now >= deadline:
+        elif limits and (accepted is None or any(type(t) not in (int, float) or not math.isfinite(t) for t in limits)):
+            reason = 'invalid_ticket_deadline'
+        elif limits and now >= min(limits):
             reason = 'storno_window_expired'
         if reason:
             code = AnomalyCode.STORNO_WINDOW_EXPIRED if reason == 'storno_window_expired' else AnomalyCode.STORNO_FAILED
             seq = self._record_audit(audit=self._resolve_audit(kwargs.get('audit')), leg=kwargs.get('leg'),
                                      state='STORNO', action='error', ticket_id=ticket_id,
-                                     outcome=reason, error_code=code.value)
+                                     outcome=reason, error_code=code.value, error=reason,
+                                     meta={'remaining_sec': 0.} if reason == 'storno_window_expired' else None)
             return StornoResult(StornoStatus.STORNO_FAILED, self.BOOKMAKER, ticket_id, True, False,
                                 now, reason=reason, anomaly_code=code, audit_step_seq=seq)
         return super().cancel_leg_online(ticket_id, dry_run=True, now_ts=now, **kwargs)

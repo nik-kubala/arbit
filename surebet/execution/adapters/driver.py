@@ -201,6 +201,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     // A SPA can reprice siblings without changing the submit button. Keep this
     // snapshot inside the renderer: only booleans may cross the CDP boundary.
     let slip, originalSlip, watcher, expires;
+    let stornoUntil, stornoWall, stornoMonotonic;
     function invalidateSlip() {
         rejected = true;
         watcher.disconnect();
@@ -208,6 +209,14 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     const wager = () => JSON.stringify([slip.innerText, slip.innerHTML,
         Array.from(slip.querySelectorAll('input,textarea,select'), n => [n.value, n.checked])]);
     const valid = () => {
+        if (stornoUntil !== undefined) {
+            const wall = Date.now();
+            if (rejected || !(stornoWall <= wall && wall < stornoUntil && performance.now() < stornoMonotonic)) {
+                rejected = true;
+                return false;
+            }
+            stornoWall = wall;
+        }
         if (slip && (rejected || Date.now() >= expires || watcher.takeRecords().length || !slip.isConnected || wager() !== originalSlip)) {
             invalidateSlip();
             return false;
@@ -343,6 +352,14 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
             stop();
             return ok;
         }
+        if (op?.stornoUntil !== undefined) {
+            if (armed || parent || slip || stornoUntil !== undefined ||
+                !Number.isFinite(op.stornoUntil) || !Number.isFinite(op.remainingMs)) return false;
+            stornoWall = Date.now();
+            stornoUntil = Math.floor(op.stornoUntil * 1000);
+            stornoMonotonic = performance.now() + Math.min(op.remainingMs, stornoUntil - stornoWall);
+            return valid();
+        }
         if (Number.isFinite(op?.bindSlip) && !slip && !armed && !parent && node?.isConnected) {
             expires = op.bindSlip * 1000;
             slip = node;
@@ -370,7 +387,8 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         // A suspended CDP client may still send mouseReleased after the timeout.
         // Keep rejecting events until explicit teardown, never detach on timeout.
         if (slip) expires = Math.min(expires, Date.now() + 500);
-        timer = slip ? setTimeout(invalidateSlip, 500) : setTimeout(stop, 6500);
+        if (stornoUntil !== undefined) timer = setTimeout(() => { rejected = true; }, 6500);
+        else timer = slip ? setTimeout(invalidateSlip, 500) : setTimeout(stop, 6500);
         for (const name of watched)
             window.addEventListener(name, capture, {capture:true, passive:false});
         // Playwright's click position uses CSS borders. Input clientLeft can
@@ -948,6 +966,10 @@ class PlaywrightElement:
                     error.detail = {"cx": cx, "cy": cy, **{k: result.get(k) for k in (
                         "reason", "occluder", "portal", "close")}}
         return error
+
+    def bind_storno_deadline(self, deadline: float, remaining_ms: int) -> bool:
+        return bool(self._proof) and self._command(
+            self._proof[-1], {"stornoUntil": deadline, "remainingMs": remaining_ms}) is True
 
     def click(self, *, timeout_ms: int = 5000) -> None:
         wait = max(1, min(int(timeout_ms), 5000))
@@ -1756,7 +1778,10 @@ class ActiveCdpElement:
                 return False
         return True
 
-    def _command(self, op: str):
+    def bind_storno_deadline(self, deadline: float, remaining_ms: int) -> bool:
+        return self._command({"stornoUntil": deadline, "remainingMs": remaining_ms}) is True
+
+    def _command(self, op: str | dict):
         if not self._proof:
             raise BrowserDriverError("No target proof")
         response = self._driver._send("Runtime.callFunctionOn", {

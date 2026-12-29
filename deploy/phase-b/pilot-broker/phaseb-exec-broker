@@ -75,6 +75,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
     submit_refusal_matches,
+    submit_fill_intent_matches,
     submit_selection_matches,
     submit_selection_key,
 )
@@ -4833,6 +4834,9 @@ class ExecBrokerHandler:
                             result.update(status="UNCERTAIN", reason="unbound_refusal")
                     if result['status'] in ('ACCEPTED', 'CAPPED', 'REJECTED') and not submit_selection_matches(planned, result):
                         result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_identity_mismatch")
+                    if result["status"] in ("ACCEPTED", "CAPPED") and not all(
+                            submit_fill_intent_matches(planned, r) for r in (sub, result)):
+                        result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_intent_mismatch")
                     if (p['leg'] == 'LEG1' and result['status'] in ('ACCEPTED','CAPPED') and result.get('ticket_id')
                             and result.get('accepted_cents') and result.get('accepted_odds') and trace.press is not None):
                         self._first_accepted = True
@@ -4857,6 +4861,13 @@ class ExecBrokerHandler:
             ticket_id = str(p.get("ticket_id") or "").strip()
             if not ticket_id:
                 return _json_err(400, "invalid_request", "Chýba ticket_id.")
+            deadline = p.get("ticket_storno_deadline_at")
+            requested = p.get("requested_at")
+            if not eff_dry:
+                accepted, start = p.get("accepted_at"), p.get("event_start_at")
+                if (not all(type(t) in (int, float) and math.isfinite(t) for t in (accepted, requested, deadline, start))
+                        or not accepted <= requested <= time.time() < deadline <= start):
+                    return _json_err(409, "invalid_storno_window", "Chýba platná ochrana prvej stávky.")
             try:
                 guard = self._make_live_guard_if_authorized(
                     bookmaker,
@@ -4870,7 +4881,9 @@ class ExecBrokerHandler:
                     expected_refund_cents=p.get("expected_refund_cents"),
                     expected_stake_cents=p.get("expected_stake_cents"),
                     accepted_at=p.get("accepted_at"),
+                    requested_at=requested,
                     event_start_at=p.get("event_start_at"),
+                    ticket_storno_deadline_at=deadline,
                     dry_run=eff_dry,
                     pilot_guard=guard,
                     audit=self._active_audit_session,

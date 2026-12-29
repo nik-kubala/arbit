@@ -1080,6 +1080,30 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                             journal.close()
                             ledger.close()
 
+    def test_fill_for_another_intent_on_the_same_selection_latches_halt(self):
+        class OldFill(MockPilotAdapter):
+            def submit_leg(self, request, **kwargs):
+                return replace(super().submit_leg(request, **kwargs), intent_id="earlier")
+
+        for phase in ("LEG1", "LEG2"):
+            for status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED):
+                with self.subTest(phase=phase, status=status), _tmp_root() as tmp:
+                    fa = OldFill("FortunaSK", submit_status=status) if phase == "LEG1" else MockPilotAdapter("FortunaSK")
+                    na = OldFill("NikeSK", submit_status=status) if phase == "LEG2" else MockPilotAdapter("NikeSK")
+                    engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=fa, nike=na)
+                    try:
+                        res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                        states = [e.to_state.value for e in journal.list_entries(res.execution_id)]
+                        self.assertEqual(states[-2:], [phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"])
+                        self.assertTrue(res.halt_triggered and store.get_config().halted)
+                        self.assertEqual(len(fa.submit_calls), 1)
+                        self.assertEqual(len(na.submit_calls), int(phase == "LEG2"))
+                        self.assertFalse(fa.cancel_calls or na.cancel_calls)
+                    finally:
+                        store.close()
+                        journal.close()
+                        ledger.close()
+
     def test_refusal_requires_current_intent_and_ordered_evidence_before_abort_or_cancel(self):
         for phase in ("LEG1", "LEG2"):
             for fault in ("intent", "absent", "stale", "late", "deadline", "activation", "bound"):
@@ -1582,6 +1606,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 return _FakeSubmit("ACCEPTED", False, ticket_id="FT-AG-1", accepted_stake_cents=700, accepted_odds=Decimal("2.15"))
 
             def cancel_leg_online(self, ticket_id: str, *, dry_run: bool = True, pilot_guard: Any = None) -> Any:
+                self.cancelled = ticket_id
                 return self.storno_resp
 
         raw_ag = _FakeAgAdapter()
@@ -1610,6 +1635,11 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
         )
         self.assertEqual(cres.status, PilotCancelStatus.STORNO_UNVERIFIED)
         self.assertEqual(cres.anomaly_code, PilotAnomalyCode.STORNO_UNVERIFIED)
+        limited = CancelTicketRequest("e2", "e2:STORNO", "c2", PILOT_LEG1_BOOKMAKER, "FT-AG-2",
+                                      700, T0, T0 + 5, ticket_storno_deadline_at=T0 + 10)
+        with self.assertRaises(PilotPreconditionError):
+            wrapped.cancel_leg_online(limited, dry_run=False)
+        self.assertEqual(raw_ag.cancelled, "FT-AG-1")
 
     def test_audit_path_traversal_symlink_secret_redaction_and_retention(self) -> None:
         with _tmp_root() as tmp:
@@ -2127,6 +2157,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 expected_stake_cents: int | None = None,
                 accepted_at: float | None = None,
                 event_start_at: float | None = None,
+                ticket_storno_deadline_at: float | None = None,
                 dry_run: bool = True,
                 pilot_guard: Any = None,
                 audit: Any = None,
@@ -2135,6 +2166,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 cancel_seen.update(
                     {
                         "ticket_id": ticket_id_or_request,
+                        "deadline": ticket_storno_deadline_at,
                         "expected_refund_cents": expected_refund_cents,
                         "expected_stake_cents": expected_stake_cents,
                         "pilot_guard": pilot_guard,
@@ -2241,6 +2273,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 self.assertGreaterEqual(len(guard_tokens), 2)  # Leg 1 submit + storno guard
                 self.assertEqual(cancel_seen["expected_refund_cents"], res.leg1_accepted_cents)
                 self.assertEqual(cancel_seen["expected_stake_cents"], res.leg1_accepted_cents)
+                self.assertEqual(cancel_seen["deadline"], T0 + 2 + 600)
                 self.assertEqual(cancel_seen["leg"], "LEG1")
                 self.assertIsNotNone(cancel_seen["pilot_guard"])
 

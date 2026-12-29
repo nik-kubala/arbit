@@ -3379,7 +3379,7 @@ def verify_recovered_protection(ex: Any, stats: VerifierStats) -> None:
 
     for (book, window), capped, hedge, case in itertools.product(
         (("Tipos", 60), ("TipsportSK", 30)), (False, True), (False, True),
-        ("plain", "inactive", "rollback", "prepared", "ticket", "open", "endpoint"),
+        ("plain", "inactive", "rollback", "prepared", "ticket", "open", "endpoint", "shorter_hint"),
     ):
         sequences += 1
         eid = f"{book}-{capped}-{hedge}-{case}"
@@ -3387,7 +3387,8 @@ def verify_recovered_protection(ex: Any, stats: VerifierStats) -> None:
         reported = accepted + (6 if case == "ticket" else 120)
         now = {"rollback": queried - 1, "open": accepted + window - 1,
                "endpoint": accepted + window}.get(case, accepted + 6)
-        expected = case == "open"
+        expected = case in ("open", "shorter_hint")
+        hint = accepted + 7 if case == "shorter_hint" else T0 + 240
         with _tmp_dir() as tmp:
             path = Path(tmp) / "restart.db"
             with ex.ExecutionJournal(path) as journal:
@@ -3420,10 +3421,14 @@ def verify_recovered_protection(ex: Any, stats: VerifierStats) -> None:
                 if hedge:
                     quote = _fresh_leg2_quote(ex, sm, now)
                     sm.enter_leg2_recalc("recalc", now, leg2_quote=quote)
-                    out = sm.evaluate_and_begin_leg2_submit("hedge", now, leg2_quote=quote, storno_activated=True)
+                    out = sm.evaluate_and_begin_leg2_submit("hedge", now, leg2_quote=quote, storno_activated=True,
+                                                            ticket_storno_deadline_at=hint)
                 else:
                     sm.fail_leg2_prepare("reject", now)
-                    out = sm.begin_storno("cancel", now, storno_activated=True, ticket_deadline_at=T0 + 240)
+                    out = sm.begin_storno("cancel", now, storno_activated=True, ticket_deadline_at=hint)
+                    if expected:
+                        stats.check(out.details.get("ticket_storno_deadline_at") == min(accepted + window, hint),
+                                    suite, eid, "cancellation lost its effective deadline at dispatch")
                 stats.check(out.external_submit_allowed is expected and len(journal.list_intents(eid)) == 1 + expected,
                             suite, eid, "intent disagrees with bound receipt and original window")
                 transitions += len(journal.list_entries(eid))

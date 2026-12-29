@@ -1355,6 +1355,35 @@ class TestPrepareAndSubmitLeg(unittest.TestCase):
 
 
 class TestCancelLegOnlineAndDualProof(unittest.TestCase):
+    def test_ticket_limit_rechecked_at_both_storno_clicks(self):
+        for stage, expected, triggers in (("entry", StornoStatus.STORNO_FAILED, 0),
+                                          ("rollback", StornoStatus.STORNO_FAILED, 0),
+                                          ("trigger", StornoStatus.STORNO_FAILED, 0),
+                                          ("confirm", StornoStatus.UNCERTAIN, 1),
+                                          ("rollback_confirm", StornoStatus.UNCERTAIN, 1),
+                                          ("open", StornoStatus.STORNO_CONFIRMED, 1)):
+            with self.subTest(stage=stage):
+                drv, state = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001")
+
+                def clock():
+                    if stage == "rollback":
+                        return 1000.5
+                    if stage == "rollback_confirm":
+                        return 1001.0 if state["storno_clicks"] else 1002.0
+                    expired = (stage == "entry" or (stage == "trigger" and drv.screenshot_count)
+                               or (stage == "confirm" and state["storno_clicks"]))
+                    return 1005.0 if expired else 1001.0
+
+                request = CancelTicketRequest("exec", "intent", "cmd", "FortunaSK", "FT-9001",
+                                              500, 1000., 1001., ticket_storno_deadline_at=1005.)
+                guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                adapter = FortunaSKAdapter(drv, pilot_guard=guard, clock=clock, poll_interval_s=0.01)
+                result = adapter.cancel_leg_online(request, dry_run=False)
+                self.assertEqual(result.status, expected)
+                if stage == "confirm":
+                    self.assertIn("storno_window_expired", result.reason)
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (triggers, int(stage == "open")))
+
     def test_storno_dry_run_zero_clicks_and_armed_dual_proof_confirmed(self) -> None:
         for bm, tid, win_sec in (
             ("FortunaSK", "FT-9001", FORTUNA_STORNO_WINDOW_SECONDS),
@@ -2140,7 +2169,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
 
         # 3. query_ticket_status positional TicketStatusRequest + accepted_cents alias
         drv_q, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500, mode="dual_proof")
-        ad_q = FortunaSKAdapter(drv_q, pilot_guard=guard, poll_interval_s=0.01)
+        ad_q = FortunaSKAdapter(drv_q, pilot_guard=guard, poll_interval_s=0.01, clock=lambda: 1050.)
         ts_req = TicketStatusRequest(
             execution_id="exec-q",
             intent_id="intent-q",

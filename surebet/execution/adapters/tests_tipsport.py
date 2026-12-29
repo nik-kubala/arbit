@@ -130,6 +130,34 @@ class TipsportTests(unittest.TestCase):
         self.page.set_content(hidden + receipt)
         self.assertEqual(self.adapter._inspect_receipt_modal()['ticket_id'], 'TS-12345')
 
+    def test_wrapped_storno_keeps_the_conditional_ticket_deadline(self):
+        from ..pilot_contracts import KwargPilotAdapterWrapper, PilotCancelStatus
+
+        self.page.set_content('''<header data-logged-in="true">Účet</header>
+            <div data-atid="openTicketRow" data-ticket-id="TS-12345" data-stake-cents="500"
+                 data-storno-activated="true">
+            <button data-atid="btnStorno" onclick="window.cancelled=true">Storno</button>
+            <span data-atid="stornoCountdown">00:12</span></div>''')
+        req = CancelTicketRequest('exec', 'intent', 'cmd', 'TipsportSK', 'TS-12345', 500, 100, 145,
+                                  event_start_at=200, ticket_storno_deadline_at=157)
+        # The conditional 30 s minimum is not an upper bound on this active ticket.
+        for now, expected in ((145, PilotCancelStatus.DRY_RUN_STOPPED), (157, PilotCancelStatus.REJECTED)):
+            with self.subTest(now=now):
+                adapter = TipsportSKAdapter(self.page, clock=lambda: now)
+                wrapped = KwargPilotAdapterWrapper(adapter, bookmaker='TipsportSK', clock=lambda: now)
+                result = wrapped.cancel_leg_online(req, dry_run=True)
+                self.assertEqual(result.status, expected)
+                if now == 157:
+                    self.assertEqual(result.reason, 'storno_window_expired')
+        for now, limit in ((145, 145), (157, 180)):
+            result = self.adapter.cancel_leg_online(req, now_ts=now, ticket_storno_deadline_at=limit)
+            self.assertEqual(result.reason, 'storno_window_expired')
+        invalid = self.adapter.cancel_leg_online(req, ticket_storno_deadline_at=float('nan'))
+        self.assertEqual(invalid.status, StornoStatus.STORNO_FAILED)
+        with self.assertRaises(PilotLockError):
+            self.adapter.cancel_leg_online(req, dry_run=False, ticket_storno_deadline_at=180)
+        self.assertFalse(self.page.evaluate('!!window.cancelled'))
+
     def test_conditional_storno(self):
         header = '<header data-logged-in="true"><span data-atid="account-balance">50 EUR</span></header>'
         row = '''<div data-atid="openTicketRow" data-ticket-id="TS-12345" data-stake-cents="500" {}>
