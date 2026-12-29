@@ -51,6 +51,7 @@ def _line(text: str) -> float | None:
 
 
 class Fortuna:
+    _log_route = ("provider:fortuna", "")
     name = "Fortuna"
     group = "fortuna"
 

@@ -43,7 +43,7 @@ from . import am01, vectors
 from .adapter import Adapter, BookmakerInfo
 from .contract import CLOCK_AHEAD_SEC, SNAPSHOT, Batch, ContractError, Health, from_json, iter_json, to_json
 from .refresh import (RefreshRequest, RefreshResult, STATUS_ERROR, STATUS_SOURCE_UNAVAILABLE,
-                      STATUS_TIMEOUT, STATUS_UNSUPPORTED, parse_boost_payload)
+                      STATUS_TIMEOUT, STATUS_UNSUPPORTED, parse_boost_payload, unproven)
 from .store import OddsStore
 
 log = logging.getLogger("surebet.ingestion")
@@ -124,9 +124,25 @@ STREAM_MEDIA = "application/vnd.surebet.odds-stream+ndjson"
 
 
 PREFIX = "/odds/v1/"
+COOP_INFO = PREFIX + "coop/info"
+
+
+def coop_info(bookmaker: str) -> dict:
+    """Exact local protocol descriptor. Does not grant work or prove an observation."""
+    return {"schema": "surebet-coop-local/3", "bookmaker": bookmaker, "source": "prematch",
+            "collector_mode": "native", "endpoints": ["changes", "refresh"]}
 
 
 def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, object]:
+    if path == COOP_INFO:
+        from .registry import infos
+
+        if query.keys() == {"bookmaker"} and any(
+            i.bookmaker == query["bookmaker"] and i.prematch and i.collector_mode == "native"
+            for i in infos().values()
+        ):
+            return 200, coop_info(query["bookmaker"])
+        return 404, {"error": "not_found"}
     if path == PREFIX + "sources":
         # Export číta aj objekt, ktorý má len `sources()`/`changes()` (napr. brána skillu bookmaker-integration);
         # `catalogue()` je rýchla cesta OddsStore bez tuplovania zápasov.
@@ -154,6 +170,8 @@ def _response(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, 
 
 def respond(store: OddsStore, path: str, query: dict[str, str]) -> tuple[int, object]:
     """Odpoveď bez väzby na HTTP knižnicu; overenie prístupu rieši volajúci."""
+    if path == COOP_INFO:
+        return 404, {"error": "not_found"}
     code, data = _response(store, path, query)
     return code, to_json(data) if isinstance(data, Batch) else data
 
@@ -198,6 +216,8 @@ def respond_http(handler: BaseHTTPRequestHandler, store: OddsStore, path: str, q
 
     Vráti stavový kód odpovede (volajúci podľa neho loguje chyby); telo sa pri dávke so zápasmi
     posiela po prúde, takže sa celý `Batch` nikdy nematerializuje."""
+    if path == COOP_INFO:  # CDP gateways and shared exports cannot advertise local native readiness.
+        return _write_response(handler, 404, {"error": "not_found"}, extra_headers)
     code, data = _response(store, path, query)
     if isinstance(data, Batch) and handler.headers.get("Accept") == STREAM_MEDIA:
         reader, _, ack = handler.headers.get(vectors.HEADER, "").partition(":")
@@ -322,6 +342,21 @@ def serve(store: OddsStore, host: str = "127.0.0.1", port: int = 8770, token: st
                 code, data = 200, {"ok": True}
             elif token and not hmac.compare_digest(self.headers.get(TOKEN_HEADER, "").encode(), token.encode()):
                 code, data = 403, {"error": "forbidden"}
+            elif url.path == COOP_INFO:
+                from ..bookmaker_config import cooperative_socket_configured
+
+                if (not token or len(self.headers.get_all(TOKEN_HEADER, [])) != 1
+                        or host != "127.0.0.1" or self.client_address[0] != "127.0.0.1"
+                        or not cooperative_socket_configured()):
+                    return _write_response(self, 403, {"error": "forbidden"})
+                params = parse_qs(url.query, keep_blank_values=True)
+                if params.keys() != {"bookmaker"} or len(params["bookmaker"]) != 1:
+                    return _write_response(self, 400, {"error": "bad_request"})
+                code, data = _response(store, url.path, {"bookmaker": params["bookmaker"][0]})
+                if code == 200:
+                    # The normal changes/refresh routes cannot attest native v3
+                    # evidence. Do not advertise absent coop routes as mounted.
+                    code, data = 503, {"error": "unavailable"}
             else:
                 return respond_http(self, store, url.path, {k: v[0] for k, v in parse_qs(url.query).items()})
             _write_response(self, code, data)
@@ -604,8 +639,11 @@ class RemoteAdapter(Adapter):
     def status(self) -> dict:
         return {"remote": self.url, "error": self._error}
 
-    def refresh_request(self, req: RefreshRequest) -> RefreshResult:
+    def refresh_request(self, req: RefreshRequest, *, ticket=None) -> RefreshResult:
         """Ohraničená vzdialená revalidácia cez `POST /odds/v1/refresh` (C4)."""
+        if ticket is not None:
+            # refresh/1 cannot bind a local dispatch to a paid response.
+            return unproven(req, "unsupported_native_ticket")
         if not self.urls:
             return RefreshResult(
                 request_id=req.request_id, candidate_id=req.candidate_id,

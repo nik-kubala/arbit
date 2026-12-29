@@ -7,6 +7,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from ..ingestion import wire
 from ..ingestion.contract import Batch, Health, selection_stamp
 from ..ingestion.refresh import RefreshRequest
 from ..ingestion.store import OddsStore
@@ -203,6 +204,10 @@ class Standby(Harness):
         self.addCleanup(engine.close)
         return engine
 
+    def start(self, digit):
+        from ..ingestion.transport.http import PaidStart
+        return PaidStart(digit*32, "fortuna", BACKSTOP, "b"*32, "f"*32, "collect", None, self.t, self.t)
+
     def test_native_standby_does_not_spoil_discovery_or_pay(self):
         from ..ingestion.transport.http import Result
         engine = self.native()
@@ -226,7 +231,7 @@ class Standby(Harness):
             self.assertFalse(engine._inflight_structure)
             self.assertEqual(http._active, 0)
         # Discovery is still due on the very next turn.
-        with patch("surebet.coop.protocol.local_permit", side_effect=["a"*32, True]) as permit, \
+        with patch("surebet.coop.protocol.local_permit", side_effect=[self.start("a"), True]) as permit, \
                 patch.object(http, "_send", return_value=Result(True, 200, [], started_at=self.t,
                                                                  finished_at=self.t)) as send:
             engine.run_cycle(self.t + 1)
@@ -246,8 +251,9 @@ class Standby(Harness):
                 self.assertEqual(report["stopped"], "standby")
                 self.assertEqual(report["markets"]["failed"], 0)
                 self.assertFalse(engine._inflight_fx)
-        with patch("surebet.coop.protocol.local_permit", side_effect=["b"*32, False]), \
-                patch.object(engine.http, "_send", return_value=Result(True, 200, [])):
+        with patch("surebet.coop.protocol.local_permit", side_effect=[self.start("b"), False]), \
+                patch.object(engine.http, "_send", return_value=Result(True, 200, [], started_at=self.t,
+                                                                       finished_at=self.t)):
             report = engine.run_cycle(self.t + 1)
             self.assertEqual(report["stopped"], "standby")
             self.assertIsNone(engine._sports_attempt_at)
@@ -463,22 +469,24 @@ class ProducerHealth(Harness):
         self.cap["fortuna"] = 5.
         def start():
             return Worker("fortuna", self.cap.get, lambda op, body: self.auth.call(MAC, op, body),
-                          SimpleNamespace(changes=changes), clock=lambda: self.t, state=self.root)
+                          SimpleNamespace(changes=changes,
+                                          coop_info=lambda: (200, wire.coop_info("FortunaSK"))),
+                          clock=lambda: self.t, monotonic=lambda: self.t, state=self.root)
         worker = start()
         worker.heartbeat()
-        self.assertTrue(worker.permit())
+        self.assertIsNotNone(worker.begin(None))
         worker.pump()
-        self.assertFalse(worker.permit())
+        self.assertIsNone(worker.begin(None))
         self.t += 35
         worker = start()
         worker.heartbeat()
-        self.assertFalse(worker.permit())
+        self.assertIsNone(worker.begin(None))
         self.assertFalse(self.lease(BACKSTOP, "fortuna")["fence"])
         self.assertFalse((self.root / "fortuna.stop").exists())
         health = Health(True, "connected")
         worker.pump()
         worker.heartbeat()
-        self.assertTrue(worker.permit())
+        self.assertIsNotNone(worker.begin(None))
 
 
 class ReverseJournal(Harness):
@@ -670,7 +678,9 @@ class NativeEvidence(Loopback):
         self.assertEqual(stored.markets[0].confirmed_at, first.confirmed_at)
 
     def test_tipos_full_pass_unchanged_receipts_and_forced_c4_through_wire(self):
+        """Exact native receipts cross the wire to a Scanner. Native coop/3 stays closed: it may read, never publish."""
         from ..bookmakers.tipos.tests import CAPTURE_AT, Clock, FakeClient, adapter_for
+        from ..ingestion.registry import infos
         from ..ingestion.runtime import Runner
 
         clock = Clock(CAPTURE_AT)
@@ -684,49 +694,86 @@ class NativeEvidence(Loopback):
         runner = Runner(adapter, upstream)
 
         def verify(req):
-            self.assertTrue(worker.permit())
             clock.t += .01
             return runner.refresh(req)
 
         producer = self.endpoint("tipos", upstream, "prematch", verify)
-        worker = Worker("tipos", cap, lambda op, body: auth.call(BACKSTOP, op, body),
-                        producer, authority=auth, clock=clock)
+        ops = []
+
+        def call(op, body):
+            ops.append(op)
+            return auth.call(BACKSTOP, op, body)
+
+        worker = Worker("tipos", cap, call, producer, authority=auth, clock=clock, monotonic=clock)
+        # The real export does not attest native v3 support, so no lease, start or read can happen.
+        self.assertFalse(worker._compatible())
         worker.heartbeat()
-        self.assertTrue(worker.permit())
+        self.assertIsNone(worker.lease["fence"])
+        self.assertIsNone(worker.begin(None))
+        self.assertEqual(worker.pump(), 0)
+        self.assertFalse(producer.cursor)
+        self.assertFalse(client.calls)
+        # Even an attested producer with a paid start has no native projection.
+        producer.coop_info = lambda: (200, wire.coop_info("Tipos"))
+        worker.heartbeat()
+        self.assertFalse(worker.permit(), "a counter-only permit is not a native start")
+        self.assertIsNotNone(worker.begin(None))
+        lane = auth._lanes["tipos"]
+
+        def closed():
+            self.assertEqual(worker.pump(), 0)
+            self.assertFalse(auth.store.sources("Tipos", clock()))
+            self.assertNotIn("ingest", ops)
+            self.assertNotIn("bind", ops)
+            self.assertEqual(lane.data_until, 0)
+
         adapter.cycle()
         runner.pump()
-        self.assertGreater(worker.pump(), 0)
+        closed()
         fx, m = next((f, m) for f in upstream.sources("Tipos", clock())[0].fixtures
                      if f.start and f.start > clock() and f.complete and not f.identity_conflict
                      for m in f.markets if m.semantics and m.status == "open" and m.selections
                      and all(s.offered for s in m.selections))
         sid = m.selections[0].id
         self.assertIsNone(m.confirmed_at)
-        self.assertIsNotNone(auth.store.find_fixture("Tipos", fx.id))
+
+        def local():
+            current = producer._native.entry_fixture("Tipos", "prematch", fx.id)
+            return next(x for x in current.markets if x.id == m.id)
+
+        self.assertEqual({selection_stamp(s) for s in local().selections}, {clock()})
         clock.t += .25
-        self.assertTrue(worker.permit())
+        worker.heartbeat()
+        self.assertIsNotNone(worker.begin(None))
         adapter.cycle()
         runner.pump()
         delta = upstream.changes("Tipos", "prematch", **producer.cursor)
         self.assertFalse(delta.fixtures)
         self.assertTrue(delta.selection_confirmed)
-        self.assertGreater(worker.pump(), 0)
-        current = auth.store.find_fixture("Tipos", fx.id)
-        self.assertEqual(next(x for x in current.markets if x.id == m.id).confirmed_at, clock())
+        closed()
+        self.assertEqual({selection_stamp(s) for s in local().selections}, {clock()})
         clock.t += .25
         req = RefreshRequest("Tipos", fx.id, market_ids=(m.id,), selection_ids=(sid,),
                              force_fresh=True, deadline_ms=2500)
-        out = []
-        job = threading.Thread(target=lambda: out.append(auth.refresh(req)))
-        job.start()
-        self.addCleanup(job.join, 3)
-        self.assertTrue(auth.pending.wait(1))
-        worker.heartbeat()
-        self.assertGreater(worker.pump(), 0)
-        job.join(3)
-        self.assertTrue(out[0].ok, out[0].status)
-        self.assertEqual(out[0].markets[m.id]["selection_confirmed_at"], {sid: clock()})
-        self.assertEqual(out[0].markets[m.id]["prices"], {sid: m.selections[0].price})
+        paid, calls = lane.paid, len(client.calls)
+        refused = auth.refresh(req)
+        self.assertEqual(refused.status, "source_unavailable")
+        self.assertFalse(refused.ok or refused.markets)
+        self.assertFalse(auth.pending.is_set())
+        self.assertEqual((lane.paid, len(client.calls)), (paid, calls))
+        reader = Runner(wire.RemoteAdapter(infos()["tipos"], producer.url, clock=clock,
+                                           token=producer.headers[wire.TOKEN_HEADER]), OddsStore(clock=clock))
+        self.addCleanup(reader.stop)
+        reader.pump()
+        out = reader.refresh(req)
+        self.assertEqual(out.status, "refreshed", out.error)
+        self.assertGreater(len(client.calls), calls)
+        self.assertTrue(out.receipt.targets(req))
+        self.assertEqual(out.markets[m.id]["selection_confirmed_at"], {sid: clock()})
+        self.assertEqual(out.markets[m.id]["prices"], {sid: m.selections[0].price})
+        self.assertEqual(out.receipt.at, clock())
+        self.assertIsNone(out.binding)
+        closed()
         # A targeted response can still claim completeness after omitting
         # the requested market. Nothing else in this detail can fulfil C4.
         partial, _ = client.event(fx.id)
@@ -741,18 +788,14 @@ class NativeEvidence(Loopback):
         self.assertGreater(removed, 0)
         client.details[fx.id] = partial
         clock.t += .25
-        out = []
-        job = threading.Thread(target=lambda: out.append(auth.refresh(replace(req, deadline_ms=400))))
-        job.start()
-        self.addCleanup(job.join, 1)
-        self.assertTrue(auth.pending.wait(.25))
-        worker.heartbeat()
-        worker.pump()
-        job.join(1)
-        self.assertFalse(out[0].ok)
-        self.assertNotIn(m.id, out[0].markets)
-        current = auth.store.find_fixture("Tipos", fx.id)
+        calls = len(client.calls)
+        out = reader.refresh(req)
+        self.assertGreater(len(client.calls), calls)
+        self.assertFalse(out.ok)
+        self.assertNotIn(m.id, out.markets)
+        current = reader.store.find_fixture("Tipos", fx.id)
         self.assertFalse(current and any(market.id == m.id for market in current.markets))
+        closed()
 
     def test_complete_market_needs_all_matching_native_cell_receipts(self):
         fx = replace(fixture(self.t), observed_at=self.t)

@@ -164,6 +164,47 @@ class RegistryTests(unittest.TestCase):
                 self.assertNotIn("nike", runtime._RUNNERS)
                 self.assertNotIn("do not echo", str(messages.output))
 
+    def test_runner_errors_redact_custom_exception_names_and_changed_keys(self):
+        private_error = type("SyntheticPrivateError", (RuntimeError,), {})
+        private_exit = type("SyntheticPrivateExit", (SystemExit,), {})
+
+        class Broken(Adapter):
+            info = registry.infos()["nike"]
+
+            def start(self):
+                raise private_error("SyntheticPrivateMessage")
+
+            def stop(self):
+                raise private_exit("SyntheticPrivateMessage")
+
+            def collect(self):
+                raise private_error("SyntheticPrivateMessage")
+
+            def status(self):
+                raise private_exit("SyntheticPrivateMessage")
+
+        for fail_start in (True, False):
+            source = Broken()
+            if not fail_start:
+                source.start = lambda: None
+            runner = runtime.Runner(source, OddsStore())
+            source.info = replace(source.info, key="synthetic_private_key")
+            with self.assertLogs(runtime.log, level="ERROR") as logs:
+                runner.pump()
+                status = runner.status(5)
+            self.assertEqual(status["collect_errors"], 1)
+            self.assertEqual(status["adapter"]["state"], "start_failed" if fail_start else "status_failed")
+            operations = ("start", "stop") if fail_start else ("collect", "status")
+            self.assertEqual(len(logs.records), 2)
+            for record, operation, category in zip(logs.records, operations, ("RuntimeError", "Exception")):
+                with self.subTest(operation=operation, field="exception"):
+                    self.assertFalse("SyntheticPrivate" in record.getMessage())
+                    self.assertFalse(record.exc_info or record.exc_text or record.stack_info)
+                    self.assertTrue(record.getMessage().endswith(f"({category})"))
+                with self.subTest(operation=operation, field="key"):
+                    self.assertTrue(record.getMessage().startswith(f"nike: {operation}"))
+                    self.assertFalse("synthetic_private_key" in repr(record.args))
+
     def test_start_failure_releases_owned_resources_and_does_not_retry(self):
         class Broken(Adapter):
             info = registry.infos()["nike"]

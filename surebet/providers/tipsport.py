@@ -29,6 +29,8 @@ OUTCOME = {"1": "home", "0": "draw", "2": "away"}
 
 
 class Tipsport:
+    _log_route = ("tipsport", "")
+
     def __init__(self, sport_ids: list[int] | None = None, limit: int = 300):
         self.sport_ids = sport_ids or list(SPORTS)
         self.limit = limit

@@ -138,6 +138,7 @@ class _Http:
 
 class TipsportLive(_Http):
     key = "tipsport"
+    _log_route = (key, " LIVE")
     name = "Tipsport LIVE"
     group = "tipsport"
 
@@ -200,6 +201,7 @@ class TipsportLive(_Http):
 
 class Bet365Live(_Http):
     key = "bet365"
+    _log_route = (key, " LIVE")
     name = "Bet365 LIVE"
     group = "bet365"
 

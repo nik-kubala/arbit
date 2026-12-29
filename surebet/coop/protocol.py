@@ -15,11 +15,14 @@ import threading
 import time
 from collections import OrderedDict
 
+from ..ingestion.transport.http import PaidResponse, PaidStart
 from .authority import BACKSTOP, PRIMARY, SEND_WINDOW
 from .markets import bounds, translate
-from .schema import check_change, check_ticket, fields, identifier, number, registered, require, validate
+from .schema import check_change, check_ticket, fields, identifier, native, number, registered, require, validate
 
 MAX_FRAME = 128 * 1024
+REQUEST = b"coop/3/request"
+REPLY = b"coop/3/reply"
 NETWORKS = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
@@ -50,14 +53,22 @@ def _unique(items):
     return d
 
 
-def _response(op, body):
-    if op not in ("lease", "pull"):
+def _response(op, book, body):
+    require(type(body) is dict)
+    if op == "permit" and native(book):
+        fields(body, "ok", "grant_id", "granted_at")
+        require(type(body["ok"]) is bool)
+        if body["ok"]:
+            require(identifier(body["grant_id"]) and number(body["granted_at"]))
+        else:
+            require(body["grant_id"] is None and body["granted_at"] is None)
+    elif op not in ("lease", "pull"):
         fields(body, "ok")
         require(type(body["ok"]) is bool)
     elif body.get("fence") is None:
         fields(body, "fence")
     else:
-        extra = ["changes", "owner"] if op == "pull" else ["verify"] if "verify" in body else []
+        extra = ["changes", "owner"] if op == "pull" else ["verify"] if native(book) or "verify" in body else []
         fields(body, "fence", "since", "until", "seq", *extra)
         require(identifier(body["fence"]) and type(body["seq"]) is int and 0 <= body["seq"] < 2**53)
         require(number(body["since"]) and number(body["until"]))
@@ -70,7 +81,7 @@ def _response(op, body):
                 require(type(change) is dict)
                 check_change(change)
                 require(change["seq"] == body["seq"] - offset)
-        elif extra:
+        elif extra and (body["verify"] is not None or not native(book)):
             check_ticket(body["verify"])
 
 
@@ -99,7 +110,7 @@ class Channel:
     def request(self, op, body):
         validate(op, body)
         msg = {"op": op, "body": body, "at": self._clock(), "nonce": secrets.token_hex(16)}
-        if op == "ingest":
+        if op == "ingest" and not native(body["book"]):
             with self._lock:
                 fence, anchor = self._anchors.get(body["book"], (None, None))
             require(fence == body["fence"])
@@ -109,11 +120,15 @@ class Channel:
                 fence, offset = self._pulls.get(body["book"], (None, None))
             require(fence == body["fence"])
             msg["body"] = dict(body, ticket=dict(body["ticket"], deadline=body["ticket"]["deadline"] + offset))
-        return self._pack(b"coop/2/request", msg)
+        return self._pack(REQUEST, msg)
 
     def receive(self, data, authority):
-        msg = self._open(b"coop/2/request", data)
-        fields(msg, "op", "body", "at", "nonce", *(("anchor",) if msg.get("op") == "ingest" else ()))
+        msg = self._open(REQUEST, data)
+        body = msg.get("body")
+        require(type(body) is dict and registered(body.get("book")))
+        book = body["book"]
+        anchored = msg.get("op") == "ingest" and not native(book)
+        fields(msg, "op", "body", "at", "nonce", *(("anchor",) if anchored else ()))
         nonce = msg["nonce"]
         require(identifier(nonce) and number(msg["at"]))
         with self._lock:
@@ -123,24 +138,31 @@ class Channel:
                 self._seen.popitem(last=False)
             require(nonce not in self._seen and len(self._seen) < 8192)
             self._seen[nonce] = now
-        if msg["op"] == "ingest":
-            validate(msg["op"], msg["body"])
+        validate(msg["op"], body)
+        if anchored:
             require(number(msg["anchor"]) and all(bounds(r)[1] <= msg["at"] for r in msg["body"]["rows"]))
             result = authority.call(PRIMARY, "ingest", msg["body"], peer_anchor=msg["anchor"])
+        elif native(book):
+            # Only the authenticated envelope supplies the peer's send time.
+            result = authority.call(PRIMARY, msg["op"], body, peer_sent=msg["at"])
         else:
             result = authority.call(PRIMARY, msg["op"], msg["body"])
-        _response(msg["op"], result)
-        return self._pack(b"coop/2/reply" + hashlib.sha256(data).digest(), {"body": result, "at": self._clock()})
+        _response(msg["op"], book, result)
+        granted = msg["op"] == "permit" and native(book) and result["ok"]
+        at = result["granted_at"] if granted else self._clock()
+        return self._pack(REPLY + hashlib.sha256(data).digest(), {"body": result, "at": at})
 
     def reply(self, request, data):
-        msg = self._open(b"coop/2/request", request)
-        reply = self._open(b"coop/2/reply" + hashlib.sha256(request).digest(), data)
+        msg = self._open(REQUEST, request)
+        reply = self._open(REPLY + hashlib.sha256(request).digest(), data)
         fields(reply, "at", "body")
         op, book, result = msg["op"], msg["body"]["book"], reply["body"]
-        _response(op, result)
+        _response(op, book, result)
         sent, remote, now = msg["at"], reply["at"], self._clock()
         require(number(remote) and 0 <= now - sent <= .5 and abs(now - remote) <= .5 and abs(sent - remote) <= .5)
-        if op == "permit" and result["ok"]:
+        if op == "permit" and result["ok"] and native(book):
+            require(result["granted_at"] == remote and now < sent + SEND_WINDOW)
+        elif op == "permit" and result["ok"]:
             fence = msg["body"]["fence"]
             with self._lock:
                 if self._anchors.get(book, (None,))[0] != fence:
@@ -253,22 +275,69 @@ def server(address, handler, *, peer=None, interface=None):
     return Server(address, None)
 
 
-def local_permit(path, book, *, op="permit", fence=None):
-    """Browser: boolean admission. Native: carry the original fence through completion."""
-    if (not path.startswith("/") or not registered(book) or op not in ("permit", "begin", "valid", "ready")
-            or (not identifier(fence) if op == "valid" else fence is not None)):
-        return False
+def socket_time(value):
+    require(re.fullmatch(r"[0-9]{1,15}(?:\.[0-9]{1,17})?", value))
+    stamp = float(value)
+    require(number(stamp) and stamp > 0)
+    return stamp
+
+
+def _command(book, op, fence, ticket, paid):
+    require(registered(book) and op in ("permit", "begin", "valid", "ready"))
+    require(identifier(fence) if op == "valid" else fence is None)
+    if not native(book):
+        require(ticket is None and paid is None)
+        return f"{op} {book}" + (" " + fence if fence else "")
+    if op == "begin":
+        require(paid is None and (ticket is None or identifier(ticket)))
+        return f"v3 begin {book} {ticket or '-'}"
+    require(ticket is None)
+    if op == "ready":
+        require(paid is None)
+        return f"v3 ready {book}"
+    require(op == "valid" and isinstance(paid, PaidResponse) and isinstance(paid.start, PaidStart))
+    start = paid.start
+    require((start.book, start.fence) == (book, fence))
+    validate("valid", dict(book=book, instance=start.instance, fence=fence, grant_id=start.id,
+                           admitted_at=start.at, started_at=paid.started_at, finished_at=paid.finished_at,
+                           outcome=paid.outcome, payload_hash=paid.payload_hash))
+    return (f"v3 valid {book} {fence} {start.id} {start.at} {paid.started_at} {paid.finished_at} "
+            f"{paid.outcome} {paid.payload_hash or '-'}")
+
+
+def _start_reply(reply, book, ticket):
+    require(reply.endswith(b"\n"))
+    version, ok, gid, node, instance, fence, granted, admitted = reply[:-1].decode("ascii").split(" ")
+    require((version, ok) == ("v3", "ok") and node in (PRIMARY, BACKSTOP))
+    require(identifier(gid) and identifier(instance) and identifier(fence))
+    granted, admitted = socket_time(granted), socket_time(admitted)
+    require(abs(admitted - granted) <= .5)
+    if node == BACKSTOP:
+        require(0 <= admitted - granted < SEND_WINDOW)
+    return PaidStart(gid, book, node, instance, fence, "verify" if ticket else "collect", ticket, admitted, granted)
+
+
+def local_permit(path, book, *, op="permit", fence=None, ticket=None, paid=None):
+    """One bounded exchange. A native command never retries with the old grammar."""
     deadline = time.monotonic() + SEND_WINDOW
     try:
+        require(type(path) is str and path.startswith("/"))
+        command = _command(book, op, fence, ticket, paid)
         with socket.socket(socket.AF_UNIX) as sock:
             sock.settimeout(SEND_WINDOW)
             sock.connect(path)
-            suffix = " " + fence if fence else ""
-            sock.sendall(f"{op} {book}{suffix}\n".encode("ascii"))
-            reply = _read(sock, 33 if op == "begin" else 3, deadline)
-            sock.settimeout(max(0., deadline - time.monotonic()))
-            if sock.recv(1) or time.monotonic() >= deadline:
-                return False
+            require(time.monotonic() < deadline)
+            sock.sendall((command + "\n").encode("ascii"))
+            reply = b""
+            while len(reply) < 256:
+                sock.settimeout(max(0., deadline - time.monotonic()))
+                part = sock.recv(256 - len(reply))
+                if not part:
+                    break
+                reply += part
+            require(len(reply) < 256 and time.monotonic() < deadline)
+            if native(book):
+                return _start_reply(reply, book, ticket) if op == "begin" else reply == b"v3 ok\n"
             if op == "begin":
                 return reply[:-1].decode("ascii") if re.fullmatch(rb"[0-9a-f]{32}\n", reply) else False
             return reply == b"ok\n"

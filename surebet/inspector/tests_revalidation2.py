@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import urllib.request
+from dataclasses import replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest.mock import patch
@@ -18,7 +19,9 @@ from unittest.mock import patch
 from .. import config, match_store
 from ..ingestion import contract, refresh as refresh_mod
 from ..ingestion.contract import Batch, Fixture, Health, Market, Selection, Semantics
+from ..ingestion.registry import infos
 from ..ingestion.store import OddsStore
+from ..ingestion.tests import native_producer
 from ..review_queue import ReviewQueue
 from . import arb as arb_mod
 from . import hub as hub_mod
@@ -37,8 +40,8 @@ class _Clock:
 def _fx(fid, home, away, *, now, start_at, price_h, price_a, refs=None):
     cat = now
     m = Market(id="m1", name="Winner", type_id="winner", status="open",
-               selections=(Selection(id="m1:h", name=home, price=price_h, role="home", status="open"),
-                           Selection(id="m1:a", name=away, price=price_a, role="away", status="open")),
+               selections=(Selection(id="m1:h", name=home, price=price_h, role="home", extra={"confirmed_at": cat}),
+                           Selection(id="m1:a", name=away, price=price_a, role="away", extra={"confirmed_at": cat})),
                semantics=Semantics(family="winner", period="match", scope="na", way=2),
                observed_at=cat, confirmed_at=cat)
     return Fixture(id=fid, name=f"{home} - {away}", sport_raw="tennis", confirmed_at=cat,
@@ -197,9 +200,10 @@ def test_e2e_button_post_recalculation_actual_quote_age():
         rq = ReviewQueue(os.path.join(td, "rq.sqlite3"), registry_path=reg)
         st_a = OddsStore(clock=clock)
         st_b = OddsStore(clock=clock)
-        st_a.apply(_snap("FortunaSK", "prematch", (_fx("f1", "Novak Djokovic", "Jannik Sinner", now=now - 40,
-                                                   start_at=start, price_h=2.20, price_a=1.70,
-                                                   refs={"sportradar": "9001"}),), now - 40))
+        en = {"FortunaSK": infos()["fortuna"], "NikeSK": infos()["nike"]}
+        producer = native_producer(en["FortunaSK"], st_a, _fx(
+            "f1", "Novak Djokovic", "Jannik Sinner", now=now - 40, start_at=start,
+            price_h=2.20, price_a=1.70, refs={"sportradar": "9001"}))
         st_b.apply(_snap("NikeSK", "prematch", (_fx("f2", "Novak Djokovic", "Jannik Sinner", now=now - 40,
                                                    start_at=start, price_h=1.70, price_a=2.15,
                                                    refs={"sportradar": "9001"}),), now - 40))
@@ -210,22 +214,26 @@ def test_e2e_button_post_recalculation_actual_quote_age():
             if mode[0] == "timeout":
                 return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker,
                                                  req.fixture_id, refresh_mod.STATUS_TIMEOUT, error="slow")
-            st = st_a if req.bookmaker == "FortunaSK" else st_b
             fid = req.fixture_id
             if fid == "f1":
-                fx = _fx("f1", "Novak Djokovic", "Jannik Sinner", now=t, start_at=start,
-                         price_h=2.18, price_a=1.70, refs={"sportradar": "9001"})
-            else:
-                fx = _fx("f2", "Novak Djokovic", "Jannik Sinner", now=t, start_at=start,
-                         price_h=1.70, price_a=2.12, refs={"sportradar": "9001"})
-            st.apply(_snap(req.bookmaker, "prematch", (fx,), t))
+                producer.adapter.fresh[fid] = _fx("f1", "Novak Djokovic", "Jannik Sinner", now=t, start_at=start,
+                                                  price_h=2.18, price_a=1.70, refs={"sportradar": "9001"})
+                res = producer.refresh(req)
+                if mode[0] == "no_receipt":
+                    return replace(res, receipt=None)
+                if mode[0] == "foreign_receipt":
+                    # Same cell and time, but a digest that does not match the delivered price.
+                    (mid, sid, _), = res.receipt.cells
+                    return replace(res, receipt=replace(res.receipt, cells=((mid, sid, "0" * 64),)))
+                return res
+            fx = _fx("f2", "Novak Djokovic", "Jannik Sinner", now=t, start_at=start,
+                     price_h=1.70, price_a=2.12, refs={"sportradar": "9001"})
+            st_b.apply(_snap(req.bookmaker, "prematch", (fx,), t))
             return refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker, fid,
                                              refresh_mod.STATUS_REFRESHED, fixture_confirmed_at=t,
                                              markets={"m1": {"confirmed_at": t}},
                                              matched_requested_markets=True, matched_requested_selections=True)
         srv, url = _start_export({("FortunaSK", "prematch"): st_a, ("NikeSK", "prematch"): st_b}, on_refresh)
-        en = {"FortunaSK": hub_mod.BookmakerInfo("fortuna", "FortunaSK", "FortunaSK", ""),
-              "NikeSK": hub_mod.BookmakerInfo("nike", "NikeSK", "NikeSK", "")}
         hub = Hub([Endpoint(url, "test")], en, clock=clock, history_dir=os.path.join(td, "hist"))
         try:
             hub.poll(hub.endpoints[0])
@@ -248,7 +256,7 @@ def test_e2e_button_post_recalculation_actual_quote_age():
                     # repriced quotes) with preliminary allocation + actual ages.
                     clock.t = now + 5
                     out = _post(base_url + "/api/arb/revalidate", {"key": key, "force": True})
-                    assert out["ok"] and out["revalidation"]["status"] in ("confirmed", "invalidated", "estimated"), out
+                    assert out["ok"] and out["revalidation"]["status"] == "estimated", out
                     assert out["revalidation"].get("allocation") is None or out["revalidation"]["allocation"].get("guarantee_safe") is True \
                         or out["revalidation"]["status"] == "estimated", out
                     assert out["revalidation"].get("confirmed_profit") is None or out["revalidation"]["status"] == "confirmed", out
@@ -263,10 +271,15 @@ def test_e2e_button_post_recalculation_actual_quote_age():
                     assert row["revalidation"]["allocation"] is None or row["revalidation"]["allocation"].get("valid"), row.get("revalidation")
                     # Wrong selection: exact leg missing -> invalidated, other leg untouched.
                     clock.t = now + 10
-                    wrong = {"key": "wrong-sel", "live": False, "profit": 3.0, "legs": [
-                        {**opps[0]["legs"][0], "selection_id": "m1:missing"}, opps[0]["legs"][1]]}
-                    res = rev.revalidate_sync(wrong, None, now=clock.t, force=True)
-                    assert res["status"] == "invalidated" and "selection_removed" in res["reason"], res
+                    # A CDP ACK is caught by the store lookup; the native producer itself reports the absence.
+                    native, cdp = opps[0]["legs"]
+                    assert (native["bookmaker"], cdp["bookmaker"]) == ("FortunaSK", "NikeSK")
+                    for wrong_legs, reason in (([native, {**cdp, "selection_id": "m1:missing"}], "selection_removed"),
+                                               ([{**native, "selection_id": "m1:missing"}, cdp], "not_found")):
+                        wrong = {"key": f"wrong-sel-{reason}", "live": False, "profit": 3.0, "legs": wrong_legs}
+                        res = rev.revalidate_sync(wrong, None, now=clock.t, force=True)
+                        assert res["status"] == "invalidated" and reason in res["reason"], res
+                        assert res["allocation"] is None, res
                     # Timeout must preserve prior proof stamp on the record.
                     mode[0] = "timeout"
                     clock.t = now + 15
@@ -281,16 +294,30 @@ def test_e2e_button_post_recalculation_actual_quote_age():
                     mode[0] = "confirm"
                     clock.t = now + 20
                     again = rev.revalidate_sync(opps[0], None, now=clock.t, force=True)
-                    assert again["status"] in ("confirmed", "invalidated", "estimated"), again
+                    assert again["status"] == "estimated" and again["quotes_fresh"], again
                     assert again.get("allocation") is None or again["allocation"].get("guarantee_safe") is True \
                         or again["status"] == "estimated", again
                     assert again.get("confirmed_profit") is None or again["status"] == "confirmed", again
+                    # The same producer without its own exact evidence can never confirm the native leg.
+                    for fault, error in (("no_receipt", "missing_native_receipt"),
+                                         ("foreign_receipt", "native_receipt_not_applied")):
+                        mode[0] = fault
+                        clock.t += 5
+                        bad = rev.revalidate_sync(opps[0], None, now=clock.t, force=True)
+                        assert bad["status"] == "invalidated" and bad["allocation"] is None, (fault, bad)
+                        leg = next(l for l in bad["legs"] if l["bookmaker"] == "FortunaSK")
+                        assert (leg["status"], leg["error"]) == ("error", error), (fault, leg)
+                    mode[0] = "confirm"
+                    clock.t += 5
+                    healed = rev.revalidate_sync(opps[0], None, now=clock.t, force=True)
+                    assert healed["status"] == "estimated" and healed["quotes_fresh"] is True, healed
                 finally:
                     server.shutdown()
                     rev.close(wait=False)
         finally:
             srv.shutdown()
             hub.close()
+            producer.stop()
 
 
 def test_stop_race_generation_and_fail_closed():

@@ -41,6 +41,8 @@ DISPLAY = {"bet365": "Bet365"}
 
 
 class OddsPapi:
+    _log_service = "OddsPapi"
+
     def __init__(self, api_key: str, tournament_ids: list[int], bookmakers: list[str]):
         self.api_key = api_key
         self.tournament_ids = tournament_ids

@@ -24,6 +24,7 @@ from .bet365_chrome import stats as bet365_chrome_stats, tennis_comps as _bc_ten
 from dataclasses import replace
 
 from .arbitrage import alternative, book_ok, classify_opportunities, find_split, find_surebets
+from .providers import error_category as _error_category, provider_labels as _provider_labels
 from .scanner_arb_history import (begin_quiesce, detected, decided, drain_history, interrupt_run_history, quiesced,
                                   scan_admissible)
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
@@ -557,8 +558,8 @@ def _calc_register(notifier, res, parts, best, live: bool = False, silent: bool 
         from . import telegram_calc
         telegram_calc.register(notifier.chat_id, res, parts, getattr(notifier, "bot", ""),
                                None if live else best.event.start.timestamp())
-    except Exception:  # noqa: BLE001
-        log.exception("Registrácia tipu pre kalkulačku zlyhala")
+    except Exception as exc:  # noqa: BLE001
+        log.error("Registrácia tipu pre kalkulačku zlyhala (%s)", _error_category(exc))
 
 
 def build_notifier(live: bool = False):
@@ -575,6 +576,7 @@ def fetch_all(providers) -> list:
     """Sťahuje rôzne stávkovky paralelne; zdroje jednej stávkovky (rovnaká skupina) za sebou,
     aby sa neprekročil jej limit requestov."""
     from concurrent.futures import ThreadPoolExecutor
+    labels = _provider_labels(providers)
     groups: dict[str, list[int]] = {}
     for i, p in enumerate(providers):
         groups.setdefault(getattr(p, "group", str(i)), []).append(i)
@@ -584,8 +586,8 @@ def fetch_all(providers) -> list:
         for i in indices:
             try:
                 results[i] = providers[i].fetch()
-            except Exception:
-                log.exception("Zdroj %s zlyhal", getattr(providers[i], "name", i))
+            except Exception as exc:
+                log.error("Zdroj %s: sťahovanie zlyhalo (%s)", labels[i], _error_category(exc))
 
     with ThreadPoolExecutor(max_workers=len(groups) or 1) as pool:
         list(pool.map(run, groups.values()))
@@ -603,6 +605,7 @@ class BackgroundFeed:
 
     def __init__(self, providers):
         self.providers = providers
+        self._labels = _provider_labels(providers)
         self.results: list = [[] for _ in providers]
         self._cond = threading.Condition()
         self._changed = False
@@ -643,8 +646,9 @@ class BackgroundFeed:
             for i in indices:
                 try:
                     self._publish(i, self.providers[i].fetch())
-                except Exception:
-                    log.exception("Zdroj %s zlyhal", getattr(self.providers[i], "name", i))
+                except Exception as exc:
+                    log.error("Zdroj %s: sťahovanie na pozadí zlyhalo (%s)",
+                              self._labels[i], _error_category(exc))
             self._done[g].set()
             with self._cond:
                 self._cond.notify_all()
@@ -2419,13 +2423,14 @@ def _build_tip(best, group, live: bool, notes: str, notifier, tag: str = "", pre
         parts = tc.make_parts(best, group, notes=notes, alts=alts or [], tag=tag, prefix=prefix, tail=tail)
         amount = tc.chat_amount(notifier.chat_id) if getattr(notifier, "calc_button", False) else None
         return tc.render(parts, amount), parts
-    except Exception:  # noqa: BLE001
-        log.exception("Zloženie tipu cez kalkulačku zlyhalo – posielam pôvodný text")
-        text = prefix + tag + format_message(best, config.CURRENCY, config.WARN_ABOVE) + notes
-        text += "".join("\n\n" + format_alt(sb, t, config.CURRENCY) for t, sb in (alts or []))
-        if len(group) > 1:
-            text += format_others(group[1:4], config.CURRENCY)
-        return text, None
+    except Exception as exc:  # noqa: BLE001
+        log.error("Zloženie tipu cez kalkulačku zlyhalo (%s) – posielam pôvodný text", _error_category(exc))
+    # Mimo except: prípadná chyba formátovania nesmie zdediť citlivý kontext kalkulačky.
+    text = prefix + tag + format_message(best, config.CURRENCY, config.WARN_ABOVE) + notes
+    text += "".join("\n\n" + format_alt(sb, t, config.CURRENCY) for t, sb in (alts or []))
+    if len(group) > 1:
+        text += format_others(group[1:4], config.CURRENCY)
+    return text, None
 
 
 def _has_private(sb) -> bool:
@@ -2505,8 +2510,8 @@ def _private_send(group: list, live: bool) -> None:
         _priv_save()
         log.info("Súkromný tip Stake: %s – %s %s zisk %.2f %%", best.event.home, best.event.away,
                  best.market, best.profit_pct)
-    except Exception:  # noqa: BLE001
-        log.exception("Súkromný tip Stake zlyhal")
+    except Exception as exc:  # noqa: BLE001
+        log.error("Súkromný tip Stake zlyhal (%s)", _error_category(exc))
 
 
 def _all_crypto(sb) -> bool:
@@ -2986,8 +2991,8 @@ def _prov_delivery_worker(q):
                     rec = _sb_dict(sb, first)
                     rec.update(sent_at=time.time(), reason_codes=list(sb.reasons))
                     fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
-        except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť nič
-            log.exception("Doručenie neistého tipu zlyhalo")
+        except Exception as exc:  # noqa: BLE001 – doručenie nesmie zhodiť nič
+            log.error("Doručenie neistého tipu vo fronte zlyhalo (%s)", _error_category(exc))
 
 
 def _prov_deliver_chat(cid, text, mid, allowed):
@@ -2995,8 +3000,8 @@ def _prov_deliver_chat(cid, text, mid, allowed):
     n = _prov_notifier(cid)
     try:
         return send_checked(n, text, allowed, mid)
-    except Exception:  # noqa: BLE001 – doručenie nesmie zhodiť sken
-        log.exception("Doručenie neistého tipu v chate %s zlyhalo", cid)
+    except Exception as exc:  # noqa: BLE001 – doručenie nesmie zhodiť sken
+        log.error("Doručenie neistého tipu v chate zlyhalo (%s)", _error_category(exc))
         return False
 
 
@@ -3465,14 +3470,14 @@ def scan_once(providers, notifier, sent: dict[str, dict],
     # Zatvor príležitosti, ktoré už bránou publikovania neprejdú.
     try:
         _prov_reconcile(ops.provisional, live)
-    except Exception:  # noqa: BLE001 – zosúlaženie nesmie zhodiť sken
-        log.exception("Zosúlaženie neistých tipov zlyhalo")
+    except Exception as exc:  # noqa: BLE001 – zosúlaženie nesmie zhodiť sken
+        log.error("Zosúlaženie neistých tipov zlyhalo (%s)", _error_category(exc))
     # L2: odoslaný tip, ktorého príležitosť skončila (zisk preč / noha zmizla / zápas začal) –
     # jedna záverečná úprava pôvodnej správy; poistka `closed` zabraňuje opakovaniu.
     try:
         _close_stale_sent(sent, notifier, live, active_ekeys)
-    except Exception:  # noqa: BLE001 – zatváranie nesmie zhodiť sken
-        log.exception("Zatváranie odoslaných tipov zlyhalo")
+    except Exception as exc:  # noqa: BLE001 – zatváranie nesmie zhodiť sken
+        log.error("Zatváranie odoslaných tipov zlyhalo (%s)", _error_category(exc))
     if not live and config.CRYPTO_BOOKS:
         try:
             new += _crypto_scan(events, notifier, sent, first_seen, budget)
@@ -3520,8 +3525,8 @@ def scan_once(providers, notifier, sent: dict[str, dict],
         try:
             from . import alerts
             alerts.check(notifier, config.ALERT_STALE_MIN, now)
-        except Exception:  # noqa: BLE001
-            log.exception("Upozornenia zberačov zlyhali")
+        except Exception as exc:  # noqa: BLE001
+            log.error("Upozornenia zberačov zlyhali (%s)", _error_category(exc))
     if not live and config.SEEN_LOG:           # trvalý záznam všetkých nájdených surebetov (aj neodoslaných) – /api/seen
         try:
             global _SEEN

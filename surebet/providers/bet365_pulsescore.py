@@ -203,6 +203,7 @@ LEAGUE_OF_FI: dict[str, str] = {}     # fi zápasu -> kľúč ligy Bet365 ("Euro
 
 class Bet365Main(_Base):
     """Hlavné trhy (1X2 / víťaz) zo všetkých líg – pár requestov."""
+    _log_route = ("pulsescore:bet365", "")
 
     def __init__(self, api_key: str, sports: list[str]):
         super().__init__(api_key)
@@ -270,6 +271,7 @@ class Bet365Main(_Base):
 
 class Bet365Detail(_Base):
     """Over/under a ázijský handicap pre vybrané futbalové ligy (veľké odpovede)."""
+    _log_route = ("pulsescore:bet365", " detail")
 
     def __init__(self, api_key: str, leagues: list[str], max_hours: float = 0, idle_recheck_sec: int = 900,
                  hot_hours: float = 0, warm_recheck_sec: int = 600):
@@ -454,6 +456,7 @@ class Bet365HockeyDetail(_Base):
     vo výpise líg nie sú (tam je len Money Line s predĺžením). Bližšie zápasy sa obnovujú častejšie;
     max. per_round requestov za kolo (spoločný limit Bet365 1 req/s)."""
     name = "Bet365 hokej detail"
+    _log_route = ("pulsescore:bet365", " hokej detail")
     group = "bet365"
 
     def __init__(self, api_key: str, max_hours: float = 32, per_round: int = 8,

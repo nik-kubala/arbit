@@ -19,7 +19,7 @@ from .ingestion.adapter import BatchBuilder, Item
 from .ingestion.contract import NOT_APPLICABLE, WINNER, Fixture, Health, Market, Selection, Semantics, to_json
 from .ingestion.overlap import OverlapConsumer
 from .ingestion.store import OddsStore
-from .ingestion.tests import FakeAdapter
+from .ingestion.tests import FakeAdapter, NativeFakeAdapter
 from .inspector.arb import ArbSearch
 from .inspector.hub import Endpoint, Hub
 from .inspector.overlap_export import OverlapProducer
@@ -31,10 +31,10 @@ def _fixture(info, game, *, dt=0, at=NOW, price=2.08):
     founder = info == FORTUNA
     names = ("Coral Falcons", "Silver Pines")
     market = Market("winner", "Zápas", (
-        Selection("1", names[0], price if founder else 1.86, role="home"),
-        Selection("2", names[1], 1.86 if founder else price, role="away")),
+        Selection("1", names[0], price if founder else 1.86, role="home", extra={"confirmed_at": at}),
+        Selection("2", names[1], 1.86 if founder else price, role="away", extra={"confirmed_at": at})),
         semantics=Semantics(WINNER, 2, scope=NOT_APPLICABLE), confirmed_at=at, observed_at=at)
-    return Fixture("f" if founder else "n", " - ".join(names), game, at, 300, (market,),
+    return Fixture("f" if founder else "n", " - ".join(names), "native-esport", at, 300, (market,),
                    sport="esports", competition="Series", home=names[0], away=names[1],
                    start=NOW + 3600 + dt, observed_at=at, extra={"esport_game": game},
                    refs={"sportradar" if founder else "nike-betradar": "853331"})
@@ -115,14 +115,17 @@ class _ProfileCase(unittest.TestCase):
 
 
 class PublicationTests(_ProfileCase):
-    def _scan(self, game, *, refresh=False):
+    def _scan(self, game, *, refresh=None, receipts=True):
+        """`refresh` je hra v detaile C4; odlišná `game` príde po overení ako nezávislá delta."""
+        proven = receipts and refresh != "lol"
         class Date(datetime):
             @classmethod
             def now(cls, tz=None):
                 return datetime.fromtimestamp(time.time(), tz)
 
         odds = OddsStore(time.time, identity_index=True)
-        left, right = FakeAdapter(FORTUNA.bookmaker, time.time), FakeAdapter(NIKE.bookmaker, time.time)
+        left, right = NativeFakeAdapter(FORTUNA, time.time), FakeAdapter(NIKE.bookmaker, time.time)
+        left.receipts = receipts
         left.put(_fixture(FORTUNA, "cs", at=NOW - 16 if refresh else NOW))
         right.put(_fixture(NIKE, "cs2", dt=60))
         runners = {FORTUNA.key: runtime.Runner(left, odds), NIKE.key: runtime.Runner(right, odds)}
@@ -141,12 +144,15 @@ class PublicationTests(_ProfileCase):
             self.assertEqual(len(bets), 1)
             self.assertTrue(bets[0].event.identity_proof.anchor_bridge)
             if refresh:
-                left.fresh["f"] = _fixture(FORTUNA, game)
+                left.fresh["f"] = _fixture(FORTUNA, refresh)
             result = original(bets, recompute, proofs, outcomes)
             if refresh:
-                self.assertEqual([o["status"] for o in outcomes.values()], ["refreshed"])
+                self.assertEqual(left.refreshes, 1)
+                self.assertEqual([o["status"] for o in outcomes.values()], ["refreshed" if proven else "error"])
+                self.assertEqual(list(proofs.values()), [(NOW, 2.08)] if proven else [None])
             else:
                 self.assertFalse(outcomes)
+            if refresh != game:
                 self.now += 1
                 left.put(_fixture(FORTUNA, game, at=self.now))
                 runners[FORTUNA.key].pump()
@@ -160,8 +166,12 @@ class PublicationTests(_ProfileCase):
         self.assertEqual(sum(r.errors for r in runners.values()), 0)
         self.assertEqual(bridge.one(odds, FORTUNA.bookmaker, "f", False, self.now).esport_game,
                          "lol" if game == "lol" else "cs")
-        self.assertEqual(len(candidates), 1)
         published = json.loads(main.STATE_FILE.read_text())["surebets"]
+        if not proven:
+            # Detail s inou hrou alebo bez dokladu nepotvrdí pôvodného kandidáta, preto zanikne už pri overení.
+            self.assertEqual((count, len(sent), len(published), sink.count, candidates), (0, 0, 0, 0, []))
+            return None, runners
+        self.assertEqual(len(candidates), 1)
         self.assertEqual((count, len(sent), len(published), sink.count, candidates[0].identity_verified),
                          (0, 0, 0, 0, False) if game == "lol" else (1, 1, 1, 1, True))
         return candidates[0], runners
@@ -170,10 +180,16 @@ class PublicationTests(_ProfileCase):
         self._scan("lol")
 
     def test_refreshed_founder(self):
-        self._scan("lol", refresh=True)
+        self._scan("lol", refresh="lol")
+
+    def test_conflict_after_refreshed_founder(self):
+        self._scan("lol", refresh="cs")
 
     def test_refreshed_founder_same_game(self):
-        self._scan("csgo", refresh=True)
+        self._scan("csgo", refresh="csgo")
+
+    def test_refreshed_founder_without_receipt(self):
+        self._scan("csgo", refresh="csgo", receipts=False)
 
     def test_alias_then_conflict_invalidates_saved_tip(self):
         sb, runners = self._scan("cs:go")

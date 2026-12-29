@@ -4,6 +4,7 @@ import re
 from ..ingestion.registry import infos
 
 ID = re.compile("[0-9a-f]{32}")
+SHA = re.compile("[0-9a-f]{64}")
 
 
 def require(condition):
@@ -23,9 +24,17 @@ def identifier(value):
     return type(value) is str and ID.fullmatch(value) is not None
 
 
+def digest(value):
+    return type(value) is str and SHA.fullmatch(value) is not None
+
+
 def registered(book):
     return (type(book) is str and book not in ("chance", "monacobet") and
             book in infos() and infos()[book].prematch)
+
+
+def native(book):
+    return registered(book) and infos()[book].collector_mode == "native"
 
 
 def check_row(row):
@@ -67,11 +76,100 @@ def check_change(change):
     require(type(change["seq"]) is int and 0 < change["seq"] < 2**53)
 
 
-def validate(op, body):
+def _purpose(body):
+    require((body["purpose"] == "collect" and body["ticket"] is None)
+            or (body["purpose"] == "verify" and identifier(body["ticket"])))
+
+
+_TIMES = ("admitted_at", "started_at", "finished_at")
+_BIND = ("obs_hash", "cov_hash", "read_epoch", "read_seq", "delivery_mode")
+
+
+def _binding(body):
+    require(digest(body["obs_hash"]) and digest(body["cov_hash"]) and identifier(body["read_epoch"]))
+    require(type(body["read_seq"]) is int and 0 < body["read_seq"] < 2**53)
+    require(body["delivery_mode"] in ("applied", "preapplied_empty_delta"))
+
+
+def _coverage(fx, purpose):
+    fields(fx, "fixture", "source_complete", "projected_scope", "markets")
+    require(identifier(fx["fixture"]) and type(fx["source_complete"]) is bool)
+    require(fx["projected_scope"] in ("target_only", "full_fixture"))
+    require(purpose != "verify" or fx["projected_scope"] == "target_only")
+    markets = fx["markets"]
+    require(type(markets) is list and len(markets) <= 64)
+    require(markets or (fx["source_complete"] and fx["projected_scope"] == "full_fixture"))
+    for market in markets:
+        fields(market, "market", "prior_market", "state", "at", "provenance", "cells")
+        require(identifier(market["market"]) and
+                (market["prior_market"] is None or identifier(market["prior_market"])))
+        require(market["state"] in ("full", "partial", "retained", "closed", "absent"))
+        require(market["provenance"] in ("market", "tipos_full", "selection", "none"))
+        require(market["at"] is None if market["state"] in ("retained", "absent") else number(market["at"]))
+        require(type(market["cells"]) is list and len(market["cells"]) <= 64)
+        for cell in market["cells"]:
+            fields(cell, "id", "prior_id", "state", "at", "provenance", "offer_hash")
+            require(identifier(cell["id"]) and cell["state"] in ("open", "suspended", "unavailable", "removed"))
+            require(cell["provenance"] in ("market", "tipos_full", "selection", "none"))
+            require(number(cell["at"]) if cell["state"] == "open" else cell["at"] is None)
+            if cell["state"] == "removed":
+                require(identifier(cell["prior_id"]) and cell["offer_hash"] is None)
+            else:
+                require(cell["prior_id"] is None and digest(cell["offer_hash"]))
+
+
+def _proof(proof):
+    fields(proof, "grant_id", "purpose", "ticket", "payload_hash", *_TIMES, *_BIND, "projection_hash", "fixtures")
+    _purpose(proof)
+    _binding(proof)
+    require(identifier(proof["grant_id"]) and digest(proof["payload_hash"]) and digest(proof["projection_hash"]))
+    require(all(number(proof[k]) for k in _TIMES))
+    require(type(proof["fixtures"]) is list and 1 <= len(proof["fixtures"]) <= 64)
+    for fx in proof["fixtures"]:
+        _coverage(fx, proof["purpose"])
+
+
+def _native_request(op, body):
+    common = ("book", "instance", "fence")
+    require(identifier(body.get("instance")) and identifier(body.get("fence")))
+    if op == "permit":
+        fields(body, *common, "purpose", "ticket")
+        _purpose(body)
+    elif op == "valid":
+        if body.get("grant_id") is None:
+            fields(body, *common, "grant_id", "outcome")
+            require(body["outcome"] is None)
+        else:
+            fields(body, *common, "grant_id", *_TIMES, "outcome", "payload_hash")
+            require(identifier(body["grant_id"]) and all(number(body[k]) for k in _TIMES))
+            require((body["outcome"] == "ok" and digest(body["payload_hash"])) or
+                    (body["outcome"] == "not_found" and body["payload_hash"] is None))
+    elif op == "bind":
+        fields(body, *common, "grant_id", *_BIND)
+        require(identifier(body["grant_id"]))
+        _binding(body)
+    else:
+        fields(body, *common, "seq", "rows", "proof")
+        require(type(body["seq"]) is int and 0 < body["seq"] < 2**53)
+        require(type(body["rows"]) is list and len(body["rows"]) <= 64)
+        for row in body["rows"]:
+            check_row(row)
+        if body["proof"] is not None:
+            _proof(body["proof"])
+
+
+def validate(op, body, *, local=False):
     require(type(body) is dict and registered(body.get("book")))
+    is_native = native(body["book"])
+    if is_native and op in ("permit", "valid", "bind", "ingest"):
+        # Only the original in-process interface has instance-less calls.
+        # Neither Channel nor a negotiated lease may use those shapes.
+        if not local or "instance" in body or op == "bind":
+            return _native_request(op, body)
     if op == "lease":
+        require(local or not is_native or "handled" in body)
         fields(body, "book", "instance", "status", "lag_ms", "ceiling", *(("handled",) if "handled" in body else ()))
-        require("handled" not in body or identifier(body["handled"]))
+        require(body.get("handled") is None or identifier(body["handled"]))
         require(body["status"] in ("ready", "offline", "hold", "stop") and identifier(body["instance"]))
         require(type(body["lag_ms"]) is int and 0 <= body["lag_ms"] <= 3_600_000)
         require(number(body["ceiling"]) and .05 <= body["ceiling"] <= 100)

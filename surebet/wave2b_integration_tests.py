@@ -32,8 +32,9 @@ from .bookmakers.nike import mapping as nike_mapping
 from .bookmakers.tipos import adapter as tipos_adapter
 from .ingestion import contract, freshness, overlap, refresh as refresh_mod, wire
 from .ingestion.contract import Batch, Fixture, Health, Market, Selection, Semantics
-from .ingestion.runtime import Runner
+from .ingestion.registry import infos
 from .ingestion.store import OddsStore, SourceView
+from .ingestion.tests import native_producer
 from .ingestion.transport import http as http_mod
 from .ingestion.transport import proxy as proxy_mod
 from .inspector import arb as arb_mod
@@ -77,8 +78,8 @@ def _make_fixture(fid: str, home: str, away: str, *, now: float, start_at: float
         type_id="winner",
         status=status,
         selections=(
-            Selection(id=f"{market_id}:h", name=home, price=price_h, role="home", status=status),
-            Selection(id=f"{market_id}:a", name=away, price=price_a, role="away", status=status),
+            Selection(f"{market_id}:h", home, price_h, status, "home", extra={"confirmed_at": cat}),
+            Selection(f"{market_id}:a", away, price_a, status, "away", extra={"confirmed_at": cat}),
         ),
         semantics=Semantics(family="winner", period="match", scope="na", way=2),
         observed_at=cat,
@@ -190,7 +191,8 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                              price_h=2.20, price_a=1.70, refs={"sportradar": "9001"})
         fx_n = _make_fixture("n1", "Novak Djokovic", "Jannik Sinner", now=now - 40.0, start_at=start,
                              price_h=1.70, price_a=2.15, refs={"sportradar": "9001"})
-        st_fortuna.apply(_snap("FortunaSK", "prematch", (fx_f,), now - 40.0))
+        _en = {"FortunaSK": infos()["fortuna"], "NikeSK": infos()["nike"]}
+        producer = native_producer(_en["FortunaSK"], st_fortuna, fx_f)
         st_nike.apply(_snap("NikeSK", "prematch", (fx_n,), now - 40.0))
 
         refresh_calls: list[refresh_mod.RefreshRequest] = []
@@ -206,13 +208,8 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                 p_h = 2.18 if mode[0] == "confirm" else 1.50
                 upd = _make_fixture("f1", "Novak Djokovic", "Jannik Sinner", now=t_cur, start_at=start,
                                     price_h=p_h, price_a=1.70, refs={"sportradar": "9001"})
-                st_fortuna.apply(_snap("FortunaSK", "prematch", (upd,), t_cur))
-                return refresh_mod.RefreshResult(
-                    request_id=req.request_id, candidate_id=req.candidate_id,
-                    bookmaker=req.bookmaker, fixture_id=req.fixture_id,
-                    status=refresh_mod.STATUS_REFRESHED, fixture_confirmed_at=t_cur,
-                    markets={"m1": {"confirmed_at": t_cur}}, matched_requested_markets=True, matched_requested_selections=True,
-                )
+                producer.adapter.fresh["f1"] = upd
+                return producer.refresh(req)
             p_a = 2.12 if mode[0] == "confirm" else 1.50
             upd = _make_fixture("n1", "Novak Djokovic", "Jannik Sinner", now=t_cur, start_at=start,
                                 price_h=1.70, price_a=p_a, refs={"sportradar": "9001"})
@@ -228,8 +225,6 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
             {("FortunaSK", "prematch"): st_fortuna, ("NikeSK", "prematch"): st_nike},
             handle_refresh,
         )
-        _en = {"FortunaSK": hub_mod.BookmakerInfo("fortuna", "FortunaSK", "Fortuna", ""),
-               "NikeSK": hub_mod.BookmakerInfo("nike", "NikeSK", "Niké", "")}
         try:
             hub = hub_mod.Hub([hub_mod.Endpoint(export_url, "test")], _en, clock=lambda: t_box[0],
                               history_dir=os.path.join(td, "hist"))
@@ -285,6 +280,8 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                 t_box[0] += 1
                 ack_only = arb.revalidate_opportunity(opp["key"], force=True)["revalidation"]
                 assert ack_only["status"] == "invalidated", ack_only
+                native_leg = next(l for l in ack_only["legs"] if l["bookmaker"] == "FortunaSK")
+                assert native_leg["error"] == "missing_native_receipt", native_leg
 
                 # 1C: Pokles kurzu pri force revalidácii -> invalidated!
                 mode[0] = "drop"
@@ -300,7 +297,8 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                                         price_h=2.45, price_a=1.68, refs={"sportradar": "9001"})
                 fx_n_hi = _make_fixture("n1", "Novak Djokovic", "Jannik Sinner", now=t_box[0], start_at=start,
                                         price_h=1.68, price_a=2.45, refs={"sportradar": "9001"})
-                st_fortuna.apply(_snap("FortunaSK", "prematch", (fx_f_hi,), t_box[0]))
+                producer.adapter.put(fx_f_hi)
+                producer.pump()
                 st_nike.apply(_snap("NikeSK", "prematch", (fx_n_hi,), t_box[0]))
                 hub.poll(hub.endpoints[0])
                 arb.run_once()
@@ -318,30 +316,21 @@ def test_1_end_to_end_revalidation_and_settlement_and_high_roi():
                 hub.close()
         finally:
             export_srv.shutdown()
+            producer.stop()
 
         # 1E: Scanner Runner.refresh(req) jednovolanie
-        from types import SimpleNamespace
-        class _DummyAdapter:
-            info = SimpleNamespace(bookmaker="FortunaSK", sources=("prematch",), family="fortuna")
-            def __init__(self):
-                self.calls = 0
-            def start(self): pass
-            def stop(self): pass
-            def collect(self): return []
-            def refresh(self, fid, *, market_ids=None, deadline_ms=None, force_fresh=False):
-                self.calls += 1
-                return refresh_mod.RefreshResult(
-                    request_id="", candidate_id=None, bookmaker="FortunaSK", fixture_id=fid,
-                    status=refresh_mod.STATUS_REFRESHED, fixture_confirmed_at=now,
-                    markets={"m1": {"confirmed_at": now}},
-                )
-
-        da = _DummyAdapter()
-        st_r = OddsStore(clock=lambda: now)
-        st_r.apply(_snap("FortunaSK", "prematch", (fx_f,), now - 40.0))
-        runner = Runner(da, st_r)
-        rr = runner.refresh(refresh_mod.RefreshRequest(bookmaker="FortunaSK", fixture_id="f1", market_ids=("m1",)))
-        assert rr.ok and da.calls == 1
+        runner = native_producer(_en["FortunaSK"], OddsStore(clock=lambda: now), fx_f)
+        try:
+            runner.adapter.fresh["f1"] = _make_fixture(
+                "f1", "Novak Djokovic", "Jannik Sinner", now=now, start_at=start,
+                price_h=2.18, price_a=1.70, refs={"sportradar": "9001"})
+            req = refresh_mod.RefreshRequest("FortunaSK", "f1", market_ids=("m1",), selection_ids=("m1:h",))
+            rr = runner.refresh(req)
+            assert rr.status == "refreshed" and runner.adapter.refreshes == 1, rr.error
+            assert rr.receipt.targets(req) and rr.markets["m1"]["prices"] == {"m1:h": 2.18}
+            assert rr.markets["m1"]["selection_confirmed_at"] == {"m1:h": now}
+        finally:
+            runner.stop()
 
 
 def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
@@ -379,8 +368,7 @@ def test_2_incorrect_match_and_review_queue_and_xlsx_roundtrip():
             lambda req: refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
                                                   refresh_mod.STATUS_FRESH_ENOUGH, fixture_confirmed_at=now),
         )
-        _en = {"FortunaSK": hub_mod.BookmakerInfo("fortuna", "FortunaSK", "Fortuna", ""),
-               "NikeSK": hub_mod.BookmakerInfo("nike", "NikeSK", "Niké", "")}
+        _en = {"FortunaSK": infos()["fortuna"], "NikeSK": infos()["nike"]}
         try:
             hub = hub_mod.Hub([hub_mod.Endpoint(export_url, "test")], _en, clock=lambda: now,
                               history_dir=os.path.join(td, "hist"))
@@ -896,8 +884,7 @@ def test_6_inspector_pipeline_performance_benchmark():
             lambda req: refresh_mod.RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
                                                   refresh_mod.STATUS_FRESH_ENOUGH, fixture_confirmed_at=now),
         )
-        _en = {"FortunaSK": hub_mod.BookmakerInfo("fortuna", "FortunaSK", "Fortuna", ""),
-               "NikeSK": hub_mod.BookmakerInfo("nike", "NikeSK", "Niké", "")}
+        _en = {"FortunaSK": infos()["fortuna"], "NikeSK": infos()["nike"]}
         try:
             hub = hub_mod.Hub([hub_mod.Endpoint(export_url, "bench")], _en, clock=lambda: now,
                               history_dir=os.path.join(td, "hist"))

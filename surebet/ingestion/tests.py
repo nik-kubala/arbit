@@ -118,6 +118,31 @@ class FakeAdapter(Adapter):
         self.boosted += list(fixture_ids)
 
 
+class NativeFakeAdapter(FakeAdapter):
+    """Detail zdroja s časmi výberov dodáva test. Doklad aj zápis overuje skutočný Runner."""
+
+    def __init__(self, info: BookmakerInfo, clock):
+        assert info.collector_mode == "native"
+        super().__init__(info.bookmaker, clock)
+        self.info = info
+        self.receipts = True
+
+    def refresh(self, fixture_id, *, capture, **kwargs):
+        ok = super().refresh(fixture_id)
+        if ok and self.receipts and (fx := self.fresh[fixture_id]) is not None:
+            capture(fx, fx.confirmed_at)
+        return ok
+
+
+def native_producer(info: BookmakerInfo, store: OddsStore, fx: Fixture) -> runtime.Runner:
+    adapter = NativeFakeAdapter(info, store.now)
+    adapter.health = Health(True, "ok", (), 60.0)
+    adapter.put(fx)
+    runner = runtime.Runner(adapter, store)
+    runner.pump()
+    return runner
+
+
 def scan(now: float, *adapters: FakeAdapter, live: bool = False, store: OddsStore | None = None):
     """Celá cesta ako v scanneri: adaptér -> store -> bridge -> matcher -> arbitráž."""
     store = store or OddsStore(clock=lambda: now)

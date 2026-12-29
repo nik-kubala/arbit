@@ -41,6 +41,26 @@ platnosť. Spracovanie boxov a tipov ostáva v `mapping.py` a `cdp_source.py`.
 `sportEventId` označuje zápas, `betId` trh a `marketId` jeho typ. Výber určuje `tip` v bunke `selectionGrid`.
 Opakované kódy tipov nepreukazujú presný výber. Účastníci sa priradia pri šablóne `H2H` s dvojicou mien.
 
+`validationRules.minMultiple > 1` vylúči sólo stávku (`combo_only`). `NativeLimits` eviduje časy
+pravidiel oddelene od cien, najprv pri zozname, potom pri detaile zápasu. Aj oneskorený zoznam
+alebo detail môže doložiť zákaz. Sám tým nevráti odstránený trh ani neobnoví kurz. `extra.min_multiple_at`
+uvádza čas posledného zákazu, ak sa líši od času ceny. `detail_confirmed_at` označuje pôvod detailu.
+
+Zákaz platí pre obe časti 1X2/dvojtip pri zhode `betId`, typu, parametrov, variantu a rozsahu.
+Stačí zhodná podmnožina tipov vrátane názvov. Každý zákaz ruší iba striktne novší úplný detail
+s celočíselným `minMultiple=1`, jednoznačnou stávkou, zhodným zápasom, tímami, štartom a overenou
+mriežkou pokrývajúcou obmedzené tipy. Nezaradená časť dvojtipu taký dôkaz neumožňuje.
+Pri rovnakom `captured_at` musí byť daná mriežka vo všetkých úplných súpisoch vrátane oneskorených.
+Prázdny súpis teda spochybní jednotku z toho istého času. Kratší zoznam ani čiastočný detail
+do porovnania nevstupujú. Rozpor sám zákaz nevytvára. Zostáva najvyššie nezrušené minimum.
+Význam nuly nie je doložený. Hodnota minima sa podľa [C1](../../SHARED_CONTRACTS.md) exportuje iba
+v `extra.min_multiple`; pri nule chýba rovnako ako pri chýbajúcom pravidle.
+Účinné minimum sa uplatní až pri exporte. Po uvoľnení zostane pri cene výslovná `1`, ak ju
+niesla pôvodná odpoveď. Pri rovnakom čase a zhodnej mriežke má uzamknutý tip prednosť
+pred otvoreným v oboch poradiach. Jeho potvrdenie obnoví až novšia otvorená ponuka.
+Nula, chýbajúce pravidlo, zoznam ani neúplný detail zákaz nezrušia. Bez známeho zákazu zostáva
+v platnosti pôvodný výpočet spoločného mosta.
+
 ## Konfigurácia, spustenie, testy
 
 Pri povolenom zdroji číta Scanner `/odds/v1` z `INGEST_REMOTE` alebo `CDP_GATEWAY_URL`. Zber vyžaduje
@@ -56,3 +76,21 @@ skontroluj `overview_reconfirmed_markets` a čas detailu.
 
 Menu sa striedajú po častiach. Zastavenie na limite strán, chýbajúci kurzor alebo opakovanie strany nedokazuje
 koniec ponuky. Ani úplný detail jedného zápasu nepotvrdzuje celé menu.
+
+Na aktuálnu mriežku sa ráta jeden záznam. Ďalšie minimá a chýbajúce mriežky majú spolu limit
+64 záznamov na zápas, 32 tipov na kľúč, 16 parametrov a 256 znakov na textovú zložku kľúča.
+Pri prekročení sa výstup detailu pozastaví bez vytvorenia konfliktu identity.
+
+Na porovnanie súpisov si zápas drží prieniky identít bez cien, najviac 64 časov a štyri rôzne
+množiny. Zhodné množiny zdieľajú pamäť. Pri prekročení sa vyradia najdlhšie nepoužité časy
+podľa doručenia. Súpis starší alebo súčasný s vyradeným časom už nezaloží nový dôkaz jednotky,
+môže však vyvrátiť poslednú uchovanú.
+
+Pravidlá sa vedú osobitne pre každý doložený štart zápasu; návrat na pôvodný termín obnoví jeho zákazy.
+Pri zhodnom ID zápasu, športe a tímoch môže zákaz z nového termínu čakať aj bez spoločnej
+referencie či ID súťaže. Ak pôvodnej hlavičke niektorý identifikátor chýba, zákaz si ho uchová
+z prichádzajúcej odpovede. Keď sa nový termín stane aktívnym, rozpor s jeho hlavičkou
+vyradí čakajúci zákaz. Ceny a časy pôvodného termínu
+sa nemenia, kým presun nepotvrdí úplný detail. Pri prekročení limitu 64 sa pozastaví iba dotknutý
+termín; ak ho nemožno určiť alebo pribudne druhý, zápas ostane pozastavený až do vymazania.
+Vymazaním zápasu pamäť zaniká.

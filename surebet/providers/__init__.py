@@ -6,10 +6,122 @@ a zaregistruješ ju v build_providers() v main.py.
 from __future__ import annotations
 
 import logging
+import sqlite3
+import sys
 import threading
 import time
+from types import ModuleType
+
+try:
+    import requests as _requests
+except ImportError:
+    _requests = None
+
+from ..ingestion import registry
 
 log = logging.getLogger(__name__)
+_ROOT_PKG = __package__.rpartition(".")[0] or "surebet"
+
+# Poradie je dôležité: ConnectTimeout je aj ConnectionError a chyby requests sú OSError.
+_ERROR_CATEGORIES = (
+    *(((_requests.Timeout, "requests.Timeout"),
+       (_requests.ConnectionError, "requests.ConnectionError"),
+       (_requests.HTTPError, "requests.HTTPError")) if _requests is not None else ()),
+    (sqlite3.OperationalError, "sqlite3.OperationalError"),
+    (sqlite3.IntegrityError, "sqlite3.IntegrityError"),
+    (sqlite3.DatabaseError, "sqlite3.DatabaseError"),
+    (sqlite3.Error, "sqlite3.Error"),
+    (ValueError, "ValueError"),
+    (TypeError, "TypeError"),
+    (AttributeError, "AttributeError"),
+    (LookupError, "LookupError"),
+    (TimeoutError, "TimeoutError"),
+    (ConnectionError, "ConnectionError"),
+    (OSError, "OSError"),
+    (RuntimeError, "RuntimeError"),
+)
+
+
+def error_category(exc: BaseException) -> str:
+    """Do logu patrí len známa kategória, nie vstup, názov vlastnej výnimky ani reťaz príčin."""
+    for category, label in _ERROR_CATEGORIES:
+        if issubclass(type(exc), category):
+            return label
+    return "Exception"
+
+
+def _source_names() -> dict[str, str | None]:
+    """Zostav projekciu INFO vrátane starých ciest. Nejednoznačný alias nemá názov."""
+    names: dict[str, str | None] = {}
+    for info in registry.infos().values():
+        if type(info.bookmaker) is not str:
+            continue
+        for route in (info.key, info.bookmaker, *info.replaces):
+            if type(route) is str and names.setdefault(route, info.bookmaker) != info.bookmaker:
+                names[route] = None
+    return names
+
+
+def provider_labels(providers) -> list[str]:
+    """Pred spustením zdrojov oddeľ ich diagnostickú identitu od premenlivého stavu."""
+    names = _source_names()
+    labels = []
+    for i, provider in enumerate(providers):
+        label = provider_label(provider, i, names)
+        if type(provider) is Throttled:
+            # Obal spracuje chybu sám, preto potrebuje rovnaké číslo ako skener.
+            provider._log_label = label + " (neznámy)" if label == f"#{i}" else label
+        labels.append(label)
+    return labels
+
+
+def provider_label(provider, index: int | None = None, names=None) -> str:
+    """Iba trieda definovaná v balíku a známe metadáta, nikdy provider.name."""
+    fallback = f"#{index}" if index is not None else "neznámy"
+    try:
+        if type(provider) is Throttled:
+            provider = provider.provider
+        cls = type(provider)
+        if type(cls) is not type:
+            return fallback
+        module = sys.modules.get(cls.__module__)
+        if type(module) is not ModuleType or vars(module).get(cls.__name__) is not cls:
+            return fallback
+        if names is None:
+            names = _source_names()
+        if cls.__module__ == f"{_ROOT_PKG}.ingestion.runtime" and cls.__name__ == "IngestProvider":
+            key, live = provider.runner.adapter.info.key, provider.live
+            if type(key) is str and type(live) is bool and names.get(key):
+                return names[key] + (" LIVE" if live else " PREMATCH")
+            return fallback
+        if not cls.__module__.startswith(__package__ + "."):
+            return fallback
+        # Priame deklarácie triedy sa nededia do neznámych podtried.
+        fixed = vars(cls).get("_log_service")
+        if type(fixed) is str:
+            return fixed
+        route = vars(cls).get("_log_route")
+        if route:
+            key, suffix = route
+            label = names.get(key)
+            return label.removesuffix("SK") + suffix if label else fallback
+        if cls is vars(module).get("ExtensionFeed"):
+            book = provider.book
+            if type(book) is str:
+                label = names.get(f"ext:{book}", names.get(book))
+                if label:
+                    return label + " (rozšírenie)"
+        elif cls is vars(module).get("BookLiveWS") or cls is vars(module).get("PulseScoreBook"):
+            slug = provider.book
+            if type(slug) is str:
+                pulse = sys.modules.get(f"{__package__}.pulsescore")
+                legacy = vars(pulse).get("BOOK_NAMES", {}) if type(pulse) is ModuleType else {}
+                label = names.get(f"pulsescore:{slug}", legacy.get(slug))
+                if type(label) is str:
+                    return label + (" LIVE (WS)" if cls is vars(module).get("BookLiveWS") else "")
+    except Exception:  # noqa: BLE001 – neúplné metadáta nesmú prekryť pôvodnú chybu zdroja
+        pass
+    return fallback
 
 
 # Rodiny stávkoviek LEGACY zdrojov (WP3.4/K9): zdroje tej istej rodiny nesmú tvoriť surebet
@@ -51,6 +163,7 @@ class Throttled:
 
     def __init__(self, provider, interval: int, name: str, group: str | None = None):
         self.provider, self.interval, self.name = provider, interval, name
+        self._log_label = provider_label(self)
         # Zdroje s rovnakou skupinou zdieľajú limit (napr. 1 req/s na Bet365) -> idú za sebou
         self.group = group or name
         self._last = 0.0
@@ -60,8 +173,12 @@ class Throttled:
         if time.time() - self._last >= self.interval:
             try:
                 self._cache = self.provider.fetch()
-            except Exception:  # noqa: BLE001
-                log.exception("%s zlyhal – skúsim znova o 60 s", self.name)
+            except Exception as exc:  # noqa: BLE001
+                log.error(
+                    "Zdroj %s: sťahovanie zlyhalo (%s) – skúsim znova o 60 s",
+                    self._log_label,
+                    error_category(exc),
+                )
                 self._last = time.time() - self.interval + 60
                 return self._cache
             # Keď nič neprišlo (chyba), skús znova o 5 min namiesto čakania na celý interval
@@ -70,7 +187,7 @@ class Throttled:
                 interval = self.provider.next_interval(interval)
             wait = interval if self._cache else min(interval, 300)
             self._last = time.time() - (self.interval - wait)
-            log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", self.name, len(self._cache), wait)
+            log.info("%s: stiahnuté %d zápasov (ďalšie o %d s)", self._log_label, len(self._cache), wait)
         return self._cache
 
 
