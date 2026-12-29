@@ -42,7 +42,17 @@ Izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň repozitára. Py
 - `node "$PYTHONPATH/tools/bet365-cdp/test-synottip-capture-epoch.mjs"`: syntetické odpovede CDP,
   skutočný plánovač, spoločný detail, front a gzip. Pri zmene plánu zostávajú pôvodné značky aj čas.
 
-Pre túto zmenu nebežali HTTP, Chrome ani Inspector E2E. Nasledujúce výsledky sú východiskové.
+### Plné pokusy v automate
+
+Ten istý test Node ukazuje, že po zmene `GameIds` má lokálne prerušenie ďalšieho pokusu rovnaký
+`state()` aj plán ako pred prerušením. V `full_attempts` sa `confirmed` zmení na `unfinished`.
+Test zahŕňa oneskorené a cudzie potvrdenia, prerušenie pred prvou i poslednou stranou, 24 aktívnych
+kategórií pri 21 vo F2, vyradenie a strop 64 záznamov. Sanitizovaný zoznam Tiposu (15 zápasov)
+overuje spoločný formát; potvrdenie v teste je syntetické.
+
+S F2 aj bez F2 je výslovná nula platná aj bez `EventTree`: pred presným potvrdením je pokus
+`unknown`, po ňom `confirmed`. Prázdny strom bez počtu, nečitateľná obálka a rozpor v počtoch
+medzi stranami zostávajú `unfinished`. Prehratie cez `CaptureSource` overilo obe cesty dekódovania.
 
 ### Východisková kontrola z 26. 12. 2026
 

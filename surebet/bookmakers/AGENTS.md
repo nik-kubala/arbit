@@ -77,6 +77,8 @@ permission to continue unchanged.
   `auth_required` within a rolling 5 minutes, then explicit recovery. Record the first nine without stopping the
   source, without aggressive retries and without treating them as fresh data. Count each response once. Not valid
   for 403, 407, 429, challenges or explicit denials. Verify the effective implementation before relying on it.
+  Local `budgets.synottip.full_attempts` covers active categories including those outside F2.
+  Keep correlation in generation-local RAM; absent ACK is unknown and never a retry signal.
 
 ## 5. Proxy
 

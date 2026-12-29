@@ -45,6 +45,22 @@ Zo splatných kategórií čakajúcich aspoň 150 s (polovicu TTL F2) vyberie na
 inak rozhoduje priorita a vek. Čakanie sa počíta od začiatku pokusu aj po neúplnej dávke.
 Čas pokusu nepotvrdzuje kurzy. [Offline meranie](VERIFICATION.md#poradie-kategórií).
 
+### Plné pokusy v automate
+
+Lokálny `status.json` → `budgets.synottip.full_attempts` počíta posledný **plný** pokus každej
+aktívnej kategórie aj mimo filtra F2. `collector_state.f2` ukazuje len nastavené kategórie F2
+z prvých 64 podľa ID; `last_full_at` a `ack` patria dočasnému základu filtra.
+
+- `confirmed`: lokálne ukončená dávka a presný `full_pass` v aktuálnom pláne tej istej generácie a epochy.
+- `unfinished`: pokus stále beží alebo sa lokálne nedokončil.
+- `unknown`: lokálne ukončený pokus bez jednoznačného potvrdenia. Ticho nerozlíši oneskorenie,
+  nedoručenie a odmietnutie. Neskorý dôkaz platí len pre zhodný pokus.
+- `untracked`: kategórie bez pokusu alebo nad limitom 64 záznamov v RAM. Vyradením kategórie jej záznam zaniká.
+
+Bez aktuálnej väzby alebo pripojeného zberača je súhrn `null`. Výmena generácie, epochy alebo zberača
+začína odznova. Čas poslednej úplnej dávky vedie Gateway v `package.f2` ako `full_at`.
+Počty neurčujú čerstvosť výberov, príčinu výpadku ani ďalší postup zberu.
+
 ## Prečo táto stratégia
 
 Zoznam s viacerými `GameIds` pokryje veľa trhov jednou požiadavkou. Rozdiel medzi požadovanými typmi a
