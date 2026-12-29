@@ -64,6 +64,8 @@ permission to continue unchanged.
   and local parser/ingestion failures. Never collapse them into a generic "authentication required".
 - **Stale persisted errors:** check timestamp and provenance before calling a source blocked. An old stored
   429/401/challenge is not a new upstream response.
+- Monitor counts PREMATCH responses from `PoliteHTTP.metrics()` and CDP `traffic.mjs` windows (C14).
+  Preserve their source, timestamps and unknown values; never add overlapping windows.
 - Log timestamp, source, operation, method, path, status, content type, `Retry-After`, safe parameters and
   correlation ID. Never log cookies, tokens, credentials or sensitive bodies.
 - Never return an empty market list for an access challenge without a clear source status and reason.

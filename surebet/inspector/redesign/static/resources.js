@@ -180,6 +180,12 @@ function services(data, state, update) {
   const count = rows.filter(r => r.commit).length;
   const drift = data.drift === true ? 'Rôzne revízie' : data.drift === false ? 'Zhodné známe revízie' : 'Bez porovnania revízií';
   const td = (...children) => h('td', ...children);
+  const processMemory = s => {
+    if (!data.pss_expires_at || !s.pids) return null;
+    return h('div', { class: 'rs-note rs-memory' },
+      h('span', `RSS ${memorySize(s.rss_mb)}`),
+      h('span', `PSS ${memorySize(s.pss_mb)} · ${fmt.num(s.pss_pids)}/${fmt.num(s.pids)}`));
+  };
   return panel(bar(h('h2', 'Služby'), rows.length ? h('span', { class: 'rs-status',
     dataset: { tone: data.drift ? 'warning' : 'neutral' } }, `${drift} · ${count}/${rows.length}`) : null),
     rows.length ? [
@@ -187,12 +193,30 @@ function services(data, state, update) {
         h('thead', h('tr', ['Služba', 'Stav', 'RAM', 'CPU', 'Reštarty', 'Commit'].map(t => h('th', { scope: 'col' }, t)))),
         h('tbody', rows.slice(0, state.expanded ? rows.length : 6).map(s =>
           h('tr', h('th', { scope: 'row' }, s.name), td(stateLabel(s.active)),
-            td(memorySize(s.memory_mb)),
+            td(memorySize(s.memory_mb), processMemory(s)),
             td(fmt.pct(s.cpu_pct, 1)), td(fmt.num(s.restarts)), td(s.commit || '–'))))),
-      bar(note('100 % CPU = jedno jadro · – bez údaja'),
+      bar(note('RAM = cgroup · RSS a PSS za strom služby · PSS: zmerané / nájdené procesy · 100 % CPU = jedno jadro · – bez údaja'),
         rows.length > 6 ? h('button', { class: 'rs-link', dataset: { focus: 'more' },
           onclick: () => update('expanded', !state.expanded) }, state.expanded ? 'Zobraziť menej' : `Všetky služby (${rows.length})`) : null),
     ] : note('Zoznam služieb nie je dostupný.'));
+}
+
+function httpSources(data, now) {
+  const rows = data.state === 'fresh' && data.monitor_state === 'fresh' ? data.http_sources || [] : [];
+  const clock = t => new Date(t * 1000).toLocaleTimeString('sk-SK', { hour12: false });
+  const count = n => h('td', n > 0 ? badge('warning', fmt.num(n)) : fmt.num(n));
+  return panel(bar(h('h2', 'HTTP odpovede zberačov'), note('PREMATCH · posledných 60 s do času merania')),
+    rows.length ? [
+      h('table', { class: 'obs-table rs-http', 'aria-label': 'HTTP odpovede podľa zdroja' },
+        h('thead', h('tr', ['Zdroj', 'HTTP 403', 'HTTP 429', 'Odpovede · interval'].map(t => h('th', { scope: 'col' }, t)))),
+        h('tbody', rows.map(r => {
+          const current = isNum(r.expires_at) && r.expires_at > now && isNum(r.at) && isNum(r.since);
+          return h('tr', h('th', { scope: 'row' }, r.name, note(r.mode === 'cdp' ? 'CDP' : 'HTTP')),
+            count(current ? r.http_403 : null), count(current ? r.http_429 : null),
+            h('td', current ? `${fmt.num(r.responses)} · ${clock(r.since)} – ${clock(r.at)}` : '–'));
+        }))),
+      note('HTTP: dokončené odpovede. CDP: sieťové odpovede karty vrátane externých zdrojov. – bez čerstvého merania.'),
+    ] : note('Merania zdrojov nie sú dostupné.'));
 }
 
 export function backupStatus(b) {
@@ -308,12 +332,13 @@ async function loadSnapshot(signal) {
 
 export function mountResources(root, { doc = document, load = loadSnapshot } = {}) {
   const state = { range: '1h', metric: 'cpu', expanded: false, profile: null };
-  let closed = false, timer, expiry, pssExpiry, request, data, live, profilePanel, profileKey;
+  let closed = false, timer, expiry, pssExpiry, httpExpiry, request, data, live, profilePanel, profileKey;
   let latestHost = 0, latestSample = 0, latestNow = 0, deniedThrough = 0;
   let serverOffset = -Infinity;
   function clearExpiry() {
     clearTimeout(expiry);
     clearTimeout(pssExpiry);
+    clearTimeout(httpExpiry);
   }
   function expireMonitor() {
     clearExpiry();
@@ -329,8 +354,14 @@ export function mountResources(root, { doc = document, load = loadSnapshot } = {
       live = h('div', { class: 'rs-live' });
       root.replaceChildren(live);
     }
+    const now = (Date.now() + serverOffset) / 1000;
+    clearTimeout(httpExpiry);
+    if (data.monitor_state === 'fresh') {
+      const deadlines = (data.http_sources || []).map(r => r.expires_at).filter(t => isNum(t) && t > now);
+      if (deadlines.length) httpExpiry = setTimeout(draw, Math.ceil((Math.min(...deadlines) - now) * 1000));
+    }
     live.replaceChildren(...summary(data), ...trends(data, state, update, width),
-      h('div', { class: 'rs-split' }, services(data, state, update), backups(data)));
+      h('div', { class: 'rs-split' }, services(data, state, update), backups(data)), httpSources(data, now));
     // Keep the native select and the scrollable SVG mounted on a normal refresh.
     const items = data.profiles?.items || [];
     if (!items.some(p => p.key === state.profile)) state.profile = items[0]?.key ?? null;
@@ -389,9 +420,9 @@ export function mountResources(root, { doc = document, load = loadSnapshot } = {
         if (validFor < 0) return expireMonitor();
         expiry = setTimeout(expireMonitor, Math.floor(validFor) + 1);
         const remaining = isNum(data.pss_expires_at) ? data.pss_expires_at * 1000 - current : 0;
-        if (remaining <= 0) data = { ...data, pss_state: 'unavailable' };
+        if (remaining <= 0) data = { ...data, pss_state: 'unavailable', pss_expires_at: null };
         else pssExpiry = setTimeout(() => {
-          data = { ...data, pss_state: 'unavailable' };
+          data = { ...data, pss_state: 'unavailable', pss_expires_at: null };
           draw();
         }, Math.ceil(remaining));
       }

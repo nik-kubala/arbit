@@ -30,6 +30,9 @@
 #resources .obs-table { margin-bottom: 10px; }
 #resources .obs-table th { overflow-wrap: anywhere; }
 #resources .obs-table td { white-space: nowrap; }
+.rs-memory { display: grid; font-variant-numeric: tabular-nums; }
+.rs-http th .rs-note { margin-left: 8px; }
+.rs-http td { font-variant-numeric: tabular-nums; }
 #resources dl { margin: 17px 0; display: grid; grid-template-columns: auto 1fr; gap: 12px; font-size: 13px; }
 #resources dt { color: var(--muted); }
 #resources dd { text-align: right; margin: 0; font: 13px var(--mono); }
@@ -70,4 +73,6 @@
   #resources .obs-table :is(td,th) { border: 0; text-align: left; padding-block: 3px; }
   #resources .obs-table :is(td,th):nth-child(2) { grid-row: 2; color: var(--muted); }
   #resources .obs-table :is(td,th):nth-child(6) { grid-column: 2 / 4; text-align: right; color: var(--muted); }
+  #resources .rs-http :is(td,th):nth-child(2) { grid-area: 1 / 2; }
+  #resources .rs-http :is(td,th):nth-child(4) { grid-column: 1 / 4; color: var(--muted); }
 }

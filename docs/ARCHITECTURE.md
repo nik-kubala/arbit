@@ -30,6 +30,9 @@ identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
   explicitný vzdialený export `reference_only`; tým sa nepovoľuje producent.
   Gateway vynechá chýbajúci alebo chybný CDP zdroj aj zdroj bez rozpočtu.
   Neplatná globálna konfigurácia a konflikt zámkov stále zastavia štart.
+- **Monitor:** `server/monitor.py` meria stromy služieb podľa cgroup. `server/http_status.py`
+  číta okná odpovedí z lokálneho stavu aktívnych zberačov podľa `INFO.collector_mode`.
+  Obsidian Server dostáva cez `GET /api/resources` iba [súhrny a platnosť meraní](SHARED_CONTRACTS.md#diagnostika-servera).
 - **Relácie:** `INFO.session` určuje poradie, názvy, aliasy, politiku explicitnej
   priamej trasy a najvyššiu povolenú rolu. Pohľady v `surebet/bookmaker_registry.py`
   používajú proxy, relácie prehliadača, Ledger, Analytics a pilot. Nová SK relácia

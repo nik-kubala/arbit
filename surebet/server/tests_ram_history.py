@@ -646,6 +646,7 @@ def test_rss_sum_in_collect_once() -> None:
         for pid, rss_kb, pss_kb in ((111, 102400, 81920), (222, 51200, 40960)):
             pd = proc / str(pid)
             pd.mkdir(parents=True)
+            (pd / "status").write_text(f"Threads: {2 if pid == 111 else 1}\n")
             (pd / "comm").write_text("python3\n")
             (pd / "smaps_rollup").write_text(f"Rss: {rss_kb} kB\nPss: {pss_kb} kB\n")
             (pd / "cgroup").write_text(f"0::/system.slice/{unit}\n")
@@ -1008,6 +1009,7 @@ def test_collect_once_end_to_end() -> None:
         _make_cgroup(root, unit, anon_bytes=150 * 1024 * 1024)
         pd = proc / "4242"
         pd.mkdir(parents=True)
+        (pd / "status").write_text("Threads: 3\n")
         (pd / "comm").write_text("python3\n")
         (pd / "smaps_rollup").write_text("Rss: 204800 kB\nPss: 102400 kB\n")
         (pd / "cgroup").write_text(f"0::/system.slice/{unit}\n")

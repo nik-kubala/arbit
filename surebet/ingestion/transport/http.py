@@ -34,6 +34,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -318,6 +319,7 @@ class PoliteHTTP:
         self._since = clock()
         # (finished_at, latencia s, wire, body, endpoint, výsledok, status)
         self._samples: deque = deque(maxlen=METRIC_SAMPLES)
+        self._evicted_until = -math.inf
         self._epoch = os.urandom(6).hex()      # nová inštancia = nové počítadlá prenosu (Inspector vidí reset)
         self._traffic: Counter = Counter()
         self._traffic_ep: dict[str, Counter] = {}
@@ -394,9 +396,10 @@ class PoliteHTTP:
                 self.paused_until, self.pause_reason = rate.backoff, "adaptívne spomalenie"
 
     def metrics(self, window: float = 60.0) -> dict:
-        now = self.clock()
         with self._lock:
+            now = self.clock()
             samples = [s for s in self._samples if s[0] >= now - window]
+            complete = self._evicted_until < now - window
             in_flight, interval = self.in_flight, self.interval
         span = max(1e-6, min(window, now - self._since))
         lat = [s[1] * 1000 for s in samples]
@@ -409,8 +412,16 @@ class PoliteHTTP:
             outcomes[s[5]] += 1
         wire = sum(s[2] for s in samples)
         body = sum(s[3] for s in samples)
+        # A snapshot of actual completed responses from this transport only.
+        # No proxy exceptions, local pauses, persisted errors or outcome-based inference.
+        responses = [s[6] for s in samples if type(s[6]) is int and 200 <= s[6] <= 599]
+        http_window = None
+        if responses and complete and window == 60 and all(self._since <= s[0] <= now for s in samples):
+            http_window = dict(pid=os.getpid(), since=max(self._since, now - window), at=now,
+                               responses=len(responses), http_403=responses.count(403), http_429=responses.count(429))
         return {
             "window": window,
+            "http_window": http_window,
             "requests": len(samples),
             "requests_per_sec": round(len(samples) / span, 3),
             "mb_per_sec_wire": round(wire / span / 2**20, 4),
@@ -765,6 +776,8 @@ class PoliteHTTP:
             self.counts[(endpoint, outcome)] += 1
             self.bytes_wire += wire
             self.bytes_body += body
+            if len(self._samples) == self._samples.maxlen:
+                self._evicted_until = max(self._evicted_until, self._samples[0][0])
             self._samples.append((finished, max(0.0, finished - started), wire, body, endpoint, outcome, status,
                                   timing[0], timing[1]))
 

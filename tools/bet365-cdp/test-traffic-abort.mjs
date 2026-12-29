@@ -1,6 +1,10 @@
 // Deterministický replay CDP bez prehliadača. requestId je lokálne pre danú reláciu.
 import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
 import {EventEmitter} from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import {ResourceLedger} from './resource-ledger.mjs';
 import {createMeter} from './traffic.mjs';
@@ -18,6 +22,110 @@ function start(send, {type = 'Fetch', headers = {}, status = 200, ...response} =
   send('requestWillBeSent', {type, request: {url: 'https://fixture.invalid/data'}});
   send('responseReceived', {response: {encodedDataLength: 100, status, headers, ...response}});
 }
+
+test('HTTP window counts each paired page response once, independent of finish, retries and cache', () => {
+  let t = 100;
+  const meter = createMeter({site: 'fixture', now: () => t});
+  const s = new EventEmitter(), second = new EventEmitter();
+  meter.attach(s);
+  meter.attach(s);
+  meter.attach(second);
+  const send = (tab, id, sid) => (event, data) => tab.emit(`Network.${event}`, {requestId: id, ...data}, sid);
+  const one = send(s, 'one');
+  start(one, {status: 403});
+  one('responseReceived', {response: {status: 403}});
+  one('loadingFailed');
+  one('loadingFinished');
+  start(send(s, 'other', 'child'), {status: 429});
+  start(send(s, 'cached'), {status: 403, fromDiskCache: true});
+  start(send(s, 'worker'), {status: 429, fromServiceWorker: true});
+  send(s, 'orphan')('responseReceived', {response: {status: 403}});
+  start(send(s, 'invalid'), {status: '429'});
+  t = 105;
+  start(send(second, 'one'), {status: 429});
+  start(send(s, 'ok'), {status: 200});
+  assert.equal(typeof meter.httpWindow, 'function');
+  const expected = {pid: process.pid, since: 100, at: 105, responses: 3, http_403: 1, http_429: 1};
+  assert.deepEqual(meter.httpWindow(), expected);
+  assert.deepEqual(meter.httpWindow(), expected);
+  t = 161;
+  assert.deepEqual(meter.httpWindow(), {...expected, since: 101, at: 161, responses: 2, http_403: 0});
+  t = 166;
+  assert.equal(meter.httpWindow(), null);
+});
+
+test('HTTP recovers after a clock rollback ages out but rejects future responses', () => {
+  let t = 100;
+  const meter = createMeter({site: 'fixture', now: () => t});
+  const s = new EventEmitter();
+  meter.attach(s);
+  const send = (event, data) => s.emit(`Network.${event}`, {requestId: String(t), ...data});
+  t = 90;
+  start(send, {status: 403});
+  t = 150;
+  start(send, {status: 200});
+  assert.equal(meter.httpWindow(), null); // rollback still within the inclusive 60 s interval
+  t = 151;
+  assert.deepEqual(meter.httpWindow(), {pid: process.pid, since: 100, at: 151, responses: 1,
+    http_403: 0, http_429: 0});
+  t = 152;
+  start(send, {status: 429});
+  t = 151;
+  assert.equal(meter.httpWindow(), null);
+  t = 153;
+  assert.equal(meter.httpWindow().http_429, 1);
+});
+
+test('both local status writers replace a private snapshot without changing an open reader', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'cdp-status-'));
+  t.after(() => fs.rmSync(dir, {recursive: true, force: true}));
+  const config = path.join(dir, 'config.json'), file = path.join(dir, 'status.json');
+  fs.writeFileSync(config, JSON.stringify({sites: []}));
+  // Empty site list, no network, one synchronous status tick in an isolated automat.
+  const script = `
+    globalThis.fetch = async () => ({ok: false});
+    globalThis.setTimeout = () => {};
+    globalThis.setInterval = (fn, ms) => { if (ms === 30000) fn(); };
+    process.env.SUREBET_TOKEN = crypto.randomUUID();
+    await import('./main.mjs');
+    await new Promise(setImmediate);
+  `;
+  for (const waiting of [false, true]) {
+    fs.writeFileSync(file, '{"old":true}');
+    const fd = fs.openSync(file, 'r');
+    try {
+      execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+        cwd: import.meta.dirname, timeout: 5000, stdio: 'ignore',
+        env: {SUREBET_SERVER: 'https://fixture.invalid', SUREBET_CONFIG: config, SUREBET_DATA_DIR: dir,
+          SUREBET_REQUIRE_PLAN: waiting ? '1' : '0'},
+      });
+      const current = JSON.parse(fs.readFileSync(file, 'utf8'));
+      assert.equal(typeof current.at, 'number');
+      if (waiting) assert.equal(current.plan_valid, false);
+      else assert.deepEqual(current.http_windows, {});
+      assert.equal(JSON.parse(fs.readFileSync(fd, 'utf8')).old, true);
+      if (process.platform !== 'win32') assert.equal(fs.statSync(file).mode & 0o777, 0o600);
+    } finally { fs.closeSync(fd); }
+  }
+});
+
+test('HTTP overflow never turns an evicted 403 into a measured zero', () => {
+  let t = 100;
+  const meter = createMeter({site: 'fixture', now: () => t});
+  const s = new EventEmitter();
+  meter.attach(s);
+  for (let i = 0; i <= 8192; i++) {
+    const send = (event, data) => s.emit(`Network.${event}`, {requestId: String(i), ...data});
+    start(send, {status: i ? 200 : 403});
+    send('loadingFinished');
+    t = 101;
+  }
+  t = 160;
+  assert.equal(meter.httpWindow(), null);
+  t++;
+  assert.deepEqual(meter.httpWindow(), {pid: process.pid, since: 101, at: 161, responses: 8192,
+    http_403: 0, http_429: 0});
+});
 
 for (const [name, headers, chunks, wire, decoded] of [
   ['identity, chýbajúce wire bajty', {'Content-Length': '10000'}, [[3000, 0]], 3000, 3000],
