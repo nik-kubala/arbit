@@ -1274,11 +1274,16 @@ Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta h
   Po 60 s od `at` (`expires_at`), pri prázdnom alebo poškodenom okne, strate vzoriek
   z kruhového zásobníka, starom formáte alebo nejednoznačnom pôvode sú počty `null`.
   Bez čerstvého monitora sa zoznam skryje.
-  - Monitor overí `MainPID` aktívnej jednotky a režim z registra. Pri `native` číta
+  - Monitor overí `MainPID` aktívnej jednotky a režim z registra. Čas okna kontroluje
+    po načítaní daného súboru a na konci čítania všetkých okien (`http_checked_at`).
+    Inspector kontroluje tento čas po načítaní statusu; v staršom formáte používa
+    čas hosta. Zápis počas merania neposúva platnosť hosta, stráže ani procesov.
+  - Pri `native` monitor číta
     z `ingest_status.json` iba `metrics.http_window` klienta `PoliteHTTP` pre PREMATCH.
     Ráta sa výsledný HTTP status pri dokončení požiadavky. Pauzy, výnimky bez odpovede,
     uložené chyby a STOP sa nepočítajú.
-  - Pri `cdp` číta `http_windows` z lokálneho `status.json` automatu. Ráta sa prvá
+  - Pri `cdp` číta `http_windows` z lokálneho `status.json` automatu (atómová
+    výmena súboru s právami `0600`). Ráta sa prvá
     spárovaná sieťová `Network.responseReceived` na HTTP(S) požiadavku karty, aj pri
     neskoršom prerušení prenosu. Zahŕňa externé zdroje karty; vynecháva cache,
     service worker, vnorené ciele, samostatné presmerovania a prenosy mimo merača.

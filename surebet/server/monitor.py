@@ -854,7 +854,8 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                  proc_root: str = "/proc", state_dir: str | None = None,
                  approval_path: str = MEMORY_APPROVAL_PATH,
                  journal_runner: Callable[[list[str]], str] | None = None,
-                 ram_history: DurableRamHistory | None = None) -> dict[str, Any]:
+                 ram_history: DurableRamHistory | None = None, *,
+                 http_clock: Callable[[], float] | None = None) -> dict[str, Any]:
     history = load_history(history_path)
     names = units if units is not None else (list_units(unit_prefix, runner) or
                                              [unit_prefix + n for n in
@@ -976,7 +977,10 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                              durable=durable_snapshot)
     if isinstance(totals, dict):
         status["memory"]["process_totals"] = totals
-    status["http_sources"] = collect_http_sources(state_dir or disk_path, raw, unit_prefix, now)
+    # Keep host/guard/process timestamps anchored to the original sample. Explicit
+    # time callers have a fixed clock; both CLI paths measure producer reads live.
+    status["http_sources"], status["http_checked_at"] = collect_http_sources(
+        state_dir or disk_path, raw, unit_prefix, http_clock if http_clock is not None else lambda: now)
     save_history(history_path, history)
     p = Path(out_path)
     try:
@@ -1024,7 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
     if interval <= 0:
         # One-shot režim: jediný full collect, žiadny loop
         collect_once(time.time(), a.out, a.history, a.unit_prefix, disk_path=a.disk_path,
-                     proc_root=a.proc_root, ram_history=ram_hist)
+                     proc_root=a.proc_root, ram_history=ram_hist, http_clock=time.time)
         return 0
     # Multi-cadencia loop: tick na min(interval, host_interval)
     tick = min(interval, host_interval) if host_interval > 0 else interval
@@ -1038,7 +1042,7 @@ def main(argv: list[str] | None = None) -> int:
             collect_host_only(now, proc_root=a.proc_root, ram_history=ram_hist)
         if full_due:
             collect_once(now, a.out, a.history, a.unit_prefix, disk_path=a.disk_path,
-                         proc_root=a.proc_root, ram_history=ram_hist)
+                         proc_root=a.proc_root, ram_history=ram_hist, http_clock=time.time)
             last_full = now
         time.sleep(tick)
     return 0

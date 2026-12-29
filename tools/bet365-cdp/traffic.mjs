@@ -54,12 +54,13 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
   }
   // Local status only; never sum this rolling window across polls or generations.
   function httpWindow() {
-    const at = now(), start = Math.max(since, at - 60);
-    if (evictedUntil >= start) return null;
+    const at = now(), cutoff = at - 60, start = Math.max(since, cutoff);
+    if (at < since || evictedUntil >= cutoff) return null;
     const sample = {pid: process.pid, since: start, at, responses: 0, http_403: 0, http_429: 0};
     for (const r of responses) {
+      // A rollback before meter startup only invalidates the affected minute.
+      if (r.at < cutoff) continue;
       if (r.at > at || r.at < since) return null;
-      if (r.at < start) continue;
       sample.responses++;
       if (r.status === 403) sample.http_403++;
       if (r.status === 429) sample.http_429++;

@@ -1344,6 +1344,21 @@ export function sampleBudget(key, holder, nowFn = now) {
   };
 }
 
+// A reader holding the previous file can finish reading that complete snapshot.
+function writeStatus(snapshot) {
+  const data = JSON.stringify(snapshot);
+  const temp = path.join(DATA, `.status-${randomUUID()}.tmp`);
+  const fd = fs.openSync(temp, 'wx', 0o600);
+  try {
+    try { fs.writeFileSync(fd, data); }
+    finally { fs.closeSync(fd); }
+    fs.renameSync(temp, path.join(DATA, 'status.json'));
+  } catch (error) {
+    try { fs.unlinkSync(temp); } catch (_) {}
+    throw error;
+  }
+}
+
 async function main() {
   const b365 = cfg.sites.includes('bet365');
   if (b365) domSrc();
@@ -1357,9 +1372,9 @@ async function main() {
       if (now() - told >= 30) {
         told = now();
         say('Čakám na platný plán z brány (' + (GATE.state().error || 'zatiaľ nič neprišlo') + ') – nič nezbieram.');
-        try { fs.writeFileSync(path.join(DATA, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: null,
+        try { writeStatus({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: null,
           plan_mode: GATE.state().mode, plan_valid: false, plan_error: GATE.state().error || 'čakám na prvý plán brány', denied: DENY.all(), marker_pending: POSTER.pending(),
-          stop: 'Čakám na platný plán z brány – nič nezbieram', connected: false})); } catch (_) {}
+          stop: 'Čakám na platný plán z brány – nič nezbieram', connected: false}); } catch (_) {}
       }
       await sleep(1000);
       await loadPlan();
@@ -1436,13 +1451,13 @@ async function main() {
       ` · karta 1: ${l.fast?.reason || '–'} · karta 2: ${l.lists?.reason || '–'}` + (l.detail3 ? ` · karta 3: ${l.detail3.reason}` : '') + (stats.lastSkip ? ' · naposledy vynechané: ' + stats.lastSkip : ''));
     // Stav pre kontrolu bez čierneho okna (žiadne tajné údaje): čo program robí a či server dáta prijíma.
     const uploadAgg = router.summary();
-    try { fs.writeFileSync(path.join(DATA, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
+    try { writeStatus({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
       http_windows: Object.fromEntries([...METERS].map(([key, meter]) => [key, meter.httpWindow()])),
       plan_mode: GATE.state().mode, plan_valid: GATE.state().valid, plan_error: GATE.state().error, denied: DENY.all(), marker_pending: POSTER.pending(),
       done: stats.done, skipped: stats.skipped, verifies: stats.verifies, lists_done: stats.lists_done, stop: stats.stop, connected: stats.connected, last_skip: stats.lastSkip,
       stake: {phase: stakeLc.phase, status: stakeLc.status, generation: stakeLc.generation, server_generation: stakeServerGen(),
         revoked_at: stakeLc.revokedAt || null, stop_proof: stakeLc.stopProof, resource_metrics: stakeResLast, access_blocked: stakeAccessMemo().blocked || null},
-      lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), budgets, upload: {queue: uploadAgg.queue, bytes: uploadAgg.bytes, dropped: uploadAgg.dropped, last_ok_age: uploadAgg.last_ok_age, errors: uploadAgg.errors, error: uploadAgg.error, errors_by_code: uploadAgg.errors_by_code}, plan: s})); } catch (_) {}
+      lanes: Object.fromEntries(Object.entries(l).map(([k, v]) => [k, v.reason])), budgets, upload: {queue: uploadAgg.queue, bytes: uploadAgg.bytes, dropped: uploadAgg.dropped, last_ok_age: uploadAgg.last_ok_age, errors: uploadAgg.errors, error: uploadAgg.error, errors_by_code: uploadAgg.errors_by_code}, plan: s}); } catch (_) {}
   }, 30000);
   let downSince = 0, gateStop = '';
   for (;;) {

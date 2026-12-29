@@ -152,10 +152,12 @@ def _pss_state(memory):
 _NO_HTTP = dict(at=None, since=None, responses=None, http_403=None, http_429=None)
 
 
-def _http_sources(doc, at):
-    samples = mapping(doc.get("http_sources"))
+def _http_sources(doc, now):
+    # Older monitors used the host timestamp as their HTTP cutoff.
+    checked = number(doc.get("http_checked_at", doc["at"]), now)
+    samples = mapping(doc.get("http_sources")) if checked and checked >= doc["at"] else {}
     return [dict(key=key, name=info.bookmaker, mode=info.collector_mode,
-                 **(http_window(samples.get(key), at) or _NO_HTTP))
+                 **(http_window(samples.get(key), checked) or _NO_HTTP))
             for key, info in infos().items() if info.prematch]
 
 
@@ -229,7 +231,7 @@ class ResourceDiagnostics:
     def _run(self):
         while not self._stop.is_set():
             try:
-                self.sample(time.time())
+                self.sample()
             except Exception as exc:
                 # The last good sample expires independently. Never log filenames or data.
                 logging.getLogger(__name__).warning("Diagnostika servera: %s", type(exc).__name__)
@@ -248,8 +250,9 @@ class ResourceDiagnostics:
             self._series.pop()
         self._series.append(dict(at=now, **{k: v for k, v in current.items() if v is not None}))
 
-    def sample(self, now):
+    def sample(self, now=None):
         doc = _status(self.path)
+        now = time.time() if now is None else now
         at = number(doc.get("at"))
         fresh = at and 0 <= now - at <= _FRESH
         host = mapping(doc.get("host")) if fresh else {}
@@ -295,7 +298,7 @@ class ResourceDiagnostics:
         self._view = dict(sampled_at=now, host_at=at, current=current, services=services, drift=drift,
                           guard=_guard(memory, at) if fresh else None, alert_count=alert_count,
                           processes_at=number(memory.get("processes_at"), at) if fresh else None,
-                          pss_state=pss, http_sources=_http_sources(doc, at) if fresh else [],
+                          pss_state=pss, http_sources=_http_sources(doc, now) if fresh else [],
                           series=_series_for_wire(self._series, now), ram={**ram, **self._long},
                           ram_history_at=self._long_at, incomplete=incomplete, profiles=self._profiles)
 
@@ -304,7 +307,7 @@ class ResourceDiagnostics:
         view = self._view or {}
         sampled, at = view.get("sampled_at"), view.get("host_at")
         fresh = sampled and 0 <= now - sampled <= _FRESH
-        monitor = fresh and at and 0 <= now - at <= _FRESH
+        monitor = fresh and at and at <= sampled and 0 <= now - at <= _FRESH
         out = dict(view, now=now, baseline_mb=RESERVE_BASELINE_MB,
                    state="fresh" if fresh else "stale" if sampled else "unavailable",
                    monitor_state="fresh" if monitor else "stale" if at else "unavailable")
