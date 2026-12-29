@@ -40,6 +40,11 @@ Krátka stránka alebo dosiahnutie deklarovaného počtu ukončí zoznam. Odstr�
 súvislý prechod so stabilným počtom. Deklarácia na poslednej strane musí súhlasiť s počtom rôznych zápasov
 celej dávky. Filtrované stránky potvrdzujú len prítomné údaje.
 
+`TiposCollector.next()` najprv chráni splatné plné kolo po filtri F2, potom obnovuje katalóg.
+Zo splatných kategórií čakajúcich aspoň 150 s (polovicu TTL F2) vyberie najdlhšie čakajúcu,
+inak rozhoduje priorita a vek. Čakanie sa počíta od začiatku pokusu aj po neúplnej dávke.
+Čas pokusu nepotvrdzuje kurzy. [Offline meranie](VERIFICATION.md#poradie-kategórií).
+
 ## Prečo táto stratégia
 
 Zoznam s viacerými `GameIds` pokryje veľa trhov jednou požiadavkou. Rozdiel medzi požadovanými typmi a

@@ -220,11 +220,11 @@ const vint = n => { const a = []; do { let b = n & 127; n = Math.floor(n / 128);
 const pb = (f, p) => Buffer.isBuffer(p) ? Buffer.concat([vint(f * 8 + 2), vint(p.length), p]) : Buffer.concat([vint(f * 8), vint(p)]);
 const pbEvent = (i, date) => Buffer.concat([pb(1, 900 + i), pb(2, Buffer.from('T' + i)),
   ...(date === undefined ? [] : [pb(4, pb(1, date))])]);
-const listPage = (n, declared, {sportEvents = 0, ids, date} = {}) => {
+const listPage = (n, declared, {sportEvents = 0, ids, date, category = '28'} = {}) => {
   const leagues = Buffer.concat((ids || Array.from({length: n}, (_, i) => i)).map(i => pb(5, pbEvent(i, date))));
   const country = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('21')), pb(2, Buffer.from('Krajina')),
     ...Array.from({length: sportEvents}, (_, i) => pb(5, pbEvent(50 + i)))])), pb(2, pb(1, Buffer.concat([pb(1, Buffer.from('10')), pb(2, Buffer.from('Liga')), leagues])))]);
-  const sport = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from('28')), pb(2, Buffer.from('Futbal'))])), pb(4, country)]);
+  const sport = Buffer.concat([pb(1, Buffer.concat([pb(1, Buffer.from(category)), pb(2, Buffer.from('Futbal'))])), pb(4, country)]);
   return Buffer.concat([pb(1, pb(1, sport)), pb(3, declared)]).toString('base64');
 };
 assert.equal(pageEvents(listPage(0, 0)), 0);
@@ -1061,6 +1061,100 @@ for (const s of [403, 407, 429, 'challenge']) {
   assert.deepEqual(race.next(), ['list', 31], 'overený prekryv môže predbehnúť podobne starú dávku');
   await race.step(); priority.t += 20;
   assert.deepEqual(race.next(), ['list', 28], 'prekryv nevytlačí starú dávku');
+
+  // SYNOTtip: veky plných kôl v sekundách (krajné skupiny v rámci pozorovaných rozsahov).
+  // Druhý beh začína bez časov a získa prekryv až počas zberu. Katalóg je v oboch stabilný.
+  for (const {cold, rps, grants, background} of [
+    {cold: false, rps: 0.528, grants: 1235, background: 20},
+    {cold: true, rps: 0.616, grants: 702, background: 12},
+  ]) {
+    const ages = [2223, 2223, 2222, 2221, 2220, 2220, 1816, 1494, 637, 539, 538, 528,
+      430, 353, 352, 352, 173, 173, 172, 172, 42, 36, 31, 25];
+    const sports = ages.map((_, i) => 200 + i), start = 5000;
+    const catalogue = cats(...sports.map(id => [id, 1]));
+    const last = ages.map(age => cold ? start : start - age), full = ages.map(() => 0);
+    const gaps = [], hotGaps = [], verify = [], firstHot = [];
+    const hotDetail = detailRv(20900, [[111, ['2']]]);
+    const sizes = [...Array(20).fill(36), cold ? 204 : 201, 151, 121, 101]; // 1 297 / 1 294 udalostí, 29 strán
+    const pages = sizes.map((size, i) => Array.from({length: Math.ceil(size / 100)}, (_, p) =>
+      listPage(0, size, {category: String(sports[i]), date: (start + 3600) * 1000,
+        ids: Array.from({length: Math.min(100, size - p * 100)}, (_, j) => i * 1000 + p * 100 + j)})));
+    const sim = world((ep, b, w) => {
+      w.t = start + (w.calls.length + w.boots.length) / rps;
+      if (ep === INIT_API) return ok(ep, b);
+      if (ep === 'GetWebStandardCategories') return {Result: 1, ReturnValue: catalogue};
+      if (ep === 'GetWebStandardEventExt') return {Result: 1, ReturnValue: hotDetail};
+      return {Result: 1, ReturnValue: pages[b.CategoryID - 200][b.Skip / 100]};
+    }, {state: {catalogue: sports, catAt: 0}, cfg: {synottip_f2_sports: [...sports, 224, 225],
+      synottip_rps: 1.652, bookmakers_central: {effective_ceiling_rps: 1.652}}});
+    sim.t = start;
+    sim.d.site = SITES.synottip;
+    sim.d.networkPaced = true;
+    sim.plan.full_pass = {synottip: {}};
+    const fixtures = {};
+    if (cold) {
+      for (let i = background; i < sports.length; i++) {
+        fixtures[900 + i * 1000] = {bookmaker_count: 2, identity_provenance: 'verified_registry', multiplier: 0.7};
+      }
+    } else {
+      sim.plan.boost = {synottip: ['20900', '21900']};
+      fixtures[22900] = fixtures[23900] = {active_arb_candidate: true};
+    }
+    sim.plan.overlap = {synottip: {stale: cold, fixtures}};
+    const collector = new TiposCollector(sim.d);
+    if (!cold) for (const [i, id] of sports.entries()) {
+      // Vek posledného plného kola neprezrádza čas pokusu. Modelujeme aj tri neskoršie neúplné dávky.
+      const duration = pages[i].length / rps, begin = last[i] - duration;
+      const partial = i >= 6 && i < 9;
+      collector.listAt.set(id, partial ? last[i] + 60 : begin);
+      if (!partial) collector.f2Timing.set(id, {start: begin, pages: pages[i].length, duration,
+        seen: new Set([900 + i * 1000])});
+    }
+    let recovered = null, filtered = 0;
+    sim.d.upload = async row => {
+      if (!row.url.endsWith('/GetWebStandardEvents')) return true;
+      const meta = JSON.parse(row.body), i = meta.CategoryID - 200;
+      if (meta.From) { if (!meta.Skip) filtered++; return; }
+      if (meta.page !== pages[i].length - 1) return;
+      // Pri studenom štarte prvé dve plné kolá ešte nemajú ACK z brány.
+      if (!cold || full[i] >= 2) sim.plan.full_pass.synottip[meta.CategoryID] = String(meta.pass);
+      if (full[i]) (i >= background ? hotGaps : gaps).push(row.captured_at - last[i]);
+      else if (i >= background) firstHot.push(row.captured_at - start);
+      full[i]++;
+      last[i] = row.captured_at;
+      if (recovered === null && full.every(Boolean)) recovered = sim.t - start;
+    };
+    collector.stopped = () => sim.calls.length + sim.boots.length >= grants;
+    let nextVerify = 100;
+    while (!collector.stopped()) {
+      // Po siedmich obehoch (5 plných, 2 filtrované) pribudne signál pre polovicu katalógu.
+      if (cold && collector.stat.requests >= 207) sim.plan.overlap.synottip.stale = false;
+      if (collector.stat.requests >= nextVerify) {
+        const at = start + nextVerify / rps;
+        const result = await collector.verifyFixture({...item, fixture_id: '20900', deadline_at: at + 10, force_fresh: true});
+        assert.ok(result.ok);
+        verify.push(result.confirmed_at - at);
+        nextVerify += 100;
+      } else assert.ok(await collector.step());
+    }
+    const maxAge = Math.max(...last.map(t => sim.t - t)); // od štartu, ak ešte nebola prvá dávka
+    const range = a => [Math.min(...a), Math.max(...a)];
+    const waiting = sports.slice(0, background).map(id => sim.t - collector.listAt.get(id));
+    console.log('SYNOTtip replay', {cold, grants: collector.stat.requests, recovered, maxAge, filtered,
+      full: range(full.slice(0, background)), sinceAttempt: range(waiting),
+      hotFull: range(full.slice(background)), firstHot: range(firstHot),
+      maxGap: gaps.length ? Math.max(...gaps) : null, maxHotGap: Math.max(...hotGaps), verify: range(verify)});
+    assert.equal(collector.stat.requests, grants);
+    assert.equal(sim.calls.filter(c => c.ep === 'GetWebStandardCategories').length, cold ? 2 : 4);
+    assert.equal(sim.maxBusy, 1);
+    assert.equal(verify.length, Math.floor(grants / 100));
+    assert.ok(Math.max(...verify) <= 3 / rps + 1e-6);
+    assert.ok(recovered !== null && recovered < 300, 'všetkých 24 kategórií musí dostať nové plné kolo');
+    assert.ok(filtered > 0, 'po obnove všetkých vzoriek a ACK má zostať priestor pre F2');
+    assert.ok(maxAge < 300 && Math.max(...gaps, ...hotGaps) < 300, 'pri dostatočnej kapacite nesmie uplynúť TTL');
+    assert.ok(Math.max(...waiting) < 300, 'každá splatná kategória musí dostať aj ďalší pokus');
+    assert.ok(Math.min(...full.slice(background)) > Math.max(...full.slice(0, background)), 'priorita zostáva účinná');
+  }
 
   // Tri lístky v jednom GET existovali pred capture. Druhý GET potrebuje nový dôkaz aj pri rovnakom zápase.
   const grouped = verifyWorld(det), results = [];
