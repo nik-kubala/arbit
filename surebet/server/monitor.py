@@ -363,6 +363,8 @@ def scan_processes(proc_root: str, units: list[str], now: float,
         except OSError:
             stable = False
         if not stable:
+            if after is None:  # An unreadable destination could be any monitored subtree.
+                unknown_member = True
             # A move leaves both trees without a verified sample of this PID.
             for u in matching_units(paths + (after or [])):
                 gaps[u].add("changed")
@@ -383,6 +385,8 @@ def scan_processes(proc_root: str, units: list[str], now: float,
             except OSError:
                 stable = False
             if not stable:
+                if after is None:
+                    unknown_member = True
                 for u in matching_units(process.paths + (after or [])):
                     gaps[u].add("changed")
                 continue

@@ -110,7 +110,7 @@ def test_scan_processes_throttle_bounds_and_cmdline() -> None:
 
 def test_thread_window_excludes_other_services() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        root = Path(tmp)
+        root = Path(tmp).resolve()
         proc = _proc(root)
         _pid(proc, 10, "python", 2048, 1024)
         current = _cgroup(root, INSPECTOR, [10]) / "pids.current"
@@ -258,6 +258,58 @@ def test_deferred_status_checks_nested_membership_and_pid_identity() -> None:
                 assert partial and {row["pid"] for row in rows} == {10, 12}
                 for unit in (INSPECTOR, child):
                     assert totals[unit]["gaps"] and totals[unit]["rss_mb"] is totals[unit]["pss_mb"] is None
+
+
+def test_cgroup_recheck_distinguishes_unknown_membership_from_exit_and_move() -> None:
+    for recheck in (2, 3):  # after rollup, then after deferred status
+        for event, gaps in (("exit", []), ("move", ["changed"]), ("denied", ["proc"]),
+                            ("denied-v1", ["proc"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                proc = _proc(root)
+                _pid(proc, 10, "python", 1024, 512)
+                _pid(proc, 20, "chromium", 2048, 1024)
+                inspector = _cgroup(root, INSPECTOR, [10])
+                _cgroup(root, BROWSER, [20])
+                units = [INSPECTOR, BROWSER]
+                counts = {}
+                if event == "denied-v1":
+                    for pid, unit in ((10, INSPECTOR), (20, BROWSER)):
+                        (proc / str(pid) / "cgroup").write_text(f"1:name=systemd:/system.slice/{unit}\n")
+                    counts[BROWSER] = 1  # Earlier TasksCurrent cannot rule out a new arrival.
+                else:
+                    (inspector / "pids.current").write_text("1\n")
+                    _pid(proc, 30, "worker", 0, 0)
+                    (_cgroup(root, GUARD, [30]) / "pids.current").write_text("1\n")
+                    (_cgroup(root, "empty.service", []) / "pids.current").write_text("0\n")
+                    units.extend([GUARD, "empty.service"])
+                read = Path.read_text
+                reads = 0
+
+                def on_read(path, *args, **kwargs):
+                    nonlocal reads
+                    if path == proc / "10/cgroup":
+                        reads += 1
+                        if reads == recheck:
+                            (inspector / "cgroup.procs").write_text("")
+                            if event == "exit":
+                                path.parent.rename(root / "gone")
+                            elif event == "move":
+                                path.write_text(f"0::/system.slice/{BROWSER}/renderer\n")
+                            else:
+                                raise PermissionError
+                    return read(path, *args, **kwargs)
+
+                totals = {}
+                with patch.object(Path, "read_text", on_read):
+                    rows, _, partial = scan_processes(str(proc), units, 1, task_counts=counts, totals=totals)
+                assert partial and 10 not in _rows_by_pid(rows)
+                sample = totals[BROWSER]
+                assert sample["gaps"] == gaps, (recheck, event, sample)
+                assert (sample["rss_mb"], sample["pss_mb"]) == ((None, None) if gaps else (2, 1))
+                if event != "denied-v1":
+                    assert totals[GUARD]["rss_mb"] == totals[GUARD]["pss_mb"] == 0
+                    assert "empty.service" not in totals
 
 
 def test_guard_journal_and_approval() -> None:
@@ -512,6 +564,7 @@ def run() -> None:
     test_thread_window_excludes_other_services()
     test_earlier_task_count_cannot_be_satisfied_by_late_thread_growth()
     test_deferred_status_checks_nested_membership_and_pid_identity()
+    test_cgroup_recheck_distinguishes_unknown_membership_from_exit_and_move()
     test_guard_journal_and_approval()
     test_state_sizes_stat_only()
     test_growth_rules()
