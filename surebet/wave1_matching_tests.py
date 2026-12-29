@@ -32,7 +32,7 @@ from . import (
 )
 from .ingestion import bridge, contract, deeplink, freshness, overlap as overlap_contract, refresh as refresh_contract
 from .inspector import arb as arb_mod, confidence, hub as hub_mod, overlap_export, server as server_mod
-from .models import Event, Leg, Quote, Surebet
+from .models import Event, Leg, Quote, SnapshotMarkets, Surebet
 
 
 def _dt(offset_sec: float = 7200.0, base: float = 1_765_000_000.0) -> datetime:
@@ -633,6 +633,86 @@ def test_c2_c4_revalidation_orchestration() -> None:
 # 6. C3: Autoritatívny overlap producent (`surebet-overlap/1`) + revokácia
 # ---------------------------------------------------------------------------
 
+def _c3_part(book, prices, *, compact=True):
+    now = 1_765_000_000.0
+    token = (book, 1, 1)
+    meta = (book, "", book, "prematch", token) if compact else None
+    data = {
+        key: tuple((role, price, 0, key, role) if compact else (role, book, price, "", 0, book, "", token)
+                   for role, price in offers)
+        for key, offers in prices.items()
+    }
+    return SnapshotMarkets.native(data, None, 1, (now + 60,), (now,), meta=meta)
+
+
+def test_c3_market_families_follow_quote_books() -> None:
+    from .markets import parse
+
+    def part(book, key, price, *, compact=True):
+        return _c3_part(book, {key: (("over", price),), "h2h": ()}, compact=compact)
+
+    # Starý riadok nesie vlastnú knihu aj v časti s metadátami pre iné trhy.
+    mixed = SnapshotMarkets.native({
+        "totals_2.5": (("over", 2., 0, "m", "s"),),
+        "totals_3.5": (("over", "NikeSK", 2., "", 0, "n", "", None),),
+    }, None, 1, (None,), (1_765_000_000.,), meta=("FortunaSK", "", "f", "prematch", None))
+
+    # Obe stávkovky zdieľajú dve línie aj viac výsledkov, stále ide o jednu rodinu.
+    totals = {"totals_2.5": (("over", 2.), ("under", 2.)), "totals_3.5": (("over", 2.),)}
+    # Každý vstup má vlastnú snímku. Verejný pohľad smie vytvoriť Quote až po výpočte C3.
+    cases = [
+        ("single", _c3_part("FortunaSK", {"h2h": (("home", 1.8), ("away", 2.2))}), 0),
+        ("mixed single", mixed, 1),
+        ("equal", _c3_part("FortunaSK", totals).join(_c3_part("NikeSK", totals), False), 1),
+        ("siblings", part("TipsportSK", "totals_2.5", 1.8).join(part("Chance", "totals_3.5", 2.2), False), 0),
+        ("mixed", part("Chance", "totals_2.5", 1.8, compact=False).join(
+            part("TipsportSK", "totals_3.5", 1.9), False), 0),
+        ("legacy", part("FortunaSK", "totals_2.5", 2., compact=False).join(
+            part("NikeSK", "totals_3.5", 2., compact=False), False), 1),
+        ("nested swapped", part("FortunaSK", "home_totals_2.5", 2.).join(
+            part("NikeSK", "away_totals_2.5", 2.).join(part("NikeSK", "totals_3.5", 1.8, compact=False), True),
+            True), 1),
+    ]
+    for label, markets, expected in cases:
+        ev = _ev("FortunaSK", "soccer", "PL", "Arsenal", "Chelsea", markets=markets)
+        count = overlap_export._compatible_market_families(ev)
+        assert markets._view is None and markets._mcache is None, label
+        assert all(src._view is None and src._mcache is None for src, _ in markets._flat_parts()), label
+        public = markets.mutable()
+        families = {}
+        for key, outcomes in public.items():
+            for quotes in outcomes.values():
+                for quote in quotes:
+                    families.setdefault(parse(key).family, set()).add(arbitrage.book_family(quote.bookmaker))
+        oracle = sum(len(books) >= 2 for books in families.values())
+        assert count == oracle == expected, (label, count, oracle, expected)
+        assert overlap_export._compatible_market_families(replace(ev, markets=public)) == oracle, label
+
+
+def test_c3_compact_family_threshold_reaches_consumer() -> None:
+    now = 1_765_000_000.0
+    common = {"h2h": "home", "dc": "1X", "btts": "yes", "dnb": "home", "totals_2.5": "over"}
+    prices = {k: ((role, 2.),) for k, role in common.items()}
+    a = _ev("FortunaSK", "soccer", "PL", "Arsenal", "Chelsea", eid="f", ext_refs={"sportradar": "74111111"})
+    b = _ev("NikeSK", "soccer", "PL", "Arsenal", "Chelsea", eid="n", ext_refs={"nike-betradar": "74111111"})
+    evidence = match_store.EvidenceSnapshot(0.0, True, {}, frozenset())
+    producer = overlap_export.OverlapProducer(clock=lambda: now)
+    consumer = overlap_contract.OverlapConsumer(clock=lambda: now)
+    for count, multiplier in ((5, 0.595), (4, 0.70)):
+        a.markets = _c3_part("FortunaSK", prices)
+        b.markets = _c3_part("NikeSK", dict(list(prices.items())[:count]))
+        event, = matcher.resolve_verified([[a], [b]], evidence=evidence, anchor_bridge=True).confirmed
+        assert isinstance(event.markets, SnapshotMarkets)
+        payload = producer.build_and_publish(verified_events=[event])
+        assert consumer.apply(payload)
+        assert payload["stats"]["verified_entries"] == 2 and not payload["revoked_ids"]
+        for book, fid in (("FortunaSK", "f"), ("NikeSK", "n")):
+            entry = consumer.entry(book, fid)
+            assert entry.bookmaker_count == 2 and entry.identity_provenance == "verified_anchor"
+            assert entry.compatible_market_families == count, (entry, count)
+            assert entry.priority_multiplier() == multiplier
+
+
 def test_c3_overlap_producer_and_consumer_contract() -> None:
     now = 1_765_000_000.0
     with tempfile.TemporaryDirectory() as td:
@@ -653,8 +733,6 @@ def test_c3_overlap_producer_and_consumer_contract() -> None:
         assert snap.books["FortunaSK"]["f10"].identity_provenance in overlap_contract.PROVENANCE_VERIFIED
         assert snap.books["NikeSK"]["n10"].identity_provenance in overlap_contract.PROVENANCE_VERIFIED
         assert snap.books["FortunaSK"]["f10"].priority_multiplier() < 1.0
-
-        from .models import SnapshotMarkets
 
         def part(book, line):
             row = ("over", book, 2.0, "", 0, book, "", (book, 1, 1))
@@ -903,6 +981,8 @@ def run() -> None:
     test_p4_p7_registry_learning_quarantine_and_bootstrap()
     test_p3_c9_price_anomalies_and_sister_feeds()
     test_c2_c4_revalidation_orchestration()
+    test_c3_market_families_follow_quote_books()
+    test_c3_compact_family_threshold_reaches_consumer()
     test_c3_overlap_producer_and_consumer_contract()
     test_review_kickoff_views()
     test_c10_review_queue_xlsx_security_and_inspector_http()
