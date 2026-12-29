@@ -299,6 +299,9 @@ class _ScopeBindings:
 
 _EMPTY_SCOPE = _ScopeBindings({})
 
+# Hodnota C1 alebo celý kľúč položky (stávkovka, šport, native) pre zložený namespace.
+_ExternalKey = str | tuple[str, str, str]
+
 
 class EvidenceSnapshot:
     """Nemenný obraz registra pre jeden resolver cyklus. `denied` sú operátorské
@@ -327,11 +330,17 @@ class EvidenceSnapshot:
         self.fixture_members = {}
         self.fixture_active_members = {}
         self.fixture_ids = set()
-        self._external: dict[str, set[str]] = {}
+        self._external: dict[str, set[_ExternalKey]] = {}
         fx_roles: dict[tuple, set[str]] = {}
         for r in records:
             if r.kind == "external" and ":" in r.native:
-                self._external.setdefault(r.canonical, set()).add(r.native.partition(":")[2])
+                values = self._external.setdefault(r.canonical, set())
+                raw = r.native.partition(":")[2]
+                values.add(raw)
+                if ":" in raw:
+                    # Jediný ďalší kľúč pokrýva všetky neskoršie miesta delenia
+                    # bez výroby všetkých prípon a vyhľadávania krátkych cudzích ID.
+                    values.add((r.bookmaker, r.sport, r.native))
             if r.kind in ("participant", "competition") and r.native.startswith(_identity.FIXTURE_PROOF_PREFIX):
                 parsed = _identity.parse_fixture_proof_native(r.native)
                 if parsed is not None and (parsed[0] == "comp") == (r.kind == "competition"):
@@ -374,7 +383,8 @@ class EvidenceSnapshot:
         aliasy). Tombstone (neaktívny riadok) sa vracia tiež – chýba = None."""
         return self.bindings(bookmaker, source, sport).rows.get((kind, native))
 
-    def external_values(self, anchors) -> set[str]:
+    def external_values(self, anchors) -> set[_ExternalKey]:
+        """Len kľúče kandidátov. Presnú väzbu vrátane prúdu overuje identity._external."""
         return {raw for kind, key in anchors if kind == "external" for raw in self._external.get(key, ())}
 
     def __repr__(self) -> str:

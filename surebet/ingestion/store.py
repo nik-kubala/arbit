@@ -127,10 +127,16 @@ def identity_index_keys(bookmaker: str, fx: Fixture):
                 yield ("participant", sport, fx.live, start, exact_name(person))
     for native_id in fx.participant_ids or ():
         yield ("participant_id", fx.sport, fx.live, fx.start, native_id)
-    for value in fx.refs.values():
+    # Rovnaký plný kľúč ako v EvidenceSnapshot.external_values; n-tica
+    # nemôže kolidovať s textovým ID. Pôvodný index hodnôt slúži aj kotvám ref:.
+    for ns, value in fx.refs.items():
         yield ("ref", fx.live, str(value))
-    for _, _, value in fx.identity_extra_refs:
+        if ":" in ns:
+            yield ("ref", fx.live, (bookmaker, fx.sport, f"{ns}:{value}"))
+    for sport, ns, value in fx.identity_extra_refs:
         yield ("ref", fx.live, value)
+        if ":" in ns:
+            yield ("ref", fx.live, (bookmaker, sport, f"{ns}:{value}"))
     if bookmaker == "FortunaSK":
         extra = fx.extra.get("sportradar_ids")
         if isinstance(extra, (tuple, list)):

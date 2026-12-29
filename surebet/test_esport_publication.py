@@ -10,13 +10,13 @@ from datetime import datetime, timedelta
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
-from . import config, main, match_profiles, match_store, matcher, publication, telegram_calc
+from . import config, identity, main, match_profiles, match_store, matcher, publication, telegram_calc
 from .bookmakers.fortuna import INFO as FORTUNA
 from .bookmakers.nike import INFO as NIKE
 from .bookmakers.tipos import INFO as TIPOS
 from .ingestion import bridge, runtime
 from .ingestion.adapter import BatchBuilder, Item
-from .ingestion.contract import NOT_APPLICABLE, WINNER, Fixture, Health, Market, Selection, Semantics, to_json
+from .ingestion.contract import NOT_APPLICABLE, WINNER, Fixture, Health, Market, Selection, Semantics, from_json, to_json
 from .ingestion.overlap import OverlapConsumer
 from .ingestion.store import OddsStore
 from .ingestion.tests import FakeAdapter, NativeFakeAdapter
@@ -112,6 +112,103 @@ class _ProfileCase(unittest.TestCase):
         self.profiles.ensure()
         self.profiles.set_shadow("Wave 1", match_profiles.preset_profile("wave1")["params"])
         self.profiles.promote("Offline")
+
+    def _import_external(self, native, *, until=None):
+        rows = [dict(kind="external", bookmaker=info.bookmaker, source="prematch", sport="esports",
+                     native=key, canonical="event:unit", valid_until=expiry,
+                     lineage=dict(authority="offline", source_record="doc:unit", origins=["one", "two"],
+                                  subject=key, attested_by="test"))
+                for info, key, expiry in ((FORTUNA, "sportradar:853331", None), (TIPOS, native, until))]
+        match_store.import_verified_bindings(config.MATCH_STORE_FILE, rows, author="test", provenance="offline")
+        return match_store.evidence_snapshot()
+
+
+class ExternalVetoTests(_ProfileCase):
+    def setUp(self):
+        super().setUp()
+        self.store = OddsStore(time.time, identity_index=True)
+        self.enterContext(patch.object(runtime, "STORE", self.store))
+        self.enterContext(patch.object(main, "_MATCH_MEMO", []))
+        self.third = replace(_fixture(TIPOS, "cs", dt=7200), id="third", markets=(),
+                             home="Purple Springs", away="Orange Stars", refs={"sr:v1": "99"})
+
+    def _push(self, info, *fixtures, source="prematch"):
+        batch = BatchBuilder(info.bookmaker, source, time.time).build(
+            [Item.of(fx) for fx in fixtures], Health(True, "ok"))
+        decoded = from_json(json.loads(json.dumps(to_json(batch), allow_nan=False)))
+        self.assertEqual(self.store.apply(decoded).status, "applied")
+        return [(info.bookmaker, source, fx) for fx in decoded.fixtures]
+
+    def _pair(self, evidence):
+        self.rows = []
+        sources = []
+        for info in (FORTUNA, NIKE):
+            self.rows.extend(self._push(info, _fixture(info, "cs")))
+            sources.append(bridge.export(self.store, info.bookmaker, False, self.now)[0])
+        group, = main._resolve(sources, False, {}, evidence).confirmed
+        bet, = main.find_surebets([group], now=self.now)
+        self.assertTrue(main._publication_guard(300)(bet))
+        return bet
+
+    def test_scanner_checks_every_split_and_conflicting_headers(self):
+        evidence = self._import_external("sr:v1:match:99")
+        bet = self._pair(evidence)
+        extra = (("esports", "sr:v1", "match:99"),)
+        for changes in (dict(refs={"sr": "v1:match:99"}), dict(refs={"sr:v1": "match:99"}),
+                        dict(refs={"sr:v1:match": "99"}), dict(refs={"sr:v1": "match:99"}, start=None),
+                        dict(refs={"sr:v1": "match:99"}, identity_conflict=True),
+                        dict(refs={}, identity_extra_refs=extra),
+                        dict(refs={}, identity_extra_refs=extra, sport="tennis", start=None)):
+            with self.subTest(changes=changes):
+                rows = self.rows + self._push(TIPOS, replace(self.third, **changes))
+                self.assertEqual(bridge.export(self.store, TIPOS.bookmaker, False, self.now)[0], [])
+                self.assertFalse(matcher.current_cohort(bet.event, evidence, self.now, lambda *a, **k: rows))
+                self.assertFalse(main._publication_guard(300)(bet))
+                self.assertFalse(bet.identity_verified)
+
+    def test_index_is_bounded_and_collisions_are_not_authority(self):
+        ns = "sr:" + "v1:" * 40 + "match"
+        evidence = self._import_external(ns + ":99")
+        bet = self._pair(evidence)
+        # Rovnaký koniec ID ani rovnaký zápis v druhom prúde nepreukazujú zhodu.
+        exact = replace(self.third, refs={ns: "99"})
+        self._push(TIPOS, exact, source="parallel")
+        noise = [replace(self.third, id=str(i), refs={"other:" + ns[3:]: "99"}) for i in range(128)]
+        raw_collision = replace(self.third, id="raw", refs={"other": ns[3:] + ":99"})
+        self._push(TIPOS, *noise, raw_collision, replace(self.third, refs={ns: "100"}))
+        self.assertTrue(main._publication_guard(300)(bet))
+        self.assertFalse(identity.trusted_refs((TIPOS.bookmaker, "parallel"), "esports", ns, "99", evidence))
+        self._push(TIPOS, *noise, exact)
+        calls = []
+
+        def lookup(sport, live, start, refs, now, **kwargs):
+            hits = self.store.identity_candidates(sport, live, start, refs, now, **kwargs)
+            calls.append((len(refs), len(hits)))
+            return hits
+
+        self.assertFalse(matcher.current_cohort(bet.event, evidence, self.now, lookup))
+        self.assertEqual(len(calls), 1)
+        self.assertLessEqual(calls[0][0], 3)
+        self.assertLessEqual(calls[0][1], 4)
+
+    def test_inactive_item_never_supplies_an_anchor(self):
+        with self.assertRaises(ValueError):
+            self._import_external("fxv1|bad:99")
+        self.assertFalse(match_store.evidence_snapshot().records)
+        evidence = self._import_external("sr:v1:99", until=NOW + 5)
+        bet = self._pair(evidence)
+        self._push(TIPOS, self.third)
+        self.assertFalse(main._publication_guard(300)(bet))
+        self.now += 5
+        self.assertTrue(main._publication_guard(300)(bet))
+        self.now = NOW
+        self.assertFalse(main._publication_guard(300)(bet))
+        self.assertTrue(match_store.revoke_verified_binding(
+            config.MATCH_STORE_FILE, "external", TIPOS.bookmaker, "prematch", "esports", "sr:v1:99", author="test"))
+        self.assertTrue(main._publication_guard(300)(bet))
+        snap = match_store.evidence_snapshot()
+        for ns, value in (("sr", "v1:99"), ("sr:v1", "99"), ("sr:v1:99", "other")):
+            self.assertFalse(identity.trusted_refs((TIPOS.bookmaker, "prematch"), "esports", ns, value, snap))
 
 
 class PublicationTests(_ProfileCase):
@@ -267,6 +364,19 @@ class OverlapTests(_ProfileCase):
         self._prepare()
         self._push(NIKE, _fixture(NIKE, "lol", dt=60, at=self.now))
         self._assert_revoked(self._apply())
+
+    def test_external_item_without_market_revokes_lane_and_overlap(self):
+        self._import_external("sr:v1:99")
+        self._prepare(dt=0)
+        initial = self._apply()
+        self.assertEqual(initial["stats"]["verified_entries"], 2)
+        self.assertTrue(initial["books"][FORTUNA.bookmaker]["f"]["active_arb_candidate"])
+        self.inp = self.search._input()
+        self.comp = self.lane.compute(self.inp)
+        self._push(TIPOS, replace(_fixture(TIPOS, "cs", dt=7200), markets=(), refs={"sr:v1": "99"}))
+        current = self._apply()
+        self._assert_revoked(current)
+        self.assertCountEqual(current["revoked_ids"], ["FortunaSK:f", "NikeSK:n"])
 
     def test_no_arb_equal_start(self):
         self._prepare(dt=0, profitable=False)
