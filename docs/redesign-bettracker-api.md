@@ -233,10 +233,11 @@ kurzy desatinné reťazce. Uzavretý slovník akcií a dát je v
 uložený výsledok, zmenené telo alebo neaktuálna verzia znamená konflikt 409.
 Pri výpadku over príkaz cez GET a stav knihy; neopakuj okno ani podanie.
 
-Pri stránkovaní posielaj s `cursor` aj pôvodné `as_of_seq`. Hodnota `op_version`
-na tikete zodpovedá verzii operácie k tejto sekvencii. Aj zmena iného tiketu
-tej istej operácie môže spôsobiť konflikt 409 pri zápise so starou hodnotou
-`expected.op`. Vtedy načítaj aktuálny stav a zmenu znova posúď.
+Pri stránkovaní posielaj s `cursor` aj pôvodné `as_of_seq`. Tiket uvádza svoju
+verziu (`version`) aj verziu operácie (`op_version`) k tejto sekvencii.
+Verziu tiketu mení až udalosť `versions`; dovtedy je 0, pri `legacy_import` 1.
+Aj zmena iného tiketu tej istej operácie môže spôsobiť konflikt 409 pri zápise
+so starou hodnotou `expected.op`. Vtedy načítaj aktuálny stav a zmenu znova posúď.
 
 ## STOP, obnova a návrat verzie
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 import tempfile
+import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -1388,11 +1389,158 @@ def test_clipped_month_drilldown():
     assert R.report(fx.db, {"from": "2026-03-01", "to": "2026-04-01"}, now)["incomplete"]
 
 
+class TicketVersionTests(unittest.TestCase):
+    def test_scanner_versions_change_only_at_versions_events(self):
+        from surebet.inspector.tests_bettracker_flow import Flow
+
+        flow = Flow(self.enterContext(tempfile.TemporaryDirectory()))
+        self.addCleanup(flow.co.close)
+        flow.ready()
+        read = flow.co.read
+        initial = read("tickets", {"op": flow.op})
+        a, b = sorted(initial["items"], key=lambda t: t["ordinal"])
+        with flow.co.store.locked() as db:
+            reserve = db.execute("SELECT MIN(seq) FROM events WHERE kind='reserve'").fetchone()[0]
+        self.assertFalse(read("tickets", {"as_of_seq": reserve - 1})["items"])
+        first, = read("tickets", {"as_of_seq": reserve})["items"]
+        self.assertEqual((first["id"], first["version"]), (a["id"], 0))
+
+        submitted = flow.act("submitted", 0, submitted_us=flow.clock.us())["seq"]
+        boundary = read("overview", {})["last_seq"]
+        flow.clock.advance(1)
+        correction = flow.act("correct", 0, target_seq=submitted, reason="fixture",
+                              evidence=flow.evidence("fixture"), replacement={"submitted_us": flow.clock.us()})
+        latest = read("tickets", {"op": flow.op})
+        self.assertTrue(read("tickets", {"op": flow.op, "as_of_seq": initial["as_of_seq"]}) == initial)
+        for pin, step in ((submitted, 0), (boundary, 1), (correction["correct_seq"], 1),
+                          (correction["seq"], 1), (latest["as_of_seq"], 2)):
+            with self.subTest(pin=pin):
+                row, = read("tickets", {"id": a["id"], "account": a["account"], "as_of_seq": pin})["items"]
+                op, = read("operations", {"id": flow.op, "as_of_seq": pin})["items"]
+                self.assertEqual(row["version"], a["version"] + step)
+                self.assertEqual(row["op_version"], op["version"])
+                self.assertEqual([t["version"] for t in op["tickets"]], [row["version"], b["version"]])
+        self.assertTrue(read("tickets", {"op": flow.op}) == latest)
+
+    @staticmethod
+    @with_databases
+    def test_external_reversal_preserves_version_without_creating_ticket():
+        fx = Fx()
+        fx.account(); fx.op(); fx.ticket()
+        t = local_us(2026, 3, 28, 8)
+        fact = dict(op="op1", ticket="t1", data={"submission": "accepted"})
+        original = fx.event("record_external", t, **fact)
+        initial = fx.event("versions", t, data={"changes": {"tickets": {"t1": [0, 1]}}})
+        reversal = fx.event("correct", t, ticket="t1", op="op1", reverses=original, recorded=t + 1)
+        replaced = fx.event("record_external", t, **fact, recorded=t + 1)
+        changed = fx.event("versions", t + 1, data={"changes": {"tickets": {"t1": [1, 2]}}})
+        for pair in ([2], [2, True], [2, "3"], [2, 4]):
+            malformed = fx.event("versions", t + 2, data={"changes": {"tickets": {"t1": pair}}})
+        fx.event("versions", t + 3, data={"changes": {"tickets": {"t1": [2, 3]}}})
+        for pin, expected in ((original, [0]), (initial, [1]), (reversal, []), (replaced, [1]),
+                              (changed, [2]), (malformed, [2]), (fx.seq, [3])):
+            items = R.listing(fx.db, "tickets", {"as_of_seq": pin, "sport": "football"})["items"]
+            assert [i["version"] for i in items] == expected, pin
+        timed, = R.listing(fx.db, "tickets", as_of_us=t + 1)["items"]
+        assert timed["version"] == 2
+
+    @staticmethod
+    @with_databases
+    def test_pinned_versions_do_not_issue_per_ticket_queries():
+        fx = Fx()
+        fx.account(); fx.op()
+        t = local_us(2026, 3, 28, 8)
+        ids = [f"t{i}" for i in range(16)]
+        for i, tid in enumerate(ids):
+            fx.ticket(tid, ordinal=i)
+            fx.event("reserve", t, op="op1", ticket=tid)
+        pin = fx.event("versions", t, data={"changes": {"tickets": {tid: [0, 1] for tid in ids}}})
+        fx.event("versions", t + 1, data={"changes": {"tickets": {tid: [1, 2] for tid in ids}}})
+
+        def count(**filters):
+            queries = []
+            fx.db.set_trace_callback(queries.append)
+            try:
+                page = R.listing(fx.db, "tickets", dict(as_of_seq=pin, **filters))
+            finally:
+                fx.db.set_trace_callback(None)
+            assert [r["version"] for r in page["items"]] == [1] * (1 if filters else len(ids))
+            # Reviews already have their own per-ticket lookup.
+            return sum("from reviews" not in sql.lower() for sql in queries)
+
+        assert count(id=ids[0]) == count()
+        # Current reads still use the stored row, even with an incomplete fixture journal.
+        current = R.listing(fx.db, "tickets")["items"]
+        assert {r["id"]: r["version"] for r in current} == dict(fx.db.execute("SELECT id,version FROM tickets"))
+
+    def test_migrated_cursor_and_nested_ticket_keep_version_over_http(self):
+        import json
+        from urllib.parse import urlencode
+
+        from surebet.inspector import tests_bettracker_pro_api as http
+        from surebet.inspector.bettracker import Coordinator
+        from surebet.inspector.redesign.bettracker_store import Ledger
+        from surebet.inspector.redesign.tests_bettracker_backup import NOW_US, _make_v1_betstore, _make_v2_ledger
+        from surebet.inspector.tests_bettracker_v2 import request
+
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        source, path = root / "v1.db", root / "v2.db"
+        _make_v1_betstore(source)
+        pin = _make_v2_ledger(source, path)
+        co = Coordinator(Ledger(path, now=lambda: NOW_US), None, root / "unused", None, lambda: NOW_US / US)
+        self.addCleanup(co.close)
+        with co.store.locked() as db:
+            self.assertIsNone(db.execute("SELECT 1 FROM events WHERE kind='versions'").fetchone())
+        auth = root / "fixture.hash"
+        http._write_auth(auth)
+        port = self.enterContext(http._running(co, auth, http._make_static(root)))
+
+        def get(resource, **params):
+            url = "/api/bettracker/v2/" + resource + "?" + urlencode(params)
+            code, _, raw = http._call(port, "GET", url, headers=http.CREDS)
+            self.assertEqual(code, 200)
+            return json.loads(raw)
+
+        def post(action, row, version, status, **data):
+            view = get("overview")
+            account = next(a for a in view["accounts"] if a["id"] == row["account"])
+            cmd = request(action, dict(ticket=row["id"], **data), control=view["control"],
+                          accounts={account["id"]: account["version"]}, op=row["op_version"], ticket=version)
+            code, _, raw = http._call(port, "POST", "/api/bettracker/v2/command", body=cmd, headers=http.POST_HDRS)
+            self.assertEqual(code, status)
+            if status == 409:
+                self.assertEqual(json.loads(raw)["error"], "stale_version")
+                self.assertEqual(get("overview")["last_seq"], view["last_seq"])
+
+        first = get("tickets", limit=1)
+        query = dict(limit=1, as_of_seq=pin, cursor=first["next_cursor"])
+        before, = get("tickets", **query)["items"]
+        post("submitted", before, 1, 200, op=before["op"], submitted_us=NOW_US)
+        mark = get("overview")["last_seq"]
+        old, = get("tickets", **query)["items"]
+        nested, = get("operations", id=old["op"], as_of_seq=pin)["items"]
+        child = next(t for t in nested["tickets"] if t["id"] == old["id"])
+        gap, = get("tickets", id=old["id"], as_of_seq=mark - 1)["items"]
+        fresh, = get("tickets", id=old["id"])["items"]
+        self.assertEqual([t["version"] for t in (before, old, child, gap, fresh)], [1, 1, 1, 1, 2])
+        self.assertTrue(old == before)
+        self.assertEqual((old["op_version"], nested["version"], fresh["op_version"]), (1, 1, 2))
+        data = dict(reason="fixture", evidence=dict(type="account_history", reference="fixture", at_us=NOW_US))
+        post("legacy_exclude", fresh, old["version"], 409, **data)
+        post("legacy_exclude", fresh, fresh["version"], 200, **data)
+        current, = get("tickets", id=old["id"])["items"]
+        self.assertEqual((current["legacy_status"], current["version"]), ("excluded", 3))
+        self.assertTrue(get("tickets", **query)["items"] == [before])
+
+
 def run():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for fn in tests:
         fn()
-    print(f"tests_bettracker_reports: {len(tests)} ok")
+    result = unittest.TextTestRunner().run(unittest.defaultTestLoader.loadTestsFromTestCase(TicketVersionTests))
+    if not result.wasSuccessful():
+        raise SystemExit(1)
+    print(f"tests_bettracker_reports: {len(tests) + result.testsRun} ok")
 
 
 if __name__ == "__main__":
