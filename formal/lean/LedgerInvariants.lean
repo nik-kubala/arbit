@@ -652,6 +652,58 @@ theorem midnight_continuation_no_double_count (p : DailyPolicy) (s0 s1 extTurn :
   dsimp only [dailyStep, dailyProspectiveAllowed]
   refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
 
+/-- Acceptance versions in one writer snapshot, one active verdict per ticket.
+    Non-EUR acceptances count but contribute zero EUR cents. A correction
+    reverses the old version and appends a new one with its own effective time. -/
+structure DailyReceipt where
+  seq : Nat
+  reversedBy : Option Nat
+  effectiveUs : Int
+  eurCents : Nat
+
+def DailyReceipt.activeAt (pin : Nat) (r : DailyReceipt) : Bool :=
+  decide (r.seq ≤ pin) && match r.reversedBy with
+    | none => true
+    | some rev => decide (pin < rev)
+
+/-- MAX(seq) is read in the same transaction as the receipts, reversals and holds.
+    This covers even a receipt recorded after the clock used to select the day. -/
+def coversReceipts (pin : Nat) (rows : List DailyReceipt) : Prop :=
+  ∀ r ∈ rows, r.seq ≤ pin ∧ ∀ rev, r.reversedBy = some rev → rev ≤ pin
+
+theorem daily_snapshot_active (pin : Nat) (rows : List DailyReceipt)
+    (covered : coversReceipts pin rows) :
+    rows.filter (DailyReceipt.activeAt pin) = rows.filter (fun r => r.reversedBy.isNone) := by
+  induction rows with
+  | nil => rfl
+  | cons r rs ih =>
+    have hr := covered r (by simp)
+    have tail := ih (fun x hx => covered x (by simp [hx]))
+    have active : DailyReceipt.activeAt pin r = r.reversedBy.isNone := by
+      cases h : r.reversedBy with
+      | none => simp [DailyReceipt.activeAt, hr.1, h]
+      | some rev => simp [DailyReceipt.activeAt, hr.1, h, Nat.not_lt.mpr (hr.2 rev h)]
+    simp only [List.filter_cons, active, tail]
+
+/-- Only effective time is day-scoped. The other operations' current holds span midnight. -/
+def dailyUsage (lo hi : Int) (heldCount heldCents : Nat) (active : List DailyReceipt) : DailyState :=
+  let today := active.filter (fun r => decide (lo ≤ r.effectiveUs ∧ r.effectiveUs < hi))
+  let turnover : Nat := (today.map (fun r => r.eurCents)).sum
+  ⟨today.length, turnover, heldCount, heldCents⟩
+
+/-- With both caps enabled, a grant accounts for every unreversed acceptance
+    on the effective day. Receipt amounts need not fit the plan or prior limits. -/
+theorem daily_snapshot_reserve (p : DailyPolicy) (pin : Nat) (rows : List DailyReceipt)
+    (covered : coversReceipts pin rows) (lo hi : Int) (heldCount heldCents : Nat)
+    (legs cents : Int)
+    (grant : dailyProspectiveAllowed p
+      (dailyUsage lo hi heldCount heldCents (rows.filter (DailyReceipt.activeAt pin))) legs cents) :
+    (dailyStep (dailyUsage lo hi heldCount heldCents (rows.filter (fun r => r.reversedBy.isNone)))
+      (.reserveOp legs cents)).withinCaps p := by
+  rw [daily_snapshot_active pin rows covered] at grant
+  dsimp only [DailyState.withinCaps, dailyProspectiveAllowed, dailyStep, dailyUsage] at grant ⊢
+  omega
+
 /-! ## 4. Refund, Uncertain-State, Per-Ticket & Non-Negative Available Safety -/
 
 /-- **Uncertain State Cannot Credit Cash or Inflate Available Balance**:
@@ -3519,6 +3571,8 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.daily_limit_boundary_exact
 #print axioms Surebet.LedgerInvariants.daily_concurrent_holds_cannot_bypass
 #print axioms Surebet.LedgerInvariants.midnight_continuation_no_double_count
+#print axioms Surebet.LedgerInvariants.daily_snapshot_active
+#print axioms Surebet.LedgerInvariants.daily_snapshot_reserve
 #print axioms Surebet.LedgerInvariants.unknown_never_credits_cash_or_inflates_available
 #print axioms Surebet.LedgerInvariants.full_void_refund_exact_roundtrip
 #print axioms Surebet.LedgerInvariants.refund_credit_time_exact

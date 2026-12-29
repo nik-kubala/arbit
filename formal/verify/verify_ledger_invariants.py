@@ -25,7 +25,7 @@ import sqlite3
 import sys
 import tempfile
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
 from types import SimpleNamespace
@@ -54,6 +54,7 @@ from surebet.inspector.redesign.bettracker_store import (
     _cents,
 )
 from surebet.inspector.redesign.tests_bettracker import _ROWS, _payload, _resolve
+from surebet.inspector.tests_bettracker_flow import Flow
 from surebet.inspector.tests_bettracker_v2 import configure, request
 
 TZ = ZoneInfo("Europe/Bratislava")
@@ -766,6 +767,75 @@ def suite_4_daily_cap_attacks(stats: VerifierStats) -> None:
     stats.record_suite("suite_4_daily_cap_attacks", n_seqs, n_trans, n_checks)
 
 
+def suite_daily_snapshot(stats: VerifierStats) -> None:
+    """Public writes at midnight, then rewind one microsecond into a 23/24/25-hour day."""
+    sequences = transitions = checks = 0
+    for day in (datetime(2026, 3, 29, tzinfo=TZ), datetime(2026, 12, 15, tzinfo=TZ),
+                datetime(2026, 10, 25, tzinfo=TZ)):
+        start = int(day.timestamp()) * 1_000_000
+        end = int((day + timedelta(days=1)).timestamp()) * 1_000_000
+        # (previous effective time, final effective time, expected charge).
+        # Include both directions of correction: stale facts can also overblock.
+        for old, final, charged in ((None, end - 1, True), (None, end, False),
+                                    (start - 1, start, True), (start, end, False)):
+            with _tmp_dir() as tmp:
+                path = Path(tmp) / "policy.json"
+                path.write_text(json.dumps(dict(total_stake=200, execution=dict(
+                    leg_limit=100, daily_limit=2, daily_cap=100, spacing=0,
+                    start="23:00", end="01:00", two_only=True))))
+                with patch.dict(os.environ, SUREBET_OWNER_STAKE_FILE=str(path)):
+                    f = Flow(tmp, t0=end // 1_000_000 - 2)
+                    try:
+                        account = configure(f.co.store, "fortuna", f.clock.us())
+                        f.op = f.act("select", **f.selection)["op"]
+                        f.act("quote", accounts=f.accounts, budget_minor=10000, order=[0, 1])
+                        plan = f.detail()["plans"][0]
+                        cmd = f.cmd("reserve", rev=plan["rev"], consent_hash=plan["consent_hash"])
+                        transitions += 2
+                        f.op = None
+                        receipt = dict(external_id="day", accepted_minor=100, accepted_odds="2",
+                                       accepted_us=final if old is None else old)
+                        if old is None:
+                            f.clock.advance(2)
+                        fact = f.act("record_external", account=account, submission="accepted",
+                                     details=dict(receipt, evidence=f.evidence("original")),
+                                     native=dict(bookmaker="fortuna", source="prematch", fixture="d",
+                                                 market_id="m", selection_id="s", outcome="home", description="day"),
+                                     snapshot=dict(sport="soccer", event_id="d", canonical_market="other",
+                                                   home="X", away="Y"))
+                        transitions += 1
+                        if old is not None:
+                            f.op = fact["op"]
+                            f.clock.advance(2)
+                            f.act("correct", 0, target_seq=fact["seq"], reason="date",
+                                  replacement=dict(receipt, accepted_us=final), evidence=f.evidence("date"))
+                            transitions += 1
+                        f.clock.advance(-0.000001)
+                        daily = f.co.read("daily", {})
+                        assert f.clock.us() == end - 1 and daily["as_of_seq"] < daily["last_seq"]
+                        assert daily["placed_vs_limit"]["count"] == int(old == start)
+                        f.op = cmd["data"]["op"]
+                        if charged:
+                            try:
+                                f.co.command(cmd)
+                            except BetError as exc:
+                                assert exc.code == "infeasible" and {r["field"] for r in exc.extra["reasons"]} == {
+                                    "policy_daily_limit", "policy_daily_cap"}
+                            else:
+                                raise AssertionError("current acceptance missing from reservation")
+                            assert not f.detail()["tickets"]
+                        else:
+                            result = f.co.command(cmd)
+                            assert not result["duplicate"]
+                            assert f.detail()["state"] == "reserved"
+                        transitions += 1
+                        checks += 4
+                        sequences += 1
+                    finally:
+                        f.co.close()
+    stats.record_suite("suite_daily_snapshot", sequences, transitions, checks)
+
+
 # --------------------------------------------------------------------------- #
 # Suite 5: Exhaustive Same-Direction Match Exposure Symmetry & Overlap Attacks
 # --------------------------------------------------------------------------- #
@@ -1016,6 +1086,7 @@ def main() -> int:
         suite_2_coordinator_lifecycle,
         suite_3_idempotency_and_unverified,
         suite_4_daily_cap_attacks,
+        suite_daily_snapshot,
         suite_5_match_exposure_symmetry,
         suite_6_v1_betstore_and_migration,
     ):

@@ -1,11 +1,14 @@
 """Riadený čas, dva zdroje, skutočné SQLite transakcie, nijaké externé weby."""
 import json
+import os
 import tempfile
+from copy import copy
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from . import tests_betproof as feed
-from .bettracker import Coordinator
+from .bettracker import BOOKS, Coordinator
 from .bettracker_test_server import _guard
 from .redesign.bettracker_schema import migrate
 from .redesign.bettracker_store import Ledger, BetError
@@ -487,6 +490,75 @@ def quote_daily_cap_exhaustion_without_stakes(tmp_path):
             f3.co.close()
 
 
+def rollback_after_accept(tmp, limit, cap, spacing, expected):
+    """Two scanner plans on disjoint accounts. One hold becomes a receipt during the other's proof."""
+    path = Path(tmp) / 'stake.json'
+    path.write_text(json.dumps(dict(total_stake=200, execution=dict(
+        leg_limit=100, daily_limit=limit, daily_cap=cap, spacing=spacing,
+        start='00:00', end='23:59', two_only=True))))
+    with patch.dict(os.environ, SUREBET_OWNER_STAKE_FILE=str(path)):
+        f = Flow(tmp, t0=1797332400)
+        try:
+            # Quote before the first reservation, then switch the synthetic feed back.
+            other = copy(f)
+            other.first += 1
+            other.selection = feed.make_selection(f.clock)
+            other.accounts = []
+            for leg, book in zip(other.selection['legs'], ('fortuna', 'nike')):
+                leg[0] = BOOKS[book]
+                other.accounts.append(configure(f.co.store, book, f.clock.us()))
+            other.refresh()
+            other.op = other.act('select', **other.selection)['op']
+            other.act('quote', accounts=other.accounts, budget_minor=10000,
+                      stakes_minor=[4760, 5236], order=[0, 1])
+            plan = other.detail()['plans'][0]
+            cmd = other.cmd('reserve', rev=plan['rev'], consent_hash=plan['consent_hash'])
+
+            f.refresh()
+            f.reserve()
+            checks = []
+            for i, t in enumerate(f.detail()['tickets']):
+                prepared = f.act('prepare', i, method='manual')
+                f.act('prepared', i, prepare_id=prepared['prepare_id'],
+                      observed_odds=t['planned_odds'], selection_checked=True)
+                checks.append(dict(ticket=t['id'], account=t['account'], stake_minor=t['planned_minor'],
+                                   odds=t['planned_odds'], identity_checked=True))
+            f.act('ready', checks=checks, consent_hash=f.consent)
+            f.act('intent', 0, declared_minor=4760, declared_odds='2.2', consent_hash=f.consent)
+            other.refresh()
+            prove = f.arb.revalidate_opportunity
+
+            def accept_during_proof(key, force):
+                proof = prove(key, force=force)
+                effective = f.clock.us()
+                f.clock.advance(1)
+                recorded = f.clock.us()
+                f.act('accept', 0, accepted_minor=4760, accepted_odds='2.2', accepted_us=effective,
+                      submitted_us=effective, external_id='A', evidence=f.evidence('R'))
+                assert [t['hold_minor'] for t in f.detail()['tickets']] == [0, 5236]
+                f.clock.advance(-0.000001)
+                assert effective <= f.clock.us() == recorded - 1
+                # The daily report legitimately still shows its earlier snapshot.
+                daily = f.co.read('daily', {})
+                assert daily['as_of_seq'] < daily['last_seq'] and daily['placed_vs_limit']['count'] == 0
+                return proof
+
+            f.arb.revalidate_opportunity = accept_during_proof
+            if expected:
+                err = _expect(lambda: f.co.command(cmd), 'infeasible')
+                assert {r['field'] for r in err.extra['reasons']} == expected
+                assert not other.detail()['tickets']
+                retry = _expect(lambda: f.co.command(cmd), 'infeasible')
+                assert retry.extra == err.extra
+            else:
+                f.co.command(cmd)
+                assert other.detail()['state'] == 'reserved'
+                retry = f.co.command(cmd)
+                assert retry['duplicate']
+        finally:
+            f.co.close()
+
+
 def run():
     cases = ['truncated', 'stale', 'accepted_proof_missing', 'remaining_price', 'neighbour', 'broker']
     for test in (exact_attachment, external_overlap, changed_public_odds, correction_below_pending,
@@ -504,6 +576,11 @@ def run():
         midnight_continuation_policy(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         quote_daily_cap_exhaustion_without_stakes(tmp)
+    for args in ((3, 200, 0, {'policy_daily_limit'}), (4, 199, 0, {'policy_daily_cap'}),
+                 (3, 199, 0, {'policy_daily_limit', 'policy_daily_cap'}),
+                 (4, 200, 1, {'policy_spacing'}), (4, 200, 0, set())):
+        with tempfile.TemporaryDirectory() as tmp:
+            rollback_after_accept(tmp, *args)
 
 
 if __name__ == '__main__':

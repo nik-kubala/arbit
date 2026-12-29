@@ -3,7 +3,7 @@
 Limitné polia policy sú EUR sumy (`execution_policy.validate`): `leg_limit` =
 max. vklad jednej nohy, `stake` = celkový vklad operácie, `daily_cap` = denný
 obrat. Policy sa číta fail-closed cez `...execution_policy.policy` — pri chybe
-prospektívny krok blokuje. Kontrola beží LEN pri quote/prepare, nikdy pri
+prospektívny krok blokuje. Kontrola beží pri alokácii a povoľovaní expozície, nikdy pri
 historickom zázname, skutočných faktoch ani recovery. Smer sa porovnáva len
 medzi nohami tej istej stávkovky (bookmaker) na prísne identickej udalosti:
 opačné nohy v rámci jednej arbitráže sú normálne a nikdy neblokujú.
@@ -21,8 +21,9 @@ from ...execution_policy import (
     evaluate_pair_risk,
     policy as _policy_record,
 )
-from .bettracker_reports import TZ, boundaries, _local_date, _pin_seq, _active_events, _verdict, report, verdict_metrics
+from .bettracker_reports import TZ, boundaries, _local_date, _active_events, _verdict, report, verdict_metrics
 from .bettracker_store import BetError, _BOOK_ALIASES
+from .bettracker_views import last_seq
 
 
 def policy_active() -> bool:
@@ -82,7 +83,11 @@ def _placed_and_turnover(db, now, exclude_op=0, *, ledger=None, exclude_op_from_
     nepridávajú; `exclude_op` sa vždy vynechá zo spacingu (`last`), a z denného počtu/obratu
     len ak `exclude_op_from_counts=True` (pred rozdelením accepted vs remaining nôh)."""
     day_s, day_e = boundaries(now, "day")
-    events, by_seq = ledger or _active_events(db, _pin_seq(db, {}, now))
+    # Výkaz dodáva vlastnú historickú snímku. Pri povoľovaní musia prijatia aj
+    # opravy vidieť rovnaký stav ako holds, aj keď sa hodiny od zápisu vrátili.
+    if ledger is None:
+        ledger = _active_events(db, last_seq(db))
+    events, by_seq = ledger
     eur_scale = {r[0]: r[1] for r in db.execute("SELECT id, scale FROM accounts WHERE currency='EUR'")}
     cents, last = 0, None
     count_events = [
@@ -617,7 +622,6 @@ def daily_summary(db, filters=None, now=None):
                 _d = _dirs.pop() if len(_dirs) == 1 else "unknown"
         if _d == "unknown":
             unknown_dir += 1
-    from .bettracker_views import last_seq
     expected_roi_pct, expected_n = _expected_today(db, now, day_s, day_e)
     return {
         "timezone": "Europe/Bratislava", "date": d.isoformat(),

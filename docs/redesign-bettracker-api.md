@@ -174,6 +174,9 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
 
 - C = hotovosť, H = viazané, O = nevyrovnaná istina. Disponibilné C − H nie je
   limit nového tiketu. Kapitál je C + O. Rezervácia ani zamietnutie nie sú obrat.
+- Pred ďalšou rezerváciou alebo pokračovaním sa prijatia po opravách a aktívne
+  rezervácie čítajú z tej istej aktuálnej transakcie. Aj pri posune hodín späť
+  určuje deň obratu čas prijatia; historické výkazy si zachovávajú vlastné `seq`.
 - `operations`, `plans`, `tickets`, `holds` a `attempts` oddeľujú zámer, jednu
   externú transakciu a jej výsledok. Skutočné prijatie s referenciou odpíše
   prijatú sumu a vytvorí obrat. Rozhodnutie a pripísanie platby sú rôzne udalosti.
