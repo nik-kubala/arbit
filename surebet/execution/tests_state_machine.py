@@ -18,6 +18,7 @@ from zoneinfo import ZoneInfo
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from surebet.execution import coerce_exact_odds, odds_to_fraction, parse_price, parse_price_fraction
 from surebet.execution.calculator import (
     CapSpec,
     actual_roi_fraction,
@@ -31,8 +32,6 @@ from surebet.execution.calculator import (
     implied_roi_fraction,
     implied_roi_pct,
     parse_cents,
-    parse_price,
-    parse_price_fraction,
     scenario_nets_cents,
     valid_price,
     whole_euros,
@@ -199,6 +198,45 @@ class StornoTests(unittest.TestCase):
 
 
 class CalculatorTests(unittest.TestCase):
+    def test_fraction_odds_preserve_all_digits_independent_of_context(self) -> None:
+        below = Fraction(201, 100) - Fraction(1, 10**28)
+        values = (below, Fraction(9, 8), Fraction(26, 25), Fraction(123), 1 + Fraction(1, 10**100))
+        for prec, rounding in ((28, decimal.ROUND_HALF_EVEN), (2, decimal.ROUND_DOWN), (2, decimal.ROUND_UP)):
+            for convert in (parse_price, coerce_exact_odds):
+                with (
+                    self.subTest(prec=prec, rounding=rounding, convert=convert.__name__),
+                    decimal.localcontext(prec=prec, rounding=rounding) as ctx,
+                ):
+                    ctx.clear_flags()
+                    for value in values:
+                        price = convert(value)
+                        self.assertIsInstance(price, Decimal)
+                        self.assertEqual(odds_to_fraction(price), value)
+                    self.assertFalse(ctx.flags[decimal.Rounded])
+
+    def test_exact_odds_keep_decimal_limits_and_rational_input_rules(self) -> None:
+        for raw in (2, "2,00", "2e0", Decimal("2.00"), "2e100", "2." + "0" * 99 + "1"):
+            with self.subTest(raw=raw):
+                expected = Decimal(str(raw).replace(",", "."))
+                self.assertEqual(parse_price(raw), expected)
+                self.assertEqual(coerce_exact_odds(raw), expected)
+        for raw in (Fraction(1), Fraction(-3, 2), Fraction(4, 3), "4/3", Decimal("NaN"),
+                    "2e101", Decimal("2." + "0" * 100 + "1")):
+            with self.subTest(raw=raw):
+                self.assertIsNone(parse_price(raw))
+                with self.assertRaises(ValueError):
+                    coerce_exact_odds(raw)
+        for raw in (True, 2.5):
+            with self.assertRaises(TypeError):
+                coerce_exact_odds(raw)
+        self.assertEqual(parse_price(2.5), Decimal("2.5"))
+        self.assertEqual(parse_price_fraction(Fraction(4, 3)), Fraction(4, 3))
+        # A direct rational is exact even beyond the adapter's decimal exponent limit.
+        long_price = 2 + Fraction(1, 10**101)
+        self.assertEqual(parse_price(long_price), long_price)
+        with self.assertRaises(ValueError):
+            coerce_exact_odds(long_price)
+
     def test_parse_cents_and_price_exact(self) -> None:
         self.assertEqual(parse_cents("4,13"), 413)
         self.assertEqual(parse_cents("4.139"), 413)
@@ -1600,6 +1638,51 @@ class StateMachineAndJournalTests(unittest.TestCase):
             journal.verify_execution_integrity("exec-1")
             with self.assertRaises(InvalidStateTransitionError):
                 sm.abort("cmd-abort-after", self.now + 4)
+
+    def test_fraction_plan_and_fresh_quote_agree_after_capped_fill(self) -> None:
+        below = Fraction(201, 100) - Fraction(1, 10**28)
+        planned_net = math.floor(200 * below) - 400  # +1 cent
+        capped_net = math.floor(100 * below) - 200  # break even
+        first, second = self._legs("FortunaSK", "Synottip")
+        text = "2.00" + "9" * 26
+        for source, price, fresh in (
+            ("plan", below, False),
+            ("fresh", below, True),
+            ("adapter", coerce_exact_odds(below), False),
+            ("decimal", Decimal(text), False),
+            ("text", text, False),
+        ):
+            with self.subTest(source=source), ExecutionJournal(":memory:") as journal:
+                sm = ExecutionStateMachine.plan(
+                    journal, "plan", "exec", legs=(first, replace(second, price=price)),
+                    policy=ExecutionPolicy(per_arb_cap_cents=400), now_ts=self.now,
+                )
+                self.assertEqual((sm.runtime["planned_leg1_cents"], sm.runtime["planned_leg2_cents"]), (200, 200))
+                self.assertEqual(sm.runtime["planned_worst_net_cents"], planned_net)
+                sm.begin_leg1_submit("begin", self.now)
+                sm.cap_leg1("cap", self.now + 1, ticket_id="T1", accepted_cents=100,
+                            accepted_odds="2.10", accepted_at=self.now + 1)
+                sm = ExecutionStateMachine(journal, "exec")
+                quote = replace(second, price=below, confirmed_at=self.now + 1.5) if fresh else None
+                result = sm.enter_leg2_recalc("recalc", self.now + 2, leg2_quote=quote,
+                                              daily_turnover_remaining_cents=100)
+                self.assertEqual(result.details["leg2_recalc_cents"], 100)
+                self.assertEqual(result.details["worst_net_cents"], capped_net)
+                self.assertEqual(Fraction(sm.leg2.price), below)
+                self.assertEqual(Fraction(result.details["leg2_recalc_price"]), below)
+                gate = sm.evaluate_and_begin_leg2_submit("gate", self.now + 2.5, daily_turnover_remaining_cents=100)
+                self.assertEqual(gate.state, ExecutionState.LEG2_REJECTED_STORNO_NEEDED)
+                self.assertFalse(gate.external_submit_allowed)
+                self.assertIn("non_positive_worst_net", gate.details["reasons"])
+
+    def test_plan_retains_rationals_outside_decimal_text_range(self) -> None:
+        first, second = self._legs("FortunaSK", "Synottip")
+        for price in (Fraction(201, 100) - Fraction(1, 10**101), Fraction(7, 3)):
+            with self.subTest(price=price), ExecutionJournal(":memory:") as journal:
+                sm = ExecutionStateMachine.plan(
+                    journal, "plan", "exec", legs=(first, replace(second, price=price)), now_ts=self.now,
+                )
+                self.assertEqual(parse_price_fraction(sm.leg2.price), price)
 
     def test_leg1_capped_preserves_odd_cents_and_live_odds_movement_storno(self) -> None:
         with ExecutionJournal(self.db_path) as journal:

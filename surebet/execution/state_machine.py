@@ -122,7 +122,8 @@ def _is_strict_int(value: Any) -> bool:
 
 def _format_exact_price(value: Any) -> str:
     d = parse_price(value)
-    if d is not None:
+    # Keep rational storage when the exact expansion exceeds the decimal reader's limit.
+    if d is not None and (not isinstance(value, Fraction) or parse_price(d) is not None):
         return format(d, "f")
     f = parse_price_fraction(value)
     if f is not None:
