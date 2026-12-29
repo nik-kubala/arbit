@@ -584,8 +584,9 @@ class TestPilotBroker(unittest.TestCase):
         self.assertTrue(relogin_bin.is_file(), "phaseb-session-relogin script missing")
         self.assertTrue(os.access(str(relogin_bin), os.X_OK), "phaseb-session-relogin must be executable")
 
-        with tempfile.TemporaryDirectory(prefix="pilot_broker_r22_") as td:
+        with tempfile.TemporaryDirectory(prefix="r22_") as td:
             td_p = Path(td)
+            exec_sock = td_p / "exec.sock"
             fake_vnc = td_p / "vnc-login-profile"
             fake_vnc.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
             os.chmod(str(fake_vnc), 0o700)
@@ -622,6 +623,7 @@ class TestPilotBroker(unittest.TestCase):
                 use_systemd_run_for_probe=False,
                 cpu_psi_path=str(psi_hi),
                 meminfo_path=str(mem_ok),
+                exec_broker_socket=exec_sock,
             )
             res_psi = h_hi.handle({"action": "keepalive", "bookmaker": "FortunaSK"})
             self.assertEqual(res_psi["http_status"], 200)
@@ -638,6 +640,7 @@ class TestPilotBroker(unittest.TestCase):
                 use_systemd_run_for_probe=False,
                 cpu_psi_path=str(psi_ok),
                 meminfo_path=str(mem_lo),
+                exec_broker_socket=exec_sock,
             )
             res_mem = h_mem.handle({"action": "relogin", "bookmaker": "NikeSK"})
             self.assertEqual(res_mem["http_status"], 200)
@@ -657,6 +660,7 @@ class TestPilotBroker(unittest.TestCase):
                     use_systemd_run_for_probe=True,
                     cpu_psi_path=str(psi_ok),
                     meminfo_path=str(mem_ok),
+                    exec_broker_socket=exec_sock,
                 )
                 for act in ("keepalive", "relogin"):
                     calls.clear()
@@ -719,6 +723,7 @@ class TestPilotBroker(unittest.TestCase):
                     use_systemd_run_for_probe=False,
                     cpu_psi_path=str(psi_ok),
                     meminfo_path=str(mem_ok),
+                    exec_broker_socket=exec_sock,
                 )
                 resp = h_rc.handle({"action": "keepalive", "bookmaker": "FortunaSK"})
                 self.assertEqual(resp["http_status"], 200)
@@ -731,7 +736,7 @@ class TestPilotBroker(unittest.TestCase):
 
     def test_r22_bare_stdlib_session_broker_keepalive_and_relogin_roundtrip(self) -> None:
         """Verify bare python3 -B -S session broker serves keepalive & relogin over AF_UNIX."""
-        with tempfile.TemporaryDirectory(prefix="pilot_broker_r22_bare_") as td:
+        with tempfile.TemporaryDirectory(prefix="r22_bare_") as td:
             td_p = Path(td)
             fake_vnc = td_p / "vnc-login-profile"
             fake_vnc.write_text("#!/usr/bin/env python3\nimport json; print(json.dumps({'ok': True}))\n", encoding="utf-8")
@@ -748,20 +753,39 @@ class TestPilotBroker(unittest.TestCase):
             )
             os.chmod(str(fake_relogin), 0o700)
 
-            sock_path = Path("/tmp") / f"sb_bare_sess_r22_{os.getpid()}.sock"
-            if sock_path.exists():
-                sock_path.unlink()
-            clean_env = {"PATH": "/usr/bin:/bin", "PYTHONDONTWRITEBYTECODE": "1"}
+            sock_path = td_p / "session.sock"
+            (td_p / "cpu").write_text("some avg10=8.10 avg60=6.00 avg300=5.00 total=1\n", encoding="utf-8")
+            (td_p / "meminfo").write_text("MemAvailable: 16777216 kB\n", encoding="utf-8")
+            # Only the handler accepts headroom fixtures and a runner choice.
+            # Set those in the bare child; main still parses the real CLI and serves AF_UNIX.
+            child = """
+import runpy, sys
+from functools import partial
+
+sys.argv = sys.argv[1:]
+broker = runpy.run_path(sys.argv[0])
+main = broker["main"]
+main.__globals__["SessionBrokerHandler"] = partial(
+    broker["SessionBrokerHandler"], cpu_psi_path="cpu", meminfo_path="meminfo",
+    use_systemd_run_for_probe=False, probe_pythonpath="",
+)
+raise SystemExit(main())
+"""
+            clean_env = {"PATH": td, "PYTHONDONTWRITEBYTECODE": "1"}
             proc = subprocess.Popen(
                 [
                     sys.executable,
                     "-B",
                     "-S",
+                    "-c",
+                    child,
                     str(BROKER_BIN),
                     "--mode",
                     "session",
                     "--socket",
                     str(sock_path),
+                    "--exec-broker-socket",
+                    str(td_p / "exec.sock"),
                     "--socket-mode",
                     "0600",
                     "--vnc-helper",
@@ -772,6 +796,7 @@ class TestPilotBroker(unittest.TestCase):
                     "",
                     "--allow-current-uid",
                 ],
+                cwd=td_p,
                 env=clean_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -787,10 +812,12 @@ class TestPilotBroker(unittest.TestCase):
                 self.assertTrue(sock_path.exists())
                 bridge = UnixSocketSessionBridge(sock_path)
                 ka = bridge.keepalive("FortunaSK")
+                self.assertFalse(ka.get("deferred"), ka.get("defer_reason"))
                 self.assertTrue(ka["logged_in"])
                 self.assertEqual(ka["balance_minor"], 7700)
                 self.assertEqual(ka["action"], "keepalive")
                 rl = bridge.relogin("NikeSK")
+                self.assertFalse(rl.get("deferred"), rl.get("defer_reason"))
                 self.assertTrue(rl["logged_in"])
                 self.assertTrue(rl["relogin_attempted"])
                 self.assertEqual(rl["action"], "relogin")
