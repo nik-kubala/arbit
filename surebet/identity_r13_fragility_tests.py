@@ -18,11 +18,12 @@ from __future__ import annotations
 import json
 import tempfile
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from . import arbitrage, identity, matcher, publication
@@ -34,6 +35,7 @@ from .ingestion.contract import (
 from .ingestion.store import APPLIED, OddsStore
 from .inspector import confidence
 from .inspector.arb import ArbSearch
+from .inspector.hub import Snapshot
 from .inspector.overlap_export import OverlapProducer
 from .match_store import (
     MatchStore, evidence_snapshot, import_verified_bindings, quarantine_mapping, revoke_verified_binding,
@@ -1000,9 +1002,58 @@ def _r18_rotations():
             yield f"{sport}-{league}-{left}-{right}", snap, [tips, fort], rotated, expected
 
 
-def _r18_recheck(snap, initial, order):
+def _r18_late_anchors(*, chain_length=0):
+    """Nike adds 456 to the proof; only the direct outsider knows both 456 and 99."""
+    tips = _ev("TipsportSK", "t", "Alpha", "Beta", T_SABADELL, comp="a", pids=("h", "a"))
+    fort = _ev("FortunaSK", "f", "Alpha", "Beta", T_SABADELL, refs={"sportradar": "123"})
+    group = dict(approved={"TipsportSK": tips, "FortunaSK": fort}, canon=("alpha", "beta", "league"),
+                 proposal="rq_a")
+    outsider = _ev("Synottip", "s", "Alpha Town", "Beta City", T_SABADELL, refs={"ext-a": "456", "ext-b": "99"})
+    peer = _ev("Tipos", "p", "Alpha East", "Beta West", T_SABADELL, refs={"ext-b": "99"})
+    bindings = [_entry("external", book, "prematch", "soccer", key, canonical)
+                for key, canonical, books in (("ext-a:456", "a", ("NikeSK", "Synottip")),
+                                               ("ext-b:99", "b", ("Synottip", "Tipos")))
+                for book in books]
+    bindings.append(_entry("external", "Tipos", "parallel", "soccer", "ext-b:99", "b"))
+    if chain_length:
+        # All rows are in the initial name bucket. An arbitrarily long tail
+        # must neither extend the read set nor veto the approved subset.
+        chain = []
+        for i in range(chain_length):
+            book = f"Peer{i}"
+            refs = {"left": f"edge{i}", "right": f"edge{(i + 1) % chain_length}"}
+            if i == 0:
+                refs["ext-b"] = "99"
+            for ns, val in refs.items():
+                bindings.append(_entry("external", book, "prematch", "soccer", f"{ns}:{val}",
+                                       "b" if ns == "ext-b" else val))
+            chain.append(_ev(book, "p", "Alpha", f"Beta North {i}", T_SABADELL, refs=refs))
+    for home, away in (("Alpha", "Beta"), ("Beta", "Alpha")):
+        nike = _ev("NikeSK", "n", home, away, T_SABADELL, refs={"nike-betradar": "123", "ext-a": "456"})
+        rows = bindings + _fx_entries(nike, home.lower(), away.lower(), "league", "rq_a")
+        with _registry({"a": group}, extra_entries=rows) as (snap, _):
+            if chain_length:
+                head = [nike, replace(outsider, home="Alpha")]
+                end = replace(chain[-1], refs={"left": chain[-1].refs["left"]})
+                yield "chain", snap, [tips, fort], [*head, *chain[:-1], end], True
+                yield "cycle", snap, [tips, fort], [*head, *chain], True
+                continue
+            short = replace(peer, home="XX", away="YY")
+            dual = replace(peer, home=outsider.home, away=outsider.away)
+            assert _verified_groups(_resolve([tips, fort, nike, outsider, dual], snap), snap) == [
+                ("FortunaSK:f", "NikeSK:n"), ("Synottip:s", "Tipos:p")]
+            for label, peers, expected in (
+                ("short", [short], False), ("dual", [dual], False), ("alone", [], True),
+                ("compatible", [peer], True), ("unrelated", [replace(short, refs={"other": "99"})], True),
+                ("duplicate", [peer, replace(peer, identity_source=("Tipos", "parallel"))], False),
+            ):
+                yield f"late-{home}-{label}", snap, [tips, fort], [nike, outsider, *peers], expected
+
+
+def _r18_recheck(snap, initial, order, *, queries=None, reverse=False):
     """Resolve and publish once, then keep the original proof and quotes across arrivals."""
     store = OddsStore(clock=lambda: NOW, identity_index=True)
+    copies = Counter(ev.id for ev in order)
 
     def add(ev):
         book, source = ev.identity_source
@@ -1018,6 +1069,11 @@ def _r18_recheck(snap, initial, order):
         applied = store.apply(Batch(book, source, "r18", 1, SNAPSHOT, NOW,
                                     Health(True, "connected", ttl=300), fixtures=(fx,)))
         assert applied.status == APPLIED
+        if copies[ev.id] > 1:
+            # Keep parallel streams distinct even when the quote export selects one.
+            native = bridge.native_event(fx, book, source)
+            assert native is not None
+            return native
         exported, _ = bridge.export(store, book, False, NOW)
         native, = exported
         return native
@@ -1032,28 +1088,94 @@ def _r18_recheck(snap, initial, order):
     with patch("time.time", return_value=NOW):
         accepted = publication.validate_current([bet], snap, 300, store)
         assert accepted and bet.identity_verified
-        exported.update((ev.id, add(ev)) for ev in order if ev.id not in before)
-        events = [exported[ev.id] for ev in order]
+        events = [exported[ev.id] if ev.id in before else add(ev) for ev in order]
         fresh = _resolve(events, snap)
         fx = [g for g in fresh.confirmed if g.identity_proof and g.identity_proof.fixture_scoped]
-        assert not fx or (len(fx) == 1 and fx[0].members == group.members and fx[0].orient == group.orient)
+        members, orient = group.members, group.orient
+        for ev in events:
+            if ev.id == "NikeSK:n" and ev.id not in before:
+                members = sorted([*members, ev.id])
+                orient = {**orient, ev.id: "swapped" if ev.home == "Beta" else "same"}
+        assert not fx or (len(fx) == 1 and fx[0].members == members and fx[0].orient == orient)
         cohort = matcher.cohort_compatible(group, snap, events)
-        current = matcher.current_cohort(group, snap, NOW, store.identity_candidates)
+
+        def lookup(sport, live, start, refs, now, **kwargs):
+            if queries is not None:
+                queries.append(set(refs))
+            rows = store.identity_candidates(sport, live, start, refs, now, **kwargs)
+            return sorted(rows, key=lambda row: (row[0], row[1], row[2].id), reverse=reverse)
+
+        current = matcher.current_cohort(group, snap, NOW, lookup)
         published = publication.validate_current([bet], snap, 300, store)
         assert bet.identity_verified is published and (bet.identity_valid_until is not None) is published
-    return {"resolve": bool(fx), "cohort": cohort, "current": current, "publication": published}
+
+        # Inspector's generator and Scanner's point reads share the same local snapshot.
+        families = {book: book for book, _ in store.catalogue()}
+        views = {book: tuple(store.sources(book, NOW)) for book in families}
+        state = Snapshot(NOW, views, {key: ["local"] for key in store.catalogue()}, {}, {})
+        hub = SimpleNamespace(
+            family=lambda book: {"family": families[book]},
+            current_fixture=store.authoritative_fixture,
+            identity_candidates=lambda s, live, t, refs, now, **kw: state.candidates(s, live, t, refs, **kw),
+        )
+        why = ArbSearch._block_reason(SimpleNamespace(hub=hub), bet, snap, NOW, 300, families)
+        assert why in (None, "cohort_conflict")
+        assert bet.identity_verified is (why is None) and (bet.identity_valid_until is not None) is (why is None)
+    return {"resolve": bool(fx), "cohort": cohort, "current": current, "publication": published, "inspector": why is None}
 
 
 def _r18_cases():
     yield from _r18_competitors()
     yield from _r18_distinct_legacy()
     yield from _r18_rotations()
+    yield from _r18_late_anchors()
 
 
 def test_r18_recheck_after_arrival():
     for label, snap, initial, arriving, expected in _r18_cases():
         results = _r18_recheck(snap, initial, initial + arriving)
         assert all(value is expected for value in results.values()), (label, results)
+
+
+def test_r18_anchor_budget():
+    for _, snap, initial, arriving, _ in _r18_late_anchors(chain_length=128):
+        for reverse in (False, True):
+            queries = []
+            results = _r18_recheck(snap, initial, initial + arriving, queries=queries, reverse=reverse)
+            assert all(results.values()), results
+            assert 1 <= len(queries) <= 3 and sum(map(len, queries)) == 3
+            assert set.union(*queries) == {"123", "456", "99"}
+
+
+def test_r18_incomplete_secondary():
+    for label, snap, initial, arriving, _ in _r18_late_anchors():
+        if not label.endswith("-alone"):
+            continue
+        group, = _resolve(initial, snap).confirmed
+        store = OddsStore(clock=lambda: NOW, identity_index=True)
+
+        def apply(ev, *, incomplete=False):
+            book, source = ev.identity_source
+            fx = _fixture_with_h2h(ev, (2.6, 2.6, 2.6), NOW)
+            if incomplete:
+                fx = replace(fx, start=None, refs={}, identity_extra_refs=(("soccer", "ext-b", "99"),))
+            assert store.apply(Batch(book, source, "r18", 1, SNAPSHOT, NOW, Health(True, "connected", ttl=300),
+                                     fixtures=(fx,))).status == APPLIED
+
+        for ev in [initial[0], *arriving]:
+            apply(ev)
+
+        def changing_lookup(*args, **kwargs):
+            rows = store.identity_candidates(*args, **kwargs)
+            if "123" in args[3]:
+                apply(initial[1])  # A proof member absent from the initial native-ID read.
+            return rows
+
+        assert not matcher.current_cohort(group, snap, NOW, changing_lookup)
+        assert matcher.current_cohort(group, snap, NOW, store.identity_candidates)
+        assert not matcher.current_cohort(group, snap, NOW, store.identity_candidates, spelling=False)
+        apply(_ev("Tipos", "p", "XX", "YY", T_SABADELL), incomplete=True)
+        assert not matcher.current_cohort(group, snap, NOW, store.identity_candidates)
 
 
 def run() -> None:
@@ -1065,6 +1187,8 @@ def run() -> None:
     test_r13_adversarial_mismatches_and_conflicts_fail_closed()
     test_r13_inspector_arb_and_overlap_end_to_end()
     test_r18_recheck_after_arrival()
+    test_r18_anchor_budget()
+    test_r18_incomplete_secondary()
     print("r13 fragility tests: offline subset, rotated ID demotion, dual-group HOLD, mismatches, inspector e2e OK")
 
 

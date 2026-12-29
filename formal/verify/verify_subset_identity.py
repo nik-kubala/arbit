@@ -1150,14 +1150,17 @@ def suite_6_randomized_adversarial_fuzz(stats: VerifierStats) -> None:
 
 
 def suite_7_publication_after_arrival(stats: VerifierStats) -> None:
-    """Keep the original published proof. Vary candidate order within the two arrival phases."""
+    """Rebuild secondaryHopSafe and touched legacy groups from the index after late arrivals."""
     suite = "suite_7_publication_after_arrival"
     c0, d0 = stats.checks, len(stats.divergences)
     cases = 0
     for label, snap, initial, arriving, expected in _r18_cases():
         for i, order in enumerate(itertools.permutations(initial + arriving)):
             cases += 1
-            results = _r18_recheck(snap, initial, order)
+            queries = []
+            results = _r18_recheck(snap, initial, order, queries=queries, reverse=bool(i % 2))
+            stats.check(1 <= len(queries) <= 3 and sum(map(len, queries)) == len(set.union(*queries)),
+                        suite, f"{label}:{i}:bounded_disjoint_lookups")
             for gate, got in results.items():
                 stats.check(got is expected, suite, f"{label}:{i}:{gate}", f"expected={expected} got={got}")
     stats.record_suite(suite, cases, c0, d0)

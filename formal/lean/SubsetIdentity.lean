@@ -931,9 +931,11 @@ structure AnchorOutsider where
   blockedOrNoSig : Bool
   /-- `_spelling_only` + raw-word overlap check (`surebet/matcher.py:2685-2691`). -/
   spellingAndWordsOk : Bool
-  /-- 2-hop secondary anchor safety (`surebet/matcher.py:2839-2870` & fixed Pass 1):
+  /-- 2-hop secondary anchor safety (`cohort_compatible` and Pass 1):
       no denied pair on secondary anchors, distinct lowercased bookmakers, short-word
-      overlap, and no collision with `outside`. -/
+      overlap, and no collision with `outside`. This input assumes complete peer
+      retrieval even for anchors of returning proposal members. Indexed retrieval
+      in `current_cohort` is exercised by `verify_subset_identity.py`, suite 7. -/
   secondaryHopSafe : Bool
   deriving Repr, DecidableEq
 
