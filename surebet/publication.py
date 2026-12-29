@@ -14,11 +14,12 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 
 from . import identity, matcher
 from .arbitrage import leg_market, valid_price
 from .ingestion import bridge
-from .ingestion.contract import OPEN, market_confirmed_at
+from .ingestion.contract import CLOCK_AHEAD_SEC, OPEN, market_confirmed_at, selection_stamp
 from .markets import swapped_key, swapped_outcome
 from . import consistency
 from .ingestion.freshness import PrematchFreshnessPolicy
@@ -130,8 +131,10 @@ def validate(sb, evidence, now: float, max_age: float | None = None, *, current=
     contexts = set(proof.contexts) if current is not None else None
     leg_ages: list[float] = []
     leg_confirmed: list[float] = []
+    clock_ahead = policy.clock_ahead_sec if not sb.event.live and current is not None else CLOCK_AHEAD_SEC
     for leg in sb.legs:
-        why, more, confirmed = _leg(sb, leg, native_map, evidence, now, effective_max_age, current, decisions, contexts)
+        why, more, confirmed = _leg(sb, leg, native_map, evidence, now, effective_max_age, current, decisions,
+                                    contexts, clock_ahead)
         if why:
             return why
         limits.extend(more)
@@ -181,8 +184,9 @@ def _registry_until(proof) -> float | None:
     return min(limits) if limits else None
 
 
-def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, current, decisions: dict, contexts):
-    """(dôvod odmietnutia | None, limity platnosti, čas posledného potvrdenia trhu nohy)."""
+def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, current, decisions: dict,
+         contexts, clock_ahead: float = CLOCK_AHEAD_SEC):
+    """(dôvod odmietnutia | None, limity platnosti, čas potvrdenia nohy)."""
     q = leg.quote
     if q is None:
         return "leg_unquoted", (), None
@@ -231,14 +235,50 @@ def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, curre
         return None, tuple(limits), float(q.updated)
     why, more, at = _current(native, q, src, market_id, selection_id, key, leg.outcome,
                              orientation, contexts, evidence, now, max_age, current, decisions,
-                             bool(getattr(sb.event.identity_proof, "fixture_scoped", False)))
+                             bool(getattr(sb.event.identity_proof, "fixture_scoped", False)), clock_ahead)
     return (why, (), None) if why else (None, more, at)
 
 
+def _prematch_confirmation(fx, market, selection, now: float, clock_ahead: float) -> tuple[float | None, str | None]:
+    """Presný výber môže iba skrátiť platnosť potvrdenia trhu, nikdy ju neobnoví."""
+    at, _ = market_confirmed_at(fx, market, strict=True)
+    extra = selection.extra
+    if at is None or not isinstance(extra, Mapping):
+        return None, "native_unconfirmed"
+    if "cdp" in extra:
+        cdp = extra["cdp"]
+        if not isinstance(cdp, Mapping) or type(cdp.get("legacy", False)) is not bool:
+            return None, "native_unconfirmed"
+        if cdp.get("legacy"):
+            # Starý upload bez začiatku požiadavky uvádza iba čas zachytenia.
+            if "confirmed_at" in extra or cdp.get("request_started_at") is not None:
+                return None, "native_unconfirmed"
+            captured = cdp.get("confirmed_at")
+            if "confirmed_at" in cdp and not (type(captured) in (int, float) and 0 < captured <= now + CLOCK_AHEAD_SEC):
+                return None, "native_unconfirmed"
+            return at, None
+    elif "confirmed_at" not in extra:
+        # Samotný čas trhu stačí iba pri formáte bez dôkazov jednotlivých ponúk.
+        for s in market.selections:
+            if s.offered and (not isinstance(s.extra, Mapping) or "confirmed_at" in s.extra or "cdp" in s.extra):
+                return None, "native_unconfirmed"
+        return at, None
+    stamp = selection_stamp(selection)
+    if stamp is None:
+        return None, "native_unconfirmed"
+    if stamp > now + CLOCK_AHEAD_SEC:
+        return None, "native_clock_ahead"
+    # Minimum nesmie zakryť budúci čas ani pri prísnejšej politike skenera.
+    if max(at, stamp) - now > clock_ahead:
+        return None, "clock_ahead"
+    return min(at, stamp), None
+
+
 def _current(native, q, src, market_id, selection_id, key, outcome, orientation, contexts, evidence,
-             now: float, max_age: float | None, current, decisions: dict, _fx_flag: bool = False):
+             now: float, max_age: float | None, current, decisions: dict, _fx_flag: bool = False,
+             clock_ahead: float = CLOCK_AHEAD_SEC):
     """Aktuálny stav zdroja: hlavička, spojitosť, trh a výber v poradí strán aktuálneho zápasu.
-    -> (dôvod | None, limity platnosti, aktuálne potvrdenie trhu)."""
+    -> (dôvod | None, limity platnosti, aktuálne potvrdenie nohy)."""
     hit = current(q.bookmaker, src, q.ref, now, market_id=market_id)
     if not hit:
         return "native_unavailable", (), None
@@ -301,9 +341,9 @@ def _current(native, q, src, market_id, selection_id, key, outcome, orientation,
     if fx.live:
         at = market.confirmed_at or fx.confirmed_at
     else:
-        at, _ = market_confirmed_at(fx, market, strict=True)
-        if at is None:
-            return "native_unconfirmed", (), None
+        at, why = _prematch_confirmation(fx, market, selection, now, clock_ahead)
+        if why:
+            return why, (), None
     if not math.isfinite(at):
         return "native_invalid", (), None
     if not fx.live and at < q.updated:

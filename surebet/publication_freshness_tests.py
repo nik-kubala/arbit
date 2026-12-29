@@ -105,6 +105,149 @@ def _validate_roi_recheck():
     print("freshness: vynútená revalidácia po anomálii (ROI ≥ 20 %) OK")
 
 
+def _current_selection_delta():
+    """Dve nohy toho istého trhu: delta potvrdila iba jednu, druhá čaká na vlastný dôkaz."""
+    from .ingestion.contract import selection_stamp
+    from .ingestion.tests import fix, winner3
+    from .match_store import EvidenceSnapshot
+
+    evidence = EvidenceSnapshot(NOW, True, (), frozenset())
+    for mode in ("legacy", "unified_300s"):
+        policy = PrematchFreshnessPolicy(mode=mode)
+        now = NOW
+        store = OddsStore(lambda: now, identity_index=True)
+        sources = []
+        health = Health(True, "up")
+        for book, prices in (("FortunaSK", (3.2, 3.2, 2.4)), ("Tipos", (2.4, 2.4, 3.2))):
+            market = winner3("result", *prices, confirmed_at=now)
+            cells = tuple(replace(s, extra={"confirmed_at": now}) for s in market.selections)
+            fx = fix("f", [replace(market, selections=cells)], now, refs={"sportradar": "62001"})
+            batch = Batch(book, SOURCE, "e", 1, SNAPSHOT, now, health, fixtures=(fx,))
+            assert store.apply(batch).status == "applied"
+            sources.append(bridge.export(store, book, False, now)[0])
+
+        def allowed():
+            return publication.validate_current([sb], evidence, 300, store, policy=policy)
+
+        with patch("time.time", lambda: now):
+            groups = matcher.resolve_verified(sources, evidence=evidence).confirmed
+            sb, = arbitrage.find_surebets(groups, 100, 1, now=now)
+            assert len(sb.legs) == 3 and allowed()
+            now += 31
+            for book, sid, role in (("FortunaSK", "result-1", "home"), ("Tipos", "result-2", "away")):
+                delta = Batch(book, SOURCE, "e", 2, DELTA, now, health, after=1,
+                              market_confirmed=(("f", "result", now),),
+                              selection_confirmed=(("f", "result", sid, 3.2, role, now),))
+                assert store.apply(delta).status == "applied"
+            current = store.authoritative_fixture("FortunaSK", SOURCE, "f", now)[0].markets[0]
+            assert current.confirmed_at == now and selection_stamp(current.selections[1]) == NOW
+            assert not allowed() and not sb.identity_verified and sb.identity_valid_until is None
+            assert not allowed() and selection_stamp(current.selections[1]) == NOW
+            # Samostatná delta presného výberu, stále pôvodný export.
+            draw = Batch("FortunaSK", SOURCE, "e", 3, DELTA, now, health, after=2,
+                         selection_confirmed=(("f", "result", "result-x", 3.2, "draw", now),))
+            assert store.apply(draw).status == "applied"
+            assert allowed() and all(leg.quote.updated == NOW for leg in sb.legs)
+
+
+def _current_selection_limits():
+    """Starší z dvoch dôkazov viaže vek, platnosť aj pozorovanie po detekcii v oboch režimoch."""
+    from .consistency import PriceAnomalyReport
+
+    fixtures, evidence, _, _, sb = _case(_duo(), tokens={book: TOKEN for book in _duo()})
+    now = NOW + 45
+    report = PriceAnomalyReport(requires_recheck=True, reasons=("high_roi_review",), diagnosis="high_roi_review")
+    for mode in ("legacy", "unified_300s"):
+        policy = PrematchFreshnessPolicy(mode=mode)
+
+        def check(market_at, selected_at, *, profit=5., cap=None, after=None, ttl=120.):
+            def current(book, source, fid, t, *, market_id):
+                fx = fixtures[book]
+                market, = fx.markets
+                home, away = market.selections
+                if book == "AlphaSK":
+                    home = replace(home, extra={"cdp": {"confirmed_at": selected_at}})
+                    market = replace(market, confirmed_at=market_at, max_age=ttl, selections=(home, away))
+                else:
+                    market = replace(market, confirmed_at=now)
+                return replace(fx, markets=(market,)), None, TOKEN
+
+            tip = replace(sb, profit_pct=profit)
+            reason = publication.validate(tip, evidence, now, cap, current=current, policy=policy,
+                                          anomaly_report=report if after is not None else None,
+                                          freshly_confirmed_after=after)
+            assert tip.identity_verified == (reason is None)
+            return reason, tip.identity_valid_until
+
+        for profit, limit in ((9.99, 30), (10., 15), (20., 15)):
+            for cap in (None, 300):
+                capped = mode == "unified_300s" and cap is not None
+                for offset in (-.001, 0., .001):
+                    older = now - limit - offset
+                    if offset > 0:
+                        expected = ("native_stale" if capped else "publish_stale", None)
+                    elif offset == 0 and capped:
+                        expected = ("identity_expired", None)
+                    else:
+                        expected = (None, older + (limit if capped else 120.))
+                    for pair in ((now, older), (older, now)):
+                        assert check(*pair, profit=profit, cap=cap) == expected, (mode, profit, cap, pair)
+        detected = now - 2
+        for at in (detected - .001, detected, detected + .001):
+            for pair in ((at, now), (now, at)):
+                why, _ = check(*pair, profit=20., after=detected)
+                assert why == ("pending_recheck" if at <= detected else None)
+        assert check(now, now - 3, cap=2) == ("native_stale", None)
+        assert check(now, now - 3, ttl=2) == ("identity_expired", None)
+
+
+def _current_selection_evidence():
+    """Historická snímka bez pečiatok ostáva použiteľná. Poškodený dôkaz sa za ňu nevydáva."""
+    from .ingestion.contract import CLOCK_AHEAD_SEC
+
+    for live in (False, True):
+        fixtures = {book: replace(fx, live=live) for book, fx in _duo().items()}
+        _, evidence, _, _, sb = _case(fixtures, tokens={book: TOKEN for book in fixtures})
+        fx = fixtures["AlphaSK"]
+        market, = fx.markets
+        home, away = market.selections
+
+        def check(extra, other=None, *, policy=None, market_at=NOW):
+            def current(book, source, fid, t, *, market_id):
+                if book != "AlphaSK":
+                    return fixtures[book], None, TOKEN
+                cells = (replace(home, extra=extra), replace(away, extra=other or {}))
+                return replace(fx, markets=(replace(market, confirmed_at=market_at, selections=cells),)), None, TOKEN
+            return publication.validate(sb, evidence, NOW, current=current, policy=policy)
+
+        if live:
+            assert check({"confirmed_at": "bad"}) is None
+            continue
+        exact = {"confirmed_at": NOW}
+        assert check({"label": "old"}) is None
+        assert check({"cdp": {"legacy": True}}) is None
+        assert check({"cdp": {"legacy": True, "request_started_at": None, "confirmed_at": NOW}}, exact) is None
+        assert check(exact, {"confirmed_at": NOW - 60}) is None
+        assert check({**exact, "cdp": {"confirmed_at": int(NOW)}}) is None
+        assert check({"confirmed_at": NOW + CLOCK_AHEAD_SEC}) is None
+        assert check({"confirmed_at": NOW - 6}) == "native_confirmation_older"
+        assert check({}, exact) == "native_unconfirmed"
+        assert check({}, 42) == "native_unconfirmed"
+        for value in (None, "bad", str(NOW), True, 0, -1, float("nan"), float("inf"), 10**400, [], {}):
+            assert check({"confirmed_at": value}, exact) == "native_unconfirmed"
+            assert check({"cdp": {"confirmed_at": value}}, exact) == "native_unconfirmed"
+        for cdp in (None, [], "bad", {}, {"confirmed_at": NOW - 1}, {"legacy": True, "confirmed_at": NOW}):
+            assert check({**exact, "cdp": cdp}) == "native_unconfirmed"
+        for extra in (None, [], {"cdp": {}}, {"cdp": {"legacy": 0, "confirmed_at": NOW}},
+                      {"cdp": {"legacy": True, "request_started_at": NOW}},
+                      {"cdp": {"legacy": True, "confirmed_at": "bad"}}):
+            assert check(extra) == "native_unconfirmed"
+        assert check({"cdp": {"confirmed_at": NOW + CLOCK_AHEAD_SEC + .001}}) == "native_clock_ahead"
+        strict = PrematchFreshnessPolicy(clock_ahead_sec=1.)
+        assert check({"confirmed_at": NOW + 2}, policy=strict) == "clock_ahead"
+        assert check(exact, market_at=NOW + 2, policy=strict) == "clock_ahead"
+
+
 def _guard_publish_path():
     """Celá scanner brána (`main._publication_guard`) pri odoslaní: politika čerstvosti aj
     trvalá vynútená revalidácia ROI ≥ 20 % proti skutočnému OddsStore a registru."""
@@ -272,6 +415,9 @@ def run() -> None:
     _validate_live_untouched()
     _validate_default_policy()
     _validate_roi_recheck()
+    _current_selection_delta()
+    _current_selection_limits()
+    _current_selection_evidence()
     _guard_publish_path()
     _failed_exact_refresh()
     _telegram_actionable()
