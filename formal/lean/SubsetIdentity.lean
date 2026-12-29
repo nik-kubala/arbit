@@ -951,7 +951,8 @@ structure SnapshotContext where
   legacyGroups : List LegacyGroup
   /-- Observed anchor-sharing outsiders outside candidate subset `S`. -/
   outsiders : List AnchorOutsider
-  /-- Whether any non-fx event shares the exact canonical `instance` (`instances[inst] \ S`). -/
+  /-- Pass-1 `instances[inst] \ S`, including general bindings of IDs in other fx proposals.
+      An observed fx triplet is a separate veto and cannot replace this input. -/
   hasSameInstanceNonFx : Bool
   /-- Whether any fx-known event collided into `fx_conflicts` or `blocked_instances`. -/
   hasInstanceConflict : Bool
@@ -2305,6 +2306,38 @@ theorem unavailable_or_competing_instance_strictly_hold (ctx : SnapshotContext)
       | inr x => simp [x]
   exact ⟨by unfold resolveFxSubset; simp [hcc], hcc⟩
 
+/-- Conflicting known countries or games among outsiders alone force HOLD, even
+    when every member of the approved group has unknown metadata. -/
+theorem outsider_metadata_conflict_strictly_hold (ctx : SnapshotContext) (S : List FixtureHeader)
+    (hbad : optConsistent (ctx.outsiders.map (·.country)) = false ∨
+            optConsistent (ctx.outsiders.map (·.esportGame)) = false) :
+    resolveFxSubset ctx S = .hold ∧ cohortCompatible ctx S = false := by
+  have incompatible (xs ys : List (Option Nat)) (h : optConsistent xs = false) :
+      optConsistent (ys ++ xs) = false := by
+    cases he : optConsistent (ys ++ xs) with
+    | false => rfl
+    | true =>
+      have hc := optConsistent_sublist xs (ys ++ xs) (fun _ hx => List.mem_append_right _ hx) he
+      simp [hc] at h
+  have hout (f : FxSignature) (sigs : List FxSignature) : outsidersSafe ctx f sigs = false := by
+    unfold outsidersSafe
+    cases ho : ctx.outsiders with
+    | nil => simp [ho, optConsistent] at hbad
+    | cons hd tl =>
+      rw [ho] at hbad
+      dsimp only
+      cases hbad with
+      | inl h => rw [incompatible _ (sigs.map (·.country)) h]; simp
+      | inr h => rw [incompatible _ (sigs.map (·.esportGame)) h]; simp
+  have hcc : cohortCompatible ctx S = false := by
+    unfold cohortCompatible
+    split
+    · rfl
+    · cases deriveAll true ctx.now ctx.records S with
+      | none => rfl
+      | some sigs => cases sigs <;> simp [hout]
+  exact ⟨by unfold resolveFxSubset; simp [hcc], hcc⟩
+
 /-- **Post-Kickoff Expiry Forces Group Resolution & Verification to Fail Closed**:
     if `now ≥ kickoff` and every `fxv1` record in `recs` has `validUntil ≤ kickoff`
     (exact kickoff expiry invariant enforced at import `match_store.py:702`), then
@@ -2998,6 +3031,7 @@ end Surebet.SubsetIdentity
 #print axioms Surebet.SubsetIdentity.outsider_claims_or_book_or_denial_strictly_hold
 #print axioms Surebet.SubsetIdentity.single_rotated_eviction_legacyUpgradeSafe
 #print axioms Surebet.SubsetIdentity.unavailable_or_competing_instance_strictly_hold
+#print axioms Surebet.SubsetIdentity.outsider_metadata_conflict_strictly_hold
 #print axioms Surebet.SubsetIdentity.post_kickoff_expiry_strictly_hold
 #print axioms Surebet.SubsetIdentity.offline_member_drop_preserves_verified
 #print axioms Surebet.SubsetIdentity.rotated_id_preserves_subset_and_stays_isolated

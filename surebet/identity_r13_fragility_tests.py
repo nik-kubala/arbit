@@ -28,14 +28,16 @@ from unittest.mock import patch
 from . import arbitrage, identity, matcher, publication
 from .ingestion import bridge
 from .ingestion.contract import (
-    Batch, Fixture, Health, Market, OPEN, REGULATION, SNAPSHOT,
+    Batch, Fixture, Health, Market, NOT_APPLICABLE, OPEN, REGULATION, SNAPSHOT,
     Selection, Semantics, WINNER,
 )
 from .ingestion.store import APPLIED, OddsStore
 from .inspector import confidence
 from .inspector.arb import ArbSearch
 from .inspector.overlap_export import OverlapProducer
-from .match_store import MatchStore, evidence_snapshot, import_verified_bindings
+from .match_store import (
+    MatchStore, evidence_snapshot, import_verified_bindings, quarantine_mapping, revoke_verified_binding,
+)
 from .models import Event
 
 # Anchor base timestamp safely in the future so import_verified_bindings valid_until checks never expire.
@@ -882,6 +884,178 @@ def test_r13_inspector_arb_and_overlap_end_to_end() -> None:
                 assert m_entry["identity_provenance"] in ("diagnostic_candidate", "diagnostic_high"), m_entry
 
 
+def _r18_competitors():
+    """Public import: a foreign fx tombstone must not hide a competing legacy instance."""
+    canon = ("alpha", "beta", "league")
+    tips = _ev("TipsportSK", "t", "Alpha", "Beta", T_SABADELL, comp="a", pids=("h", "a"))
+    fort = _ev("FortunaSK", "f", "Alpha", "Beta", T_SABADELL, refs={"sportradar": "123"})
+    nike = _ev("NikeSK", "n", "Alpha", "Beta", T_SABADELL, refs={"nike-betradar": "123"})
+    other = _ev("TipsportSK", "t2", "Alpha", "Delta", T_SABADELL, comp="b", pids=("g", "d"))
+    peer = _ev("Tipos", "p", "Alpha", "Delta", T_SABADELL, comp="p")
+    for mode, roles, dual in (
+        ("revoke", (0, 1, 2), False), ("revoke", (0, 1, 2), True),
+        ("quarantine", (0,), True), ("quarantine", (1,), True),
+        ("quarantine", (2,), True), ("quarantine", (0, 1, 2), True),
+        ("active", (), True), ("blocked", (0, 1, 2), True), ("observed", (0, 1, 2), True),
+        ("anchor", (0, 1, 2), True), ("unrelated", (0, 1, 2), True),
+    ):
+        initial = [tips, fort]
+        groups = {"a": dict(approved={"TipsportSK": tips, "FortunaSK": fort}, canon=canon, proposal="rq_a")}
+        rival = replace(peer, refs={"sportradar": "123"}) if mode == "anchor" else peer
+        # A foreign observed-only veto uses the same canonical pair, without
+        # a second Tipsport fixture for that pair (forbidden at import).
+        foreign = canon if mode == "observed" else ("gamma", "delta", "other")
+        rows = _fx_entries(rival, *foreign, "rq_b")
+        extra = []
+        if mode != "observed":
+            groups["b"] = dict(approved={"TipsportSK": other}, canon=foreign, proposal="rq_b")
+        if dual:
+            swapped = mode in ("quarantine", "unrelated")
+            member = replace(nike, home="Beta", away="Alpha") if swapped else nike
+            initial.append(member)
+            sides = ("beta", "alpha", "league") if swapped else canon
+            extra = _fx_entries(member, *sides, "rq_a")
+        with _registry(groups, extra_entries=rows + extra) as (_, path):
+            def disable(row):
+                key = tuple(row[k] for k in ("kind", "bookmaker", "source", "sport", "native"))
+                if mode == "quarantine":
+                    result = quarantine_mapping(path, *key, reason="test", now=NOW)
+                    assert result["revoked_bindings"]
+                else:
+                    revoked = revoke_verified_binding(path, *key, author="test")
+                    assert revoked
+
+            for idx in roles:
+                disable(rows[idx])
+            if mode not in ("unrelated", "observed", "anchor"):
+                general = [_entry("participant", "Tipos", "prematch", "soccer", name, mapped)
+                           for name, mapped in (("alpha", "alpha"), ("delta", "beta"))]
+                if dual:
+                    general.append(_entry("competition", "Tipos", "prematch", "soccer", "p", "league"))
+                import_verified_bindings(path, general, author="test")
+                if mode == "blocked":
+                    disable(general[0])
+            snap = evidence_snapshot(path, now=NOW)
+            if dual and mode in ("revoke", "quarantine", "active"):
+                assert _verified_groups(_resolve(initial + [rival], snap), snap) == [
+                    ("FortunaSK:f", "NikeSK:n"), ("Tipos:p", "TipsportSK:t")]
+            yield f"{mode}-{roles}-dual={dual}", snap, initial, [rival], mode == "unrelated"
+
+
+def _r18_distinct_legacy():
+    """Same mapped pair, different side bearing U21: only the outsider's legacy group collides."""
+    tips = _ev("TipsportSK", "t", "Alpha U21", "Beta", T_SABADELL, comp="a", pids=("h", "a"))
+    fort = _ev("FortunaSK", "f", "Alpha U21", "Beta", T_SABADELL, refs={"sportradar": "123"})
+    nike = _ev("NikeSK", "n", "Alpha U21", "Beta", T_SABADELL, refs={"nike-betradar": "123"})
+    outside = _ev("Synottip", "s", "Alpha", "Beta U21", T_SABADELL, comp="s", refs={"synottip-statistics": "123"})
+    peer = _ev("Tipos", "p", "Alpha", "Beta U21", T_SABADELL, comp="p")
+    other = _ev("TipsportSK", "t2", "Gamma", "Delta U21", T_SABADELL, comp="b", pids=("g", "d"))
+    initial = [tips, fort, nike]
+    groups = {"a": dict(approved={e.identity_source[0]: e for e in initial},
+                        canon=("alpha", "beta", "league"), proposal="rq_a"),
+              "b": dict(approved={"TipsportSK": other, "Tipos": peer},
+                        canon=("gamma", "delta", "other"), proposal="rq_b")}
+    with _registry(groups) as (_, path):
+        for row in _fx_entries(peer, *groups["b"]["canon"], "rq_b"):
+            revoked = revoke_verified_binding(path, row["kind"], "Tipos", "prematch", "soccer", row["native"],
+                                              author="test")
+            assert revoked
+        import_verified_bindings(path, [
+            _entry(kind, book, "prematch", "soccer", native, canonical)
+            for book, comp in (("Synottip", "s"), ("Tipos", "p"))
+            for kind, native, canonical in (("participant", "alpha", "alpha"),
+                                            ("participant", "beta u21", "beta"),
+                                            ("competition", comp, "league"))
+        ], author="test")
+        snap = evidence_snapshot(path, now=NOW)
+        yield "single-legacy", snap, initial, [outside], True
+        assert _verified_groups(_resolve(initial + [outside, peer], snap), snap) == [
+            ("FortunaSK:f", "NikeSK:n"), ("Synottip:s", "Tipos:p")]
+        yield "second-legacy", snap, initial, [outside, peer], False
+
+
+def _r18_rotations():
+    """Both outsiders share Fortuna's anchor. Unknown metadata contributes no constraint."""
+    for sport, league, left, right, expected in (
+        ("soccer", "", "Germany", "Sweden", False),
+        ("soccer", "Germany Sweden", "Germany Finland", "Sweden Finland", False),
+        ("soccer", "Germany Sweden", "Germany Finland", "Germany", True),
+        ("soccer", "", "Sweden", "", True),
+        ("soccer", "", "", "", True),
+        ("esports", "", "CS2", "Dota 2", False),
+        ("esports", "", "CS2", "Counter-Strike", True),
+        ("esports", "", "CS2", "BLAST SLAM", True),
+        ("esports", "CS2", "", "Dota 2", False),
+    ):
+        tips = _ev("TipsportSK", "t", "Alpha", "Beta", T_SABADELL, sport=sport, comp="a", pids=("h", "a"))
+        fort = _ev("FortunaSK", "f", "Alpha", "Beta", T_SABADELL, sport=sport, league=league,
+                   refs={"sportradar": "123"})
+        nike = _ev("NikeSK", "n", "Alpha City", "Beta", T_SABADELL, sport=sport,
+                   refs={"nike-betradar": "123"})
+        peer = _ev("Tipos", "p", "Alpha", "Beta Town", T_SABADELL, sport=sport, refs={"sportradar": "123"})
+        group = dict(approved={e.identity_source[0]: e for e in (tips, fort, nike, peer)},
+                     canon=("alpha", "beta", "league"), proposal="rq_a")
+        with _registry({"a": group}) as (snap, _):
+            rotated = [replace(nike, id="NikeSK:n2", league=left), replace(peer, id="Tipos:p2", league=right)]
+            yield f"{sport}-{league}-{left}-{right}", snap, [tips, fort], rotated, expected
+
+
+def _r18_recheck(snap, initial, order):
+    """Resolve and publish once, then keep the original proof and quotes across arrivals."""
+    store = OddsStore(clock=lambda: NOW, identity_index=True)
+
+    def add(ev):
+        book, source = ev.identity_source
+        tips = book == "TipsportSK"
+        prices = (2.5, 3.5, 2.5) if tips else (3.5, 2.5, 3.5)
+        fx = _fixture_with_h2h(ev, prices, NOW)
+        if ev.sport == "esports":
+            market, = fx.markets
+            home, _, away = market.selections
+            sels = (replace(home, price=2.08 if tips else 1.86), replace(away, price=1.86 if tips else 2.08))
+            fx = replace(fx, markets=(replace(market, selections=sels,
+                                              semantics=Semantics(WINNER, 2, scope=NOT_APPLICABLE)),))
+        applied = store.apply(Batch(book, source, "r18", 1, SNAPSHOT, NOW,
+                                    Health(True, "connected", ttl=300), fixtures=(fx,)))
+        assert applied.status == APPLIED
+        exported, _ = bridge.export(store, book, False, NOW)
+        native, = exported
+        return native
+
+    before = {ev.id for ev in initial}
+    exported = {ev.id: add(ev) for ev in order if ev.id in before}
+    group, = _resolve(list(exported.values()), snap).confirmed
+    assert group.identity_proof.fixture_scoped and matcher.verify_event_group(group, snap)
+    if "NikeSK:n" in before:
+        assert group.orient["NikeSK:n"] == ("swapped" if exported["NikeSK:n"].home == "Beta" else "same")
+    bet, = arbitrage.find_surebets([group], total_stake=100, min_profit=1, max_age_sec=300, round_to=1, now=NOW)
+    with patch("time.time", return_value=NOW):
+        accepted = publication.validate_current([bet], snap, 300, store)
+        assert accepted and bet.identity_verified
+        exported.update((ev.id, add(ev)) for ev in order if ev.id not in before)
+        events = [exported[ev.id] for ev in order]
+        fresh = _resolve(events, snap)
+        fx = [g for g in fresh.confirmed if g.identity_proof and g.identity_proof.fixture_scoped]
+        assert not fx or (len(fx) == 1 and fx[0].members == group.members and fx[0].orient == group.orient)
+        cohort = matcher.cohort_compatible(group, snap, events)
+        current = matcher.current_cohort(group, snap, NOW, store.identity_candidates)
+        published = publication.validate_current([bet], snap, 300, store)
+        assert bet.identity_verified is published and (bet.identity_valid_until is not None) is published
+    return {"resolve": bool(fx), "cohort": cohort, "current": current, "publication": published}
+
+
+def _r18_cases():
+    yield from _r18_competitors()
+    yield from _r18_distinct_legacy()
+    yield from _r18_rotations()
+
+
+def test_r18_recheck_after_arrival():
+    for label, snap, initial, arriving, expected in _r18_cases():
+        results = _r18_recheck(snap, initial, initial + arriving)
+        assert all(value is expected for value in results.values()), (label, results)
+
+
 def run() -> None:
     test_r13_sabadell_offline_synottip_keeps_verified_subset()
     test_r13_sabadell_rotated_monacobet_id_demoted_not_absorbed()
@@ -890,6 +1064,7 @@ def run() -> None:
     test_r13_wolfsburg_and_konyaspor_dual_group_conflicts_fail_closed()
     test_r13_adversarial_mismatches_and_conflicts_fail_closed()
     test_r13_inspector_arb_and_overlap_end_to_end()
+    test_r18_recheck_after_arrival()
     print("r13 fragility tests: offline subset, rotated ID demotion, dual-group HOLD, mismatches, inspector e2e OK")
 
 

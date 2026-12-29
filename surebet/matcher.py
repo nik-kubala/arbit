@@ -28,7 +28,7 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from difflib import SequenceMatcher
 from functools import lru_cache
-from itertools import combinations
+from itertools import chain, combinations
 
 from . import identity as _identity
 from .markets import side_free, swapped_key, swapped_outcome
@@ -2647,43 +2647,39 @@ def _fx_anchor_outsiders_safe(
     canon_sides = {side[0][1] for side in first_sig.sides if side[0][0] == "mapped"}
     canon_comp = first_sig.competition
     s_shape = tuple(sorted((side[0] == "pair", cls) for side, cls in first_sig.sides))
-    s_refs: dict[str, str] = {}
-    s_countries = None
-    s_games: set[str] = set()
-    for ev, sig in proof_items:
+    # Aj pri neznámej krajine/hre celej fx skupiny si musia rozumieť outsideri
+    # navzájom. Pri viacvýznamových názvoch musí ostať spoločná možnosť pre všetkých.
+    refs: dict[str, str] = {}
+    countries = None
+    games: set[str] = set()
+    for ev, sig in chain(proof_items, outsider_items):
         for ns, val in sig.refs:
-            s_refs[ns] = val
-        c = _league_countries(ev.league)
-        if c:
-            s_countries = c if s_countries is None else s_countries & c
+            if refs.setdefault(ns, val) != val:
+                return False
+        known = _league_countries(ev.league)
+        if known:
+            countries = known if countries is None else countries & known
+            if not countries:
+                return False
         if ev.sport == "esports":
-            g = ev.esport_game or _identity.esport_game(ev.league)
+            g = _esport_title(ev)
             if g:
-                s_games.add(g)
+                games.add(g)
+                if len(games) > 1:
+                    return False
 
     def _raw_words(ev: Event) -> set[str]:
         text = _identity.exact_name(ev.home) + " " + _identity.exact_name(ev.away)
         return set(re.findall(r"[^\W_]{3,}", text)) or set(re.findall(r"[^\W_]+", text))
 
     fx_ids = getattr(evidence, "fixture_ids", ())
-    out_refs = dict(s_refs)
     for u_ev, u_sig in outsider_items:
         if u_ev.id in fx_ids:
             return False
         if u_sig.instance[:3] != inst_prefix:
             return False
-        if u_ev.sport == "esports":
-            ug = u_ev.esport_game or _identity.esport_game(u_ev.league)
-            if ug and s_games and ug not in s_games:
-                return False
-        uc = _league_countries(u_ev.league)
-        if uc and s_countries is not None and not (uc & s_countries):
-            return False
         if u_sig.competition is not None and canon_comp is not None and u_sig.competition != canon_comp:
             return False
-        for ns, val in u_sig.refs:
-            if out_refs.setdefault(ns, val) != val:
-                return False
         u_shape = tuple(sorted((side[0] == "pair", cls) for side, cls in u_sig.sides))
         if u_shape != s_shape:
             return False
@@ -2839,6 +2835,16 @@ def cohort_compatible(event: Event, evidence, candidates, *, spelling: bool = Tr
             observed_sig = _identity.fixture_evidence(native, evidence, observed=True, fixture_proof=fx)
             if observed_sig is not None and observed_sig.instance == first.instance:
                 return False
+            if fx and native.id in evidence.fixture_ids:
+                # Pozorovaný cudzí triplet (aj revokovaný) môže prekryť inštanciu
+                # z Pass 1. Neaktívne väzby smú iba vetovať, platné patria aj
+                # do rekonštrukcie legacy skupín dotknutých cez outsidera.
+                legacy = _identity.fixture_evidence(native, evidence, fixture_proof=False)
+                seen = legacy or _identity.fixture_evidence(native, evidence, observed=True, fixture_proof=False)
+                if seen is not None and seen.instance == first.instance:
+                    return False
+                if legacy is not None:
+                    other_inst.append((native, legacy))
             if first.instance in _identity.conflicting_instances(native, evidence):
                 return False
             outside.update(_identity.trusted_anchors(native, evidence))

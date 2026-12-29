@@ -128,6 +128,7 @@ Jednotný dátový a životný kontrakt pre vstup všetkých stávkoviek do `Odd
 ### 6. Správanie pri zlyhaní
 - Neplatný batch (`batch_problems`) je odmietnutý celý; medzera v `seq`/`epoch` prepne zdroj v `OddsStore` na `usable=False` do ďalšieho `snapshot`.
 - `identity_conflict=True` (nekonzistentné `refs`/`participant_ids`) zamietne použitie identity v `matcher.py`/`publication.py` (fail-closed).
+- **R18 (`fxv1`):** Aj pri opätovnom overení pred publikáciou sa všeobecné väzby posudzujú nezávisle od tripletu z inej dávky. Konkurenčná inštancia alebo dve dotknuté overené skupiny zastavia potvrdenie. Neaktívne väzby môžu iba vetovať. Členovia aj cudzie ID na ich kotvách musia mať spoločný prienik známych krajín a najviac jeden známy titul hry. Neznámy údaj prienik neobmedzí.
 - Budúci `confirmed_at > now + CLOCK_AHEAD_SEC` vyradí trh dôvodom `clock_ahead`.
 
 ### 7. Požiadavky na kompatibilitu
