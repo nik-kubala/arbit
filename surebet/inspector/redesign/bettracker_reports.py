@@ -438,11 +438,23 @@ def report(db, filters: dict | None = None, as_of_us=None) -> dict:
 
 # ---------------------------------------------------------------- listing
 
-def _ticket_state(db, pin: int):
+def _ticket_state(db, pin: int, *, historical: bool = False):
     """Derived per-ticket facts from active events at pin (no row projections)."""
     events, by_seq = _active_events(db, pin)
     st: dict[str, dict] = {}
+    versions: dict[str, int] = {}
     for ev in events:
+        if historical and ev["kind"] == "versions":
+            # A correction can remove the original fact before its replacement.
+            # Keep version history separate: it cannot establish ticket visibility.
+            changes = ev["data"].get("changes") or {}
+            tickets = changes.get("tickets")
+            if isinstance(tickets, dict):
+                for tid, pair in tickets.items():
+                    if (isinstance(pair, list) and len(pair) == 2 and all(type(n) is int for n in pair)
+                            and pair[0] >= 0 and pair[1] == pair[0] + 1):
+                        versions[tid] = pair[1]
+            continue
         tid = ev.get("ticket")
         if ev["kind"] == "ready":
             for check in ev["data"]["checks"]:
@@ -450,6 +462,8 @@ def _ticket_state(db, pin: int):
             continue
         if not tid:
             continue
+        if historical and ev["kind"] == "legacy_import":
+            versions.setdefault(tid, 1)  # Migration inserts version 1 without a versions event.
         s = st.setdefault(tid, {"accepts": [], "rejects": [], "unknowns": [],
                                 "decisions": [], "credits": [], "not_submitted": [],
                                 "holds": [], "lifecycle": []})
@@ -465,6 +479,9 @@ def _ticket_state(db, pin: int):
                     "not_submitted": "not_submitted"}.get(_verdict(ev["kind"], ev["data"]))
         if kind:
             s[kind].append(ev)
+    if historical:
+        for tid, s in st.items():
+            s["version"] = versions.get(tid, 0)
     return st, by_seq
 
 
@@ -479,6 +496,8 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     item["native"] = _load(trow.get("native"))
     s = st.get(trow["id"], {"accepts": [], "rejects": [], "unknowns": [],
                             "decisions": [], "credits": [], "not_submitted": [], "holds": []})
+    if "version" in s:
+        item["version"] = s["version"]
     s.setdefault("not_submitted", []); s.setdefault("holds", [])
     accepted_minor = accepted_us = 0
     turnover = settled = pnl = held = 0
@@ -675,13 +694,13 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
     for _k in ("id", "op", "account", "book", "sport", "state", "result", "basis"):
         if filters.get(_k) is not None and not isinstance(filters[_k], str):
             raise _invalid("Neplatný filter")
-    st, by_seq = _ticket_state(db, pin)
+    historical = pin < _last_seq(db)
+    st, by_seq = _ticket_state(db, pin, historical=historical)
     accounts = {a["id"]: a for a in _scoped_accounts(db, {})}
     ops = {r["id"]: dict(r) for r in db.execute("SELECT * FROM operations")}
     for o in ops.values():
         o["_snapshot"] = _load(o.get("snapshot")) or {}
     rows = [dict(r) for r in db.execute("SELECT * FROM tickets ORDER BY id")]
-    historical = pin < _last_seq(db)
     if historical:
         rows = [r for r in rows if r["id"] in st]
     frm = _parse_when(filters["from"]) if filters.get("from") is not None else None
@@ -868,7 +887,7 @@ def _listing_operations(db, filters: dict, as_of_us, pin: int) -> dict:
     books_by_op = {}
     ticket_ids_by_op = {}
     if pinned:
-        st, by_seq = _ticket_state(db, pin)
+        st, by_seq = _ticket_state(db, pin, historical=True)
         accounts = {a["id"]: a for a in _scoped_accounts(db, {})}
         for trow in db.execute("SELECT * FROM tickets ORDER BY ordinal, id"):
             tr = dict(trow)
