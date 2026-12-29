@@ -36,7 +36,7 @@ def tickets(db, op):
           a.intent_until_us,a.decided_us AS verdict_us,h.kind AS hold_kind,h.deadline_us,
           COALESCE(h.amount,0) AS hold_minor,COALESCE(SUM(i.open_cost),0) AS outstanding,
           SUM(i.settled_cost) AS _settled_cost, COALESCE(SUM(i.pnl),0) AS pnl,
-          l.status AS legacy_status FROM tickets t
+          SUM(i.turnover) AS booked_turnover, l.status AS legacy_status FROM tickets t
           LEFT JOIN attempts a ON t.id=a.ticket LEFT JOIN holds h ON t.id=h.ticket
           LEFT JOIN entries i ON t.id=i.ticket LEFT JOIN legacy_map l ON l.ticket=t.id
           WHERE t.op=? GROUP BY t.id ORDER BY t.ordinal''', (op,))
@@ -81,12 +81,14 @@ def ticket_can_close(t):
     return type(accepted) is int and 0 < accepted <= MAX_INT and type(settled) is int and settled == accepted
 
 
-def actions(op, stopped):
+def actions(op, stopped, blocked=()):
     if op['closed_us'] is not None:
         return []
     ts = op['tickets']
     result = set()
     for t in ts:
+        if t['id'] in blocked:
+            continue
         sub = t['submission']
         if t.get('legacy_status') == 'unreviewed':
             result.update(('legacy_confirm', 'legacy_exclude'))
@@ -108,8 +110,11 @@ def actions(op, stopped):
             if sub == 'preparing' and t['prepare_id']:
                 result.update(('prepared', 'prepare_failed'))
     disputed = {t['id'] for t in ts if t.get('_reopen_pending')}
-    if any(r['reason'] != 'reopen_partial' or r['ticket'] not in disputed for r in op['reviews']):
+    if any(r['ticket'] not in blocked and (r['reason'] != 'reopen_partial' or r['ticket'] not in disputed)
+           for r in op['reviews']):
         result.add('resolve_review')
+    if blocked:
+        return sorted(result)
     if ts and not op['reviews'] and all(ticket_can_close(t) for t in ts):
         result.add('close')
     if not stopped and op['origin'] == 'scanner' and not op['reviews'] and not op['revoked']:
@@ -129,7 +134,12 @@ def operation(db, id, now, stopped=False):
     op['reviews'] = enrich_reviews(
         db, [dict(r) for r in db.execute('SELECT * FROM reviews WHERE op=? AND resolved_seq IS NULL', (id,))], now
     )
+    blocked = set()
     for t in op['tickets']:
+        turnover = t.pop('booked_turnover')
+        if t['submission'] != 'accepted' and (turnover or t['legacy_status'] == 'confirmed' or
+                (t['legacy_status'] == 'excluded' and t['submission'] != 'not_submitted')):
+            blocked.add(t['id'])
         t['reviews'] = [r for r in op['reviews'] if r['ticket'] == t['id']]
     op['revoked'] = bool(last_data(db, id, 'revoked'))
     cont = last_data(db, id, 'continuation')
@@ -139,7 +149,7 @@ def operation(db, id, now, stopped=False):
     op['continuation_hash'] = cont and cont['continuation_hash']
     outcomes = [leg['outcome'] for leg in op['snapshot']['legs']] if op['origin'] == 'scanner' else None
     op['exposure'] = exposure(op['tickets'], outcomes) if op['tickets'] else None
-    op['allowed_actions'] = actions(op, stopped)
+    op['allowed_actions'] = actions(op, stopped, blocked)
     for t in op['tickets']:
         del t['_settled_cost']
         del t['_reopen_pending']

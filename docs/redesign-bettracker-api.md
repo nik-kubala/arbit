@@ -210,9 +210,18 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   zachováva pôvodné `review`, aj keď stornuje celý rozdiel.
 - Pri oprave `submitted` alebo `unknown` sa znova spracujú aj neskôr pripojené
   doklady (`record_external`) v pôvodnom poradí, s vlastnými dôkazmi a časmi.
-  Ani po vratke nevznikne druhý odpis. Ak má tiket v stave `unknown` už zaúčtovaný
-  vklad, nové prijatie skončí konfliktom `409 external_conflict`. Skontroluj audit
-  tiketu a pôvodný doklad.
+  Prehratie rovnakého prijatia zachová uzavretie aj vyriešenú kontrolu podmienok.
+  Zmenený vklad alebo kurz oproti plánu vyžaduje kontrolu. Opakované prijatie
+  vráti `seq` aktívneho dokladu. Pri rozpore súm pokusu sa oprava odmietne.
+- **Starý nesúlad sa neopraví automaticky.** Ak má `unknown` už zaúčtovaný obrat,
+  aj po úplnej vratke sa bežné prechody zastavia (`409 external_conflict`).
+  Nepoužívaj `reject` ani `not_submitted`. Porovnaj audit tiketu s pôvodným
+  dokladom prijatia a vratky, zaznamenaj príslušné `seq` a odovzdaj na ručné
+  účtovné posúdenie. Nemeň denník ani projekciu priamo.
+- Pri nevyriešenom tikete z v1 použi po overení dokladov iba `legacy_confirm`
+  alebo `legacy_exclude`. Oprava staršieho `unknown` či `submitted` na takomto
+  tikete je zablokovaná aj po potvrdení alebo vylúčení (`409 invalid_transition`).
+  Pri rozpore postupuj podľa auditu rovnako ako vyššie.
 - Výkazy používajú `Europe/Bratislava`, týždeň od pondelka, dátumy `[od, do)`.
   Pri dvojznačnom čase zvoľ posun. Obrat patrí do dátumu prijatia, výsledok do
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×

@@ -98,16 +98,6 @@ def _set_hold(tx, tid, amount, kind="unknown_upper"):
                       " VALUES(?,?,?,?,NULL)", (tid, kind, amount, tx.now))
 
 
-def _legacy_unreviewed(tx, tid):
-    r = tx.db.execute("SELECT status FROM legacy_map WHERE ticket=?", (tid,)).fetchone()
-    return bool(r and r["status"] == "unreviewed")
-
-
-def _reject_unreviewed_legacy(tx, ticket):
-    if _legacy_unreviewed(tx, ticket["id"]):
-        raise _transition("Nereviewovaný legacy tiket vyžaduje legacy_confirm/legacy_exclude")
-
-
 def _attempt_row(tx, tid):
     r = tx.db.execute("SELECT * FROM attempts WHERE ticket=?", (tid,)).fetchone()
     return dict(r) if r else None
@@ -241,13 +231,10 @@ def _pending_math(tx, ticket):
     }
 
 
-def _ticket_sums(tx, tid):
-    r = tx.db.execute(
-        "SELECT COALESCE(SUM(cash),0) c, COALESCE(SUM(held),0) h,"
-        " COALESCE(SUM(open_cost),0) o, COALESCE(SUM(turnover),0) t,"
-        " COALESCE(SUM(settled_cost),0) s, COALESCE(SUM(pnl),0) p"
-        " FROM entries WHERE ticket=?", (tid,)).fetchone()
-    return dict(r)
+def _require_unbooked(tx, tid):
+    # Vratka vyrovná istinu, obrat však ostáva. Až reverz prijatia ho vynuluje.
+    if tx.db.execute("SELECT SUM(turnover) FROM entries WHERE ticket=?", (tid,)).fetchone()[0]:
+        raise _conflict("Tiket už má zaúčtované prijatie", ticket=tid)
 
 
 def _settled_basis(tx, tid):
@@ -299,10 +286,7 @@ def _do_accept(tx, ticket, fields, evidence, *, event_kind="accept",
     other = _other_external(tx, acct, external_id, tid)
     if other:
         raise _conflict("Externé ID už patrí inému tiketu", ticket=other)
-    # Po staršej oprave môže byť projekcia znova unknown aj po vratke.
-    # Riadna oprava pred novým prijatím obráti aj obrat pôvodného dokladu.
-    if _ticket_sums(tx, tid)["t"]:
-        raise _conflict("Tiket už má zaúčtované prijatie", ticket=tid)
+    _require_unbooked(tx, tid)
     hold_amt = replay_hold if replay_hold is not None else _hold_amount(tx, tid)
     accepted = fields["accepted_minor"]
     event_data = {
@@ -345,10 +329,9 @@ def _do_accept(tx, ticket, fields, evidence, *, event_kind="accept",
                 accepted_us=fields["accepted_us"], submitted_us=submitted)
     _attempt_verdict(tx, tid, "accepted", fields["accepted_us"])
     changed = _terms_changed(ticket, accepted, fields.get("accepted_odds"))
-    # Prehratie toho istého prijatia ponechá jeho otvorenú kontrolu.
-    if changed and not (event_data.get("replays_seq") and tx.db.execute(
-            "SELECT 1 FROM reviews WHERE ticket=? AND reason='terms_changed' AND resolved_seq IS NULL",
-            (tid,)).fetchone()):
+    # Pri prehratí ostáva pôvodná kontrola aj jej vyriešenie. Náhrada
+    # samotného prijatia (corrects_seq) má vlastné podmienky na kontrolu.
+    if changed and "replays_seq" not in event_data:
         tx.review("terms_changed", seq, op=op_id, ticket=tid, account=acct)
     _touch(tx, acct, tid, op_id)
     return {"seq": seq, "terms_changed": changed, "hold_minor": 0,
@@ -675,8 +658,18 @@ def _require_ticket(tx, data):
     return tx.get("tickets", tid)
 
 
-def _action_submitted(tx, data):
+def _submission_ticket(tx, data):
+    """Spoločná kontrola pred verdiktom, pokusom aj degradáciou na neistotu."""
     ticket = _require_ticket(tx, data)
+    if ticket["submission"] != "accepted":
+        if _legacy_row(tx, ticket["id"]):
+            raise _transition("Migrovaný tiket vyžaduje kontrolu cez legacy_confirm/legacy_exclude")
+        _require_unbooked(tx, ticket["id"])
+    return ticket
+
+
+def _action_submitted(tx, data):
+    ticket = _submission_ticket(tx, data)
     if ticket["submission"] not in _SUBMITTED_FROM:
         raise _transition("submitted nie je z tohto stavu možné")
     tid, op_id, acct = ticket["id"], ticket["op"], ticket["account"]
@@ -724,8 +717,7 @@ def _downgrade_unknown(tx, ticket, data, evidence, review_reason):
 
 
 def _action_reject(tx, data):
-    ticket = _require_ticket(tx, data)
-    _reject_unreviewed_legacy(tx, ticket)
+    ticket = _submission_ticket(tx, data)
     if ticket["submission"] not in _REJECT_FROM:
         raise _transition("reject nie je z tohto stavu možné")
     evidence = data.get("evidence")
@@ -735,8 +727,7 @@ def _action_reject(tx, data):
 
 
 def _action_not_submitted(tx, data):
-    ticket = _require_ticket(tx, data)
-    _reject_unreviewed_legacy(tx, ticket)
+    ticket = _submission_ticket(tx, data)
     if ticket["submission"] not in _NOT_SUBMITTED_FROM:
         raise _transition("not_submitted nie je z tohto stavu možné")
     evidence = data.get("evidence")
@@ -749,15 +740,14 @@ def _action_not_submitted(tx, data):
 
 
 def _action_unknown(tx, data):
-    ticket = _require_ticket(tx, data)
+    ticket = _submission_ticket(tx, data)
     if ticket["submission"] not in _UNKNOWN_FROM:
         raise _transition("unknown nie je z tohto stavu možné")
     return _do_unknown(tx, ticket, data, data.get("evidence"))
 
 
 def _action_accept(tx, data):
-    ticket = _require_ticket(tx, data)
-    _reject_unreviewed_legacy(tx, ticket)
+    ticket = _submission_ticket(tx, data)
     tid = ticket["id"]
     evidence = data.get("evidence")
     # idempotentné zopakovanie rovnakých faktov na tom istom tikete
@@ -766,10 +756,15 @@ def _action_accept(tx, data):
         if (ticket.get("accepted_minor") == data.get("accepted_minor")
                 and ticket.get("accepted_odds") == data.get("accepted_odds")
                 and ticket.get("accepted_us") == data.get("accepted_us")):
-            ev = tx.db.execute(
-                "SELECT seq FROM events WHERE ticket=? AND kind='accept'"
-                " ORDER BY seq DESC LIMIT 1", (tid,)).fetchone()
-            return {"duplicate": True, "seq": ev["seq"] if ev else None,
+            # Len aktívny doklad so skutočným obratom, aj po oprave či prehratí.
+            matches = [e["seq"] for e in _load_events(tx.db, tid)
+                       if e["_active"] and _replay_kind(e) in ("accept", "legacy_confirm")
+                       and not e["_data"].get("incomplete")
+                       and all(e["_data"].get(k) == ticket[k] for k in
+                               ("external_id", "accepted_minor", "accepted_odds", "accepted_us"))]
+            if len(matches) != 1:
+                raise _conflict("Prijatie nemá jednoznačný aktívny doklad", ticket=tid)
+            return {"duplicate": True, "seq": matches[0],
                     "terms_changed": False, "op": ticket["op"], "ticket": tid,
                     "account": ticket["account"]}
         raise _conflict("Externé ID už je viazané na iné fakty", ticket=tid)
@@ -991,7 +986,7 @@ def _action_record_external(tx, data):
     ticket = None
     op_id = data.get("op")
     if tid_in:
-        ticket = tx.get("tickets", tid_in)
+        ticket = _submission_ticket(tx, data)
         if ticket["account"] != acct:
             raise _invalid("Tiket patrí inému účtu, než je uvedené")
         _validate_native_attach(ticket, native)
@@ -999,7 +994,6 @@ def _action_record_external(tx, data):
         if ticket["op"] != op_id:
             raise _invalid("op nesedí s tiketom")
         _check(tx, acct, tid_in, op_id)
-        _reject_unreviewed_legacy(tx, ticket)
     else:
         parent = data.get("parent")
         if parent:
@@ -1363,7 +1357,11 @@ def _action_correct(tx, data):
         raise _transition("Cieľ opravy už nie je aktívny")
     tid, op_id, acct = head["ticket"], head["op"], head["account"]
     _check(tx, acct, tid, op_id)
-    if head["kind"] in ("accept", "record_external") and tid:
+    # V starých knihách mohol pokus predchádzať aj potvrdeniu či vylúčeniu.
+    # Ich účinky bežný replay neobnoví. Zastav sa ešte pred zápisom sporu.
+    if tid and head["kind"] in ("unknown", "submitted") and _legacy_row(tx, tid):
+        raise _transition("Starší pokus migrovaného tiketu vyžaduje ručnú kontrolu auditu")
+    if head["kind"] in ("accept", "record_external", "legacy_confirm") and tid:
         _trow = _ticket_fresh(tx, tid)
         if _trow["submission"] != "accepted":
             raise _transition("Oprava prijatia vyžaduje prijatý tiket")
@@ -1433,7 +1431,11 @@ def _action_correct(tx, data):
         if e["seq"] == head["seq"]:
             correct_seq = s
         tx.db.execute("DELETE FROM payments WHERE event_seq=?", (e["seq"],))
-    if op_id:
+    # Oprava skoršej neistoty či pokusu nemení prijaté podmienky ani
+    # vyrovnanie. Skutočná oprava dokladu a spory naďalej otvárajú operáciu.
+    replay_accept = head["kind"] in ("unknown", "submitted") and any(
+        _replay_kind(e) == "accept" and not e["_data"].get("incomplete") for e in dependents)
+    if op_id and not replay_accept:
         _reopen_operation(tx, op_id, correct_seq, "reopened")
     # Obnov účinnú platbu spred zmeny verdiktu, aj pri oprave neskoršieho
     # článku, ktorého nový verdikt odkazuje na kredit pred začiatkom reťazca.
@@ -1467,6 +1469,8 @@ def _action_correct(tx, data):
     # dependenty v pôvodnom poradí s ich VLASTNÝMI pôvodnými dôkazmi.
     replay_map = {}
     settled_basis = _settled_basis(tx, tid) if tid else False
+    if tid and head["kind"] in ("unknown", "submitted", "reject", "not_submitted"):
+        _require_unbooked(tx, tid)
     if head["kind"] == "legacy_confirm":
         result = _apply_legacy_replacement(tx, head, merged, evidence, replay_map)
     elif head["kind"] == "record_external":
@@ -1483,7 +1487,7 @@ def _action_correct(tx, data):
                                    old_payments=old_payments)
     replayed = 0
     for dep in dependents:
-        if head["kind"] == "submitted" and _replay_kind(dep) in ("unknown", "accept"):
+        if head["kind"] == "submitted" and _replay_kind(dep) in ("unknown", "accept", "reject"):
             # Aj verdikt môže obsahovať kópiu opraveného údaja o pokuse.
             for key in ("submitted_us", "attempted_minor"):
                 if key in replacement and key in dep["_data"]:

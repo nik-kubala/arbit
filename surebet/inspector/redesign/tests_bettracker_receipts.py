@@ -450,6 +450,12 @@ def test_accept_refuses_already_booked_turnover_with_stale_submission():
         raise AssertionError("Tiket už má zaúčtované prijatie")
     except BetError as exc:
         assert exc.code == "external_conflict" and exc.status == 409
+    # Aj interná vetva neúplného dokladu by inak vytvorila novú držbu.
+    try:
+        apply(tx, "accept", {"op": op, "ticket": tid, "accepted_minor": 1801, "evidence": _ev()})
+        raise AssertionError("Neúplný doklad nesmie zmeniť už zaúčtovaný tiket")
+    except BetError as exc:
+        assert exc.code == "external_conflict" and exc.status == 409
     assert _sums(db, acct) == before
 
 
