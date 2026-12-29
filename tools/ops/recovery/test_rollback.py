@@ -1064,8 +1064,8 @@ class ColdCapture(ArchiveFixture):
     current = "b" * 40  # independently approved synthetic release
 
     def invoke(self, *, inject="", **kwargs):
-        # The synthetic calendar extends through Dec 31, regardless of the CI clock.
-        return super().invoke(inject="import time; time.time_ns = lambda: 1798758000000000000\n"
+        # The synthetic calendar extends through Jan 2, regardless of the CI clock.
+        return super().invoke(inject="import time; time.time_ns = lambda: 1798930800000000000\n"
                               + inject, **kwargs)
 
     def tracker(self, *args, **kwargs):
@@ -1249,7 +1249,7 @@ def command():
         self.approve()
         self.denied(check=True)
 
-    def rotated(self):
+    def rotated(self, *, catchup=None, later=False):
         # Only the test process imports the real producer. The sealed verifier
         # has neither a repository nor an import path.
         with patch.object(sys, "path", [str(SCRIPT.resolve().parents[3]), *sys.path]):
@@ -1271,7 +1271,7 @@ def command():
         history["revisions"][self.current] = 2
         files = {}
 
-        def preserve(key, writer, purpose, result):
+        def preserve(key, writer, purpose, result, *, date=None):
             self.assertIs(result["verified"], True)
             for suffix, role, field in (("", "legacy_db", "backup_path"),
                                         ("_sum", "legacy_file", "manifest_path"),
@@ -1284,7 +1284,7 @@ def command():
                 evidence=self.evidence(key + "_record"), created_us=result["created_us"]))
             if purpose == "scheduled":
                 self.doc["daily"] = self.doc["daily"][1:] + [dict(
-                    date="2026-12-29" if key == "ledger" else "2026-12-31",
+                    date=date,
                     db=key, meta=key + "_meta", sha256=result["sha256"],
                     meta_sha256=self.items[key + "_meta"]["sha256"])]
 
@@ -1300,7 +1300,7 @@ def command():
             meta_path = producer.meta_path_for(path)
             meta = json.loads(meta_path.read_bytes())
             self.assertEqual(meta["format_version"], 2)
-            preserve("ledger", "ledger", "scheduled", dict(meta, meta_path=meta_path))
+            preserve("ledger", "ledger", "scheduled", dict(meta, meta_path=meta_path), date="2026-12-29")
             for offset, key in enumerate(("ledger", "manual")):
                 start = midnight + offset * day
                 if offset:
@@ -1322,8 +1322,36 @@ def command():
             now = midnight + 2 * day + 11_945_000_000
             latest = take(now, scheduled=True)
             self.assertIs(latest["created"], True)
-            preserve("recent", self.timer, "scheduled", latest)
+            preserve("recent", self.timer, "scheduled", latest, date="2026-12-31")
             self.days.append(dict(date="2026-12-31", outcome="created", db="recent"))
+            kept = ("deploy", "manual", "recent")
+            if catchup:
+                self.days.append(dict(date="2027-01-01", outcome="downtime", evidence=self.evidence("outage")))
+                now = 1798846800000000  # Jan 2, 00:40 local, after a missed Jan 1 activation
+                if catchup == "rechecked":
+                    manual = take(now - 60_000_000)
+                    self.assertIs(manual["created"], True)
+                    preserve("early", "cli", "manual", manual)
+                latest = take(now, scheduled=True)
+                self.assertIs(latest["created"], catchup == "created")
+                self.assertIs(latest["verified"], True)
+                record = dict(date="2027-01-02", outcome=catchup, db="early")
+                if latest["created"]:
+                    preserve("early", self.timer, "scheduled", latest, date=record["date"])
+                else:
+                    self.assertEqual(files[latest["filename"]], "early")
+                    record.update(checked_us=now, revision=self.current, evidence=self.evidence("early_check"))
+                if later:
+                    now = 1798856345000000  # regular activation at 03:19:05
+                    second = take(now, scheduled=True)
+                    self.assertIs(second["created"], False)
+                    self.assertIs(second["verified"], True)
+                    self.assertEqual((second["filename"], second["sha256"], second["created_us"]),
+                                     (latest["filename"], latest["sha256"], latest["created_us"]))
+                    record["later_recheck"] = dict(db="early", revision=self.current, checked_us=now,
+                                                   evidence=self.evidence("regular_check"))
+                self.days.append(record)
+                kept = ("manual", "recent", "early")
         status = producer.inspect_backup_readiness(self.folder, db_path=src, verify_all=True, now_us=now)
         self.assertIs(status["ready"], True)
         self.assertEqual((status["total_verified_count"], status["total_backup_count"]), (3, 3))
@@ -1337,8 +1365,60 @@ def command():
         self.doc["cold"]["closed_us"] = now + 60_000_000
         self.doc["current"]["items"] = [files[p.name] for p in self.folder.iterdir()]
         self.assertCountEqual(self.doc["current"]["items"],
-                              [k + s for k in ("deploy", "manual", "recent") for s in ("", "_sum", "_meta")])
+                              [k + s for k in kept for s in ("", "_sum", "_meta")])
         self.approve()
+
+    def test_persistent_timer_creates_before_calendar_time(self):
+        self.rotated(catchup="created")
+        self.assertEqual([p["db"] for p in self.doc["daily"]], ["ledger", "recent", "early"])
+        self.success()
+        self.days.pop(-2)  # a catch-up never fills the missing day's evidence
+        self.approve()
+        self.denied(check=True)
+
+    def test_persistent_timer_rechecks_before_calendar_time(self):
+        self.rotated(catchup="rechecked")
+        self.assertEqual([p["db"] for p in self.doc["daily"]], ["timer_db", "ledger", "recent"])
+        self.success()
+        self.days[-1]["evidence"] = self.days[-2]["evidence"]
+        self.approve()
+        self.denied(check=True)
+
+    def test_persistent_creation_then_regular_recheck_counts_once(self):
+        self.rotated(catchup="created", later=True)
+        self.success()
+        result = self.invoke(check=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, "CHECKED sqlite=100 files=303 daily=3\n", ""))
+        row = self.days[-1]
+        later = row["later_recheck"]
+        original_pin = self.pins["RECOVERY_TIMERS_SHA256"]
+        for field, wrong in (("db", "recent"), ("checked_us", 1798846800000000),
+                             ("checked_us", self.doc["cold"]["closed_us"] + 1),
+                             ("revision", self.old), ("outcome", "created"),
+                             ("evidence", self.doc["history"]["publications"][-1]["evidence"])):
+            with self.subTest(field=field):
+                row["later_recheck"] = dict(later, **{field: wrong})
+                self.approve()
+                self.denied(check=True)
+        row["later_recheck"] = dict(later, checked_us=later["checked_us"] - 1)
+        self.approve()
+        self.pins["RECOVERY_TIMERS_SHA256"] = original_pin
+        self.denied(check=True)
+
+    def test_persistent_and_regular_rechecks_require_distinct_ordered_proofs(self):
+        self.rotated(catchup="rechecked", later=True)
+        self.success()
+        result = self.invoke(check=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, "CHECKED sqlite=100 files=304 daily=3\n", ""))
+        row = self.days[-1]
+        later = row["later_recheck"]
+        for wrong in (None, {}, dict(later, evidence=row["evidence"]),
+                      dict(later, checked_us=row["checked_us"] - 1)):
+            row["later_recheck"] = wrong
+            self.approve()
+            self.denied(check=True)
 
     def test_real_rotation_rechecks_and_closed_wal_are_repeatable_offline(self):
         self.rotated()

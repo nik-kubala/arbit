@@ -269,8 +269,6 @@ def publications(doc, refs):
                     prior[key] == day and fmt == 1, "baseline")
         else:
             refs.append(proof["evidence"])
-        if writer == TIMER:
-            require((local.hour, local.minute) >= TIMER_START, "timer")
         if purpose == "scheduled":
             require(not scheduled or scheduled[-1][0] < day, "daily")
             # With shared receipts, any earlier publication in this destination
@@ -289,32 +287,41 @@ def publications(doc, refs):
 
 
 def check_activations(doc, by_day, refs):
-    """A timer may only reverify an earlier receipt, including a non-scheduled one."""
+    """Persistent timers can catch up before the day's regular activation."""
     closed = doc["cold"]["closed_us"]
     first, end = date.fromisoformat(DAY), local_time(closed).date()
     timers, revisions = doc["timers"]["days"], doc["history"]["revisions"]
     require(type(timers) is list and len(timers) == (end - first).days + 1, "daily")
+
+    def recheck(record, day, proofs):
+        require(set(record) == {"db", "checked_us", "revision", "evidence"} and
+                revisions.get(record["revision"]) == 2, "timer")
+        us = record["checked_us"]
+        require(number(us, closed) and local_time(us).date().isoformat() == day, "timer")
+        latest = next((p for p in reversed(proofs) if p["created_us"] <= us), None)
+        require(latest and latest["db"] == record["db"] and revisions[latest["revision"]] == 2, "timer")
+        refs.append(record["evidence"])
+        return us
+
     for i, record in enumerate(timers):
         day = (first + timedelta(days=i)).isoformat()
         require(record["date"] == day, "daily")
         proofs = by_day[day]
         timer = next((p for p in proofs if p["writer"] == TIMER), None)
-        if timer:
-            require(record == dict(date=day, outcome="created", db=timer["db"]), "timer")
+        if timer or record["outcome"] == "rechecked":
+            primary = {k: v for k, v in record.items() if k not in ("date", "outcome", "later_recheck")}
+            if timer:
+                # The publication already carries the independent activation proof.
+                require(record["outcome"] == "created" and primary == {"db": timer["db"]}, "timer")
+                activated = timer["created_us"]
+            else:
+                activated = recheck(primary, day, proofs)
+            if "later_recheck" in record:
+                require(recheck(record["later_recheck"], day, proofs) > activated, "timer")
             continue
         refs.append(record["evidence"])
         fields = {"date", "outcome", "evidence"}
-        if record["outcome"] == "rechecked":
-            require(set(record) == fields | {"db", "checked_us", "revision"} and
-                    revisions.get(record["revision"]) == 2, "timer")
-            us = record["checked_us"]
-            require(number(us, closed), "timer")
-            local = local_time(us)
-            latest = next((p for p in reversed(proofs) if p["created_us"] <= us), None)
-            require(local.date().isoformat() == day and (local.hour, local.minute) >= TIMER_START
-                    and latest and latest["db"] == record["db"]
-                    and revisions[latest["revision"]] == 2, "timer")
-        elif record["outcome"] == "pending":
+        if record["outcome"] == "pending":
             due = record["due_us"]
             require(set(record) == fields | {"due_us"} and day == end.isoformat()
                     and number(due, 2**63 - 1) and due > closed, "timer")

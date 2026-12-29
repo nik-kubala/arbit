@@ -52,12 +52,14 @@ nie je povinná. Ostatné počty a pravidlá ciest ostávajú.
   `source_identity` (pôvodné `[st_dev,st_ino]`), `items_sha256` (kanonické pole
   riadkov `legacy_db` a `legacy_file` v poradí `items`), `revisions` a `publications`.
   `revisions` mapuje nezávisle schválené plné Git SHA na formát metadát 1 alebo 2.
-  Revízia časovača z v2 má formát 1. Súčasný formát 2 navyše vyžaduje zhodné
-  `source_identity` v `.meta.json`. Nikdy neurčuj povolené revízie zo záloh.
+  Revízia časovača z v2 má formát 1. Všetky `.meta.json` formátu 2 v histórii
+  musia mať rovnaké `source_identity` ako aktuálna DB. Po obnove na iný inode
+  znamená táto nezhoda STOP. Nikdy neurčuj povolené revízie zo záloh.
   `publications` je pole podľa rastúceho `created_us` z oboch manifestov. Pre
   každú trojicu vrátane historických uveď presne `db` (ID), `created_us`,
   `revision`, `writer`, `purpose`, `evidence`. Pre tri body `baseline.daily`
-  použi `baseline.schedule`, inak vždy vlastný doklad. Prípustné kombinácie:
+  použi `baseline.schedule`. Pre každú ďalšiu trojicu musí byť dostupný vlastný
+  doklad, aj pre obe staršie trojice W0B mimo `baseline.daily`. Prípustné kombinácie:
   `surebet-server-bettracker-backup.timer` alebo `ledger` s `scheduled`,
   `cli` s `manual` alebo `predeploy`. Ledger a predeploy vyžadujú formát 2.
   `daily` sú posledné tri skutočné `scheduled` v celej histórii, najviac jeden
@@ -69,8 +71,10 @@ nie je povinná. Ostatné počty a pravidlá ciest ostávajú.
   publikácie formátu 2 najnovšia úplná sada za každý z posledných troch dní
   so zálohou. Chýbajúca, nadbytočná alebo neúplná sada je STOP.
 - `timers`: `snapshot_id`, `history_sha256`, `days`. V poli `days` pokry každý
-  miestny deň od 28. 12. 2026 po uzavretie vrátane, v poradí. Každý záznam má
-  `date`, `outcome` a podľa výsledku presne tieto ďalšie polia:
+  miestny deň od 28. 12. 2026 po uzavretie vrátane, v poradí. Po odstávke môže
+  časovač s `Persistent=true` dobehnúť aj pred 03:15. Dolož zmeškanú aktiváciu
+  v dni odstávky a skutočný beh v dni dobehu. Rozhoduje doklad aktivácie.
+  Každý deň má jeden záznam s `date`, `outcome` a týmito poľami:
   - `created`: `db` z doloženej publikácie časovača;
   - `rechecked`: `db`, `checked_us`, `revision`, `evidence` o úspešnom
     `created=false` nad posledným vtedy platným dnešným dokladom formátu 2.
@@ -79,6 +83,12 @@ nie je povinná. Ostatné počty a pravidlá ciest ostávajú.
   - `pending`: `evidence` a doložené `due_us` až po uzavretí, iba v posledný
     deň pred skutočným termínom časovača (03:15 + najviac 10 minút).
     Samotný čas uzavretia nedokazuje aktiváciu ani odstávku.
+
+  Ak po `created` alebo `rechecked` nasleduje v ten istý deň ďalšie overenie
+  časovačom, pridaj do záznamu `later_recheck` s presne `db`, `checked_us`,
+  `revision` a samostatným `evidence` podľa pravidiel `rechecked`. Čas musí byť
+  neskorší a najviac `closed_us`. Napríklad po vytvorení o 00:40 a overení
+  o 03:19 započítaj jediný bod z 00:40. Dve overenia nevytvoria žiadny bod.
 - `cold`: `root`, `snapshot_id`, `source`, `source_identity`, `timezone`,
   `baseline_sha256`, `history_sha256`, `current_sha256`, `timers_sha256`,
   `items_sha256` (celé pole `items`), `evidence`, `closed_us`. Čas uzavretia
@@ -350,6 +360,9 @@ medzi DB a aplikačnú obnovu musí koordinátor overiť osobitne.
 
 Ako neprivilegovaný používateľ v prázdnom pracovnom adresári so samostatným
 súkromným `TMPDIR` spusti `python3.13 -ISB /cesta/test_rollback.py -v`.
+Na macOS spúšťaj testy obnovy po jednom behu, aj pri rôznych verziách Pythonu.
+Pri súbehu sa preteky pri otváraní `/dev/fd` môžu prejaviť ako `EBADF` a
+`SQLITE_CANTOPEN` aj na pôvodnom overovači.
 Potrebuje `/bin/sh`, `python3.13` v `PATH`, úplnú pracovnú kópiu vrátane tohto návodu
 a producenta BetTrackera (samotný `git archive` vynecháva Markdown),
 SQLite s `backup`, `setconfig`, FK a prístup cez `/dev/fd` (Mac) alebo
