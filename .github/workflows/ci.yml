@@ -87,6 +87,10 @@ jobs:
               surebet.execution.tests_s6c_sync_wal \
               surebet.execution.tests_session_balance
             cd "$(mktemp -d)"
+            python3 -m unittest surebet.execution.tests_pilot_ledger
+            cd "$(mktemp -d)"
+            python3 -m unittest surebet.execution.tests_r39_native
+            cd "$(mktemp -d)"
             CHROME_FOR_TESTING="$(command -v google-chrome)"
             export CHROME_FOR_TESTING
             python3 -m unittest surebet.execution.adapters.tests_leg_identity
