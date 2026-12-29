@@ -35,6 +35,25 @@ koreňa dali rovnaké `parse_error`. `test_parse_error_gateway_keeps_ack_identit
 overuje na syntetických mutáciách šesť rôznych kódov pri zachovaní odpovede Gateway, identity
 a časov potvrdenia. Tri testy `test_parse_error_*` na Pythone 3.13: 0/3 → 3/3 (kód 1 → 0).
 
+### Lokálna diagnostika prázdnych detailov
+
+`node tools/bet365-cdp/test-nike.mjs` a `node tools/bet365-cdp/test-main-nike-lifecycle.mjs`
+overujú orezanie, opakovanie, neskoršiu zhodu, súbeh s C4, odmietnutie, časové hrany, strop a izoláciu
+generácií. Voči `14287b0c` v oboch režimoch `collect_all` prešlo zhodne po 547 požiadaviek,
+541 položiek na upload a 15 dávok. Vstupy: katalóg, štyri odvodené zoznamy, štyri pôvodné detaily,
+12 rekonštrukcií a nepriaznivé prípady. Pri úmyselnom zadržaní fronty do 400 položiek oba behy
+zhodne zahodili 140 položiek; C4 s odmietnutým príjmom vrátilo `fetch_failed`.
+
+Pri 89 rovnomerne rozložených prázdnych odpovediach za 618 s pripadlo na tri okná 26, 43 a 20
+zachytení. Jedno ID dalo 25, 42 a 19 opakovaní; 89 rôznych ID dalo v každom okne nulu.
+Oba syntetické scenáre zachovali volania hodín, časy, požiadavky aj obsah uploadov.
+
+Node 22.23.4, bez siete, medián 9 behov `detail()` po zahriatí: pri 400 pôvodných detailoch
+navyše 0,58 µs na detail bez orezania a 0,75 µs s orezaním; pri 6 000 zmiešaných nepriaznivých
+vstupoch 0,15 a 0,14 µs. Pri 6 000 rôznych prázdnych detailoch bol rozdiel haldy po GC približne
+184 KiB (2 048 sledovaných, 3 952 nad limitom), lokálny výstup s oboma oknami mal 740 bajtov navyše.
+Ide o lokálne meranie, bez záveru o reálnom tempe alebo dôvode prázdnych odpovedí.
+
 ### Obmedzenie sólo stávky – syntetická kontrola
 
 Na strome `2c00448b` (`12e18ad2` + `33a7b306`) prešlo 19 cielených testov a 22 kontrol katalógu

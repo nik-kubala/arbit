@@ -1288,7 +1288,9 @@ Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta h
     spárovaná sieťová `Network.responseReceived` na HTTP(S) požiadavku karty, aj pri
     neskoršom prerušení prenosu. Zahŕňa externé zdroje karty; vynecháva cache,
     service worker, vnorené ciele, samostatné presmerovania a prenosy mimo merača.
-    Počet sám osebe nedokazuje odmietnutie stávkovkou.
+    Počet sám osebe nedokazuje odmietnutie stávkovkou. Samostatné lokálne
+    [počty prázdnych detailov Niké](bookmakers/nike/INTEGRATION.md#prázdne-detaily-v-automate)
+    v `budgets.nike.empty_details` slúžia iba agentom. Monitor ich nepreberá do histórie HTTP.
 - `series`: posledná vzorka v pevných intervaloch 1/3/10 min do 1/6/24 h, max. 271 bodov.
   Po reštarte sa doplní iba využitie CPU. I/O a sieť potrebujú dve nové vzorky, preto
   môžu chýbať aj v 24 h grafe. Súčet rozhraní bez `lo` môže cez virtuálne rozhrania

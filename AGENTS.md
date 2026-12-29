@@ -6,6 +6,7 @@ Scanner, Inspector and BetTracker. Architecture: `docs/ARCHITECTURE.md`, contrac
 Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARED_CONTRACTS.md`,
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
 Stromy služieb a okná HTTP 403/429: `surebet/server/monitor.py` + `http_status.py`, kontrakt C14.
+Prázdne detaily Niké: [lokálne počty pre agentov](docs/bookmakers/nike/INTEGRATION.md#prázdne-detaily-v-automate), bez histórie a zásahu do fronty.
 Operátorská diagnostika (`#server`, `GET /api/resources`): `surebet/inspector/redesign/resources.py`,
 `resource_files.py`, `resource_backup.py`. HTTP číta iba hotový súhrn; overenie obnovy patrí
 do izolovaného procesu. Cesty, protokoly overenia a surové profily ostávajú lokálne.

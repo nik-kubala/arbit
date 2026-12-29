@@ -71,6 +71,8 @@ permission to continue unchanged.
 - Never return an empty market list for an access challenge without a clear source status and reason.
 - Niké Gateway: `sites.nike.package.parse_error_counts` breaks down the package's `parse_error` by fixed
   operation and reason codes. Never add package and site rejections or include input or exception text.
+  The local `status.json` snapshot `budgets.nike.empty_details` counts captures before upload. Keep
+  correlation in generation-local RAM and never use these counts as acknowledgements or retry signals.
 - **SYNOTtip only:** approved policy is a source-wide STOP at the 10th genuine upstream 401 classified
   `auth_required` within a rolling 5 minutes, then explicit recovery. Record the first nine without stopping the
   source, without aggressive retries and without treating them as fresh data. Count each response once. Not valid
