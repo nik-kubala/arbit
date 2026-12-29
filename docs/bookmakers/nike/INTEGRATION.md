@@ -72,6 +72,20 @@ nastaveným na koreň repozitára: `python -m surebet.bookmakers.nike.tests`.
 Pri chýbajúcich zápasoch porovnaj `chains_open` a `Coverage.gaps` s katalógom menu. Pri starých kurzoch
 skontroluj `overview_reconfirmed_markets` a čas detailu.
 
+V `GET /api/status` sleduj prírastky `sites.nike.package.parse_error_counts` v rámci jednej generácie.
+Každý odmietnutý `parse_error` má jeden pevný kód `operácia.dôvod`. Súčet hodnôt zodpovedá
+`package.rejected.parse_error`. `sites.nike.rejected` už tieto odmietnutia zahŕňa a môže prežiť
+výmenu zdroja, preto počty nesčítavaj. Nový zdroj začína s `{}`; pri staršej verzii môže pole chýbať.
+
+- `detail.empty_events`: prázdny zoznam zápasov. `detail.event_mismatch`: neprázdny zoznam bez zhody
+  so žiadaným zápasom. `detail.duplicate_event`: viac zhôd. `detail.missing_requested_id` a
+  `detail.missing_sport_id` odlišujú chýbajúce ID. `detail.invalid_bet` označuje neplatný objekt stávky,
+  `detail.bet_event_mismatch` nezhodu príslušnosti stávky k zápasu.
+- `list` a `detail`: `invalid_events` alebo `invalid_bets` pri chýbajúcom poli či nesprávnom type.
+  `catalogue.invalid_menu_items` označuje chybný tvar menu, `catalogue.no_root_menu` chýbajúci platný koreň.
+- `upload.invalid_item` znamená neplatnú položku pred určením operácie. `invalid_captured_at` označuje
+  chybný čas, `exception` zachytenú výnimku. `last_error` nesie iba pôvodný kód odmietnutia.
+
 ## Známe obmedzenia
 
 Menu sa striedajú po častiach. Zastavenie na limite strán, chýbajúci kurzor alebo opakovanie strany nedokazuje

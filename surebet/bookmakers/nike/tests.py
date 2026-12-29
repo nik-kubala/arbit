@@ -311,6 +311,91 @@ def test_rejections_never_raise():
     assert st["rejected"]["unknown_url"] == 2 and st["rejected"]["parse_error"] == 3
 
 
+def test_parse_error_counts_separate_operations_and_exclude_other_rejections():
+    src = CaptureSource(clock=lambda: AT)
+    detail = _detail(load()["details"][0], AT)
+    for url in (LIST, detail["url"]):
+        assert src.accept({"url": url, "data": {}, "captured_at": AT}) == "parse_error"
+        assert src.accept({"url": url, "data": {"sportEvents": []}, "captured_at": AT}) == "parse_error"
+    assert src.accept(None) == "parse_error"
+    assert src.accept(dict(detail, captured_at=False)) == "parse_error"
+    assert src.accept(dict(detail, url=CATALOGUE, data={"menu": {}})) == "parse_error"
+    assert src.accept(dict(detail, url=DETAIL.format(""))) == "parse_error"
+    assert src.accept(dict(detail, data=dict(detail["data"], bets=[None]))) == "parse_error"
+    assert src.accept(dict(detail, url="https://example.invalid/")) == "unknown_url"
+    assert src.accept(dict(detail, data="invalid")) == "not_json"
+    st = src.status()
+    assert st["rejected"] == {"parse_error": 9, "unknown_url": 1, "not_json": 1}
+    assert st["last_error"] == "not_json" and src.collect() == []
+    assert st.get("parse_error_counts") == {
+        "list.invalid_events": 1, "list.invalid_bets": 1, "detail.invalid_events": 1,
+        "detail.invalid_bets": 1, "upload.invalid_item": 1, "detail.invalid_captured_at": 1,
+        "catalogue.invalid_menu_items": 1, "detail.missing_requested_id": 1, "detail.invalid_bet": 1,
+    }
+
+
+def test_parse_error_exceptions_never_expose_input_or_exception_text():
+    from unittest.mock import patch
+    from . import cdp_source
+
+    src = CaptureSource(clock=lambda: AT)
+    with patch.object(cdp_source, "prematch_fixture", side_effect=ValueError("synthetic-canary")):
+        for item in list(upload_items())[:2]:
+            assert src.accept(item) == "parse_error"
+            assert src.status()["last_error"] == "parse_error"
+    assert src.status().get("parse_error_counts") == {"list.exception": 1, "detail.exception": 1}
+    assert "synthetic-canary" not in json.dumps(src.status())
+    assert src.collect() == []
+
+
+def test_parse_error_gateway_keeps_ack_identity_and_confirmation():
+    """Aj odmietnuté odpovede môžu mať všetky polia vyžadované v NikeCollector.validResponse()."""
+    import tempfile
+    import uuid
+    from ...cdp_gateway.gateway import Gateway
+
+    data = load()["details"][0]
+    event, = data["sportEvents"]
+    with tempfile.TemporaryDirectory() as tmp:
+        gw = Gateway(["nike"], tmp, clock=lambda: AT + 10, lock_dir="")
+        assert gw.claim_nike_generation(0, str(uuid.uuid4()))["ok"]
+        valid = dict(_detail(data, AT), generation=1)
+        assert gw.ingest([valid])["accepted"] == 1
+        gw.pump()
+        before, = gw.store.sources(INFO.bookmaker)[0].fixtures
+        empty = dict(data, sportEvents=[], bets=[], markets=[])
+        mutations = [
+            empty, dict(data, sportEvents=[dict(event, sportEventId="synthetic-canary")]),
+            dict(data, sportEvents=[event, event]), dict(data, sportEvents=[dict(event, sportId=None)]),
+            dict(data, bets=[*data["bets"], {"sportEventId": "synthetic-canary"}]),
+        ]
+        bad = [dict(valid, url=valid["url"] + "&test=synthetic-canary", data=body, captured_at=AT + 5)
+               for body in mutations]
+        bad.append(dict(valid, url=CATALOGUE, data={"menu": {"items": []}}))
+        reply = gw.ingest([*bad, dict(valid, generation=0)])
+        assert reply == {"ok": True, "accepted": 0, "rejected": {"parse_error": 6, "stale_generation": 1},
+                         "rejected_indices": list(range(7))}
+        gw.pump()
+        after, = gw.store.sources(INFO.bookmaker)[0].fixtures
+        assert (after.id, after.confirmed_at) == (before.id, AT)
+        assert after.markets == before.markets
+        assert {selection_stamp(s) for m in after.markets for s in m.selections if s.offered} == {AT}
+        site = gw.status()["sites"]["nike"]
+        pkg = site["package"]
+        assert site["rejected"] == reply["rejected"] and pkg["rejected"] == {"parse_error": 6}
+        assert pkg["last_accept_at"] == AT and pkg["last_error"] == "parse_error"
+        assert pkg.get("parse_error_counts") == {
+            "detail.empty_events": 1, "detail.event_mismatch": 1, "detail.duplicate_event": 1,
+            "detail.missing_sport_id": 1, "detail.bet_event_mismatch": 1, "catalogue.no_root_menu": 1,
+        }
+        assert "synthetic-canary" not in json.dumps(pkg)
+        assert gw.ingest([bad[0]])["rejected"] == {"parse_error": 1}
+        assert gw.status()["sites"]["nike"]["package"]["parse_error_counts"]["detail.empty_events"] == 2
+        assert pkg["parse_error_counts"]["detail.empty_events"] == 1
+        assert gw.claim_nike_generation(1, str(uuid.uuid4()))["ok"]
+        assert gw.status()["sites"]["nike"]["package"]["parse_error_counts"] == {}
+
+
 def test_freshness_stale_and_resync():
     from ...ingestion.adapter import BatchBuilder, Item
     from ...ingestion.contract import Health as H
@@ -3307,6 +3392,9 @@ def run():
     test_accept_list_then_detail_confirmed_at()
     test_newest_capture_wins()
     test_rejections_never_raise()
+    test_parse_error_counts_separate_operations_and_exclude_other_rejections()
+    test_parse_error_exceptions_never_expose_input_or_exception_text()
+    test_parse_error_gateway_keeps_ack_identity_and_confirmation()
     test_pruning_last_event_still_emits_removed()
     test_freshness_stale_and_resync()
     test_plan_wanted_sorted_and_fresh_excluded()
