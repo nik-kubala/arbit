@@ -306,8 +306,12 @@ plánov zdrojov. Štatistika ponúkaných výberov sa ráta zo snímky mimo zám
 
 ### Opakované čítanie PREMATCH
 
-Scanner a Inspector majú oddelené úložiská aj pamäte výpočtov. Pri prijatí obsahu
-`OddsStore` priradí zápasu lokálnu revíziu spolu s epochou a poradím dávky
+Scanner a Inspector majú oddelené úložiská aj pamäte výpočtov. Pri čítaní vektora
+`vectors.decode` vytvorí z hlavičky každého riadka nový `Fixture`. Po úspešnom
+dekódovaní všetkých trhov riadka ich doň vloží a rovnakú n-ticu uloží ako
+základ ďalšej delty. Predtým odovzdané zápasy nemení.
+
+Pri prijatí obsahu `OddsStore` priradí zápasu lokálnu revíziu spolu s epochou a poradím dávky
 producenta (rovnako po vektorovom prenose). Potvrdenie ju mení, prázdny heartbeat
 nie. `bridge` oddelí nemenné riadky cien od času, dokedy zdroj smie mlčať.
 Zmena tejto hranice nemení pôvodný pohľad ani neobnovuje potvrdenie trhov.
