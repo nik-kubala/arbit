@@ -37,7 +37,7 @@ from ..ingestion import bridge, deeplink, freshness
 from ..ingestion.contract import market_confirmed_at, selection_min_multiple, selection_stamp
 from ..incremental import ArbMemo
 from ..incremental_match import MatchMemo
-from ..matcher import current_cohort, resolve_verified, verify_event_group
+from ..matcher import _denied_members, current_cohort, resolve_verified, verify_event_group
 from ..match_store import MatchStore, evidence_snapshot
 from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
@@ -952,6 +952,8 @@ class Input:
     revision: dict
     _cache: dict = field(default_factory=dict)
     witness_streams: tuple = ()
+    # Mimo nemenných dôkazov: lokálne hlásenia počas tohto skenu, len pod ArbSearch._lock.
+    late_denied: set[str] = field(default_factory=set, repr=False, compare=False)
 
     def natives(self, live: bool):
         key = ("natives", live)
@@ -1112,6 +1114,11 @@ class Lane:
         search, now, family, el, counts = self.search, inp.now, inp.family, inp.eligibility, comp.counts
         current, changes = set(), []
         self._active = {}
+        # Aj blokovaný nález by cez _capture_blocked vytvoril ďalšiu epizódu.
+        # Z rovnakých nálezov sa odvodzuje zisk pre C3, aj pre zdieľané natívne ID.
+        denied = inp.late_denied
+        if denied:
+            comp.found = [item for item in comp.found if not _denied_members(sorted(item[0].event.members), denied)]
         phases = {live for _, live, _, diagnostic in comp.found if diagnostic is not None}
         full_stamps = {live: check.stamps(live) for live in phases} if check.same_registry else {}
         computed = {live: inp.observed_index(live) for live in comp.observed if live in full_stamps}
@@ -1220,7 +1227,7 @@ class Lane:
                 verification_errors = 0
                 for resolved in comp.resolved.values():
                     for ev in resolved.confirmed:
-                        if ev.identity_proof is None:
+                        if ev.identity_proof is None or (denied and _denied_members(sorted(ev.members), denied)):
                             continue
                         if not ev.live and ev.sport == "esports":
                             try:
@@ -1240,6 +1247,8 @@ class Lane:
                     ph = inp.phases.get(live_flag)
                     nat = {ev.id: ev for events in (ph.exports if ph is not None else ()) for ev in events}
                     for members, pairs in p.groups:
+                        if denied and _denied_members(sorted(members), denied):
+                            continue
                         evs = [nat[m] for m in members if m in nat]
                         if len(evs) >= 2:
                             sc = min((float(getattr(pr, "score", 0.0) or 0.0) for pr in pairs), default=0.0)
@@ -2158,6 +2167,7 @@ class ArbSearch:
         self._incorrect_match_journal = incorrect_match_journal
         self.telegram_alerter = telegram_alerter
         self._imj_drain_lock = threading.Lock()
+        self._inflight_vetoes: dict[object, set[str]] = {}
         self._im_review_inflight: set[str] = set()
         self._im_review_lock = threading.Condition(threading.Lock())
         self.revalidator = revalidator if revalidator is not None else ArbRevalidator(
@@ -3714,6 +3724,9 @@ class ArbSearch:
                             continue
                         if lane._active.get(opp_row.get("key")) is not ci:
                             continue
+                        # Počas odomknutej archivácie mohol operátor zamietnuť iný trh toho istého páru.
+                        if inp.late_denied and _denied_members(sorted(ci[0].event.members), inp.late_denied):
+                            continue
                         if _opp_fingerprint(cur) != fp:
                             continue
                         if not hasattr(self, "_reval_runs"):
@@ -3756,7 +3769,20 @@ class ArbSearch:
             self._last_ops_review_sync = now
             self._trigger_ops_review_sync(now)
         mark("ops")
-        inp = self._input(mark)
+        # Registrácia ešte pred prvým čítaním registra. Ani posledný _check
+        # nemôže vidieť zápis medzi snímkou a apply, B navyše používa kontrolu A.
+        token = object()
+        with self._lock:
+            self._inflight_vetoes[token] = denied = set()
+        try:
+            inp = self._input(mark)
+            inp.late_denied = denied
+            return self._run_lanes(inp, mark, phases)
+        finally:
+            with self._lock:
+                del self._inflight_vetoes[token]
+
+    def _run_lanes(self, inp: Input, mark, phases: dict) -> float:
         mark("export")
         if self.compare.run is None:           # run_once bez start() (testy, offline replay) má tiež štatistiky
             self._begin_run(self.profiles.snapshot(), inp.now)
@@ -4205,6 +4231,10 @@ class ArbSearch:
         """Override + lane invalidation + archive (volať pod _lock+_admitted).
         compare.closed len pri live inactive prechode; žiadna sieť, žiadna queue IO."""
         rid = row["report_id"]
+        # Rovnaká ochrana pri POST aj obnove žurnálu. Fáza A zatvára príležitosť
+        # aj pri čiastočnom zlyhaní; ďalší sken už vychádza z vlastnej snímky.
+        for denied in self._inflight_vetoes.values():
+            denied.add(row["pair_key"])
         if not row.get("override_done"):
             try:
                 store = MatchStore(self.registry_path, panel=True)
