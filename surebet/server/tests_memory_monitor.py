@@ -10,8 +10,10 @@ import json
 import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest.mock import patch
 
 from . import memory_monitor as mm
+from . import monitor
 from .monitor import (HISTORY_MAX_BYTES, HISTORY_MAX_SAMPLES, MEMORY_STATUS_SAMPLES,
                       build_status, collect_once, load_history, read_psi, read_vmstat,
                       save_history, scan_processes, state_sizes)
@@ -104,6 +106,158 @@ def test_scan_processes_throttle_bounds_and_cmdline() -> None:
         rows, _, _ = scan_processes(str(proc), [BROWSER], 5010.0)
         row = _rows_by_pid(rows)[555]
         assert row["rss_mb"] is None and row["pss_mb"] is None, row
+
+
+def test_thread_window_excludes_other_services() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        proc = _proc(root)
+        _pid(proc, 10, "python", 2048, 1024)
+        current = _cgroup(root, INSPECTOR, [10]) / "pids.current"
+        status = proc / "10/status"
+        renderers = list(range(20, 38))
+        for pid in renderers:
+            _pid(proc, pid, "chromium", 1024, 512)
+            (proc / str(pid) / "status").write_text("Threads: 2\n")
+        browser = _cgroup(root, BROWSER, renderers) / "pids.current"
+        browser.write_text("36\n")
+        read = Path.read_text
+        walk = monitor._proc_pids
+
+        def ordered(directory):
+            pids, complete = walk(directory)
+            return sorted(pids), complete  # Inspector precedes every Chromium rollup.
+
+        for before, after in ((1, 2), (2, 1)):
+            for change in (proc / "37/smaps_rollup", status, None):
+                status.write_text(f"Threads: {before}\n")
+                current.write_text(f"{before + int(change is None)}\n")
+                reads = []
+
+                def on_read(path, *args, **kwargs):
+                    text = read(path, *args, **kwargs)
+                    reads.append(path)
+                    if path == change:
+                        status.write_text(f"Threads: {after}\n")
+                        current.write_text(f"{after}\n")
+                    return text
+
+                totals = {}
+                with patch.object(Path, "read_text", on_read), \
+                        patch.object(monitor, "_proc_pids", side_effect=ordered) as walks:
+                    rows, _, partial = scan_processes(str(proc), [BROWSER, INSPECTOR], 1,
+                                                      task_counts={INSPECTOR: before}, totals=totals)
+                assert walks.call_count == 1 and len(rows) == 19
+                assert totals[BROWSER]["pss_mb"] == 9 and totals[BROWSER]["rss_mb"] == 18
+                sample = totals[INSPECTOR]
+                assert sample["pids"] == sample["pss_pids"] == 1
+                if change == status or change is None:  # late change or missing descendant
+                    assert partial and sample["gaps"] == ["tasks"]
+                    assert sample["rss_mb"] is sample["pss_mb"] is None
+                else:
+                    assert not partial and sample["gaps"] == []
+                    assert (sample["rss_mb"], sample["pss_mb"]) == (2, 1)
+                for pid in [10, *renderers]:
+                    for file in ("smaps_rollup", "status"):
+                        assert reads.count(proc / str(pid) / file) == 1
+                assert reads.count(current) == reads.count(browser) == 1
+                # Neither service waits on another service's status or rollup.
+                last_rollup = max(i for i, p in enumerate(reads) if p.name == "smaps_rollup")
+                browser_reads = [reads.index(proc / str(pid) / "status") for pid in renderers]
+                assert last_rollup < reads.index(status) < reads.index(current)
+                assert last_rollup < min(browser_reads) <= max(browser_reads) < reads.index(browser)
+                assert reads.index(browser) < reads.index(status) or reads.index(current) < min(browser_reads)
+
+
+def test_earlier_task_count_cannot_be_satisfied_by_late_thread_growth() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        proc = _proc(root)
+        for pid in (10, 11):
+            _pid(proc, pid, "worker", 2048, 1024)
+        group = _cgroup(root, INSPECTOR, [10])
+        _cgroup(root, BROWSER, [11])
+        (group / "nested").mkdir()
+        (group / "nested/cgroup.procs").write_text("99\n")  # missing from the proc walk
+        current = group / "pids.current"
+        status = proc / "10/status"
+        read = Path.read_text
+
+        def grow(path, *args, **kwargs):
+            if path == proc / "11/smaps_rollup":
+                status.write_text("Threads: 2\n")
+                current.unlink(missing_ok=True)
+            return read(path, *args, **kwargs)
+
+        for disappears in (False, True):
+            status.write_text("Threads: 1\n")
+            if disappears:
+                current.write_text("2\n")
+            totals = {}
+            with patch.object(Path, "read_text", grow), \
+                    patch.object(monitor, "_proc_pids", return_value=([10, 11], True)):
+                scan_processes(str(proc), [INSPECTOR, BROWSER], 1, task_counts={INSPECTOR: 2}, totals=totals)
+            assert totals[INSPECTOR]["gaps"] == ["tasks"]
+            assert totals[INSPECTOR]["rss_mb"] is totals[INSPECTOR]["pss_mb"] is None
+
+
+def test_deferred_status_checks_nested_membership_and_pid_identity() -> None:
+    child = "worker.service"
+    paths = {child: f"/system.slice/{INSPECTOR}/worker"}
+    for event in ("stable", "reuse", "move", "exit", "transient", "incoming", "during_status"):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            proc = _proc(root)
+            for pid in (10, 11, 12):
+                _pid(proc, pid, "worker", 2048, 1024)
+                (proc / str(pid) / "status").write_text("Threads: 1\n")
+            parent = _cgroup(root, INSPECTOR, [10])
+            (parent / "pids.current").write_text("2\n")
+            (parent / "worker").mkdir()
+            (parent / "worker/pids.current").write_text("1\n")
+            _cgroup(root, BROWSER, [12])
+            member = proc / "11"
+            original = f"0::{paths[child]}/sub\n"
+            (member / "cgroup").write_text(original)
+            read = Path.read_text
+
+            def on_read(path, *args, **kwargs):
+                text = read(path, *args, **kwargs)
+                if path == member / "smaps_rollup" and event == "transient":
+                    (member / "cgroup").write_text("0::/outside\n")
+                if path == member / "status" and event == "during_status":
+                    (member / "cgroup").write_text("0::/outside\n")
+                if path == proc / "12/smaps_rollup":
+                    if event in ("reuse", "exit"):
+                        member.rename(root / "gone")
+                        if event == "reuse":
+                            member.mkdir()
+                            (member / "cgroup").write_text(original)
+                            (member / "status").write_text("Threads: 1\n")
+                    elif event in ("move", "transient"):
+                        (member / "cgroup").write_text(original if event == "transient" else "0::/outside\n")
+                    elif event == "incoming":
+                        # The receiving subgroup is invisible to the direct membership check.
+                        (member / "cgroup").write_text(f"0::/system.slice/{BROWSER}/renderer\n")
+                return text
+
+            totals = {}
+            with patch.object(Path, "read_text", on_read), \
+                    patch.object(monitor, "_proc_pids", return_value=([10, 11, 12], True)):
+                rows, _, partial = scan_processes(str(proc), [INSPECTOR, child, BROWSER], 1,
+                                                  paths, totals=totals)
+            if event == "incoming":
+                assert totals[BROWSER]["gaps"] == ["changed"]
+                assert totals[BROWSER]["rss_mb"] is totals[BROWSER]["pss_mb"] is None
+            else:
+                assert totals[BROWSER]["pss_mb"] == 1
+            if event == "stable":
+                assert not partial and len(rows) == 3
+                assert totals[INSPECTOR]["pss_mb"] == totals[child]["pss_mb"] == 1
+            else:
+                assert partial and {row["pid"] for row in rows} == {10, 12}
+                for unit in (INSPECTOR, child):
+                    assert totals[unit]["gaps"] and totals[unit]["rss_mb"] is totals[unit]["pss_mb"] is None
 
 
 def test_guard_journal_and_approval() -> None:
@@ -355,6 +509,9 @@ def test_collect_once_end_to_end_tmp() -> None:
 def run() -> None:
     test_psi_and_swap_parsing()
     test_scan_processes_throttle_bounds_and_cmdline()
+    test_thread_window_excludes_other_services()
+    test_earlier_task_count_cannot_be_satisfied_by_late_thread_growth()
+    test_deferred_status_checks_nested_membership_and_pid_identity()
     test_guard_journal_and_approval()
     test_state_sizes_stat_only()
     test_growth_rules()
