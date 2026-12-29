@@ -1,5 +1,8 @@
 // Offline: produkčný plánovač → list/detail → FIFO → gzip. Nahradené sú len externé vstupy a výstupy.
 import assert from 'node:assert/strict';
+import {mkdtempSync, readFileSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 import {setImmediate as nextTurn} from 'node:timers/promises';
 import {gunzipSync} from 'node:zlib';
@@ -15,7 +18,7 @@ const tree = field(1, field(1, field(5, event)));
 const list = Buffer.from([...field(1, tree), 24, 1]).toString('base64');
 const detail = Buffer.from(field(1, field(1, tree))).toString('base64');
 
-function world() {
+function world(cfg = {}, catalogue) {
   const w = {t: 1000, attempts: [], requests: [], status: 200};
   const now = () => w.t;
   const gate = createPlanGate({now, requirePlan: true});
@@ -30,11 +33,11 @@ function world() {
     const {items} = JSON.parse(gunzipSync(init.body));
     w.attempts.push(items);
     return {ok: w.status === 200, status: w.status,
-      json: async () => ({ok: true, accepted: items.length, rejected_indices: []})};
+      json: async () => w.reply ?? {ok: true, accepted: items.length, rejected_indices: []}};
   }});
   w.col = new TiposCollector({
-    now, site: SITES.synottip, networkPaced: true, cfg: {synottip_sports: [28], synottip_details: true},
-    plan: () => w.plan, off: site => gate.off(site), load: () => ({catAt: now()}),
+    now, site: SITES.synottip, networkPaced: true, cfg: {synottip_sports: [28], synottip_details: true, ...cfg},
+    plan: () => w.plan, off: site => gate.off(site), load: () => ({catAt: now(), catalogue}),
     uploadQueue: w.router.get('synottip'),
     upload: (item, opts) => opts?.waitForReceipt ? w.router.receipt(item) : w.router.enqueue(item),
     evalAsync: async expr => {
@@ -296,4 +299,195 @@ test('čakanie na plán nemá prednosť pred STOP, blokovaním ani vypnutím zdr
 test('Tipos nehlási čakanie na plán SYNOTtip', () => {
   const col = new TiposCollector({site: SITES.tipos, now: () => 1000, plan: () => ({})});
   assert.equal('waiting_for_current_plan' in col.state(), false);
+});
+
+test('posledné plné pokusy iba v lokálnom rozpočte SYNOTtip', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'sy-full-'));
+  const env = process.env;
+  t.after(() => { process.env = env; rmSync(dir, {recursive: true, force: true}); });
+  process.env = {PHASE_B_LIVE_EXECUTION: '0', live_enabled: '0',
+    SUREBET_MAIN_NO_AUTOSTART: '1', SUREBET_DATA_DIR: dir, SUREBET_CONFIG: join(dir, 'config.json'),
+    SUREBET_SERVER: 'https://offline.invalid', SUREBET_TOKEN: 'offline'};
+  const {sampleBudget} = await import('./main.mjs');
+  process.env = env;
+  const sample = w => sampleBudget('synottip', {connected: true, collector: w.col}, () => w.t).full_attempts;
+  const unknown = {confirmed: 0, unfinished: 0, unknown: 1, untracked: 0};
+  const confirmed = {confirmed: 1, unfinished: 0, unknown: 0, untracked: 0};
+  const unfinished = {confirmed: 0, unfinished: 1, unknown: 0, untracked: 0};
+  const ack = (w, pass) => { w.plan.full_pass = {synottip: {28: pass}}; };
+  const passOf = w => String(JSON.parse(w.attempts.at(-1).at(-1).body).pass);
+
+  await t.test('po zmene GameIds má ďalší prerušený pokus rovnaký pôvodný stav aj plán', async () => {
+    const w = world({synottip_f2_sports: [28]});
+    const rv = Buffer.from([...Buffer.from(list, 'base64'), ...field(2, [8, 99])]).toString('base64');
+    w.col.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({Result: 1, ReturnValue: rv})});
+    await w.col.list(28);
+    await nextTurn();
+    ack(w, passOf(w));
+    w.t++;
+    const before = structuredClone([w.col.state(), w.plan]);
+    assert.ok(before[0].games[28].includes(99));
+    assert.equal(before[0].f2[28].last_full_at, 0);
+    const first = sample(w);
+    w.col.d.paused = () => true;
+    assert.equal(await w.col.list(28), null);
+    assert.deepEqual([w.col.state(), w.plan], before);
+    assert.equal(w.attempts.length, 1);
+    assert.deepEqual(first, confirmed);
+    assert.deepEqual(sample(w), unfinished);
+  });
+
+  await t.test('úspech HTTP, aplikačné odmietnutie aj výpadok bez ACK ostávajú neznáme', async () => {
+    for (const mode of ['ok', 'reject', 'offline']) {
+      const w = world({synottip_f2_sports: [28]});
+      if (mode === 'reject') w.reply = {ok: true, accepted: 0, rejected_indices: [0]};
+      if (mode === 'offline') w.status = 500;
+      await w.col.list(28);
+      await nextTurn();
+      assert.equal(w.col.state().f2[28].last_full_at, 1000);
+      assert.equal(w.router.siteSummary('synottip').queue, Number(mode === 'offline'));
+      assert.deepEqual(sample(w), unknown);
+      assert.equal('full_attempts' in w.col.state(), false);
+      assert.equal('full_attempts' in sampleBudget('tipos', {connected: true, collector: w.col}), false);
+      assert.equal(sampleBudget('synottip', {connected: false, collector: w.col}).full_attempts, null);
+    }
+  });
+
+  await t.test('iba presný neskorý full_pass v tej istej generácii a epoche', async () => {
+    const w = world();
+    await w.col.list(28);
+    await nextTurn();
+    const pass = passOf(w);
+    w.plan.filtered_pass = {synottip: {28: [pass, 'filtered']}};
+    w.plan.full_pass = {synottip: {31: pass}};
+    assert.deepEqual(sample(w), unknown);
+    for (const value of [undefined, +pass, [pass], 'foreign', `0${pass}`]) {
+      ack(w, value);
+      assert.deepEqual(sample(w), unknown);
+    }
+    ack(w, pass);
+    assert.deepEqual(sample(w), confirmed);
+    w.t++;
+    await w.col.list(28);
+    await nextTurn();
+    assert.deepEqual(sample(w), unknown);
+    const current = passOf(w);
+    for (const [generation, epoch] of [[1, A], [0, B], [0, undefined]]) {
+      w.install(generation, epoch);
+      ack(w, current);
+      assert.equal(sample(w), null);
+    }
+    w.install(0, B);
+    await w.col.detail('42');
+    ack(w, current);
+    assert.deepEqual(sample(w), {confirmed: 0, unfinished: 0, unknown: 0, untracked: 1});
+  });
+
+  await t.test('rovnaký čas pokusu ani už prítomný ACK nie sú nový dôkaz', async () => {
+    const w = world();
+    ack(w, String(w.t * 1000));
+    await w.col.list(28);
+    assert.deepEqual(sample(w), unknown);
+    delete w.plan.full_pass;
+    await w.col.list(28);
+    await nextTurn();
+    ack(w, passOf(w));
+    assert.deepEqual(sample(w), unknown);
+    const early = world();
+    const evaluate = early.col.d.evalAsync;
+    early.col.d.evalAsync = expr => {
+      ack(early, String(early.t * 1000));
+      return evaluate(expr);
+    };
+    await early.col.list(28);
+    assert.deepEqual(sample(early), unknown);
+  });
+
+  await t.test('staré potvrdenie neprežije prerušenie na prvej ani druhej strane', async () => {
+    for (const failAt of [0, 1]) {
+      const w = world({synottip_f2_sports: [28], synottip_page_size: 1});
+      await w.col.list(28);
+      await nextTurn();
+      ack(w, passOf(w));
+      assert.equal(w.col.state().f2[28].ack, true);
+      w.t++;
+      let page = 0;
+      w.col.d.evalAsync = async () => ++page > failAt ? '{"s":500}' : JSON.stringify({s: 200,
+        t: JSON.stringify({Result: 1, ReturnValue: Buffer.from([...field(1, tree), 24, 2]).toString('base64')})});
+      assert.equal(await w.col.list(28), null);
+      assert.equal(page, failAt + 1);
+      assert.equal(w.col.state().f2[28].last_full_at, 0);
+      assert.deepEqual(sample(w), unfinished);
+      ack(w, String(w.t * 1000));
+      assert.deepEqual(sample(w), unfinished);
+    }
+  });
+
+  await t.test('pauza, oneskorený výsledok starej generácie, stop a reštart', async () => {
+    const w = world();
+    let release;
+    w.hold = new Promise(resolve => { release = resolve; });
+    const old = w.col.list(28);
+    await nextTurn();
+    assert.deepEqual(sample(w), unfinished);
+    w.install(1, B);
+    w.hold = null;
+    w.col.d.paused = () => true;
+    await w.col.list(28);
+    release();
+    await old;
+    assert.deepEqual(w.requests, ['list']);
+    assert.deepEqual(sample(w), unfinished);
+    w.col.stop();
+    assert.equal(sample(w), null);
+    w.col = new TiposCollector(w.col.d);
+    assert.equal(sample(w), null);
+  });
+
+  await t.test('filter spotrebuje f2Last, výsledok posledného plného pokusu ostáva', async () => {
+    const w = world({synottip_f2_sports: [28], synottip_details: false});
+    for (let i = 0; i < 20; i++) w.col.limiter.observe(w.t - 0.1, 'ok', 'discovery');
+    await w.col.list(28);
+    await nextTurn();
+    ack(w, passOf(w));
+    w.t += 12;
+    await w.col.list(28);
+    assert.equal(w.col.state().f2[28].attempts, 1);
+    assert.equal(w.col.state().f2[28].ack, false);
+    assert.deepEqual(sample(w), confirmed);
+  });
+
+  await t.test('katalóg nad rámec F2, vyradenie, limit a pevný výstup bez obsahu plánu', async () => {
+    for (const n of [24, 70]) {
+      const sports = Array.from({length: n}, (_, i) => i + 1);
+      const w = world({synottip_sports: sports, synottip_f2_sports: sports.slice(0, 21)}, sports);
+      w.plan.full_pass = {synottip: {999: 'foreign'}};
+      for (const id of sports) {
+        await w.col.list(id);
+        await nextTurn();
+        w.plan.full_pass.synottip[id] = passOf(w);
+      }
+      assert.equal(Object.keys(w.col.state().f2).length, 21);
+      assert.deepEqual(sample(w), {confirmed: Math.min(n, 64), unfinished: 0, unknown: 0, untracked: Math.max(n - 64, 0)});
+      // V novom katalógu je jediná kategória mimo filtra; plán ešte obsahuje staré ACK.
+      const sport = [...field(1, field(1, [...Buffer.from('24')])), ...field(4, [])];
+      w.col.get = async () => Buffer.from(field(1, field(1, sport))).toString('base64');
+      await w.col.catalogue();
+      assert.deepEqual(w.col.state().f2, {});
+      assert.deepEqual(sample(w), confirmed);
+    }
+  });
+
+  await t.test('zdieľaná schéma: sanitizovaná stránka Tiposu s 15 z 15 zápasov, bez F2', async () => {
+    const file = new URL('../../surebet/bookmakers/tipos/fixtures/events_42.json.gz', import.meta.url);
+    const rv = JSON.parse(gunzipSync(readFileSync(file))).response.ReturnValue;
+    const w = world({synottip_sports: [42]}, [42]);
+    w.col.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({Result: 1, ReturnValue: rv})});
+    await w.col.list(42);
+    await nextTurn();
+    assert.equal(w.col.events, 15);
+    assert.deepEqual(sample(w), unknown);
+    w.plan.full_pass = {synottip: {42: passOf(w)}};
+    assert.deepEqual(sample(w), confirmed);
+  });
 });

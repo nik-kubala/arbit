@@ -1337,6 +1337,7 @@ export function sampleBudget(key, holder, nowFn = now) {
     own_requests: col && col.stat ? col.stat.requests ?? null : null,
     ...(key === 'nike' ? {empty_details: holder.connected
       ? col?.emptyDetailSnapshot?.(holder.budgetSample.at, holder.generation) ?? null : null} : {}),
+    ...(key === 'synottip' ? {full_attempts: holder.connected ? col?.fullAttemptSnapshot?.() ?? null : null} : {}),
     actual_rps: col && Number.isFinite(col.actualRps) ? Math.round(col.actualRps * 100) / 100 : null,
     background_rps: col && Number.isFinite(col.backgroundRps) ? Math.round(col.backgroundRps * 100) / 100 : null,
     current_rps: rate && Number.isFinite(rate.current) ? Math.round(rate.current * 100) / 100 : null,

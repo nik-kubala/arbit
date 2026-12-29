@@ -389,6 +389,7 @@ class SynottipRate extends AdaptiveRate {
 }
 
 export class TiposCollector {
+  #fullAttempts;
   // d: {evalAsync(expr) -> text, upload(item), now() s, sleep(ms), plan() -> /api/ingest-wanted,
   //     say(...), cfg, load(), save(obj), api?}; load/save sú merge (main.mjs `collectorState`) a kľúč relácie v nich nikdy nie je.
   // `api` (fetch gateway, main.mjs) zapne C4 verify poller (len Synottip); `networkPaced` = sieťový permit
@@ -421,6 +422,7 @@ export class TiposCollector {
     this.hours = Math.min(168, Math.max(6, Number(c[k + '_hours']) || 32));
     const st = (d.load && d.load()) || {};
     this.paged = k === 'synottip';
+    if (this.paged) this.#fullAttempts = new Map();
     // `"${site}_sports"` zúži zber na vymenované športy. Tipos: len doložené SITE_SPORTS. Synottip: posledný katalóg
     // (uložený v stave, inak SITE_SPORTS); typy trhov a hlavné typy športov sa tiež pamätajú cez nové načítanie stránky.
     this.only = Array.isArray(c[k + '_sports']) ? new Set(c[k + '_sports'].map(Number)) : null;
@@ -694,6 +696,7 @@ export class TiposCollector {
     }
     for (const id of next) if (!this.games.has(id)) this.games.set(id, (GAME_IDS[id] || []).slice());
     for (const id of this.sports) if (!next.includes(id)) {
+      this.#fullAttempts?.delete(id);
       this.f2Timing.delete(id);
       this.f2Last.delete(id);
       this.f2FullDue.delete(id);
@@ -704,6 +707,33 @@ export class TiposCollector {
   }
   f2eligible(id) { return this.paged && this.f2Sports.has(id) && !this.f2BadCat.has(id); }
   _fullAck(id, pass) { return (this.d.plan() || {}).full_pass?.synottip?.[id] === String(pass); }
+  // Len pre lokálny status.json. Filter spotrebuje f2Last, výsledok plného pokusu tým nezaniká.
+  #beginFull(id, pass) {
+    const previous = this.#fullAttempts.get(id);
+    if (!previous && (this.#fullAttempts.size >= 64 || !this.sports.includes(id))) return null;
+    // Pri návrate hodín alebo kolízii milisekúnd sa starý ACK nedá odlíšiť od nového.
+    const high = previous?.high ?? 0;
+    const attempt = {high: Math.max(high, pass), ended: false,
+      pass: Number.isSafeInteger(pass) && pass > high && !this._fullAck(id, pass) ? String(pass) : null};
+    this.#fullAttempts.set(id, attempt);
+    return attempt;
+  }
+  fullAttemptSnapshot() {
+    const binding = this.captureBinding;
+    if (!this.paged || this.disposed || !binding || this.d.off?.(this.S.site)) return null;
+    // Generácia, epocha aj dôkaz musia pochádzať z jedného plánu. Čítanie nemení väzbu zberača.
+    const plan = this.d.plan();
+    if (plan?.generation?.synottip !== binding.generation ||
+        plan?.capture_epoch?.synottip !== binding.capture_epoch) return null;
+    const proof = plan.full_pass?.synottip;
+    const counts = {confirmed: 0, unfinished: 0, unknown: 0, untracked: this.sports.length - this.#fullAttempts.size};
+    for (const [id, attempt] of this.#fullAttempts) {
+      if (!attempt.ended) counts.unfinished++;
+      else if (attempt.pass && !Array.isArray(proof) && proof?.[id] === attempt.pass) counts.confirmed++;
+      else counts.unknown++;
+    }
+    return counts;
+  }
   _filteredAck(id) {
     const attempt = this.f2Attempt.get(id);
     const proof = (this.d.plan() || {}).filtered_pass?.synottip?.[id];
@@ -760,6 +790,7 @@ export class TiposCollector {
       this.detailInflight.clear();
       this.lastDetail.clear();
       this.attempt.clear();
+      this.#fullAttempts.clear();
       this.f2Last.clear();
       this.f2FullDue.clear();
     }
@@ -776,6 +807,7 @@ export class TiposCollector {
     const enabled = this.f2eligible(id);
     const deadline = enabled && this.filterDeadline(id, start);
     const scoped = Boolean(deadline);
+    const attempt = binding && !scoped && this.#beginFull(id, pass);
     if (this.paged && this.f2Sports.has(id)) {
       this.f2Last.delete(id);  // Po filtrovanom, nedokončenom alebo nepotvrdenom kole nasleduje plné.
       if (deadline) this.f2FullDue.set(id, deadline); else this.f2FullDue.delete(id);
@@ -863,10 +895,12 @@ export class TiposCollector {
         scoped ? {From: body.From, To: body.To, full_pass: String(base.pass)} : {page, pass});
       // Lístky C4 vybavuj aj medzi stránkami, nie až po celom športe. Upload nečaká na poll.
       if (this.paged && !done) this.pollVerify();
+      if (attempt && done && this._fullAck(id, pass)) attempt.pass = null; // ACK pred poslednou stranou
       await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', ...binding, captured_at: this.paged ? captured : this.d.now(),
         data: {ReturnValue: rv}, body: JSON.stringify(meta)});
       if (binding && this._captureBinding() !== binding) return null;
       if (!this.paged || done) {
+        if (attempt) attempt.ended = consistent && n >= 0 && skip + n === total;
         if (seen && !scoped && consistent && n >= 0) {
           const sample = {start, pass, pages: page + 1, duration: this.d.now() - start, seen};
           this.f2Timing.set(id, sample);
