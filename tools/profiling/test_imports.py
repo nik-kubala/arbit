@@ -24,7 +24,7 @@ class Imports(unittest.TestCase):
     def artifacts(self):
         return {p.name: p.read_bytes() for p in self.out.iterdir() if p.is_file()}
 
-    def spy(self, scenario, duration=1, pid=99999999):
+    def spy(self, scenario, duration=1, pid=99999999, service="scanner"):
         # A controlled executable is the only program on PATH. Never inspect a host PID.
         exe = self.root / "py-spy"
         exe.write_text(f"""#!{sys.executable}
@@ -35,7 +35,7 @@ Path(__file__).with_name("arguments").write_text(" ".join(sys.argv[1:]))
 rate = "25" if scenario == "wrong_rate" else "20"
 seconds = "1" if scenario == "wrong_duration" else sys.argv[sys.argv.index("-d") + 1]
 print(f"py-spy> Sampling process {{rate}} times a second for {{seconds}} seconds. Press Control-C to exit.", flush=True)
-if scenario in ("success", "wrong_rate", "wrong_duration"):
+if scenario in ("success", "errors", "wrong_rate", "wrong_duration"):
     time.sleep(1.15)
 if scenario == "warning":
     print("py-spy> behind in sampling {CANARY}")
@@ -55,7 +55,20 @@ sys.exit(1 if scenario == "failure" else 0)
         exe.chmod(0o700)
         with patch.dict(os.environ, PATH=str(self.root)):
             return run_cli("capture-cpu", "--pid", str(pid), "--duration", str(duration),
-                           "--service", "scanner", "--output", str(self.out))
+                           "--service", service, "--output", str(self.out))
+
+    def test_fortuna_capture_requires_full_window_and_zero_errors(self):
+        for scenario in ("short", "errors"):
+            proc = self.spy(scenario, service="fortuna")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("incomplete", proc.stderr)
+            self.assertFalse(self.artifacts())
+        proc = self.spy("success", service="fortuna")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        row, = json.loads(self.artifacts()["index.json"])["profiles"]
+        self.assertEqual((row["service"], row["kind"], row["unit"]), ("fortuna", "cpu", "samples"))
+        self.assertGreaterEqual(row["duration_s"], 1)
+        self.assertNotIn(CANARY.encode(), b"".join(self.artifacts().values()))
 
     def test_completed_capture_uses_measured_elapsed_and_only_publishes_safe_files(self):
         proc = self.spy("success")

@@ -1,7 +1,9 @@
 """Offline contract, privacy and measurements. Run from a temporary cwd."""
 import concurrent.futures
+import io
 import json
 import os
+import secrets
 import signal
 import socket
 import tempfile
@@ -24,7 +26,6 @@ class Profiles(unittest.TestCase):
         self.capture, self.report = capture, report
 
     def folded(self, data=b"run;resolve;loads 4\nrun;resolve;apply 2\nrun;loads 1\n"):
-        import io
         return self.capture.folded(io.BytesIO(data), "perf", 10)
 
     def test_inclusive_widths_exclusive_leaves_and_no_markup(self):
@@ -61,6 +62,93 @@ class Profiles(unittest.TestCase):
         row = self.report.publish(self.root, "inspector", self.folded(b"run;store.py:123 1\n"))
         self.assertEqual(row["hotspots"], [{"label": "other", "value": 1}])
         self.assertNotIn("store.py", (self.root / row["svg"]).read_text())
+
+    def test_cpu_profiles_round_trip_through_independent_server_filter(self):
+        from surebet.inspector.redesign import resource_files as reader
+
+        paths = {
+            "gateway": ("Gateway.pump;Gateway._pump_site_locked;Gateway._freshness_update;_fixture_market_expiry",
+                        ["pump", "_pump_site_locked", "_freshness_update", "_fixture_market_expiry"]),
+            "fortuna": ("FortunaAdapter._prematch_batch;FortunaAdapter._map_prematch;_market_classification",
+                        ["_prematch_batch", "_map_prematch", "_market_classification"]),
+            "scanner": ("decode_changes;decode;from_json;_market_in;_selection_in",
+                        ["decode_changes", "decode", "from_json", "_market_in", "_selection_in"]),
+            "inspector": ("decode_changes;loads;JSONDecoder.decode;JSONDecoder.raw_decode",
+                          ["decode_changes", "loads", "decode", "raw_decode"]),
+        }
+        for service, (stack, _) in paths.items():
+            profile = capture.folded(io.BytesIO(f"{stack} 7\n".encode()), "py-spy", 4)
+            report.publish(self.root, service, profile)
+        view = reader.profile_summary(self.root, time.time())
+        self.assertEqual(view["state"], "available")
+        self.assertCountEqual([row["service"] for row in view["items"]], paths)
+        for row in view["items"]:
+            expected = paths[row["service"]][1]
+            self.assertEqual([frame[-1] for frame in row["frames"]], expected)
+            self.assertEqual(row["hotspots"], [{"label": expected[-1], "value": 7}])
+            self.assertEqual(row["source"], "py-spy")
+        self.assertEqual(report.SYMBOLS, reader._SYMBOLS)
+        self.assertEqual(report.FILES, reader._FILES)
+
+    def test_folded_qualified_names_match_exactly_and_aggregate_before_rendering(self):
+        from surebet.inspector.redesign.resource_files import profile_summary
+
+        innocent = "summarize_" + secrets.token_hex(8)
+        hostile = "<script>" + secrets.token_hex(8)
+        unknown = [innocent, hostile, f"Gateway.{innocent}", f"{innocent}._route",
+                   "Gateway._route_extra", "prefix.JSONEncoder.iterencode", "store.py:42"]
+        data = (f"Gateway.ingest;Gateway._route (/{innocent}/file.py:12) 3\n"
+                "encode;_fixture_line;_market_rows;_market_key 5\n"
+                "JSONEncoder.encode;JSONEncoder.iterencode 2\nencode;iterencode 2\n"
+                + "".join(f"{name};{name} 1\n" for name in unknown))
+        p = capture.folded(io.BytesIO(data.encode()), "py-spy", 4)
+        self.assertEqual(p.stacks, {("ingest", "_route"): 3,
+                                    ("encode", "_fixture_line", "_market_rows", "_market_key"): 5,
+                                    ("encode", "iterencode"): 4, ("other", "other"): 7})
+        row = report.publish(self.root, "gateway", p)
+        item, = profile_summary(self.root, time.time())["items"]
+        self.assertEqual(item["hotspots"], [{"label": "other", "value": 7}, {"label": "_market_key", "value": 5},
+                                           {"label": "iterencode", "value": 4}, {"label": "_route", "value": 3}])
+        self.assertEqual(item["hotspots"], row["hotspots"])
+        self.assertIn("_market_rows", [frame[-1] for frame in item["frames"]])
+        for file in self.root.iterdir():
+            text = file.read_text()
+            for name in (*unknown, "file.py", "Gateway.", "JSONEncoder."):
+                self.assertNotIn(name, text)
+
+    def test_fortuna_reader_redacts_foreign_index_and_svg_labels(self):
+        from surebet.inspector.redesign.resource_files import profile_summary
+
+        row = report.publish(self.root, "fortuna", self.folded(b"parse_market;parse_odds 3\n"))
+        names = ["build_" + secrets.token_hex(6), "../" + secrets.token_hex(6), "Unlisted.parse_odds"]
+        row["hotspots"] += [{"label": name, "value": 1} for name in names]
+        svg = "<svg>" + "".join(f'<g><title>{name}: 1 samples</title><rect width="8" height="3"/></g>'
+                                for name in names) + "</svg>"
+        (self.root / row["svg"]).write_text(svg)
+        (self.root / "index.json").write_text(json.dumps({"version": 1, "profiles": [row]}))
+        item, = profile_summary(self.root, time.time())["items"]
+        self.assertEqual([f[-1] for f in item["frames"]], [None] * 3)
+        self.assertEqual(item["hotspots"], [{"label": "parse_odds", "value": 3},
+                                            *[{"label": "Skryté", "value": 1}] * 3])
+        for name in names:
+            self.assertNotIn(name, json.dumps(item))
+
+    def test_fortuna_rejects_non_cpu_metrics_on_both_sides(self):
+        from surebet.inspector.redesign.resource_files import profile_summary
+
+        index = self.root / "index.json"
+        row = report.publish(self.root, "fortuna", self.folded(b"read 1\n"))
+        for source, kind, unit in (("memray", "ram", "bytes"), ("file", "disk", "bytes"),
+                                   ("select", "network", "ns")):
+            row.update(kind=kind, unit=unit)
+            index.touch(mode=0o600)
+            index.write_text(json.dumps({"version": 1, "profiles": [row]}))
+            self.assertEqual(profile_summary(self.root, time.time())["items"], [])
+            index.unlink()
+            profile = report.Profile(source, 1)
+            profile.add(["read"], 1)
+            with self.assertRaises(ValueError):
+                report.publish(self.root, "fortuna", profile)
 
     def test_rejects_sensitive_capture_time_and_nonfinite_weight(self):
         p = self.folded()

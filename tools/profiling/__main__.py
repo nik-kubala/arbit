@@ -41,7 +41,8 @@ def parse():
     replay.add_argument("--events", type=int, default=80, help="10–400 (RAM: 10–120)")
     replay.add_argument("--cycles", type=int, default=2, help="1–8")
     for sub in (cpu, spy, ram, replay):
-        sub.add_argument("--service", choices=report.SERVICES, required=True)
+        services = report.CPU_SERVICES if sub in (cpu, spy) else report.SERVICES
+        sub.add_argument("--service", choices=services, required=True)
         sub.add_argument("--output", type=Path, help="existing private directory outside Git")
     args = parser.parse_args()
     if args.action != "capabilities" and getattr(args, "kind", None) != "baseline" and not args.output:

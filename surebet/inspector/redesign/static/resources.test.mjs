@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import * as resources from './resources.js';
 import { metricSeries, resourceStatus, mountResources, memorySize, coverageNote, profileLabel, profileSource } from './resources.js';
 
@@ -7,6 +9,21 @@ test('S1 replay is visibly offline even for captures shorter than one second', (
   const record = { service: 'gateway', kind: 'network', at: 100000, duration_s: .00123123456, offline: true };
   assert.match(profileLabel(record), /Offline.*gateway.*Sieť.*1,2 ms/);
   assert.doesNotMatch(profileLabel({ ...record, offline: false }), /Offline/);
+});
+
+test('Fortuna is the dedicated CPU service; other is explained as an aggregate', () => {
+  const profile = { service: 'fortuna', kind: 'cpu', unit: 'samples', source: 'py-spy',
+    key: 'a', at: 100000, duration_s: 4.25, frames: [[0, 0, 700, 22, 'parse_market'], [0, 23, 700, 22, 'other']],
+    hotspots: [{ label: 'other', value: 6 }] };
+  assert.match(profileLabel(profile), /Fortuna \(surebet-server-fortuna\.service\) · CPU .*4,25 s/);
+  const helper = fileURLToPath(new URL('../tests_resources_dom.mjs', import.meta.url));
+  const view = JSON.parse(execFileSync(process.execPath, [helper], {
+    input: JSON.stringify({ profiles: { state: 'available', items: [profile] } }), timeout: 5000,
+  }));
+  assert.match(view.text, /Fortuna .*CPU/);
+  assert.match(view.text, /other.*povoleného zoznamu/);
+  assert.match(view.text, /6\s+vzoriek/);
+  assert.match(JSON.stringify(view.dom), /parse_market/);
 });
 
 test('only known S1 provenance is shown, with network waiting distinguished from data transfer', () => {
