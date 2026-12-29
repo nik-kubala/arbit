@@ -1719,6 +1719,47 @@ def test_wire_large_vector_line() -> None:
         raise AssertionError("Neplatný detail sa začal odosielať")
 
 
+def test_wire_vector_finishes_each_fixture_once() -> None:
+    """Výstupom je inicializovaný zápas z riadka, bez ďalšej kópie všetkých polí."""
+    from unittest.mock import patch
+
+    a = winner3("a", 2., 3., 4., confirmed_at=100., extra={"nested": [True]})
+    b = replace(a, id="b")
+    f = fix("f", (a, b), 100., refs={"match": "001"}, participant_ids=("home", "away"))
+    changed = winner3("c", 2.5, 3., 4.)
+    moved = replace(a, confirmed_at=101., observed_at=101., transport="rest")
+    updated = replace(f, markets=(b, moved, changed), confirmed_at=101.)
+    sent, basis = {}, {}
+
+    def read(batch):
+        response = requests.Response()
+        response.headers["Content-Type"] = wire.vectors.MEDIA
+        response._content = b"".join(wire.vectors.encode(batch, sent)) + b"null\n"
+        response._content_consumed = True
+        initialized = []
+        init = Fixture.__post_init__
+
+        def track(fx):
+            init(fx)
+            initialized.append(id(fx))
+
+        with patch.object(Fixture, "__post_init__", track):
+            decoded, size = wire.decode_changes(response, basis=basis)
+        assert size == len(response.content)
+        assert b"".join(iter_json(decoded)) == b"".join(iter_json(batch))
+        assert initialized == [id(fx) for fx in decoded.fixtures]
+        assert all(basis[fx.id] is fx.markets for fx in decoded.fixtures)
+        return decoded.fixtures[0]
+
+    before = read(snap([f, fix("empty", (), 100.)], 100.))
+    after = read(delta(101., 2, 1, [updated]))
+    assert before is not after and before.markets[0].confirmed_at == 100.
+    assert after.markets[0] is before.markets[1]
+    assert after.markets[1] is not before.markets[0]
+    assert after.markets[1].selections is before.markets[0].selections
+    assert after.markets[1].extra is before.markets[0].extra
+
+
 def test_wire_market_vector() -> None:
     """Oba čítače majú vlastný kurzor. Potvrdenie v store nesmie posunúť základ drôtu."""
     far = OddsStore(lambda: 100.)

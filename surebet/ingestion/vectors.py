@@ -238,7 +238,13 @@ def decode(header, rows, basis):
         head = c._fixture_in(row)
         old = basis.get(head.id, ())
         markets = tuple(_market(v, old, texts) for v in values)
-        fixtures.append(_clone_fixture(head, markets=markets))
+        if type(head) is c.Fixture:
+            # _fixture_in vytvoril nový, zatiaľ nezdieľaný zápas. Dokončíme ho až po
+            # overení celého vektora, bez druhej alokácie a kopírovania všetkých polí.
+            object.__setattr__(head, 'markets', markets)
+            fixtures.append(head)
+        else:
+            fixtures.append(_clone_fixture(head, markets=markets))
         basis[head.id] = markets
     if type(batch) is c.Batch:
         return c.Batch(batch.bookmaker, batch.source, batch.epoch, batch.seq, batch.kind, batch.at,
