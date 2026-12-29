@@ -1200,13 +1200,15 @@ def prioritize_unclassified_markets(
             if not isinstance(m, Market) or m.semantics is not None:
                 continue
             total_unclassified_obs += 1
+            # Apply the empty-name fallback before either cache hashes the input.
+            name = m.name or ""
             # _replace_participant matches escaped literals in the cleaned label.
             # If either might match, preserve both names and the original order.
-            label = clean_label(m.name)
+            label = clean_label(name)
             mentions_side = (home and home in label) or (away and away in label)
             fkey, display = normalize(
                 fx.sport,
-                m.name,
+                name,
                 str(m.type_id or ""),
                 sport_raw=str(fx.sport_raw or ""),
                 home=fx.home if mentions_side else None,

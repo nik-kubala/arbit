@@ -168,6 +168,28 @@ def _apply_snapshot(hub: Hub, bookmaker: str, fixtures: tuple[Fixture, ...], *, 
 
 
 class MarketPrioritizerTests(unittest.TestCase):
+    def test_empty_container_names_keep_empty_label_and_type_fallback(self) -> None:
+        # Empty JSON arrays and objects can reach the prioritizer unchanged.
+        def snapshot(name):
+            return {"Tipos": [_fixture("f", markets=(
+                _raw_market("a", name, type_id="T-17"),
+                _raw_market("b", name),
+            ))]}
+
+        expected = prioritize_unclassified_markets(snapshot(""), now=NOW)
+        for name in ([], {}):
+            with self.subTest(name=name):
+                rows = snapshot(name)
+                before = copy.deepcopy(rows)
+                result = prioritize_unclassified_markets(rows, now=NOW)
+                self.assertEqual(rows, before)
+                self.assertEqual(result, expected)
+                self.assertEqual([(c["market_family_key"], c["display_label"], c["raw_labels"])
+                                  for c in result["candidates"]], [
+                    ("soccer:raw_type_t_17", "Soccer: Raw Type T-17", []),
+                    ("soccer:raw_type_unknown", "Soccer: Raw Type unknown", []),
+                ])
+
     def test_repeated_labels_across_events_bound_normalization_not_observations(self) -> None:
         rows = {"Tipos": [
             _fixture(
