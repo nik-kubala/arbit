@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from ..inspector.redesign.bettracker_journal import verify
+from . import pilot_store
 from .pilot_contracts import PilotConflictError, PilotUnavailableError
 from .pilot_session_keeper import PilotSessionKeeper
 from .pilot_store import PilotStore
@@ -108,6 +109,43 @@ class SyncWalEvidenceTests(_SyncImportCase):
         self._check()
         self._reopen()
         self._assert_blocked()
+
+    def _open_prior_registry(self):
+        # A previous release had the same evidence schema but one fewer session.
+        self.store.close()
+        self._prepare_storage()
+        books = pilot_store.SESSION_BOOKMAKERS
+        added = next(book for book in reversed(books) if book != _BOOK)
+        prior = tuple(book for book in books if book != added)
+        schema = pilot_store._SESSION_SCHEMA.replace(", ".join(map(repr, books)), ", ".join(map(repr, prior)))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute("CREATE TABLE pilot_sessions " + schema)
+        with patch.object(pilot_store, "SESSION_BOOKMAKERS", prior):
+            self.store = self._open()
+            self.store.update_config({"mode": "dry_run"})
+            self.now += 1
+            self._check()
+
+    def test_registry_growth_preserves_session_but_revokes_import_and_restores_triggers(self):
+        self._open_prior_registry()
+        revision, grant = self.store._sync_state_tx(_BOOK)
+        self.assertIsNotNone(grant)
+        self._reopen()
+        current, grant = self.store._sync_state_tx(_BOOK)
+        self.assertTrue(current > revision and grant is None)
+        self._assert_blocked()
+        self._check()
+        self._rewrite(self._open())
+        self._assert_blocked()
+        self.now += 1
+        self._check()
+        self._assert_imported(self.now)
+
+    def test_registry_growth_rejects_already_missing_trigger(self):
+        self._open_prior_registry()
+        self.store._conn.execute("DROP TRIGGER pilot_sync_v1_update")
+        with self.assertRaises(PilotUnavailableError):
+            self._open()
 
     def test_restart_with_persisted_dry_run_skips_expired_evidence(self):
         self._check()

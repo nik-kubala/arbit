@@ -571,6 +571,9 @@ class PilotStore:
                 )
                 allowed = re.search(r"\bbookmaker\s+IN\s*\(([^)]*)\)", sess_sql, re.IGNORECASE)
                 if not allowed or any(f"'{bm}'" not in allowed[1] for bm in SESSION_BOOKMAKERS):
+                    # Check before DROP TABLE destroys the evidence triggers. Never
+                    # repair an already incomplete schema during registry growth.
+                    had_evidence = self._has_sync_evidence_tx()
                     self._conn.execute("PRAGMA defer_foreign_keys = ON")
                     self._conn.execute("CREATE TABLE pilot_sessions_new " + _SESSION_SCHEMA)
                     canonical = {r["name"] for r in self._conn.execute("PRAGMA table_info(pilot_sessions_new)")}
@@ -593,6 +596,13 @@ class PilotStore:
                     self._conn.execute(f"INSERT INTO pilot_sessions_new ({col_list}) SELECT {col_list} FROM pilot_sessions")
                     self._conn.execute("DROP TABLE pilot_sessions")
                     self._conn.execute("ALTER TABLE pilot_sessions_new RENAME TO pilot_sessions")
+                    if had_evidence:
+                        # The copy bypassed the triggers: revoke prior grants while
+                        # retaining monotonic revisions, then guard the new table.
+                        self._conn.execute("UPDATE pilot_sync_evidence_v1 SET rev=rev+1, grant_rev=NULL")
+                        for ddl in _SYNC_SCHEMA.values():
+                            if ddl.startswith("CREATE TRIGGER "):
+                                self._conn.execute(ddl)
 
                 initial = live.default_policy()
                 if self._conn.execute("SELECT 1 FROM sqlite_master WHERE name='pilot_exposure_limits'").fetchone():
@@ -670,19 +680,26 @@ class PilotStore:
             finally:
                 self._conn.execute("PRAGMA foreign_keys=ON")
 
-    def _init_sync_evidence_tx(self) -> None:
+    def _has_sync_evidence_tx(self) -> bool:
+        """Only a legacy database may lack the entire evidence schema."""
         db = self._conn
         existing = dict(db.execute(
             "SELECT name,sql FROM sqlite_schema WHERE name GLOB 'pilot_sync_evidence_v*' "
             "OR name GLOB 'pilot_sync_v*_*'"
         ))
         if not existing:
-            for ddl in _SYNC_SCHEMA.values():
-                db.execute(ddl)
-        elif existing != _SYNC_SCHEMA or db.execute(
+            return False
+        if existing != _SYNC_SCHEMA or db.execute(
                 "SELECT 1 FROM pilot_sessions s LEFT JOIN pilot_sync_evidence_v1 e USING(bookmaker) "
                 "WHERE e.bookmaker IS NULL LIMIT 1").fetchone():
             raise PilotUnavailableError("unavailable", "Unexpected session evidence schema")
+        return True
+
+    def _init_sync_evidence_tx(self) -> None:
+        db = self._conn
+        if not self._has_sync_evidence_tx():
+            for ddl in _SYNC_SCHEMA.values():
+                db.execute(ddl)
         db.executemany("INSERT OR IGNORE INTO pilot_sync_evidence_v1 VALUES (?,0,NULL)",
                        ((book,) for book in SESSION_BOOKMAKERS))
         self._sync_schema_version = db.execute("PRAGMA main.schema_version").fetchone()[0]
