@@ -19,6 +19,37 @@ function start(send, {type = 'Fetch', headers = {}, status = 200, ...response} =
   send('responseReceived', {response: {encodedDataLength: 100, status, headers, ...response}});
 }
 
+test('HTTP window counts each paired page response once, independent of finish, retries and cache', () => {
+  let t = 100;
+  const meter = createMeter({site: 'fixture', now: () => t});
+  const s = new EventEmitter(), second = new EventEmitter();
+  meter.attach(s);
+  meter.attach(s);
+  meter.attach(second);
+  const send = (tab, id, sid) => (event, data) => tab.emit(`Network.${event}`, {requestId: id, ...data}, sid);
+  const one = send(s, 'one');
+  start(one, {status: 403});
+  one('responseReceived', {response: {status: 403}});
+  one('loadingFailed');
+  one('loadingFinished');
+  start(send(s, 'other', 'child'), {status: 429});
+  start(send(s, 'cached'), {status: 403, fromDiskCache: true});
+  start(send(s, 'worker'), {status: 429, fromServiceWorker: true});
+  send(s, 'orphan')('responseReceived', {response: {status: 403}});
+  start(send(s, 'invalid'), {status: '429'});
+  t = 105;
+  start(send(second, 'one'), {status: 429});
+  start(send(s, 'ok'), {status: 200});
+  assert.equal(typeof meter.httpWindow, 'function');
+  const expected = {pid: process.pid, since: 100, at: 105, responses: 3, http_403: 1, http_429: 1};
+  assert.deepEqual(meter.httpWindow(), expected);
+  assert.deepEqual(meter.httpWindow(), expected);
+  t = 161;
+  assert.deepEqual(meter.httpWindow(), {...expected, since: 101, at: 161, responses: 2, http_403: 0});
+  t = 166;
+  assert.equal(meter.httpWindow(), null);
+});
+
 for (const [name, headers, chunks, wire, decoded] of [
   ['identity, chýbajúce wire bajty', {'Content-Length': '10000'}, [[3000, 0]], 3000, 3000],
   ['identity, čiastočné wire bajty', {}, [[20, 20], [10, 0]], 30, 30],

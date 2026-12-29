@@ -574,6 +574,7 @@ class MonitorPipeline(unittest.TestCase):
     def test_pss_coverage_is_distinct_from_cgroup_ram_and_host_history(self):
         self.collect({"scanner": "ActiveState=active\nMemoryCurrent=1048576"})
         memory = self.status["memory"]
+        memory.pop("process_totals", None)  # legacy monitor: only the process list exists
         for values, truncated, expected in (([], False, "unavailable"), ([None], False, "unavailable"),
                                             ([0, None], False, "partial"), ([3], True, "partial"),
                                             ([0], False, "available")):
@@ -703,7 +704,7 @@ class MonitorPipeline(unittest.TestCase):
                 self.now += 60
                 self.assertEqual(self.collect(shows)["pss_state"], "available" if threads == 2 else "partial")
 
-    def test_safety_nested_cgroup_without_tasks_cannot_certify_parent_only_pss(self):
+    def test_nested_cgroup_without_tasks_includes_the_whole_proc_tree(self):
         self.scanner_process(31)
         child = self.scanner_process(32)
         rel = "system.slice/nested.slice/surebet-server-scanner.service"
@@ -717,12 +718,198 @@ class MonitorPipeline(unittest.TestCase):
         for elapsed in (0, 15):
             self.now += elapsed
             with self.subTest(elapsed=elapsed):
-                self.assertEqual(self.collect(shows)["pss_state"], "partial")
-                self.assertEqual([p["pid"] for p in self.status["memory"]["processes"]], [31])
+                self.assertEqual(self.collect(shows)["pss_state"], "available")
+                self.assertEqual([p["pid"] for p in self.status["memory"]["processes"]], [31, 32])
         (group / "cgroup.procs").unlink()
         self.now += 60
         self.assertEqual(self.collect(shows)["pss_state"], "available")
         self.assertEqual([p["pid"] for p in self.status["memory"]["processes"]], [31, 32])
+
+    def test_chromium_totals_precede_display_cap_and_follow_process_churn(self):
+        from ...server.ram_history import DurableRamHistory
+        unit = "surebet-server-browser@prematch.service"
+        rel = f"system.slice/browsers.slice/{unit}"
+        group = self.root / "sys/fs/cgroup" / rel
+        group.mkdir(parents=True)
+        (group / "cgroup.procs").write_text("31\n31\n")
+        (group / "pids.current").write_text("254\n")
+        for pid in range(31, 284):
+            directory = self.scanner_process(pid)
+            suffix = "" if pid == 31 else "/renderer/sub"
+            (directory / "cgroup").write_text(f"0::/{rel}{suffix}\n")
+            (directory / "smaps_rollup").write_text("Rss: 1024 kB\nPss: 512 kB\n")
+            (directory / "status").write_text(f"Threads: {2 if pid == 31 else 1}\n")
+        # A previous systemctl query counted more tasks. Use the same-scan v2 count.
+        shows = {"browser@prematch": f"ActiveState=active\nMainPID=31\nControlGroup=/{rel}\nTasksCurrent=260"}
+        history = DurableRamHistory(self.root / "ram-history")
+        view = self.collect(shows, ram_history=history)
+        mem = self.status["memory"]
+        self.assertEqual(len(mem["processes"]), 40)
+        self.assertIs(mem["processes_truncated"], True)
+        self.assertFalse(mem["durable"]["incomplete"].get("rss_partial"))
+        self.assertEqual(view["pss_state"], "available")
+        self.assertEqual(view["services"][0].get("rss_mb"), 253)
+        self.assertEqual(view["services"][0]["pss_mb"], 126.5)
+        self.assertEqual(view["services"][0]["pids"], 253)
+        self.assertIn("PSS 126,5 MiB", self.render(view)["text"])
+        self.assertNotIn("PSS 126,5 MiB", self.render(view, elapsed=61)["text"])
+        path, = (self.root / "ram-history").glob("rss-*.ndjson")
+        self.assertEqual(json.loads(path.read_text())["u"][unit], [253, 126.5])
+        shutil.rmtree(self.proc / "32")
+        self.now += 15
+        self.assertEqual(self.collect(shows, ram_history=history)["services"][0]["pids"], 253)
+        self.assertEqual(len(path.read_text().splitlines()), 1)
+        self.now += 45
+        (group / "pids.current").write_text("253\n")
+        self.assertEqual(self.collect(shows, ram_history=history)["services"][0]["pids"], 252)
+        self.assertEqual(json.loads(path.read_text().splitlines()[-1])["u"][unit], [252, 126])
+
+    def test_global_preview_limit_does_not_clip_service_totals_or_round_each_pid(self):
+        shows = {}
+        for i in range(7):
+            shows[f"worker{i}"] = "ActiveState=active"
+            for pid in range(100 + i * 40, 140 + i * 40):
+                directory = self.scanner_process(pid)
+                (directory / "cgroup").write_text(f"0::/system.slice/surebet-server-worker{i}.service\n")
+                (directory / "smaps_rollup").write_text("Rss: 512 kB\nPss: 32 kB\n")
+        view = self.collect(shows)
+        self.assertEqual(len(self.status["memory"]["processes"]), 240)
+        self.assertEqual(view["pss_state"], "available")
+        self.assertEqual([r["pss_mb"] for r in view["services"]], [1.25] * 7)
+
+    def test_incomplete_metric_is_null_for_the_unit_and_durable_sample(self):
+        from ...server.ram_history import DurableRamHistory
+        first = self.scanner_process(31)
+        (first / "smaps_rollup").write_text("Rss: 2048 kB\nPss: 1024 kB\n")
+        second = self.scanner_process(32)
+        (second / "smaps_rollup").write_text("Pss: 0 bogus\n")
+        (second / "status").write_text("VmRSS: 512 kB\n")
+        hist = DurableRamHistory(self.root / "ram-history")
+        shows = {"scanner": "ActiveState=active\nMainPID=31"}
+        for elapsed in (0, 15):
+            self.now += elapsed
+            view = self.collect(shows, ram_history=hist)
+            self.assertEqual(view["pss_state"], "partial")
+            self.assertTrue(self.status["memory"]["durable"]["incomplete"]["rss_partial"])
+            row, = view["services"]
+            self.assertEqual((row["rss_mb"], row["pss_mb"], row["pss_pids"]), (2.5, None, 1))
+            self.assertIn("PSS –", self.render(view)["text"])
+        path, = (self.root / "ram-history").glob("rss-*.ndjson")
+        self.assertEqual(json.loads(path.read_text())["u"]["surebet-server-scanner.service"], [2.5, None])
+        self.now += 30
+        self.collect(shows, ram_history=hist)
+        expired = self.d.snapshot(self.now + 15)
+        self.assertIsNone(expired["services"][0].get("rss_mb"))
+        self.assertNotIn("RSS 2,5 MiB", self.render(self.d.snapshot(self.now), elapsed=15)["text"])
+
+    def test_overlapping_control_groups_have_one_owner_per_pid(self):
+        for pid, suffix in ((31, ""), (32, "/child/sub"), (33, "-outside")):
+            d = self.scanner_process(pid)
+            (d / "cgroup").write_text(f"0::/group{suffix}\n")
+            (d / "smaps_rollup").write_text("Rss: 2048 kB\nPss: 1024 kB\n")
+        view = self.collect({"scanner": "ActiveState=active\nControlGroup=/group\nTasksCurrent=2",
+                             "gateway": "ActiveState=active\nControlGroup=/group/child\nTasksCurrent=1"})
+        self.assertEqual(sorted(r["pid"] for r in self.status["memory"]["processes"]), [31, 32])
+        self.assertEqual([s["pss_mb"] for s in view["services"]], [1, 1])
+
+    def test_held_totals_do_not_cross_main_pid_change(self):
+        self.scanner_process(31)
+        self.collect({"scanner": "ActiveState=active\nMainPID=31"})
+        self.now += 15
+        view = self.collect({"scanner": "ActiveState=active\nMainPID=32"})
+        self.assertEqual(view["pss_state"], "unavailable")
+        self.assertIsNone(view["services"][0].get("pss_mb"))
+
+    def test_native_response_window_counts_the_response_not_stop_or_pause_replays(self):
+        from ...ingestion.tests import Clock, _Resp, _Seq
+        from ...ingestion.transport.http import PoliteHTTP
+        for code in (403, 429):
+            with self.subTest(code=code):
+                clock = Clock(self.now - 10)
+                session = _Seq(clock, [_Resp(code, headers={"Retry-After": "120"})])
+                http = PoliteHTTP("https://fixture.invalid", {}, "test", session=session, clock=clock,
+                                  rate_wait=lambda *_: None)
+                with self.assertLogs(level="WARNING"):
+                    http.get("/test")
+                    http.get("/test")
+                expected = dict(pid=os.getpid(), since=self.now - 10, at=clock.t, responses=1,
+                                http_403=int(code == 403), http_429=int(code == 429))
+                for _ in range(2):
+                    self.assertEqual(http.stats()["metrics"].get("http_window"), expected)
+                clock.t += 61
+                self.assertIsNone(http.stats()["metrics"]["http_window"])
+
+    def test_native_and_cdp_windows_are_snapshots_not_deltas_or_log_matches(self):
+        from ...ingestion.registry import infos
+        sample = dict(at=self.now - 48, since=self.now - 108, responses=17, http_403=2, http_429=0)
+        http = {"metrics": {"http_window": dict(sample, pid=72)}, "last_error": "private_marker 429"}
+        (self.root / "fortuna").mkdir()
+        (self.root / "fortuna/ingest_status.json").write_text(json.dumps({
+            "bookmakers": {"fortuna": {"bookmaker": "FortunaSK", "adapter": {
+                "prematch": {"http": http}, "live": {"http": http}, "metrics": http["metrics"]}}}}))
+        cdp = self.root / "automat/prematch"
+        cdp.mkdir(parents=True)
+        (cdp / "status.json").write_text(json.dumps({"denied": {"chance": 403}, "http_windows": {
+            "nike": dict(sample, pid=73, http_429=4, secret="private_marker"),
+            "fortuna": dict(sample, pid=73, http_403=3), "private_marker": dict(sample, pid=73)}}))
+        shows = {"fortuna": "ActiveState=active\nMainPID=72", "automat@prematch": "ActiveState=active\nMainPID=73"}
+        for elapsed in (0, 5):
+            self.now += elapsed
+            view = self.collect(shows)
+            self.assertEqual(self.status.get("http_sources", {}).get("fortuna"), sample)
+            self.assertEqual(self.status["http_sources"]["nike"], dict(sample, http_429=4))
+            self.assertNotIn("private_marker", json.dumps(self.status["http_sources"]))
+            by_key = {row["key"]: row for row in view["http_sources"]}
+            self.assertEqual(set(by_key), {k for k, info in infos().items() if info.prematch})
+            self.assertEqual((by_key["nike"]["http_403"], by_key["nike"]["http_429"]), (2, 4))
+            self.assertIsNone(by_key["chance"]["http_403"])
+            self.assertEqual(by_key["fortuna"]["http_429"], 0)
+            text = self.render(view)["text"]
+            self.assertIn("HTTP 403", text)
+            self.assertIn("HTTP 429", text)
+            self.assertIn("NikeSK CDP 2 4", text)
+            self.assertIn("FortunaSK HTTP 2 0", text)
+            self.assertIn("ChanceSK CDP – –", text)
+        self.assertIn("NikeSK CDP – –", self.render(view, elapsed=8)["text"])
+        self.assertTrue(all(row["http_403"] is None for row in self.d.snapshot(self.now + 8)["http_sources"]))
+        self.assertFalse(self.d.snapshot(self.now + 46)["http_sources"])
+
+    def test_window_rejects_bad_counts_stale_data_old_process_and_ambiguous_meters(self):
+        base = self.root / "automat"
+        (base / "one").mkdir(parents=True)
+        file = base / "one/status.json"
+        shows = {"automat@one": "ActiveState=active\nMainPID=72"}
+        good = dict(at=self.now, since=self.now - 12, responses=1, http_403=0, http_429=1, pid=72)
+        self.assertIn("http_sources", self.collect(shows))
+        for bad in (dict(pid=73), dict(at=self.now + 1), dict(at=self.now - 61, since=self.now - 71),
+                    dict(since=self.now - 61), dict(http_403=1), dict(http_429=False), dict(http_403=-1),
+                    dict(responses=0), dict(http_429=None), dict(http_429=1.5)):
+            with self.subTest(bad=bad):
+                file.write_text(json.dumps({"http_windows": {"nike": {**good, **bad}}}))
+                view = self.collect(shows)
+                self.assertIsNone(next(row for row in view["http_sources"] if row["key"] == "nike")["http_429"])
+        file.write_text(json.dumps({"http_windows": {"nike": good}}))
+        (base / "two").mkdir()
+        (base / "two/status.json").write_text(json.dumps({"http_windows": {"nike": dict(good, pid=73)}}))
+        self.collect({**shows, "automat@two": "ActiveState=active\nMainPID=73"})
+        self.assertIsNone(self.status["http_sources"]["nike"])
+        file.rename(self.root / "elsewhere")
+        file.symlink_to(self.root / "elsewhere")
+        self.collect(shows)
+        self.assertIsNone(self.status["http_sources"]["nike"])
+
+    def test_tipos_native_layout_and_host_status_whitelist(self):
+        sample = dict(at=self.now, since=self.now - 2, responses=2, http_403=0, http_429=0)
+        (self.root / "tipos").mkdir()
+        (self.root / "tipos/ingest_status.json").write_text(json.dumps({
+            "bookmakers": {"tipos": {"bookmaker": "Tipos", "adapter": {
+                "http": {"prematch": {"metrics": {"http_window": dict(sample, pid=81)}}}}}}}))
+        self.collect({"tipos": "ActiveState=active\nMainPID=81"})
+        self.assertEqual(self.status.get("http_sources", {}).get("tipos"), sample)
+        self.status["http_sources"].update(private_marker=sample, tipos=dict(sample, http_403="private_marker"))
+        self.path.write_text(json.dumps(self.status))
+        row = next(r for r in self.view()["http_sources"] if r["key"] == "tipos")
+        self.assertIsNone(row["http_403"])
 
     def test_safety_replayed_snapshot_cannot_renew_approval(self):
         self.approval.touch()
@@ -735,7 +922,7 @@ class MonitorPipeline(unittest.TestCase):
         self.assertIn("Schválenie: nie", rendered["text"])
         self.assertEqual(rendered["pendingTimers"], 0)
 
-    def test_safety_uncertain_cgroup_directory_does_not_trigger_a_subtree_walk(self):
+    def test_safety_bounded_proc_walk_never_traverses_delegated_subtree(self):
         from ...server import monitor
         self.scanner_process(31)
         unit = "surebet-server-scanner.service"
@@ -745,16 +932,16 @@ class MonitorPipeline(unittest.TestCase):
         for error in (False, True):
             with self.subTest(error=error):
                 def entries(directory):
-                    self.assertEqual(directory, group)
+                    self.assertEqual(directory, self.proc)
                     if error:
                         raise PermissionError
-                    for _ in range(monitor.PROCESS_CANDIDATE_MAX + 1):
-                        yield SimpleNamespace(is_dir=lambda **kw: False, is_symlink=lambda: False)
+                    for pid in range(31, 31 + monitor.PROCESS_WALK_MAX + 1):
+                        yield SimpleNamespace(name=str(pid), is_symlink=lambda: False)
                     self.fail("unbounded directory scan")
 
                 with patch.object(monitor.os, "scandir", lambda d: nullcontext(entries(d))):
                     rows, _, incomplete = monitor.scan_processes(str(self.proc), [unit], self.now)
-                self.assertEqual([r["pid"] for r in rows], [31])
+                self.assertEqual([r["pid"] for r in rows], [] if error else [31])
                 self.assertTrue(incomplete)
 
     def test_safety_older_host_or_replayed_approval_after_loss_of_evidence(self):
