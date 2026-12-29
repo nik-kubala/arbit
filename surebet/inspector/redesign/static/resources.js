@@ -258,7 +258,8 @@ function flamegraph(frames) {
 export function profileLabel(p) {
   const duration = p.duration_s < .0001 ? '< 0,1 ms' : p.duration_s < 1
     ? `${fmt.dec(p.duration_s * 1000, 1)} ms` : `${fmt.dec(p.duration_s, 2)} s`;
-  return `${p.offline ? 'Offline · ' : ''}${p.service} · ${kind[p.kind]} · ${fmt.dateTime(p.at)} · ${duration}`;
+  const service = p.service === 'fortuna' ? 'Fortuna (surebet-server-fortuna.service)' : p.service;
+  return `${p.offline ? 'Offline · ' : ''}${service} · ${kind[p.kind]} · ${fmt.dateTime(p.at)} · ${duration}`;
 }
 
 export function profileSource(source) {
@@ -288,6 +289,7 @@ function profiles(data, state, update) {
     onchange: e => update('profile', e.target.value) }, options)),
   bar(note(profileSource(selected.source)),
     data.profiles.state === 'partial' ? note('Časť profilov alebo grafov chýba.') : null),
+  spots.some(s => s.label === 'other') ? note('„other“ spája názvy mimo povoleného zoznamu.') : null,
   h('div', { class: 'rs-profile' }, selected.frame_limit
     ? note('Graf sa nezmestil do spoločného limitu 4 096 rámcov. Hodnoty profilu sú dostupné.')
     : flamegraph(selected.frames),

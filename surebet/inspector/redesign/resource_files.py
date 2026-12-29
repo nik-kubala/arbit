@@ -266,6 +266,10 @@ _SYMBOLS = frozenset("""
     _static _decide _classify _event_header_meta _availability _retime _reconfirm _classify_market
     _compose_plan wanted _pump_locked _export _chosen _market_confirmed _selection_confirmed
     iter_json _fixture_out _market_out _sem_out _batch_out _squad_out _market_in _fixture_in
+    _route _pump_site_locked _freshness_update _fixture_market_expiry market_confirmed_at
+    fixture_problems market_problems _bad_markets_inc _fixture_line _market_rows _market_key
+    parse_markets parse_market parse_outcome parse_odds _prematch_batch _map_prematch
+    _market_classification _selection decode_changes _selection_in
     _similarity _normalize _prefixes _join_many _tier3_on _hyp_select
     _copy _pair_grades _evidence_fuzzy _swap_sides _hard_veto _full _digest
     _validate validate validate_batch validate_fixture to_json from_json fixture_json market_json
@@ -356,7 +360,8 @@ def _profile(row, now):
     ident = row.get("id")
     duration = number(row.get("duration_s"), 86400)
     if (not isinstance(ident, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,64}", ident)
-            or row.get("service") not in ("gateway", "scanner", "inspector")
+            or not (row.get("service") in ("gateway", "scanner", "inspector")
+                    or (row.get("service") == "fortuna" and row.get("kind") == "cpu"))
             or not isinstance(row.get("kind"), str) or row["kind"] not in _UNITS
             or row.get("unit") != _UNITS[row["kind"]] or not duration
             or row.get("svg") != ident + ".svg" or row.get("html") != ident + ".html"

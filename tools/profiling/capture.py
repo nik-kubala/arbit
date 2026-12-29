@@ -126,6 +126,24 @@ class IO:
         return bool(ready)
 
 
+# py-spy 0.4.4 prefers co_qualname on Python 3.11+. Only these exact methods
+# can share a bucket with their co_name from the offline sampler.
+_QUALIFIED = frozenset("""
+    Gateway.ingest Gateway._route Gateway.pump Gateway._pump_site_locked
+    Gateway._freshness_update Gateway._compose_plan
+    OddsStore.apply OddsStore._upsert OddsStore.changes
+    FortunaAdapter._prematch_batch FortunaAdapter._map_prematch
+    JSONEncoder.encode JSONEncoder.iterencode JSONDecoder.decode JSONDecoder.raw_decode
+""".split())
+
+
+def _folded_symbol(frame):
+    name = frame.partition(" (")[0]
+    if name in _QUALIFIED:
+        name = name.partition(".")[2]
+    return name if name in SYMBOLS else "other"
+
+
 def folded(stream, source, duration, captured_at=None):
     """Read py-spy raw or stackcollapse-perf on stdin, discarding paths immediately."""
     if source not in ("py-spy", "perf"):
@@ -147,8 +165,7 @@ def folded(stream, source, duration, captured_at=None):
         frames = stack.split(";")
         if not all(frames):
             raise ValueError("missing frame")
-        symbols = (name.partition(" (")[0] for name in frames)
-        profile.add((s if s in SYMBOLS else "other" for s in symbols), int(count))
+        profile.add(map(_folded_symbol, frames), int(count))
     if not profile.stacks:
         raise EmptyProfile
     return profile
