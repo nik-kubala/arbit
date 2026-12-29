@@ -246,32 +246,46 @@ def _settled_basis(tx, tid):
     return _json_decode(r["data"]).get("basis") == "settled"
 
 
-def _from_reopened_loss(events, decision_seq):
-    """Čerpá rozhodnutie zo zvyšku už obrátenej prehry na tomto tikete?
+def _from_reopened_cost(events, decision_seq):
+    """Čerpá rozhodnutie z už znovuotvorenej istiny tohto tiketu?
 
-    Plný reverz obnoví celú istinu prehry. Časti ju obsadzujú v poradí
-    rozhodnutí, aj keď ich platby prídu neskôr alebo v opačnom poradí.
+    Plný reverz obnoví istinu prehry alebo kreditu bez ohľadu na poplatok.
+    Časť obsadí už rozhodnutie, aj keď platby prídu v opačnom poradí.
     Pri correct počítame iba aktívne väzby do daného rozhodnutia.
     """
     losses = {}
+    credits = {}
+    accepted = None
+    opening_complete = None
     remaining = 0
     for event in events:
-        if not event["_active"] or event["kind"] != "decision":
+        if not event["_active"]:
             continue
         data = event["_data"]
-        if data.get("unverified") or data.get("reopen_pending"):
+        if event["kind"] == "legacy_confirm":
+            accepted = data["accepted_minor"]
+        if event["kind"] == "credit":
+            credits[event["seq"]] = data["cost_minor"]
+        if event["kind"] != "decision" or data.get("unverified") or data.get("reopen_pending"):
             continue
         cost = data["cost_minor"]
         if event["seq"] == decision_seq:
             return cost <= remaining
-        if data["result"] == "lost":
-            losses[event["seq"]] = cost
         if data.get("reopen_reversed"):
+            if opening_complete is None:
+                # Po correct môže pôvodné vyrovnanie chýbať. Vtedy nerozširuj
+                # pravidlo pre prehry o kredity s nejasným pôvodom zvyšku.
+                opening_complete = sum(losses.values()) + sum(credits.values()) == accepted
             previous = data["reopens_seq"]
-            if previous in losses:
-                remaining = max(0, remaining + losses[previous] - cost)
+            restored = losses.get(previous)
+            if opening_complete and previous in credits:
+                restored = credits[previous]
+            if restored is not None:
+                remaining = max(0, remaining + restored - cost)
         else:
             remaining = max(0, remaining - cost)
+        if data["result"] == "lost":
+            losses[event["seq"]] = cost
     return False
 
 
@@ -584,7 +598,7 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
     credited = False
     if fields["result"] == "lost":
         in_opening = (settled_basis and not reopens_seq
-                      and not _from_reopened_loss(_load_events(tx.db, tid), seq))
+                      and not _from_reopened_cost(_load_events(tx.db, tid), seq))
         tx.entry(seq, acct, tid, kind="credit", cash=0, open_cost=0 if in_opening else -cost,
                  settled_cost=cost, pnl=-cost)
         tx.db.execute(
@@ -656,7 +670,7 @@ def _do_credit(tx, ticket, fields, evidence, *, settled_basis=None, extra_data=N
         event_data.update(extra_data)
     seq = tx.event("credit", event_data, op=op_id, ticket=tid, account=acct,
                    effective_us=fields["credited_us"], evidence=evidence)
-    if settled_basis and not _from_reopened_loss(_evs_cred, decision["seq"]):
+    if settled_basis and not _from_reopened_cost(_evs_cred, decision["seq"]):
         tx.entry(seq, acct, tid, kind="credit", cash=0, open_cost=0,
                  settled_cost=cost, pnl=gross - fee - cost)
     else:

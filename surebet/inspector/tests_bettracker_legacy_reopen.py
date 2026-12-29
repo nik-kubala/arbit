@@ -62,7 +62,9 @@ class LegacyReopen(unittest.TestCase):
                 v1.set_available(book, sum(payload["stakes_eur"]))
             bet, _ = v1.add_bet(payload)
             clock[0] = paid["credited_us"] // 1_000_000
-            if mode != "pending":
+            if mode == "loss":
+                v1.settle(bet["id"], ["lost", "lost"], True)
+            elif mode != "pending":
                 v1.settle(bet["id"], [dict(result="won", actual_payout_eur=25.2), dict(result="lost")], True)
             ddl = schema._V2_DDL
             if mode == "old":
@@ -77,14 +79,17 @@ class LegacyReopen(unittest.TestCase):
             before = _acc(self.book, self.account)["cash"]
             self.confirm(second, dict(accept, external_id="second", accepted_minor=2100, accepted_odds="2"),
                          [verdict("lost", 2100, REOPEN - 1_000_000)], [])
-            result = self.confirm(first, accept, [loss, win], [dict(paid, decision_index=1)])
+            if mode == "loss":
+                result = self.confirm(first, accept, [dict(loss, cost_minor=2000)], [])
+            else:
+                result = self.confirm(first, accept, [loss, win], [dict(paid, decision_index=1)])
+                self.win_credit = result["credits"][0]
             self.assertEqual(result["basis"], "pending" if mode == "pending" else "settled")
             self.loss = result["decisions"][0]
-            self.win_credit = result["credits"][0]
             self.original = result["seq"], accept
             self.assertEqual(_acc(self.book, self.account)["cash"] - before, 520 if mode == "pending" else 0)
         self.cash = _acc(self.book, self.account)["cash"]
-        self.check_split(0, 0, 0, 520)
+        self.check_split(0, 0, 0, -2000 if mode == "loss" else 520)
 
     def restart(self, now=NOW):
         if hasattr(self, "book"):
@@ -101,6 +106,12 @@ class LegacyReopen(unittest.TestCase):
 
     def post(self, action, fields):
         return _cmd(self.book, action, fields, op=self.op, ticket=self.ticket)["detail"]["seq"]
+
+    def credit_request(self, credit):
+        detail = _ticket_detail(self.book, self.op)
+        return request("credit", dict(credit, op=self.op, ticket=self.ticket), op=detail["version"],
+                       ticket=detail["tickets"][0]["version"],
+                       accounts={self.account: _acc(self.book, self.account)["version"]})
 
     def reopen(self, result, cost):
         fields = verdict(result, cost, REOPEN, reopens_seq=self.loss, debit_minor=0, debited_us=REOPEN)
@@ -144,10 +155,7 @@ class LegacyReopen(unittest.TestCase):
             _cmd(self.book, "close", {}, op=self.op)
         self.assertEqual(denied.exception.code, "invalid_transition")
         credit = payment(300, 300, PAID, "void", decision_seq=pay_for)
-        detail = _ticket_detail(self.book, self.op)
-        cmd = request("credit", dict(credit, op=self.op, ticket=self.ticket), op=detail["version"],
-                      ticket=detail["tickets"][0]["version"],
-                      accounts={self.account: _acc(self.book, self.account)["version"]})
+        cmd = self.credit_request(credit)
         seq = self.book.apply("owner", cmd)["detail"]["seq"]
         self.check_split(0, 0, 300, 820)
         initial = (2000, 2000, 520, 0, 0)
@@ -210,6 +218,65 @@ class LegacyReopen(unittest.TestCase):
         self.check_split(0, 800, 0, 1320)
         self.post("credit", payment(800, 800, PAID, "all", decision_seq=refund))
         self.check_split(0, 0, 800, 1320)
+
+    def reopen_refund(self):
+        self.start("loss")
+        # Z pôvodnej prehry ostane 1200. Druhý reverz vráti celú istinu
+        # refundácie (800), hoci sa po poplatku odpíše iba 780.
+        refund = self.reopen("void", 800)
+        paid = self.post("credit", dict(payment(800, 800, NEXT, "refund", decision_seq=refund),
+                                        fee_minor=20))
+        self.check_split(1200, 0, 780, -20)
+        self.post("decision", verdict("lost", 300, NEXT + 1, reopens_seq=paid,
+                                      debit_minor=780, debited_us=NEXT + 1))
+        self.check_split(1700, 0, 0, -300)
+
+    def test_refund_reopened_then_remainder_paid(self):
+        self.reopen_refund()
+        rest = self.post("decision", verdict("void", 1700, NEXT + 2))
+        self.check_split(0, 1700, 0, -300)
+        pin = self.book.read("overview")["last_seq"]
+        history = self.days()
+        credit = dict(payment(1700, 1700, PAID, "rest", decision_seq=rest), fee_minor=10)
+        cmd = self.credit_request(credit)
+        self.book.apply("owner", cmd)
+        self.check_split(0, 0, 1690, -310)
+        last = self.book.read("overview")["last_seq"]
+        self.restart()
+        self.assertTrue(self.book.apply("owner", cmd)["duplicate"])
+        self.assertEqual(self.book.read("overview")["last_seq"], last)
+        seq, first = self.reversal
+        for at in (REOPEN + 1, REOPEN):
+            change = _cmd_correct(self.book, seq, first["evidence"], dict(first, decided_us=at))
+            self.assertEqual(change["detail"]["replayed"], 4)
+            self.check_split(0, 0, 1690, -310)
+        self.restart()
+        self.assertEqual(self.days(as_of_seq=pin), history)
+        old = self.book.read("operations", {"id": self.op, "as_of_seq": pin})["items"][0]
+        self.assertEqual(old["tickets"][0]["pending_cost_minor"], 1700)
+        self.assertEqual(old["exposure"]["open_stake_minor"], 1700)
+        self.check_split(0, 0, 1690, -310)
+
+    def test_refund_reopened_then_remainder_lost(self):
+        self.reopen_refund()
+        self.post("decision", verdict("lost", 1700, PAID))
+        self.check_split(0, 0, 0, -2000)
+
+    def test_remainders_from_two_reversed_credits(self):
+        self.start()
+        refund = self.reopen("void", 500)
+        paid = self.post("credit", dict(payment(500, 500, NEXT, "refund", decision_seq=refund),
+                                        fee_minor=20))
+        self.post("decision", verdict("lost", 200, NEXT + 1, reopens_seq=paid,
+                                      debit_minor=480, debited_us=NEXT + 1))
+        self.check_split(600, 0, 0, 1120)
+        self.post("decision", verdict("lost", 400, NEXT + 2, reopens_seq=self.win_credit,
+                                      debit_minor=2520, debited_us=NEXT + 2))
+        self.check_split(1400, 0, -2520, -600)
+        rest = self.post("decision", verdict("void", 1400, NEXT + 3))
+        self.check_split(0, 1400, -2520, -600)
+        self.post("credit", payment(1400, 1400, PAID, "rest", decision_seq=rest))
+        self.check_split(0, 0, -1120, -600)
 
     def test_dispute_and_attestation_do_not_consume_reopened_cost(self):
         self.start()

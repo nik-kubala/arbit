@@ -78,7 +78,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   musí vrátiť `created=true`, `verified=true` a zhodné meno i SHA-256. Limit, chyba alebo nejasný
   pôvod znamenajú STOP. Nikdy nenuluj počítadlá ani nezahadzuj SQLite sidecary.
 - **Staršie tikety:** pri [rozdelení znovuotvorenej prehry](docs/redesign-bettracker-api.md#kontá-a-účtovanie)
-  over obe poradia verdiktov aj pôvodný `as_of_seq`. Nesúlad `invalid_ticket_split` musí pilot blokovať.
+  over obe poradia verdiktov, ďalší plný reverz kreditu aj pôvodný `as_of_seq`.
+  Nesúlad `invalid_ticket_split` musí pilot blokovať.
 - **After deploy:** verify running code by SHA-256 through `/proc/<pid>/root`, then real data flow. An active
   systemd unit is not proof of collection.
 - **Collection guard:** `surebet/server/collection_guard.py` defines the thresholds; verify the running values, do

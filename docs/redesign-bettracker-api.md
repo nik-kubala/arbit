@@ -204,9 +204,11 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   Ak sa časy líšia, zostatok na tikete nemá jednoznačný čas (`ambiguous_balance_time`)
   a neslúži na potvrdenie ani na určenie rozporu.
 - Pri `legacy_confirm` s `basis=settled` je pôvodné vyrovnanie už v počiatočnej
-  hotovosti. Znovuotvorenie prehry obnoví celú jej istinu v O. Pri rozdelení
-  uberá každá ďalšia prehra svoju časť z O; pri `void` zostáva táto časť v O
-  až do doloženého kreditu. Ten zvýši C o čistú platbu a zníži O o jej istinu.
+  hotovosti. Pri úplne doloženom importe vráti každý plný reverz prehry
+  alebo kreditu do O celú jeho istinu. Pri reverze kreditu sa z C odpíše čistá platba
+  po poplatku. Nová prehra uberie z O iba svoju časť. Zvyšok môže zahŕňať
+  aj skoršie otvorené časti. Pri `void` zostáva istina v O až do doloženého
+  kreditu, ktorý zvýši C o čistú platbu a zníži O o istinu.
   Ak stará kniha nesedí, over doklady a cez `correct` oprav dotknutý verdikt
   alebo kredit. Pôvodnú prehru kvôli rozdeleniu nezmenšuj. Detail operácie
   k starému `as_of_seq` zachová vtedy zaúčtovanú expozíciu.
