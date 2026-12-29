@@ -184,6 +184,7 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
 - `adjust` účtuje rozdiel k `observed_us` výpisu. Musí sedieť s pôvodnou
   nezhodou aj s aktuálnou knihou k tomuto času. Ak sa rozdiel zmenil alebo už
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
+  Pri rovnakom čase rozhoduje poradie `seq` vrátane náhrad úpravy.
 - Výkazy používajú `Europe/Bratislava`, týždeň od pondelka, dátumy `[od, do)`.
   Pri dvojznačnom čase zvoľ posun. Obrat patrí do dátumu prijatia, výsledok do
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×
