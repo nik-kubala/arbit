@@ -1,10 +1,11 @@
 """Offline native receipt deltas: market age and exact selection age are independent."""
 import json
 import unittest
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, make_dataclass, replace
+from importlib.util import module_from_spec
 from unittest.mock import patch
 
-from . import contract as c, vectors, wire, refresh
+from . import contract as c, vectors, wire, refresh, store as storage
 from .adapter import restamp_identical
 from .tests import BatchBuilder, Clock, Item, OddsStore, OK, fix, market_times, winner3
 
@@ -22,6 +23,19 @@ def item(fx):
 def stamps(store):
     f, = store.changes('TipsportSK', 'prematch').fixtures
     return tuple(s.extra['confirmed_at'] for s in f.markets[0].selections)
+
+
+@dataclass(frozen=True, slots=True)
+class FutureMarket(c.Market):
+    future_tag: str = ''
+
+
+def store_with_market(cls):
+    """Run the store's import-time checks against a different contract without reloading the shared store."""
+    variant = module_from_spec(storage.__spec__)
+    with patch.object(c, 'Market', cls):
+        storage.__spec__.loader.exec_module(variant)
+    return variant
 
 
 class Receipts(unittest.TestCase):
@@ -66,7 +80,6 @@ class Receipts(unittest.TestCase):
 
     def test_repeated_detail_preserves_market_fields_without_per_market_reflection(self):
         from ..bookmakers.synottip.tests_wave2b_source import CaptureSource, T0, _full_detail_item
-        from . import store as storage
 
         clock = Clock(T0)
         source = CaptureSource(clock=clock)
@@ -95,20 +108,75 @@ class Receipts(unittest.TestCase):
         # Count actual generic copies, independent of CPU speed or load on the test host.
         self.assertEqual(sum(type(call.args[0]) is c.Market for call in copies.call_args_list), 0)
 
-    def test_selection_receipt_preserves_market_subclass_and_untouched_siblings(self):
-        @dataclass(frozen=True, slots=True)
-        class ExtendedMarket(c.Market):
-            tag: str = ''
+    def test_clone_preserves_distinct_nondefault_fields_and_subclass(self):
+        original = self.a.fixtures[0].markets[0]
+        m = replace(original, type_id='1x2', status=c.SUSPENDED, note='detail', observed_at=999.,
+                    source_ts=998., transport='rest', max_age=73., extra={'scope': 'full'})
+        extended = FutureMarket(**{f.name: getattr(m, f.name) for f in fields(m)}, future_tag='preserve')
+        selections, at = m.selections[::-1], 1006.
+        for old in (m, extended):
+            with self.subTest(cls=type(old)):
+                new = storage._clone_market(old, selections, at)
+                self.assertIs(type(new), type(old))
+                expected = replace(old, selections=selections, confirmed_at=at)
+                for f in fields(old):
+                    self.assertIs(getattr(new, f.name), getattr(expected, f.name), f.name)
 
+    def test_changed_field_names_or_order_disable_positional_copy(self):
+        names = [f.name for f in fields(c.Market)]
+        for layout, keyword_only in (([names[1], names[0], *names[2:]], False),
+                                     (['label' if n == 'name' else n for n in names], False),
+                                     (names, True)):
+            with self.subTest(layout=layout, keyword_only=keyword_only):
+                cls = make_dataclass('ChangedMarket', layout, frozen=True, slots=True, kw_only=keyword_only)
+                variant = store_with_market(cls)
+                old = cls(**{name: name for name in layout})
+                new = variant._clone_market(old, (), 1006.)
+                self.assertEqual(new, replace(old, selections=(), confirmed_at=1006.))
+
+    def test_both_confirmations_preserve_future_fields_and_selection_ownership(self):
+        # Exercise the additional field both as a subclass and as the new exact contract type.
+        future_store = store_with_market(FutureMarket)
         fx, = self.a.fixtures
         m, = fx.markets
-        extended = ExtendedMarket(**{f.name: getattr(m, f.name) for f in fields(m)}, tag='detail')
+        extended = FutureMarket(**{f.name: getattr(m, f.name) for f in fields(m)}, future_tag='detail')
+        for module, old, generic in ((storage, m, 0), (storage, extended, 2), (future_store, extended, 2)):
+            for share in (False, True):
+                with self.subTest(cls=type(old), exact=type(old) is module.Market, share=share):
+                    store = module.OddsStore(self.clock)
+                    bb = BatchBuilder(self.a.bookmaker, self.a.source, self.clock)
+                    first = bb.build([item(replace(fx, markets=(old,)))], OK)
+                    self.assertEqual(store.apply(first).status, 'applied')
+                    fresh = restamp_identical(old, 1008., share=share)
+                    moved = replace(old, selections=fresh, confirmed_at=1006.)
+                    delta = bb.build([item(replace(fx, markets=(moved,)))], OK)
+                    validated = {}
+                    with patch.object(module, 'replace', wraps=replace) as copies:
+                        self.assertEqual(store.apply(delta, validated=validated).status, 'applied')
+                    checked, = validated[fx.id].markets
+                    result = store.entry_fixture(first.bookmaker, first.source, fx.id)
+                    updated, = result.markets
+                    for market in (checked, updated):
+                        self.assertIs(type(market), type(old))
+                        if type(old) is FutureMarket:
+                            self.assertEqual(market.future_tag, 'detail')
+                        self.assertEqual(market.confirmed_at, 1006.)
+                    self.assertIs(checked.selections, old.selections)
+                    self.assertEqual(result.confirmed_at, 1004.)
+                    self.assertEqual(stamps(store), (1008.,) * 3)
+                    self.assertEqual(updated.selections is fresh, share)
+                    self.assertEqual(sum(type(call.args[0]) is type(old) for call in copies.call_args_list), generic)
+
+    def test_selection_receipt_preserves_market_subclass_and_untouched_siblings(self):
+        fx, = self.a.fixtures
+        m, = fx.markets
+        extended = FutureMarket(**{f.name: getattr(m, f.name) for f in fields(m)}, future_tag='detail')
         store = OddsStore(self.clock)
         self.assertEqual(store.apply(replace(self.a, fixtures=(replace(fx, markets=(extended,)),))).status, 'applied')
         self.assertEqual(store.apply(self.b).status, 'applied')
         updated, = store.changes(self.a.bookmaker, self.a.source).fixtures[0].markets
-        self.assertIs(type(updated), ExtendedMarket)
-        self.assertEqual(updated.tag, 'detail')
+        self.assertIs(type(updated), FutureMarket)
+        self.assertEqual(updated.future_tag, 'detail')
         self.assertEqual(stamps(store), (1000., 1002., 1004.))
         self.assertIs(updated.selections[0], extended.selections[0])
         self.assertIs(updated.selections[2], extended.selections[2])
