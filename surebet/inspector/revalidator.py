@@ -1003,7 +1003,9 @@ class ArbRevalidator:
                         continue
                     refreshed_prices.append(float(s.price))
                     stamp = _selection_confirmed_at(s, m, leg, rres, started_at, now_done, cat, quote_updated)
-                    leg_statuses.append({**base, "quote_updated_at": quote_updated,
+                    # A later confirmation may carry a longer max_age. It must not extend this proof.
+                    valid_until = min(v for v in (cur[1], fx.start, cat + (m.max_age or fx.max_age)) if v is not None)
+                    leg_statuses.append({**base, "quote_updated_at": quote_updated, "native_valid_until": valid_until,
                                          "selection_confirmed_at": stamp, "native_role": s.role, "continuity": cur[2],
                                          "pilot_confirmed_at": stamp if len(legs) == 2 else None,
                                          "status": rres.status if rres is not None else refresh_mod.STATUS_FRESH_ENOUGH,

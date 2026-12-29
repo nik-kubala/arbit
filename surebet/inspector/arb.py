@@ -23,8 +23,9 @@ import os
 import re
 import threading
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from itertools import combinations
+from types import SimpleNamespace
 from urllib.parse import urlencode
 
 from .. import config, consistency, match_profiles, settlement
@@ -32,11 +33,11 @@ from ..settlement_tiers import completed_verdict, settlement_tiers
 from ..owner_stake import total_stake
 from ..arbitrage import alternative, classify_opportunities
 from ..ingestion.contract import Fixture, OPEN
-from ..ingestion import deeplink, freshness
-from ..ingestion.contract import market_confirmed_at
+from ..ingestion import bridge, deeplink, freshness
+from ..ingestion.contract import market_confirmed_at, selection_min_multiple, selection_stamp
 from ..incremental import ArbMemo
 from ..incremental_match import MatchMemo
-from ..matcher import current_cohort, resolve_verified
+from ..matcher import current_cohort, resolve_verified, verify_event_group
 from ..match_store import MatchStore, evidence_snapshot
 from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
@@ -52,6 +53,8 @@ from .arb_history import (
     group_key as _history_group_key,
 )
 from .freshness_ux import build_opportunity_freshness
+from .fleet import STALE_SEC
+from .hub import Hub, Snapshot
 from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches
 log = logging.getLogger("surebet.inspector")
 _timing = log.getChild("timing")
@@ -69,6 +72,18 @@ PROMOTE_MIN_COVERAGE = 0.5
 STORE_KEY = {"A": "production", "B": "shadow"}
 _MISSING = object()
 _SEM_CACHE: dict = {}
+
+
+@contextlib.contextmanager
+def _alert_lock(lock, until, *, wait=True):
+    """Share a single monotonic deadline across the dispatch lock waits."""
+    remaining = until - time.monotonic()
+    acquired = remaining > 0 and (lock.acquire(timeout=remaining) if wait else lock.acquire(blocking=False))
+    try:
+        yield acquired and time.monotonic() < until
+    finally:
+        if acquired:
+            lock.release()
 
 
 def _sem_dict(sem):
@@ -1160,7 +1175,8 @@ class Lane:
                     rec["revalidation"] = _raw
                     if _raw.get("status") == "confirmed" and rec.get("confirmed_at") is None:
                         rec["confirmed_at"] = _num(_raw.get("completed_at")) or now
-                    if self._publication_proof(rec, _raw, _raw.get("allocation"), now=now):
+                    # The proof can arrive or expire after this scan captured inp.now.
+                    if self._publication_proof(rec, _raw, _raw.get("allocation"), now=_now_from_clock(search)):
                         rec["publication_verified"] = True
             rec.update(sig=sig, lane=self.key, input_seq=inp.seq, checked_at=check.at)
             if (old is None or old["state"] != "active" or old["profit"] != rec["profit"]
@@ -2255,24 +2271,410 @@ class ArbSearch:
         except Exception as exc:  # noqa: BLE001
             log.warning("Pilot dispatcher notify zlyhal: %s", type(exc).__name__)
 
+    @staticmethod
+    def _alert_streams(store, bk, targets, now):
+        """Under the store lock, include every target copy, even unusable LIVE copies."""
+        streams = {}
+        for src in store.sources(bk, now, fixtures=False):
+            fixtures = tuple(fx for fid in targets
+                             if (fx := store.entry_fixture(bk, src.source, fid)) is not None)
+            if fixtures:
+                tokens = {fx.id: hit[2] for fx in fixtures
+                          if (hit := store.fixture(bk, src.source, fx.id, now)) is not None}
+                revisions = {fx.id: store.track_content(bk, src.source, fx.id) for fx in fixtures}
+                streams[src.source] = replace(src, fixtures=fixtures, fixture_tokens=tokens, fixture_revisions=revisions)
+        return streams
+
+    def _alert_identity(self, active, lane, lanes, evidence, cleared, now, *, snap=None, seen=None) -> bool:
+        """Under the store lock, repeat the scan's identity verdict from the native header index.
+
+        A rival can have an ID outside the queued legs. `seen` collects the
+        streams of all candidates; `snap` then drops the unavailable ones.
+        """
+        def usable(pair):
+            if pair not in snap.owners:
+                return True  # appeared after the producer read, so it cannot be excused
+            state, owners = snap.avail.get(pair), self.hub._mirrored(*pair)
+            return len(owners) == 1 if state is None else state[0] is None and len(owners) <= 1
+
+        def lookup(*args, books=lanes, **kwargs):
+            for name in books:
+                for book, source, fx in lanes[name].store.identity_candidates(*args, **kwargs):
+                    if seen is not None:
+                        seen[book, source] = None
+                    elif not usable((book, source)):
+                        continue
+                    yield book, source, fx
+
+        sb, _, native = active
+        if native is None:
+            return (verify_event_group(sb.event, evidence)
+                    and current_cohort(sb.event, evidence, now, lookup,
+                                       spelling=bool(lane.params.get("spelling_tolerance", True))))
+
+        # A diagnostic pair has no proof. Put every other header of its books
+        # through the scan's own ambiguity rules, one at a time to stay linear.
+        books = {event.identity_source[0]: event.identity_source[0] for event in native.values()}
+        members, resolved = [[event] for event in native.values()], SimpleNamespace(confirmed=(), decisions=())
+
+        def paired(**rival):
+            plan = confidence.candidates(members, evidence, resolved, books, now, rules=lane.rules, **rival)
+            return any(set(ids) == native.keys() for ids, _ in plan.groups)
+
+        if not paired():
+            return False
+        for event in native.values():
+            for book, source, fx in lookup(event.sport, event.live, event.native_start, event.refs.values(),
+                                           now, books=books, window_sec=lane.rules.index_window(event.sport)):
+                head = bridge.native_event(fx, book, source)
+                if head is None:
+                    if not paired(incomplete=[(book, source, fx)]):
+                        return False
+                    continue
+                key = evidence.revision, source, confidence.header_key(head)
+                if key not in cleared:
+                    if not paired(witnesses=[head]):
+                        return False
+                    cleared.add(key)
+        return True
+
+    def _alert_snapshot(self, legs, until, active, identity) -> Snapshot | None:
+        """Use Hub authority for just these fixtures, including competing streams.
+
+        Hub.snapshot() can inherit an enclosing scan's old Check. A full new
+        snapshot would also index every fixture of each participating book.
+        """
+        targets = {}
+        for leg in legs:
+            targets.setdefault(leg["bookmaker"], set()).add(leg["fixture"])
+        rivals = {}
+        with _alert_lock(self.hub._stores_lock, until) as acquired:
+            if not acquired:
+                return None
+            with _alert_lock(self.hub._lock, until) as acquired:
+                if not acquired or not targets.keys() <= self.hub._lanes.keys():
+                    return None
+                lanes = dict(self.hub._lanes)
+            now = self._clock()
+            views = {bk: tuple(self._alert_streams(lanes[bk].store, bk, fixtures, now).values())
+                     for bk, fixtures in targets.items()}
+            identity(active, lanes, now, seen=rivals)
+        pairs = list(dict.fromkeys([(bk, src.source) for bk, streams in views.items() for src in streams] + [*rivals]))
+        avail = self.hub._available(pairs, self._clock())  # Fleet I/O outside shared locks
+        owners = {pair: self.hub._mirrored(*pair) for pair in pairs}
+        return Snapshot(now, views, owners, avail, lanes)
+
+    @staticmethod
+    def _alert_producers(avail):
+        # A silent producer's reason contains a changing elapsed time.
+        return {pair: (state[0] is None, state[1]) for pair, state in avail.items() if state is not None}
+
+    def _alert_heartbeats_current(self, avail, now):
+        """Recheck only Fleet's in-memory state after producer and policy I/O."""
+        for (book, source), state in avail.items():
+            if state is None or state[0] in ("producer_removed", "bookmaker_not_allowed"):
+                continue
+            # Fleet.available sampled `now` before reading the producer file.
+            # Resolve only the target instance; never scan all producers/streams.
+            instances = self.hub.fleet.instances
+            *owner, native = source.split("/", 2)
+            inst = instances.get(tuple(owner)) if owner else (
+                next(iter(instances.values())) if len(instances) == 1 else None)
+            stream = inst.streams.get((book, native)) if inst else None
+            ready = (stream is not None and stream.run == inst.run and not inst.bye
+                     and inst.last_seen is not None and now - inst.last_seen <= STALE_SEC)
+            if ready != (state[0] is None):
+                return False
+        return True
+
+    def _alert_snapshot_current(self, snap: Snapshot, until, active, identity, *, wait) -> bool | None:
+        """Fence updates during authority resolution or a wait for the search lock.
+
+        A source cursor also advances on unrelated matches. Compare each target
+        across all streams, including absent copies. Tracked revisions catch
+        price changes and reversals; continuity catches interruptions.
+        Rival fixtures have other IDs, so look them up again as well.
+        Only a busy lock can return None and permit another external read.
+        """
+        with _alert_lock(self.hub._stores_lock, until, wait=wait) as acquired:
+            if not acquired:
+                return None
+            # A new book can now carry a conflicting audited reference. Copy
+            # the lane map under the shared store lock so even a newly created
+            # lane cannot receive data between this read and the identity check.
+            with _alert_lock(self.hub._lock, until, wait=wait) as acquired:
+                if not acquired:
+                    return None
+                lanes = dict(self.hub._lanes)
+            now = self._clock()
+            for bk, streams in snap.views.items():
+                if lanes.get(bk) is not snap.lanes[bk]:
+                    return False
+                store = lanes[bk].store
+                targets = {fx.id for stream in streams for fx in stream.fixtures}
+                current = self._alert_streams(store, bk, targets, now)
+                if len(current) != len(streams):
+                    return False
+                for old in streams:
+                    new = current.get(old.source)
+                    if (new is None or old.epoch != new.epoch or old.usable != new.usable
+                            or snap.owners[bk, old.source] != self.hub._mirrored(bk, old.source)
+                            or (old.usable and new.deadline < old.deadline)
+                            or new.fixture_tokens != old.fixture_tokens
+                            or new.fixture_revisions != old.fixture_revisions):
+                        return False
+            return identity(active, lanes, now, snap=snap)
+
+    @staticmethod
+    def _market_only(fx, market):
+        return (fx.complete and not fx.extra.get("partial_overview")
+                and market.extra.get("partial_source") is None
+                and not any("confirmed_at" in s.extra or "cdp" in s.extra for s in market.selections))
+
+    def _market_deadlines(self, initial, until):
+        """Bind unstamped markets to the original proof while queueing the alert.
+
+        A missing selection timestamp can also mean the refresh ACK lacked
+        detail. Only allow market-only evidence observed at the proof time.
+        """
+        rv = initial["revalidation"]
+        deadlines = {}
+        if not isinstance(self.hub, Hub):
+            return deadlines
+        for proof in rv["legs"]:
+            if proof.get("selection_confirmed_at") is not None:
+                continue
+            bk, fid, mid, sid = key = _leg_key(proof, "fixture_id")
+            lane = self.hub.lane(bk, create=False)
+            if lane is None:
+                continue
+            with _alert_lock(self.hub._stores_lock, until) as acquired:
+                if not acquired:
+                    return {}
+                hit = lane.store.fixture(bk, proof["source"], fid, self._clock())
+            if not hit or hit[2] != proof["continuity"]:
+                continue
+            fx, end, _ = hit
+            market = next((m for m in fx.markets if m.id == mid), None)
+            if not market or market.status != OPEN or not self._market_only(fx, market):
+                continue
+            at, _ = market_confirmed_at(fx, market, strict=True)
+            if (at is not None and at == proof["confirmed_at"] and
+                    any(s.id == sid and s.offered and s.price == proof["price"]
+                        and s.role == proof["native_role"] for s in market.selections)):
+                deadlines[key] = min(end, fx.start, at + (market.max_age or fx.max_age))
+        return deadlines
+
+    def _alert_offer_deadline(self, view, proofs, revalidator, snap, market_deadlines) -> float | None:
+        """Check native offers and retain their earliest expiry through the final lock wait."""
+        now = self._clock()
+        deadline = math.inf
+        for leg in view["legs"]:
+            key = _leg_key(leg, "fixture")
+            proof = proofs[key]
+            if (not leg.get("source") or leg["source"] != proof["source"]
+                    or leg["outcome"] != proof["outcome"]):
+                return None
+            bk, src, fid, mid = leg["bookmaker"], leg["source"], leg["fixture"], leg["market_id"]
+            hit = (snap.current(bk, src, fid, mid) if snap is not None
+                   else self.hub.current_fixture(bk, src, fid, now, market_id=mid))
+            if not hit or hit[2] != proof["continuity"]:
+                return None
+            if hit[1] is not None:
+                deadline = min(deadline, hit[1])
+            fx = hit[0]
+            if fx.live or fx.identity_conflict or bridge._fixture_reason(fx, now):
+                return None
+            until = _num(proof.get("native_valid_until"))
+            if until is None:
+                return None
+            deadline = min(deadline, until)
+            market = next((m for m in fx.markets if m.id == mid), None)
+            if (not market or market.status != OPEN or market.type_id != leg.get("type_id")
+                    or _sem_dict(market.semantics) != leg.get("semantics")):
+                return None
+            if snap is not None and not any(m.id == mid and key and not why
+                                            for m, key, why, _ in bridge._decide(fx, now)):
+                return None
+            sel = next((s for s in market.selections if s.id == leg["selection_id"]), None)
+            if (not sel or not sel.offered or selection_min_multiple(sel) > 1 or sel.price != leg["price"]
+                    or sel.role != proof["native_role"] or sel.role != leg.get("native_role")):
+                return None
+            # The settlement verdict was derived from these native labels, not only from IDs.
+            if snap is not None and (
+                    (fx.name, market.name, sel.name) != tuple(
+                        leg.get(k) for k in ("event_name", "market_name", "selection_name"))
+                    or leg.get("tipsport_total_pair") and market.extra.get("tipsport_total_pair") is not True):
+                return None
+            at, _ = market_confirmed_at(fx, market, strict=True)
+            if at is None or not proof["confirmed_at"] <= at <= now + revalidator.policy.clock_ahead_sec:
+                return None
+            prior = proof.get("selection_confirmed_at")
+            stamp = selection_stamp(sel)
+            if prior is not None or stamp is not None:
+                if stamp is None or not max(prior or at, at) <= stamp <= now:
+                    return None
+            elif snap is not None or at > proof["confirmed_at"]:
+                # The newer market cannot renew a proof or cover a retained selection.
+                if not self._market_only(fx, market) or (snap is not None and key not in market_deadlines):
+                    return None
+                at = proof["confirmed_at"]
+            # The replacement can have a longer max_age, even at the same
+            # timestamp or with newly added selection receipts.
+            if key in market_deadlines:
+                deadline = min(deadline, market_deadlines[key])
+            deadline = min(deadline, fx.start, at + (market.max_age or fx.max_age))
+            if view.get("max_age"):
+                deadline = min(deadline, at + view["max_age"])
+        return deadline
+
     def _alert(self, key: str, episode=None) -> None:
-        """Telegram pre aktuálne preverené PREMATCH kurzy. Volá sa VÝLUČNE mimo
-        _lock (kandidátska epizóda zachytená pod zámkom); refresh pod vlastným
-        zámkom v alerter workeri. Bez injektovaného alertera no-op."""
+        """Telegram pre aktuálne preverené PREMATCH kurzy. Volá sa výlučne mimo _lock."""
         alerter = getattr(self, "telegram_alerter", None)
-        if alerter is None or not getattr(alerter, "enabled", False):
+        if episode is None or alerter is None or not getattr(alerter, "enabled", False):
+            return
+        # A single budget includes admission, queueing and all attempts. The
+        # feed clock is independent and can stand still even during contention.
+        decision_until = time.monotonic() + 1.0
+        with _alert_lock(self._lock, decision_until) as acquired:
+            if not acquired:
+                return
+            lane, revalidator, worker = self.lanes.get("A"), self.revalidator, self._worker_id
+            run = self._current_run_id_locked()
+        if lane is None or revalidator is None:
             return
 
         def refresh(_):
-            with self._lock:
-                lane = self.lanes.get("A")
-                if lane is None:
+            with _alert_lock(self._lock, decision_until) as acquired:
+                if not acquired:
                     return None
-                return next((v for v in lane.view(self.running) if v.get("key") == key), None)
+                row = lane.opps.get(key)
+                if not row or not self.running or self.lanes.get("A") is not lane:
+                    return None
+                frozen = copy.copy(lane)
+                frozen.opps = {key: _clone_opp(row)}
+            # Lane.view reads history. Keep that I/O off the search lock.
+            return _clone_opp(frozen.view(True)[0])
+
+        def verify_offer(view, read_policy):
+            prior = view["revalidation"]
+            proofs = {_leg_key(p, "fixture_id"): p for p in prior["legs"]}
+            if prior.get("force_fresh") and any(
+                    p.get("status") != "refreshed" or p["confirmed_at"] < prior["requested_at"]
+                    for p in proofs.values()):
+                return False
+            if (prior.get("force_fresh") or market_deadlines) and any(
+                    prior.get(k) != initial["revalidation"].get(k)
+                    for k in ("generation", "requested_at", "completed_at", "legs")):
+                return False
+            window = "manual_review_until" if prior["status"] == "estimated" else "actionable_until"
+            stop_at = min(decision_until, time.monotonic() + (view[window] - self._clock()))
+            snap, evidence, cleared = None, None, set()
+
+            def identity(active, lanes, now, **view):  # with the latest registry read
+                return self._alert_identity(active, lane, lanes, evidence, cleared, now, **view)
+
+            if isinstance(self.hub, Hub):
+                evidence = evidence_snapshot(now=self._clock())
+                with _alert_lock(self._lock, stop_at) as acquired:
+                    scanned = lane._active.get(key) if acquired else None
+                if scanned is None:
+                    return False
+                snap = self._alert_snapshot(view["legs"], stop_at, scanned, identity)
+                if snap is None:
+                    return False
+            deadline = self._alert_offer_deadline(view, proofs, revalidator, snap, market_deadlines)
+            if deadline is None:
+                return False
+            # Only tighten the worker's private copy. Telegram applies its
+            # configured minimum to this window at the final clock read.
+            view[window] = min(view[window], deadline)
+            stop_at = min(stop_at, time.monotonic() + (deadline - self._clock()))
+
+            def current_locked(*, wait):
+                row = lane.opps.get(key)
+                if (not self.running or self._worker_stopping or self._worker_id != worker
+                        or self._current_run_id_locked() != run or self.lanes.get("A") is not lane
+                        or self._archive_ram_blocked()
+                        or self.revalidator is not revalidator or self.telegram_alerter is not alerter
+                        or not row or any(row.get(k) != view.get(k) for k in (
+                            "state", "live", "active_since", "identity_verified",
+                            "identity_provisional", "settlement", "settlement_status", "settlement_tiers",
+                            "klass", "pending_recheck", "event", "market", "publication_verified"))):
+                    return False
+                # A resync between _check and revalidation can give the same IDs and
+                # prices a new token. Bind the proof to the original scan as well.
+                active = getattr(lane, "_active", {}).get(key)
+                if snap is not None and not active:
+                    return False
+                # state() can renew the same active identity. Keep the formatted
+                # view's earlier limit and reject any shortening or unbacked edit.
+                if row.get("identity_valid_until") != view.get("identity_valid_until"):
+                    until = _num(row.get("identity_valid_until"))
+                    previous = _num(view.get("identity_valid_until"))
+                    if (not active or until is None or previous is None or until < previous
+                            or until != active[0].identity_valid_until):
+                        return False
+                if active and any(l.quote.continuity is None
+                                  or l.quote.continuity != proofs[_leg_key(v, "fixture")]["continuity"]
+                                  for l, v in zip(active[0].legs, view["legs"], strict=True)):
+                    return False
+                rv = revalidator.state_for(key)
+                if any(rv.get(k) != prior.get(k) for k in (
+                        "generation", "status", "episode_since", "fingerprint", "requested_at", "completed_at", "legs",
+                        "allocation", "force_fresh", "quotes_fresh", "guarantee_verified")):
+                    return False
+                if snap is not None:
+                    same = self._alert_snapshot_current(snap, stop_at, active, identity, wait=wait)
+                    if not same:
+                        return same
+                now = self._clock()
+                if now >= view[window] or time.monotonic() >= stop_at:
+                    return False
+                if not wait and producers and not self._alert_heartbeats_current(available, now):
+                    return False
+                if published or view["publication_verified"]:
+                    return lane._publication_proof(row, rv, rv.get("allocation"), now=now)
+                if rv["status"] == "estimated":
+                    return lane._estimated_live(row, rv, running=True, row_now=now)
+                return lane._current_proof(row, rv, rv.get("allocation"), now=now)
+
+            producers = self._alert_producers(snap.avail) if snap is not None else {}
+            # Only contention can retry. Keep the original snapshot, tokens and
+            # deadline; a withdrawal or an observed change is terminal.
+            for attempt in range(3):
+                with _alert_lock(self._lock, stop_at) as acquired:
+                    if not acquired or not current_locked(wait=True):
+                        return False
+                # Neither policy nor Fleet file I/O may hold shared locks.
+                if producers:
+                    if time.monotonic() >= stop_at:
+                        return False
+                    available = self.hub._available(snap.owners, self._clock())
+                    if self._alert_producers(available) != producers:
+                        return False
+                if time.monotonic() >= stop_at or not read_policy(
+                        stop_at=stop_at, recheck_limits=bool(producers or attempt)):
+                    return False
+                if snap is not None:
+                    evidence = evidence_snapshot(now=self._clock())
+                # If a writer intervenes, wait within the same budget and
+                # repeat the external reads before attempting the final check.
+                with _alert_lock(self._lock, stop_at, wait=False) as acquired:
+                    if acquired:
+                        same = current_locked(wait=False)
+                        if same is not None:
+                            return same
+            return False
 
         try:
-            if episode is not None:
-                alerter.notify(refresh(key), refresh=refresh, episode=episode)
+            initial = refresh(key)
+            if not initial:
+                return
+            published = initial["publication_verified"]
+            market_deadlines = self._market_deadlines(initial, decision_until)
+            alerter.notify(initial, refresh=refresh, episode=episode, verify_offer=verify_offer,
+                           decision_until=decision_until)
         except Exception as exc:  # noqa: BLE001
             log.warning("Telegram alert zlyhal: %s", type(exc).__name__)
 

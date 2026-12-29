@@ -14,12 +14,12 @@ from pathlib import Path
 
 from ...arbitrage import find_surebets
 from ...ingestion import bridge, testkit, wire
-from ...ingestion.contract import Health, from_json, to_json
+from ...ingestion.contract import Health, from_json, market_min_multiple, selection_stamp, to_json
 from ...ingestion.store import OddsStore
 from ...matcher import merge_sources
 from . import INFO
 from .cdp_source import CaptureSource, _REFRESH_LEAD
-from .mapping import PRE_MAX_AGE, prematch_fixture
+from .mapping import PRE_MAX_AGE, prematch_fixture, retain_limits
 
 FIX = Path(__file__).with_name("fixtures")
 AT = 1795040765.0            # ~2026-11-18 22:26 UTC (HAR podľa zostavy stop) – čas zachytenia záznamov
@@ -1669,6 +1669,998 @@ def _sel(tip: str, name: str, odds: float, *, locked: bool = False, enabled: boo
     return {"type": "selection", "tip": tip, "name": name, "odds": odds, "locked": locked, "enabled": enabled}
 
 
+def _limit_capture(kind, offset, limit, *, count=1, price=2.06, locked=False, cells=None, typ=122, line=None,
+                   teams=("Axelion", "Quorvantis"), rules=None):
+    at = AT + offset
+    event = {"sportEventId": "71", "sportId": 1, "matchTemplate": "H2H", "participants": list(teams),
+             "tournamentName": "Lunaris", "tournamentId": 81, "betCount": count, "isLive": False,
+             "expiration": datetime.fromtimestamp(AT + 7200, timezone.utc).isoformat()}
+    if cells is None:
+        cells = [_sel("49", "áno", price, locked=locked), _sel("50", "nie", 1.72)]
+    bet = {"betId": "91", "marketId": typ, "sportEventId": "71", "bettingState": "RUNNING",
+           "header": "Axelion - Quorvantis Obaja dajú gól" if typ == 122 else "Zápas", "selectionGrid": [cells]}
+    if rules is not None:
+        bet["validationRules"] = rules
+    elif limit is not None:
+        bet["validationRules"] = {"minMultiple": limit}
+    if line is not None:
+        bet["betParams"] = [line]
+    data = {"sportEvents": [event], "bets": [bet], "markets": [{"marketId": typ}], "boxes": [{"betIds": ["91"]}],
+            "hasMoreBets": False}
+    if kind == "detail":
+        return _detail(data, at)
+    assert kind == "list"
+    return page(data, at, pid=str(int(at * 1000)), started=at, end="done")
+
+
+def _check_limit_readers(restricted_at):
+    """Rovnaké ceny a ID: zmení sa len minimum. Obe čítačky už majú uložený export aj základ vektorov."""
+    from ...ingestion import vectors
+    from ...ingestion.store import APPLIED
+    from ...inspector.hub import Hub
+
+    def clock():
+        return AT + 5
+
+    book = INFO.bookmaker
+    src = CaptureSource(clock=clock)
+    gateway, scanner = OddsStore(clock), OddsStore(clock, identity_index=True)
+    hub = Hub([], {}, clock=clock)
+    try:
+        stores = (scanner, hub.lane(book).store)
+        bases = [({}, {}), ({}, {})]
+        cursor = ()
+        revisions = [None, None]
+        listed = None
+        assert src.accept(_limit_capture("list", 0, 1)) is None
+        for kind, at, minimum in (("detail", 1, 1), ("list", 2, 1), ("list", restricted_at, 2), ("detail", 4, 1)):
+            assert src.accept(_limit_capture(kind, at, minimum)) is None
+            batch, = src.collect()
+            assert gateway.apply(batch).status == APPLIED
+            delta = gateway.changes(book, "prematch", *cursor, market_level=True)
+            cursor = (delta.epoch, delta.seq)
+            for i, (store, (encode, decode)) in enumerate(zip(stores, bases)):
+                head, *rows = map(json.loads, vectors.encode(delta, encode))
+                assert store.apply(vectors.decode(head, rows, decode)).status == APPLIED
+                view, = store.sources(book, clock())
+                assert view.usable and not view.rejects
+                fx, = view.fixtures
+                m, = fx.markets
+                assert (fx.id, m.id, m.semantics.family) == ("71", "91", "btts")
+                assert [(s.id, s.role, s.price, selection_stamp(s)) for s in m.selections] == [
+                    ("49", "yes", 2.06, AT + at), ("50", "no", 1.72, AT + at)]
+                assert m.confirmed_at == AT + at and m.extra["evidence"]
+                if kind == "list":
+                    assert m.transport == "CDP:list" and m.extra["detail_confirmed_at"] == fx.confirmed_at == AT + 1
+                assert market_min_multiple(m) == minimum
+                assert view.fixture_revisions[fx.id] != revisions[i]
+                revisions[i] = view.fixture_revisions[fx.id]
+            assert len(batch.fixtures) == len(delta.fixtures) == 1
+            assert not delta.market_confirmed and not delta.selection_confirmed
+            if kind == "list" and minimum == 1:
+                listed = delta.fixtures[0].markets[0]
+            if minimum == 2 and restricted_at == 2:
+                # Dataclass rovnosť ignoruje extra. Aj samotná zmena minima musí nahradiť obsah.
+                assert m == listed and market_min_multiple(listed) == 1
+                assert m.extra == {**listed.extra, "min_multiple": 2}
+                assert [s.extra for s in m.selections] == [s.extra for s in listed.selections]
+            for events, report in (bridge.export(scanner, book, False, clock()), hub.export(book, False, clock())):
+                assert (report.quotes, report.market_rejections["combo_only"]) == ((0, 1) if minimum == 2 else (2, 0))
+                assert bool(events) == (minimum == 1)
+    finally:
+        hub.close()
+
+
+def test_min_multiple_newer_list_masks_both_readers():
+    _check_limit_readers(3)
+
+
+def test_min_multiple_same_time_list_replaces_content_in_both_readers():
+    _check_limit_readers(2)
+
+
+def test_min_multiple_unchanged_rule_keeps_compact_confirmations():
+    for limit in (None, 1, 2):
+        src = CaptureSource(clock=lambda: AT + 4)
+        assert src.accept(_limit_capture("list", 0, 1)) is None
+        assert src.accept(_limit_capture("detail", 1, limit)) is None
+        assert src.accept(_limit_capture("list", 2, limit)) is None
+        initial, = src.collect()
+        assert market_min_multiple(initial.fixtures[0].markets[0]) == (limit or 1)
+        for at in (2, 3):
+            assert src.accept(_limit_capture("list", at, limit)) is None
+            delta, = src.collect()
+            assert not delta.fixtures and not delta.confirmed and not delta.removed
+            assert delta.market_confirmed == (() if at == 2 else (("71", "91", AT + 3),))
+            assert len(delta.selection_confirmed) == (0 if at == 2 else 2)
+
+
+def _limit_markets(*captures):
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in captures:
+        assert src.accept(item) is None
+    batch, = src.collect()
+    fx, = batch.fixtures
+    return fx.markets
+
+
+def test_min_multiple_tie_with_detail_only_tightens_without_repricing():
+    seed = _limit_capture("list", 0, 1)
+    detail = _limit_capture("detail", 2, 1)
+    restricted = _limit_capture("list", 2, 3, price=1.94)
+    for captures in ((seed, detail, restricted), (restricted, detail),
+                     (seed, detail, _limit_capture("detail", 2, 3, price=1.94))):
+        m, = _limit_markets(*captures)
+        assert market_min_multiple(m) == 3
+        assert m.transport == "CDP:detail" and m.confirmed_at == AT + 2 and m.selections[0].price == 2.06
+
+
+def test_min_multiple_equal_list_or_partial_never_reprices_or_reopens():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for kind in ("list", "detail"):
+        for first, second in ((1, 3), (3, 1)):
+            m, = _limit_markets(*seed, _limit_capture(kind, 2, first, count=2),
+                                _limit_capture(kind, 2, second, count=2, price=1.94))
+            assert market_min_multiple(m) == 3 and m.confirmed_at == AT + 2
+            assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 2
+        # Bez obmedzenia na AKO musí aj naďalej fungovať pôvodná blokácia výberu.
+        locked, = _limit_markets(*seed, _limit_capture(kind, 2, 1, count=2),
+                                 _limit_capture(kind, 2, 1, count=2, locked=True))
+        assert not locked.selections[0].offered and selection_stamp(locked.selections[0]) is None
+
+
+def test_min_multiple_tied_detail_preserves_already_proven_prices():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for kind in ("list", "detail"):
+        for first, second in ((1, 3), (3, 1)):
+            m, = _limit_markets(*seed, _limit_capture(kind, 2, first, count=2),
+                                _limit_capture("detail", 2, second, price=1.94))
+            assert market_min_multiple(m) == 3 and m.confirmed_at == AT + 2
+            assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 2
+
+
+def test_min_multiple_different_selection_line_or_fixture_never_updates_detail():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for cells in ([_sel("99", "áno", 1.94), _sel("50", "nie", 1.88)],
+                  [_sel("49", "nie", 1.94), _sel("50", "áno", 1.88)]):
+        m, = _limit_markets(*seed, _limit_capture("list", 2, 2, cells=cells))
+        assert market_min_multiple(m) == 1 and m.confirmed_at == AT + 1
+        assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 1
+
+    def totals(kind, at, line, limit):
+        cells = [_sel("49", f"menej ako {line}", 1.80), _sel("50", f"viac ako {line}", 1.94)]
+        return _limit_capture(kind, at, limit, typ=3675, line=line, cells=cells)
+
+    m, = _limit_markets(totals("list", 0, 1.5, 1), totals("detail", 1, 1.5, 2), totals("list", 2, 2.5, 1))
+    assert m.semantics.line == 1.5 and market_min_multiple(m) == 2 and m.confirmed_at == AT + 1
+    alien = _limit_capture("detail", 3, 1, teams=("Axelion", "Polaris"))
+    src = CaptureSource(clock=lambda: AT + 4)
+    for capture in (*seed, _limit_capture("list", 2, 2), alien):
+        assert src.accept(capture) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.identity_conflict and market_min_multiple(fx.markets[0]) == 2
+    assert fx.markets[0].confirmed_at == AT + 2
+
+
+def test_min_multiple_requires_newer_explicit_complete_detail_to_relax():
+    seed = _limit_capture("list", 0, 1)
+    restricted = _limit_capture("detail", 1, 3)
+    for update in (_limit_capture("list", 2, 1), _limit_capture("list", 2, None),
+                   _limit_capture("detail", 2, 1, count=2),
+                   *(_limit_capture("detail", 2, None, rules=v) for v in ({}, [], {"minMultiple": None}, "1")),
+                   *(_limit_capture("detail", 2, v) for v in (None, True, 0, -1, 1.0, "1"))):
+        m, = _limit_markets(seed, restricted, update)
+        assert market_min_multiple(m) == 3
+        released, = _limit_markets(seed, restricted, update, _limit_capture("detail", 3, 1))
+        assert market_min_multiple(released) == 1 and released.semantics.family == "btts"
+    # Ani následný odomknutý zoznam bez pravidiel nesmie odkryť predtým zamaskovaný kurz.
+    m, = _limit_markets(seed, _limit_capture("detail", 1, 1), _limit_capture("list", 2, 2, locked=True),
+                        _limit_capture("list", 3, None))
+    assert m.selections[0].offered and market_min_multiple(m) == 2
+    legacy, = _limit_markets(_limit_capture("list", 0, None), _limit_capture("detail", 1, None),
+                             _limit_capture("list", 2, None, price=2.08))
+    assert market_min_multiple(legacy) == 1 and legacy.selections[0].price == 2.08
+    assert legacy.confirmed_at == AT + 2 and legacy.extra["detail_confirmed_at"] == AT + 1
+
+
+def test_min_multiple_late_list_and_concurrent_detail_keep_capture_order():
+    initial = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    pending = (*initial, _limit_capture("list", 4, 2, price=2.08), _limit_capture("detail", 3, 1))
+    m, = _limit_markets(*pending)
+    assert m.extra["detail_confirmed_at"] == AT + 3 and market_min_multiple(m) == 2
+    assert m.selections[0].price == 2.08 and selection_stamp(m.selections[0]) == AT + 4
+    restored, = _limit_markets(*pending, _limit_capture("detail", 6, 1), _limit_capture("list", 5, 3, price=1.98))
+    assert market_min_multiple(restored) == 1 and restored.confirmed_at == AT + 6
+    assert restored.selections[0].price == 2.06 and selection_stamp(restored.selections[0]) == AT + 6
+
+
+def test_min_multiple_partial_grid_blocks_both_parts_without_renewal():
+    cells = [_sel("49", "Axelion", 2.0), _sel("88", "remíza", 3.4), _sel("50", "Quorvantis", 3.6),
+             _sel("52", "1X", 1.30), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]
+    initial = (_limit_capture("list", 0, 1, cells=cells, typ=361), _limit_capture("detail", 1, 1, cells=cells, typ=361))
+    full = _limit_markets(*initial, _limit_capture("list", 3, 2, cells=cells, typ=361))
+    assert {m.id for m in full} == {"91", "91/double"}
+    assert all(m.confirmed_at == AT + 3 and market_min_multiple(m) == 2 for m in full)
+    for kind in ("list", "detail"):
+        markets = _limit_markets(*initial, _limit_capture(kind, 3, 2, cells=cells[:1], typ=361, count=2))
+        assert {m.id for m in markets} == {"91", "91/double"}
+        for m in markets:
+            assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 1
+            assert all(selection_stamp(s) == AT + 1 for s in m.selections)
+    other = _limit_markets(*initial, _limit_capture("list", 3, 2))
+    assert all(m.confirmed_at == AT + 1 and market_min_multiple(m) == 1 for m in other)
+
+
+def test_min_multiple_reused_bet_id_keeps_tip_sets_per_definition():
+    # Neúplný detail môže k pôvodnému BTTS pridať dvojtip iného typu s rovnakým betId.
+    cells = [_sel("49", "Axelion", 2.0), _sel("88", "remíza", 3.4), _sel("50", "Quorvantis", 3.6),
+             _sel("52", "1X", 1.30), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+            _limit_capture("detail", 2, 1, typ=361, cells=cells, count=2))
+    for typ, tip, expected in ((122, cells[3], (1, 1)), (361, cells[3], (1, 3)),
+                               (122, _sel("49", "áno", 1.94), (3, 1))):
+        main, double = _limit_markets(*seed, _limit_capture("list", 3, 3, typ=typ, cells=[tip]))
+        assert (main.id, main.type_id, double.id, double.type_id) == ("91", "122", "91/double", "361")
+        assert (market_min_multiple(main), market_min_multiple(double)) == expected
+        assert main.selections[0].price == 2.06 and selection_stamp(main.selections[0]) == AT + 1
+        assert main.confirmed_at == AT + 1 and double.confirmed_at == AT + 2
+    restricted = _limit_capture("list", 3, 3, cells=[_sel("49", "áno", 1.94)])
+    main, _ = _limit_markets(*seed, restricted, _limit_capture("list", 4, 1, cells=[cells[3]]))
+    assert market_min_multiple(main) == 3 and main.confirmed_at == AT + 1
+
+
+def test_min_multiple_list_rule_outlives_older_detail_and_missing_evidence():
+    restricted = _limit_capture("list", 2, 2)
+    for following in ((_limit_capture("detail", 3, None),),
+                      (_limit_capture("list", 3, None), _limit_capture("detail", 1, 1))):
+        m, = _limit_markets(restricted, *following)
+        assert market_min_multiple(m) == 2 and m.semantics.family == "btts"
+    # Čas pravidla môže byť novší ako čas ceny. Starší detail ešte nemôže odblokovať sólo.
+    m, = _limit_markets(_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+                        _limit_capture("list", 4, 2, cells=[_sel("49", "áno", 1.94)]),
+                        _limit_capture("detail", 3, 1))
+    assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 3
+    assert m.selections[0].price == 2.06 and selection_stamp(m.selections[0]) == AT + 3
+
+
+def test_min_multiple_first_partial_detail_cannot_release_list_restriction():
+    for limit in (None, 1):
+        m, = _limit_markets(_limit_capture("list", 1, 2), _limit_capture("detail", 2, limit, count=2))
+        assert m.semantics.family == "btts" and market_min_multiple(m) == 2
+
+
+def test_min_multiple_concurrent_detail_can_clear_older_rule_without_reverting_newer_price():
+    # Zoznam s jednotkou sám neodblokuje sólo, ale ani neobnoví čas starého zákazu.
+    pending = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+               _limit_capture("list", 2, 2), _limit_capture("list", 5, 1, price=2.08))
+    blocked, = _limit_markets(*pending)
+    assert market_min_multiple(blocked) == 2
+    released, = _limit_markets(*pending, _limit_capture("detail", 4, 1))
+    assert market_min_multiple(released) == 1 and released.extra["detail_confirmed_at"] == AT + 4
+    assert released.selections[0].price == 2.08 and selection_stamp(released.selections[0]) == AT + 5
+
+
+def _limit_gap(at, *, other=False):
+    item = _limit_capture("detail", at, None, count=int(other))
+    data = item["data"]
+    if other:
+        data["bets"][0]["betId"] = "92"
+        data["boxes"][0]["betIds"] = ["92"]
+    else:
+        data.update(bets=[], markets=[], boxes=[])
+    return item
+
+
+def test_min_multiple_gap_preserves_only_rule_on_full_and_partial_return():
+    for other in (False, True):
+        gap = _limit_gap(2, other=other)
+        seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 3), gap)
+        assert [(m.id, market_min_multiple(m)) for m in _limit_markets(*seed)] == ([("92", 1)] if other else [])
+        for count, limit in ((1, None), (2, 1), (1, True), (1, "1")):
+            back = _limit_capture("detail", 4, limit, count=count, price=1.94)
+            m = next(m for m in _limit_markets(*seed, back) if m.id == "91")
+            assert market_min_multiple(m) == 3 and m.extra["min_multiple_at"] == AT + 1
+            assert m.confirmed_at == AT + 4 and m.selections[0].price == 1.94
+            assert all(selection_stamp(s) == AT + 4 for s in m.selections)
+            released, = _limit_markets(*seed, back, _limit_capture("detail", 5, 1))
+            assert market_min_multiple(released) == 1
+
+
+def test_min_multiple_gap_refuses_unproven_release():
+    seed = (_limit_capture("list", 0, 2), _limit_gap(1))
+    missing_start = _limit_capture("detail", 2, 1)
+    missing_start["data"]["sportEvents"][0].pop("expiration")
+    duplicate = _limit_capture("detail", 2, 1, count=2)
+    duplicate["data"]["bets"].append(_limit_capture("detail", 2, 3)["data"]["bets"][0])
+    for attempt in (missing_start, duplicate, _limit_capture("detail", 2, 1, teams=()),
+                    _limit_capture("detail", 2, 1, cells=[_sel("49", "áno", 1.94)]),
+                    _limit_capture("detail", 2, 1, cells=[_sel("99", "áno", 1.94), _sel("50", "nie", 1.72)]),
+                    _limit_capture("list", 2, 1), _limit_capture("detail", 1, 1)):
+        m, = _limit_markets(*seed, attempt, _limit_capture("detail", 3, None))
+        assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 3
+
+
+def test_min_multiple_gap_keeps_new_barriers_and_capture_order():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for kind in ("detail", "list"):
+        tied = _limit_capture(kind, 2, 3)
+        gap = _limit_gap(2)
+        for pair in ((tied, gap), (gap, tied)):
+            m, = _limit_markets(*seed, *pair, _limit_capture("detail", 3, None))
+            assert market_min_multiple(m) == 3
+    absent = (*seed, _limit_capture("list", 2, 3), _limit_gap(3))
+    latest = _limit_capture("list", 5, 2)
+    for at in (4, 5):
+        # Úplná jednotka ruší 3 z t2. Zákaz 2 z t5 je novší alebo súčasný.
+        release = _limit_capture("detail", at, 1)
+        for pair in ((latest, release), (release, latest)):
+            m, = _limit_markets(*absent, *pair)
+            assert market_min_multiple(m) == 2 and m.extra.get("min_multiple_at", m.confirmed_at) == AT + 5
+    m, = _limit_markets(*absent, latest, _limit_capture("detail", 4, None))
+    assert market_min_multiple(m) == 3 and m.extra.get("min_multiple_at", m.confirmed_at) == AT + 5
+    m, = _limit_markets(*absent, latest, _limit_capture("detail", 6, 1))
+    assert market_min_multiple(m) == 1
+    # Obe správy sú pre 92. Čiastočná jednotka na 92 neruší jeho vlastný zákaz.
+    newer = _limit_capture("detail", 6, 1, count=2)
+    late = _limit_capture("list", 5, 3)
+    for item in (newer, late):
+        item["data"]["bets"][0]["betId"] = "92"
+        item["data"]["boxes"][0]["betIds"] = ["92"]
+    gap = (*seed, _limit_capture("detail", 2, 2), _limit_gap(3, other=True))
+    for pair in ((newer, late), (late, newer)):
+        m, = _limit_markets(*gap, *pair)
+        assert m.id == "92" and m.confirmed_at == AT + 6 and market_min_multiple(m) == 3
+    # Skutočne iné ID: oneskorený zákaz 91 sa neprenesie na 92.
+    m, = _limit_markets(*gap, newer, _limit_capture("detail", 2, 3))
+    assert m.id == "92" and m.confirmed_at == AT + 6 and market_min_multiple(m) == 1
+
+
+def test_min_multiple_gap_split_and_reused_id_release_independently():
+    cells = [_sel("49", "Axelion", 2.0), _sel("88", "remíza", 3.4), _sel("50", "Quorvantis", 3.6),
+             _sel("52", "1X", 1.30), _sel("51", "12", 1.28), _sel("53", "X2", 1.75)]
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 2, typ=361, cells=cells),
+            _limit_gap(2), _limit_capture("detail", 3, 1), _limit_gap(4))
+    short = _limit_capture("detail", 5, 1, typ=361, cells=cells[:3])
+    back = _limit_capture("detail", 6, None, typ=361, cells=cells[::-1])
+    markets = _limit_markets(*seed, short, back)
+    assert [(m.id, market_min_multiple(m)) for m in markets] == [("91", 2), ("91/double", 2)]
+    released = _limit_markets(*seed, short, back, _limit_capture("detail", 7, 1, typ=361, cells=cells))
+    assert [market_min_multiple(m) for m in released] == [1, 1]
+
+
+def test_min_multiple_gap_overflow_suspends_only_retained_fixture():
+    many = _limit_capture("detail", 1, 2, count=65)
+    data = many["data"]
+    ids = [str(n) for n in range(91, 156)]
+    data["bets"] = [dict(data["bets"][0], betId=bid) for bid in ids]
+    data["boxes"][0]["betIds"] = ids
+    src = CaptureSource(clock=lambda: AT + 10)
+    for item in (_limit_capture("list", 0, 1), many, _limit_gap(2), _limit_capture("detail", 3, None)):
+        assert src.accept(item) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.status == "suspended" and fx.markets[0].id == "91"
+    moved = _limit_capture("detail", 4, None)
+    moved["data"]["sportEvents"][0]["expiration"] = datetime.fromtimestamp(AT + 10800, timezone.utc).isoformat()
+    assert src.accept(moved) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.status == "open" and market_min_multiple(fx.markets[0]) == 1
+
+
+def _order_capture(kind, at, minimum, **kw):
+    return _limit_capture("list" if kind == "list" else "detail", at, minimum,
+                          count=2 if kind == "partial" else 1, **kw)
+
+
+def test_min_multiple_order_price_and_rule_have_separate_clocks():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    kinds = ("list", "partial", "full")
+    failures = []
+    for older in kinds:
+        ban = _order_capture(older, 3, 2, price=1.94)
+        for newer in kinds:
+            for minimum in (None, 0, 1):
+                price = _order_capture(newer, 4, minimum, price=2.18)
+                expected = 1 if newer == "full" and minimum == 1 else 2
+                for pair in ((ban, price), (price, ban)):
+                    m, = _limit_markets(*seed, *pair)
+                    assert m.semantics.family == "btts" and m.confirmed_at == m.observed_at == AT + 4
+                    assert [(s.price, selection_stamp(s)) for s in m.selections] == [(2.18, AT + 4), (1.72, AT + 4)]
+                    if market_min_multiple(m) != expected or (expected == 2 and m.extra.get("min_multiple_at") != AT + 3):
+                        failures.append((older, newer, minimum, pair[0] is price, market_min_multiple(m)))
+    assert not failures, failures
+
+
+def test_min_multiple_order_ties_keep_first_price_and_block_solo():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for a in ("list", "partial", "full"):
+        for b in ("list", "partial", "full"):
+            for first, second in ((1, 2), (2, 1)):
+                m, = _limit_markets(*seed, _order_capture(a, 3, first, price=2.11),
+                                    _order_capture(b, 3, second, price=1.94))
+                assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 3
+                assert m.selections[0].price == 2.11 and selection_stamp(m.selections[0]) == AT + 3
+
+
+def test_min_multiple_order_late_rule_only_delta_and_locked_selection():
+    for older, newer in (("list", "list"), ("partial", "list"), ("full", "partial"), ("list", "full")):
+        src = CaptureSource(clock=lambda: AT + 6)
+        for item in (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+                     _order_capture(newer, 4, None, locked=True, price=2.18)):
+            assert src.accept(item) is None
+        initial, = src.collect()
+        old, = initial.fixtures[0].markets
+        ban = _order_capture(older, 3, 2, price=1.94)
+        assert src.accept(ban) is None
+        delta, = src.collect()
+        assert len(delta.fixtures) == 1 and not (delta.market_confirmed or delta.selection_confirmed or delta.confirmed)
+        m, = delta.fixtures[0].markets
+        assert market_min_multiple(old) == 1 and m.extra == {**old.extra, "min_multiple": 2, "min_multiple_at": AT + 3}
+        assert m == old and [s.extra for s in m.selections] == [s.extra for s in old.selections]
+        assert m.selections[0].price == 2.18 and not m.selections[0].offered and selection_stamp(m.selections[0]) is None
+        assert src.accept(ban) is None
+        again, = src.collect()
+        assert not (again.fixtures or again.market_confirmed or again.selection_confirmed or again.confirmed)
+
+
+def test_min_multiple_order_gaps_keep_rules_and_release_proof_without_prices():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    for kind in ("list", "partial", "full"):
+        ban = _order_capture(kind, 3, 2)
+        for other in (False, True):
+            gap = _limit_gap(4, other=other)
+            for pair in ((gap, ban), (ban, gap)):
+                markets = _limit_markets(*seed, *pair)
+                assert [(m.id, market_min_multiple(m)) for m in markets] == ([("92", 1)] if other else [])
+                m, = _limit_markets(*seed, *pair, _limit_capture("detail", 5, 0, price=2.19))
+                assert market_min_multiple(m) == 2 and m.extra["min_multiple_at"] == AT + 3
+                assert m.selections[0].price == 2.19 and selection_stamp(m.selections[0]) == AT + 5
+            release = _limit_capture("detail", 3.5, 1)
+            for sequence in ((ban, release, gap), (release, gap, ban), (gap, ban, release)):
+                m, = _limit_markets(*seed, *sequence, _limit_capture("detail", 5, None))
+                assert market_min_multiple(m) == 1 and m.confirmed_at == AT + 5
+
+
+def test_min_multiple_order_before_first_detail_and_unknown_zero():
+    # C1 pozná iba `min_multiple`. Nula sa neexportuje, výstup je zhodný s chýbajúcim pravidlom.
+    ban = _limit_capture("list", 3, 2, price=1.94)
+    newer = _limit_capture("list", 4, 0, price=2.19)
+    assert newer["data"]["bets"][0]["validationRules"] == {"minMultiple": 0}
+    detail = _limit_capture("detail", 1, 1)
+    unknown, = _limit_markets(ban, _limit_capture("list", 4, None, price=2.19), detail)
+    for pair in ((ban, newer), (newer, ban)):
+        m, = _limit_markets(*pair, detail)
+        assert m.confirmed_at == AT + 4 and m.selections[0].price == 2.19
+        assert market_min_multiple(m) == 2 and m.extra["min_multiple_at"] == AT + 3
+        assert "native_min_multiple" not in m.extra and m.extra == unknown.extra
+    for kind in ("list", "partial", "full"):
+        seed = (_limit_capture("list", 0, 1), detail)
+        m, = _limit_markets(*seed, _order_capture(kind, 4, 0))
+        unknown, = _limit_markets(*seed, _order_capture(kind, 4, None))
+        assert not {"min_multiple", "min_multiple_at", "native_min_multiple"} & m.extra.keys()
+        assert m.extra == unknown.extra
+
+
+def test_min_multiple_order_release_cuts_only_earlier_restrictions():
+    from itertools import permutations
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1))
+    newer = _limit_capture("detail", 6, 0, count=2, price=2.19)
+    evidence = (_limit_capture("list", 2, 3), _limit_capture("detail", 3, 1),
+                _limit_capture("detail", 4, 2, count=2), newer)
+    for order in permutations(evidence):
+        m, = _limit_markets(*seed, *order)
+        assert market_min_multiple(m) == 2 and m.extra.get("min_multiple_at") == AT + 4
+        assert m.confirmed_at == AT + 6 and m.selections[0].price == 2.19
+        m, = _limit_markets(*seed, *order, _limit_capture("detail", 5, 1))
+        assert market_min_multiple(m) == 1 and m.confirmed_at == AT + 6
+        assert m.selections[0].price == 2.19 and selection_stamp(m.selections[0]) == AT + 6
+
+
+def test_min_multiple_order_different_picks_and_ids_are_independent():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1), _limit_capture("detail", 4, None))
+    for kind in ("list", "partial", "full"):
+        other = _order_capture(kind, 3, 2)
+        other["data"]["bets"][0]["betId"] = "92"
+        other["data"]["boxes"][0]["betIds"] = ["92"]
+        for capture in (other, _order_capture(kind, 3, 2, typ=92),
+                        _order_capture(kind, 3, 2, cells=[_sel("49", "nie", 2.0), _sel("50", "áno", 1.99)])):
+            m, = _limit_markets(*seed, capture)
+            assert m.id == "91" and m.confirmed_at == AT + 4 and market_min_multiple(m) == 1
+    same = (_limit_capture("detail", 4, None, typ=92), _limit_capture("list", 3, 2, typ=92))
+    m, = _limit_markets(*seed[:2], *same)
+    assert m.type_id == "92" and m.semantics is None and m.note and market_min_multiple(m) == 2
+
+
+def test_min_multiple_order_late_detail_does_not_replace_newer_grid():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 1),
+            _limit_capture("list", 4, None, price=2.18))
+    for tip, expected in (("49", 2), ("99", 1)):
+        late = _limit_capture("detail", 3, 2, cells=[_sel(tip, "áno", 1.94)])
+        m, = _limit_markets(*seed, late)
+        assert m.confirmed_at == m.observed_at == AT + 4 and market_min_multiple(m) == expected
+        assert [(s.id, s.price, selection_stamp(s)) for s in m.selections] == [
+            ("49", 2.18, AT + 4), ("50", 1.72, AT + 4)]
+
+
+def test_min_multiple_order_release_and_unknown_at_same_time():
+    seed = (_limit_capture("list", 0, 1), _limit_capture("detail", 1, 2))
+    one = _limit_capture("detail", 3, 1)
+    zero = _limit_capture("detail", 3, 0)
+    for pair in ((one, zero), (zero, one)):
+        m, = _limit_markets(*seed, *pair)
+        assert market_min_multiple(m) == 1 and m.confirmed_at == AT + 3
+    # Dva úplné súpisy toho istého času sa nezhodujú ani na prítomnosti trhu.
+    gap = _limit_gap(3)
+    for pair in ((one, gap), (gap, one)):
+        m, = _limit_markets(*seed, *pair, _limit_capture("detail", 4, None))
+        assert market_min_multiple(m) == 2 and m.confirmed_at == AT + 4
+
+
+def _roster_steps():
+    """Každá správa prejde ako samostatná dávka vrátane zmien samotného minima."""
+    from ...ingestion.store import APPLIED
+
+    def clock():
+        return AT + 6
+
+    src, store = CaptureSource(clock=clock), OddsStore(clock)
+
+    def step(item):
+        assert src.accept(item) is None
+        batch, = src.collect()
+        assert store.apply(batch).status == APPLIED
+        view, = store.sources(INFO.bookmaker, clock())
+        assert view.usable and not view.rejects
+        fx, = view.fixtures
+        events, report = bridge.export(store, INFO.bookmaker, False, clock())
+        return fx.markets, events, report
+
+    step(_limit_capture("list", 0, 1))
+    _, (ev,), _ = step(_limit_capture("detail", 1, 1))
+    rival = testkit.rival(ev, "OtherBook", {"btts": {"no": 2.08}}, updated=clock())
+
+    def result(state, at, price):
+        (m,), events, report = state
+        assert m.id == "91" and m.confirmed_at == m.observed_at == AT + at
+        assert [(s.id, s.role, s.price, selection_stamp(s)) for s in m.selections] == [
+            ("49", "yes", price, AT + at), ("50", "no", 1.72, AT + at)]
+        found = find_surebets(merge_sources([events, [rival]]), min_profit=0.5, now=clock())
+        return (market_min_multiple(m), m.extra.get("min_multiple_at"), report.quotes,
+                report.market_rejections["combo_only"], [sb.market for sb in found])
+
+    return step, result
+
+
+def test_min_multiple_zero_never_releases_a_ban_in_export():
+    for kind in ("list", "partial", "full"):
+        step, result = _roster_steps()
+        step(_limit_capture("detail", 2, 3))
+        state = step(_order_capture(kind, 4, 0, price=2.10))
+        assert "native_min_multiple" not in state[0][0].extra
+        assert result(state, 4, 2.10) == (3, AT + 2, 0, 1, [])
+        assert result(step(_limit_capture("detail", 5, 1, price=2.12)), 5, 2.12) == (1, None, 2, 0, ["btts"])
+
+
+def test_min_multiple_roster_conflict_survives_partial_return():
+    from itertools import permutations
+
+    messages = {"F": _limit_capture("detail", 3, 1), "G": _limit_gap(3),
+                "P": _order_capture("partial", 4, 0, price=2.10)}
+    blocked = (3, AT + 2, 0, 1, [])
+    failures = []
+    for order in permutations(messages):
+        step, result = _roster_steps()
+        step(_limit_capture("detail", 2, 3))
+        for key in order:
+            state = step(messages[key])
+        partial = result(state, 4, 2.10)
+        back = result(step(_limit_capture("detail", 5, None, price=2.13)), 5, 2.13)
+        if partial != blocked or back != blocked:
+            failures.append(("".join(order), partial, back))
+        assert result(step(_limit_capture("detail", 6, 1, price=2.12)), 6, 2.12) == (1, None, 2, 0, ["btts"])
+    assert not failures, failures
+
+
+def test_min_multiple_roster_release_survives_shorter_list():
+    half = _limit_capture("list", 5, 0, cells=[_sel("49", "áno", 1.93)])
+    full = _limit_capture("detail", 4, 1, price=2.07)
+    failures = []
+    for first, second in ((half, full), (full, half)):
+        for minimum in (None, 0, 1):
+            step, result = _roster_steps()
+            step(_limit_capture("detail", 2, 3))
+            assert not step(_limit_gap(3))[0]
+            step(first)
+            state = step(second)
+            if first is half:
+                m, = state[0]
+                assert m.confirmed_at == m.observed_at == AT + 5 and m.semantics is None
+                assert [(s.id, s.price, selection_stamp(s)) for s in m.selections] == [("49", 1.93, AT + 5)]
+                assert not state[1] and state[2].quotes == 0
+            else:
+                assert result(state, 4, 2.07) == (1, None, 2, 0, ["btts"])
+            back = result(step(_limit_capture("detail", 6, minimum, price=2.10)), 6, 2.10)
+            if back != (1, None, 2, 0, ["btts"]):
+                failures.append((first is half, minimum, back))
+    assert not failures, failures
+
+
+def test_min_multiple_roster_ties_before_or_after_newer_detail():
+    from itertools import permutations
+
+    # Aj zákaz môže prísť posledný. Nula pri rovnakej mriežke jednotke neprotirečí.
+    ban = _limit_capture("detail", 2, 3)
+    release = _limit_capture("detail", 3, 1)
+    back = _limit_capture("detail", 5, None, price=2.13)
+    short = _limit_capture("detail", 3, 0, cells=[_sel("49", "áno", 1.93)])
+    failures = []
+    for other, expected in ((_limit_gap(3), 3), (short, 3), (_limit_capture("detail", 3, 0), 1)):
+        for order in permutations((ban, release, other, back)):
+            m, = _limit_markets(_limit_capture("list", 0, None), *order)
+            assert m.confirmed_at == AT + 5 and m.selections[0].price == 2.13
+            if market_min_multiple(m) != expected:
+                failures.append((expected, tuple(order.index(row) for row in (ban, release, other, back))))
+    assert not failures, failures
+
+
+def test_min_multiple_roster_repeated_prices_do_not_decide_a_release():
+    seed = (_limit_capture("list", 0, None), _limit_capture("detail", 2, 3))
+    one, gap = _limit_capture("detail", 3, 1), _limit_gap(3)
+    prices = tuple(_limit_capture("detail", t, 0, price=2.10 + t / 100) for t in range(4, 11))
+    failures = []
+    for pair, expected in (((one,), 1), ((one, gap), 3), ((gap, one), 3)):
+        for i in range(len(pair) + 1):
+            m, = _limit_markets(*seed, *pair[:i], *prices, *pair[i:])
+            assert m.confirmed_at == selection_stamp(m.selections[0]) == AT + 10
+            assert m.selections[0].price == 2.20
+            if market_min_multiple(m) != expected:
+                failures.append((expected, i, market_min_multiple(m)))
+    assert not failures, failures
+
+
+def _retained_steps():
+    from ...ingestion.store import APPLIED
+
+    now = AT
+    src = CaptureSource(clock=lambda: now)
+    store = OddsStore(clock=lambda: now)
+
+    def step(item):
+        nonlocal now
+        now = max(now, item["captured_at"])
+        assert src.accept(item) is None
+        batch, = src.collect()
+        assert store.apply(batch).status == APPLIED
+        view, = store.sources(INFO.bookmaker, now)
+        assert view.usable and not view.rejects
+        fx, = view.fixtures
+        events, report = bridge.export(store, INFO.bookmaker, False, now)
+        assert bool(events) == bool(report.quotes)
+        return fx, report.quotes
+
+    step(_limit_capture("list", 0, None))
+    return step
+
+
+def _rescheduled(kind, at, minimum, *, start=14400, **kw):
+    item = _order_capture(kind, at, minimum, **kw)
+    event, = item["data"]["sportEvents"]
+    event["expiration"] = datetime.fromtimestamp(AT + start, timezone.utc).isoformat()
+    return item
+
+
+def test_min_multiple_delayed_release_keeps_locks():
+    failures = []
+    for kind in ("list", "partial"):
+        release = _order_capture("full", 3, 1)
+        for late in (False, True):
+            for locked_first in (False, True):
+                step, result = _roster_steps()
+                step(_order_capture("full", 2, 3))
+                if not late:
+                    step(release)
+                step(_order_capture(kind, 4, 0, price=2.10, locked=locked_first))
+                state = step(_order_capture(kind, 4, 0, price=2.10, locked=not locked_first))
+                if late:
+                    state = step(release)
+                (m,), events, report = state
+                assert m.confirmed_at == AT + 4 and "min_multiple" not in m.extra
+                assert m.selections[1].offered and selection_stamp(m.selections[1]) == AT + 4
+                rival = testkit.rival(events[0], "OtherBook", {"btts": {"no": 2.08}}, updated=AT + 6)
+                arbs = find_surebets(merge_sources([events, [rival]]), min_profit=0.5, now=AT + 6)
+                if m.selections[0].offered or selection_stamp(m.selections[0]) or report.quotes != 1 or arbs:
+                    failures.append((kind, late, locked_first, report.quotes, len(arbs)))
+                assert result(step(_order_capture(kind, 5, 0)), 5, 2.06) == (1, None, 2, 0, ["btts"])
+    assert not failures, failures
+
+
+def test_min_multiple_delayed_release_preserves_explicit_one_only():
+    failures = []
+    for kind in ("list", "partial"):
+        release = _order_capture("full", 3, 1)
+        for late in (False, True):
+            for native in (1, 0, None):
+                step = _retained_steps()
+                step(_order_capture("full", 1, 3))
+                price = _order_capture(kind, 4, native, price=2.10)
+                for item in ((price, release) if late else (release, price)):
+                    fx, quotes = step(item)
+                market, = fx.markets
+                assert market.confirmed_at == AT + 4 and market.selections[0].price == 2.10 and quotes == 2
+                assert not {"native_min_multiple", "min_multiple_at"} & market.extra.keys()
+                if market.extra.get("min_multiple") != (1 if native == 1 else None):
+                    failures.append((kind, late, native))
+    assert not failures, failures
+
+
+def test_min_multiple_reschedule_without_shared_identifier_waits_for_matching_start():
+    failures = []
+    for kind in ("list", "partial", "full"):
+        ban = _rescheduled(kind, 2, 4, price=1.88)
+        del ban["data"]["sportEvents"][0]["tournamentId"]
+        for start in (10800, 14400):
+            confirmed = _rescheduled("full", 3, 0, start=start, price=2.10)
+            for order in ((ban, confirmed), (confirmed, ban)):
+                step = _retained_steps()
+                step(_order_capture("full", 1, 3))
+                fx, quotes = step(order[0])
+                if order[0] is ban:
+                    assert fx.identity_conflict and not quotes and fx.start == AT + 7200
+                    assert fx.markets[0].confirmed_at == AT + 1 and market_min_multiple(fx.markets[0]) == 3
+                fx, quotes = step(order[1])
+                assert fx.start == AT + start and not fx.identity_conflict
+                m, = fx.markets
+                assert m.confirmed_at == selection_stamp(m.selections[0]) == AT + 3
+                assert m.selections[0].price == 2.10
+                expected = (4, AT + 2, 0) if start == 14400 else (None, None, 2)
+                if (m.extra.get("min_multiple"), m.extra.get("min_multiple_at"), quotes) != expected:
+                    failures.append((kind, start, order[0] is ban, quotes))
+                assert step(_rescheduled("full", 5, 1, start=start))[1] == 2
+    assert not failures, failures
+
+
+def test_min_multiple_pending_reference_must_not_cross_fixtures():
+    for kind in ("partial", "full"):
+        ban = _rescheduled(kind, 2, 4)
+        event, = ban["data"]["sportEvents"]
+        del event["tournamentId"]
+        event["statisticsId"] = "51"
+        for ref, expected in (("51", 0), ("52", 2)):
+            step = _retained_steps()
+            step(_order_capture("full", 1, 1))
+            step(ban)
+            confirmed = _rescheduled("full", 3, 0)
+            confirmed["data"]["sportEvents"][0]["statisticsId"] = ref
+            fx, quotes = step(confirmed)
+            assert fx.start == AT + 14400 and not fx.identity_conflict
+            assert quotes == expected, (kind, ref, quotes)
+
+
+def _pending_fixture(kind, at, minimum, *, start=14400, **identity):
+    item = _rescheduled(kind, at, minimum, start=start)
+    event, = item["data"]["sportEvents"]
+    del event["tournamentId"]
+    event.update(identity)
+    return prematch_fixture(event, item["data"]["bets"], item["captured_at"], "/futbal",
+                            complete=kind == "full", classify=True, transport="CDP:detail")
+
+
+def test_min_multiple_pending_identity_checked_on_later_call():
+    # Priamo bez CaptureSource: stará hlavička pozná len jeden zo spoločných identifikátorov.
+    for shared, field, pending, other in (
+        ({"tournamentId": 81}, "statisticsId", "51", "52"),
+        ({"statisticsId": "51"}, "tournamentId", 81, 82),
+    ):
+        old = _pending_fixture("full", 1, None, start=7200, **shared)
+        ban = _pending_fixture("partial", 2, 4, **(shared | {field: pending}))
+        for value, expected in ((pending, (4, AT + 2)), (other, (None, None))):
+            held, current = retain_limits(None, old, ban)
+            assert market_min_multiple(held.project(current).markets[0]) == 1
+            confirmed = _pending_fixture("full", 3, None, **(shared | {field: value}))
+            held, current = retain_limits(held, confirmed, confirmed, proof=True)
+            market, = held.project(current).markets
+            assert market.confirmed_at == AT + 3
+            actual = market.extra.get("min_multiple"), market.extra.get("min_multiple_at")
+            assert actual == expected, (field, value, actual)
+
+
+def test_min_multiple_oversized_pending_identity_suspends_only_new_start():
+    old = _pending_fixture("full", 1, None, start=7200)
+    for field in ("statisticsId", "tournamentId"):
+        for size in (256, 257):
+            ban = _pending_fixture("partial", 2, 4, **{field: "7" * size})
+            held, _ = retain_limits(None, old, ban)
+            assert not held.suspended(old.start)
+            assert held.suspended(ban.start) == (size == 257), (field, size)
+
+
+def test_min_multiple_retained_new_start_before_and_after_confirmation():
+    from itertools import permutations
+
+    failures = []
+    for kind in ("partial", "list"):
+        ban = _rescheduled(kind, 12, 4, price=1.88)
+        page = _rescheduled("list", 16, 0, price=2.02)
+        full = _rescheduled("full", 18, 0, price=2.12)
+        for order in permutations((ban, page, full)):
+            step = _retained_steps()
+            step(_order_capture("full", 6, 0, price=2.03))
+            for item in order:
+                fx, quotes = step(item)
+            assert fx.start == AT + 14400 and not fx.identity_conflict
+            m, = fx.markets
+            assert m.confirmed_at == m.observed_at == AT + 18
+            assert [(s.price, selection_stamp(s)) for s in m.selections] == [(2.12, AT + 18), (1.72, AT + 18)]
+            if (market_min_multiple(m), m.extra.get("min_multiple_at"), quotes) != (4, AT + 12, 0):
+                failures.append((kind, [x["captured_at"] - AT for x in order]))
+            fx, quotes = step(_rescheduled("full", 23, 1, price=2.07))
+            assert market_min_multiple(fx.markets[0]) == 1 and quotes == 2
+            fx, quotes = step(ban)
+            assert quotes == 2 and fx.markets[0].confirmed_at == AT + 23
+    assert not failures, failures
+
+
+def test_min_multiple_retained_pending_start_isolated_from_old_prices_and_other_grids():
+    for kind in ("partial", "list"):
+        for kw in ({"start": 10800}, {"typ": 92}, {"cells": [_sel("99", "áno", 1.88)]}):
+            step = _retained_steps()
+            step(_order_capture("full", 6, 5, price=2.03))
+            pending, _ = step(_rescheduled(kind, 12, 4, price=1.88, **kw))
+            old, = pending.markets
+            assert pending.identity_conflict and pending.start == AT + 7200
+            assert old.confirmed_at == selection_stamp(old.selections[0]) == AT + 6
+            assert old.selections[0].price == 2.03 and market_min_multiple(old) == 5
+            fx, quotes = step(_rescheduled("full", 18, None, price=2.12))
+            assert not fx.identity_conflict and fx.start == AT + 14400 and quotes == 2
+            fx, quotes = step(_order_capture(kind, 9, 7, price=1.84))
+            assert quotes == 2 and market_min_multiple(fx.markets[0]) == 1
+
+    step = _retained_steps()
+    step(_order_capture("full", 6, 0))
+    step(_rescheduled("partial", 12, 4))
+    fx, _ = step(_rescheduled("full", 10, 1))
+    assert fx.identity_conflict and fx.confirmed_at == fx.markets[0].confirmed_at == AT + 6
+    fx, quotes = step(_rescheduled("full", 18, 0))
+    assert not fx.identity_conflict and market_min_multiple(fx.markets[0]) == 4 and not quotes
+
+
+def test_min_multiple_retained_missing_start_does_not_forget_a_ban():
+    ban = _order_capture("full", 4, 3)
+    del ban["data"]["sportEvents"][0]["expiration"]
+    # Aj keď štart ešte doložil iba zoznam, zákaz nesmie prejsť na iný termín.
+    step = _retained_steps()
+    step(ban)
+    assert step(_rescheduled("full", 8, 0))[1] == 2
+    assert step(_order_capture("full", 10, 0))[1] == 0
+
+    step = _retained_steps()
+    step(_order_capture("full", 2, 0))
+    step(ban)
+    fx, quotes = step(_order_capture("full", 6, 0))
+    assert market_min_multiple(fx.markets[0]) == 3 and not quotes
+    assert step(_rescheduled("full", 8, 0))[1] == 2
+    assert step(_order_capture("full", 10, None))[1] == 0
+    assert step(_order_capture("full", 12, 1))[1] == 2
+
+
+def _many_limits(at, limit, count, *, other_type=False):
+    item = _limit_capture("detail", at, limit, count=count)
+    data = item["data"]
+    for i in range(1, count):
+        bid = str(100 + (at if other_type else i))
+        data["bets"].append(dict(data["bets"][0], betId=bid, marketId=98761 if other_type else 122))
+        data["boxes"][0]["betIds"].append(bid)
+    return item
+
+
+def test_min_multiple_retained_capacity_loss_stays_with_affected_start():
+    # Pri presune sa všetky pôvodné mriežky stávajú históriou aj vtedy, keď už
+    # nový termín sám prekročil limit počtu tipov.
+    wide = _rescheduled("full", 4, 3, cells=[_sel(str(i), str(i), 2.0) for i in range(33)])
+    src = CaptureSource(clock=lambda: AT + 6)
+    for item in (_limit_capture("list", 0, None), _many_limits(2, 3, 65), wide):
+        assert src.accept(item) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.status == "suspended" and not fx.identity_conflict
+    limits = src._details["71"].limits
+    assert limits.rules is None or sum(max(1, len(r.bans)) for r in limits.rules.values()) <= 64
+
+    step = _retained_steps()
+    step(_many_limits(2, 3, 65))
+    fx, quotes = step(_limit_gap(4))
+    assert fx.status == "suspended" and not quotes and not fx.identity_conflict
+    # Ani po strate histórie pre prvý termín nemožno zahodiť zákaz na ďalšom.
+    step(_rescheduled("partial", 6, 4))
+    fx, quotes = step(_rescheduled("full", 8, 0))
+    assert fx.status == "open" and not quotes and market_min_multiple(fx.markets[0]) == 4
+    assert step(_rescheduled("full", 10, 1))[1] == 2
+    fx, quotes = step(_order_capture("full", 12, 0))
+    assert fx.status == "suspended" and not quotes and not fx.identity_conflict
+    assert step(_rescheduled("full", 14, 0))[1] == 2
+
+
+def test_min_multiple_retained_dispute_across_both_roster_caps():
+    ban = _order_capture("full", 2, 3)
+    proof, gap = _order_capture("full", 7, 1), _limit_gap(7)
+    failures = []
+    for count, width in ((4, 2), (64, 1)):
+        for early, late in (((ban, proof), (gap,)), ((ban, gap), (proof,)),
+                            ((ban, proof, gap), (proof,)), ((proof, gap), (proof, ban))):
+            step = _retained_steps()
+            for item in early:
+                step(item)
+            for t in range(8, 8 + count):
+                fx, quotes = step(_many_limits(t, 0, width, other_type=True))
+            if early == (ban, proof):
+                assert quotes == 2  # Samotné vytlačenie platnej jednotky zákaz neobnoví.
+            for item in late:
+                fx, quotes = step(item)
+            m = next(m for m in fx.markets if m.id == "91")
+            assert m.confirmed_at == AT + t and all(selection_stamp(s) == AT + t for s in m.selections)
+            if (market_min_multiple(m), m.extra.get("min_multiple_at"), quotes) != (3, AT + 2, 0):
+                failures.append((count, len(early), late[0] is gap))
+            assert step(proof)[1] == quotes
+            assert step(_order_capture("full", t + 1, 1, price=2.12))[1] == 2
+            assert step(gap)[1] == 2
+    assert not failures, failures
+
+
+def test_min_multiple_retained_hidden_bans_drop_only_dominated_evidence():
+    for count in (32, 33):
+        step = _retained_steps()
+        for at, minimum in ((5, 2), (11, 3), (17, 1), (23, 0)):
+            step(_many_limits(at, minimum, count))
+        absent, quotes = step(_limit_gap(29))
+        assert not absent.markets and not quotes and absent.status == "open"
+        fx, quotes = step(_order_capture("full", 35, 1, price=2.09))
+        assert fx.status == "open" and quotes == 2
+        assert step(_limit_gap(35))[1] == 2  # Ešte platí nezávislá jednotka zo 17.
+        fx, quotes = step(_limit_gap(17))
+        assert quotes == 0 and market_min_multiple(fx.markets[0]) == 3
+        assert fx.markets[0].extra["min_multiple_at"] == AT + 11
+    # Silnejší, ale starší zákaz sa musí zachovať až do doloženej jednotky medzi nimi.
+    step = _retained_steps()
+    step(_order_capture("full", 5, 3))
+    fx, quotes = step(_order_capture("full", 11, 2))
+    assert not quotes and market_min_multiple(fx.markets[0]) == 3
+    fx, quotes = step(_order_capture("full", 8, 1))
+    assert not quotes and market_min_multiple(fx.markets[0]) == 2
+
+
+def test_min_multiple_order_partial_double_keeps_unclassified_tips():
+    with gzip.open(FIX / "prematch-extra.json.gz", "rt", encoding="utf-8") as f:
+        raw = next(x for x in json.load(f)["fixtures"] if x["event"]["sportEventId"] == "1016350972")
+    bet = next(b for b in raw["bets"] if str(b["marketId"]) == "365")
+    data = {"sportEvents": [dict(raw["event"], betCount=1)], "bets": [bet]}
+    seed = page(data, AT, menu="%2Fbasketbal")
+    ban = _detail({**data, "bets": [dict(bet, validationRules={"minMultiple": 2})]}, AT + 2)
+    one = _detail({**data, "bets": [dict(bet, validationRules={"minMultiple": 1})]}, AT + 3)
+    for pair in ((ban, one), (one, ban)):
+        main, double = _limit_markets(seed, *pair)
+        assert main.semantics and double.semantics is None and double.note
+        assert {s.id for s in double.selections} == {"52", "53"}
+        assert all(market_min_multiple(m) == 2 and m.confirmed_at == AT + 3 for m in (main, double))
+
+
+def test_min_multiple_order_overflow_is_not_an_identity_conflict():
+    src = CaptureSource(clock=lambda: AT + 100)
+    assert src.accept(_limit_capture("list", 0, 1)) is None
+    assert src.accept(_limit_gap(70)) is None
+    for i in range(65):
+        ban = _limit_capture("detail", i + 1, 2)
+        ban["data"]["bets"][0]["betId"] = str(100 + i)
+        assert src.accept(ban) is None
+        if i == 63:
+            fx, = src.collect()[0].fixtures
+            assert fx.status == "open" and not fx.markets
+    delta, = src.collect()
+    assert len(delta.fixtures) == 1
+    fx, = delta.fixtures
+    assert fx.status == "suspended" and not fx.markets and not fx.identity_conflict
+    assert src.accept(_limit_capture("list", 71, None)) is None
+    fx, = src.collect()[0].fixtures
+    assert fx.status == "suspended" and not fx.identity_conflict
+
+
 def test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2():
     """Ochrany: validationRules.minMultiple>1, locked bunka s kurzom>1, 1X2/DC prepočet a rozpor."""
     from surebet.bookmakers.nike.mapping import merge_catalogue
@@ -2349,6 +3341,53 @@ def run():
     test_extra_sports_partial_double_merge_and_mutations()
     test_extra_sports_merge_never_crosses_scope_conflict()
     test_wave1_unified_ttl_and_freshness_policy()
+    test_min_multiple_newer_list_masks_both_readers()
+    test_min_multiple_same_time_list_replaces_content_in_both_readers()
+    test_min_multiple_unchanged_rule_keeps_compact_confirmations()
+    test_min_multiple_tie_with_detail_only_tightens_without_repricing()
+    test_min_multiple_equal_list_or_partial_never_reprices_or_reopens()
+    test_min_multiple_tied_detail_preserves_already_proven_prices()
+    test_min_multiple_different_selection_line_or_fixture_never_updates_detail()
+    test_min_multiple_requires_newer_explicit_complete_detail_to_relax()
+    test_min_multiple_late_list_and_concurrent_detail_keep_capture_order()
+    test_min_multiple_partial_grid_blocks_both_parts_without_renewal()
+    test_min_multiple_reused_bet_id_keeps_tip_sets_per_definition()
+    test_min_multiple_list_rule_outlives_older_detail_and_missing_evidence()
+    test_min_multiple_first_partial_detail_cannot_release_list_restriction()
+    test_min_multiple_concurrent_detail_can_clear_older_rule_without_reverting_newer_price()
+    test_min_multiple_gap_preserves_only_rule_on_full_and_partial_return()
+    test_min_multiple_gap_refuses_unproven_release()
+    test_min_multiple_gap_keeps_new_barriers_and_capture_order()
+    test_min_multiple_gap_split_and_reused_id_release_independently()
+    test_min_multiple_gap_overflow_suspends_only_retained_fixture()
+    test_min_multiple_order_price_and_rule_have_separate_clocks()
+    test_min_multiple_order_ties_keep_first_price_and_block_solo()
+    test_min_multiple_order_late_rule_only_delta_and_locked_selection()
+    test_min_multiple_order_gaps_keep_rules_and_release_proof_without_prices()
+    test_min_multiple_order_before_first_detail_and_unknown_zero()
+    test_min_multiple_order_release_cuts_only_earlier_restrictions()
+    test_min_multiple_order_different_picks_and_ids_are_independent()
+    test_min_multiple_order_late_detail_does_not_replace_newer_grid()
+    test_min_multiple_order_release_and_unknown_at_same_time()
+    test_min_multiple_zero_never_releases_a_ban_in_export()
+    test_min_multiple_roster_conflict_survives_partial_return()
+    test_min_multiple_roster_release_survives_shorter_list()
+    test_min_multiple_roster_ties_before_or_after_newer_detail()
+    test_min_multiple_roster_repeated_prices_do_not_decide_a_release()
+    test_min_multiple_delayed_release_keeps_locks()
+    test_min_multiple_delayed_release_preserves_explicit_one_only()
+    test_min_multiple_reschedule_without_shared_identifier_waits_for_matching_start()
+    test_min_multiple_pending_reference_must_not_cross_fixtures()
+    test_min_multiple_pending_identity_checked_on_later_call()
+    test_min_multiple_oversized_pending_identity_suspends_only_new_start()
+    test_min_multiple_retained_new_start_before_and_after_confirmation()
+    test_min_multiple_retained_pending_start_isolated_from_old_prices_and_other_grids()
+    test_min_multiple_retained_missing_start_does_not_forget_a_ban()
+    test_min_multiple_retained_capacity_loss_stays_with_affected_start()
+    test_min_multiple_retained_dispute_across_both_roster_caps()
+    test_min_multiple_retained_hidden_bans_drop_only_dominated_evidence()
+    test_min_multiple_order_partial_double_keeps_unclassified_tips()
+    test_min_multiple_order_overflow_is_not_an_identity_conflict()
     test_wave1_defensive_validation_locked_min_multiple_and_dc_1x2()
     test_wave1_expanded_classification_and_review_evidence()
     test_wave1_srl_exclusion_and_esports_preserved()
