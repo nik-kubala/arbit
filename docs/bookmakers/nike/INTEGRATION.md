@@ -86,6 +86,30 @@ výmenu zdroja, preto počty nesčítavaj. Nový zdroj začína s `{}`; pri star
 - `upload.invalid_item` znamená neplatnú položku pred určením operácie. `invalid_captured_at` označuje
   chybný čas, `exception` zachytenú výnimku. `last_error` nesie iba pôvodný kód odmietnutia.
 
+### Prázdne detaily v automate
+
+Iba pre agentov: z čerstvej lokálnej snímky `status.json` automatu čítaj iba `budgets.nike.empty_details`.
+Snímka sa nahrádza každých 30 s. `current` a `previous` sú počty za prebiehajúce a bezprostredne
+predchádzajúce pevné okno `[k × 300, (k + 1) × 300)` podľa sekúnd Unixu pri zachytení odpovede.
+`partial_window=1` označuje začiatok merania uprostred okna. `null` alebo chýbajúce pole znamená
+nedostupnosť (napr. zmena generácie, skok hodín späť, vynechané okno). Snímky nesčítavaj.
+
+- `total` ráta detaily s platným tvarom polí a prázdnym výstupným `sportEvents` pred uploadom.
+  `raw_empty` bolo prázdne už na vstupe, `trim_only` vzniklo až orezaním. `with_bets`,
+  `with_markets`, `with_boxes` rátajú neprázdne vstupné polia, `more_bets` len doslovné `true`.
+- Pôvod požiadavky podľa vybraného riadka: `first` bez predošlého detailu, `recheck` opätovná
+  kontrola so zachovaným časom, `partial` opakovanie neúplného detailu, `refresh` obnova vrátane
+  voľného slotu. Ďalšie možnosti: `hot`, `legacy`, `c4`, `unknown`. Pripojenie C4 k rozbehnutému
+  detailu nemení jeho pôvod ani počet.
+- `total = distinct + repeat + overflow + untracked`. V RAM je najviac 2 048 rôznych žiadaných
+  ID (1–32 číslic) za okno a generáciu. `overflow` ráta ďalšie nezaradené pozorovania po naplnení,
+  `untracked` nevhodný formát. Pri oboch je `distinct` len dolná hranica. `gap_*` delia opakovania
+  podľa odstupu zachytení toho istého ID s hranicami 10, 60 a 90 s. Prvý výskyt v ďalšom okne ide
+  opäť do `distinct`. Naprieč oknami sa totožnosť nedá určiť.
+- `later_single_match` ráta každé sledované ID najviac raz, keď v tom istom okne príde neskôr
+  jediná zhodná hlavička. Nedokazuje úplnosť, prijatie Gateway ani obnovu kurzov. Asynchrónna
+  fronta môže položku zahodiť alebo doručiť neskôr; `detail.empty_events` meria až odmietnutia.
+
 ## Známe obmedzenia
 
 Menu sa striedajú po častiach. Zastavenie na limite strán, chýbajúci kurzor alebo opakovanie strany nedokazuje

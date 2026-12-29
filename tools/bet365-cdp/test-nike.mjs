@@ -26,6 +26,197 @@ function world(handler, extra = {}) {
   return w;
 }
 
+// Čítame iba nezávislú lokálnu snímku. Bežné zaradenie uploadu (undefined) nie je ACK.
+{
+  const native = FIX.details[0], id = String(native.sportEvents[0].sportEventId);
+  const empty = {sportEvents: [], bets: [], markets: [], extra: 'private-canary'};
+  let data = empty;
+  const w = world(() => data, {cfg: {collect_all: true}});
+  const c = new NikeCollector({...w.d, generation: 7, networkPaced: true,
+    upload: async (item, opts) => { assert.equal(opts, undefined); w.sent.push(item); }});
+  const sample = () => c.emptyDetailSnapshot?.(w.t, 7);
+  w.plan.detail = {nike: [[id, 0, 0, null, null, 0, 0, 0, 0]]};
+  await c.details();
+  const first = sample();
+  assert.equal(first?.current?.total, 1, 'chýba počítadlo prázdnych detailov');
+  assert.equal(first.previous, null);
+  w.t += 5;
+  data = {...empty, bets: [{}], markets: [{}], boxes: [{}], hasMoreBets: true};
+  await c.details();
+  w.t += 10;
+  data = empty;
+  await c.detail(id);
+  w.t += 60;
+  await c.detail(id);
+  w.t += 90;
+  await c.detail(id);
+  await c.detail('33');
+  assert.deepEqual(sample().current, {
+    partial_window: 1, total: 6, raw_empty: 6, trim_only: 0,
+    with_bets: 1, with_markets: 1, with_boxes: 1, more_bets: 1,
+    first: 2, recheck: 0, partial: 0, refresh: 0, hot: 0, c4: 0, legacy: 0, unknown: 4,
+    distinct: 2, repeat: 4, untracked: 0, overflow: 0,
+    gap_lt10s: 1, gap_10_59s: 1, gap_60_89s: 1, gap_ge90s: 1, later_single_match: 0,
+  });
+  assert.equal(first.current.total, 1);
+  first.current.total = -1;
+  assert.equal(sample().current.total, 6);
+  assert.equal(c.emptyDetailSnapshot(w.t, 8), null);
+  assert.equal(c.lastDetail.get(id), w.t);
+  assert.equal(c.stat.details, 6);
+  assert.equal(w.calls.length, 6);
+  assert.deepEqual(w.sent[0], {url: NIKE_ORIGIN + detailPath(id), body: null, data: empty, captured_at: 1000});
+  assert.ok(!JSON.stringify(c.state()).includes('empty_details'));
+  w.t++;
+  for (const sportEvents of [[null], [{sportEventId: 'other'}], [...native.sportEvents, ...native.sportEvents]]) {
+    data = {...native, sportEvents};
+    await c.detail(id);
+  }
+  assert.equal(sample().current.later_single_match, 0);
+  data = native;
+  await c.detail(id);
+  await c.detail(id);
+  assert.equal(sample().current.later_single_match, 1);
+  assert.deepEqual(w.sent.at(-1).data, native);
+  assert.equal(w.sent.length, 11);
+  w.t = 1199.999;
+  assert.equal(sample().current.total, 6);
+  w.t = 1200;
+  data = empty;
+  await c.detail(id);
+  const rotated = sample();
+  assert.equal(rotated.previous.total, 6);
+  assert.equal(rotated.current.distinct, 1);
+  assert.equal(rotated.current.partial_window, 0);
+  assert.equal(rotated.current.repeat, 0);
+  assert.equal(rotated.current.later_single_match, 0);
+  w.t = 1801;
+  assert.equal(sample().previous, null);
+  assert.equal(sample().current.total, 0);
+  w.t = 1799;
+  assert.equal(sample(), null);
+  assert.equal(c.emptyDetailSnapshot(NaN, 7), null);
+  w.t = 1802;
+  assert.equal(sample().current.partial_window, 1);
+  c.disposed = true;
+  assert.equal(sample(), null);
+}
+
+// Rovnakých 89 zachytení za 618 s rozdelených medzi tri okná. Snímky nesmú čítať hodiny navyše.
+for (const distinct of [false, true]) {
+  const replay = async generation => {
+    const w = world(() => ({sportEvents: [], markets: [], bets: []}));
+    let reads = 0;
+    const c = new NikeCollector({...w.d, generation, networkPaced: true, now: () => { reads++; return w.t; }});
+    const windows = [];
+    for (let i = 1; i <= 89; i++) {
+      w.t = 1019 + i * 618 / 89;
+      w.plan = {at: w.t, detail: {nike: [[distinct ? String(i) : '1', 0, 0, null, null, 0, 0, 0, 0]]}};
+      await c.details();
+      const sample = c.emptyDetailSnapshot(w.t, generation);
+      if (generation === undefined) assert.equal(sample, null);
+      else if ([26, 69, 89].includes(i)) windows.push(sample.current);
+      else if (i === 27 || i === 70) assert.deepEqual(sample.previous, windows.at(-1));
+    }
+    if (generation) assert.deepEqual(windows.map(s => [s.total, s.distinct, s.repeat]), distinct
+      ? [[26, 26, 0], [43, 43, 0], [20, 20, 0]] : [[26, 1, 25], [43, 1, 42], [20, 1, 19]]);
+    assert.equal(w.calls.length, 89);
+    return {reads, calls: w.calls, sent: w.sent, stat: c.stat, last: c.lastDetail, attempt: c.attempt};
+  };
+  assert.deepEqual(await replay(9), await replay(undefined));
+}
+
+// Neskorá odpoveď starej epizódy nesmie prejsť do novej ani pri opätovnom použití závislostí.
+{
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const w = world(async () => { await gate; return {sportEvents: [], markets: [], bets: []}; });
+  Object.assign(w.d, {generation: 7, networkPaced: true});
+  const old = new NikeCollector(w.d);
+  const stale = old.detail('91');
+  w.d.generation = 8;
+  const current = new NikeCollector(w.d);
+  release();
+  await stale;
+  assert.equal(old.emptyDetailSnapshot(w.t, 8), null);
+  assert.equal(old.emptyDetailSnapshot(w.t, 7), null);
+  assert.equal(current.emptyDetailSnapshot(w.t, 8).current.total, 0);
+  await current.detail('91');
+  assert.equal(current.emptyDetailSnapshot(w.t, 8).current.distinct, 1);
+  assert.equal(w.calls.length, 2);
+}
+
+// Rozhoduje pôvodná požiadavka. Rovnaký bulk fetch môže až dodatočne získať C4 čakateľa.
+{
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const empty = {sportEvents: [], bets: [], markets: []};
+  const w = world(async () => { await gate; return empty; });
+  const opts = [];
+  const c = new NikeCollector({...w.d, networkPaced: true, generation: 2,
+    upload: async (item, option) => { w.sent.push(item); opts.push(option); return option ? false : undefined; }});
+  w.plan.detail = {nike: [['71', 0, 0, null, null, 700, 0, 0, 0]]};
+  const bulk = c.details();
+  await new Promise(resolve => setImmediate(resolve));
+  const verify = c.verifyFixture({fixture_id: '71', deadline_at: w.t + 4});
+  w.plan.detail = {nike: []};
+  release();
+  await bulk;
+  assert.equal((await verify).status, 'fetch_failed');
+  assert.equal(w.calls.length, 1);
+  assert.deepEqual(opts, [{waitForReceipt: true}]);
+  assert.equal(c.lastDetail.has('71'), false);
+  assert.equal((await c.verifyFixture({fixture_id: '72', deadline_at: w.t + 4})).status, 'fetch_failed');
+  w.plan.detail = {nike: [['73', 0, 1, null, null, 700, 1, 0, 0], ['74', 0, 1, null, 1, 700, 0, 0, 1]]};
+  await c.details();
+  w.plan.hot = {nike: ['75']};
+  await c.hotOnce();
+  delete w.plan.detail;
+  w.plan.wanted = {nike: ['76']};
+  await c.details();
+  const s = c.emptyDetailSnapshot(w.t, 2).current;
+  assert.deepEqual([s.total, s.recheck, s.c4, s.partial, s.refresh, s.hot, s.legacy], [6, 1, 1, 1, 1, 1, 1]);
+  assert.equal(w.calls.length, 6);
+  assert.equal(w.sent.length, 6);
+  assert.equal(c.stat.details, 4);
+  assert.equal(c.stat.verifyFail, 2);
+}
+
+// Úplne prázdna odpoveď a neobjektové prvky odfiltrované až lokálne majú rôzny pôvod.
+for (const collect_all of [false, true]) {
+  let data = {sportEvents: [null, 'private-canary'], bets: [], markets: []};
+  const w = world(() => data, {cfg: {collect_all}});
+  const c = new NikeCollector({...w.d, networkPaced: true, generation: 4});
+  await c.detail('81');
+  assert.deepEqual(w.sent[0].data.sportEvents, collect_all ? data.sportEvents : []);
+  data = {...data, sportEvents: []};
+  await c.get(listPath('', 'x', 0));
+  await c.detail('82', () => false);
+  data = {...data, markets: null};
+  await c.detail('83');
+  const s = c.emptyDetailSnapshot(w.t, 4).current;
+  assert.equal(s.total, collect_all ? 0 : 1);
+  assert.equal(s.trim_only, s.total);
+  assert.equal(s.raw_empty, 0);
+  assert.deepEqual([w.calls.length, w.sent.length, c.stat.fail], [3, 2, 1]);
+}
+
+// Ochrana pamäte: neznáme položky po naplnení nemôžu nafúknuť počet unikátnych zápasov.
+{
+  const w = world(() => ({sportEvents: [], markets: [], bets: [], 'private-canary': ['private-canary']}));
+  const c = new NikeCollector({...w.d, generation: 8, networkPaced: true});
+  for (let i = 1; i <= 2049; i++) await c.detail(String(i));
+  await c.detail('2049');
+  await c.detail('1');
+  for (const id of ['__proto__', 'private-canary', '1'.repeat(10000)]) await c.detail(id, null, {reason: id});
+  const s = c.emptyDetailSnapshot(w.t, 8).current;
+  assert.deepEqual([s.total, s.distinct, s.repeat, s.overflow, s.untracked], [2054, 2048, 1, 2, 3]);
+  assert.ok(Object.values(s).every(Number.isSafeInteger));
+  assert.ok(!JSON.stringify(s).includes('private-canary'));
+  assert.equal(w.calls.length, 2054);
+  assert.equal(w.sent.length, 2054);
+}
+
 // A slow Gateway must not turn a successful capture into an evicted upload.
 {
   const w = world(() => FIX.details[0]);

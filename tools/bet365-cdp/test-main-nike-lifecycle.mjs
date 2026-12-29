@@ -353,7 +353,25 @@ async function until(fn, timeoutMs = 15000, msg = 'timed out') {
 
     const testScript = `
       import assert from 'node:assert/strict';
-      const {ownTab, METERS, closeOwnTarget} = await import('./main.mjs');
+      const {ownTab, METERS, closeOwnTarget, sampleBudget} = await import('./main.mjs');
+      const {NikeCollector} = await import('./nike.mjs');
+      const now = () => 1000;
+      const deps = {now, plan: () => ({}), networkPaced: true, upload: async () => {},
+        evalAsync: async () => ({s: 200, t: JSON.stringify({sportEvents: [], bets: [], markets: []})})};
+      const holder = {connected: true, generation: 7, collector: new NikeCollector({...deps, generation: 7})};
+      const sample = () => sampleBudget('nike', holder, now).empty_details;
+      await holder.collector.detail('77');
+      assert.equal(sample()?.current?.total, 1);
+      assert.equal('empty_details' in sampleBudget('fortuna', holder, now), false);
+      holder.generation = 8;
+      assert.equal(sample(), null);
+      holder.collector = new NikeCollector({...deps, generation: 8});
+      assert.equal(sample().current.total, 0);
+      assert.equal(sample().previous, null);
+      holder.connected = false;
+      assert.equal(sample(), null);
+      holder.collector = null;
+      assert.equal(sample(), null);
 
       // 1. Session.open() zlyhanie (pred vytvorením Tab)
       await assert.rejects(() => ownTab('nike'));
