@@ -76,11 +76,11 @@ class Runner:
                     # A partially started collector can own threads. Stop once, never auto-retry.
                     self.errors += 1
                     self._start_failed = True
-                    log.error("%s: start failed (%s)", self.adapter.info.key, type(exc).__name__)
+                    log.error("%s: start failed (%s)", self._log_key, _providers.error_category(exc))
                     try:
                         self.adapter.stop()
                     except (Exception, SystemExit) as cleanup:
-                        log.error("%s: stop failed (%s)", self.adapter.info.key, type(cleanup).__name__)
+                        log.error("%s: stop failed (%s)", self._log_key, _providers.error_category(cleanup))
                     # The scan may already have returned. Publish this transition once, even
                     # inside the status throttle window and without a first export.
                     with _LOCK:
@@ -115,7 +115,7 @@ class Runner:
                             again = True
                 except (Exception, SystemExit) as exc:
                     self.errors += 1    # zdroj nedostane dávku a po health.ttl ho store sám označí za stale
-                    log.error("%s: collect() zlyhal (%s)", self.adapter.info.key, type(exc).__name__)
+                    log.error("%s: collect() zlyhal (%s)", self._log_key, _providers.error_category(exc))
                     return
                 if not again:
                     return
@@ -233,7 +233,7 @@ class Runner:
         try:
             state = {"state": "start_failed"} if self._start_failed else self.adapter.status()
         except (Exception, SystemExit) as exc:
-            log.error("%s: status failed (%s)", info.key, type(exc).__name__)
+            log.error("%s: status failed (%s)", self._log_key, _providers.error_category(exc))
             state = {"state": "status_failed"}
         with self._reports_lock:
             reports_snap = list(self.reports.items())
