@@ -671,6 +671,71 @@ def _edges() -> None:
         assert len(ref.confirmed) == 2 and resolution_view(mm.resolve(src, v2=True)) == resolution_view(ref)
 
 
+def _unit_lifetime() -> None:
+    """Zásah celého zápasu udrží aj nepoužitý variant bez hashovania jeho častí."""
+    class Stake(float):
+        hashes = 0
+
+        def __hash__(self):
+            self.hashes += 1
+            return super().__hash__()
+
+    def event(eid, price):
+        ev = Event(eid, "soccer", "League", "Alphas", "Betas", T0)
+        ev.add_quote("btts", "yes", Quote("A", 2.2))
+        ev.add_quote("btts", "no", Quote("B", 2.2))
+        ev.add_quote("h2h", "home", Quote("A", price))
+        return ev
+
+    memo = ArbMemo()
+
+    def find(events, stake=100.):
+        got = memo.find_surebets(events, total_stake=stake, now=NOW)
+        ref = arbitrage.find_surebets(events, total_stake=stake, now=NOW)
+        assert got == ref and all(x.event is y.event for x, y in zip(got, ref))
+        assert all(a.quote is b.quote for x, y in zip(got, ref) for a, b in zip(x.legs, y.legs))
+        assert not memo.failures and not memo.mismatches
+
+    a, b, c = event("A:1", 1.8), event("A:2", 1.9), event("A:3", 1.6)
+    dormant = Stake(125.)
+    find([a, b, c])
+    find([a, b, c], dormant)
+    memo.sweep()
+    dormant.hashes = 0
+    find([a, b, c])
+    memo.sweep()
+    assert dormant.hashes == 0, dormant.hashes
+
+    # Prvý vlastník vypadol. Druhý drží oba varianty spoločného trhu až do zmeny.
+    find([b, c])
+    memo.sweep()
+    find([b])
+    memo.sweep()
+    hits, misses = memo.unit_hits, memo.unit_misses
+    find([event("A:2", 1.7)], dormant)
+    assert memo.unit_hits > hits and memo.unit_misses > misses
+    memo.sweep()
+    # Bez uloženého výsledku zápasu platia len priamo použité časti tohto skenu.
+    uncached = replace(a, registry_revision=[])
+    find([uncached])
+    memo.sweep()
+    assert memo.uncached == 1 and memo._unit_val and not memo.memo
+    memo.sweep()
+    assert not memo._unit_val and not memo.sigs and memo.size == 0
+
+    # Zmenšenie pod štvrtinu špičky zachová živú zdieľanú časť. Potom vynúť strop
+    # pri pridaní ďalšieho variantu a over, že po vyprázdnení nezostali odkazy.
+    find([event(f"A:{i}", 1.1 + i / 100) for i in range(50)] + [a, b])
+    memo.sweep()
+    find([a, b])
+    memo.sweep()
+    assert len(memo.sigs) == 2 and memo.size == len(memo._unit_val) + 2
+    memo.max_entries = memo.size + len(memo.memo) + len(memo.sigs)
+    find([a], dormant)
+    assert memo.evictions == 1 and not memo._unit_val and not memo._unit_gen
+    assert not memo.memo and not memo.sigs and memo.size == 0
+
+
 def _native_signature_edges() -> int:
     """Python fallback signatúr nad skutočným SnapshotMarkets == materializovaná referencia.
 
@@ -715,6 +780,8 @@ def _native_signature_edges() -> int:
 
 
 def run() -> None:
+    _unit_lifetime()
+    print("incremental: životnosť zdieľaných častí a variantov OK")
     edge_cases = _native_signature_edges()
     print(f"incremental: SnapshotMarkets signatúry == market_signature ({edge_cases} prípadov) OK")
     world = World(11)
