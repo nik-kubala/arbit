@@ -14,6 +14,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,7 +27,7 @@ from .arb import ArbSearch
 from .arb_history import ArbHistory
 from .devsource import A, B, Demo, DevSource, pump
 from .revalidator import _opp_fingerprint
-from .tests import _Clock, _hub
+from .tests import _Clock, _hub, _manual_arb_run
 from .tests_blocked_capture import (_check, _comp, _fake_record_factory, _inp,
                                     _make_lane, _sb)
 from .tests_proof_gates import _lane_with, _row
@@ -125,27 +126,19 @@ def test_real_pipeline_detection_false_and_history_zero():
                                prune=lambda keys: None, trigger=lambda *a, **k: None,
                                set_transition_hook=lambda h: None, stats=lambda: {},
                                min_profit_pct=0.0)
-        with patch.object(config, "MATCH_STORE_FILE", path):
+        with closing(hist), patch.object(config, "MATCH_STORE_FILE", path):
             arb = ArbSearch(hub, time.time, history=hist, revalidator=stub)
-            ok, _why = arb.start(min_profit=0.5)
-            assert ok
-            try:
+            with _manual_arb_run(arb):
                 arb.run_once()
                 opps = arb.state()["opportunities"]
                 assert len(opps) == 1 and opps[0]["state"] == "active", opps
                 assert opps[0]["identity_verified"] is True
                 assert opps[0]["publication_verified"] is False, opps[0].get("publication_verified")
-            finally:
-                arb.stop()
-        con = sqlite3.connect(os.path.join(td, "h.sqlite3"))
-        try:
-            ep_pvers = [r[0] for r in con.execute("SELECT publication_verified FROM episodes")]
-            tr_pvers = [r[0] for r in con.execute("SELECT publication_verified FROM transitions")]
-            assert ep_pvers and all(v == 0 for v in ep_pvers), ep_pvers
-            assert tr_pvers and all(v == 0 for v in tr_pvers), tr_pvers
-        finally:
-            con.close()
-        hist.close()
+            with closing(sqlite3.connect(os.path.join(td, "h.sqlite3"))) as con:
+                ep_pvers = [r[0] for r in con.execute("SELECT publication_verified FROM episodes")]
+                tr_pvers = [r[0] for r in con.execute("SELECT publication_verified FROM transitions")]
+                assert ep_pvers and all(v == 0 for v in ep_pvers), ep_pvers
+                assert tr_pvers and all(v == 0 for v in tr_pvers), tr_pvers
 
 
 def test_adoption_upgrades_only_on_genuine_current_proof():

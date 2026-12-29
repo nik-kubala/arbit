@@ -12,7 +12,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -850,6 +850,20 @@ def test_arbitrage() -> None:
             _arbitrage_demo()
 
 
+@contextmanager
+def _manual_arb_run(arb: ArbSearch):
+    """Test riadi run_once() sám. Štart použije aktuálne vlákno, aby nad dráhou A nebežal aj _loop."""
+    try:
+        with patch.object(arb, "_thread", threading.current_thread()):
+            ok, why = arb.start(min_profit=0.5)
+            assert ok, why
+            assert arb.running
+            yield
+    finally:
+        stopped = arb.stop()
+        assert stopped
+
+
 def _arbitrage_demo() -> None:
 
     # demo: jediný skutočný surebet (1X2), pasce (iná čiara, predĺženie, pozastavený, starý, bez významu) nie
@@ -866,23 +880,21 @@ def _arbitrage_demo() -> None:
     arb = ArbSearch(hub)
     assert arb.eligibility()["ok"]
     assert arb.state()["opportunities"] == [] and not arb.running   # otvorenie nič nespustí
-    ok, _ = arb.start(min_profit=0.5)
-    assert ok
-    arb.run_once()
-    opps = arb.state()["opportunities"]
-    assert [(o["market"], o["state"]) for o in opps] == [("h2h", "active")], opps
-    legs = {(leg["bookmaker"], leg["outcome"]): leg["price"] for leg in opps[0]["legs"]}
-    assert legs == {(A, "home"): 2.10, (B, "draw"): 3.70, (B, "away"): 4.60}, legs
-    assert opps[0]["identity_verified"] and opps[0]["equivalence"]["verified"]
-    assert opps[0]["match_confidence"]["score"] == 100
-    # zmena kurzu zruší príležitosť a povie prečo
-    pump(dev, [demo], now=demo.t0 + 30)
-    hub.poll(ep)
-    arb.run_once()
-    (o,) = arb.state()["opportunities"]
-    assert o["state"] == "invalid" and "2.1" in (o["reason"] or "") and "1.85" in o["reason"], o["reason"]
-    # nepoužiteľný zdroj: bez príležitostí, zastavenie ponechá výsledky
-    arb.stop()
+    with closing(arb.revalidator), _manual_arb_run(arb):
+        arb.run_once()
+        opps = arb.state()["opportunities"]
+        assert [(o["market"], o["state"]) for o in opps] == [("h2h", "active")], opps
+        legs = {(leg["bookmaker"], leg["outcome"]): leg["price"] for leg in opps[0]["legs"]}
+        assert legs == {(A, "home"): 2.10, (B, "draw"): 3.70, (B, "away"): 4.60}, legs
+        assert opps[0]["identity_verified"] and opps[0]["equivalence"]["verified"]
+        assert opps[0]["match_confidence"]["score"] == 100
+        # zmena kurzu zruší príležitosť a povie prečo
+        pump(dev, [demo], now=demo.t0 + 30)
+        hub.poll(ep)
+        arb.run_once()
+        (o,) = arb.state()["opportunities"]
+        assert o["state"] == "invalid" and "2.1" in (o["reason"] or "") and "1.85" in o["reason"], o["reason"]
+    # zastavenie ponechá výsledky
     assert not arb.state()["running"] and len(arb.state()["opportunities"]) == 1
 
 

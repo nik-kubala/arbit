@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import time
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from ..identity import exact_name
 from ..match_store import MatchStore
 from .arb import ArbSearch
 from .devsource import A, B, Demo, DevSource, _x12
-from .tests import _hub
+from .tests import _hub, _manual_arb_run
 
 C = "DemoBetC"
 
@@ -49,9 +50,7 @@ def test_duplicate_top_gets_distinct_alternative() -> None:
             hub, ep = _hub(time.time, dev, families={A: A, B: B, C: C})
             hub.poll(ep)
             arb = ArbSearch(hub)
-            ok, _ = arb.start(min_profit=0.5)
-            assert ok
-            try:
+            with closing(arb.revalidator), _manual_arb_run(arb):
                 arb.run_once()
                 opps = arb.state()["opportunities"]
                 assert opps, opps
@@ -68,8 +67,6 @@ def test_duplicate_top_gets_distinct_alternative() -> None:
                 alt_legs = {(l["bookmaker"], l["outcome"]): l["price"] for l in alts[0]["legs"]}
                 assert alt_legs == {(C, "home"): 2.60, (A, "draw"): 3.60, (B, "away"): 4.60}, alt_legs
                 assert len({o["key"] for o in opps}) == len(opps), "kolízia kľúčov"
-            finally:
-                arb.stop()
 
 
 def run() -> None:
