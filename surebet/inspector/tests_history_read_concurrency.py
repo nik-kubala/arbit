@@ -17,14 +17,20 @@ another machine; correctness asserts are hard failures.
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import tempfile
 import threading
 import time
 import zlib
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
+from unittest.mock import patch
 
+from ..scanner_arb_history import HistorySink
 from .arb_history import ArbHistory, _LOOKUP_INDEXES, group_key
+from .archive_writer import ArchiveWriter
 
 
 class _Clock:
@@ -147,6 +153,80 @@ def test_writer_commits_during_reader_snapshot() -> None:
         after = h.episodes(lane="A", limit=100, compact=True)
         assert after["total"] == base + 5, (after["total"], base)
         h.close()
+
+
+def test_active_page_during_inspector_write_keeps_scanner_delta() -> None:
+    """A reader starting *after* the writer must also get one committed snapshot."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "h.db")
+        with (closing(ArbHistory(path, clock=_Clock(), defer_recovery=True)) as h,
+              closing(ArchiveWriter(h, os.path.join(tmp, "pending.db"))) as writer,
+              closing(HistorySink(path, os.path.join(tmp, "spool.db"), "s")) as scanner,
+              ThreadPoolExecutor(1) as pool):
+            assert writer.recover() and scanner.can_admit_scan() and h._use_reader
+            old = _rec("old", legs=[])
+            scanner.write([("scanner", "s", old, {})])
+            before = h.episodes(compact=True, state="active")
+            assert before["total"] == 1 and json.loads(before["rev_cursor"]) == ["rev", 1, 0]
+            inserted, selected = threading.Event(), threading.Event()
+            upsert, fetch = h._upsert_episode, h._compact_fetch
+
+            def hold_write(*args, **kwargs):
+                upsert(*args, **kwargs)
+                inserted.set()
+                assert selected.wait(timeout=10), "WAL reader blocked behind Inspector writer"
+
+            def finish_writes(con, gks, kw):
+                # The page has selected active groups, but not their payloads or revision.
+                selected.set()
+                assert writing.result(timeout=10) and writer.pending == 0
+                assert con is not h._con and con.in_transaction
+                ended = dict(old, state="invalid", last_seen=110.0, invalid_at=110.0, end_kind="ended")
+                scanner.write([("scanner", "s", ended, {}),
+                               ("scanner", "s", _rec("new", legs=[]), {})])
+                assert scanner.health()["durable"]
+                return fetch(con, gks, kw)
+
+            with patch.object(h, "_upsert_episode", hold_write), patch.object(h, "_compact_fetch", finish_writes):
+                writing = pool.submit(writer.write, [("A", "i", _rec("inspector", legs=[]), {})])
+                assert inserted.wait(timeout=10)
+                page = h.episodes(compact=True, state="active")
+
+            assert page["total"] == 1 and page["rev_cursor"] == before["rev_cursor"]
+            assert [(r["key"], r["state"]) for r in page["rows"]] == [("old", "active")]
+            delta = h.episodes(compact=True, state="active", rev_cursor=page["rev_cursor"])
+            assert json.loads(delta["rev_cursor"]) == ["rev", 4, 0]
+            assert not delta.get("reset") and delta["removed"] == [group_key(old)]
+            assert [r["key"] for r in delta["rows"]] == ["new", "inspector"]
+            latest = h.episodes(compact=True, state="active")
+            assert latest["total"] == 2 and latest["rev_cursor"] == delta["rev_cursor"]
+            assert latest["rows"] == delta["rows"]
+
+
+def test_nested_reader_sees_own_write_until_rollback() -> None:
+    class Abort(Exception):
+        pass
+
+    with tempfile.TemporaryDirectory() as tmp, closing(ArbHistory(os.path.join(tmp, "h.db"))) as h:
+        rows = [("A", "i", _rec("nested", legs=[]), {})]
+        for immediate in (True, False):
+            with suppress(Abort), h._transaction(immediate=immediate):
+                assert h.write(rows, batch_id="nested")
+                with h._transaction():
+                    assert h.episodes(compact=True)["rows"][0]["key"] == "nested"
+                    raise Abort
+            assert not h._con.in_transaction and h.episodes(compact=True)["total"] == 0
+            with suppress(Abort), h._read_snapshot() as con:
+                assert con is not h._con and con.in_transaction
+                raise Abort
+        assert h.write(rows, batch_id="nested")
+        assert h.episodes(compact=True)["total"] == 1
+
+
+def test_non_wal_keeps_shared_connection() -> None:
+    for path in (":memory:", ""):  # SQLite's private temporary file uses a rollback journal.
+        with closing(ArbHistory(path)) as h, h._read_snapshot() as con:
+            assert not h._use_reader and con is h._con
 
 
 def test_memory_isolation_unchanged() -> None:
@@ -396,6 +476,9 @@ def bench_same_instance() -> None:
 def run() -> None:
     test_page_statement_budget()
     test_writer_commits_during_reader_snapshot()
+    test_active_page_during_inspector_write_keeps_scanner_delta()
+    test_nested_reader_sees_own_write_until_rollback()
+    test_non_wal_keeps_shared_connection()
     test_memory_isolation_unchanged()
     test_recent_groups_work_after_analyze()
     test_active_context_work_is_bounded_by_selected_rows()

@@ -812,7 +812,7 @@ class ArbHistory:
         self.producer = producer or "inspector"
         self._clock = clock
         self._lock = threading.RLock()
-        self._txn_depth = 0          # hĺbka vnorenia _transaction() na tomto vlákne (RLock drží len vlastník)
+        self._txn = threading.local()
         self._timeout = float(timeout)
         self._init_timeout = max(self._timeout, _INIT_MIN_TIMEOUT)
         self._write_gen = 0          # monotónna in-process generácia commitnutých zápisov (invalidácia cache)
@@ -912,6 +912,15 @@ class ArbHistory:
             raise
 
     @property
+    def _txn_depth(self) -> int:
+        """Čítač WAL rozhoduje pred vstupom do RLock. Vnorenie platí len pre vlastné vlákno."""
+        return getattr(self._txn, "depth", 0)
+
+    @_txn_depth.setter
+    def _txn_depth(self, depth: int) -> None:
+        self._txn.depth = depth
+
+    @property
     def write_generation(self) -> int:
         """Monotonic counter bumped on every committed write transaction of this instance."""
         return self._write_gen
@@ -954,8 +963,8 @@ class ArbHistory:
         File+WAL: nové ro spojenie na volanie v odloženej transakcii – zapisovateľ
         (rovnaká inštancia, iné vlákno) commitne súbežne pod WAL; snímka vidí jeden
         commitnutý okamih a nikdy nečaká na `_lock`. Payloady sa fetchujú vnútri,
-        dekomprimujú/odvodzujú vonku. Žiadny pool/TLS: spojenie žije len počas
-        volania. `:memory:` / non-WAL / vnorené v transakcii volajúceho: historická
+        dekomprimujú/odvodzujú vonku. Spojenie žije len počas volania.
+        `:memory:` / non-WAL / vnorené v transakcii toho istého vlákna: historická
         `_con` + `_lock` cesta (jedno zdieľané spojenie)."""
         if not self._use_reader or self._txn_depth:
             with self._lock:
