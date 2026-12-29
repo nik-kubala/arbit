@@ -125,6 +125,14 @@ def actions(op, stopped, blocked=()):
     return sorted(result)
 
 
+def submission_conflict(ticket):
+    """Rozpor stavu tiketu s účtovaním alebo s výsledkom kontroly migrácie."""
+    sub = ticket['submission']
+    legacy = ticket['legacy_status']
+    return sub != 'accepted' and bool(ticket['booked_turnover'] or legacy == 'confirmed' or
+                                      (legacy == 'excluded' and sub != 'not_submitted'))
+
+
 def operation(db, id, now, stopped=False):
     from ..allocation import exposure
     op = decoded(one(db, 'SELECT * FROM operations WHERE id=?', (id,)), 'snapshot')
@@ -136,10 +144,9 @@ def operation(db, id, now, stopped=False):
     )
     blocked = set()
     for t in op['tickets']:
-        turnover = t.pop('booked_turnover')
-        if t['submission'] != 'accepted' and (turnover or t['legacy_status'] == 'confirmed' or
-                (t['legacy_status'] == 'excluded' and t['submission'] != 'not_submitted')):
+        if submission_conflict(t):
             blocked.add(t['id'])
+        t.pop('booked_turnover')
         t['reviews'] = [r for r in op['reviews'] if r['ticket'] == t['id']]
     op['revoked'] = bool(last_data(db, id, 'revoked'))
     cont = last_data(db, id, 'continuation')

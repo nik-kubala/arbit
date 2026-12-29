@@ -210,11 +210,17 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   zachováva pôvodné `review`, aj keď stornuje celý rozdiel.
 - Pri oprave `submitted` alebo `unknown` sa znova spracujú aj neskôr pripojené
   doklady (`record_external`) v pôvodnom poradí, s vlastnými dôkazmi a časmi.
-  Prehratie rovnakého prijatia zachová uzavretie aj vyriešenú kontrolu podmienok.
+  Prehratie rovnakého prijatia zachová vyriešenú kontrolu podmienok. Operácia
+  ostane uzavretá, pokiaľ pri oprave nevznikne spor, neprehrá sa neoverené
+  rozhodnutie (`correction_disputed`) alebo sa znova neotvorí vyrovnanie pri
+  zmene rozhodnutia. V týchto prípadoch sa uzavretá operácia otvorí na kontrolu
+  (`reopened`).
   Zmenený vklad alebo kurz oproti plánu vyžaduje kontrolu. Opakované prijatie
   vráti `seq` aktívneho dokladu. Pri rozpore súm pokusu sa oprava odmietne.
 - **Starý nesúlad sa neopraví automaticky.** Ak má `unknown` už zaúčtovaný obrat,
   aj po úplnej vratke sa bežné prechody zastavia (`409 external_conflict`).
+  Ak by sa pri oprave po prijatí prehral ďalší pokus, neistota, zamietnutie
+  alebo nepodanie, odmietne sa celá oprava bez zmeny denníka či držby.
   Nepoužívaj `reject` ani `not_submitted`. Porovnaj audit tiketu s pôvodným
   dokladom prijatia a vratky, zaznamenaj príslušné `seq` a odovzdaj na ručné
   účtovné posúdenie. Nemeň denník ani projekciu priamo.

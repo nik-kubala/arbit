@@ -1267,6 +1267,10 @@ def _replay_dependent(tx, dep, evidence, *, head=False, merged=None,
     ddata.pop("replays_seq", None)
     extra = {"corrects_seq": dep["seq"]} if head else {"replays_seq": dep["seq"]}
     kind = _replay_kind(dep)
+    # Fáza A mohla obrat vynulovať, no skorší článok prehratia už mohol
+    # prijatie obnoviť. Kontroluj každý pokus a verdikt vrátane externých.
+    if kind in ("submitted", "unknown", "reject", "not_submitted"):
+        _require_unbooked(tx, tid)
     if kind == "credit":
         if ddata.get("decision_seq") in replay_map:
             ddata["decision_seq"] = replay_map[ddata["decision_seq"]]
@@ -1361,10 +1365,12 @@ def _action_correct(tx, data):
     # Ich účinky bežný replay neobnoví. Zastav sa ešte pred zápisom sporu.
     if tid and head["kind"] in ("unknown", "submitted") and _legacy_row(tx, tid):
         raise _transition("Starší pokus migrovaného tiketu vyžaduje ručnú kontrolu auditu")
-    if head["kind"] in ("accept", "record_external", "legacy_confirm") and tid:
-        _trow = _ticket_fresh(tx, tid)
-        if _trow["submission"] != "accepted":
+    if tid and _ticket_fresh(tx, tid)["submission"] != "accepted":
+        if head["kind"] in ("accept", "record_external", "legacy_confirm"):
             raise _transition("Oprava prijatia vyžaduje prijatý tiket")
+        # Starý nesúlad vyžaduje ručnú kontrolu aj pri slabom dôkaze,
+        # ktorý by inak zapísal spor a obišiel samotné prehratie.
+        _require_unbooked(tx, tid)
     replacement = data.get("replacement") or {}
     if not isinstance(replacement, dict):
         raise _invalid("replacement musí byť objekt")
@@ -1469,8 +1475,6 @@ def _action_correct(tx, data):
     # dependenty v pôvodnom poradí s ich VLASTNÝMI pôvodnými dôkazmi.
     replay_map = {}
     settled_basis = _settled_basis(tx, tid) if tid else False
-    if tid and head["kind"] in ("unknown", "submitted", "reject", "not_submitted"):
-        _require_unbooked(tx, tid)
     if head["kind"] == "legacy_confirm":
         result = _apply_legacy_replacement(tx, head, merged, evidence, replay_map)
     elif head["kind"] == "record_external":

@@ -38,6 +38,7 @@ from unittest.mock import patch
 from surebet.inspector.tests_bettracker_flow import Flow
 from surebet.inspector import tests_betproof as feed
 from surebet.inspector.redesign import bettracker_receipts as receipts
+from surebet.inspector.redesign.bettracker_journal import Transaction
 from surebet.inspector.redesign.bettracker_schema import migrate
 from surebet.inspector.redesign.bettracker_store import BetError, BetStore, Ledger
 from surebet.inspector.redesign.tests_bettracker import _payload, _resolve, _expect, _ROWS
@@ -78,12 +79,13 @@ def _cmd(ledger, action, data, *, op=None, ticket=None):
         detail = _ticket_detail(ledger, op) if op else None
         if detail is not None:
             expected["op"] = detail["version"]
-            if action not in ("legacy_confirm", "legacy_exclude"):
+            if action not in ("legacy_confirm", "legacy_exclude", "resolve_review"):
                 data.setdefault("op", op)
         if ticket is not None:
             t = next(x for x in detail["tickets"] if x["id"] == ticket)
             expected["ticket"] = t["version"]
-            data.setdefault("ticket", ticket)
+            if action != "resolve_review":
+                data.setdefault("ticket", ticket)
     return ledger.apply("owner", request(action, data, **expected))
 
 
@@ -413,8 +415,10 @@ def _snapshot(ledger, op):
             ledger.read("tickets"), ledger.read("report"))
 
 
-def _external_refunded(ledger, now):
+def _external_refunded(ledger, now, *, submitted=False):
     external, ids = _external_pending(ledger, now)
+    if submitted:
+        _cmd(ledger, "submitted", dict(submitted_us=now - 8, attempted_minor=701), **ids)
     pending = dict(reason="kontrola", effective_us=now - 8, upper_minor=701)
     seq = _cmd(ledger, "unknown", dict(pending, evidence=_ev("check", at_us=now)), **ids)["detail"]["seq"]
     receipt = dict(external_id="receipt", accepted_minor=701, accepted_odds="2",
@@ -503,6 +507,87 @@ def test_stale_refund_transitions(tmp):
             list(pool.map(blocked, attempts))
         assert _snapshot(ledger, ids["op"]) == before
         assert op["allowed_actions"] == []
+
+
+def test_refunded_attempt_replay(tmp, late):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        ids, pending, unknown, attached, _ = _external_refunded(ledger, now, submitted=True)
+        submitted, = ledger.read("audit", {"kind": "submitted"})["items"]
+        if late is None:
+            # Platná oprava prehrá neistotu ešte pred prijatím a vratkou.
+            _cmd_correct(ledger, unknown, _ev("first-fix", at_us=now), dict(pending, upper_minor=702))
+        else:
+            # Syntetická história: po účinnom prijatí ostal v audite ďalší
+            # pokus/verdikt. Starý correct presunul unknown za externý doklad.
+            with ledger.locked(write=True) as db:
+                tx = Transaction(db, "owner", request("correct", {}), now)
+                target = dict(ids, account=attached["account"])
+                facts = dict(ids, reason="starý doklad", effective_us=now - 7)
+                kind = late
+                if late == "unknown":
+                    tx.event("correct", {"target_seq": unknown}, **target, reverses=unknown)
+                    facts.update(upper_minor=702, corrects_seq=unknown)
+                elif late.startswith("external_"):
+                    kind = "record_external"
+                    facts["submission"] = late.removeprefix("external_")
+                elif late == "submitted":
+                    facts = dict(ids, submitted_us=now - 8)
+                seq = tx.event(kind, facts, **target, effective_us=now - 7, evidence=_ev("old", at_us=now))
+                if late == "unknown":
+                    tx.entry(seq, target["account"], ids["ticket"], kind="unknown_upper", held=702)
+                    db.execute("INSERT INTO holds VALUES (?, 'unknown_upper', 702, ?, NULL)", (ids["ticket"], now))
+                    db.execute("UPDATE tickets SET submission='unknown' WHERE id=?", (ids["ticket"],))
+                tx.finish()
+                db.execute("INSERT INTO commands VALUES (?, 'owner', ?, ?, '{}')", (tx.request_id, "0" * 64, now))
+
+    with Ledger(path, now=lambda: now) as ledger:
+        before = _snapshot(ledger, ids["op"])
+        totals, = ledger.read("report")["totals_by_currency"]
+        assert totals["turnover"] == totals["settled_cost"] == totals["refunds_cost_minor"] == 701
+        replacement = dict(submitted_us=now - 8, attempted_minor=7401)
+        if late is None:
+            _cmd_correct(ledger, submitted["seq"], _ev("fix", at_us=now), replacement)
+            t, = _ticket_detail(ledger, ids["op"])["tickets"]
+            assert (t["submission"], t["result"], t["attempted_minor"]) == ("accepted", "refunded", 7401)
+            assert t["hold_minor"] == t["open_minor"] == 0
+            assert ledger.read("report")["totals_by_currency"] == [totals]
+            return
+        if late == "unknown":
+            op = _ticket_detail(ledger, ids["op"])
+            assert op["allowed_actions"] == [] and op["tickets"][0]["hold_minor"] == 702
+            weak = _ev("weak", "operator_attestation", now)
+            _expect_code(lambda: _cmd_correct(ledger, submitted["seq"], weak, replacement), "external_conflict", 409)
+            assert _snapshot(ledger, ids["op"]) == before
+        _expect_code(lambda: _cmd_correct(ledger, submitted["seq"], _ev("fix", at_us=now), replacement),
+                     "external_conflict", 409)
+        assert _snapshot(ledger, ids["op"]) == before
+
+
+def test_stale_manual_check(tmp, resolved):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        ids, _, _, _, _ = _external_refunded(ledger, now)
+        if resolved:
+            for review in _ticket_detail(ledger, ids["op"])["reviews"]:
+                _cmd(ledger, "resolve_review", dict(review=review["id"], reason="overené",
+                                                   evidence=_ev("verified", at_us=now)), **ids)
+        with ledger.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='unknown' WHERE id=?", (ids["ticket"],))
+            db.execute("UPDATE operations SET state='submission_unknown' WHERE id=?", (ids["op"],))
+        assert _ticket_detail(ledger, ids["op"])["allowed_actions"] == []
+        for rows in (ledger.read("actions")["items"], ledger.read("overview")["alerts"]):
+            items = [i for i in rows if i["ticket_id"] == ids["ticket"]]
+            assert items and all((i["review_id"] is None) == resolved for i in items)
+            for item in items:
+                text = item["exact_next_manual_check"].lower()
+                assert "účtovn" in text and "audit" in text
+                assert not any(word in text for word in ("accept", "reject", "not_submitted", "resolve_review"))
+                assert item["auto_retry_allowed"] is False
 
 
 def test_resolved_terms_after_replay(tmp):
@@ -670,6 +755,9 @@ def test_pending_legacy_transitions(tmp):
         assert detail["allowed_actions"] == ["legacy_confirm", "legacy_exclude"]
         t = detail["tickets"][0]
         assert (t["legacy_status"], t["submission"], t["hold_minor"]) == ("unreviewed", "unknown", 2000)
+        item, = [i for i in ledger.read("actions")["items"] if i["ticket_id"] == t["id"]]
+        check = item["exact_next_manual_check"]
+        assert "legacy_confirm" in check and "legacy_exclude" in check and "reject" not in check
         before = _snapshot(ledger, op)
         for action in ("unknown", "submitted"):
             _expect_code(lambda: _cmd(ledger, action, _legacy_attempt(action, now), op=op, ticket=t["id"]),
@@ -731,6 +819,10 @@ def run():
     _case(test_external_unknown_and_rejection_after_correction, "external-unknown-rejection")
     _case(test_external_attempt_correction_rollback, "external-attempt-rollback")
     _case(test_stale_refund_transitions, "stale-refund-transitions")
+    for late in (None, "unknown", "submitted", "reject", "not_submitted", "external_unknown", "external_rejected"):
+        _case(lambda b: test_refunded_attempt_replay(b, late), f"refunded-replay-{late or 'valid'}")
+    _case(lambda b: test_stale_manual_check(b, False), "stale-manual-review")
+    _case(lambda b: test_stale_manual_check(b, True), "stale-manual-no-review")
     _case(test_resolved_terms_after_replay, "resolved-terms-after-replay")
     _case(test_pending_legacy_transitions, "pending-legacy-transitions")
     for act in ("unknown", "submitted"):
