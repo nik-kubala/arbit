@@ -29,7 +29,7 @@ from unittest.mock import patch
 from .. import config
 from ..ingestion import contract, refresh as refresh_mod
 from ..ingestion.contract import Batch, DELTA, Health, Market, OPEN, SNAPSHOT, Selection
-from ..ingestion.store import OddsStore, candidate_index_keys, identity_index_keys
+from ..ingestion.store import APPLIED, OddsStore, candidate_index_keys, identity_index_keys
 from ..match_store import EvidenceRecord, EvidenceSnapshot, MatchStore
 from ..matcher import resolve_verified
 from ..models import Event, Quote, Resolution, SnapshotMarkets
@@ -38,6 +38,7 @@ from . import arb as arb_mod, compare, confidence
 from .arb import ArbSearch, Check, Input
 from .hub import Endpoint, Hub, Snapshot
 from .revalidator import ArbRevalidator
+from .tracker import GONE_SEC
 
 BASE_T = 1_760_000_000.0
 START_T = BASE_T + 7200.0
@@ -704,6 +705,22 @@ def test_versioned_snapshot_candidates_index() -> None:
 
         assert_match(BASE_T)
 
+        # A new snapshot of unchanged store data must not scan the headers again.
+        with patch("surebet.inspector.hub._ident_header_sig", side_effect=AssertionError("unchanged header")):
+            assert_match(BASE_T + 0.5)
+
+        # A partial snapshot may keep the full view's revisions while changing its contents.
+        with hub.snapshot(BASE_T) as whole:
+            view, = whole.views["FortunaSK"]
+            moved = dataclasses.replace(f2, start=START_T + 7200)
+            for revisions in (view.fixture_revisions, None):
+                subset = dataclasses.replace(view, fixtures=(moved,), fixture_revisions=revisions)
+                partial = Snapshot(BASE_T, {"FortunaSK": (subset,)}, whole.owners, whole.avail, whole.lanes)
+                assert not list(partial.candidates("soccer", False, START_T, (), ()))
+                hit, = partial.candidates("soccer", False, moved.start, (), ())
+                assert hit[2] is moved
+                assert_match(BASE_T)
+
         # Price-only update on f1: MUST NOT re-invoke identity_index_keys!
         f1_price = _mk_fx("f1", "Slovan", "Trnava", price_h=2.75, refs={"sportradar": "sr:100"},
                           extra={"sportradar_ids": ["200"]})
@@ -720,6 +737,65 @@ def test_versioned_snapshot_candidates_index() -> None:
                                                 Health(True, "ok", (), 3600.0), after=2,
                                                 fixtures=(f1_renamed,), removed=("f2",)), 64)
         assert_match(BASE_T + 2.0)
+        hub.close()
+
+
+def _indexed_snapshot(hub):
+    class MarketName(str):
+        pass  # Market has no weakref slot.
+
+    fx = _mk_fx("a", "Alpha", "Beta")
+    name = MarketName("Winner")
+    fx = dataclasses.replace(fx, markets=(dataclasses.replace(fx.markets[0], name=name),))
+    other = _mk_fx("b", "Gamma", "Delta", start=START_T + 60)
+    batch = Batch("BookA", "prematch", "e", 1, SNAPSHOT, BASE_T, Health(True, "ok", ttl=GONE_SEC + 60),
+                  fixtures=(fx, other))
+    assert hub._apply(hub.lane("BookA"), batch, 0).status == APPLIED
+    with hub.snapshot(BASE_T) as snap:
+        assert list(snap.candidates("soccer", False, START_T, (), ()))[0][2] is fx
+    return weakref.ref(name), snap
+
+
+def test_candidate_index_releases_superseded_markets() -> None:
+    """A late read of an older snapshot must not pin its markets on the lane."""
+    hub = Hub([Endpoint("offline", "test", listed={("BookA", "prematch")})], {}, clock=lambda: BASE_T)
+    try:
+        market, first = _indexed_snapshot(hub)
+        fresh = _mk_fx("a", "Alpha", "Beta", price_h=2.75)
+        # Remove and re-add "a": unchanged "b" moves to the first position.
+        batch = Batch("BookA", "prematch", "e", 2, DELTA, BASE_T, Health(True, "ok", ttl=60),
+                      after=1, removed=("a",), fixtures=(fresh,))
+        assert hub._apply(hub.lane("BookA"), batch, 0).status == APPLIED
+        with hub.snapshot(BASE_T) as second:
+            assert list(second.candidates("soccer", False, START_T, (), ()))[0][2] is fresh
+            assert list(second.candidates("soccer", False, START_T + 60, (), ()))[0][2].id == "b"
+            assert list(first.candidates("soccer", False, START_T, (), ()))[0][2].markets[0].name is market()
+        del first
+        gc.collect()
+        assert market() is None, "identity index kept the old market after the last reader left"
+        assert list(second.candidates("soccer", False, START_T, (), ()))[0][2] is fresh
+    finally:
+        hub.close()
+
+
+def test_candidate_index_releases_withdrawn_stream_after_tracker_expiry() -> None:
+    """An empty but still usable stream may never get another nonempty index lookup."""
+    book, source = "BookA", "prematch"
+    hub = Hub([Endpoint("offline", "test", listed={(book, source)})], {}, clock=lambda: BASE_T)
+    lane = hub.lane(book)
+    try:
+        market, first = _indexed_snapshot(hub)
+        del first
+        batch = Batch(book, source, "e", 2, DELTA, BASE_T, Health(True, "ok", ttl=GONE_SEC + 60),
+                      after=1, removed=("a", "b"))
+        assert hub._apply(lane, batch, 0).status == APPLIED
+        lane.tracker.prune(BASE_T + GONE_SEC)
+        assert market() is not None
+        lane.tracker.prune(BASE_T + GONE_SEC + 1)
+        assert not list(hub.identity_candidates("soccer", False, START_T, (), BASE_T + GONE_SEC + 1))
+        gc.collect()
+        assert market() is None, "empty stream retained a withdrawn market past tracker retention"
+    finally:
         hub.close()
 
 
@@ -1074,12 +1150,14 @@ def run() -> None:
     test_lightweight_compare_summarize_excludes_verified_subset_in_3book_clique()
     test_row_memo_prunes_disconnected_scopes_and_empty_live_phase()
     test_versioned_snapshot_candidates_index()
+    test_candidate_index_releases_superseded_markets()
+    test_candidate_index_releases_withdrawn_stream_after_tracker_expiry()
     test_parallel_revalidation_distinct_books_speedup_and_snapshot_reuse()
     test_parallel_revalidation_serializes_same_bookmaker()
     test_parallel_revalidation_preserves_high_roi_post_detection_cutoff()
     test_parallel_revalidation_saturated_leg_pool_pickup_timing()
     test_hub_maybe_full_gc_guard()
-    print("tests_loop_perf: ALL OK (15 scenarios)")
+    print("tests_loop_perf: ALL OK (17 scenarios)")
 
 
 if __name__ == "__main__":
