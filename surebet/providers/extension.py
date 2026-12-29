@@ -24,6 +24,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from . import error_category
 from ..markets import ah_key, points_key, totals_key
 from ..models import Event, Quote
 
@@ -400,8 +401,9 @@ class ExtensionFeed:
                  "tipos": parse_tipos, "synottip": parse_synottip, "stake": parse_stake}[self.book]
         try:
             events = parse(caps)
-        except Exception:  # noqa: BLE001 – zmena formátu na stránke nesmie zhodiť scanner
-            log.exception("Rozšírenie %s: chyba pri čítaní dát", self.book)
+        except Exception as exc:  # noqa: BLE001 – zmena formátu na stránke nesmie zhodiť scanner
+            book = BOOKS[self.book] if type(self.book) is str and self.book in BOOKS else "neznáme"
+            log.error("Rozšírenie %s: chyba pri čítaní dát (%s)", book, error_category(exc))
             return []
         if self.book == "doxxbet":     # hybrid vyberá zdroj podľa pôvodu kurzu (PulseScore / Chrome), ako pri Fortune
             for e in events:

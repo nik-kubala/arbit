@@ -14,6 +14,7 @@ from datetime import datetime
 
 import requests
 
+from . import error_category
 from ..ingestion.contract import MATCH, NOT_APPLICABLE, OVERTIME, REGULATION, TOTALS, WINNER, Semantics
 from ..ingestion.semantics import SPORTS, engine_market
 from ..models import Event, Quote
@@ -47,6 +48,8 @@ def _key(sem: Semantics, sport: str, where: str) -> str | None:
 
 
 class TheOddsAPI:
+    _log_service = "The Odds API"
+
     def __init__(self, api_key: str, sports: list[str], regions: str = "eu,uk",
                  markets: str = "h2h"):
         self.api_key = api_key
@@ -63,7 +66,7 @@ class TheOddsAPI:
             except requests.RequestException as e:
                 # raise_for_status() includes the API key in the URL. A 4xx response is falsy.
                 status = e.response.status_code if e.response is not None else None
-                log.warning("The Odds API [%s]: %s (HTTP %s)", _log_sport(sport), type(e).__name__, status or "–")
+                log.warning("The Odds API [%s]: %s (HTTP %s)", _log_sport(sport), error_category(e), status or "–")
         return events
 
     def _fetch_sport(self, sport: str) -> list[Event]:

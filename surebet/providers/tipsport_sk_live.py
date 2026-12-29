@@ -98,6 +98,7 @@ class TipsportSKLive:
     """LIVE provider scannera: číta GET /snapshot z lokálneho receivera."""
 
     name = "TipsportSK live"
+    _log_route = ("provider:tipsport-sk-live", " SK LIVE")
 
     def __init__(self, url: str, sports: list[str]):
         self.url = url.rstrip("/")

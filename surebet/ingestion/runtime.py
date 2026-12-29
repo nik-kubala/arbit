@@ -62,6 +62,11 @@ _LOCK = threading.Lock()
 class Runner:
     def __init__(self, adapter: Adapter, store: OddsStore):
         self.adapter, self.store = adapter, store
+        try:
+            key = adapter.info.key
+            self._log_key = key if type(key) is str and key in registry.infos() else "neznámy"
+        except Exception:  # noqa: BLE001 – neúplné metadáta nesmú zastaviť zber
+            self._log_key = "neznámy"
         self.errors = 0
         self.reports: dict[bool, bridge.Report] = {}
         self._reports_lock = threading.Lock()
@@ -142,11 +147,11 @@ class Runner:
                     # A partially started collector can own threads. Stop once, never auto-retry.
                     self.errors += 1
                     self._start_failed = True
-                    log.error("%s: start failed (%s)", self.adapter.info.key, type(exc).__name__)
+                    log.error("%s: start failed (%s)", self._log_key, _providers.error_category(exc))
                     try:
                         self.adapter.stop()
                     except (Exception, SystemExit) as cleanup:
-                        log.error("%s: stop failed (%s)", self.adapter.info.key, type(cleanup).__name__)
+                        log.error("%s: stop failed (%s)", self._log_key, _providers.error_category(cleanup))
                     # The scan may already have returned. Publish this transition once, even
                     # inside the status throttle window and without a first export.
                     with _LOCK:
@@ -202,7 +207,7 @@ class Runner:
                 except (Exception, SystemExit) as exc:
                     self._collection.clear()
                     self.errors += 1    # zdroj nedostane dávku a po health.ttl ho store sám označí za stale
-                    log.error("%s: collect() zlyhal (%s)", self.adapter.info.key, type(exc).__name__)
+                    log.error("%s: collect() zlyhal (%s)", self._log_key, _providers.error_category(exc))
                     return
 
     def pump_background(self) -> None:
@@ -219,9 +224,9 @@ class Runner:
     def _pump_worker(self) -> None:
         try:
             self.pump()
-        except Exception:               # sem sa pump() nedostane, ale vlákno nesmie umrieť ticho
+        except Exception as exc:               # sem sa pump() nedostane, ale vlákno nesmie umrieť ticho
             self.errors += 1
-            log.exception("%s: zber na pozadí zlyhal", self.adapter.info.key)
+            log.error("%s: zber na pozadí zlyhal (%s)", self._log_key, _providers.error_category(exc))
         finally:
             with self._worker_lock:
                 self._worker = None
@@ -295,7 +300,7 @@ class Runner:
         try:
             state = {"state": "start_failed"} if self._start_failed else self.adapter.status()
         except (Exception, SystemExit) as exc:
-            log.error("%s: status failed (%s)", info.key, type(exc).__name__)
+            log.error("%s: status failed (%s)", self._log_key, _providers.error_category(exc))
             state = {"state": "status_failed"}
         with self._reports_lock:
             reports_snap = list(self.reports.items())
@@ -737,5 +742,5 @@ def write_status(now: float, path: Path | None = None, force: bool = False) -> N
         try:
             tmp.write_text(json.dumps(data, ensure_ascii=False, default=str), encoding="utf-8")
             os.replace(tmp, path)
-        except OSError:
-            log.exception("Zápis %s zlyhal", path)
+        except OSError as exc:
+            log.error("Zápis stavu zberu zlyhal (%s)", _providers.error_category(exc))
