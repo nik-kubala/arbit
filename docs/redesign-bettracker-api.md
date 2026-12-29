@@ -187,10 +187,12 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   súčet P/L / súčet vyrovnanej istiny. Pri nulovom menovateli ROI chýba.
   Výber ani vklad nie je herný výsledok. Rozklik výkazu zachová `as_of_seq`.
 - Atribúcia zaradí celú operáciu podľa najneskoršieho platného rozhodnutia,
-  pripísania alebo odpisu pri opätovnom otvorení. Denný výkaz ponechá každý
-  pohyb v jeho dni. Kým je oprava sporná, výsledok aj rozklad chýbajú a operácia
-  sa počíta medzi nevyrovnané. Pri stránkovaní zachovaj filtre aj `as_of_seq`
-  z prvej strany, aby stav, plán a otvorené kontroly patrili k tej istej chvíli.
+  pripísania alebo odpisu pri opätovnom otvorení. Ďalšia zmena výsledku ponechá
+  skorší odpis v platnosti. Pri oprave odpisu cez `correct` platí čas náhrady.
+  Denný výkaz ponechá každý pohyb v jeho dni. Kým je oprava sporná, výsledok
+  aj rozklad chýbajú a operácia sa počíta medzi nevyrovnané. Pri stránkovaní
+  zachovaj filtre aj `as_of_seq` z prvej strany, aby stav, plán a otvorené
+  kontroly patrili k tej istej chvíli.
 
 ## Ručný postup a neistý výsledok
 

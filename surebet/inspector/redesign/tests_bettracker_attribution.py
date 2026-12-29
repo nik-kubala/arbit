@@ -471,6 +471,66 @@ def test_corrected_refund_and_full_reopen_use_only_effective_times_and_fees():
             assert f.co.read("attribution", {"as_of_seq": snapshot["as_of_seq"]}) == snapshot
 
 
+def _check_reopen_chain(month, day, hours, *, third):
+    h = 3600 * US
+    midnight = local_us(2026, month, day, 0)
+    start = local_us(2026, month, day - 1, 0)
+    assert midnight - start == hours * h
+    with _flow(start) as f:
+        _external(f, "reopen-chain")
+        f.clock.advance((hours + 4) * 3600)
+        win = f.act("decision", 0, result="won", cost_minor=100, decided_us=midnight - 10 * h,
+                    evidence=f.evidence("win"))
+        paid = f.act("credit", 0, decision_seq=win["seq"], cost_minor=100, gross_minor=200,
+                     fee_minor=2, credited_us=midnight - 9 * h, evidence=f.evidence("prize"))
+        first = dict(result="void", cost_minor=100, decided_us=midnight - 7 * h,
+                     reopens_seq=paid["seq"], debit_minor=198, debited_us=midnight + 2 * h)
+        void = f.act("decision", 0, **first, evidence=f.evidence("void"))
+        refund = f.act("credit", 0, decision_seq=void["seq"], cost_minor=100, gross_minor=100,
+                       fee_minor=0, credited_us=midnight - 6 * h, evidence=f.evidence("refund"))
+        # With three reopens the middle debit still fixes the day after correcting the first.
+        second_debit = midnight + h if third else midnight - 4 * h
+        loss = f.act("decision", 0, result="lost", cost_minor=100, decided_us=midnight - 5 * h,
+                     reopens_seq=refund["seq"], debit_minor=100, debited_us=second_debit,
+                     evidence=f.evidence("loss"))
+        if third:
+            final = f.act("decision", 0, result="refunded", cost_minor=100, decided_us=midnight - 3 * h,
+                          reopens_seq=loss["seq"], debit_minor=0, debited_us=midnight - 3 * h,
+                          evidence=f.evidence("reopened-loss"))
+            f.act("credit", 0, decision_seq=final["seq"], cost_minor=100, gross_minor=100,
+                  fee_minor=1, credited_us=midnight - 2 * h, evidence=f.evidence("final"))
+
+        before = f.co.read("attribution", {})
+        cmd = f.cmd("correct", 0, target_seq=void["seq"], reason="oprava času odpisu",
+                    replacement=dict(first, debited_us=midnight - 6 * h), evidence=f.evidence("updated"))
+        correction = f.co.command(cmd)
+        assert correction["detail"]["replayed"] == (4 if third else 2)
+        after = f.co.read("attribution", {})
+        replay = f.co.command(cmd)
+        assert replay["duplicate"]
+        assert f.co.read("attribution", {}) == after
+        assert before["summary_by_currency"] == after["summary_by_currency"]
+        f.act("close")  # Both snapshots must now be served from history.
+        for snapshot, when in ((before, midnight + 2 * h), (after, second_debit)):
+            pin = snapshot["as_of_seq"]
+            assert f.co.read("attribution", {"as_of_seq": pin}) == snapshot
+            item, = snapshot["items"]
+            assert item["final_pnl_minor"] == sum(item["buckets"].values()) == (-1 if third else -100)
+            scope = {"as_of_seq": pin, "from": midnight, "to": local_us(2026, month, day + 1, 0)}
+            posted = f.co.read("tickets", dict(scope, basis="credited"))["items"]
+            assert len(posted) == int(when >= midnight)
+            assert item["settled_us"] == when
+            assert f.co.read("attribution", scope)["items"] == ([item] if when >= midnight else [])
+
+
+def test_second_reopen_keeps_first_debit_until_corrected():
+    _check_reopen_chain(3, 30, 23, third=False)
+
+
+def test_third_reopen_keeps_middle_debit_through_correction_replay():
+    _check_reopen_chain(10, 26, 25, third=True)
+
+
 def test_disputed_correction_blocks_only_its_operation_until_resolution():
     with _flow(local_us(2026, 3, 29, 12)) as f:
         f.ready()

@@ -167,7 +167,7 @@ def _is_operation_settled(op_tickets: list[dict], open_op_reviews: list[dict]) -
     return True
 
 
-def _settled_us(op: dict, tickets: list[dict], st: dict) -> int:
+def _settled_us(op: dict, tickets: list[dict], st: dict, by_seq: dict) -> int:
     """Latest effective settlement fact, independent of recording order."""
     times = []
     for t in tickets:
@@ -176,10 +176,13 @@ def _settled_us(op: dict, tickets: list[dict], st: dict) -> int:
         times.extend(_basis_times(t, "decision"))
         times.extend(c["credited_us"] for c in t["credits"]
                      if not c["superseded"] and c["credited_us"] is not None)
-        # On a full reopen the debit can take effect after the new verdict.
-        reopens = {d["seq"] for d in t["decisions"] if d["reopens_seq"] and not d["superseded"]}
-        if reopens:
-            times.extend(e["effective_us"] for e in st[t["id"]]["decisions"] if e["seq"] in reopens)
+        # A later reopen supersedes the verdict but reverses only its credit.
+        # Earlier debits survive; the pinned projection already excludes
+        # postings reversed by correct and includes their replacements.
+        for event in st[t["id"]]["decisions"]:
+            if any(line["kind"] == "correction_reversal" and line["ticket"] == t["id"]
+                   for line in by_seq.get(event["seq"], ())):
+                times.append(event["effective_us"])
     return max(times, default=op["closed_us"] if op["closed_us"] is not None else op["created_us"])
 
 
@@ -432,7 +435,7 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
         snap = _load(op.get("snapshot")) or {}
         settled = _is_operation_settled(op_tickets, open_reviews_by_op.get(op_id, []))
 
-        settled_us = _settled_us(op, op_tickets, st) if settled else None
+        settled_us = _settled_us(op, op_tickets, st, by_seq) if settled else None
 
         ref_time = settled_us if settled_us is not None else int(op["created_us"])
         if frm is not None and ref_time < frm:
