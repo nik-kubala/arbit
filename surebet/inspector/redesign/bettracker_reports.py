@@ -609,12 +609,16 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     # own ledger sequence, never to the current contents of those projections.
     lifecycle = s.get("lifecycle", [])
     intent = next((e for e in lifecycle if e["kind"] == "intent"), None)
-    submitted = next((e for e in lifecycle if e["kind"] == "submitted"), None)
+    submitted = [e for e in lifecycle if e["kind"] == "submitted"]
     verdicts = sorted(s["accepts"] + s["rejects"] + s["unknowns"], key=lambda e: e["seq"])
     verdict = verdicts[-1] if verdicts else None
-    facts = [e["data"] for e in (submitted, verdict) if e]
+    facts = [e["data"] for e in reversed(submitted)]
+    if verdict:
+        facts.append(verdict["data"])
     item["submitted_us"] = next((d["submitted_us"] for d in facts if d.get("submitted_us") is not None), None)
     item["upper_minor"] = max((e["data"].get("upper_minor") or 0 for e in s["unknowns"]), default=0)
+    if item["submission"] == "unknown" and not item["upper_minor"]:
+        item["upper_minor"] = None  # chýbajúca hranica nesmie pri pine vyzerať ako nulové riziko
     item["attempts"] = []
     if intent or submitted or verdict:
         item["attempts"].append({
@@ -626,8 +630,9 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
             "provider_state": verdict and item["submission"],
             "decided_us": verdict and verdict["effective_us"],
         })
-    movements = [(ev, en) for kind in ("accepts", "rejects", "unknowns", "not_submitted", "holds", "credits", "decisions")
-                 for ev in s[kind] for en in by_seq.get(ev["seq"], ()) if en["ticket"] == trow["id"]]
+    movements = [(ev, en) for group in (s["accepts"], s["rejects"], s["unknowns"], s["not_submitted"],
+                                        s["holds"], submitted, s["credits"], s["decisions"])
+                 for ev in group for en in by_seq.get(ev["seq"], ()) if en["ticket"] == trow["id"]]
     item["_settlement_times"] = [ev["effective_us"] for ev, en in movements
                                  if en["kind"] == "credit" or en["settled_cost"] or en["pnl"]]
     item["hold_minor"] = sum(en["held"] for ev, en in movements)

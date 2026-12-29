@@ -716,6 +716,37 @@ theorem unknown_never_credits_cash_or_inflates_available (s : AccountLedger) (ho
   dsimp only [step, AccountLedger.available]
   refine ⟨?_, ?_, ?_⟩ <;> omega
 
+/-- One still-unknown ticket. `booked` is its posted hold (zero if absent).
+    The largest active attempt gives a floor, without proving acceptance or a ceiling. -/
+def unknownHold (booked attempted : Int) : Int :=
+  if booked < attempted then attempted else booked
+
+theorem unknown_attempt_delta (s : AccountLedger) (booked attempted : Int) :
+    let target := unknownHold booked attempted
+    let posted := step s (.markUnknown (target - booked))
+    booked ≤ target ∧ attempted ≤ target ∧
+    posted.available = s.available - (target - booked) ∧
+    posted.cash = s.cash ∧ posted.turnover = s.turnover ∧ posted.openCost = s.openCost ∧
+    posted.settledCost = s.settledCost ∧ posted.realizedPnl = s.realizedPnl ∧
+    (step posted (.reject target)).held = s.held - booked := by
+  dsimp only [step, AccountLedger.available, unknownHold]
+  split <;> refine ⟨?_, ?_, ?_, rfl, rfl, rfl, rfl, rfl, ?_⟩ <;> omega
+
+/-- Add this unresolved ticket once to the other usage. A legacy deficit
+    consumes capacity even when no corresponding entry was ever posted. -/
+def DailyState.withUnknownAttempt (d : DailyState) (booked attempted : Int) : DailyState :=
+  { d with activeHeldCount := d.activeHeldCount + 1
+           activeHeldCents := d.activeHeldCents + unknownHold booked attempted }
+
+theorem daily_unknown_attempt_grant (p : DailyPolicy) (d : DailyState)
+    (booked attempted legs cents : Int)
+    (grant : dailyProspectiveAllowed p (d.withUnknownAttempt booked attempted) legs cents) :
+    d.acceptedCount + d.activeHeldCount + 1 + legs ≤ p.dailyLimit ∧
+    d.acceptedTurnover + d.activeHeldCents + booked + cents ≤ p.dailyCap ∧
+    d.acceptedTurnover + d.activeHeldCents + attempted + cents ≤ p.dailyCap := by
+  dsimp only [dailyProspectiveAllowed, DailyState.withUnknownAttempt, unknownHold] at grant
+  split at grant <;> refine ⟨?_, ?_, ?_⟩ <;> omega
+
 /-- **Full Void/Refund Exact Round-Trip Theorem**:
     `reserve(a) -> accept(a, a) -> credit(cost=a, gross=a, fee=0)` restores exact
     initial `cash`, `held`, `openCost`, `available`, and `realizedPnl` with zero
@@ -3574,6 +3605,8 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.daily_snapshot_active
 #print axioms Surebet.LedgerInvariants.daily_snapshot_reserve
 #print axioms Surebet.LedgerInvariants.unknown_never_credits_cash_or_inflates_available
+#print axioms Surebet.LedgerInvariants.unknown_attempt_delta
+#print axioms Surebet.LedgerInvariants.daily_unknown_attempt_grant
 #print axioms Surebet.LedgerInvariants.full_void_refund_exact_roundtrip
 #print axioms Surebet.LedgerInvariants.refund_credit_time_exact
 #print axioms Surebet.LedgerInvariants.refund_after_fill_replay

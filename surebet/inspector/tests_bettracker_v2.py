@@ -99,6 +99,7 @@ if __name__ == '__main__':
         'redesign.tests_bettracker_schema', 'redesign.tests_bettracker_accounts',
         'redesign.tests_bettracker_receipts', 'redesign.tests_bettracker_reports',
         'tests_bettracker_history', 'tests_bettracker_crash', 'tests_bettracker_flow',
+        'tests_bettracker_unknown_hold',
         'tests_bettracker_three', 'tests_bettracker_http', 'tests_bettracker_race',
         'tests_allocation', 'tests_betproof',
     ):
