@@ -139,6 +139,7 @@ from .pilot_store import (
     DRIVER_LOST_HALT_THRESHOLD,
     PilotConfigState,
     PilotStore,
+    _SyncRead,
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
 from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after
@@ -2226,11 +2227,13 @@ class PilotEngine:
         *,
         now_ts: float | None = None,
         session_action_owner: str | None = None,
+        observation: _SyncRead | None = None,
     ) -> dict[str, Any]:
         """Persist session snapshot; if live mode was armed and session dropped, latch HALT + alert."""
         now = self._now(now_ts)
         sess, halted = self.store.update_session_state(
             bookmaker, session_snapshot, now_ts=now, session_action_owner=session_action_owner,
+            observation=observation,
         )
         if halted:
             cfg_now = self.store.get_config()
@@ -2445,7 +2448,14 @@ class PilotEngine:
             if account_access_stopped(bm, stopped):
                 return (False, PilotAnomalyCode.ACCESS_DENIED_WAF, bm, "access_stop", balances)
             try:
-                health = adapter.check_session_health()
+                # This check precedes attempt reservation, and can exit without any session write.
+                with self.store.session_io():
+                    if self.store.session_action_active():
+                        raise PilotDeferError("single_flight_busy")
+                    self.store.begin_sync_read(bm)
+                    health = adapter.check_session_health()
+            except PilotConflictError as exc:
+                raise PilotDeferError("single_flight_busy") from exc
             except PilotDeferError as exc:
                 code = exc.code if exc.code in DEFER_BROKER_ERROR_CODES else session_reason_code(exc.code)
                 raise PilotDeferError(code, code, os_errno=exc.os_errno) from None
@@ -3725,6 +3735,10 @@ class PilotEngine:
             prep2: PilotPrepareResult
             if access_stopped():
                 raise PilotDeferError("access_stop")
+            # Repeated prepares remain inside the same active attempt, during which
+            # no new import grant can be issued. Revoke before either leg can read.
+            for book in (book1, book2):
+                self.store.begin_sync_read(book)
             if use_broker_parallel:
                 assert isinstance(first, UnixSocketBookmakerAdapter)
                 assert isinstance(second, UnixSocketBookmakerAdapter)

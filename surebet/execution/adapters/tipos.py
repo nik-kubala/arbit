@@ -6,6 +6,7 @@ from dataclasses import replace
 
 from ..adapter import CancelTicketRequest, TicketStatusRequest
 from ..journal import LiveExecutionForbiddenError
+from ...session_balance import parse_session_eur as _extract_strict_eur_cents, read_session_balance
 from ..readers.models import LedgerCreditProof, TicketIdCancelledProof, parse_eur_cents, parse_odds_decimal
 from ..readers.selectors import TIPOS_SELECTORS as S
 from ..state_machine import assert_offline_only
@@ -988,36 +989,6 @@ TIPOS_BALANCE_SELECTORS = (
     'header.header .user-information__balance',
     '[data-test-role="user-balance"]',
 )
-_STRICT_EUR_AMOUNT_RE = re.compile(
-    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)\s*(?:€|EUR\b)",
-    re.IGNORECASE,
-)
-_STRICT_EUR_PREFIX_RE = re.compile(
-    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)(?!\s*b\.)",
-    re.IGNORECASE,
-)
-
-
-def _extract_strict_eur_cents(text):
-    if not isinstance(text, str) or not text:
-        return None
-    cleaned = " ".join(text.split())
-    for pat in (_STRICT_EUR_AMOUNT_RE, _STRICT_EUR_PREFIX_RE):
-        for m in pat.finditer(cleaned):
-            if re.search(r"(?:^|:)\s*[\-\u2212]\s*$", cleaned[:m.start()]):
-                continue
-            raw_whole = m.group(1)
-            dec_sep = m.group(2)
-            frac = m.group(3) or "00"
-            if dec_sep and dec_sep in raw_whole:
-                continue
-            whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
-            if len(frac) == 1:
-                frac = frac + "0"
-            cents = parse_eur_cents(f"{whole}.{frac} EUR")
-            if cents is not None and cents >= 0:
-                return cents
-    return None
 
 
 class TiposDryRunAdapter(_TiposPreparation):
@@ -1052,24 +1023,7 @@ class TiposDryRunAdapter(_TiposPreparation):
                 or w[0] is not True
             ):
                 return False, None, None, None
-        balance_minor = None
-        for sel in TIPOS_BALANCE_SELECTORS:
-            try:
-                els = self.driver.query_all(sel)
-            except Exception:
-                continue
-            for el in els[:4]:
-                try:
-                    if not el.is_visible():
-                        continue
-                    parsed = _extract_strict_eur_cents(el.inner_text())
-                except Exception:
-                    continue
-                if parsed is not None:
-                    balance_minor = parsed
-                    break
-            if balance_minor is not None:
-                break
+        balance_minor, _, _ = read_session_balance(self.driver.query_all, TIPOS_BALANCE_SELECTORS)
         return True, balance_minor, None, '.ticket-main-wrapper'
 
     def prepare_leg(self, match_url, *args, fixture, **kwargs):
@@ -1290,7 +1244,10 @@ class TiposAdapter(_TiposPreparation):
         if (self._blocked or not self.driver.url.startswith('https://tipkurz.etipos.sk/') or not balance
                 or not re.fullmatch(r'(?:Účet · )?[0-9]+(?:[.,][0-9]{2})?\s*€', balance)):
             return False, None, None, None
-        return super()._read_logged_in_and_balance()
+        result = super()._read_logged_in_and_balance()
+        if result[1] != _extract_strict_eur_cents(balance):
+            return False, None, None, None
+        return result
 
     def _prepare_click_target(self, el):
         self._offline()

@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Any, Optional, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from ...session_balance import MAX_SESSION_NODES, cdp_session_attributes
 from ..journal import ExecutionError
 from ..readers.cdp import _LOGGED_OUT_JS_DIALOG_RE
 from ..readers.models import sanitize_text
@@ -1576,6 +1577,17 @@ class ActiveCdpElement:
             raise BrowserDriverError("Element belongs to a previous document")
         return self._id
 
+    def session_identity(self):
+        return self._document, self._node_id
+
+    def session_attributes(self):
+        result = self._driver._send("DOM.getAttributes", {"nodeId": self._node_id})
+        return cdp_session_attributes(result["attributes"])
+
+    def session_nodes(self, selector: str):
+        result = self._driver._send("DOM.querySelectorAll", {"nodeId": self._node_id, "selector": selector})
+        return _session_elements(self._driver, result)
+
     def _call_on_remote(self, function_declaration: str, arguments: Optional[list[dict[str, Any]]] = None,
                         *, handle: bool = False) -> Any:
         """DOM.resolveNode -> Runtime.callFunctionOn, always Runtime.releaseObject."""
@@ -1885,6 +1897,14 @@ class ActiveCdpElement:
             return []
 
 
+def _session_elements(driver, result):
+    """Unlike permissive UI lookups, an incomplete query cannot rule out conflicts."""
+    ids = result["nodeIds"]
+    if len(ids) > MAX_SESSION_NODES or any(type(n) is not int or n <= 0 for n in ids):
+        raise BrowserDriverError("invalid session selection")
+    return [ActiveCdpElement(driver, n) for n in ids]
+
+
 class ActiveCdpPageDriver:
     """Pure-stdlib active CDP ``BrowserDriver`` over an already-attached page session."""
 
@@ -2042,6 +2062,11 @@ class ActiveCdpPageDriver:
                     self._invalidate_doc_cache()
                     return self._read_document(method, **params)
         return {}
+
+    def session_nodes(self, selector: str):
+        if type(self).query_all is not ActiveCdpPageDriver.query_all:
+            return self.query_all(selector)
+        return _session_elements(self, self._read_document("DOM.querySelectorAll", selector=selector))
 
     def query_all(self, selector: str) -> list[BrowserElement]:
         res = self._read_document("DOM.querySelectorAll", selector=selector)

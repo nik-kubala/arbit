@@ -34,6 +34,7 @@ from types import MappingProxyType
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from ...session_balance import read_session_balance, resolve_session_balance
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS
 from ..readers.models import AccessGateKind, AccessGateVerdict, parse_eur_cents, parse_odds_decimal, sanitize_text
 from ..readers.selectors import UNSAFE_ACTION_SELECTORS
@@ -49,6 +50,7 @@ from .base import (
     _GATE_GROUPS,
     _GUARD_ERRORS,
     _LegMark,
+    _SESSION_BALANCE_ROWS_JS,
     _TWO_FA_TEXT_MARKERS,
     _extract_odds_from_text,
     _first_element_text,
@@ -653,7 +655,7 @@ _GUEST_JS = """
     return [toasts, arg.find(sel => Array.from(document.querySelectorAll(sel)).some(isVis)) ?? null];
 """
 
-_HEADER_JS = """
+_HEADER_JS = _SESSION_BALANCE_ROWS_JS + """
     const [boxes, displays, indicators] = arg;
     const visible = sel => Array.from(document.querySelectorAll(sel)).some(isVis);
     let box = boxes.find(visible);
@@ -663,18 +665,9 @@ _HEADER_JS = """
         if (visible(app)) return null;
         box = ['header#header a[href="/my-account/deposit"]', 'header a[href="/my-account/deposit"]',
                ...indicators].find(visible);
-        if (!box) return visible(displays.join(',')) ? null : [null, null, null];
+        if (!box) return visible(displays.join(',')) ? null : [null, []];
     }
-    const nodes = Array.from(document.querySelectorAll(displays.join(','))).filter(isVis);
-    let first = null;
-    for (const sel of displays) {
-        const node = nodes.find(n => n.matches(sel));
-        if (!node) continue;
-        if (first) return [box, first, sel];
-        const text = node.innerText ?? node.textContent ?? '';
-        if (text.trim()) first = text;
-    }
-    return [box, first, null];
+    return [box, balanceRows(displays)];
 """
 
 _CARD_JS = """function([selector, header]) {
@@ -1400,16 +1393,11 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
             snap = (self._driver.header if isinstance(self._driver, _HealthRead) else
                     _page_read(self._driver, _HEADER_JS, (_HEADER_BOXES, displays, self._selectors.logged_in_indicators)))
             if snap is not None:
-                matched_sel, raw, next_sel = snap
+                matched_sel, rows = snap
                 if not matched_sel:
                     return False, None, None, None
-                txt = _norm_text(raw)
-                parsed = parse_eur_cents(txt) if txt else None
-                if parsed is not None:
-                    return True, parsed, sanitize_text(txt), matched_sel
-                if next_sel is None:
-                    return True, None, None, matched_sel
-                displays = displays[displays.index(next_sel):]
+                parsed, text, _ = resolve_session_balance(rows)
+                return True, parsed, sanitize_text(_norm_text(text)) if text else None, matched_sel
         else:
             for sel in _HEADER_BOXES:
                 if any(el.is_visible() for el in self._driver.query_all(sel)):
@@ -1467,23 +1455,8 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
                     matched_sel = sel
                     break
 
-        # Display-only balance extraction (provisional inner selector; NEVER used for storno dual-proof!)
-        balance_minor: Optional[int] = None
-        balance_text: Optional[str] = None
-        balance_sel: Optional[str] = None
-        for sel in displays:
-            vis = [el for el in self._driver.query_all(sel) if el.is_visible()]
-            if not vis:
-                continue
-            txt = _norm_text(vis[0].inner_text())
-            if txt:
-                parsed = parse_eur_cents(txt)
-                if parsed is not None:
-                    balance_minor = parsed
-                    balance_text = sanitize_text(txt)
-                    balance_sel = sel
-                    break
-
+        balance_minor, text, balance_sel = read_session_balance(self._driver.query_all, displays)
+        balance_text = sanitize_text(_norm_text(text)) if text else None
         is_logged_in = bool(matched_sel is not None or balance_minor is not None)
         return is_logged_in, balance_minor, balance_text, (matched_sel or balance_sel)
 

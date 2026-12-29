@@ -25,7 +25,7 @@ import calendar
 import copy
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from enum import Enum
 import hashlib
 import hmac
@@ -44,6 +44,7 @@ from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo
 
 from ..bookmaker_registry import DISPLAY_NAMES, SK_BOOKS, account_access_stopped
+from ..session_balance import display_balance
 from . import analytics_overview
 from ..proxy_probe import ERRORS as PROBE_ERRORS
 from ..execution.pilot_contracts import (
@@ -67,6 +68,8 @@ from ..execution.pilot_contracts import (
     sanitize_latency_waterfall,
 )
 from ..execution.pilot_outcome import OUTCOME_CATEGORIES, classify_attempt
+from ..execution.pilot_session_keeper import SessionObservation
+from ..execution.pilot_store import _SyncRead
 from .bettracker_http import _KEY_RE, _load_hash, _parse_json_object
 from .server import validate_operator_origin
 
@@ -307,6 +310,7 @@ class PilotService(Protocol):
 
     def update_session_state(
         self, bookmaker: str, session_snapshot: dict[str, Any], *, session_action_owner: str | None = None,
+        observation: _SyncRead | None = None,
     ) -> None: ...
 
 
@@ -570,45 +574,13 @@ def _parse_timestamp(value: Any) -> float | None:
 
 
 def _parse_balance(raw: Mapping[str, Any]) -> tuple[int | None, str | None, str | None]:
-    """Extract exact `(balance_minor, balance_eur, balance_display)` with zero float drift."""
-    minor: int | None = None
-    for key in ("balance_minor", "balance_cents"):
-        val = raw.get(key)
-        if isinstance(val, int) and not isinstance(val, bool) and abs(val) <= 10**12:
-            minor = val
-            break
-
-    if minor is None and raw.get("balance_eur") is not None:
-        raw_eur = raw.get("balance_eur")
-        if not isinstance(raw_eur, bool) and isinstance(raw_eur, (str, int, Decimal)):
-            try:
-                text = str(raw_eur).strip().replace("€", "").replace("EUR", "").replace(" ", "").replace(",", ".")
-                if len(text) <= 32:
-                    dec = Decimal(text)
-                    if dec.is_finite() and abs(dec) <= Decimal("10000000000"):
-                        scaled = dec * Decimal(100)
-                        if scaled == scaled.to_integral_value():
-                            minor = int(scaled)
-            except (InvalidOperation, ValueError):
-                minor = None
-
-    if minor is None:
-        raw_disp = raw.get("balance_display")
-        if isinstance(raw_disp, str) and raw_disp.strip():
-            # Keep safe sanitized display string only if explicitly provided without numeric value.
-            clean_disp = _redact_text(raw_disp.strip())[:48]
-            return None, None, clean_disp
-        return None, None, None
-
-    sign = "-" if minor < 0 else ""
-    abs_m = abs(minor)
-    eur_str = f"{sign}{abs_m // 100}.{abs_m % 100:02d}"
-    display_raw = raw.get("balance_display")
-    if isinstance(display_raw, str) and display_raw.strip():
-        display = _redact_text(display_raw.strip())[:48]
-    else:
-        display = f"{eur_str} €"
-    return minor, eur_str, display
+    """Only explicit adapter minor units may reach the account snapshot."""
+    minor, eur, display = display_balance(raw, "€")
+    if (type(raw.get("balance_minor")) is not int or raw.get("currency") != "EUR"
+            or any(key in raw for key in ("balance_note", "mode", "schema", "probe_report_path",
+                                          "account", "account_id", "session"))):
+        minor = None
+    return minor, eur, display
 
 
 def _validate_vnc_port(port_raw: Any) -> int:
@@ -758,8 +730,14 @@ def normalize_check_session_payload(
         if last_login_at is None:
             last_login_at = checked_at
         bal_minor, bal_eur, bal_display = _parse_balance(raw)
-        if raw.get('currency') != 'EUR' or not (_parse_timestamp(raw.get('checked_at')) or _parse_timestamp(raw.get('last_checked_at'))):
+        if (raw.get("currency") != "EUR" or raw.get("bookmaker", bookmaker) != bookmaker
+                or not (_parse_timestamp(raw.get("checked_at")) or _parse_timestamp(raw.get("last_checked_at")))):
             bal_minor = bal_eur = bal_display = None
+        elif (raw.get("bookmaker") != bookmaker or "checked_at" not in raw
+              or any(k in raw for k in ("metadata", "balance_cents", "balance_eur", "balance_display"))):
+            # The broker's health response has one typed amount. The older CLI can
+            # synthesize that field together with its display aliases and outer EUR.
+            bal_minor = None
     else:
         bal_minor, bal_eur, bal_display = None, None, None
 
@@ -2587,10 +2565,13 @@ def register_pilot_routes(
                 )
         return status
 
-    def _store_session_state(bookmaker: str, snapshot: Mapping[str, Any], *, owner: str | None = None) -> None:
+    def _store_session_state(bookmaker: str, snapshot: Mapping[str, Any], *, owner: str | None = None,
+                             observation: _SyncRead | None = None) -> None:
         state = copy.deepcopy(dict(snapshot))
         if owner is not None:
             pilot_service.update_session_state(bookmaker, state, session_action_owner=owner)
+        elif observation is not None:
+            pilot_service.update_session_state(bookmaker, state, observation=observation)
         else:
             pilot_service.update_session_state(bookmaker, state)
 
@@ -2904,7 +2885,7 @@ def register_pilot_routes(
                     body = _parse_json_object(raw_bytes)
                 except (ValueError, RecursionError):
                     raise PilotApiError(400, 'invalid_request') from None
-                with _manual_session('maintenance', ''):
+                with _manual_session('maintenance', '') as (owner, _):
                     auth_cb()
                     cfg = store.get_config()
                     if cfg.live_enabled or not cfg.dry_run or store.pending_submits():
@@ -2926,10 +2907,12 @@ def register_pilot_routes(
                         try:
                             route = current.get(book)
                             session = store.get_session(book)
-                            if (not route or route['stopped'] or route['session'] != 'logged_in'
+                            if (not route or route['stopped'] or route['session'] != 'logged_in' or _access_stopped(book)
                                     or not session.checked_at or session.checked_at <= store.sync_epoch):
                                 raise ValueError
-                            pilot_service.ledger_bridge.sync_live_account(session, max_age_sec=session_max_age_sec)
+                            proof = store.sync_proof(session, owner, route['observed_after'])
+                            pilot_service.ledger_bridge.sync_live_account(
+                                session, max_age_sec=session_max_age_sec, proof=proof)
                             result[book] = 'active'
                         except ValueError:
                             result[book] = 'skipped'
@@ -3266,6 +3249,7 @@ def register_pilot_routes(
 
                     if action == "check":
                         auth_cb()
+                        observation = SessionObservation(store, bookmaker, clock)
                         raw_check: Any = None
                         # R24 P0-3: Reuse warm exec-broker slot directly when ready (0 2nd Chromium, 0 SingletonLock!).
                         used_warm_check = False
@@ -3284,10 +3268,14 @@ def register_pilot_routes(
                                 if _access_stopped(bookmaker):
                                     raise PilotApiError(409, "access_stop")
                                 try:
-                                    w_resp = exec_client.check_session_health(bookmaker, timeout_sec=45.0)
+                                    w_resp = observation.call(exec_client.check_session_health, warm=True, timeout_sec=45.0)
                                 except Exception as w_exc:
+                                    if observation.claim_failed:
+                                        raise
                                     w_code = str(getattr(w_exc, "code", "") or "")
                                     if w_code == "single_flight_busy" or getattr(w_exc, "http_status", None) == 409:
+                                        if observation.read is not None:
+                                            store.skip_sync_read(observation.read)
                                         raise PilotApiError(
                                             409,
                                             "execution_in_progress",
@@ -3301,6 +3289,7 @@ def register_pilot_routes(
                                         raw_check = dict(w_resp["health"])
                                         used_warm_check = True
                                     elif w_resp.get("error") == "single_flight_busy" or w_resp.get("http_status") == 409:
+                                        store.skip_sync_read(observation.read)
                                         raise PilotApiError(
                                             409,
                                             "execution_in_progress",
@@ -3312,13 +3301,19 @@ def register_pilot_routes(
                             auth_cb()
                             if _access_stopped(bookmaker):
                                 raise PilotApiError(409, "access_stop")
-                            raw_check = bridge.check(bookmaker)
+                            try:
+                                raw_check = observation.call(bridge.check)
+                            except PilotApiError:
+                                if observation.read is not None and observation.read.clean_skip:
+                                    store.skip_sync_read(observation.read)
+                                raise
                         if isinstance(raw_check, Mapping):
                             reply_bookmaker = _enum_str(raw_check.get("bookmaker")).strip()
                             if reply_bookmaker and reply_bookmaker != bookmaker:
                                 raise PilotApiError(503, "wrong_bookmaker_reply", "Helper vrátil kontrolu inej stávkovky.")
                         if not isinstance(raw_check, Mapping):
                             raise PilotApiError(503, "vnc_helper_unavailable", "Neplatná odpoveď kontroly relácie.")
+                        observation.verify(raw_check)
                         norm_sess = normalize_check_session_payload(
                             bookmaker, raw_check, now_ts=now_ts, max_age_sec=session_max_age_sec)
                         sess_to_store = copy.deepcopy(norm_sess)
@@ -3330,7 +3325,8 @@ def register_pilot_routes(
                             sess_to_store["profile_exists"] = False
                             if norm_sess["status"] == "logged_out":
                                 sess_to_store["guest_detected"] = True
-                        _store_session_state(bookmaker, sess_to_store, owner=owner if norm_sess["login_active"] else None)
+                        _store_session_state(bookmaker, sess_to_store, owner=owner if norm_sess["login_active"] else None,
+                                             observation=observation.read)
                         with vnc_cache_lock:
                             if norm_sess["login_active"]:
                                 active_vnc_cache[bookmaker] = copy.deepcopy(norm_sess["vnc"])
@@ -3396,6 +3392,7 @@ def register_pilot_routes(
                     if bookmaker in ALLOWED_BOOKMAKER_SET:
                         pilot_service.force_pilot_off(f"session_logout:{bookmaker}")
                         auth_cb()
+                    store.begin_sync_read(bookmaker)
                     raw_logout = bridge.logout(bookmaker)
                     logout_map = raw_logout if isinstance(raw_logout, Mapping) else {}
                     logout_reply_bookmaker = _enum_str(logout_map.get("bookmaker")).strip()

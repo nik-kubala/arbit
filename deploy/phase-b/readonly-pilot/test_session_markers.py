@@ -800,6 +800,19 @@ class TestFiveBookSessionMarkers(unittest.TestCase):
                     LOGOUT_SEL: [_Node(text="Odhlásiť sa", href="/logout")],
                     bal_sel: [_Node(text=bal_text)],
                 }
+                if bk == "MonacoBetSK":
+                    unbound = _report(_Page(url, logged_in_nodes), bk, url)
+                    self.assertTrue(unbound["logged_in"])
+                    for field in ("balance_minor", "balance_eur", "balance_display"):
+                        self.assertTrue(unbound["metadata"][field] is None)
+                    bal_text = bal_text.replace("TestUser ", "TestUser · Zostatok: ")
+                    logged_in_nodes[bal_sel] = [_Node(text=bal_text)]
+                    named = _report(_Page(url, logged_in_nodes), bk, url)
+                    self.assertTrue(named["logged_in"])
+                    for field in ("balance_minor", "balance_eur", "balance_display"):
+                        self.assertTrue(named["metadata"][field] is None)
+                    bal_text = bal_text.removeprefix("TestUser · ")
+                    logged_in_nodes[bal_sel] = [_Node(text=bal_text)]
                 rep = _report(_Page(url, logged_in_nodes), bk, url)
                 self.assertTrue(rep["logged_in"])
                 self.assertEqual(rep["metadata"]["balance_minor"], expected_minor)

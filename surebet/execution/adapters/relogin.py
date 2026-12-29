@@ -15,13 +15,13 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from decimal import Decimal, InvalidOperation
 import json
 import re
 import time
 from typing import Any
 from urllib.parse import urlsplit
 
+from ...session_balance import MAX_SESSION_NODES, balance_fields, parse_session_eur, read_session_balance, session_denied
 from ...session_evidence import check_navigation, marker_problem
 
 from ..pilot_contracts import AUTO_RELOGIN_BOOKMAKERS_SET, PILOT_BOOKMAKERS_SET, sanitize_pilot_text
@@ -48,15 +48,6 @@ BOOKMAKER_ALLOWED_ORIGINS: dict[str, frozenset[str]] = {
     "MonacoBetSK": frozenset({"https://kurzy.monacobet.sk"}),
     "TipsportSK": frozenset({"https://www.tipsport.sk", "https://tipsport.sk"}),
 }
-
-EUR_AMOUNT_RE = re.compile(
-    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?\s*(?:€|EUR\b)(?!\s*b\.)",
-    re.IGNORECASE,
-)
-EUR_PREFIX_RE = re.compile(
-    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d+)(?:[.,](\d{1,2}))?(?!\d)(?!\s*b\.)",
-    re.IGNORECASE,
-)
 
 # Verified live R21.2 FortunaSK & NikeSK DOM selectors
 FORTUNA_VISIBLE_GUEST_SELECTORS: tuple[str, ...] = (
@@ -527,23 +518,7 @@ class AutofillState:
 
 
 def _parse_eur_balance_from_text(text: str) -> tuple[int | None, str | None, str | None]:
-    if not text:
-        return None, None, None
-    cleaned = " ".join(text.split())
-    for pat in (EUR_AMOUNT_RE, EUR_PREFIX_RE):
-        m = pat.search(cleaned)
-        if m:
-            whole = re.sub(r"[\s\u00a0]", "", m.group(1))
-            frac = m.group(2) or "00"
-            if len(frac) == 1:
-                frac = frac + "0"
-            try:
-                dec = Decimal(f"{whole}.{frac}").quantize(Decimal("0.01"))
-            except InvalidOperation:
-                continue
-            eur_str = f"{dec:.2f}"
-            return int(dec * 100), eur_str, f"{eur_str} €"
-    return None, None, None
+    return balance_fields(parse_session_eur(text), "€")
 
 
 def _any_visible(driver: Any, selector: str, *, max_nodes: int = 8) -> bool:
@@ -557,17 +532,8 @@ def _any_visible(driver: Any, selector: str, *, max_nodes: int = 8) -> bool:
 
 
 def _extract_balance(driver: Any, selectors: tuple[str, ...]) -> tuple[int | None, str | None, str | None]:
-    for sel in selectors:
-        for el in driver.query_all(sel)[:4]:
-            try:
-                if not el.is_visible():
-                    continue
-                minor, eur, disp = _parse_eur_balance_from_text(el.inner_text())
-                if minor is not None:
-                    return minor, eur, disp
-            except Exception:
-                continue
-    return None, None, None
+    minor, _, _ = read_session_balance(driver.query_all, selectors)
+    return balance_fields(minor, "€")
 
 
 def _eval_runtime_json(driver: Any, expression: str) -> dict[str, Any]:
@@ -835,7 +801,10 @@ def inspect_session_dom(
                 pass
         balances = FORTUNA_BALANCE_SELECTORS
     elif bookmaker == "NikeSK":
-        headers = [el for el in driver.query_all(NIKE_HEADER_CONTAINER) if _safe_visible(el)]
+        candidates = driver.query_all(NIKE_HEADER_CONTAINER)
+        if len(candidates) > MAX_SESSION_NODES:
+            return attention("ambiguous_header")
+        headers = [el for el in candidates if _safe_visible(el)]
         if len(headers) != 1:
             return attention("ambiguous_header")
         guest_markers.extend(sel for sel in NIKE_VISIBLE_GUEST_SELECTORS if _any_visible(driver, sel))
@@ -869,6 +838,8 @@ def inspect_session_dom(
             auth_markers.append("tipsport_client_menu")
         balances = TIPSPORT_BALANCE_SELECTORS
 
+    if session_denied(driver.query_all):
+        return attention("conflicting_session")
     problem = marker_problem(bool(auth_markers), bool(guest_markers))
     if problem:
         return attention(problem)

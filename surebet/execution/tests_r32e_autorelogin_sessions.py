@@ -9,7 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -89,9 +89,13 @@ class _EchoUnixBroker:
 
 
 class _FakeEl:
-    def __init__(self, *, visible: bool = True, text: str = "") -> None:
+    def __init__(self, *, visible: bool = True, text: str = "", attrs: dict[str, str] | None = None) -> None:
         self._visible = visible
         self._text = text
+        self._attrs = attrs or {}
+
+    def get_attribute(self, name: str) -> str | None:
+        return self._attrs.get(name)
 
     def is_visible(self) -> bool:
         return self._visible
@@ -401,6 +405,29 @@ class TestR32eTiposDryRunSessionHealth(unittest.TestCase):
         # Never expose raw balance value in audit metadata.
         self.assertNotIn("1250", json.dumps(audit.steps[0]["meta"]))
         self.assertNotIn("12,50", json.dumps(audit.steps[0]["meta"]))
+
+    def test_denied_or_unreadable_header_overrides_authenticated_wrapper(self) -> None:
+        header = _FakeEl(attrs={"data-logged-in": "false"})
+        adapter = TiposDryRunAdapter(_FakeTiposDriver("https://tipkurz.etipos.sk/", {"header": [header]}))
+        adapter._wrapper = lambda: [True, False, []]
+        denied = adapter.check_session_health(record_audit=False)
+        with patch.object(header, "get_attribute", side_effect=RuntimeError):
+            unreadable = adapter.check_session_health(record_audit=False)
+        for health in (denied, unreadable):
+            self.assertEqual(health.status, SessionHealthStatus.NEEDS_ATTENTION)
+            self.assertEqual(health.attention_reason, "conflicting_session")
+            self.assertFalse(health.logged_in or health.healthy)
+            self.assertTrue(health.balance_minor is None)
+
+    def test_unreadable_amount_does_not_invalidate_independent_login(self) -> None:
+        field = _FakeEl()
+        drv = _FakeTiposDriver("https://tipkurz.etipos.sk/", {'header.header [data-test-role="user-balance"]': [field]})
+        adapter = TiposDryRunAdapter(drv)
+        adapter._wrapper = lambda: [True, False, []]
+        with patch.object(field, "inner_text", side_effect=RuntimeError):
+            health = adapter.check_session_health(record_audit=False)
+        self.assertTrue(health.logged_in and health.healthy)
+        self.assertTrue(health.balance_minor is None and health.balance_text is None)
 
     def test_access_gates_stay_fail_closed_needs_attention(self) -> None:
         cases = [

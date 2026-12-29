@@ -30,6 +30,51 @@ class TestBoundFrame(unittest.TestCase):
                     {'sessionId': sid, 'method': event, 'params': params}))
         self.client.calls.clear()
 
+    def test_session_denial_is_fresh_in_portal_and_ticket(self):
+        for document, selector in ((self.page, '.ticket-wrapper'), (self.top, '.monacobet-icon--user')):
+            with self.subTest(selector=selector):
+                self.assertTrue(self.ad.check_session_health(record_audit=False).healthy)
+                marker = document.locator(selector)
+                marker.evaluate("el => el.setAttribute('data-logged-in', 'false')")
+                health = self.ad.check_session_health(record_audit=False)
+                self.assertEqual(health.attention_reason, 'conflicting_session')
+                self.assertTrue(health.needs_attention)
+                self.assertFalse(health.logged_in or health.healthy)
+                self.assertTrue(health.balance_minor is None)
+                marker.evaluate("el => el.removeAttribute('data-logged-in')")
+
+    def test_session_root_rechecked_after_ticket_hydration(self):
+        self.page.locator('.ticket-wrapper').evaluate('el => el.hidden = true')
+
+        def hydrate(ms):
+            self.page.evaluate("""() => {
+              document.querySelector('.ticket-wrapper').hidden = false;
+              const header = document.createElement('header');
+              header.innerText = 'Session';
+              header.setAttribute('data-logged-in', ' FALSE ');
+              document.body.prepend(header);
+            }""")
+
+        with patch.object(self.driver, 'wait_ms', side_effect=hydrate):
+            health = self.ad.check_session_health(record_audit=False)
+        self.assertEqual(health.attention_reason, 'conflicting_session')
+        self.assertFalse(health.logged_in or health.healthy)
+
+    def test_incomplete_session_root_query_fails_closed(self):
+        self.page.evaluate("() => document.body.prepend(document.createElement('header'))")
+        self.assertTrue(self.ad.check_session_health(record_audit=False).healthy)
+        original = self.client.send
+
+        def send(method, params=None, **kw):
+            if method == 'DOM.querySelectorAll' and params['selector'] == 'header' and kw.get('session_id') == 'frame':
+                return {}
+            return original(method, params, **kw)
+
+        with patch.object(self.client, 'send', side_effect=send):
+            health = self.ad.check_session_health(record_audit=False)
+        self.assertEqual(health.attention_reason, 'conflicting_session')
+        self.assertFalse(health.logged_in or health.healthy)
+
     def test_detail_navigation_rpc_budget_and_repeated_payout(self):
         self.client.urls['frame'] = shell._DETAIL.replace('123', '456')
         self.page.evaluate('''() => document.addEventListener('input', e => {

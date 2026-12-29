@@ -78,6 +78,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     submit_selection_matches,
     submit_selection_key,
 )
+from surebet.session_balance import read_session_balance, session_denied
 from surebet.session_evidence import valid_http_status
 from surebet.bookmaker_registry import (  # noqa: E402
     account_access_stopped,
@@ -1231,14 +1232,6 @@ def _should_use_tier23_shell_health(bookmaker: str, adapter: Any, target_url: st
     return cls_name in ("SynottipDryRunAdapter", "StakeDryRunAdapter", "TipsportDryRunAdapter")
 
 
-_TIER23_SHELL_EUR_AMOUNT_RE = re.compile(
-    r"(?<![\d.,\-\u2212])(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)\s*(?:€|EUR\b)",
-    re.IGNORECASE,
-)
-_TIER23_SHELL_EUR_PREFIX_RE = re.compile(
-    r"(?<![\-\u2212])(?:€|\bEUR)\s*(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{1,3}(?:\.\d{3})+|\d{1,3}(?:,\d{3})+|\d+)(?:([.,])(\d{1,2}))?(?![\d]|[.,]\d)(?!\s*b\.)",
-    re.IGNORECASE,
-)
 _TIER23_SHELL_BALANCE_SELECTORS: dict[str, tuple[str, ...]] = {
     "Synottip": (
         'header .info-panel__i-konto span[data-test-role~="player-account__balance--money"]',
@@ -1264,41 +1257,8 @@ _TIER23_SHELL_BALANCE_SELECTORS: dict[str, tuple[str, ...]] = {
 def _extract_shell_balance_minor(bookmaker: str, drv: Any) -> int | None:
     """Read exact non-negative EUR cents from verified shell selectors (pure stdlib)."""
     selectors = _TIER23_SHELL_BALANCE_SELECTORS.get(bookmaker, ())
-    for sel in selectors:
-        try:
-            els = drv.query_all(sel)
-        except Exception:
-            continue
-        for el in els[:4]:
-            try:
-                if not el.is_visible():
-                    continue
-                raw = el.inner_text()
-            except Exception:
-                continue
-            if not isinstance(raw, str) or not raw:
-                continue
-            cleaned = " ".join(raw.split())
-            for pat in (_TIER23_SHELL_EUR_AMOUNT_RE, _TIER23_SHELL_EUR_PREFIX_RE):
-                for m in pat.finditer(cleaned):
-                    if re.search(r"(?:^|:)\s*[\-\u2212]\s*$", cleaned[:m.start()]):
-                        continue
-                    raw_whole = m.group(1)
-                    dec_sep = m.group(2)
-                    frac = m.group(3) or "00"
-                    if dec_sep and dec_sep in raw_whole:
-                        continue
-                    whole = re.sub(r"[\s\u00a0.,]", "", raw_whole)
-                    if len(frac) == 1:
-                        frac = frac + "0"
-                    try:
-                        dec = Decimal(f"{whole}.{frac}").quantize(Decimal("0.01"))
-                    except InvalidOperation:
-                        continue
-                    if dec < 0:
-                        continue
-                    return int(dec * 100)
-    return None
+    minor, _, _ = read_session_balance(drv.query_all, selectors)
+    return minor
 
 
 _TIER23_SHELL_HYDRATION_TIMEOUT_S: float = 4.0
@@ -1604,6 +1564,8 @@ def _check_tier23_shell_session_health(
             return _gate_res_to_health(gate)
         if status_int is None or not 200 <= status_int < 300:
             return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="unexpected_html")
+        if session_denied(drv.query_all):
+            return _res(SessionHealthStatus.NEEDS_ATTENTION, needs_attention=True, reason="conflicting_session")
         if gate.signals.has_login_input:
             return _guest("visible_login_input")
 

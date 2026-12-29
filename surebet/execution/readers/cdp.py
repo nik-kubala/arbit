@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from ...session_balance import MAX_SESSION_NODES, cdp_session_attributes
 from .models import ReadOnlyLockViolationError, sanitize_text
 
 # Strictly read-only CDP command allowlist (enforced at runtime before any frame is sent).
@@ -736,6 +737,37 @@ class ReadOnlyCdpLocator:
         return isinstance(model, Mapping) and (model.get("width") == 0 or model.get("height") == 0)
 
 
+class _SessionNode(ReadOnlyCdpLocator):
+    """Pin one read-only observation. A selector index may move during hydration."""
+
+    def __init__(self, scope: ReadOnlyCdpFrame, root: int, node_id: int) -> None:
+        super().__init__(scope, "")
+        self._root = root
+        self._id = node_id
+
+    def session_identity(self):
+        if self._scope._get_root_node_id() != self._root:
+            raise CdpProtocolError("stale session document")
+        return self._scope, self._root, self._id
+
+    def _resolve_single_node_id(self) -> int:
+        return self.session_identity()[-1]
+
+    def session_attributes(self):
+        result = self._scope._send("DOM.getAttributes", {"nodeId": self._resolve_single_node_id()})
+        return cdp_session_attributes(result["attributes"])
+
+    def query_all(self, selector: str):
+        return self._scope.session_nodes(selector, parent=self._resolve_single_node_id())
+
+    def inner_text(self, *, timeout: Optional[int] = None) -> str:
+        # Preserve text separators for validation; splitlines() would erase controls.
+        parser = _HtmlTextExtractor()
+        parser.feed(self._outer_html() or "")
+        parser.close()
+        return "".join(parser._parts).strip(" \r\n")
+
+
 class ReadOnlyCdpFrame:
     """Playwright-compatible read-only frame handle (main frame, same-process frame, or OOPIF)."""
 
@@ -796,6 +828,16 @@ class ReadOnlyCdpFrame:
 
     def locator(self, selector: str) -> ReadOnlyCdpLocator:
         return ReadOnlyCdpLocator(self, selector)
+
+    def session_nodes(self, selector: str, *, parent: int | None = None) -> list[_SessionNode]:
+        root = self._get_root_node_id()
+        if not root:
+            raise CdpProtocolError("missing session document")
+        result = self._send("DOM.querySelectorAll", {"nodeId": parent or root, "selector": selector})
+        ids = result["nodeIds"]
+        if len(ids) > MAX_SESSION_NODES or any(type(n) is not int or n <= 0 for n in ids):
+            raise CdpProtocolError("invalid session selection")
+        return [_SessionNode(self, root, n) for n in ids]
 
 
 class ReadOnlyCdpPage(ReadOnlyCdpFrame):

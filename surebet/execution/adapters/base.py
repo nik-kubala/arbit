@@ -72,6 +72,9 @@ from ..adapter import (
     cents_to_decimal_eur,
     coerce_exact_odds,
 )
+from ...session_balance import (
+    BALANCE_ATTRIBUTES, MAX_SESSION_NODES, UNBOUND_ATTRIBUTES, read_session_balance, session_denied,
+)
 from ..audit import AuditRecorder, VALID_AUDIT_ACTIONS
 from ..journal import BalanceDeltaInsufficientError, ExecutionError, StornoConfirmationError
 from ..readers.models import (
@@ -689,7 +692,7 @@ class SessionHealthResult:
     """Result of ``BaseBrowserExecutionAdapter.check_session_health``.
 
     Aligned 1:1 with ``AG-PILOT-CORE``, ``AG-UI-SESSIONS``, and ``check-session`` CLI.
-    Balance fields are strictly display/pre-check ONLY — NEVER for storno dual-proof!
+    A fresh EUR observation may feed manual account sync, never storno dual-proof.
     """
 
     bookmaker: str
@@ -1383,6 +1386,45 @@ _CDP_STAKE_FIELD_SNAPSHOT_JS = (
     "}"
 )
 
+_SESSION_BALANCE_ROWS_JS = r"""
+    const balanceRows = selectors => {
+        const ids = new Map(), hits = [];
+        for (const sel of selectors) {
+            const nodes = document.querySelectorAll(sel);
+            if (nodes.length > LIMIT) return [];
+            for (const el of nodes) {
+                if (!isVis(el)) continue;
+                if (!el.isConnected || hits.length >= LIMIT) return [];
+                if (!ids.has(el)) ids.set(el, ids.size);
+                hits.push([sel, el]);
+            }
+        }
+        const rows = [];
+        for (const [sel, el] of hits) {
+            const evidence = [], children = [];
+            for (let p = el; p; p = p.parentElement) {
+                if (evidence.length >= LIMIT || UNBOUND.some(k => p.hasAttribute(k))) return [];
+                evidence.push(Object.fromEntries(ATTRS.map(k => [k, p.getAttribute(k)])));
+            }
+            for (const [child, id] of ids) {
+                if (child !== el && el.contains(child)) children.push(id);
+            }
+            let text = el.innerText;
+            if (children.length && sel === '#user-box-view') {
+                const names = el.querySelectorAll('#user-box .username');
+                if (names.length === 1 && isVis(names[0])) {
+                    const name = names[0].innerText;
+                    if (/^[A-Za-z_]{1,48}$/.test(name) && text.startsWith(name))
+                        text = text.slice(name.length).replace(/^[ \r\n]+/, '');
+                }
+            }
+            rows.push([sel, text, evidence, ids.get(el), children]);
+        }
+        return rows;
+    };
+""".replace("ATTRS", json.dumps(BALANCE_ATTRIBUTES)).replace(
+    "UNBOUND", json.dumps(UNBOUND_ATTRIBUTES)).replace("LIMIT", str(MAX_SESSION_NODES))
+
 _CDP_TICKET_VISIBILITY = (
     "const isVis=el=>{"
     "if(!el||el.hasAttribute('hidden'))return false;"
@@ -1619,6 +1661,15 @@ class _MemoReadOnlyElement:
         self._nid = el._id
         self._cache = cache
 
+    def session_identity(self):
+        return self._el.session_identity()
+
+    def session_attributes(self):
+        return self._el.session_attributes()
+
+    def session_nodes(self, selector):
+        return self._el.session_nodes(selector)
+
     def is_visible(self) -> bool:
         key = ("vis", self._nid)
         if key not in self._cache:
@@ -1696,6 +1747,9 @@ class _MemoReadOnlyDriver:
         if self._title is None:
             self._title = self._driver.title()
         return self._title
+
+    def session_nodes(self, selector):
+        return self._driver.session_nodes(selector)
 
     def query_all(self, selector: str) -> list[Any]:
         key = ("qsa", selector)
@@ -2878,23 +2932,8 @@ class BaseBrowserExecutionAdapter:
                 logged_in_sel = sel
                 break
 
-        balance_minor: Optional[int] = None
-        balance_text: Optional[str] = None
-        balance_sel: Optional[str] = None
-        for sel in self._selectors.balance_display:
-            els = self._driver.query_all(sel)
-            vis = [el for el in els if el.is_visible()]
-            if not vis:
-                continue
-            txt = _norm_text(vis[0].inner_text())
-            if txt:
-                parsed = parse_eur_cents(txt)
-                if parsed is not None:
-                    balance_minor = parsed
-                    balance_text = sanitize_text(txt)
-                    balance_sel = sel
-                    break
-
+        balance_minor, text, balance_sel = read_session_balance(self._driver.query_all, self._selectors.balance_display)
+        balance_text = sanitize_text(_norm_text(text)) if text else None
         is_logged_in = bool(logged_in_sel is not None or balance_minor is not None)
         matched_sel = logged_in_sel or balance_sel
         return is_logged_in, balance_minor, balance_text, matched_sel
@@ -3046,6 +3085,8 @@ class BaseBrowserExecutionAdapter:
             if not logged_out_reason and (login_wall or final_login):
                 logged_out_reason = "login_wall"
             is_in, bal_minor, bal_txt, sel_used = self._read_logged_in_and_balance()
+            if is_in and session_denied(self._driver.query_all):
+                logged_out_reason = "conflicting_session"
             issue = marker_problem(is_in, bool(logged_out_reason))
             if issue == "conflicting_session":
                 detail = attention_reason = issue
