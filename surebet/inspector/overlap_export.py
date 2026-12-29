@@ -49,15 +49,23 @@ def _compatible_market_families(event: Event) -> int:
     """Počet kanonických rodín trhov, na ktorých sa prekrývajú aspoň 2 rôzne rodiny stávkoviek."""
     fams_books: dict[str, set[str]] = {}
     markets = event.markets
-    if isinstance(markets, SnapshotMarkets) and all(
-        not swapped and src.single for src, swapped in markets._parts
-    ):
-        # Bez zámeny strán je zlúčenie iba zjednotením kníh. Deadline nemení príslušnosť k rodine.
-        for src, _ in markets._parts or ((markets, False),):
-            for mkey, rows in src._data.items():
+    if isinstance(markets, SnapshotMarkets):
+        for src, swapped in markets._flat_parts():
+            meta = src._meta
+            compact_family = book_family(meta[0]) if meta is not None and meta[0] else None
+            items = src._data.items()
+            if swapped:
+                # Rovnaké kľúče ako v zlúčenom pohľade, bez vytvárania Quote.
+                items = ((key, src._data[original]) for key, original in src._swap_map().items())
+            for mkey, rows in items:
                 if not rows:
                     continue
                 books = fams_books.setdefault(parse_market(mkey).family, set())
+                # Kompaktná pätica má na pozícii 1 cenu. Staršia osmica nesie vlastnú knihu.
+                if meta is not None and len(rows[0]) == 5:
+                    if compact_family is not None:
+                        books.add(compact_family)
+                    continue
                 for row in rows:
                     if row[1]:
                         books.add(book_family(row[1]))
