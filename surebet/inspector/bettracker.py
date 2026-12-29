@@ -204,7 +204,9 @@ class Coordinator:
             raise unavailable()
         proof['minimum'] = threshold
         if action == 'quote':
-            with self.store.locked() as db:
+            # Jedna snímka aj pre predbežný rozpočet. Zápis overí limity znova v Ledger.apply.
+            with self.store.locked() as db, db:
+                db.execute('BEGIN')
                 now_us = self.store.now()
                 accounts, rules, history = risk(db, now_us, op['id'], proof, data)
                 _budget = rules['cap_minor']
