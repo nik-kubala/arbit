@@ -3,10 +3,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
+from ..tests_bettracker_flow import Flow
 from . import bettracker_attribution as AT
 from .bettracker_store import BetError
 
@@ -392,12 +395,175 @@ def test_plan_fallback_extra_recovery_leg_and_missing_planned_odds():
     assert agg["plan_expected_profit_minor"] + agg["total_delta_vs_plan_minor"] == agg["actual_realized_pnl_minor"]
 
 
+@contextmanager
+def _flow(start_us):
+    with tempfile.TemporaryDirectory() as tmp:
+        f = Flow(tmp, t0=start_us // US)
+        try:
+            yield f
+        finally:
+            f.co.close()
+
+
+def _external(f, ref):
+    f.op = None
+    f.op = f.act(
+        "record_external", account=f.accounts[0], submission="accepted",
+        snapshot=dict(sport="soccer", home="X", away="Y", canonical_market="moneyline"),
+        native=dict(bookmaker="tipos", outcome="home", description=ref),
+        details=dict(external_id=ref, accepted_minor=100, accepted_odds="2",
+                     accepted_us=f.clock.us(), evidence=f.evidence(ref)),
+    )["op"]
+    return f.op
+
+
+def test_partial_losses_complete_once_at_bratislava_midnight_in_either_order():
+    for month, day, hours in ((3, 29, 23), (10, 25, 25)):
+        start, end = local_us(2026, month, day, 0), local_us(2026, month, day + 1, 0)
+        assert end - start == hours * 3600 * US
+        dates = [f"2026-{month:02d}-{d}" for d in (day, day + 1, day + 2)]
+        for times in ((end - 1, end), (end, end - 1)):
+            with _flow(end - US) as f:
+                _external(f, "split")
+                f.clock.advance(2)
+                for when in times:
+                    loss = f.act("decision", 0, result="lost", cost_minor=50, decided_us=when,
+                                 evidence=f.evidence(f"loss-{when}"))
+                    assert loss["credited"]
+                result = f.co.read("attribution", {})
+                pin = result["as_of_seq"]
+                # The two postings still belong to separate daily reports and drilldowns.
+                for frm, to in zip(dates, dates[1:]):
+                    scope = {"from": frm, "to": to, "as_of_seq": pin, "account": f.accounts[0]}
+                    daily = f.co.read("report", dict(scope, period="day"))
+                    ticket, = f.co.read("tickets", dict(scope, basis="credited"))["items"]
+                    assert daily["totals_by_currency"][0]["pnl"] == ticket["period_pnl_minor"] == -50
+                item, = result["items"]
+                assert item["settled_us"] == end
+                assert item["final_pnl_minor"] == sum(item["buckets"].values()) == -100
+                earlier = f.co.read("attribution", {"from": dates[0], "to": dates[1]})
+                assert earlier["items"] == earlier["summary_by_currency"] == []
+                assert f.co.read("attribution", {"from": dates[1], "to": dates[2]}) == result
+
+
+def test_corrected_refund_and_full_reopen_use_only_effective_times_and_fees():
+    t = local_us(2026, 3, 30, 0)
+    with _flow(t - US) as f:
+        _external(f, "refund")
+        f.clock.advance(2)
+        d = f.act("decision", 0, result="refunded", cost_minor=100, decided_us=t - 2,
+                  evidence=f.evidence("refund-decision"))
+        credit = dict(decision_seq=d["seq"], cost_minor=100, gross_minor=100, fee_minor=1, credited_us=t + 9)
+        paid = f.act("credit", 0, **credit, evidence=f.evidence("original"))
+        original = f.co.read("attribution", {})
+        corrected = f.act("correct", 0, target_seq=paid["seq"], reason="oprava dokladu",
+                          replacement=dict(credit, fee_minor=3, credited_us=t - 1), evidence=f.evidence("updated"))
+        refund = f.co.read("attribution", {})
+        f.act("decision", 0, result="lost", cost_minor=100, decided_us=t, reopens_seq=corrected["seq"],
+              debited_us=t + 1, debit_minor=97, evidence=f.evidence("debit"))
+        reopened = f.co.read("attribution", {})
+        for snapshot, when, fee, pnl in ((reopened, t + 1, 0, -100), (refund, t - 1, -3, -3),
+                                         (original, t + 9, -1, -1)):
+            item, = snapshot["items"]
+            assert item["settled_us"] == when
+            assert item["buckets"]["fees_deductions"] == fee
+            assert item["final_pnl_minor"] == sum(item["buckets"].values()) == pnl
+            assert f.co.read("attribution", {"as_of_seq": snapshot["as_of_seq"]}) == snapshot
+
+
+def test_disputed_correction_blocks_only_its_operation_until_resolution():
+    with _flow(local_us(2026, 3, 29, 12)) as f:
+        f.ready()
+        f.accept(0, 4760, "2.2")
+        f.act("not_submitted", 1, reason="nepodané", effective_us=f.clock.us(), evidence=f.evidence("skip"))
+        op = f.op
+        other = _external(f, "other")
+        f.act("decision", 0, result="lost", cost_minor=100, decided_us=f.clock.us(), evidence=f.evidence("other"))
+        f.op = op
+        f.clock.advance(1)
+        when = f.clock.us()
+        loss = f.act("decision", 0, result="lost", cost_minor=2380, decided_us=when, evidence=f.evidence("loss"))
+        f.act("decision", 0, result="lost", cost_minor=2380, decided_us=when - 1, evidence=f.evidence("earlier"))
+        before = f.co.read("attribution", {})
+        dispute = f.act("correct", 0, target_seq=loss["seq"], reason="sporný výsledok",
+                        replacement=dict(result="void", cost_minor=2380, decided_us=when),
+                        evidence=dict(f.evidence("pending"), type="operator_attestation"))
+        assert dispute["disputed"]
+        review, = f.detail()["reviews"]
+        assert review["reason"] == "correction_disputed"
+        during = f.co.read("attribution", {})
+        f.act("resolve_review", 0, review=review["id"], reason="potvrdená prehra", evidence=f.evidence("proof"))
+        assert f.co.read("attribution", {})["items"] == before["items"]
+        assert f.co.read("attribution", {"as_of_seq": before["as_of_seq"]}) == before
+        # The review already blocks finality at its opening seq, before the state event.
+        for report in (during, f.co.read("attribution", {"as_of_seq": review["opened_seq"]})):
+            items = {x["op_id"]: x for x in report["items"]}
+            item = items[op]
+            assert item["status"] == "unsettled"
+            for key in ("final_pnl_minor", "delta_plan_to_actual_minor", "settled_us", "buckets"):
+                assert item[key] is None
+            assert item["plan_expected_profit_minor"] == 476
+            alone = f.co.read("attribution", {"op": other, "as_of_seq": report["as_of_seq"]})
+            assert items[other] == alone["items"][0]
+            assert report["summary_by_currency"] == [dict(alone["summary_by_currency"][0], unsettled_ops_count=1)]
+        assert next(x for x in during["items"] if x["op_id"] == op)["state"] == "recovery_required"
+        assert f.co.read("attribution", {"as_of_seq": during["as_of_seq"]}) == during
+        assert next(x for x in before["items"] if x["op_id"] == op)["settled_us"] == when
+        for item in before["items"]:
+            _assert_reconciles(item)
+
+
+def test_pin_before_creation_and_stable_pages_after_new_operations_and_settlement():
+    with _flow(local_us(2026, 10, 25, 12)) as f:
+        empty = f.co.read("attribution", {})
+        first = _external(f, "first")
+        _external(f, "second")
+        both = f.co.read("attribution", {})
+        page = f.co.read("attribution", {"limit": 1})
+        f.act("decision", 0, result="lost", cost_minor=100, decided_us=f.clock.us(), evidence=f.evidence("loss"))
+        f.act("close")
+        _external(f, "third")
+        for pin in (0, empty["as_of_seq"]):
+            for resource in ("operations", "tickets", "attribution"):
+                assert f.co.read(resource, {"as_of_seq": pin})["items"] == []
+            assert f.co.read("attribution", {"op": first, "as_of_seq": pin}) == dict(empty, as_of_seq=pin)
+        scope = dict(as_of_seq=both["as_of_seq"], account=f.accounts[0], book="tipos")
+        assert f.co.read("attribution", scope) == both
+        assert f.co.read("attribution", dict(scope, limit=1)) == page
+        assert page["next_cursor"]
+        tail = f.co.read("attribution", dict(scope, limit=1, cursor=page["next_cursor"]))
+        assert page["items"] + tail["items"] == both["items"] and tail["next_cursor"] is None
+        assert page["summary_by_currency"] == tail["summary_by_currency"] == both["summary_by_currency"]
+
+
+def test_selection_requotes_and_approval_at_the_same_clock_tick():
+    with _flow(local_us(2026, 3, 29, 12)) as f:
+        f.op = f.act("select", **f.selection)["op"]
+        selected = f.co.read("attribution", {})
+        assert selected["items"][0]["plan_expected_profit_minor"] is None
+        snapshots = [selected]
+        for budget in (5000, 10000):
+            f.act("quote", accounts=f.accounts, budget_minor=budget, order=[0, 1])
+            quoted = f.co.read("attribution", {})
+            assert quoted["items"][0]["plan_stake_minor"] == f.detail()["plans"][-1]["allocation"]["total_minor"]
+            snapshots.append(quoted)
+        plan = f.detail()["plans"][0]
+        f.act("reserve", rev=plan["rev"], consent_hash=plan["consent_hash"])
+        assert f.co.read("attribution", {})["items"][0]["plan_stake_minor"] == plan["allocation"]["total_minor"]
+        for snapshot in snapshots:
+            pin = snapshot["as_of_seq"]
+            detail, = f.co.read("operations", {"id": f.op, "as_of_seq": pin})["items"]
+            assert detail["state"] == snapshot["items"][0]["state"] and not detail["tickets"]
+            assert f.co.read("attribution", {"as_of_seq": pin, "book": "tipos"})["items"] == []
+            assert f.co.read("attribution", {"as_of_seq": pin, "account": f.accounts[0]})["items"] == []
+            assert f.co.read("attribution", {"as_of_seq": pin, "op": f.op}) == snapshot
+
+
 def run():
-    test_clean_settled_and_multi_factor_exact_reconciliation()
-    test_unsettled_ops_never_display_final_pnl()
-    test_pinned_as_of_seq_transitions_unsettled_to_settled()
-    test_plan_fallback_extra_recovery_leg_and_missing_planned_odds()
-    print("tests_bettracker_attribution OK")
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for fn in tests:
+        fn()
+    print(f"tests_bettracker_attribution: {len(tests)} OK")
 
 
 if __name__ == "__main__":
