@@ -50,6 +50,24 @@ test('HTTP window counts each paired page response once, independent of finish, 
   assert.equal(meter.httpWindow(), null);
 });
 
+test('HTTP overflow never turns an evicted 403 into a measured zero', () => {
+  let t = 100;
+  const meter = createMeter({site: 'fixture', now: () => t});
+  const s = new EventEmitter();
+  meter.attach(s);
+  for (let i = 0; i <= 8192; i++) {
+    const send = (event, data) => s.emit(`Network.${event}`, {requestId: String(i), ...data});
+    start(send, {status: i ? 200 : 403});
+    send('loadingFinished');
+    t = 101;
+  }
+  t = 160;
+  assert.equal(meter.httpWindow(), null);
+  t++;
+  assert.deepEqual(meter.httpWindow(), {pid: process.pid, since: 101, at: 161, responses: 8192,
+    http_403: 0, http_429: 0});
+});
+
 for (const [name, headers, chunks, wire, decoded] of [
   ['identity, chýbajúce wire bajty', {'Content-Length': '10000'}, [[3000, 0]], 3000, 3000],
   ['identity, čiastočné wire bajty', {}, [[20, 20], [10, 0]], 30, 30],

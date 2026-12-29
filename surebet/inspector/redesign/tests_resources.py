@@ -812,13 +812,67 @@ class MonitorPipeline(unittest.TestCase):
         self.assertEqual(sorted(r["pid"] for r in self.status["memory"]["processes"]), [31, 32])
         self.assertEqual([s["pss_mb"] for s in view["services"]], [1, 1])
 
-    def test_held_totals_do_not_cross_main_pid_change(self):
+    def test_denied_rollup_is_distinct_from_missing_and_does_not_hide_other_services(self):
+        guard = "surebet-server-collection-guard.service"
         self.scanner_process(31)
-        self.collect({"scanner": "ActiveState=active\nMainPID=31"})
+        directory = self.scanner_process(32)
+        (directory / "cgroup").write_text(f"0::/system.slice/{guard}\n")
+        (directory / "status").write_text("VmRSS: 512 kB\n")
+        read = Path.read_text
+
+        def denied(path, *args, **kwargs):
+            if path == directory / "smaps_rollup":
+                raise PermissionError("private_marker")
+            return read(path, *args, **kwargs)
+
+        with patch.object(Path, "read_text", denied):
+            view = self.collect({"scanner": "ActiveState=active\nMainPID=31",
+                                 "collection-guard": "ActiveState=active\nMainPID=32"})
+        self.assertEqual(view["pss_state"], "partial")
+        self.assertEqual(self.status["memory"]["process_totals"][guard].get("smaps_denied"), 1)
+        by_name = {s["name"]: s for s in view["services"]}
+        self.assertEqual(by_name["scanner"]["pss_mb"], 0)
+        self.assertEqual(by_name["collection-guard"]["rss_mb"], .5)
+        self.assertIsNone(by_name["collection-guard"]["pss_mb"])
+        self.assertNotIn("smaps_denied", json.dumps(view))
+
+    def test_unrelated_unknown_pid_does_not_erase_a_proven_complete_tree(self):
+        self.scanner_process(31)
+        (self.proc / "32").mkdir()
+        group = self.root / "sys/fs/cgroup/system.slice/surebet-server-scanner.service"
+        group.mkdir(parents=True)
+        (group / "pids.current").write_text("1\n")
+        (group / "cgroup.procs").write_text("31\n")
+        view = self.collect({"scanner": "ActiveState=active\nMainPID=31"})
+        self.assertEqual(view["services"][0]["pss_mb"], 0)
+        self.assertEqual(view["pss_state"], "available")
+
+    def test_held_totals_do_not_cross_main_pid_change(self):
+        from ...server.ram_history import DurableRamHistory
+        history = DurableRamHistory(self.root / "ram-history")
+        self.scanner_process(31)
+        self.collect({"scanner": "ActiveState=active\nMainPID=31"}, ram_history=history)
         self.now += 15
-        view = self.collect({"scanner": "ActiveState=active\nMainPID=32"})
+        view = self.collect({"scanner": "ActiveState=active\nMainPID=32"}, ram_history=history)
         self.assertEqual(view["pss_state"], "unavailable")
         self.assertIsNone(view["services"][0].get("pss_mb"))
+        self.assertTrue(self.status["memory"]["durable"]["incomplete"].get("rss_partial"))
+
+    def test_held_totals_only_republish_valid_measurements(self):
+        from ...server.ram_history import DurableRamHistory
+        ram = DurableRamHistory(self.root / "ram-history")
+        shows = {"scanner": "ActiveState=active\nMainPID=31"}
+        (self.scanner_process(31) / "status").write_text("VmRSS: 512 kB\n")
+        self.collect(shows, ram_history=ram)
+        prior = json.loads(self.history.read_text())
+        total, = prior["process_totals"].values()
+        total.update(extra="private_marker", pss_pids=True)
+        self.history.write_text(json.dumps(prior))
+        self.now += 15
+        view = self.collect(shows, ram_history=ram)
+        self.assertNotIn("private_marker", json.dumps(self.status["memory"]["process_totals"]))
+        self.assertIsNone(view["services"][0].get("pss_mb"))
+        self.assertTrue(self.status["memory"]["durable"]["incomplete"]["rss_partial"])
 
     def test_native_response_window_counts_the_response_not_stop_or_pause_replays(self):
         from ...ingestion.tests import Clock, _Resp, _Seq
@@ -838,6 +892,21 @@ class MonitorPipeline(unittest.TestCase):
                     self.assertEqual(http.stats()["metrics"].get("http_window"), expected)
                 clock.t += 61
                 self.assertIsNone(http.stats()["metrics"]["http_window"])
+
+    def test_native_overflow_stays_unknown_until_evicted_response_leaves_window(self):
+        from ...ingestion.tests import Clock
+        from ...ingestion.transport.http import PoliteHTTP
+        clock = Clock(self.now)
+        with patch("surebet.ingestion.transport.http.METRIC_SAMPLES", 2):
+            http = PoliteHTTP("https://fixture.invalid", {}, "test", clock=clock)
+        for code in (403, 429, 200):
+            http._record("fixture", "observed", clock.t, clock.t, 0, 0, code)
+            clock.t += 1
+        clock.t = self.now + 60
+        self.assertIsNone(http.metrics()["http_window"])
+        clock.t += 1
+        window = http.metrics()["http_window"]
+        self.assertEqual((window["responses"], window["http_403"], window["http_429"]), (2, 0, 1))
 
     def test_native_and_cdp_windows_are_snapshots_not_deltas_or_log_matches(self):
         from ...ingestion.registry import infos
@@ -1059,7 +1128,7 @@ class MonitorPipeline(unittest.TestCase):
         history = DurableRamHistory(directory)
         (self.proc / "pressure").mkdir()
         (self.proc / "pressure/cpu").write_text("some avg10=1.00\n")
-        self.scanner_process(31)
+        (self.scanner_process(31) / "status").write_text("VmRSS: 512 kB\n")
         shows = {"scanner": "ActiveState=active\nMemoryCurrent=1048576"}
         for value in ("0 MB", "0", "0 kB\nMemAvailable: 0 kB", "16384001 kB", "0 kB"):
             with self.subTest(value=value):

@@ -1437,6 +1437,7 @@ async function main() {
     // Stav pre kontrolu bez čierneho okna (žiadne tajné údaje): čo program robí a či server dáta prijíma.
     const uploadAgg = router.summary();
     try { fs.writeFileSync(path.join(DATA, 'status.json'), JSON.stringify({at: Math.round(now()), version: VERSION, standalone: cfg.standalone, plan_age: plan.at ? Math.round(now() - plan.at) : null,
+      http_windows: Object.fromEntries([...METERS].map(([key, meter]) => [key, meter.httpWindow()])),
       plan_mode: GATE.state().mode, plan_valid: GATE.state().valid, plan_error: GATE.state().error, denied: DENY.all(), marker_pending: POSTER.pending(),
       done: stats.done, skipped: stats.skipped, verifies: stats.verifies, lists_done: stats.lists_done, stop: stats.stop, connected: stats.connected, last_skip: stats.lastSkip,
       stake: {phase: stakeLc.phase, status: stakeLc.status, generation: stakeLc.generation, server_generation: stakeServerGen(),

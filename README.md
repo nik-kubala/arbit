@@ -81,4 +81,5 @@ upstreamu. Postup je v [deploy/production/README.md](deploy/production/README.md
 BetTracker: [denné zálohy, kontrola obnovy a postup pred nasadením](docs/redesign-bettracker-api.md#zálohy-pred-nasadením).
 
 V operátorskom Inspectore otvor **Server** (`#server`) pre rezervu RAM do STOP, grafy zdrojov,
-revízie služieb, stav záloh a uložené profily. [Zdroje a obmedzenia meraní](docs/SHARED_CONTRACTS.md#diagnostika-servera).
+RSS/PSS a revízie služieb, počty HTTP 403 a 429 podľa zberača, stav záloh a uložené profily.
+Pomlčka označuje chýbajúce meranie. [Zdroje a obmedzenia meraní](docs/SHARED_CONTRACTS.md#diagnostika-servera).

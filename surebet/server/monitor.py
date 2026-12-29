@@ -18,6 +18,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
+from .http_status import collect_http_sources
 from .memory_monitor import (GUARD_UNIT, compute_growth as _sustained_growth,
                              guard_info, read_guard_journal)
 from .ram_history import (DurableRamHistory, READER_ROLES, RESERVE_BASELINE_MB,
@@ -31,8 +32,7 @@ MEM_ALERT_RATIO = 0.90
 PROCESS_SCAN_SEC = 60.0        # smaps_rollup najviac raz za minútu
 PROCESS_MAX_PER_UNIT = 40
 PROCESS_MAX_ROWS = 240
-PROCESS_WALK_MAX = 4000        # strop fallback prechodu /proc
-PROCESS_CANDIDATE_MAX = 200    # strop cgroup.procs na jednotku
+PROCESS_WALK_MAX = 4000        # jeden spoločný prechod /proc; stropy nad ním sú len pre náhľad
 GROWTH_MAX_GAP_SEC = 120.0     # väčšia medzera = žiadny growth (nie prerušenie, nie leak)
 GROWTH_MIN_SEC = 5.0
 MEMORY_GUARD_UNIT = "surebet-server-collection-guard.service"
@@ -198,41 +198,25 @@ def read_memory_stat_anon(proc_root: str, unit: str, control_group: Any = None) 
     return None
 
 
-def _smaps_mb(path: Path) -> tuple[float | None, float | None]:
-    """(Rus, PSS) z smaps_rollup v MB; nečitateľné = (None, None). Číta len súhrn, nie raw mapy."""
-    rss: float | None = None
-    pss: float | None = None
-    for line in _read_lines(path) or []:
-        if line.startswith(("Rss:", "Pss:")):
-            parts = line.split()
-            if len(parts) >= 2:
-                try:
-                    kb = int(parts[1])
-                except ValueError:
-                    continue
-                if kb >= 0:
-                    if parts[0] == "Rss:":
-                        rss = round(kb / 1024.0, 1)
-                    else:
-                        pss = round(kb / 1024.0, 1)
-    return rss, pss
-
-
-def _status_rss(path: Path) -> float | None:
-    for line in _read_lines(path) or ():
-        if line.startswith("VmRSS:"):
-            raw = line.split()
-            if len(raw) >= 2 and raw[1].isdigit():
-                return round(int(raw[1]) / 1024.0, 1)
-    return None
-
-
-def _known_threads(directory: Path) -> int:
-    """A verified PID accounts for at least one task, even without status."""
-    for line in _read_lines(directory / "status") or ():
-        if match := re.fullmatch(r"Threads:\s+([1-9][0-9]{0,9})", line):
-            return int(match[1])
-    return 1
+def _process_memory(directory: Path) -> tuple[float | None, float | None, int, bool]:
+    """Keep KiB precision until aggregation. VmRSS can only substitute for RSS."""
+    values = {}
+    threads = 1  # a verified PID accounts for at least one task
+    denied = False
+    for file, fields in (("smaps_rollup", ("Rss", "Pss")), ("status", ("VmRSS",))):
+        try:
+            lines = (directory / file).read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError as exc:
+            if file == "smaps_rollup":
+                denied = isinstance(exc, PermissionError)
+            continue
+        for line in lines:
+            if file == "status" and (match := re.fullmatch(r"Threads:\s+([1-9][0-9]{0,9})", line)):
+                threads = int(match[1])
+            elif (match := re.fullmatch(r"(\w+):\s+([0-9]{1,16}) kB", line)) and match[1] in fields:
+                field = match[1]
+                values[field] = int(match[2]) / 1024 if field not in values else None
+    return values.get("Rss", values.get("VmRSS")), values.get("Pss"), threads, denied
 
 
 def _comm(path: Path) -> str:
@@ -254,102 +238,142 @@ def _cgroup_paths(proc_root: Path, pid: int) -> list[str] | None:
         except OSError:
             pass
         return None
+    unified = [line[3:].rstrip("/") or "/" for line in lines if line.startswith("0::/")]
+    if unified:
+        return unified if len(unified) == 1 else None
     paths = [fields[2].rstrip("/") or "/" for line in lines
              if len(fields := line.split(":", 2)) == 3 and fields[2].startswith("/")]
     return paths or None
 
 
-def _pid_matches(paths: list[str] | None, unit: str, rel: str) -> bool:
-    target = "/" + rel
-    return bool(paths and any(p == target or p.startswith(target + "/") for p in paths))
-
-
-def _cgroup_may_have_children(directory: Path) -> bool:
-    # cgroup.procs lists only direct members. Check one level, never walk a
-    # delegated subtree or assume that a missing TasksCurrent means zero.
+def _proc_pids(root: Path) -> tuple[set[int], bool]:
+    pids = set()
     try:
-        with os.scandir(directory) as entries:
-            for index, entry in enumerate(entries):
-                if index >= PROCESS_CANDIDATE_MAX or entry.is_symlink() or entry.is_dir(follow_symlinks=False):
-                    return True
+        with os.scandir(root) as entries:
+            for entry in entries:
+                if re.fullmatch(r"[1-9][0-9]{0,9}", entry.name):
+                    if len(pids) >= PROCESS_WALK_MAX or entry.is_symlink():
+                        return pids, False
+                    pids.add(int(entry.name))
     except OSError:
+        return pids, False
+    return pids, True
+
+
+def _task_count(group: Path | None) -> int | None:
+    # pids.current, like TasksCurrent, includes threads and all subgroups.
+    # Sample it beside the PID scan: Chromium may have shed tasks since systemctl.
+    lines = _read_lines(group / "pids.current") if group else None
+    if lines and len(lines) == 1 and re.fullmatch(r"[0-9]{1,10}", lines[0]):
+        return int(lines[0])
+    return None
+
+
+def _check_direct(group: Path | None, root: Path, members: set[int]) -> bool:
+    """Check for missing direct members without descending into delegated cgroups."""
+    if group is None:
         return True
-    return False
-
-
-def _unit_pids(proc_root: Path, unit: str, rel: str) -> tuple[list[int], bool]:
-    d = _cgroup_dir(str(proc_root), rel)
-    names = _read_lines(d / "cgroup.procs") if d is not None else None
-    limit = PROCESS_CANDIDATE_MAX
-    nested = False
-    if names is None:
-        # fallback: ohraničený prechod /proc podľa cgroup členstva
-        try:
-            names = sorted(e.name for e in proc_root.iterdir() if e.name.isdigit())
-        except OSError:
-            return [], True
-        limit = PROCESS_WALK_MAX
-    elif d is not None:
-        nested = _cgroup_may_have_children(d)
-    incomplete = len(names) > limit or nested
-    pids = []
-    for name in names[:limit]:
-        if not re.fullmatch(r"[1-9][0-9]{0,9}", name):
-            incomplete = True
-            continue
-        pid = int(name)
-        paths = _cgroup_paths(proc_root, pid)
-        if paths is None:
-            incomplete = True
-        elif _pid_matches(paths, unit, rel):
-            pids.append(pid)
-    return pids[:PROCESS_CANDIDATE_MAX], incomplete or len(pids) > PROCESS_CANDIDATE_MAX
+    try:
+        with (group / "cgroup.procs").open(encoding="ascii", errors="replace") as stream:
+            for index, line in enumerate(stream):
+                if index >= PROCESS_WALK_MAX or not re.fullmatch(r"[1-9][0-9]{0,9}\n?", line):
+                    return False
+                pid = int(line)
+                if pid not in members and _cgroup_paths(root, pid) != []:
+                    return False
+    except OSError:
+        pass  # the primary source is /proc
+    return True
 
 
 def scan_processes(proc_root: str, units: list[str], now: float,
                    control_groups: dict[str, Any] | None = None, *,
-                   task_counts: dict[str, int | None] | None = None) -> tuple[list[dict[str, Any]], float | None, bool]:
-    """PID z cgroup.procs queried jednotiek + smaps_rollup; volá collect_once najviac 1×/minútu.
-    Nečitateľný proces = riadok s null hodnotami (permission explicit), nie vynechanie.
-    Tretia hodnota = neúplný zoznam (strop alebo neoveriteľné členstvo).
-    Bez /proc vracia ([], None, False). Čísla sú snímka, nie dôkaz úniku pamäte."""
+                   task_counts: dict[str, int | None] | None = None,
+                   main_pids: dict[str, int | None] | None = None,
+                   totals: dict[str, dict] | None = None) -> tuple[list[dict[str, Any]], float | None, bool]:
+    """One bounded /proc snapshot. Only the diagnostic PID preview is clipped.
+
+    The most specific systemd cgroup owns the PID, including reparented children.
+    Ancestors count its threads for coverage, never its memory a second time.
+    """
     root = Path(proc_root)
     if not root.is_dir():
         return [], None, False
-    rows: list[dict[str, Any]] = []
-    truncated = False
-    for unit in sorted(set(units)):
-        rel = _cg_rel((control_groups or {}).get(unit), unit)
-        if rel is None:
-            truncated = True
+    groups = {u: _cg_rel((control_groups or {}).get(u), u) for u in sorted(set(units))}
+    targets = {u: "/" + rel for u, rel in groups.items() if rel}
+    by_unit: dict[str, list[dict]] = {u: [] for u in groups}
+    members: dict[str, set[int]] = {u: set() for u in groups}
+    tasks = dict.fromkeys(groups, 0)
+    denied = dict.fromkeys(groups, 0)
+    gaps = {u: set() for u in groups}
+    pids, complete = _proc_pids(root) if groups else (set(), True)
+    unknown_member = False
+    for pid in pids:
+        directory = root / str(pid)
+        paths = _cgroup_paths(root, pid)
+        if paths is None:
+            unknown_member = True
             continue
-        pids, incomplete = _unit_pids(root, unit, rel)
-        if incomplete or len(pids) > PROCESS_MAX_PER_UNIT:
-            truncated = True
-        unit_rows: list[dict[str, Any]] = []
-        seen: set[int] = set()
-        for pid in pids:
-            if pid in seen:
+        matches = [u for u, target in targets.items()
+                   if any(p == target or p.startswith(target + "/") for p in paths)]
+        if not matches:
+            continue
+        owner = max(matches, key=lambda u: len(targets[u]))
+        if any(u != owner and not targets[owner].startswith(targets[u] + "/") for u in matches):
+            for u in matches:
+                gaps[u].add("ambiguous")
+            continue
+        try:
+            identity = directory.stat()
+            rss, pss, threads, forbidden = _process_memory(directory)
+            name = _comm(directory / "comm")
+            after = _cgroup_paths(root, pid)
+            if after == []:  # confirmed exit, not an inaccessible PID
                 continue
-            seen.add(pid)
-            rss, pss = _smaps_mb(root / str(pid) / "smaps_rollup")
-            if rss is None:
-                rss = _status_rss(root / str(pid) / "status")
-            paths = _cgroup_paths(root, pid)
-            if paths is None:
-                truncated = True
-            if not _pid_matches(paths, unit, rel):
-                continue
-            unit_rows.append({"unit": unit, "pid": pid, "name": _comm(root / str(pid) / "comm"),
-                              "rss_mb": rss, "pss_mb": pss})
-        # TasksCurrent counts threads. Resolve a discrepancy without attributing
-        # memory to a PID whose membership could not be verified.
-        tasks = (task_counts or {}).get(unit)
-        if not truncated and tasks and tasks > len(unit_rows):
-            if sum(_known_threads(root / str(row["pid"])) for row in unit_rows) < tasks:
-                truncated = True
+            stable = after == paths and os.path.samestat(identity, directory.stat())
+        except FileNotFoundError:
+            continue
+        except OSError:
+            stable = False
+        if not stable:
+            for u in matches:
+                gaps[u].add("changed")
+            continue
+        for u in matches:
+            members[u].add(pid)
+            tasks[u] += threads
+        denied[owner] += int(forbidden)
+        by_unit[owner].append(dict(unit=owner, pid=pid, name=name, rss_mb=rss, pss_mb=pss))
+
+    rows: list[dict[str, Any]] = []
+    truncated = not complete
+    for unit, rel in groups.items():
+        group = _cgroup_dir(proc_root, rel) if rel else None
+        issues = gaps[unit]
+        current = _task_count(group)
+        if not complete or (unknown_member and current != tasks[unit]):
+            issues.add("proc")
+        if not rel or not _check_direct(group, root, members[unit]):
+            issues.add("membership")
+        earlier = (task_counts or {}).get(unit)
+        if ((current is not None and current != tasks[unit])
+                or (current is None and earlier and tasks[unit] < earlier)):
+            issues.add("tasks")
+        main = (main_pids or {}).get(unit)
+        if main and main not in members[unit]:
+            issues.add("main_pid")
+        unit_rows = by_unit[unit]
+        if totals is not None and (unit_rows or issues):
+            result = dict(pids=len(unit_rows), main_pid=main, gaps=sorted(issues), smaps_denied=denied[unit])
+            for metric in ("rss", "pss"):
+                key = metric + "_mb"
+                values = [r[key] for r in unit_rows if r[key] is not None]
+                result[metric + "_pids"] = len(values)
+                result[key] = (round(sum(values), 3) if values and not issues
+                               and len(values) == len(unit_rows) else None)
+            totals[unit] = result
         unit_rows.sort(key=lambda r: (r["pss_mb"] is None, -(r["pss_mb"] or 0.0), r["pid"]))
-        if len(unit_rows) > PROCESS_MAX_PER_UNIT:
+        if issues or len(unit_rows) > PROCESS_MAX_PER_UNIT:
             truncated = True
         rows.extend(unit_rows[:PROCESS_MAX_PER_UNIT])
     if len(rows) > PROCESS_MAX_ROWS:
@@ -438,6 +462,31 @@ def _clean_processes(rows: Any) -> tuple[list[dict[str, Any]], bool]:
                     "name": str(r.get("name") or "unknown")[:64],
                     "rss_mb": _num_or_none(r.get("rss_mb"), 1), "pss_mb": _num_or_none(r.get("pss_mb"), 1)})
     return out, truncated
+
+
+def process_total(value: Any, main_pid: int | None) -> dict | None:
+    """Validate a saved scan at both the history and operator boundaries."""
+    if (not isinstance(value, dict) or value.get("main_pid") != main_pid
+            or type(value.get("main_pid")) is not type(main_pid)
+            or (main_pid is not None and _counter(main_pid) is None)):
+        return None
+    n = value.get("pids")
+    if type(n) is not int or not 0 <= n <= PROCESS_WALK_MAX:
+        return None
+    gaps = value.get("gaps")
+    allowed = ("ambiguous", "changed", "proc", "membership", "tasks", "main_pid")
+    if not isinstance(gaps, list) or len(gaps) > len(allowed) or any(g not in allowed for g in gaps):
+        return None
+    result = dict(main_pid=main_pid, pids=n, gaps=gaps)
+    for field in ("smaps_denied", "rss_pids", "pss_pids"):
+        count = value.get(field)
+        result[field] = count if type(count) is int and 0 <= count <= n else None
+    for metric in ("rss", "pss"):
+        mb = value.get(metric + "_mb")
+        valid = (n and not gaps and result[metric + "_pids"] == n
+                 and type(mb) in (float, int) and 0 <= mb < 2**53)
+        result[metric + "_mb"] = mb if valid else None
+    return result
 
 
 def _clean_events(v: Any) -> dict[str, int] | None:
@@ -566,7 +615,7 @@ def save_history(path: str, history: dict[str, Any]) -> None:
     samples = history.get("samples") or []
     while len(samples) > HISTORY_MAX_SAMPLES:
         samples.pop(0)
-    extra = {k: history[k] for k in ("swap", "swap_at", "processes", "processes_at",
+    extra = {k: history[k] for k in ("swap", "swap_at", "processes", "processes_at", "process_totals",
                                     "processes_truncated", "sizes", "guard_state",
                                     "guard_approved", "guard_stop_at", "guard_stop_reason",
                                     "guard_checked_at") if k in history}
@@ -717,7 +766,7 @@ def build_status(now: float, units_raw: dict[str, dict[str, Any]],
                 "svc": "vzorky služieb",
                 "rss": "RSS/PSS agregáty",
                 "readers": "telemetria čitateľov",
-                "rss_partial": "RSS/PSS sken (orezaný zoznam procesov)",
+                "rss_partial": "RSS/PSS sken (chýbajú procesy alebo merania)",
             }
             failed = [_STREAM_LABELS.get(k, k) for k, v in incomplete.items() if v]
             if failed:
@@ -817,10 +866,32 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
     fresh: list[dict[str, Any]] = []
     fresh_at: float | None = None
     fresh_trunc = False
+    totals = history.get("process_totals")
+    main_pids = {unit: props.get("MainPID") for unit, props in raw.items()}
     if due:
+        totals = {}
         cgroups = {u: (raw.get(u) or {}).get("ControlGroup") for u in names}
         tasks = {unit: props.get("TasksCurrent") for unit, props in raw.items()}
-        fresh, fresh_at, fresh_trunc = scan_processes(proc_root, names, float(now), cgroups, task_counts=tasks)
+        services = [name for name in names if name.endswith(".service")]
+        fresh, fresh_at, fresh_trunc = scan_processes(proc_root, services, float(now), cgroups,
+                                                     task_counts=tasks, main_pids=main_pids, totals=totals)
+        if fresh_at is None:
+            for key in ("processes_at", "processes", "processes_truncated"):
+                history.pop(key, None)
+    if isinstance(totals, dict):
+        # A restart during the 60 s hold invalidates the old totals immediately.
+        if not due:
+            totals = {u: row for u, pid in main_pids.items()
+                      if (row := process_total(totals.get(u), pid)) is not None}
+            held, _ = _clean_processes(history.get("processes"))
+            history["processes"] = [row for row in held if row["unit"] in totals]
+        history["process_totals"] = totals
+        missing = any(u.endswith(".service") and u not in totals and (main_pids[u] or p.get("TasksCurrent"))
+                      for u, p in raw.items())
+        partial = missing or (fresh_at is None and due) or any(
+            t["rss_mb"] is None or t["pss_mb"] is None for t in totals.values())
+    else:
+        partial = bool(history.get("processes_truncated"))
     events = {u: read_memory_events(proc_root, u, (raw.get(u) or {}).get("ControlGroup")) for u in names}
     checked_at = history.get("guard_checked_at")
     journal_due = not (isinstance(checked_at, (int, float)) and not isinstance(checked_at, bool)
@@ -858,25 +929,12 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                 pid_val = main_pid if isinstance(main_pid, int) and not isinstance(main_pid, bool) and main_pid > 0 else None
                 svc_units[name] = (mem_mb, anon_mb, pid_val)
             ram_history.record_service(float(now), svc_units)
-            # RSS/PSS agregáty (60 s – len z fresh scanu, SUMA cez PIDy nie priemer)
+            # Only complete per-metric sums from the full scan, never the top PID preview.
             if fresh_at is not None:
-                rss_units: dict[str, tuple[float | None, float | None]] = {}
-                agg: dict[str, list[float]] = {}
-                for row in fresh:
-                    unit = row.get("unit")
-                    if not isinstance(unit, str):
-                        continue
-                    rss = row.get("rss_mb")
-                    pss = row.get("pss_mb")
-                    a = agg.setdefault(unit, [0.0, 0.0, 0, 0])
-                    if isinstance(rss, (int, float)) and not isinstance(rss, bool):
-                        a[0] += float(rss); a[2] += 1
-                    if isinstance(pss, (int, float)) and not isinstance(pss, bool):
-                        a[1] += float(pss); a[3] += 1
-                for unit, (rs, ps, rn, pn) in agg.items():
-                    rss_units[unit] = (round(rs, 1) if rn else None,
-                                       round(ps, 1) if pn else None)
-                ram_history.record_rss(float(now), rss_units)
+                rss_units = {u: (t["rss_mb"], t["pss_mb"]) for u, t in totals.items()
+                             if t["rss_mb"] is not None or t["pss_mb"] is not None}
+                if rss_units:
+                    ram_history.record_rss(float(now), rss_units)
             # reader-memory.json pre inspector/scanner – validácia voči MainPID
             effective_state_dir = state_dir or disk_path
             for role in READER_ROLES:
@@ -900,9 +958,8 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                 if durable_snapshot.get("available"):
                     fresh_reserve = ram_history.refresh_reserve(avail_now, now=float(now))
                     durable_snapshot = {**durable_snapshot, "reserve": fresh_reserve}
-                # RSS partial flag – fresh_trunc znamená orezaný zoznam procesov.
-                # Pridá sa AJ pri available=False (prvý zápis zlyhal).
-                if fresh_trunc:
+                # Preserve actual gaps between scans. Preview clipping loses no totals.
+                if partial:
                     inc = dict(durable_snapshot.get("incomplete") or {})
                     inc["rss_partial"] = True
                     durable_snapshot = {**durable_snapshot, "incomplete": inc}
@@ -917,6 +974,9 @@ def collect_once(now: float, out_path: str, history_path: str, unit_prefix: str 
                              processes_truncated=fresh_trunc,
                              state_dir=state_dir or disk_path, guard=guard,
                              durable=durable_snapshot)
+    if isinstance(totals, dict):
+        status["memory"]["process_totals"] = totals
+    status["http_sources"] = collect_http_sources(state_dir or disk_path, raw, unit_prefix, now)
     save_history(history_path, history)
     p = Path(out_path)
     try:

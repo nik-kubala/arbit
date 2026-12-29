@@ -18,6 +18,7 @@ export const METHOD = 'cdp-network';
 // Network.enable pre všetky vlastné karty: DevTools neuchováva telá (0 B), POST telo stačí do 64 KiB (odhad tx, token Tiposu).
 export const NETWORK_PARAMS = {maxTotalBufferSize: 0, maxResourceBufferSize: 0, maxPostDataSize: 65536};
 const MAX_ENDPOINTS = 24, MAX_PENDING = 2000, PENDING_SEC = 300;
+const MAX_RESPONSES = 8192;
 const API_TYPES = new Set(['Fetch', 'XHR', 'EventSource']);
 
 const nonnegative = n => Number.isFinite(n) && n > 0 ? n : 0;
@@ -44,6 +45,27 @@ export function frameBytes(resp, masked) {
 
 export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto.randomBytes(6).toString('hex')}) {
   const since = now();
+  const attached = new WeakSet(), responses = [];
+  let cursor = 0, evictedUntil = -Infinity;
+  function observe(status) {
+    if (responses.length === MAX_RESPONSES) evictedUntil = Math.max(evictedUntil, responses[cursor].at);
+    responses[cursor] = {at: now(), status};
+    cursor = (cursor + 1) % MAX_RESPONSES;
+  }
+  // Local status only; never sum this rolling window across polls or generations.
+  function httpWindow() {
+    const at = now(), start = Math.max(since, at - 60);
+    if (evictedUntil >= start) return null;
+    const sample = {pid: process.pid, since: start, at, responses: 0, http_403: 0, http_429: 0};
+    for (const r of responses) {
+      if (r.at > at || r.at < since) return null;
+      if (r.at < start) continue;
+      sample.responses++;
+      if (r.status === 403) sample.http_403++;
+      if (r.status === 429) sample.http_429++;
+    }
+    return sample.responses ? sample : null;
+  }
   const c = {};
   const eps = new Map();
   const add = (key, k, amount) => {
@@ -62,6 +84,8 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
 
   // Jedna CDP relácia = jedna karta; pri výmene karty sa pripojí nová relácia, počítadlá stránky pokračujú.
   function attach(s) {
+    if (attached.has(s)) return;
+    attached.add(s);
     const pending = new Map(), sockets = new Map();
     // Priame spojenie s page targetom: sessionId patrí child targetu, ktorý môže použiť rovnaké ID.
     // Bez platného CDP RequestId sa udalosti nedajú bezpečne spárovať.
@@ -83,7 +107,8 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
       const key = (page ? 'page ' : 'api ') + host;
       if (pending.size >= MAX_PENDING) pending.delete(pending.keys().next().value);
       const txh = headerBytes(r.headers);
-      pending.set(p.requestId, {key, page, hdr: 0, enc: 0, dec: 0, status: 0, cached: false, txh, t: now()});
+      pending.set(p.requestId, {key, page, hdr: 0, enc: 0, dec: 0, status: 0, cached: false, txh, t: now(),
+        http: /^https?:/i.test(r.url)});
       add(key, 'requests', 1);
       if (page) add(key, 'page_requests', 1);
       add(key, 'tx', requestBytes(r));
@@ -103,6 +128,10 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
       e.identity = !Object.entries(r.headers || {}).some(([k, v]) =>
         k.toLowerCase() === 'content-encoding' && String(v).trim().toLowerCase() !== 'identity');
       if (r.fromDiskCache || r.fromServiceWorker || r.fromPrefetchCache || r.fromEarlyHints) e.cached = true;
+      if (e.http && !e.cached && Number.isInteger(r.status) && r.status >= 200 && r.status <= 599) {
+        e.http = false;
+        observe(r.status);
+      }
     });
     onPage('Network.dataReceived', p => {
       const e = pending.get(p.requestId);
@@ -156,5 +185,5 @@ export function createMeter({site, now = () => Date.now() / 1000, epoch = crypto
     return {schema: SCHEMA, method: METHOD, site, epoch, since, at: now(), c: {...c},
       endpoints: Object.fromEntries([...eps].map(([k, v]) => [k, {...v}]))};
   }
-  return {attach, internal, snapshot};
+  return {attach, internal, snapshot, httpWindow};
 }

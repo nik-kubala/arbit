@@ -1203,7 +1203,7 @@ s retention 14 dní pre trendové analýzy, reserve warning a detekciu udržané
 |---|---|---|
 | host | 5 s | MemAvailable MB, CPU/mem PSI some avg10 |
 | svc | 15 s | MemoryCurrent + cgroup memory.stat anon + MainPID per služba |
-| rss | 60 s | RSS/PSS **suma** cez PIDy z fresh scanu |
+| rss | 60 s | úplné súčty RSS a PSS za službu len pri novom meraní |
 | readers | pri zmene | reader counters, dedup na zápise podľa (role, at, pid) |
 
 | Parameter | Hodnota |
@@ -1229,6 +1229,17 @@ medzi full collectmi (na full ticku sa preskočí – žiadny duplicit). `--inte
 - `incomplete`: bounded telemetry – ktorý stream má zlyhaný zápis (host/svc/rss/readers/rss_partial)
 - `oldest_at`/`newest_at`: z filtrovaného streamu
 
+`memory.process_totals` vzniká pred orezaním náhľadu `processes` (40 PID na službu,
+240 spolu). Monitor raz prejde `/proc` (do 4 000 PID), overí členstvo aj po čítaní
+a priradí každý proces najhlbšej jednoznačnej sledovanej cgroup vrátane vnorených
+procesov Chromium. Vlákna sa rátajú len na kontrolu pokrytia cez `pids.current`
+vrátane potomkov; ak chýba, kontroluje sa aspoň skorší `TasksCurrent`.
+Pri medzere v členstve sú oba súčty neznáme. Z `smaps_rollup` sa sčíta každá
+metrika osobitne, iba pri úplnom pokrytí. `VmRSS` môže nahradiť RSS; PSS môže chýbať
+pre oprávnenia monitora (`smaps_denied`). `rss_partial` signalizuje chýbajúce meranie.
+Zmena `MainPID` zneplatní držanú vzorku. RSS môže zdieľané stránky započítať viackrát,
+PSS delí ich veľkosť medzi procesy.
+
 ### 5. reader-memory.json (C14a)
 Monitor číta `<state_dir>/<role>/reader-memory.json` pre `role` ∈ {`inspector`, `scanner`}.
 Kanonická cesta: `/var/lib/surebet-server/<role>/reader-memory.json` (zdieľaný state root
@@ -1253,6 +1264,25 @@ Inspector aj preview kontrolujú Host a prípadný Origin. HTTP obsluha číta h
   (CPU, sieť bez `lo`, I/O zariadenia so stavom monitora). Rezerva = dostupná RAM mínus
   prah C14. Pri starom monitore sa rezerva a `services` skryjú. `drift` porovná iba
   preukázané revízie (`MainPID`, cgroup jednotky, pripnutý `PYTHONPATH`, `REVISION`).
+- V `services` je `memory_mb` hodnota cgroup. `rss_mb`, `pss_mb`, `rss_pids`,
+  `pss_pids` a `pids` vyjadrujú súčty a pokrytie stromu. Po 60 s od merania sa
+  skryjú (`pss_expires_at`). Starší formát bez súčtov poskytuje len stav PSS.
+- `http_sources`: za každý zdroj PREMATCH z registra jedno okno `[since, at]`
+  od neskoršieho z časov štartu merača a `at − 60 s`. `responses` je počet pozorovaných
+  odpovedí so statusom 200–599, `http_403` a `http_429` sú počty príslušných kódov.
+  Opakované čítania sa nesčítavajú. Nula je platná iba v okne s odpoveďami.
+  Po 60 s od `at` (`expires_at`), pri prázdnom alebo poškodenom okne, strate vzoriek
+  z kruhového zásobníka, starom formáte alebo nejednoznačnom pôvode sú počty `null`.
+  Bez čerstvého monitora sa zoznam skryje.
+  - Monitor overí `MainPID` aktívnej jednotky a režim z registra. Pri `native` číta
+    z `ingest_status.json` iba `metrics.http_window` klienta `PoliteHTTP` pre PREMATCH.
+    Ráta sa výsledný HTTP status pri dokončení požiadavky. Pauzy, výnimky bez odpovede,
+    uložené chyby a STOP sa nepočítajú.
+  - Pri `cdp` číta `http_windows` z lokálneho `status.json` automatu. Ráta sa prvá
+    spárovaná sieťová `Network.responseReceived` na HTTP(S) požiadavku karty, aj pri
+    neskoršom prerušení prenosu. Zahŕňa externé zdroje karty; vynecháva cache,
+    service worker, vnorené ciele, samostatné presmerovania a prenosy mimo merača.
+    Počet sám osebe nedokazuje odmietnutie stávkovkou.
 - `series`: posledná vzorka v pevných intervaloch 1/3/10 min do 1/6/24 h, max. 271 bodov.
   Po reštarte sa doplní iba využitie CPU. I/O a sieť potrebujú dve nové vzorky, preto
   môžu chýbať aj v 24 h grafe. Súčet rozhraní bez `lo` môže cez virtuálne rozhrania

@@ -11,7 +11,9 @@ from contextlib import suppress
 from heapq import nsmallest
 from pathlib import Path
 
-from ...server.monitor import PROCESS_SCAN_SEC
+from ...ingestion.registry import infos
+from ...server.http_status import HTTP_FRESH_SEC, http_window
+from ...server.monitor import PROCESS_SCAN_SEC, process_total
 from ...server.ram_history import RESERVE_BASELINE_MB
 from ..ops import HOST_SCHEMA, MAX_STATUS_BYTES
 from ..quality_resources import ResourceSampler
@@ -84,7 +86,29 @@ def _service_candidates(status):
             cpu_pct=number(raw.get("cpu_pct")), restarts=number(raw.get("restarts")))
 
 
-def _services(status, proc):
+def _process_totals(status):
+    """Validate coverage separately for RSS and PSS. Never expose process identities."""
+    memory = mapping(status.get("memory"))
+    if "process_totals" not in memory:
+        return {}, _pss_state(memory)  # legacy monitor
+    totals = mapping(memory.get("process_totals"))
+    result = {}
+    measured = partial = False
+    for unit, raw in mapping(status.get("units")).items():
+        if not _UNIT.fullmatch(unit) or not isinstance(raw, dict):
+            continue
+        t = process_total(totals.get(unit), raw.get("main_pid"))
+        if not t or not t["pids"]:
+            partial |= unit in totals or bool(raw.get("main_pid") or raw.get("tasks"))
+            continue
+        row = {k: t[k] for k in ("pids", "rss_pids", "pss_pids", "rss_mb", "pss_mb")}
+        measured |= bool(row["pss_pids"])
+        partial |= row["pss_mb"] is None
+        result[unit] = row
+    return result, "unavailable" if not measured else "partial" if partial else "available"
+
+
+def _services(status, proc, totals):
     rows, commits = [], set()
     # Prioritize failures before both the lookup bound and the UI's six-row preview.
     for _, unit, pid, row in nsmallest(96, _service_candidates(status), key=lambda item: item[0]):
@@ -92,6 +116,7 @@ def _services(status, proc):
         if sha:
             commits.add(sha)
         row["commit"] = sha[:12] if sha else None
+        row.update(totals.get(unit, {}))
         rows.append(row)
     if sum(bool(r["commit"]) for r in rows) < 2:
         return rows, None
@@ -122,6 +147,16 @@ def _pss_state(memory):
     if measured < len(rows) or memory.get("processes_truncated") is not False or incomplete.get("rss_partial"):
         return "partial"
     return "available"
+
+
+_NO_HTTP = dict(at=None, since=None, responses=None, http_403=None, http_429=None)
+
+
+def _http_sources(doc, at):
+    samples = mapping(doc.get("http_sources"))
+    return [dict(key=key, name=info.bookmaker, mode=info.collector_mode,
+                 **(http_window(samples.get(key), at) or _NO_HTTP))
+            for key, info in infos().items() if info.prematch]
 
 
 def _disk(proc, directory):
@@ -244,7 +279,8 @@ class ResourceDiagnostics:
                        read_bps=read, write_bps=write,
                        rx_bps=number(net.get("rx_bytes_per_s")) if interval else None,
                        tx_bps=number(net.get("tx_bytes_per_s")) if interval else None)
-        services, drift = _services(doc, self.proc) if fresh else ([], None)
+        totals, pss = _process_totals(doc) if fresh else ({}, "unavailable")
+        services, drift = _services(doc, self.proc, totals) if fresh else ([], None)
         alerts = doc.get("alerts") if fresh else None
         alert_count = len(alerts) if isinstance(alerts, list) and all(isinstance(a, str) for a in alerts) else None
         self._record(now, current)
@@ -259,7 +295,7 @@ class ResourceDiagnostics:
         self._view = dict(sampled_at=now, host_at=at, current=current, services=services, drift=drift,
                           guard=_guard(memory, at) if fresh else None, alert_count=alert_count,
                           processes_at=number(memory.get("processes_at"), at) if fresh else None,
-                          pss_state=_pss_state(memory) if fresh else "unavailable",
+                          pss_state=pss, http_sources=_http_sources(doc, at) if fresh else [],
                           series=_series_for_wire(self._series, now), ram={**ram, **self._long},
                           ram_history_at=self._long_at, incomplete=incomplete, profiles=self._profiles)
 
@@ -276,8 +312,15 @@ class ResourceDiagnostics:
         scanned = out.pop("processes_at", None)
         if not monitor or not scanned or not 0 <= now - scanned < PROCESS_SCAN_SEC:
             out["pss_state"] = "unavailable"
-        elif out["pss_state"] != "unavailable":
+            out["services"] = [{k: v for k, v in row.items()
+                                if k not in ("rss_mb", "pss_mb", "rss_pids", "pss_pids", "pids")}
+                               for row in view.get("services", [])]
+        else:
             out["pss_expires_at"] = scanned + PROCESS_SCAN_SEC
+        out["http_sources"] = [
+            dict(row, expires_at=row["at"] + HTTP_FRESH_SEC)
+            if row["at"] and 0 <= now - row["at"] < HTTP_FRESH_SEC else {**row, **_NO_HTTP}
+            for row in view.get("http_sources", [])] if monitor else []
         if not monitor:
             current = _EMPTY.copy()
             if fresh:
