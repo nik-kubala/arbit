@@ -85,6 +85,7 @@ from .pilot_contracts import (
 )
 from .pilot_outcome import classify_attempt, summarize_outcomes
 from .policy import bratislava_day_bounds, bratislava_local_dt
+from .state_machine import _is_receipt_time
 
 _IMMUTABLE_CAP_FIELDS: frozenset[str] = frozenset(
     {"daily_limit", "hard_max_stake_eur", "allowed_pair", "leg_order", "whole_euro_only"}
@@ -2666,10 +2667,16 @@ class PilotStore:
 
     def observe_submit(self, attempt_id, phase, cents, timeline=()):
         """Charge the actual browser press day, including hedges crossing midnight."""
-        pressed = next((e.get('at') for e in timeline if e.get('kind') == 'submit_press'), None)
-        if pressed is not None and (type(pressed) not in (int, float) or not 0 < pressed <= self._now()):
-            raise ValueError('Invalid press timestamp')
-        if cents is None and pressed is None:
+        malformed = not isinstance(timeline, (tuple, list)) or any(not isinstance(e, Mapping) for e in timeline)
+        presses = [] if malformed else [e.get('at') for e in timeline if e.get('kind') == 'submit_press']
+        pressed = presses[0] if presses else None
+        invalid = malformed or len(presses) > 1 or (len(presses) == 1 and (
+            not _is_receipt_time(pressed) or pressed > self._now()))
+        if invalid:
+            # Preserve the amount against the original claim. An invalid press
+            # must still stop processing, but only after the amount is durable.
+            pressed = None
+        if cents is None and pressed is None and not invalid:
             return
         if cents is not None and (type(cents) is not int or cents <= 0):
             raise ValueError("Invalid observed submit amount")
@@ -2681,6 +2688,8 @@ class PilotStore:
             )
             if updated.rowcount != 1:
                 raise PilotConflictError("submit_conflict", "Missing or resolved submit intent")
+        if invalid:
+            raise ValueError('Invalid press timestamp')
 
     def resolve_submit(self, attempt_id, phase, outcome):
         with self._lock:

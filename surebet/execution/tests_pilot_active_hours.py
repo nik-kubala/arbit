@@ -17,6 +17,7 @@ Covers:
 from __future__ import annotations
 
 from contextlib import ExitStack
+from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 import sqlite3
@@ -397,8 +398,11 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             orig_prepare = na.prepare_leg
 
             def _prepare_crossing_cutoff(request, *, audit=None):
-                now_ref[0] = _ts_sk(2026, 12, 17, 0, 42, 15)  # 15s PAST cutoff!
-                return orig_prepare(request, audit=audit)
+                result = orig_prepare(request, audit=audit)
+                if fa.submit_calls:
+                    now_ref[0] = _ts_sk(2026, 12, 17, 0, 42, 15)
+                    return replace(result, observed_at=now_ref[0])
+                return result
 
             with patch.object(na, "prepare_leg", side_effect=_prepare_crossing_cutoff):
                 res = engine.execute_opportunity(_make_opp(now_ts=t_start), now_ts=t_start)
@@ -459,13 +463,23 @@ class TestActiveHoursEnforcementAndInFlightSafety(unittest.TestCase):
             _force_service_day_cutoff(store, "2026-12-16", 72)
             self._refresh_sessions(store, t_start)
 
-            orig_submit = na.submit_leg
+            orig_submit, orig_prepare = na.submit_leg, na.prepare_leg
+
+            def _recheck_after_cutoff(request, *, audit=None):
+                result = orig_prepare(request, audit=audit)
+                if fa.submit_calls:
+                    # The 15s refusal limit starts at Leg 2 dispatch, after the recheck.
+                    now_ref[0] = _ts_sk(2026, 12, 17, 0, 42, 15)
+                    return replace(result, observed_at=now_ref[0])
+                return result
 
             def _submit_crossing_cutoff(request, **kwargs):
+                self.assertEqual(request.submitted_at, _ts_sk(2026, 12, 17, 0, 42, 15))
                 now_ref[0] = _ts_sk(2026, 12, 17, 0, 42, 25)
-                return orig_submit(request, **kwargs)
+                return replace(orig_submit(request, **kwargs), observed_at=now_ref[0])
 
-            with patch.object(na, "submit_leg", side_effect=_submit_crossing_cutoff):
+            with patch.object(na, "prepare_leg", side_effect=_recheck_after_cutoff), \
+                    patch.object(na, "submit_leg", side_effect=_submit_crossing_cutoff):
                 res = engine.execute_opportunity(_make_opp(now_ts=t_start), now_ts=t_start)
 
             self.assertTrue(res.allowed)

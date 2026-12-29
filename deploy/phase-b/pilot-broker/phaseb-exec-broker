@@ -74,6 +74,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_blocking_reason,
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
+    receipt_deadline,
     submit_refusal_matches,
     submit_fill_intent_matches,
     submit_fill_time_matches,
@@ -81,6 +82,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     submit_selection_key,
 )
 from surebet.session_balance import read_session_balance, session_denied
+from surebet.execution.state_machine import _is_receipt_time
 from surebet.session_evidence import valid_http_status
 from surebet.bookmaker_registry import (  # noqa: E402
     account_access_stopped,
@@ -3090,6 +3092,13 @@ def _serialize_dual_proof(res: Any) -> dict[str, Any] | None:
     }
 
 
+def _valid_storno_window(request, now):
+    accepted, requested = request.get("accepted_at"), request.get("requested_at")
+    deadline, start = request.get("ticket_storno_deadline_at"), request.get("event_start_at")
+    return (all(_is_receipt_time(t) for t in (accepted, requested, now, deadline, start))
+            and accepted <= requested <= now < deadline <= start)
+
+
 def _serialize_prepare_result(
     res: Any,
     *,
@@ -3106,9 +3115,15 @@ def _serialize_prepare_result(
         meta["browser_mode"] = browser_mode
     if browser_ready_ms is not None:
         meta["browser_ready_ms"] = round(float(browser_ready_ms), 2)
+    try:
+        deadline = receipt_deadline(res)
+        ready = bool(getattr(res, "ready", False))
+        status = _enum_str(getattr(res, "status", "ERROR"))
+    except ValueError:
+        deadline, ready, status = None, False, "UNCERTAIN"
     return {
-        "ready": bool(getattr(res, "ready", False)),
-        "status": _enum_str(getattr(res, "status", "ERROR")),
+        "ready": ready,
+        "status": status,
         "bookmaker": str(getattr(res, "bookmaker", "")),
         "observed_at": getattr(res, "observed_at", getattr(res, "prepared_at", time.time())),
         "observed_odds": str(obs_odds) if obs_odds is not None else None,
@@ -3120,7 +3135,7 @@ def _serialize_prepare_result(
         "selection_open": getattr(res, "selection_open", None),
         "prepare_token": getattr(res, "prepare_token", None),
         "storno_available": storno_avail,
-        "storno_deadline_at": getattr(res, "storno_deadline_at", getattr(res, "ticket_storno_deadline_at", None)),
+        "storno_deadline_at": deadline,
         "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
         "reason": _redact(str(getattr(res, "reason", "") or ""))[:240],
         "metadata": meta,
@@ -3138,15 +3153,28 @@ def _serialize_prepare_result(
 def _serialize_submit_result(res: Any) -> dict[str, Any]:
     obs_odds = getattr(res, "observed_odds", getattr(res, "accepted_odds", None))
     acc_odds = getattr(res, "accepted_odds", None)
-    acc_cents = getattr(res, "accepted_stake_cents", getattr(res, "accepted_cents", None))
-    deadline = getattr(res, "storno_deadline_at", None)
-    if deadline is None:
-        deadline = getattr(res, "ticket_storno_deadline_at", None)
+    acc_cents = getattr(res, "accepted_stake_cents", None)
+    if acc_cents is None:
+        acc_cents = getattr(res, "accepted_cents", None)
+    status = _enum_str(getattr(res, "status", "UNCERTAIN"))
+    try:
+        deadline = receipt_deadline(res)
+    except ValueError:
+        deadline, status = None, "UNCERTAIN"
+    observed = getattr(res, "observed_at", None)
+    accepted = getattr(res, "accepted_at", None)
+    duration = getattr(res, "storno_window_seconds", None)
+    if not _is_receipt_time(observed):
+        observed, status = None, "UNCERTAIN"
+    if accepted is not None and not _is_receipt_time(accepted):
+        accepted, status = None, "UNCERTAIN"
+    if duration is not None and not _is_receipt_time(duration):
+        duration, status = None, "UNCERTAIN"
     return {
-        "status": _enum_str(getattr(res, "status", "UNCERTAIN")),
+        "status": status,
         "bookmaker": str(getattr(res, "bookmaker", "")),
-        "dry_run": bool(getattr(res, "dry_run", True)),
-        "observed_at": getattr(res, "observed_at", None),
+        "dry_run": getattr(res, "dry_run", True) is not False,
+        "observed_at": observed,
         "ticket_id": getattr(res, "ticket_id", None),
         "intent_id": getattr(res, "intent_id", None),
         "fixture": getattr(res, "fixture", None),
@@ -3157,10 +3185,10 @@ def _serialize_submit_result(res: Any) -> dict[str, Any]:
         "accepted_cents": acc_cents,
         "accepted_odds": str(acc_odds) if acc_odds is not None else None,
         "observed_odds": str(obs_odds) if obs_odds is not None else None,
-        "accepted_at": getattr(res, "accepted_at", None),
-        "storno_window_seconds": getattr(res, "storno_window_seconds", None),
-        "storno_deadline_at": deadline,
-        "storno_activated": getattr(res, "storno_activated", None),
+        "accepted_at": accepted,
+        "storno_window_seconds": duration if status != "UNCERTAIN" else None,
+        "storno_deadline_at": deadline if status != "UNCERTAIN" else None,
+        "storno_activated": getattr(res, "storno_activated", None) if status != "UNCERTAIN" else None,
         "submit_selector": getattr(res, "submit_selector", None),
         "submit_xy": list(res.submit_xy) if getattr(res, "submit_xy", None) else None,
         "anomaly_code": _enum_str(getattr(res, "anomaly_code", "NONE")) or "NONE",
@@ -4838,7 +4866,8 @@ class ExecBrokerHandler:
                                                for r in (sub, result))):
                                 result.update(status="UNCERTAIN", reason="unbound_refusal")
                         elif (trace.press is None or len(presses) != 1
-                              or not all(submit_fill_time_matches(r, presses[0], received=received) for r in (sub, result))):
+                              or not all(submit_fill_time_matches(r, presses[0], received=received,
+                                                                 first=p["leg"] == "LEG1") for r in (sub, result))):
                             result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_time_unproven")
                     if result['status'] in ('ACCEPTED', 'CAPPED', 'REJECTED') and not all(
                             submit_selection_matches(planned, r) for r in (sub, result)):
@@ -4846,6 +4875,8 @@ class ExecBrokerHandler:
                     if result["status"] in ("ACCEPTED", "CAPPED") and not all(
                             submit_fill_intent_matches(planned, r) for r in (sub, result)):
                         result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_intent_mismatch")
+                    if result["status"] == "UNCERTAIN":
+                        result.update(storno_activated=None, storno_deadline_at=None, storno_window_seconds=None)
                     if (p['leg'] == 'LEG1' and result['status'] in ('ACCEPTED','CAPPED') and result.get('ticket_id')
                             and result.get('accepted_cents') and result.get('accepted_odds') and trace.press is not None):
                         self._first_accepted = True
@@ -4872,11 +4903,8 @@ class ExecBrokerHandler:
                 return _json_err(400, "invalid_request", "Chýba ticket_id.")
             deadline = p.get("ticket_storno_deadline_at")
             requested = p.get("requested_at")
-            if not eff_dry:
-                accepted, start = p.get("accepted_at"), p.get("event_start_at")
-                if (not all(type(t) in (int, float) and math.isfinite(t) for t in (accepted, requested, deadline, start))
-                        or not accepted <= requested <= time.time() < deadline <= start):
-                    return _json_err(409, "invalid_storno_window", "Chýba platná ochrana prvej stávky.")
+            if not eff_dry and not _valid_storno_window(p, time.time()):
+                return _json_err(409, "invalid_storno_window", "Chýba platná ochrana prvej stávky.")
             try:
                 guard = self._make_live_guard_if_authorized(
                     bookmaker,

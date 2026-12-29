@@ -957,7 +957,13 @@ class ExecutionJournal:
                 raise JournalIntegrityError("STORNO_CONFIRMED missing dual cancellation + ledger refund proofs")
             if cp.get("ticket_id") != rt.get("leg1_ticket_id") or lr.get("ticket_id") != rt.get("leg1_ticket_id"):
                 raise JournalIntegrityError("STORNO_CONFIRMED proof ticket_id mismatch")
-            if cp.get("bookmaker") != rt.get("leg1_bookmaker") or lr.get("bookmaker") != rt.get("leg1_bookmaker"):
+            # Old terminal records stored the canonical route. New records can
+            # retain the exact plan spelling on both independent receipts.
+            route = rt.get("leg1_bookmaker")
+            if (cp.get("bookmaker") != lr.get("bookmaker")
+                    or (cp.get("bookmaker") != route and (
+                        cp.get("bookmaker") != rec.snapshot["ordered_legs"][0]["bookmaker"]
+                        or rec.snapshot["leg_order_meta"][0]["canonical_bookmaker"] != route))):
                 raise JournalIntegrityError("STORNO_CONFIRMED proof bookmaker mismatch")
             if lr.get("refunded_cents") != rt.get("leg1_accepted_cents"):
                 raise JournalIntegrityError("STORNO_CONFIRMED refunded_cents != leg1_accepted_cents")

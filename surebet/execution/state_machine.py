@@ -121,8 +121,8 @@ def _is_strict_int(value: Any) -> bool:
 
 
 def _is_receipt_time(value: Any) -> bool:
-    """Positive Unix seconds before year 10000. No strings, bools or lossy numeric casts."""
-    return type(value) in (int, float) and 0 < value < 253402300800
+    """Positive Unix seconds before 10000-01-01 00:00 in Bratislava (CET)."""
+    return type(value) in (int, float) and 0 < value < 253402297200
 
 
 def _format_exact_price(value: Any) -> str:
@@ -381,9 +381,9 @@ def _conditional_deadline(bookmaker: str, accepted_at: float) -> float | None:
     return _deadline_after(accepted_at, seconds)
 
 
-def _deadline_after(accepted_at: float, seconds: int) -> float:
+def _deadline_after(accepted_at: float, seconds: int | float) -> float:
     # Match the decimal window check without rounding the stored upper bound up.
-    bound = Decimal(str(accepted_at)) + seconds
+    bound = Decimal(str(accepted_at)) + Decimal(str(seconds))
     deadline = min(float(bound), accepted_at + seconds)
     return math.nextafter(deadline, -math.inf) if Decimal(str(deadline)) > bound else deadline
 
@@ -393,8 +393,9 @@ def _protected_leg1(leg: LegQuote, runtime: Mapping[str, Any], activated: bool |
     """A later receipt or a restart cannot extend or reactivate prior protection."""
     prior = runtime.get("leg1_storno_deadline_at")
     deadlines = (leg.ticket_storno_deadline_at, runtime.get("leg1_prepared_deadline_at"), prior, deadline)
-    if any(t is not None and not _is_finite_num(t) for t in deadlines):
-        raise ValueError("Invalid Leg 1 storno deadline")
+    if any(t is not None and not _is_receipt_time(t) for t in deadlines):
+        # A corrupt legacy limit cannot be dropped in favour of a longer one.
+        return replace(leg, storno_activated=False, ticket_storno_deadline_at=None)
     # Legacy rows can contain a True copied from the plan, even following a
     # crash. Only a new acceptance transition can establish provenance.
     accepted = runtime.get("leg1_accepted_at") is not None
@@ -439,6 +440,9 @@ def _protection_block(leg: LegQuote, accepted_at: float, now: float, is_live: bo
         return "storno_unverified"
     if leg.event_start_at is None:
         return "missing_event_start"
+    if (not all(_is_receipt_time(t) for t in (accepted_at, now, leg.event_start_at))
+            or (leg.ticket_storno_deadline_at is not None and not _is_receipt_time(leg.ticket_storno_deadline_at))):
+        return "invalid_storno_time"
     window = evaluate_storno_window(
         leg.bookmaker, accepted_at, now, event_start_at=leg.event_start_at, is_live=is_live or leg.is_live,
         storno_activated=leg.storno_activated, ticket_deadline_at=leg.ticket_storno_deadline_at,
@@ -1006,6 +1010,14 @@ class ExecutionStateMachine:
                 and self.runtime.get(f"{phase.lower()}_receipt_checked") is True
                 and self.runtime.get(f"{phase.lower()}_rejection_intent") == intent.intent_id)
 
+    def _checked_first_fill(self) -> bool:
+        """A valid second receipt cannot vouch for a pre-upgrade first receipt."""
+        first = next((i for i in self.journal.list_intents(self.execution_id) if i.phase == "LEG1"), None)
+        return first is not None and (
+            first.status in ("CONFIRMED", "CAPPED") or
+            (first.status == "RECONCILED" and self.runtime.get("leg1_receipt_checked") is True)
+        )
+
     def begin_leg1_submit(
         self,
         command_id: str,
@@ -1223,7 +1235,7 @@ class ExecutionStateMachine:
             raise ValueError("accepted_cents must be a positive integer")
         if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
-        if not _is_receipt_time(accepted_at) or not _is_receipt_time(now_ts) or accepted_at > now_ts:
+        if not _is_receipt_time(accepted_at):
             raise ValueError("Invalid Leg 1 receipt time")
 
         odds_str = _format_exact_price(accepted_odds)
@@ -1242,6 +1254,8 @@ class ExecutionStateMachine:
 
         self.refresh()
         self._assert_state_in({ExecutionState.LEG1_SUBMITTING}, "confirm_leg1")
+        if not _is_receipt_time(now_ts) or accepted_at > now_ts:
+            raise ValueError("Invalid Leg 1 receipt time")
 
         planned = int(self.runtime["planned_leg1_cents"])
         if accepted_cents < planned:
@@ -1301,7 +1315,7 @@ class ExecutionStateMachine:
             raise ValueError("accepted_cents must be a positive integer")
         if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
-        if not _is_receipt_time(accepted_at) or not _is_receipt_time(now_ts) or accepted_at > now_ts:
+        if not _is_receipt_time(accepted_at):
             raise ValueError("Invalid Leg 1 receipt time")
 
         odds_str = _format_exact_price(accepted_odds)
@@ -1320,6 +1334,8 @@ class ExecutionStateMachine:
 
         self.refresh()
         self._assert_state_in({ExecutionState.LEG1_SUBMITTING}, "cap_leg1")
+        if not _is_receipt_time(now_ts) or accepted_at > now_ts:
+            raise ValueError("Invalid Leg 1 receipt time")
 
         planned = int(self.runtime["planned_leg1_cents"])
         if accepted_cents >= planned:
@@ -1811,7 +1827,7 @@ class ExecutionStateMachine:
             raise ValueError(f"Invalid detected_at: {detected_at!r}")
         if roi_pct is not None and not _is_finite_num(roi_pct):
             raise ValueError(f"Invalid roi_pct: {roi_pct!r}")
-        if ticket_storno_deadline_at is not None and not _is_finite_num(ticket_storno_deadline_at):
+        if ticket_storno_deadline_at is not None and not _is_receipt_time(ticket_storno_deadline_at):
             raise ValueError(f"Invalid ticket_storno_deadline_at: {ticket_storno_deadline_at!r}")
         if storno_safety_margin_sec is not None and (
             not _is_finite_num(storno_safety_margin_sec) or float(storno_safety_margin_sec) < 0
@@ -1864,7 +1880,9 @@ class ExecutionStateMachine:
         leg1_odds_raw = rt["leg1_accepted_odds"]
         leg1_odds_frac = _parse_stored_price(leg1_odds_raw)
         assert leg1_odds_frac is not None
-        leg1_accepted_at = float(rt["leg1_accepted_at"])
+        leg1_accepted_at = rt["leg1_accepted_at"]
+        if not _is_receipt_time(leg1_accepted_at):
+            raise ValueError("Invalid recorded Leg 1 acceptance")
         l1 = replace(
             _protected_leg1(self.leg1, rt, storno_activated, ticket_storno_deadline_at, now_ts=now_ts),
             price=leg1_odds_frac,
@@ -1955,6 +1973,8 @@ class ExecutionStateMachine:
                 reasons.extend(eval_res.block_codes)
 
         l1_rule = get_storno_rule(l1.bookmaker)
+        if not self._checked_first_fill():
+            reasons.append("unchecked_leg1_receipt")
         check_storno = pol.enforce_storno_window_before_leg2 and (
             pol.require_online_cancellable_leg1 or l1_rule.is_verified_online_cancellable
         )
@@ -2059,7 +2079,7 @@ class ExecutionStateMachine:
             raise ValueError("accepted_cents must be positive integer")
         if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
-        if not _is_receipt_time(accepted_at) or not _is_receipt_time(now_ts) or accepted_at > now_ts:
+        if not _is_receipt_time(accepted_at):
             raise ValueError("Invalid Leg 2 receipt time")
 
         odds_str = _format_exact_price(accepted_odds)
@@ -2077,18 +2097,21 @@ class ExecutionStateMachine:
 
         self.refresh()
         self._assert_state_in({ExecutionState.LEG2_SUBMITTING}, "confirm_leg2")
+        if not _is_receipt_time(now_ts) or accepted_at > now_ts:
+            raise ValueError("Invalid Leg 2 receipt time")
 
         rt = self.runtime
         sub_at = rt.get("leg2_submitted_at")
-        if sub_at is not None and float(accepted_at) < float(sub_at):
+        if not _is_receipt_time(sub_at) or accepted_at < sub_at:
             raise ValueError("accepted_at cannot precede leg2_submitted_at")
         leg1_cents = int(rt["leg1_accepted_cents"])
         leg1_odds_frac = _parse_stored_price(rt["leg1_accepted_odds"])
         assert leg1_odds_frac is not None
         w = worst_net_cents(leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
         planned2 = int(rt["leg2_recalc_cents"])
+        checked = self._checked_first_fill()
         hedged_ok = (
-            accepted_cents == planned2
+            checked and accepted_cents == planned2
             and not _is_leg2_over_cap(leg1_cents, accepted_cents, self.policy)
             and w is not None
             and w > 0
@@ -2102,7 +2125,7 @@ class ExecutionStateMachine:
             r["leg2_accepted_at"] = float(accepted_at)
             r["final_worst_net_cents"] = w
             if not hedged_ok:
-                r["terminal_reason"] = "leg2_partial_or_negative_worst_net"
+                r["terminal_reason"] = "leg2_partial_or_negative_worst_net" if checked else "unchecked_leg1_receipt"
             return r
 
         res = self.journal.record_transition(
@@ -2314,8 +2337,9 @@ class ExecutionStateMachine:
         assert leg1_odds_frac is not None
         w = worst_net_cents(leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
         planned2 = int(rt["leg2_recalc_cents"])
+        checked = self._checked_first_fill()
         hedged_ok = (
-            accepted_cents == planned2
+            checked and accepted_cents == planned2
             and not _is_leg2_over_cap(leg1_cents, accepted_cents, self.policy)
             and w is not None
             and w > 0
@@ -2324,13 +2348,14 @@ class ExecutionStateMachine:
         odds_str = _format_exact_price(accepted_odds)
 
         def _upd_acc(r: dict[str, Any]) -> dict[str, Any]:
+            r["leg2_receipt_checked"] = True
             r["leg2_ticket_id"] = proof.ticket_id.strip() if proof.ticket_id else None
             r["leg2_accepted_cents"] = accepted_cents
             r["leg2_accepted_odds"] = odds_str
             r["leg2_accepted_at"] = float(accepted_at)
             r["final_worst_net_cents"] = w
             if not hedged_ok:
-                r["terminal_reason"] = "leg2_reconciled_terms_unhedged"
+                r["terminal_reason"] = "leg2_reconciled_terms_unhedged" if checked else "unchecked_leg1_receipt"
             return r
 
         res = self.journal.record_transition(
@@ -2362,7 +2387,7 @@ class ExecutionStateMachine:
         """Transition LEG2_REJECTED_STORNO_NEEDED -> STORNO_SUBMITTING or MANUAL_INTERVENTION_REQUIRED."""
         if not _is_finite_num(now_ts):
             raise ValueError("now_ts must be finite")
-        if ticket_deadline_at is not None and not _is_finite_num(ticket_deadline_at):
+        if ticket_deadline_at is not None and not _is_receipt_time(ticket_deadline_at):
             raise ValueError(f"Invalid ticket_deadline_at: {ticket_deadline_at!r}")
         if safety_margin_sec is not None and (not _is_finite_num(safety_margin_sec) or float(safety_margin_sec) < 0):
             raise ValueError(f"Invalid safety_margin_sec: {safety_margin_sec!r}")
@@ -2404,8 +2429,10 @@ class ExecutionStateMachine:
             raise InvalidStateTransitionError("Leg 1 acceptance details required before storno")
 
         protected = _protected_leg1(l1, rt, storno_activated, ticket_deadline_at, now_ts=now_ts)
-        reason = _protection_block(protected, float(leg1_accepted_at), float(now_ts), bool(snap["is_live"]), eff_margin)
-        if not self._safe_refusal("LEG2"):
+        reason = _protection_block(protected, leg1_accepted_at, now_ts, bool(snap["is_live"]), eff_margin)
+        if not self._checked_first_fill():
+            reason = "unchecked_leg1_receipt"
+        elif not self._safe_refusal("LEG2"):
             reason = "unbound_leg2_rejection"
         elif "storno_window_expired" in rt.get("leg2_reject_reasons", ()):
             reason = "storno_window_expired"
@@ -2483,16 +2510,17 @@ class ExecutionStateMachine:
             raise StornoConfirmationError(
                 f"CancellationProof ticket_id {proof.ticket_id!r} != leg1_ticket_id {rt.get('leg1_ticket_id')!r}"
             )
-        if canonical_bookmaker(proof.bookmaker) != rt.get("leg1_bookmaker"):
+        if proof.bookmaker != self.leg1.bookmaker or canonical_bookmaker(proof.bookmaker) != rt.get("leg1_bookmaker"):
             raise StornoConfirmationError(
                 f"CancellationProof bookmaker {proof.bookmaker!r} != leg1_bookmaker {rt.get('leg1_bookmaker')!r}"
             )
         leg1_acc = rt.get("leg1_accepted_at")
-        if leg1_acc is not None and float(proof.cancelled_at) < float(leg1_acc):
+        if (not _is_receipt_time(leg1_acc) or not _is_receipt_time(proof.cancelled_at)
+                or proof.cancelled_at < leg1_acc):
             raise StornoConfirmationError("CancellationProof.cancelled_at cannot precede leg1_accepted_at")
         return {
             "ticket_id": proof.ticket_id.strip(),
-            "bookmaker": canonical_bookmaker(proof.bookmaker),
+            "bookmaker": proof.bookmaker,
             "cancellation_ref": proof.cancellation_ref.strip(),
             "cancelled_at": float(proof.cancelled_at),
             "evidence_type": proof.evidence_type.strip().lower(),
@@ -2516,7 +2544,7 @@ class ExecutionStateMachine:
             raise StornoConfirmationError(
                 f"LedgerRefundConfirmation ticket_id {refund.ticket_id!r} != leg1_ticket_id {rt.get('leg1_ticket_id')!r}"
             )
-        if canonical_bookmaker(refund.bookmaker) != rt.get("leg1_bookmaker"):
+        if refund.bookmaker != self.leg1.bookmaker or canonical_bookmaker(refund.bookmaker) != rt.get("leg1_bookmaker"):
             raise StornoConfirmationError(
                 f"LedgerRefundConfirmation bookmaker {refund.bookmaker!r} != leg1_bookmaker {rt.get('leg1_bookmaker')!r}"
             )
@@ -2526,11 +2554,12 @@ class ExecutionStateMachine:
                 f"LedgerRefundConfirmation.refunded_cents {refund.refunded_cents} != leg1_accepted_cents {expected_cents}"
             )
         leg1_acc = rt.get("leg1_accepted_at")
-        if leg1_acc is not None and float(refund.confirmed_at) < float(leg1_acc):
+        if (not _is_receipt_time(leg1_acc) or not _is_receipt_time(refund.confirmed_at)
+                or refund.confirmed_at < leg1_acc):
             raise StornoConfirmationError("LedgerRefundConfirmation.confirmed_at cannot precede leg1_accepted_at")
         return {
             "ticket_id": refund.ticket_id.strip(),
-            "bookmaker": canonical_bookmaker(refund.bookmaker),
+            "bookmaker": refund.bookmaker,
             "ledger_entry_id": refund.ledger_entry_id.strip(),
             "refunded_cents": refund.refunded_cents,
             "confirmed_at": float(refund.confirmed_at),
@@ -2580,6 +2609,8 @@ class ExecutionStateMachine:
         )
         current_state = self.state
         proof_dict = self._validate_cancellation_proof(proof)
+        if not _is_receipt_time(now_ts) or proof.cancelled_at > now_ts:
+            raise StornoConfirmationError("Cancellation not observed by receipt time")
 
         existing = self.runtime.get("cancellation_proof")
         if existing is not None and existing != proof_dict:
@@ -2640,6 +2671,8 @@ class ExecutionStateMachine:
         )
         current_state = self.state
         refund_dict = self._validate_ledger_refund(refund)
+        if not _is_receipt_time(now_ts) or refund.confirmed_at > now_ts:
+            raise StornoConfirmationError("Refund not observed by receipt time")
 
         existing = self.runtime.get("ledger_refund_confirmation")
         if existing is not None and existing != refund_dict:
@@ -2677,6 +2710,7 @@ class ExecutionStateMachine:
         cancellation_proof: CancellationProof | None,
         ledger_refund: LedgerRefundConfirmation | None,
         balance_delta: BalanceDeltaObservation | int | None,
+        now_ts: float,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         rt = self.runtime
         if isinstance(cancellation_proof, BalanceDeltaObservation) or isinstance(ledger_refund, BalanceDeltaObservation):
@@ -2720,6 +2754,8 @@ class ExecutionStateMachine:
         else:
             refund_dict = self._validate_ledger_refund_dict(rt["ledger_refund_confirmation"])
 
+        if not _is_receipt_time(now_ts) or max(cancel_dict["cancelled_at"], refund_dict["confirmed_at"]) > now_ts:
+            raise StornoConfirmationError("Storno evidence postdates local receipt")
         # Enforce strict independence between cancellation receipt and accounting ledger entry.
         if cancel_dict["cancellation_ref"].strip().casefold() == refund_dict["ledger_entry_id"].strip().casefold():
             raise StornoConfirmationError(
@@ -2756,7 +2792,7 @@ class ExecutionStateMachine:
         self._assert_state_in({ExecutionState.STORNO_SUBMITTING}, "confirm_storno")
 
         cancel_dict, refund_dict = self._resolve_dual_storno_proofs(
-            cancellation_proof, ledger_refund, balance_delta
+            cancellation_proof, ledger_refund, balance_delta, now_ts
         )
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
@@ -2881,7 +2917,7 @@ class ExecutionStateMachine:
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
         cancel_dict, refund_dict = self._resolve_dual_storno_proofs(
-            cancellation_proof, ledger_refund, balance_delta
+            cancellation_proof, ledger_refund, balance_delta, now_ts
         )
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:

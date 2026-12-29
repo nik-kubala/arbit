@@ -997,6 +997,18 @@ class PolicyTests(unittest.TestCase):
             )
 
 
+def load_legacy_leg2(journal):
+    """Unmodified synthetic rows written by c859f954, including its command hashes."""
+    import json
+
+    rows = json.loads(Path(__file__).with_name("tests_legacy_c859f954.json").read_text())
+    with journal.connection as db:
+        db.executemany("INSERT INTO executions VALUES (?,?,?,?,?,?,?)", rows["executions"])
+        db.executemany("INSERT INTO journal_entries VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows["journal_entries"])
+        db.executemany("INSERT INTO intents VALUES (?,?,?,?,?,?,?,?,?,?,?)", rows["intents"])
+    journal.verify_execution_integrity("pair")
+
+
 class ReceiptProtectionTests(unittest.TestCase):
     def setUp(self) -> None:
         self.now = _ts_bratislava(2026, 12, 15, 12)
@@ -1035,6 +1047,119 @@ class ReceiptProtectionTests(unittest.TestCase):
             self.assertTrue(sm.evaluate_and_begin_leg2_submit("hedge", self.now + 2).external_submit_allowed)
             sm.mark_leg2_uncertain("unknown", self.now + 3)
         return sm
+
+    def test_upgrade_foreign_first_receipt_cannot_finish_the_pair(self):
+        for recover in (False, True):
+            with self.subTest(recover=recover), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "legacy.db"
+                with ExecutionJournal(path) as journal:
+                    load_legacy_leg2(journal)
+                with ExecutionJournal(path) as journal:
+                    sm = ExecutionStateMachine(journal, "pair")
+                    self.assertEqual(sm.state, ExecutionState.LEG2_SUBMITTING)
+                    self.assertNotIn("leg1_receipt_checked", sm.runtime)
+                    self.assertEqual(journal.list_intents("pair")[0].status, "RECONCILED")
+                    self.assertEqual(journal.list_entries("pair")[3].payload["proof"]["bookmaker"], "FortunaSK2")
+                    terms = dict(ticket_id="second", accepted_at=self.now + 4, accepted_cents=1000, accepted_odds="2.10")
+                    if recover:
+                        sm, _ = ExecutionStateMachine.recover(journal, "pair", now_ts=self.now + 3)
+                        self.assertEqual(sm.state, ExecutionState.LEG2_UNCERTAIN)
+                        proof = SubmissionProof("Tipos", "ref2", self.now + 4, intent_id="pair:LEG2",
+                            fixture="f", market_id="m", selection_id="away", outcome="away", **terms)
+                        out = sm.reconcile_leg2("answer", self.now + 4, outcome="confirmed", proof=proof, **terms)
+                    else:
+                        out = sm.confirm_leg2("answer", self.now + 4, **terms)
+                    self.assertEqual(out.state, ExecutionState.MANUAL_INTERVENTION_REQUIRED)
+                    self.assertFalse(out.external_submit_allowed)
+                    self.assertEqual((sm.runtime["leg1_ticket_id"], sm.runtime["leg2_ticket_id"]), ("foreign", "second"))
+                    self.assertEqual(len(journal.list_intents("pair")), 2)
+                    journal.verify_execution_integrity("pair")
+
+    def test_confirm_replay_after_clock_rollback_never_reissues(self):
+        for action in ("confirm_leg1", "cap_leg1", "confirm_leg2"):
+            with self.subTest(action=action), ExecutionJournal(":memory:") as j:
+                sm = self._submit(j)
+                if action == "confirm_leg2":
+                    self._accept(sm, "confirm")
+                    sm.enter_leg2_recalc("q", self.now+2, leg2_quote=replace(sm.leg2, confirmed_at=self.now+2))
+                    sm.evaluate_and_begin_leg2_submit("s2", self.now+2)
+                terms = dict(ticket_id="t", accepted_cents=999 if action == "cap_leg1" else 1000,
+                             accepted_odds="2.10", accepted_at=self.now + 3)
+                first = getattr(sm, action)("answer", self.now+3, **terms)
+                before = j.list_entries("pair")
+                replay = getattr(sm, action)("answer", self.now+2, **terms)
+                self.assertEqual((replay.state, replay.seq), (first.state, first.seq))
+                self.assertTrue(replay.replayed)
+                self.assertFalse(replay.external_submit_allowed)
+                self.assertEqual(j.list_entries("pair"), before)
+
+    def test_invalid_storno_limits_cannot_authorize_after_reload(self):
+        self.legs = [replace(self.legs[0], bookmaker="TipsportSK"), replace(self.legs[1], bookmaker="Synottip")]
+        for cancel in (False, True):
+            for source in ("hint", "leg1_prepared_deadline_at", "leg1_storno_deadline_at"):
+                with self.subTest(cancel=cancel, source=source), ExecutionJournal(":memory:") as j:
+                    sm = self._submit(j)
+                    self._accept(sm, "confirm", storno_activated=True, ticket_storno_deadline_at=self.now+90)
+                    ms = (self.now + 30) * 1000
+                    if source != "hint":
+                        j.connection.execute("UPDATE executions SET runtime_json=json_set(runtime_json,?,?)",
+                                             ("$." + source, ms))
+                    at = self.now + (1200 if source == "leg1_storno_deadline_at" else 40)
+                    sm, _ = ExecutionStateMachine.recover(j, "pair", now_ts=at)
+                    hint = ms if source == "hint" else None
+                    if cancel:
+                        sm.fail_leg2_prepare("f", at)
+                        call = lambda: sm.begin_storno("s", at, ticket_deadline_at=hint)
+                    else:
+                        sm.enter_leg2_recalc("q", at, leg2_quote=replace(sm.leg2, confirmed_at=at))
+                        call = lambda: sm.evaluate_and_begin_leg2_submit("s", at, ticket_storno_deadline_at=hint)
+                    if source == "hint":
+                        with self.assertRaises(ValueError):
+                            call()
+                    else:
+                        self.assertFalse(call().external_submit_allowed)
+                    self.assertEqual(len(j.list_intents("pair")), 1)
+
+    def test_storno_requires_two_exact_timely_receipts_even_on_reconciliation(self):
+        from .adapter import DualProofCancellationEvidence
+        at = self.now + 4
+        for recover in (False, True):
+            for part in ("cancel", "refund"):
+                for book, ts in (("FortunaSK2", at), ("FortunaSK", at * 1000), ("FortunaSK", at+1)):
+                    with self.subTest(recover=recover, part=part, book=book, ts=ts), ExecutionJournal(":memory:") as j:
+                        sm = self._submit(j)
+                        self._accept(sm, "confirm")
+                        sm.fail_leg2_prepare("f", self.now+2)
+                        sm.begin_storno("s", self.now+2)
+                        if recover:
+                            sm, _ = ExecutionStateMachine.recover(j, "pair", now_ts=at)
+                        finish = sm.reconcile_storno if recover else sm.confirm_storno
+                        cp = CancellationProof("receipt", book if part == "cancel" else "FortunaSK", "cp",
+                                               ts if part == "cancel" else at)
+                        lr = LedgerRefundConfirmation("receipt", book if part == "refund" else "FortunaSK", "lr",
+                                                      1000, ts if part == "refund" else at)
+                        with self.assertRaises(StornoConfirmationError):
+                            finish("done", at, cancellation_proof=cp, ledger_refund=lr)
+                        if ts != at+1:
+                            with self.assertRaises(StornoConfirmationError):
+                                DualProofCancellationEvidence(cp, lr).validate_complete(ticket_id="receipt",
+                                    bookmaker="FortunaSK", expected_refund_cents=1000, accepted_at=self.now+1)
+
+    def test_matching_original_alias_survives_split_refund_and_integrity_check(self):
+        self.legs[0] = replace(self.legs[0], bookmaker="FortunaSK2")
+        with ExecutionJournal(":memory:") as j:
+            sm = self._submit(j)
+            self._accept(sm, "confirm")
+            sm.fail_leg2_prepare("f", self.now+2)
+            sm.begin_storno("s", self.now+2)
+            cp = CancellationProof("receipt", "FortunaSK2", "cp", self.now+3)
+            sm.record_cancellation_proof("first", self.now+3, cp)
+            self.assertEqual(sm.runtime["cancellation_proof"]["bookmaker"], "FortunaSK2")
+            sm, _ = ExecutionStateMachine.recover(j, "pair", now_ts=self.now+4)
+            lr = LedgerRefundConfirmation("receipt", "FortunaSK2", "lr", 1000, self.now+5)
+            sm.reconcile_storno("done", self.now+5, ledger_refund=lr)
+            self.assertEqual(sm.state, ExecutionState.STORNO_CONFIRMED)
+            j.verify_execution_integrity("pair")
 
     def test_unbound_outcomes_never_authorize_hedge_or_rejection(self):
         for phase, outcome in ((1, "rejected"), (2, "rejected"), (2, "confirmed")):

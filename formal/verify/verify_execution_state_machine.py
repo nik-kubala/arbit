@@ -3496,6 +3496,46 @@ def verify_submission_proofs(ex: Any, stats: VerifierStats) -> None:
     stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
 
 
+def verify_receipt_replay_and_refund(ex: Any, stats: VerifierStats) -> None:
+    suite = "receipt_replay_and_refund"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    with ex.ExecutionJournal(":memory:") as j:
+        for action in ("confirm_leg1", "cap_leg1", "confirm_leg2"):
+            sequences += 1
+            sm, _ = _reach_state(ex, j, action, "LEG2_SUBMITTING" if action.endswith("2") else "LEG1_SUBMITTING")
+            cents = sm.runtime["leg2_recalc_cents" if action.endswith("2") else "planned_leg1_cents"]
+            fill = dict(ticket_id="ticket", accepted_cents=cents-int(action == "cap_leg1"),
+                        accepted_odds="2.10", accepted_at=T0+7)
+            first = getattr(sm, action)(action, T0+7, **fill)
+            try:
+                replay = getattr(sm, action)(action, T0+6, **fill)
+                ok = replay.replayed and not replay.external_submit_allowed and replay.seq == first.seq
+            except ValueError:
+                ok = False
+            stats.check(ok, suite, action, "clock rollback broke committed replay")
+            transitions += len(j.list_entries(action))
+        for recover, part, fault in itertools.product((False, True), ("refund", "cancel"), ("alias", "ms", "future")):
+            sequences += 1
+            eid = f"{recover}-{part}-{fault}"
+            sm, _ = _reach_state(ex, j, eid, "STORNO_UNCERTAIN" if recover else "STORNO_SUBMITTING")
+            cp, lr = _valid_cancel_proof(ex, sm, T0+9), _valid_ledger_refund(ex, sm, T0+9)
+            ts = (T0+9)*1000 if fault == "ms" else T0+10
+            if part == "cancel":
+                cp = replace(cp, bookmaker=cp.bookmaker+"2") if fault == "alias" else replace(cp, cancelled_at=ts)
+            else:
+                lr = replace(lr, bookmaker=lr.bookmaker+"2") if fault == "alias" else replace(lr, confirmed_at=ts)
+            finish = sm.reconcile_storno if recover else sm.confirm_storno
+            try:
+                finish(eid, T0+9, cancellation_proof=cp, ledger_refund=lr)
+            except ex.StornoConfirmationError:
+                pass
+            stats.check(sm.state.value in ("STORNO_SUBMITTING", "STORNO_UNCERTAIN"), suite, eid,
+                        "accepted an unbound cancellation or refund")
+            transitions += len(j.list_entries(eid))
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
 def verify_recorded_expiry(ex: Any, stats: VerifierStats) -> None:
     suite = "recorded_expiry"
     start, divs = stats.assertions, len(stats.divergences)
@@ -3625,6 +3665,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_protected_hedge(ex, stats)
                 verify_recovered_protection(ex, stats)
                 verify_submission_proofs(ex, stats)
+                verify_receipt_replay_and_refund(ex, stats)
                 verify_recorded_expiry(ex, stats)
                 verify_pilot_order(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"

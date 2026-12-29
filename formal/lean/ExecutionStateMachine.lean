@@ -4293,34 +4293,38 @@ structure FillTimes where
 
 def checkedFillReceipt (m : ExecMachine) (p : PendingOrder) (plannedName reportedName : String)
     (key : Option NativeSelection) (reported : Option Nat) (fill : ExecEvent)
-    (scale received : Nat) (wire : Option FillTimes) (t : FillTimes) : Option ExecMachine :=
+    (scale received ruleWindow : Nat) (wire : Option FillTimes) (t : FillTimes) : Option ExecMachine :=
   if wire = some t ∧ 0 < p.submitted ∧ 0 < t.accepted ∧ max p.submitted t.accepted ≤ t.observed ∧
-      t.observed ≤ received ∧ received < 253402300800 * scale ∧
-      t.deadline.all (fun d => decide (0 < d ∧ d < 253402300800 * scale)) = true then
+      (m.state = .leg2Submitting → p.submitted ≤ t.accepted) ∧
+      (t.accepted < p.submitted → p.submitted < t.accepted + ruleWindow) ∧
+      t.observed ≤ received ∧ received < 253402297200 * scale ∧
+      t.deadline.all (fun d => decide (0 < d ∧ d < 253402297200 * scale)) = true then
     applyFillReceipt m p (receiptKey plannedName reportedName key) reported fill
   else ambiguousSubmit m
 
 theorem checked_fill_requires_original_evidence (m : ExecMachine) (p : PendingOrder)
     (a b : String) (key : Option NativeSelection) (reported : Option Nat) (fill : ExecEvent)
-    (scale received : Nat) (wire : Option FillTimes) (t : FillTimes)
+    (scale received ruleWindow : Nat) (wire : Option FillTimes) (t : FillTimes)
     (phase : m.state = .leg1Submitting ∨ m.state = .leg2Submitting)
-    (done : checkedFillReceipt m p a b key reported fill scale received wire t ≠
+    (done : checkedFillReceipt m p a b key reported fill scale received ruleWindow wire t ≠
         some { m with state := .manualInterventionRequired }) :
     a = b ∧ (∃ k, p.selection = some k ∧ key = some k) ∧ (reported = none ∨ reported = some p.intent) ∧
       wire = some t ∧ 0 < p.submitted ∧ 0 < t.accepted ∧ p.submitted ≤ t.observed ∧
-      t.accepted ≤ t.observed ∧ t.observed ≤ received ∧ received < 253402300800 * scale ∧
-      ∀ d, t.deadline = some d → 0 < d ∧ d < 253402300800 * scale := by
+      t.accepted ≤ t.observed ∧ (m.state = .leg2Submitting → p.submitted ≤ t.accepted) ∧
+      (t.accepted < p.submitted → p.submitted < t.accepted + ruleWindow) ∧
+      t.observed ≤ received ∧ received < 253402297200 * scale ∧
+      ∀ d, t.deadline = some d → 0 < d ∧ d < 253402297200 * scale := by
   unfold checkedFillReceipt at done
   split at done
   · rename_i valid
-    have ⟨hw, hs, ha, order, upper, bound, deadline⟩ := valid
+    have ⟨hw, hs, ha, order, second, skew, upper, bound, deadline⟩ := valid
     have ⟨intent, k, planned, observed⟩ := fill_requires_consistent_intent _ _ _ _ _ phase done
     have names : a = b := by
       by_cases h : a = b
       · exact h
       · simp [receiptKey, h] at observed
     simp only [receiptKey, names, if_true] at observed
-    refine ⟨names, ⟨k, planned, observed⟩, intent, hw, hs, ha, by omega, by omega, upper, bound, ?_⟩
+    refine ⟨names, ⟨k, planned, observed⟩, intent, hw, hs, ha, by omega, by omega, second, skew, upper, bound, ?_⟩
     intro d hd
     simpa [hd, Option.all] using deadline
   · cases phase <;> simp_all [ambiguousSubmit, execStep]
@@ -4398,6 +4402,52 @@ def reconcileSubmission (m : ExecMachine) (p : PendingOrder) (now : Nat)
           else manual
       else manual
   | _ => none
+
+/-- Both terminal paths consume the first intent's persisted provenance.
+    A missing marker is false. The second fill is still recorded on the manual path. -/
+def finishSecondFill (m : ExecMachine) (p : PendingOrder) (now : Nat)
+    (answer : Option ProviderAnswer) (terms : SubmissionTerms)
+    (firstReconciled checked profitable : Bool) : Option ExecMachine :=
+  let allowed := (!firstReconciled || checked) && profitable
+  match m.state with
+  | .leg2Submitting => execStep m (.confirmLeg2 allowed)
+  | .leg2Uncertain => reconcileSubmission m p now answer (some terms) allowed
+  | _ => none
+
+theorem unchecked_first_fill_forces_manual (m : ExecMachine) (p : PendingOrder) (now : Nat)
+    (answer : Option ProviderAnswer) (terms : SubmissionTerms) (profitable : Bool)
+    (phase : m.state = .leg2Submitting ∨ m.state = .leg2Uncertain) :
+    finishSecondFill m p now answer terms true false profitable =
+      some { m with state := .manualInterventionRequired } := by
+  cases phase with
+  | inl direct => simp [finishSecondFill, direct, execStep]
+  | inr recovered =>
+    cases answer <;> simp [finishSecondFill, recovered, reconcileSubmission, execStep]
+
+/-- A reported duration can only narrow an independently established limit.
+    In particular, no wire duration can supply a missing ticket deadline. -/
+def capProtection (accepted : Nat) (limit duration : Option Nat) : Option Nat :=
+  limit.map (fun d => match duration with | none => d | some w => min d (accepted + w))
+
+theorem duration_cannot_grant_protection (accepted now : Nat) (limit duration : Option Nat) (d : Nat)
+    (resolved : capProtection accepted limit duration = some d) (valid : now < d) :
+    (∃ prior, limit = some prior ∧ now < prior) ∧
+    (∀ w, duration = some w → now < accepted + w) := by
+  cases limit with
+  | none => simp [capProtection] at resolved
+  | some prior =>
+    cases duration with
+    | none =>
+      change some prior = some d at resolved
+      rw [← Option.some.inj resolved] at valid
+      exact ⟨⟨prior, rfl, valid⟩, by simp⟩
+    | some w =>
+      change some (min prior (accepted + w)) = some d at resolved
+      rw [← Option.some.inj resolved] at valid
+      refine ⟨⟨prior, rfl, Nat.lt_of_lt_of_le valid (Nat.min_le_left _ _)⟩, ?_⟩
+      intro v h
+      rw [← Option.some.inj h]
+      exact Nat.lt_of_lt_of_le valid (Nat.min_le_right _ _)
 
 theorem reconciled_hedge_requires_bound_fill (m : ExecMachine) (p : PendingOrder) (now : Nat)
     (answer : Option ProviderAnswer) (t : SubmissionTerms) (hedged : Bool)
@@ -4752,6 +4802,8 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.checked_fill_requires_original_evidence
 #print axioms Surebet.ExecutionStateMachine.different_receipt_bookmaker_blocks_recovery
 #print axioms Surebet.ExecutionStateMachine.unchecked_reconciliation_after_reload
+#print axioms Surebet.ExecutionStateMachine.unchecked_first_fill_forces_manual
+#print axioms Surebet.ExecutionStateMachine.duration_cannot_grant_protection
 #print axioms Surebet.ExecutionStateMachine.direct_refusal_requires_single_bound_answer
 #print axioms Surebet.ExecutionStateMachine.different_receipt_bookmaker_blocks_refusal
 #print axioms Surebet.ExecutionStateMachine.multiple_receipts_manual

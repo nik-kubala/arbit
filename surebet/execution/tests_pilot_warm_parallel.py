@@ -1706,7 +1706,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
                     exec_client=ec,
                     env=live_env,
-                    clock=lambda: now_ts,
+                    clock=lambda: t_live[0],
                 )
                 opp = _warm_request(now_ts)
                 assert opp is not None

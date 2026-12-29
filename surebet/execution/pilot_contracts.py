@@ -45,6 +45,7 @@ from .state_machine import (
     LedgerRefundConfirmation,
     PHASE_B_LIVE_EXECUTION_ENV,
     ProviderOutcomeProof,
+    _deadline_after,
     _is_receipt_time,
 )
 
@@ -1295,7 +1296,7 @@ class PilotSubmitResult:
 
     status: PilotSubmitStatus
     bookmaker: str
-    observed_at: float
+    observed_at: float | None
     ticket_id: str | None = None
     accepted_cents: int | None = None
     accepted_odds: Decimal | None = None
@@ -1311,33 +1312,43 @@ class PilotSubmitResult:
     outcome: str | None = None
     missing_receipt_bookmaker: bool = False
     intent_id: str | None = None
+    receipt_bookmaker: str | None = field(default=None, repr=False)
+    storno_window_seconds: int | float | None = None
 
-    def bind(self, expected: PilotSubmitRequest | PilotLegInput, role: LegRole, *, raw: Any = None) -> PilotSubmitResult:
+    def bind(self, expected: PilotSubmitRequest | PilotLegInput, role: LegRole, *,
+             received: float | None = None, raw: Any = None) -> PilotSubmitResult:
         """Preserve possible exposure, but never book or cancel an unbound ticket."""
-        if self.status not in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED):
+        if self.status == PilotSubmitStatus.UNCERTAIN:
+            return replace(self, storno_activated=None, ticket_storno_deadline_at=None, storno_window_seconds=None)
+        if self.status == PilotSubmitStatus.DRY_RUN_STOPPED:
             return self
         response = self
         if raw is not None and self.intent_id is None:
             response = replace(self, intent_id=_first_attr(raw, "intent_id"))
         evidence = (response,) if raw is None else (response, raw)
-        same = not self.missing_receipt_bookmaker and all(submit_selection_matches(expected, r) for r in evidence)
+        same = (not self.missing_receipt_bookmaker
+                and (self.receipt_bookmaker is None or self.receipt_bookmaker == expected.bookmaker)
+                and all(submit_selection_matches(expected, r) for r in evidence))
         reason = "submit_identity_mismatch"
         if same and (not isinstance(expected, PilotSubmitRequest) or expected.leg_role == role):
             if self.status == PilotSubmitStatus.REJECTED:
                 if isinstance(expected, PilotSubmitRequest) and all(
                         _first_attr(r, "observed_at") == response.observed_at
-                        and submit_refusal_matches(r, expected.intent_id, expected.submitted_at) for r in evidence):
+                        and submit_refusal_matches(r, expected.intent_id, expected.submitted_at, received=received)
+                        for r in evidence):
                     return response
                 reason = "submit_refusal_unproven"
             elif not all(submit_fill_intent_matches(expected, r) for r in evidence):
                 reason = "submit_intent_mismatch"
             elif isinstance(expected, PilotSubmitRequest) and all(
-                    submit_fill_time_matches(r, expected.submitted_at, parsed=response) for r in evidence):
+                    submit_fill_time_matches(r, expected.submitted_at, received=received, parsed=response,
+                                             first=role == LegRole.LEG1) for r in evidence):
                 return response
             else:
                 reason = "submit_time_unproven"
         return replace(response, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
                        reason=f"{role.value.lower()}_{reason}",
+                       storno_activated=None, ticket_storno_deadline_at=None, storno_window_seconds=None,
                        missing_receipt_bookmaker=self.missing_receipt_bookmaker or (
                            raw is not None and not _first_attr(raw, "bookmaker")))
 
@@ -1350,6 +1361,8 @@ class PilotSubmitResult:
 
         planned = {key: fingerprint(getattr(expected, key)) for key in _SUBMIT_ID_FIELDS}
         observed = {key: fingerprint(getattr(self, key)) for key in _SUBMIT_ID_FIELDS}
+        if self.receipt_bookmaker is not None:
+            observed["bookmaker"] = fingerprint(self.receipt_bookmaker)
         if self.missing_receipt_bookmaker:
             observed["bookmaker"] = None
         return {"planned": planned, "observed": observed, "ticket": fingerprint(self.ticket_id),
@@ -1359,7 +1372,8 @@ class PilotSubmitResult:
         if not isinstance(self.status, PilotSubmitStatus):
             raise TypeError("status must be a PilotSubmitStatus")
         validate_pilot_bookmaker(self.bookmaker)
-        object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
+        if self.observed_at is not None or self.status != PilotSubmitStatus.UNCERTAIN:
+            object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
         if self.ticket_id is not None:
             tid = self.ticket_id.strip()
             if not tid:
@@ -2042,24 +2056,42 @@ def submit_fill_intent_matches(expected: Any, receipt: Any) -> bool:
                                 and observed == _first_attr(expected, "intent_id"))
 
 
+def receipt_deadline(raw: Any) -> int | float | None:
+    """Two wire spellings of the same absolute term. A duration is never that term."""
+    deadline = _first_attr(raw, "ticket_storno_deadline_at", "storno_deadline_at")
+    for name in ("ticket_storno_deadline_at", "storno_deadline_at"):
+        value = _attr(raw, name)
+        if value is not None and (not _is_receipt_time(value) or value != deadline):
+            raise ValueError("Invalid or conflicting absolute storno deadline")
+    return deadline
+
+
 def submit_fill_time_matches(receipt: Any, submitted: Any, *, received: float | None = None,
-                             parsed: PilotSubmitResult | None = None) -> bool:
-    """Local observation follows dispatch/press. A slower provider clock may shorten protection."""
+                             parsed: PilotSubmitResult | None = None, first: bool = False) -> bool:
+    """Only Leg 1 can use an earlier provider time, solely to shorten its window."""
     accepted = _attr(receipt, "accepted_at")
     observed = _attr(receipt, "observed_at")
-    if (not all(_is_receipt_time(t) for t in (submitted, accepted, observed))
+    window = _attr(receipt, "storno_window_seconds")
+    if (_attr(receipt, "dry_run", False) is not False
+            or not all(_is_receipt_time(t) for t in (submitted, accepted, observed, received))
             or max(submitted, accepted) > observed
-            or (received is not None and (not _is_receipt_time(received) or observed > received))):
+            or (not first and accepted < submitted) or observed > received
+            or (window is not None and not _is_receipt_time(window))):
         return False
-    # Neither a fallback observation nor a rounded string is provider evidence.
-    if parsed is not None and (parsed.accepted_at != accepted or parsed.observed_at != observed):
+    if accepted < submitted:
+        # A slow first clock cannot turn an already expired ticket into a
+        # current fill, even with a matching intent or a later absolute term.
+        book = _attr(receipt, "bookmaker")
+        rule = STORNO_MATRIX.get(book) if type(book) is str else None
+        seconds = (rule.window_seconds or rule.min_window_seconds) if rule else None
+        if not seconds or submitted >= _deadline_after(accepted, seconds):
+            return False
+    try:
+        deadline = receipt_deadline(receipt)
+    except ValueError:
         return False
-    deadline = _first_attr(receipt, "ticket_storno_deadline_at", "storno_deadline_at")
-    return deadline is None or (
-        _is_receipt_time(deadline)
-        and (parsed is None or parsed.ticket_storno_deadline_at == deadline)
-        and all(t is None or (_is_receipt_time(t) and t == deadline)
-                for t in (_attr(receipt, "ticket_storno_deadline_at"), _attr(receipt, "storno_deadline_at"))))
+    return parsed is None or (parsed.accepted_at == accepted and parsed.observed_at == observed
+                              and parsed.ticket_storno_deadline_at == deadline and parsed.storno_window_seconds == window)
 
 
 def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, received: float | None = None) -> bool:
@@ -2079,35 +2111,85 @@ def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, receive
             and _attr(receipt, "dry_run", default=False) is False
             and _is_receipt_time(submitted) and _is_receipt_time(observed)
             and 0 < submitted <= observed < submitted + 15
-            and (received is None or (_is_receipt_time(received) and observed <= received < submitted + 15))
+            and _is_receipt_time(received) and observed <= received < submitted + 15
             and _first_attr(receipt, "ticket_id", "accepted_at", "accepted_odds", "accepted_cents",
                             "accepted_stake_cents", "accepted_stake_eur", "storno_activated",
-                            "ticket_storno_deadline_at", "storno_deadline_at") is None)
+                            "ticket_storno_deadline_at", "storno_deadline_at", "storno_window_seconds") is None)
 
 
-def _submit_amount(raw: Any, status: PilotSubmitStatus, request: PilotSubmitRequest) -> int | None:
-    """Never turn an invalid or contradictory fill into a clean rejection."""
-    # bind() checks the provider intent against both raw and typed evidence.
-    # Keep a foreign ticket and its amount available for manual reconciliation.
-    for field in ("bookmaker", "intent_id", "command_id", "attempt_id"):
-        if field == "intent_id" and status != PilotSubmitStatus.DRY_RUN_STOPPED:
-            continue
-        actual = _first_attr(raw, field)
-        if actual is not None and actual != getattr(request, field):
-            raise ValueError("Submit identity mismatch")
-    if status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED) and _first_attr(
-        raw, "ticket_id", "accepted_at", "accepted_odds", "accepted_cents", "accepted_stake_cents", "accepted_stake_eur"
-    ) is not None:
-        raise ValueError("Conflicting submit evidence")
+def _submit_amount(raw: Any) -> int | None:
+    """Recover a consistent amount independently of identity and timestamp checks."""
     amount = None
     for field in ("accepted_cents", "accepted_stake_cents", "accepted_stake_eur"):
         value = _first_attr(raw, field)
         if value is not None:
             cents = _parse_eur_to_cents(value) if field == "accepted_stake_eur" else _parse_minor_cents(value)
-            if cents is None or (amount is not None and cents != amount):
+            if not cents or (amount is not None and cents != amount):
                 raise ValueError("Invalid submit amount")
             amount = cents
     return amount
+
+
+def parse_submit_receipt(raw: Any, request: PilotSubmitRequest, *, received: float) -> PilotSubmitResult:
+    """Common RPC and keyword boundary. Malformed fields cannot erase other observations."""
+    status = _coerce_submit_status(_attr(raw, "status"))
+    anomaly = _coerce_anomaly_code(_attr(raw, "anomaly_code"))
+    book = _attr(raw, "bookmaker")
+    ticket = _attr(raw, "ticket_id")
+    observed = _attr(raw, "observed_at")
+    accepted = _attr(raw, "accepted_at")
+    activation = _attr(raw, "storno_activated")
+    duration = _attr(raw, "storno_window_seconds")
+    meta = _attr(raw, "metadata")
+    odds = cents = deadline = None
+    invalid = any(_attr(raw, name) is not None and _attr(raw, name) != getattr(request, name)
+                  for name in ("attempt_id", "command_id"))
+    try:
+        cents = _submit_amount(raw)
+    except (ValueError, TypeError, ArithmeticError):
+        invalid = True
+    try:
+        if _attr(raw, "accepted_odds") is not None:
+            odds = coerce_exact_odds(_attr(raw, "accepted_odds"), "accepted_odds")
+        deadline = receipt_deadline(raw)
+    except (ValueError, TypeError, ArithmeticError):
+        invalid = True
+    if not _is_receipt_time(observed):
+        observed = None
+        invalid = True
+    if accepted is not None and not _is_receipt_time(accepted):
+        accepted = None
+        invalid = True
+    if ticket is not None and (type(ticket) is not str or not ticket.strip()):
+        ticket = None
+        invalid = True
+    if activation is not None and type(activation) is not bool:
+        invalid = True
+    if status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED):
+        invalid |= None in (ticket, cents, odds, accepted)
+    elif status in (PilotSubmitStatus.REJECTED, PilotSubmitStatus.DRY_RUN_STOPPED):
+        invalid |= any(v is not None for v in (ticket, cents, odds, accepted))
+        if status == PilotSubmitStatus.DRY_RUN_STOPPED:
+            invalid |= (book is not None and book != request.bookmaker) or (
+                _attr(raw, "intent_id") is not None and _attr(raw, "intent_id") != request.intent_id)
+    if invalid:
+        status = PilotSubmitStatus.UNCERTAIN
+    if status == PilotSubmitStatus.UNCERTAIN:
+        activation = deadline = duration = None
+        if anomaly == PilotAnomalyCode.NONE:
+            anomaly = PilotAnomalyCode.UNCERTAIN
+    result = PilotSubmitResult(
+        status=status, bookmaker=request.bookmaker, observed_at=observed,
+        receipt_bookmaker=book if type(book) is str else None,
+        missing_receipt_bookmaker=type(book) is not str or not book.strip(),
+        ticket_id=ticket, accepted_cents=cents, accepted_odds=odds, accepted_at=accepted,
+        fixture=_attr(raw, "fixture"), market_id=_attr(raw, "market_id"),
+        selection_id=_attr(raw, "selection_id"), outcome=_attr(raw, "outcome"), intent_id=_attr(raw, "intent_id"),
+        storno_activated=activation, ticket_storno_deadline_at=deadline, storno_window_seconds=duration,
+        anomaly_code=anomaly, reason="invalid_submit_evidence" if invalid else _enum_str(_attr(raw, "reason")),
+        metadata=meta if isinstance(meta, Mapping) else {},
+    )
+    return result.bind(request, request.leg_role, raw=raw, received=received)
 
 
 def parse_timestamp_float(val: Any) -> float | None:
@@ -2170,13 +2252,7 @@ def _safe_ts(val: Any, fallback: float) -> float:
     return parsed if parsed is not None else float(fallback)
 
 
-def _coerce_cancellation_proof(
-    raw_cp: Any,
-    *,
-    default_bookmaker: str,
-    default_ticket_id: str,
-    default_ts: float,
-) -> CancellationProof | None:
+def _coerce_cancellation_proof(raw_cp: Any) -> CancellationProof | None:
     if raw_cp is None:
         return None
     if isinstance(raw_cp, CancellationProof):
@@ -2192,14 +2268,14 @@ def _coerce_cancellation_proof(
     ref = _first_attr(raw_cp, "cancellation_ref", "provider_reference", "reference", "ref", "receipt_id")
     if not isinstance(ref, str) or not ref.strip():
         return None
-    tid = _first_attr(raw_cp, "ticket_id", default=default_ticket_id)
-    bm = _first_attr(raw_cp, "bookmaker", default=default_bookmaker)
-    ts = _safe_ts(_first_attr(raw_cp, "cancelled_at", "observed_at", "timestamp"), default_ts)
+    tid = _attr(raw_cp, "ticket_id")
+    bm = _attr(raw_cp, "bookmaker")
+    ts = _attr(raw_cp, "cancelled_at")
     ev_type = _enum_str(_first_attr(raw_cp, "evidence_type", "source", "kind", default="provider_storno_receipt"))
     try:
         return CancellationProof(
-            ticket_id=str(tid),
-            bookmaker=str(bm),
+            ticket_id=tid,
+            bookmaker=bm,
             cancellation_ref=ref.strip(),
             cancelled_at=ts,
             evidence_type=ev_type.strip() or "provider_storno_receipt",
@@ -2208,13 +2284,7 @@ def _coerce_cancellation_proof(
         return None
 
 
-def _coerce_ledger_refund(
-    raw_lr: Any,
-    *,
-    default_bookmaker: str,
-    default_ticket_id: str,
-    default_ts: float,
-) -> LedgerRefundConfirmation | None:
+def _coerce_ledger_refund(raw_lr: Any) -> LedgerRefundConfirmation | None:
     if raw_lr is None:
         return None
     if isinstance(raw_lr, LedgerRefundConfirmation):
@@ -2237,15 +2307,15 @@ def _coerce_ledger_refund(
             cents = _parse_eur_to_cents(eur_val)
     if isinstance(cents, bool) or not isinstance(cents, int) or cents <= 0:
         return None
-    tid = _first_attr(raw_lr, "ticket_id", default=default_ticket_id)
-    bm = _first_attr(raw_lr, "bookmaker", default=default_bookmaker)
-    ts = _safe_ts(_first_attr(raw_lr, "confirmed_at", "observed_at", "timestamp"), default_ts)
+    tid = _attr(raw_lr, "ticket_id")
+    bm = _attr(raw_lr, "bookmaker")
+    ts = _attr(raw_lr, "confirmed_at")
     currency = _enum_str(_first_attr(raw_lr, "currency", default="EUR")).strip().upper() or "EUR"
     source = _enum_str(_first_attr(raw_lr, "source", "evidence_type", "kind", default="ledger_refund")).strip() or "ledger_refund"
     try:
         return LedgerRefundConfirmation(
-            ticket_id=str(tid),
-            bookmaker=str(bm),
+            ticket_id=tid,
+            bookmaker=bm,
             ledger_entry_id=entry_id.strip(),
             refunded_cents=cents,
             confirmed_at=ts,
@@ -2256,13 +2326,7 @@ def _coerce_ledger_refund(
         return None
 
 
-def _coerce_dual_proof(
-    raw_ev: Any,
-    *,
-    default_bookmaker: str,
-    default_ticket_id: str,
-    default_ts: float,
-) -> DualProofCancellationEvidence | None:
+def _coerce_dual_proof(raw_ev: Any) -> DualProofCancellationEvidence | None:
     if raw_ev is None:
         return None
     if isinstance(raw_ev, DualProofCancellationEvidence):
@@ -2275,18 +2339,8 @@ def _coerce_dual_proof(
                 return built
         except Exception:
             return None
-    cp = _coerce_cancellation_proof(
-        _first_attr(raw_ev, "cancellation_proof", "ticket_id_cancelled_proof"),
-        default_bookmaker=default_bookmaker,
-        default_ticket_id=default_ticket_id,
-        default_ts=default_ts,
-    )
-    lr = _coerce_ledger_refund(
-        _first_attr(raw_ev, "ledger_refund", "ledger_credit_proof"),
-        default_bookmaker=default_bookmaker,
-        default_ticket_id=default_ticket_id,
-        default_ts=default_ts,
-    )
+    cp = _coerce_cancellation_proof(_first_attr(raw_ev, "cancellation_proof", "ticket_id_cancelled_proof"))
+    lr = _coerce_ledger_refund(_first_attr(raw_ev, "ledger_refund", "ledger_credit_proof"))
     bd = _first_attr(raw_ev, "balance_delta")
     if cp is None and lr is None and not isinstance(bd, BalanceDeltaObservation):
         return None
@@ -2317,7 +2371,7 @@ class KwargPilotAdapterWrapper:
     ) -> None:
         self._inner = inner
         self._bookmaker = validate_pilot_bookmaker(bookmaker)
-        self._clock = clock or (lambda: 0.0)
+        self._clock = clock or time.time
         self._pilot_guard_factory = pilot_guard_factory
         self._prepared_cache: dict[str, Any] = {}
         self._prepared_stakes_cents: dict[str, int] = {}
@@ -2456,7 +2510,10 @@ class KwargPilotAdapterWrapper:
             if max_cents is None:
                 status = PrepareStatus.UNCERTAIN
                 sel_open = False
-        raw_dl = _first_attr(raw, "ticket_storno_deadline_at", "storno_deadline_at", default=None)
+        try:
+            raw_dl = receipt_deadline(raw)
+        except ValueError:
+            raw_dl, status, sel_open = None, PrepareStatus.UNCERTAIN, False
         raw_meta = _first_attr(raw, "metadata", default=None)
         out_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
         out_meta.setdefault("prepared_stake_cents", eff_prep_stake_cents)
@@ -2468,7 +2525,7 @@ class KwargPilotAdapterWrapper:
             max_stake_cents=max_cents,
             selection_open=sel_open,
             storno_available=_first_attr(raw, "storno_available", default=None),
-            ticket_storno_deadline_at=_safe_ts(raw_dl, request.requested_at) if raw_dl is not None else None,
+            ticket_storno_deadline_at=raw_dl,
             prepare_token=str(token),
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=raw_status_str.lower()), ""),
@@ -2520,40 +2577,8 @@ class KwargPilotAdapterWrapper:
         )
         raw = self._inner.submit_leg(**kwargs)
         if isinstance(raw, PilotSubmitResult):
-            return raw.bind(request, request.leg_role)
-        acc_odds_raw = _first_attr(raw, "accepted_odds", default=None)
-        acc_odds = coerce_exact_odds(acc_odds_raw, "accepted_odds") if acc_odds_raw is not None else None
-        obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.submitted_at)
-        status = _coerce_submit_status(_first_attr(raw, "status", default=PilotSubmitStatus.UNCERTAIN))
-        acc_cents = _submit_amount(raw, status, request)
-        acc_at_raw = _first_attr(raw, "accepted_at", default=None)
-        acc_at = require_finite_ts(acc_at_raw, "accepted_at") if acc_at_raw is not None else None
-        anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
-        if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
-            anom = PilotAnomalyCode.UNCERTAIN
-        deadline_at = _first_attr(raw, "ticket_storno_deadline_at", "storno_deadline_at", default=None)
-        if deadline_at is None and acc_at is not None:
-            win_s = _first_attr(raw, "storno_window_seconds", default=None)
-            if isinstance(win_s, (int, float)) and not isinstance(win_s, bool) and win_s > 0:
-                deadline_at = float(acc_at) + float(win_s)
-        return PilotSubmitResult(
-            status=status,
-            bookmaker=self._bookmaker,
-            observed_at=obs,
-            ticket_id=_first_attr(raw, "ticket_id", default=None),
-            fixture=_first_attr(raw, "fixture"),
-            market_id=_first_attr(raw, "market_id"),
-            selection_id=_first_attr(raw, "selection_id"),
-            outcome=_first_attr(raw, "outcome"),
-            accepted_cents=acc_cents,
-            accepted_odds=acc_odds,
-            accepted_at=acc_at,
-            storno_activated=_first_attr(raw, "storno_activated", default=None),
-            ticket_storno_deadline_at=_safe_ts(deadline_at, obs) if deadline_at is not None else None,
-            anomaly_code=anom,
-            reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
-            metadata=_first_attr(raw, "metadata", default=None) or {},
-        ).bind(request, request.leg_role, raw=raw)
+            return raw.bind(request, request.leg_role, received=self._clock())
+        return parse_submit_receipt(raw, request, received=self._clock())
 
     def cancel_leg_online(
         self,
@@ -2618,32 +2643,12 @@ class KwargPilotAdapterWrapper:
 
         ev: DualProofCancellationEvidence | None = None
         if core_res is not None:
-            ev = _coerce_dual_proof(
-                _first_attr(core_res, "evidence", "dual_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
-            )
+            ev = _coerce_dual_proof(_first_attr(core_res, "evidence", "dual_proof"))
         if ev is None:
-            ev = _coerce_dual_proof(
-                _first_attr(raw, "evidence", "dual_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
-            )
+            ev = _coerce_dual_proof(_first_attr(raw, "evidence", "dual_proof"))
         if ev is None:
-            cp = _coerce_cancellation_proof(
-                _first_attr(raw, "cancellation_proof", "ticket_id_cancelled_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
-            )
-            lr = _coerce_ledger_refund(
-                _first_attr(raw, "ledger_refund", "ledger_credit_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
-            )
+            cp = _coerce_cancellation_proof(_first_attr(raw, "cancellation_proof", "ticket_id_cancelled_proof"))
+            lr = _coerce_ledger_refund(_first_attr(raw, "ledger_refund", "ledger_credit_proof"))
             bd = _first_attr(raw, "balance_delta", default=None)
             if bd is None and _first_attr(raw, "balance_delta_only", default=False) is True:
                 bd = BalanceDeltaObservation(
@@ -2730,19 +2735,9 @@ class KwargPilotAdapterWrapper:
             return raw
         obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.queried_at)
         tid = _first_attr(raw, "ticket_id", default=request.ticket_id)
-        dp = _coerce_dual_proof(
-            _first_attr(raw, "dual_proof", "evidence", default=None),
-            default_bookmaker=self._bookmaker,
-            default_ticket_id=str(tid or ""),
-            default_ts=obs,
-        )
+        dp = _coerce_dual_proof(_first_attr(raw, "dual_proof", "evidence"))
         if dp is None and (_first_attr(raw, "cancellation_proof", "ticket_id_cancelled_proof", "ledger_refund", "ledger_credit_proof") is not None):
-            dp = _coerce_dual_proof(
-                raw,
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=str(tid or ""),
-                default_ts=obs,
-            )
+            dp = _coerce_dual_proof(raw)
         acc_at_raw = _first_attr(raw, "accepted_at", default=None)
         return PilotTicketStatusResult(
             status=_coerce_ticket_status(_first_attr(raw, "status", default=TicketStatus.UNKNOWN)),
@@ -3008,7 +3003,8 @@ class MockPilotAdapter:
         self.prepare_calls.append(request)
         if self.prepare_exception is not None:
             raise self.prepare_exception
-        obs = request.requested_at + 0.1
+        # A synchronous mock does not advance the caller's independent clock.
+        obs = request.requested_at
         live_odds = self.prepare_odds or request.expected_odds
         before_png = after_png = None
         if audit is not None and self.emit_screenshots:
@@ -3070,7 +3066,7 @@ class MockPilotAdapter:
         self.submit_calls.append((request, dry_run))
         if self.submit_exception is not None:
             raise self.submit_exception
-        obs = request.submitted_at + 0.2
+        obs = request.submitted_at
         if dry_run:
             if audit is not None and self.emit_screenshots:
                 s = self._next_step_seq()
@@ -3183,7 +3179,7 @@ class MockPilotAdapter:
         self.cancel_calls.append((request, dry_run))
         if self.cancel_exception is not None:
             raise self.cancel_exception
-        obs = request.requested_at + 0.3
+        obs = request.requested_at
         if dry_run:
             return PilotCancelResult(
                 status=PilotCancelStatus.DRY_RUN_STOPPED,
@@ -3300,7 +3296,7 @@ class MockPilotAdapter:
         audit: AuditStepRecorder | None = None,
     ) -> PilotTicketStatusResult:
         self.query_calls.append(request)
-        obs = request.queried_at + 0.1
+        obs = request.queried_at
         if request.for_cancellation and self.cancel_mode == "split_then_dual_proof" and request.ticket_id:
             lr = LedgerRefundConfirmation(
                 ticket_id=request.ticket_id,

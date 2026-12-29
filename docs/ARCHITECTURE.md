@@ -51,8 +51,8 @@ identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
   sa pár vyradí. Ledger po sprísnení roly odmietne nové podanie, zachová však
   kontrolu zhody pri opakovaní zápisu, vyrovnanie, refundáciu a obnovu neistého
   podania po páde bez opätovného podania. Broker a pilot vyžadujú pred LIVE overenú
-  väzbu potvrdenia aj zamietnutia na výber pri oboch nohách. Broker kontroluje čas
-  pozorovania voči jedinému stlačeniu a prijatiu odpovede. Pred každým podaním
+  väzbu potvrdenia aj zamietnutia na výber pri oboch nohách. Broker overí jediný stisk.
+  Pilot aj broker ohraničia čas pozorovania vlastnými hodinami. Pred každým podaním
   a stornom sa overí aj najvyšší čas v žurnáli. Termín storna z automatu platí až po potvrdenie
   v prehliadači podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 
