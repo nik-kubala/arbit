@@ -299,6 +299,10 @@ def _do_accept(tx, ticket, fields, evidence, *, event_kind="accept",
     other = _other_external(tx, acct, external_id, tid)
     if other:
         raise _conflict("Externé ID už patrí inému tiketu", ticket=other)
+    # Po staršej oprave môže byť projekcia znova unknown aj po vratke.
+    # Riadna oprava pred novým prijatím obráti aj obrat pôvodného dokladu.
+    if _ticket_sums(tx, tid)["t"]:
+        raise _conflict("Tiket už má zaúčtované prijatie", ticket=tid)
     hold_amt = replay_hold if replay_hold is not None else _hold_amount(tx, tid)
     accepted = fields["accepted_minor"]
     event_data = {
@@ -306,6 +310,8 @@ def _do_accept(tx, ticket, fields, evidence, *, event_kind="accept",
         "accepted_minor": accepted, "accepted_odds": fields.get("accepted_odds"),
         "accepted_us": fields.get("accepted_us"),
     }
+    if event_kind == "record_external":
+        event_data["submission"] = "accepted"
     if fields.get("submitted_us") is not None:
         event_data["submitted_us"] = fields["submitted_us"]
     if fields.get("attempted_minor") is not None:
@@ -339,7 +345,10 @@ def _do_accept(tx, ticket, fields, evidence, *, event_kind="accept",
                 accepted_us=fields["accepted_us"], submitted_us=submitted)
     _attempt_verdict(tx, tid, "accepted", fields["accepted_us"])
     changed = _terms_changed(ticket, accepted, fields.get("accepted_odds"))
-    if changed:
+    # Prehratie toho istého prijatia ponechá jeho otvorenú kontrolu.
+    if changed and not (event_data.get("replays_seq") and tx.db.execute(
+            "SELECT 1 FROM reviews WHERE ticket=? AND reason='terms_changed' AND resolved_seq IS NULL",
+            (tid,)).fetchone()):
         tx.review("terms_changed", seq, op=op_id, ticket=tid, account=acct)
     _touch(tx, acct, tid, op_id)
     return {"seq": seq, "terms_changed": changed, "hold_minor": 0,
@@ -1012,8 +1021,7 @@ def _action_record_external(tx, data):
                                event_kind="record_external",
                                extra_reviews=("accept_unverified",))
         return _do_accept(tx, ticket, fields, evidence,
-                          event_kind="record_external", check_transition=False,
-                          extra_data={"submission": "accepted"})
+                          event_kind="record_external", check_transition=False)
     if submission == "rejected":
         if not _is_attestation(evidence):
             return _do_reject(tx, ticket, fields, evidence, event_kind="record_external")
@@ -1244,6 +1252,14 @@ def _replay_submitted(tx, dep, ddata, ev, extra):
     return {"seq": seq, "submitted_us": submitted_us}
 
 
+def _replay_kind(event):
+    """Externý doklad uchováva skutočný verdikt v dátach udalosti."""
+    if event["kind"] == "record_external":
+        return {"accepted": "accept", "rejected": "reject", "unknown": "unknown"}.get(
+            event["_data"].get("submission"))
+    return event["kind"]
+
+
 def _replay_dependent(tx, dep, evidence, *, head=False, merged=None,
                       replay_map=None, settled_basis=False, old_payments=None,
                       correct_seq=None):
@@ -1256,7 +1272,7 @@ def _replay_dependent(tx, dep, evidence, *, head=False, merged=None,
     ddata.pop("corrects_seq", None)
     ddata.pop("replays_seq", None)
     extra = {"corrects_seq": dep["seq"]} if head else {"replays_seq": dep["seq"]}
-    kind = dep["kind"]
+    kind = _replay_kind(dep)
     if kind == "credit":
         if ddata.get("decision_seq") in replay_map:
             ddata["decision_seq"] = replay_map[ddata["decision_seq"]]
@@ -1292,27 +1308,15 @@ def _replay_dependent(tx, dep, evidence, *, head=False, merged=None,
         r = _do_decision(tx, ticket, ddata, ev, extra_data=extra)
         replay_map[dep["seq"]] = r["seq"]
         return r
-    if kind == "record_external":
-        submission = ddata.get("submission")
-        if submission == "accepted":
-            return _do_accept(tx, ticket, ddata, ev, event_kind=kind, check_transition=False,
-                              settled_basis=settled_basis, extra_data=dict(extra, submission=submission))
-        if submission == "rejected":
-            return _do_reject(tx, ticket, ddata, ev, event_kind=kind, extra_data=extra)
-        if submission == "unknown":
-            return _do_unknown(tx, ticket, ddata, ev, event_kind=kind, extra_data=extra, replay=True)
+    if kind is None:
         raise _transition("Nejednoznačný externý doklad nemožno prehrať")
     if kind == "accept":
-        _live = _hold_amount(tx, dep["ticket"])
-        return _do_accept(tx, ticket, ddata, ev, check_transition=False,
-                          replay_hold=_live,
+        return _do_accept(tx, ticket, ddata, ev, event_kind=dep["kind"], check_transition=False,
                           settled_basis=settled_basis, extra_data=extra)
     if kind in ("reject", "not_submitted"):
-        return _do_reject(tx, ticket, ddata, ev, event_kind=kind,
-                          replay_hold=_hold_amount(tx, dep["ticket"]),
-                          extra_data=extra)
+        return _do_reject(tx, ticket, ddata, ev, event_kind=dep["kind"], extra_data=extra)
     if kind == "unknown":
-        return _do_unknown(tx, ticket, ddata, ev, extra_data=extra, replay=True)
+        return _do_unknown(tx, ticket, ddata, ev, event_kind=dep["kind"], extra_data=extra, replay=True)
     if kind == "submitted":
         return _replay_submitted(tx, dep, ddata, ev, extra)
     if kind == "cash":
@@ -1479,7 +1483,7 @@ def _action_correct(tx, data):
                                    old_payments=old_payments)
     replayed = 0
     for dep in dependents:
-        if head["kind"] == "submitted" and dep["kind"] in ("unknown", "accept", "record_external"):
+        if head["kind"] == "submitted" and _replay_kind(dep) in ("unknown", "accept"):
             # Aj verdikt môže obsahovať kópiu opraveného údaja o pokuse.
             for key in ("submitted_us", "attempted_minor"):
                 if key in replacement and key in dep["_data"]:
@@ -1511,8 +1515,7 @@ def _apply_record_external_replacement(tx, head, merged, evidence, replay_map):
     r = _do_accept(tx, ticket, accept_fields, evidence,
                    event_kind="record_external", check_transition=False,
                    replay_hold=_replay_accept_hold(tx, head["seq"]),
-                   extra_data={"submission": "accepted",
-                               "corrects_seq": head["seq"]})
+                   extra_data={"corrects_seq": head["seq"]})
     replay_map[head["seq"]] = r["seq"]
     return r
 

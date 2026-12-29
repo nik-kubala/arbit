@@ -438,6 +438,22 @@ def test_credit_replay_and_conflicts():
 
 
 @with_databases
+def test_accept_refuses_already_booked_turnover_with_stale_submission():
+    db, tx, acct, op, tid = _accepted_ticket()
+    apply(tx, "decision", {"op": op, "ticket": tid, "result": "lost", "cost_minor": 1800,
+                           "decided_us": NOW + 10000, "evidence": _ev("decision", "account_history")})
+    # Staršia oprava mohla vrátiť projekciu do unknown aj po úplnom vyrovnaní.
+    db.execute("UPDATE tickets SET submission='unknown' WHERE id=?", (tid,))
+    before = _sums(db, acct)
+    try:
+        _accept(db, tx, acct, op, tid)
+        raise AssertionError("Tiket už má zaúčtované prijatie")
+    except BetError as exc:
+        assert exc.code == "external_conflict" and exc.status == 409
+    assert _sums(db, acct) == before
+
+
+@with_databases
 def test_duplicate_accept_same_facts_noop():
     db, tx, acct, op, tid = _accepted_ticket()
     before = _sums(db, acct)
@@ -549,6 +565,26 @@ def test_record_external_attached_releases_hold():
                        "evidence": _ev("ext-2")}})
     s = _sums(db, acct)
     assert s["h"] == 0 and s["o"] == 2000 and s["c"] == 8000, s
+
+
+@with_databases
+def test_replay_attached_accept_preserves_open_terms_review():
+    db, tx, acct, op = _setup()
+    native = dict(bookmaker="FortunaSK", source="s", fixture="f", market_id="m", selection_id="a", outcome="home")
+    tid = _ticket(db, tx, acct, op, submission="attempted", hold=2000, native=native)
+    _attempt(db, tid)
+    pending = dict(op=op, ticket=tid, reason="timeout", effective_us=NOW, upper_minor=2000)
+    seq = apply(tx, "unknown", dict(pending, evidence=_ev("pending")))["seq"]
+    receipt = dict(external_id="attached", accepted_minor=1999, accepted_odds="2.1",
+                   accepted_us=NOW + 1000, evidence=_ev("receipt"))
+    apply(tx, "record_external", dict(op=op, ticket=tid, account=acct, native=native, snapshot={},
+                                      submission="accepted", details=receipt))
+    reviews = _reviews(db, tid)
+    assert sorted(r["reason"] for r in reviews) == ["terms_changed", "unknown"]
+    apply(tx, "correct", dict(target_seq=seq, reason="oprava", evidence=_ev("fix"),
+                               replacement={"upper_minor": 2001}))
+    assert _ticket_row(db, tid)["submission"] == "accepted"
+    assert _reviews(db, tid) == reviews
 
 
 @with_databases

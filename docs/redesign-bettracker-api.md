@@ -188,8 +188,7 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   pohybu uveď výslovne v `replacement.evidence`; pôvodná ostáva rezervovaná na účte.
   Každá časť prehry na tikete potrebuje vlastnú referenciu aj pri `reopens_seq`.
   Tú istú referenciu môže zachovať oprava alebo prehratie tej istej časti.
-  Pri zmene cieľového kreditu dolož nový doklad. Oprava neistého pokusu prehrá
-  aj neskôr pripojené doklady `record_external`.
+  Pri zmene cieľového kreditu dolož nový doklad.
 - Snímka z výpisu vyžaduje jediný účet, platný riadok, zhodnú stávkovku, menu,
   mierku a jednoznačný čas. Ručné pozorovanie bez `row_id` má zdroj `manual`.
   Ak výpis pre rovnaký okamih uvádza rôzne čitateľné zostatky toho istého účtu,
@@ -209,6 +208,11 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
   Pri rovnakom čase rozhoduje poradie `seq` vrátane náhrad úpravy. Oprava
   zachováva pôvodné `review`, aj keď stornuje celý rozdiel.
+- Pri oprave `submitted` alebo `unknown` sa znova spracujú aj neskôr pripojené
+  doklady (`record_external`) v pôvodnom poradí, s vlastnými dôkazmi a časmi.
+  Ani po vratke nevznikne druhý odpis. Ak má tiket v stave `unknown` už zaúčtovaný
+  vklad, nové prijatie skončí konfliktom `409 external_conflict`. Skontroluj audit
+  tiketu a pôvodný doklad.
 - Výkazy používajú `Europe/Bratislava`, týždeň od pondelka, dátumy `[od, do)`.
   Pri dvojznačnom čase zvoľ posun. Obrat patrí do dátumu prijatia, výsledok do
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×

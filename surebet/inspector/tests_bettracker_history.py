@@ -97,7 +97,7 @@ def _cmd_correct(ledger, target_seq, evidence, replacement):
     detail = _ticket_detail(ledger, op_id)
     t = detail["tickets"][0]
     return ledger.apply("owner", request("correct", {
-        "target_seq": target_seq, "reason": "oprava výplaty",
+        "target_seq": target_seq, "reason": "oprava údaja",
         "replacement": replacement, "evidence": evidence,
     }, control=view["control"], op=detail["version"], ticket=t["version"],
         accounts={a["id"]: a["version"] for a in view["accounts"]}))
@@ -390,6 +390,100 @@ def test_integrated_book_direct(tmp: Path):
         ledger.close()
 
 
+def _external_pending(ledger, now):
+    acc = configure(ledger, "fortuna", now - 10)
+    external = dict(account=acc, snapshot=dict(sport="soccer", home="A", away="B", canonical_market="h2h"),
+                    native=dict(bookmaker="fortuna", outcome="home", description="test", source="s",
+                                fixture="f", market_id="m", selection_id="a"))
+    pending = dict(reason="čaká sa", effective_us=now - 9, upper_minor=701, evidence=_ev("first", at_us=now))
+    first = _cmd(ledger, "record_external", dict(external, submission="unknown", details=pending))["detail"]
+    ids = dict(op=first["op"], ticket=first["ticket"])
+    return external, ids
+
+
+def test_external_refund_after_correction(tmp):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        external, ids = _external_pending(ledger, now)
+        pending = dict(reason="kontrola", effective_us=now - 8, upper_minor=701)
+        seq = _cmd(ledger, "unknown", dict(pending, evidence=_ev("check", at_us=now)), **ids)["detail"]["seq"]
+        receipt = dict(external_id="receipt", accepted_minor=701, accepted_odds="2",
+                       accepted_us=now - 6, evidence=_ev("accepted", at_us=now))
+        attached = dict(external, submission="accepted", details=receipt)
+        accepted = _cmd(ledger, "record_external", attached, **ids)["detail"]["seq"]
+        decision = _cmd(ledger, "decision", dict(result="refunded", cost_minor=701, decided_us=now - 5,
+                                                evidence=_ev("decision", at_us=now)), **ids)["detail"]
+        _cmd(ledger, "credit", dict(decision_seq=decision["seq"], cost_minor=701, gross_minor=701,
+                                    fee_minor=0, credited_us=now - 4, evidence=_ev("refund", at_us=now)), **ids)
+        assert _cmd(ledger, "record_external", attached, **ids)["detail"]["duplicate"]
+        before = ledger.read("report")
+        _cmd_correct(ledger, seq, _ev("fix", at_us=now), dict(pending, upper_minor=702))
+
+    with Ledger(path, now=lambda: now) as ledger:
+        # Nové request_id aj aktuálne verzie: opakovanie musí rozpoznať samotný doklad.
+        retry = _cmd(ledger, "record_external", attached, **ids)
+        after = ledger.read("report")
+        assert after["totals_by_currency"] == before["totals_by_currency"], "Druhý odpis po vratke"
+        assert retry["detail"]["duplicate"]
+        assert ledger.read("report", {"as_of_seq": before["as_of_seq"]}) == before
+        current = _ticket_detail(ledger, ids["op"])["tickets"][0]
+        rebuilt = ledger.read("tickets", {"id": ids["ticket"]})["items"][0]
+        for ticket in (current, rebuilt):
+            assert (ticket["submission"], ticket["result"], ticket["hold_minor"]) == ("accepted", "refunded", 0)
+        audit = ledger.read("audit", {"ticket": ids["ticket"]})["items"]
+        replay, = [e for e in audit if e["data"].get("replays_seq") == accepted]
+        assert replay["kind"] == "record_external" and replay["evidence"] == receipt["evidence"]
+        assert replay["effective_us"] == receipt["accepted_us"]
+        lines = [line for e in audit for line in e["entries"]]
+        assert [sum(line[k] for line in lines) for k in
+                ("cash", "held", "open_cost", "turnover", "settled_cost", "pnl")] == [0, 0, 0, 701, 701, 0]
+
+
+def test_external_unknown_and_rejection_after_correction(tmp):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        external, ids = _external_pending(ledger, now)
+        pending = dict(reason="kontrola", effective_us=now - 8, upper_minor=701)
+        seq = _cmd(ledger, "unknown", dict(pending, evidence=_ev("check", at_us=now)), **ids)["detail"]["seq"]
+        later = dict(pending, effective_us=now - 7, upper_minor=710, evidence=_ev("later", at_us=now))
+        _cmd(ledger, "record_external", dict(external, submission="unknown", details=later), **ids)
+        reviews = _ticket_detail(ledger, ids["op"])["reviews"]
+        _cmd_correct(ledger, seq, _ev("fix", at_us=now), dict(pending, upper_minor=702))
+        assert ledger.read("report")["totals_by_currency"][0]["unknown_volume_minor"] == 710
+        assert _acc(ledger, external["account"])["held"] == 710
+        assert _ticket_detail(ledger, ids["op"])["reviews"] == reviews
+        rejected = dict(reason="odmietnuté", effective_us=now - 6, evidence=_ev("rejected", at_us=now))
+        _cmd(ledger, "record_external", dict(external, submission="rejected", details=rejected), **ids)
+        _cmd_correct(ledger, seq, _ev("fix-again", at_us=now), dict(pending, upper_minor=711))
+        ticket = _ticket_detail(ledger, ids["op"])["tickets"][0]
+        assert ticket["submission"] == "rejected" and ticket["hold_minor"] == 0
+        assert ledger.read("report")["totals_by_currency"][0]["rejected"] == 1
+
+
+def test_external_attempt_correction_rollback(tmp):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        external, ids = _external_pending(ledger, now)
+        seq = _cmd(ledger, "submitted", dict(submitted_us=now - 8), **ids)["detail"]["seq"]
+        receipt = dict(external_id="receipt", accepted_minor=701, accepted_odds="2", submitted_us=now - 8,
+                       accepted_us=now - 6, evidence=_ev("accepted", at_us=now))
+        _cmd(ledger, "record_external", dict(external, submission="accepted", details=receipt), **ids)
+        audit = ledger.read("audit")
+        original = _ticket_detail(ledger, ids["op"])
+        _expect_code(lambda: _cmd_correct(ledger, seq, _ev("late", at_us=now), dict(submitted_us=now - 5)),
+                     "invalid_request", 422)
+        assert ledger.read("audit") == audit and _ticket_detail(ledger, ids["op"]) == original
+        _cmd_correct(ledger, seq, _ev("earlier", at_us=now), dict(submitted_us=now - 7))
+        event = ledger.read("audit", {"kind": "record_external"})["items"][0]
+        assert event["data"]["submitted_us"] == now - 7
+
+
 def run():
     # samostatné adresáre (migrate má rád existujúci 0700 adresár)
     def _case(fn, name):
@@ -401,6 +495,9 @@ def run():
 
     _case(lambda b: test_v1_settled_win_migration(b), "v1-settled-win")
     _case(lambda b: test_integrated_book_direct(b), "integrated-book-15.2")
+    _case(test_external_refund_after_correction, "external-refund-after-correction")
+    _case(test_external_unknown_and_rejection_after_correction, "external-unknown-rejection")
+    _case(test_external_attempt_correction_rollback, "external-attempt-rollback")
     print("§15.1–2 história prešla")
 
 
