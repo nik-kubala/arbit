@@ -803,6 +803,25 @@ theorem fixed_leg1_floor_cent_profitable_bounds (o1 o2' : ValidOdds) (s1 e : Nat
     have h1 : s1 + 100 * e + 1 ≤ (s1 * o1.num) / o1.den := by omega
     exact ⟨h1, h2'⟩
 
+/-- Leg 2 interval after applying both cent caps from `_account_bounds`.
+    `none` represents a missing or invalid cap; it never grants an allowance. -/
+def cappedFloorEuro (o1 o2 : ValidOdds) (s1 e : Nat) (stakeMax maxMinor : Option Nat) : Prop :=
+  match stakeMax, maxMinor with
+  | some a, some b => minFloorEuro s1 o2 ≤ e ∧ e ≤ min (maxFloorEuro s1 o1) (min a b / 100)
+  | _, _ => False
+
+/-- The capped interval is equivalent to evidence for both limits in cents
+    and at least one full cent of net payout in each outcome. -/
+theorem fixed_leg1_capped_floor_cent_iff (o1 o2 : ValidOdds) (s1 e : Nat)
+    (stakeMax maxMinor : Option Nat) :
+    cappedFloorEuro o1 o2 s1 e stakeMax maxMinor ↔
+    (∃ a b, stakeMax = some a ∧ maxMinor = some b ∧ 100 * e ≤ a ∧ 100 * e ≤ b) ∧
+    (s1 + 100 * e + 1 ≤ floorPayout o1 s1 ∧
+     s1 + 100 * e + 1 ≤ floorPayout o2 (100 * e)) := by
+  rw [fixed_leg1_floor_cent_profitable_bounds]
+  cases stakeMax <;> cases maxMinor <;> simp [cappedFloorEuro]
+  omega
+
 /-- Exact Impossibility / Storno-Trigger Theorem (unbounded cap):
     No profitable whole-euro Leg 2 stake exists (forcing storno/abort) if and only if
     `maxProfitableEuro s1 o1 < minProfitableEuro s1 o2'`. -/
@@ -1195,6 +1214,7 @@ end WholeEuroAlloc
 #print axioms WholeEuroAlloc.fixed_leg1_profitable_whole_euro_iff
 #print axioms WholeEuroAlloc.fixed_leg1_profitable_integer_bounds
 #print axioms WholeEuroAlloc.fixed_leg1_floor_cent_profitable_bounds
+#print axioms WholeEuroAlloc.fixed_leg1_capped_floor_cent_iff
 #print axioms WholeEuroAlloc.fixed_leg1_no_profitable_euro_iff_storno
 #print axioms WholeEuroAlloc.fixed_leg1_capped_no_profitable_euro_iff_storno
 #print axioms WholeEuroAlloc.leg1FloorNet_antitone

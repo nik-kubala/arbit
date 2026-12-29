@@ -41,6 +41,7 @@ if str(REPO_ROOT) not in sys.path:
 from surebet import config, execution_policy, owner_stake, telegram_calc
 from surebet.inspector import allocation as al
 from surebet.inspector.arb import Lane
+from surebet.inspector.redesign.bettracker_store import BetError
 from surebet.models import Event, Leg, Surebet
 
 
@@ -400,6 +401,55 @@ def verify_fixed_and_rank_orders(rep: Report, rng: random.Random):
                      "verify_fixed rejected feasible exact vector",
                      {"prices": (p1, p2), "stakes": (s1, s2), "thr": thr, "eff_thr": eff_thr, "z": z, "budget": budget})
     rep.record(suite, cases)
+
+
+def verify_capped_floor_interval(rep: Report):
+    """Leg 1 is fixed by its bounds. Compare public decisions to every euro on Leg 2."""
+    suite = "1E_allocation_capped_floor_interval"
+    s1, o1 = 413, Fraction(2)
+    # At e=4 the second payout crosses 814 cents exactly at 2.035.
+    for price, field, cap in itertools.product(
+        ("1.9", "2.034999", "2.035", "2.1"),
+        ("stake_max", "max_minor"),
+        ("missing", None, False, True, "399", -1, 0, 399, 400, 401, 500),
+    ):
+        row = make_row(("2", price))
+        accounts = [make_acc(0, stake_min=s1, stake_max=s1), make_acc(1, step=100, stake_max=500)]
+        source = accounts[1]["rules"] if field == "stake_max" else accounts[1]
+        if cap == "missing":
+            del source[field]
+        else:
+            source[field] = cap
+        o2 = frac(price)
+        lo, hi = lean_min_floor_euro(s1, o2), lean_max_floor_euro(s1, o1)
+        cap_euros = cap // 100 if type(cap) is int and cap > 0 else 0
+        allowed = []
+        case = {"price": price, "field": field, "cap": cap}
+        for e in range(1, 6):
+            stakes = [s1, 100 * e]
+            net = lean_worst_floor_net(s1, o1, o2, e)
+            # Independent of the interval: check both raw cent caps and floored payouts.
+            fits = all(type(c) is int and stakes[1] <= c for c in
+                       (accounts[1].get("max_minor"), accounts[1]["rules"].get("stake_max")))
+            expected = fits and net >= 1
+            if expected:
+                allowed.append(stakes)
+            try:
+                fixed = al.verify_fixed(row, stakes, 0, accounts=accounts)
+            except BetError as exc:
+                if exc.code != "infeasible":
+                    raise
+                fixed = None
+            rep.record(suite, 1)
+            if ((lo <= e <= min(hi, cap_euros)) != expected or (fixed is not None) != expected
+                    or (fixed is not None and fixed["worst_minor"] != net)):
+                rep.fail(suite, "allocation.verify_fixed", "capped_floor_interval",
+                         "Capped interval, direct enumeration and fixed vector disagree", dict(case, e=e))
+        variants = al.allocate(row, accounts, s1 + 500, 0, min_profit_pct=0)["variants"]
+        rep.record(suite, 1)
+        if bool(variants) != bool(allowed) or any(v["stakes_minor"] not in allowed for v in variants):
+            rep.fail(suite, "allocation.allocate", "capped_floor_variants",
+                     "Automatic allocation disagrees with admissible whole euros", case)
 
 
 def verify_exposure_exact(rep: Report, rng: random.Random):
@@ -1081,6 +1131,7 @@ def main() -> int:
     verify_allocation_end_to_end(rep, rng)
     verify_fixed_and_rank_orders(rep, rng)
     verify_exposure_exact(rep, rng)
+    verify_capped_floor_interval(rep)
     verify_js_modules(rep)
     verify_telegram_calc(rep, rng)
     verify_owner_stake_and_arb(rep)
