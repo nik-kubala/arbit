@@ -11,7 +11,7 @@ import stat
 import sys
 import time
 import unicodedata
-from collections import Counter
+from collections import Counter, defaultdict
 from contextlib import closing, contextmanager
 from datetime import date, datetime, timedelta, timezone
 from typing import NamedTuple
@@ -29,8 +29,8 @@ FIXED = dict(sqlite=24, pilot_a=1, pilot_b=1, legacy_db=67, legacy_file=72,
 V2_FIXED = dict(FIXED, legacy_db=69, legacy_file=75)
 V2_PINS = {key: f"RECOVERY_{key.upper()}_SHA256"
            for key in ("w0b", "baseline", "inspector", "timer")}
-COLD_PIN = "RECOVERY_COLD_SHA256"
-TIMERS_PIN = "RECOVERY_TIMERS_SHA256"
+V3_PINS = {key: f"RECOVERY_{key.upper()}_SHA256"
+           for key in ("cold", "history", "current", "timers")}
 TIMER = "surebet-server-bettracker-backup.timer"
 TIMER_REVISION = "67f7d55f6ca09331488c68fc9f65c6267cf3643e"
 TIMER_START = (3, 15)
@@ -116,6 +116,7 @@ class Backup(NamedTuple):
     meta: dict | None
     source: dict
     created_us: int | None
+    source_identity: list | None = None  # only metadata format 2
 
 
 def check_baseline(base):
@@ -231,75 +232,176 @@ def extension(doc, items):
     return with_history(backups, prior, frozen, source)
 
 
+def digest(obj):
+    return hashlib.sha256(canonical(obj)).hexdigest()
+
+
+def local_time(us):
+    return datetime.fromtimestamp(us // 1_000_000, ZoneInfo(LOCAL))
+
+
+def publications(doc, refs):
+    """Classify every managed publication, including those retired by rotation."""
+    history, base = doc["history"], doc["baseline"]
+    revisions = history["revisions"]
+    require(type(revisions) is dict and revisions.get(TIMER_REVISION) == 1 and all(
+        re.fullmatch("[0-9a-f]{40}", rev) and rev != "0" * 40 and type(fmt) is int and fmt in (1, 2)
+        for rev, fmt in revisions.items()), "revision")
+    prior = {p["db"]: p["date"] for p in base["daily"]}
+    require(list(prior.values()) == HISTORY and type(history["publications"]) is list, "daily")
+    by_id, scheduled = {}, []
+    by_day = defaultdict(list)
+    last = -1
+    for proof in history["publications"]:
+        require(set(proof) == {"db", "writer", "purpose", "revision", "created_us", "evidence"}, "writer")
+        key, writer, purpose = proof["db"], proof["writer"], proof["purpose"]
+        us, fmt = proof["created_us"], revisions.get(proof["revision"])
+        require(number(us, doc["cold"]["closed_us"]) and us > last and key not in by_id, "writer")
+        last = us
+        local = local_time(us)
+        day = local.date().isoformat()
+        require(fmt and ((writer == TIMER and purpose == "scheduled") or
+                         (writer == "ledger" and purpose == "scheduled" and fmt == 2) or
+                         (writer == "cli" and (purpose == "manual" or
+                                               (purpose == "predeploy" and fmt == 2)))), "writer")
+        if key in prior:
+            require(proof["evidence"] == base["schedule"] and writer == TIMER and
+                    prior[key] == day and fmt == 1, "baseline")
+        else:
+            refs.append(proof["evidence"])
+        if writer == TIMER:
+            require((local.hour, local.minute) >= TIMER_START, "timer")
+        if purpose == "scheduled":
+            require(not scheduled or scheduled[-1][0] < day, "daily")
+            # With shared receipts, any earlier publication in this destination
+            # forces a recheck (or refusal), never a second creation.
+            require(fmt == 1 or not by_day[day], "daily")
+            if day == DAY:
+                require(writer == TIMER and proof["revision"] == TIMER_REVISION and
+                        local.isoformat() == "2026-12-28T03:19:05+01:00", "timer")
+            scheduled.append((day, key))
+        by_id[key] = proof
+        by_day[day].append(proof)
+    require(any(day == DAY for day, _ in scheduled), "daily")
+    require([(p["date"], p["db"]) for p in doc["daily"]] == scheduled[-3:], "daily")
+    check_activations(doc, by_day, refs)
+    return by_id
+
+
+def check_activations(doc, by_day, refs):
+    """A timer may only reverify an earlier receipt, including a non-scheduled one."""
+    closed = doc["cold"]["closed_us"]
+    first, end = date.fromisoformat(DAY), local_time(closed).date()
+    timers, revisions = doc["timers"]["days"], doc["history"]["revisions"]
+    require(type(timers) is list and len(timers) == (end - first).days + 1, "daily")
+    for i, record in enumerate(timers):
+        day = (first + timedelta(days=i)).isoformat()
+        require(record["date"] == day, "daily")
+        proofs = by_day[day]
+        timer = next((p for p in proofs if p["writer"] == TIMER), None)
+        if timer:
+            require(record == dict(date=day, outcome="created", db=timer["db"]), "timer")
+            continue
+        refs.append(record["evidence"])
+        fields = {"date", "outcome", "evidence"}
+        if record["outcome"] == "rechecked":
+            require(set(record) == fields | {"db", "checked_us", "revision"} and
+                    revisions.get(record["revision"]) == 2, "timer")
+            us = record["checked_us"]
+            require(number(us, closed), "timer")
+            local = local_time(us)
+            latest = next((p for p in reversed(proofs) if p["created_us"] <= us), None)
+            require(local.date().isoformat() == day and (local.hour, local.minute) >= TIMER_START
+                    and latest and latest["db"] == record["db"]
+                    and revisions[latest["revision"]] == 2, "timer")
+        elif record["outcome"] == "pending":
+            due = record["due_us"]
+            require(set(record) == fields | {"due_us"} and day == end.isoformat()
+                    and number(due, 2**63 - 1) and due > closed, "timer")
+            local = local_time(due)
+            start = int(local.replace(hour=TIMER_START[0], minute=TIMER_START[1], second=0).timestamp()) * 1_000_000
+            require(local.date() == end and start <= due <= start + 600_000_000, "timer")
+        else:
+            require(set(record) == fields and record["outcome"] == "downtime", "timer")
+
+
+def check_current(current, backups):
+    """Match the separately inventoried destination to the producer's retention."""
+    # Original paths are publication metadata. Archived bytes are always in
+    # payload, including copies no longer present in the three-day destination.
+    rotated = any(b.source_identity is not None for b in backups)
+    if rotated:
+        # _retention uses manifest microseconds, falling back to legacy mtime.
+        newest = {}
+        for b in backups:
+            us = b.created_us if b.meta else b.db["mtime_ns"] // 1000
+            if b.day in newest:
+                require(us != newest[b.day][0], "archive")
+                if us < newest[b.day][0]:
+                    continue
+            newest[b.day] = us, b
+        backups = [newest[d][1] for d in sorted(newest)[-3:]]
+    expected = {r["id"] for b in backups for r in (b.db, b.checksum, b.meta) if r}
+    ids = current["items"]
+    require(type(ids) is list and len(ids) == len(expected) and set(ids) == expected, "current")
+
+
 def cold_extension(doc, items):
-    """Authenticate a new closed set, without asserting who wrote legacy pairs."""
-    base, cold, timers = doc["baseline"], doc["cold"], doc["timers"]
-    baseline_pin = os.environ[V2_PINS["baseline"]]
-    timers_pin = os.environ[TIMERS_PIN]
-    for obj, pin in ((base, baseline_pin), (timers, timers_pin), (cold, os.environ[COLD_PIN])):
-        require(hashlib.sha256(canonical(obj)).hexdigest() == pin, "pin")
+    """Bind the independent archive and current inventory to one closed capture."""
+    base, cold, history, current = (doc[k] for k in ("baseline", "cold", "history", "current"))
+    pins = {k: os.environ[name] for k, name in dict(V3_PINS, baseline=V2_PINS["baseline"]).items()}
+    require(all(digest(doc[k]) == pin for k, pin in pins.items()), "pin")
     check_baseline(base)
     require(base["evidence"]["sha256"] == os.environ[V2_PINS["w0b"]], "pin")
-    require(type(timers) is list and timers, "daily")
-    check_references(items, [base["evidence"], base["schedule"], cold["evidence"],
-                             *(t["evidence"] for t in timers)])
-    common = dict(snapshot_id=doc["snapshot_id"], timezone=LOCAL, source=cold["source"],
-                  baseline_sha256=baseline_pin)
-    closed = cold["closed_us"]
-    require(number(closed, 2**63 - 1) and cold == dict(
-        **common, root=doc["root"], closed_us=closed, evidence=cold["evidence"],
-        items_sha256=hashlib.sha256(canonical(doc["items"])).hexdigest(),
-        timers_sha256=timers_pin), "cold")
+    closed, identity = cold["closed_us"], cold["source_identity"]
+    require(number(closed, time.time_ns() // 1000) and all(
+        r["mtime_ns"] <= closed * 1000 for r in items.values() if r["original"]), "cold")
+    require(type(identity) is list and len(identity) == 2 and identity[1] != 0 and
+            all(number(n, 2**64 - 1) for n in identity), "source")
     source = next((r for r in items.values()
                    if r["role"] == "sqlite" and r["original"] == cold["source"]), None)
     require(source is not None, "source")
-    frozen, remaining = split_archive(base, items)
-    prior = base["daily"]
-    require([p["date"] for p in prior] == HISTORY, "daily")
-    folder = os.path.dirname(frozen[prior[-1]["db"]]["original"])
-    require(folder != "/", "archive")
+    common = dict(timezone=LOCAL, source=cold["source"], source_identity=identity,
+                  baseline_sha256=pins["baseline"])
+    require(cold == dict(**common, root=doc["root"], snapshot_id=doc["snapshot_id"],
+                         closed_us=closed, evidence=cold["evidence"], items_sha256=digest(doc["items"]),
+                         history_sha256=pins["history"], current_sha256=pins["current"],
+                         timers_sha256=pins["timers"]), "cold")
+    archive = [r for r in items.values() if r["role"] in ("legacy_db", "legacy_file")]
+    require(canonical(history) == canonical(dict(
+        **common, items_sha256=digest(archive), revisions=history["revisions"],
+        publications=history["publications"])), "archive")
+    binding = dict(snapshot_id=doc["snapshot_id"], history_sha256=pins["history"])
+    require(doc["timers"] == dict(**binding, days=doc["timers"]["days"]), "timer")
+    folder = current["directory"]
+    require(folder != "/" and current == dict(**binding, directory=folder, items=current["items"],
+                                               evidence=current["evidence"]), "current")
     check_folder(items, folder)
-    require(all(r["mtime_ns"] // 1000 <= closed for r in items.values() if r["original"]), "cold")
-
-    # Only independently attested timer triplets advance the scheduled history.
-    zone = ZoneInfo(LOCAL)
-    cutoff = datetime.fromtimestamp(closed // 1_000_000, zone)
-    scheduled = [(p["date"], p["db"], p["meta"]) for p in prior]
+    # W0B is a subset of the independent history, never a quota for current.
+    frozen, _ = split_archive(base, items)
+    refs = [base["evidence"], base["schedule"], cold["evidence"], current["evidence"]]
+    proofs = publications(doc, refs)
+    check_references(items, refs)
+    paths = {r["original"]: r for r in archive if r["role"] == "legacy_file"}
     backups = []
-    day = date.fromisoformat(DAY)
-    for timer in timers:
-        us = timer["created_us"]
-        require(number(us, closed) and timer == dict(
-            **common, date=day.isoformat(), writer=TIMER, revision=TIMER_REVISION,
-            created_us=us, evidence=timer["evidence"], items=timer["items"]), "timer")
-        local = datetime.fromtimestamp(us // 1_000_000, zone)
-        require(local.date() == day and (local.hour, local.minute) >= TIMER_START, "daily")
-        if timer["date"] == DAY:
-            require(local.isoformat() == "2026-12-28T03:19:05+01:00", "daily")
-        triple = partition(remaining, timer, 3)
-        check_group(triple)
-        scheduled.append((timer["date"], triple[0]["id"], triple[2]["id"]))
-        backups.append(Backup(timer["date"], *triple, source, us))
-        day += timedelta(days=1)
-    require(cutoff.date() < day or (cutoff.date() == day and
-            (cutoff.hour, cutoff.minute) < TIMER_START), "daily")
-    require([(p["date"], p["db"], p["meta"]) for p in doc["daily"]] == scheduled[-3:], "daily")
-
-    # The rest must consist solely of complete, independently inventoried pairs.
-    # mtime constrains the legacy local day, never publisher identity or order.
-    paths = {r["original"]: r for r in remaining.values() if r["role"] == "legacy_file"}
-    pair_days = set()
-    for db in remaining.values():
+    for db in archive:
         if db["role"] != "legacy_db":
             continue
-        checksum = paths.pop(db["original"] + ".sha256", None)
-        require(checksum is not None, "partition")
-        local_day = datetime.fromtimestamp(db["mtime_ns"] // 1_000_000_000, zone).date().isoformat()
-        require(local_day >= DAY, "archive")
-        pair_days.add(local_day)
-        backups.append(Backup(local_day, db, checksum, None, source, None))
-    require(not paths and all(t["date"] in pair_days for t in timers), "partition")
-    return with_history(backups, prior, frozen, source)
+        checksum = paths.pop(db["original"] + ".sha256")
+        meta = paths.pop(db["original"] + ".meta.json", None)
+        require(checksum["size"] <= 65536 and (not meta or meta["size"] <= 65536), "size")
+        proof = proofs.pop(db["id"], None)
+        require(bool(meta) == bool(proof), "partition")
+        us = proof["created_us"] if proof else None
+        day = local_time(us if proof else db["mtime_ns"] // 1000).date().isoformat()
+        require((db["id"] in frozen) == (day < DAY), "baseline")
+        modern = proof and history["revisions"][proof["revision"]] == 2
+        backups.append(Backup(day, db, checksum, meta, source, us, identity if modern else None))
+    require(not paths and not proofs, "partition")
+    # Preserve the known transition pair, without inventing a daily legacy writer.
+    require(any(b.day == DAY and not b.meta for b in backups), "archive")
+    check_current(current, backups)
+    return backups
 
 
 def inventory(data, root):
@@ -308,7 +410,7 @@ def inventory(data, root):
     version = doc["version"]
     require(type(version) is int and version in (1, 2, 3) and doc["root"] == root)
     if version != 3:
-        require(COLD_PIN not in os.environ and TIMERS_PIN not in os.environ, "pin")
+        require(not any(name in os.environ for name in V3_PINS.values()), "pin")
     if version == 1:
         require(not any(name in os.environ for name in V2_PINS.values()), "pin")
         fixed = FIXED
@@ -317,7 +419,7 @@ def inventory(data, root):
         fixed = V2_FIXED
     else:
         require(not any(V2_PINS[k] in os.environ for k in ("inspector", "timer")), "pin")
-        fields.update(("baseline", "cold", "timers"))
+        fields.update(("baseline", *V3_PINS))
         fixed = {k: v for k, v in FIXED.items() if k not in ("legacy_db", "legacy_file")}
     require(set(doc) == fields)
     require(re.fullmatch("[a-f0-9]{32}", doc["snapshot_id"]))
@@ -487,7 +589,7 @@ def tracker_state(db, journal):
 
 
 def check_producer(backup, observed):
-    """Only the deployed ad37de08 pair and 67f7d55f triplet wire formats."""
+    """Reconstruct the exact legacy pair or approved managed publication."""
     db = backup.db
     seq, control, journal = observed[db["id"]]
     path = db["original"]
@@ -526,11 +628,31 @@ def check_producer(backup, observed):
     meta = dict(**common, format_version=1, verified=True, created_at=stamp, created_us=us,
                 source_db_name=os.path.basename(backup.source["original"]), journal_mode="delete",
                 verify_result=verification)
+    if backup.source_identity is not None:
+        meta.update(format_version=2, source_identity=backup.source_identity)
     require(observed[backup.meta["id"]] == canonical(meta) + b"\n", "timer")
     if backup.created_us is not None:
         # The current capture follows the pinned timer on the same insert-only ledger.
         source_seq, _, _ = observed[backup.source["id"]]
         require(source_seq >= seq, "source")
+
+
+def check_sequence(backups, observed):
+    """One attested insert-only ledger. Pair mtime proves only the local day."""
+    days = defaultdict(list)
+    for backup in backups:
+        days[backup.day].append(backup)
+    previous = 0
+    for day in sorted(days):
+        highest = previous
+        # Compare pairs to surrounding days, never infer their intraday order.
+        for b in sorted(days[day], key=lambda b: b.created_us or 0):
+            seq = observed[b.db["id"]][0]
+            require(previous <= seq <= observed[b.source["id"]][0], "sequence")
+            highest = max(highest, seq)
+            if b.meta:
+                previous = seq
+        previous = highest
 
 
 def restore(stream, size, unchanged, tracker, cold):
@@ -657,8 +779,8 @@ def run(root, payload, action):
         restored += row["role"] in DB_ROLES
     for backup in backups:
         check_producer(backup, observed)
-        if cold:
-            require(observed[backup.source["id"]][0] >= observed[backup.db["id"]][0], "source")
+    if cold:
+        check_sequence(backups, observed)
     require(audit(root, payload, items) == files, "race")
     unchanged()
     if seal:
