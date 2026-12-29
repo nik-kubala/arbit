@@ -1232,6 +1232,62 @@ def test_prematch_snapshot_delta_and_mapping_cache():
     assert events[0].markets["totals_6.5"]["over"][0].updated == NOW - 100      # ostatné bez falošného obnovenia
 
 
+def test_prematch_reuses_only_unchanged_markets_after_overview():
+    """Tri čerstvé trhy z prehľadu neobnovia už exspirovaný zvyšok detailu."""
+    from dataclasses import asdict
+    from ...fortuna.prematch import PrematchEngine
+    from ...ingestion.coverage import measure
+
+    overview = next(rows for rows in load("overview_batching.json").values() if len(rows) == 2)
+    for (name, fid), count in zip(DETAIL_FILES[:2], (1706, 166)):
+        detail, _ = parse_markets(load(name), fm.REST, "detail", NOW)
+        fx = fixture_for(fid, detail, NOW)
+        view = View(fx, None, tuple(detail), NOW, detail_at=NOW, detail_ids=frozenset(m.id for m in detail))
+        clock = Clock(NOW)
+        adapter, engine, store = prematch_adapter([view], clock=clock)
+        snapshot, = adapter.collect()
+        assert store.apply(snapshot).status == "applied"
+        first, = snapshot.fixtures
+        clock.t += 241
+        incoming, _ = parse_markets(overview[fid], fm.REST, "overview", clock.t, fixture_id=fid)
+        side = tuple(replace(m, overview_request=(clock.t - .5, True)) for m in incoming)
+        merged = PrematchEngine._merge_additive(view.markets, side)
+        engine._views = [replace(view, markets=merged, overview_at=clock.t)]
+        batch, = adapter.collect()
+        assert store.apply(batch).status == "applied"
+        updated, = batch.fixtures
+        assert len(updated.markets) == count and updated.confirmed_at == NOW
+        assert sum(a is b for a, b in zip(first.markets, updated.markets)) == count - 3
+        assert measure(store.sources("FortunaSK")[0], clock.t)["expired"] == 1
+        events, report = bridge.export(store, "FortunaSK", False, clock.t)
+        assert len(events) == 1 and len(events[0].markets) == 3 and report.market_rejections["stale"] > 0
+        # Rovnosť dataclass vynecháva extra vrátane času výberu. Porovnaj aj tie s plným mapovaním.
+        expected = mapping.fixture(fx, None, merged, live=False, confirmed_at=NOW, max_age=240.,
+                                   market_time=lambda m: (m.received_at, 240.))
+        assert asdict(updated) == asdict(expected)
+        # Rovnaký objekt trhu môže mať v novom pásme kratšiu platnosť.
+        engine.intervals = {"detail": 60., "side_overview": 60.}
+        shorter, = adapter.collect()[0].fixtures
+        assert all(m.max_age == 120. for m in shorter.markets)
+        # Rovnaké ID a čas nestačia pri zmene výberu ani pri zmene účastníkov.
+        m = next(m for m in merged if m.endpoint == "detail" and m.outcomes and m.outcomes[0].available)
+        changed = replace(m, outcomes=(replace(m.outcomes[0], display_type="SUSPENDED"), *m.outcomes[1:]))
+        engine._views = [replace(view, markets=tuple(changed if x is m else x for x in merged), overview_at=clock.t)]
+        delta, = adapter.collect()[0].fixtures
+        assert not next(x for x in delta.markets if x.id == m.id).selections[0].offered
+        engine._views = [replace(engine._views[0], fixture=replace(fx, participants=()))]
+        relisted, = adapter.collect()[0].fixtures
+        assert any(a.semantics is not None and b.semantics is None
+                   for a, b in zip(delta.markets, relisted.markets))
+        # Duplicitné ID v predchádzajúcej snímke posúva pozície namapovaných trhov.
+        a, b = detail[:2]
+        engine._views = [replace(view, markets=(a, a, b))]
+        adapter.collect()
+        engine._views = [replace(view, markets=(b, a))]
+        reordered, = adapter.collect()[0].fixtures
+        assert [x.id for x in reordered.markets] == [b.id, a.id]
+
+
 def test_provider_freshness_and_partial():
     """Vek kurzu podľa kanála trhu a priebežné dáta (starý `test_provider_freshness_and_partial`)."""
     clock = Clock(NOW)
@@ -2550,6 +2606,7 @@ def run() -> None:
     test_equivalence_live_replay()
     test_recorded_is_offline_and_valid()
     test_prematch_snapshot_delta_and_mapping_cache()
+    test_prematch_reuses_only_unchanged_markets_after_overview()
     test_provider_freshness_and_partial()
     test_prematch_coverage_gaps_list_every_restriction()
     test_prematch_unusable_when_thread_dies_or_http_is_blocked()
