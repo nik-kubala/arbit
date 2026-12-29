@@ -63,7 +63,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   reports, screenshots, fixtures, diffs and delegated prompts. Raw HAR files and production state never enter Git.
 - **Deploy** only with owner authorization. Before: identify the deployed revision per service, back up config and
   learned state, require `rollback.py --check` rc=0. Restart only affected units.
-- **BetTracker:** pred každou [studenou snímkou v3](tools/ops/recovery/README.md#studená-snímka-v3)
+- **BetTracker:** pre nové riziko použi [aktuálnu zhodu výpisu](docs/redesign-bettracker-api.md#kontá-a-účtovanie)
+  z `bettracker_accounts.CURRENT_ACCOUNTS`. Zachovaj zápis faktov aj pri rozpore.
+  Pred každou [studenou snímkou v3](tools/ops/recovery/README.md#studená-snímka-v3)
   zastav časovač, počkaj na dobeh zálohy a odstav Inspector, collection, LIVE a všetky služby so
   zápisom alebo otvorenou DB. Over výlučnosť, celý nezávislý archív mimo rotácie a posledné tri skutočné
   plánované body. Iba pri historickej dvojici bez metadát môže chýbať auditd o autorstve. V1/v2 nemeň.

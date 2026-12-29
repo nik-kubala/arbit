@@ -221,6 +221,7 @@ def test_full_pro_endpoints_and_security():
             new_acc = _cmd(co, "account", book="fortuna", alias="extra", currency="EUR", scale=2)["detail"]["account"]
 
             # Owner deposit + withdrawal on acc_ids[0] (must NOT look like drawdown!)
+            clock.advance(1)  # Both movements follow the opening statement.
             ev_dep = {"type": "account_statement", "reference": "dep-1", "at_us": clock.us()}
             _cmd(co, "cash", account=acc_ids[0], kind="deposit", amount_minor=5000,
                  effective_us=clock.us(), evidence=ev_dep)

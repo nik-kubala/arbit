@@ -40,6 +40,8 @@ def http_race(f):
         ev = dict(type='account_statement', reference='deposit'+str(i), at_us=now)
         f.act('cash', account=aid, kind='deposit', amount_minor=40000, effective_us=now, evidence=ev)
         f.act('reconcile', account=aid, statement_minor=50000, observed_us=now, reason='výpis', evidence=ev)
+    f.refresh(1)  # Prijatie po výpise; oba návrhy rezervácie musia byť prípustné.
+    now = f.clock.us()
     f.act('record_external', account=f.accounts[0], submission='accepted',
           snapshot=dict(sport='tennis', home='X', away='Y', event_id='other', canonical_market='other'),
           native=dict(bookmaker='Tipos', outcome='home', description='výpis', source='prematch',

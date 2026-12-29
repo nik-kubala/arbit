@@ -57,8 +57,35 @@ def _policy(db, account):
     return dict(row), json.loads(row["rules"])
 
 
-_EFFECTIVE = ("e.reverses IS NULL AND NOT EXISTS "
+# Nearly all events have NULL reverses. Let SQLite prefer the observation-time
+# and account indexes over scanning that large range of the reverses index.
+_EFFECTIVE = ("likely(e.reverses IS NULL) AND NOT EXISTS "
               "(SELECT 1 FROM events r WHERE r.reverses = e.seq)")
+
+_BOOK_AT = f"""SELECT COALESCE(SUM(x.cash),0) FROM entries x JOIN events e ON e.seq=x.seq
+               WHERE x.account={{account}} AND {_EFFECTIVE} AND e.effective_us<={{observed}}"""
+
+
+def _book_at(db, account, observed_us):
+    return db.execute(_BOOK_AT.format(account="?", observed="?"), (account, observed_us)).fetchone()[0]
+
+
+# Current decisions only. The last match at the stored observation and the
+# effective book must agree in the same SQLite snapshot. A missing event cannot
+# establish a contradiction on a legacy row. Never fall back to an earlier seq.
+CURRENT_ACCOUNTS = f"""(
+    SELECT a.id, a.book, a.alias, a.currency, a.scale, a.status, a.version,
+           CASE WHEN (
+               SELECT json_extract(e.data,'$.statement_minor') <>
+                      ({_BOOK_AT.format(account="a.id", observed="a.reconciled_us")})
+               FROM events e
+               WHERE e.effective_us=a.reconciled_us AND e.account=a.id
+                 AND e.kind='reconcile' AND {_EFFECTIVE}
+                 AND json_extract(e.data,'$.matched')=1
+               ORDER BY e.seq DESC LIMIT 1
+           ) THEN NULL ELSE a.reconciled_us END AS reconciled_us
+    FROM accounts a
+)"""
 
 
 def _sums(db, account, *, since=None, until=None, op=None):
@@ -231,7 +258,7 @@ def accounts(db, now_us, *, exclude_op=None):
     rows = []
     day_s, day_e = _boundaries(now_us, "day")
     week_s, week_e = _boundaries(now_us, "week")
-    for acc in db.execute("SELECT * FROM accounts ORDER BY book, alias, currency"):
+    for acc in db.execute(f"SELECT * FROM {CURRENT_ACCOUNTS} ORDER BY book, alias, currency"):
         acc = dict(acc)
         prow, rules = _policy(db, acc["id"])
         rev = prow["rev"] if prow else None
@@ -459,11 +486,13 @@ def _status(tx, data):
         if not evd or evd.get("type") == "operator_attestation":
             raise _invalid("Ukončenie obmedzenia vyžaduje doložený dôkaz, nie len atestáciu")
     if target == "active":
-        if row["reconciled_us"] is None:
+        reconciled = tx.db.execute(
+            f"SELECT reconciled_us FROM {CURRENT_ACCOUNTS} WHERE id=?", (acc,)).fetchone()[0]
+        if reconciled is None:
             raise BetError("not_actionable", 422,
                            "Aktivácia vyžaduje zosúladený výpis")
         _, rules = _policy(tx.db, acc)
-        if rules and tx.now - row["reconciled_us"] > rules["max_balance_age_s"] * 1_000_000:
+        if rules and tx.now - reconciled > rules["max_balance_age_s"] * 1_000_000:
             raise BetError("not_actionable", 422, "Rekonciliácia účtu je zastaraná")
     if target == "restricted":
         tx.db.execute("UPDATE accounts SET status=?, reconciled_us=NULL WHERE id=?",
@@ -520,14 +549,6 @@ def _cash(tx, data):
     tx.account = acc
     tx.touch("accounts", acc)
     return {"account": acc, "cash": _sums(tx.db, acc)["cash"]}
-
-
-def _book_at(db, account, observed_us):
-    row = db.execute(
-        f"SELECT COALESCE(SUM(x.cash),0) c FROM entries x JOIN events e ON e.seq=x.seq"
-        f" WHERE x.account=? AND {_EFFECTIVE} AND e.effective_us<=?",
-        (account, observed_us)).fetchone()
-    return row["c"]
 
 
 def _reconcile(tx, data):

@@ -185,6 +185,7 @@ def blocked_continuation(f, cause):
 
 
 def external_overlap(f):
+    f.refresh(1)  # Prijatie až po výpise, aby sa test dostal ku kontrole prekrytia.
     a = f.accounts[0]
     fields = f.selection['legs'][0]
     native = dict(zip(('bookmaker', 'source', 'fixture', 'market_id', 'selection_id', 'outcome'), fields))

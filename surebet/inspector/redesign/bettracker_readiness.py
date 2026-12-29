@@ -543,7 +543,7 @@ def readiness_report(
             stale_accounts_count += 1
             blockers.append({
                 "code": "stale_statement",
-                "label": "Výpis konta chýba alebo je zastaraný",
+                "label": "Chýba zhoda s aktuálnym výpisom konta",
                 "remediation": "Porovnaj zostatok s výpisom stávkovky (reconcile) alebo importuj výpis CSV/XLSX.",
                 "target_view": "accounts",
                 "target_id": aid,
@@ -665,7 +665,7 @@ def readiness_report(
                 else (
                     "Zatiaľ nie je založené žiadne konto."
                     if active_count == 0
-                    else f"{stale_accounts_count} z {active_count} kont má zastaraný alebo chýbajúci výpis."
+                    else f"Kontá bez zhody s aktuálnym výpisom: {stale_accounts_count} z {active_count}."
                 )
             ),
             "remediation": None if (active_count > 0 and stale_accounts_count == 0) else "Porovnaj zostatky v Kontách alebo nahraj CSV/XLSX výpis.",

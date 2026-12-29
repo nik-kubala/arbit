@@ -98,8 +98,9 @@ def control(tx, data):
         conflict(current['stopped'] and not db.execute("SELECT 1 FROM tickets WHERE submission='unknown'").fetchone())
         conflict(not db.execute('SELECT 1 FROM reviews WHERE resolved_seq IS NULL').fetchone())
         if current['restore_pending']:
+            from .bettracker_accounts import CURRENT_ACCOUNTS
             marker = db.execute("SELECT seq,recorded_us FROM events WHERE kind='restore' ORDER BY seq DESC LIMIT 1").fetchone()
-            conflict(marker is not None and not db.execute('''SELECT 1 FROM accounts a WHERE NOT EXISTS (
+            conflict(marker is not None and not db.execute(f'''SELECT 1 FROM {CURRENT_ACCOUNTS} a WHERE NOT EXISTS (
                 SELECT 1 FROM events e WHERE e.account=a.id AND e.kind='reconcile' AND e.seq>?
                 AND e.effective_us>=? AND e.effective_us=a.reconciled_us
                 AND json_extract(e.data,'$.matched')=1)''', tuple(marker)).fetchone())
