@@ -1,0 +1,374 @@
+// Reálny klient a potvrdzovací dialóg, iba syntetický DOM a odpovede v pamäti.
+import { strict as assert } from "node:assert";
+import { webcrypto } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { test } from "node:test";
+import { createContext, runInContext } from "node:vm";
+
+const source = readFileSync(new URL("./bettracker.js", import.meta.url), "utf8");
+const ticket = (id, changes = {}) => ({
+  id, op: "op", account: "fixture", submission: "legacy_unverified", legacy_status: "unreviewed",
+  result: "none", decisions: [], version: 1, op_version: 2, ...changes,
+});
+const target = ticket("target");
+const fresh = ticket("target", { version: 4, op_version: 5 });
+const other = ticket("other");
+const overview = (version) => ({ control: version, accounts: [{ id: "fixture", currency: "EUR", version }] });
+const page = (as_of_seq, items, next_cursor = null) => ({ as_of_seq, items, next_cursor });
+const conflict = { status: 409, error: "stale_version" };
+const actions = { legacy_confirm: "lg-ext-target", legacy_exclude: "lx-reason-target" };
+
+function client(...responses) {
+  const dom = new Map(), events = {}, calls = [];
+  let forms = [];
+  class Element {
+    constructor(id = "", dataset = {}) {
+      Object.assign(this, { id, dataset, value: "", handlers: {}, elements: [], type: "text" });
+    }
+    setAttribute() {}
+    removeAttribute() {}
+    focus() {}
+    addEventListener(name, fn) { this.handlers[name] = fn; }
+    matches(sel) { return sel === "#view input, #view select, #view textarea"; }
+    closest(sel) {
+      if (sel === "#legacy-slot" && this.form) return dom.get("legacy-slot");
+      if (sel === "[data-action]" && this.dataset.action) return this;
+      return null;
+    }
+    querySelector(sel) {
+      if (this.id === "legacy-slot") {
+        const row = sel.match(/^\[data-lg-(decisions|credits)="(.+)"\]$/);
+        if (row) return forms.find(f => f.dataset.ticket === row[2]).querySelector(`[data-lg-${row[1]}]`);
+      }
+      if (sel === "[data-lg-decisions]" || sel === "[data-lg-credits]") {
+        this.boxes ??= {};
+        return this.boxes[sel] ??= Object.assign(new Element(), { form: this });
+      }
+      return null;
+    }
+    querySelectorAll(sel) {
+      if (this.id === "legacy-slot") return forms.filter(f => sel === `[data-form='${f.dataset.form}']`);
+      if (sel === "[data-lgd-result]") return this.elements.filter(el => "lgdResult" in el.dataset);
+      if (sel === "[data-lgc-cost]") return this.elements.filter(el => "lgcCost" in el.dataset);
+      return [];
+    }
+    insertAdjacentHTML(where, html) {
+      assert.equal(where, "beforeend");
+      for (const [, tag, attrs] of html.matchAll(/<(input|select) ([^>]*)>/g)) {
+        const el = new Element(attrs.match(/\bid="([^"]+)"/)?.[1]);
+        el.form = this.form ?? this;
+        el.type = tag === "select" ? "select-one" : attrs.match(/type="([^"]+)"/)?.[1] ?? "text";
+        el.value = attrs.match(/value="([^"]+)"/)?.[1] ?? "";
+        const data = attrs.match(/data-(lg[dc])-([a-z]+)="(\d+)"/);
+        if (data) el.dataset[data[1] + data[2][0].toUpperCase() + data[2].slice(1)] = data[3];
+        this.elements.push(el);
+        if (this.form) this.form.elements.push(el);
+      }
+    }
+    set innerHTML(html) {
+      if (this.id === "view") {
+        forms = [];
+        for (const id of ["ticket-filters", "legacy-slot"]) {
+          dom.delete(id);
+          if (html.includes(`id="${id}"`)) dom.set(id, new Element(id));
+        }
+      }
+      if (this.id !== "legacy-slot") return;
+      forms = [];
+      for (const [, action, ticket, body] of html.matchAll(/<form [^>]*data-form="([^"]+)" data-ticket="([^"]+)">([\s\S]*?)<\/form>/g)) {
+        const form = new Element("", { form: action, ticket });
+        forms.push(form);
+        form.insertAdjacentHTML("beforeend", body);
+      }
+    }
+  }
+  const fields = () => forms.flatMap(form => form.elements);
+  const field = id => fields().find(el => el.id === id);
+  function get(id) {
+    if (field(id)) return field(id);
+    if (!dom.has(id) && !["legacy-slot", "ticket-filters"].includes(id)) dom.set(id, new Element(id));
+    return dom.get(id) ?? null;
+  }
+  const document = {
+    body: new Element(), getElementById: id => field(id) ?? null,
+    addEventListener(type, cb) { (events[type] ??= []).push(cb); },
+    querySelector: sel => get(sel.slice(1)),
+    querySelectorAll: sel => sel === "#view [data-edited]" ? fields().filter(el => el.dataset.edited) : [],
+  };
+  const ctx = createContext({
+    document, location: { hash: "", pathname: "/", search: "" }, history: {}, Intl, URLSearchParams,
+    crypto: webcrypto, AbortController, setTimeout, clearTimeout, clearInterval() {}, addEventListener() {},
+    CSS: { escape: String },
+    async fetch(url, { method, body }) {
+      const [path, query] = url.split("?");
+      calls.push({ method, path, query: Object.fromEntries(new URLSearchParams(query)), body: body && JSON.parse(body) });
+      const next = responses.shift();
+      const data = await (typeof next === "function" ? next() : next);
+      if (!data || data instanceof Error) throw new Error("offline");
+      const status = data.status ?? 200;
+      return { status, ok: status === 200, json: async () => structuredClone(data) };
+    },
+  });
+  ctx.window = ctx;
+  runInContext(source, ctx);
+  const state = runInContext("S", ctx);
+  state.key = true;
+  state.view = "tickets";
+  function edit(id, value) {
+    const el = typeof id === "string" ? get(id) : id;
+    el.value = value;
+    for (const handler of events.input) handler({ target: el });
+    if (el.id.startsWith("f-")) get("ticket-filters").handlers.input?.({ target: el });
+  }
+  const posts = () => calls.filter(c => c.method === "POST").map(c => c.body);
+  async function submit(action, ticket = "target") {
+    const before = posts().length;
+    const form = forms.find(f => f.dataset.form === action && f.dataset.ticket === ticket);
+    const done = form.handlers.submit({ preventDefault() {} });
+    const ok = get("confirm-ok"), check = get("confirm-check");
+    assert.equal(get("confirm-overlay").hidden, false);
+    assert.equal(ok.disabled, true);
+    assert.equal(posts().length, before);
+    check.checked = true;
+    check.handlers.change();
+    assert.equal(ok.disabled, false);
+    ok.handlers.click();
+    await done;
+    assert.equal(posts().length, before + 1);
+  }
+  const more = () => Promise.all(events.click.map(fn => fn({ target: new Element("", { action: "tickets-more" }) })));
+  function add(action) {
+    const button = new Element("", { action, ticket: "target" });
+    button.form = field(actions.legacy_confirm).form;
+    button.closest = sel => ["[data-action]", `[data-action='${action}']`].includes(sel) ? button : null;
+    get("legacy-slot").handlers.click({ target: button });
+  }
+  return { ctx, state, calls, field, get, edit, submit, posts, more, add };
+}
+
+const reason = actions.legacy_exclude;
+async function waiting(...responses) {
+  const app = client(overview(1), page(10, [target]), conflict, overview(3), page(20, [other], "next"), ...responses);
+  await app.ctx.renderView();
+  app.edit(reason, "upravené");
+  await app.submit("legacy_exclude");
+  assert.equal(app.field(reason), undefined);
+  return app;
+}
+
+test("409: aj pri presune na prvú stranu sa obnovia iba upravené polia", async () => {
+  const app = client(overview(1), page(10, [other], "old"), page(10, [target]), conflict, overview(3), page(20, [fresh]));
+  await app.ctx.renderView();
+  await app.more();
+  app.edit(reason, "upravené");
+  app.field("lx-ev-target-ref").value = "bez úpravy";
+  await app.submit("legacy_exclude");
+  assert.equal(app.field(reason).value, "upravené");
+  assert.equal(app.field("lx-ev-target-ref").value, "");
+  assert.equal(app.field(actions.legacy_confirm).value, "");
+});
+
+for (const [label, rows] of [
+  ["iné konto", [ticket("target", { account: "changed" })]],
+  ["iná operácia", [ticket("target", { op: "changed" })]],
+  ["rozhodnutie", [ticket("target", { decisions: [{ result: "lost" }] })]],
+  ["duplicitné ID", [fresh, fresh]],
+  ["iné ID", [ticket("target-2")]],
+  ["vybavený tiket", [ticket("target", { legacy_status: "excluded" })]],
+]) {
+  test(`409: ani na prvej strane sa vstup nevráti – ${label}`, async () => {
+    const app = client(overview(1), page(10, [target]), conflict, overview(3), page(20, rows));
+    await app.ctx.renderView();
+    app.edit(reason, "upravené");
+    await app.submit("legacy_exclude");
+    assert.ok(!app.field(reason)?.value);
+    assert.ok(!app.field("lx-reason-target-2")?.value);
+    assert.equal(app.posts().length, 1);
+  });
+}
+
+test("tickets-more: úprava počas načítavania vyhrá, duplicitný tiket vstup nedostane", async () => {
+  const app = client(overview(1), page(10, [target, other], "old"), page(10, [other]));
+  await app.ctx.renderView();
+  app.edit(reason, "skôr");
+  app.edit("lx-reason-other", "duplicitný");
+  const next = app.more();
+  app.edit(reason, "neskôr");
+  await next;
+  assert.equal(app.field(reason).value, "neskôr");
+  assert.equal(app.field("lx-reason-other").value, "");
+});
+
+test("tickets-more: zachová aj editované polia pridaných rozhodnutí a platieb bez ID", async () => {
+  const app = client(overview(1), page(10, [target], "next"), page(10, [other]));
+  await app.ctx.renderView();
+  app.add("lg-add-decision");
+  app.add("lg-add-credit");
+  const row = key => app.field(actions.legacy_confirm).form.elements.find(el => el.dataset[key] === "0");
+  app.edit(row("lgdResult"), "lost");
+  app.edit(row("lgcFee"), "rozpracované");
+  app.edit("lgd-ev-target-0-ref", "syntetika");
+  await app.more();
+  assert.equal(row("lgdResult")?.value, "lost");
+  assert.equal(row("lgcFee")?.value, "rozpracované");
+  assert.equal(app.field("lgd-ev-target-0-ref").value, "syntetika");
+});
+
+for (const status of [401, 403, "lock"]) {
+  test(`rozpracované vstupy po ${status} neprežijú ani neskorú odpoveď`, async () => {
+    const app = await waiting(status === "lock" ? page(20, [fresh]) : { status }, overview(6), page(30, [fresh]));
+    const next = app.more();
+    if (status === "lock") app.ctx.lock();
+    await next;
+    assert.equal(app.state.key, null);
+    assert.equal(app.field(reason), undefined);
+    assert.equal(app.get("ticket-filters"), null);
+    app.state.key = true;
+    await app.ctx.renderView();
+    assert.equal(app.field(reason).value, "");
+  });
+}
+
+test("zmena filtra aj s návratom na pôvodnú hodnotu zruší čakajúci vstup", async () => {
+  const app = await waiting(page(20, [fresh]));
+  app.edit("f-sport", "tennis");
+  app.edit("f-sport", "");
+  await app.more();
+  assert.equal(app.field(reason).value, "");
+});
+
+test("súbežná navigácia zruší starú odpoveď aj čakajúci vstup", async () => {
+  const app = await waiting(page(20, [fresh]), overview(4), page(30, [fresh]));
+  const next = app.more();
+  app.state.view = "accounts";
+  await next;
+  assert.equal(app.field(reason), undefined);
+  app.state.view = "tickets";
+  await app.ctx.renderView();
+  assert.equal(app.field(reason).value, "");
+});
+
+test("zmena filtra počas načítavania nedovolí starej strane prepísať novú", async () => {
+  const response = Promise.withResolvers();
+  const app = await waiting(response.promise, page(30, [fresh]));
+  const next = app.more();
+  app.edit("f-sport", "tennis");
+  await app.ctx.renderTickets();
+  response.resolve(page(20, [fresh]));
+  await next;
+  assert.equal(app.state.ticketAsOf, 30);
+  assert.equal(app.state.ticketItems.length, 1);
+  assert.equal(app.field(reason).value, "");
+});
+
+test("chyba siete pri ďalšej strane zruší čakajúci vstup", async () => {
+  const app = await waiting(new Error(), page(20, [fresh]));
+  await app.more();
+  await app.more();
+  assert.equal(app.field(reason).value, "");
+});
+
+test("dvojklik pri stránkovaní nezduplikuje dáta ani neobnoví čakajúci vstup", async () => {
+  const app = await waiting(page(20, [fresh]));
+  await Promise.all([app.more(), app.more()]);
+  assert.equal(app.state.ticketItems.length, 2);
+  assert.equal(app.field(reason).value, "");
+  assert.equal(app.calls.length, 6);
+});
+
+test("úspešný zápis zruší aj vstup čakajúci na inú stranu", async () => {
+  const app = await waiting({ status: 200 }, page(30, [other], "after"), page(30, [fresh]));
+  app.edit("lx-reason-other", "iné");
+  await app.submit("legacy_exclude", "other");
+  await app.more();
+  assert.equal(app.posts()[1].data.ticket, "other");
+  assert.equal(app.field(reason).value, "");
+});
+
+test("rozhodnutie rozpoznané v detaile zabráni obnove zo staršieho zoznamu", async () => {
+  const app = client(overview(1), page(10, [target], "next"),
+    page(20, [ticket("target", { legacy_status: "confirmed" })]), page(10, [other]));
+  await app.ctx.renderView();
+  app.edit(reason, "upravené");
+  await app.ctx.showTicketDetail("target");
+  await app.more();
+  assert.equal(app.field(reason).value, "");
+});
+
+test("oneskorený prehľad po 409 neprepíše verzie z novšieho zobrazenia", async () => {
+  const delayed = Promise.withResolvers(), requested = Promise.withResolvers();
+  const app = client(overview(1), page(10, [target]), conflict,
+    () => { requested.resolve(); return delayed.promise; }, overview(7), page(30, [fresh]));
+  await app.ctx.renderView();
+  app.edit(reason, "upravené");
+  const pending = app.submit("legacy_exclude");
+  await requested.promise;
+  await app.ctx.renderView();
+  delayed.resolve(overview(3));
+  await pending;
+  assert.equal(app.field(reason).value, "");
+  assert.equal(app.state.versions.control, 7);
+  assert.equal(app.state.versions.accounts.fixture, 7);
+});
+
+for (const replies of [[new Error()], [overview(3), new Error()]]) {
+  test(`409: neúspešná obnova ${replies.length === 1 ? "prehľadu" : "tiketov"} nesprístupní starý formulár`, async () => {
+    const app = client(overview(1), page(10, [target]), conflict, ...replies);
+    await app.ctx.renderView();
+    app.edit(reason, "upravené");
+    await app.submit("legacy_exclude");
+    assert.equal(app.field(reason), undefined);
+    assert.equal(app.posts().length, 1);
+    assert.match(app.get("banner").textContent, /nepodarilo/);
+  });
+}
+
+for (const [action, id] of Object.entries(actions)) {
+  test(`${action}: ďalšia strana ponechá upravené pole správneho tiketu`, async () => {
+    const app = client(overview(1), page(10, [target], "next"), page(10, [other]));
+    await app.ctx.renderView();
+    app.edit(id, "upravené");
+    await app.more();
+    assert.deepEqual(app.calls.at(-1).query, { limit: "50", cursor: "next", as_of_seq: "10" });
+    assert.equal(app.field(id).value, "upravené");
+    assert.equal(app.field(id.replace("target", "other")).value, "");
+    assert.equal(app.posts().length, 0);
+  });
+
+  test(`${action}: po 409 počká na ďalšie strany a nové potvrdenie s čerstvými verziami`, async () => {
+    const app = client(overview(1), page(10, [other], "old"), page(10, [target]), conflict,
+      overview(3), page(20, [other], "new"), page(20, [ticket("middle")], "last"), page(20, [fresh]),
+      { status: 200 }, page(30, [fresh]));
+    await app.ctx.renderView();
+    await app.more();
+    app.edit(id, "upravené");
+    const evidence = action === "legacy_confirm" ? "lg-ev-target" : "lx-ev-target";
+    app.edit(evidence + "-type", "account_history");
+    app.edit(evidence + "-ref", "syntetika");
+    await app.submit(action);
+    assert.match(app.get("banner").textContent, /Verzia sa medzitým zmenila/);
+    assert.deepEqual(app.calls.map(c => c.path.split("/").at(-1)), ["overview", "tickets", "tickets", "command", "overview", "tickets"]);
+    assert.deepEqual(app.calls.at(-1).query, { limit: "50" });
+    assert.equal(app.field(id), undefined);
+    assert.equal(app.field(id.replace("target", "other")).value, "");
+    await app.more();
+    assert.equal(app.field(id), undefined);
+    await app.more();
+    assert.deepEqual(app.calls.at(-1).query, { limit: "50", cursor: "last", as_of_seq: "20" });
+    assert.equal(app.field(id).value, "upravené");
+    assert.equal(app.field(id).dataset.edited, "1");
+    assert.equal(app.field(evidence + "-type").value, "account_history");
+    assert.equal(app.field(evidence + "-ref").value, "syntetika");
+    assert.equal(app.posts().length, 1);
+    app.edit(id, "skontrolované");
+    await app.submit(action);
+    const [first, second] = app.posts();
+    assert.notEqual(first.request_id, second.request_id);
+    assert.deepEqual(first.expected, { op: 2, ticket: 1, accounts: { fixture: 1 }, control: 1 });
+    assert.deepEqual(second.expected, { op: 5, ticket: 4, accounts: { fixture: 3 }, control: 3 });
+    assert.equal(second.action, action);
+    assert.equal(second.data.ticket, "target");
+    assert.equal(second.data.reason ?? second.data.accept.external_id, "skontrolované");
+    assert.equal(app.field(id).value, "");
+  });
+}
