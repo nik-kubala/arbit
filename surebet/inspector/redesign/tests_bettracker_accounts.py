@@ -1,4 +1,4 @@
-"""Offline tests for bettracker_accounts (fake tx per bt-contract interface).
+"""Offline tests for bettracker_accounts (fake tx and isolated SQLite Ledger).
 
 Parent runs this via run(). No production DB, no network.
 """
@@ -6,13 +6,19 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import tempfile
+import threading
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from surebet.inspector.redesign._test_sqlite import memory_db, with_databases
-from .bettracker_accounts import accounts, apply, ensure_health_reviews
-from .bettracker_store import BetError, _json
+from .bettracker_accounts import _adjust, accounts, apply, ensure_health_reviews
+from .bettracker_schema import migrate
+from .bettracker_store import BetError, Ledger, V2_BOOK_KEYS, _json
 
 TZ = ZoneInfo("Europe/Bratislava")
 
@@ -661,10 +667,322 @@ def test_adjust_document_idempotency_and_conflict():
     assert db.execute("SELECT COUNT(*) FROM entries").fetchone()[0] == entries_before
 
 
+_MOVE = rules()["stake_min"]
+_OPENING = 4 * _MOVE
+_STATEMENT = _OPENING - _MOVE
+
+
+def _command(ledger, action, **data):
+    state = ledger.read("overview")
+    versions = {a["id"]: a["version"] for a in state["accounts"]}
+    if action in ("cash", "reconcile", "adjust"):
+        data["account"], = versions
+    return dict(action=action, request_id=str(uuid.uuid4()), confirmed=True,
+                expected=dict(control=state["control"], accounts=versions), data=data)
+
+
+@contextmanager
+def _empty_ledger():
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp).resolve() / "accounts.sqlite"
+        migrate(None, path, now=TODAY - 2)
+        with Ledger(path, now=lambda: NOW) as ledger:
+            yield ledger
+
+
+@contextmanager
+def _cash_ledger():
+    with _empty_ledger() as ledger:
+        ledger.apply("owner", _command(ledger, "account", book=V2_BOOK_KEYS[0],
+                                       alias="test", currency="EUR", scale=2))
+        ledger.apply("owner", _command(ledger, "cash", kind="opening", amount_minor=_OPENING,
+                                       effective_us=TODAY - 1, evidence=ev("opening")))
+        yield ledger
+
+
+def _statement(ledger, observed=TODAY):
+    return ledger.apply("owner", _command(
+        ledger, "reconcile", statement_minor=_STATEMENT, observed_us=observed,
+        evidence=ev("statement"), reason="výpis"))["detail"]
+
+
+def _adjustment(ledger, review, ref, difference=-_MOVE):
+    return _command(ledger, "adjust", difference_minor=difference, review=review,
+                    reason="oprava", evidence=ev(ref))
+
+
+def _check_cash(ledger, expected, *, as_of_seq=None):
+    filters = {} if as_of_seq is None else {"as_of_seq": as_of_seq}
+    report, = ledger.read("report", filters)["totals_by_currency"]
+    bank, = ledger.read("bankroll", filters)["by_currency"]
+    assert report["cash"] == bank["cash_minor"] == bank["net_cashflows_minor"] == expected
+    assert report["pnl"] == report["turnover"] == bank["realized_betting_pnl_minor"] == 0
+    assert report["roi"] is None and bank["max_drawdown_minor"] == 0
+    if not filters:
+        with ledger.locked() as db:
+            assert db.execute("SELECT SUM(cash) FROM entries").fetchone()[0] == expected
+        assert ledger.read("overview")["accounts"][0]["cash"] == expected
+
+
+def _check_statement_cutoff(ledger, pin):
+    # Report periods are half-open. Bankroll cash uses the full stream at the pin.
+    before = ledger.read("report", {"as_of_seq": pin, "to": TODAY + 1})
+    after = ledger.read("report", {"to": TODAY + 1})
+    assert before["totals_by_currency"][0]["cash"] == _OPENING
+    assert after["totals_by_currency"][0]["cash"] == _STATEMENT
+
+
+def test_adjust_at_observation_keeps_later_deposit_and_prior_pin():
+    with _cash_ledger() as ledger:
+        review = _statement(ledger)["review"]
+        deposit = _command(ledger, "cash", kind="deposit", amount_minor=_MOVE,
+                           effective_us=TODAY + 1, evidence=ev("deposit"))
+        pin = ledger.apply("owner", deposit)["summary"]["last_seq"]
+        ledger.apply("owner", _adjustment(ledger, review, "adjustment"))
+        assert _statement(ledger)["matched"]
+        event, = ledger.read("audit", {"kind": "adjust"})["items"]
+        assert event["effective_us"] == TODAY and event["recorded_us"] == NOW
+        _check_statement_cutoff(ledger, pin)
+        _check_cash(ledger, _OPENING + _MOVE, as_of_seq=pin)
+        _check_cash(ledger, _STATEMENT + _MOVE)
+
+
+def test_adjust_rechecks_withdrawal_after_replacement():
+    with _cash_ledger() as ledger:
+        movement = dict(kind="withdrawal", amount_minor=_MOVE, evidence=ev("withdrawal"))
+        later = _command(ledger, "cash", **movement, effective_us=TODAY + 1)
+        ledger.apply("owner", later)
+        review = _statement(ledger)["review"]
+        audit = ledger.read("audit", {"kind": "cash"})
+        replacement = dict(movement, effective_us=TODAY)
+        ledger.apply("owner", _command(ledger, "correct", target_seq=audit["items"][0]["seq"],
+                                       replacement=replacement, reason="čas", evidence=ev("correction")))
+        replay = ledger.apply("owner", _command(ledger, "cash", **replacement))
+        assert replay["detail"]["duplicate"]
+        expect_error(lambda: ledger.apply("owner", _command(
+            ledger, "cash", **later["data"])), "external_conflict")
+        expect_error(lambda: ledger.apply("owner", _adjustment(ledger, review, "obsolete")),
+                     "invalid_transition")
+        assert _statement(ledger)["matched"]
+        _check_statement_cutoff(ledger, audit["as_of_seq"])
+        _check_cash(ledger, _OPENING - _MOVE, as_of_seq=audit["as_of_seq"])
+        _check_cash(ledger, _STATEMENT)
+
+
+def test_adjust_requires_original_and_current_difference():
+    with _cash_ledger() as ledger:
+        review = _statement(ledger)["review"]
+        expect_error(lambda: ledger.apply("owner", _adjustment(ledger, review, "wrong", _MOVE)),
+                     "invalid_transition")
+        ledger.apply("owner", _command(ledger, "cash", kind="withdrawal", amount_minor=2 * _MOVE,
+                                       effective_us=TODAY - 1, evidence=ev("withdrawal")))
+        for delta in (-_MOVE, _MOVE):
+            cmd = _adjustment(ledger, review, "changed", delta)
+            expect_error(lambda: ledger.apply("owner", cmd), "invalid_transition")
+        fresh = _statement(ledger)["review"]
+        ledger.apply("owner", _adjustment(ledger, fresh, "changed", _MOVE))
+        assert _statement(ledger)["matched"]
+        _check_cash(ledger, _STATEMENT)
+
+
+def test_older_adjust_cannot_undo_newer_adjustment_or_match():
+    for matched in (False, True):
+        with _cash_ledger() as ledger:
+            if matched:
+                ledger.apply("owner", _command(ledger, "cash", kind="withdrawal", amount_minor=_MOVE,
+                                               effective_us=TODAY + 1, evidence=ev("withdrawal")))
+                assert _statement(ledger, TODAY + 1)["matched"]
+            else:
+                newer = _statement(ledger, TODAY + 1)["review"]
+                ledger.apply("owner", _adjustment(ledger, newer, "newer"))
+            older = _statement(ledger)["review"]
+            expect_error(lambda: ledger.apply("owner", _adjustment(ledger, older, "older")),
+                         "invalid_transition")
+            assert _statement(ledger, TODAY + 1)["matched"]
+            _check_cash(ledger, _STATEMENT)
+
+
+def test_adjust_concurrent_reviews_and_retry_with_fresh_version():
+    with _cash_ledger() as ledger:
+        reviews = [_statement(ledger)["review"] for _ in range(2)]
+        commands = [_adjustment(ledger, review, review) for review in reviews]
+        start = threading.Barrier(2, timeout=5)
+
+        def submit(cmd):
+            start.wait()
+            try:
+                ledger.apply("owner", cmd)
+                return "posted"
+            except BetError as exc:
+                return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, commands))
+        assert sorted(results) == ["posted", "stale_version"]
+        loser = reviews[results.index("stale_version")]
+        retry = _adjustment(ledger, loser, loser)
+        expect_error(lambda: ledger.apply("owner", retry), "invalid_transition")
+        assert ledger.read("audit", {"kind": "adjust"})["total"] == 1
+        assert _statement(ledger)["matched"]
+        _check_cash(ledger, _STATEMENT)
+
+
+def test_adjust_rollback_and_payment_replay():
+    with _cash_ledger() as ledger:
+        review = _statement(ledger)["review"]
+        cmd = _adjustment(ledger, review, "adjustment")
+        before = ledger.read("overview")
+
+        def fail_before_commit():
+            with ledger.locked() as db:
+                if db.execute("SELECT 1 FROM commands WHERE request_id=?", (cmd["request_id"],)).fetchone():
+                    raise OSError("synthetic commit interruption")
+
+        expect_error(lambda: ledger.apply("owner", cmd, proof={"authorize": fail_before_commit}),
+                     "unavailable")
+        assert ledger.read("overview") == before and ledger.lookup("owner", cmd)[1] is None
+        _check_cash(ledger, _OPENING)
+        assert not ledger.apply("owner", cmd)["duplicate"]
+        assert ledger.apply("owner", cmd)["duplicate"]
+        replay = ledger.apply("owner", _adjustment(ledger, review, "adjustment"))
+        assert replay["detail"]["duplicate"]
+        assert ledger.read("audit", {"kind": "adjust"})["total"] == 1
+        assert _statement(ledger)["matched"]
+        _check_cash(ledger, _STATEMENT)
+
+
+def test_sync_adjust_first_observation_update_match_and_replay():
+    from ...execution.pilot_ledger import PilotLedgerBridge
+    from ...execution.pilot_store import PilotStore
+    from ...execution.tests_r46_sync import verified_check
+
+    with _empty_ledger() as ledger, PilotStore(":memory:", env={}, clock=lambda: NOW / 1e6 - 4) as store:
+        store.update_config({"mode": "dry_run"})
+        bridge = PilotLedgerBridge(ledger)
+        for age, value, count in ((3, _OPENING, 1), (2, _STATEMENT, 2), (1, _STATEMENT, 2)):
+            checked = NOW / 1e6 - age
+            raw = dict(bookmaker="NikeSK", status="logged_in", logged_in=True,
+                       checked_at=checked, currency="EUR", balance_minor=value)
+            session = verified_check(store, raw["bookmaker"], raw, lambda: checked)
+            with store.session_action() as owner:
+                proof = store.sync_proof(session, owner, 0)
+                bridge.sync_live_account(session, proof=proof)
+                with ledger.locked() as db:
+                    before = db.total_changes
+                bridge.sync_live_account(session, proof=proof)
+                with ledger.locked() as db:
+                    assert db.total_changes == before
+            events = ledger.read("audit", {"kind": "adjust"})["items"]
+            assert len(events) == count
+            if age > 1:
+                assert events[0]["effective_us"] == round(checked * 1e6)
+            _check_cash(ledger, value)
+
+
+@with_databases
+def test_adjust_time_witness_checked_before_post_and_replay():
+    db = fresh()
+    acc = make_account(db, cash_opening=None)
+    observed = 1  # True and 1.0 compare equal to this timestamp.
+    result = apply(FakeTx(db), "reconcile", dict(account=acc, statement_minor=_STATEMENT,
+                                                observed_us=observed, evidence=ev("statement")))
+    data = dict(account=acc, difference_minor=result["difference_minor"], review=result["review"],
+                reason="test", evidence=ev("adjustment"))
+    for replay in (False, True):
+        before = db.total_changes
+        for wrong in (True, float(observed), str(observed), None, observed + 1):
+            expect_error(lambda: _adjust(FakeTx(db), data, effective_us=wrong))
+            assert db.total_changes == before
+        out = _adjust(FakeTx(db), data, effective_us=observed)
+        assert bool(out.get("duplicate")) is replay
+        if replay:
+            assert db.total_changes == before
+    assert db.execute("SELECT effective_us FROM events WHERE kind='adjust'").fetchone()[0] == observed
+
+
+@with_databases
+def test_adjust_rejects_boolean_source_fields_despite_sqlite_integer_coercion():
+    db = fresh()
+    acc = make_account(db, cash_opening=None)
+    unit = int(True)
+    for field in ("observed_us", "statement_minor", "difference_minor"):
+        # Synthetic malformed source only: the public reconcile command rejects booleans.
+        tx = FakeTx(db)
+        source = dict(account=acc, matched=False, observed_us=unit, statement_minor=unit,
+                      difference_minor=unit)
+        source[field] = True
+        seq = tx.event("reconcile", source, account=acc, effective_us=unit)
+        review = tx.review("reconcile_mismatch", seq, account=acc)
+        data = dict(account=acc, review=review, difference_minor=unit, evidence=ev(field))
+        before = db.total_changes
+        expect_error(lambda: apply(FakeTx(db), "adjust", data), "invalid_transition")
+        assert db.total_changes == before
+
+
+@with_databases
+def test_same_time_match_blocks_an_inconsistently_open_review():
+    db = fresh()
+    acc = make_account(db, cash_opening=_OPENING)
+    review = apply(FakeTx(db), "reconcile", dict(account=acc, statement_minor=_STATEMENT,
+                                                observed_us=TODAY, evidence=ev("first")))["review"]
+    # Isolate the ordering guard; normal reconcile also marks the old review resolved.
+    FakeTx(db).event("reconcile", dict(account=acc, matched=True, observed_us=TODAY,
+                                      statement_minor=_OPENING, difference_minor=0),
+                     account=acc, effective_us=TODAY)
+    data = dict(account=acc, review=review, difference_minor=-_MOVE, evidence=ev("stale"))
+    before = db.total_changes
+    expect_error(lambda: apply(FakeTx(db), "adjust", data), "invalid_transition")
+    assert db.total_changes == before
+
+
+def test_same_time_adjust_supersedes_older_reviews_even_when_book_returns():
+    for mode in ("replacement", "deposit", "different_statement"):
+        with _cash_ledger() as ledger:
+            first = _statement(ledger)["review"]
+            delta = -2 * _MOVE if mode == "different_statement" else -_MOVE
+            second = ledger.apply("owner", _command(
+                ledger, "reconcile", statement_minor=_OPENING + delta, observed_us=TODAY,
+                evidence=ev("second"), reason="výpis"))["detail"]["review"]
+            used, stale = (second, first) if mode == "different_statement" else (first, second)
+            ledger.apply("owner", _adjustment(ledger, used, "used", delta))
+            if mode == "replacement":
+                event, = ledger.read("audit", {"kind": "adjust"})["items"]
+                ledger.apply("owner", _command(
+                    ledger, "correct", target_seq=event["seq"], reason="storno", evidence=ev("void"),
+                    replacement=dict(review=used, difference_minor=0, reason="storno")))
+            else:
+                ledger.apply("owner", _command(ledger, "cash", kind="deposit", amount_minor=-delta,
+                                               effective_us=TODAY - 1, evidence=ev("deposit")))
+            _check_cash(ledger, _OPENING)
+            retry = _adjustment(ledger, stale, "stale")
+            with ledger.locked() as db:
+                before = db.total_changes
+                expect_error(lambda: ledger.apply("owner", retry), "invalid_transition")
+                assert db.total_changes == before
+            # A new observation at the same time is still usable after the adjustment and match.
+            assert ledger.apply("owner", _command(
+                ledger, "reconcile", statement_minor=_OPENING, observed_us=TODAY,
+                evidence=ev("matched"), reason="výpis"))["detail"]["matched"]
+            fresh_review = _statement(ledger)["review"]
+            ledger.apply("owner", _adjustment(ledger, fresh_review, "fresh"))
+            _check_cash(ledger, _STATEMENT)
+
+
 def run():
     test_account_and_policy()
     test_cash_reconcile_adjust()
     test_adjust_document_idempotency_and_conflict()
+    test_adjust_at_observation_keeps_later_deposit_and_prior_pin()
+    test_adjust_rechecks_withdrawal_after_replacement()
+    test_adjust_requires_original_and_current_difference()
+    test_older_adjust_cannot_undo_newer_adjustment_or_match()
+    test_adjust_concurrent_reviews_and_retry_with_fresh_version()
+    test_adjust_rollback_and_payment_replay()
+    test_sync_adjust_first_observation_update_match_and_replay()
+    test_adjust_time_witness_checked_before_post_and_replay()
+    test_adjust_rejects_boolean_source_fields_despite_sqlite_integer_coercion()
+    test_same_time_match_blocks_an_inconsistently_open_review()
+    test_same_time_adjust_supersedes_older_reviews_even_when_book_returns()
     test_status_transitions()
     test_limits_example_and_exclude_op()
     test_stale_and_health_review_pause()

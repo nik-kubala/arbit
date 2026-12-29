@@ -569,7 +569,10 @@ def _reconcile(tx, data):
             "book_minor": book, "review": review}
 
 
-def _adjust(tx, data, *, effective_us=None):
+_UNSET = object()
+
+
+def _adjust(tx, data, *, effective_us=_UNSET):
     acc = data.get("account") or tx.account
     tx.get("accounts", acc)
     difference, review_id = data.get("difference_minor"), data.get("review")
@@ -579,17 +582,31 @@ def _adjust(tx, data, *, effective_us=None):
     if review is None:
         raise BetError("not_found", 404, "Review nenájdené")
     review = dict(review)
-    if review.get("account") != acc or not str(review.get("reason", "")).startswith("reconcile"):
+    if review.get("account") != acc or review["reason"] != "reconcile_mismatch":
         raise _invalid("Review nepatrí k tomuto účtu a rekonciliácii")
     evidence = data.get("evidence") or {}
     ref = evidence.get("reference")
     if not ref:
         raise _invalid("Úprava vyžaduje odkaz na doklad")
+    # Read the original JSON types: SQLite json_extract maps booleans to integers.
+    row = tx.db.execute(
+        f"SELECT e.effective_us, e.data FROM events e WHERE e.seq=? AND e.account=?"
+        f" AND e.kind='reconcile' AND {_EFFECTIVE}", (review["opened_seq"], acc)).fetchone()
+    source = json.loads(row["data"]) if row else None
+    if (not isinstance(source, dict) or source.get("matched") is not False
+            or not all(_is_int(source.get(k)) for k in ("observed_us", "statement_minor", "difference_minor"))
+            or source["observed_us"] != row["effective_us"]):
+        raise _transition("Neplatná pôvodná rekonciliácia. Overte výpis.")
+    observed = source["observed_us"]
+    # The sync bridge can attest the observation time, never override it, even on replay.
+    if effective_us is not _UNSET and (not _is_int(effective_us) or effective_us != observed):
+        raise _invalid("Čas úpravy musí byť zhodný s časom výpisu.")
     existing = _payment_existing(tx, acc, ref)
     if existing:
         e = _payment_event(tx, existing["event_seq"])
         old = json.loads(e["data"])
         if (e["kind"] == "adjust" and old.get("difference_minor") == difference
+                and (effective_us is _UNSET or e["effective_us"] == observed)
                 and old.get("review") == review_id and e["account"] == acc):
             return {"account": acc, "duplicate": True}
         raise _conflict("Doklad už existuje s inými faktami")
@@ -601,10 +618,20 @@ def _adjust(tx, data, *, effective_us=None):
     if unknown:
         raise BetError("not_actionable", 422,
                        "Úprava je zakázaná, kým existujú neisté tikety účtu")
+    # A fresh account version does not prove that the original discrepancy still exists.
+    if (source["difference_minor"] != difference
+            or source["statement_minor"] - _book_at(tx.db, acc, observed) != difference):
+        raise _transition("Rozdiel už nezodpovedá výpisu. Zopakujte rekonciliáciu.")
+    # At equal observation times, even a zero replacement supersedes earlier reviews.
+    if tx.db.execute(
+            f"SELECT 1 FROM events e WHERE e.account=? AND (e.effective_us,e.seq)>(?,?) AND {_EFFECTIVE}"
+            " AND (e.kind='adjust' OR (e.kind='reconcile' AND json_extract(e.data,'$.matched')=1))"
+            " LIMIT 1", (acc, observed, review["opened_seq"])).fetchone():
+        raise _transition("Účet má novšiu úpravu alebo zhodný výpis. Overte aktuálny výpis.")
     seq = tx.event("adjust",
                    {"account": acc, "difference_minor": difference,
                     "review": review_id, "reason": data.get("reason", "")},
-                   account=acc, evidence=evidence, effective_us=effective_us)
+                   account=acc, evidence=evidence, effective_us=observed)
     tx.entry(seq, acc, kind="adjust", cash=difference)
     tx.db.execute("INSERT INTO payments(account,reference,decision_seq,event_seq)"
                   " VALUES (?,?,NULL,?)", (acc, ref, seq))
