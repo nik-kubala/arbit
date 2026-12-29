@@ -21,7 +21,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from .. import match_store
+from .. import config, match_store
 from ..ingestion import bridge
 from ..ingestion.contract import (
     CLOSED,
@@ -41,6 +41,7 @@ from ..ingestion.contract import (
 from ..ingestion.store import OddsStore
 from ..review_queue import ReviewQueue
 from . import market_prioritizer
+from .arb import ArbSearch
 from .hub import Hub, Snapshot
 from .market_prioritizer import (
     DEFAULT_FRESH_THRESHOLD_SEC,
@@ -52,6 +53,8 @@ from .market_prioritizer import (
     prioritize_unclassified_markets,
     settlement_evidence_for_family,
 )
+from .overlap_export import OverlapProducer
+from .revalidator import ArbRevalidator
 
 NOW = 1_760_000_000.0
 FUTURE_START = NOW + 7200.0
@@ -729,8 +732,87 @@ class MarketPrioritizerTests(unittest.TestCase):
         self.assertTrue(cand["low_sample_warning"])
         self.assertIn("low sample", cand["next_step"].lower())
 
-    def test_overlap_snapshot_provenance_verified_vs_diagnostic(self) -> None:
-        # Two matched events: event 0 is verified_anchor in overlap_snapshot, event 1 is diagnostic_high
+    def test_identical_c3_entries_cannot_distinguish_two_verified_pairings(self) -> None:
+        # Same labels, kickoff and raw markets. Only the registry distinguishes
+        # Fortuna + Tipos (corners) from Fortuna + Nike (cards).
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        hub = Hub([], {}, clock=lambda: NOW, history_dir=tmp)
+        self.addCleanup(hub.close)
+        self.addCleanup(match_store._close_evidence_reader)
+        corners = _raw_market("r", "Rohy")
+        cards = _raw_market("k", "Počet kariet")
+        markets = {"FortunaSK": (corners, cards), "Tipos": (corners,), "NikeSK": (cards,), "MonacoBetSK": ()}
+        for book, raw in markets.items():
+            fx = _fixture("event", home="Alpha FC", away="Beta FC", competition_id="league",
+                          markets=(_classified_1x2(), *raw))
+            _apply_snapshot(hub, book, (fx,))
+
+        entries = []
+        keys = ("soccer:corners_total", "soccer:cards_total")
+        for partner, expected in (("Tipos", (1, 0)), ("NikeSK", (0, 1))):
+            path = str(Path(tmp) / f"{partner}.sqlite3")
+            store = match_store.MatchStore(path)
+            try:
+                for book in markets:
+                    group = "one" if book in ("FortunaSK", partner) else "two"
+                    for kind, native in (("participant", "alpha fc"), ("participant", "beta fc"),
+                                         ("competition", "league")):
+                        store.record_verified_binding(kind, book, "prematch", "soccer", native, f"{group}:{native}",
+                                                      provenance="test", author="qa", confidence=1.0)
+            finally:
+                store.close()
+            producer = OverlapProducer(clock=lambda: NOW)
+            with patch.object(config, "MATCH_STORE_FILE", path):
+                arb = ArbSearch(hub, clock=lambda: NOW, overlap_producer=producer,
+                                revalidator=ArbRevalidator(hub, clock=lambda: NOW, auto_enabled=False))
+                self.addCleanup(arb.revalidator.close)
+                arb.run_once()
+            snapshot = producer.latest()
+            self.assertEqual(snapshot["stats"]["verified_entries"], 4)
+            entries.append(snapshot["books"])
+            proven = prioritize_unclassified_markets(hub, arb=arb)
+            by_key = {c["market_family_key"]: c["event_identity"] for c in proven["candidates"]}
+            self.assertEqual(tuple(by_key[k]["verified_overlap_events"] for k in keys), expected)
+            self.assertEqual(proven["candidates"][0]["market_family_key"], keys[expected.index(1)])
+            # The split family occurs on two verified events, once on each.
+            self.assertEqual(by_key[keys[expected.index(0)]]["verified_events"], 2)
+
+            # Registry unavailable between publication and the analytics request.
+            Path(path + match_store.RECOVERY_MARKER_SUFFIX).touch()
+            fallback = prioritize_unclassified_markets(hub, arb=arb, low_sample_threshold=1)
+            with self.subTest(partner=partner):
+                for row in fallback["candidates"]:
+                    self.assertEqual(row["event_identity"]["verified_overlap_events"], 0)
+                    self.assertEqual(row["event_identity"]["ambiguous_overlap_events"], 1)
+                    self.assertIn("Verify event identity", row["next_step"])
+                self.assertEqual(fallback, prioritize_unclassified_markets(hub, low_sample_threshold=1))
+        self.assertEqual(entries[0], entries[1])
+
+    def test_c3_cannot_verify_separate_fixtures(self) -> None:
+        raw = (_raw_market("m", "Rohy"),)
+        denied = match_store.EvidenceSnapshot(NOW, True, (), frozenset({"FortunaSK:f|Tipos:t"}))
+        for case, book_a, book_b, live, evidence, families in (
+            ("denied", "FortunaSK", "Tipos", False, denied, 2),
+            ("different phases", "FortunaSK", "Tipos", True, None, 2),
+            ("one family", "ChanceSK", "TipsportSK", False, None, 1),
+        ):
+            with self.subTest(case=case):
+                fixtures = {book_a: [_fixture("f", markets=raw)], book_b: [_fixture("t", live=live, markets=raw)]}
+                snap = {"schema": "surebet-overlap/1", "books": {
+                    book_a: {"f": {"identity_provenance": "verified_registry"}},
+                    book_b: {"t": {"identity_provenance": "verified_anchor"}},
+                }}
+                res = prioritize_unclassified_markets(fixtures, overlap_snapshot=snap, evidence=evidence,
+                                                      include_live=True, now=NOW)
+                row, = res["candidates"]
+                self.assertEqual(row["bookmaker_count"], families)
+                self.assertEqual(row["overlap_events"], 0)
+                self.assertEqual(row["event_identity"]["verified_events"], 0)
+                self.assertEqual(row["event_identity"]["verified_ratio"], 0.0)
+                self.assertEqual(row["event_identity"]["ambiguous_events"], 2)
+
+    def test_only_proven_cohorts_contribute_to_verified_ratio(self) -> None:
+        # Same family of markets on a proven pair, a heuristic pair and one unpaired fixture.
         f0 = _fixture("f0", home="Alpha FC", away="Beta FC", start=FUTURE_START,
                       markets=(_raw_market("mf0", "Počet rohov", type_id="c1"),))
         t0 = _fixture("t0", home="Alpha FC", away="Beta FC", start=FUTURE_START,
@@ -750,19 +832,23 @@ class MarketPrioritizerTests(unittest.TestCase):
                 "Tipos": {
                     "t0": {"identity_provenance": "verified_anchor", "bookmaker_count": 2},
                     "t1": {"identity_provenance": "diagnostic_high", "bookmaker_count": 2},
+                    "solo": {"identity_provenance": "verified_registry", "bookmaker_count": 2},
                 },
             },
         }
-        res = prioritize_unclassified_markets(
-            {"FortunaSK": [f0, f1], "Tipos": [t0, t1]},
-            overlap_snapshot=overlap_snap,
-            now=NOW,
-        )
-        ei = res["candidates"][0]["event_identity"]
+        solo = _fixture("solo", home="Other FC", markets=(_raw_market("s", "Rohy"),))
+        fixtures = {"FortunaSK": [f0, f1], "Tipos": [t0, t1, solo]}
+        pair = ("FortunaSK:f1", "Tipos:t1")
+        res = prioritize_unclassified_markets(fixtures, overlap_snapshot=overlap_snap,
+                                              verified_cohorts=[pair, pair[::-1]], now=NOW)
+        row, = res["candidates"]
+        self.assertEqual(row["sample_size"], 2)
+        self.assertEqual(row["score_breakdown"]["identity"], 7.5)
+        ei = row["event_identity"]
         self.assertEqual(ei["verified_events"], 1)
-        self.assertEqual(ei["ambiguous_events"], 1)
+        self.assertEqual(ei["ambiguous_events"], 2)
         self.assertEqual(ei["unmatched_events"], 0)
-        self.assertEqual(ei["verified_ratio"], 0.5)
+        self.assertEqual(ei["verified_ratio"], 0.3333)
         self.assertEqual(ei["verified_overlap_events"], 1)
         self.assertEqual(ei["ambiguous_overlap_events"], 1)
 
@@ -977,7 +1063,8 @@ class MarketPrioritizerTests(unittest.TestCase):
         self.assertFalse(dummy_arb.state_called)
         cand = res["candidates"][0]
         self.assertEqual(cand["overlap_events"], 1)
-        self.assertEqual(cand["event_identity"]["verified_events"], 1)
+        self.assertEqual(cand["event_identity"]["verified_events"], 0)
+        self.assertEqual(cand["event_identity"]["ambiguous_overlap_events"], 1)
         self.assertEqual(cand["settlement_evidence"]["review_queue_items"], 1)
 
     def test_denied_override_blocks_shared_ref_heuristic_merge(self) -> None:
