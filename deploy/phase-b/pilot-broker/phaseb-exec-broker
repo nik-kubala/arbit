@@ -76,6 +76,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     is_dry_only_pair as _is_dry_only_pair,
     submit_refusal_matches,
     submit_fill_intent_matches,
+    submit_fill_time_matches,
     submit_selection_matches,
     submit_selection_key,
 )
@@ -3138,6 +3139,9 @@ def _serialize_submit_result(res: Any) -> dict[str, Any]:
     obs_odds = getattr(res, "observed_odds", getattr(res, "accepted_odds", None))
     acc_odds = getattr(res, "accepted_odds", None)
     acc_cents = getattr(res, "accepted_stake_cents", getattr(res, "accepted_cents", None))
+    deadline = getattr(res, "storno_deadline_at", None)
+    if deadline is None:
+        deadline = getattr(res, "ticket_storno_deadline_at", None)
     return {
         "status": _enum_str(getattr(res, "status", "UNCERTAIN")),
         "bookmaker": str(getattr(res, "bookmaker", "")),
@@ -3155,7 +3159,7 @@ def _serialize_submit_result(res: Any) -> dict[str, Any]:
         "observed_odds": str(obs_odds) if obs_odds is not None else None,
         "accepted_at": getattr(res, "accepted_at", None),
         "storno_window_seconds": getattr(res, "storno_window_seconds", None),
-        "storno_deadline_at": getattr(res, "storno_deadline_at", getattr(res, "ticket_storno_deadline_at", None)),
+        "storno_deadline_at": deadline,
         "storno_activated": getattr(res, "storno_activated", None),
         "submit_selector": getattr(res, "submit_selector", None),
         "submit_xy": list(res.submit_xy) if getattr(res, "submit_xy", None) else None,
@@ -4825,14 +4829,19 @@ class ExecBrokerHandler:
                         result.update(status='UNCERTAIN', reason='pre_press_refused')
                     else:
                         result['reason'] = 'submit_' + result['status'].lower()
-                    if result["status"] == "REJECTED":
+                    if result["status"] in ("REJECTED", "ACCEPTED", "CAPPED"):
                         presses = [event["at"] for event in timeline if event["kind"] == "submit_press"]
                         received = time.time()
-                        if (trace.press is None or len(presses) != 1
-                                or not all(submit_refusal_matches(r, p.get("intent_id"), presses[0], received=received)
-                                           for r in (sub, result))):
-                            result.update(status="UNCERTAIN", reason="unbound_refusal")
-                    if result['status'] in ('ACCEPTED', 'CAPPED', 'REJECTED') and not submit_selection_matches(planned, result):
+                        if result["status"] == "REJECTED":
+                            if (trace.press is None or len(presses) != 1
+                                    or not all(submit_refusal_matches(r, p.get("intent_id"), presses[0], received=received)
+                                               for r in (sub, result))):
+                                result.update(status="UNCERTAIN", reason="unbound_refusal")
+                        elif (trace.press is None or len(presses) != 1
+                              or not all(submit_fill_time_matches(r, presses[0], received=received) for r in (sub, result))):
+                            result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_time_unproven")
+                    if result['status'] in ('ACCEPTED', 'CAPPED', 'REJECTED') and not all(
+                            submit_selection_matches(planned, r) for r in (sub, result)):
                         result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_identity_mismatch")
                     if result["status"] in ("ACCEPTED", "CAPPED") and not all(
                             submit_fill_intent_matches(planned, r) for r in (sub, result)):

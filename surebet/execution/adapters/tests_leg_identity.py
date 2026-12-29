@@ -101,6 +101,31 @@ class LegIdentityTest(unittest.TestCase):
                 result = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(req, dry_run=False)
                 self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN)
 
+    def test_rpc_fill_cannot_substitute_or_coerce_receipt_times(self):
+        from unittest.mock import Mock
+        from ..adapter import LegRole
+        from ..pilot_contracts import PilotSubmitRequest, PilotSubmitStatus
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+
+        ids = dict(fixture="42", market_id="555", selection_id="777", outcome="away")
+        t = 1797332400
+        for role in (LegRole.LEG1, LegRole.LEG2):
+            req = PilotSubmitRequest("a", "e", "intent", "cmd", role, "NikeSK", 500, Decimal("1.95"), t, **ids)
+            raw = dict(bookmaker="NikeSK", ticket_id="ticket", accepted_cents=500, accepted_odds="1.95",
+                       accepted_at=t, observed_at=t + 0.25, **ids)
+            for status in ("ACCEPTED", "CAPPED"):
+                for change in ({}, {"observed_at": None}, {"observed_at": False}, {"observed_at": float("nan")},
+                               {"observed_at": str(t)}, {"observed_at": t - 1}, {"observed_at": t * 1000},
+                               {"accepted_at": 0}, {"accepted_at": f"{t}.00000001"}, {"accepted_at": t + 0.5},
+                               {"storno_deadline_at": (t + 1) * 1000},
+                               {"storno_deadline_at": t + 1, "ticket_storno_deadline_at": t + 60}):
+                    with self.subTest(role=role, status=status, change=change):
+                        client = Mock()
+                        client.call.return_value = dict(ok=True, result=dict(raw | change, status=status))
+                        result = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(req, dry_run=False)
+                        self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN if change else PilotSubmitStatus(status))
+                        self.assertEqual((result.ticket_id, result.accepted_cents), ("ticket", 500))
+
     def test_wire_cannot_replace_conflicting_typed_refusal_evidence(self):
         from ..adapter import LegRole
         from ..pilot_contracts import PilotSubmitRequest, PilotSubmitResult, PilotSubmitStatus
@@ -233,6 +258,19 @@ class LegIdentityTest(unittest.TestCase):
                 self.assertNotIn("777", observed.reason)
                 if kind in ("foreign", "match"):
                     self.assertEqual(observed.selection_id, "888" if kind == "foreign" else "777")
+
+    def test_core_bridge_cannot_replace_the_bookmaker_or_acceptance_time(self):
+        from .base import SubmitLegResult
+        from ..adapter import SubmitStatus
+
+        for status in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED):
+            for book, at in (("NikeSK2", 1001.), ("NikeSK", None), ("NikeSK", 0), ("NikeSK", 1002.)):
+                with self.subTest(status=status, book=book, at=at):
+                    result = SubmitLegResult(status, book, False, 1001., ticket_id="ticket",
+                        accepted_stake_cents=500, accepted_odds=Decimal("1.95"), accepted_at=at)
+                    core = result.to_core_result()
+                    self.assertEqual(core.status, SubmitStatus.UNCERTAIN)
+                    self.assertEqual(core.ticket_id, "ticket")
 
     def test_core_bridge_does_not_infer_ticket_activation_from_book_capability(self):
         from .base import SubmitLegResult

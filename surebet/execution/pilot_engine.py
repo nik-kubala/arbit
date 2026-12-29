@@ -142,7 +142,7 @@ from .pilot_store import (
     _SyncRead,
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
-from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after
+from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after, _is_receipt_time
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
 
 log = logging.getLogger("surebet.execution.pilot_engine")
@@ -4591,7 +4591,9 @@ class PilotEngine:
             wf_live_submit["leg1_submit_ms"] = round(max(0.0, (l1_confirmed_mono - l1_submit_mono_t0) * 1000.0), 2)
             if sub1.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub1.ticket_id:
                 wf_live_submit["leg1_confirmed_at"] = _wf_now()
-            clock_now = max(clock_now, sub1.observed_at)
+            # An invalid receipt clock must not corrupt the HALT journal or its audit.
+            if _is_receipt_time(sub1.observed_at):
+                clock_now = max(clock_now, sub1.observed_at)
             if LIVE_CAPABILITIES[book1].cancel_conditional or sub1.storno_activated is not None:
                 leg1_storno_activated = leg1_storno_activated is True and sub1.storno_activated is True
 
@@ -5409,7 +5411,8 @@ class PilotEngine:
                                         )
                                         if sub2.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub2.ticket_id:
                                             wf_live_submit["leg2_confirmed_at"] = _wf_now()
-                                    clock_now = max(clock_now, sub2.observed_at)
+                                    if _is_receipt_time(sub2.observed_at):
+                                        clock_now = max(clock_now, sub2.observed_at)
                                     has_l2_fill = bool(
                                         sub2.ticket_id and sub2.accepted_cents and sub2.accepted_odds and sub2.accepted_at is not None
                                     )

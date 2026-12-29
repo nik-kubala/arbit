@@ -120,6 +120,11 @@ def _is_strict_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _is_receipt_time(value: Any) -> bool:
+    """Positive Unix seconds before year 10000. No strings, bools or lossy numeric casts."""
+    return type(value) in (int, float) and 0 < value < 253402300800
+
+
 def _format_exact_price(value: Any) -> str:
     d = parse_price(value)
     if d is not None:
@@ -328,8 +333,8 @@ def _coerce_leg_quote(leg: LegQuote | Mapping[str, Any]) -> LegQuote:
 
 
 def _selection_identity(leg: LegQuote | Leg1ReceiptProof | SubmissionProof) -> tuple[str, ...] | None:
-    """Bookmaker is checked separately. A price refresh cannot retarget the hedge."""
-    identity = (leg.fixture, leg.market_id, leg.selection_id, leg.outcome)
+    """Alias normalization for ordering cannot establish receipt identity."""
+    identity = (leg.bookmaker, leg.fixture, leg.market_id, leg.selection_id, leg.outcome)
     return identity if all(type(part) is str and part.strip() for part in identity) else None
 
 
@@ -342,8 +347,9 @@ def _require_submission_proof(proof: ProviderOutcomeProof, leg: LegQuote, intent
                               submitted: float | None, now: float, *, rejected: bool,
                               ticket_id: str | None, accepted_at: float | None,
                               accepted_cents: int | None, accepted_odds: Any) -> None:
-    if (not isinstance(proof, SubmissionProof) or proof.intent_id != intent_id
-            or not _same_selection(leg, proof) or not _is_finite_num(submitted)
+    if (not isinstance(proof, SubmissionProof) or type(proof.intent_id) is not str or proof.intent_id != intent_id
+            or not _same_selection(leg, proof)
+            or not all(_is_receipt_time(t) for t in (submitted, proof.observed_at, now))
             or not submitted <= proof.observed_at <= now):
         raise ExecutionError("Unbound or stale provider response")
     kind = proof.evidence_type.strip().lower()
@@ -355,8 +361,8 @@ def _require_submission_proof(proof: ProviderOutcomeProof, leg: LegQuote, intent
         return
     if (kind not in {"provider_ticket_query", "provider_order_status", "provider_receipt", "account_history_ticket"}
             or type(ticket_id) is not str or not ticket_id.strip()
-            or ticket_id != proof.ticket_id or ticket_id != ticket_id.strip()
-            or not _is_finite_num(accepted_at) or not _is_finite_num(proof.accepted_at)
+            or type(proof.ticket_id) is not str or ticket_id != proof.ticket_id or ticket_id != ticket_id.strip()
+            or not _is_receipt_time(accepted_at) or not _is_receipt_time(proof.accepted_at)
             or proof.accepted_at != accepted_at or not submitted <= accepted_at <= proof.observed_at
             or not _is_strict_int(proof.accepted_cents) or proof.accepted_cents != accepted_cents
             or parse_price_fraction(proof.accepted_odds) != parse_price_fraction(accepted_odds)):
@@ -396,7 +402,8 @@ def _protected_leg1(leg: LegQuote, runtime: Mapping[str, Any], activated: bool |
     queried = runtime.get("leg1_reconciled_at")
     proven = (not accepted or (source == "submit" and
               (prior is not None or not get_storno_rule(leg.bookmaker).online_conditional)) or
-              (source == "ticket" and now_ts is not None and _is_finite_num(queried)
+              (source == "ticket" and runtime.get("leg1_receipt_checked") is True
+               and now_ts is not None and _is_receipt_time(queried)
                and queried <= now_ts and prior is not None))
     return replace(
         leg,
@@ -409,8 +416,8 @@ def _protected_leg1(leg: LegQuote, runtime: Mapping[str, Any], activated: bool |
 
 def _deadline_value(deadline: float) -> int | float:
     """Equivalent integer/float seconds must replay without rounding a deadline up."""
-    if type(deadline) not in (int, float) or not _is_finite_num(deadline):
-        raise ValueError("Storno deadline must be a finite timestamp")
+    if not _is_receipt_time(deadline):
+        raise ValueError("Storno deadline must be in Unix seconds")
     return int(deadline) if deadline == int(deadline) else deadline
 
 
@@ -987,7 +994,7 @@ class ExecutionStateMachine:
 
     def _safe_refusal(self, phase: str) -> bool:
         # Direct refusals are distinct from uncertain intents resolved by a
-        # later query. Old RECONCILED rows lack the bound rejection marker.
+        # later query. An old intent marker alone allowed lossy bookmaker aliases.
         intent = next((i for i in self.journal.list_intents(self.execution_id) if i.phase == phase), None)
         if intent is None:
             # A failed preparation can legitimately have no Leg 2 intent.
@@ -996,6 +1003,7 @@ class ExecutionStateMachine:
         if intent.status == "REJECTED":
             return True
         return (intent.status == "RECONCILED"
+                and self.runtime.get(f"{phase.lower()}_receipt_checked") is True
                 and self.runtime.get(f"{phase.lower()}_rejection_intent") == intent.intent_id)
 
     def begin_leg1_submit(
@@ -1166,6 +1174,7 @@ class ExecutionStateMachine:
             # protection. In particular, never restart a window at query time.
             if isinstance(reconciliation, Leg1ReceiptProof):
                 source = "ticket"
+                runtime["leg1_receipt_checked"] = True
                 activated = reconciliation.storno_activated and activated is not False
                 limits = [reconciliation.ticket_storno_deadline_at, deadline, leg.event_start_at]
                 seconds = rule.window_seconds or rule.min_window_seconds
@@ -1214,8 +1223,8 @@ class ExecutionStateMachine:
             raise ValueError("accepted_cents must be a positive integer")
         if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
-        if not _is_finite_num(accepted_at):
-            raise ValueError("accepted_at must be finite")
+        if not _is_receipt_time(accepted_at) or not _is_receipt_time(now_ts) or accepted_at > now_ts:
+            raise ValueError("Invalid Leg 1 receipt time")
 
         odds_str = _format_exact_price(accepted_odds)
         payload = {
@@ -1292,8 +1301,8 @@ class ExecutionStateMachine:
             raise ValueError("accepted_cents must be a positive integer")
         if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
-        if not _is_finite_num(accepted_at):
-            raise ValueError("accepted_at must be finite")
+        if not _is_receipt_time(accepted_at) or not _is_receipt_time(now_ts) or accepted_at > now_ts:
+            raise ValueError("Invalid Leg 1 receipt time")
 
         odds_str = _format_exact_price(accepted_odds)
         payload = {
@@ -1512,17 +1521,21 @@ class ExecutionStateMachine:
             raise BalanceDeltaInsufficientError("Balance delta alone cannot reconcile LEG1_UNCERTAIN")
         if not isinstance(proof, ProviderOutcomeProof):
             raise ExecutionError("reconcile_leg1 requires definitive ProviderOutcomeProof")
-        if canonical_bookmaker(proof.bookmaker) != self.runtime["leg1_bookmaker"]:
+        if (type(proof.bookmaker) is not str or proof.bookmaker != self.leg1.bookmaker
+                or canonical_bookmaker(proof.bookmaker) != self.runtime["leg1_bookmaker"]):
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 1")
 
-        if outcome == "rejected":
+        # Never discard contradictory fields by treating a structured answer as a plain query.
+        if outcome == "rejected" or isinstance(proof, SubmissionProof):
             _require_submission_proof(proof, self.leg1, f"{self.execution_id}:LEG1",
-                                      self.runtime.get("leg1_submitted_at"), now_ts, rejected=True,
+                                      self.runtime.get("leg1_submitted_at"), now_ts, rejected=outcome == "rejected",
                                       ticket_id=ticket_id, accepted_at=accepted_at, accepted_cents=accepted_cents,
                                       accepted_odds=accepted_odds)
 
+        if outcome == "rejected":
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
                 r["leg1_rejection_intent"] = proof.intent_id
+                r["leg1_receipt_checked"] = True
                 r["leg1_reject_reason"] = reason or "reconciled_rejected"
                 return r
 
@@ -1542,21 +1555,22 @@ class ExecutionStateMachine:
             self.refresh()
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
-        if (not isinstance(proof.ticket_id, str) or not proof.ticket_id.strip()
+        if (type(proof.ticket_id) is not str or not proof.ticket_id or proof.ticket_id != proof.ticket_id.strip()
                 or (ticket_id is not None and proof.ticket_id != ticket_id)):
             raise ExecutionError("ProviderOutcomeProof.ticket_id required for confirmed/capped Leg 1")
         f_odds = parse_price_fraction(accepted_odds)
         if f_odds is None or not _is_strict_int(accepted_cents) or accepted_cents <= 0 or not _is_finite_num(accepted_at):
             raise ValueError("reconcile_leg1 confirmed/capped requires valid accepted_cents, accepted_odds, accepted_at")
         if (proof.evidence_type.strip().lower() == "provider_rejection_receipt"
+                or not all(_is_receipt_time(t) for t in (accepted_at, proof.observed_at, now_ts))
                 or not accepted_at <= proof.observed_at <= now_ts):
             raise ExecutionError("Provider evidence does not establish this Leg 1 acceptance")
         if isinstance(proof, Leg1ReceiptProof) and (
                 proof.intent_id != f"{self.execution_id}:LEG1" or proof.accepted_at != accepted_at
-                or not _same_selection(self.leg1, proof)):
+                or not _is_receipt_time(proof.ticket_storno_deadline_at) or not _same_selection(self.leg1, proof)):
             raise ExecutionError("Leg 1 receipt does not match the fill")
         sub_at = self.runtime.get("leg1_submitted_at")
-        if sub_at is not None and float(accepted_at) < float(sub_at):
+        if not _is_receipt_time(sub_at) or accepted_at < sub_at:
             raise ValueError("accepted_at cannot precede leg1_submitted_at")
         planned = int(self.runtime["planned_leg1_cents"])
         if outcome == "confirmed" and accepted_cents != planned:
@@ -2045,8 +2059,8 @@ class ExecutionStateMachine:
             raise ValueError("accepted_cents must be positive integer")
         if f_odds is None:
             raise ValueError(f"Invalid accepted_odds: {accepted_odds!r}")
-        if not _is_finite_num(accepted_at):
-            raise ValueError("accepted_at must be finite")
+        if not _is_receipt_time(accepted_at) or not _is_receipt_time(now_ts) or accepted_at > now_ts:
+            raise ValueError("Invalid Leg 2 receipt time")
 
         odds_str = _format_exact_price(accepted_odds)
         payload = {
@@ -2259,7 +2273,8 @@ class ExecutionStateMachine:
             raise BalanceDeltaInsufficientError("Balance delta alone cannot reconcile LEG2_UNCERTAIN")
         if not isinstance(proof, ProviderOutcomeProof):
             raise ExecutionError("reconcile_leg2 requires definitive ProviderOutcomeProof")
-        if canonical_bookmaker(proof.bookmaker) != self.runtime["leg2_bookmaker"]:
+        if (type(proof.bookmaker) is not str or proof.bookmaker != self.leg2.bookmaker
+                or canonical_bookmaker(proof.bookmaker) != self.runtime["leg2_bookmaker"]):
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 2")
 
         _require_submission_proof(proof, self.leg2, f"{self.execution_id}:LEG2",
@@ -2269,6 +2284,7 @@ class ExecutionStateMachine:
         if outcome == "rejected":
             def _upd_rej(r: dict[str, Any]) -> dict[str, Any]:
                 r["leg2_rejection_intent"] = proof.intent_id
+                r["leg2_receipt_checked"] = True
                 r["leg2_reject_reasons"] = [reason or "reconciled_rejected"]
                 return r
 

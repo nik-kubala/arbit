@@ -964,20 +964,35 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
 def _suite_submit_receipt(sa: _StatsAdapter) -> None:
     """Compare wrong_submit_receipt_manual to actual pilot transitions and side effects."""
     from surebet.execution import tests_pilot_engine as eng
-    from surebet.execution.pilot_contracts import MockPilotAdapter, PilotAttemptStatus, PilotSubmitStatus
+    from surebet.execution.adapters.base import AdapterSubmitStatus, SubmitLegResult
+    from surebet.execution.pilot_contracts import MockPilotAdapter, PilotAttemptStatus, PilotSubmitStatus, submit_selection_matches
 
     suite = "native_submit_receipt"
     a0, d0 = sa.assertions, sa.div_count()
     seqs = trans = 0
+    for book, status in itertools.product(("FortunaSK", "NikeSK"), ("ACCEPTED", "CAPPED", "REJECTED")):
+        seqs += 1
+        ids = dict(fixture="f", market_id="m", selection_id="s", outcome="home")
+        terms = {} if status == "REJECTED" else dict(ticket_id="ticket", accepted_stake_cents=500,
+                                                      accepted_odds=Decimal("2.10"), accepted_at=eng.T0)
+        answer = SubmitLegResult(AdapterSubmitStatus(status), book + "2", False, eng.T0, **ids, **terms)
+        sa.check(not submit_selection_matches(dict(bookmaker=book, **ids), answer), suite,
+                 f"{book}:{status}:alias", "adapter erased the original bookmaker before binding")
     for phase, status, field in itertools.product(
         ("LEG1", "LEG2"), (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED),
-        ("bookmaker", "fixture", "market_id", "selection_id", "outcome", "intent_id"),
+        ("bookmaker", "fixture", "market_id", "selection_id", "outcome", "intent_id",
+         "accepted_at", "observed_at", "ticket_storno_deadline_at"),
     ):
         values = (None, "other")
         if field == "bookmaker":
             values = ("NikeSK" if phase == "LEG1" else "FortunaSK",)
         elif field == "intent_id":
             values = ("other",)  # Absence on refusals is tested in direct_refusal.
+        elif field in ("accepted_at", "observed_at", "ticket_storno_deadline_at"):
+            if status == PilotSubmitStatus.REJECTED:
+                continue
+            values = {"accepted_at": (0, "after_observation"), "observed_at": (eng.T0 - 1, eng.T0 * 1000),
+                      "ticket_storno_deadline_at": ((eng.T0 + 1) * 1000,)}[field]
         for value in values:
             seqs += 1
             case = f"{phase}:{status.value}:{field}:{value}"
@@ -992,7 +1007,11 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
                     submit = adapter.submit_leg
 
                     def wrong_receipt(*args: Any, **kwargs: Any) -> Any:
-                        return replace(submit(*args, **kwargs), **{field: value})
+                        reply = submit(*args, **kwargs)
+                        if field == "observed_at" and value < eng.T0:
+                            return replace(reply, observed_at=value, accepted_at=value)
+                        changed = math.nextafter(reply.observed_at, math.inf) if value == "after_observation" else value
+                        return replace(reply, **{field: changed})
 
                     with patch.object(adapter, "submit_leg", wrong_receipt):
                         result = engine.execute_opportunity(eng._make_opp(), now_ts=eng.T0)
@@ -1002,11 +1021,15 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
                              suite, case, "unbound response did not halt")
                     sa.check([e.to_state.value for e in entries[-2:]] == [
                         phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"], suite, case, "wrong journal path")
-                    summary = json.loads((audits.audit_root / result.attempt_id / "attempt.json").read_text())
+                    summary_path = audits.audit_root / result.attempt_id / "attempt.json"
+                    if not summary_path.is_file():
+                        sa.check(False, suite, case, "invalid response prevented audit completion")
+                        continue
+                    summary = json.loads(summary_path.read_text())
                     identity = summary[phase.lower()].get("submit_identity", {})
-                    if field == "intent_id":
+                    if field in ("intent_id", "accepted_at", "observed_at", "ticket_storno_deadline_at"):
                         sa.check(identity.get("mismatches") == [] and "other" not in json.dumps(identity),
-                                 suite, case, "foreign intent misreported as a different selection")
+                                 suite, case, "wrong intent or timing misreported as a different selection")
                     else:
                         sa.check(field in identity.get("mismatches", ()) and identity["planned"][field] != identity["observed"][field]
                                  and "other" not in json.dumps(identity), suite, case, "receipt identity not separated")

@@ -109,7 +109,7 @@ from ..readers.selectors import (
 from ..readers import waf
 from ...session_evidence import check_navigation, http_problem, marker_problem
 from ..readers.waf import _extract_response_meta, detect_access_gate
-from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
+from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof, _is_receipt_time
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
     ActiveCdpClient,
@@ -998,7 +998,9 @@ class SubmitLegResult:
             raise TypeError("SubmitLegResult.dry_run must be a bool")
         if not isinstance(self.anomaly_code, AnomalyCode):
             raise TypeError("SubmitLegResult.anomaly_code must be an AnomalyCode")
-        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        # A routing alias must not overwrite the name on the response before binding.
+        if type(self.bookmaker) is not str or not self.bookmaker.strip():
+            raise ValueError("SubmitLegResult.bookmaker must be a non-empty string")
         if self.ticket_id is not None:
             if not isinstance(self.ticket_id, str):
                 raise TypeError("SubmitLegResult.ticket_id must be a str or None")
@@ -1032,32 +1034,29 @@ class SubmitLegResult:
         meta["adapter_submit_status"] = self.status.value
         meta["anomaly_code"] = self.anomaly_code.value
         meta["dry_run"] = self.dry_run
-        if self.status == AdapterSubmitStatus.ACCEPTED:
+        if self.status in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED):
+            # The core DTO normalizes names. Never let that turn a foreign fill
+            # into a canonical one or substitute observation for acceptance.
+            if (self.bookmaker != canonical_bookmaker(self.bookmaker)
+                    or not _is_receipt_time(self.accepted_at) or not _is_receipt_time(self.observed_at)
+                    or self.accepted_at > self.observed_at
+                    or (self.storno_deadline_at is not None and not _is_receipt_time(self.storno_deadline_at))):
+                return CoreSubmitLegResult(
+                    status=SubmitStatus.UNCERTAIN, bookmaker=self.bookmaker, observed_at=self.observed_at,
+                    ticket_id=self.ticket_id, accepted_cents=self.accepted_stake_cents, accepted_odds=self.accepted_odds,
+                    reason="unbound_fill", metadata=meta,
+                )
             return CoreSubmitLegResult(
-                status=SubmitStatus.ACCEPTED,
+                status=SubmitStatus(self.status.value),
                 bookmaker=self.bookmaker,
                 observed_at=self.observed_at,
                 ticket_id=self.ticket_id,
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
-                accepted_at=self.accepted_at or self.observed_at,
+                accepted_at=self.accepted_at,
                 storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
                 ticket_storno_deadline_at=self.storno_deadline_at,
-                reason=self.reason or "accepted",
-                metadata=meta,
-            )
-        if self.status == AdapterSubmitStatus.CAPPED:
-            return CoreSubmitLegResult(
-                status=SubmitStatus.CAPPED,
-                bookmaker=self.bookmaker,
-                observed_at=self.observed_at,
-                ticket_id=self.ticket_id,
-                accepted_cents=self.accepted_stake_cents,
-                accepted_odds=self.accepted_odds,
-                accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
-                ticket_storno_deadline_at=self.storno_deadline_at,
-                reason=self.reason or "capped",
+                reason=self.reason or self.status.value.lower(),
                 metadata=meta,
             )
         # This conversion has no request to bind a provider refusal against.

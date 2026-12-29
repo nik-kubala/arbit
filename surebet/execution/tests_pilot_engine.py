@@ -3547,7 +3547,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                         "accepted_stake_cents": stake_eur * 100,
                         "accepted_odds": "2.50",
                         "accepted_at": T0 + 0.5,
-                        "observed_at": T0 + 0.5,
+                        "observed_at": T0 + 0.7,  # Local read follows the second preparation at T0 + 0.6.
                     }
 
             na_kw = _KwargNikeBetslipAdapter()

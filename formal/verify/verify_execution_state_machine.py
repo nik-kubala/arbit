@@ -3412,6 +3412,19 @@ def verify_recovered_protection(ex: Any, stats: VerifierStats) -> None:
                         book, "query", queried, ticket_id="t", intent_id=eid + ":LEG1", accepted_at=accepted,
                         fixture="fx-1", market_id="m-1", selection_id="s-1", outcome="home",
                         storno_activated=case != "inactive", ticket_storno_deadline_at=reported)
+                if case == "open":
+                    for mutation in (dict(bookmaker=book + "2"), dict(ticket_storno_deadline_at=accepted * 1000)):
+                        try:
+                            sm.reconcile_leg1("bad", queried, outcome="capped" if capped else "confirmed",
+                                              proof=replace(proof, **mutation), **terms)
+                        except ex.ExecutionError:
+                            pass
+                        stats.check(sm.state == ex.ExecutionState.LEG1_UNCERTAIN, suite, eid,
+                                    "aliased bookmaker or millisecond deadline restored protection")
+                        if sm.state != ex.ExecutionState.LEG1_UNCERTAIN:
+                            break
+                    if sm.state != ex.ExecutionState.LEG1_UNCERTAIN:
+                        continue
                 sm.reconcile_leg1("query", queried, outcome="capped" if capped else "confirmed",
                                   proof=proof, **terms, storno_activated=True, ticket_storno_deadline_at=T0 + 240)
             with ex.ExecutionJournal(path) as journal:
@@ -3444,7 +3457,8 @@ def verify_submission_proofs(ex: Any, stats: VerifierStats) -> None:
     with ex.ExecutionJournal(":memory:") as journal:
         for phase, outcome in ((1, "rejected"), (2, "rejected"), (2, "confirmed")):
             for case in ("valid", "absent", "plain", "wrong_kind", "intent", "ticket", "fixture", "market_id",
-                         "selection_id", "outcome", "bookmaker", "early", "future", "accepted_at", "amount", "odds"):
+                         "selection_id", "outcome", "bookmaker", "alias", "decimal_time", "early", "future",
+                         "accepted_at", "amount", "odds"):
                 sequences += 1
                 eid = f"{phase}-{outcome}-{case}"
                 sm, _ = _reach_state(ex, journal, eid, f"LEG{phase}_UNCERTAIN")
@@ -3456,6 +3470,7 @@ def verify_submission_proofs(ex: Any, stats: VerifierStats) -> None:
                 changes = {
                     "wrong_kind": {"evidence_type": "provider_rejection_receipt" if filled else "provider_receipt"},
                     "intent": {"intent_id": "unrelated"}, "ticket": {"ticket_id": "different"},
+                    "alias": {"bookmaker": proof.bookmaker + "2"}, "decimal_time": {"observed_at": Decimal(T0+6)},
                     "bookmaker": {"bookmaker": "Tipos"}, "early": {"observed_at": T0},
                     "future": {"observed_at": T0+8}, "accepted_at": {"accepted_at": T0+3},
                     "amount": {"accepted_cents": 1}, "odds": {"accepted_odds": "1.01"},

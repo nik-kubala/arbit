@@ -45,6 +45,7 @@ from .state_machine import (
     LedgerRefundConfirmation,
     PHASE_B_LIVE_EXECUTION_ENV,
     ProviderOutcomeProof,
+    _is_receipt_time,
 )
 
 # ---------------------------------------------------------------------------
@@ -1328,10 +1329,13 @@ class PilotSubmitResult:
                         and submit_refusal_matches(r, expected.intent_id, expected.submitted_at) for r in evidence):
                     return response
                 reason = "submit_refusal_unproven"
-            elif all(submit_fill_intent_matches(expected, r) for r in evidence):
+            elif not all(submit_fill_intent_matches(expected, r) for r in evidence):
+                reason = "submit_intent_mismatch"
+            elif isinstance(expected, PilotSubmitRequest) and all(
+                    submit_fill_time_matches(r, expected.submitted_at, parsed=response) for r in evidence):
                 return response
             else:
-                reason = "submit_intent_mismatch"
+                reason = "submit_time_unproven"
         return replace(response, status=PilotSubmitStatus.UNCERTAIN, anomaly_code=PilotAnomalyCode.UNCERTAIN,
                        reason=f"{role.value.lower()}_{reason}",
                        missing_receipt_bookmaker=self.missing_receipt_bookmaker or (
@@ -2038,6 +2042,26 @@ def submit_fill_intent_matches(expected: Any, receipt: Any) -> bool:
                                 and observed == _first_attr(expected, "intent_id"))
 
 
+def submit_fill_time_matches(receipt: Any, submitted: Any, *, received: float | None = None,
+                             parsed: PilotSubmitResult | None = None) -> bool:
+    """Local observation follows dispatch/press. A slower provider clock may shorten protection."""
+    accepted = _attr(receipt, "accepted_at")
+    observed = _attr(receipt, "observed_at")
+    if (not all(_is_receipt_time(t) for t in (submitted, accepted, observed))
+            or max(submitted, accepted) > observed
+            or (received is not None and (not _is_receipt_time(received) or observed > received))):
+        return False
+    # Neither a fallback observation nor a rounded string is provider evidence.
+    if parsed is not None and (parsed.accepted_at != accepted or parsed.observed_at != observed):
+        return False
+    deadline = _first_attr(receipt, "ticket_storno_deadline_at", "storno_deadline_at")
+    return deadline is None or (
+        _is_receipt_time(deadline)
+        and (parsed is None or parsed.ticket_storno_deadline_at == deadline)
+        and all(t is None or (_is_receipt_time(t) and t == deadline)
+                for t in (_attr(receipt, "ticket_storno_deadline_at"), _attr(receipt, "storno_deadline_at"))))
+
+
 def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, received: float | None = None) -> bool:
     """Require one timely, explicit negative answer. No ticket, fill or cancellation terms.
 
@@ -2053,9 +2077,9 @@ def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, receive
             and type(intent) is str and bool(intent.strip())
             and type(response_intent) is str and response_intent == intent
             and _attr(receipt, "dry_run", default=False) is False
-            and type(submitted) in (float, int) and type(observed) in (float, int)
+            and _is_receipt_time(submitted) and _is_receipt_time(observed)
             and 0 < submitted <= observed < submitted + 15
-            and (received is None or observed <= received < submitted + 15)
+            and (received is None or (_is_receipt_time(received) and observed <= received < submitted + 15))
             and _first_attr(receipt, "ticket_id", "accepted_at", "accepted_odds", "accepted_cents",
                             "accepted_stake_cents", "accepted_stake_eur", "storno_activated",
                             "ticket_storno_deadline_at", "storno_deadline_at") is None)

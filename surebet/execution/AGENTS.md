@@ -23,9 +23,12 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   a backdated transition must never restore expired protection. Pass the effective `begin_storno` deadline
   unchanged to the adapter and recheck it at both the trigger and confirmation. No retry after an uncertain press.
   Leg 2 acceptance and both reconciled rejections require `SubmissionProof` for the exact intent and selection.
-  Missing provider records and legacy unbound rejections require manual handling.
+  Match the original bookmaker spelling as well as the canonical route. Reconciled protection and refusals
+  without `legN_receipt_checked=true` require manual handling, as do missing provider records.
 - **Submit identity:** both pilot legs require the receipt's exact bookmaker, fixture, market, selection and outcome.
   Verify `receipt_binding_verified` on both legs before LIVE and recheck prepared native IDs at submit.
+  Require positive Unix seconds: fills must be observed after or at both dispatch and acceptance. The broker checks
+  one press and observation by the time it receives the result. Never use a fallback time as evidence.
   Multiple receipts, a conflicting fill intent or an unbound fill or refusal are uncertain. A direct refusal requires the observed intent,
   timely observation and no ticket, fill or storno terms. Never infer receipt fields from the prepared slip or request.
 - **Ownership-verified clearing:** remove a betslip leg only when it is the single leg and proven ours, re-checked
