@@ -2,12 +2,14 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr
+import errno
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import stat
 import subprocess
@@ -584,7 +586,10 @@ class TestPilotBroker(unittest.TestCase):
         self.assertTrue(relogin_bin.is_file(), "phaseb-session-relogin script missing")
         self.assertTrue(os.access(str(relogin_bin), os.X_OK), "phaseb-session-relogin must be executable")
 
-        with tempfile.TemporaryDirectory(prefix="r22_") as td:
+        with (
+            tempfile.TemporaryDirectory(prefix="r22_", dir="/tmp") as td,
+            mock.patch.object(socket.socket, "connect", side_effect=FileNotFoundError(errno.ENOENT, "absent")),
+        ):
             td_p = Path(td)
             exec_sock = td_p / "exec.sock"
             fake_vnc = td_p / "vnc-login-profile"
@@ -734,10 +739,90 @@ class TestPilotBroker(unittest.TestCase):
                 resp = h_rc.handle({"action": "relogin", "bookmaker": "FortunaSK"})
                 self.assertEqual((resp["keepalive_status"], resp["submit_started"]), (expected_st, False))
 
+    def test_r22_bare_session_cli_refuses_non_socket(self) -> None:
+        """Exercise the script's actual __main__ with no request or helper dispatch."""
+        with tempfile.TemporaryDirectory(prefix="r22_", dir="/tmp") as td:
+            sentinel = Path(td) / "session.sock"
+            sentinel.write_bytes(b"keep")
+            result = subprocess.run(
+                [sys.executable, "-B", "-S", str(BROKER_BIN), "--mode", "session",
+                 "--socket", str(sentinel), "--allowed-users", "", "--allow-current-uid"],
+                cwd=td, env={"PATH": td}, capture_output=True, timeout=5,
+            )
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(b"Refusing to unlink non-socket path", result.stderr)
+            self.assertEqual(sentinel.read_bytes(), b"keep")
+
+    def test_r22_session_cli_default_exec_socket_fails_closed(self) -> None:
+        """Omitting --exec-broker-socket must still coordinate with the exec broker."""
+        with tempfile.TemporaryDirectory(prefix="r22_", dir="/tmp") as td:
+            helper = Path(td) / "vnc-login-profile"
+            helper.touch()
+            client, peer = socket.socketpair()
+            with (
+                client, peer,
+                mock.patch.object(BROKER.signal, "signal"),
+                mock.patch.object(socket.socket, "accept", side_effect=[(peer, None), OSError()]),
+                mock.patch.object(socket.socket, "connect", side_effect=PermissionError(errno.EACCES, "denied")) as connect,
+                mock.patch.object(subprocess, "run") as run,
+            ):
+                client.settimeout(2)
+                client.sendall(b'{"action":"login-start","bookmaker":"FortunaSK"}\n')
+                rc = BROKER.main(["--mode", "session", "--socket", str(Path(td) / "session.sock"),
+                                  "--vnc-helper", str(helper), "--allowed-users", "", "--allow-current-uid"])
+                self.assertEqual(rc, 0)
+                connect.assert_called_once_with("/run/surebet-phase-b-broker/exec-broker.sock")
+                run.assert_not_called()
+                with client.makefile("rb") as reader:
+                    self.assertEqual(json.loads(reader.readline())["error"], "warm_teardown_failed")
+
+    def test_r22_linux_session_handler_defaults(self) -> None:
+        """Exercise automatic runner selection and both default /proc reads without host I/O."""
+        cpu, mem = "/proc/pressure/cpu", "/proc/meminfo"
+        samples = {cpu: "some avg10=28.00 total=1\n", mem: "MemAvailable: 8388608 kB\n"}
+        request = {"action": "keepalive", "bookmaker": "FortunaSK"}
+        with (
+            tempfile.TemporaryDirectory(prefix="r22_") as td,
+            mock.patch.object(BROKER, "sys", platform="linux", executable=sys.executable),
+            mock.patch.object(BROKER, "os", wraps=os) as host,
+            mock.patch.object(Path, "read_text", lambda path, **kw: samples[str(path)]),
+            mock.patch.object(socket.socket, "connect", side_effect=FileNotFoundError(errno.ENOENT, "absent")) as connect,
+            mock.patch.object(BROKER.shutil, "which", return_value=str(Path(td) / "systemd-run")),
+            mock.patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 0, '{"ok":true}', "")) as run,
+        ):
+            helper = Path(td) / "phaseb-session-relogin"
+            helper.touch()
+            host.environ = {}
+            host.path.isfile.side_effect = samples.__contains__
+            host.geteuid.return_value = 0
+            handler = BROKER.SessionBrokerHandler(relogin_helper_path=helper)
+            self.assertEqual(handler.handle(request)["defer_reason"], "cpu_psi_high")
+            samples[cpu] = "some avg10=4.00 total=1\n"
+            self.assertEqual(handler.handle(request)["defer_reason"], "mem_low")
+            connect.assert_not_called()
+            run.assert_not_called()
+
+            samples[mem] = "MemAvailable: 16777216 kB\n"
+            self.assertTrue(handler.handle(request)["ok"])
+            connect.assert_called_once_with("/run/surebet-phase-b-broker/exec-broker.sock")
+            run.assert_called_once()
+            cmd = run.call_args.args[0]
+            self.assertEqual(cmd[0], str(Path(td) / "systemd-run"))
+            self.assertIn("PYTHONPATH=/opt/surebet-phase-b/current", cmd)
+            host.geteuid.return_value = 1001
+            run.reset_mock()
+            direct = BROKER.SessionBrokerHandler(relogin_helper_path=helper)
+            self.assertTrue(direct.handle(request)["ok"])
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][:3], [sys.executable, "-B", str(helper)])
+            self.assertEqual(run.call_args.kwargs["env"]["PYTHONPATH"], "/opt/surebet-phase-b/current")
+
     def test_r22_bare_stdlib_session_broker_keepalive_and_relogin_roundtrip(self) -> None:
         """Verify bare python3 -B -S session broker serves keepalive & relogin over AF_UNIX."""
-        with tempfile.TemporaryDirectory(prefix="r22_bare_") as td:
+        # Keep AF_UNIX names short even with a long macOS TMPDIR. mkdtemp creates a private 0700 directory.
+        with tempfile.TemporaryDirectory(prefix="r22_", dir="/tmp") as td:
             td_p = Path(td)
+            self.assertEqual(stat.S_IMODE(td_p.stat().st_mode), 0o700)
             fake_vnc = td_p / "vnc-login-profile"
             fake_vnc.write_text("#!/usr/bin/env python3\nimport json; print(json.dumps({'ok': True}))\n", encoding="utf-8")
             os.chmod(str(fake_vnc), 0o700)
@@ -746,6 +831,8 @@ class TestPilotBroker(unittest.TestCase):
             fake_relogin.write_text(
                 "#!/usr/bin/env python3\n"
                 "import json, sys\n"
+                "from pathlib import Path\n"
+                "with Path(__file__).with_name('calls').open('a') as calls: calls.write('x')\n"
                 "act = sys.argv[sys.argv.index('--action') + 1]\n"
                 "bm = sys.argv[sys.argv.index('--bookmaker') + 1]\n"
                 "print(json.dumps({'ok': True, 'action': act, 'bookmaker': bm, 'status': 'logged_in', 'logged_in': True, 'balance_minor': 7700, 'relogin_attempted': act == 'relogin'}))\n",
@@ -754,19 +841,42 @@ class TestPilotBroker(unittest.TestCase):
             os.chmod(str(fake_relogin), 0o700)
 
             sock_path = td_p / "session.sock"
-            (td_p / "cpu").write_text("some avg10=8.10 avg60=6.00 avg300=5.00 total=1\n", encoding="utf-8")
-            (td_p / "meminfo").write_text("MemAvailable: 16777216 kB\n", encoding="utf-8")
+            exec_sock = td_p / "exec.sock"
+            cpu, mem = td_p / "cpu", td_p / "meminfo"
+            cpu_ok = "some avg10=8.10 avg60=6.00 avg300=5.00 total=1\n"
+            mem_ok = "MemAvailable: 16777216 kB\n"
+            cpu.write_text(cpu_ok, encoding="utf-8")
+            mem.write_text(mem_ok, encoding="utf-8")
             # Only the handler accepts headroom fixtures and a runner choice.
             # Set those in the bare child; main still parses the real CLI and serves AF_UNIX.
             child = """
-import runpy, sys
+import runpy, socket, sys
 from functools import partial
+from pathlib import Path
 
 sys.argv = sys.argv[1:]
+root = Path(sys.argv[sys.argv.index("--socket") + 1]).parent
+def private_only(event, args):
+    if event == "socket.connect" and args[1] != str(root / "exec.sock"):
+        raise AssertionError("unexpected socket")
+    if event == "subprocess.Popen":
+        helper = [sys.executable, "-B", str(root / "phaseb-session-relogin")]
+        if args[0] != sys.executable or args[1][:3] != helper or args[3].get("PYTHONPATH"):
+            raise AssertionError("unexpected helper")
+    if event == "open" and args[0] in ("/proc/pressure/cpu", "/proc/meminfo"):
+        raise AssertionError("unexpected host input")
+sys.addaudithook(private_only)
+
+listen = socket.socket.listen
+def ready(sock, backlog):
+    listen(sock, backlog)
+    print("ready", flush=True)
+socket.socket.listen = ready
+
 broker = runpy.run_path(sys.argv[0])
 main = broker["main"]
 main.__globals__["SessionBrokerHandler"] = partial(
-    broker["SessionBrokerHandler"], cpu_psi_path="cpu", meminfo_path="meminfo",
+    broker["SessionBrokerHandler"], cpu_psi_path=str(root / "cpu"), meminfo_path=str(root / "meminfo"),
     use_systemd_run_for_probe=False, probe_pythonpath="",
 )
 raise SystemExit(main())
@@ -785,7 +895,7 @@ raise SystemExit(main())
                     "--socket",
                     str(sock_path),
                     "--exec-broker-socket",
-                    str(td_p / "exec.sock"),
+                    str(exec_sock),
                     "--socket-mode",
                     "0600",
                     "--vnc-helper",
@@ -803,12 +913,8 @@ raise SystemExit(main())
                 text=True,
             )
             try:
-                deadline = time.monotonic() + 5.0
-                while not sock_path.exists() and time.monotonic() < deadline:
-                    if proc.poll() is not None:
-                        _, err = proc.communicate(timeout=2)
-                        self.fail(f"Bare -S session broker exited early rc={proc.returncode}: {err}")
-                    time.sleep(0.05)
+                self.assertTrue(select.select([proc.stdout], [], [], 5.0)[0], "Session broker did not start")
+                self.assertEqual(proc.stdout.readline(), "ready\n")
                 self.assertTrue(sock_path.exists())
                 bridge = UnixSocketSessionBridge(sock_path)
                 ka = bridge.keepalive("FortunaSK")
@@ -821,6 +927,28 @@ raise SystemExit(main())
                 self.assertTrue(rl["logged_in"])
                 self.assertTrue(rl["relogin_attempted"])
                 self.assertEqual(rl["action"], "relogin")
+
+                cpu.write_text("some avg10=28.00 total=1\n", encoding="utf-8")
+                pressure = bridge.keepalive("FortunaSK")
+                self.assertTrue(pressure["deferred"])
+                self.assertEqual(pressure["defer_reason"], "cpu_psi_high")
+                cpu.write_text(cpu_ok, encoding="utf-8")
+                mem.write_text("MemAvailable: 8388608 kB\n", encoding="utf-8")
+                low = bridge.relogin("NikeSK")
+                self.assertTrue(low["deferred"])
+                self.assertEqual(low["defer_reason"], "mem_low")
+                self.assertIs(low["submit_started"], False)
+                mem.write_text(mem_ok, encoding="utf-8")
+
+                class BusyExec:
+                    def handle(self, request):
+                        return {"ok": False, "http_status": 409, "error": "single_flight_busy"}
+
+                with _BrokerServerThread(exec_sock, BusyExec(), allowed_uids={os.geteuid()}):
+                    busy = bridge.keepalive("FortunaSK")
+                    self.assertTrue(busy["deferred"])
+                    self.assertEqual(busy["defer_reason"], "exec_attempt_busy")
+                self.assertEqual((td_p / "calls").read_text(), "xx")
             finally:
                 proc.terminate()
                 try:
