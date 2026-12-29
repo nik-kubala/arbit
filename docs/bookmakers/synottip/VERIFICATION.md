@@ -50,6 +50,10 @@ Test zahŕňa oneskorené a cudzie potvrdenia, prerušenie pred prvou i posledno
 kategórií pri 21 vo F2, vyradenie a strop 64 záznamov. Sanitizovaný zoznam Tiposu (15 zápasov)
 overuje spoločný formát; potvrdenie v teste je syntetické.
 
+S F2 aj bez F2 je výslovná nula platná aj bez `EventTree`: pred presným potvrdením je pokus
+`unknown`, po ňom `confirmed`. Prázdny strom bez počtu, nečitateľná obálka a rozpor v počtoch
+medzi stranami zostávajú `unfinished`. Prehratie cez `CaptureSource` overilo obe cesty dekódovania.
+
 ### Východisková kontrola z 26. 12. 2026
 
 Python 3.13 v izolovanom pracovnom adresári.

@@ -193,6 +193,20 @@ function pageEventList(b64) {
     return treeEvents(tree);
   } catch (_) { return null; }
 }
+// Iba diagnostika plného pokusu SYNOTtip. Pri výslovnej nule smie EventTree chýbať,
+// ale poškodený strom ani náhradná nula z eventCount() nie sú prázdna kategória.
+function explicitZeroPage(rv, data, n) {
+  try {
+    if (n > 0 || eventCount(data, -1) !== 0) return false;
+    // Buffer toleruje chybnú base64. Over aj poslednú štvoricu bez kópie celej stránky.
+    const tail = data.subarray(-(data.length % 3 || 3)).toString('base64');
+    if (rv.length % 4 || !/^[A-Za-z0-9+/]+={0,2}$/.test(rv) || !rv.endsWith(tail)) return false;
+    const top = fields(data);
+    if (kids(top, 3).length !== 1 || kids(top, 1).length !== (n === 0 ? 1 : 0)) return false;
+    for (const game of kids(top, 2)) fields(game); // nečitateľné AvailableGames
+    return true;
+  } catch (_) { return false; }
+}
 // Obsah detailu GetWebStandardEventExt pre cielenú revalidáciu: natívne ID zápasu, ID všetkých trhov/výberov
 // a výbery zoskupené podľa natívneho ID trhu (výber patrí LEN svojmu trhu – krížové párovanie je chyba).
 // Ext pole 1 = EventResp -> pole 1 EventTree (rovnaký strom ako zoznam); Event pole 6
@@ -808,6 +822,7 @@ export class TiposCollector {
     const deadline = enabled && this.filterDeadline(id, start);
     const scoped = Boolean(deadline);
     const attempt = binding && !scoped && this.#beginFull(id, pass);
+    let attemptTotal;
     if (this.paged && this.f2Sports.has(id)) {
       this.f2Last.delete(id);  // Po filtrovanom, nedokončenom alebo nepotvrdenom kole nasleduje plné.
       if (deadline) this.f2FullDue.set(id, deadline); else this.f2FullDue.delete(id);
@@ -899,8 +914,14 @@ export class TiposCollector {
       await this.d.upload({url: this.S.origin + API + 'GetWebStandardEvents', ...binding, captured_at: this.paged ? captured : this.d.now(),
         data: {ReturnValue: rv}, body: JSON.stringify(meta)});
       if (binding && this._captureBinding() !== binding) return null;
+      if (attempt) {
+        // Aj bez F2 musí počet súhlasiť naprieč stránkami. Do stránkovania ani do f2Last nevstupuje.
+        if (!page) attemptTotal = total;
+        if (total !== attemptTotal || n > this.pageSize) attemptTotal = null;
+        if (done) attempt.ended = total === 0 ? page === 0 && explicitZeroPage(rv, data, n)
+          : consistent && n >= 0 && skip + n === attemptTotal;
+      }
       if (!this.paged || done) {
-        if (attempt) attempt.ended = consistent && n >= 0 && skip + n === total;
         if (seen && !scoped && consistent && n >= 0) {
           const sample = {start, pass, pages: page + 1, duration: this.d.now() - start, seen};
           this.f2Timing.set(id, sample);

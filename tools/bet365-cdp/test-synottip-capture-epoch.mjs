@@ -317,6 +317,66 @@ test('posledné plné pokusy iba v lokálnom rozpočte SYNOTtip', async t => {
   const ack = (w, pass) => { w.plan.full_pass = {synottip: {28: pass}}; };
   const passOf = w => String(JSON.parse(w.attempts.at(-1).at(-1).body).pass);
 
+  // Počet je pole 3 (varint). Chýbajúci strom aj poškodená stránka vracajú z pageEvents() rovnaké -1.
+  const pb = (...bytes) => Buffer.from(bytes).toString('base64');
+  const one = (id, total) => pb(...field(1, field(1, field(1, field(5, [8, id])))), 24, total);
+  for (const f2 of [false, true]) {
+    const config = {synottip_f2_sports: f2 ? [28] : []};
+    for (const [label, rv, valid] of [
+      ['výslovná nula bez stromu', 'GAA=', true],
+      ['nula s ponukou typov', pb(...field(2, [8, 19]), 24, 0), true],
+      ['nula s prázdnym stromom', 'CgAYAA==', true],
+      ['prázdny strom bez počtu', pb(10, 0), false],
+      ['nečitateľná stránka', pb(128), false],
+      ['poškodený strom pri nule', pb(10, 1, 128, 24, 0), false],
+      ['poškodený koniec po nule', pb(24, 0, 128), false],
+      ['poškodená ponuka typov', pb(18, 1, 128, 24, 0), false],
+      ['neplatná base64', 'GAA!=', false],
+      ['nekánonická base64', 'GAB=', false],
+      ['počet s nesprávnym typom', pb(10, 0, 29, 0, 0, 0, 0), false],
+      ['rozporné počty', pb(10, 0, 24, 0, 24, 1), false],
+      ['zápas pri nule', one(42, 0), false],
+      ['kratšia stránka než deklarovaný počet', one(42, 2), false],
+    ]) await t.test(`${f2 ? 's F2' : 'bez F2'}: ${label} pred a po presnom ACK`, async () => {
+      const w = world(config);
+      w.col.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({Result: 1, ReturnValue: rv})});
+      assert.equal(await w.col.list(28), rv);
+      await nextTurn();
+      assert.equal(w.attempts.length, 1);
+      assert.deepEqual(sample(w), valid ? unknown : unfinished);
+      ack(w, passOf(w));
+      assert.deepEqual(sample(w), valid ? confirmed : unfinished);
+      if (f2 && rv === 'GAA=') {
+        assert.equal(w.col.state().f2[28].last_full_at, 0);
+        assert.equal(w.col.state().f2[28].ack, false);
+      }
+    });
+
+    await t.test(`${f2 ? 's F2' : 'bez F2'}: bez obsahu stránky chýba dôkaz aj pri zhode času`, async () => {
+      const w = world(config);
+      w.col.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({Result: 2})});
+      assert.equal(await w.col.list(28), null);
+      assert.deepEqual(sample(w), unfinished);
+      ack(w, String(w.t * 1000));
+      assert.deepEqual(sample(w), unfinished);
+      assert.equal(w.attempts.length, 0);
+    });
+
+    await t.test(`${f2 ? 's F2' : 'bez F2'}: zmena počtu ani nula na ďalšej strane neuzavrú pokus`, async () => {
+      for (const last of [one(43, 2), 'GAA=']) {
+        const w = world({...config, synottip_page_size: 1});
+        const pages = [one(42, 3), last];
+        w.col.d.evalAsync = async () => JSON.stringify({s: 200, t: JSON.stringify({Result: 1, ReturnValue: pages.shift()})});
+        assert.equal(await w.col.list(28), last);
+        await nextTurn();
+        assert.equal(w.attempts.flat().length, 2);
+        assert.deepEqual(sample(w), unfinished);
+        ack(w, passOf(w));
+        assert.deepEqual(sample(w), unfinished);
+      }
+    });
+  }
+
   await t.test('po zmene GameIds má ďalší prerušený pokus rovnaký pôvodný stav aj plán', async () => {
     const w = world({synottip_f2_sports: [28]});
     const rv = Buffer.from([...Buffer.from(list, 'base64'), ...field(2, [8, 99])]).toString('base64');
