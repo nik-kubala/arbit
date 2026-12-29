@@ -295,6 +295,7 @@ class CaptureSource:
         self._details: dict[str, _Detail] = {}
         self._accepted = 0
         self._rejected: Counter[str] = Counter()
+        self._parse_error_counts: Counter[str] = Counter()
         self._last_accept_at: float | None = None
         self._last_error: str | None = None
         # Deklarácia ponuky z katalógu menu (init-data/portal): koreňový slug -> natívny sportId.
@@ -328,16 +329,21 @@ class CaptureSource:
     # ------------------------------------------------------------------------ vstup
     def accept(self, item: dict) -> str | None:
         """None = spotrebované; str = stabilné odmietnutie. Nefunkčné vstupy nehází."""
+        operation = "upload"
         try:
             if not isinstance(item, dict):
-                return self._reject("parse_error")
+                return self._reject("parse_error", parse_key="upload.invalid_item")
             url = str(item.get("url") or "")
             if any(mark in url for mark in _SKIP_MARKERS):
                 return self._ok()
             path = urlparse(url).path
-            is_detail, is_list = path.endswith(_DETAIL_SUFFIX), path.endswith(_LIST_SUFFIX)
-            is_catalogue = path.endswith(_CATALOGUE_SUFFIX)
-            if not (is_detail or is_list or is_catalogue):
+            if path.endswith(_DETAIL_SUFFIX):
+                operation = "detail"
+            elif path.endswith(_LIST_SUFFIX):
+                operation = "list"
+            elif path.endswith(_CATALOGUE_SUFFIX):
+                operation = "catalogue"
+            else:
                 return self._reject("unknown_url")
             data = _valid_price_payload(item.get("data") if item.get("data") is not None
                                         else item.get("body"))
@@ -346,13 +352,13 @@ class CaptureSource:
             at = item.get("captured_at")
             if not (isinstance(at, (int, float)) and not isinstance(at, bool)
                     and math.isfinite(at) and at > 0):
-                return self._reject("parse_error")
+                return self._reject("parse_error", parse_key=f"{operation}.invalid_captured_at")
             at = float(at)
-            if is_detail:
+            if operation == "detail":
                 return self._detail(url, data, at)
-            return self._catalogue(data, at) if is_catalogue else self._list(url, data, at)
-        except Exception as exc:                            # nikdy nehádzať na zlý vstup
-            return self._reject("parse_error", f"{type(exc).__name__}: {exc}")
+            return self._catalogue(data, at) if operation == "catalogue" else self._list(url, data, at)
+        except Exception:                                   # nikdy nehádzať na zlý vstup
+            return self._reject("parse_error", parse_key=f"{operation}.exception")
 
     def _ok(self, at: float | None = None) -> None:
         with self._lock:
@@ -361,10 +367,13 @@ class CaptureSource:
                 self._last_accept_at = at if self._last_accept_at is None else max(self._last_accept_at, at)
         return None
 
-    def _reject(self, code: str, error: str | None = None) -> str:
+    def _reject(self, code: str, *, parse_key: str | None = None) -> str:
+        """Rozpis jedného odmietnutia: iba pevné kódy, nikdy vstup ani výnimka."""
         with self._lock:
             self._rejected[code] += 1
-            self._last_error = error or code
+            self._last_error = code
+            if parse_key is not None:
+                self._parse_error_counts[parse_key] += 1
         return code
 
     def _catalogue(self, data: dict, at: float) -> str | None:
@@ -377,7 +386,7 @@ class CaptureSource:
         menu = data.get("menu")
         items = menu.get("items") if isinstance(menu, dict) else None
         if not isinstance(items, list):
-            return self._reject("parse_error")
+            return self._reject("parse_error", parse_key="catalogue.invalid_menu_items")
         declared: dict[str, str] = {}
         for node in items:                    # koreňové položky = športy (vetvy nižšie nesú ten istý sportId)
             if not isinstance(node, dict):
@@ -390,7 +399,7 @@ class CaptureSource:
                 continue
             declared.setdefault(root, str(sid))
         if not declared:
-            return self._reject("parse_error")
+            return self._reject("parse_error", parse_key="catalogue.no_root_menu")
         with self._lock:
             if at >= self._declared_at:
                 self._declared, self._declared_at = declared, at
@@ -399,8 +408,10 @@ class CaptureSource:
 
     def _list(self, url: str, data: dict, at: float) -> str | None:
         events, bets = data.get("sportEvents"), data.get("bets")
-        if not isinstance(events, list) or not isinstance(bets, list):
-            return self._reject("parse_error")
+        if not isinstance(events, list):
+            return self._reject("parse_error", parse_key="list.invalid_events")
+        if not isinstance(bets, list):
+            return self._reject("parse_error", parse_key="list.invalid_bets")
         query = _query(url)
         raw_menus = query.get("menu") or []
         slugs = tuple(dict.fromkeys(_root_slug(m) for m in raw_menus if _root_slug(m)))
@@ -576,19 +587,30 @@ class CaptureSource:
             self._mutations += 1
     def _detail(self, url: str, data: dict, at: float) -> str | None:
         events, bets = data.get("sportEvents"), data.get("bets")
-        if not isinstance(events, list) or not isinstance(bets, list):
-            return self._reject("parse_error")
+        if not isinstance(events, list):
+            return self._reject("parse_error", parse_key="detail.invalid_events")
+        if not isinstance(bets, list):
+            return self._reject("parse_error", parse_key="detail.invalid_bets")
         wanted = _query(url).get("sportEventId", [None])[0]
+        if wanted is None:
+            return self._reject("parse_error", parse_key="detail.missing_requested_id")
+        if not events:
+            return self._reject("parse_error", parse_key="detail.empty_events")
         matching = [e for e in events if isinstance(e, dict)
                     and str(e.get("sportEventId")) == str(wanted)]
-        if wanted is None or len(matching) != 1:
-            return self._reject("parse_error")
+        if not matching:
+            return self._reject("parse_error", parse_key="detail.event_mismatch")
+        if len(matching) != 1:
+            return self._reject("parse_error", parse_key="detail.duplicate_event")
         event = matching[0]
         eid = str(event["sportEventId"])
         if event.get("sportId") is None:
-            return self._reject("parse_error")
-        if any(not isinstance(b, dict) or str(b.get("sportEventId")) != eid for b in bets):
-            return self._reject("parse_error")
+            return self._reject("parse_error", parse_key="detail.missing_sport_id")
+        for b in bets:
+            if not isinstance(b, dict):
+                return self._reject("parse_error", parse_key="detail.invalid_bet")
+            if str(b.get("sportEventId")) != eid:
+                return self._reject("parse_error", parse_key="detail.bet_event_mismatch")
         if is_srl_event(event):
             with self._lock:
                 self._filtered_srl_ids.add(eid)
@@ -1044,6 +1066,7 @@ class CaptureSource:
             p = self._pass or {}
             chains = p.get("chains") or {}
             return {"accepted": self._accepted, "rejected": dict(self._rejected),
+                    "parse_error_counts": dict(self._parse_error_counts),
                     "last_accept_at": self._last_accept_at, "last_error": self._last_error,
                     "fixtures": len(fixtures), "markets": sum(len(fx.markets) for fx in fixtures),
                     "selections": sum(len(m.selections) for fx in fixtures for m in fx.markets),

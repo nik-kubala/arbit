@@ -23,6 +23,18 @@ Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň re
   zachoval oproti `906539cd` všetky polia 4 zápasov, 178 trhov, 575 výberov a 3 dávok PREMATCH.
   Lokálny export má pevné hodiny, epocha producenta je konštantná, zápasy a trhy zoradené podľa ID.
 
+### Rozlíšenie `parse_error` v Gateway
+
+Na `56e8152f` prešli cez `NikeCollector.get()` s lokálnou náhradou siete a cez Gateway katalóg,
+štyri zaznamenané detaily a štyri z nich odvodené zoznamy (9/9 v každom režime `collect_all`).
+Gateway prijala aj 24/24 položiek rekonštruovaných z 12 zápasov `prematch-extra.json.gz`.
+Tieto záznamy neobsahujú odmietnutú produkčnú odpoveď.
+
+Prázdny detail, chýbajúca či viacnásobná zhoda zápasu, chýbajúci šport, cudzia stávka a menu bez
+koreňa dali rovnaké `parse_error`. `test_parse_error_gateway_keeps_ack_identity_and_confirmation`
+overuje na syntetických mutáciách šesť rôznych kódov pri zachovaní odpovede Gateway, identity
+a časov potvrdenia. Tri testy `test_parse_error_*` na Pythone 3.13: 0/3 → 3/3 (kód 1 → 0).
+
 ### Obmedzenie sólo stávky – syntetická kontrola
 
 Na strome `2c00448b` (`12e18ad2` + `33a7b306`) prešlo 19 cielených testov a 22 kontrol katalógu
