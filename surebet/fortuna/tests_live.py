@@ -892,15 +892,25 @@ def test_native_handshake_has_no_browser_identity() -> None:
         def log_message(self, *args):
             pass
 
+    from .live import _websocket
+
+    if _websocket is None:
+        raise AssertionError("Test natívneho handshake vyžaduje websocket-client.")
+
+    def fail_on_retry(_seconds: float) -> None:
+        raise AssertionError("Natívny handshake musí skončiť HTTP 403 bez ďalšieho pokusu.")
+
     server = HTTPServer(("127.0.0.1", 0), Handler)
     server.timeout = 2.0
     worker = threading.Thread(target=server.handle_request, daemon=True)
     worker.start()
     live = FortunaLive(None, info_url=None, ws_base=f"ws://127.0.0.1:{server.server_port}/stomp",
                        ws_factory=_default_ws_factory)
+    live._wait = fail_on_retry  # Backoff je už chyba; stop musí nastaviť samotný runtime.
     try:
         live._ws_loop()
         assert len(received) == 1, "Odmietnutie musí ukončiť pokusy."
+        assert live._stop.is_set(), "HTTP 403 musí zastaviť aj REST worker."
         headers = received[0]
         assert headers.get("Origin") is None, "Natívny klient nesmie predstierať pôvod webovej stránky."
         assert (headers.get("User-Agent") or "").startswith("surebet-scanner"), "Klient sa musí pravdivo identifikovať."
