@@ -193,6 +193,14 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×
   súčet P/L / súčet vyrovnanej istiny. Pri nulovom menovateli ROI chýba.
   Výber ani vklad nie je herný výsledok. Rozklik výkazu zachová `as_of_seq`.
+- Atribúcia zaradí celú operáciu podľa najneskoršieho času platného rozhodnutia
+  alebo zaúčtovaného pohybu vyrovnania k `as_of_seq`. Zmena výsledku ponechá
+  v knihe pôvodné pripísanie či automatickú prehru aj všetky odpisy vrátane
+  odpisu s nulovou zmenou hotovosti. Pri `correct` platia časy náhrad.
+  Denný výkaz ponechá každý pohyb v jeho dni. Kým je oprava sporná, výsledok
+  aj rozklad chýbajú a operácia sa počíta medzi nevyrovnané. Pri stránkovaní
+  zachovaj filtre aj `as_of_seq` z prvej strany, aby stav, plán a otvorené
+  kontroly patrili k tej istej chvíli.
 
 ## Ručný postup a neistý výsledok
 
@@ -222,6 +230,7 @@ jednu dĺžku, najviac 64 KiB, bez query. GET nič nespúšťa.
 | `GET /overview` | Kontá, limity, brzda, nevyriešené riziká, `last_seq` |
 | `GET /operations`, `GET /tickets` | Detail `id` alebo strany `limit` (50, max. 200), `cursor`, `as_of_seq`; tikety aj `basis=accepted/rejected/decision/credited` a `credit_pending` |
 | `GET /report` | `period=day/week/month`, `from`, `to`, `account`, `book`, `currency` |
+| `GET /attribution` | Očakávaný a dosiahnutý výsledok operácií: `op`, `account`, `book`, `from`, `to`, `limit`, `cursor`, `as_of_seq` |
 | `GET /audit` | Udalosti a položky, filter `op` alebo `ticket` |
 | `GET /command?request_id=…` | Zistenie výsledku po strate odpovede; nevydáva nový pokyn |
 | `POST /command` | Jediný zápis: `request_id` (UUIDv4), `action`, `confirmed:true`, `expected`, `data` |

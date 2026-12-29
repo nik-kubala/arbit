@@ -20,7 +20,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 
 from .bettracker_reports import (
-    _active_events,
+    _basis_times,
     _check_filters,
     _cursor_decode,
     _cursor_encode,
@@ -30,6 +30,7 @@ from .bettracker_reports import (
     _load,
     _parse_when,
     _pin_seq,
+    _pinned_operation_fields,
     _scoped_accounts,
     _ticket_item,
     _ticket_state,
@@ -52,6 +53,7 @@ _BLOCKING_REVIEW_REASONS = frozenset({
     "unknown",
     "unknown_unbounded",
     "reopen_partial",
+    "correction_disputed",
     "accept_incomplete",
     "accept_unverified",
     "legacy_unknown",
@@ -163,6 +165,18 @@ def _is_operation_settled(op_tickets: list[dict], open_op_reviews: list[dict]) -
             if t.get("result") in (None, "none", "open"):
                 return False
     return True
+
+
+def _settled_us(op: dict, tickets: list[dict]) -> int:
+    """Latest effective settlement fact, independent of recording order."""
+    times = []
+    for t in tickets:
+        # A reopen supersedes the verdict but keeps the original posting
+        # (including an automatic loss) and adds a debit. The pinned ticket
+        # already excludes postings reversed by correct.
+        times.extend(_basis_times(t, "decision"))
+        times.extend(_basis_times(t, "credited"))
+    return max(times, default=op["closed_us"] if op["closed_us"] is not None else op["created_us"])
 
 
 def _compute_settled_buckets(
@@ -333,13 +347,18 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
         raise _invalid("Rozsah atribúcie je obrátený")
 
     accounts = {a["id"]: a for a in _scoped_accounts(db, {})}
-    events, by_seq = _active_events(db, pin)
-    st, _ = _ticket_state(db, pin)
+    st, by_seq = _ticket_state(db, pin)
+    historical = pin < _last_seq(db) or filters.get("as_of_seq") == 0
 
     select_by_op: dict[str, dict] = {}
-    for ev in events:
-        if ev["kind"] == "select" and ev.get("op"):
-            select_by_op[ev["op"]] = ev.get("data") or {}
+    quoted_rev = {}
+    for ev in db.execute("SELECT op, kind, data FROM events WHERE seq <= ? "
+                         "AND kind IN ('select', 'quote') ORDER BY seq", (pin,)):
+        data = _load(ev["data"]) or {}
+        if ev["kind"] == "select":
+            select_by_op[ev["op"]] = data
+        else:
+            quoted_rev[ev["op"]] = data.get("last_rev")
 
     # Open reviews at pin grouped by op
     open_reviews_by_op: dict[str, list[dict]] = defaultdict(list)
@@ -349,21 +368,13 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
             if rd.get("op"):
                 open_reviews_by_op[rd["op"]].append(rd)
 
-    # Load plans per op
-    plans_by_op: dict[str, dict[int, dict]] = defaultdict(dict)
-    for prow in db.execute("SELECT * FROM plans ORDER BY op, rev"):
-        pd = dict(prow)
-        pd["allocation"] = _load(pd.get("allocation")) or {}
-        pd["scenarios"] = _load(pd.get("scenarios")) or {}
-        pd["rules"] = _load(pd.get("rules")) or {}
-        plans_by_op[pd["op"]][pd["rev"]] = pd
-
     # Load pinned tickets per op
-    last_seq_now = _last_seq(db)
     tickets_by_op: dict[str, list[dict]] = defaultdict(list)
     for trow in db.execute("SELECT * FROM tickets ORDER BY op, ordinal, id"):
         tr = dict(trow)
-        if pin < last_seq_now and tr["id"] not in st:
+        if historical and tr["id"] not in st:
+            continue
+        if filters.get("op") and tr["op"] != filters["op"]:
             continue
         item = _ticket_item(db, tr, st, by_seq, pin)
         acc = accounts.get(tr["account"]) or {}
@@ -372,14 +383,29 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
         item["scale"] = acc.get("scale")
         tickets_by_op[tr["op"]].append(item)
 
-    ops_rows = [dict(r) for r in db.execute("SELECT * FROM operations ORDER BY created_us DESC, id DESC")]
+    ops_rows = [dict(r) for r in db.execute("SELECT * FROM operations")
+                if not filters.get("op") or r["id"] == filters["op"]]
+    if historical:
+        # Same visibility and lifecycle projection as the operations drilldown.
+        # A selection can exist before its first ticket.
+        visible = {r[0] for r in db.execute(
+            "SELECT DISTINCT op FROM events WHERE op IS NOT NULL AND seq <= ?", (pin,))}
+        ops_rows = [op for op in ops_rows if op["id"] in visible or op["id"] in tickets_by_op]
+        overrides = _pinned_operation_fields(db, ops_rows, pin)
+        for op in ops_rows:
+            op.update(overrides.get(op["id"], {}))
+
+    # Quote and approval can share a timestamp. Only the journal establishes
+    # which immutable plan revision was available at this sequence.
+    revisions = {op["id"]: op["approved_plan"] or quoted_rev.get(op["id"])
+                 for op in ops_rows if op["approved_plan"] is not None or op["state"] == "allocated"}
+    plans_by_op = {p["op"]: p for p in db.execute("SELECT op, rev, allocation, scenarios FROM plans")
+                   if revisions.get(p["op"]) == p["rev"]}
     all_items = []
     summary_map: dict[tuple[str, int], dict] = {}
 
     for op in ops_rows:
         op_id = op["id"]
-        if filters.get("op") and op_id != filters["op"]:
-            continue
         op_tickets = tickets_by_op.get(op_id, [])
         if filters.get("account"):
             if not any(t["account"] == filters["account"] for t in op_tickets):
@@ -402,18 +428,7 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
         snap = _load(op.get("snapshot")) or {}
         settled = _is_operation_settled(op_tickets, open_reviews_by_op.get(op_id, []))
 
-        settled_us = None
-        if settled:
-            times = []
-            for t in op_tickets:
-                for c in t.get("credits") or []:
-                    if not c.get("superseded") and c.get("credited_us") is not None:
-                        times.append(int(c["credited_us"]))
-                if t.get("decided_us") is not None:
-                    times.append(int(t["decided_us"]))
-            if not times and op.get("closed_us") is not None:
-                times.append(int(op["closed_us"]))
-            settled_us = max(times) if times else int(op["created_us"])
+        settled_us = _settled_us(op, op_tickets) if settled else None
 
         ref_time = settled_us if settled_us is not None else int(op["created_us"])
         if frm is not None and ref_time < frm:
@@ -422,12 +437,7 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
             continue
 
         # Resolve plan baseline (approved_plan, else latest quoted plan, else ticket planned terms)
-        op_plans = plans_by_op.get(op_id) or {}
-        plan = None
-        if op.get("approved_plan") is not None and op["approved_plan"] in op_plans:
-            plan = op_plans[op["approved_plan"]]
-        elif op_plans:
-            plan = op_plans[max(op_plans)]
+        plan = plans_by_op.get(op_id)
 
         plan_stake_minor: int | None = None
         plan_expected_profit: int | None = None
@@ -436,8 +446,8 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
         plan_odds: list[Fraction | None] | None = None
 
         if plan is not None:
-            alloc = plan["allocation"]
-            scen = plan["scenarios"]
+            alloc = _load(plan["allocation"]) or {}
+            scen = _load(plan["scenarios"]) or {}
             stakes_raw = alloc.get("stakes_minor")
             if isinstance(stakes_raw, list) and all(isinstance(x, int) for x in stakes_raw):
                 plan_stakes = list(stakes_raw)
