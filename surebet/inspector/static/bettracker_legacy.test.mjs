@@ -90,7 +90,7 @@ function client(...responses) {
     return dom.get(id) ?? null;
   }
   const document = {
-    body: new Element(), getElementById: id => field(id) ?? null,
+    body: new Element(), getElementById: id => field(id) ?? dom.get(id) ?? null,
     addEventListener(type, cb) { (events[type] ??= []).push(cb); },
     querySelector: sel => get(sel.slice(1)),
     querySelectorAll: sel => sel === "#view [data-edited]" ? fields().filter(el => el.dataset.edited) : [],
@@ -121,32 +121,209 @@ function client(...responses) {
     if (el.id.startsWith("f-")) get("ticket-filters").handlers.input?.({ target: el });
   }
   const posts = () => calls.filter(c => c.method === "POST").map(c => c.body);
-  async function submit(action, ticket = "target") {
+  async function confirm(done, stop = false) {
     const before = posts().length;
-    const form = forms.find(f => f.dataset.form === action && f.dataset.ticket === ticket);
-    const done = form.handlers.submit({ preventDefault() {} });
     const ok = get("confirm-ok"), check = get("confirm-check");
     assert.equal(get("confirm-overlay").hidden, false);
     assert.equal(ok.disabled, true);
     assert.equal(posts().length, before);
     check.checked = true;
+    if (stop) {
+      check.handlers.change();
+      assert.equal(ok.disabled, true);
+      get("stop-reason").value = "kontrola";
+    }
     check.handlers.change();
     assert.equal(ok.disabled, false);
     ok.handlers.click();
     await done;
     assert.equal(posts().length, before + 1);
   }
-  const more = () => Promise.all(events.click.map(fn => fn({ target: new Element("", { action: "tickets-more" }) })));
+  function submit(action, ticket = "target") {
+    const form = forms.find(f => f.dataset.form === action && f.dataset.ticket === ticket);
+    return confirm(form.handlers.submit({ preventDefault() {} }));
+  }
+  const click = action => Promise.all(events.click.map(fn => fn({ target: new Element("", { action }) })));
+  const more = () => click("tickets-more");
   function add(action) {
     const button = new Element("", { action, ticket: "target" });
     button.form = field(actions.legacy_confirm).form;
     button.closest = sel => ["[data-action]", `[data-action='${action}']`].includes(sel) ? button : null;
     get("legacy-slot").handlers.click({ target: button });
   }
-  return { ctx, state, calls, field, get, edit, submit, posts, more, add };
+  return { ctx, state, calls, field, get, edit, submit, posts, more, add, click, confirm };
 }
 
 const reason = actions.legacy_exclude;
+
+for (const action of ["legacy_exclude", "legacy_confirm", "stop", "record_external"]) {
+  test(`R1: ${action} – 409 zachová upravené vstupy oboch tiketov na prvej strane`, async () => {
+    const retry = action.startsWith("legacy_");
+    const app = client(overview(1), page(10, [target, other]),
+      ...(retry ? [new Error(), { status: 404 }, { status: 404 }] : []),
+      conflict, overview(3), page(20, [other, fresh]));
+    await app.ctx.renderView();
+    const id = actions[action] ?? reason;
+    app.edit(id, "prvý");
+    app.edit("lg-ext-other", "druhý");
+    if (retry) {
+      await app.submit(action);
+      assert.equal(app.posts().length, 1);
+      assert.equal(app.calls.at(-1).query.request_id, app.posts()[0].request_id);
+      await app.click("unknown-retry");
+      assert.deepEqual(app.posts()[1], app.posts()[0]);
+    } else if (action === "stop") {
+      await app.confirm(app.get("stop-btn").handlers.click(), true);
+    } else {
+      await app.confirm(app.ctx.sendCommand(action, { account: "fixture" }));
+    }
+    assert.equal(app.posts().length, retry ? 2 : 1);
+    assert.equal(app.posts()[0].action, action);
+    assert.equal(app.state.ticketAsOf, 20);
+    assert.deepEqual([app.field(id).value, app.field("lg-ext-other").value], ["prvý", "druhý"]);
+    assert.equal(app.field("lx-reason-other").value, "");
+  });
+}
+
+test("R1: po ručnom zopakovaní 409 vráti vstup až na ďalšiu stranu rovnakej identity", async () => {
+  const app = client(overview(1), page(10, [other], "old"), page(10, [target]),
+    new Error(), { status: 404 }, { status: 404 }, conflict, overview(3), page(20, [other], "new"), page(20, [fresh]));
+  await app.ctx.renderView();
+  await app.more();
+  app.edit(reason, "upravené");
+  await app.submit("legacy_exclude");
+  await app.click("unknown-retry");
+  assert.equal(app.field(reason), undefined);
+  assert.deepEqual(app.posts()[1], app.posts()[0]);
+  await app.more();
+  assert.equal(app.field(reason).value, "upravené");
+  assert.equal(app.posts().length, 2);
+});
+
+test("R1: po ručnom zopakovaní neobnoví úpravy po zmene konta ani pri rozhodnutí", async () => {
+  const app = client(overview(1), page(10, [target, other]), new Error(), { status: 404 }, { status: 404 }, conflict,
+    { control: 7, accounts: [{ id: "fixture", version: 7 }, { id: "changed", version: 7 }] },
+    page(20, [ticket("target", { account: "changed" }), ticket("other", { legacy_status: "confirmed" })]));
+  await app.ctx.renderView();
+  app.edit(reason, "upravené");
+  app.edit("lg-ext-other", "iné");
+  await app.submit("legacy_exclude");
+  await app.click("unknown-retry");
+  assert.equal(app.field(reason).value, "");
+  assert.equal(app.field("lg-ext-other"), undefined);
+  assert.deepEqual(app.posts()[1], app.posts()[0]);
+});
+
+test("R1: oneskorená odpoveď na ručné zopakovanie nezasiahne do novej relácie", async () => {
+  const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+  const app = client(overview(1), page(10, [target]), new Error(), { status: 404 }, { status: 404 },
+    () => { sent.resolve(); return delayed.promise; }, overview(7), page(30, [fresh]));
+  await app.ctx.renderView();
+  app.edit(reason, "pôvodné");
+  await app.submit("legacy_exclude");
+  const retry = app.click("unknown-retry");
+  await sent.promise;
+  app.ctx.lock();
+  app.state.key = true;
+  await app.ctx.renderView();
+  app.edit(reason, "nové");
+  delayed.resolve(conflict);
+  await retry;
+  assert.equal(app.get("banner").textContent, "");
+  assert.equal(app.field(reason).value, "nové");
+  assert.equal(app.posts().length, 2);
+});
+
+test("R1: 409 po odchode a návrate oznámi nezapísanie bez prepisu nového formulára", async () => {
+  const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+  const app = client(overview(1), page(10, [target]), () => { sent.resolve(); return delayed.promise; },
+    overview(7), page(30, [fresh]), overview(8), page(40, [fresh]));
+  await app.ctx.renderView();
+  app.edit(reason, "staré");
+  const pending = app.submit("legacy_exclude");
+  await sent.promise;
+  app.state.view = "accounts";
+  app.state.view = "tickets";
+  await app.ctx.renderView();
+  app.edit(reason, "nové");
+  delayed.resolve(conflict);
+  await pending;
+  assert.match(app.get("banner").textContent, /nič sa nezapísalo/i);
+  assert.equal(app.field(reason).value, "nové");
+  assert.equal(app.calls.length, 5);
+});
+
+test("R1: súbežné filtrovanie po 409 zachová nový prehľad a verzie pri ďalšom potvrdení", async () => {
+  const fetching = Promise.withResolvers(), delayed = Promise.withResolvers();
+  const app = client(overview(1), page(10, [target]), conflict,
+    () => { fetching.resolve(); return delayed.promise; }, page(20, [fresh]), { status: 422 });
+  await app.ctx.renderView();
+  app.edit(reason, "staré");
+  const pending = app.submit("legacy_exclude");
+  await fetching.promise;
+  app.edit("f-sport", "tennis");
+  const filtering = app.ctx.renderTickets();
+  delayed.resolve(overview(7));
+  await Promise.all([pending, filtering]);
+  assert.deepEqual(app.calls.at(-1).query, { sport: "tennis", limit: "50" });
+  assert.equal(app.field(reason).value, "");
+  app.edit(reason, "nové");
+  await app.submit("legacy_exclude");
+  assert.deepEqual(app.posts()[1].expected, { op: 5, ticket: 4, accounts: { fixture: 7 }, control: 7 });
+});
+
+test("R1: po zlyhaní opätovného otvorenia Tiketov funguje stránkovanie aj ďalšia 409", async () => {
+  const app = client(overview(1), page(10, [target], "next"), new Error(), page(10, [other]),
+    conflict, overview(3), page(20, [fresh]));
+  await app.ctx.renderView();
+  await app.ctx.renderView().catch(e => assert.equal(e.message, "offline"));
+  await app.more();
+  assert.deepEqual(app.calls.at(-1).query, { cursor: "next", limit: "50", as_of_seq: "10" });
+  app.edit(reason, "upravené");
+  await app.submit("legacy_exclude");
+  assert.equal(app.field(reason).value, "upravené");
+});
+
+test("R1: po chybe načítania ďalšej strany ostane viditeľná práca aj pôvodný kurzor", async () => {
+  const app = client(overview(1), page(10, [target], "next"), new Error(), page(10, [other]));
+  await app.ctx.renderView();
+  app.edit(reason, "upravené");
+  const filters = app.get("ticket-filters");
+  await app.more();
+  assert.equal(app.get("ticket-filters"), filters);
+  assert.equal(app.field(reason).value, "upravené");
+  await app.more();
+  assert.deepEqual(app.calls.at(-1).query, { cursor: "next", limit: "50", as_of_seq: "10" });
+  assert.equal(app.field(reason).value, "upravené");
+});
+
+for (const retry of [false, true]) {
+  test(`po úspešnom ${retry ? "opakovanom" : "priamom"} zápise neostane starý formulár ani pri výpadku GET`, async () => {
+    const app = client(overview(1), page(10, [target], "next"),
+      ...(retry ? [new Error(), { status: 404 }, { status: 404 }] : []), { status: 200 }, new Error());
+    await app.ctx.renderView();
+    app.edit(reason, "vybavené");
+    await app.submit("legacy_exclude");
+    if (retry) await app.click("unknown-retry");
+    assert.equal(app.field(reason), undefined);
+    const count = app.calls.length;
+    await app.more();
+    assert.equal(app.calls.length, count);
+    assert.equal(app.posts().length, retry ? 2 : 1);
+  });
+}
+
+test("R1: dočasná úprava filtra nemení identitu viditeľných polí pri 409", async () => {
+  const app = client(overview(1), page(10, [target]), conflict, overview(3), page(20, [fresh]));
+  await app.ctx.renderView();
+  app.edit(reason, "upravené");
+  app.edit("f-sport", "tennis");
+  app.edit("f-sport", "");
+  await app.submit("legacy_exclude");
+  assert.equal(app.field(reason).value, "upravené");
+  assert.match(app.get("banner").textContent, /nič sa nezapísalo/i);
+});
+
 async function waiting(...responses) {
   const app = client(overview(1), page(10, [target]), conflict, overview(3), page(20, [other], "next"), ...responses);
   await app.ctx.renderView();
@@ -312,14 +489,22 @@ test("oneskorený prehľad po 409 neprepíše verzie z novšieho zobrazenia", as
 });
 
 for (const replies of [[new Error()], [overview(3), new Error()]]) {
-  test(`409: neúspešná obnova ${replies.length === 1 ? "prehľadu" : "tiketov"} nesprístupní starý formulár`, async () => {
-    const app = client(overview(1), page(10, [target]), conflict, ...replies);
+  test(`R1: po neúspešnej obnove ${replies.length === 1 ? "prehľadu" : "tiketov"} ostane vstup iba na čítanie`, async () => {
+    const app = client(overview(1), page(10, [target]), conflict, ...replies, overview(7), page(30, [fresh]));
     await app.ctx.renderView();
     app.edit(reason, "upravené");
     await app.submit("legacy_exclude");
-    assert.equal(app.field(reason), undefined);
+    assert.equal(app.field(reason)?.value, "upravené");
+    assert.equal(app.field(reason).readOnly, true);
+    const attempted = app.field(reason).form.handlers.submit({ preventDefault() {} });
+    assert.equal(app.get("confirm-overlay").hidden, true);
+    await attempted;
     assert.equal(app.posts().length, 1);
     assert.match(app.get("banner").textContent, /nepodarilo/);
+    assert.match(app.get("banner").textContent, /nič sa nezapísalo/i);
+    await app.ctx.renderView();
+    assert.equal(app.field(reason).value, "");
+    assert.equal(app.state.versions.control, 7);
   });
 }
 

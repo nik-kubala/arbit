@@ -481,8 +481,7 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
   if (S.view === "operation" && S.compareBlocked && action !== "stop") return showCompare();
   if (S.pollStale && AUTHORITY_ACTIONS.has(action)) return banner("Pred pokračovaním obnov stav operácie.", "bad");
   const generation = S.generation;
-  const legacy = action === "legacy_confirm" || action === "legacy_exclude";
-  const viewSeq = S.renderSeq;
+  const viewSeq = S.view === "tickets" ? S.renderSeq : null;
   clearIntent();
   S.busy = true;
   // #1: expected sa SNÍMKA pred potvrdením — presne verzie ukázané v dialógu (applyExtra nesmie meniť expected identity;
@@ -508,17 +507,14 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
   const page = viewSeq === S.renderSeq && ticketPages.get($("#ticket-filters"));
   if (page && (!res || res.status === 200 || res.status === 409)) page.pending = null;
   if (res && res.status === 200 && res.data) {
+    legacyRecorded(action, viewSeq);
     noteVersions(res.data.versions);
     if (AUTHORITY_ACTIONS.has(action)) notePolicy(policyOf(res.data, null));
     announce("Zapísané.");
     return res.data;
   }
   if (res && res.status === 409 && res.data && res.data.error === "stale_version") {
-    if (legacy && (S.view !== "tickets" || S.renderSeq !== viewSeq)) return null;
-    banner(legacy
-      ? "Verzia sa medzitým zmenila. Nič sa nezapísalo. Ak je tiket stále na overenie, načítaj jeho stranu, skontroluj vstup podľa aktuálnych údajov a znova ho potvrď."
-      : "Verzia sa medzitým zmenila (iná karta alebo skutočnosť). Nič sa nezapísalo. Údaje sa načítajú znova; tvoj rozpracovaný vstup sa zachová, skontroluj ho a odošli znova.", "bad");
-    await reloadPreservingDraft(legacy ? { ticket: data.ticket, action } : null);
+    await staleVersion(action, data.ticket, viewSeq);
     return null;
   }
   if (res && res.status === 401 || res && res.status === 403) { lock("Oprávnenie bolo odmietnuté. Zadaj kľúč znova."); return null; }
@@ -529,6 +525,7 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
     try {
       const saved = await apiGet("/command", { query: { request_id } });
       if (saved && (saved.request_id === request_id || saved.duplicate !== undefined || saved.state)) {
+        legacyRecorded(action, viewSeq);
         S.lastUnknown = null; hideUnknownRetry();
         noteVersions(saved.versions);
         if (AUTHORITY_ACTIONS.has(action)) {
@@ -556,6 +553,25 @@ async function sendCommand(action, data, { title, summaryRows, accounts, expecte
 }
 
 /* ---------- draft zachovanie pri stale/reload ---------- */
+async function staleVersion(action, ticket, viewSeq) {
+  const notice = "Verzia sa medzitým zmenila. Nič sa nezapísalo. ";
+  if (viewSeq !== (S.view === "tickets" ? S.renderSeq : null)) {
+    banner(notice + "Pred ďalším potvrdením skontroluj aktuálny stav.", "bad");
+    return;
+  }
+  if (S.view === "tickets") {
+    const legacy = action === "legacy_confirm" || action === "legacy_exclude";
+    banner(notice + (legacy
+      ? "Ak je tiket stále na overenie, načítaj jeho stranu, skontroluj vstup podľa aktuálnych údajov a znova ho potvrď."
+      : "Skontroluj obnovené údaje a rozpracované vstupy pred ďalším potvrdením."), "bad");
+    // Vždy prenes zhodné viditeľné polia. Na ďalšiu stranu čaká iba odmietnutý legacy formulár.
+    await reloadPreservingDraft(legacy ? { ticket, action } : {});
+    return;
+  }
+  banner("Verzia sa medzitým zmenila (iná karta alebo skutočnosť). Nič sa nezapísalo. Údaje sa načítajú znova; tvoj rozpracovaný vstup sa zachová, skontroluj ho a odošli znova.", "bad");
+  await reloadPreservingDraft();
+}
+
 function captureDraft() {
   const draft = {};
   $$("#view [data-edited]").forEach((el) => {
@@ -571,10 +587,10 @@ function restoreDraft(draft) {
     el.dataset.edited = "1";
   }
 }
-async function reloadPreservingDraft(legacyConflict = null) {
+async function reloadPreservingDraft(ticketConflict = null) {
   const draft = captureDraft();
   const generation = S.generation, seq = S.renderSeq + 1, view = S.view;
-  await renderView(true, legacyConflict);
+  await renderView(true, ticketConflict);
   if (S.key && generation === S.generation && seq === S.renderSeq && view === S.view) restoreDraft(draft);
 }
 
@@ -899,23 +915,27 @@ function dailyHtml() {
     <div class="row"><a class="btn sm" href="/classic#/arb">Nastavenia limitu v Classicu…</a> <button type="button" class="btn sm" data-action="refresh-overview">Načítať znova</button></div>
   </section>`;
 }
-async function renderView(force = false, legacyConflict = null) {
+async function renderView(force = false, ticketConflict = null) {
   if (!S.key) return;
   const mySeq = ++S.renderSeq;
   const v0 = S.view;
-  if (!legacyConflict) discardTicketPage();
-  else if ($("#legacy-slot")) $("#legacy-slot").inert = true;
+  const page = ticketPages.get($("#ticket-filters"));
+  if (v0 !== "tickets") discardTicketPage();
+  else if (page) {
+    page.pending = null;
+    page.overviewSeq = mySeq;
+    if (ticketConflict && $("#legacy-slot")) $("#legacy-slot").inert = true;
+  }
   clearIntent();
   stopPolling();
   try { await loadOverview(v0 === "tickets" ? mySeq : null); } catch (e) {
     if (e.status === 401 || e.status === 403) return lock("Oprávnenie bolo odmietnuté. Zadaj kľúč znova.");
-    if (!legacyConflict) throw e;
     if (mySeq !== S.renderSeq || !S.key || S.view !== v0) return;
-    discardTicketPage();
-    if ($("#legacy-slot")) $("#legacy-slot").innerHTML = "";
-    return banner("Aktuálne údaje sa nepodarilo načítať. Otvor Tikety znova.", "bad");
+    if (v0 !== "tickets" || !page) throw e;
+    return ticketRefreshFailed(page, mySeq, ticketConflict);
   }
   if (mySeq !== S.renderSeq || !S.key || S.view !== v0) return;
+  if (page) page.overviewSeq = null;
   const v = S.view;
   $$("#mainnav [data-view]").forEach((b) => {
     const on = b.dataset.view === v || (v === "operation" && b.dataset.view === "operations");
@@ -934,7 +954,7 @@ async function renderView(force = false, legacyConflict = null) {
   else if (v === "statements") renderStatements();
   else if (v === "operations") await renderOperations();
   else if (v === "operation" && S.opId) { await Promise.all([loadOperation(S.opId), loadOpAttribution(S.opId)]); renderOperationDetail(); }
-  else if (v === "tickets") await renderTickets(false, mySeq, legacyConflict);
+  else if (v === "tickets") await renderTickets(false, mySeq, ticketConflict);
   else if (v === "report") await renderReport();
   else if (v === "audit") await renderAuditPro();
   if (S.view === "operation") startPolling();
@@ -2436,6 +2456,37 @@ function discardTicketPage() {
   ticketPages.delete(filters);
 }
 
+function legacyRecorded(action, viewSeq) {
+  if (S.view !== "tickets" || viewSeq !== S.renderSeq ||
+      (action !== "legacy_confirm" && action !== "legacy_exclude")) return;
+  // Úspech je definitívny aj vtedy, keď následný GET zlyhá.
+  const slot = $("#legacy-slot"), more = $("[data-action='tickets-more']");
+  if (slot) slot.innerHTML = "";
+  if (more) more.disabled = true;
+  S.ticketCursor = null;
+}
+
+function ticketRefreshFailed(page, seq, conflict) {
+  Object.assign(page, { seq, overviewSeq: null, pending: null, loading: false });
+  const slot = $("#legacy-slot");
+  if (!conflict && !page.blocked && !slot?.inert) return banner("Tikety sa nepodarilo obnoviť. Zobrazené údaje sú pôvodné.", "bad");
+  // Po 409 nesmie starý formulár odoslať ďalší príkaz. Nechaj hodnoty v DOM na skopírovanie.
+  page.blocked = true;
+  if (slot) {
+    slot.inert = false;
+    slot.dataset.stale = "1";
+    for (const action of ["legacy_confirm", "legacy_exclude"]) {
+      for (const form of $$(`[data-form='${action}']`, slot)) {
+        for (const el of form.elements) {
+          if (["text", "number", "datetime-local"].includes(el.type)) el.readOnly = true;
+          else el.disabled = true;
+        }
+      }
+    }
+  }
+  banner("Nič sa nezapísalo. Aktuálne údaje sa nepodarilo načítať. Pôvodné vstupy sú len na čítanie. Pred opätovným otvorením Tiketov si ich skopíruj.", "bad");
+}
+
 function legacyIdentity(t, action) {
   if (!t?.id || !t.op || !acctOf(t.account) || t.legacy_status !== "unreviewed" ||
       t.decisions?.length || (t.result && t.result !== "none")) return null;
@@ -2481,16 +2532,19 @@ function captureLegacyEdits(items) {
   return edits;
 }
 
-async function renderTickets(more = false, seq = null, legacyConflict = null) {
+async function renderTickets(more = false, seq = null, ticketConflict = null) {
   if (!S.key || S.view !== "tickets") return;
+  const previous = ticketPages.get($("#ticket-filters"));
+  // Prebiehajúca obnova prečíta aktuálne filtre až po prijatí verzií konta a control.
+  if (seq === null && previous?.overviewSeq === S.renderSeq) return;
+  if (seq === null && previous?.blocked) return renderView(true);
   if (seq === null) seq = more ? S.renderSeq : ++S.renderSeq;
   const generation = S.generation;
   const current = () => S.key && S.view === "tickets" && generation === S.generation && seq === S.renderSeq;
-  const previous = ticketPages.get($("#ticket-filters"));
   if (more && (!previous || previous.seq !== seq || !S.ticketCursor)) return;
   if (more && previous.loading) { previous.pending = null; return; }
   if (more) previous.loading = true;
-  if (!more && !legacyConflict) discardTicketPage();
+  else if (previous) previous.pending = null;
   const q = {};
   const fAcct = $("#f-account")?.value, fBook = $("#f-book")?.value, fBasis = $("#f-basis")?.value,
     fCredit = $("#f-credit")?.value, fFrom = $("#f-from")?.value, fTo = $("#f-to")?.value, fState = $("#f-state")?.value, fResult = $("#f-result")?.value, fSport = $("#f-sport")?.value;
@@ -2505,30 +2559,32 @@ async function renderTickets(more = false, seq = null, legacyConflict = null) {
   if (fSport) q.sport = fSport;
   const filter = JSON.stringify(q);
   if (more && S.ticketCursor) q.cursor = S.ticketCursor;
-  if (!more) { S.ticketCursor = null; S.ticketAsOf = null; }
-  if (S.ticketAsOf != null) q.as_of_seq = S.ticketAsOf;
+  if (more && S.ticketAsOf != null) q.as_of_seq = S.ticketAsOf;
   let d;
   try {
     d = await apiGet("/tickets", { query: { limit: 50, ...q } });
+    if (!Array.isArray(d?.items)) throw new Error("Chýba zoznam tiketov.");
   } catch (e) {
     if (!current()) return;
+    if (previous) return ticketRefreshFailed(previous, seq, ticketConflict);
     banner("Tikety sa nepodarilo načítať: " + e.message, "bad");
+    return;
   }
   if (!current()) return;
   let edits = new Map(), pending = null;
-  if (d && previous && !previous.changed && previous.filter === filter &&
-      (legacyConflict || (more && d.as_of_seq === S.ticketAsOf))) {
+  if (previous && !previous.blocked && previous.filter === filter &&
+      (ticketConflict || (more && d.as_of_seq === S.ticketAsOf))) {
     // Čítaj až tesne pred výmenou DOM, vrátane úprav počas čakania na GET.
     edits = captureLegacyEdits(S.ticketItems || []);
-    pending = legacyConflict
-      ? [...edits.values()].find(e => e.ticket === legacyConflict.ticket && e.action === legacyConflict.action)
+    pending = ticketConflict
+      ? [...edits.values()].find(e => e.ticket === ticketConflict.ticket && e.action === ticketConflict.action)
       : previous.pending;
     if (pending) edits.set(pending.key, pending);
   }
   discardTicketPage();
-  const items = d?.items || [], nextCursor = d?.next_cursor || null;
-  if (S.ticketAsOf == null && d?.as_of_seq != null) S.ticketAsOf = d.as_of_seq;
-  if (d) S.ticketCursor = nextCursor;
+  const items = d.items, nextCursor = d.next_cursor || null;
+  if (!more || S.ticketAsOf == null) S.ticketAsOf = d.as_of_seq ?? null;
+  S.ticketCursor = nextCursor;
   S.ticketItems = more ? [...(S.ticketItems || []), ...items] : items;
   const opts = (sel, pairs) => pairs.map(([v, t]) => `<option value="${v}"${v === sel ? " selected" : ""}>${t}</option>`).join("");
   const rows = (S.ticketItems || items).map((t) => {
@@ -2578,7 +2634,7 @@ async function renderTickets(more = false, seq = null, legacyConflict = null) {
   const page = { seq, filter, pending: nextCursor && pending && !allTicketItems.some(t => String(t.id) === pending.ticket) ? pending : null };
   ticketPages.set(filters, page);
   for (const event of ["input", "change"]) {
-    filters.addEventListener(event, () => { page.changed = true; page.pending = null; });
+    filters.addEventListener(event, () => { page.pending = null; });
   }
   filters.addEventListener("submit", (e) => { e.preventDefault(); renderTickets(); });
   if (legacyTickets.length) renderLegacyForms(legacyTickets, edits);
@@ -2652,6 +2708,7 @@ function renderLegacyForms(legacyTickets, edits = null) {
   }
   slot.querySelectorAll("[data-form='legacy_confirm']").forEach((form) => form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (slot.inert || slot.dataset.stale || slot !== $("#legacy-slot")) return;
     const tid = form.dataset.ticket;
     const t = legacyTickets.find((x) => String(x.id) === String(tid));
     const a = t ? acctOf(t.account) : null; const sc = a ? (a.scale ?? 2) : 2;
@@ -2696,6 +2753,7 @@ function renderLegacyForms(legacyTickets, edits = null) {
   }));
   slot.querySelectorAll("[data-form='legacy_exclude']").forEach((form) => form.addEventListener("submit", async (e) => {
     e.preventDefault();
+    if (slot.inert || slot.dataset.stale || slot !== $("#legacy-slot")) return;
     const tid = form.dataset.ticket;
     const reason = document.getElementById("lx-reason-" + tid).value.trim();
     const evd = readEvidence("lx-ev-" + tid);
@@ -4217,6 +4275,7 @@ document.addEventListener("click", async (e) => {
     catch (e) { banner("Obnovenie zlyhalo: " + e.message, "bad"); }
   } else if (act === "unknown-retry") {
     const u = S.lastUnknown; if (!u || !S.key || S.busy) return;
+    const generation = S.generation, viewSeq = S.view === "tickets" ? S.renderSeq : null;
     if (AUTHORITY_ACTIONS.has(u.action)) {
       banner("Tento príkaz je autorizačné gesto (" + u.action + ") — nikdy sa neopakuje automaticky. Stav sa len overí a aktuálny stav sa obnoví; ďalší krok vyžaduje nové potvrdenie.", "bad");
       try { const saved2 = await apiGet("/command", { query: { request_id: u.request_id } }); if (saved2) noteVersions(saved2.versions); } catch {}
@@ -4225,8 +4284,9 @@ document.addEventListener("click", async (e) => {
     }
     let getStatus = null, saved = null;
     try { saved = await apiGet("/command", { query: { request_id: u.request_id } }); getStatus = 200; } catch (e) { getStatus = e.status || 0; }
-    if (!S.key) return;
+    if (!S.key || S.generation !== generation || u !== S.lastUnknown || S.busy) return;
     if (getStatus === 200 && saved && (saved.request_id === u.request_id || saved.duplicate !== undefined || saved.state)) {
+      legacyRecorded(u.action, viewSeq);
       S.lastUnknown = null; hideUnknownRetry(); noteVersions(saved.versions);
       banner("Príkaz je zapísaný (stav príkazu). Obnovujem aktuálny stav.", "ok");
       await reloadPreservingDraft(); return;
@@ -4238,11 +4298,21 @@ document.addEventListener("click", async (e) => {
     S.busy = true;
     try {
       const rr = await apiPost("/command", u.payload);
-      if (rr.status === 200 && rr.data) { S.lastUnknown = null; hideUnknownRetry(); noteVersions(rr.data.versions); banner("Zapísané (rovnaké ID). Obnovujem aktuálny stav.", "ok"); await reloadPreservingDraft(); }
+      if (S.generation !== generation) return;
+      if (rr.status === 200 && rr.data) {
+        legacyRecorded(u.action, viewSeq);
+        S.lastUnknown = null; hideUnknownRetry(); noteVersions(rr.data.versions);
+        banner("Zapísané (rovnaké ID). Obnovujem aktuálny stav.", "ok");
+        await reloadPreservingDraft();
+      }
+      else if (rr.status === 409 && rr.data?.error === "stale_version") {
+        S.lastUnknown = null; hideUnknownRetry();
+        await staleVersion(u.action, u.payload.data.ticket, viewSeq);
+      }
       else if (rr.status === 409 || rr.status === 422) { banner("Opakované odoslanie bolo odmietnuté (" + ((rr.data && rr.data.error) || rr.status) + "). Skontroluj aktuálny stav.", "bad"); await reloadPreservingDraft(); }
       else banner("Stav stále neznámy (" + rr.status + "). ID zostáva uložené; nepokračuj novým ID.", "bad");
-    } catch { banner("Sieť stále nedostupná. ID zostáva uložené; nepokračuj novým ID.", "bad"); }
-    S.busy = false;
+    } catch { if (S.generation === generation) banner("Sieť stále nedostupná. ID zostáva uložené; nepokračuj novým ID.", "bad"); }
+    if (S.generation === generation) S.busy = false;
   } else if (act === "unknown-dismiss") { hideUnknownRetry(); }
   else if (act === "tickets-more") { await renderTickets(true); }
   else if (act === "tickets-rejected") {
