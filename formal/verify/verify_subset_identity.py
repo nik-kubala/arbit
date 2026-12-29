@@ -46,6 +46,8 @@ from surebet.identity_r13_fragility_tests import (
     _fixture_with_h2h,
     _fx_entries,
     _r13_dataset,
+    _r18_cases,
+    _r18_recheck,
     _registry,
     _resolve,
     _tips_general,
@@ -1147,6 +1149,20 @@ def suite_6_randomized_adversarial_fuzz(stats: VerifierStats) -> None:
     stats.record_suite(suite, n_cases, c0, d0)
 
 
+def suite_7_publication_after_arrival(stats: VerifierStats) -> None:
+    """Keep the original published proof. Vary candidate order within the two arrival phases."""
+    suite = "suite_7_publication_after_arrival"
+    c0, d0 = stats.checks, len(stats.divergences)
+    cases = 0
+    for label, snap, initial, arriving, expected in _r18_cases():
+        for i, order in enumerate(itertools.permutations(initial + arriving)):
+            cases += 1
+            results = _r18_recheck(snap, initial, order)
+            for gate, got in results.items():
+                stats.check(got is expected, suite, f"{label}:{i}:{gate}", f"expected={expected} got={got}")
+    stats.record_suite(suite, cases, c0, d0)
+
+
 def main() -> int:
     t0 = time.monotonic()
     stats = VerifierStats()
@@ -1157,6 +1173,7 @@ def main() -> int:
         suite_4_revocation_quarantine_and_orientation,
         suite_5_adversarial_soundness_counterexamples,
         suite_6_randomized_adversarial_fuzz,
+        suite_7_publication_after_arrival,
     ):
         fn(stats)
 
