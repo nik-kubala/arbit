@@ -531,6 +531,93 @@ def test_third_reopen_keeps_middle_debit_through_correction_replay():
     _check_reopen_chain(10, 26, 25, third=True)
 
 
+def _check_superseded_posting(month, day, *, loss):
+    h = 3600 * US
+    midnight = local_us(2026, month, day, 0)
+    late = midnight + 2 * h
+    with _flow(local_us(2026, month, day - 1, 0)) as f:
+        _external(f, "late-posting")
+        f.clock.advance((late - f.clock.us()) // US)
+        if loss:
+            original = f.act("decision", 0, result="lost", cost_minor=100, decided_us=late,
+                             evidence=f.evidence("loss"))
+            replacement = dict(result="lost", cost_minor=100, decided_us=midnight - 6 * h)
+        else:
+            win = f.act("decision", 0, result="won", cost_minor=100, decided_us=midnight - 8 * h,
+                        evidence=f.evidence("win"))
+            credit = dict(decision_seq=win["seq"], cost_minor=100, gross_minor=200, fee_minor=2)
+            original = f.act("credit", 0, **credit, credited_us=late, evidence=f.evidence("paid"))
+            replacement = dict(credit, credited_us=midnight - 6 * h)
+        initial = f.co.read("attribution", {})
+        reopened = f.act("decision", 0, result="void" if loss else "lost", cost_minor=100,
+                         decided_us=midnight - 5 * h, reopens_seq=original["seq"],
+                         debit_minor=0 if loss else 198, debited_us=midnight - 4 * h,
+                         evidence=f.evidence("reopen"))
+        if loss:
+            f.act("credit", 0, decision_seq=reopened["seq"], cost_minor=100, gross_minor=100,
+                  fee_minor=1, credited_us=midnight - 3 * h, evidence=f.evidence("refund"))
+        before = f.co.read("attribution", {})
+        fix = f.act("correct", 0, target_seq=original["seq"], reason="oprava času",
+                    replacement=replacement, evidence=f.evidence("updated"))
+        assert fix["replayed"] == (2 if loss else 1)
+        after = f.co.read("attribution", {})
+        f.act("close")
+
+        # A reopen adds a compensating posting. Only correct reverses the original.
+        for snapshot, reversed_at_pin in ((initial, False), (before, False), (after, True)):
+            pin = {"as_of_seq": snapshot["as_of_seq"]}
+            assert f.co.read("attribution", pin) == snapshot
+            audit = f.co.read("audit", dict(pin, op=f.op))["items"]
+            assert any(e["reverses"] == original["seq"] for e in audit) == reversed_at_pin
+        scope = {"from": midnight, "to": local_us(2026, month, day + 1, 0), "as_of_seq": before["as_of_seq"]}
+        daily, = f.co.read("report", dict(scope, period="day", account=f.accounts[0]))["totals_by_currency"]
+        ticket, = f.co.read("tickets", dict(scope, basis="credited"))["items"]
+        assert ticket["decisions"][0]["superseded"]
+        assert daily["settled_cost"] == ticket["period_settled_minor"] == 100
+        assert daily["pnl"] == ticket["period_pnl_minor"] == (-100 if loss else 98)
+        item, = before["items"]
+        assert item["final_pnl_minor"] == sum(item["buckets"].values()) == (-1 if loss else -100)
+        assert item["buckets"]["fees_deductions"] == (-1 if loss else 0)
+        assert after["items"] == [dict(item, settled_us=midnight - (3 if loss else 4) * h)]
+        assert after["summary_by_currency"] == before["summary_by_currency"]
+        assert not f.co.read("attribution", dict(scope, as_of_seq=after["as_of_seq"]))["items"]
+        assert item["settled_us"] == late
+        assert f.co.read("attribution", scope) == before
+        assert not f.co.read("attribution", {"to": midnight, "as_of_seq": before["as_of_seq"]})["items"]
+
+
+def test_superseded_credit_keeps_its_day_until_corrected():
+    _check_superseded_posting(3, 30, loss=False)
+
+
+def test_superseded_automatic_loss_keeps_its_day_until_corrected():
+    _check_superseded_posting(10, 26, loss=True)
+
+
+def test_zero_debit_sets_time_after_later_verdict_is_superseded():
+    t = local_us(2026, 3, 30, 0)
+    with _flow(t - US) as f:
+        _external(f, "zero-debit")
+        f.clock.advance(2)
+        first = f.act("decision", 0, result="lost", cost_minor=100, decided_us=t - 9,
+                      evidence=f.evidence("first"))
+        second = f.act("decision", 0, result="lost", cost_minor=100, decided_us=t + 2,
+                       reopens_seq=first["seq"], debit_minor=0, debited_us=t - 8,
+                       evidence=f.evidence("second"))
+        active = f.co.read("attribution", {})
+        assert active["items"][0]["settled_us"] == t + 2
+        assert not f.co.read("tickets", {"basis": "credited", "from": t})["items"]
+        final = f.act("decision", 0, result="void", cost_minor=100, decided_us=t - 6,
+                      reopens_seq=second["seq"], debit_minor=0, debited_us=t + 1,
+                      evidence=f.evidence("final"))
+        f.act("credit", 0, decision_seq=final["seq"], cost_minor=100, gross_minor=100,
+              fee_minor=0, credited_us=t - 5, evidence=f.evidence("refund"))
+        item, = f.co.read("attribution", {})["items"]
+        assert item["settled_us"] == t + 1
+        assert item["final_pnl_minor"] == sum(item["buckets"].values()) == 0
+        assert f.co.read("attribution", {"as_of_seq": active["as_of_seq"]}) == active
+
+
 def test_disputed_correction_blocks_only_its_operation_until_resolution():
     with _flow(local_us(2026, 3, 29, 12)) as f:
         f.ready()

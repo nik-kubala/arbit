@@ -186,9 +186,10 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×
   súčet P/L / súčet vyrovnanej istiny. Pri nulovom menovateli ROI chýba.
   Výber ani vklad nie je herný výsledok. Rozklik výkazu zachová `as_of_seq`.
-- Atribúcia zaradí celú operáciu podľa najneskoršieho platného rozhodnutia,
-  pripísania alebo odpisu pri opätovnom otvorení. Ďalšia zmena výsledku ponechá
-  skorší odpis v platnosti. Pri oprave odpisu cez `correct` platí čas náhrady.
+- Atribúcia zaradí celú operáciu podľa najneskoršieho času platného rozhodnutia
+  alebo zaúčtovaného pohybu vyrovnania k `as_of_seq`. Zmena výsledku ponechá
+  v knihe pôvodné pripísanie či automatickú prehru aj všetky odpisy vrátane
+  odpisu s nulovou zmenou hotovosti. Pri `correct` platia časy náhrad.
   Denný výkaz ponechá každý pohyb v jeho dni. Kým je oprava sporná, výsledok
   aj rozklad chýbajú a operácia sa počíta medzi nevyrovnané. Pri stránkovaní
   zachovaj filtre aj `as_of_seq` z prvej strany, aby stav, plán a otvorené
