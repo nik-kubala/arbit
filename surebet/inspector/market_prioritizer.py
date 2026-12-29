@@ -38,11 +38,9 @@ from .. import match_store, settlement_rules, settlement_tiers
 from ..arbitrage import book_family
 from ..ingestion import bridge
 from ..ingestion.contract import CLOCK_AHEAD_SEC, OPEN, Fixture, Market, market_confirmed_at
-from ..ingestion.overlap import PROVENANCE_ALL, PROVENANCE_VERIFIED
+from ..ingestion.overlap import PROVENANCE_ALL
 from ..matcher import resolve_verified
 from . import compare, confidence
-
-_PROVENANCE_DIAGNOSTIC = PROVENANCE_ALL - PROVENANCE_VERIFIED
 
 POLICY_ID = "collect_all_classify_few"
 POLICY_NOTE = (
@@ -1052,27 +1050,17 @@ def _assign_event_cohorts(
         for grp in sorted((tuple(sorted(set(g))) for g in ambiguous_cohorts if g)):
             _register_cohort(grp, "ambiguous")
 
-    # 4. Diagnostic fallback grouping across remaining fixtures
-    #    Only promotes a group to "verified" if ALL members carry PROVENANCE_VERIFIED
-    #    in an authoritative `surebet-overlap/1` snapshot; otherwise strictly "ambiguous".
+    # 4. C3 records provenance per fixture, without cohort membership or phase.
+    #    Even two verified entries can belong to different events.
     for grp in _heuristic_candidate_groups(items, assigned, denied_pairs):
-        all_verified_overlap = bool(overlap_prov) and all(
-            overlap_prov.get(m) in PROVENANCE_VERIFIED for m in grp
-        )
-        _register_cohort(grp, "verified" if all_verified_overlap else "ambiguous")
+        _register_cohort(grp, "ambiguous")
 
-    # 5. Remaining unassigned fixtures -> single-fixture event (verified/ambiguous from overlap/diag, else unmatched)
+    # 5. For a singleton, any known C3 provenance is at most a diagnostic hint.
     for it in items:
         mid = it.member_id
         if mid in member_event:
             continue
-        prov = overlap_prov.get(mid)
-        if prov in PROVENANCE_VERIFIED:
-            status = "verified"
-        elif mid in ambiguous_singles or prov in _PROVENANCE_DIAGNOSTIC:
-            status = "ambiguous"
-        else:
-            status = "unmatched"
+        status = "ambiguous" if mid in ambiguous_singles or overlap_prov.get(mid) in PROVENANCE_ALL else "unmatched"
         eid = f"{status}:{mid}"
         member_event[mid] = (eid, status)
         cohort_members[eid] = (mid,)
