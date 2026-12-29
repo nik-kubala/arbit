@@ -32,6 +32,8 @@ def last_data(db, op, kind):
 
 
 def tickets(db, op):
+    from .bettracker_receipts import _decisions, _load_events, submitted_conflicts
+    from .bettracker_reports import _verdict, attempt_fields
     rows = db.execute('''SELECT t.*, a.id AS attempt_id,a.upper_minor,a.attempted_minor,a.declared_minor,a.declared_odds,
           a.intent_until_us,a.decided_us AS verdict_us,h.kind AS hold_kind,h.deadline_us,
           COALESCE(h.amount,0) AS hold_minor,COALESCE(SUM(i.open_cost),0) AS outstanding,
@@ -42,9 +44,18 @@ def tickets(db, op):
     result = []
     for row in rows:
         t = decoded(row, 'native')
-        from .bettracker_receipts import effective_decisions
+        events = _load_events(db, t['id'])
+        # V2 môže mať v attempts prvú sumu a v tickets čas sporného pokusu.
+        # Rovnaký výber ako pri pine, bez prepisu uloženej odpovede alebo pohybov.
+        active = [e for e in events if e['_active']]
+        submitted = [e for e in active if e['kind'] == 'submitted']
+        if submitted:
+            conflicts = submitted_conflicts(db, t['id'])
+            t.update(attempt_fields(
+                [e['_data'] for e in submitted if e['seq'] not in conflicts],
+                [e['_data'] for e in active if _verdict(e['kind'], e['_data'])]))
         t['decisions'] = [dict(d['event']['_data'], seq=d['seq'], credited=d['credited'],
-                               credit_seq=d['credit_seq']) for d in effective_decisions(db, t['id'])]
+                               credit_seq=d['credit_seq']) for d in _decisions(db, events, t['id'])]
         t['pending_cost_minor'] = sum(d['cost_minor'] for d in t['decisions'] if not d['credited'])
         t['open_minor'] = t.pop('outstanding') - t['pending_cost_minor']
         if t['submission'] == 'unknown':

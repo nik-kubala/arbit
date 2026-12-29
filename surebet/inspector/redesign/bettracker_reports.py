@@ -188,13 +188,18 @@ def _limit(filters: dict) -> int:
 
 def _active_events(db, pin: int):
     """(events, entries_by_seq) active at pin; entries joined in seq order."""
+    from .bettracker_receipts import submitted_conflicts
+
     rows = db.execute(
         f"SELECT e.* FROM events e WHERE e.seq <= ? AND {_ACTIVE} ORDER BY e.seq",
         (pin, pin)).fetchall()
     events = [dict(r) for r in rows]
+    conflicts = submitted_conflicts(db, pin=pin)
     for ev in events:
         ev["data"] = _load(ev["data"]) or {}
         ev["evidence"] = _load(ev["evidence"])
+        if ev["seq"] in conflicts:
+            ev["_submitted_conflict"] = True
     by_seq: dict[int, list[dict]] = defaultdict(list)
     for r in db.execute(
             f"SELECT x.* FROM entries x JOIN events e ON e.seq=x.seq WHERE e.seq<=? AND {_ACTIVE}"
@@ -254,7 +259,7 @@ def verdict_metrics(events, start, end):
         if not tid:
             continue
         data = ev["data"]
-        if ev["kind"] == "submitted" and data.get("attempted_minor") is not None:
+        if ev["kind"] == "submitted" and not ev.get("_submitted_conflict") and data.get("attempted_minor") is not None:
             attempted[tid] = data["attempted_minor"]
         if not start <= ev["effective_us"] < end:
             continue
@@ -468,6 +473,16 @@ def _ticket_state(db, pin: int):
     return st, by_seq
 
 
+def attempt_fields(submitted, verdicts):
+    """Účinné údaje v poradí seq. Verdikt dopĺňa chýbajúci údaj pokusu."""
+    facts = [*reversed(submitted), *reversed(verdicts)]
+    return {
+        "submitted_us": next((d["submitted_us"] for d in facts if d.get("submitted_us") is not None), None),
+        "attempted_minor": next((d["attempted_minor"] for d in facts if d.get("attempted_minor") is not None), None),
+        "upper_minor": max((d["upper_minor"] for d in verdicts if d.get("upper_minor") is not None), default=None),
+    }
+
+
 def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     item = dict(trow)
     # No leak of newer row projections at a pin: clear fact fields, rebuild below.
@@ -612,21 +627,16 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     submitted = [e for e in lifecycle if e["kind"] == "submitted"]
     verdicts = sorted(s["accepts"] + s["rejects"] + s["unknowns"], key=lambda e: e["seq"])
     verdict = verdicts[-1] if verdicts else None
-    facts = [e["data"] for e in reversed(submitted)]
-    if verdict:
-        facts.append(verdict["data"])
-    item["submitted_us"] = next((d["submitted_us"] for d in facts if d.get("submitted_us") is not None), None)
-    item["upper_minor"] = max((e["data"].get("upper_minor") or 0 for e in s["unknowns"]), default=0)
-    if item["submission"] == "unknown" and not item["upper_minor"]:
-        item["upper_minor"] = None  # chýbajúca hranica nesmie pri pine vyzerať ako nulové riziko
+    fields = attempt_fields([e["data"] for e in submitted if not e.get("_submitted_conflict")],
+                            [e["data"] for e in verdicts])
+    item.update(fields)
     item["attempts"] = []
     if intent or submitted or verdict:
         item["attempts"].append({
             "ticket": trow["id"], "intent_us": intent and intent["recorded_us"],
             "declared_minor": intent and intent["data"].get("declared_minor"),
             "declared_odds": intent and intent["data"].get("declared_odds"),
-            "submitted_us": item["submitted_us"], "upper_minor": item["upper_minor"],
-            "attempted_minor": next((d["attempted_minor"] for d in facts if d.get("attempted_minor") is not None), None),
+            **fields,
             "provider_state": verdict and item["submission"],
             "decided_us": verdict and verdict["effective_us"],
         })
@@ -651,11 +661,6 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
     last_reject = s["rejects"][-1] if s["rejects"] else None
     item["rejected_us"] = last_reject["effective_us"] if last_reject else None
     item["reject_reason"] = (last_reject["data"] or {}).get("reason") if last_reject else None
-    item["attempted_minor"] = (
-        item["attempts"][-1]["attempted_minor"]
-        if item["attempts"] and item["attempts"][-1].get("attempted_minor") is not None
-        else ((last_reject["data"] or {}).get("attempted_minor") if last_reject else None)
-    )
     item["declared_minor"] = item["attempts"][-1]["declared_minor"] if item["attempts"] else None
     item["declared_odds"] = item["attempts"][-1]["declared_odds"] if item["attempts"] else None
     return item

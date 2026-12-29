@@ -467,7 +467,7 @@ def verify_exposure_exact(rep: Report, rng: random.Random):
             for uoc, obs, upper, prices in bounded_unknowns:
                 opts = [0]
                 if not prices:
-                    opts.append(-upper)
+                    opts.extend(-st for st in (obs, upper) if st is not None)
                 else:
                     for fr in prices:
                         for st in ({obs, upper} - {None}):
@@ -488,7 +488,7 @@ def verify_exposure_exact(rep: Report, rng: random.Random):
                 for uoc, obs, upper, prices in bounded_unknowns:
                     opts = [0]
                     if not prices:
-                        opts.append(-upper)
+                        opts.extend(-st for st in (obs, upper) if st is not None)
                     else:
                         for fr in prices:
                             for st in ({obs, upper} - {None}):
@@ -504,7 +504,7 @@ def verify_exposure_exact(rep: Report, rng: random.Random):
                 for uoc, obs, upper, prices in rem_unk:
                     opts = [0]
                     if not prices:
-                        opts.append(-upper)
+                        opts.extend(-st for st in (obs, upper) if st is not None)
                     else:
                         for fr in prices:
                             for st in ({obs, upper} - {None}):
@@ -528,6 +528,16 @@ def verify_exposure_exact(rep: Report, rng: random.Random):
         rep.fail(suite, "surebet/inspector/allocation.py:796-803,817-818", "exposure_void_ignores_bounded_unknown",
                  f"exposure([accepted, bounded_unknown]) returned void_worst_minor={ex['void_worst_minor']} (expected {ov})",
                  {"got_worst": ex["worst_minor"], "exp_worst": ow, "got_void_worst": ex["void_worst_minor"], "exp_void_worst": ov})
+
+    for attempted in (4999, 5000, 5001):
+        cases += 1
+        unknown = dict(submission="unknown", outcome="away", attempted_minor=attempted, upper_minor=5000)
+        ex = al.exposure([t1, unknown])
+        ow, ov = oracle_exposure([("home", 4760, frac("2.20"))],
+                                 [("away", attempted, 5000, [])], ["home", "away"])
+        if (ex["worst_minor"], ex["void_worst_minor"]) != (ow, ov):
+            rep.fail(suite, "surebet/inspector/allocation.py", "unpriced_unknown",
+                     "Normal or void loss omits the larger stake", {"attempted": attempted})
 
     # 1000 randomized bounded exposure scenarios (1-3 tickets mixing accepted + bounded unknowns)
     for _ in range(1000):

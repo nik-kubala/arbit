@@ -205,6 +205,8 @@ def op_worst_case_exposure(tickets: list[dict], outcomes: list[str] | None = Non
             )
             planned_price = _frac_price(_first(("planned_odds", "declared_odds")))
             observed_price = _frac_price(_first(("observed_odds",)))
+            if planned_price is None and observed_price is None:
+                obs_stake = max(obs_stake or 0, _int_or_none(_first(("attempted_minor",))) or 0)
             unknowns.append((_ticket_outcome(t, idx), obs_stake, upper, planned_price, observed_price))
             continue
 
@@ -258,7 +260,7 @@ def op_worst_case_exposure(tickets: list[dict], outcomes: list[str] | None = Non
         opts = [0]
         prices = [p for p in (pfr, ofr) if p is not None]
         if upper is not None and not prices:
-            opts.append(-upper)
+            opts.append(-max(upper, obs_stake or 0))
         elif upper is not None:
             for fr in prices:
                 for st in {obs_stake, upper} - {None}:

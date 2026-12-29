@@ -22,7 +22,7 @@ from ...execution_policy import (
     policy as _policy_record,
 )
 from .bettracker_reports import TZ, boundaries, _local_date, _active_events, _verdict, report, verdict_metrics
-from .bettracker_receipts import submitted_floor
+from .bettracker_receipts import submitted_conflicts, submitted_floor
 from .bettracker_store import BetError, _BOOK_ALIASES
 from .bettracker_views import last_seq
 
@@ -113,6 +113,7 @@ def _active_other_holds(db, exclude_op=None):
     tiketov; vlastná operácia (`exclude_op`) je vylúčená (jej zostávajúce nohy sú
     započítané cez `remaining_count`/`remaining_cents`)."""
     count, cents = 0, 0
+    conflicts = None
     for tid, submission, amount, currency, scale in db.execute(
             """SELECT t.id, t.submission, COALESCE(h.amount,0), a.currency, a.scale
                FROM tickets t
@@ -126,7 +127,9 @@ def _active_other_holds(db, exclude_op=None):
         # Stará v2 uložila neskorý pokus bez pohybu. Doplň len deficit pri
         # povoľovaní; výkaz aj uvoľnenie naďalej pracujú so zaúčtovaným holdom.
         if submission == "unknown":
-            amount = max(amount, submitted_floor(db, tid))
+            if conflicts is None:
+                conflicts = submitted_conflicts(db)
+            amount = max(amount, submitted_floor(db, tid, conflicts))
         if not amount:
             continue
         count += 1

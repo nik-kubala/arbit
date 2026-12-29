@@ -6,7 +6,10 @@ from contextlib import contextmanager
 from copy import copy
 from unittest.mock import patch
 
+from .allocation import exposure
 from .redesign import bettracker_journal as journal
+from .redesign.bettracker_bankroll import op_worst_case_exposure
+from .redesign.bettracker_policy import _active_other_holds
 from .redesign.bettracker_store import Ledger, _json
 from .redesign.tests_bettracker import _expect
 from .redesign.tests_bettracker_accounts import NOW
@@ -61,6 +64,14 @@ def correct(f, seq, **replacement):
                  evidence=f.evidence('amend'))
 
 
+def attach(f, state, *, native=None, **details):
+    op = f.detail()
+    t = op['tickets'][0]
+    return f.act('record_external', 0, account=t['account'], snapshot=op['snapshot'],
+                 native=native or t['native'], submission=state,
+                 details=dict(details, evidence=f.evidence('attached')))
+
+
 def at(f, seq):
     return f.co.read('audit', dict(as_of_seq=seq, limit=1))['items'][0]
 
@@ -92,6 +103,21 @@ def check_pin(f, seq, held, attempted, state='unknown'):
     return op
 
 
+def check_attempt(f, pin, stamp, amount, held, upper, state='unknown'):
+    op = check_pin(f, pin, held, amount, state)
+    ticket = op['tickets'][0]
+    listed = f.co.read('tickets', dict(id=ticket['id'], as_of_seq=pin))['items'][0]
+    for row in (ticket, listed, listed['attempts'][0]):
+        assert (row['submitted_us'], row['attempted_minor'], row['upper_minor']) == (stamp, amount, upper)
+    if pin == f.co.read('overview', {})['last_seq']:
+        with f.co.store.locked() as db:
+            row = db.execute('SELECT t.submitted_us,a.submitted_us,a.attempted_minor,a.upper_minor '
+                             'FROM tickets t JOIN attempts a ON a.ticket=t.id WHERE t.id=?',
+                             (ticket['id'],)).fetchone()
+            assert tuple(row) == (stamp, stamp, amount, upper)
+    return op['exposure']
+
+
 def old_submission(f, cmd):
     """Reproduce the v2 writer before the fix: a real fact and reply, no held entry."""
     store = f.co.store
@@ -114,6 +140,214 @@ def old_submission(f, cmd):
 
 
 class UnknownHoldTests(unittest.TestCase):
+    def test_conflict_never_becomes_a_hold_in_repeated_replay(self):
+        with external(upper_minor=1040) as f:
+            u = f.act('unknown', 0, effective_us=NOW, upper_minor=1041,
+                      reason='pending', evidence=f.evidence('pending'))
+            first = f.act('submitted', 0, submitted_us=NOW - 10, attempted_minor=1045)['seq']
+            conflict = f.act('submitted', 0, submitted_us=NOW - 5, attempted_minor=1100)['seq']
+            old = at(f, conflict)
+            for target, replacement, amount, bound in (
+                    (first, dict(submitted_us=NOW - 10, attempted_minor=1046), 1046, 1041),
+                    (u['seq'], dict(effective_us=NOW, upper_minor=1042, reason='pending'), 1046, 1042),
+                    (first, dict(submitted_us=NOW - 10, attempted_minor=1039), 1039, 1042)):
+                cmd = correct(f, target, **replacement)
+                reply = f.co.command(cmd)
+                seq = reply['detail']['seq']
+                assert reply['detail']['replayed'] == (1 if target == first else 2)
+                replay = at(f, seq + reply['detail']['replayed'])
+                assert replay['data'] == dict(old['data'], replays_seq=old['seq'])
+                assert replay['evidence'] == old['evidence']
+                check_entry(replay, 0)
+                old = replay
+                check_attempt(f, replay['seq'] - 1, NOW - 10, amount, max(amount, bound), bound)
+                check_attempt(f, reply['summary']['last_seq'], NOW - 10, amount, max(amount, bound), bound)
+                reviews = [r for r in f.detail()['reviews'] if r['reason'] == 'submitted_conflict']
+                assert [r['opened_seq'] for r in reviews] == [conflict]
+                with f.co.store.locked() as db:
+                    assert _active_other_holds(db) == (1, max(amount, bound))
+                assert f.co.command(cmd)['duplicate']
+            check_attempt(f, conflict, NOW - 10, 1045, 1045, 1041)
+            reserve(quote(select(f)))
+
+    def test_conflict_and_equal_time_use_last_effective_amount_at_same_pin(self):
+        for conflict in (True, False):
+            with self.subTest(conflict=conflict), tempfile.TemporaryDirectory() as tmp:
+                f = Flow(tmp)
+                try:
+                    f.ready()
+                    stamp = f.clock.us()
+                    h = f.detail()['tickets'][0]['planned_minor']
+                    f.act('submitted', 0, submitted_us=stamp - 10, attempted_minor=h + 3)
+                    f.act('submitted', 0, submitted_us=stamp - (5 if conflict else 10),
+                          attempted_minor=h + (6 if conflict else 1))
+                    amount = h + (3 if conflict else 1)
+                    before = f.co.read('overview', {})['last_seq']
+                    check_attempt(f, before, stamp - 10, amount, h, None, 'attempted')
+                    f.act('unknown', 0, effective_us=stamp, upper_minor=h, reason='pending',
+                          evidence=f.evidence('pending'))
+                    pin = f.co.read('overview', {})['last_seq']
+                    live = check_attempt(f, pin, stamp - 10, amount, h + 3, h)
+                    f.act('reject', 0, reason='proof', effective_us=stamp, evidence=f.evidence('no'))
+                    assert check_attempt(f, pin, stamp - 10, amount, h + 3, h) == live
+                    check_attempt(f, before, stamp - 10, amount, h, None, 'attempted')
+                    assert f.co.read('report', {})['totals_by_currency'][0]['rejected_volume_minor'] == amount
+                finally:
+                    f.co.close()
+
+    def test_valid_submission_after_conflict_is_still_effective(self):
+        with external(upper_minor=1040) as f:
+            first = f.act('submitted', 0, submitted_us=NOW - 10, attempted_minor=1042)['seq']
+            f.act('submitted', 0, submitted_us=NOW - 5, attempted_minor=1100)
+            f.act('submitted', 0, submitted_us=NOW - 10, attempted_minor=1045)
+            result = f.co.command(correct(f, first, submitted_us=NOW - 10, attempted_minor=1043))
+            seq = result['detail']['seq']
+            check_entry(at(f, seq + 1), 0)
+            check_entry(at(f, seq + 2), 2)
+            check_attempt(f, result['summary']['last_seq'], NOW - 10, 1045, 1045, 1040)
+
+    def test_attached_accept_checks_corrected_time_and_copies(self):
+        for external_accept in (True, False):
+            with self.subTest(external=external_accept), external(upper_minor=1040) as f:
+                seq = f.act('submitted', 0, submitted_us=NOW - 10, attempted_minor=1042)['seq']
+                fields = dict(accepted_us=NOW - 5, accepted_minor=999, accepted_odds='2',
+                              external_id='proof', submitted_us=NOW - 10, attempted_minor=1042)
+                if external_accept:
+                    fact = attach(f, 'accepted', **fields)
+                else:
+                    fact = f.act('accept', 0, **fields, evidence=f.evidence('manual'))
+                old = at(f, fact['seq'])
+                pin = f.co.read('overview', {})['last_seq']
+                bad = correct(f, seq, submitted_us=NOW - 1, attempted_minor=1043)
+                _expect(lambda: f.co.command(bad), 'invalid_request')
+                assert f.co.read('overview', {})['last_seq'] == pin
+                new = f.co.command(correct(f, seq, submitted_us=NOW - 7, attempted_minor=1043))
+                replay = at(f, new['detail']['seq'] + 1)
+                assert replay['data'] == dict(old['data'], replays_seq=fact['seq'],
+                                              attempted_minor=1043, submitted_us=NOW - 7)
+                assert replay['evidence'] == old['evidence']
+                check_entry(replay, -1043, cash=-999, opened=999, turnover=999)
+                check_attempt(f, pin, NOW - 10, 1042, 0, 1040, 'accepted')
+                check_attempt(f, new['summary']['last_seq'], NOW - 7, 1043, 0, 1040, 'accepted')
+
+    def test_attached_unknown_copies_and_conflicting_identity(self):
+        for attempted in (1042, 1044):
+            with self.subTest(attempted=attempted), external(upper_minor=1040) as f:
+                seq = f.act('submitted', 0, submitted_us=NOW - 10, attempted_minor=1042)['seq']
+                details = dict(reason='pending', effective_us=NOW, attempted_minor=attempted)
+                wrong = dict(f.detail()['tickets'][0]['native'], selection_id='other')
+                _expect(lambda: attach(f, 'unknown', native=wrong, **details), 'external_conflict')
+                fact = attach(f, 'unknown', **details)
+                before = at(f, fact['seq'])
+                cmd = correct(f, seq, submitted_us=NOW - 10, attempted_minor=1039)
+                if attempted != 1042:
+                    _expect(lambda: f.co.command(cmd), 'external_conflict')
+                    check_pin(f, fact['seq'], 1044, 1042)
+                    continue
+                reply = f.co.command(cmd)
+                replay = at(f, reply['detail']['seq'] + 1)
+                assert replay['data'] == dict(before['data'], attempted_minor=1039, replays_seq=fact['seq'])
+                assert replay['evidence'] == before['evidence']
+                check_entry(replay, 0)
+                check_attempt(f, reply['summary']['last_seq'], NOW - 10, 1039, 1040, 1040)
+
+    def test_correct_unknown_with_attempt_without_later_amount(self):
+        with external(upper_minor=1040) as f:
+            seq = f.act('unknown', 0, reason='pending', effective_us=NOW,
+                        attempted_minor=1045, evidence=f.evidence('pending'))['seq']
+            f.act('submitted', 0, submitted_us=NOW - 10)
+            reply = f.co.command(correct(f, seq, reason='pending', effective_us=NOW, attempted_minor=1041))
+            check_attempt(f, reply['summary']['last_seq'], NOW - 10, 1041, 1041, 1040)
+
+    def test_attached_rejection_and_resolved_dispute_preserve_effective_attempt(self):
+        with external(upper_minor=1040) as f:
+            seq = f.act('submitted', 0, submitted_us=NOW - 10, attempted_minor=1042)['seq']
+            f.act('submitted', 0, submitted_us=NOW - 5, attempted_minor=1100)
+            dispute = next(r for r in f.detail()['reviews'] if r['reason'] == 'submitted_conflict')
+            attach(f, 'rejected', effective_us=NOW, reason='no', attempted_minor=1042)
+            f.act('resolve_review', 0, review=dispute['id'], reason='proof', evidence=f.evidence('no'))
+            new = f.co.command(correct(f, seq, submitted_us=NOW - 10, attempted_minor=1043))
+            replay = at(f, new['detail']['seq'] + 2)
+            assert replay['data']['attempted_minor'] == 1043
+            check_entry(replay, -1043)
+            check_attempt(f, new['summary']['last_seq'], NOW - 10, 1043, 0, 1040, 'rejected')
+            assert f.co.read('report', {})['totals_by_currency'][0]['rejected_volume_minor'] == 1043
+            assert not any(r['reason'] == 'submitted_conflict' for r in f.detail()['reviews'])
+
+    def test_unpriced_risk_includes_larger_attempt_and_single_void(self):
+        with external(upper_minor=1040) as f:
+            f.co.command(submit(f, 1042))
+            op = f.detail()
+            self.assertEqual(op['exposure']['worst_minor'], -1042)
+            assert op['exposure']['bounded'] and op['exposure']['best_unbounded']
+            assert op['tickets'][0]['upper_minor'] == 1040
+            assert f.co.read('report', {})['totals_by_currency'][0]['unknown_volume_minor'] == 1040
+            assert f.co.read('bankroll', {})['by_currency'][0]['worst_case_open_exposure_minor'] == 1042
+            pair = [dict(op['tickets'][0], observed_minor=1000),
+                    dict(submission='unknown', upper_minor=50, outcome='away')]
+            assert exposure(pair)['void_worst_minor'] == -1042
+            assert op_worst_case_exposure(pair)['void_worst_loss_minor'] == 1042
+
+    def test_unreviewed_legacy_replay_keeps_imported_hold(self):
+        from .redesign.bettracker_schema import migrate
+        from .redesign.bettracker_store import BetStore
+        from .redesign.tests_bettracker import _payload, _resolve, _ROWS
+
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Flow(tmp, t0=NOW // 1_000_000)
+            f.co.close()
+            source = f.base / 'source.db'
+            store = BetStore(str(source), now=lambda: 1_700_000_000., resolve=_resolve)
+            stakes = (30., 31.5)
+            for book in ('fortuna', 'tipsport'):
+                store.set_available(book, sum(stakes))
+            try:
+                store.add_bet(_payload(key='pending-hold', stakes=stakes))
+            finally:
+                _ROWS.pop(('pending-hold', 123.), None)
+            f.db = f.base / 'migrated.db'
+            migrate(source, f.db, now=NOW)
+            f.open()
+            try:
+                f.op = f.co.read('operations', {})['items'][0]['id']
+                t = f.detail()['tickets'][0]
+                hold = t['hold_minor']
+                f.act('unknown', 0, reason='pending', effective_us=NOW, evidence=f.evidence('pending'))
+                seq = f.act('submitted', 0, submitted_us=NOW - 1, attempted_minor=hold + 1)['seq']
+                check_entry(at(f, seq), 0)
+                fix = f.co.command(correct(f, seq, submitted_us=NOW - 1, attempted_minor=hold + 2))
+                check_entry(at(f, fix['detail']['seq']), 0)
+                ticket = f.detail()['tickets'][0]
+                assert ticket['hold_minor'] == hold and ticket['hold_kind'] == 'legacy_unknown'
+                with f.co.store.locked() as db:
+                    assert _active_other_holds(db) == (0, 0)
+            finally:
+                f.co.close()
+
+    def test_old_v2_live_projection_uses_facts_without_changing_reply(self):
+        with external(upper_minor=1040, attempted_minor=1010) as f:
+            cmd = submit(f, 1045)
+            reply = old_submission(f, cmd)
+            pin = reply['summary']['last_seq']
+            live = check_pin(f, pin, 1040, 1045)
+            assert live['exposure']['worst_minor'] == -1045
+            with f.co.store.locked() as db:
+                assert db.execute('SELECT attempted_minor FROM attempts WHERE ticket=?',
+                                  (live['tickets'][0]['id'],)).fetchone()[0] == 1010
+                assert _active_other_holds(db) == (1, 1045)
+            f.act('reject', 0, reason='proof', effective_us=NOW, evidence=f.evidence('no'))
+            assert check_pin(f, pin, 1040, 1045)['exposure'] == live['exposure']
+            assert f.co.command(cmd) == dict(reply, duplicate=True, allowed_actions=[])
+
+    def test_conflict_correction_does_not_replace_a_verified_attempt(self):
+        with external(upper_minor=1040) as f:
+            f.act('submitted', 0, submitted_us=NOW - 10, attempted_minor=1042)
+            seq = f.act('submitted', 0, submitted_us=NOW - 5, attempted_minor=1100)['seq']
+            fixed = f.co.command(correct(f, seq, submitted_us=NOW - 10, attempted_minor=1101))
+            check_entry(at(f, fixed['detail']['seq']), 0)
+            check_attempt(f, fixed['summary']['last_seq'], NOW - 10, 1042, 1042, 1040)
+            assert [r['opened_seq'] for r in f.detail()['reviews'] if r['reason'] == 'submitted_conflict'] == [seq]
+
     def test_limit_at_quote_and_again_at_reserve(self):
         for when in ('quote', 'reserve'):
             for mode in ('direct', 'late', 'missing', 'corrected', 'equal', 'lower', 'unbounded'):

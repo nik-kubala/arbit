@@ -15,7 +15,7 @@ from decimal import Decimal, InvalidOperation
 from ...server.collection_ops import BOOKS
 from .bettracker_store import BetError, _json
 
-__all__ = ["apply", "effective_decisions", "submitted_floor"]
+__all__ = ["apply", "effective_decisions", "submitted_conflicts", "submitted_floor"]
 
 _RESULTS = ("won", "lost", "cancelled", "void", "refunded", "cash_out")
 _ACCEPT_FROM = ("intent_recorded", "attempted", "unknown")
@@ -97,14 +97,37 @@ def _set_hold(tx, tid, amount, kind="unknown_upper"):
                       " VALUES(?,?,?,?,NULL)", (tid, kind, amount, tx.now))
 
 
-def submitted_floor(db, tid):
+def submitted_conflicts(db, tid=None, pin=2**63 - 1):
+    """Rozhodnutie patrí pôvodnému faktu aj jeho náhradám, aj po uzavretí revízie.
+
+    Prejdi aj medzičlánky zrušené ďalšou opravou. Rodič má vždy nižšie seq.
+    Pri kontrole všetkých rezervácií čítame neindexované reviews iba raz.
+    """
+    scope, args = (" AND ticket=?", (tid,)) if tid is not None else ("", ())
+    conflicts = {r[0] for r in db.execute(
+        "SELECT opened_seq FROM reviews WHERE reason='submitted_conflict' AND opened_seq<=?" + scope,
+        (pin, *args))}
+    if conflicts:
+        for seq, parent in db.execute("""
+                SELECT seq, COALESCE(json_extract(data,'$.replays_seq'),json_extract(data,'$.corrects_seq'))
+                FROM events WHERE kind='submitted' AND seq>? AND seq<=?
+                  AND (json_type(data,'$.replays_seq') IS NOT NULL OR json_type(data,'$.corrects_seq') IS NOT NULL)
+                """ + scope + " ORDER BY seq", (min(conflicts), pin, *args)):
+            if parent in conflicts:
+                conflicts.add(seq)
+    return conflicts
+
+
+def submitted_floor(db, tid, conflicts=None):
     """Najvyšší účinný pokus. Projekcia attempts môže mať len prvý údaj zo starej v2."""
-    return db.execute("""
-        SELECT COALESCE(MAX(json_extract(e.data,'$.attempted_minor')),0)
+    if conflicts is None:
+        conflicts = submitted_conflicts(db, tid)
+    rows = db.execute("""
+        SELECT e.seq, json_extract(e.data,'$.attempted_minor')
         FROM events e WHERE e.ticket=? AND e.kind='submitted'
           AND NOT EXISTS (SELECT 1 FROM events r WHERE r.reverses=e.seq)
-          AND NOT EXISTS (SELECT 1 FROM reviews v WHERE v.opened_seq=e.seq AND v.reason='submitted_conflict')
-    """, (tid,)).fetchone()[0]
+    """, (tid,))
+    return max((amount for seq, amount in rows if amount is not None and seq not in conflicts), default=0)
 
 
 def _raise_unknown_hold(tx, ticket, seq, floor):
@@ -396,9 +419,11 @@ def _do_unknown(tx, ticket, fields, evidence, *, event_kind="unknown",
                           upper_minor=fields.get("upper_minor"),
                           proof_data=fields)
     _obs = fields.get("observed") or {}
-    candidates = [submitted_floor(tx.db, tid), fields.get("upper_minor"), fields.get("attempted_minor"),
+    legacy = _legacy_unreviewed(tx, tid)
+    floor = 0 if legacy else submitted_floor(tx.db, tid)
+    candidates = [floor, fields.get("upper_minor"), fields.get("attempted_minor"),
                   _obs.get("accepted_minor") if isinstance(_obs, dict) else None,
-                  att.get("attempted_minor") if att and not replay else None,
+                  att.get("attempted_minor") if att and not replay and not legacy else None,
                   att.get("declared_minor") if att else None,
                   ticket.get("planned_minor")]
     known = max([c for c in candidates if c is not None], default=0)
@@ -414,6 +439,9 @@ def _do_unknown(tx, ticket, fields, evidence, *, event_kind="unknown",
     seq = tx.event(event_kind, event_data, op=op_id, ticket=tid, account=acct,
                    effective_us=fields.get("effective_us"), evidence=evidence)
     known = _raise_unknown_hold(tx, ticket, seq, known)
+    if not floor and not legacy and fields.get("attempted_minor") is not None:
+        # Bez sumy zo submitted je zdrojom posledný účinný doklad s pokusom.
+        tx.db.execute("UPDATE attempts SET attempted_minor=? WHERE ticket=?", (fields["attempted_minor"], tid))
     if fields.get("upper_minor") is not None:
         # Rezervácia môže presiahnuť doloženú hranicu. Sama novú hranicu nedokazuje.
         upper = max(d.get("upper_minor") or 0 for d in _active_unknowns(tx.db, tid))
@@ -665,39 +693,36 @@ def _action_submitted(tx, data):
     tid, op_id, acct = ticket["id"], ticket["op"], ticket["account"]
     submitted_us = data["submitted_us"]
     att = _attempt_row(tx, tid)
-    if att and att.get("submitted_us") is not None and att["submitted_us"] != submitted_us:
-        pass  # review nižšie po evente
     event_data = {"op": op_id, "ticket": tid, "submitted_us": submitted_us}
     if data.get("attempted_minor") is not None:
         event_data["attempted_minor"] = data["attempted_minor"]
     _ensure_attempt(tx, tid, submitted_us=submitted_us,
                     attempted_minor=data.get("attempted_minor"),
                     proof_data=event_data)
-    att2 = _attempt_row(tx, tid)
     conflict = (att is not None and att.get("submitted_us") is not None
                 and att["submitted_us"] != submitted_us)
     seq = tx.event("submitted", event_data, op=op_id, ticket=tid, account=acct,
                    effective_us=submitted_us, evidence=data.get("evidence"))
     if conflict:
         tx.review("submitted_conflict", seq, op=op_id, ticket=tid, account=acct)
-    elif att2:
-        tx.db.execute("UPDATE attempts SET submitted_us=COALESCE(submitted_us,?)"
-                      " WHERE ticket=?", (submitted_us, tid))
-        if data.get("attempted_minor") is not None:
-            if ticket["submission"] == "unknown" and not _legacy_unreviewed(tx, tid):
-                _raise_unknown_hold(tx, ticket, seq, submitted_floor(tx.db, tid))
-                tx.db.execute("UPDATE attempts SET attempted_minor=? WHERE ticket=?",
-                              (data["attempted_minor"], tid))
-            else:
-                tx.db.execute("UPDATE attempts SET attempted_minor="
-                              "COALESCE(attempted_minor,?) WHERE ticket=?",
-                              (data["attempted_minor"], tid))
-    new_sub = "attempted" if ticket["submission"] == "intent_recorded" else ticket["submission"]
-    _upd_ticket(tx, tid, submission=new_sub, submitted_us=submitted_us)
+    else:
+        _project_submitted(tx, ticket, seq, event_data, ticket["submission"] == "unknown")
+        if ticket["submission"] == "intent_recorded":
+            _upd_ticket(tx, tid, submission="attempted")
     _touch(tx, acct, tid, op_id)
     return {"seq": seq, "submitted_us": submitted_us,
             "hold_minor": _hold_amount(tx, tid), "op": op_id, "ticket": tid,
             "account": acct}
+
+
+def _project_submitted(tx, ticket, seq, data, unknown):
+    """Posledná účinná suma je údaj o pokuse; maximum je len minimum rezervácie."""
+    tid = ticket["id"]
+    tx.db.execute("UPDATE attempts SET submitted_us=?, attempted_minor=COALESCE(?,attempted_minor)"
+                  " WHERE ticket=?", (data["submitted_us"], data.get("attempted_minor"), tid))
+    _upd_ticket(tx, tid, submitted_us=data["submitted_us"])
+    if unknown and data.get("attempted_minor") is not None and not _legacy_unreviewed(tx, tid):
+        _raise_unknown_hold(tx, ticket, seq, submitted_floor(tx.db, tid))
 
 
 def _downgrade_unknown(tx, ticket, data, evidence, review_reason):
@@ -1219,29 +1244,20 @@ def _reversal_event(tx, e, reason):
 
 
 def _replay_submitted(tx, dep, ddata, ev, extra):
-    """Correct replay pokusu: bez _SUBMITTED_FROM a bez submitted_conflict;
-    aktualizuje attempts aj ticket, zachováva corrects/replays_seq+evidence."""
+    """Prehraj aj sporný doklad, bez zmeny jeho účinku či novej revízie."""
     tid = dep["ticket"]
     ticket = _ticket_fresh(tx, tid)
     submitted_us = ddata.get("submitted_us") or dep["effective_us"]
-    _ensure_attempt(tx, tid, submitted_us=submitted_us,
-                    attempted_minor=ddata.get("attempted_minor"),
-                    proof_data=dict(ddata, **extra))
-    tx.db.execute("UPDATE attempts SET submitted_us=? WHERE ticket=?",
-                  (submitted_us, tid))
-    if ddata.get("attempted_minor") is not None:
-        tx.db.execute("UPDATE attempts SET attempted_minor=? WHERE ticket=?",
-                      (ddata["attempted_minor"], tid))
     event_data = {"op": ticket["op"], "ticket": tid, "submitted_us": submitted_us}
     if ddata.get("attempted_minor") is not None:
         event_data["attempted_minor"] = ddata["attempted_minor"]
     event_data.update(extra)
     seq = tx.event("submitted", event_data, op=ticket["op"], ticket=tid,
                    account=ticket["account"], effective_us=submitted_us, evidence=ev)
-    if ddata.get("attempted_minor") is not None and _active_unknowns(tx.db, tid):
-        _raise_unknown_hold(tx, ticket, seq, submitted_floor(tx.db, tid))
-    # submission tiketu určuje ďalší replay článok; tu len čas podania
-    _upd_ticket(tx, tid, submitted_us=submitted_us)
+    if not dep.get("_submitted_conflict"):
+        _ensure_attempt(tx, tid, submitted_us=submitted_us,
+                        attempted_minor=ddata.get("attempted_minor"), proof_data=event_data)
+        _project_submitted(tx, ticket, seq, event_data, bool(_active_unknowns(tx.db, tid)))
     _touch(tx, ticket["account"], tid, ticket["op"])
     return {"seq": seq, "submitted_us": submitted_us}
 
@@ -1407,6 +1423,11 @@ def _action_correct(tx, data):
         _touch(tx, acct, tid, op_id)
         return {"seq": seq, "disputed": True}
     chain = [head] + dependents
+    if any(e["kind"] == "submitted" for e in chain):
+        conflicts = submitted_conflicts(tx.db, tid)
+        for e in chain:
+            if e["seq"] in conflicts:
+                e["_submitted_conflict"] = True
 
     old_payments = {}
     for e in chain:
@@ -1473,7 +1494,8 @@ def _action_correct(tx, data):
                                    old_payments=old_payments)
     replayed = 0
     for dep in dependents:
-        if head["kind"] == "submitted" and dep["kind"] in ("unknown", "accept"):
+        if (head["kind"] == "submitted" and not head.get("_submitted_conflict")
+                and dep["kind"] in ("unknown", "accept", "reject", "record_external")):
             # Aj verdikt môže obsahovať kópiu opraveného údaja o pokuse.
             for key in ("submitted_us", "attempted_minor"):
                 if key in replacement and key in dep["_data"]:

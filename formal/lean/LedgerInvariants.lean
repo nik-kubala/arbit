@@ -716,10 +716,36 @@ theorem unknown_never_credits_cash_or_inflates_available (s : AccountLedger) (ho
   dsimp only [step, AccountLedger.available]
   refine ⟨?_, ?_, ?_⟩ <;> omega
 
-/-- One still-unknown ticket. `booked` is its posted hold (zero if absent).
-    The largest active attempt gives a floor, without proving acceptance or a ceiling. -/
+/-- One still-unknown non-legacy ticket. `booked` is its posted hold (zero if absent).
+    The largest effective attempt gives a floor, without proving acceptance or a ceiling. -/
 def unknownHold (booked attempted : Int) : Int :=
   if booked < attempted then attempted else booked
+
+/-- Fold active, amount-bearing submissions in sequence order after reversals.
+    Classification belongs to the source fact, including each replay of it.
+    The first component is the latest amount; the second is the reservation floor. -/
+def noteAttempt (state : Option Int × Int) (amount : Int) (conflict : Bool) : Option Int × Int :=
+  if conflict then state else (some amount, unknownHold state.2 amount)
+
+theorem unknown_conflict_replay (state : Option Int × Int) (corrected disputed later : Int) :
+    let fixed := noteAttempt state corrected false
+    let replayed := noteAttempt fixed disputed true
+    let nextValid := noteAttempt replayed later false
+    replayed = fixed ∧ replayed.1 = some corrected ∧
+    nextValid.1 = some later ∧ nextValid.2 = max (max state.2 corrected) later := by
+  refine ⟨rfl, rfl, rfl, ?_⟩
+  change unknownHold (unknownHold state.2 corrected) later = max (max state.2 corrected) later
+  have h (a b : Int) : unknownHold a b = max a b := by
+    unfold unknownHold
+    split <;> omega
+  rw [h, h]
+
+/-- A bounded branch without a price includes non-acceptance and complete
+    loss of either amount. The same bound applies if a different leg is void. -/
+theorem unknown_unpriced_worst (upper attempted : Int) (hu : 0 < upper) :
+    min 0 (min (-upper) (-attempted)) = -unknownHold upper attempted := by
+  unfold unknownHold
+  split <;> omega
 
 theorem unknown_attempt_delta (s : AccountLedger) (booked attempted : Int) :
     let target := unknownHold booked attempted
@@ -732,8 +758,9 @@ theorem unknown_attempt_delta (s : AccountLedger) (booked attempted : Int) :
   dsimp only [step, AccountLedger.available, unknownHold]
   split <;> refine ⟨?_, ?_, ?_, rfl, rfl, rfl, rfl, rfl, ?_⟩ <;> omega
 
-/-- Add this unresolved ticket once to the other usage. A legacy deficit
-    consumes capacity even when no corresponding entry was ever posted. -/
+/-- Add one unresolved ticket with a positive hold or effective attempt to the
+    other usage (EUR cents). A v2 deficit consumes capacity even when unposted.
+    Unreviewed legacy imports and tickets without either amount are excluded. -/
 def DailyState.withUnknownAttempt (d : DailyState) (booked attempted : Int) : DailyState :=
   { d with activeHeldCount := d.activeHeldCount + 1
            activeHeldCents := d.activeHeldCents + unknownHold booked attempted }
@@ -3605,6 +3632,8 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.daily_snapshot_active
 #print axioms Surebet.LedgerInvariants.daily_snapshot_reserve
 #print axioms Surebet.LedgerInvariants.unknown_never_credits_cash_or_inflates_available
+#print axioms Surebet.LedgerInvariants.unknown_conflict_replay
+#print axioms Surebet.LedgerInvariants.unknown_unpriced_worst
 #print axioms Surebet.LedgerInvariants.unknown_attempt_delta
 #print axioms Surebet.LedgerInvariants.daily_unknown_attempt_grant
 #print axioms Surebet.LedgerInvariants.full_void_refund_exact_roundtrip
