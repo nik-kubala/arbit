@@ -12,6 +12,8 @@ import tempfile
 import threading
 import time
 import types
+import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
@@ -686,6 +688,191 @@ def test_http() -> None:
         finally:
             srv.shutdown()
             srv.server_close()
+
+
+class StatusTimingTests(unittest.TestCase):
+    def setUp(self):
+        self.clock = _Clock()
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        mods = _budget_test_mods(self_locked={"synottip"})
+        mods["fakebook"] = _fake_module()
+        self.gw = Gateway(["synottip", "fakebook"], tmp, clock=self.clock, lock_dir="", modules=mods)
+        self.server = self.enterContext(make_server(self.gw, port=0, ingest_token=TOKEN))
+        self.ms = 0
+        self.enterContext(patch.object(mod.time, "monotonic_ns", lambda: self.ms * 1_000_000))
+
+    def _handler(self, output):
+        handler = object.__new__(self.server.RequestHandlerClass)
+        handler.path, handler.command = "/api/status?ignored=private-query", "GET"
+        handler.request_version, handler.requestline = "HTTP/1.0", "GET"
+        handler.headers, handler.wfile = {"X-Surebet-Automat": "private-header"}, output
+        return handler
+
+    def test_http_slow_status_phase_costs_and_bytes(self):
+        from ..bookmakers.synottip.tests import prematch_fixture
+
+        fx = prematch_fixture()
+        self.clock.t = fx.confirmed_at
+        batch = BatchBuilder("Synottip", "prematch", self.clock).build([Item.of(fx)], Health(True, "ok", (), 60))
+        self.assertEqual(self.gw.store.apply(batch).status, "applied")
+        expected = self.gw.status()
+        self.assertEqual(expected["sites"]["synottip"]["source"]["fixtures"], 1)
+        body = json.dumps(expected, ensure_ascii=False, allow_nan=False, default=str).encode()
+        calls = []
+
+        def cost(obj, method, ms, *, final_json=False):
+            original = getattr(obj, method)
+
+            def timed(*args, **kwargs):
+                if not final_json or args[0].get("schema") == mod.SCHEMA:
+                    calls.append(method)
+                    self.ms += ms
+                return original(*args, **kwargs)
+
+            self.enterContext(patch.object(obj, method, timed))
+
+        cost(self.gw, "_sync_states", 11)
+        cost(self.gw.store, "sources", 23)
+        cost(self.gw.sites["synottip"].source, "status", 451)
+        cost(self.gw.sites["fakebook"].source, "status", 3)
+        cost(mod, "_bounded_package", 5)
+        cost(mod, "_source_summary", 17)
+        cost(json, "dumps", 7, final_json=True)
+        cost(self.server.RequestHandlerClass, "_write_response", 13)
+        with self.assertLogs(mod.log, "WARNING") as logs:
+            threading.Thread(target=self.server.handle_request, daemon=True).start()
+            with socket.create_connection(self.server.server_address, timeout=5) as conn:
+                conn.sendall(b"GET /api/status?ignored=private-query HTTP/1.0\r\n\r\n")
+                with conn.makefile("rb") as stream:
+                    headers, actual = stream.read().split(b"\r\n\r\n", 1)
+        self.assertTrue(headers.startswith(b"HTTP/1.0 200 "))
+        self.assertIn(b"Content-Type: application/json; charset=utf-8", headers)
+        self.assertIn(b"Cache-Control: no-store", headers)
+        self.assertIn(f"Content-Length: {len(body)}".encode(), headers)
+        self.assertEqual(actual, body)
+        self.assertEqual(calls, ["_sync_states", "sources", "status", "_bounded_package", "_source_summary",
+                                 "status", "_bounded_package", "_source_summary", "dumps", "_write_response"])
+        self.assertEqual([r.getMessage() for r in logs.records], [
+            "gateway_status outcome=ok total_ms=552 status_ms=532 sync_ms=11 store_ms=23 "
+            "slowest_site=synottip site_ms=473 source_status_ms=451 bound_ms=5 summary_ms=17 "
+            "serialize_ms=7 write_ms=13"])
+
+    def test_fast_success_clock_jump_and_interrupted_write(self):
+        output = io.BytesIO()
+        handler = self._handler(output)
+        with self.assertNoLogs(mod.log):
+            self.assertIsNone(handler.do_GET())
+        self.assertEqual(json.loads(output.getvalue().split(b"\r\n\r\n", 1)[1]), self.gw.status())
+        self.gw.touch("private-automat")
+        error = BrokenPipeError("private-error")
+
+        def write(body):
+            if body.startswith(b"{"):
+                self.ms += 4
+                raise error
+
+        def slow():
+            self.clock.t -= 3600
+            self.ms += 500
+            raise ValueError("private-package")
+
+        with self.assertLogs(mod.log, "WARNING") as logs:
+            with patch.object(self.gw.sites["fakebook"].source, "status", slow):
+                self.assertIsNone(handler.do_GET())
+                self.assertIn(b"ValueError: private-package", output.getvalue())
+                handler.do_GET()
+            handler.wfile = types.SimpleNamespace(write=write)
+            for advance in (0, 0, 30_000):
+                self.clock.t += 7200
+                self.ms += advance
+                with self.assertRaises(BrokenPipeError) as raised:
+                    handler.do_GET()
+                self.assertIs(raised.exception, error)
+        self.assertEqual(self.gw.status()["broken_pipe"], 0)
+        self.assertEqual(len(logs.records), 3)
+        self.assertIn("outcome=ok total_ms=500", logs.output[0])
+        self.assertIn("slowest_site=other site_ms=500", logs.output[0])
+        for line in logs.output[1:]:
+            self.assertIn("outcome=disconnected total_ms=4 status_ms=0", line)
+            self.assertIn("write_ms=4", line)
+        for record in logs.records:
+            self.assertIsNone(record.exc_info)
+            self.assertNotIn("private", record.getMessage())
+            self.assertNotIn("fakebook", record.getMessage())
+
+    def test_concurrent_requests_have_independent_timings_and_bounded_logs(self):
+        local = threading.local()
+        ready = threading.Barrier(8, timeout=5)
+
+        def status():
+            local.ms += 600 if local.success else 9
+            ready.wait()
+            return {}
+
+        def request(index):
+            local.success, local.ms = index % 2, 0
+            output = io.BytesIO()
+            if not local.success:
+                def reset(_):
+                    raise ConnectionResetError("private-reset")
+                output = types.SimpleNamespace(write=reset)
+            try:
+                self._handler(output).do_GET()
+                return "ok"
+            except ConnectionResetError:
+                return "reset"
+
+        with patch.object(mod.time, "monotonic_ns", lambda: local.ms * 1_000_000), \
+                patch.object(self.gw.sites["synottip"].source, "status", status), \
+                self.assertLogs(mod.log, "WARNING") as logs, ThreadPoolExecutor(8) as pool:
+            self.assertEqual(list(pool.map(request, range(8))), ["reset", "ok"] * 4)
+        self.assertEqual(len(logs.records), 2)
+        for line in logs.output:
+            ms = 600 if "outcome=ok" in line else 9
+            self.assertIn(f"total_ms={ms} status_ms={ms}", line)
+            self.assertIn(f"slowest_site=synottip site_ms={ms} source_status_ms={ms}", line)
+        self.assertTrue(any("outcome=disconnected" in line for line in logs.output))
+
+    def test_failures_preserve_exception_and_stage(self):
+        handler = self._handler(io.BytesIO())
+        for obj, method, outcome in ((self.gw.store, "sources", "status_error"),
+                                     (handler, "_write_response", "write_error")):
+            error = TimeoutError("private-error")
+            with patch.object(obj, method, side_effect=error), self.assertLogs(mod.log, "WARNING") as logs:
+                with self.assertRaises(TimeoutError) as raised:
+                    handler.do_GET()
+                self.assertIs(raised.exception, error)
+            self.assertIn(f"outcome={outcome}", logs.output[0])
+            self.assertNotIn("private", logs.output[0])
+            self.ms += 30_000
+        self.gw.sites["fakebook"].contact_at = float("nan")
+        with self.assertLogs(mod.log, "WARNING") as logs, self.assertRaises(ValueError):
+            handler.do_GET()
+        self.assertIn("outcome=serialize_error", logs.output[0])
+        self.assertEqual(handler.wfile.getvalue(), b"")
+
+    def test_slow_write_and_logging_failure_do_not_change_http_result(self):
+        attempts = []
+
+        def faulty_sink(record):
+            attempts.append(record.getMessage())
+            raise RuntimeError("sink")
+
+        def write(body):
+            if body.startswith(b"{"):
+                self.ms += 501
+                if attempts:
+                    raise BrokenPipeError()
+
+        handler = self._handler(types.SimpleNamespace(write=write))
+        with patch.object(mod.log, "handle", faulty_sink):
+            self.assertIsNone(handler.do_GET())
+            self.assertEqual(len(attempts), 1)
+            self.assertIn("outcome=ok total_ms=501 status_ms=0", attempts[0])
+            self.assertIn("write_ms=501", attempts[0])
+            with self.assertRaises(BrokenPipeError):
+                handler.do_GET()
+        self.assertEqual(len(attempts), 2)
 
 
 def test_http_limits_and_denial_persistence() -> None:
@@ -3540,6 +3727,7 @@ def run() -> None:
     test_plan_operator_change_during_build()
     test_bad_urls_do_not_break_upload()
     test_http()
+    unittest.defaultTestLoader.loadTestsFromTestCase(StatusTimingTests).debug()
     test_http_limits_and_denial_persistence()
     test_refresh_budget_includes_routing_and_keeps_dispatch_floor()
     test_refresh_timeout_does_not_cancel_accepted_capture()

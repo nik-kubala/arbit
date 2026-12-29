@@ -2013,12 +2013,18 @@ class Gateway:
                 and callable(getattr(lock, "release", None))
                 and hasattr(lock, "__enter__"))
 
-    def status(self) -> dict:
+    def status(self, *, _timing: _StatusTiming | None = None) -> dict:
         now = self._clock()
         sites = {}
         site_sources: dict[str, tuple[Any, str, str]] = {}
         # Rýchly sync mimo globálneho `_lock` (poriadok zámkov: site.lock -> _control_lock).
-        self._sync_states()
+        if _timing is not None:
+            start = time.monotonic_ns()
+        try:
+            self._sync_states()
+        finally:
+            if _timing is not None:
+                _timing.sync_ns = time.monotonic_ns() - start
         for name, site in self.sites.items():
             state, reason = self.site_state(name, now)
             st = self.states.get(name)
@@ -2068,8 +2074,16 @@ class Gateway:
         # Snímka store, package status a sumarizácia bežia mimo `_data_gate` a `_lock`:
         # self-locked zdroje (nike/stake/tipsport/synottip) používajú len vlastný `source._lock`;
         # nezamknuté zdroje používajú len vlastný `site.lock` (striktný poriadok site.lock -> source._lock).
-        views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
+        if _timing is not None:
+            start = time.monotonic_ns()
+        try:
+            views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
+        finally:
+            if _timing is not None:
+                _timing.store_ns = time.monotonic_ns() - start
         for name, (src, bookmaker, source_name) in site_sources.items():
+            if _timing is not None:
+                start = time.monotonic_ns()
             if self._has_internal_lock(src):
                 try:
                     pkg = src.status()
@@ -2083,8 +2097,14 @@ class Gateway:
                         pkg = cur_src.status()
                     except Exception as e:
                         pkg = {"error": f"{type(e).__name__}: {e}"}
+            if _timing is not None:
+                fetched = time.monotonic_ns()
             sites[name]["package"] = _bounded_package(pkg)
+            if _timing is not None:
+                bounded = time.monotonic_ns()
             sites[name]["source"] = _source_summary(source_name, views.get((bookmaker, source_name)), now)
+            if _timing is not None:
+                _timing.observe(name, start, fetched, bounded, time.monotonic_ns())
         return result
 
 
@@ -2118,6 +2138,66 @@ def _source_summary(name: str, v, now: float) -> dict:
 
 _LOOPBACK = ("127.0.0.1", "localhost", "::1")
 GATEWAY_LISTEN_BACKLOG = 128
+
+
+@dataclass(slots=True)
+class _StatusTiming:
+    """Len počas jednej odpovede. Trvanie získania statusu zahŕňa aj možné čakanie na zámky."""
+
+    started_ns: int
+    built_ns: int | None = None
+    encoded_ns: int | None = None
+    sync_ns: int = 0
+    store_ns: int = 0
+    slowest_site: str = "none"
+    site_ns: int = 0
+    source_status_ns: int = 0
+    bound_ns: int = 0
+    summary_ns: int = 0
+
+    def observe(self, name: str, start: int, fetched: int, bounded: int, end: int) -> None:
+        if self.slowest_site != "none" and end - start <= self.site_ns:
+            return
+        known = type(name) is str and name in KNOWN_SITES and _NAME.fullmatch(name)
+        self.slowest_site = name if known else "other"
+        self.site_ns = end - start
+        self.source_status_ns = fetched - start
+        self.bound_ns = bounded - fetched
+        self.summary_ns = end - bounded
+
+
+class _StatusLogWindow:
+    """Samostatný limit pre pomalý úspech, odpojenie a ostatné chyby. Bez čakania na iný status."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._next_ns = 0
+
+    def report(self, t: _StatusTiming, outcome: str) -> None:
+        end = time.monotonic_ns()
+        total = end - t.started_ns
+        if outcome == "ok" and total < 500_000_000:
+            return
+        if not self._lock.acquire(blocking=False):
+            return
+        try:
+            if end < self._next_ns:
+                return
+            self._next_ns = end + 30_000_000_000
+        finally:
+            self._lock.release()
+        built = end if t.built_ns is None else t.built_ns
+        encoded = end if t.encoded_ns is None else t.encoded_ns
+        ms = 1_000_000
+        try:
+            log.warning("gateway_status outcome=%s total_ms=%d status_ms=%d sync_ms=%d store_ms=%d "
+                        "slowest_site=%s site_ms=%d source_status_ms=%d bound_ms=%d summary_ms=%d "
+                        "serialize_ms=%d write_ms=%d",
+                        outcome, total // ms, (built - t.started_ns) // ms, t.sync_ns // ms, t.store_ns // ms,
+                        t.slowest_site, t.site_ns // ms, t.source_status_ns // ms, t.bound_ns // ms,
+                        t.summary_ns // ms, (encoded - built) // ms, (end - encoded) // ms)
+        except Exception:
+            pass  # Porucha výlučne v loggeri nesmie zmeniť výsledok HTTP ani nahradiť pôvodnú výnimku.
 
 
 class GatewayHTTPServer(ThreadingHTTPServer):
@@ -2308,6 +2388,9 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
     )
     gw._admission = admission
     allowed_site_buckets = set(gw.sites) | set(KNOWN_SITES) | {a for a, _ in AUX.values()} | {TELEMETRY_SITE, "other"}
+    slow_status = _StatusLogWindow()
+    status_disconnect = _StatusLogWindow()
+    status_error = _StatusLogWindow()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "surebet-cdp-gateway"
@@ -2338,9 +2421,29 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             finally:
                 self.connection.settimeout(self.timeout)    # odpoveď sa nesmie odosielať so zvyškom limitu
 
-        def _send(self, code: int, data: Any) -> None:
+        def _send(self, code: int, data: Any, *, timing: _StatusTiming | None = None) -> None:
             body = json.dumps(data, ensure_ascii=False, allow_nan=False, default=str).encode()
+            if timing is not None:
+                timing.encoded_ns = time.monotonic_ns()
             self._write_response(code, body)
+
+        def _send_status(self) -> None:
+            timing = _StatusTiming(time.monotonic_ns())
+            try:
+                data = gw.status(_timing=timing)
+                timing.built_ns = time.monotonic_ns()
+                self._send(200, data, timing=timing)
+            except Exception as exc:
+                if timing.built_ns is None:
+                    status_error.report(timing, "status_error")
+                elif timing.encoded_ns is None:
+                    status_error.report(timing, "serialize_error")
+                elif isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+                    status_disconnect.report(timing, "disconnected")
+                else:
+                    status_error.report(timing, "write_error")
+                raise
+            slow_status.report(timing, "ok")
 
         def _write_response(self, code: int, body: bytes) -> None:
             self.send_response(code)
@@ -2392,7 +2495,7 @@ def make_server(gw: Gateway, host: str = "127.0.0.1", port: int = 8780, ingest_t
             if not ok(self.headers.get(wire.TOKEN_HEADER), odds_token):
                 return self._send(403, {"error": "forbidden"})
             if url.path == "/api/status":
-                return self._send(200, gw.status())
+                return self._send_status()
             wire.respond_http(self, gw.store, url.path, q)
 
         def do_POST(self):
