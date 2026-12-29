@@ -280,12 +280,43 @@ def _bad_markets_inc(fx: Fixture, old: _Entry | None) -> tuple[dict[str, list[st
     return out, (all_safe and not out)
 
 
+class _Pending:
+    """Positive proofs and independent vetoes have different release conditions."""
+
+    def __init__(self):
+        self.cells: dict[tuple[str, str], tuple[float, str]] = {}
+        self.vetoes: dict[tuple[str, str], tuple[float, str | None]] = {}
+        self.latest = None
+
+    def observe(self, fx, at, scope):
+        # Compare with this store's own raw offers, which may differ from both the
+        # producer and the snapshot at dispatch. Never infer absence from an overview.
+        from .refresh import offer_digest
+        observed = {mid: (mode, dict(prices)) for mid, mode, prices in scope.markets}
+        for m in fx.markets:
+            mode, prices = observed.get(m.id, ("closed" if scope.complete else "retained", {}))
+            if mode == "retained":
+                continue
+            for s in m.selections:
+                if not s.offered or (mode == "partial" and s.id not in prices):
+                    continue
+                expected = prices.get(s.id)
+                if expected is not None and expected == offer_digest(m, s):
+                    continue
+                key = (m.id, s.id)
+                old = self.vetoes.get(key)
+                if old is None or old[0] < at:
+                    self.vetoes[key] = (at, expected)
+                elif old[0] == at and old[1] != expected:
+                    self.vetoes[key] = (at, None)
+
+
 class _Source:
     __slots__ = ("bookmaker", "source", "epoch", "seq", "health", "at", "received", "gap", "ahead", "entries",
                  "tombs", "tomb_floor", "coverage", "counters", "rejects", "base_rev", "continuity",
                  "_tomb_at", "_changed", "_mconf_entries", "_last_rev", "_entries_ver", "_fixtures_cache",
                  "_fixtures_ver", "_tokens_cache", "_revisions_cache", "_ident_cache_key", "_rejects_ver",
-                 "_rejects_cache", "_rejects_cache_ver")
+                  "_rejects_cache", "_rejects_cache_ver", "pending", "masked")
 
     def __init__(self, bookmaker: str, source: str):
         self.bookmaker, self.source = bookmaker, source
@@ -297,6 +328,8 @@ class _Source:
         self.at = self.received = 0.0
         self.gap: str | None = NO_SNAPSHOT
         self.entries: dict[str, _Entry] = {}
+        self.pending: dict[str, _Pending] = {}
+        self.masked: dict[str, Fixture] = {}
         self.tombs: dict[str, int] = {}         # zrušený zápas -> revízia zrušenia (pre delty čitateľom)
         self.ahead: tuple[str, int] | None = None   # (epocha, seq) najnovšej dávky videnej počas medzery
         self.tomb_floor = 0                     # najvyššia revízia, ktorú sme z tombs už zahodili
@@ -369,6 +402,7 @@ class OddsStore:
             if bad:
                 return self._reject(src, now, "; ".join(bad))
             was_usable = self._usable(src, now)[0]
+            previous_revision = self._rev
             had_entries = bool(src.entries)
             if b.kind == SNAPSHOT:
                 if b.epoch == src.epoch and b.seq < src.seq:      # rovnaké seq = opakovaná snímka po resyncu
@@ -449,9 +483,139 @@ class OddsStore:
             src.received = min(now, b.at) if b.at > 0 else now
             if b.coverage is not None:
                 src.coverage = b.coverage
+            if src.pending:
+                for fid in tuple(src.pending):
+                    # Preserve a missing cell across resync, bounded by the existing tombstone.
+                    entry = src.entries.get(fid)
+                    if entry is None and fid not in src.tombs:
+                        del src.pending[fid]
+                    elif entry and entry.revision[0] > previous_revision:
+                        self._project_pending(src, fid, now)
             if len(src.tombs) > _TOMB_MIN_KEEP:
                 self._prune_tombs(src, now)
             return Applied(APPLIED)
+
+    def await_receipt(self, req, receipt):
+        """Hide superseded prices from point reads, exports and downstream deltas.
+
+        Keep the raw entry intact: a later compact receipt must still match its original
+        price and role. Never advance the producer cursor, health or confirmation clocks.
+        """
+        from .refresh import native_request_error
+        with self._lock:
+            src = self._sources.get((req.bookmaker, "prematch"))
+            fid = req.fixture_id
+            if not src or (fid not in src.entries and fid not in src.tombs):
+                return
+            now = self._clock()
+            waiting = src.pending.setdefault(fid, _Pending())
+            pending = waiting.cells
+            mids, sids = set(req.market_ids), set(req.selection_ids or ("",))
+            if receipt is not None:
+                cells = receipt.cells
+            elif mids and not native_request_error(req):
+                cells = ((mid, sid, "") for mid in mids for sid in sids)
+            else:
+                # Without an exact proof an untargeted request covers the raw
+                # PREMATCH offers here. Never expand an invalid ID cross product.
+                entry = src.entries.get(fid)
+                markets = entry.fixture.markets if entry else ()
+                if req.selection_ids:
+                    cells = ((m.id, s.id, "") for m in markets for s in m.selections if s.id in sids)
+                else:
+                    cells = ((m.id, "", "") for m in markets)
+            at = receipt.at if receipt and receipt.at <= now + CLOCK_AHEAD_SEC else now
+            if receipt and receipt.scope and at == receipt.at:
+                cells = receipt.scope.covered_cells(cells)
+                if waiting.latest is None or at >= waiting.latest[0]:
+                    waiting.latest = (at, receipt.scope)
+                elif fid in src.entries:
+                    waiting.observe(src.entries[fid].fixture, at, receipt.scope)
+            for mid, sid, digest in cells:
+                if (mids and mid not in mids) or sid not in sids:
+                    continue
+                old = pending.get((mid, sid))
+                if not old or old[0] < at:
+                    pending[mid, sid] = (at, digest)
+                elif old[0] == at and old[1] != digest:
+                    pending[mid, sid] = (old[0], "")  # conflicting receipts require a later observation
+            if fid in src.entries:
+                self._project_pending(src, fid, now)
+
+    def _project_pending(self, src, fid, now):
+        from .refresh import cell_digest, full_market_list, offer_digest
+        e = src.entries[fid]
+        fx = e.fixture
+        waiting = src.pending[fid]
+        pending = waiting.cells
+        markets = {m.id: m for m in fx.markets}
+        blocked = set()
+        if waiting.latest:
+            # A delayed reader can receive Tm after the ACK but before the corresponding delta.
+            waiting.observe(fx, *waiting.latest)
+        if waiting.vetoes:
+            selections = {(m.id, s.id): s for m in fx.markets for s in m.selections}
+            for key, (at, expected) in tuple(waiting.vetoes.items()):
+                m, s = markets.get(key[0]), selections.get(key)
+                stamp = market_confirmed_at(fx, m, strict=True)[0] if m else None
+                if m is None:
+                    resolved = full_market_list(fx) and at <= fx.confirmed_at <= now
+                elif stamp is None or not at <= stamp <= now:
+                    resolved = False
+                elif fx.status != OPEN or m.status != OPEN or (s is not None and not s.offered):
+                    resolved = True
+                elif s is None:
+                    resolved = full_market_list(fx) and m.extra.get("partial_source") is None
+                else:
+                    seen = selection_stamp(s) or 0
+                    resolved = (at < stamp and at < seen <= now) or (
+                        stamp == seen == at and expected == offer_digest(m, s))
+                if resolved:
+                    del waiting.vetoes[key]
+                else:
+                    blocked.add(key)
+        for (mid, sid), (at, digest) in tuple(pending.items()):
+            m = markets.get(mid)
+            stamp = market_confirmed_at(fx, m, strict=True)[0] if m else None
+            newer = stamp is not None and at < stamp <= now
+            if newer:
+                # A market tick cannot renew its siblings. Keep the original whole-market
+                # digest for exact delivery, but expose independently reconfirmed cells.
+                stale = {(mid, s.id) for s in m.selections if (not sid or s.id == sid)
+                         and s.offered and not at < (selection_stamp(s) or 0) <= now}
+                complete = full_market_list(fx) and m.extra.get("partial_source") is None
+                if not stale and (complete or m.status != OPEN or (sid and any(s.id == sid for s in m.selections))):
+                    del pending[mid, sid]
+                    continue
+            else:
+                stale = {(mid, sid)}
+            if ((not m and full_market_list(fx) and at < fx.confirmed_at <= now)
+                    or (digest and cell_digest(src.bookmaker, src.source, fx, mid, sid, m) == digest)):
+                del pending[mid, sid]
+            else:
+                blocked.update(stale)
+        was_masked = src.masked.get(fid)
+        if not pending and not waiting.vetoes:
+            del src.pending[fid]
+            if was_masked is None:
+                return
+            del src.masked[fid]
+        else:
+            masked = []
+            for m in fx.markets:
+                whole = (m.id, "") in blocked
+                if whole or any((m.id, s.id) in blocked for s in m.selections):
+                    m = replace(m, selections=tuple(
+                        replace(s, price=None) if whole or (m.id, s.id) in blocked else s for s in m.selections))
+                masked.append(m)
+            src.masked[fid] = replace(fx, markets=tuple(masked))
+        # Send full content on both transitions; a price-less reader cannot apply a compact delta.
+        rev = self._bump()
+        e.rev = rev
+        e.revision = (rev, src.epoch, src.seq)
+        src._changed.pop(fid, None)
+        src._changed[fid] = src._last_rev = rev
+        self._dirty(src)
 
     def _market_confirmed(self, src: _Source, batch: Batch, now: float, validated: dict | None) -> None:
         """Posun času potvrdenia jednotlivých trhov; obsah ani ostatné trhy zápasu sa nemenia."""
@@ -680,6 +844,7 @@ class OddsStore:
 
     def _drop(self, src: _Source, fid: str, now: float | None = None) -> None:
         entry = src.entries.pop(fid, None)
+        src.masked.pop(fid, None)
         if entry is None:
             return
         src._changed.pop(fid, None)
@@ -802,7 +967,7 @@ class OddsStore:
                 if pair not in usable:
                     usable[pair] = self._usable(src, now)[0]
                 if usable[pair]:
-                    out.append((book, source, src.entries[fid].fixture))
+                    out.append((book, source, src.masked.get(fid, src.entries[fid].fixture)))
             return out
 
     # ------------------------------------------------------------------ čítanie
@@ -840,7 +1005,7 @@ class OddsStore:
                         for book, key, fid in cur:
                             if self._sources[book, key].entries[fid].fixture.live:
                                 return None
-            return entry.fixture, src.received + src.health.ttl, self._token(src, entry)
+            return src.masked.get(fixture_id, entry.fixture), src.received + src.health.ttl, self._token(src, entry)
 
     def authoritative_fixture(self, bookmaker: str, source: str, fixture_id: str, now: float, *,
                               market_id: str | None = None) -> tuple[Fixture, float, tuple[str, int, int]] | None:
@@ -871,7 +1036,7 @@ class OddsStore:
                 if not self._usable(src, now)[0]:
                     live_elsewhere = live_elsewhere or entry.fixture.live
                     continue
-                fx = entry.fixture
+                fx = src.masked.get(fixture_id, entry.fixture)
                 if winner is None or (fx.live, fx.confirmed_at, name) > (
                         winner[0].live, winner[0].confirmed_at, winner[1]):
                     winner = (fx, name, src.received + src.health.ttl, self._token(src, entry))
@@ -886,7 +1051,8 @@ class OddsStore:
 
     def _src_fixtures(self, src: _Source) -> tuple[Fixture, ...]:
         if src._fixtures_ver != src._entries_ver:
-            src._fixtures_cache = tuple(e.fixture for e in src.entries.values())
+            src._fixtures_cache = (tuple(src.masked.get(fid, e.fixture) for fid, e in src.entries.items())
+                                   if src.masked else tuple(e.fixture for e in src.entries.values()))
             src._fixtures_ver = src._entries_ver
         return src._fixtures_cache
 
@@ -903,8 +1069,16 @@ class OddsStore:
                 if bk == bookmaker and self._usable(src, now)[0]:
                     entry = src.entries.get(fixture_id)
                     if entry is not None:
-                        return entry.fixture
+                        return src.masked.get(fixture_id, entry.fixture)
             return None
+
+    def refresh_fixture(self, bookmaker, fid):
+        """C4 native observations belong to exactly one PREMATCH source."""
+        with self._lock:
+            if any(bk == bookmaker and name != "prematch" and fid in src.entries
+                   for (bk, name), src in self._sources.items()):
+                return None
+            return self.find_fixture(bookmaker, fid)
 
     def entry_fixture(self, bookmaker: str, source: str, fixture_id: str) -> Fixture | None:
         """Aktuálny uložený zápas konkrétneho prúdu bez ohľadu na použiteľnosť (interné zosúladenie)."""
@@ -996,6 +1170,11 @@ class OddsStore:
             src = self._sources.get((bookmaker, source))
             return None if src is None or src.gap or src.epoch is None else (src.epoch, src.seq)
 
+    def export_cursor(self, bookmaker: str, source: str) -> tuple[str, int] | None:
+        """Kurzor, ktorý by teraz niesla dávka z `changes()`; na rozdiel od `cursor()` patrí tomuto store."""
+        with self._lock:
+            return None if self.cursor(bookmaker, source) is None else (self.id, self._rev)
+
     def catalogue(self) -> list[tuple[str, str]]:
         """(stávkovka, zdroj) pre katalóg `/odds/v1/sources`. Nezoskladá `SourceView` ani nespája zápasy:
         katalóg sa číta každé kolo a tuplovanie všetkých zápasov všetkých zdrojov pod zámkom je O(B²·E)."""
@@ -1055,7 +1234,7 @@ class OddsStore:
                     break
                 e = entries[fid]
                 if e.rev > after or (e.mrev > after and not market_level):
-                    fixtures.append(e.fixture)
+                    fixtures.append(src.masked.get(fid, e.fixture))
                     continue
                 if e.receipts:
                     for (i, j), rev in e.receipts.items():

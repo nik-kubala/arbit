@@ -7,7 +7,7 @@ import time
 from dataclasses import dataclass, replace
 
 from ..ingestion.contract import OPEN, selection_stamp
-from ..ingestion.refresh import RefreshCoordinator, RefreshResult, STATUS_ERROR, STATUS_REFRESHED, STATUS_TIMEOUT
+from ..ingestion.refresh import RefreshCoordinator, RefreshResult, STATUS_ERROR, STATUS_REFRESHED, STATUS_TIMEOUT, unproven
 from ..ingestion.registry import infos
 from .markets import MAX_AGE, Catalogue, PublicFeed, _materialize, bounds, cell_key, fixture_key, market_key
 
@@ -21,6 +21,8 @@ class Check:
     done: threading.Event | None  # Remote checks have no waiting thread on the authority.
     proof: dict | None = None
     attempted: bool = False
+    closed: bool = False
+    book: str | None = None
 
     def finish(self, row):
         if self.done and not self.done.is_set():
@@ -103,6 +105,9 @@ class LocalView:
                 keys = [cell_key(s) for s in m.selections if s.id in r.selection_ids]
                 if len(keys) != len(r.selection_ids) or len(keys) > 64:
                     return STATUS_ERROR, None, "unknown_selection"
+                if infos()[book].collector_mode != "cdp":
+                    # coop/2 cannot carry a bound native proof. Do not spend a detail on it.
+                    return unproven(r, "missing_native_receipt")
                 lane = self._lanes[book]
                 start = self.clock()
                 left = remaining()
@@ -111,7 +116,7 @@ class LocalView:
                 ticket = {"id": secrets.token_hex(16), "fixture": fixture_key(fx), "market": market_key(m),
                           "selections": keys, "deadline": min(deadline, start + left)}
                 done = threading.Event()
-                check = Check(lane.fence, ticket, start, lane.paid, done)
+                check = Check(lane.fence, ticket, start, lane.paid, done, book=book)
                 self._tickets[ticket["id"]] = check
             try:
                 if self._submit(book, check):
@@ -149,4 +154,7 @@ class LocalView:
         if not remaining():
             return RefreshResult(req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
                                  STATUS_TIMEOUT, error="deadline_exceeded")
+        if result.ok and infos()[book].collector_mode != "cdp":
+            # The fresh-enough shortcut also needs the original paid collection.
+            return unproven(req, "missing_native_receipt")
         return result

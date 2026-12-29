@@ -10,6 +10,7 @@ from ..ingestion.contract import (
     OPEN, SUSPENDED, Batch, Fixture, Health, Market, Selection, bad_markets,
     fixture_problems, is_srl_fixture, market_confirmed_at, market_min_multiple, selection_min_multiple, selection_stamp,
 )
+from ..ingestion.refresh import offer_digest
 from ..ingestion.registry import infos
 from ..ingestion.store import APPLIED, OddsStore
 from .schema import check_row, number, require
@@ -89,6 +90,46 @@ def project(fx: Fixture, m: Market) -> dict:
            "open": opened, "cells": cells}
     check_row(row)
     return row
+
+
+def coverage_hash(fx, receipt, *, target=None):
+    """Commit public coverage of one decoded response; None when it cannot be expressed.
+
+    Only cells stamped by this response count. Values merged from another response stay out,
+    even with an identical price. The same call over a stored fixture checks the applied write.
+    """
+    scope, markets = receipt.scope, {m.id: m for m in fx.markets}
+    if scope is None or fx.start is None or len(markets) != len(fx.markets):
+        return None
+    rows = []
+    for mid, mode, _ in scope.markets:
+        if target not in (None, mid):
+            continue
+        if (m := markets.get(mid)) is None:
+            return None
+        cells = []
+        at, provenance = market_confirmed_at(fx, m, strict=True)
+        if mode in ("full", "partial"):
+            if at != receipt.at:
+                return None
+            for s in m.selections:
+                if selection_stamp(s) == at:
+                    cells.append({"id": cell_key(s), "prior_id": None, "state": "open" if s.offered else "suspended",
+                                  "at": at if s.offered else None, "offer_hash": offer_digest(m, s),
+                                  "provenance": "selection" if s.offered else "none"})
+        elif mode == "closed" and at != receipt.at:
+            return None
+        rows.append({"market": market_key(m), "prior_market": None, "state": mode,
+                     "at": None if mode == "retained" else at, "cells": sorted(cells, key=lambda c: c["id"]),
+                     "provenance": ("none" if mode == "retained" else
+                                    "market" if provenance == "market" else "tipos_full")})
+    if target is not None and not rows:
+        return None
+    coverage = [{"fixture": fixture_key(fx), "source_complete": scope.complete,
+                 "projected_scope": "full_fixture" if target is None else "target_only",
+                 "markets": sorted(rows, key=lambda m: m["market"])}]
+    return hashlib.sha256(json.dumps(coverage, sort_keys=True, allow_nan=False,
+                                     separators=(",", ":")).encode()).hexdigest()
 
 
 class Catalogue:

@@ -36,7 +36,8 @@ from typing import Callable, Iterable
 
 from ..ingestion.freshness import PrematchFreshnessPolicy, UNIFIED_300S_MODE
 from ..ingestion.overlap import OverlapEntry, PROVENANCE_VERIFIED
-from ..ingestion.transport.http import Result, percentiles
+from ..ingestion.refresh import CollectionObservation
+from ..ingestion.transport.http import PaidResponse, Result, percentiles
 from .api import FortunaHTTP
 from .model import REST, Fixture, Market, Sport, Tournament, is_srl_fixture, is_srl_tournament
 from .parse import Issues, parse_fixture, parse_markets, parse_sport, parse_tournament
@@ -131,6 +132,25 @@ class PrematchConfig:
     srl_exclusion: bool = True        # skoré vylúčenie Simulated Reality League (výnimka z Collect all)
     freshness: PrematchFreshnessPolicy | None = None  # iba plán fronty; nikdy nemení TTL snímky
 
+class _ObservationSlot:
+    """Single-use atomic holder tied to one cached FixtureView; clears payload on claim."""
+    __slots__ = ("_lock", "_observation")
+
+    def __init__(self, observation: CollectionObservation) -> None:
+        self._lock = threading.Lock()
+        self._observation: CollectionObservation | None = observation
+
+    def peek(self) -> CollectionObservation | None:
+        with self._lock:
+            return self._observation
+
+    def claim(self) -> CollectionObservation | None:
+        with self._lock:
+            observation = self._observation
+            self._observation = None
+            return observation
+
+
 @dataclass(frozen=True)
 class FixtureView:
     """Nemenná snímka jedného PRE-MATCH zápasu pre integrátora."""
@@ -147,6 +167,16 @@ class FixtureView:
     detail_adapt: float = 1.0           # násobok podľa volatility v čase toho istého potvrdenia
     has_overview: bool | None = None    # predpočítané pre O(1) _ages() v adaptéri (None = ručná testovacia snímka)
     has_side_overview: bool | None = None
+    _observation: _ObservationSlot | None = field(default=None, repr=False, compare=False)
+
+    @property
+    def observation(self) -> CollectionObservation | None:
+        slot = self._observation
+        return None if slot is None else slot.peek()
+
+    def claim_observation(self) -> CollectionObservation | None:
+        slot = self._observation
+        return None if slot is None else slot.claim()
 
 @dataclass
 class _Listing:
@@ -265,6 +295,7 @@ class _FetchOutcome:
     side: bool = False                              # overview odoslané ako vedľajší kanál (rola pri požiadavke)
     typed: bool = False                             # overview odoslané s marketTypeIds (typovaný filter)
     coop_refused: bool = False
+    paid: PaidResponse | None = field(default=None, repr=False, compare=False)
 
 
 def _market_counts(markets: Iterable[Market]) -> tuple[dict[str, int], bool, bool]:
@@ -401,6 +432,7 @@ class PrematchEngine:
             raise ValueError(f"neznámy markets {self.cfg.markets!r} (čakám {MARKETS_MODES})")
         self.clock = clock
         self._priority = priority
+        self.capture_collection = None
         self._overview_types_filter = overview_types_filter
         self._filtered_side_types: dict[tuple[str, tuple[str, ...]], tuple[str, ...]] = {}
         self._overlap = overlap
@@ -533,7 +565,7 @@ class PrematchEngine:
             return self._interval(st, ep, now, hot=hot)
 
     def refresh_fixture_detailed(self, fixture_id: str, *, market_ids: Iterable[str] | None = None,
-                                 deadline_ms: int | None = None, force_fresh: bool = False) -> dict:
+                                 deadline_ms: int | None = None, force_fresh: bool = False, ticket=None) -> dict:
         """Cielená obnova jedného zápasu s C4 single-flight deduplikáciou, deadlinom a ochranou proti stopu.
 
         Nikdy neobchádza aktívnu HTTP pauzu/ACCESS-STOP. Pri `force_fresh=True` vždy vyvolá novú
@@ -579,9 +611,9 @@ class PrematchEngine:
                 return {"ok": False, "status": "timeout", "deduplicated": True, "elapsed_ms": elapsed,
                         "view": self.view(fixture_id), "error": "deadline_exceeded", "source_state": "HEALTHY"}
             out = dict(shared_box)
+            out.pop("paid", None)
             out["deduplicated"] = True
             out["elapsed_ms"] = elapsed
-            out["view"] = self.view(fixture_id)
             return out
         res: dict | None = None
         try:
@@ -595,15 +627,34 @@ class PrematchEngine:
                     outcomes, _ = self._fetch_unit(
                         _Task(endpoint, fixtures=(fixture_id,), probe=probe),
                         deadline_at=deadline_at,
+                        **({"ticket": ticket} if ticket is not None else {}),
                     )
-            applied, failed, _skipped = self._apply_outcomes(outcomes)
+            # Capture the applied view while still holding the same lock. A later
+            # overview must never be attributed to this C4 request or its waiters.
+            with self._lock:
+                applied, failed, _skipped = self._apply_outcomes(outcomes)
+                applied_view = self.view(fixture_id) if applied else None
             elapsed = int(max(0.0, (self.clock() - req_start) * 1000.0))
             paused_now = self.http.paused()
             first_err = next((o.error for o in outcomes if o.error), None)
             if applied > 0:
+                # The merged view can retain an earlier detail or a later overview,
+                # even at identical wall-clock timestamps. Only credit actual input.
+                outcome, = outcomes
+                incoming = {m.id: m for m in outcome.markets}
+                present = {m.id: m for m in applied_view.markets}
+                if outcome.endpoint == "detail":
+                    retained = {mid for mid in present.keys() | incoming.keys()
+                                if present.get(mid) is not incoming.get(mid)}
+                else:
+                    retained = {mid for mid, m in present.items() if mid not in incoming
+                                or m.overview_request != (outcome.started_at, outcome.side)}
                 res = {"ok": True, "status": "refreshed", "deduplicated": False, "elapsed_ms": elapsed,
-                       "view": self.view(fixture_id), "error": None,
+                       "view": applied_view, "receipt_at": outcome.finished_at, "error": None,
+                       "retained": frozenset(retained), "full_detail": outcome.endpoint == "detail",
                        "source_state": "BLOCKED" if paused_now else "HEALTHY"}
+                if ticket is not None:
+                    res["paid"] = outcome.paid
             elif paused_now or first_err in ("paused", "blocked"):
                 res = {"ok": False, "status": "source_unavailable", "deduplicated": False, "elapsed_ms": elapsed,
                        "view": self.view(fixture_id), "error": first_err or "http_paused", "source_state": "BLOCKED"}
@@ -2379,20 +2430,21 @@ class PrematchEngine:
         log.debug("Fortuna PREMATCH: turnaje športu %s zlyhali: %s", sid, res.error or "invalid_payload")
 
     # ---------------------------------------------------------------- trhy
-    def _fetch_unit(self, task: _Task, *, deadline_at: float | None = None) -> tuple[list[_FetchOutcome], list[str]]:
+    def _fetch_unit(self, task: _Task, *, deadline_at: float | None = None,
+                    ticket=None) -> tuple[list[_FetchOutcome], list[str]]:
         """Vykoná požiadavky trhovej úlohy (beží v pracovnom vlákne, nesmie meniť stav).
         Vracia (výsledky, ID chýbajúce v dávkovej odpovedi)."""
         if deadline_at is not None and self.clock() >= deadline_at:
             now = self.clock()
             return [_FetchOutcome(fid, False, (), task.kind, now, now, "timeout") for fid in task.fixtures], []
         if task.kind == "detail":
-            return self._fetch_detail(task.fixtures[0], deadline_at=deadline_at), []
+            return self._fetch_detail(task.fixtures[0], deadline_at=deadline_at, ticket=ticket), []
         ids = list(task.fixtures)
         params = {"fixtureIds": ",".join(ids)}
         if task.types:
             params["marketTypeIds"] = ",".join(task.types)
         if len(ids) == 1:
-            return self._fetch_overview(ids, task.types, deadline_at=deadline_at), []
+            return self._fetch_overview(ids, task.types, deadline_at=deadline_at, ticket=ticket), []
         res = self.http.get(OVERVIEW_PATH, params, endpoint="overview")
         if res.ok and not isinstance(res.data, dict):
             return [], ids
@@ -2400,11 +2452,12 @@ class PrematchEngine:
         present = [fid for fid in ids if fid not in missing]
         return self._overview_outcomes(res, present, bool(task.types)), missing
 
-    def _fetch_detail(self, fid: str, *, deadline_at: float | None = None) -> list[_FetchOutcome]:
+    def _fetch_detail(self, fid: str, *, deadline_at: float | None = None, ticket=None) -> list[_FetchOutcome]:
         if deadline_at is not None and self.clock() >= deadline_at:
             now = self.clock()
             return [_FetchOutcome(fid, False, (), "detail", now, now, "timeout")]
-        res = self.http.get(DETAIL_PATH.format(fid=fid), None, endpoint="detail")
+        res = self.http.get(DETAIL_PATH.format(fid=fid), None, endpoint="detail",
+                            **({"ticket": ticket} if ticket is not None else {}))
         if res.error in ("paused", "blocked"):
             return [self._fail_outcome(fid, res.error, res, "detail")]
         if res.ok and isinstance(res.data, list):
@@ -2416,27 +2469,29 @@ class PrematchEngine:
                 return [_FetchOutcome(fid, False, endpoint="detail", started_at=res.started_at,
                                       finished_at=res.finished_at, error="partial_detail", issues=issues)]
             return [_FetchOutcome(fid, True, tuple(markets), "detail", res.started_at, res.finished_at,
-                                  None, issues, replace=True,
+                                  None, issues, replace=True, paid=res.paid,
                                   detail_result=(res.started_at, "nonempty" if res.data else "empty"))]
         if res.not_found:                                 # chýbajúci detail → dočasne hlavný prehľad
             if deadline_at is not None and self.clock() >= deadline_at:
                 now = self.clock()
                 return [_FetchOutcome(fid, False, (), "detail", res.started_at, now, "timeout")]
-            outcomes = self._fetch_overview([fid], deadline_at=deadline_at)
+            outcomes = self._fetch_overview([fid], deadline_at=deadline_at, ticket=ticket)
             for o in outcomes:
                 o.unsupported_detail = True
                 o.detail_result = (res.started_at, "failed")
             return outcomes
         return [self._fail_outcome(fid, "invalid_payload" if res.ok else res.error or f"http_{res.status}", res, "detail")]
 
-    def _fetch_overview(self, ids: list[str], types: tuple = (), *, deadline_at: float | None = None) -> list[_FetchOutcome]:
+    def _fetch_overview(self, ids: list[str], types: tuple = (), *, deadline_at: float | None = None,
+                        ticket=None) -> list[_FetchOutcome]:
         if deadline_at is not None and self.clock() >= deadline_at:
             now = self.clock()
             return [_FetchOutcome(fid, False, (), "overview", now, now, "timeout") for fid in ids]
         params = {"fixtureIds": ids[0]}
         if types:
             params["marketTypeIds"] = ",".join(types)
-        res = self.http.get(OVERVIEW_PATH, params, endpoint="overview")
+        res = self.http.get(OVERVIEW_PATH, params, endpoint="overview",
+                            **({"ticket": ticket} if ticket is not None else {}))
         return self._overview_outcomes(res, ids, bool(types))
 
     def _overview_outcomes(self, res: Result, ids: list[str], typed: bool = False) -> list[_FetchOutcome]:
@@ -2456,7 +2511,7 @@ class PrematchEngine:
                 continue
             markets, issues = parse_markets(items, REST, "overview", res.finished_at, fixture_id=fid)
             out.append(_FetchOutcome(fid, True, tuple(markets), "overview", res.started_at, res.finished_at,
-                                     None, issues, typed=typed))
+                                     None, issues, typed=typed, paid=res.paid))
         return out
 
     @staticmethod
@@ -2562,6 +2617,18 @@ class PrematchEngine:
                         st.markets_at = o.finished_at
                         st.markets_endpoint = o.endpoint
                     st._view = None
+                    if (o.paid and o.paid.start.purpose == "collect" and self.capture_collection
+                            and o.paid.started_at == o.started_at and o.paid.finished_at == o.finished_at
+                            and st.markets_at is not None):
+                        # Even equal timestamps cannot identify retained markets.
+                        incoming = o.markets if o.endpoint == "detail" else overview
+                        by_id = {m.id: m for m in incoming}
+                        if len(by_id) == len(incoming):
+                            retained = {m.id for m in markets if by_id.get(m.id) is not m}
+                            view = self._view_of(st)
+                            observation = self.capture_collection(view, o.paid, o.endpoint == "detail", retained)
+                            if observation is not None:
+                                st._view = replace(view, _observation=_ObservationSlot(observation))
                     st.fetch_ok += 1
                     self._market_version += 1
                     if o.issues is not None:

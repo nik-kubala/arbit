@@ -27,19 +27,21 @@ from typing import Any, Callable, Iterable
 
 from ...bookmaker_config import BookmakerEffectiveConfig, ProxySpec, load_bookmaker_config
 from ...fortuna.api import FortunaHTTP
-from ...fortuna.prematch import NON_MATCH_PREFIXES
+from ...fortuna.prematch import NON_MATCH_PREFIXES, PrematchEngine
 from ...ingestion.adapter import BaseHttpAdapter, Item, Same
 from ...ingestion.contract import Batch, Coverage, Fixture, Health
 from ...ingestion.deeplink import DeepLinkCapabilities, DeepLinkTarget, resolve_deep_link
 from ...ingestion.freshness import PrematchFreshnessPolicy
 from ...ingestion.overlap import OverlapConsumer
 from ...ingestion.refresh import (
+    CollectionObservation,
     RefreshResult,
     STATUS_ERROR,
     STATUS_NOT_FOUND,
     STATUS_REFRESHED,
     STATUS_SOURCE_UNAVAILABLE,
     STATUS_TIMEOUT,
+    bind_collection,
     extract_market_confirmations,
 )
 from ...ingestion.transport.http import Result
@@ -192,14 +194,14 @@ class _PriorityFortunaHTTP(FortunaHTTP):
             self._dispatch = None
             self._turn.notify_all()
 
-    def get(self, path: str, params: dict | list | None = None, endpoint: str = "other") -> Result:
+    def get(self, path: str, params: dict | list | None = None, endpoint: str = "other", *, ticket=None) -> Result:
         if self._proxy_error is not None:
-            return super().get(path, params, endpoint)
+            return super().get(path, params, endpoint, ticket=ticket)
         d_mono = getattr(self._local, "deadline_mono", None)
         d_clock = getattr(self._local, "deadline_clock", None)
         urgent = d_mono is not None or d_clock is not None
         queue = self._urgent if urgent else self._bg
-        ticket = object()
+        slot = object()
         with self._turn:
             unavailable = self._unavailable(endpoint)
             if unavailable is not None:
@@ -217,7 +219,7 @@ class _PriorityFortunaHTTP(FortunaHTTP):
                     self._burst += 1
             elif not urgent and not self._bg:
                 self._burst = len(self._urgent)
-            queue.append(ticket)
+            queue.append(slot)
             self._turn.notify_all()
         try:
             while True:
@@ -233,10 +235,10 @@ class _PriorityFortunaHTTP(FortunaHTTP):
                             return Result(False, error="timeout", started_at=now, finished_at=now)
                         wait_s = self._remaining_sec(mono_now) if urgent else math.inf
                         if (self._dispatch is None and self._active < self.max_in_flight
-                                and (self._urgent or self._bg)[0] is ticket):
+                                and (self._urgent or self._bg)[0] is slot):
                             delay = self._last + self.interval - mono_now
                             if delay <= 0:
-                                self._dispatch = ticket
+                                self._dispatch = slot
                                 break
                             wait_s = min(wait_s, delay)
                         if wait_s <= 0:
@@ -253,10 +255,11 @@ class _PriorityFortunaHTTP(FortunaHTTP):
                             self.base + path, params=params, timeout=req_timeout,
                             stream=True, **self._redirects,
                         ),
+                        ticket=ticket,
                     )
                 except _YieldFortuna as exc:
                     with self._turn:
-                        if self._dispatch is ticket:
+                        if self._dispatch is slot:
                             self._dispatch = None
                         self._turn.notify_all()
                     if exc.reason == "timeout":
@@ -269,11 +272,11 @@ class _PriorityFortunaHTTP(FortunaHTTP):
                 return result
         finally:
             with self._turn:
-                if self._dispatch is ticket:
+                if self._dispatch is slot:
                     self._dispatch = None
                 for pending in (self._urgent, self._waiting, self._bg):
-                    if ticket in pending:
-                        pending.remove(ticket)
+                    if slot in pending:
+                        pending.remove(slot)
                         if pending is self._urgent and self._bg:
                             if self._waiting:
                                 self._urgent.append(self._waiting.popleft())
@@ -465,6 +468,8 @@ class FortunaAdapter(BaseHttpAdapter):
         self._last_report: dict | None = None
         self._review_lock = threading.Lock()
         self._review_cache: dict[int, tuple[int | None, float, list[dict[str, Any]]]] = {}
+        if isinstance(engine, PrematchEngine):
+            engine.capture_collection = self._capture_collection
     # ------------------------------------------------------------------ životný cyklus
     def start(self) -> None:
         if self._started:
@@ -610,7 +615,7 @@ class FortunaAdapter(BaseHttpAdapter):
         return list(rows)
 
     def refresh(self, fixture_id: str, *, market_ids: Any = _UNSET, deadline_ms: Any = _UNSET,
-                force_fresh: Any = _UNSET) -> bool | RefreshResult:
+                 force_fresh: Any = _UNSET, capture=None, ticket=None) -> bool | RefreshResult:
         """Cielená obnova zápasu: 1-argumentové volanie vracia `bool` (spätná kompatibilita),
         C4 volanie s kľúčovými argumentmi (`call_adapter_refresh`) vracia `RefreshResult` s dôkazmi trhov."""
         c4 = market_ids is not _UNSET or deadline_ms is not _UNSET or force_fresh is not _UNSET
@@ -620,8 +625,11 @@ class FortunaAdapter(BaseHttpAdapter):
         d_ms = None if deadline_ms is _UNSET else deadline_ms
         force = False if force_fresh is _UNSET else bool(force_fresh)
         detailed = getattr(self._engine, "refresh_fixture_detailed", None)
+        if ticket is not None and (not force or not callable(detailed)):
+            return False
         if callable(detailed):
-            raw = detailed(fixture_id, market_ids=m_ids or None, deadline_ms=d_ms, force_fresh=force)
+            raw = detailed(fixture_id, market_ids=m_ids or None, deadline_ms=d_ms, force_fresh=force,
+                           **({"ticket": ticket} if ticket is not None else {}))
             status_str = str(raw.get("status") or STATUS_ERROR)
             view = raw.get("view")
             dedup = bool(raw.get("deduplicated", False))
@@ -646,6 +654,12 @@ class FortunaAdapter(BaseHttpAdapter):
             token = Same((view.fixture, view.markets), (view.league, view.markets_at, view.detail_at,
                                                         view.overview_at, view.markets_endpoint, key))
             mapped = self._map_prematch(view, ages, token)
+            if (capture is not None and status_str == STATUS_REFRESHED and callable(detailed)
+                    and raw.get("receipt_at") is not None):
+                # The merged view may look complete even for a filtered response.
+                # Pass the actual flight's coverage, including when a requested market was retained.
+                capture(mapped, raw["receipt_at"], full_detail=raw["full_detail"], retained=raw["retained"],
+                        **({"paid": raw.get("paid")} if ticket is not None and not dedup else {}))
         markets_map, ok_m, ok_s = extract_market_confirmations(mapped, market_ids=m_ids)
         if status_str not in (STATUS_REFRESHED, STATUS_NOT_FOUND, STATUS_SOURCE_UNAVAILABLE, STATUS_TIMEOUT, STATUS_ERROR):
             status_str = STATUS_ERROR
@@ -758,9 +772,17 @@ class FortunaAdapter(BaseHttpAdapter):
         legacy = self.max_age_factor * max(60.0, float(interval))
         return self._freshness.effective_candidate_max_age(legacy)
 
+    def _capture_collection(self, view, paid, full_detail, retained):
+        ages = self._ages(view, paid.finished_at)
+        token = Same((view.fixture, view.markets), (view.league, view.markets_at, view.detail_at,
+                                                    view.overview_at, view.markets_endpoint, tuple(sorted(ages.items()))))
+        fx = self._map_prematch(view, ages, token)
+        return CollectionObservation.capture(self.info, fx, paid, full_detail=full_detail, retained=retained)
+
     def _prematch_batch(self, status: dict, now: float) -> Batch:
         views = self._engine.views()
         items: list[Item] = []
+        claimants: dict[str, Any] = {}
         seen: set[str] = set()
         for view in views:
             if view.markets_at is None:                 # zápas bez prvej snímky trhov – nie je čo poslať
@@ -772,11 +794,26 @@ class FortunaAdapter(BaseHttpAdapter):
             token = Same((view.fixture, view.markets), (view.league, view.markets_at, view.detail_at,
                                                         view.overview_at, view.markets_endpoint, key))
             seen.add(view.fixture.id)
+            if getattr(view, "_observation", None) is not None and view.observation is not None:
+                claimants[view.fixture.id] = view
             items.append(Item(view.fixture.id, token, view.markets_at,
                               functools.partial(self._map_prematch, view, ages, token)))
         batch = self._prematch.build(items, self._prematch_health(status, now), self._prematch_coverage(status))
         self._mapped = {i: v for i, v in self._mapped.items() if i in seen}
-        return batch
+        if not batch.health.usable or not claimants:
+            return batch
+        attached_ids = {fx.id for fx in batch.fixtures}
+        attached_ids.update(row[0] for row in batch.selection_confirmed)
+        if not attached_ids:
+            return batch
+        observations = {}
+        for fid in attached_ids:
+            view = claimants.get(fid)
+            if view is not None:
+                obs = view.claim_observation()
+                if obs is not None:
+                    observations[fid] = obs
+        return bind_collection(batch, observations)
 
     def _ages(self, view, now: float) -> dict[str, float]:
         f = view.fixture

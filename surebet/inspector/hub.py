@@ -36,6 +36,7 @@ from ..arbitrage import BOOK_FAMILY
 from ..ingestion import bridge, coverage, deeplink, registry
 from ..ingestion.adapter import BookmakerInfo
 from ..ingestion.contract import OPEN, SNAPSHOT, ContractError, Fixture, Health, from_json
+from ..ingestion.refresh import SourceRead
 from ..ingestion.store import APPLIED, DUPLICATE, REJECTED, Applied, OddsStore, SourceView, candidate_index_keys, identity_index_keys
 from ..ingestion.wire import MAX_CLOCK_SKEW_SEC, TOKEN_HEADER, clock_skew, read_changes
 from . import bandwidth
@@ -66,6 +67,7 @@ class Endpoint:
     error: str | None = None
     last_ok: float | None = None
     listed: set = field(default_factory=set)        # (bookmaker, source) pri poslednom úspešnom čítaní
+    removals: dict = field(default_factory=dict, init=False)  # odobratie aj s návratom preruší spojitosť
     cursor: dict = field(default_factory=dict)      # (bookmaker, source) -> (epoch, seq) | None
     dupes: set = field(default_factory=set)         # zdroje ponúkané aj iným exportom (duplicate_producer; číta prvý vlastník)
     workers: dict = field(default_factory=dict)     # (bookmaker, source) -> vlákno čítania
@@ -333,7 +335,9 @@ def enabled_from_config(*, central_only: bool = False) -> dict[str, BookmakerInf
     keys = ([key for key in central.bookmakers if central.permits(key)]
             if central.authoritative_source == "bookmakers.json" else [] if central_only else config.BOOKMAKERS)
     for key in keys:
-        info = known.get(key) or BookmakerInfo(key, key, key, "")
+        # Keep the configured tab when discovery fails, without declaring
+        # a collector capability for an unknown package.
+        info = known.get(key) or BookmakerInfo(key, key, key, "", prematch=False, live=False)
         out[info.bookmaker] = info
     return out
 
@@ -630,6 +634,21 @@ class Hub:
         for pair in self._list(ep) or ():
             self._pull(ep, pair)
 
+    def _native_owner(self, ep, pair) -> int | None:
+        """Check current ownership outside any cached search snapshot or store lock."""
+        if self.fleet is not None:
+            try:
+                available = self.fleet.available(*pair, self._clock())
+                if available is not None and available[0] is not None:
+                    return None
+            except Exception:
+                return None
+        with self._lock:
+            if (self._owner.get(pair) is ep and ep.reachable is not False
+                    and pair in ep.listed and len(self._mirrored(*pair)) == 1):
+                return ep.removals.get(pair, 0)
+        return None
+
     def refresh_market(self, bookmaker: str, source: str, req):
         """Odošle prioritnú požiadavku na revalidáciu (`POST /odds/v1/refresh`) príslušnému exportu
         a po potvrdení okamžite stiahne delta zmeny (`/odds/v1/changes`), aby mal `Hub` čerstvé ceny."""
@@ -637,6 +656,8 @@ class Hub:
 
         if self._refresh_fn is not None:
             return self._refresh_fn(bookmaker, source, req)
+        if not isinstance(bookmaker, str) or not bookmaker or bookmaker != req.bookmaker:
+            return refresh_mod.unproven(req, "bookmaker_mismatch")
         with self._lock:
             ep = self._owner.get((bookmaker, source))
             pair = (bookmaker, source)
@@ -651,6 +672,29 @@ class Hub:
                 bookmaker=bookmaker, fixture_id=req.fixture_id,
                 status=refresh_mod.STATUS_SOURCE_UNAVAILABLE, error="no_owning_endpoint",
             )
+        # --only-export can discover a registered owner absent from enabled. A
+        # failed lookup must never select the receiptless Gateway path.
+        owner = pair[0]
+        info = self.enabled.get(owner)
+        if owner not in self.enabled:
+            info = next((i for i in registry.infos().values() if i.bookmaker == owner), None)
+        mode = refresh_mod.refresh_mode(owner, info)
+        if mode is None:
+            return refresh_mod.unproven(req, "collector_mismatch")
+        started = self._clock()
+        ln = None
+        if mode == "native":
+            if source != "prematch" or pair != (bookmaker, source):
+                return refresh_mod.unproven(req, "source_mismatch")
+            owner_version = self._native_owner(ep, pair)
+            ln = self.lane(bookmaker, create=False)
+            if owner_version is None or ln is None:
+                return refresh_mod.unproven(req, "source_mismatch")
+            fx, before = refresh_mod.remote_target(ln.store, source, req)
+            if fx is None:
+                return refresh_mod.unproven(req, "source_mismatch")
+            if error := refresh_mod.native_request_error(req, fx):
+                return refresh_mod.unproven(req, error)
         remaining = max(1.0, min(30.0, float(req.deadline_ms) / 1000.0))
         headers = {TOKEN_HEADER: ep.token} if ep.token else {}
         try:
@@ -681,11 +725,18 @@ class Hub:
                 bookmaker=bookmaker, fixture_id=req.fixture_id,
                 status=refresh_mod.STATUS_ERROR, error=f"{type(e).__name__}: {e}",
             )
-        if res.ok or res.status == refresh_mod.STATUS_NOT_FOUND:
+        def pull():
             try:
-                self._pull(ep, pair)
+                _, read = self._read_source(ep, pair)
+                if read is not None and ln is not None and self._native_owner(ep, pair) == owner_version:
+                    return read
             except Exception:
                 log.warning("pull po revalidácii %s zlyhal", pair, exc_info=True)
+            return None
+        if ln is not None:
+            return refresh_mod.reconcile_remote(ln.store, source, req, res, started, pull, before=before)
+        if res.ok or res.status == refresh_mod.STATUS_NOT_FOUND:
+            pull()
         return res
 
     def source_state(self, bookmaker: str, source: str, now: float | None = None) -> dict | None:
@@ -741,8 +792,12 @@ class Hub:
                 continue
             mine.append(pair)
         # zrkadlo sa počíta z aktuálnej ponuky, nie kumulatívne: zdroj, ktorý vypadol, už nie je duplicitný
-        ep.listed = set(mine)
-        ep.dupes = dupes
+        with self._lock:
+            listed = set(mine)
+            for pair in ep.listed - listed:
+                ep.removals[pair] = ep.removals.get(pair, 0) + 1
+            ep.listed = listed
+            ep.dupes = dupes
         return mine
     def _pull_lock(self, ep: Endpoint, pair: tuple[str, str]) -> threading.Lock:
         with self._lock:
@@ -756,10 +811,14 @@ class Hub:
         Zámok kryje čítanie kurzora, fetch, apply aj zápis kurzora naraz — refresh vlákno a poller
         nesmú čítať ten istý kurzor súčasne, inak starší delta apply vytvorí GAP alebo kurzor
         vráti dozadu (pozri baseline-review #3)."""
-        with self._pull_lock(ep, pair):
-            return pair in ep.listed and bool(self._pull_locked(ep, pair))
+        changed, _ = self._read_source(ep, pair)
+        return changed
 
-    def _pull_locked(self, ep: Endpoint, pair: tuple[str, str]) -> bool:
+    def _read_source(self, ep, pair) -> tuple[bool, SourceRead | None]:
+        with self._pull_lock(ep, pair):
+            return self._pull_locked(ep, pair) if pair in ep.listed else (False, None)
+
+    def _pull_locked(self, ep: Endpoint, pair: tuple[str, str]) -> tuple[bool, SourceRead | None]:
         epoch, after = ep.cursor.get(pair) or (None, None)
         ln = self.lane(pair[0])
         sent = self._clock()
@@ -777,15 +836,15 @@ class Hub:
                 b = from_json(data)
         except requests.HTTPError as e:
             if e.response is not None and e.response.status_code == 404:
-                return False                        # zdroj medzi dvoma volaniami zanikol
+                return False, None                  # zdroj medzi dvoma volaniami zanikol
             self._source_error(ep, ln, pair, f"{type(e).__name__}: {e}")
-            return False
+            return False, None
         except (requests.RequestException, ContractError, ValueError, KeyError, TypeError, AttributeError) as e:
             self._source_error(ep, ln, pair, f"{type(e).__name__}: {e}")
-            return False
+            return False, None
         if (b.bookmaker, b.source) != pair:
             self._source_error(ep, ln, pair, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
-            return False
+            return False, None
         applied = self._apply(ln, b, size, sent=sent)
         if applied.resync:
             ep.cursor[pair] = None
@@ -793,7 +852,9 @@ class Hub:
         elif applied.status != DUPLICATE:
             ep.cursor[pair] = (b.epoch, b.seq)
         # duplicate: kurzor nikdy dozadu — novšia dávka už bola aplikovaná skôr
-        return bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
+        changed = bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
+        read = SourceRead(*pair, (b.epoch, b.seq)) if applied.status == APPLIED and b.health.usable else None
+        return changed, read
 
     def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0, sent: float | None = None,
                arrived: float | None = None) -> Applied:

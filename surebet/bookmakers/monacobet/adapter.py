@@ -84,7 +84,7 @@ class MonacoBet(BaseHttpAdapter):
         with self.lock:
             self.boosted.update((k, until) for k in fixture_ids if k in self.items)
 
-    def refresh(self, fixture_id, *, market_ids=None, deadline_ms=None, force_fresh=False):
+    def refresh(self, fixture_id, *, market_ids=None, deadline_ms=None, force_fresh=False, capture=None):
         """C4 kontroluje presný výber po pump(); jednoargumentové volanie potrebuje bool."""
         def result(status, error=None):
             if deadline_ms is None and market_ids is None and not force_fresh:
@@ -105,9 +105,11 @@ class MonacoBet(BaseHttpAdapter):
                 self.waiting[fixture_id] = Future()
             future = self.waiting[fixture_id]
         try:
-            status, error = future.result(timeout)
+            status, error, fx = future.result(timeout)
         except TimeoutError:
             return result(STATUS_TIMEOUT, "refresh_deadline_exceeded")
+        if capture is not None and fx is not None:
+            capture(fx, fx.confirmed_at)
         if self._blocked() or self.done.is_set():
             return result(STATUS_SOURCE_UNAVAILABLE, "collector_stopped")
         return result(status, error)
@@ -127,17 +129,17 @@ class MonacoBet(BaseHttpAdapter):
             finally:
                 for k, future in requests.items():
                     if updated is None:
-                        future.set_result((STATUS_ERROR, "detail_request_failed"))
+                        future.set_result((STATUS_ERROR, "detail_request_failed", None))
                     elif k not in updated:
                         # Vynechanie v dávke nie je dôkazom odstránenia zápasu.
                         reason = "detail_older_than_current" if k in stale else "detail_missing"
-                        future.set_result((STATUS_ERROR, reason))
+                        future.set_result((STATUS_ERROR, reason, None))
                     else:
                         fx = updated[k].make()
                         if fx.status != OPEN or fx.start <= self.clock():
-                            future.set_result((STATUS_NOT_FOUND, "fixture_not_open_prematch"))
+                            future.set_result((STATUS_NOT_FOUND, "fixture_not_open_prematch", fx))
                         else:
-                            future.set_result((STATUS_REFRESHED, None))
+                            future.set_result((STATUS_REFRESHED, None, fx))
             return
         if now < self.next_priority or not self.health.usable or self._blocked():
             return
@@ -312,7 +314,7 @@ class MonacoBet(BaseHttpAdapter):
         finally:
             with self.lock:
                 for future in self.waiting.values():
-                    future.set_result((STATUS_SOURCE_UNAVAILABLE, "collector_stopped"))
+                    future.set_result((STATUS_SOURCE_UNAVAILABLE, "collector_stopped", None))
                 self.waiting.clear()
             self.client.session.close()
 

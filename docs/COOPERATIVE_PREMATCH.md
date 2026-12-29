@@ -1,9 +1,14 @@
-# Kooperatívny PREMATCH · protokol `coop/2`
+# Kooperatívny PREMATCH · protokol `coop/3`
 
 Pre operátorov a agentov. Predvolene vypnuté. Bez parametra alebo s `enabled: false`
 sa `python -m surebet.coop` ukončí bez otvorenia portu. Kit nespúšťa zberače,
 prehliadač, prihlasovanie, BetTracker ani exekúciu. Zostávajú lokálne na každom stroji
 vrátane výberu stávkoviek pre automatické stávkovanie. LIVE a automatické prihlásenie ostávajú vypnuté.
+
+**Stav `coop/3`:** natívne zdroje (Tipos, Fortuna) sú cez kooperáciu zatiaľ zatvorené. Autorita vie prijať väzbu
+platenej odpovede na pôvodný doklad (`bind`), ale natívny `ingest` odmieta a producent na `/odds/v1/coop/info`
+vracia 503. Neaktivuj ich, kým nebude hotový prenos dokladu cez miestny export a jeho overené prijatie.
+CDP zdroje používajú pôvodné operácie nižšie.
 
 ## Rozdelenie práce
 
@@ -52,9 +57,9 @@ vrátane výberu stávkoviek pre automatické stávkovanie. LIVE a automatické 
 
 Jeden TCP rámec v každom smere: 4 bajty dĺžky v sieťovom poradí, 32 bajtov
 HMAC-SHA256 a presné UTF-8 bajty JSON. Najviac 128 KiB vrátane podpisu,
-16 obslúh, 0,5 s na výmenu. Vstup podpisuje `coop/2/request` + JSON
-`{op,body,at,nonce}` (iba `ingest` má navyše `anchor`). Podpis odpovede pokrýva
-`coop/2/reply`, binárny SHA-256 vstupu bez dĺžky a JSON `{body,at}` v tomto poradí.
+16 obslúh, 0,5 s na výmenu. Vstup podpisuje `coop/3/request` + JSON
+`{op,body,at,nonce}` (iba CDP `ingest` má navyše `anchor`). Podpis odpovede pokrýva
+`coop/3/reply`, binárny SHA-256 vstupu bez dĺžky a JSON `{body,at}` v tomto poradí.
 Časy sú unixové sekundy. Čerstvý náhodný `nonce` (32 hex), odchýlka do 0,5 s,
 najviac 8192 nonce za 2 s. Neplatný rámec zavrie spojenie.
 Jediný vzdialený klient je Mac; identitu neurčuje telo. Šifrovanie zabezpečuje VPN.
@@ -62,11 +67,20 @@ Jediný vzdialený klient je Mac; identitu neurčuje telo. Šifrovanie zabezpeč
 | Operácia | Povolené polia `body` | Odpoveď |
 |---|---|---|
 | `lease` | `book, instance, status` (`ready/offline/hold/stop`), `lag_ms, ceiling`, voliteľne `handled` | `fence: null` alebo `fence, since, until, seq` a prípadne `verify` |
-| `permit`, `valid` | `book, fence` | `ok` (iba `permit` spotrebuje rozpočet) |
+| `permit`, `valid` (CDP) | `book, fence` | `ok` (iba `permit` spotrebuje rozpočet) |
+| `permit` (natívne) | `book, instance, fence, purpose` (`collect/verify`), `ticket` | `ok, grant_id, granted_at` |
+| `valid` (natívne) | `book, instance, fence, grant_id, admitted_at, started_at, finished_at, outcome, payload_hash` | `ok`, raz pre každý štart |
+| `bind` (natívne) | `book, instance, fence, grant_id, obs_hash, cov_hash, read_epoch, read_seq, delivery_mode` | `ok`, raz pre každý štart |
 | `ingest` | `book, fence, seq, ticket, rows` | `ok` |
 | `withdraw` | `book, fence, seq, fixtures` (1–64 odtlačkov zápasov) | `ok` |
 | `pull` | `book, fence` (prvýkrát `null`), `after` | `fence: null` alebo `fence, owner, since, until, seq, changes` |
 | `verify` | `book, fence, ticket` | `ok` znamená zaradenie do frontu |
+
+`obs_hash` vzniká pri dekódovaní z ID štartu, časov, odtlačku tela a pôvodného dokladu vrátane rozsahu; `cov_hash`
+z verejných odtlačkov pokrytých trhov a výberov. Zámena odpovede, dokladu alebo rozsahu sa preto nezhoduje ani pri
+rovnakej cene a čase. `bind` odíde až po overení zápisu v miestnom `OddsStore` na presnom kurzore a pred projekciou.
+Rovnaký zápis patriaci inému štartu, neskorší kurzor ani stránka s viacerými zápasmi väzbu nedostanú.
+`bind` nič nezverejňuje a lístok neuzatvára.
 
 Mac posiela v `anchor` čas prijatia prvého plateného povolenia daného prenájmu.
 Autorita ho vzťahuje na čas udelenia; oneskorenie odpovede sa pripočíta k veku dôkazu.
@@ -135,7 +149,7 @@ poradie ďalšiemu lístku. Samo nepotvrdzuje výbery a nečerpá rozpočet.
    STOP. Oba uzly potrebujú verziu exportu s [voľbou `coop_health=1`](SHARED_CONTRACTS.md);
    neurčité `unusable` staršieho producenta blokuje zber. Over miestne povolenie revalidácie.
    MonacoBet a Chance sú vylúčené.
-4. Oba uzly vyžadujú úplný checkout s `coop/2`. `coop/1` nie je kompatibilný.
+4. Oba uzly vyžadujú úplný checkout s `coop/3`. Staršie verzie nie sú kompatibilné.
    Po schválení aktivácie musí každý zúčastnený producent dostať `SUREBET_COOP_SOCKET` s absolútnou
    cestou `state/permit.sock`; natívny aj totožné `SUREBET_NATIVE_STOP_FILE`.
    V `PoliteHTTP` sa zapája výhradne `lane="prematch"`; iné prúdy nepovažuj za pokryté.
