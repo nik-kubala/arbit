@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import ExitStack
 from datetime import datetime, timezone
@@ -18,7 +19,7 @@ from unittest.mock import patch
 
 import requests
 
-from .. import config
+from .. import config, settlement_tiers
 from ..bookmakers.nike import INFO as NIKE_INFO
 from ..bookmakers.nike.mapping import prematch_fixture as nike_map
 from ..bookmakers.synottip import INFO as SYNOTTIP_INFO
@@ -33,6 +34,7 @@ from ..ingestion.store import OddsStore
 from ..inspector.arb import ArbSearch
 from ..inspector.hub import Endpoint, Hub
 from ..inspector.revalidator import ArbRevalidator
+from ..inspector.tests import _manual_arb_run
 from ..match_store import MatchStore
 from .pilot_exec_bridge import PilotArbDispatcher
 from .tests_r27f_telegram_parity import _StubEngine
@@ -388,12 +390,12 @@ class NativePilotTests(unittest.TestCase):
             stack.callback(revalidator.close, wait=True)
             arb = ArbSearch(hub, clock=lambda: now, revalidator=revalidator,
                             registry_path=registry_path)
-            stack.callback(arb.stop)
-            ok, why = arb.start(min_profit=0.0, stake=60.0)
-            self.assertTrue(ok, why)
             if not conflict:
                 # Replay native quotes independently when postponement evidence is absent.
-                stack.enter_context(patch("surebet.settlement_tiers.postponement_status", return_value="unverified"))
+                stack.enter_context(patch.object(settlement_tiers, "postponement_status", return_value="unverified"))
+            ok, why = stack.enter_context(_manual_arb_run(arb, min_profit=0.0, stake=60.0))
+            self.assertTrue(ok, why)
+            self.assertIs(arb._thread, threading.current_thread())
             arb.run_once()
             if conflict:
                 current = _find_row(arb.lanes["A"].opps.values(), expected)
@@ -413,7 +415,10 @@ class NativePilotTests(unittest.TestCase):
                     return refresh.RefreshResult(req.request_id, req.candidate_id, book, req.fixture_id,
                         refresh.STATUS_REFRESHED, markets=markets, matched_requested_markets=mm,
                         matched_requested_selections=ms)
+                postponement = settlement_tiers.postponement_status
                 prior = self._exercise(pair)
+                self.assertIs(arb._thread, threading.current_thread())
+                self.assertIs(settlement_tiers.postponement_status, postponement)
                 with patch.object(hub, "refresh_market", side_effect=denied):
                     proof = revalidator.revalidate_sync(prior, now=now, force=True)
                 self.assertEqual(proof["status"], "invalidated")
