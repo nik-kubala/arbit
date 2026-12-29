@@ -86,22 +86,26 @@ def _ident_header_sig(bookmaker: str, fx: Fixture) -> tuple:
             fx.identity_extra_headers, fx.participant_ids, refs_t, fx.identity_extra_refs, sr_t)
 
 
+@dataclass(slots=True)
+class _IndexedHeader:
+    position: int
+    revision: tuple | None
+    signature: tuple
+    keys: tuple
+
+
 class _StreamIdentCache:
-    """Per-(bookmaker, stream_id) incremental inverted index mirroring `identity_index_keys`.
-    O(1) hit when `view.fixtures` tuple object is unchanged; O(delta) diff when updated,
-    skipping `identity_index_keys` entirely on price-only fixture mutations.
-    Compact storage: single fid stored directly as str, upgraded to set at >=2; no separate
-    `sigs`/`keys_of` dicts (recomputed from `old_fx` only on rare header changes/drops)."""
-    __slots__ = ("fixtures_tuple", "by_fid", "buckets")
+    """V indexe ostávajú len hlavičky. Trhy sa čítajú zo snímky podľa aktuálnej pozície."""
+    __slots__ = ("revisions", "rows", "buckets")
 
     def __init__(self):
-        self.fixtures_tuple: tuple[Fixture, ...] | None = None
-        self.by_fid: dict[str, Fixture] = {}
+        self.revisions: dict | None = None
+        self.rows: dict[str, _IndexedHeader] = {}
         self.buckets: dict[tuple, str | set[str]] = {}
 
-    def _drop_keys(self, bookmaker: str, fid: str, old_fx: Fixture) -> None:
+    def _drop_keys(self, fid: str, keys: tuple) -> None:
         buckets = self.buckets
-        for k in identity_index_keys(bookmaker, old_fx):
+        for k in keys:
             b = buckets.get(k)
             if b is None:
                 continue
@@ -115,24 +119,29 @@ class _StreamIdentCache:
                 elif not b:
                     del buckets[k]
 
-    def sync(self, bookmaker: str, fixtures: tuple[Fixture, ...]) -> None:
-        if fixtures is self.fixtures_tuple:
+    def sync(self, bookmaker: str, fixtures: tuple[Fixture, ...], revisions: dict) -> None:
+        if revisions is self.revisions:
             return
-        by_fid = self.by_fid
+        self.revisions = None
+        rows = self.rows
         buckets = self.buckets
-        seen_fids: set[str] = set()
-        for fx in fixtures:
+        for pos, fx in enumerate(fixtures):
             fid = fx.id
-            seen_fids.add(fid)
-            old_fx = by_fid.get(fid)
-            if old_fx is fx:
-                continue
-            by_fid[fid] = fx
-            if old_fx is not None:
-                if _ident_header_sig(bookmaker, old_fx) == _ident_header_sig(bookmaker, fx):
+            rev = revisions.get(fid)
+            old = rows.get(fid)
+            if old is not None:
+                old.position = pos  # aj nezmenený zápas sa po odstránení iného môže posunúť
+                if rev is not None and old.revision is rev:
                     continue
-                self._drop_keys(bookmaker, fid, old_fx)
-            for k in identity_index_keys(bookmaker, fx):
+            sig = _ident_header_sig(bookmaker, fx)
+            if old is not None and old.signature == sig:
+                old.revision = rev
+                continue
+            keys = tuple(identity_index_keys(bookmaker, fx))
+            if old is not None:
+                self._drop_keys(fid, old.keys)
+            rows[fid] = _IndexedHeader(pos, rev, sig, keys)
+            for k in keys:
                 b = buckets.get(k)
                 if b is None:
                     buckets[k] = fid
@@ -141,11 +150,12 @@ class _StreamIdentCache:
                         buckets[k] = {b, fid}
                 else:
                     b.add(fid)
-        if len(seen_fids) != len(by_fid):
-            for fid in list(by_fid.keys() - seen_fids):
-                old_fx = by_fid.pop(fid)
-                self._drop_keys(bookmaker, fid, old_fx)
-        self.fixtures_tuple = fixtures
+        # V úplnom pohľade úložiska sú ID jedinečné. Po doplnení nových
+        # zápasov treba hľadať odstránené iba vtedy, ak zostali riadky navyše.
+        if not revisions or len(rows) != len(fixtures):
+            for fid in rows.keys() - {fx.id for fx in fixtures}:
+                self._drop_keys(fid, rows.pop(fid).keys)
+        self.revisions = revisions
 
 
 @dataclass
@@ -193,6 +203,7 @@ class Snapshot:
     _by_book: dict = field(default_factory=dict)
     _points: dict = field(default_factory=dict)
     _eligible_streams: list | None = None
+    _from_store: bool = field(default=False, init=False, repr=False, compare=False)
 
     @classmethod
     def build(cls, hub: "Hub", now: float) -> "Snapshot":
@@ -204,7 +215,9 @@ class Snapshot:
             for ln in lanes:
                 stack.enter_context(ln.store.read_lock())
             views = {ln.bookmaker: tuple(ln.store.sources(ln.bookmaker, now)) for ln in lanes}
-        return cls(now, views, owners, avail, {ln.bookmaker: ln for ln in lanes})
+        snap = cls(now, views, owners, avail, {ln.bookmaker: ln for ln in lanes})
+        snap._from_store = True
+        return snap
 
     def streams(self, bookmaker: str) -> list[resolve.Stream]:
         if bookmaker not in self._by_book:
@@ -232,11 +245,14 @@ class Snapshot:
                 for st in self.streams(book):
                     pair = book, st.id
                     if st.available and (pair in self.avail or len(self.owners.get(pair, ())) == 1):
-                        eligible.append((book, st.id, st.view.fixtures, ln))
+                        # OddsStore._dirty mení mapu revízií spolu s n-ticou zápasov.
+                        # Výrezy a pohľady bez revízií majú vlastnú značku len pre túto snímku.
+                        revs = getattr(st.view, "fixture_revisions", None) if self._from_store else None
+                        eligible.append((book, st.id, st.view.fixtures, ln, revs or {}))
             self._eligible_streams = eligible
         seen = set()
         hits = []
-        for book, sid, fixtures, ln in eligible:
+        for book, sid, fixtures, ln, revisions in eligible:
             if not fixtures:
                 continue
             ident_lock = getattr(ln, "_ident_lock", None)
@@ -246,9 +262,9 @@ class Snapshot:
                     cache = ident_cache.get(sid)
                     if cache is None:
                         cache = ident_cache[sid] = _StreamIdentCache()
-                    cache.sync(book, fixtures)
+                    cache.sync(book, fixtures, revisions)
                     buckets = cache.buckets
-                    by_fid = cache.by_fid
+                    rows = cache.rows
                     for key in keys:
                         fids = buckets.get(key)
                         if fids is None:
@@ -257,17 +273,17 @@ class Snapshot:
                             ident = (book, sid, fids)
                             if ident not in seen:
                                 seen.add(ident)
-                                hits.append((book, sid, by_fid[fids]))
+                                hits.append((book, sid, fixtures[rows[fids].position]))
                         else:
                             for fid in fids:
                                 ident = (book, sid, fid)
                                 if ident not in seen:
                                     seen.add(ident)
-                                    hits.append((book, sid, by_fid[fid]))
+                                    hits.append((book, sid, fixtures[rows[fid].position]))
             else:
                 if self._index is None:
                     self._index = defaultdict(dict)
-                    for b2, s2, fxs2, _ in eligible:
+                    for b2, s2, fxs2, _, _revisions in eligible:
                         for fx in fxs2:
                             for k2 in identity_index_keys(b2, fx):
                                 self._index[k2][(b2, s2, fx.id)] = fx
