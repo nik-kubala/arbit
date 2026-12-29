@@ -3025,7 +3025,7 @@ def current_cohort(event: Event, evidence, now: float, lookup, *, spelling: bool
     candidates, incomplete, seen = [], [], set()
     prematch_esports = event.sport == "esports" and not event.live
 
-    def collect(ref_values):
+    def collect(ref_values, *, first_pass=False):
         try:
             rows = lookup(event.sport, event.live, instance[2], ref_values, now,
                           native_ids=lookup_ids, names=names)
@@ -3049,33 +3049,44 @@ def current_cohort(event: Event, evidence, now: float, lookup, *, spelling: bool
                 incomplete.append((book, source, fx))
                 continue
             candidates.append(native)
+            if proof.fixture_scoped:
+                if (book, fx.id) not in lookup_ids:
+                    continue
+                # Všetky ID dávky sa čítajú hneď. Nový prúd člena až pri
+                # dočítaní kotiev znamená nekonzistentnú snímku.
+                if not first_pass:
+                    return False
             sig = _identity.fixture_evidence(native, evidence, observed=True,
                                              fixture_proof=bool(proof.fixture_scoped))
             if sig is not None and sig.instance == instance:
                 anchors.update(sig.anchors)
-    def values():
-        return {value for ns, value in anchors if ns.startswith("ref:")} | evidence.external_values(anchors)
 
-    initial = values()
-    if collect(initial) is False:
+    def values(refs):
+        return {value for ns, value in refs if ns.startswith("ref:")} | evidence.external_values(refs)
+
+    initial = values(anchors)
+    if collect(initial, first_pass=True) is False:
         return False
-    if proof.fixture_scoped:
-        # Rozšír kotvy aj o sekundárne kotvy kotvových outsiderov (poriadkovo nezávisle),
-        # aby druhý priechod načítal aj 2-hop konfliktné peery z OddsStore.
-        cand_sigs = [
-            _identity.fixture_evidence(native, evidence, observed=True, fixture_proof=False)
-            for native in candidates
-        ]
-        changed = True
-        while changed:
-            changed = False
-            for csig in cand_sigs:
-                if csig is not None and (csig.anchors & anchors) and not (csig.anchors <= anchors):
-                    anchors.update(csig.anchors)
-                    changed = True
-    additional = values() - initial
+    primary = values(anchors)
+    additional = primary - initial
     if additional and collect(additional) is False:
         return False
+    if proof.fixture_scoped:
+        # Až teraz poznáme všetkých priamych outsiderov vrátane tých na
+        # kotvách navráteného člena. Rovnako ako v cohort_compatible sa
+        # ich sekundárne kotvy kontrolujú, ale ďalej už nerozširujú.
+        secondary = set()
+        for native in candidates:
+            if native.id in proof.native or not native.refs:
+                continue
+            sig = _identity.fixture_evidence(native, evidence)
+            if sig is not None and not sig.anchors.isdisjoint(anchors):
+                secondary.update(sig.anchors)
+        secondary.difference_update(anchors)
+        anchors.update(secondary)
+        missing = values(secondary) - primary
+        if missing and collect(missing) is False:
+            return False
     for book, source, fx in incomplete:
         if (fx.identity_extra_headers and instance in _identity.header_instances(
                 (book, source), fx.live, fx.identity_extra_headers, evidence)):
