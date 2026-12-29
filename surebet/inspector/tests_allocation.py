@@ -512,6 +512,34 @@ def test_verify_fixed_min_roi_and_input_guards():
         assert orders and all(o["admissible"] is True for o in orders), (bad_lim, orders)
 
 
+def test_allocation_requires_both_leg_caps():
+    from .redesign.bettracker_store import BetError
+
+    # 413 @ 2.00: only 400 @ 2.10 clears both cent floors on the euro grid.
+    row = _row(("2", "2.1"))
+    stakes = [413, 400]
+    for i, field in itertools.product(range(2), ("max_minor", "stake_max")):
+        accounts = [_acc(0, stake_min=413, stake_max=413), _acc(1, step=100)]
+        source = accounts[i] if field == "max_minor" else accounts[i]["rules"]
+        source[field] = stakes[i]
+        assert _variant(al.allocate(row, accounts, 913, 0, min_profit_pct=1), stakes)
+        assert al.verify_fixed(row, stakes, 100, accounts=accounts)["worst_minor"] == 13
+        for bad in ("missing", None, False, True, str(stakes[i] - 1), 0, -1):
+            if bad == "missing":
+                del source[field]
+            else:
+                source[field] = bad
+            for manual in (None, stakes):
+                result = al.allocate(row, accounts, 913, 0, min_profit_pct=1, stakes_minor=manual)
+                assert not result["variants"] and "invalid_rules" in _codes(result), (i, field, bad)
+            try:
+                al.verify_fixed(row, stakes, 100, accounts=accounts)
+            except BetError as exc:
+                assert exc.code == "infeasible" and "invalid_rules" in _codes(exc.extra)
+            else:
+                raise AssertionError((i, field, bad))
+
+
 def test_exposure_void_includes_bounded_unknowns():
     t1 = {"ordinal": 0, "submission": "accepted", "result": "open", "native": {"outcome": "home"},
           "accepted_minor": 4760, "accepted_odds": "2.20", "open_minor": 4760, "pnl": 0}
@@ -545,6 +573,7 @@ def run() -> None:
     test_manual_stakes_and_limits()
     test_riskcheck_regressions()
     test_verify_fixed_min_roi_and_input_guards()
+    test_allocation_requires_both_leg_caps()
     test_exposure_void_includes_bounded_unknowns()
 if __name__ == "__main__":
     run()

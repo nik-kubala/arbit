@@ -186,10 +186,13 @@ def _account_bounds(accounts, prices, n):
             reasons.append({"code": "payout_verified", "leg": i, "account": aid})
             continue
         step, smin, smax = _int(rules.get("step")), _int(rules.get("stake_min")), _int(rules.get("stake_max"))
-        cap = min([v for v in (smax, _int(acc.get("max_minor"))) if v is not None], default=None)
-        if step is None or step <= 0 or smin is None or cap is None or smin < 0 or cap <= 0:
+        # Strop pravidiel ani aktuálny strop nohy nesmie nahradiť chýbajúci druhý údaj.
+        max_minor = _int(acc.get("max_minor"))
+        if (step is None or step <= 0 or smin is None or smin < 0
+                or smax is None or smax <= 0 or max_minor is None or max_minor <= 0):
             reasons.append({"code": "invalid_rules", "leg": i, "account": aid})
             continue
+        cap = min(smax, max_minor)
         # Compare Fraction to finite Decimal directly: rounding a quotient
         # first can silently move an out-of-range quote onto either limit.
         omin, omax = _dec(rules.get("odds_min")), _dec(rules.get("odds_max"))
