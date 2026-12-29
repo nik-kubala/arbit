@@ -44,9 +44,19 @@ zmenách. Offline tabuľka dokladá mapovanie oboch režimov.
 
 ## Čerstvosť a obnova
 
-`_max_age()` v `adapter.py` v režime `legacy` násobí väčšiu z hodnôt 60 s a intervalu kanála faktorom
-`FORTUNA_MAX_AGE_FACTOR`. V režime `unified_300s` platí spoločný limit kandidátov. Scenár čiastočnej ponuky:
-`tests.py::test_provider_freshness_and_partial`.
+Scanner počíta `expired` zo všetkých uložených zápasov, keď `now > confirmed_at + max_age`. V režime
+`unified_300s` je limit kandidáta 300 s, v `legacy` je to `FORTUNA_MAX_AGE_FACTOR × max(60 s, interval kanála)`.
+Detail a hlavný prehľad posúvajú čas zápasu. Typovaný vedľajší prehľad potvrdí len vrátené trhy. Aj pri
+`expired` môže Scanner použiť čerstvý trh; ostatné starnú podľa vlastného potvrdenia.
+
+`overdue` sleduje prekročenie termínu hlavného kanála pri plánovateľných zápasoch. `relevant` znamená, že
+zápas má podporovaný trh. V režime `balanced` s platným neprázdnym prekryvom Fortuny môže taký zápas bez
+vlastného záznamu a bez boostu dostať cieľ detailu 7 200 s; pri `unified_300s` a zapnutom `fit` môže využiť
+voľnú kapacitu od 3 600 s. Pri strate signálu sa cieľ prepočíta. Začaté alebo zatvorené zápasy môžu zostať
+v uloženom zozname aj mimo plánu. Pri podozrení na výpadok over aj posledný pokus, chyby a čas ďalšej obnovy.
+
+Po prehľade adaptér použije pôvodné mapovanie iba pri totožnej hlavičke aj objekte trhu na rovnakej pozícii
+a nezmenenom čase a limite platnosti. Overuje to `tests.py::test_prematch_reuses_only_unchanged_markets_after_overview`.
 
 ## Sémantika trhov
 

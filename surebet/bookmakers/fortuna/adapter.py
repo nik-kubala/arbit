@@ -863,8 +863,15 @@ class FortunaAdapter(BaseHttpAdapter):
                 age = max(age, detail_end - at)
             return at, age
 
-        out = map_fixture(view.fixture, view.league, view.markets, live=False, confirmed_at=view.markets_at,
-                          max_age=ages["detail"], complete=view.detail_at is not None, market_time=market_time)
+        previous = None
+        if hit is not None and isinstance(hit[0], Same):
+            old_fixture, old_markets = hit[0].objects
+            # Klasifikácia závisí aj od účastníkov. Po deduplikácii ID nemusia pozície sedieť.
+            if old_fixture is f and len(old_markets) == len(hit[1].markets):
+                previous = old_markets, hit[1].markets
+        out = map_fixture(f, view.league, view.markets, live=False, confirmed_at=view.markets_at,
+                          max_age=ages["detail"], complete=view.detail_at is not None, market_time=market_time,
+                          previous=previous)
         self._mapped[view.fixture.id] = (token, out)
         return out
 

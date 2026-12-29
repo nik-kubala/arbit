@@ -1154,9 +1154,11 @@ def _selection_time(m: fm.Market, live: bool) -> float | None:
 def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *, live: bool, confirmed_at: float,
             max_age: float, complete: bool = True, source: str = fm.REST,
             market_time: Callable[[fm.Market], tuple[float | None, float | None]] | None = None,
-            score: str | None = None, clock: str | None = None) -> Fixture:
+            score: str | None = None, clock: str | None = None,
+            previous: tuple[tuple[fm.Market, ...], tuple[Market, ...]] | None = None) -> Fixture:
     """`market_time(trh) -> (confirmed_at, max_age)` pre zdroje, ktoré trhy potvrdzujú v inom rytme než
-    zápas (PREMATCH prehľad vs. detail); None = platí potvrdenie zápasu."""
+    zápas (PREMATCH prehľad vs. detail); None = platí potvrdenie zápasu.
+    `previous` je dvojica pôvodných a namapovaných trhov v rovnakom poradí pre tú istú hlavičku PREMATCH."""
     seen_mids: set[str] = set()
     dedup_markets: list[fm.Market] = []
     for m in markets:
@@ -1165,6 +1167,19 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
         seen_mids.add(m.id)
         dedup_markets.append(m)
     markets = tuple(dedup_markets)
+
+    def mapped_markets():
+        native, mapped = previous or ((), ())
+        for i, m in enumerate(markets):
+            at, age = market_time(m) if market_time else (None, None)
+            # Prehľad ponecháva nezmenené objekty detailu. ID, cena ani zhodný čas samy nestačia.
+            if i < len(native) and native[i] is m:
+                old = mapped[i]
+                if old.confirmed_at == at and old.max_age == age:
+                    yield old
+                    continue
+            yield market(fx, m, at, age, live=live)
+
     sport = SPORTS.get(fx.sport_id or "")
     closed = _closed_reason(fx, markets, live)
     esport_game = ESPORT_GAMES.get(fx.sport_id or "")
@@ -1184,8 +1199,7 @@ def fixture(fx: fm.Fixture, league: str | None, markets: Iterable[fm.Market], *,
     return Fixture(
         id=fx.id, name=fx.name, sport_raw=fx.sport_id or fx.sport_seo or "unknown", confirmed_at=confirmed_at,
         max_age=max_age,
-        markets=tuple(market(fx, m, *(market_time(m) if market_time else (None, None)), live=live)
-                      for m in markets),
+        markets=tuple(mapped_markets()),
         sport=sport, competition=league or fx.tournament_seo or "", competition_id=fx.tournament_id,
         home=fx.home, away=fx.away, start=_safe_start_sec(fx.start_ms), live=live,
         status=SUSPENDED if closed else OPEN,
