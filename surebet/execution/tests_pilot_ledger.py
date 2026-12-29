@@ -28,9 +28,12 @@ from ..inspector.redesign import bettracker_receipts as _bt_receipts
 from ..inspector.redesign.bettracker_schema import migrate
 from ..inspector.redesign.bettracker_store import BetError, Ledger
 from ..inspector.tests_bettracker_v2 import configure, request
-from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
-from .pilot_contracts import LIVE_CAPABILITIES
-from . import pilot_contracts, pilot_ledger
+from .journal import BalanceDeltaInsufficientError, ExecutionJournal, StornoConfirmationError
+from .pilot_contracts import LIVE_CAPABILITIES, PilotConflictError, PilotPreconditionError
+from .pilot_store import PilotStore
+from .policy import AcceptedTicketRecord, LegQuote, OpenExposure
+from .state_machine import ExecutionStateMachine
+from . import live_policy as live, pilot_contracts, pilot_ledger
 from .pilot_ledger import (
     PilotArbComplete,
     PilotLedgerBridge,
@@ -1420,6 +1423,213 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         self.assertEqual(self.bridge.exposure_cents(), dict.fromkeys(books, 0))
         self.assertEqual(self.bridge.open_positions(books), [])
         _assert_conservation(self.ledger, self.acc_ids, "after_six_book_settlement")
+
+
+class PilotPositionTests(unittest.TestCase):
+    """Actual v2 commands and offline policy evaluation. No submit transitions."""
+
+    books = ("FortunaSK", "NikeSK")
+
+    def setUp(self):
+        root = Path(self.enterContext(_private_tmpdir()))
+        self.now = T0_US // 1_000_000
+        path = root / "positions.db"
+        migrate(None, path, now=T0_US)
+        self.ledger = self.enterContext(Ledger(path, now=lambda: T0_US))
+        self.account = configure(self.ledger, "fortuna", T0_US)
+        configure(self.ledger, "nike", T0_US)
+        self.bridge = PilotLedgerBridge(self.ledger)
+        self.store = PilotStore(root / "pilot.db", clock=lambda: self.now)
+        self.addCleanup(self.store.close)
+        self.store.update_config(dict(mode="off", auto_keepalive_enabled=False, auto_relogin_enabled=False))
+        self.snapshot = dict(sport="tennis", home="Alpha", away="Beta", start=self.now + 3600,
+                             event_id="match", canonical_market="h2h")
+        semantics = dict(family="winner", way=2, live_axis="score:result")
+        legs = [LegQuote(book, "2.10", side, book, "winner", side, self.now - 1,
+                         semantics=semantics, event_start_at=self.snapshot["start"])
+                for book, side in zip(self.books, ("away", "home"))]
+        self.event = dict(self.snapshot, canonical_id="match", legs=[
+            dict(bookmaker=l.bookmaker, fixture=l.fixture, outcome=l.outcome, semantics=semantics) for l in legs])
+        journal = self.enterContext(ExecutionJournal(root / "journal.db"))
+        self.sm = ExecutionStateMachine.plan(journal, "plan", "next", legs=legs, event=self.event,
+                                             now_ts=self.now, anchor_euros=7, detected_at=self.now - 3)
+
+    def _accept(self, name, *, manual=False):
+        native = dict(bookmaker=self.books[0], fixture=self.books[0], market_id="winner",
+                      selection_id="home", outcome="home", description="Alpha", source="prematch")
+        accepted = T0_US - 2_000_000
+        if manual:
+            data = dict(account=self.account, snapshot=self.snapshot, native=native, submission="accepted",
+                        details=dict(external_id=name, accepted_minor=700, accepted_odds="2.1",
+                                     accepted_us=accepted, evidence=dict(type="operator_receipt", reference=name, at_us=T0_US)))
+            version = next(a["version"] for a in self.ledger.read("overview")["accounts"] if a["id"] == self.account)
+            detail = self.ledger.apply("owner", request("record_external", data, accounts={self.account: version}))["detail"]
+            return detail["op"], detail["ticket"]
+        row = self.bridge.record_leg1_placed(PilotLegFill(
+            audit_attempt_id=name, ticket_id=name, stake_cents=700, odds="2.1",
+            accepted_us=accepted, **self.snapshot, **native))
+        return row.op_id, row.ticket_id
+
+    def _command(self, ids, action, **data):
+        op, ticket = ids
+        operation = self.ledger.read("operations", {"id": op})["items"][0]
+        version = next(a["version"] for a in self.ledger.read("overview")["accounts"] if a["id"] == self.account)
+        if action != "correct":
+            data.update(op=op, ticket=ticket)
+        if action == "decision":
+            data.update(decided_us=T0_US)
+        if action == "credit":
+            data.update(credited_us=T0_US, gross_minor=data["cost_minor"], fee_minor=0)
+        data.setdefault("evidence", dict(type="account_history", at_us=T0_US,
+                                         reference=f"{action}-{ticket}-{operation['version']}"))
+        cmd = request(action, data, op=operation["version"], ticket=operation["tickets"][0]["version"],
+                      accounts={self.account: version})
+        return self.ledger.apply("owner", cmd)["detail"]
+
+    def _evaluate(self, op, exposures):
+        accepted = AcceptedTicketRecord(op, self.now - 2, 700, bookmaker=self.books[0])
+        result, net = self.sm.evaluate_pre_submit(self.now, accepted_tickets=[accepted], open_exposures=exposures)
+        self.assertGreater(net, 0)
+        self.assertEqual(self.sm.state.value, "PLANNED")
+        return result
+
+    def test_partial_decision_cannot_admit_opposite_direction_without_pilot_history(self):
+        for manual in (True, False):
+            for result, credit in (("void", False), ("lost", False), ("void", True)):
+                ids = self._accept(f"old-{manual}-{result}-{credit}", manual=manual)
+                before, = self.bridge.open_positions(self.books)
+                with self.assertRaises(PilotConflictError) as denied:
+                    self.store.positions("next", [before])
+                self.assertEqual(denied.exception.code, "unmapped_exposure")
+                decision = self._command(ids, "decision", result=result, cost_minor=350)
+                if credit:
+                    self._command(ids, "credit", decision_seq=decision["seq"], cost_minor=350)
+                with self.subTest(manual=manual, result=result, credit=credit), self.bridge.submission_snapshot() as db:
+                    t = self.ledger.read("operations", {"id": ids[0]})["items"][0]["tickets"][0]
+                    pending = 350 if result == "void" and not credit else 0
+                    self.assertEqual((t["open_minor"], t["pending_cost_minor"]), (350, pending))
+                    self.assertEqual(self.bridge.exposure_cents(require_active=self.books)[self.books[0]], 350 + pending)
+                    native = t["native"]
+                    control = OpenExposure(ids[0], native["bookmaker"], self.snapshot, outcome=native["outcome"],
+                                           fixture=native["fixture"], open_cents=t["open_minor"])
+                    self.assertEqual(self._evaluate(ids[0], [control]).block_codes, ("same_direction_opposite",))
+                    self.assertTrue(self._evaluate(ids[0], []).allowed)
+                    rows = self.bridge.open_positions(self.books)
+                    self.assertTrue(db.in_transaction)
+                    try:
+                        prior = self.store.positions("next", rows)
+                    except PilotConflictError as exc:
+                        self.assertEqual(exc.code, "unmapped_exposure")
+                    else:
+                        actual = self._evaluate(ids[0], live.exposures(prior, self.event))
+                        self.assertFalse(actual.allowed, "partial decision silently admitted opposite direction")
+                        self.assertIn("same_direction_opposite", actual.block_codes)
+                    self.assertEqual(rows, [dict(before, result=result, open_minor=350, open_cost_cents=350 + pending)])
+                    self.assertFalse(live.open_first_leg(rows, before["attempt_id"], *ids, self.books[0],
+                                                         before["external_id"], 700, "2.1"))
+                self._command(ids, "decision", result="lost", cost_minor=350)
+                self.assertEqual(self.bridge.open_positions(self.books), [])
+                if result == "void" and not credit:
+                    self._command(ids, "credit", decision_seq=decision["seq"], cost_minor=350)
+        self.assertFalse(self.store.pending_submits())
+        self.assertFalse(self.store.get_config().live_enabled)
+
+    def test_pending_only_correction_reopen_and_mixed_result(self):
+        ids = self._accept("corrected")
+        full = self._command(ids, "decision", result="void", cost_minor=700)
+        self.assertEqual(self.bridge.open_positions(self.books), [])
+        self.assertEqual(self.bridge.exposure_cents()[self.books[0]], 700)
+        self._command(ids, "correct", target_seq=full["seq"], reason="partial",
+                      replacement=dict(result="void", decided_us=T0_US, cost_minor=300))
+        self.assertEqual([r["open_minor"] for r in self.bridge.open_positions(self.books)], [400])
+        loss = self._command(ids, "decision", result="lost", cost_minor=400)
+        self.assertEqual(self.bridge.open_positions(self.books), [])
+        self._command(ids, "decision", result="won", cost_minor=399,
+                      reopens_seq=loss["seq"], debited_us=T0_US, debit_minor=0)
+        with self.bridge.submission_snapshot() as db:
+            changes = db.total_changes
+            last, = self.bridge.open_positions(self.books)
+            self.assertEqual((last["result"], last["open_minor"], last["open_cost_cents"]), ("mixed", 1, 700))
+            self.assertEqual(db.total_changes, changes)
+            self.assertTrue(db.in_transaction)
+            _bt_journal.verify(db)
+
+    def test_partial_and_unknown_survive_together_and_unverified_decision_has_no_effect(self):
+        ids = self._accept("partial")
+        self._command(ids, "decision", result="won", cost_minor=314)
+        self._command(ids, "decision", result="lost", cost_minor=386,
+                      evidence=dict(type="operator_attestation", reference="weak", at_us=T0_US))
+        unknown = self.bridge.record_submit_uncertain(PilotUncertainRecord(
+            "partial", self.books[0], "LEG1", 500, T0_US, "timeout"))
+        rows = self.bridge.open_positions(self.books)
+        self.assertCountEqual([r["ticket_id"] for r in rows], [ids[1], unknown.ticket_id])
+        partial = next(r for r in rows if r["ticket_id"] == ids[1])
+        self.assertEqual((partial["open_minor"], partial["open_cost_cents"]), (386, 700))
+        self.assertEqual(self.bridge.exposure_cents()[self.books[0]], 1200)
+        with self.assertRaises(PilotLedgerError) as denied:
+            self.bridge.exposure_cents(require_active=self.books)
+        self.assertEqual(denied.exception.code, "unresolved_submit")
+        # A partial and a hold on the same book cannot both represent one
+        # intent. Even a current-attempt exclusion must not hide this ambiguity.
+        for order in (rows, rows[::-1]):
+            with self.assertRaises(PilotConflictError) as conflict:
+                self.store.positions("partial", order)
+            self.assertEqual(conflict.exception.code, "unmapped_exposure")
+
+    def test_inconsistent_split_fails_closed_in_callers_transaction(self):
+        ids = self._accept("inconsistent")
+        self._command(ids, "decision", result="lost", cost_minor=700)
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with self.bridge.submission_snapshot() as db:
+                # Simulate incomplete evidence for the newly added cost, then roll back.
+                db.execute("UPDATE tickets SET accepted_minor=701 WHERE id=?", (ids[1],))
+                with self.assertRaises(PilotLedgerError) as denied:
+                    self.bridge.open_positions(self.books)
+                self.assertEqual(denied.exception.code, "invalid_ticket_split")
+                self.assertTrue(db.in_transaction)
+                raise RuntimeError("rollback")
+        self.assertEqual(self.bridge.open_positions(self.books), [])
+
+    def test_pilot_history_survives_closure_and_current_exclusion_is_local(self):
+        ids = self._accept("prior")
+        old = dict(self.event, legs=[dict(self.event["legs"][0], outcome="home")])
+        # A previous reservation and accepted intent, without arming the pilot.
+        def reserve(name, record):
+            self.store.reserve_attempt(attempt_id=name, execution_id=name, mode="LIVE", started_at=self.now,
+                                       match_name="Alpha vs Beta", sport="tennis", market="h2h",
+                                       unverified_pilot_override=False, position=record)
+        reserve("prior", old)
+        self.store._conn.execute("INSERT INTO pilot_submit_intents VALUES('prior','LEG1',?,'prior',?,700,?,700,'ACCEPTED')",
+                                 ("a" * 64, self.books[0], self.now - 2))
+        self.store._conn.execute("UPDATE pilot_attempts SET status='HEDGED' WHERE attempt_id='prior'")
+        self.store._conn.execute("UPDATE pilot_config SET active_attempt_id=NULL")
+        decision = self._command(ids, "decision", result="void", cost_minor=350)
+        with self.assertRaisesRegex(PilotPreconditionError, "same_direction_opposite"):
+            reserve("next", self.event)
+        rows = self.bridge.open_positions(self.books)
+        self.assertFalse(self.store.positions("prior", rows))
+        positions = self.store.positions("next", rows)
+        exposures = live.exposures(positions, self.event)
+        self.assertEqual(self._evaluate(ids[0], exposures).block_codes, ("same_direction_opposite",))
+        self.assertEqual([e.open_cents for e in exposures], [350])
+        other = self._accept("manual", manual=True)
+        self._command(other, "decision", result="lost", cost_minor=699)
+        rows = self.bridge.open_positions([*self.books, "fortuna"])
+        self.assertCountEqual([r["ticket_id"] for r in rows], [ids[1], other[1]])
+        for exclude in ("next", "prior"):
+            with self.assertRaises(PilotConflictError) as veto:
+                self.store.positions(exclude, rows)
+            self.assertEqual(veto.exception.code, "unmapped_exposure")
+        self._command(other, "decision", result="lost", cost_minor=1)
+        self._command(ids, "decision", result="lost", cost_minor=350)
+        self._command(ids, "credit", decision_seq=decision["seq"], cost_minor=350)
+        op = self.ledger.read("operations", {"id": ids[0]})["items"][0]
+        self.ledger.apply("owner", request("close", dict(op=ids[0]), op=op["version"]))
+        self.assertEqual(self.bridge.open_positions(self.books), [])
+        self.assertEqual(live.risk_reason(self.event, self.store.positions("next", [])), "same_direction_opposite")
+        with self.assertRaisesRegex(PilotPreconditionError, "same_direction_opposite"):
+            reserve("next", self.event)
+        self.assertFalse(self.store.get_config().live_enabled)
 
 
 if __name__ == "__main__":

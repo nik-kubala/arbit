@@ -45,6 +45,7 @@ from surebet.inspector.redesign import bettracker_journal as J
 from surebet.inspector.redesign import bettracker_policy as P
 from surebet.inspector.redesign import bettracker_receipts as R
 from surebet.inspector.redesign import bettracker_reports as REP
+from surebet.inspector.redesign import bettracker_views as V
 from surebet.inspector.redesign.bettracker_schema import migrate
 from surebet.inspector.redesign.bettracker_store import (
     BOOK_KEYS,
@@ -182,11 +183,14 @@ class VerifierStats:
 # --------------------------------------------------------------------------- #
 
 def suite_1_v2_conservation_fuzz(stats: VerifierStats) -> None:
+    from surebet.execution.pilot_ledger import PilotLedgerBridge
+
     rng = random.Random(20261215)
     n_seqs = 100
     n_trans = 0
     n_checks = 0
     stakes_pool = [1, 413, 777, 1000, 1337, 1800, 2501, 4760]
+    covered = set()
 
     for seed in range(n_seqs):
         with _tmp_dir() as tmp:
@@ -194,6 +198,7 @@ def suite_1_v2_conservation_fuzz(stats: VerifierStats) -> None:
             now = [T0]
             migrate(None, db_path, now=now[0])
             led = Ledger(db_path, now=lambda: now[0])
+            bridge = PilotLedgerBridge(led)
             try:
                 def av(aid: str) -> int:
                     return next(a["version"] for a in led.read("overview")["accounts"] if a["id"] == aid)
@@ -351,6 +356,25 @@ def suite_1_v2_conservation_fuzz(stats: VerifierStats) -> None:
                     with led.locked() as db:
                         _assert_v2_conservation(db, [acc], now[0], f"S1:seed={seed}:step={step_i}:{choice}")
                         n_checks += 1
+                        # TicketSplit: compare the bridge with the canonical per-operation
+                        # view after each step, including corrections and reopened credits.
+                        expected = []
+                        for op_id in ops:
+                            for t in V.tickets(db, op_id):
+                                accepted = t["submission"] == "accepted"
+                                if accepted and 0 < t["open_minor"] < t["accepted_minor"]:
+                                    covered.add("partial_pending" if t["pending_cost_minor"] else "partial_settled")
+                                if accepted and not t["open_minor"] and t["pending_cost_minor"]:
+                                    covered.add("pending_only")
+                                if (t["result"] == "open" or t["hold_kind"] or t["submission"] == "unknown"
+                                        or (accepted and t["open_minor"] > 0)):
+                                    expected.append((t["id"], t["result"], t["open_minor"] if accepted else None,
+                                                     t["open_minor"] + t["pending_cost_minor"], t["hold_kind"]))
+                        actual = [(r["ticket_id"], r["result"], r["open_minor"], r["open_cost_cents"], r["hold_kind"])
+                                  for r in bridge.open_positions(["FortunaSK"])]
+                        if actual != sorted(expected):
+                            raise AssertionError(f"pilot position mismatch seed={seed} step={step_i} action={choice}")
+                        n_checks += 1
                 # Final report parity check for each lifecycle
                 with led.locked() as db:
                     rep = REP.report(db, {"period": "day", "from": "2026-12-15", "to": "2026-12-16"}, now[0])
@@ -361,6 +385,8 @@ def suite_1_v2_conservation_fuzz(stats: VerifierStats) -> None:
                         n_checks += 1
             finally:
                 led.close()
+    if covered != {"partial_pending", "partial_settled", "pending_only"}:
+        raise AssertionError("incomplete TicketSplit coverage")
 
     stats.record_suite("suite_1_v2_conservation_fuzz", n_seqs, n_trans, n_checks)
 
