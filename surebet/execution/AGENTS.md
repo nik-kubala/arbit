@@ -38,6 +38,8 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 - **Redaction:** no balances, proxy data, cookies, tokens or PII in logs, audit, Telegram, screenshots or the UI. Store
   rich diagnostics redacted, for agents only.
 - Money is integer cents and exact `Fraction`/`Decimal`, never float. Never raise a hard cap to make a test pass.
+  Bind both pilot stakes to the selections. Reprice a full fill with the journaled ROI floor and fresh limits;
+  keep generic minimax and legacy replay independent.
 - Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
 - Recheck `bookmaker_registry.account_access_stopped()` before dispatch, broker handoff, direct navigation,
   WARM reuse, DRY preparation and route reopening. A keeper, prior login or validated route cannot lift an account

@@ -3538,6 +3538,89 @@ def verify_recorded_expiry(ex: Any, stats: VerifierStats) -> None:
     stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
 
 
+def verify_pilot_stakes(ex: Any, stats: VerifierStats) -> None:
+    """WholeEuroAlloc.pilotHedge and the pilot refinement of beginLeg2Submit."""
+    from fractions import Fraction
+    from surebet.execution.live_policy import fixed_hedge_cents
+
+    suite = "pilot_stakes"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    # Independent cent-floor oracle. Check both rankings on the *same* grid,
+    # including no fit, non-euro caps and the exact boundary of eligibility.
+    for (first, a, b, total), right, bp in itertools.product((
+        (200, "3.04", "1.69", 600), (500, "3.028", "1.572", 1500),
+        (500, "3.08", "1.60", 1500), (700, "2.10", "2.40", 1400),
+        (400, "6.31", "1.212", 2500), (100, "3.01", "2.009999995", 4500),
+        (200, "6.13", "1.25", 1500), (700, "2.10", "1.80", 1400),
+    ), (0, 99, 299, 300, 599, 600, 899, 900, 999, 1000, 4500), (100, 133, 134, 140, 141, 225)):
+        eid = f"{first}:{a}/{b}:{right}:{bp}"
+        cap = ex.CapSpec(right // 100, total, total // 100)
+        grid = {k: min(first * Fraction(a) // 1, k * Fraction(b) // 1) - first - k
+                for k in range(100, min(total - first, right) + 1, 100)}
+        expected = max((k for k, net in grid.items() if 10000 * net >= bp * (first + k)),
+                       key=lambda k: (Fraction(grid[k], first + k), grid[k]), default=0)
+        got = fixed_hedge_cents(first, a, b, cap, bp)
+        stats.check(got == expected, suite, eid, f"pilot {got} != {expected}")
+        left, generic = ex.fit_fixed(0, first, (a, b), cap)
+        stats.check(left == first and (grid.get(generic) == max(grid.values()) if grid else generic == 0),
+                    suite, eid, "general minimax changed")
+
+    for (a, b, limit, bp, first, planned, accepted, fresh, second), case in itertools.product((
+        ("3.04", "1.69", 600, 140, 200, 300, "3.04", "1.69", 300),
+        ("3.03", "1.69", 600, 140, 200, 300, "3.04", "1.692", 300),
+        ("3.027", "1.572", 1500, 100, 500, 900, "3.028", "1.572", 900),
+        ("2.10", "2.10", 1400, 100, 700, 700, "2.10", "2.40", 600),
+    ), ("valid", "stale", "early", "lower_cap", "wrong_selection", "drift", "partial")):
+        sequences += 1
+        eid = f"pilot-{sequences}-{case}"
+        legs = _make_arb_legs(ex, price1=a, price2=b)
+        with _tmp_dir() as tmp:
+            path = Path(tmp) / "pilot.db"
+            with ex.ExecutionJournal(path) as journal:
+                sm = ex.ExecutionStateMachine.plan(journal, "plan", eid, now_ts=T0, legs=legs,
+                    policy=_make_policy(ex, per_arb_cap_cents=limit, per_leg_cap_cents=limit),
+                    pilot_stakes_cents=(first, planned), pilot_min_roi_bp=bp)
+                out = sm.begin_leg1_submit("begin", T0+1)
+                holds = {h.bookmaker: h.stake_cents for h in ex.active_holds_from_journal(journal)}
+                stats.check(out.external_submit_allowed and holds == {legs[0].bookmaker: first, legs[1].bookmaker: planned},
+                            suite, eid, "reservation differs from approved pair")
+                (sm.cap_leg1 if case == "partial" else sm.confirm_leg1)(
+                    "fill", T0+2, ticket_id="t", accepted_cents=first - int(case == "partial"),
+                    accepted_odds=accepted, accepted_at=T0+2, storno_activated=True)
+                quote = _fresh_leg2_quote(ex, sm, T0+4, price=fresh)
+                sm.enter_leg2_recalc("recalc", T0+4, leg2_quote=quote)
+                if case != "partial":
+                    holds = [(h.bookmaker, h.stake_cents) for h in ex.active_holds_from_journal(journal)]
+                    stats.check(holds == [(legs[1].bookmaker, second)], suite, eid, "incorrect hedge hold")
+            with ex.ExecutionJournal(path) as journal:
+                sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=T0+4)
+                if case != "partial":
+                    if case == "wrong_selection":
+                        quote = replace(quote, selection_id="other")
+                    if case == "early":
+                        quote = replace(quote, confirmed_at=T0+1)
+                    if case == "drift":
+                        quote = replace(quote, price="4.50")
+                    at = T0 + (18 if case == "stale" else 5)
+                    args = dict(leg2_quote=quote, daily_turnover_remaining_cents=second-1 if case == "lower_cap" else limit)
+                    out = sm.evaluate_and_begin_leg2_submit("hedge", at, **args)
+                    replay = sm.evaluate_and_begin_leg2_submit("hedge", at, **args)
+                    stats.check(out.external_submit_allowed == (case == "valid") and replay.replayed
+                                and not replay.external_submit_allowed, suite, eid, "unexpected hedge authorization")
+                intents = [i.stake_cents for i in journal.list_intents(eid) if i.phase == "LEG2"]
+                if case == "valid":
+                    stats.check(intents == [second], suite, eid, "wrong final stake")
+                    sm, _ = ex.ExecutionStateMachine.recover(journal, eid, now_ts=T0+6)
+                    stats.check(sm.state == ex.ExecutionState.LEG2_UNCERTAIN, suite, eid, "in-flight hedge retried")
+                else:
+                    stats.check(not intents and sm.state == ex.ExecutionState.LEG2_REJECTED_STORNO_NEEDED,
+                                suite, eid, "invalid hedge did not route to storno")
+                journal.verify_execution_integrity(eid)
+                transitions += len(journal.list_entries(eid))
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
 def verify_pilot_order(stats: VerifierStats) -> None:
     """Check the real pilot planner, independently of its capability registry."""
     from surebet.execution.pilot_contracts import PilotLegInput
@@ -3611,6 +3694,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_recovered_protection(ex, stats)
                 verify_submission_proofs(ex, stats)
                 verify_recorded_expiry(ex, stats)
+                verify_pilot_stakes(ex, stats)
                 verify_pilot_order(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():
