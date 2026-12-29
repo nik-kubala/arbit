@@ -1670,6 +1670,55 @@ def test_wire_boost_feedback() -> None:
             s.server_close()
 
 
+def test_wire_large_vector_line() -> None:
+    """Veľký detail ostáva jedným riadkom aj pri zmiešanej delte a širokom Unicode."""
+    import tracemalloc
+
+    markets = tuple(winner3(str(i), 2., 3., 4., extra={"text": "Žilina 🏒", "nested": [None, "]}\n"]})
+                    for i in range(513))
+    f = fix("f", markets, 100.)
+    batch = snap([f], 100.)
+    sent, received = {}, {}
+    trace = not tracemalloc.is_tracing()
+    if trace:
+        tracemalloc.start()
+    try:
+        header, line = wire.vectors.encode(batch, sent)
+        if trace:
+            # Aj s indexom a výslednými bajtmi musí byť špička pod cenou samotného
+            # štvorbajtového Unicode reťazca celého detailu a jeho UTF-8 kópie.
+            _, peak = tracemalloc.get_traced_memory()
+            assert peak < 4 * len(line), (peak, len(line))
+    finally:
+        if trace:
+            tracemalloc.stop()
+
+    assert line.endswith(b"\n") and line.count(b"\n") == 1
+    decoded = wire.vectors.decode(json.loads(header), [json.loads(line)], received)
+    assert to_json(decoded) == to_json(batch)
+
+    changed = winner3("256", 2.5, 3., 4.)
+    updated = replace(f, markets=(*reversed(markets[257:]), changed, *reversed(markets[:256])))
+    update = delta(101., 2, 1, [updated])
+    header, line = wire.vectors.encode(update, sent)
+    row = json.loads(line)
+    assert [m[0] if isinstance(m, list) else m["id"] for m in row["markets"]] == [
+        *range(512, 256, -1), "256", *range(255, -1, -1)]
+    decoded = wire.vectors.decode(json.loads(header), [row], received)
+    assert to_json(decoded) == to_json(update)
+
+    # Chyba v poslednom bloku nesmie prepustiť ani začiatok riadka.
+    invalid = replace(markets[-1], extra={"price": float("nan")})
+    stream = wire.vectors.encode(snap([fix("f", (*markets[:-1], invalid), 100.)], 100.), {})
+    next(stream)  # hlavička dávky
+    try:
+        next(stream)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Neplatný detail sa začal odosielať")
+
+
 def test_wire_market_vector() -> None:
     """Oba čítače majú vlastný kurzor. Potvrdenie v store nesmie posunúť základ drôtu."""
     far = OddsStore(lambda: 100.)
