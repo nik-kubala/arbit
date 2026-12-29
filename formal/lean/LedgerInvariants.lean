@@ -852,6 +852,37 @@ theorem ticketStep_preserves_conserved (t : TicketSplit) (ev : TicketEvent)
   cases ev <;> dsimp only [TicketEventValid, ticketStep] at hev ⊢ <;>
     refine ⟨?_, ?_, ?_, ?_⟩ <;> omega
 
+/-- Accepted ticket, consistent journal. `keep` stands for the pre-existing
+    result/submission/hold guards. The extra candidate must have outstanding
+    cost and a remainder after effective pending decisions are subtracted. -/
+def pilotPositionRequired (keep : Prop) (outstanding pending : Int) : Prop :=
+  keep ∨ (outstanding ≠ 0 ∧ outstanding - pending ≠ 0)
+
+theorem ticketStep_pilot_position_exact (t : TicketSplit) (ev : TicketEvent)
+    (keep : Prop) (outstanding : Int) (ht : t.conserved) (hev : TicketEventValid t ev)
+    (hcost : outstanding + (ticketStep t ev).settledCost = (ticketStep t ev).acceptedMinor) :
+    let u := ticketStep t ev
+    outstanding - u.pendingCost = u.openMinor ∧
+      (pilotPositionRequired keep outstanding u.pendingCost ↔ keep ∨ 0 < u.openMinor) := by
+  have h := ticketStep_preserves_conserved t ev ht hev
+  unfold TicketSplit.conserved at h
+  dsimp only [pilotPositionRequired]
+  constructor
+  · omega
+  · apply or_congr Iff.rfl
+    omega
+
+/-- A partial verdict leaves the same positive remainder before and after
+    credit, including an automatically credited loss. -/
+theorem partial_verdict_keeps_open_minor (t : TicketSplit) (cost : Int)
+    (h : cost < t.openMinor) :
+    let u := ticketStep t (.verifiedDecision cost)
+    0 < u.openMinor ∧
+      (ticketStep u (.creditPending cost)).openMinor = u.openMinor ∧
+      (ticketStep t (.autoCreditLoss cost)).openMinor = u.openMinor := by
+  dsimp only [ticketStep]
+  omega
+
 /-- **Unverified Decision Cannot Unlock Credit**: an unverified attestation decision
     leaves `openMinor`, `pendingCost`, and `settledCost` strictly unchanged. -/
 theorem unverified_decision_no_financial_effect (t : TicketSplit) :
@@ -3580,6 +3611,8 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.partial_fill_releases_excess_hold
 #print axioms Surebet.LedgerInvariants.no_double_credit_when_open_zero
 #print axioms Surebet.LedgerInvariants.ticketStep_preserves_conserved
+#print axioms Surebet.LedgerInvariants.ticketStep_pilot_position_exact
+#print axioms Surebet.LedgerInvariants.partial_verdict_keeps_open_minor
 #print axioms Surebet.LedgerInvariants.unverified_decision_no_financial_effect
 #print axioms Surebet.LedgerInvariants.guarded_step_preserves_nonneg_available
 #print axioms Surebet.LedgerInvariants.guarded_trace_preserves_nonneg_available

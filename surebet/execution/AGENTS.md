@@ -31,6 +31,8 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 - **Ownership-verified clearing:** remove a betslip leg only when it is the single leg and proven ours, re-checked
   right before the click. Otherwise leave the slip intact and quarantine the slot. LIVE never accepts a DRY-RUN mark.
 - **Fresh barrier before submit:** re-check HALT, kill switch, policy, reservation, identity, odds and limits.
+  Keep partially decided tickets in direction checks; pending credits still count toward financial exposure.
+  See the [ticket contract](../../docs/SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 - **Proxy fails closed:** a missing or broken route never falls back silently to `DIRECT`. `DIRECT` is valid only as an
   explicit configured mode. Never expose a clear route outside the execution broker.
 - **Redaction:** no balances, proxy data, cookies, tokens or PII in logs, audit, Telegram, screenshots or the UI. Store

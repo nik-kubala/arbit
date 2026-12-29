@@ -2560,8 +2560,15 @@ class PilotStore:
             if self.has_unmapped_submits():
                 raise PilotConflictError('unmapped_exposure', 'Historický tiket bez identity zápasu.')
             positions = []
-            open_legs = {} if ledger is None else {(r['attempt_id'],r['book']): r for r in ledger
-                if r['attempt_id'] != exclude}
+            open_legs = {}
+            for row in ledger or ():
+                key = row['attempt_id'], row['book']
+                # A newly visible remainder must not overwrite a hold or share
+                # another ticket's identity, even on the current attempt.
+                if key in open_legs and any(t.get('open_minor') and t['result'] != 'open'
+                                            for t in (open_legs[key], row)):
+                    raise PilotConflictError('unmapped_exposure', 'Nejednoznačná väzba otvorených tiketov.')
+                open_legs[key] = row
             for attempt, raw, books in self._conn.execute(
                 "SELECT p.attempt_id,p.record,group_concat(i.bookmaker) FROM pilot_positions p JOIN pilot_submit_intents i USING(attempt_id) "
                 "WHERE i.outcome IS NOT 'REJECTED' AND i.attempt_id<>? GROUP BY p.attempt_id", (exclude,)):
@@ -2571,9 +2578,10 @@ class PilotStore:
                 for leg in record['legs']:
                     ticket = open_legs.pop((attempt,leg['bookmaker']),None)
                     if ticket:
-                        leg['open_cents'] = ticket['hold_cents'] or ticket['open_cost_cents'] or ticket['accepted_minor'] or 1
+                        leg['open_cents'] = (ticket['hold_cents'] or ticket.get('open_minor')
+                                             or ticket['open_cost_cents'] or ticket['accepted_minor'] or 1)
                 positions.append(record)
-            if open_legs:
+            if any(attempt != exclude for attempt, _ in open_legs):
                 raise PilotConflictError('unmapped_exposure', 'Otvorený tiket bez preukázanej identity.')
             return positions
 

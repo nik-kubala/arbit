@@ -50,6 +50,7 @@ from typing import Any
 from ..bookmaker_registry import BOOK_KEYS, SK_BOOKS, account_access_stopped
 from ..inspector.redesign import bettracker_commands as _bt_cmd
 from ..inspector.redesign import bettracker_journal as _bt_journal
+from ..inspector.redesign.bettracker_receipts import effective_decisions
 from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
 from .journal import BalanceDeltaInsufficientError, StornoConfirmationError
 from .pilot_contracts import LIVE_CAPABILITIES, permits_leg
@@ -1106,8 +1107,8 @@ class PilotLedgerBridge:
     def open_positions(self, books) -> list[dict[str, Any]]:
         """Real open or uncertain positions from BetTracker v2 for the requested books.
 
-        Ledger facts only: ticket/op IDs, external IDs, submission/result state and exact
-        stored amounts. Never account balances, never invented values.
+        For accepted tickets open_minor is undecided cost. open_cost_cents also
+        includes decisions awaiting credit and remains the financial exposure.
         """
         canon_of: dict[str, str] = {}
         for raw in books:
@@ -1116,21 +1117,45 @@ class PilotLedgerBridge:
         if not canon_of:
             return []
         marks = ",".join("?" * len(canon_of))
-        with self._ledger.locked() as db:
+        with self._ledger.locked() as db, ExitStack() as snapshot:
+            # Keep effective decisions and entries on one snapshot. Never commit
+            # or roll back the caller's BEGIN IMMEDIATE (submission_snapshot).
+            if not db.in_transaction:
+                snapshot.enter_context(db)
+                db.execute("BEGIN")
+            # entries has no ticket index. Aggregate once, not once per past ticket.
             rows = db.execute(
+                f"WITH requested AS (SELECT id, book FROM accounts WHERE book IN ({marks}) "
+                "AND currency='EUR' AND scale=2), "
+                "costs AS (SELECT ticket, SUM(open_cost) AS outstanding, SUM(settled_cost) AS settled "
+                "FROM entries WHERE account IN (SELECT id FROM requested) AND ticket IS NOT NULL GROUP BY ticket) "
                 "SELECT t.id, t.op, t.external_id, a.book, t.submission, t.result, "
                 "(SELECT json_extract(e.data,'$.audit_attempt_id') FROM events e WHERE e.ticket=t.id "
                 "AND e.kind IN ('pilot_meta','pilot_arb_complete','pilot_submit_uncertain','pilot_leg2_unhedged') LIMIT 1) attempt_id, "
                 "t.accepted_minor, t.accepted_odds, t.accepted_us, h.kind AS hold_kind, "
-                "h.amount AS hold_amount, "
-                "COALESCE((SELECT SUM(e.open_cost) FROM entries e WHERE e.ticket=t.id), 0) AS open_cost "
-                "FROM tickets t JOIN accounts a ON a.id=t.account LEFT JOIN holds h ON h.ticket=t.id "
-                f"WHERE a.book IN ({marks}) AND a.currency='EUR' AND a.scale=2 "
-                "AND (t.result='open' OR t.submission IN "
-                "('intent_recorded','attempted','unknown','legacy_unverified') OR h.ticket IS NOT NULL) "
+                "h.amount AS hold_amount, COALESCE(c.outstanding, 0) AS open_cost, c.settled "
+                "FROM tickets t JOIN requested a ON a.id=t.account LEFT JOIN holds h ON h.ticket=t.id "
+                "LEFT JOIN costs c ON c.ticket=t.id "
+                "WHERE t.result='open' OR t.submission IN "
+                "('intent_recorded','attempted','unknown','legacy_unverified') OR h.ticket IS NOT NULL "
+                "OR (t.submission='accepted' AND (c.outstanding IS NOT 0 OR c.settled IS NOT t.accepted_minor)) "
                 "ORDER BY t.id",
                 tuple(canon_of),
-            ).fetchall()
+            )
+            positions = []
+            for row in rows:
+                open_minor = row["open_cost"] if row["submission"] == "accepted" else None
+                # result summarizes effective verdicts even for a partial decision.
+                # Only filter the added candidates; holds and old guards always stay.
+                if open_minor is not None and row["result"] != "open" and row["hold_kind"] is None:
+                    pending = sum(d["cost_minor"] for d in effective_decisions(db, row["id"]) if not d["credited"])
+                    if (row["settled"] is None or row["settled"] < 0 or not 0 <= pending <= open_minor
+                            or open_minor + row["settled"] != row["accepted_minor"]):
+                        raise PilotLedgerError("invalid_ticket_split", "Inconsistent BetTracker ticket split")
+                    open_minor -= pending
+                    if not open_minor:
+                        continue
+                positions.append((row, open_minor))
         return [
             {
                 "ticket_id": row["id"],
@@ -1146,8 +1171,9 @@ class PilotLedgerBridge:
                 "hold_kind": row["hold_kind"],
                 "hold_cents": row["hold_amount"],
                 "open_cost_cents": row["open_cost"],
+                "open_minor": open_minor,
             }
-            for row in rows
+            for row, open_minor in positions
         ]
 
     def recover_submit(self, claim):
