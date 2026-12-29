@@ -4227,14 +4227,29 @@ class ArbSearch:
             "native_events": payload.get("native_events") or [],
         }
 
-    def _im_apply_phase_a(self, row: dict) -> None:
+    def _im_replay_targets(self, row: dict) -> tuple[object, ...]:
+        """Dokončenie archívu nie je nový zákaz. Over ho mimo zámkov Arb a writera."""
+        if not row.get("override_done"):
+            return ()
+        with self._lock:
+            tokens = tuple(self._inflight_vetoes)
+        if tokens:
+            # Skeny začaté až počas čítania môžu už vidieť odvolanie zákazu.
+            evidence = evidence_snapshot(self.registry_path, now=self._clock())
+            if evidence.available and row["pair_key"] not in evidence.denied:
+                return ()
+        return tokens
+
+    def _im_apply_phase_a(self, row: dict, replay_targets: tuple[object, ...]) -> None:
         """Override + lane invalidation + archive (volať pod _lock+_admitted).
         compare.closed len pri live inactive prechode; žiadna sieť, žiadna queue IO."""
         rid = row["report_id"]
-        # Rovnaká ochrana pri POST aj obnove žurnálu. Fáza A zatvára príležitosť
-        # aj pri čiastočnom zlyhaní; ďalší sken už vychádza z vlastnej snímky.
-        for denied in self._inflight_vetoes.values():
-            denied.add(row["pair_key"])
+        # Prvý zápis chráni všetky rozpracované skeny aj pri čiastočnom zlyhaní.
+        # Replay už prijaté veto žiadnemu skenu neodoberie.
+        targets = replay_targets if row.get("override_done") else self._inflight_vetoes
+        for token in targets:
+            if (denied := self._inflight_vetoes.get(token)) is not None:
+                denied.add(row["pair_key"])
         if not row.get("override_done"):
             try:
                 store = MatchStore(self.registry_path, panel=True)
@@ -4372,10 +4387,11 @@ class ArbSearch:
         if cur is None:
             raise KeyError("report_not_found")
         if not (cur.get("override_done") and cur.get("archived")):
+            targets = self._im_replay_targets(cur)
             with self._lock, self._admitted("nahlásenie incorrect-match"):
                 cur = self._imj_read(report_id=report_id) or cur
                 if not (cur.get("override_done") and cur.get("archived")):
-                    self._im_apply_phase_a(cur)
+                    self._im_apply_phase_a(cur, targets)
         if cur.get("review_done"):
             return self._im_result(cur, replayed=replayed)
         if not cur.get("archived"):
@@ -4519,10 +4535,11 @@ class ArbSearch:
                         continue  # review in flight in another drive; tick must not re-enter
                     if not (row.get("override_done") and row.get("archived")):
                         try:
+                            targets = self._im_replay_targets(row)
                             with self._lock, self._admitted("nahlásenie incorrect-match"):
                                 cur = j.get(row["report_id"]) or row
                                 if not (cur.get("override_done") and cur.get("archived")):
-                                    self._im_apply_phase_a(cur)
+                                    self._im_apply_phase_a(cur, targets)
                         except ArchiveMutationBlocked:
                             log.debug("drain incorrect-match %s: archív v RAM, preskakujem", row.get("report_id"))
                             continue

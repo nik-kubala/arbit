@@ -88,7 +88,7 @@ class InflightVetoTests(_ProfileCase):
             self.assertEqual(self.hub.push(info.bookmaker, "prematch", to_json(batch), arrived=self.now).status,
                              "applied")
 
-    def _post(self, row):
+    def _request_report(self, row, code=200):
         body = json.dumps({"key": row["key"], "episode_since": row["active_since"]}).encode()
         req = ("POST /api/arb/incorrect-match HTTP/1.1\r\nHost: localhost\r\nOrigin: http://localhost\r\n"
                f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n")
@@ -97,15 +97,17 @@ class InflightVetoTests(_ProfileCase):
         handler.rfile, handler.wfile = io.BytesIO(req.encode() + body), io.BytesIO()
         handler.handle_one_request()
         header, data = handler.wfile.getvalue().split(b"\r\n\r\n", 1)
-        self.assertEqual(header.split()[1], b"200")
-        ack = json.loads(data)
+        self.assertEqual(int(header.split()[1]), code)
+        return json.loads(data)
+
+    def _post(self, row):
+        ack = self._request_report(row)
         self.assertEqual(ack["status"], "complete")
         self.assertTrue(ack["override_recorded"] and ack["archived"] and ack["review_done"])
         self.assertEqual(ack["pair_key"], "FortunaSK:f|Tipos:t")
         self.assertIn(ack["pair_key"], match_store.evidence_snapshot().denied)
 
-    def _race(self, stage="native_snapshot", *, shared=False, recover=False):
-        self._push(shared=shared, second_market=stage == "apply")
+    def _start_worker(self, stage, seq=2):
         first, advance, paused, release, finished = (Event() for _ in range(5))
         search = self.search
         wait, lane_run = search._wait_for_next_scan, search._lane_run
@@ -122,7 +124,7 @@ class InflightVetoTests(_ProfileCase):
             def step(name):
                 if mark:
                     mark(name)
-                if inp.seq == 2 and (lane.key, name) == ("A", stage):
+                if inp.seq == seq and (lane.key, name) == ("A", stage):
                     paused.set()
                     self.assertTrue(release.wait(10))
             return lane_run(lane, inp, check, run_id, step)
@@ -133,6 +135,12 @@ class InflightVetoTests(_ProfileCase):
         self.addCleanup(release.set)
         self.assertTrue(search.start()[0])
         self.assertTrue(first.wait(10))
+        return advance, paused, release, finished
+
+    def _race(self, stage="native_snapshot", *, shared=False, recover=False):
+        self._push(shared=shared, second_market=stage == "apply")
+        search = self.search
+        advance, paused, release, finished = self._start_worker(stage)
         target = [r for r in search.opps.values() if any(l["fixture"] == "t" for l in r["legs"])]
         control, = [r for r in search.opps.values() if any(l["fixture"] == "t2" for l in r["legs"])]
         if stage == "apply":
@@ -223,6 +231,112 @@ class InflightVetoTests(_ProfileCase):
 
     def test_veto_after_apply_fences_other_market_before_deferred_trigger(self):
         self._race("apply")
+
+    def _replay_after_revoke(self, stage, *, reban=False):
+        self._push(second_market=True)
+        search = self.search
+        advance, paused, release, finished = self._start_worker(stage, seq=3)
+        target = {k for k, r in search.opps.items() if any(l["fixture"] == "t" for l in r["legs"])}
+        self.assertGreaterEqual(len(target), 2)
+        control, = set(search.opps) - target
+        key, = [k for k in target if all(l["market_id"] == "ou2.5" for l in search.opps[k]["legs"])]
+        pin = dict(search.opps[key])
+        with self.assertLogs(arb.log, "WARNING"), patch.object(search, "_im_finish_rows", side_effect=OSError):
+            old = self._request_report(pin, 503)
+            self.assertTrue(old["override_recorded"] and not old["archived"])
+            pair = old["pair_key"]
+            self.assertIn(pair, match_store.evidence_snapshot().denied)
+            with closing(match_store.MatchStore(config.MATCH_STORE_FILE, panel=True)) as store:
+                self.assertTrue(store.revoke_override("pair", pair))
+            self.now += 1
+            search.run_once()  # worker čaká medzi skenmi; archív je stále nedostupný
+            self.assertTrue(search.im_has_unarchived())
+            since = search.opps[key]["active_since"]
+            self.assertGreater(since, old["episode_since"])
+            for lane in search.lanes.values():
+                self.assertEqual(set(lane._active), target | {control})
+            self.now += 1
+            self.rv.auto_enabled = True
+            advance.set()
+            self.assertTrue(paused.wait(10))
+
+        # Tretí sken už overil povolený pár. Medzitým môže vzniknúť nový zákaz.
+        self.assertNotIn(pair, match_store.evidence_snapshot().denied)
+        if reban:
+            with closing(match_store.MatchStore(config.MATCH_STORE_FILE, panel=True)) as store:
+                self.assertTrue(store.add_override("pair", pair, "different"))
+        if stage == "apply":
+            search._im_drain_pending()
+            self.assertFalse(search.im_has_unarchived())
+        ack = self._request_report(pin)
+        self.assertTrue(ack["ok"] and ack["replayed"] and ack["archived"])
+        self.assertEqual(ack["report_id"], old["report_id"])
+        self.assertEqual(self._request_report(pin)["review_id"], ack["review_id"])
+        self.assertEqual(search._imj().list_incomplete(), [])
+        self.assertEqual([r["observation_count"] for r in search.review_queue.list_proposals()
+                          if r["proposal_id"] == ack["review_id"]], [1])
+        self.assertEqual(pair in match_store.evidence_snapshot().denied, reban)
+        release.set()
+        self.assertTrue(finished.wait(10))
+        self.assertIsNone(search.error)
+        expected = {control} if reban else target | {control}
+        self.assertEqual(self.rv.stats()["triggered"], len(expected))
+        for lane in search.lanes.values():
+            self.assertEqual(lane.runs, 3)
+            self.assertEqual(set(lane._active), expected)
+            self.assertEqual(lane.opps[key]["active_since"], since)
+        overlap = self.overlap.latest()
+        self.assertEqual(overlap["version"], 3)
+        self.assertEqual(set(overlap["books"]["Tipos"]), {"t2"} if reban else {"t", "t2"})
+
+    def test_archive_replay_keeps_new_markets_after_revoke(self):
+        self._replay_after_revoke("native_snapshot")
+
+    def test_archive_drain_after_revoke_keeps_deferred_triggers_and_shadow(self):
+        self._replay_after_revoke("apply")
+
+    def test_archive_replay_respects_new_denial_after_check(self):
+        self._replay_after_revoke("native_snapshot", reban=True)
+
+    def test_overlapping_scans_keep_original_veto_only_on_older_input(self):
+        self._push()
+        search = self.search
+        advance, paused, release, finished = self._start_worker("native_snapshot")
+        pin, = [dict(r) for r in search.opps.values() if any(l["fixture"] == "t" for l in r["legs"])]
+        self.now += 1
+        advance.set()
+        self.assertTrue(paused.wait(10))
+        finish, check = search._im_finish_rows, search._check
+        recovered = Event()
+
+        def archive(row):
+            return recovered.is_set() and finish(row)
+
+        def after_check(inp):
+            proof = check(inp)
+            self.assertNotIn(old["pair_key"], proof.evidence.denied)
+            recovered.set()
+            search._im_drain_pending()
+            self.assertFalse(search.im_has_unarchived())
+            release.set()
+            self.assertTrue(finished.wait(10))
+            for lane in search.lanes.values():
+                self.assertNotIn(pin["key"], lane._active)
+            self.assertNotIn("t", self.overlap.latest()["books"]["Tipos"])
+            self.rv.auto_enabled = True
+            return proof
+
+        with patch.object(search, "_im_finish_rows", archive), patch.object(search, "_check", after_check):
+            old = self._request_report(pin, 503)
+            with closing(match_store.MatchStore(config.MATCH_STORE_FILE, panel=True)) as store:
+                self.assertTrue(store.revoke_override("pair", old["pair_key"]))
+            self.now += 1
+            search.run_once()
+        self.assertIsNone(search.error)
+        for lane in search.lanes.values():
+            self.assertIn(pin["key"], set(lane._active))
+        self.assertIn("t", self.overlap.latest()["books"]["Tipos"])
+        self.assertEqual(self.rv.stats()["triggered"], 2)
 
 
 def run():
