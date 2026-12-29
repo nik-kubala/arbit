@@ -1,18 +1,72 @@
-# Offline skúška obnovy v1 a v2
+# Offline skúška obnovy
 
 Len pre povereného operátora. Linux, Python 3.13 so štandardným `sqlite3`, reálne aj
 efektívne UID 0, efektívne GID 0. `rollback.py` pracuje v aktuálnom adresári
 **novej uzavretej snímky**.
-`--seal` po skúške pridá jediný súbor `rollback.py` bez prepisu. `--check` všetko
+`--seal-cold` pre v3 alebo `--seal` pre v1/v2 po skúške pridá jediný súbor
+`rollback.py` bez prepisu. `--check` všetko
 zopakuje bez zápisu výsledku. Nástroj nezbiera dáta, neotvára pôvodné cesty,
 nespúšťa služby a nevykonáva návrat do prevádzky.
+
+## Studená snímka v3
+
+Pre [prvú rotáciu BetTrackera](../../../docs/redesign-bettracker-api.md#zálohy-pred-nasadením)
+vyber v3 **pred zberom**. V1/v2 kontroluj iba s ich pôvodnými pinmi a skriptom.
+Nikdy nekonvertuj neúspešnú snímku ani spätne nedopĺňaj dôkazy.
+
+1. Zastav časovač bez zrušenia jeho nastavenia, počkaj na dobeh služby, odstav
+   starý Inspector a všetkých zapisovačov. Dolož účinné revízie, identitu zdrojov
+   a výlučnosť počas celého okna vrátane ochrany pred reštartom a rotáciou.
+   Jednorazová kontrola procesov nestačí. Pri otvorenej DB, potrebnom alebo
+   nejasnom WAL/SHM či žurnále STOP. Nič neodstraňuj ani nevynucuj checkpoint.
+2. Na nezávislom úložisku mimo rotácie over celý archív s pôvodnými názvami
+   a oddelenú karanténu. Pred aj po kopírovaní porovnaj úplný súpis zdrojov,
+   identity, atribúty, veľkosti a SHA-256 s kópiami. Vytvor nové ID a samostatný
+   plochý súpis podľa pravidiel nižšie. Záznam o nečinnosti a oboch kontrolách
+   ulož ako nový doklad `cold.evidence`. Schvaľovateľ nezávisle overí všetky väzby.
+3. Iba pri historických dvojiciach DB + `.sha256` bez `.meta.json` sa nevyžaduje
+   určenie pôvodného procesu z auditd. Dvojice zachovaj bez tvrdenia o autorovi.
+   Rozpor v dôkazoch je STOP. Pre každý plánovaný bod dolož aktiváciu časovačom,
+   úspech služby aj `verify-latest` a väzbu na konkrétne tri súbory podľa v2.
+   Samotný čas, názov, ručný beh služby ani opätovné overenie nestačia.
+4. Zapečať v3 a vyžaduj čerstvé `rollback.py --check` rc=0. Pokračuj podľa
+   postupu pre `predeploy` vrátane oboch úplných kontrol pred rotáciou aj po nej.
+
+### Formát v3
+
+Spoločné polia v1, `version:3`, nezmenený `baseline` z v2 a iba dva ďalšie kľúče.
+Platí formát ciest, jedného archívneho adresára, manifestov, odkazov na samostatné
+doklady, obnovenej osobnej DB a kanonického JSON z v2.
+
+- `timers` je pole úplných objektov `timer` z v2 po jednom na každý deň od
+  28. 12. 2026 v poradí. Prvý má pôvodnú sekundu, ďalšie majú vlastný dátum,
+  presné `created_us` z oboch manifestov a vlastný doklad. Platí rovnaká jednotka
+  aj revízia ako vo v2. Od 03:15 v Bratislave vyžaduj aj dokončený bod daného dňa.
+  `daily` sú presne posledné tri body z `baseline.daily` a týchto aktivácií spolu.
+- `cold` obsahuje presne `root`, `snapshot_id`, `source`, `timezone`, `baseline_sha256`
+  zhodné s príslušnými údajmi snímky a časovačov, `closed_us` (čas uzavretia v µs
+  od epochy, najskôr po poslednej zmene zdrojov), `evidence` (odkaz ako vo v2),
+  `items_sha256` a `timers_sha256`
+  (SHA-256 nezávisle schválených kanonických polí `items` a `timers` vrátane poradia).
+
+Po odpočítaní základu a časovačov smú zostať len úplné dvojice vo formáte
+z v2 s miestnym dňom podľa pôvodného `mtime` DB od 28. 12. vrátane. Vyžaduj
+aspoň jednu za každý deň v `timers`. Pred ďalším behom môže pribudnúť polnočná
+dvojica. Pre P dvojíc a T trojíc nad základom platí `legacy_db = 67 + P + T`,
+`legacy_file = 72 + P + 2T`. Ostatné počty z v1 ostávajú. Aktuálna kniha musí
+patriť do rovnakej histórie a dosiahnuť aspoň poradie každého kontrolovaného bodu.
+
+Pre obe spustenia v3 použi okrem spoločných pinov `RECOVERY_W0B_SHA256`,
+`RECOVERY_BASELINE_SHA256`, `RECOVERY_TIMERS_SHA256` (celé kanonické pole)
+a `RECOVERY_COLD_SHA256` (kanonický objekt). Piny `RECOVERY_INSPECTOR_SHA256`
+a `RECOVERY_TIMER_SHA256` patria výlučne v2. Piny `COLD` a `TIMERS` výlučne v3.
 
 ## Vstup od operátora
 
 1. Mimo rotácie priprav nezávislú súkromnú kópiu. Zachovaj celý pôvodný archív aj
-   karanténu. Vyžaduj doklad o ukončení zápisov, pôvode každej DB a neprítomnosti
-   potrebného WAL/journalu. Otvorenú DB musí vopred zachytiť schválený kopírovací
-   postup SQLite. Neprenášaj samotný hlavný súbor otvorenej DB.
+   karanténu. Dolož ukončenie zápisov, identitu zdroja každej DB a neprítomnosť
+   potrebného WAL/journalu. Iba vo v1/v2 môže otvorenú DB vopred zachytiť schválený
+   kopírovací postup SQLite. Neprenášaj samotný hlavný súbor otvorenej DB.
 2. Na dôveryhodnom lokálnom úložisku vytvor jedinečný adresár a v ňom iba
    `inventory.json` a `payload/`. Vlastník root, adresáre `0700`, súbory `0600`,
    žiadne ďalšie prístupy cez ACL, odkazy, vnorené mounty, sidecary ani súbežné
@@ -218,14 +272,15 @@ sys.exit(0 if ok else 1)
 ' "$1" 2>/dev/null
 }
 authenticate "$TRUSTED" || exit 1
-python3.13 -ISB "$TRUSTED" --seal
+python3.13 -ISB "$TRUSTED" --seal-cold
 # Pri každej ďalšej skúške zopakuj prípravu a len tieto dva kroky:
 authenticate rollback.py || exit 1
 python3.13 -ISB rollback.py --check
 ```
 
-Vyžaduj aktuálne rc=0 a `CHECKED sqlite=93 files=N daily=3` pre v1 alebo
-`CHECKED sqlite=95 files=N daily=3` pre v2 s očakávaným N zo súčtu `counts`.
+Ukážka patrí v3. Pôvodný postup zapečatenia v1/v2 používa výlučne `--seal`.
+Vyžaduj aktuálne rc=0 a `CHECKED sqlite=D files=N daily=3`. D je 93 pre v1,
+95 pre v2 a 26 + `legacy_db` pre v3. N je súčet nezávisle overených `counts`.
 `SEALED` iba potvrdí inštaláciu po skúške. Pri chybe, signáli, chýbajúcom
 výsledku alebo prerušení zastav postup, uchovaj stav, nepouži staré potvrdenie
 ani čiastočnú inštaláciu. Nové zapečatenie patrí do novej snímky.
@@ -236,6 +291,7 @@ Limity na jedno spustenie: 1 800 s, 8 192 položiek, inventár 8 MiB, marker 4 K
 a čas do údržby. SQLite otvorí uzavretú kópiu cez deskriptor `mode=ro&immutable=1`,
 bez úpravy hlavičky, obnoví ju cez `backup` do samostatnej `:memory:` a overí
 rozmer, `integrity_check` aj `foreign_key_check` na oboch stranách, po jednej DB.
+V3 navyše vyžaduje `quick_check` každej DB aj jej obnovy.
 Pri ostatných súboroch overí načítanie celej kópie do RAM a odtlačok. Nepotvrdzuje
 význam pôvodných dokladov, platnosť konfigurácie, aktuálnosť externých pinov,
 stav služieb, chýbajúci WAL pri zbere ani fyzickú nezávislosť úložiska.
@@ -266,7 +322,7 @@ Ako neprivilegovaný používateľ v prázdnom pracovnom adresári so samostatn�
 súkromným `TMPDIR` spusti `python3.13 -ISB /cesta/test_rollback.py -v`.
 Potrebuje `/bin/sh`, `python3.13` v `PATH`, tento návod a oba skripty spolu,
 SQLite s `backup`, `setconfig`, FK a prístup cez `/dev/fd` (Mac) alebo
-`/proc/self/fd` (Linux). V2 vyžaduje systémové údaje pásma `Europe/Bratislava`.
+`/proc/self/fd` (Linux). V2 a v3 vyžadujú systémové údaje pásma `Europe/Bratislava`.
 Na Linuxe treba aj `/proc/meminfo` a uvedenú rezervu.
 Test používa syntetické súbory, pri skúške funkcie `authenticate` simuluje
 vlastníctvo v údajoch `stat`. Produkčný vstup root vyžaduje samostatné overenie.

@@ -78,7 +78,8 @@ Pri DB zachovaj `<DB>.lock`, `<DB>.writer.lock`, `<DB>.backup.lock` a `<DB>.back
 (0600). Pri zmene cieľa ani pri návrate verzie ich nepremiestňuj a nenuluj.
 
 1. Po schválení zaisti výlučný prístup, zaznamenaj revízie služieb, zálohuj konfiguráciu,
-   naučený stav, jednotky a drop-iny. Vyžaduj `rollback.py --check` rc=0.
+   naučený stav, jednotky a drop-iny. Pri overovaní pôvodných snímok vyžaduj ich vlastné
+   piny a pôvodný `rollback.py --check` rc=0.
    **Pred prvým `predeploy`** zastav starý časovač, počkaj na dokončenie služby záloh,
    odstav starý Inspector a over, že nebeží žiadny ďalší zapisovač záloh. Starý Ledger by
    po rotácii vytvoril ďalšiu kópiu; blokuje ho zámok. Starý časovač tento zámok nepozná.
@@ -86,10 +87,17 @@ Pri DB zachovaj `<DB>.lock`, `<DB>.writer.lock`, `<DB>.backup.lock` a `<DB>.back
 2. Skopíruj celý pôvodný archív po karanténe na nezávislé súkromné úložisko mimo rotácie,
    vrátane `.sha256` a existujúcich `.meta.json`. Zachovaj názvy, vlastníka, práva a `mtime`
    (určuje deň starého Ledgera). Nepouži pevné odkazy. Porovnaj zoznam a SHA-256 všetkých
-   súborov a prvé dve kontroly nižšie zopakuj aj nad archívom. Pri prechode zo 67 DB za deväť
-   dní vyžaduj 67/67 na oboch miestach. Podľa záznamov služby označ posledné tri skutočné
-   plánované body vrátane dnešného o 03:20. Každý ďalší taký bod archivuj pred rotáciou;
-   opätovné overenie s `created=false` nový bod nevytvára. Karanténu ponechaj oddelene.
+   súborov a prvé dve kontroly nižšie zopakuj aj nad nezávislou kópiou s pôvodnými názvami.
+   Na oboch miestach vyžaduj rc=0, `ok=true` pri `verify-latest`, `ready=true`, prázdne
+   `history_failures` a `total_verified_count = total_backup_count` podľa úplného súpisu.
+   Over zhodu mena a celého SHA-256 najnovšej DB. Podľa aktivácií časovača a záznamov služby
+   zachovaj posledné tri skutočné plánované body. Každý ďalší archivuj pred rotáciou.
+   Opätovné overenie s `created=false` nový bod nevytvára. Karanténu ponechaj oddelene.
+
+   V tom istom studenom okne priprav [novú snímku v3](../tools/ops/recovery/README.md#studená-snímka-v3).
+   Chýbajúci historický auditd pre autorstvo dvojice DB + `.sha256` sám neblokuje novú snímku.
+   Nepripisuj jej autora. Vyžaduj nezávislé piny, dôkaz nečinnosti a časovača, obnovu každej DB
+   a čerstvé `rollback.py --check` rc=0 **pred rotáciou**. Nesúlad alebo chýbajúci doklad znamená STOP.
 3. V `/etc/surebet-server/bettracker-backup.env` (root:root 0600) zachovaj existujúce cesty,
    nastav `BETTRACKER_BACKUP_RETENTION=3` (iná hodnota je chyba). Predvolené limity sú 36 h
    a `BETTRACKER_BACKUP_BUSY_TIMEOUT=10`. DB i zálohy majú oddelené adresáre 0700 vlastníka služby.
@@ -114,7 +122,10 @@ Pri DB zachovaj `<DB>.lock`, `<DB>.writer.lock`, `<DB>.backup.lock` a `<DB>.back
    ```
 
    Pri chybe zastav nasadenie. Pre `predeploy` vyžaduj rc=0, `created=true`, `verified=true`,
-   over rovnaký názov a digest opakovaním prvých dvoch kontrol. Doklad na návrat verzie
+   zopakuj `verify-latest` a `status --strict --verify-all` nad cieľom po rotácii s rovnakými
+   podmienkami. Vo všetkých troch výsledkoch sa musí zhodovať názov súboru (`filename`,
+   v stave `latest_filename`) aj celé `sha256`. Znovu vyžaduj `rollback.py --check` rc=0.
+   Doklad na návrat verzie
    archivuj aj s `.sha256` a `.meta.json` mimo rotácie. Ďalšie automatické skripty musia
    volať `predeploy`; `schema.backup` je určená na samostatnú offline migráciu.
 4. Použi spolu kód Inspectora, wrapper, službu a časovač z rovnakého vydania. Vykonaj `daemon-reload`,
