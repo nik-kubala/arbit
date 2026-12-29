@@ -394,10 +394,11 @@ def test_integrated_book_direct(tmp: Path):
         ledger.close()
 
 
-def _paid_parts(ledger, start, book="fortuna", parts=1):
+def _paid_parts(ledger, start, book="fortuna", parts=1, *, account=None):
     from surebet.inspector.redesign.tests_bettracker_accounts import rules
 
-    account = configure(ledger, book, start)
+    if account is None:
+        account = configure(ledger, book, start)
     cost = rules()["stake_min"]
     ext = _cmd(ledger, "record_external", dict(
         account=account, submission="accepted",
@@ -420,7 +421,7 @@ def _paid_parts(ledger, start, book="fortuna", parts=1):
     return account, ids, credits
 
 
-def _old_v2_times(*, omit=None):
+def _old_v2_times(*, omit=None, facts=None, proof=None):
     """Reproduce inserts from pre-fix v2, including reversals. Keep insert-only triggers."""
     from surebet.inspector.redesign.bettracker_journal import Transaction
     insert = Transaction.event
@@ -428,7 +429,9 @@ def _old_v2_times(*, omit=None):
     def old_insert(tx, kind, data, **kw):
         if kind == "decision" and data.get("reopen_pending"):
             kw["effective_us"] = data["decided_us"]
-            if omit == "debited_us":
+            data = dict(data, **(facts or {}))
+            kw["evidence"] = dict(kw["evidence"], **(proof or {}))
+            if omit in ("debited_us", "debit_minor"):
                 data = {k: v for k, v in data.items() if k != omit}
             elif omit:
                 kw["evidence"] = {k: v for k, v in kw["evidence"].items() if k != omit}
@@ -555,24 +558,202 @@ def test_partial_reopen_old_pins(tmp):
 
 def test_partial_reopen_incomplete_proof(tmp):
     t = 1_800_000_000_000_000
-    for missing in ("debited_us", "reference", "type", "at_us"):
+    for missing in ("debited_us", "debit_minor", "reference", "type", "at_us"):
         path = tmp / f"{missing}.db"
         migrate(None, path, now=t - 20)
         with Ledger(path, now=lambda: t + 10) as ledger, _old_v2_times(omit=missing):
             acc, ids, ((credit, fields),) = _paid_parts(ledger, t - 10)
-            _cmd(ledger, "decision", dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
-                 decided_us=t + 1, debited_us=t - 1, debit_minor=1, evidence=_ev("doc", at_us=t + 2)), **ids)
+            decision = dict(result="lost", cost_minor=fields["cost_minor"], decided_us=t + 1)
+            reply = _cmd(ledger, "decision", dict(decision, reopens_seq=credit, debited_us=t - 1,
+                         debit_minor=1, evidence=_ev("doc", at_us=t + 2)), **ids)
             # Never move an old entry on incomplete evidence; its review stays open.
             ticket, = ledger.read("tickets")["items"]
             assert ticket["reopen_debits"][0]["at_us"] == t + 1
             pin = ledger.read("overview")["last_seq"]
             _expect_code(lambda: _cmd_correct(ledger, credit, _ev("fix", at_us=t + 3),
                                              dict(fields, credited_us=t - 5)), "invalid_request")
+            if missing == "debit_minor":
+                _expect_code(lambda: _cmd_correct(ledger, reply["detail"]["seq"],
+                             _ev("fix", at_us=t + 3), decision), "invalid_request")
             assert ledger.read("overview")["last_seq"] == pin
             assert not _acc(ledger, acc)["eligible"]
 
 
-def test_partial_reopen_sync(tmp):
+def test_reopen_chronology(tmp):
+    t = 1_800_000_000_000_000
+    path = tmp / "chronology.db"
+    migrate(None, path, now=t)
+    with Ledger(path, now=lambda: t + 10) as ledger:
+        # A historical acceptance can predate the local opening.
+        acc = configure(ledger, "fortuna", t)
+        _, ids, ((credit, fields),) = _paid_parts(ledger, t - 10, account=acc)
+        accepted = t - 9
+        data = dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
+                    debit_minor=1, decided_us=t + 1, evidence=_ev("doc", at_us=t + 2))
+        pin = ledger.read("overview")["last_seq"]
+        for at in (1, accepted - 1):
+            for debit in (1, fields["gross_minor"] - fields["fee_minor"]):
+                bad = dict(data, debited_us=at, debit_minor=debit)
+                _expect_code(lambda: _cmd(ledger, "decision", bad, **ids), "invalid_request")
+                assert ledger.read("overview")["last_seq"] == pin
+        zero = _cmd(ledger, "decision", dict(data, debited_us=1, debit_minor=0), **ids)
+        seq = zero["detail"]["seq"]
+        assert ledger.read("tickets")["items"][0]["reopen_debits"][0]["at_us"] == t + 1
+        ev = _ev("fix", at_us=t + 3)
+        _expect_code(lambda: _cmd_correct(ledger, seq, ev, dict(data, debited_us=1)), "invalid_request")
+        assert ledger.read("overview")["last_seq"] == zero["summary"]["last_seq"]
+        fixed = _cmd_correct(ledger, seq, ev, dict(data, debited_us=accepted))
+        assert ledger.read("tickets")["items"][0]["reopen_debits"][0]["at_us"] == accepted
+        accept = ledger.read("audit", {"kind": "record_external"})["items"][0]
+        later = dict(external_id="sample", accepted_minor=fields["cost_minor"],
+                     accepted_odds="2", accepted_us=accepted + 1)
+        _expect_code(lambda: _cmd_correct(ledger, accept["seq"], ev, later), "invalid_request")
+        assert ledger.read("overview")["last_seq"] == fixed["summary"]["last_seq"]
+
+
+def test_partial_reopen_old_chronology(tmp):
+    t = 1_800_000_000_000_000
+    path = tmp / "old-chronology.db"
+    migrate(None, path, now=t - 20)
+    with Ledger(path, now=lambda: t + 10) as ledger:
+        acc, ids, ((credit, fields),) = _paid_parts(ledger, t - 10)
+        original = _acc(ledger, acc)["cash"]
+        data = dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
+                    debit_minor=1, decided_us=t + 1, debited_us=t - 1)
+        ev = _ev("fix", at_us=t + 2)
+        with _old_v2_times(facts={"debited_us": t - 10}):
+            bad = _cmd(ledger, "decision", dict(data, evidence=ev), **ids)
+        pin, seq = bad["summary"]["last_seq"], bad["detail"]["seq"]
+        _check_cutoff(ledger, pin, t, original)
+        _expect_code(lambda: _cmd_correct(ledger, credit, ev, fields), "invalid_request")
+        accept = ledger.read("audit", {"kind": "record_external"})["items"][0]
+        earlier = dict(external_id="sample", accepted_minor=fields["cost_minor"],
+                       accepted_odds="2", accepted_us=t - 11)
+        _expect_code(lambda: _cmd_correct(ledger, accept["seq"], ev, earlier), "invalid_request")
+        assert ledger.read("overview")["last_seq"] == pin
+        fixed = _cmd_correct(ledger, seq, ev, data)
+        _check_cutoff(ledger, fixed["summary"]["last_seq"], t, original - 1)
+        replay = _cmd_correct(ledger, accept["seq"], ev, earlier)
+        assert replay["detail"]["replayed"] == 3
+    with Ledger(path, now=lambda: t + 20) as ledger:
+        # An earlier replacement acceptance cannot legitimize the original debit retroactively.
+        _check_cutoff(ledger, pin, t, original)
+        _check_cutoff(ledger, replay["summary"]["last_seq"], t, original - 1)
+        audit = {r["seq"]: r for r in ledger.read("audit", {"ticket": ids["ticket"]})["items"]}
+        assert audit[seq]["data"]["debited_us"] == t - 10
+        assert audit[seq]["effective_us"] == audit[fixed["detail"]["correct_seq"]]["effective_us"] == t + 1
+        assert not _acc(ledger, acc)["eligible"]
+
+
+def test_partial_reopen_invalid_proof(tmp):
+    t = 1_800_000_000_000_000
+    for name, changes in (
+        ("decision-text", dict(facts={"decided_us": str(t + 1)})),
+        ("unknown", dict(proof={"type": "unknown"})),
+        ("spaces", dict(proof={"reference": " \t\u00a0"})),
+    ):
+        path = tmp / f"{name}.db"
+        migrate(None, path, now=t - 20)
+        with Ledger(path, now=lambda: t + 10) as ledger:
+            acc, ids, ((credit, fields),) = _paid_parts(ledger, t - 10)
+            with _old_v2_times(**changes):
+                _cmd(ledger, "decision", dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
+                     decided_us=t + 1, debited_us=t - 1, debit_minor=1, evidence=_ev("doc", at_us=t + 2)), **ids)
+            assert ledger.read("tickets")["items"][0]["reopen_debits"][0]["at_us"] == t + 1, name
+            pin = ledger.read("overview")["last_seq"]
+            _expect_code(lambda: _cmd_correct(ledger, credit, _ev("fix", at_us=t + 3), fields), "invalid_request")
+            assert ledger.read("overview")["last_seq"] == pin and not _acc(ledger, acc)["eligible"]
+
+
+def test_partial_reopen_weekly_review(tmp):
+    from surebet.inspector.redesign import bettracker_accounts as accounts
+    from surebet.inspector.redesign.tests_bettracker_accounts import us
+
+    def resolve(reason, *, ticket=False):
+        review, = [a for a in f.co.read("overview", {})["alerts"] if a["reason"] == reason]
+        f.act("resolve_review", 0 if ticket else None, review=review["id"], reason="kontrola",
+              evidence=f.evidence("check"))
+
+    for name, monday, action in (
+        ("open", us(2026, 3, 30), "review"), ("before-recover", us(2026, 10, 26), "review"),
+        ("into-week", us(2026, 3, 30), "review"), ("pause", us(2026, 10, 26), "pause"),
+        ("corrected", us(2026, 3, 30), "review"),
+        ("expired", us(2026, 10, 26), "review"), ("revision", us(2026, 3, 30), "review"),
+    ):
+        folder = tmp / name
+        folder.mkdir(mode=0o700)
+        f = Flow(folder, monday // 1_000_000 + 10)
+        try:
+            ledger, acc = f.co.store, f.accounts[0]
+            _, ids, ((credit, fields),) = _paid_parts(ledger, monday - 10, "tipos", account=acc)
+            rules = dict(_acc(ledger, acc)["rules"], health_action=action, profit_threshold=1,
+                         max_balance_age_s=8 * 86400)
+            f.act("policy", account=acc, rules=rules)
+            f.co.recover(f.clock.us(), startup=False)
+            initial = _acc(ledger, acc)["health"]["weeks"][0]["review"]
+            resolve(initial)
+            assert _acc(ledger, acc)["eligible"] == (action == "review")
+            if name == "open":
+                f.op = f.act("select", **f.selection)["op"]
+                f.act("quote", accounts=f.accounts, budget_minor=10 * fields["cost_minor"], order=[0, 1])
+                plan = f.detail()["plans"][0]
+                selected = f.op
+            f.op = ids["op"]
+            before, after = monday - 1, monday
+            decided, debited = (after, before) if name == "into-week" else (before, after)
+            data = dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
+                        debit_minor=1, decided_us=decided, debited_us=debited, evidence=f.evidence("doc"))
+            # Old v2 wrote AND read the decision time. Do not edit historical rows.
+            with _old_v2_times(), patch.object(accounts, "ACCOUNTING_EVENTS", "events"):
+                old = f.act("decision", 0, **data)
+                if name != "before-recover":
+                    f.co.recover(f.clock.us(), startup=False)
+                resolve("reopen_partial", ticket=True)
+                pending = _acc(ledger, acc)["health_review"]
+            if name == "corrected":
+                f.act("correct", 0, target_seq=old["seq"], replacement=dict(data, debited_us=after + 1),
+                      evidence=f.evidence("fix"), reason="oprava")
+                resolve("reopen_partial", ticket=True)
+            row = _acc(ledger, acc)
+            assert not row["eligible"] and _acc(ledger, f.accounts[1])["eligible"], name
+            assert row["health"]["needs_review"] == (action == "review")
+            if name == "open":
+                assert row["health_review"] == pending != initial
+                f.op = selected
+                exc = _expect_code(lambda: f.act("reserve", rev=plan["rev"], consent_hash=plan["consent_hash"]),
+                                   "infeasible")
+                assert any(r["field"] == "health" for r in exc.extra["reasons"])
+            f.co.close()
+            f.open()
+            f.op = None
+            row = _acc(f.co.store, acc)
+            assert not row["eligible"] and row["health_review"] != initial
+            if pending:
+                assert row["health_review"] == pending
+            if name in ("expired", "revision"):
+                if name == "expired":
+                    f.clock.advance(7 * 86400)
+                else:
+                    f.act("policy", account=acc, rules=rules)
+                    f.co.recover(f.clock.us(), startup=False)
+                    current = _acc(f.co.store, acc)["health_review"]
+                    assert current != pending
+                    resolve(current)
+                assert _acc(f.co.store, acc)["eligible"]
+                assert any(a["reason"] == pending for a in f.co.read("overview", {})["alerts"])
+                continue
+            if name == "open":
+                f.op = f.act("select", **f.selection)["op"]
+                exc = _expect_code(lambda: f.act("quote", accounts=f.accounts,
+                                   budget_minor=10 * fields["cost_minor"], order=[0, 1]), "infeasible")
+                assert any(r["field"] == "health" for r in exc.extra["reasons"])
+            resolve(row["health_review"])
+            assert _acc(f.co.store, acc)["eligible"] == (action == "review")
+        finally:
+            f.co.close()
+
+
+def test_partial_reopen_sync(tmp, *, impossible=False):
     from surebet.execution.pilot_ledger import PilotLedgerBridge
     from surebet.execution.pilot_store import PilotStore
     from surebet.execution.tests_r46_sync import verified_check
@@ -586,10 +767,15 @@ def test_partial_reopen_sync(tmp):
         raw = dict(bookmaker="NikeSK", status="logged_in", logged_in=True, checked_at=t / 1e6,
                    currency="EUR", balance_minor=_acc(ledger, acc)["cash"])
         session = verified_check(store, raw["bookmaker"], raw, lambda: raw["checked_at"])
-        with _old_v2_times():
+        with _old_v2_times(facts={"debited_us": 1} if impossible else None):
             _cmd(ledger, "decision", dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
-                 decided_us=t - 1, debited_us=t + 1, debit_minor=1, evidence=_ev("late", at_us=t + 2)), **ids)
+                 decided_us=t + 1 if impossible else t - 1, debited_us=t + 1,
+                 debit_minor=1, evidence=_ev("late", at_us=t + 2)), **ids)
         pin = ledger.read("overview")["last_seq"]
+        if impossible:
+            report = ledger.read("report", {"account": acc, "period": "day",
+                                             "from": t - 3 * 86400_000_000, "to": t - 2 * 86400_000_000})
+            assert report["incomplete"] and not report["totals_by_currency"]
         with store.session_action() as owner:
             try:
                 PilotLedgerBridge(ledger).sync_live_account(session, proof=store.sync_proof(session, owner, 0))
@@ -598,6 +784,7 @@ def test_partial_reopen_sync(tmp):
             else:
                 raise AssertionError("Sync missed a debit after the observation")
         assert ledger.read("overview")["last_seq"] == pin
+        assert not ledger.read("audit", {"kind": "adjust"})["items"]
 
 
 def run():
@@ -614,7 +801,12 @@ def run():
     _case(test_partial_reopen_day, "partial-reopen-day")
     _case(test_partial_reopen_old_pins, "partial-reopen-old-pins")
     _case(test_partial_reopen_incomplete_proof, "partial-reopen-incomplete-proof")
+    _case(test_reopen_chronology, "reopen-chronology")
+    _case(test_partial_reopen_old_chronology, "partial-reopen-old-chronology")
+    _case(test_partial_reopen_invalid_proof, "partial-reopen-invalid-proof")
+    _case(test_partial_reopen_weekly_review, "partial-reopen-weekly-review")
     _case(test_partial_reopen_sync, "partial-reopen-sync")
+    _case(lambda b: test_partial_reopen_sync(b, impossible=True), "partial-reopen-sync-before-accept")
     print("§15.1–2 história prešla")
 
 

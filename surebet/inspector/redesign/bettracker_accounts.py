@@ -161,11 +161,15 @@ def _health(db, account, rules, rev, now_us):
     weeks = []
     for start, end in _completed_weeks(now_us, rules["health_weeks"]):
         w = _diag(db, account, start, end)
+        # Starý odpis môže po prepočte opustiť týždeň ešte pred recover().
+        # V odtlačku zachovaj pôvodnú aj účtovnú príslušnosť, každú položku
+        # najviac raz. Samotné metriky sa stále riadia časom pohybu.
         seqs = db.execute(
             f"SELECT x.seq, x.pnl, x.settled_cost FROM entries x JOIN {ACCOUNTING_EVENTS} e"
-            f" ON e.seq=x.seq WHERE x.account=? AND {_EFFECTIVE}"
-            " AND e.effective_us>=? AND e.effective_us<? ORDER BY x.seq, x.line",
-            (account, start, end)).fetchall()
+            f" ON e.seq=x.seq JOIN events original ON original.seq=x.seq WHERE x.account=? AND {_EFFECTIVE}"
+            " AND ((original.effective_us>=? AND original.effective_us<?) OR"
+            " (x.kind='reopen_debit' AND e.effective_us>=? AND e.effective_us<?)) ORDER BY x.seq, x.line",
+            (account, start, end, start, end)).fetchall()
         digest = hashlib.sha256(_json({
             "account": account, "week": [start, end], "rev": rev,
             "threshold": rules["profit_threshold"],
@@ -182,6 +186,15 @@ def _health(db, account, rules, rev, now_us):
         resolved = db.execute(
             "SELECT 1 FROM reviews WHERE account=? AND reason=? AND resolved_seq IS NOT NULL"
             " LIMIT 1", (account, w["review"])).fetchone()
+        if resolved:
+            # Oprava môže obnoviť potvrdený odtlačok. Na otvorenú kontrolu
+            # toho istého účtu, revízie a sledovaného týždňa sa súhlas nevzťahuje.
+            pending = db.execute(
+                "SELECT reason FROM reviews WHERE account=? AND reason GLOB ? AND resolved_seq IS NULL"
+                " ORDER BY opened_seq LIMIT 1", (account, f"health:{rev}:{w['from']}:*")).fetchone()
+            if pending:
+                w["review"] = pending["reason"]
+                resolved = None
         w["resolved"] = resolved is not None
         if resolved is None and health_review is None:
             health_review = w["review"]

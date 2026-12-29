@@ -14,7 +14,7 @@ from decimal import Decimal, InvalidOperation
 
 from ...server.collection_ops import BOOKS
 from .bettracker_commands import integer, validate_data
-from .bettracker_journal import ACCOUNTING_EVENTS
+from .bettracker_journal import ACCOUNTING_EVENTS, PARTIAL_DEBITS
 from .bettracker_store import BetError, _json
 
 __all__ = ["apply", "effective_decisions"]
@@ -483,7 +483,13 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
         net = gross - fee
         if credit_row.get("kind") == "decision":
             net = 0
-        debit = fields.get("debit_minor", 0)
+        debit = fields.get("debit_minor")
+        integer(debit)
+        if debit:
+            # Aj pri náhrade prijatia skontroluj každý závislý odpis.
+            # Čas pohybu je nezávislý od času nového rozhodnutia.
+            integer(fields.get("debited_us"), ticket["accepted_us"], tx.now)
+            validate_data("evidence", evidence, tx.now)
         if debit == net:
             seq = tx.event("decision", {**event_data, "reopen_reversed": True},
                            op=op_id, ticket=tid, account=acct,
@@ -510,10 +516,6 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
             event_data["reopen_reversed"] = True
             _reopen_operation(tx, op_id, seq, "reopened")
         else:
-            if debit:
-                # Pri replayi závislej položky preflight overil iba hlavu opravy.
-                integer(fields.get("debited_us"), 1, tx.now)
-                validate_data("evidence", evidence, tx.now)
             seq = tx.event("decision", {**event_data, "reopen_pending": True},
                            op=op_id, ticket=tid, account=acct,
                            effective_us=fields["debited_us"] if debit else fields["decided_us"],
@@ -1256,6 +1258,13 @@ def _replay_dependent(tx, dep, evidence, *, head=False, merged=None,
         replay_map[dep["seq"]] = r["seq"]
         return r
     if kind == "decision":
+        if not head and ddata.get("reopen_pending"):
+            # Nulový spor nemá položku. Chýbajúca suma nesmie pri replayi
+            # zmeniť už zaúčtovaný odpis na nulu.
+            original = tx.db.execute(f"SELECT debited_us FROM {PARTIAL_DEBITS} WHERE seq=?",
+                                     (dep["seq"],)).fetchone()
+            if (original is None and ddata.get("debit_minor") != 0) or (original and original[0] is None):
+                raise _invalid("Najprv opravte doklad alebo čas čiastočného odpisu")
         if ddata.get("reopens_seq") in replay_map:
             ddata["reopens_seq"] = replay_map[ddata["reopens_seq"]]
         if ddata.get("unverified") or (not head and _is_attestation(ev)):

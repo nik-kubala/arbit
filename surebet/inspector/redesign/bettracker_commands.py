@@ -43,6 +43,7 @@ _DATA = {
 _ACTIONS = AUTHORITY | ACCOUNT | FACT | {'prepared', 'prepare_failed', 'resolve_review', 'stop', 'resume', 'close'}
 _IDS = {'op', 'ticket', 'account', 'prepare_id', 'parent', 'review'}
 MAX_INT = 2**53 - 1
+DOCUMENT_TYPES = ('operator_receipt', 'account_history', 'account_statement', 'support', 'legacy')
 _SENSITIVE = re.compile(r'(?i)://|www\.|[<>\x00-\x1f\x7f]|(?:authorization|cookie|token|password|sessionid)\s*[:=]|bearer\s+|\b[\da-f]{64}\b')
 
 
@@ -131,8 +132,7 @@ def validate_data(action, data, now, *, nested=False):
         else:
             _text(v)
     if action == 'evidence':
-        require(data['type'] in ('operator_receipt', 'account_history', 'account_statement',
-                                 'operator_attestation', 'support', 'helper_observation', 'legacy'))
+        require(data['type'] in DOCUMENT_TYPES + ('operator_attestation', 'helper_observation'))
     elif action == 'decision':
         require(len(data.keys() & {'reopens_seq', 'debit_minor', 'debited_us'}) in (0, 3))
     elif action == 'record_external':
