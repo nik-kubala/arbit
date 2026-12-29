@@ -755,11 +755,16 @@ class _MemoFull(Exception):
     pass
 
 
+class _SharedOwners(list):
+    """Odkazy na záznamy viacerých zápasov, ktoré používajú tú istú časť."""
+    __slots__ = ()
+
+
 class ArbMemo:
     """Pamäť výsledkov hľadania podľa signatúr trhov a parametrov hľadania.
 
-    memo[kľúč] = [generácia, {parametre: hodnota}], kľúč = celý zápas (rýchla cesta pre nezmenený zápas),
-    jedna časť zápasu, alebo vstup flipped_books. `sweep()` raz za sken zahodí kľúče, ktoré sken nepoužil
+    memo[kľúč] = [generácia, {parametre: hodnota}] pre výsledok zápasu alebo počet kurzov bez veku.
+    Časti a flipped_books dedia generáciu od zápasu. `sweep()` raz za sken zahodí kľúče, ktoré sken nepoužil
     (zmenené alebo zmiznuté zápasy). `check_every` > 0: každé N-té volanie danej cesty prepočíta aj plnú
     referenciu; pri rozdiele vráti referenciu a vyprázdni pamäť. Jedna inštancia na vlákno skenu."""
 
@@ -767,8 +772,9 @@ class ArbMemo:
         self.memo: dict = {}
         self.sigs: dict = {}               # (ev.id, *členovia) -> [generácia, signatúry, kľúč snímky]
         self._unit_val: dict = {}
-        self._unit_gen: dict = {}
-        self._event_units: dict = {}
+        self._unit_gen: dict = {}          # časť -> záznam zápasu alebo _SharedOwners
+        self._pending_units: list = []     # jedno priradenie na nový uložený výsledok
+        self._uncached_units: set = set()  # bez výsledku zápasu použitie platí iba tento sken
         self._part_sigs: dict = {}
         self._memo_peak = 0
         self._sigs_peak = 0
@@ -930,9 +936,7 @@ class ArbMemo:
         return out
 
     def _entry(self, key) -> list | None:
-        """Záznam kľúča [generácia, hodnoty] (založí ho); None = kľúč sa nedá hashovať (vtedy bez pamäte).
-        Prvé použitie v generácii obnoví aj časti zápasu (self._event_units), ktoré sa pri zásahu celého
-        zápasu nečítajú – inak by ich sweep zahodil a prvá zmena zápasu by prepočítala všetko."""
+        """Záznam kľúča [generácia, hodnoty] (založí ho); None = kľúč sa nedá hashovať (vtedy bez pamäte)."""
         try:
             entry = self.memo.get(key)
         except TypeError:
@@ -943,16 +947,32 @@ class ArbMemo:
             entry = self.memo[key] = [gen, {}]
         elif entry[0] != gen:
             entry[0] = gen
-            u_gen = self._unit_gen
-            u_val = self._unit_val
-            for uk in self._event_units.get(key, ()):
-                if uk in u_val:
-                    u_gen[uk] = gen
         return entry
 
-    def _slot(self, key) -> dict | None:
-        entry = self._entry(key)
-        return None if entry is None else entry[1]
+    def _bind_units(self) -> None:
+        """Zásah celého zápasu obnoví všetky varianty jedným zápisom do entry[0].
+
+        Až na konci skenu vieme, či pôvodný zápas ešte žije. Nová verzia prevezme
+        jeho časti priamo; zoznam treba len pri súbežnom použití tej istej časti.
+        """
+        gen = self.gen
+        owners = self._unit_gen
+        if self._uncached_units:
+            self._pending_units.append(([gen], self._uncached_units))
+        for owner, kids in self._pending_units:
+            for uk in kids:
+                old = owners.setdefault(uk, owner)
+                if old is owner:
+                    continue
+                if type(old) is _SharedOwners:
+                    if old[-1] is not owner:
+                        old.append(owner)
+                elif old[0] != gen:
+                    owners[uk] = owner
+                else:
+                    owners[uk] = _SharedOwners((old, owner))
+        self._pending_units.clear()
+        self._uncached_units.clear()
 
     def _mismatch(self, what: str) -> None:
         self.mismatches += 1
@@ -971,7 +991,8 @@ class ArbMemo:
         self.sigs.clear()
         self._unit_val.clear()
         self._unit_gen.clear()
-        self._event_units.clear()
+        self._pending_units.clear()
+        self._uncached_units.clear()
         self._part_sigs.clear()
         self._memo_peak = 0
         self._sigs_peak = 0
@@ -1024,7 +1045,8 @@ class ArbMemo:
             self.memo.clear()
             self._unit_val.clear()
             self._unit_gen.clear()
-            self._event_units.clear()
+            self._pending_units.clear()
+            self._uncached_units.clear()
             self._memo_peak = 0
             self._unit_peak = 0
             self.size = 0
@@ -1060,8 +1082,8 @@ class ArbMemo:
                     tuple((mid, n.score, n.league) for mid, n in proof.native.items()))
             # Číselné jednotky nižšie sú bez identity, ale výsledok zápasu ňou nesmie prežiť.
             ekey = ("event", ev.sport, identity_key, ev.registry_revision, tuple(sig.values()))
-            slot = self._slot(ekey)
-            rows = slot.get(pk) if slot is not None else None
+            entry = self._entry(ekey)
+            rows = entry[1].get(pk) if entry is not None else None
             if rows is not None:
                 self.hits += 1
                 if rows:
@@ -1070,14 +1092,13 @@ class ArbMemo:
             kids: list = []
             res, rows = self._event(ev, sig, fpk, pk, args, max_age_sec, books, exclude, now, kids)
             found.extend(res)
-            if rows is None or slot is None:
+            if rows is None or entry is None:
                 self.uncached += 1
+                self._uncached_units.update(kids)
             else:
                 self.misses += 1
-                self._store(slot, pk, rows)
-                if kids:
-                    prev_kids = self._event_units.get(ekey)
-                    self._event_units[ekey] = tuple(kids) if prev_kids is None else prev_kids + tuple(kids)
+                self._store(entry[1], pk, rows)
+                self._pending_units.append((entry, kids))
         found.sort(key=lambda s: s.profit_pct, reverse=True)
         self.find_calls += 1
         check = (phase, bool(exclude))
@@ -1096,20 +1117,15 @@ class ArbMemo:
         """Zmenený zápas: časti z pamäte, zvyšok výpočtom. Vráti (surebety, riadky celého zápasu alebo None);
         do `kids` pridá kľúče použitých častí."""
         fresh = arbitrage._fresh_view(ev, max_age_sec, now, books, exclude)
-        gen = self.gen
-        u_val, u_gen = self._unit_val, self._unit_gen
+        u_val = self._unit_val
         fuk = (fpk, sig.get("h2h_regtime"), sig.get("h2h"))
         bad = u_val.get(fuk)
-        if bad is not None:
-            u_gen[fuk] = gen
-            kids.append(fuk)
-        else:
+        if bad is None:
             bad = frozenset(arbitrage.flipped_books(ev, fresh))
             self._reserve()
             u_val[fuk] = bad
-            u_gen[fuk] = gen
             self.size += 1
-            kids.append(fuk)
+        kids.append(fuk)
         bad_key = tuple(sorted(bad)) if bad else ()
         filt = arbitrage._filt_view(fresh, bad)
         found: list[Surebet] = []
@@ -1136,7 +1152,6 @@ class ArbMemo:
                         part = None
                         uk = None
                     if part is not None:
-                        u_gen[uk] = gen
                         kids.append(uk)
                         self.unit_hits += 1
                         m_items.append((m, uk, part, True))
@@ -1165,7 +1180,6 @@ class ArbMemo:
                         if part is not None and uk is not None:
                             self._reserve()
                             u_val[uk] = part
-                            u_gen[uk] = gen
                             self.size += 1
                             kids.append(uk)
                     if part is None:
@@ -1189,7 +1203,6 @@ class ArbMemo:
                 part = None
                 uk = None
             if part is not None:
-                u_gen[uk] = gen
                 kids.append(uk)
                 self.unit_hits += 1
                 sbs = [_build(ev, r) for r in part] if part else []
@@ -1200,7 +1213,6 @@ class ArbMemo:
                 if part is not None and uk is not None:
                     self._reserve()
                     u_val[uk] = part
-                    u_gen[uk] = gen
                     self.size += 1
                     kids.append(uk)
             if part is None:
@@ -1260,12 +1272,12 @@ class ArbMemo:
         for ev, sig in zip(events, sigs):
             if sig is None:
                 continue
-            slot = self._slot(("event", ev.sport, ev.registry_revision, *sig.values()))
-            k = slot.get(pk) if slot is not None else None
+            entry = self._entry(("event", ev.sport, ev.registry_revision, *sig.values()))
+            k = entry[1].get(pk) if entry is not None else None
             if k is None:
                 k = arbitrage._undated([ev], max_age_sec, books, exclude, now)
-                if slot is not None:
-                    self._store(slot, pk, k)
+                if entry is not None:
+                    self._store(entry[1], pk, k)
             n += k
         self.undated_calls += 1
         if self.check_every and self.undated_calls % self.check_every == 0:
@@ -1286,21 +1298,16 @@ class ArbMemo:
             self._memo_peak = len(memo)
         stale_m = [k for k, e in memo.items() if e[0] != gen]
         if stale_m:
-            eu = self._event_units
             live_m = len(memo) - len(stale_m)
             if live_m == 0:
                 memo.clear()
-                eu.clear()
                 self._memo_peak = 0
             elif live_m < (self._memo_peak >> 2):
-                new_m = {k: e for k, e in memo.items() if e[0] == gen}
-                self.memo = new_m
-                self._event_units = {k: uks for k, uks in eu.items() if k in new_m}
+                self.memo = {k: e for k, e in memo.items() if e[0] == gen}
                 self._memo_peak = live_m
             else:
                 for k in stale_m:
                     del memo[k]
-                    eu.pop(k, None)
 
         sigs = self.sigs
         if len(sigs) > self._sigs_peak:
@@ -1318,11 +1325,23 @@ class ArbMemo:
                 for k in stale_s:
                     del sigs[k]
 
+        self._bind_units()
         u_gen = self._unit_gen
         u_val = self._unit_val
         if len(u_gen) > self._unit_peak:
             self._unit_peak = len(u_gen)
-        stale_u = [uk for uk, g in u_gen.items() if g != gen]
+        stale_u = []
+        for uk, owner in u_gen.items():
+            if type(owner) is _SharedOwners:
+                live = [e for e in owner if e[0] == gen]
+                if not live:
+                    stale_u.append(uk)
+                elif len(live) == 1:
+                    u_gen[uk] = live[0]
+                elif len(live) != len(owner):
+                    owner[:] = live
+            elif owner[0] != gen:
+                stale_u.append(uk)
         if stale_u:
             live_u = len(u_gen) - len(stale_u)
             if live_u == 0:
@@ -1330,7 +1349,9 @@ class ArbMemo:
                 u_val.clear()
                 self._unit_peak = 0
             elif live_u < (self._unit_peak >> 2):
-                new_ug = {uk: g for uk, g in u_gen.items() if g == gen}
+                # Po preriedení zdieľaných častí stačí skontrolovať prvého vlastníka.
+                new_ug = {uk: e for uk, e in u_gen.items()
+                          if (e[0][0] if type(e) is _SharedOwners else e[0]) == gen}
                 self._unit_gen = new_ug
                 self._unit_val = {uk: u_val[uk] for uk in new_ug}
                 self._unit_peak = live_u
