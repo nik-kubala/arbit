@@ -1010,7 +1010,8 @@ class PilotLedgerBridge:
                 tx.account = row['id']
                 if (row['reconciled_us'] or 0) > observed:
                     raise ValueError('superseded')
-                if db.execute('SELECT 1 FROM entries x JOIN events e ON e.seq=x.seq WHERE x.account=? AND e.effective_us>?',
+                if db.execute(f'SELECT 1 FROM entries x JOIN {_bt_journal.ACCOUNTING_EVENTS} e ON e.seq=x.seq '
+                              'WHERE x.account=? AND e.effective_us>?',
                               (tx.account, observed)).fetchone():
                     raise ValueError('newer_entry')
                 sums = accounts._sums(db, tx.account)

@@ -7,6 +7,34 @@ from .bettracker_commands import AUTHORITY, MAX_INT, require, validate_data
 from .bettracker_store import BetError, _json
 
 
+# Staršia v2 účtovala čiastočný odpis k rozhodnutiu. Pre podpísané položky
+# aj účinné fakty čítame čas z toho istého pôvodného dokladu, aj pri storne.
+# Nikdy nehľadáme neskoršiu náhradu: výsledok musí platiť aj pri starom pine.
+ACCOUNTING_EVENTS = """(
+    SELECT e.seq, e.event_id, e.request_id, e.n, e.kind, e.actor, e.op, e.ticket, e.account,
+           COALESCE(CASE WHEN e.kind IN ('decision','correct') THEN (
+               SELECT json_extract(d.data,'$.debited_us')
+               FROM events d JOIN entries x ON x.seq=d.seq
+               WHERE d.seq=COALESCE(e.reverses,e.seq) AND d.seq<=e.seq
+                 AND d.kind='decision' AND d.ticket=e.ticket AND d.account=e.account
+                 AND d.effective_us=json_extract(d.data,'$.decided_us')
+                 AND json_type(d.data,'$.reopen_pending')='true'
+                 AND json_type(d.data,'$.debited_us')='integer'
+                 AND json_extract(d.data,'$.debited_us') BETWEEN 1 AND d.recorded_us
+                 AND json_type(d.data,'$.debit_minor')='integer'
+                 AND x.kind='reopen_debit' AND x.ticket=d.ticket AND x.account=d.account
+                 AND x.cash<0 AND x.cash=-json_extract(d.data,'$.debit_minor')
+                 AND json_type(d.evidence,'$.type')='text'
+                 AND json_extract(d.evidence,'$.type') NOT IN ('','operator_attestation','helper_observation')
+                 AND json_type(d.evidence,'$.reference')='text' AND json_extract(d.evidence,'$.reference')<>''
+                 AND json_type(d.evidence,'$.at_us')='integer'
+                 AND json_extract(d.evidence,'$.at_us') BETWEEN 1 AND d.recorded_us
+           ) END, e.effective_us) AS effective_us,
+           e.recorded_us, e.evidence, e.data, e.reverses
+    FROM events e
+)"""
+
+
 def new_id():
     return str(uuid.uuid4())
 

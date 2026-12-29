@@ -29,8 +29,12 @@ import sqlite3
 import sys
 import tempfile
 import uuid
+from datetime import datetime
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 # --- importy z Main stromu cez PYTHONPATH (žiadne hardcoded cesty) ---------
 from surebet.inspector.tests_bettracker_flow import Flow
@@ -390,6 +394,212 @@ def test_integrated_book_direct(tmp: Path):
         ledger.close()
 
 
+def _paid_parts(ledger, start, book="fortuna", parts=1):
+    from surebet.inspector.redesign.tests_bettracker_accounts import rules
+
+    account = configure(ledger, book, start)
+    cost = rules()["stake_min"]
+    ext = _cmd(ledger, "record_external", dict(
+        account=account, submission="accepted",
+        snapshot=dict(sport="tennis", home="A", away="B", canonical_market="h2h"),
+        native=dict(bookmaker=book, outcome="home", description="test"),
+        details=dict(external_id="sample", accepted_minor=parts * cost, accepted_odds="2",
+                     accepted_us=start + 1, evidence=_ev("accepted", at_us=start + 1))))["detail"]
+    ids = dict(op=ext["op"], ticket=ext["ticket"])
+    credits = []
+    for i in range(parts):
+        decision = _cmd(ledger, "decision", dict(
+            result="won", cost_minor=cost, decided_us=start + 2,
+            evidence=_ev(f"won-{i}", at_us=start + 2)), **ids)["detail"]
+        credit = dict(decision_seq=decision["seq"], cost_minor=cost, gross_minor=2 * cost,
+                      fee_minor=1, credited_us=start + 3)
+        seq = _cmd(ledger, "credit", dict(credit, evidence=_ev(f"paid-{i}", at_us=start + 3)),
+                   **ids)["detail"]["seq"]
+        credits.append((seq, credit))
+    assert _acc(ledger, account)["eligible"]
+    return account, ids, credits
+
+
+def _old_v2_times(*, omit=None):
+    """Reproduce inserts from pre-fix v2, including reversals. Keep insert-only triggers."""
+    from surebet.inspector.redesign.bettracker_journal import Transaction
+    insert = Transaction.event
+
+    def old_insert(tx, kind, data, **kw):
+        if kind == "decision" and data.get("reopen_pending"):
+            kw["effective_us"] = data["decided_us"]
+            if omit == "debited_us":
+                data = {k: v for k, v in data.items() if k != omit}
+            elif omit:
+                kw["evidence"] = {k: v for k, v in kw["evidence"].items() if k != omit}
+        if kw.get("reverses"):
+            kw["effective_us"] = tx.get("events", kw["reverses"])["effective_us"]
+        return insert(tx, kind, data, **kw)
+
+    return patch.object(Transaction, "event", old_insert)
+
+
+def _check_cutoff(ledger, pin, cutoff, expected):
+    # Independent signed audit, including reversed entries, vs active facts at this pin.
+    filters = {"to": cutoff, "as_of_seq": pin}
+    audit = ledger.read("audit", filters)
+    assert not audit["next_cursor"]
+    assert sum(x["cash"] for e in audit["items"] for x in e["entries"]) == expected
+    row, = ledger.read("report", dict(filters, period="day"))["totals_by_currency"]
+    assert row["cash"] == row["capital"] == expected
+
+
+def _check_csv(ledger, account, midnight, expected):
+    from surebet.inspector.redesign import bettracker_statements as statements
+
+    value = format(Decimal(expected).scaleb(-2), ".2f").replace(".", ",")
+    raw = f"Dátum;Typ;Zostatok;Zmena zostatku\n{midnight} 00:00:00;Zostatok;{value};\n".encode()
+    parsed = statements.parse_statement_bytes(raw, "test.csv", bookmaker="fortuna")
+    args = dict(bookmaker="fortuna", filename="test.csv", account_id=account)
+    preview = statements.preview_statement_reconciliation(ledger, rows=parsed, **args)
+    snapshot, = preview["balance_snapshots"]
+    assert snapshot["matched"] and not snapshot["can_infer_acceptance"]
+    result = statements.confirm_statement_bytes(
+        ledger, raw_bytes=raw, preview_id=preview["preview_id"], selections=[], request_id=str(uuid.uuid4()),
+        confirm_balance_reconcile=dict(confirmed=True, row_id=snapshot["row_id"], reason="test"), **args)
+    assert result["balance_reconcile"]["matched"]
+
+
+def test_partial_reopen_day(tmp):
+    from surebet.inspector.redesign.bettracker_accounts import _sums
+
+    for month, day in ((3, 29), (10, 25)):
+        local = datetime(2026, month, day, tzinfo=ZoneInfo("Europe/Bratislava"))
+        midnight = int(local.timestamp()) * 1_000_000
+        after = int(local.replace(hour=3, minute=30).timestamp()) * 1_000_000
+        before = midnight - 1
+        for decided, debited in ((before, after), (after, before)):
+            path = tmp / f"{decided}.db"
+            migrate(None, path, now=before - 20)
+            with Ledger(path, now=lambda: after + 2) as ledger:
+                acc, ids, ((credit, fields),) = _paid_parts(ledger, before - 10)
+                initial = _acc(ledger, acc)["cash"]
+                debit = fields["cost_minor"]
+                data = dict(result="lost", cost_minor=debit, reopens_seq=credit, decided_us=decided,
+                            debit_minor=debit, evidence=_ev("debit", at_us=after + 1))
+                _expect_code(lambda: _cmd(ledger, "decision", data, **ids), "invalid_request")
+                out = _cmd(ledger, "decision", dict(data, debited_us=debited), **ids)
+                seq = out["detail"]["seq"]
+                with ledger.locked() as db:
+                    assert db.execute("SELECT effective_us FROM events WHERE seq=?", (seq,)).fetchone()[0] == debited
+                    assert _sums(db, acc, since=midnight)["cash"] == (-debit if debited == after else 0)
+                ticket, = ledger.read("tickets")["items"]
+                assert ticket["decisions"][-1]["decided_us"] == decided
+                assert ticket["reopen_debits"][0]["at_us"] == debited and ticket["result"] == "won"
+                expected = initial - (debit if debited == before else 0)
+                _check_cutoff(ledger, out["summary"]["last_seq"], midnight, expected)
+                _check_csv(ledger, acc, local.date().isoformat(), expected)
+                daily, = ledger.read("daily")["accounts"]
+                assert daily["capital"] == initial - debit and daily["pnl"] == daily["settled_cost"] == 0
+                assert not _acc(ledger, acc)["eligible"]
+
+
+def test_partial_reopen_old_pins(tmp):
+    t = int(datetime(2026, 3, 29, tzinfo=ZoneInfo("Europe/Bratislava")).timestamp()) * 1_000_000
+    path = tmp / "old.db"
+    migrate(None, path, now=t - 20)
+    with Ledger(path, now=lambda: t + 10) as ledger, _old_v2_times():
+        acc, ids, ((c1, fields), (c2, _)) = _paid_parts(ledger, t - 10, parts=2)
+        initial = _acc(ledger, acc)["cash"]
+        cost = fields["cost_minor"]
+        first = dict(result="lost", cost_minor=cost, reopens_seq=c1, decided_us=t + 1,
+                     debited_us=t - 1, debit_minor=cost)
+        second = dict(first, reopens_seq=c2, decided_us=t - 1, debited_us=t + 1)
+        a = _cmd(ledger, "decision", dict(first, evidence=_ev("a", at_us=t + 2)), **ids)
+        _check_csv(ledger, acc, "2026-03-29", initial - cost)
+        assert not _cmd(ledger, "reconcile", dict(
+            account=acc, statement_minor=initial, observed_us=t, reason="test",
+            evidence=_ev("wrong", "account_statement", t + 2)))["detail"]["matched"]
+        b = _cmd(ledger, "decision", dict(second, evidence=_ev("b", at_us=t + 2)), **ids)
+        replay = _cmd_correct(ledger, c1, _ev("replay", at_us=t + 3), dict(fields, credited_us=t - 5))
+        assert replay["detail"]["replayed"] == 4
+        with ledger.locked() as db:
+            original = db.execute("SELECT * FROM events ORDER BY seq").fetchall()
+    with Ledger(path, now=lambda: t + 20) as ledger:
+        # Equal opposing errors cancel in the total. Check each payment and its reversal.
+        pin = replay["summary"]["last_seq"]
+        ticket, = ledger.read("tickets", {"as_of_seq": pin})["items"]
+        one, two = ticket["reopen_debits"]
+        assert (one["at_us"], two["at_us"]) == (t - 1, t + 1)
+        curve = ledger.read("bankroll")["by_currency"][0]["equity_curve"]
+        times = {p["seq"]: p["at_us"] for p in curve}
+        assert (times[one["seq"]], times[two["seq"]]) == (t - 1, t + 1)
+        _check_csv(ledger, acc, "2026-03-29", initial - cost)
+        replacement = dict(first, reopens_seq=replay["detail"]["seq"], debited_us=t + 2)
+        moved = _cmd_correct(ledger, one["seq"], _ev("move", at_us=t + 11), replacement)
+        zero = _cmd_correct(ledger, moved["detail"]["seq"], _ev("zero", at_us=t + 12),
+                            dict(replacement, debit_minor=0))
+        full = _cmd_correct(ledger, zero["detail"]["seq"], _ev("full", at_us=t + 13),
+                            dict(replacement, debit_minor=fields["gross_minor"] - fields["fee_minor"]))
+        for out in (a, b, replay):
+            _check_cutoff(ledger, out["summary"]["last_seq"], t, initial - cost)
+        for out in (moved, zero, full):
+            _check_cutoff(ledger, out["summary"]["last_seq"], t, initial)
+        with ledger.locked() as db:
+            assert db.execute("SELECT * FROM events WHERE seq<=? ORDER BY seq", (pin,)).fetchall() == original
+            assert db.execute("SELECT effective_us FROM events WHERE reverses=?", (one["seq"],)).fetchone()[0] == t - 1
+        reversals = {e["reverses"]: e["effective_us"] for e in ledger.read("audit", {"kind": "correct"})["items"]}
+        assert reversals[a["detail"]["seq"]] == reversals[one["seq"]] == t - 1
+        assert reversals[b["detail"]["seq"]] == reversals[two["seq"]] == t + 1
+        audit = ledger.read("audit", {"q": "reopen_pending", "to": t})
+        assert {e["seq"] for e in audit["items"]} == {a["detail"]["seq"], one["seq"]}
+        assert _cmd(ledger, "reconcile", dict(account=acc, statement_minor=initial, observed_us=t,
+                    evidence=_ev("check", "account_statement", t + 14), reason="test"))["detail"]["matched"]
+        assert not _acc(ledger, acc)["eligible"]
+
+
+def test_partial_reopen_incomplete_proof(tmp):
+    t = 1_800_000_000_000_000
+    for missing in ("debited_us", "reference", "type", "at_us"):
+        path = tmp / f"{missing}.db"
+        migrate(None, path, now=t - 20)
+        with Ledger(path, now=lambda: t + 10) as ledger, _old_v2_times(omit=missing):
+            acc, ids, ((credit, fields),) = _paid_parts(ledger, t - 10)
+            _cmd(ledger, "decision", dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
+                 decided_us=t + 1, debited_us=t - 1, debit_minor=1, evidence=_ev("doc", at_us=t + 2)), **ids)
+            # Never move an old entry on incomplete evidence; its review stays open.
+            ticket, = ledger.read("tickets")["items"]
+            assert ticket["reopen_debits"][0]["at_us"] == t + 1
+            pin = ledger.read("overview")["last_seq"]
+            _expect_code(lambda: _cmd_correct(ledger, credit, _ev("fix", at_us=t + 3),
+                                             dict(fields, credited_us=t - 5)), "invalid_request")
+            assert ledger.read("overview")["last_seq"] == pin
+            assert not _acc(ledger, acc)["eligible"]
+
+
+def test_partial_reopen_sync(tmp):
+    from surebet.execution.pilot_ledger import PilotLedgerBridge
+    from surebet.execution.pilot_store import PilotStore
+    from surebet.execution.tests_r46_sync import verified_check
+
+    t = 1_800_000_000_000_000
+    path = tmp / "sync.db"
+    migrate(None, path, now=t - 20)
+    with Ledger(path, now=lambda: t + 10) as ledger, PilotStore(":memory:", env={}, clock=lambda: t / 1e6 - 2) as store:
+        store.update_config({"mode": "dry_run"})
+        acc, ids, ((credit, fields),) = _paid_parts(ledger, t - 10, book="nike")
+        raw = dict(bookmaker="NikeSK", status="logged_in", logged_in=True, checked_at=t / 1e6,
+                   currency="EUR", balance_minor=_acc(ledger, acc)["cash"])
+        session = verified_check(store, raw["bookmaker"], raw, lambda: raw["checked_at"])
+        with _old_v2_times():
+            _cmd(ledger, "decision", dict(result="lost", cost_minor=fields["cost_minor"], reopens_seq=credit,
+                 decided_us=t - 1, debited_us=t + 1, debit_minor=1, evidence=_ev("late", at_us=t + 2)), **ids)
+        pin = ledger.read("overview")["last_seq"]
+        with store.session_action() as owner:
+            try:
+                PilotLedgerBridge(ledger).sync_live_account(session, proof=store.sync_proof(session, owner, 0))
+            except ValueError as exc:
+                assert str(exc) == "newer_entry"
+            else:
+                raise AssertionError("Sync missed a debit after the observation")
+        assert ledger.read("overview")["last_seq"] == pin
+
+
 def run():
     # samostatné adresáre (migrate má rád existujúci 0700 adresár)
     def _case(fn, name):
@@ -401,6 +611,10 @@ def run():
 
     _case(lambda b: test_v1_settled_win_migration(b), "v1-settled-win")
     _case(lambda b: test_integrated_book_direct(b), "integrated-book-15.2")
+    _case(test_partial_reopen_day, "partial-reopen-day")
+    _case(test_partial_reopen_old_pins, "partial-reopen-old-pins")
+    _case(test_partial_reopen_incomplete_proof, "partial-reopen-incomplete-proof")
+    _case(test_partial_reopen_sync, "partial-reopen-sync")
     print("§15.1–2 história prešla")
 
 

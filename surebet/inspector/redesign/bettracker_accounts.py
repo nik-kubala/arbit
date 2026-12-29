@@ -14,6 +14,7 @@ import sqlite3
 import uuid
 from decimal import Decimal, InvalidOperation
 
+from .bettracker_journal import ACCOUNTING_EVENTS
 from .bettracker_reports import boundaries as _boundaries, completed_weeks as _completed_weeks, verdict_metrics
 from .bettracker_store import V2_BOOK_KEYS, BetError, _json
 
@@ -75,7 +76,7 @@ def _sums(db, account, *, since=None, until=None, op=None):
            f" AND rd.reverses IS NULL AND NOT EXISTS"
            f" (SELECT 1 FROM events r2 WHERE r2.reverses=rd.seq))"
            f" THEN -x.pnl ELSE 0 END),0) loss"
-           f" FROM entries x JOIN events e ON e.seq=x.seq WHERE x.account=?"
+           f" FROM entries x JOIN {ACCOUNTING_EVENTS} e ON e.seq=x.seq WHERE x.account=?"
            f" AND {_EFFECTIVE}")
     params = [account]
     if since is not None:
@@ -161,7 +162,7 @@ def _health(db, account, rules, rev, now_us):
     for start, end in _completed_weeks(now_us, rules["health_weeks"]):
         w = _diag(db, account, start, end)
         seqs = db.execute(
-            f"SELECT x.seq, x.pnl, x.settled_cost FROM entries x JOIN events e"
+            f"SELECT x.seq, x.pnl, x.settled_cost FROM entries x JOIN {ACCOUNTING_EVENTS} e"
             f" ON e.seq=x.seq WHERE x.account=? AND {_EFFECTIVE}"
             " AND e.effective_us>=? AND e.effective_us<? ORDER BY x.seq, x.line",
             (account, start, end)).fetchall()
@@ -524,10 +525,10 @@ def _cash(tx, data):
 
 def _book_at(db, account, observed_us):
     row = db.execute(
-        f"SELECT COALESCE(SUM(x.cash),0) c FROM entries x JOIN events e ON e.seq=x.seq"
+        f"SELECT COALESCE(SUM(x.cash),0) c FROM entries x JOIN {ACCOUNTING_EVENTS} e ON e.seq=x.seq"
         f" WHERE x.account=? AND {_EFFECTIVE} AND e.effective_us<=?",
         (account, observed_us)).fetchone()
-    return row["c"]
+    return row[0]
 
 
 def _reconcile(tx, data):

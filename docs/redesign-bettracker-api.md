@@ -180,6 +180,9 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
 - `operations`, `plans`, `tickets`, `holds` a `attempts` oddeľujú zámer, jednu
   externú transakciu a jej výsledok. Skutočné prijatie s referenciou odpíše
   prijatú sumu a vytvorí obrat. Rozhodnutie a pripísanie platby sú rôzne udalosti.
+- Pri čiastočnom spore účtuj nenulový odpis aj jeho storno k doloženému `debited_us`.
+  Čas rozhodnutia `decided_us` ostáva samostatný. Aj pri starších záznamoch v2
+  používajú výkaz a audit čas pohybu bez prepisu denníka. Spor nemení P/L ani istinu.
 - `payments`, `reviews`, `commands`, `events` a `entries` uchovávajú platby,
   kontroly, výsledky príkazov a audit. Oprava potrebuje pôvodné `seq`, dôvod,
   doklad a náhradu; reverz nemení pôvodnú udalosť. Nevkladaj osobné doklady,

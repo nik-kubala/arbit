@@ -13,6 +13,8 @@ from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 
 from ...server.collection_ops import BOOKS
+from .bettracker_commands import integer, validate_data
+from .bettracker_journal import ACCOUNTING_EVENTS
 from .bettracker_store import BetError, _json
 
 __all__ = ["apply", "effective_decisions"]
@@ -508,9 +510,14 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
             event_data["reopen_reversed"] = True
             _reopen_operation(tx, op_id, seq, "reopened")
         else:
+            if debit:
+                # Pri replayi závislej položky preflight overil iba hlavu opravy.
+                integer(fields.get("debited_us"), 1, tx.now)
+                validate_data("evidence", evidence, tx.now)
             seq = tx.event("decision", {**event_data, "reopen_pending": True},
                            op=op_id, ticket=tid, account=acct,
-                           effective_us=fields["decided_us"], evidence=evidence)
+                           effective_us=fields["debited_us"] if debit else fields["decided_us"],
+                           evidence=evidence)
             if debit:
                 # doložený spätný odpis je skutočný pohyb hotovosti; rozpis
                 # istiny ostáva sporom, preto settled/open_cost nemeníme.
@@ -1175,11 +1182,15 @@ def _dep_evidence(dep):
 
 def _reversal_event(tx, e, reason):
     """Vlastný reverzný event pre jeden článok reťazca (entries negované)."""
+    effective = e["effective_us"]
+    if e["_data"].get("reopen_pending"):
+        effective = tx.db.execute(f"SELECT effective_us FROM {ACCOUNTING_EVENTS} WHERE seq=?",
+                                  (e["seq"],)).fetchone()[0]
     seq = tx.event("correct",
                    {"target_seq": e["seq"], "reason": reason,
                     "replaces_kind": e["kind"]},
                    op=e["op"], ticket=e["ticket"], account=e["account"],
-                   effective_us=e["effective_us"], evidence=None,
+                   effective_us=effective, evidence=None,
                    reverses=e["seq"])
     for en in _entries_of(tx, e["seq"]):
         tx.entry(seq, en["account"], en["ticket"], kind="correction_reversal",
