@@ -203,6 +203,13 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   podania bez ohľadu na poradie stĺpcov. Uzavretie nedokazuje vyhodnotenie.
   Ak sa časy líšia, zostatok na tikete nemá jednoznačný čas (`ambiguous_balance_time`)
   a neslúži na potvrdenie ani na určenie rozporu.
+- Pri `legacy_confirm` s `basis=settled` je pôvodné vyrovnanie už v počiatočnej
+  hotovosti. Znovuotvorenie prehry obnoví celú jej istinu v O. Pri rozdelení
+  uberá každá ďalšia prehra svoju časť z O; pri `void` zostáva táto časť v O
+  až do doloženého kreditu. Ten zvýši C o čistú platbu a zníži O o jej istinu.
+  Ak stará kniha nesedí, over doklady a cez `correct` oprav dotknutý verdikt
+  alebo kredit. Pôvodnú prehru kvôli rozdeleniu nezmenšuj. Detail operácie
+  k starému `as_of_seq` zachová vtedy zaúčtovanú expozíciu.
 - `adjust` účtuje rozdiel k `observed_us` výpisu. Musí sedieť s pôvodnou
   nezhodou aj s aktuálnou knihou k tomuto času. Ak sa rozdiel zmenil alebo už
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
