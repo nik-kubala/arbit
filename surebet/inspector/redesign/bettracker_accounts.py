@@ -569,7 +569,7 @@ def _reconcile(tx, data):
             "book_minor": book, "review": review}
 
 
-def _adjust(tx, data, *, effective_us=None):
+def _adjust(tx, data):
     acc = data.get("account") or tx.account
     tx.get("accounts", acc)
     difference, review_id = data.get("difference_minor"), data.get("review")
@@ -579,7 +579,7 @@ def _adjust(tx, data, *, effective_us=None):
     if review is None:
         raise BetError("not_found", 404, "Review nenájdené")
     review = dict(review)
-    if review.get("account") != acc or not str(review.get("reason", "")).startswith("reconcile"):
+    if review.get("account") != acc or review["reason"] != "reconcile_mismatch":
         raise _invalid("Review nepatrí k tomuto účtu a rekonciliácii")
     evidence = data.get("evidence") or {}
     ref = evidence.get("reference")
@@ -601,10 +601,29 @@ def _adjust(tx, data, *, effective_us=None):
     if unknown:
         raise BetError("not_actionable", 422,
                        "Úprava je zakázaná, kým existujú neisté tikety účtu")
+    # A fresh account version does not prove that the original discrepancy still exists.
+    source = tx.db.execute(
+        f"SELECT e.effective_us, json_extract(e.data,'$.statement_minor') statement_minor"
+        f" FROM events e WHERE e.seq=? AND e.account=? AND e.kind='reconcile' AND {_EFFECTIVE}"
+        " AND json_extract(e.data,'$.matched')=0"
+        " AND json_extract(e.data,'$.observed_us')=e.effective_us"
+        " AND json_extract(e.data,'$.difference_minor')=?",
+        (review["opened_seq"], acc, difference)).fetchone()
+    if (not source or not _is_int(source["statement_minor"])
+            or source["statement_minor"] - _book_at(tx.db, acc, source["effective_us"]) != difference):
+        raise _transition("Rozdiel už nezodpovedá výpisu. Zopakujte rekonciliáciu.")
+    observed = source["effective_us"]
+    # A later adjustment is outside _book_at(observed); backdating would count it twice
+    # or invalidate a later matched statement. Ordinary later cash movements stay separate.
+    if tx.db.execute(
+            f"SELECT 1 FROM events e WHERE e.account=? AND e.effective_us>? AND {_EFFECTIVE}"
+            " AND (e.kind='adjust' OR (e.kind='reconcile' AND json_extract(e.data,'$.matched')=1))"
+            " LIMIT 1", (acc, observed)).fetchone():
+        raise _transition("Účet má novšiu úpravu alebo zhodný výpis. Overte aktuálny výpis.")
     seq = tx.event("adjust",
                    {"account": acc, "difference_minor": difference,
                     "review": review_id, "reason": data.get("reason", "")},
-                   account=acc, evidence=evidence, effective_us=effective_us)
+                   account=acc, evidence=evidence, effective_us=observed)
     tx.entry(seq, acc, kind="adjust", cash=difference)
     tx.db.execute("INSERT INTO payments(account,reference,decision_seq,event_seq)"
                   " VALUES (?,?,NULL,?)", (acc, ref, seq))
