@@ -7095,16 +7095,21 @@ class BaseBrowserExecutionAdapter:
                 deadline = win_status.deadline_at if deadline is None else min(deadline, win_status.deadline_at)
             ordered = requested_at is None or eff_accepted_at_arg <= requested_at <= now
             if not ordered or not win_status.eligible or deadline is None or now >= deadline:
+                reason = "storno_clock_rollback" if not ordered else (win_status.reason or "storno_window_expired")
+                code = (AnomalyCode.STORNO_WINDOW_EXPIRED if reason in ("storno_window_expired", "event_already_started")
+                        else AnomalyCode.STORNO_FAILED)
+                remaining = max(0., deadline - now) if deadline is not None and math.isfinite(now) else None
                 seq = self._record_audit(
                     audit=eff_audit,
                     leg=leg,
                     state="STORNO",
                     action="error",
                     ticket_id=clean_tid,
-                    outcome="storno_window_expired",
-                    error_code=AnomalyCode.STORNO_WINDOW_EXPIRED.value,
-                    error=win_status.reason or ("storno_window_expired" if ordered else "storno_clock_rollback"),
-                    meta={"remaining_sec": win_status.remaining_sec, "window_seconds": self.storno_window_seconds},
+                    outcome=reason,
+                    error_code=code.value,
+                    error=reason,
+                    meta={"remaining_sec": remaining, "window_seconds": self.storno_window_seconds,
+                          "zero_storno_click": True, "zero_retry": True},
                 )
                 return StornoResult(
                     status=StornoStatus.STORNO_FAILED,
@@ -7114,8 +7119,8 @@ class BaseBrowserExecutionAdapter:
                     verified=False,
                     observed_at=now,
                     storno_window_seconds=self.storno_window_seconds,
-                    anomaly_code=AnomalyCode.STORNO_WINDOW_EXPIRED,
-                    reason=win_status.reason or "storno_window_expired",
+                    anomaly_code=code,
+                    reason=reason,
                     audit_step_seq=seq,
                 )
 
@@ -7403,30 +7408,55 @@ class BaseBrowserExecutionAdapter:
         click_timeout_ms = max(1000, min(int(confirm_timeout_s * 1000), 10000))
         last_wall = now
 
-        def remaining_click_ms(button: BrowserElement) -> int:
+        def click_budget(button: BrowserElement, *, confirm: bool, selector: Optional[str],
+                         before: Optional[bytes]) -> int | StornoResult:
+            """Check after the screenshot. Only a blocked first press proves zero clicks."""
             nonlocal last_wall
             if deadline is None:
                 return click_timeout_ms
             current = self._now(now_ts)
-            if not math.isfinite(current) or current < last_wall:
-                return 0
-            last_wall = current
-            remaining = min(deadline - current, deadline - now - (time.monotonic() - entered))
+            remaining = max(0., min(deadline - max(last_wall, current), deadline - now - (time.monotonic() - entered)))
             budget = min(click_timeout_ms, int(remaining * 1000))
-            # Hover, target checks and dispatch can outlive a driver timeout.
-            # The pinned browser target must reject late trusted events too.
-            if budget > 0 and isinstance(button, (PlaywrightElement, ActiveCdpElement)):
-                if not button.bind_storno_deadline(deadline, budget):
-                    return 0
-            return budget
+            if not math.isfinite(current) or current < last_wall:
+                reason = "storno_clock_rollback"
+            elif budget <= 0:
+                reason = "storno_window_expired"
+            else:
+                last_wall = current
+                if not isinstance(button, (PlaywrightElement, ActiveCdpElement)):
+                    return budget
+                # The pinned target also rejects late events during hover and dispatch.
+                try:
+                    if button.bind_storno_deadline(deadline, budget) is True:
+                        return budget
+                    reason = "storno_target_unverified"
+                except Exception:
+                    reason = "storno_deadline_bind_error"
 
-        trigger_ms = remaining_click_ms(storno_btn)
-        if trigger_ms <= 0:
-            return StornoResult(
-                status=StornoStatus.STORNO_FAILED, bookmaker=self._bookmaker, ticket_id=clean_tid,
-                dry_run=False, verified=False, observed_at=self._now(now_ts),
-                anomaly_code=AnomalyCode.STORNO_WINDOW_EXPIRED, reason="storno_window_expired",
+            code = AnomalyCode.STORNO_FAILED
+            if confirm:
+                code = AnomalyCode.UNCERTAIN
+            elif reason == "storno_window_expired":
+                code = AnomalyCode.STORNO_WINDOW_EXPIRED
+            seq = self._record_audit(
+                audit=eff_audit, leg=leg, state="STORNO_UNCERTAIN" if confirm else "STORNO",
+                action="storno_confirm" if confirm else "storno_click", selector=selector,
+                ticket_id=clean_tid, outcome="uncertain" if confirm else reason,
+                error_code=code.value, error=reason, before_screenshot=before,
+                meta={"remaining_sec": remaining, "zero_storno_click": not confirm,
+                      "zero_retry": True, "dual_proof_confirmed": False},
             )
+            return StornoResult(
+                status=StornoStatus.UNCERTAIN if confirm else StornoStatus.STORNO_FAILED,
+                bookmaker=self._bookmaker, ticket_id=clean_tid, dry_run=False, verified=False,
+                observed_at=current if math.isfinite(current) else last_wall,
+                storno_window_seconds=self.storno_window_seconds, storno_selector=storno_sel,
+                anomaly_code=code, reason=reason, session_health=health, audit_step_seq=seq,
+            )
+
+        trigger_ms = click_budget(storno_btn, confirm=False, selector=storno_sel, before=before_storno_png)
+        if isinstance(trigger_ms, StornoResult):
+            return trigger_ms
         try:
             storno_btn.click(timeout_ms=trigger_ms)
         except ElementClickInterceptedError as exc:
@@ -7616,7 +7646,6 @@ class BaseBrowserExecutionAdapter:
                     conf_label = _norm_text(conf_btn.inner_text())
                     before_conf_png = self._safe_screenshot()
                     dispatching = False
-                    confirm_ms = None
                     late_hit = None
                     try:
                         current = visible_confirmations()
@@ -7634,15 +7663,15 @@ class BaseBrowserExecutionAdapter:
                             # Only this check resets and captures the post-screenshot interception.
                             late_hit = self._last_hit_error
                             raise BrowserDriverError("storno_confirm_target_changed")
-                        confirm_ms = remaining_click_ms(conf_btn)
-                        if confirm_ms <= 0:
-                            raise BrowserDriverError("storno_window_expired")
+                        confirm_ms = click_budget(conf_btn, confirm=True, selector=conf_sel, before=before_conf_png)
+                        if isinstance(confirm_ms, StornoResult):
+                            return confirm_ms
                         dispatching = True
                         conf_btn.click(timeout_ms=confirm_ms)
                     except Exception as exc:
                         # The trigger was already pressed, even if confirmation was intercepted before dispatch.
                         intercepted = isinstance(exc, ElementClickInterceptedError)
-                        if not dispatching and confirm_ms is None:
+                        if not dispatching:
                             exc = BrowserDriverError("storno_confirm_target_unverified")
                         meta = {"zero_retry": True, "dual_proof_confirmed": False}
                         if intercepted:

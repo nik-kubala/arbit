@@ -286,6 +286,85 @@ class TestHitTargetObstruction(unittest.TestCase):
                     self.assertEqual(result.status, StornoStatus.DRY_RUN_HALT if case == "dry" else StornoStatus.UNCERTAIN)
                 self.assertFalse(result.verified)
 
+    def test_storno_entry_audit_uses_ticket_limit_and_distinguishes_clock_rollback(self):
+        for requested, deadline, reason, remaining in (
+            (1001., 1002., "storno_window_expired", 0.),
+            (1003., 1005., "storno_clock_rollback", 3.),
+        ):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp, AuditRecorder(
+                    audit_root=Path(tmp), bookmaker="FortunaSK", dry_run=True) as rec:
+                drv, state = _build_storno_driver()
+                res = FortunaSKAdapter(drv, audit=rec).cancel_leg_online(
+                    "FT-9001", accepted_at=1000., requested_at=requested, now_ts=1002.,
+                    ticket_storno_deadline_at=deadline, dry_run=True)
+                step = read_attempt(rec.attempt_dir).steps[-1]
+                self.assertEqual(res.status, StornoStatus.STORNO_FAILED)
+                self.assertEqual((res.reason, step["error"], step["outcome"]), (reason, reason, reason))
+                self.assertEqual(step["meta"]["remaining_sec"], remaining)
+                self.assertEqual(state["storno_clicks"], 0)
+
+    def test_storno_audits_failed_deadline_binding_and_slow_screenshots_at_both_presses(self):
+        from .driver import PlaywrightElement
+
+        for confirm in (False, True):
+            for fault, reason in (("slow_png", "storno_window_expired"), ("rollback", "storno_clock_rollback"),
+                                  ("refused", "storno_target_unverified"), ("error", "storno_deadline_bind_error")):
+                with self.subTest(confirm=confirm, fault=fault), tempfile.TemporaryDirectory() as tmp, AuditRecorder(
+                        audit_root=Path(tmp), bookmaker="FortunaSK", dry_run=False) as rec:
+                    drv, state = _build_storno_driver()
+                    triggers = drv.elements['[data-test="open-ticket-row"]'][-1].children['[data-test="storno-button"]']
+                    wall, elapsed = 1001., 0.
+                    screenshot = drv.screenshot
+
+                    def delayed_png(**kwargs):
+                        nonlocal wall, elapsed
+                        drv.screenshot = screenshot
+                        if fault == "slow_png":
+                            elapsed += 4.
+                        elif fault == "rollback":
+                            wall -= .5
+                        return screenshot(**kwargs)
+
+                    def inject(buttons):
+                        buttons[0].scroll_into_view = lambda: setattr(drv, "screenshot", delayed_png)
+                        if fault in ("refused", "error"):
+                            button = Mock(spec=PlaywrightElement, wraps=buttons[0])
+                            button.bind_storno_deadline = Mock(return_value=False, side_effect=(
+                                BrowserDriverError("private driver text") if fault == "error" else None))
+                            buttons[0] = button
+
+                    if confirm:
+                        show = triggers[0].on_click
+
+                        def show_confirm(el):
+                            show(el)
+                            inject(drv.elements['[data-test="confirm-storno"]'])
+
+                        triggers[0].on_click = show_confirm
+                    else:
+                        inject(triggers)
+                    guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                    adapter = FortunaSKAdapter(drv, pilot_guard=guard, clock=lambda: wall, audit=rec)
+                    with patch("surebet.execution.adapters.base.time.monotonic", new=lambda: elapsed):
+                        res = adapter.cancel_leg_online("FT-9001", accepted_at=1000., ticket_storno_deadline_at=1005.,
+                                                        expected_stake_eur=5, dry_run=False)
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (int(confirm), 0))
+                    self.assertEqual(res.status, StornoStatus.UNCERTAIN if confirm else StornoStatus.STORNO_FAILED)
+                    audit = read_attempt(rec.attempt_dir)
+                    step = audit.steps[-1]
+                    self.assertEqual(step["step_seq"], res.audit_step_seq)
+                    self.assertEqual(step["action"], "storno_confirm" if confirm else "storno_click")
+                    self.assertIn(reason, res.reason)
+                    self.assertIn(reason, step["error"])
+                    self.assertNotIn("private driver text", str(step))
+                    self.assertIsNone(step["marked_screenshot"])
+                    self.assertIs(audit.summary.storno["triggered"], confirm)
+                    self.assertTrue(step["meta"]["zero_retry"])
+                    if not confirm:
+                        self.assertTrue(step["meta"]["zero_storno_click"])
+                    if fault == "slow_png":
+                        self.assertEqual(step["meta"]["remaining_sec"], 0.)
+
     def test_storno_trigger_obstructed_before_first_press_is_audited_failure(self) -> None:
         for blocked_at in ("assert_hit_target", "click"):
             with self.subTest(blocked_at=blocked_at), tempfile.TemporaryDirectory() as tmp:

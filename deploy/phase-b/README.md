@@ -181,6 +181,12 @@ Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. K
 
 ## 6. Master kill-switch (hardcoded OFF) — priorita, arm a disarm
 
+**Kompatibilita storna pred LIVE:** klienta aj exec brokera nasaď spolu pri vypnutom LIVE.
+Nový broker odmietne LIVE `cancel_leg_online` od starého klienta bez `requested_at` a
+`ticket_storno_deadline_at`. Starý broker tieto polia od nového klienta ignoruje, takže
+nevynúti skorší termín tiketu. Pred povolením LIVE over rovnakú revíziu oboch procesov
+aj po prípadnom návrate na predošlú verziu. Pri nezhode nechaj LIVE vypnuté.
+
 ### Skutočná priorita konfigurácie (od predvolenej po konečnú bránu)
 
 1. **Predvolené hodnoty v `surebet-phase-b-exec.service`:** `Environment=PHASE_B_LIVE_EXECUTION=0`, `Environment=PHASE_B_EXECUTION_MODE=dry-run`, `Environment=SUREBET_PHASE_B_ALLOW_DIRECT=0`, `Environment=PREFILL_PROXY_FAIL_CLOSED=1`, `Environment=PHASE_B_REQUIRE_HW_SENTINEL=1`, `Environment=PHASE_B_MIN_MEM_AVAILABLE_GIB=12`.
