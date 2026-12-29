@@ -188,6 +188,14 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   nezhodou aj s aktuálnou knihou k tomuto času. Ak sa rozdiel zmenil alebo už
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
   Pri rovnakom čase rozhoduje poradie `seq` vrátane náhrad úpravy.
+- Pre nové riziko musí posledná zhoda pri uloženom `reconciled_us` stále sedieť
+  s účinnými pohybmi do `observed_us` **vrátane**. Pri rovnakom čase rozhoduje
+  najvyššie `seq` zhodného výpisu. Pri rozpore ukáže prehľad `reconciled_us: null`;
+  účet nemožno aktivovať ani započítať do kapitálu plánu. Po obnove zo zálohy
+  taká zhoda nestačí na `resume`. Doložené fakty zapisuj ďalej. Keď súčet opäť
+  súhlasí alebo potvrdíš zhodný výpis s rovnakým či novším časom, táto prekážka
+  zanikne. Naďalej platí limit veku. Čítanie nemení žurnál, odpovede príkazov
+  ani `as_of_seq`. Pri starom časovom údaji bez udalosti sa nové pravidlo neuplatní.
 - Výkazy používajú `Europe/Bratislava`, týždeň od pondelka, dátumy `[od, do)`.
   Pri dvojznačnom čase zvoľ posun. Obrat patrí do dátumu prijatia, výsledok do
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×

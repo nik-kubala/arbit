@@ -210,7 +210,8 @@ def _test_ledger(tmp, clock):
     ledger = Ledger(path, now=now)
     if new:
         for book in ("fortuna", "nike"):
-            bt_configure(ledger, book, now())
+            # The frozen clock also timestamps fills. Observe the opening before them.
+            bt_configure(ledger, book, now() - 1)
     return ledger, PilotLedgerBridge(ledger, now_us=now)
 
 

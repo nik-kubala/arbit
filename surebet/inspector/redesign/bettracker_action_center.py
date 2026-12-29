@@ -563,10 +563,10 @@ def build_action_center(
         wait_s = _age_seconds(rec_us, now_us)
         if rec_us is None:
             check_text = (
-                f"Konto {bk} ešte nemá porovnaný výpis. Prihlás sa do stávkovky, "
+                f"Kontu {bk} chýba platná zhoda s výpisom. Prihlás sa do stávkovky, "
                 "over aktuálny zostatok a zapíš rekonciliáciu (reconcile) alebo nahraj výpis CSV/XLSX."
             )
-            title = "Chýba počiatočné porovnanie výpisu"
+            title = "Chýba platná zhoda s výpisom"
         else:
             max_h = max(1, round((max_age_s or 86400) / 3600))
             check_text = (

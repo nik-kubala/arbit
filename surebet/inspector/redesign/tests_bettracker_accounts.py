@@ -363,6 +363,10 @@ def test_stale_and_health_review_pause():
                                     "reason": "výpis"})
     seed_entry(db, acc, effective_us=PREV_THU, kind="credit", pnl=6000,
                settled_cost=10000, cash=6000)
+    # The backdated credit invalidates the first statement independently of health.
+    assert any(r["field"] == "reconciled_us" for r in one(db)["reasons"])
+    apply(FakeTx(db), "reconcile", {"account": acc, "statement_minor": one(db)["cash"],
+                                    "observed_us": NOW, "evidence": ev("st-2"), "reason": "výpis"})
     tx = FakeTx(db)
     ensure_health_reviews(tx, acc)
     row = one(db)
@@ -609,6 +613,8 @@ def test_health_diagnostics_and_zero_cap():
     assert m["turnover"] >= 0 and m["from"] < us(2026, 12, 1)  # last completed month = November
     assert w["turnover"] >= 20000 and w["pnl"] >= 6000
     # zero financial cap: representable policy, account blocked
+    apply(FakeTx(db), "reconcile", {"account": acc, "statement_minor": row["cash"],
+                                    "observed_us": NOW, "evidence": ev("st-2"), "reason": "výpis"})
     apply(FakeTx(db), "policy", {"account": acc, "rules": rules(stake_max=0)})
     row0 = one(db)
     assert row0["max_minor"] == 0 and row0["eligible"] is False

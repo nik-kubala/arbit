@@ -1045,11 +1045,13 @@ class PilotLedgerBridge:
         `ledger_account_<Book>_missing` (no uniquely resolvable open EUR/scale=2 account;
         ambiguous or mismatched explicit accounts count as missing),
         `ledger_account_<Book>_not_active` (status is not 'active'),
-        `ledger_account_<Book>_not_reconciled` (reconciled_us is NULL) and
+        `ledger_account_<Book>_not_reconciled` (missing or contradicted statement) and
         `ledger_account_<Book>_stale` (reconciliation older than the max age or future-dated).
         Max age: explicit `max_age_us`, else the account policy's `max_balance_age_s`,
         else a 24 h default. Unsupported books raise like `resolve_account_id`.
         """
+        from ..inspector.redesign.bettracker_accounts import CURRENT_ACCOUNTS
+
         now = self._now_us() if now_us is None else _require_us(now_us, "now_us")
         if max_age_us is not None and (type(max_age_us) is not int or max_age_us <= 0):
             raise PilotLedgerError("invalid_max_age_us", "max_age_us must be a positive integer of microseconds")
@@ -1066,13 +1068,13 @@ class PilotLedgerBridge:
                 prefix = f"ledger_account_{canon}_"
                 if bt_book in self._explicit_accounts:
                     row = db.execute(
-                        "SELECT id, status, reconciled_us FROM accounts "
+                        f"SELECT id, status, reconciled_us FROM {CURRENT_ACCOUNTS} "
                         "WHERE id=? AND book=? AND currency='EUR' AND scale=2",
                         (self._explicit_accounts[bt_book], bt_book),
                     ).fetchone()
                 else:
                     rows = db.execute(
-                        "SELECT id, status, reconciled_us FROM accounts "
+                        f"SELECT id, status, reconciled_us FROM {CURRENT_ACCOUNTS} "
                         "WHERE book=? AND currency='EUR' AND scale=2 AND status!='closed'",
                         (bt_book,),
                     ).fetchall()
