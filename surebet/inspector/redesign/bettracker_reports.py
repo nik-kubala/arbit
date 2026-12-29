@@ -681,7 +681,8 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
     for o in ops.values():
         o["_snapshot"] = _load(o.get("snapshot")) or {}
     rows = [dict(r) for r in db.execute("SELECT * FROM tickets ORDER BY id")]
-    if pin < _last_seq(db):
+    historical = pin < _last_seq(db)
+    if historical:
         rows = [r for r in rows if r["id"] in st]
     frm = _parse_when(filters["from"]) if filters.get("from") is not None else None
     to = _parse_when(filters["to"]) if filters.get("to") is not None else None
@@ -705,7 +706,6 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
             continue
         item = _ticket_item(db, trow, st, by_seq, pin)
         item["book"] = acc.get("book")
-        item["op_version"] = op.get("version")
         if item["reviews"] and as_of_us is not None:
             from .bettracker_action_center import enrich_reviews
             item["reviews"] = enrich_reviews(db, item["reviews"], int(as_of_us))
@@ -759,7 +759,15 @@ def _listing_tickets(db, filters: dict, as_of_us, pin: int) -> dict:
     limit = _limit(filters)
     page, rest = items[:limit], items[limit:]
     nxt = _cursor_encode(page[-1]["_when"], page[-1]["id"]) if rest and page else None
+    # A sibling ticket can advance the operation without changing this ticket.
+    # Replay once for the page, using the same migration defaults as /operations.
+    pinned_ops = {}
+    if historical and page:
+        op_ids = {i["op"] for i in page}
+        pinned_ops = _pinned_operation_fields(db, [ops[oid] for oid in op_ids if oid in ops], pin)
     for i in page:
+        op = pinned_ops.get(i["op"]) or ops.get(i["op"]) or {}
+        i["op_version"] = op.get("version")
         i.pop("_when", None); i.pop("_sort_us", None); i.pop("_reject_us", None)
     return {"items": page, "next_cursor": nxt, "as_of_seq": pin}
 

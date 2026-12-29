@@ -1218,6 +1218,82 @@ def test_listing_pin_no_new_tickets_or_future_state():
 
 
 @with_databases
+def test_ticket_op_versions_follow_operation_history():
+    fx = Fx()
+    fx.account()
+    t0 = local_us(2026, 3, 28, 8)
+    fx.op("scan")
+    fx.db.execute("UPDATE operations SET origin='scanner', version=3 WHERE id='scan'")
+    fx.ticket("a", "scan")
+    fx.ticket("b", "scan", ordinal=1)
+    fx.event("reserve", t0, op="scan", ticket="a")
+    fx.event("reserve", t0, op="scan", ticket="b")
+    fx.event("versions", t0, data={"changes": {"operations": {"scan": [0, 1]}}})
+    fx.op("ext")
+    fx.ticket("c", "ext")
+    fx.event("record_external", t0, op="ext", ticket="c", data={"submission": "rejected"})
+    first = fx.event("versions", t0, data={"changes": {"operations": {"ext": [0, 1]}}})
+    fx.event("prepare", t0 + 1, op="scan", ticket="a")
+    second = fx.event("versions", t0 + 1, data={"changes": {"operations": {"scan": [1, 2]}}})
+    fx.event("prepared", t0 + 2, op="scan", ticket="a")
+    third = fx.event("versions", t0 + 2, data={"changes": {"operations": {"scan": [2, 3]}}})
+    fx.event("close", t0 + 3, op="ext")
+    last = fx.event("versions", t0 + 3, data={"changes": {"operations": {"ext": [1, 2]}}})
+    fx.db.execute("UPDATE operations SET version=2 WHERE id='ext'")
+
+    for pin, scan, ext in ((first, 1, 1), (second, 2, 1), (third, 3, 1), (last, 3, 2)):
+        query = {"as_of_seq": pin, "sport": "football"}
+        ops = R.listing(fx.db, "operations", query)["items"]
+        tickets = R.listing(fx.db, "tickets", query)["items"]
+        assert {o["id"]: o["version"] for o in ops} == {"scan": scan, "ext": ext}
+        assert {t["id"]: t["op_version"] for t in tickets} == {"a": scan, "b": scan, "c": ext}
+    timed = R.listing(fx.db, "tickets", {"id": "b", "op": "scan"}, as_of_us=t0 + 1)
+    assert timed["as_of_seq"] == second and timed["items"][0]["op_version"] == 2
+    assert R.listing(fx.db, "tickets", {"as_of_seq": 0})["items"] == []
+
+
+def test_migrated_ticket_cursor_cannot_authorize_stale_operation():
+    from surebet.inspector.tests_bettracker_v2 import request
+    from surebet.inspector.redesign.bettracker_store import Ledger
+    from surebet.inspector.redesign.tests_bettracker import _expect
+    from surebet.inspector.redesign.tests_bettracker_backup import NOW_US, _make_v1_betstore, _make_v2_ledger
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp).resolve()
+        source, path = root / "v1.db", root / "v2.db"
+        _make_v1_betstore(source)
+        pin = _make_v2_ledger(source, path)
+        with Ledger(path, now=lambda: NOW_US) as ledger:
+            def exclude(row):
+                view = ledger.read("overview")
+                account = next(a for a in view["accounts"] if a["id"] == row["account"])
+                data = dict(ticket=row["id"], reason="Kontrola migrácie",
+                            evidence=dict(type="account_history", reference="fixture", at_us=NOW_US))
+                command = request("legacy_exclude", data, control=view["control"],
+                                  accounts={account["id"]: account["version"]},
+                                  op=row["op_version"], ticket=row["version"])
+                return ledger.apply("owner", command)
+
+            first = ledger.read("tickets", {"limit": 1})
+            assert first["as_of_seq"] == pin and first["next_cursor"]
+            query = dict(limit=1, cursor=first["next_cursor"], as_of_seq=pin)
+            before, = ledger.read("tickets", query)["items"]
+            # Only the sibling changes. The migrated operation has no initial versions event.
+            changed = exclude(first["items"][0])
+            old, = ledger.read("tickets", query)["items"]
+            current, = ledger.read("tickets", {"id": before["id"]})["items"]
+            assert old["id"] == before["id"] and old["legacy_status"] == "unreviewed"
+            assert old["version"] == before["version"] == current["version"]
+            assert current["op_version"] == changed["versions"]["op"] > before["op_version"]
+            _expect(lambda: exclude(old), "stale_version", 409)
+            assert ledger.read("overview")["last_seq"] == changed["summary"]["last_seq"]
+            op, = ledger.read("operations", {"id": old["op"], "as_of_seq": pin})["items"]
+            assert old["op_version"] == before["op_version"] == op["version"] == 1
+            assert all(t["op_version"] == op["version"] for t in op["tickets"])
+            assert exclude(current)["versions"]["op"] == current["op_version"] + 1
+
+
+@with_databases
 def test_operations_listing_pin_no_future_leak():
     """P2: _listing_operations musí rešpektovať as_of_seq pin na operations aj tickets."""
     fx = Fx()
