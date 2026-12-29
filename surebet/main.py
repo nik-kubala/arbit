@@ -27,6 +27,7 @@ from .arbitrage import alternative, book_ok, classify_opportunities, find_split,
 from .providers import error_category as _error_category, provider_labels as _provider_labels
 from .scanner_arb_history import (begin_quiesce, detected, decided, drain_history, interrupt_run_history, quiesced,
                                   scan_admissible)
+from .inspector.arb_history import _flush_write_diagnostics
 from .matcher import member_orientation, merge_sources, resolve, resolve_verified
 from .match_store import evidence_snapshot, note_candidate
 from .models import SnapshotMarkets
@@ -293,6 +294,7 @@ def _diag_run(snapshot) -> dict:
 
 def _diag_tick(now: float | None = None) -> bool:
     """Jedno kolo diagnostík (prematch aj LIVE majú vlastný snapshot aj interval). Vráti True, ak sa niečo počítalo."""
+    _flush_write_diagnostics()
     now = now if now is not None else time.time()
     ran = False
     for kind in ("pre", "live"):

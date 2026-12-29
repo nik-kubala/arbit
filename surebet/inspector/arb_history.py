@@ -804,6 +804,99 @@ def _build_return_info(gk: str, *, occurrence_count: int, first_seen_at, last_se
     }
 
 
+_WRITE_OPERATIONS = ("schema", "backfill", "recovery", "interrupt", "write", "clear", "prep_start", "prep_finish")
+_WRITE_ERRORS = ("SQLITE_BUSY", "SQLITE_BUSY_RECOVERY", "SQLITE_BUSY_SNAPSHOT", "SQLITE_BUSY_TIMEOUT",
+                 "SQLITE_LOCKED", "SQLITE_LOCKED_SHAREDCACHE", "SQLITE_READONLY", "SQLITE_FULL",
+                 "SQLITE_IOERR", "SQLITE_IOERR_WRITE", "SQLITE_IOERR_FSYNC", "SQLITE_CORRUPT",
+                 "SQLITE_CONSTRAINT", "SQLITE_CONSTRAINT_FOREIGNKEY", "SQLITE_CONSTRAINT_UNIQUE",
+                 "SQLITE_CONSTRAINT_TRIGGER", "SQLITE_INTERRUPT", "SQLITE_ERROR")
+_SLOW_WRITE_NS = 50_000_000
+_WRITE_LOG_INTERVAL_NS = 10_000_000_000
+# Jeden slot na výsledok v procese. Zapisovateľ nečaká na odber ani na logger.
+_write_sample_lock = threading.Lock()
+_pending_writes: dict[str, tuple[int | None, dict]] = {}
+_last_write_log: dict[str, int] = {}
+
+
+def _ns(*, cpu=False):
+    try:
+        value = time.thread_time_ns() if cpu else time.monotonic_ns()
+        return value if type(value) is int and 0 <= value < 2**63 else None
+    except Exception:
+        return None
+
+
+def _elapsed_ms(start, end):
+    if start is not None and end is not None and end >= start:
+        return round((end - start) / 1_000_000, 3)
+    return None
+
+
+class _WriteTiming:
+    """Časy vonkajšieho zápisu. Žiadne uchovanie výnimky, riadkov ani spojenia."""
+    phase = "begin"
+    began = committing = cpu_start = cpu_end = None
+
+    def __init__(self, requested):
+        self.requested = requested
+        self.locked = _ns()
+
+    def finish(self):
+        self.finished = _ns()
+        if self.phase != "begin":
+            self.cpu_end = _ns(cpu=True)
+
+    def sample(self, producer, operation, items, error=None):
+        try:
+            if error is None and (self.requested is None or self.finished is None
+                                  or self.finished - self.requested < _SLOW_WRITE_NS):
+                return
+            result = "ok" if error is None else "error"
+            # Nevolať property ani konverziu na cudzej výnimke.
+            name = None
+            if any(type(error) is t for t in (sqlite3.OperationalError, sqlite3.IntegrityError,
+                                              sqlite3.DatabaseError, sqlite3.Error)):
+                name = getattr(error, "sqlite_errorname", None)
+            event = {
+                "producer": producer if type(producer) is str and producer in ("scanner", "inspector") else None,
+                "operation": operation if type(operation) is str and operation in _WRITE_OPERATIONS else None,
+                "items": items if type(items) is int and 0 <= items < 2**63 else None,
+                "result": result, "phase": self.phase,
+                "sqlite_errorname": name if type(name) is str and name in _WRITE_ERRORS else None,
+                "rlock_ms": _elapsed_ms(self.requested, self.locked),
+                "begin_ms": _elapsed_ms(self.locked, self.finished if self.phase == "begin" else self.began),
+                "transaction_ms": _elapsed_ms(self.began, self.finished),
+                "commit_ms": _elapsed_ms(self.committing, self.finished),
+                "thread_cpu_ms": _elapsed_ms(self.cpu_start, self.cpu_end),
+            }
+            if _write_sample_lock.acquire(blocking=False):
+                try:
+                    _pending_writes[result] = self.finished, event
+                finally:
+                    _write_sample_lock.release()
+        except Exception:
+            pass  # Telemetria nikdy nerozhoduje o výsledku zápisu.
+
+
+def _flush_write_diagnostics():
+    """Iba z existujúcich cyklov mimo zámkov archívu, producenta a outboxu."""
+    now = _ns()
+    if now is None:
+        return
+    for result in ("error", "ok"):
+        with _write_sample_lock:
+            last = _last_write_log.get(result)
+            if result not in _pending_writes or (last is not None and now - last < _WRITE_LOG_INTERVAL_NS):
+                continue
+            finished, event = _pending_writes.pop(result)
+            _last_write_log[result] = now
+        try:
+            event["age_ms"] = _elapsed_ms(finished, now)
+            log.warning("arb_history_write %s", json.dumps(event, separators=(",", ":")))
+        except Exception:
+            pass  # Pri poruche výstupu vzorku neopakovať.
+
+
 class ArbHistory:
     def __init__(self, path: str, retain_days: float = 30.0, retain_mb: float = 256.0, min_free_mb: float = 0.0,
                  clock=time.time, producer: str = "inspector", timeout: float = 30.0,
@@ -848,7 +941,7 @@ class ArbHistory:
             # can create the schema between the first read and BEGIN IMMEDIATE.
             any_object = "SELECT 1 FROM main.sqlite_master LIMIT 1"
             if self._con.execute(any_object).fetchone() is None:
-                with self._transaction():
+                with self._transaction(operation="schema"):
                     if self._con.execute(any_object).fetchone() is None and (path == ":memory:" or self._disk_ok()):
                         self._con.execute(_EPISODES_TABLE)
                         for name in _LOOKUP_INDEXES:
@@ -917,35 +1010,63 @@ class ArbHistory:
         return self._write_gen
 
     @contextmanager
-    def _transaction(self, *, immediate: bool = True):
+    def _transaction(self, *, immediate: bool = True, operation: str | None = None, items: int | None = None):
         """Jediná transakčná hranica: zámok + BEGIN..COMMIT, rollback pri akejkoľvek výnimke
         (aj nesql) ešte pod zámkom — druhý thread nikdy nevstúpi do otvorenej transakcie.
         Vnorenie na tom istom vlákne sa pripojí k vonkajšej (bez vlastného BEGIN/COMMIT);
         vonkajšia rozhoduje. `immediate=False` = odložený BEGIN pre čítacie snapshoty."""
-        with self._lock:
-            if self._txn_depth:
-                self._txn_depth += 1
-                try:
-                    yield
-                finally:
-                    self._txn_depth -= 1
-                return
-            self._con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-            self._txn_depth = 1
-            try:
-                yield
-                self._con.execute("COMMIT")
-                if immediate:
-                    self._write_gen += 1
-            except BaseException:
-                self._txn_depth = 0
-                if self._con.in_transaction:
+        requested = _ns() if immediate else None
+        timing = None
+        try:
+            with self._lock:
+                if self._txn_depth:
+                    self._txn_depth += 1
                     try:
-                        self._con.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                raise
-            self._txn_depth = 0
+                        yield
+                    finally:
+                        self._txn_depth -= 1
+                    return
+                if immediate:
+                    timing = _WriteTiming(requested)
+                try:
+                    self._con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                except BaseException:
+                    if timing:
+                        timing.finish()
+                    raise
+                self._txn_depth = 1
+                try:
+                    if timing:
+                        timing.began = _ns()
+                        timing.cpu_start = _ns(cpu=True)
+                        timing.phase = "body"
+                    yield
+                    if timing:
+                        timing.phase = "commit"
+                        timing.committing = _ns()
+                    self._con.execute("COMMIT")
+                    if immediate:
+                        self._write_gen += 1
+                except BaseException:
+                    if timing:
+                        timing.finish()
+                    self._txn_depth = 0
+                    if self._con.in_transaction:
+                        try:
+                            self._con.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                    raise
+                self._txn_depth = 0
+                if timing:
+                    timing.finish()
+        except BaseException as exc:
+            if timing:
+                timing.sample(self.producer, operation, items, exc)
+            raise
+        else:
+            if timing:
+                timing.sample(self.producer, operation, items)
 
     @contextmanager
     def _read_snapshot(self):
@@ -1050,13 +1171,13 @@ class ArbHistory:
             if _v2_pending():
                 self._normalize_interrupted()
             if _v3_pending():
-                with self._transaction():
+                with self._transaction(operation="backfill"):
                     self._backfill_scan_absent_body()
             if _lifecycle_pending():
-                with self._transaction():
+                with self._transaction(operation="backfill"):
                     self._backfill_lifecycle_body()
             return
-        with self._transaction():
+        with self._transaction(operation="backfill"):
             def _chunks(sql: str, key_col: str):
                 # keyset po PK: trvalý archív nikdy celý v RAM, len jeden chunk blobov
                 last_id = 0
@@ -1326,7 +1447,7 @@ class ArbHistory:
                         " ORDER BY id LIMIT 500", "data", "transitions")
             # opps.data sa na zápise NEprepisuje (byte-for-byte dôkaz); projekcia je čítacia v page()
         if _own_txn:
-            with self._transaction():
+            with self._transaction(operation="backfill"):
                 _body()
                 self._con.execute(
                     "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_v2', '1')")
@@ -1429,7 +1550,7 @@ class ArbHistory:
         ph = ",".join("?" * len(lanes))
         run_sql_f, run_args = (" AND run = ?", [only_run]) if only_run is not None else ("", [])
         try:
-            with self._transaction():
+            with self._transaction(operation="recovery" if only_run is None else "interrupt"):
                 repaired: dict[tuple, bytes] = {}
                 sweep_key = f"json_repaired:{self.producer}"   # per-producer: scanner sweep nesmie umlčať inspector
                 sweep = only_run is None and not self._con.execute(
@@ -1630,7 +1751,7 @@ class ArbHistory:
             items.append((lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand))
         applied = 0
         try:
-            with self._transaction():
+            with self._transaction(operation="write", items=len(items)):
                 if batch_id is not None:
                     if self._con.execute("SELECT 1 FROM history_replays WHERE batch_id = ?",
                                          (batch_id,)).fetchone():
@@ -1895,8 +2016,9 @@ class ArbHistory:
         riadky sa po zmazaní `opps` neimportujú znova (sú preč aj zdrojové riadky)."""
         if not lanes:
             return 0
-        ph = ",".join("?" * len(lanes))
-        with self._transaction():
+        count = len(lanes)
+        ph = ",".join("?" * count)
+        with self._transaction(operation="clear", items=count):
             n = self._con.execute(f"DELETE FROM opps WHERE lane IN ({ph})", lanes).rowcount
             self._con.execute(f"DELETE FROM transitions WHERE lane IN ({ph})", lanes)
             self._con.execute(f"DELETE FROM episodes WHERE lane IN ({ph})", lanes)
@@ -2929,7 +3051,7 @@ class ArbHistory:
         pid = str(prep_id or "").strip() or f"prep_{uuid.uuid4().hex[:16]}"
         if not self._disk_ok():
             raise OSError(self.last_error or "disk_paused")
-        with self._transaction():
+        with self._transaction(operation="prep_start", items=1):
             existing = self._con.execute(
                 "SELECT prep_id, group_key, key, episode_id, episode_since, prep_started_at, status"
                 " FROM prep_sessions WHERE prep_id = ?",
@@ -3027,7 +3149,7 @@ class ArbHistory:
         pid = str(prep_id or "").strip()
         if not self._disk_ok():
             raise OSError(self.last_error or "disk_paused")
-        with self._transaction():
+        with self._transaction(operation="prep_finish", items=1):
             existing = None
             _sel = ("SELECT prep_id, group_key, key, episode_id, episode_since, books, sport, market_family,"
                     " source, status, verified_prep, counted_as_sample, prep_started_at, prep_finished_at,"
