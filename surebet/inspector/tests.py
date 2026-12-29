@@ -851,14 +851,14 @@ def test_arbitrage() -> None:
 
 
 @contextmanager
-def _manual_arb_run(arb: ArbSearch):
+def _manual_arb_run(arb: ArbSearch, *, min_profit: float = 0.5, stake: float | None = None):
     """Test riadi run_once() sám. Štart použije aktuálne vlákno, aby nad dráhou A nebežal aj _loop."""
     try:
         with patch.object(arb, "_thread", threading.current_thread()):
-            ok, why = arb.start(min_profit=0.5)
+            ok, why = arb.start(min_profit=min_profit, stake=stake)
             assert ok, why
             assert arb.running
-            yield
+            yield ok, why
     finally:
         stopped = arb.stop()
         assert stopped
