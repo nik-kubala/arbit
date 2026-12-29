@@ -28,7 +28,11 @@ nenájde. Testy epizód sú metódy `unittest.TestCase`.
 Redakciu logov a čakanie po HTTP 429 v Telegrame overuje
 `python3 -m unittest surebet.tests_log_redaction` vo vlastnom dočasnom adresári.
 V skupine `safety` spúšťaj aj `tests_adapter_replay`, `tests_pilot_engine`
-a `tests_pilot_warm_parallel`. `tests_leg_identity` potrebuje klienta Playwright
+a `tests_pilot_warm_parallel`. Synchronizáciu účtov s BetTrackerom over v novom
+dočasnom adresári jedným volaním `python3 -m unittest` pre `surebet.execution.tests_r46_sync`,
+`surebet.execution.tests_s6c_sync_history`, `surebet.execution.tests_s6c_sync_wal`
+a `surebet.execution.tests_session_balance`.
+`tests_leg_identity` potrebuje klienta Playwright
 a lokálny Chrome (`CHROME_FOR_TESTING`); stránky sú izolované offline.
 Chýbajúci prehliadač musí ukončiť kontrolu chybou.
 Diagnostiku Servera spúšťa `unittest` v samostatnom dočasnom adresári cez
