@@ -61,10 +61,14 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   reports, screenshots, fixtures, diffs and delegated prompts. Raw HAR files and production state never enter Git.
 - **Deploy** only with owner authorization. Before: identify the deployed revision per service, back up config and
   learned state, require `rollback.py --check` rc=0. Restart only affected units.
-- **BetTracker:** use [predeploy](docs/redesign-bettracker-api.md#zálohy-pred-nasadením) for a new snapshot.
-  Before the first rotation stop the legacy Inspector and timer, drain the backup service and verify a full
-  independent archive outside rotation, including the last three scheduled restore points.
-  A limit, failed check or `created=false` stops deployment. Never reset backup counters or discard SQLite sidecars.
+- **BetTracker:** pred každou [studenou snímkou v3](tools/ops/recovery/README.md#studená-snímka-v3)
+  zastav časovač, počkaj na dobeh zálohy a odstav Inspector, collection, LIVE a všetky služby so
+  zápisom alebo otvorenou DB. Over výlučnosť, celý nezávislý archív mimo rotácie a posledné tri skutočné
+  plánované body. Iba pri historickej dvojici bez metadát môže chýbať auditd o autorstve. V1/v2 nemeň.
+  Pred rotáciou aj po nej vyžaduj `rollback.py --check` rc=0 nad tou istou zapečatenou snímkou,
+  `verify-latest` a `status --strict --verify-all`. [Predeploy](docs/redesign-bettracker-api.md#zálohy-pred-nasadením)
+  musí vrátiť `created=true`, `verified=true` a zhodné meno i SHA-256. Limit, chyba alebo nejasný
+  pôvod znamenajú STOP. Nikdy nenuluj počítadlá ani nezahadzuj SQLite sidecary.
 - **After deploy:** verify running code by SHA-256 through `/proc/<pid>/root`, then real data flow. An active
   systemd unit is not proof of collection.
 - **Collection guard:** `surebet/server/collection_guard.py` defines the thresholds; verify the running values, do

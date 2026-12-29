@@ -1,4 +1,4 @@
-"""Disposable, unprivileged integration tests; no project imports or live inputs."""
+"""Disposable, unprivileged integration tests; only synthetic inputs."""
 
 import hashlib
 import io
@@ -14,8 +14,10 @@ import tempfile
 import unittest
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
 
 SCRIPT = Path(__file__).with_name("rollback.py")
@@ -142,6 +144,8 @@ os.read = exchange
 
 
 class Fixture(unittest.TestCase):
+    seal_action = "--seal"
+
     def setUp(self):
         self.assertNotEqual(os.getuid(), 0, "only unprivileged disposable fixtures")
         self.assertTrue(SCRIPT.is_file(), "missing standalone verifier")
@@ -204,13 +208,13 @@ class Fixture(unittest.TestCase):
         if not cli:
             command.extend(["-c", RUN % inject])
         command += ["rollback.py" if check else str(self.trusted),
-                    action or ("--check" if check else "--seal")]
+                    action or ("--check" if check else self.seal_action)]
         return subprocess.run(command, cwd=self.root, env=self.pins, capture_output=True,
                               text=True, timeout=15, check=False)
 
     def success(self, **kwargs):
         result = self.invoke(**kwargs)
-        self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual(result.stdout, "CHECKED sqlite=93 files=267 daily=3\n"
                          if kwargs.get("check") else "SEALED\n")
@@ -223,6 +227,15 @@ class Fixture(unittest.TestCase):
 
 
 class Recovery(Fixture):
+    def test_cold_context_never_seals_or_checks_v1(self):
+        self.denied(action="--seal-cold")
+        self.success()
+        for key in ("RECOVERY_COLD_SHA256", "RECOVERY_TIMERS_SHA256",
+                    "RECOVERY_HISTORY_SHA256", "RECOVERY_CURRENT_SHA256"):
+            self.pins[key] = "d" * 64
+            self.denied(check=True)
+            del self.pins[key]
+
     def test_seal_then_fresh_standalone_restore_without_repository(self):
         self.success()
         self.assertEqual(self.installed.read_bytes(), SCRIPT.read_bytes())
@@ -606,7 +619,7 @@ def canonical(obj):
     return json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 
 
-class VersionTwo(Fixture):
+class ArchiveFixture(Fixture):
     """Synthetic evidence, including the two different deployed sidecar formats."""
 
     def put(self, key, role, original, data):
@@ -702,8 +715,13 @@ class VersionTwo(Fixture):
         self.put("sqlite_0", "sqlite", "/source/tracker.db", self.online_source("timer_db", advance=True))
         common = dict(snapshot_id=self.doc["snapshot_id"], baseline_sha256=digest(canonical(base)),
                       date="2026-12-28", timezone="Europe/Bratislava", source="/source/tracker.db")
+        self.handoff(base, common, inspector, check, timer, point)
+
+
+class VersionTwo(ArchiveFixture):
+    def handoff(self, base, common, inspector, check, timer, point):
         self.doc.update(
-            version=2, baseline=base, daily=deepcopy(prior[1:] + [point]),
+            version=2, baseline=base, daily=deepcopy(base["daily"][1:] + [point]),
             inspector=dict(**common, writer="inspector", revision="ad37de08e4dbf666de8a57cb6d772682dfa7c59b",
                            evidence=self.evidence("inspector_record"), items=deepcopy([inspector, check])),
             timer=dict(**common, writer="surebet-server-bettracker-backup.timer",
@@ -719,6 +737,19 @@ class VersionTwo(Fixture):
         for key in ("baseline", "inspector", "timer"):
             self.pins[f"RECOVERY_{key.upper()}_SHA256"] = digest(canonical(self.doc[key]))
         self.pin()
+
+    def test_cold_context_never_replaces_v2_writer_evidence(self):
+        self.denied(action="--seal-cold")
+        self.success()
+        for key in ("RECOVERY_COLD_SHA256", "RECOVERY_TIMERS_SHA256",
+                    "RECOVERY_HISTORY_SHA256", "RECOVERY_CURRENT_SHA256"):
+            self.pins[key] = "d" * 64
+            self.denied(check=True)
+            del self.pins[key]
+        self.doc["inspector"].pop("evidence")
+        self.approve()
+        result = self.invoke(check=True)
+        self.assertEqual((result.returncode, result.stderr), (1, "FAIL verification\n"))
 
     def test_seal_then_standalone_check_reads_all_95_restores(self):
         self.assertEqual((self.doc["counts"]["legacy_db"], self.doc["counts"]["legacy_file"]), (69, 75))
@@ -1022,6 +1053,544 @@ def command():
             for row in self.doc["inspector"]["items"]:
                 row["original"] = row["original"].replace(new, old)
                 self.items[row["id"]].update(row)
+
+
+class ColdCapture(ArchiveFixture):
+    """A fresh independent inventory, without any inspector attestation."""
+
+    seal_action = "--seal-cold"
+    timer = "surebet-server-bettracker-backup.timer"
+    old = "67f7d55f6ca09331488c68fc9f65c6267cf3643e"
+    current = "b" * 40  # independently approved synthetic release
+
+    def invoke(self, *, inject="", **kwargs):
+        # The synthetic calendar extends through Jan 2, regardless of the CI clock.
+        return super().invoke(inject="import time; time.time_ns = lambda: 1798930800000000000\n"
+                              + inject, **kwargs)
+
+    def tracker(self, *args, **kwargs):
+        row = super().tracker(*args, **kwargs)
+        self.folder = self.root.parent / "rotation"
+        row["original"] = str(self.folder / Path(row["original"]).name)
+        return row
+
+    def test_one_nanosecond_after_close_is_too_late(self):
+        closed = self.doc["cold"]["closed_us"]
+        self.items["sqlite_0"]["mtime_ns"] = closed * 1000 + 1
+        self.approve()
+        self.denied()
+        self.items["sqlite_0"]["mtime_ns"] -= 1
+        self.approve()
+        self.success()
+
+    def test_closure_in_future_even_on_same_day_is_refused(self):
+        now = self.doc["cold"]["closed_us"] - 1
+        self.denied(inject=f"import time; time.time_ns = lambda: {now * 1000}")
+
+    def handoff(self, base, common, inspector, check, timer, point):
+        inspector["mtime_ns"] = check["mtime_ns"] = 1798412410000000000
+        # Give all five original triples and all 62 pairs genuine wire formats.
+        publications = []
+        for i, us in enumerate((1797992345000000, 1798078745000000), start=3):
+            db = f"legacy_db_{i}"
+            self.scheduled(20 + i, us, 0, db, f"legacy_file_{i}", f"legacy_file_{67+i}")
+            publications.append(dict(db=db, created_us=us, writer="cli", purpose="manual",
+                                     revision=self.old, evidence=self.evidence(f"manual_{i}")))
+        for p in base["daily"] + [point]:
+            us = json.loads((self.payload / p["meta"]).read_bytes())["created_us"]
+            publications.append(dict(db=p["db"], created_us=us, writer=self.timer,
+                                     purpose="scheduled", revision=self.old,
+                                     evidence=base["schedule"] if p != point else self.evidence("timer_record")))
+        self.tracker("legacy_db_5", "template", 0, wal=True)
+        content = (self.payload / "legacy_db_5").read_bytes()
+        start = datetime(2026, 10, 23, tzinfo=ZoneInfo("Europe/Bratislava"))
+        for i in range(5, 67):
+            us = int((start + timedelta(days=i - 5)).timestamp()) * 1_000_000
+            name = f"bettracker-{us}-a1234567-89ab-4cde-8fed-0123456789ab.sqlite"
+            db = self.put(f"legacy_db_{i}", "legacy_db", str(self.folder / name), content)
+            report = dict(sha256=db["sha256"], size=db["size"], application_id=0x42545452,
+                          user_version=2, last_seq=0)
+            sha = self.put(f"legacy_file_{i}", "legacy_file", db["original"] + ".sha256", canonical(report))
+            sha["mtime_ns"] = db["mtime_ns"] = us * 1000
+        base["items"] = [self.items[r["id"]].copy() for r in base["items"]]
+        common["baseline_sha256"] = digest(canonical(base))
+        self.doc.update(version=3, baseline=base, daily=deepcopy(base["daily"][1:] + [point]),
+                        history=dict(source=common["source"], source_identity=[1, 2],
+                                     baseline_sha256=common["baseline_sha256"], timezone=common["timezone"],
+                                     revisions={self.old: 1}, publications=publications),
+                        current=dict(directory=str(self.folder), snapshot_id=common["snapshot_id"],
+                                     evidence=self.evidence("current_record"), items=self.archive_ids()),
+                        timers=dict(snapshot_id=common["snapshot_id"],
+                                    days=[dict(date=point["date"], outcome="created", db=point["db"])]))
+        self.days = self.doc["timers"]["days"]
+        self.doc["cold"] = dict(root=self.doc["root"], snapshot_id=common["snapshot_id"],
+                                timezone=common["timezone"], source=common["source"], source_identity=[1, 2],
+                                baseline_sha256=common["baseline_sha256"], closed_us=1798425000000000,
+                                evidence=self.evidence("cold_record"))
+        self.approve()
+
+    def archive_ids(self):
+        return [r["id"] for r in self.doc["items"] if r["role"] in ("legacy_db", "legacy_file")]
+
+    def approve(self):
+        # Test-only independent authorizations, also used to exercise structural refusals.
+        self.doc["history"]["items_sha256"] = digest(canonical([self.items[k] for k in self.archive_ids()]))
+        self.doc["current"]["history_sha256"] = digest(canonical(self.doc["history"]))
+        self.doc["timers"]["history_sha256"] = digest(canonical(self.doc["history"]))
+        self.doc["cold"].update(items_sha256=digest(canonical(self.doc["items"])),
+                                history_sha256=digest(canonical(self.doc["history"])),
+                                current_sha256=digest(canonical(self.doc["current"])),
+                                timers_sha256=digest(canonical(self.doc["timers"])))
+        for key in ("baseline", "history", "current", "timers", "cold"):
+            self.pins[f"RECOVERY_{key.upper()}_SHA256"] = digest(canonical(self.doc[key]))
+        self.pin()
+
+    def test_explicit_cold_seal_and_standalone_check_quick_check_every_db(self):
+        self.denied(action="--seal")
+        self.assertNotIn("inspector_record", self.items)
+        for check in (False, True):
+            if check:
+                shutil.rmtree(self.trusted.parent)
+            result = self.invoke(check=check, inject="""
+import sqlite3
+connect = sqlite3.connect
+checks = []
+def observe(*args, **kwargs):
+    db = connect(*args, **kwargs)
+    queries = []
+    db.set_trace_callback(queries.append)
+    checks.append(queries)
+    return db
+sqlite3.connect = observe
+invoke = command
+def command():
+    rc = invoke()
+    required = {"PRAGMA quick_check", "PRAGMA integrity_check", "PRAGMA foreign_key_check"}
+    if not rc and (len(checks) != 2 * 95 or not all(required <= set(q) for q in checks)):
+        return 2
+    return rc
+""")
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(result.stdout, "CHECKED sqlite=95 files=279 daily=3\n"
+                             if check else "SEALED\n")
+
+    def add_next_pair(self):
+        day_us = 1798498800000000
+        row = self.tracker("next_pair", f"bettracker-{day_us}-a1234567-89ab-4cde-8fed-0123456789ab.sqlite",
+                           5, wal=True)
+        row["mtime_ns"] = day_us * 1000
+        report = dict(sha256=row["sha256"], size=row["size"], application_id=0x42545452,
+                      user_version=2, last_seq=5)
+        self.put("next_sha", "legacy_file", row["original"] + ".sha256", canonical(report))
+        self.doc["current"]["items"] = self.archive_ids()
+        self.doc["cold"]["closed_us"] = day_us + 60_000_000
+
+    def test_midnight_pair_is_not_a_new_scheduled_point(self):
+        self.add_next_pair()
+        self.approve()
+        self.denied()  # even a partial day needs an independent record
+        self.days.append(dict(date="2026-12-29", outcome="pending", due_us=1798510745000000,
+                              evidence=self.evidence("pending")))
+        self.approve()
+        self.success()
+
+    def next_timer(self, seq):
+        _, point = self.scheduled(29, 1798510745123456, seq, "next_db", "next_sum", "next_meta")
+        self.days.append(dict(date=point["date"], outcome="created", db="next_db"))
+        self.doc["history"]["publications"].append(dict(
+            db="next_db", created_us=1798510745123456, writer=self.timer, purpose="scheduled",
+            revision=self.old, evidence=self.evidence("next_record")))
+        self.doc["current"]["items"] = self.archive_ids()
+        self.doc["cold"]["closed_us"] = 1798511000000000
+        return point
+
+    def test_later_timer_moves_last_three_without_daily_pair(self):
+        point = self.next_timer(6)
+        self.approve()
+        self.denied()  # complete archive but stale daily list
+        self.doc["daily"] = self.doc["daily"][1:] + [point]
+        self.approve()
+        self.success()
+        result = self.invoke(check=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, "CHECKED sqlite=96 files=283 daily=3\n", ""))
+        self.days.pop()
+        self.doc["daily"] = self.doc["baseline"]["daily"][1:] + [self.doc["daily"][1]]
+        self.approve()
+        self.denied(check=True)  # cannot leave the later triplet unclassified
+
+    def test_regression_between_publications_even_below_current_seq(self):
+        point = self.next_timer(4)  # 5 → 4 → current 6
+        self.doc["daily"] = self.doc["daily"][1:] + [point]
+        self.approve()
+        self.assertEqual(self.invoke().stderr, "FAIL sequence\n")
+
+    def test_documented_downtime_preserves_last_three_and_cannot_mask_a_gap(self):
+        self.doc["cold"]["closed_us"] = 1798597145000000
+        self.days.extend([
+            dict(date="2026-12-29", outcome="downtime", evidence=self.evidence("stop")),
+            dict(date="2026-12-30", outcome="pending", due_us=1798597200000000,
+                 evidence=self.evidence("delay"))])
+        self.approve()
+        self.success()
+        for due in (self.doc["cold"]["closed_us"], 1798597500000001):  # 03:25:00 + 1 µs
+            self.days[2]["due_us"] = due
+            self.approve()
+            self.denied(check=True)
+        self.days[2]["due_us"] = 1798597200000000
+        for key, wrong in (("evidence", self.doc["cold"]["evidence"]), ("outcome", "pending"),
+                           ("date", "2026-12-30"), ("outcome", "failed")):
+            row = self.days[1]
+            old, row[key] = row[key], wrong
+            self.approve()
+            self.denied(check=True)
+            row[key] = old
+        self.days.pop(1)
+        self.approve()
+        self.denied(check=True)
+
+    def rotated(self, *, catchup=None, later=False):
+        # Only the test process imports the real producer. The sealed verifier
+        # has neither a repository nor an import path.
+        with patch.object(sys, "path", [str(SCRIPT.resolve().parents[3]), *sys.path]):
+            from surebet.inspector.redesign import bettracker_backup as producer
+            from surebet.inspector.redesign import bettracker_schema as schema
+            from surebet.inspector.redesign.bettracker_store import Ledger
+
+        self.folder.mkdir(mode=0o700)
+        src = self.root.parent / "source" / "tracker.db"
+        midnight = 1798498800000000  # Dec 29, 00:00 local
+        day = 86_400_000_000
+        schema.migrate(None, src, now=midnight)
+        with closing(sqlite3.connect(src)) as db:
+            request_id, = db.execute("SELECT request_id FROM commands").fetchone()
+            for n in range(6):
+                schema._event(db, request_id, n, "fixture", "system", {}, effective_us=midnight)
+            db.commit()
+        history = self.doc["history"]
+        history["revisions"][self.current] = 2
+        files = {}
+
+        def preserve(key, writer, purpose, result, *, date=None):
+            self.assertIs(result["verified"], True)
+            for suffix, role, field in (("", "legacy_db", "backup_path"),
+                                        ("_sum", "legacy_file", "manifest_path"),
+                                        ("_meta", "legacy_file", "meta_path")):
+                path = Path(result[field])
+                self.put(key + suffix, role, str(path), path.read_bytes())
+                files[path.name] = key + suffix
+            history["publications"].append(dict(
+                db=key, writer=writer, purpose=purpose, revision=self.current,
+                evidence=self.evidence(key + "_record"), created_us=result["created_us"]))
+            if purpose == "scheduled":
+                self.doc["daily"] = self.doc["daily"][1:] + [dict(
+                    date=date,
+                    db=key, meta=key + "_meta", sha256=result["sha256"],
+                    meta_sha256=self.items[key + "_meta"]["sha256"])]
+
+        def take(now, scheduled=False):
+            return producer.create_verified_backup(src, self.folder, now_us=now, scheduled=scheduled)
+
+        with Ledger(src, backup_dir=self.folder) as ledger:
+            ledger.daily_backup(midnight + 1_000_000)
+            self.assertTrue(ledger.backed_up(midnight + 1_000_000))
+            receipt = json.loads(Path(str(src) + ".backup.json").read_bytes())
+            self.assertEqual(receipt["scheduled"], midnight + 1_000_000)
+            path = self.folder / receipt["proofs"][0]["filename"]
+            meta_path = producer.meta_path_for(path)
+            meta = json.loads(meta_path.read_bytes())
+            self.assertEqual(meta["format_version"], 2)
+            preserve("ledger", "ledger", "scheduled", dict(meta, meta_path=meta_path), date="2026-12-29")
+            for offset, key in enumerate(("ledger", "manual")):
+                start = midnight + offset * day
+                if offset:
+                    manual = take(start + 1_000_000)
+                    self.assertIs(manual["created"], True)
+                    preserve("manual", "cli", "manual", manual)
+                checked = start + 11_945_000_000  # 03:19:05
+                recheck = take(checked, scheduled=True)
+                self.assertIs(recheck["created"], False)
+                self.assertEqual(files[recheck["filename"]], key)
+                self.days.append(dict(
+                    date=f"2026-12-{29+offset}", outcome="rechecked", checked_us=checked,
+                    db=key, revision=self.current, evidence=self.evidence(key + "_recheck")))
+                if not offset:
+                    predeploy = take(checked + 1_000_000)
+                    self.assertIs(predeploy["created"], True)
+                    preserve("deploy", "cli", "predeploy", predeploy)
+                    self.assertFalse(path.exists())  # rotated; the independent copy must survive
+            now = midnight + 2 * day + 11_945_000_000
+            latest = take(now, scheduled=True)
+            self.assertIs(latest["created"], True)
+            preserve("recent", self.timer, "scheduled", latest, date="2026-12-31")
+            self.days.append(dict(date="2026-12-31", outcome="created", db="recent"))
+            kept = ("deploy", "manual", "recent")
+            if catchup:
+                self.days.append(dict(date="2027-01-01", outcome="downtime", evidence=self.evidence("outage")))
+                now = 1798846800000000  # Jan 2, 00:40 local, after a missed Jan 1 activation
+                if catchup == "rechecked":
+                    manual = take(now - 60_000_000)
+                    self.assertIs(manual["created"], True)
+                    preserve("early", "cli", "manual", manual)
+                latest = take(now, scheduled=True)
+                self.assertIs(latest["created"], catchup == "created")
+                self.assertIs(latest["verified"], True)
+                record = dict(date="2027-01-02", outcome=catchup, db="early")
+                if latest["created"]:
+                    preserve("early", self.timer, "scheduled", latest, date=record["date"])
+                else:
+                    self.assertEqual(files[latest["filename"]], "early")
+                    record.update(checked_us=now, revision=self.current, evidence=self.evidence("early_check"))
+                if later:
+                    now = 1798856345000000  # regular activation at 03:19:05
+                    second = take(now, scheduled=True)
+                    self.assertIs(second["created"], False)
+                    self.assertIs(second["verified"], True)
+                    self.assertEqual((second["filename"], second["sha256"], second["created_us"]),
+                                     (latest["filename"], latest["sha256"], latest["created_us"]))
+                    record["later_recheck"] = dict(db="early", revision=self.current, checked_us=now,
+                                                   evidence=self.evidence("regular_check"))
+                self.days.append(record)
+                kept = ("manual", "recent", "early")
+        status = producer.inspect_backup_readiness(self.folder, db_path=src, verify_all=True, now_us=now)
+        self.assertIs(status["ready"], True)
+        self.assertEqual((status["total_verified_count"], status["total_backup_count"]), (3, 3))
+        self.assertEqual((status["latest_filename"], status["sha256"]), (latest["filename"], latest["sha256"]))
+        self.assertEqual(src.read_bytes()[18:20], b"\2\2")
+        for suffix in ("-wal", "-shm", "-journal"):
+            self.assertFalse(Path(str(src) + suffix).exists())
+        self.put("sqlite_0", "sqlite", str(src), src.read_bytes())
+        for obj in (history, self.doc["cold"]):
+            obj.update(source=str(src), source_identity=[src.stat().st_dev, src.stat().st_ino])
+        self.doc["cold"]["closed_us"] = now + 60_000_000
+        self.doc["current"]["items"] = [files[p.name] for p in self.folder.iterdir()]
+        self.assertCountEqual(self.doc["current"]["items"],
+                              [k + s for k in kept for s in ("", "_sum", "_meta")])
+        self.approve()
+
+    def test_persistent_timer_creates_before_calendar_time(self):
+        self.rotated(catchup="created")
+        self.assertEqual([p["db"] for p in self.doc["daily"]], ["ledger", "recent", "early"])
+        self.success()
+        self.days.pop(-2)  # a catch-up never fills the missing day's evidence
+        self.approve()
+        self.denied(check=True)
+
+    def test_persistent_timer_rechecks_before_calendar_time(self):
+        self.rotated(catchup="rechecked")
+        self.assertEqual([p["db"] for p in self.doc["daily"]], ["timer_db", "ledger", "recent"])
+        self.success()
+        self.days[-1]["evidence"] = self.days[-2]["evidence"]
+        self.approve()
+        self.denied(check=True)
+
+    def test_persistent_creation_then_regular_recheck_counts_once(self):
+        self.rotated(catchup="created", later=True)
+        self.success()
+        result = self.invoke(check=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, "CHECKED sqlite=100 files=303 daily=3\n", ""))
+        row = self.days[-1]
+        later = row["later_recheck"]
+        original_pin = self.pins["RECOVERY_TIMERS_SHA256"]
+        for field, wrong in (("db", "recent"), ("checked_us", 1798846800000000),
+                             ("checked_us", self.doc["cold"]["closed_us"] + 1),
+                             ("revision", self.old), ("outcome", "created"),
+                             ("evidence", self.doc["history"]["publications"][-1]["evidence"])):
+            with self.subTest(field=field):
+                row["later_recheck"] = dict(later, **{field: wrong})
+                self.approve()
+                self.denied(check=True)
+        row["later_recheck"] = dict(later, checked_us=later["checked_us"] - 1)
+        self.approve()
+        self.pins["RECOVERY_TIMERS_SHA256"] = original_pin
+        self.denied(check=True)
+
+    def test_persistent_and_regular_rechecks_require_distinct_ordered_proofs(self):
+        self.rotated(catchup="rechecked", later=True)
+        self.success()
+        result = self.invoke(check=True)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (0, "CHECKED sqlite=100 files=304 daily=3\n", ""))
+        row = self.days[-1]
+        later = row["later_recheck"]
+        for wrong in (None, {}, dict(later, evidence=row["evidence"]),
+                      dict(later, checked_us=row["checked_us"] - 1)):
+            row["later_recheck"] = wrong
+            self.approve()
+            self.denied(check=True)
+
+    def test_real_rotation_rechecks_and_closed_wal_are_repeatable_offline(self):
+        self.rotated()
+        self.assertEqual([p["db"] for p in self.doc["daily"]], ["timer_db", "ledger", "recent"])
+        self.success()
+        shutil.rmtree(self.folder)
+        shutil.rmtree(self.trusted.parent)
+
+        def state():
+            return {p: (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                    for p in [self.root, *self.root.rglob("*")]}
+
+        before = state()
+        for _ in range(2):
+            result = self.invoke(check=True)
+            self.assertEqual((result.returncode, result.stdout, result.stderr),
+                             (0, "CHECKED sqlite=99 files=297 daily=3\n", ""))
+            self.assertEqual(state(), before)
+
+    def test_current_producer_requires_exact_evidence_identity_and_history(self):
+        self.rotated()
+        self.success()
+        history, current = self.doc["history"], self.doc["current"]
+        publications = history["publications"]
+        recheck = self.days[1]
+        for obj, field, wrong in (
+                (history, "revisions", {self.old: 1}), (history, "revisions", {self.old: 1, self.current: 1}),
+                (history, "source_identity", [True, 1]), (publications[-1], "revision", "c" * 40),
+                (publications[-2], "purpose", "scheduled"), (publications[-3], "writer", "ledger"),
+                (publications[-3], "evidence", publications[-2]["evidence"]),
+                (history, "publications", publications[:-3] + publications[-2:]),
+                (recheck, "db", "deploy"), (recheck, "checked_us", 1798498800000000),
+                (recheck, "revision", self.old), (recheck, "outcome", "created"),
+                (self.days[2], "db", "ledger"),
+                (current, "items", [key.replace("deploy", "ledger") for key in current["items"]]),
+                (current, "items", self.archive_ids()), (current, "directory", "/other"),
+                (self.doc["daily"][1], "db", "manual")):
+            with self.subTest(field=field):
+                old, obj[field] = obj[field], wrong
+                self.approve()
+                self.denied(check=True)
+                obj[field] = old
+        for key in ("ledger_meta", "deploy_meta", "manual_meta", "recent_meta"):
+            row = self.items[key]
+            old = (self.payload / key).read_bytes()
+            meta = json.loads(old)
+            meta["source_identity"][1] += 1
+            self.put(key, "legacy_file", row["original"], canonical(meta) + b"\n")
+            for p in self.doc["daily"]:
+                if p["meta"] == key:
+                    p["meta_sha256"] = row["sha256"]
+            self.approve()
+            self.denied(check=True)
+            self.put(key, "legacy_file", row["original"], old)
+            for p in self.doc["daily"]:
+                if p["meta"] == key:
+                    p["meta_sha256"] = row["sha256"]
+
+    def test_existing_receipt_cannot_be_followed_by_new_scheduled_publication(self):
+        self.rotated()
+        early, late = self.doc["history"]["publications"][-4:-2]
+        early.update(writer="cli", purpose="manual")
+        late.update(writer="ledger", purpose="scheduled")
+        self.doc["daily"][1].update(db="deploy", meta="deploy_meta",
+                                    sha256=self.items["deploy"]["sha256"],
+                                    meta_sha256=self.items["deploy_meta"]["sha256"])
+        self.approve()
+        self.denied()  # a verified same-day receipt already existed at the timer recheck
+
+    def test_no_missing_stale_or_mixed_pins_on_either_action(self):
+        for check in (False, True):
+            if check:
+                self.success()
+            for name in self.pins.copy():
+                saved = self.pins.pop(name)
+                self.denied(check=check)
+                self.pins[name] = "d" * 64
+                self.denied(check=check)
+                self.pins[name] = saved
+            for key in ("RECOVERY_INSPECTOR_SHA256", "RECOVERY_TIMER_SHA256"):
+                self.pins[key] = "d" * 64
+                self.denied(check=check)
+                del self.pins[key]
+
+    def test_cold_pin_binds_complete_rows_even_with_new_inventory_pin(self):
+        self.success()
+        for key in ("config_0", "sqlite_0", "midnight", "midnight_sha", "timer_db",
+                    "legacy_db_66", "helper_0", "reverse_0", "pilot_b_0"):
+            self.items[key]["uid"] += 1
+            self.pin()
+            self.denied(check=True)
+            self.items[key]["uid"] -= 1
+
+    def test_no_reapproved_unbound_evidence_timer_or_capture(self):
+        self.success()
+        cold, timer = self.doc["cold"], self.doc["history"]["publications"][-1]
+        for obj, key, wrong in (
+                (cold, "source", "/unmounted/sqlite_1"), (cold, "snapshot_id", "b" * 32),
+                (cold, "root", "/other"), (cold, "closed_us", timer["created_us"] - 1),
+                (cold, "closed_us", 1798510500000000),  # no evidence for the next local day
+                (self.items["sqlite_0"], "mtime_ns", (cold["closed_us"] + 1) * 1000),
+                (cold, "baseline_sha256", "0" * 64), (cold, "evidence", timer["evidence"]),
+                (cold["evidence"], "id", "metadata_0"), (cold, "timezone", "UTC"),
+                (self.doc["current"], "snapshot_id", "b" * 32),
+                (self.doc["history"], "source", "/other/tracker.db"),
+                (timer, "writer", "inspector"), (timer, "created_us", timer["created_us"] + 1),
+                (timer, "evidence", self.doc["baseline"]["schedule"]),
+                (timer, "purpose", "manual"), (timer, "db", "midnight"),
+                (self.doc["current"], "items", self.archive_ids()[:-1]),
+                (self.doc["current"], "items", self.archive_ids() + ["timer_db"]),
+                (self.doc["history"], "publications", self.doc["history"]["publications"][1:]),
+                (self.doc["history"], "revisions", {self.old: True}),
+                (self.doc["timers"], "snapshot_id", "c" * 32),
+                (self.doc["timers"], "days", []), (self.doc["timers"], "days", self.days * 2),
+                (self.doc, "daily", self.doc["baseline"]["daily"]),
+                (self.items["legacy_db_66"], "mode", "0600"),
+                (self.items["midnight"], "mtime_ns", 1),
+                (self.items["midnight"], "original", "/other/legacy.sqlite")):
+            with self.subTest(field=key):
+                old, obj[key] = obj[key], wrong
+                self.approve()
+                self.denied(check=True)
+                obj[key] = old
+
+    def test_known_pair_cannot_disappear_from_current_inventory(self):
+        for key in ("midnight_sha", "midnight"):
+            row = self.items.pop(key)
+            self.doc["items"].remove(row)
+            self.doc["counts"][row["role"]] -= 1
+            (self.payload / key).unlink()
+            self.doc["current"]["items"] = self.archive_ids()
+            self.approve()
+            self.denied()
+
+    def test_manifest_and_current_ledger_really_match_restored_state(self):
+        self.success()
+        for key, data in (("midnight_sha", b"{}"), ("sqlite_0", self.online_source("midnight")),
+                          ("pilot_b_0", database(self.root.parent / "bad", orphan=True))):
+            row = self.items[key]
+            old = (self.payload / key).read_bytes()
+            self.put(key, row["role"], row["original"], data)
+            self.approve()
+            self.denied(check=True)
+            self.put(key, row["role"], row["original"], old)
+        row = self.items["timer_sha"]
+        self.put("timer_sha", row["role"], row["original"], b'{"created_us":1798424345123456}')
+        self.approve()
+        self.denied(check=True)
+
+    def test_quick_check_failure_missing_files_sidecars_and_digest_mismatch_stop(self):
+        self.denied(inject="""
+import sqlite3
+connect = sqlite3.connect
+class Broken(sqlite3.Connection):
+    def execute(self, query, *args):
+        if query == "PRAGMA quick_check":
+            return super().execute("SELECT 'bad'")
+        return super().execute(query, *args)
+sqlite3.connect = lambda *a, **kw: connect(*a, **kw, factory=Broken)
+""")
+        self.success()
+        for suffix in ("-wal", "-shm", "-journal"):
+            path = self.payload / ("sqlite_0" + suffix)
+            write(path, b"preserve")
+            self.denied(check=True)
+            self.assertEqual(path.read_bytes(), b"preserve")
+            path.unlink()
+        path = self.payload / "cold_record"
+        write(path, b"x" * path.stat().st_size)
+        self.denied(check=True)
+        path.unlink()
+        self.denied(check=True)
 
 
 if __name__ == "__main__":
