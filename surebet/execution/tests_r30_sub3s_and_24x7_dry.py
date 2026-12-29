@@ -799,6 +799,7 @@ class TestR30ActiveHours24x7DryAndWarmSync(unittest.TestCase):
 
         # Strict dry-run only -> bypasses outside_active_hours!
         eng = MagicMock()
+        eng.session_keeper.access_stopped.return_value = False
         eng.get_status.return_value = {
             "mode": "dry_run",
             "dry_run": True,
