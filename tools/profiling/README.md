@@ -1,4 +1,4 @@
-# Profilovanie Gateway, Scannera a Inspectora
+# Profilovanie Gateway, Scannera, Inspectora a CPU služby Fortuna
 
 **Publikum:** operátor a agenti. S2 číta iba súhrny z `index.json` v1. Nástroj
 nespúšťa služby, nevyhľadáva procesy a nemení konfiguráciu. Python 3.11+,
@@ -101,11 +101,16 @@ používajú náhrady; `PROFILE_IO_INTEGRATION=1` zapne aj lokálne prenosy a z�
 ## Len pre povereného operátora
 
 Po samostatnom schválení, pri dostatočnej rezerve a bez aktívneho STOP:
-overiť revíziu, službu (`gateway`, `scanner`, `inspector`), jej aktuálny PID
+overiť revíziu, službu (`gateway`, `scanner`, `inspector`, pri CPU aj `fortuna`), jej aktuálny PID
 a existujúce oprávnenia. Použiť dôveryhodné nástroje v PATH, vyhradený prázdny
 absolútny `$OUT` režimu 0700 mimo Git, bez symlinkov, vo vlastníctve operátora.
 `capabilities` udáva prítomnosť binárky/modulu; prístup k procesu overuje OS.
 Bez pridávania oprávnení, reštartu, zníženia ochrany alebo opakovania po zamietnutí.
+
+`--service fortuna` patrí výlučne procesu `surebet-server-fortuna.service`
+(`surebet.ingestion serve`). Použiť len s `capture-cpu` alebo `import-cpu`.
+Službu určuje operátor; nástroj nevie overiť väzbu PID na jednotku. `replay`
+a `import-ram` túto voľbu odmietnu. V Obsidiane má profil vlastný názov služby.
 
 ```bash
 # V overenom checkoute; bez xtrace, py-spy 0.4.4 cez absolútnu cestu v PATH
@@ -167,8 +172,24 @@ pripíše známemu volajúcemu. V grafe zostáva aj samotná operácia. Šírka 
 zahŕňa potomkov. Korene sú dole, os X vyjadruje podiel. Popis a
 presná hodnota sú v titulku po prejdení myšou. Rámce pod 1 px sú skryté.
 
-Názvy mimo pevného zoznamu sa zmenia na `other`. Maximálne 24 koncových
-rámcov, 4 096 rôznych zásobníkov, vstup 8 MiB / riadok 16 KiB. Súbory 0600,
+Názvy mimo pevného zoznamu sa pred sčítaním zmenia na `other`. Staré agregáty
+sa spätne rozlíšiť nedajú. Py-spy 0.4.4 môže uviesť aj triedu; iba presné
+zhody zo zoznamu v `capture.py` sa zlúčia s krátkym názvom metódy
+(napr. `JSONEncoder.iterencode` → `iterencode`). Cesty sa zahodia.
+S2 kontroluje názvy z indexu aj SVG nezávisle od producenta.
+
+Podklad pre 21 názvov funkcií a 15 presných názvov metód: offline
+`cProfile` na `a09a1afe`, Python 3.13.5.
+Gateway s testovacím zdrojom a kontrolou čerstvosti spracoval 300 syntetických
+udalostí (`ingest`, `pump`, `plan`, `changes`, `vectors.encode`, `decode_changes`).
+Fortuna cez `parse_markets` a `prematch_adapter` s `FakeEngine` spracovala
+prvý PREMATCH detail z `DETAIL_FILES` (1 706 trhov, 2 796 výsledkov).
+Pri exporte cez `vectors.encode` sa `_fixture_line` / `_market_rows` volali
+300 / 300-krát v Gateway a 1 / 27-krát vo Fortune. Sú to počty volaní
+v offline scenári, bez odhadu podielu CPU v prevádzke.
+
+Maximálne 24 koncových rámcov, 4 096 rôznych zásobníkov, vstup 8 MiB /
+riadok 16 KiB. Súbory 0600,
 index sa vymieňa atomicky po dokončení oboch statických grafov. Rotovať
 vyhradený adresár pred 1 MiB indexu; nástroj staré profily nemaže.
 S2 má overiť schému, vlastníctvo a cesty pri čítaní, zobrazovať len textové

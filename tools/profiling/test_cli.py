@@ -78,6 +78,28 @@ class ProfilingCliContractTests(unittest.TestCase):
     def test_invalid_service_exits_nonzero_without_leak_or_publish(self):
         self.assert_rejected_cleanly(self.import_cpu(service=CANARY))
 
+    def test_fortuna_cpu_import_keeps_service_and_combines_redacted_leaves(self):
+        for source in ("py-spy", "perf"):
+            proc = run_cli("import-cpu", "--source", source, "--service", "fortuna",
+                           "--output", self.out, "--duration", "4.25",
+                           stdin=f"parse_markets;parse_market;parse_outcome ({CANARY}:4) 8\n"
+                                 f"parse_market;{MARKUP} 1\nrun;{CANARY} 2\n")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assert_no_leak(proc)
+            row = json.loads(proc.stdout)["profile"]
+            self.assertEqual((row["service"], row["kind"], row["unit"], row["duration_s"]),
+                             ("fortuna", "cpu", "samples", 4.25))
+            self.assertEqual(row["hotspots"], [{"label": "parse_outcome", "value": 8},
+                                               {"label": "other", "value": 3}])
+            self.assertIn("fortuna / cpu", (Path(self.out) / row["svg"]).read_text())
+
+    def test_fortuna_has_no_replay_or_ram_import(self):
+        for command in (("import-ram", "--input", CANARY), ("replay", "--kind", "cpu"),
+                        ("replay", "--kind", "baseline")):
+            proc = run_cli(*command, "--service", "fortuna", "--output", self.out)
+            self.assert_rejected_cleanly(proc)
+            self.assertEqual(proc.returncode, 2)
+
     def test_corrupt_input_exits_nonzero_without_leak_or_publish(self):
         bad = f"run (hidden.py:1);loads (decoder.py:2) {CANARY}\n"
         self.assert_rejected_cleanly(self.import_cpu(stdin=bad))

@@ -11,6 +11,7 @@ import secrets
 import threading
 from dataclasses import replace
 from hashlib import blake2b
+from io import BytesIO
 
 from . import contract as c
 from .store import _clone_fixture
@@ -20,6 +21,7 @@ HEADER = 'X-Odds-Vector'
 LOCK = threading.Lock()
 _UNTRACKED = object()
 _encode = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode
+_MARKETS_PER_BLOCK = 64
 
 
 def _key(row):
@@ -79,44 +81,54 @@ def _reorder_market_row(row):
     return row
 
 
+def _market_rows(markets, prev, index, start=0):
+    rows = []
+    for i, m in enumerate(markets, start):
+        key = _market_key(m)
+        pos = prev.get(key) if prev else None
+        if pos is not None:
+            rows.append([pos, m.observed_at, m.confirmed_at, m.transport])
+        else:
+            rows.append(_reorder_market_row(c._market_out(m, True)))
+        index[key] = i
+    return rows
+
+
+def _fixture_line(fixture, prev, index):
+    markets = fixture.markets
+    # Iba delta so základom pôvodne cez replace() znova normalizovala neštandardné refs.
+    refs = fixture.refs
+    if prev and not (type(refs) is dict and all(type(k) is str and k.strip() and type(v) is str and v.strip()
+                                                for k, v in refs.items())):
+        fixture = replace(fixture, markets=())
+    head = c._fixture_out(fixture, compact=True, markets=False)
+    if len(markets) <= _MARKETS_PER_BLOCK:
+        head['markets'] = _market_rows(markets, prev, index)
+        return (_encode(head) + '\n').encode()
+
+    # Držíme jediný riadok UTF-8, ale slovníky a Unicode JSON iba za blok.
+    # Pri chybe aj v poslednom bloku sa z tohto zápasu neodošle nič.
+    line = BytesIO()
+    line.write((_encode(head)[:-1] + ',"markets":[').encode())
+    for start in range(0, len(markets), _MARKETS_PER_BLOCK):
+        if start:
+            line.write(b',')
+        block = markets[start:start + _MARKETS_PER_BLOCK]
+        line.write(_encode(_market_rows(block, prev, index, start))[1:-1].encode())
+    line.write(b']}\n')
+    return line.getvalue()
+
+
 def encode(batch, basis):
     yield (_encode(c._batch_out(batch)) + '\n').encode()
     for fid in batch.removed:
         basis.pop(fid, None)
     for fixture in batch.fixtures:
-        prev = basis.get(fixture.id)
-        if not prev:
-            head = c._fixture_out(fixture, compact=True)
-            rows = head['markets']
-            index = {}
-            for i, (m, row) in enumerate(zip(fixture.markets, rows)):
-                _reorder_market_row(row)
-                index[_market_key(m)] = i
-            basis[fixture.id] = index
-            yield (_encode(head) + '\n').encode()
-            continue
-        # Na delte s hitom nevytvárame _market_out slovníky; výstup ostáva byte-for-byte rovnaký.
-        # Pôvodný replace() znovu normalizoval refs. Rýchla cesta je preto len pre už normalizovaný dict;
-        # inak zachováme pôvodné str(), vyraďovanie neplatných záznamov aj identity_conflict.
-        refs = fixture.refs
-        if type(refs) is dict and all(type(k) is str and k.strip() and type(v) is str and v.strip()
-                                      for k, v in refs.items()):
-            head = c._fixture_out(fixture, compact=True, markets=False)
-        else:
-            head = c._fixture_out(replace(fixture, markets=()), compact=True)
-        rows = []
         index = {}
-        for i, m in enumerate(fixture.markets):
-            key = _market_key(m)
-            pos = prev.get(key)
-            if pos is not None:
-                rows.append([pos, m.observed_at, m.confirmed_at, m.transport])
-            else:
-                rows.append(_reorder_market_row(c._market_out(m, True)))
-            index[key] = i
-        head['markets'] = rows
+        line = _fixture_line(fixture, basis.get(fixture.id), index)
         basis[fixture.id] = index
-        yield (_encode(head) + '\n').encode()
+        yield line
+        del line
 
 
 def _source_state(store, batch):
