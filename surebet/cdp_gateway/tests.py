@@ -983,6 +983,112 @@ def test_refresh_timeout_does_not_cancel_accepted_capture() -> None:
             locks.release_all()
 
 
+def _assert_refresh_timeout(result, phase):
+    assert (result.status, result.error) == ("timeout", f"{phase}_deadline_exceeded"), (result.status, result.error)
+    assert not result.ok and not result.markets and result.fixture_confirmed_at is None
+    assert not result.matched_requested_markets and not result.matched_requested_selections
+    assert result.receipt is None
+
+
+def test_refresh_deadline_includes_store_proof_and_result() -> None:
+    """Čas sa minie až po pump, prípadne pri skratke bez lístka."""
+    def check(ms, offset, stage):
+        start = 4.2  # presne na hranici 4 s môže int((koniec - začiatok) * 1000) ukázať 3999
+        clock, mono = _Clock(), _Clock(start)
+        cached = stage == "shortcut"
+        req = _refresh_req("late", deadline_ms=ms, force_fresh=not cached,
+                           selections=("missing",) if stage == "missing" else ("1",))
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mod, "time", types.SimpleNamespace(monotonic=mono)):
+            gw = _vgw(tmp, clock)
+            if cached:
+                assert gw.ingest([_item("late", at=clock.t)])["accepted"] == 1
+                gw.pump()
+
+            def ack(timeout):
+                assert not cached
+                clock.t += 1
+                assert gw.ingest([_item("late", at=clock.t)])["accepted"] == 1
+                refused = stage == "refused"
+                assert gw.submit_verify_result(req.request_id, ok_flag=not refused, error="refused" if refused else None)
+
+            if stage in ("store", "shortcut"):
+                target, name = gw.store, "find_fixture"
+            elif stage in ("proof", "missing"):
+                target, name = gw, "_verify_proof"
+            else:
+                target, name = gw._refresh_coordinator, "execute"
+            original = getattr(target, name)
+
+            def delayed(*args, **kwargs):
+                value = original(*args, **kwargs)
+                if stage != "store" or value is not None:  # úvodné čítanie pred odoslaním je prázdne
+                    mono.t = start + (ms + offset) / 1000
+                return value
+
+            with gw._refresh_workers, patch.object(gw._verify_cond, "wait", ack), patch.object(target, name, delayed):
+                result = gw.request_refresh(req)
+            assert ms + offset - 1 <= result.elapsed_ms <= ms + offset
+            if offset >= 0:
+                _assert_refresh_timeout(result, "gateway" if cached else "pump")
+            elif stage == "missing":
+                assert (result.status, result.error) == ("not_found", "requested_selection_missing")
+            elif stage == "refused":
+                assert (result.status, result.error) == ("error", "refused")
+            else:
+                assert result.status == ("fresh_enough" if cached else "refreshed")
+                assert result.matched_requested_selections and result.markets["1x2"]["confirmed_at"] == clock.t
+
+    for ms in (4000, 10000):
+        for stage in ("store", "proof", "result", "shortcut", "missing", "refused"):
+            for offset in (-10, 0, 10):
+                check(ms, offset, stage)
+
+
+def test_refresh_shared_proof_respects_each_deadline() -> None:
+    """Jeden lístok, oba smery: kratší čas má vlastník alebo čakateľ."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    for owner_ms, waiter_ms in ((4000, 10000), (10000, 4000)):
+        clock, mono = _Clock(), _Clock(0.0)
+        owner = _refresh_req("shared", deadline_ms=owner_ms, force_fresh=True)
+        waiter = _refresh_req("shared", deadline_ms=waiter_ms, force_fresh=True)
+        proving, joined = threading.Event(), threading.Event()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mod, "time", types.SimpleNamespace(monotonic=mono)):
+            gw = _vgw(tmp, clock)
+            proof, wait = gw._verify_proof, mod._RefreshBudget.wait_inflight
+
+            def ack(timeout):
+                assert gw.ingest([_item("shared", at=clock.t)])["accepted"] == 1
+                assert gw.submit_verify_result(owner.request_id, ok_flag=True)
+
+            def slow_proof(*args):
+                proving.set()
+                assert joined.wait(2)
+                if owner_ms < waiter_ms:
+                    mono.t = 4.01
+                return proof(*args)
+
+            def join(budget, event):
+                joined.set()
+                done = wait(budget, event)
+                if waiter_ms < owner_ms:
+                    mono.t = 4.01  # výsledok je hotový, ale čakateľ ho preberá neskoro
+                return done
+
+            with (gw._refresh_workers, patch.object(gw._verify_cond, "wait", ack),
+                  patch.object(gw, "_verify_proof", slow_proof), patch.object(mod._RefreshBudget, "wait_inflight", join),
+                  ThreadPoolExecutor(1) as pool):
+                first = pool.submit(gw.request_refresh, owner)
+                assert proving.wait(2)
+                b = gw.request_refresh(waiter)
+                a = first.result(timeout=2)
+            assert not a.deduplicated and b.deduplicated
+            assert (a.request_id, b.request_id) == (owner.request_id, waiter.request_id)
+            short, long = (a, b) if owner_ms < waiter_ms else (b, a)
+            _assert_refresh_timeout(short, "inflight" if short.deduplicated else "pump")
+            assert long.status == "refreshed" and long.markets["1x2"]["confirmed_at"] == clock.t
+
+
 def test_refresh_short_joiner_keeps_owner_and_timing() -> None:
     """Čakateľ má svoj termín a nie je druhý zber ani pri vypršaní termínu."""
     clock = _Clock()
@@ -3543,6 +3649,8 @@ def run() -> None:
     test_http_limits_and_denial_persistence()
     test_refresh_budget_includes_routing_and_keeps_dispatch_floor()
     test_refresh_timeout_does_not_cancel_accepted_capture()
+    test_refresh_deadline_includes_store_proof_and_result()
+    test_refresh_shared_proof_respects_each_deadline()
     test_refresh_short_joiner_keeps_owner_and_timing()
     test_refresh_expiry_before_dispatch_does_not_spend_cooldown()
     test_slow_verifies_leave_fresh_and_other_book_available()
