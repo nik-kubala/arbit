@@ -110,6 +110,102 @@ def group_key(rec: dict) -> str:
                       ensure_ascii=False, separators=(",", ":"))
 
 
+def _pending_identity(row):
+    rec = row["rec"]
+    return (rec.get("event") or {}).get("id"), rec.get("observed_group_key") or row["group_key"]
+
+
+def _known_pending(row, founders):
+    """Pri kolízii sa vylučuje iba doložený výber, nie všetky behy s rovnakým uloženým kľúčom."""
+    if "frames" in row:
+        return any(f and f in founders.get(k, ()) for f, k in row["frames"])
+    return row["group_key"] in founders
+
+
+class _PendingGroups:
+    """Len na dobu jednej snímky. Uchováva kľúče a zakladateľov, nie historické payloady."""
+
+    def __init__(self):
+        self.rotated = set()
+        self.links = {}
+        self.checked = set()
+        self.founders = {}
+
+    def _link(self, key, rec):
+        frames = rec.get("group_frames")
+        if not frames and rec.get("observed_group_key") and rec["observed_group_key"] != key:
+            frames = {(rec.get("event") or {}).get("id"): rec["observed_group_key"]}
+        if not isinstance(frames, dict) or not 1 <= len(frames) <= 2 or not all(
+                isinstance(k, str) and k for k in frames.values()):
+            return ()
+        self.rotated.add(key)
+        self.rotated.update(frames.values())
+        for pair in frames.items():
+            self.links.setdefault(pair, set()).update(frames.items())
+        return frames.values()
+
+    def _lookup(self, con, keys, batch, producer, lane, since_last, exclude_producer):
+        """Jedna indexovaná dávka pre obe poradia. Starší beh môže doložiť ešte druhé poradie."""
+        details = keys & self.rotated
+        extra, previous = set(), None
+        for key, source, blob in con.execute(
+                "SELECT group_key, producer, CASE WHEN producer = ? THEN latest_data"
+                " WHEN group_key IN (SELECT value FROM json_each(?)) THEN latest_summary END"
+                " FROM episodes INDEXED BY episodes_group_last"
+                " WHERE group_key IN (SELECT value FROM json_each(?)) AND last >= ?"
+                " AND (producer = ? OR (producer = ? AND lane = ? AND state = 'active'"
+                " AND id NOT IN (SELECT value FROM json_each(?)))) ORDER BY group_key, last, id",
+                (producer, json.dumps(list(details)), json.dumps(list(keys)), since_last, exclude_producer, producer, lane,
+                 json.dumps([r[0] for r in batch]))):
+            if source == producer:
+                if key in self.checked:
+                    continue
+                rec = _safe_decode(blob)
+                if isinstance(rec, dict):
+                    extra.update(self._link(key, rec))
+                continue
+            ids = self.founders.setdefault(key, set())
+            # Susedné rovnaké súhrny stačí rozbaliť raz. Iný zakladateľ toho
+            # istého kľúča môže byť až na konci okna, preto čítanie neskracuj.
+            if not blob or previous == (key, blob):
+                continue
+            previous = key, blob
+            summary = _safe_decode(blob)
+            event = summary.get("event") if isinstance(summary, dict) else None
+            if isinstance(event, dict) and isinstance(event.get("id"), str):
+                ids.add(event["id"])
+        # Ak otočenie doložil až iný beh, doteraz sme zisťovali len prítomnosť
+        # Inspectora. Pre obe poradia ešte potrebujeme jeho presné ID.
+        extra.difference_update(details, self.checked)
+        self.checked.update(keys)
+        return extra
+
+    def resolve(self, con, batch, producer, lane, since_last, exclude_producer):
+        rows, collisions = [], set()
+        for eid, key, since, last, blob, peers in batch:
+            rec = _safe_decode(blob)
+            if not isinstance(rec, dict) or not rec:
+                continue
+            rows.append({"episode_id": eid, "group_key": key, "since": since, "last_seen": last, "rec": rec})
+            collisions.update(self._link(key, rec))
+            if peers == 1:
+                self.founders.setdefault(key, set())
+            elif peers:
+                collisions.add(key)
+        # Aj starší súbežný beh za hranicou dávky môže doložiť otočenie tohto kľúča.
+        # Každý kolízny kľúč preveríme len raz, bez opakovania už načítaných snímok.
+        unseen = collisions - self.checked
+        if unseen:
+            extra = self._lookup(con, unseen, batch, producer, lane, since_last, exclude_producer)
+            if extra:
+                self._lookup(con, extra, batch, producer, lane, since_last, exclude_producer)
+        for row in rows:
+            if row["group_key"] in self.rotated:
+                pair = _pending_identity(row)
+                row["frames"] = self.links.get(pair, (pair,))
+        return rows
+
+
 def _profit(rec: dict):
     return rec.get("profit") if rec.get("profit") is not None else rec.get("profit_pct")
 
@@ -972,12 +1068,13 @@ class ArbHistory:
 
     @contextmanager
     def _read_snapshot(self):
-        """Krátky read-only snapshot pre jedno čítanie (iba compact cesta).
+        """Krátky read-only snapshot pre jedno čítanie.
 
         File+WAL: nové ro spojenie na volanie v odloženej transakcii – zapisovateľ
         (rovnaká inštancia, iné vlákno) commitne súbežne pod WAL; snímka vidí jeden
-        commitnutý okamih a nikdy nečaká na `_lock`. Payloady sa fetchujú vnútri,
-        dekomprimujú/odvodzujú vonku. Spojenie žije len počas volania.
+        commitnutý okamih a nikdy nečaká na `_lock`. Compact payloady sa fetchujú vnútri,
+        dekomprimujú/odvodzujú vonku. Pending porovnáva poradie už pri čítaní dávky,
+        aby výber kandidátov aj známych skupín videl ten istý commit.
         `:memory:` / non-WAL / vnorené v transakcii toho istého vlákna: historická
         `_con` + `_lock` cesta (jedno zdieľané spojenie)."""
         if not self._use_reader or self._txn_depth:
@@ -1965,8 +2062,11 @@ class ArbHistory:
         return [json.loads(r[0]) for r in rows]
 
     def active_records(self, producer: str, lane: str, *, since_last: float,
-                       exclude_producer: str | None = None, exclude_groups: set[str] | None = None) -> list[dict]:
+                       exclude_producer: str | None = None,
+                       exclude_groups: set[str] | dict[str, set[str]] | None = None) -> list[dict]:
         """Najnovších 200 aktívnych epizód v okne po vylúčení známych skupín."""
+        if exclude_producer is not None and isinstance(exclude_groups, dict):
+            return self._pending_records(producer, lane, since_last, exclude_producer, exclude_groups)
         sql = ("SELECT e.id, e.group_key, e.since, e.last, e.latest_data FROM episodes e"
                " WHERE e.producer = ? AND e.lane = ? AND e.state = 'active' AND e.last >= ?")
         args = [producer, lane, since_last]
@@ -1994,22 +2094,33 @@ class ArbHistory:
             return {gk for (gk,) in con.execute(
                 "SELECT DISTINCT group_key FROM episodes WHERE producer = ? AND last >= ?", (producer, since_last))}
 
-    def _pending_founders(self, groups: set[str], rotated: set[str], *, since_last: float) -> dict[str, set[str]]:
-        """Len pre pending po otočení: najviac dva kľúče na kandidáta, súhrn iba pri kolízii."""
+    def _pending_records(self, producer, lane, since_last, exclude_producer, lane_founders):
+        """Kľúč po otočení je v komprimovanej snímke. SQL zhoda sama osebe nesmie vyradiť opačný tip."""
+        # Najviac dva ďalšie riadky na kandidáta: NULL = sám, 1 = len Inspector,
+        # >= 2 = kolízia na dávkové overenie. Neopakuj neúspešný EXISTS cez celú skupinu.
+        sql = ("SELECT e.id, e.group_key, e.since, e.last, e.latest_data,"
+               " (SELECT SUM(CASE WHEN producer = ? THEN 1 ELSE 2 END) FROM"
+               " (SELECT k.producer FROM episodes k INDEXED BY episodes_group_last"
+               " WHERE k.group_key = e.group_key AND k.last >= ? AND k.id <> e.id LIMIT 2))"
+               " FROM episodes e INDEXED BY episodes_prod_lane_state_last"
+               " WHERE e.producer = ? AND e.lane = ? AND e.state = 'active' AND e.last >= ?"
+               " ORDER BY e.last DESC, e.id DESC")
+        out, groups, hidden = [], _PendingGroups(), set()
         with self._read_snapshot() as con:
-            rows = con.execute(
-                "SELECT DISTINCT group_key, CASE WHEN group_key IN (SELECT value FROM json_each(?))"
-                " THEN latest_summary END FROM episodes INDEXED BY episodes_group_last"
-                " WHERE producer = 'inspector' AND last >= ? AND group_key IN (SELECT value FROM json_each(?))",
-                (json.dumps(list(rotated)), since_last, json.dumps(list(groups | rotated)))).fetchall()
-        found = {}
-        for key, blob in rows:
-            founders = found.setdefault(key, set())
-            if blob:
-                event = _safe_decode(blob).get("event") or {}
-                if event.get("id"):
-                    founders.add(event["id"])
-        return found
+            cursor = con.execute(sql, (exclude_producer, since_last, producer, lane, since_last))
+            while batch := cursor.fetchmany(200):
+                for row in groups.resolve(con, batch, producer, lane, since_last, exclude_producer):
+                    pair = _pending_identity(row) if "frames" in row else None
+                    if pair in hidden:
+                        continue
+                    if _known_pending(row, groups.founders) or _known_pending(row, lane_founders):
+                        if pair:
+                            hidden.add(pair)
+                        continue
+                    out.append(row)
+                    if len(out) == 200:
+                        return out
+        return out
 
     # ------------------------------------------------------------------ nové skupinové API
 

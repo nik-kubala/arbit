@@ -13,10 +13,18 @@ nezíska plné zrýchlenie.**
 
 Pri čítaní skupín z jednej dráhy sa využije prefix `(lane, group_key)`.
 Pre čakajúce karty `active_records()` vyberá aktívne epizódy Scannera cez
-`episodes_prod_lane_state_last`. Pred limitom 200 vylúči skupiny z pamäte dráhy A
-aj skupiny známe Inspectoru v TTL naprieč dráhami. Na kontrolu histórie slúži
-`episodes_group_last` (`group_key`, `last`); samostatný výpis `recent_groups()`
-sa pri obnove kariet nenačítava.
+`episodes_prod_lane_state_last`. V jednej snímke postupuje od najnovších po 200
+riadkoch, kým po vylúčení známych skupín neprijme 200 epizód alebo nevyčerpá TTL.
+Zohľadňuje pamäť dráhy A aj históriu Inspectora v TTL naprieč dráhami. Na kontrolu
+slúži `episodes_group_last` (`group_key`, `last`); `recent_groups()` sa nenačítava.
+
+Pri otočení rozhoduje dvojica zakladateľ a presný kľúč v jeho poradí. Bežné čítanie
+má jeden dotaz. Pri kolíziách pribudnú najviac dva dávkové dotazy na nové kľúče:
+aj súbežný beh za hranicou dávky môže doložiť druhé poradie. Do konca snímky sa
+pamätajú kľúče a ID zakladateľov. Každý dotknutý súhrn Inspectora sa dekóduje
+najviac raz, zhodné susedné súhrny stačí rozbaliť raz. Limit 200 ohraničuje výsledok.
+Práca závisí aj od počtu vylúčených kandidátov a výskytov kolíznych kľúčov v TTL:
+zakladateľ je v komprimovanom `latest_summary`, zhoda môže byť až na konci okna.
 
 ## Jednorazová údržba existujúceho archívu
 

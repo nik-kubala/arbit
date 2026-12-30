@@ -83,6 +83,9 @@ def run():
     test_founder_flip_pending_parallel_runs()
     test_founder_flip_pending_opposites()
     test_founder_flip_pending_batch()
+    test_founder_flip_pending_repeated_key()
+    test_founder_flip_pending_limit()
+    test_founder_flip_pending_snapshot()
     test_founder_flip_detected_on_disk()
     test_founder_flip_invalid_outcomes()
     test_founder_flip_search_markets()
@@ -368,6 +371,17 @@ def test_founder_flip_pending_opposites():
                 assert ins.record('inspector', 'A', 'known', rec)
                 assert [round(p['profit']) for p in _pending(search)] == remaining
 
+            # Súbežný beh začal až v poradí B: jeho opačný tip má rovnaký uložený
+            # kľúč ako otočený tip prvého behu. Vylúčenie sa viaže na konkrétny tip.
+            ins.clear(['A'])
+            r.detected(False, [b], [], T - 3)
+            ScannerHistory(sca, 'parallel').detected(False, [bx], [], T - 2)
+            for tip, remaining in ((a, 7), (b, 7), (bx, 5)):
+                assert [round(p['profit']) for p in _pending(search, [_row(tip)])] == [remaining]
+                assert ins.record('inspector', 'A', 'known', dict(_row(tip), active_since=T - 4, last_seen=T))
+                assert [round(p['profit']) for p in _pending(search)] == [remaining]
+                ins.clear(['A'])
+
 
 def test_founder_flip_pending_batch():
     """Žiadne čítanie detailu na kartu, žiadne dekódovanie celej histórie pri kolízii."""
@@ -388,17 +402,18 @@ def test_founder_flip_pending_batch():
                               for i, tip in enumerate(tips)])
             search = _search(ins, _Hub(_row(a)['legs']))
             statements, snapshot, decode = [], ins._read_snapshot, ah._safe_decode
-            ticks = depth = decodes = 0
+            ticks = reads = decodes = 0
 
             @contextmanager
             def trace():
-                nonlocal depth, ticks
+                nonlocal reads, ticks
                 def progress():
                     nonlocal ticks
                     ticks += 1
                     return 0
                 with snapshot() as con:
-                    depth += 1
+                    reads += 1
+                    assert con is not ins._con and con.in_transaction
                     con.set_trace_callback(statements.append)
                     con.set_progress_handler(progress, 100)
                     try:
@@ -406,22 +421,21 @@ def test_founder_flip_pending_batch():
                     finally:
                         con.set_progress_handler(None, 0)
                         con.set_trace_callback(None)
-                        depth -= 1
 
             def counted(blob):
                 nonlocal decodes
-                assert not depth
+                assert not search._lock.locked() and not ins._lock._is_owned()
                 decodes += 1
                 return decode(blob)
 
             def measure():
-                nonlocal ticks, decodes
+                nonlocal ticks, reads, decodes
                 statements.clear()
-                ticks = decodes = 0
+                ticks = reads = decodes = 0
                 ins._con.execute('ANALYZE')
                 with patch.object(ins, '_read_snapshot', trace), patch.object(ah, '_safe_decode', counted):
                     assert _pending(search) == []
-                assert len(statements) <= 3 and decodes <= 40, (len(statements), decodes)
+                assert reads == 1 and len(statements) <= 2 and decodes <= 40, (reads, len(statements), decodes)
                 return ticks
 
             initial = measure()
@@ -430,6 +444,121 @@ def test_founder_flip_pending_batch():
                 ('A', 'expired', dict(_row(tips[0]), key=f'e{i}', active_since=T - 350, last_seen=T - 301), {})
                 for i in range(500)])
             assert measure() <= 3 * initial + 10
+            # Opakovaný dôkaz rovnakého zakladateľa netreba čítať z každého súhrnu.
+            assert ins.write([('A', 'repeat', dict(_row(tips[0]), key=f'r{i}', active_since=T - 35, last_seen=T - 3), {})
+                              for i in range(500)])
+            measure()
+            # Pri obyčajnom kľúči bez otočenia stačí prítomnosť Inspectora, aj keď
+            # sa jeho ceny v histórii líšia. Rozbaliť sa má len nový kandidát.
+            assert sca.record('scanner', 'scanner', 'plain', _rec(key='plain', legs=_legs(901), since=T - 30, last=T))
+            assert ins.write([('A', 'plain', _rec(key=f'p{i}', legs=_legs(901), since=T - 30, last=T - 1,
+                                                  label=f'variant-{i}'), {}) for i in range(500)])
+            decodes = 0
+            with patch.object(ah, '_safe_decode', counted):
+                assert _pending(search) == []
+            assert decodes <= 41, decodes
+
+
+def test_founder_flip_pending_repeated_key():
+    """Otočenie až za dvoma dávkami vysvetlí starý kľúč. Cudzí zakladateľ patrí opačnému tipu."""
+    from unittest.mock import patch
+    from .inspector import arb_history as ah
+    from .inspector.tests_pending_active import T, _Hub, _legs, _pending, _rec, _search, _setup
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    bx = replace(a, event=b.event, profit_pct=7)
+    with tempfile.TemporaryDirectory() as d:
+        sca, ins = _setup(d)
+        with closing(sca), closing(ins):
+            r = ScannerHistory(sca, 'flip')
+            r.detected(False, [a], [], T - 15)
+            r.decided(False, [b], [], T - 10)
+            key, = r.rows[False]
+            def same(tip, at):
+                return dict(_row(tip), key=key, state='active', active_since=T - 20, last_seen=at)
+            assert sca.write([('scanner', f'run{i}', same(a, T - 5), {}) for i in range(401)])
+            assert sca.record('scanner', 'scanner', 'opposite', same(bx, T - 12))
+            older = _rec(key='older', legs=_legs(900), since=T - 35, last=T - 30)
+            assert sca.record('scanner', 'scanner', 'other', older)
+            s = _search(ins, _Hub(_row(a)['legs'] + older['legs']))
+            for tip in (a, b):
+                assert [round(p['profit']) for p in _pending(s, [_row(tip)])] == [7, 4]
+            assert ins.write([('A', 'known', dict(_row(b), key=f'k{i}', active_since=T - 30, last_seen=T - 9), {})
+                              for i in range(500)])
+            # Aj 500 rovnakých nezhôd pre druhý kľúč, potom iný platný dôkaz na jeho konci.
+            assert ins.write([('B', 'known', dict(_row(a), key=f'a{i}', active_since=T - 30, last_seen=T - 7), {})
+                              for i in range(500)])
+            ins._con.execute('ANALYZE')
+            summaries, decode = 0, ah._safe_decode
+            def count(data):
+                nonlocal summaries
+                rec = decode(data)
+                if 'key' not in rec:
+                    summaries += 1
+                return rec
+            with patch.object(ah, '_safe_decode', count):
+                assert [round(p['profit']) for p in _pending(s)] == [7, 4]
+            assert summaries <= 2, summaries
+            assert ins.record('inspector', 'A', 'other', dict(_row(bx), active_since=T - 4, last_seen=T))
+            assert [p['key'] for p in _pending(s)] == ['older']
+
+
+def test_founder_flip_pending_limit():
+    """V oboch smeroch: 200 známych otočení nesmie zatieniť staršiu 201. kartu."""
+    from .inspector.arb import ArbSearch
+    from .inspector.tests_pending_active import T, _Hub, _legs, _pending, _rec, _search, _setup
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    for first, second in ((a, b), (b, a)):
+        with tempfile.TemporaryDirectory() as d:
+            sca, ins = _setup(d)
+            with closing(sca), closing(ins):
+                initial = [replace(first, market=f'ah_+{i}.5') for i in range(1, 201)]
+                observed = [replace(second, market=f'ah_-{i}.5') for i in range(1, 201)]
+                r = ScannerHistory(sca, 'flip')
+                r.detected(False, initial, [], T - 10)
+                r.decided(False, observed, [], T - 5)
+                older = _rec(key='older', legs=_legs(900), since=T - 35, last=T - 30)
+                assert sca.record('scanner', 'scanner', 'other', older)
+                s = _search(ins, _Hub(_row(first)['legs'] + older['legs']))
+                assert len(_pending(s)) == 200
+                for tips in (observed, initial):
+                    known = [dict(_row(tip), key=f'k{i}', state='invalid', active_since=T - 310, last_seen=T - 300)
+                             for i, tip in enumerate(tips)]
+                    assert [p['key'] for p in _pending(s, known)] == ['older']
+                    s.lanes['A'].opps = {o['key']: o for o in known}
+                    assert [p['key'] for p in ArbSearch.pending_view(s)['pending']] == ['older']
+                    s.lanes['A'].opps.clear()
+                    assert ins.write([('A' if i % 2 else 'B', 'prior', o, {}) for i, o in enumerate(known)])
+                    ins._con.execute('ANALYZE')
+                    assert [p['key'] for p in ArbSearch.pending_view(s)['pending']] == ['older']
+                    ins.clear(['A', 'B'])
+
+
+def test_founder_flip_pending_snapshot():
+    """Zápis po otvorení snímky nezmení poradie známych skupín uprostred čítania."""
+    from unittest.mock import patch
+    from .inspector import arb_history as ah
+    from .inspector.tests_pending_active import T, _Hub, _pending, _search, _setup
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    with tempfile.TemporaryDirectory() as d:
+        sca, ins = _setup(d)
+        with closing(sca), closing(ins):
+            r = ScannerHistory(sca, 'flip')
+            r.detected(False, [a], [], T - 10)
+            r.decided(False, [b], [], T - 5)
+            s = _search(ins, _Hub(_row(a)['legs']))
+            original, commits = ah._safe_decode, []
+            def commit_during_read(data):
+                if not commits:
+                    rec = dict(_row(b), active_since=T - 8, last_seen=T - 3)
+                    commits.append(ins.record('inspector', 'A', 'other', rec))
+                return original(data)
+            with patch.object(ah, '_safe_decode', commit_during_read):
+                assert len(_pending(s)) == 1
+            assert commits == [True] and not ins._con.in_transaction
+            assert _pending(s) == []
 
 
 def test_founder_flip_detected_on_disk():
