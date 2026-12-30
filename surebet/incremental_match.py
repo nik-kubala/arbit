@@ -116,7 +116,6 @@ class MatchMemo:
         self.pairs = 0                       # vyhodnotené kandidátske páry (vetá) – miera práce na grafe
         self._verified = {}
         self._verified_touched = set()
-        self._sig_ids: dict = {}
         self._ev_rev = None
         self._ev_sigs: dict = {}
         self._vp_opts = None
@@ -135,17 +134,10 @@ class MatchMemo:
         self.next_comp = 0
         self.edges = 0
 
-    def _sig_token(self, sig) -> int:
-        tok = self._sig_ids.get(sig)
-        if tok is None:
-            tok = len(self._sig_ids) + 1
-            self._sig_ids[sig] = tok
-        return tok
-
     def verified_contexts(self, instance, items, evaluate) -> tuple:
         """Okrem FixtureEvidence číta _identity_claims_compatible aj skóre, ligu a titul hry."""
-        sig_tok = self._sig_token
-        key = tuple((ev.id, sig_tok(sig), ev.score, ev.league, ev.esport_game) for ev, sig in items)
+        # Priamo porovnaj nemenné dôkazy. Odkaz v kľúči zanikne pri zmene kohorty alebo sweep_verified.
+        key = tuple((ev.id, sig, ev.score, ev.league, ev.esport_game) for ev, sig in items)
         old = self._verified.get(instance)
         self._verified_touched.add(instance)
         if old is not None and old[0] == key:

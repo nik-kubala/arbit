@@ -177,6 +177,7 @@ class Lane:
     static: dict = field(default_factory=dict)      # live -> {fid: bridge._Static}
     _ident_lock: threading.Lock = field(default_factory=threading.Lock)
     _ident_cache: dict[str, _StreamIdentCache] = field(default_factory=dict)
+    _cache_epoch: int = 0                          # zmena po zabudnutí ktoréhokoľvek prúdu
 
     def stats(self) -> dict:
         h = self.history.stats()
@@ -203,7 +204,7 @@ class Snapshot:
     _by_book: dict = field(default_factory=dict)
     _points: dict = field(default_factory=dict)
     _eligible_streams: list | None = None
-    _from_store: bool = field(default=False, init=False, repr=False, compare=False)
+    _cache_epochs: dict[str, int] = field(default_factory=dict, init=False, repr=False, compare=False)
 
     @classmethod
     def build(cls, hub: "Hub", now: float) -> "Snapshot":
@@ -214,9 +215,10 @@ class Snapshot:
         with ExitStack() as stack:
             for ln in lanes:
                 stack.enter_context(ln.store.read_lock())
+            epochs = {ln.bookmaker: ln._cache_epoch for ln in lanes}
             views = {ln.bookmaker: tuple(ln.store.sources(ln.bookmaker, now)) for ln in lanes}
         snap = cls(now, views, owners, avail, {ln.bookmaker: ln for ln in lanes})
-        snap._from_store = True
+        snap._cache_epochs = epochs
         return snap
 
     def streams(self, bookmaker: str) -> list[resolve.Stream]:
@@ -247,7 +249,7 @@ class Snapshot:
                     if st.available and (pair in self.avail or len(self.owners.get(pair, ())) == 1):
                         # OddsStore._dirty mení mapu revízií spolu s n-ticou zápasov.
                         # Výrezy a pohľady bez revízií majú vlastnú značku len pre túto snímku.
-                        revs = getattr(st.view, "fixture_revisions", None) if self._from_store else None
+                        revs = getattr(st.view, "fixture_revisions", None) if book in self._cache_epochs else None
                         eligible.append((book, st.id, st.view.fixtures, ln, revs or {}))
             self._eligible_streams = eligible
         seen = set()
@@ -259,9 +261,13 @@ class Snapshot:
             ident_cache = getattr(ln, "_ident_cache", None)
             if ident_lock is not None and ident_cache is not None:
                 with ident_lock:
-                    cache = ident_cache.get(sid)
+                    # Staré snímky a ručné výrezy nesmú prepísať index po návrate rovnakého mena.
+                    current = self._cache_epochs.get(book) == ln._cache_epoch
+                    cache = ident_cache.get(sid) if current else None
                     if cache is None:
-                        cache = ident_cache[sid] = _StreamIdentCache()
+                        cache = _StreamIdentCache()
+                        if current:
+                            ident_cache[sid] = cache
                     cache.sync(book, fixtures, revisions)
                     buckets = cache.buckets
                     rows = cache.rows
@@ -622,11 +628,6 @@ class Hub:
                         self.forget(*pair, f"PREMATCH export bez dát najmenej {PULL_FORGET_SEC} s")
                     ep.cursor.pop(pair, None)            # aj tá istá epocha musí začať plnou snímkou
                     ep.vectors.pop(pair, None)           # základ vektorov patrí kurzoru; inak drží trhy aj po src_forgotten
-                    with ln.rlock:
-                        ln.memo.clear()
-                        ln.static.clear()
-                    with ln._ident_lock:
-                        ln._ident_cache.pop(pair[1], None)
                 finally:
                     lock.release()
 
@@ -924,6 +925,13 @@ class Hub:
             return
         with ln.tracker.lock:
             ln.store.drop_source(bookmaker, stream)
+            ln.last_at.pop(stream, None)
+            with ln._ident_lock:
+                # Zložené trhy môžu patriť viacerým prúdom aj v oboch fázach. Odpoj celé
+                # mapy: čitateľ s rlock môže ešte zapisovať a cez _gone čakať na tracker.
+                ln.memo, ln.static = {}, {}
+                ln._cache_epoch += 1
+                ln._ident_cache.pop(stream, None)
             ln.tracker.drop_source(bookmaker, stream, why)
 
     # ------------------------------------------------------------------ zjednotený pohľad stávkovky
@@ -1012,23 +1020,34 @@ class Hub:
                 return dict(tr.gone) if tr is not None and tr.gone else None
         return gone
 
+    def _view_caches(self, ln: Lane) -> tuple[dict, dict]:
+        """Bez snímky treba zachytiť obe mapy ešte pred čítaním prúdov. Po forget
+        dobehne rozpracovaný výpočet nad odpojenými mapami, stará snímka nad vlastnými."""
+        snap = getattr(self._local, "snap", None)
+        with ln._ident_lock:
+            if snap is not None and snap._cache_epochs.get(ln.bookmaker) != ln._cache_epoch:
+                return {}, {}
+            return ln.memo, ln.static
+
     def resolved(self, bookmaker: str, now: float | None = None) -> dict[str, resolve.Resolution]:
         ln = self.lane(bookmaker, create=False)
         if ln is None:
             return {}
+        memo, _ = self._view_caches(ln)
         streams = self.streams(bookmaker, now)
         with ln.rlock:
-            return resolve.resolve(streams, ln.memo, self._gone(ln, bookmaker))
+            return resolve.resolve(streams, memo, self._gone(ln, bookmaker))
 
     def export(self, bookmaker: str, live: bool, now: float, sports: frozenset[str] | None = None):
         """Udalosti pre arbitráž zo zjednoteného pohľadu (bridge pravidlá + pôvod každého trhu v trace)."""
         ln = self.lane(bookmaker, create=False)
         if ln is None:
             return [], bridge.Report(bookmaker, live, now)
+        memo, static = self._view_caches(ln)
         streams = self.streams(bookmaker, now)
         with ln.rlock:
-            res = resolve.resolve(streams, ln.memo, self._gone(ln, bookmaker))
-            return resolve.export(res, bookmaker, live, now, sports, ln.static.setdefault(live, {}))
+            res = resolve.resolve(streams, memo, self._gone(ln, bookmaker))
+            return resolve.export(res, bookmaker, live, now, sports, static.setdefault(live, {}))
 
     def family(self, bookmaker: str) -> dict:
         """Rodina pre arbitráž len z autoritatívnych zdrojov; nejednoznačná alebo neznáma = vyradenie."""

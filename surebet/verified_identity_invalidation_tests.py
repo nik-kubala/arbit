@@ -14,11 +14,14 @@ Obe kontroly sú súčasťou testu: bez nich by zelený výsledok neznamenal, ž
 """
 from __future__ import annotations
 
+import gc
 import tempfile
+import weakref
 from pathlib import Path
 
 from . import matcher
 from .incremental_match import MatchMemo, resolution_view
+from .match_store import EvidenceSnapshot
 from .verified_identity_tests import Binding, Native, Registry, STALE, _event, _groups, _participant_bindings
 
 ANCHOR = "74000001"
@@ -120,9 +123,52 @@ def memo_never_replays_other_evidence_revision() -> dict:
             reg.close()
 
 
+def memo_releases_retired_evidence() -> None:
+    """Obmena dôkazov aj pri nezmenenom ID; návrat, duplicita a zákaz oproti plnému výpočtu."""
+    snap = EvidenceSnapshot(STALE, True, (), frozenset())
+    denied = EvidenceSnapshot(STALE, True, (), frozenset({BRIDGE_KEY}))
+    for propose in (None, lambda **kw: None):  # Inspector aj Scanner bez prehrávania plánu
+        memo = MatchMemo()
+
+        def check(fid, anchor, *, registry=snap, duplicate=False):
+            pair = (Native("FortunaSK", fid, "Alpha", "Beta", STALE, None, refs=(("sportradar", anchor),)),
+                    Native("NikeSK", fid, "Beta", "Alpha", STALE, None, refs=(("nike-betradar", anchor),)))
+            sources = _sources(pair)
+            if duplicate:
+                sources[0].append(_event(pair[0]))
+            full = matcher.resolve_verified(sources, evidence=registry, propose=propose)
+            for _ in range(2):
+                result = matcher.resolve_verified(sources, evidence=registry, memo=memo, propose=propose)
+                assert resolution_view(result) == resolution_view(full)
+            if duplicate or registry.denied:
+                assert not _groups(result)
+                return
+            group, = result.confirmed
+            assert group.orient[pair[1].id] == "swapped" and matcher.verify_event_group(group, registry)
+            return weakref.ref(group.identity_proof.signatures[pair[0].id].anchors)
+
+        retired = check("b1", ANCHOR)
+        # Oddeľ nezávislú 1024-položkovú LRU registra od dlhodobej pamäte matchera.
+        snap.bindings("FortunaSK", "prematch", "soccer").derive.cache_clear()
+        assert retired() is not None
+        check("b1", "74000002")
+        gc.collect()
+        assert retired() is None, "memo drží nahradený dôkaz pri rovnakom ID"
+        for i in range(12):
+            check(f"n{i}", str(74000100 + i))
+            assert len(memo._ev_sigs) == 2 and len(memo._verified) == 1
+        check("b1", ANCHOR, duplicate=True)
+        assert set(memo._ev_sigs) == {"NikeSK:b1"}
+        check("b1", ANCHOR, registry=denied)
+        check("b1", ANCHOR)
+        matcher.resolve_verified([], evidence=snap, memo=memo, propose=propose)
+        assert not memo._ev_sigs and not memo._verified
+
+
 def run() -> None:
     bridge = deny_beats_anchor_bridge()
     memo = memo_never_replays_other_evidence_revision()
+    memo_releases_retired_evidence()
     print(f"verified_identity_invalidation_tests: deny+anchor_bridge groups={bridge['denied_groups']} "
           f"memo_revisions={memo['revisions']} bound={memo['bound_groups']} "
           f"expired={memo['expired_groups']} replay_hits={memo['replay_hits']}")

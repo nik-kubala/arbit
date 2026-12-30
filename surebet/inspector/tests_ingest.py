@@ -3,6 +3,7 @@ producenti a ich dostupnosť (Fleet), úplnosť a HTTP príjem /ingest/v1. Dávk
 `wire.respond` – rovnaký JSON, aký posiela publisher. Server beží len na náhodnom porte localhostu."""
 from __future__ import annotations
 
+import gc
 import gzip
 import http.client
 import json
@@ -12,6 +13,7 @@ import stat
 import tempfile
 import threading
 import time
+import weakref
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -357,6 +359,9 @@ def test_fleet_union_availability_and_recovery() -> None:
     # dva servery tej istej stávkovky: oddelené prúdy (inšpekcia), zjednotený zápas = zjednotenie trhov
     ids = sorted(v.source for v in hub.lane("BookA").store.sources("BookA"))
     assert ids == ["srvA/main/pre", "srvB/main/pre"]
+    lane = hub.lane("BookA")
+    assert sorted(s for _, s, _ in hub.identity_candidates("soccer", False, START, (), clock())) == ids
+    active_index = lane._ident_cache[ids[0]]
     (r,) = hub.resolved("BookA").values()
     assert sorted(_mids(r.fixture)) == ["1x2", "ou2.5", "ou3.5"]
     row = next(b for b in hub.books()["books"] if b["bookmaker"] == "BookA")
@@ -436,6 +441,11 @@ def test_fleet_union_availability_and_recovery() -> None:
     assert fleet.receive("srvA", _env(run="r2", batches=[_batch(da, "BookA", "pre")]))[0] == 200
     fleet.maintain()
     assert [v.source for v in hub.lane("BookA").store.sources("BookA")] == ["srvA/main/pre"]
+    assert lane._ident_cache == {ids[0]: active_index} and lane.last_at == {ids[0]: clock()}
+    (_, source, fx), = hub.identity_candidates("soccer", False, START, (), clock())
+    assert source == ids[0] and fx.markets[0].selections[0].price == 2.4
+    (event,), _ = hub.export("BookA", False, clock())
+    assert list(event.markets) == ["h2h"] and event.markets["h2h"]["home"][0].price == 2.4
     # servers.json: po reštarte dashboardu sú známe servery offline (kurzory sa neobnovujú)
     fleet2 = Fleet(hub, pf, clock=clock, state_path=fleet.state_path)
     assert {r["server"]: r["state"] for r in fleet2.view()["servers"]}["srvA"] == "offline"
@@ -490,6 +500,84 @@ def test_lane_capacity_released_after_forget() -> None:
     assert {c["bookmaker"]: c for c in back["cursors"]}["BookA"] == {
         **want_cursor("BookA"), "epoch": None, "seq": None, "resync": True}
     assert {c["bookmaker"]: c for c in send("BookA")["cursors"]}["BookA"] == want_cursor("BookA")
+
+
+def test_forgotten_push_snapshot_cannot_repopulate_lane() -> None:
+    """Čitateľ dokončí starú snímku aj po návrate rovnakého mena prúdu a ID zápasu."""
+    class MarketName(str):
+        pass  # Market nemá weakref slot.
+
+    book, stream = "BookA", "srvA/main/pre"
+    clock = _Clock()
+    hub, fleet, _, _ = _dash(clock)
+
+    def publish(price):
+        dev = DevSource(clock)
+        dev.publish(book, "pre", [_fx(fid, [_x12(price, 3.0, 4.0)], clock(), live=live)
+                                  for fid, live in (("p", False), ("l", True))])
+        batch = _batch(dev, book, "pre")
+        name = MarketName("Winner")
+        batch["fixtures"][0]["markets"][0]["name"] = name
+        assert fleet.receive("srvA", _env(batches=[batch]))[1]["results"][0]["status"] == APPLIED
+        return weakref.ref(name)
+
+    def check(snap, price):
+        for fid, live in (("p", False), ("l", True)):
+            (_, sid, fx), = snap.candidates("soccer", live, START, (), ((book, fid),))
+            assert (sid, fx.id) == (stream, fid)
+            assert hub.resolved(book)[fid].fixture is fx
+            (ev,), report = hub.export(book, live, snap.now)
+            q = ev.markets["h2h"]["home"][0]
+            assert (report.quotes, q.ref, q.trace, q.price, q.updated, q.expires) == (
+                3, fid, stream + "|1x2|1x2-1", price, snap.now, snap.now + 10)
+
+    market = publish(2.0)
+    lane = hub.lane(book)
+    with hub.snapshot() as old:
+        check(old, 2.0)
+    assert market() is not None and lane.memo and lane.static[True] and lane.static[False]
+    clock.t += FORGET_STREAM_SEC
+    fleet.maintain()
+    assert stream in lane.last_at and stream in lane._ident_cache
+    clock.t += 1
+    fleet.maintain()
+    assert not lane.memo and not lane.static and not lane._ident_cache and not lane.last_at
+    assert not hub.sources() and hub.feed(book, None, 10)
+    with hub.snapshot(reuse=old):
+        check(old, 2.0)
+    assert not lane.memo and not lane.static and not lane._ident_cache
+    publish(2.75)
+    with hub.snapshot() as fresh:
+        check(fresh, 2.75)
+    with hub.snapshot(reuse=old):
+        check(old, 2.0)
+    del old
+    gc.collect()
+    assert market() is None, "dobiehajúci čitateľ ponechal v dráhe vyradený trh"
+    with hub.snapshot() as latest:
+        check(latest, 2.75)
+
+
+def test_forget_during_direct_export() -> None:
+    """Aj pri čítaní bez Snapshot môže medzi načítaním prúdov a exportom prebehnúť údržba."""
+    clock = _Clock()
+    hub, fleet, _, _ = _dash(clock)
+    dev = DevSource(clock)
+    dev.publish("BookA", "pre", [_fx("a", [_x12(2.0, 3.0, 4.0)], clock())])
+    assert fleet.receive("srvA", _env(batches=[_batch(dev, "BookA", "pre")]))[1]["results"][0]["status"] == APPLIED
+    read = hub.streams
+
+    def late_read(*args):
+        streams = read(*args)
+        clock.t += FORGET_STREAM_SEC + 1
+        fleet.maintain()
+        return streams
+
+    with patch.object(hub, "streams", late_read):
+        (ev,), _ = hub.export("BookA", False, clock())
+        assert ev.markets["h2h"]["home"][0].price == 2.0
+    lane = hub.lane("BookA")
+    assert not lane.memo and not lane.static
 
 
 def test_backpressure_does_not_block_other_bookmaker() -> None:
@@ -717,6 +805,8 @@ def run() -> None:
         test_fleet_union_availability_and_recovery()
         test_quality_window_after_silent_producer()
         test_lane_capacity_released_after_forget()
+        test_forgotten_push_snapshot_cannot_repopulate_lane()
+        test_forget_during_direct_export()
         test_backpressure_does_not_block_other_bookmaker()
         test_push_queue_time_is_not_clock_skew()
         test_heartbeat_skips_history_backpressure()

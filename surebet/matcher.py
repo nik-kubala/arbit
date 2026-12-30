@@ -3309,6 +3309,10 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                 fe = _identity.fixture_evidence(ev, evidence)
                 ev_sigs_cache[ev.id] = (hsig, fe)
                 sigs[ev.id] = fe
+        # Každé neduplicitné ID tohto výpočtu už má záznam, aj pri chýbajúcom dôkaze.
+        if len(ev_sigs_cache) > len(sigs):
+            for mid in ev_sigs_cache.keys() - sigs.keys():
+                del ev_sigs_cache[mid]
     else:
         sigs = {ev.id: _identity.fixture_evidence(ev, evidence) for ev in events}
     instances, anchors, discovery, blocked_instances = _verified_candidates(events, sigs, evidence)
