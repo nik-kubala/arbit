@@ -130,6 +130,17 @@ function errorBanner(feed) {
       h("div", { class: "ad-banner-sub" }, "Zobrazujem posledné úspešne načítané hodnoty. Skúste Obnoviť.")));
 }
 
+// Studený štart bez jedinej odpovede: nie je čo zobraziť, ale nesmie to zostať na skeletonoch.
+function coldStartError(feed) {
+  return h("div", { class: "banner bad ad-banner", role: "alert" },
+    ico("warn", { size: 18 }),
+    h("div", null,
+      h("b", "Údaje sa nepodarilo načítať: "),
+      "žiadny zdroj nevrátil údaje.",
+      h("div", { class: "ad-banner-sub" }, "Predchádzajúce hodnoty nie sú k dispozícii."),
+      btn("Obnoviť", { icon: "refresh", cls: "ghost sm", onClick: () => feed.load() })));
+}
+
 function verdictCard(data) {
   const v = overallVerdict(data);
   const iconName = v.level === "ok" ? "check" : v.level === "warn" ? "warn" : "x";
@@ -569,9 +580,11 @@ export async function mount(root, ctx) {
     const page = ctx.route?.page || "prehlad";
     clear(body);
     if (!feed.data.books && !feed.data.ops && !feed.loadedAt) {
+      // Bez dát: skeleton len kým nič neprišlo, po dokončenom úplnom zlyhaní upozornenie.
+      const failed = Object.keys(feed.errors).length > 0;
       body.append(h("div", { class: "ad-page" },
         h("h1", "Administrácia"),
-        skeleton(4)));
+        failed ? coldStartError(feed) : skeleton(4)));
       return;
     }
     try {
