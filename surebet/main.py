@@ -1471,18 +1471,43 @@ def _live_filter(events: list) -> list:
     return out
 
 
+def _diag_items(markets, only=None):
+    keys = markets if only is None else ((only,) if only in markets else ())
+    if type(markets) is SnapshotMarkets:
+        parts = markets.diagnostic_parts()
+        if parts is not None:
+            yield from markets.diagnostic_items(keys, parts)
+            return
+    for key in keys:
+        yield key, {o: [(q.bookmaker, q.price, q.updated, q.ref) for q in qs] for o, qs in markets[key].items()}
+
+
+def _diag_books(markets, by_market=None):
+    if type(markets) is SnapshotMarkets:
+        books = markets.diagnostic_books(by_market)
+        if books is not None:
+            return books
+    books = set()
+    for key, outs in markets.items():
+        present = {q.bookmaker for qs in outs.values() for q in qs}
+        books.update(present)
+        if by_market is not None:
+            by_market[key] = present
+    return books
+
+
 def _book_stats(events: list) -> dict:
     """Počet kurzov a vek (medián, 90 %) podľa stávkovky – na kontrolu, či zdroje idú a sú čerstvé."""
     now, ages, cnt = time.time(), {}, {}
     for ev in events:
         if type(ev.markets) is SnapshotMarkets and ev.markets.collect_book_ages(now, cnt, ages):
             continue
-        for outs in ev.markets.values():
+        for _, outs in _diag_items(ev.markets):
             for qs in outs.values():
-                for q in qs:
-                    cnt[q.bookmaker] = cnt.get(q.bookmaker, 0) + 1
-                    if q.updated:
-                        ages.setdefault(q.bookmaker, []).append(now - q.updated)
+                for book, _, updated, _ in qs:
+                    cnt[book] = cnt.get(book, 0) + 1
+                    if updated:
+                        ages.setdefault(book, []).append(now - updated)
     out = {}
     for b, n in cnt.items():
         a = sorted(ages.get(b, []))
@@ -1495,16 +1520,16 @@ def _pair_stats(events: list, a: str = "TipsportCZ", b: str = "Bet365") -> dict:
     """Diagnostika: koľko zápasov majú obe stávkovky (a, b) a na ktorých trhoch majú obe kurz (podľa športu)."""
     out: dict[str, dict] = {}
     for ev in events:
-        books = {q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs}
+        by_market = {}
+        books = _diag_books(ev.markets, by_market)
         s = out.setdefault(ev.sport, {"events": 0, "both": 0, "markets": {}, "only_a": {}, "only_b": {}})
         s["events"] += 1
         if a not in books or b not in books:
             continue
         s["both"] += 1
-        for key, outs in ev.markets.items():
+        for key, present in by_market.items():
             mk = key.split("_")[0] if key.startswith(("totals_", "ah_", "1h_")) else key
-            ha = any(q.bookmaker == a for qs in outs.values() for q in qs)
-            hb = any(q.bookmaker == b for qs in outs.values() for q in qs)
+            ha, hb = a in present, b in present
             tgt = "markets" if ha and hb else "only_a" if ha else "only_b" if hb else None
             if tgt:
                 s[tgt][mk] = s[tgt].get(mk, 0) + 1
@@ -1521,7 +1546,7 @@ def _coverage(events: list, book: str = "Bet365", now: float | None = None, samp
     for ev in events:
         if getattr(ev, "live", False):
             continue
-        books = {q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs}
+        books = _diag_books(ev.markets)
         if not books:
             continue
         start = ev.start.timestamp()
@@ -1565,7 +1590,7 @@ def _pair_audit(events: list, book: str = "Bet365", limit: int = 120) -> dict:
     for ev in events:
         if getattr(ev, "live", False):
             continue
-        books = {q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs}
+        books = _diag_books(ev.markets)
         if not books:
             continue
         if books == {book}:
@@ -1608,13 +1633,13 @@ def _market_families(events: list) -> dict:
     from .markets import parse, prefix
     out: dict = {}
     for ev in events:
-        for key, outs in ev.markets.items():
+        for key, outs in _diag_items(ev.markets):
             mk = parse(key)
             fam = "h2h" if (mk.family == "h2h" and mk.period == "regtime") else \
                 "combo" if mk.family.startswith("x:") else prefix(mk) + mk.family.split("_")[0]
             for qs in outs.values():
-                for q in qs:
-                    d = out.setdefault(q.bookmaker, {}).setdefault(ev.sport, {})
+                for book, _, _, _ in qs:
+                    d = out.setdefault(book, {}).setdefault(ev.sport, {})
                     d[fam] = d.get(fam, 0) + 1
     return out
 
@@ -1628,6 +1653,37 @@ except Exception:  # noqa: BLE001
     _BA_TZ = timezone.utc
 
 
+def _match_quote_ids(events, other):
+    """Celý natívny pohľad patrí vždy do jednej skupiny rovnako ako každý jeho kurz.
+
+    Slovník alebo kolízia však môže obsahovať len niektoré jeho kurzy. Najprv
+    prečítaj také výnimky, až potom zjednoť zvyšok podľa totožnosti pohľadu
+    (retime môže zdieľať dáta, ale nikdy nie objekt kurzu).
+    """
+    parts = []
+    individual = set()
+    for ev in (*events, *other):
+        markets = ev.markets
+        native = markets.diagnostic_parts() if type(markets) is SnapshotMarkets else None
+        if native is None:
+            ids = tuple(id(q) for outs in markets.values() for qs in outs.values() for q in qs)
+            individual.update(ids)
+            parts.append((ids, ()))
+        else:
+            parts.append(((), native))
+
+    grouped = {}
+    rows = []
+    for ids, native in parts:
+        row = list(ids)
+        for src, _ in native:
+            if id(src) not in grouped:
+                grouped[id(src)] = src.diagnostic_ids(individual)
+            row.extend(grouped[id(src)])
+        rows.append(row)
+    return rows[:len(events)], rows[len(events):]
+
+
 def _match_diff(pair_sources: list, events: list) -> dict | None:
     """Párovanie v2 naživo bez rizika (11. 11. 2026): raz za 5 min zlúči tie isté zdroje aj druhou verziou pravidiel
     (MATCH_V2 opačne) a vypíše rozdiel – zápasy, ktoré by druhá verzia spojila navyše / rozdelila. Členstvo podľa
@@ -1637,33 +1693,26 @@ def _match_diff(pair_sources: list, events: list) -> dict | None:
     _MDIFF["at"] = time.time()
     other = merge_sources(pair_sources, v2=not config.MATCH_V2)
 
-    def groups(evs):
-        g = {}
-        for i, ev in enumerate(evs):
-            for outs in ev.markets.values():
-                for qs in outs.values():
-                    for q in qs:
-                        g[id(q)] = i
-        return g
+    current_ids, other_ids = _match_quote_ids(events, other)
 
     def label(ev):
-        books = sorted({q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs})
+        books = sorted(_diag_books(ev.markets))
         t = ev.start.astimezone(_BA_TZ) if ev.start.tzinfo else ev.start     # zdroje majú rôzne pásma (UTC / +01:00)
         return f"{ev.sport} {t.strftime('%d.%m %H:%M')} {ev.home} – {ev.away} [{', '.join(books[:5])}]"
 
-    def joins(a_evs, b_evs):
-        ga = groups(a_evs)
+    def joins(a_evs, a_ids, b_ids):
+        ga = {k: i for i, ids in enumerate(a_ids) for k in ids}
         rows = []
-        for ev in b_evs:
-            parts = sorted({ga[id(q)] for outs in ev.markets.values() for qs in outs.values() for q in qs if id(q) in ga})
+        for ids in b_ids:
+            parts = sorted({ga[k] for k in ids if k in ga})
             if len(parts) > 1:
                 rows.append([label(a_evs[i]) for i in parts])
         return rows
 
     cur, alt = ("v2", "v1") if config.MATCH_V2 else ("v1", "v2")
     _MDIFF["data"] = {"active": cur, "other": alt, "at": time.time(), "events_active": len(events), "events_other": len(other),
-                      "other_joins": joins(events, other)[:150],   # druhá verzia SPOJÍ navyše (tieto skupiny)
-                      "other_splits": joins(other, events)[:150]}  # druhá verzia ROZDELÍ (aktívna ich spája)
+                      "other_joins": joins(events, current_ids, other_ids)[:150],
+                      "other_splits": joins(other, other_ids, current_ids)[:150]}
     return _MDIFF["data"]
 
 
@@ -1678,7 +1727,7 @@ def _near_misses(events: list) -> list:
     by: dict = {}
     for ev in events:
         if ev.start <= lim and not ev.live:
-            books = frozenset(q.bookmaker for outs in ev.markets.values() for qs in outs.values() for q in qs)
+            books = frozenset(_diag_books(ev.markets))
             by.setdefault(ev.sport, []).append((ev, books))
     v2 = matcher._v2(None)
     norm = matcher._normalize
@@ -1734,16 +1783,18 @@ def _league_gaps(events: list) -> dict:
     for ev in events:
         if ev.sport != "soccer":
             continue
-        fis = {q.ref for outs in ev.markets.get("h2h", {}).values() for q in outs if q.bookmaker == "Bet365" and q.ref}
+        _, h2h = next(_diag_items(ev.markets, "h2h"), (None, {}))
+        fis = {ref for qs in h2h.values() for book, _, _, ref in qs if book == "Bet365" and ref}
         lg = next((LEAGUE_OF_FI.get(str(f)) for f in fis if LEAGUE_OF_FI.get(str(f))), None)
         if not lg:
             continue
         # len holé totals_ (bez 1h_/home_/pts_ predpôn) – presne ako kedysi startswith("totals_")
-        has = lambda b: any(q.bookmaker == b for k, outs in ev.markets.items()
-                            if (mk := parse(k)).family == "totals" and mk.period == "match"
-                            and not mk.side and not mk.unit
-                            for qs in outs.values() for q in qs)
-        tip, b365 = has("TipsportCZ"), has("Bet365")
+        markets = {}
+        _diag_books(ev.markets, markets)
+        books = {book for k, present in markets.items()
+                 if (mk := parse(k)).family == "totals" and mk.period == "match"
+                 and not mk.side and not mk.unit for book in present}
+        tip, b365 = "TipsportCZ" in books, "Bet365" in books
         if tip and not b365:
             gaps[lg] = gaps.get(lg, 0) + 1
         if lg in detail and tip and b365:
@@ -1760,26 +1811,27 @@ def _ext_check(events: list) -> dict:
     for ev in events:
         if ev.sport != "soccer":
             continue
-        for key, outs in ev.markets.items():
+        for key, outs in _diag_items(ev.markets):
             mk = key.split("_")[0] if key.startswith(("totals_", "ah_", "1h_")) else key
             for o, qs in outs.items():
-                pin = [q.price for q in qs if q.bookmaker.startswith("Pinnacle")] or \
-                      [q.price for q in qs if q.bookmaker == "TipsportCZ"]        # btts / 1. polčas Pinnacle nemá
+                pin = [p for book, p, _, _ in qs if book.startswith("Pinnacle")]
+                ref_tip = not pin
+                if ref_tip:
+                    pin = [p for book, p, _, _ in qs if book == "TipsportCZ"]
                 if not pin:
                     continue
-                ref_tip = not any(q.bookmaker.startswith("Pinnacle") for q in qs)
-                for q in qs:
-                    if ref_tip and q.bookmaker == "TipsportCZ":
+                for book, price, _, _ in qs:
+                    if ref_tip and book == "TipsportCZ":
                         continue
-                    if q.bookmaker in ("FortunaSK", "NikeSK", "DOXXbet", "TipsportCZ", "Bet365"):
-                        r = q.price / pin[0]
-                        s_ = out.setdefault(q.bookmaker, {}).setdefault(mk, {"n": 0, "bad": 0, "ratios": [], "ex": []})
+                    if book in ("FortunaSK", "NikeSK", "DOXXbet", "TipsportCZ", "Bet365"):
+                        r = price / pin[0]
+                        s_ = out.setdefault(book, {}).setdefault(mk, {"n": 0, "bad": 0, "ratios": [], "ex": []})
                         s_["n"] += 1
                         s_["ratios"].append(r)
                         if r > 1.3 or r < 0.7:
                             s_["bad"] += 1
                             if len(s_["ex"]) < 3:
-                                s_["ex"].append(f"{ev.home} – {ev.away} {key} {o}: {q.price} vs Pinnacle {pin[0]}")
+                                s_["ex"].append(f"{ev.home} – {ev.away} {key} {o}: {price} vs Pinnacle {pin[0]}")
     for b in out.values():
         for s_ in b.values():
             rs = sorted(s_.pop("ratios"))

@@ -122,6 +122,7 @@ class MatchMemo:
         self._vp_opts = None
         self._vp_sigs: list = []
         self._vp_plan: list = []
+        self._vp_proposals: list = []
         self._vp_decisions: list = []
         self._vp_stats: tuple[int, int] = (0, 0)
         self._reset()

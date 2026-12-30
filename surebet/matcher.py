@@ -3255,14 +3255,19 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
     ev_rev = getattr(evidence, "revision", None)
     opts_key = None
     cur_hsigs = None
-    if memo is not None and propose is None and hasattr(memo, "_vp_opts"):
+    proposal_pairs = []
+    if memo is not None and hasattr(memo, "_vp_opts") and ev_rev is not None:
         ov_norm = tuple(sorted(_norm_overrides(overrides).items()))
         denied_raw = getattr(evidence, "denied", None)
         denied_key = tuple(sorted(denied_raw)) if denied_raw else ()
         opts_key = (ev_rev, ov_norm, denied_key, spelling, anchor_bridge, anchor_auto_dt, anchor_max_dt,
-                    bool(getattr(evidence, "available", False)))
+                    bool(getattr(evidence, "available", False)), propose is not None)
         if memo._vp_opts == opts_key and _hsig_matches_list(flat, memo._vp_sigs):
             by_id_fast = {ev.id: ev for ev in flat}
+            # Rovnaké poradie kotiev a čerstvý svedok pre každé volanie. Plán
+            # nedrží callback, natívne zápasy ani meniteľné slovníky svedkov.
+            for a, sa, b, sb, anchor in memo._vp_proposals:
+                _identity_proposals(by_id_fast[a], sa, by_id_fast[b], sb, anchor, propose)
             confirmed_fast = []
             for entry in memo._vp_plan:
                 if entry[0] == 0:
@@ -3279,7 +3284,7 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                     _promote(g, 0)
                     _join_many(g, [(by_id_fast[mid], rel) for mid, rel in peers])
                     proof = EventIdentityProof(
-                        {m: by_id_fast[m] for m in g.members}, sigs_d, inst_id, contexts,
+                        {m: by_id_fast[m] for m in g.members}, sigs_d.copy(), inst_id, contexts,
                         anchor_bridge=ab, anchor_dt_sec=adt, fixture_scoped=fs, _sig_key=psk)
                     g.identity_proof = proof
                     g.registry_revision = ev_rev
@@ -3287,10 +3292,13 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
             memo.calls += 1
             memo.components += memo._vp_stats[0]
             memo.hits += memo._vp_stats[1]
-            return Resolution(confirmed_fast, decisions=list(memo._vp_decisions))
+            return Resolution(confirmed_fast, decisions=copy.deepcopy(memo._vp_decisions))
+        memo._vp_opts = None
         cur_hsigs = [_ev_header_sig(ev) for ev in flat]
 
     duplicates = {mid for mid, n in Counter(ev.id for ev in flat).items() if n > 1}
+    if duplicates:
+        opts_key = None  # by_id_fast by zlúčil rôzne hlavičky toho istého ID
     events = sorted((ev for ev in flat if ev.id not in duplicates), key=lambda ev: ev.id)
     by_id = {ev.id: ev for ev in events}
     if memo is not None and hasattr(memo, "_ev_sigs"):
@@ -3388,8 +3396,11 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
         if propose is not None and len(members) == 2 and not _denied_members(sorted(members), distinct):
             a, b = members
             if a != b and sigs.get(a) is not None and sigs.get(b) is not None:
+                if opts_key is not None:
+                    proposal_pairs.append((a, sigs[a], b, sigs[b], (namespace, ref)))
                 _identity_proposals(by_id[a], sigs[a], by_id[b], sigs[b], (namespace, ref), propose)
     confirmed, grouped = [], set()
+    verified_hits_delta = 0
     for instance, members in instances.items():
         if len(members) < 2:
             continue
@@ -3406,6 +3417,7 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
         proven = [(ev, sig) for ev, sig in items if sig.contexts]
         if memo is not None:
             contexts = memo.verified_contexts(instance, items, _cohort_evidence)
+            verified_hits_delta += 1
         else:
             contexts = _cohort_evidence(items)
         if not contexts or len(proven) < 2:
@@ -3650,14 +3662,7 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                 grouped.update(g.members)
 
     if memo is not None:
-        verified_hits_delta = sum(1 for instance, members in instances.items()
-                                  if len(members) >= 2 and instance not in blocked_instances
-                                  and not blocked.intersection(members)
-                                  and not _denied_members(members, distinct)
-                                  and any(sigs[m].contexts for m in members))
         memo.sweep_verified(instances)
-    else:
-        verified_hits_delta = 0
     seen = {tuple(d["members"]) for d in decisions}
     for members in discovery.values():
         # Kandidát viditeľný v diagnostike, nikdy ako spojenie kurzov alebo svedok.
@@ -3686,11 +3691,12 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                 # Founder bol prvý člen pridaný v resolve_verified (`next(iter(g.orient))`).
                 fid = next(iter(g.orient))
                 peers = tuple((mid, rel) for mid, rel in g.orient.items() if mid != fid)
-                plan.append((1, fid, peers, p.signatures, p.instance, p.contexts,
+                plan.append((1, fid, peers, p.signatures.copy(), p.instance, p.contexts,
                              p.anchor_bridge, p.anchor_dt_sec, p.fixture_scoped, p._sig_key))
-        memo._vp_opts = opts_key
         memo._vp_sigs = cur_hsigs
         memo._vp_plan = plan
-        memo._vp_decisions = list(decisions_sorted)
+        memo._vp_proposals = proposal_pairs
+        memo._vp_decisions = copy.deepcopy(decisions_sorted)
         memo._vp_stats = (len(instances), verified_hits_delta)
+        memo._vp_opts = opts_key
     return Resolution(confirmed_sorted, decisions=decisions_sorted)
