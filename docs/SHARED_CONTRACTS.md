@@ -1235,8 +1235,10 @@ medzi full collectmi (na full ticku sa preskočí – žiadny duplicit). `--inte
 `memory.process_totals` vzniká pred orezaním náhľadu `processes` (40 PID na službu,
 240 spolu). Monitor raz prejde `/proc` (do 4 000 PID), overí členstvo aj po čítaní
 a priradí každý proces najhlbšej jednoznačnej sledovanej cgroup vrátane vnorených
-procesov Chromium. Vlákna sa rátajú len na kontrolu pokrytia cez `pids.current`
-vrátane potomkov; ak chýba, kontroluje sa aspoň skorší `TasksCurrent`.
+procesov Chromium. Po `smaps_rollup` číta `Threads` po skupinách od potomkov k rodičom,
+znova overí identitu a členstvo a porovná počet vlákien s `pids.current` vrátane potomkov.
+Ak je dostupný len skorší `TasksCurrent`, `Threads` číta už pri `smaps_rollup`.
+Pri strate `pids.current` po odklade možno voči `TasksCurrent` preukázať len jedno vlákno na PID.
 Pri medzere v členstve sú oba súčty neznáme. Z `smaps_rollup` sa sčíta každá
 metrika osobitne, iba pri úplnom pokrytí. `VmRSS` môže nahradiť RSS; PSS môže chýbať
 pre oprávnenia monitora (`smaps_denied`). `rss_partial` signalizuje chýbajúce meranie.
