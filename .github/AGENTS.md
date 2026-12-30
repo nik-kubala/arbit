@@ -34,8 +34,9 @@ Synchronizáciu účtov s BetTrackerom over v novom
 dočasnom adresári jedným volaním `python3 -m unittest` pre `surebet.execution.tests_r46_sync`,
 `surebet.execution.tests_s6c_sync_history`, `surebet.execution.tests_s6c_sync_wal`
 a `surebet.execution.tests_session_balance`.
-Potom cez `python3 -m unittest` spusti samostatne `surebet.execution.tests_pilot_ledger`
-a `surebet.execution.tests_r39_native`, každú sadu v novom dočasnom adresári.
+Potom cez `python3 -m unittest` spusti `surebet.execution.tests_pilot_ledger`,
+`surebet.execution.tests_r39_native` a `surebet.execution.tests_pilot_no_replay`,
+každú sadu v novom dočasnom adresári.
 `tests_leg_identity` potrebuje klienta Playwright
 a lokálny Chrome (`CHROME_FOR_TESTING`); stránky sú izolované offline.
 Chýbajúci prehliadač musí ukončiť kontrolu chybou.
