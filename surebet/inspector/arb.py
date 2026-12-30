@@ -2184,8 +2184,34 @@ def _im_retryable(e: BaseException) -> bool:
     return isinstance(e, (sqlite3.Error, OSError, TimeoutError))
 
 
+def _pending_frames(rec):
+    """Zakladateľ → presný kľúč v jeho poradí. Samotné ID výberu môže označovať obe strany."""
+    if rec.get("group_frames"):
+        return rec["group_frames"]
+    if rec.get("observed_group_key") and rec["observed_group_key"] != rec.get("key"):
+        return {(rec.get("event") or {}).get("id"): rec["observed_group_key"]}
+    return {}
 
 
+def _known_pending(rows, founders):
+    """Vráť uložené kľúče, aby známy tip nezopakoval ani súbežný beh v inom poradí."""
+    rotated, matched = set(), set()
+    for row in rows:
+        frames = _pending_frames(row["rec"])
+        if frames:
+            rotated.add(row["group_key"])
+            rotated.update(frames.values())
+            if any(f and f in founders.get(k, ()) for f, k in frames.items()):
+                matched.update(frames.items())
+    # Aj súbežný beh bez otočenia môže mať rovnaký text kľúča ako opačný tip.
+    known = founders.keys() - rotated
+    for row in rows:
+        rec = row["rec"]
+        event = (rec.get("event") or {}).get("id")
+        key = rec.get("observed_group_key") or row["group_key"]
+        if event and ((event, key) in matched or event in founders.get(key, ())):
+            known.add(row["group_key"])
+    return known
 
 
 class ArbSearch:
@@ -4756,6 +4782,10 @@ class ArbSearch:
             rows = self.history.active_records("scanner", "scanner", since_last=since)
             if not rows:
                 return [], set()
+            rotated = {k for row in rows for k in _pending_frames(row["rec"]).values()}
+            if rotated:
+                founders = self.history._pending_founders({r["group_key"] for r in rows}, rotated, since_last=since)
+                return rows, _known_pending(rows, founders)
             return rows, self.history.recent_groups("inspector", since_last=since)
         except Exception:
             log.warning("arb: čítanie kandidátov Scannera zlyhalo", exc_info=True)
@@ -4767,17 +4797,20 @@ class ArbSearch:
         autoritatívne v natívnej ponuke za rovnaký kurz v TTL (`_leg_terminal` + `current_fixture`). Nikdy nie akčné."""
         max_age = config.MAX_ODDS_AGE_MIN * 60 or 300.0
         rows, known = loaded if loaded is not None else self._pending_rows(now)
-        from .arb_history import group_key as _gk
         # Inspector skupinu pozná (aktívna = overená sekcia, inak ju zamietol) → nie je „čakajúca"
-        shown = {_gk(o) for o in lane_opps} | known
+        founders = {}
+        for opp in lane_opps:
+            founders.setdefault(_history_group_key(opp), set()).add((opp.get("event") or {}).get("id"))
+        hidden = known | _known_pending(rows, founders)
+        emitted, observed = set(), set()
         families, out = {}, []
         for row in rows:
             rec = row["rec"]
             legs = rec.get("legs") or []
             ev = rec.get("event") or {}
-            # Inspector používa aktuálne poradie účastníkov, Scanner drží kľúč od začiatku epizódy.
-            observed = rec.get("observed_group_key") or row["group_key"]
-            if (observed in shown or ev.get("live") or not legs
+            current = (ev.get("id"), rec.get("observed_group_key") or row["group_key"])
+            if (row["group_key"] in hidden or row["group_key"] in emitted or current in observed
+                    or ev.get("live") or not legs
                     or not all(l.get("bookmaker") and l.get("source") and l.get("fixture") and l.get("market_id")
                                and l.get("selection_id") for l in legs)):
                 continue
@@ -4807,7 +4840,9 @@ class ArbSearch:
                             "event": ev, "legs": out_legs, "identity_verified": bool(rec.get("identity_verified")),
                             "settlement": rec.get("settlement"), "klass": rec.get("klass"),
                             "publication_verified": False})     # čakajúci nikdy nie overený, nech zapísal čokoľvek
-                shown.add(observed)        # rows: najnovší `last` prvý → jedna karta na skupinu
+                # Rezervuj až po kontrole nôh. Uložený a pozorovaný kľúč nesmú zdieľať množinu.
+                emitted.add(row["group_key"])
+                observed.add(current)
         return out
 
     def leg_view(self, book, source, fid, mid, sid):

@@ -79,6 +79,13 @@ def run():
     test_founder_flip_requires_evidence()
     test_founder_flip_pending()
     test_founder_flip_revalidation_order()
+    test_founder_flip_pending_both_frames()
+    test_founder_flip_pending_parallel_runs()
+    test_founder_flip_pending_opposites()
+    test_founder_flip_pending_batch()
+    test_founder_flip_detected_on_disk()
+    test_founder_flip_invalid_outcomes()
+    test_founder_flip_search_markets()
 
 
 def _founders():
@@ -275,6 +282,230 @@ def test_founder_flip_pending():
         r.detected(False, [a], [], T - 2)
         r.decided(False, [], [], T - 2)
         assert _pending(search, [_row(a)]) == []
+
+
+def test_founder_flip_pending_both_frames():
+    """Aj predchádzajúci zakladateľ môže byť ešte v dráhe A alebo len v histórii."""
+    from .inspector.tests_pending_active import T, _Hub, _pending, _search, _setup
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    for first, second in ((a, b), (b, a)):
+        with tempfile.TemporaryDirectory() as d:
+            sca, ins = _setup(d)
+            with closing(sca), closing(ins):
+                r = ScannerHistory(sca)
+                search = _search(ins, _Hub(_row(first)['legs']))
+                r.detected(False, [first], [], T - 10)
+                r.detected(False, [second], [], T - 5)
+                r.decided(False, [], [], T - 4)
+                assert len(_pending(search)) == 1
+                assert _pending(search, [_row(second)]) == []
+                assert _pending(search, [_row(first)]) == []
+                old = dict(_row(first), state='invalid', active_since=T - 310, last_seen=T - 300)
+                assert ins.record('inspector', 'A', 'previous', old)
+                assert _pending(search) == []
+                r.detected(False, [first], [], T - 1)
+                r.decided(False, [first], [], T)
+                ins.clear(['A'])
+                assert _pending(search, [_row(second)]) == []
+                assert ins.record('inspector', 'B', 'previous', dict(old, **_row(second)))
+                assert _pending(search) == []
+
+
+def test_founder_flip_pending_parallel_runs():
+    """Dva behy s rovnakým uloženým kľúčom: vyhráva najnovšia použiteľná karta."""
+    from .inspector.arb_history import ArbHistory
+    from .inspector.tests_pending_active import T, _Hub, _pending, _search
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    with tempfile.TemporaryDirectory() as d, closing(ArbHistory(str(Path(d)/'h.db'), producer='scanner')) as h:
+        search = _search(h, _Hub(_row(a)['legs']))
+        normal, flip = ScannerHistory(h, 'normal'), ScannerHistory(h, 'flip')
+        normal.detected(False, [a], [], T - 9)
+        flip.detected(False, [a], [], T - 8)
+        flip.detected(False, [b], [], T - 6)
+        flip.decided(False, [b], [], T - 5)
+        assert [p['last_seen'] for p in _pending(search)] == [T - 5]
+        normal.decided(False, [a], [], T - 4)
+        assert [p['last_seen'] for p in _pending(search)] == [T - 4]
+        assert _pending(search, [_row(b)]) == []
+        assert len(_pending(search, [_row(replace(a, event=b.event))])) == 1
+        normal.detected(False, [], [], T - 3)
+        ScannerHistory(h, 'other').detected(False, [b], [], T - 1)
+        assert [p['last_seen'] for p in _pending(search)] == [T - 1]
+        assert _pending(search, [_row(a)]) == []
+
+        # Pri súčte za celý zápas sa kľúč nemení ani pri inom zakladateľovi.
+        neutral = replace(a, market='totals_2.5', legs=[
+            replace(a.legs[0], outcome='over'), replace(a.legs[1], outcome='under')])
+        total = ScannerHistory(h, 'total')
+        total.detected(False, [neutral], [], T - 6)
+        total.decided(False, [replace(neutral, event=b.event)], [], T)
+        assert [p['market'] for p in _pending(search, [_row(neutral)])] == ['h2h']
+
+
+def test_founder_flip_pending_opposites():
+    """Pri hrubom ID sú A a prehodená opačná stávka textovo totožné. Rozhoduje aj zakladateľ."""
+    from .inspector.tests_pending_active import T, _Hub, _pending, _search, _setup
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    ax, bx = replace(b, event=a.event, profit_pct=7), replace(a, event=b.event, profit_pct=7)
+    with tempfile.TemporaryDirectory() as d:
+        sca, ins = _setup(d)
+        with closing(sca), closing(ins):
+            r = ScannerHistory(sca)
+            r.detected(False, [a, ax], [], T - 10)
+            r.detected(False, [b, bx], [], T - 5)
+            r.decided(False, [b, bx], [], T - 4)
+            search = _search(ins, _Hub(_row(a)['legs']))
+            assert sorted(round(p['profit']) for p in _pending(search)) == [5, 7]
+            for tip, remaining in ((a, 7), (b, 7), (ax, 5), (bx, 5)):
+                assert [round(p['profit']) for p in _pending(search, [_row(tip)])] == [remaining]
+            missing = dict(_row(a), event={'live': False})
+            assert len(_pending(search, [missing])) == 2
+            for key, tip, remaining in (('old', a, [7]), ('opposite', bx, [])):
+                rec = dict(_row(tip), key=key, state='invalid', active_since=T - 30, last_seen=T - 5)
+                assert ins.record('inspector', 'A', 'known', rec)
+                assert [round(p['profit']) for p in _pending(search)] == remaining
+
+
+def test_founder_flip_pending_batch():
+    """Žiadne čítanie detailu na kartu, žiadne dekódovanie celej histórie pri kolízii."""
+    from contextlib import contextmanager
+    from unittest.mock import patch
+    from .inspector import arb_history as ah
+    from .inspector.tests_pending_active import T, _Hub, _pending, _search, _setup, _legs, _rec
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    with tempfile.TemporaryDirectory() as d:
+        sca, ins = _setup(d)
+        with closing(sca), closing(ins):
+            r = ScannerHistory(sca)
+            tips = [replace(a, market=f'ah_+{i}.5') for i in range(1, 21)]
+            r.detected(False, tips, [], T - 10)
+            r.decided(False, [replace(b, market=f'ah_-{i}.5') for i in range(1, 21)], [], T - 5)
+            assert ins.write([('A', 'known', dict(_row(tip), key=f'k{i}', active_since=T - 12, last_seen=T - 6), {})
+                              for i, tip in enumerate(tips)])
+            search = _search(ins, _Hub(_row(a)['legs']))
+            statements, snapshot, decode = [], ins._read_snapshot, ah._safe_decode
+            ticks = depth = decodes = 0
+
+            @contextmanager
+            def trace():
+                nonlocal depth, ticks
+                def progress():
+                    nonlocal ticks
+                    ticks += 1
+                    return 0
+                with snapshot() as con:
+                    depth += 1
+                    con.set_trace_callback(statements.append)
+                    con.set_progress_handler(progress, 100)
+                    try:
+                        yield con
+                    finally:
+                        con.set_progress_handler(None, 0)
+                        con.set_trace_callback(None)
+                        depth -= 1
+
+            def counted(blob):
+                nonlocal decodes
+                assert not depth
+                decodes += 1
+                return decode(blob)
+
+            def measure():
+                nonlocal ticks, decodes
+                statements.clear()
+                ticks = decodes = 0
+                ins._con.execute('ANALYZE')
+                with patch.object(ins, '_read_snapshot', trace), patch.object(ah, '_safe_decode', counted):
+                    assert _pending(search) == []
+                assert len(statements) <= 3 and decodes <= 40, (len(statements), decodes)
+                return ticks
+
+            initial = measure()
+            assert ins.write([('B', 'noise', _rec(key=f'n{i}', legs=_legs(i), since=T - 10, last=T - 8), {})
+                              for i in range(500)] + [
+                ('A', 'expired', dict(_row(tips[0]), key=f'e{i}', active_since=T - 350, last_seen=T - 301), {})
+                for i in range(500)])
+            assert measure() <= 3 * initial + 10
+
+
+def test_founder_flip_detected_on_disk():
+    """Pád pred decided: poradie už vidí aj druhé spojenie, predchádzajúca publikácia sa nepredĺži."""
+    from .inspector.arb_history import ArbHistory, group_key
+    from .inspector.tests_pending_active import T, _Hub, _pending, _search, _setup
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    with tempfile.TemporaryDirectory() as d:
+        sca, ins = _setup(d)
+        with closing(sca), closing(ins):
+            r = ScannerHistory(sca, 'prior')
+            r.decided(False, [a], [], T - 20)
+            r.detected(False, [b], [], T - 5)
+            row, = ins.active_records('scanner', 'scanner', since_last=T - 300)
+            assert row['rec'].get('observed_group_key') == group_key(_row(b))
+            assert row['last_seen'] == row['since'] == T - 20
+            assert row['rec']['publication_verified'] is True
+            assert ins._con.execute('SELECT count(*) FROM transitions').fetchone() == (1,)
+            assert _pending(_search(ins, _Hub(_row(a)['legs'])), [_row(b)]) == []
+            path = sca.path
+        with closing(ArbHistory(path, producer='scanner', clock=lambda: T)) as h:
+            ScannerHistory(h, 'restart').detected(False, [b], [], T)
+            assert h._con.execute('SELECT run,state,group_key FROM episodes ORDER BY id').fetchall() == [
+                ('prior', 'interrupted', group_key(_row(a))), ('restart', 'active', group_key(_row(b)))]
+
+
+def test_founder_flip_invalid_outcomes():
+    """Neznámy výsledok nie je symetrický len preto, že ho swap vráti nezmenený."""
+    from .inspector.arb_history import ArbHistory
+    from .scanner_arb_history import ScannerHistory
+    a, b = (case[4] for case in _founders())
+    combo = 'x:h2h&totals_2.5'
+    with tempfile.TemporaryDirectory() as d, closing(ArbHistory(str(Path(d)/'h.db'), producer='scanner')) as h:
+        for market, bad, old, new in (
+                ('margin', '01:02', '1:', ':-1'), ('margin', 'bogus', '1:', ':-1'),
+                (combo, 'home', 'home+over', 'away+over'), (combo, 'bogus+under', 'home+over', 'away+over'),
+                (combo, 'draw+bogus', 'home+over', 'away+over'), (combo, 'home+over+yes', 'home+over', 'away+over')):
+            r = ScannerHistory(h, bad)
+            for at, event, result in ((10., a.event, old), (15., b.event, new)):
+                tip = replace(a, event=event, market=market, legs=[
+                    replace(a.legs[0], outcome=bad), replace(a.legs[1], outcome=result)])
+                r.detected(False, [tip], [], at)
+            assert h._con.execute('SELECT since,state FROM episodes WHERE run=? ORDER BY since', (bad,)).fetchall() == [
+                (10., 'invalid'), (15., 'active')], bad
+
+
+def test_founder_flip_search_markets():
+    """Formát a poradie nôh párov aj intervalov určí samotné vyhľadávanie."""
+    from .arbitrage import find_surebets
+    from .inspector.arb_history import ArbHistory
+    from .publication_tests import NOW
+    from .scanner_arb_history import ScannerHistory
+    a, b = (case[4] for case in _founders())
+
+    def find(tip, first, second):
+        markets = {}
+        for leg, (key, role) in zip(tip.legs, (first, second), strict=True):
+            markets.setdefault(key, {})[role] = [leg.quote]
+        result, = find_surebets([replace(tip.event, markets=markets)], now=NOW)
+        return result
+
+    with tempfile.TemporaryDirectory() as d, closing(ArbHistory(str(Path(d)/'h.db'), producer='scanner')) as h:
+        for x, y in (
+                (find(a, ('ah_+2.5', 'home'), ('ah_-1.5', 'away')),
+                 find(b, ('ah_+1.5', 'home'), ('ah_-2.5', 'away'))),
+                (find(a, ('ah_+1.5', 'home'), ('margin', ':-2')),
+                 find(b, ('margin', '2:'), ('ah_-1.5', 'away')))):
+            assert x.market != y.market and '~' in x.market and '~' in y.market
+            for first, second in ((x, y), (y, x)):
+                r = ScannerHistory(h, first.market)
+                for i, tip in enumerate((first, second, first)):
+                    r.detected(False, [tip], [], NOW + i)
+                    r.decided(False, [tip], [], NOW + i)
+                assert h._con.execute('SELECT since,last,state FROM episodes WHERE run=?', (first.market,)).fetchall() == [
+                    (NOW, NOW + 2, 'active')]
 
 
 def test_founder_flip_revalidation_order():

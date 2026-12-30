@@ -1984,6 +1984,23 @@ class ArbHistory:
             return {gk for (gk,) in con.execute(
                 "SELECT DISTINCT group_key FROM episodes WHERE producer = ? AND last >= ?", (producer, since_last))}
 
+    def _pending_founders(self, groups: set[str], rotated: set[str], *, since_last: float) -> dict[str, set[str]]:
+        """Len pre pending po otočení: najviac dva kľúče na kandidáta, súhrn iba pri kolízii."""
+        with self._read_snapshot() as con:
+            rows = con.execute(
+                "SELECT DISTINCT group_key, CASE WHEN group_key IN (SELECT value FROM json_each(?))"
+                " THEN latest_summary END FROM episodes INDEXED BY episodes_group_last"
+                " WHERE producer = 'inspector' AND last >= ? AND group_key IN (SELECT value FROM json_each(?))",
+                (json.dumps(list(rotated)), since_last, json.dumps(list(groups | rotated)))).fetchall()
+        found = {}
+        for key, blob in rows:
+            founders = found.setdefault(key, set())
+            if blob:
+                event = _safe_decode(blob).get("event") or {}
+                if event.get("id"):
+                    founders.add(event["id"])
+        return found
+
     # ------------------------------------------------------------------ nové skupinové API
 
     def _filters(self, prefix: str, *, producer, lane, q, sport, bookmaker, run, group_key_, live, min_profit):

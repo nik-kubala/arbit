@@ -15,7 +15,7 @@ from pathlib import Path
 
 from .inspector.arb_history import ArbHistory, group_key
 from .inspector.history import MIN_FREE_MB
-from .markets import parse, swapped_key, swapped_outcome
+from .markets import combo_outcomes, parse, role_interval, swapped_key, swapped_outcome
 from .publication import native_fields
 
 
@@ -66,6 +66,14 @@ def _opposite_row(rec):
     """Otoč iba archívnu kópiu. Na osi rozdielu sa obracia aj poradie intervalov."""
     from .arbitrage import leg_market
 
+    def supported(key, outcome):
+        # swapped_outcome ponecháva aj nerozpoznané roly nezmenené.
+        if parse(key).family in ('margin', 'range'):
+            return role_interval(outcome) is not None
+        if key.startswith('x:'):
+            return outcome in (combo_outcomes(key, rec['event'].get('sport')) or ())
+        return True
+
     market = rec['market']
     if market.startswith(('cross_', 'crossot_', 'dnb_')):
         prefix, _, side = market.partition('_')
@@ -78,7 +86,7 @@ def _opposite_row(rec):
         for part in components:
             key, sep, outcome = part.partition('=')
             mirrored = swapped_key(key)
-            if not parse(key).way or swapped_key(mirrored) != key:
+            if not parse(key).way or swapped_key(mirrored) != key or (sep and not supported(key, outcome)):
                 return None  # neznáme a nekanonické zápisy nemajú jednoznačný spätný obraz
             parts.append(mirrored + sep + swapped_outcome(key, outcome))
         if len(parts) > 1 and parse(components[0].partition('=')[0]).family not in ('totals', 'range'):
@@ -88,6 +96,8 @@ def _opposite_row(rec):
     for leg in rec['legs']:
         outcome = leg['outcome']
         key = leg_market(market, outcome)
+        if not parse(key).way or not supported(key, outcome):
+            return None
         flipped = swapped_outcome(key, outcome)
         if (leg_market(opposite, flipped) != swapped_key(key)
                 or swapped_outcome(swapped_key(key), flipped) != outcome):
@@ -773,6 +783,17 @@ class ScannerHistory:
                     # settlement/ceny z bucketu ostanú skutočne pozorované.
                     rec['identity_verified'] = prior['identity_verified']
                     rec['identity_provisional'] = prior.get('identity_provisional')
+                if (prior and key in frames and frames[key] == self._frames[live].get(key)
+                        and (prior.get('group_frames') or rec.get('observed_group_key')
+                             or prior.get('observed_group_key'))):
+                    # Pre Inspector stačí posledný doložený zakladateľ v každom z dvoch poradí.
+                    # Po návrate A→B→A ešte môže mať dráha A v pamäti alebo histórii B.
+                    observed = rec.get('observed_group_key', key)
+                    founder = rec['event']['id']
+                    before = prior.get('group_frames') or {prior['event']['id']: prior.get('observed_group_key', key)}
+                    other = {f: k for f, k in before.items() if k != observed and f != founder}
+                    if other:
+                        rec['group_frames'] = {**other, founder: observed}
                 if prior and (prior.get('observed_group_key') or rec.get('observed_group_key')):
                     # Revalidácia nižšie porovnáva nohy po poradí. Kľúč už potvrdil
                     # zhodu celej množiny výberov, zoradíme ich ako v prvom rámci.
@@ -783,13 +804,17 @@ class ScannerHistory:
                 if prior is not None and not final and unchanged(prior, rec):
                     # Nerozhodnutý opakovaný sken neruší dôkaz predošlého skenu. Nové ceny
                     # ukladáme hneď; nezmenený nález dostane čas a výsledok v decided().
-                    # Aj keď brána neskôr nič nevráti, Inspector porovnáva s týmto skenom.
-                    if prior.get('observed_group_key') != rec.get('observed_group_key'):
+                    # Zmenu poradia musí vidieť aj druhé spojenie pred decided() alebo po páde.
+                    # Ponechaj čas aj výsledok starej publikácie: zmena poradia ju neobnovuje.
+                    fields = ('observed_group_key', 'group_frames')
+                    if any(prior.get(f) != rec.get(f) for f in fields):
                         prior = {**prior, 'event': rec['event']}
-                        if 'observed_group_key' in rec:
-                            prior['observed_group_key'] = rec['observed_group_key']
-                        else:
-                            prior.pop('observed_group_key', None)
+                        for f in fields:
+                            if f in rec:
+                                prior[f] = rec[f]
+                            else:
+                                prior.pop(f, None)
+                        changes.append(prior)
                     current[key] = prior
                     continue
                 since = prior['active_since'] if prior is not None else at
