@@ -1404,6 +1404,7 @@ def _manifest() -> list[str]:
         "surebet.inspector.tests_revalidation",
         "surebet.inspector.tests_revalidation2",
         "surebet.inspector.tests_latency",
+        "surebet.inspector.tests_anomaly_occurrence",
         "surebet.inspector.tests_publication_verified",
         "surebet.inspector.tests_blocked_capture",
         "surebet.inspector.tests_proof_gates",
