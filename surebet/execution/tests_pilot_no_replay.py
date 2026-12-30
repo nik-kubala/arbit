@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import MagicMock, Mock, patch
 
 from surebet.execution import pilot_exec_bridge as bridge
+from surebet.execution.pilot_session_keeper import PilotSessionKeeper
 from surebet.execution.tests_r38_receipts import dispatch_row
 
 
@@ -13,7 +14,8 @@ class TestDispatchOnce(unittest.TestCase):
     def setUp(self):
         now = 1797418800.0
         self.batch = [dispatch_row(now)]
-        self.engine = Mock()
+        # Match PilotEngine's default: Mock would invent a keeper with an indeterminate veto.
+        self.engine = Mock(session_keeper=None)
         self.hours = {"enabled": True, "in_window": True}
         self.engine.get_status.return_value = {"mode": "dry_run", "active_hours": self.hours}
         self.dispatcher = bridge.PilotArbDispatcher(self.engine, clock=lambda: now)
@@ -29,6 +31,7 @@ class TestDispatchOnce(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "after entry"):
             self.dispatcher.process_batch(self.batch)
         self.assertEqual(len(entered), 1)
+        self.engine.execute_opportunity.assert_called_once()
 
     def test_active_once(self):
         result = SimpleNamespace(allowed=True, mode="DRY_RUN", attempt_id="fake",
@@ -38,6 +41,15 @@ class TestDispatchOnce(unittest.TestCase):
         self.engine.execute_opportunity.assert_called_once()
         self.assertIs(self.engine.execute_opportunity.call_args.kwargs["record_active_hours_skip"], False)
         self.engine.record_skip.assert_not_called()
+
+    def test_indeterminate_access_stops_before_entry(self):
+        # The keeper has a definite answer for the first leg only.
+        stops = {self.batch[0]["legs"][0]["bookmaker"]: False}
+        self.engine.session_keeper = PilotSessionKeeper(self.engine.store, object(), access_stopped=stops.get)
+        self.assertIsNone(self.dispatcher.process_batch(self.batch))
+        self.engine.execute_opportunity.assert_not_called()
+        self.engine.record_skip.assert_called_once()
+        self.assertEqual(self.engine.record_skip.call_args.kwargs["reason_code"], "access_stop")
 
     def test_outside_hours_skips_before_entry(self):
         self.hours["in_window"] = False
