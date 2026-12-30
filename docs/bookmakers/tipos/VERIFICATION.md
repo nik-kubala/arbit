@@ -17,7 +17,7 @@ bez kontaktu s TIPOS.
 
 Python 3.11, 3.13 a 3.15, izolované dočasné adresáre, `PYTHONPATH` nastavený na koreň repozitára:
 
-- `python -m surebet.bookmakers.tipos.tests`: 63 testov, kód 0. `test_http_base_*` overujú oddelené
+- `python -m surebet.bookmakers.tipos.tests`: 73 testov, kód 0. `test_http_base_*` overujú oddelené
   potvrdenia, odkazy, zámok, resync jedného prúdu a vypnutie in-play.
 - `python -m surebet.ingestion.tests`: 72 scenárov vrátane registra a referenčného prehratia, kód 0.
   `python -m surebet.ingestion.tests_shared_contracts`: 11 scenárov, kód 0.
