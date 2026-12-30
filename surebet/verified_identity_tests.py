@@ -26,7 +26,7 @@ from datetime import datetime, timezone
 from itertools import combinations, permutations, product
 from pathlib import Path
 
-from . import arbitrage, matcher
+from . import arbitrage, identity, matcher
 from .incremental_match import MatchMemo, resolution_view
 from .ingestion.contract import from_json
 from .ingestion.store import OddsStore
@@ -64,6 +64,7 @@ class Native:
     source: str | None = "prematch"               # None = chýbajúci identity_source
     score: str | None = None
     quotes: tuple[tuple[str, str, str, float], ...] = ()   # (trh, výber, rola, kurz)
+    participant_ids: tuple[str | None, str | None] | None = None   # v poradí strán hlavičky
 
     @property
     def id(self) -> str:
@@ -106,7 +107,7 @@ def _event(n: Native, now: float = STALE) -> Event:
         id=n.id, sport=n.sport, league=n.league, home=n.home, away=n.away,
         start=datetime.fromtimestamp(n.start, tz=timezone.utc) if n.start is not None else None,
         live=n.live, competition_id=n.competition_id, start_real=n.start is not None,
-        refs=dict(n.refs), score=n.score,
+        refs=dict(n.refs), score=n.score, participant_ids=n.participant_ids,
         identity_source=(n.book, n.source) if n.source is not None and n.book else None)
     for market, outcome, role, price in n.quotes:
         ev.add_quote(market, outcome, Quote(n.book, price, ref=n.fixture, updated=now - 5,
@@ -378,6 +379,36 @@ def _case_corpus() -> list[Case]:
         (Binding("competition", "FortunaSK", "prematch", "soccer", "F", "eng"),
          Binding("competition", "NikeSK", "prematch", "soccer", "N", "eng")),
         expect_ambiguous=True))
+    # Trieda len v MENE (bez väzieb, zdieľaná auditovaná kotva `sportradar`): kľúč mena sa
+    # nesmie vynechať ako skrytý konflikt voči seniorovi. Liga zámerne značku nemá.
+    cases.append(Case(
+        "squad_class_age_in_name",
+        (Native("FortunaSK", "an1", "Arsenal U19", "Chelsea U19", t, "I:u19",
+                refs=(("sportradar", "42"),)),
+         Native("Tipos", "an2", "Arsenal", "Chelsea", t, "I:senior",
+                refs=(("sportradar", "42"),)))))
+    # Ovládací prípad k `squad_class_age_in_name`: rovnaká značka na oboch stranách sa spojí.
+    cases.append(Case(
+        "squad_class_age_in_name_control",
+        (Native("FortunaSK", "ac1", "Arsenal U19", "Chelsea U19", t, "I:u19",
+                refs=(("sportradar", "42"),)),
+         Native("Tipos", "ac2", "Arsenal U19", "Chelsea U19", t, "I:u19",
+                refs=(("sportradar", "42"),))),
+        expect_groups=(("FortunaSK:ac1", "Tipos:ac2"),)))
+    cases.append(Case(
+        "squad_class_women_in_name",
+        (Native("FortunaSK", "wn1", "Everton ž.", "Arsenal W", t, "I:women",
+                refs=(("sportradar", "42"),)),
+         Native("Tipos", "wn2", "Everton", "Arsenal", t, "I:senior",
+                refs=(("sportradar", "42"),)))))
+    # Ovládací prípad k `squad_class_women_in_name`: rovnaká značka na oboch stranách sa spojí.
+    cases.append(Case(
+        "squad_class_women_in_name_control",
+        (Native("FortunaSK", "wc1", "Everton ž.", "Arsenal W", t, "I:women",
+                refs=(("sportradar", "42"),)),
+         Native("Tipos", "wc2", "Everton ž.", "Arsenal W", t, "I:women",
+                refs=(("sportradar", "42"),))),
+        expect_groups=(("FortunaSK:wc1", "Tipos:wc2"),)))
 
     # 7. tranzitívny reťaz: každý člen musí mať spoločný dôkaz, nielen dve hrany
     transitive = (
@@ -590,6 +621,41 @@ def _case_corpus() -> list[Case]:
             Native("NikeSK", "e1", "natus vincere", "Vitality", t, "I:navi", sport="esports"),
             Native("Tipos", "e2", "Natus Vincere", "Team Vitality", t, "I:navi-other", sport="esports"))),
         expect_groups=(("FortunaSK:e1", "NikeSK:e1"),)))
+    # Titul esportu odvodený z LIGY (bez explicitného poľa, bez väzby na súťaž): totožné mená
+    # aj inštancia, jediná premenná je titul. Nezhoda hier sa nesmie zlúčiť (inak tichý pár).
+    cases.append(Case(
+        "esport_title_cs2_vs_lck",
+        (Native("FortunaSK", "el1", "Team Vitality", "G2", t, "I:cs", sport="esports",
+                league="CS2", refs=(("sportradar", "42"),)),
+         Native("Tipos", "el2", "Team Vitality", "G2", t, "I:lol", sport="esports",
+                league="LCK", refs=(("sportradar", "42"),)))))
+    # Ovládací prípad k `esport_title_cs2_vs_lck`: rovnaké hlavičky sa pri zhode titulu spoja.
+    cases.append(Case(
+        "esport_title_cs2_vs_counter_strike",
+        (Native("FortunaSK", "el3", "Team Vitality", "G2", t, "I:cs2", sport="esports",
+                league="CS2", refs=(("sportradar", "42"),)),
+         Native("Tipos", "el4", "Team Vitality", "G2", t, "I:cs2", sport="esports",
+                league="Counter-Strike", refs=(("sportradar", "42"),))),
+        expect_groups=(("FortunaSK:el3", "Tipos:el4"),)))
+    # Nejednoznačný titul (`identity.py:78-99`) je neutrálny, nie veto: skupina troch kníh
+    # s neznámym zakladateľom musí prejsť, ale nesmie skryť CS/LoL rozpor dvoch ďalších členov.
+    cases.append(Case(
+        "esport_title_unknown_is_neutral",
+        (Native("FortunaSK", "el5", "Team Vitality", "G2", t, "I:cs3", sport="esports",
+                league="BLAST SLAM", refs=(("sportradar", "42"),)),
+         Native("Tipos", "el6", "Team Vitality", "G2", t, "I:cs3", sport="esports",
+                league="CS2", refs=(("sportradar", "42"),)),
+         Native("NikeSK", "el7", "Team Vitality", "G2", t, "I:cs3", sport="esports",
+                league="Counter-Strike", refs=(("nike-betradar", "42"),))),
+        expect_groups=(("FortunaSK:el5", "NikeSK:el7", "Tipos:el6"),)))
+    cases.append(Case(
+        "esport_title_unknown_founder_conflict",
+        (Native("FortunaSK", "el8", "Team Vitality", "G2", t, "I:cs4", sport="esports",
+                league="BLAST SLAM", refs=(("sportradar", "42"),)),
+         Native("Tipos", "el9", "Team Vitality", "G2", t, "I:cs4", sport="esports",
+                league="CS2", refs=(("sportradar", "42"),)),
+         Native("NikeSK", "el10", "Team Vitality", "G2", t, "I:lol4", sport="esports",
+                league="LCK", refs=(("nike-betradar", "42"),)))))
     countries = (
         Native("FortunaSK", "py1", "Nacional", "River Plate", t, "PY:1", league="Paraguay Primera",
                source="browser-prematch", refs=(("sportradar", "42"),)),
@@ -810,6 +876,36 @@ def duplicate_source_events() -> dict:
             for ev in res.confirmed:
                 assert len(set(ev.members)) == len(ev.members) and len(ev.orient) == len(ev.members)
             return {"groups": len(_groups(res))}
+        finally:
+            reg.close()
+
+
+def doubles_derivation_guards() -> None:
+    """Dvojice: pár vs dvojhra, zdieľaný hráč vo vlastných stranách a pár s väzbou na ID.
+
+    Plain derivácia (`identity.py:596`, `:598`, `:553`) musí také hlavičky odmietnuť, aby sa
+    nepotvrdil pár s neúplnou alebo protirečivou zostavou. Ovládací prípad: dve rôzne dvojice
+    dôkaz majú – bez neho by boli všetky tri negatíva splnené aj pri prázdnej derivácii.
+    """
+    t = 1795878000.0
+    with tempfile.TemporaryDirectory(prefix="vi-doubles-") as td:
+        reg = Registry(Path(td))
+        try:
+            reg.bind((Binding("participant_id", "FortunaSK", "prematch", "tennis", "pid-1", "canon:krawietz"),
+                      Binding("participant_id", "FortunaSK", "prematch", "tennis", "pid-2", "canon:diaz")))
+            snap = reg.snapshot(now=t)
+            assert snap.available
+
+            def evidence(name, home, away, pids=None):
+                return identity.fixture_evidence(
+                    _event(Native("FortunaSK", name, home, away, t, f"I:{name}", sport="tennis",
+                                  participant_ids=pids)), snap)
+
+            assert evidence("d1", "Krawietz K.", "Diaz / Perez") is None, "pár vs dvojhra (:596)"
+            assert evidence("d2", "Novak / Dvorak", "Dvorak / Perez") is None, "zdieľaný hráč (:598)"
+            assert evidence("d3", "Krawietz K. / Puetz T.", "Diaz / Perez",
+                            ("pid-1", "pid-2")) is None, "pár s participant_id (:553)"
+            assert evidence("d4", "Novak / Dvorak", "Perez / Diaz") is not None, "dve dvojice dôkaz majú"
         finally:
             reg.close()
 
@@ -1195,6 +1291,7 @@ def run() -> None:
     evidence_lifecycle()
     low = incident_low_margin()
     duplicate_source_events()
+    doubles_derivation_guards()
     memo_identity_stability()
     memo_header_transitions()
     control = opportunity_identity_control()
