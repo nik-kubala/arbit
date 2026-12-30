@@ -985,6 +985,25 @@ def test_fast_path_raw_cache_bounded_and_evicts():
         assert "9999" not in src._fixtures and "9999" not in src._raw_keys_by_fid
 
 
+def test_raw_hit_shares_one_immutable_stamp_only_within_the_observation():
+    src = _fresh_src(T0)
+    assert src.accept(_full_detail_item(T0)) is None
+    src.collect()
+    previous = None
+    for at in (T0 + 1, T0 + 2):
+        assert src.accept(_full_detail_item(at)) is None
+        delta, = src.collect()
+        assert len(delta.selection_confirmed) == 754
+        assert all(row[5] == at for row in delta.selection_confirmed)
+        metadata = [s.extra for m in src._fixtures["3925289"].markets for s in m.selections]
+        assert len(metadata) == 754 and all(e is metadata[0] for e in metadata)
+        assert metadata[0]["confirmed_at"] == at
+        assert not hasattr(metadata[0], "__setitem__")
+        if previous is not None:
+            assert previous["confirmed_at"] == T0 + 1
+        previous = metadata[0]
+
+
 def test_same_fixture_content_and_market_slots_contract_reflection():
     """Reflexia kontraktu: `_same_fixture_content` musí pokryť KAŽDÉ `compare=True` pole na `Fixture` a `Market`
     (okrem `confirmed_at`/`observed_at`/`markets`) a poradie `Market.__slots__` musí sedieť s pozičným

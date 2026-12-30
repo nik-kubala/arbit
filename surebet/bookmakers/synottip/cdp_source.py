@@ -55,7 +55,7 @@ from typing import Any, Mapping
 
 from ...bookmaker_config import load_bookmaker_config
 from ...ingestion.adapter import BatchBuilder, Item, market_times, restamp_identical
-from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market
+from ...ingestion.contract import Batch, Coverage, Fixture, Health, Market, _Stamp
 from ...ingestion.freshness import DEFAULT_PREMATCH_POLICY, PrematchFreshnessPolicy
 from ..tipos.api import (MAX_GAME_ID, ApiError, available, decode, decode_event_bytes,
                          decode_raw_events, walk, walk_raw)
@@ -114,10 +114,13 @@ def _clone_fixture_times(fx: Fixture, confirmed_at: float, observed_at: float,
 
 
 def _restamp_markets(markets: tuple[Market, ...], at: float) -> tuple[Market, ...]:
+    # Nemenná časová značka patrí jedinému pozorovaniu zhodného obsahu.
+    stamp = _Stamp(at)
     return tuple(
-        Market(m.id, m.name, restamp_identical(m, at, share=True), m.type_id, m.status, m.semantics, m.note,
+        Market(m.id, m.name, restamp_identical(m, at, share=True, stamp=stamp), m.type_id, m.status, m.semantics, m.note,
                at, m.source_ts, m.transport, at, m.max_age, m.extra)
-        if type(m) is Market else replace(m, confirmed_at=at, observed_at=at, selections=restamp_identical(m, at, share=True))
+        if type(m) is Market else replace(m, confirmed_at=at, observed_at=at,
+                                          selections=restamp_identical(m, at, share=True, stamp=stamp))
         for m in markets
     )
 
