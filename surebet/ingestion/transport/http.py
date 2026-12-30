@@ -25,6 +25,8 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
   prenosu/parsovania tela) do `ttfb_ms` a latenčného signálu regulátora (učenie len z úspešných 2xx bez
   presmerovaného reťazca, zmluva s CDP) – rovnaké kľúče `queue_wait_ms`/`request_latency_ms` ako browserový
   regulátor v `tools/bet365-cdp/adaptive-rate.mjs`,
+- dekódovanie tela (`decode_body`): orjson pre telá do `ORJSON_MAX` bez 19+ číslic za sebou (guard, viď
+  docstring funkcie), inak pôvodný `json.loads`; typy hodnôt, výsledok aj chybová správa sú so stdlib zhodné,
 - `traffic()`: kumulatívne počítadlá prenosu (`TRAFFIC_SCHEMA`) od vzniku inštancie – bajty tela tak, ako ich
   http.client číta zo socketu (pred dekompresiou, vrátane chunked rámcov), rekonštruované hlavičky odpovede,
   odhad odoslanej požiadavky; neúspešné požiadavky zvlášť. TLS/TCP réžia ani neprečítané telá chýb sa nerátajú.
@@ -50,6 +52,11 @@ from urllib.parse import urlsplit
 import requests
 from requests.adapters import HTTPAdapter
 
+try:                                    # orjson dekóduje bežné telá 1,8–2× rýchlejšie (viď decode_body)
+    import orjson
+except ImportError:                     # voliteľná závislosť: bez nej sa správa nemení
+    orjson = None
+
 from ...providers import RateLimiter
 from . import proxy as _proxy
 from .rate import AdaptiveRate
@@ -65,6 +72,25 @@ _TOKENISH = re.compile(rb"[A-Za-z0-9+/=_-]{24,}")    # tokeny/base64 sa do logu 
 TRAFFIC_SCHEMA = "surebet-traffic/1"   # spoločný tvar počítadiel prenosu (natívne zberače aj CDP automat)
 TRAFFIC_METHOD = "socket-read"         # bajty čítané zo socketového čítača odpovede, nie zo siete jadra
 _TITLE = re.compile(rb"<title[^>]*>([^<]{0,120})", re.I)
+ORJSON_MAX = 512 * 1024       # orjson alokuje prechodne ~12× telo; väčšie telá necháme stdlib
+_DIGITS = bytes.maketrans(b"0123456789", b"0" * 10)   # 19+ číslic = celé číslo mimo 64 bitov
+
+
+def decode_body(body: bytes | bytearray):
+    """Dekóduje telo odpovede: orjson pre bezpečné telá, inak pôvodný `json.loads`.
+
+    orjson sa od stdlib líši pri celých číslach mimo 64 bitov (ticho float) a pri NaN/Infinity/
+    1e999, UTF-16/32 BOM, osamotených surrogátoch a vnorení >1024 (výnimka namiesto hodnoty).
+    Preto telá nad `ORJSON_MAX`, tela s 19+ číslicami za sebou (aj v texte) a každá výnimka
+    orjsonu končia v pôvodnom dekodéri – hodnota, typy aj chybová správa sú zhodné so stdlib.
+    """
+    if orjson is not None and isinstance(body, (bytes, bytearray)) and len(body) <= ORJSON_MAX \
+            and b"0" * 19 not in body.translate(_DIGITS):
+        try:
+            return orjson.loads(body)
+        except orjson.JSONDecodeError:
+            pass
+    return json.loads(body)
 
 
 def _where(url: str | None) -> str:
@@ -718,7 +744,7 @@ class PoliteHTTP:
             if self._coop is not None:
                 payload_hash = hashlib.sha256(body).hexdigest()
             try:
-                data = json.loads(body)
+                data = decode_body(body)
             except ValueError as e:
                 detail = "" if self._private_proxy else body_hint(r, body, e)
                 return self._fail(endpoint, 200, "invalid_json", started, detail, wire=wire,

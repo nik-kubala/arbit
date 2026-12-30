@@ -5,6 +5,7 @@ Spustenie: python -m surebet.ingestion.tests
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -2755,6 +2756,124 @@ def test_http_transport_timing_body_transfer_and_errors() -> None:
     rate = dead.stats()["adaptive_rate"]
     assert rate["request_latency_ms"]["count"] == 0 and rate["request_latency_ms"]["p50"] is None
     assert rate["queue_wait_ms"]["count"] == 0 and rate["queue_wait_ms"]["p50"] is None
+
+
+def _json_digest(value) -> str:
+    """SHA256 reserializovaných bajtov: typy, hodnoty aj poradie kľúčov v jednom porovnaní."""
+    return hashlib.sha256(json.dumps(value).encode()).hexdigest()
+
+
+def test_http_json_decode_matches_stdlib() -> None:
+    """`decode_body` (orjson + guard + fallback) je so `json.loads` zhodný: rovnaké typy a hodnoty,
+    rovnaké reserializované bajty (SHA256) aj rovnaká chybová správa. Kryje pasce orjsonu: celé čísla
+    mimo 64 bitov, NaN/Infinity/1e999, UTF-16/32 BOM, osamotené surrogáty a hĺbku vnorenia >1024."""
+    from .transport.http import decode_body
+
+    fixture = (Path(__file__).parents[1] / "fortuna" / "fixtures" / "overview_prematch.json").read_bytes()
+    bodies = [b'{"a":1,"b":[true,null,1.25,"x"]}', b'{"a":1,"a":2}', b"  []  ", b"null", b"<html>login</html>",
+              b'{"id":9223372036854775808}', b'{"id":18446744073709551616}', b'{"n":' + b"1" * 70 + b"}",
+              b'["' + b"9" * 30 + b'"]', b'{"a":NaN}', b"[-Infinity,Infinity,1e999]", b'{"a":1e-999}',
+              b"\xef\xbb\xbf" + b'{"a":1}', b"\xff\xfe" + '{"a":"\u017e"}'.encode("utf-16-le"),
+              b'{"a":"\\ud800"}', b"[" * 1200 + b"]" * 1200, b'{"a":"\xff"}', b"", b'{"a":"x\\u0000y"}',
+              fixture, bytearray(fixture[:4096])]
+    for body in bodies:
+        try:
+            expected = json.loads(body)
+        except Exception as e:                    # noqa: BLE001 – porovnávame aj chybovú cestu
+            try:
+                decode_body(body)
+            except Exception as other:            # noqa: BLE001
+                assert type(other) is type(e) and str(other) == str(e), (body[:40], type(other), str(other))
+            else:
+                raise AssertionError(f"decode_body prijal {body[:40]!r}, čo stdlib odmieta")
+        else:
+            assert _json_digest(decode_body(body)) == _json_digest(expected), body[:60]
+    assert _json_digest(decode_body(bytearray(fixture))) == _json_digest(json.loads(fixture))
+
+
+def test_http_json_decode_guard_limits_fast_path() -> None:
+    """Fast path patrí len bezpečným telám do `ORJSON_MAX` bez 19+ číslic za sebou; každá výnimka
+    orjsonu (napr. NaN) pokračuje v pôvodnom dekodéri, takže sa správanie nemení."""
+    from .transport import http
+
+    class _Fake:
+        JSONDecodeError = ValueError
+
+        def __init__(self):
+            self.calls = 0
+
+        def loads(self, body):
+            self.calls += 1
+            if b"NaN" in body:
+                raise ValueError("unexpected character")
+            return {"fast": True}
+
+    safe, big = b'{"a":1}', b'{"id":18446744073709551616}'
+    nan_body, huge = b'{"a":NaN}', b'{"a":"' + b"x" * (http.ORJSON_MAX + 1) + b'"}'
+    at_cap = b'{"a":"' + b"x" * (http.ORJSON_MAX - 20) + b'"}'
+    real, fake = http.orjson, _Fake()
+    try:
+        http.orjson = fake
+        assert http.decode_body(safe) == {"fast": True} and fake.calls == 1
+        assert http.decode_body(bytearray(safe)) == {"fast": True} and fake.calls == 2
+        assert http.decode_body(big) == {"id": 18446744073709551616} and fake.calls == 2   # guard: 20 číslic
+        nan_value = http.decode_body(nan_body)["a"]
+        assert isinstance(nan_value, float) and nan_value != nan_value and fake.calls == 3  # fallback
+        assert http.decode_body(huge)["a"].startswith("x") and fake.calls == 3             # nad stropom
+        assert http.decode_body(at_cap) == {"fast": True} and fake.calls == 4              # na strope
+        http.orjson = None                                                                 # bez orjsonu
+        assert http.decode_body(safe) == {"a": 1} and fake.calls == 4
+    finally:
+        http.orjson = real
+
+
+def test_http_response_body_decoding_through_transport() -> None:
+    """Cez `PoliteHTTP` sa transportná politika nemení: platné telo vráti dáta (aj NaN alebo celé číslo
+    mimo 64 bitov) a neplatné telo `invalid_json` s počtom bajtov; telo nad `ORJSON_MAX` ide ďalej."""
+    from .transport.http import ORJSON_MAX, PoliteHTTP
+
+    class _Stream:
+        status_code, headers, history = 200, {}, ()
+
+        def __init__(self, body: bytes):
+            self.body = body
+
+        def iter_content(self, chunk: int = 65536):
+            for i in range(0, len(self.body), chunk):
+                yield self.body[i:i + chunk]
+
+        def close(self):
+            pass
+
+    class _Session:
+        headers: dict = {}
+
+        def __init__(self, bodies):
+            self.bodies, self.calls = list(bodies), 0
+
+        def get(self, *args, **kwargs):
+            self.calls += 1
+            return _Stream(self.bodies.pop(0))
+
+        def close(self):
+            pass
+
+    good = '{"id":18446744073709551616,"o":[1.5,2.5],"n":"tím"}'.encode()
+    nan_body = b'{"a":NaN}'
+    big = b'["' + b"x" * (ORJSON_MAX + 1) + b'"]'
+    bad = b"<html>login</html>"
+    session = _Session([good, bad, nan_body, big])
+    h = PoliteHTTP("http://test", {}, "decode", min_interval=0.5, session=session, clock=Clock(1000.0),
+                   rate_wait=lambda *_: None)
+    results = [h.get("/d", endpoint="detail") for _ in range(4)]
+    assert [r.error for r in results] == [None, "invalid_json", None, None], [r.error for r in results]
+    assert results[0].ok and results[0].data["id"] == 18446744073709551616, results[0].data   # int, nie float
+    assert results[0].data["o"] == [1.5, 2.5] and results[0].bytes_body == len(good)
+    assert results[1].status == 200 and results[1].bytes_body == len(bad)
+    nan_value = results[2].data["a"]
+    assert isinstance(nan_value, float) and nan_value != nan_value           # NaN sa prijíma ako doteraz
+    assert len(results[3].data[0]) == ORJSON_MAX + 1                         # nad stropom dekóduje stdlib
+    assert session.calls == 4
 
 
 def test_http_adaptive_timing_gate_without_samples() -> None:
