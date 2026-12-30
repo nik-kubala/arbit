@@ -35,6 +35,7 @@ from zoneinfo import ZoneInfo
 from .. import execution_policy
 from ..ingestion import freshness
 from ..notifier import SPORT_NAMES, market_label
+from ..settlement import RETIREMENT_SPORTS
 from .arb_history import group_key as _history_group_key
 from .telegram_policy import (
     DEFAULT_TELEGRAM_CONFIG,
@@ -384,6 +385,9 @@ def format_alert(
     total = _num(alloc.get("total_stake"))
     amap = {_leg_key(l, "fixture"): l for l in (alloc.get("legs") or ())}
     ret_badge = _return_badge(row)
+    tiers = row.get("settlement_tiers") or {}
+    conflict = "incompatible" in (row.get("settlement"), row.get("settlement_status"), tiers.get("completed"))
+    warning = bool(row.get("settlement_warning") or row.get("settlement_warning_reason"))
 
     if roi_from is not None:
         head = [f"📈 ZVÝŠENIE ROI: +{float(roi_from):.2f} % → +{profit:.2f} %"]
@@ -395,22 +399,28 @@ def format_alert(
         if ident_warn:
             head.append("⚠️ <b>RUČNÁ KONTROLA ZÁPASU</b>")
         head.append(f"<b>Výskyt:</b> {ret_badge}")
-    elif roi_from is None:
+    elif roi_from is None and not conflict and not warning:
         head.append(f"✅ <b>PLNE OVERENÁ ARBITRÁŽ</b> · {ret_badge}")
     else:
         head.append(f"<b>Výskyt:</b> {ret_badge}")
 
     # 1. Dvojúrovňový odznak pravidiel vyhodnotenia (dohraný zápas + odklad/prerušenie)
-    tiers = row.get("settlement_tiers") or {}
     raw_legs = list(row.get("legs") or ())
     feas_storno = ((row.get("feasibility") or {}).get("technical") or {}).get("storno_order") \
         if isinstance(row.get("feasibility"), dict) else None
     ordered_steps = order_legs_by_storno(raw_legs, feas_storno)
     ordered_legs = [step["leg"] for step in ordered_steps] if ordered_steps else raw_legs
 
-    head.append({"verified": "✅ Pravidlá dohraného zápasu zhodné",
-                 "incompatible": "⛔ Nekompatibilné pravidlá dohraného zápasu"}
-                .get(tiers.get("completed"), "⚠️ Neoverené pravidlá dohraného zápasu"))
+    if conflict:
+        head.append("⛔ Nekompatibilné pravidlá vyhodnotenia")
+    else:
+        head.append("✅ Pravidlá dohraného zápasu zhodné" if tiers.get("completed") == "verified"
+                    else "⚠️ Neoverené pravidlá dohraného zápasu")
+        if warning:
+            # Do Telegramu patrí iba známy popis rizika, nikdy voľný text zo záznamu.
+            detail = ("Skreč, nenastúpenie a minimálne trvanie zápasu"
+                      if ev.get("sport") in RETIREMENT_SPORTS else "Mimoriadne situácie")
+            head.append(f"⚠️ <b>{e(detail)}: pravidlá neoverené</b>")
     postp = tiers.get("postponement")
     if postp == "verified":
         head.append("✅ Odklad a prerušenie: zhodné pravidlá")

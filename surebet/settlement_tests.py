@@ -1471,7 +1471,6 @@ def test_tennis_completion_preserves_exception_warnings() -> None:
     from .models import Event, Leg
 
     now = 1800000000.0
-    event = Event("e", "tennis", "Cup", "Alpha", "Beta", datetime.fromtimestamp(now + 600, timezone.utc))
     fixtures = {}
 
     class Offline:
@@ -1479,10 +1478,12 @@ def test_tennis_completion_preserves_exception_warnings() -> None:
             return fixtures[book], None
 
     arb = ArbSearch(Offline(), clock=lambda: now)
-    for key, period, book, family, typ, title, pick, other_typ, other_title in (
-        ("h2h", "match", "FortunaSK", "Fortuna", "ufo:mtyp:0x-01", "Víťaz zápasu", "1", "2", "Víťaz zápasu"),
-        ("set1_h2h", "set1", "NikeSK", "Nike", "235", "1.set", "Alpha", "6", "1. set - Víťaz"),
+    for sport, key, period, book, family, typ, title, pick, other_typ, other_title in (
+        ("tennis", "h2h", "match", "FortunaSK", "Fortuna", "ufo:mtyp:0x-01", "Víťaz zápasu", "1", "2", "Víťaz zápasu"),
+        ("tennis", "set1_h2h", "set1", "NikeSK", "Nike", "235", "1.set", "Alpha", "6", "1. set - Víťaz"),
+        ("tabletennis", "h2h", "match", "FortunaSK", "Fortuna", "ufo:mtyp:0j-00", "Víťaz zápasu", "1", "2", "Víťaz zápasu"),
     ):
+        event = Event("e", sport, "Cup", "Alpha", "Beta", datetime.fromtimestamp(now + 600, timezone.utc))
         sem = Semantics("winner", 2, period, "na")
         families = {book: family, "Tipos": "Tipos"}
         legs = []
@@ -1491,7 +1492,7 @@ def test_tennis_completion_preserves_exception_warnings() -> None:
         ):
             sel = Selection(role, label, 2.1, role=role)
             market = Market("m", name, (sel,), type_id=t, semantics=sem)
-            fixtures[b] = Fixture("1", "Alpha - Beta", "tennis", now, 30, (market,), sport="tennis",
+            fixtures[b] = Fixture("1", "Alpha - Beta", sport, now, 30, (market,), sport=sport,
                                   home="Alpha", away="Beta", start=now + 600)
             q = Quote(b, sel.price, updated=now, ref="1", trace=f"prematch|m|{role}")
             legs.append(Leg(role, b, q.price, 10.0, updated=now, quote=q))
@@ -1502,13 +1503,16 @@ def test_tennis_completion_preserves_exception_warnings() -> None:
         assert row["settlement_warning"]
         for risk in ("retirement", "player_not_starting", "min_duration"):
             assert settlement.RISKS[risk] in row["settlement_warning_reason"]
-        evidence = ("tennis", "h2h", (family, "Tipos"))
+        evidence = (sport, "h2h", (family, "Tipos"))
         with patch.dict(settlement.EVIDENCE, {evidence: "incompatible"}):
             conflict = arb._record(sb, False, 30, now, families, {}, False)
             assert conflict["settlement_status"] == "incompatible" and not conflict["settlement_verified"]
         with patch.dict(settlement.EVIDENCE, {evidence: "verified"}):
             proven = arb._record(sb, False, 30, now, families, {}, False)
             assert proven["settlement_warning"] is proven["settlement_warning_reason"] is None
+        sb.settlement = "verified"
+        live = arb._record(sb, True, 30, now, families, {}, False)
+        assert live["settlement_tiers"] is None and live["settlement_warning"] is None
 
 
 def test_six_book_matrix():

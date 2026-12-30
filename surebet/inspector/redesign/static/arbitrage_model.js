@@ -104,6 +104,17 @@ export function minSimilarity(row) {
   return v.length ? Math.min(...v) : null;
 }
 
+const settlementConflict = row => row.settlement_status === "incompatible"
+  || row.settlement === "incompatible" || row.settlement_tiers?.completed === "incompatible";
+
+export function settlementLabel(row) {
+  if (settlementConflict(row)) return "Nezhodné";
+  if (row.settlement_status === "unknown") return "Nepotvrdené";
+  if (row.settlement_status !== "compatible") return row.settlement_status || "–";
+  return !row.live && row.settlement_warning
+    ? `Riadne dohranie: zhodné pravidlá. ${row.settlement_warning}` : "Zhodné pravidlá";
+}
+
 /** Varovania pre detail: iba relevantné, stručné. level: bad (blokuje/nebezpečné), warn, info. */
 export function warnings(row, now) {
   const out = [];
@@ -113,8 +124,11 @@ export function warnings(row, now) {
   } else if (row.identity_provisional) {
     out.push({ id: "identity", level: "warn", text: "Zhoda zápasu je zatiaľ predbežná." });
   }
-  if (row.settlement_status === "incompatible") {
+  if (settlementConflict(row)) {
     out.push({ id: "settlement", level: "bad", text: "Pravidlá vyhodnotenia trhu sa u stávkoviek nezhodujú." });
+  } else if (!row.live && row.settlement_status === "compatible" && row.settlement_warning) {
+    const text = [row.settlement_warning, row.settlement_warning_reason].filter(Boolean).join(". ");
+    out.push({ id: "settlement", level: "warn", text });
   } else if (row.settlement_status && row.settlement_status !== "compatible") {
     out.push({ id: "settlement", level: "warn", text: "Pravidlá vyhodnotenia trhu nie sú dostatočne potvrdené (90 min vs. predĺženie, vrátenie stávky)." });
   }
