@@ -438,11 +438,208 @@ test("zmena filtra počas načítavania nedovolí starej strane prepísať novú
   assert.equal(app.field(reason).value, "");
 });
 
-test("chyba siete pri ďalšej strane zruší čakajúci vstup", async () => {
-  const app = await waiting(new Error(), page(20, [fresh]));
-  await app.more();
+for (const reload of [false, true]) {
+  test(`R2 CX-A: zmenený filter ${reload ? "po chybe GET" : "bez odoslania"} nepoužije starý kurzor`, async () => {
+    const app = client(overview(1), page(10, [target], "old"), ...(reload ? [new Error()] : []), page(30, [other]));
+    await app.ctx.renderView();
+    app.edit(reason, "práca");
+    app.edit("f-sport", "tennis");
+    if (reload) await app.ctx.renderTickets();
+    const count = app.calls.length;
+    await app.more();
+    assert.equal(app.calls.length, count);
+    assert.equal(app.state.ticketItems.length, 1);
+    assert.equal(app.state.ticketAsOf, 10);
+    assert.equal(app.field(reason).value, "práca");
+    assert.match(app.get("banner").textContent, /filter|filtrovať/i);
+    await app.ctx.renderTickets();
+    assert.deepEqual(app.calls.at(-1).query, { sport: "tennis", limit: "50" });
+    assert.equal(app.field(reason), undefined);
+    assert.equal(app.state.ticketAsOf, 30);
+  });
+}
+
+test("R2 CX-A: ani zmena filtra počas GET viac nepripojí starú odpoveď", async () => {
+  const delayed = Promise.withResolvers();
+  const app = await waiting(delayed.promise, page(20, [fresh]));
+  const loading = app.more();
+  app.edit("f-sport", "tennis");
+  delayed.resolve(page(20, [fresh]));
+  await loading;
+  assert.equal(!!app.field(reason), false);
+  assert.equal(app.get("f-sport").value, "tennis");
+  app.edit("f-sport", "");
   await app.more();
   assert.equal(app.field(reason).value, "");
+});
+
+for (const retry of [false, true]) {
+  test(`R2 X1: výpadok po ${retry ? "opakovanom" : "priamom"} 409 počká na ručný GET a nové potvrdenie`, async () => {
+    const app = client(overview(1), page(10, [other], "old"), page(10, [target]),
+      ...(retry ? [new Error(), { status: 404 }, { status: 404 }] : []), conflict, overview(3),
+      page(20, [other], "next"), new Error(), page(20, [ticket("middle")], "last"),
+      new Error(), page(20, [fresh]), { status: 422 });
+    await app.ctx.renderView();
+    await app.more();
+    app.edit(reason, "práca");
+    app.edit("lx-ev-target-ref", "doklad");
+    await app.submit("legacy_exclude");
+    if (retry) await app.click("unknown-retry");
+    const notices = [];
+    for (const cursor of ["next", "last"]) {
+      const count = app.calls.length;
+      await app.more();
+      assert.equal(app.calls.length, count + 1);
+      assert.equal(app.field(reason), undefined);
+      notices.push(app.get("banner").textContent);
+      await app.more();
+      assert.deepEqual(app.calls.at(-1).query, { cursor, limit: "50", as_of_seq: "20" });
+      assert.deepEqual(app.calls.at(-2).query, app.calls.at(-1).query);
+    }
+    assert.equal(app.field(reason).value, "práca");
+    assert.equal(app.field("lx-ev-target-ref").value, "doklad");
+    for (const notice of notices) assert.match(notice, /vstup.*čaká/i);
+    assert.match(app.get("banner").textContent, /obnoven|obnovil/i);
+    assert.equal(app.posts().length, retry ? 2 : 1);
+    await app.submit("legacy_exclude");
+    assert.notEqual(app.posts().at(-1).request_id, app.posts()[0].request_id);
+    assert.deepEqual(app.posts().at(-1).expected, { op: 5, ticket: 4, accounts: { fixture: 3 }, control: 3 });
+  });
+}
+
+for (const [label, rows] of [
+  ["iné konto", [ticket("target", { account: "changed" })]],
+  ["iná operácia", [ticket("target", { op: "changed" })]],
+  ["nepovolená akcia", [ticket("target", { allowed_actions: ["legacy_confirm"] })]],
+  ["rozhodnutie", [ticket("target", { decisions: [{ result: "lost" }] })]],
+  ["vybavený tiket", [ticket("target", { legacy_status: "confirmed" })]],
+  ["chýba verzia", [ticket("target", { op_version: null })]],
+  ["duplicita", [fresh, fresh]],
+  ["koniec bez tiketu", []],
+]) {
+  test(`R2 X1: po výpadku zruší vstup a oznámi dôvod – ${label}`, async () => {
+    const app = await waiting(new Error(), page(20, rows));
+    await app.more();
+    await app.more();
+    assert.ok(!app.field(reason)?.value);
+    assert.match(app.get("banner").textContent, /vstup.*(zrušen|neobnov)/i);
+    assert.equal(app.posts().length, 1);
+  });
+}
+
+for (const change of ["filter", "lock", "kurzor", "pin", "odpoveď", "HTTP", "chybný zoznam", "úspech"]) {
+  test(`R2 X1: po výpadku sa čakajúci vstup už nevráti – ${change}`, async () => {
+    const app = await waiting(new Error(),
+      ...(change === "lock" ? [overview(4)] : []),
+      ...(change === "odpoveď" ? [page(21, [fresh])] : []),
+      ...(change === "HTTP" ? [{ status: 400 }] : []),
+      ...(change === "chybný zoznam" ? [{ items: null }] : []),
+      ...(change === "úspech" ? [{ status: 200 }, page(30, [other], "new")] : []),
+      page(change === "úspech" ? 30 : 20, [fresh]));
+    await app.more();
+    if (change === "lock") {
+      app.ctx.lock();
+      app.state.key = true;
+      await app.ctx.renderView();
+    } else {
+      if (change === "filter") {
+        app.edit("f-sport", "tennis");
+        assert.match(app.get("banner").textContent, /vstup.*zrušen/i);
+        app.edit("f-sport", "");
+      } else if (change === "úspech") {
+        app.edit("lx-reason-other", "vybavené");
+        await app.submit("legacy_exclude", "other");
+      } else {
+        const n = app.calls.length;
+        if (change === "kurzor") app.state.ticketCursor = "different";
+        if (change === "pin") app.state.ticketAsOf = 21;
+        await app.more();
+        if (change === "kurzor" || change === "pin") assert.equal(app.calls.length, n);
+        assert.equal(!!app.field(reason), false);
+        assert.match(app.get("banner").textContent, /vstup.*zrušen/i);
+        app.state.ticketCursor = "next";
+        app.state.ticketAsOf = 20;
+      }
+      await app.more();
+    }
+    assert.equal(app.field(reason).value, "");
+    assert.equal(app.posts().length, change === "úspech" ? 2 : 1);
+  });
+}
+
+for (const [status, error] of [[409, "invalid_transition"], [409, "external_conflict"], [422, "invalid_request"]]) {
+  test(`R2 X2: ${error} pri ručnom retry zachová novšie vstupy oboch tiketov aj dôvod`, async () => {
+    const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+    const app = client(overview(1), page(10, [target, other]), new Error(), { status: 404 }, { status: 404 },
+      () => { sent.resolve(); return delayed.promise; }, overview(7), page(20, [other, fresh]), { status: 422 });
+    await app.ctx.renderView();
+    app.edit(reason, "odoslané");
+    app.edit("lg-ext-other", "ďalší");
+    await app.submit("legacy_exclude");
+    const retry = app.click("unknown-retry");
+    await sent.promise;
+    app.edit(reason, "novšie");
+    delayed.resolve({ status, error });
+    await retry;
+    assert.equal(app.posts().length, 2);
+    assert.deepEqual(app.posts()[1], app.posts()[0]);
+    assert.ok(app.get("banner").textContent.includes(error));
+    assert.deepEqual([app.field(reason).value, app.field("lg-ext-other").value], ["novšie", "ďalší"]);
+    assert.equal(app.state.lastUnknown, null);
+    await app.submit("legacy_exclude");
+    assert.deepEqual(app.posts().at(-1).expected, { op: 5, ticket: 4, accounts: { fixture: 7 }, control: 7 });
+    assert.notEqual(app.posts()[2].request_id, app.posts()[0].request_id);
+  });
+}
+
+test("R2 X2: oneskorené odmietnutie neprekreslí novší pohľad", async () => {
+  const sent = Promise.withResolvers(), delayed = Promise.withResolvers();
+  const app = client(overview(1), page(10, [target]), new Error(), { status: 404 }, { status: 404 },
+    () => { sent.resolve(); return delayed.promise; }, overview(7), page(30, [fresh]));
+  await app.ctx.renderView();
+  app.edit(reason, "staré");
+  await app.submit("legacy_exclude");
+  const retry = app.click("unknown-retry");
+  await sent.promise;
+  await app.ctx.renderView();
+  app.edit(reason, "nové");
+  const n = app.calls.length;
+  delayed.resolve({ status: 422, error: "invalid_request" });
+  await retry;
+  assert.equal(app.calls.length, n);
+  assert.equal(app.field(reason).value, "nové");
+  assert.match(app.get("banner").textContent, /invalid_request/);
+});
+
+test("R2 X2: pri chybe obnovy ostane presný dôvod a vstupy len na čítanie", async () => {
+  const app = client(overview(1), page(10, [target]), new Error(), { status: 404 }, { status: 404 },
+    { status: 409, error: "external_conflict" }, overview(3), new Error());
+  await app.ctx.renderView();
+  app.edit(reason, "práca");
+  await app.submit("legacy_exclude");
+  await app.click("unknown-retry");
+  assert.match(app.get("banner").textContent, /external_conflict/);
+  assert.equal(app.field(reason).readOnly, true);
+  assert.equal(app.field(reason).value, "práca");
+  await app.field(reason).form.handlers.submit({ preventDefault() {} });
+  assert.equal(app.posts().length, 2);
+});
+
+test("R2 X2: vybavený tiket a iné konto nedostanú úpravy ani pri ďalšom stránkovaní", async () => {
+  const app = client(overview(1), page(10, [target, other]), new Error(), { status: 404 }, { status: 404 },
+    { status: 422, error: "invalid_request" },
+    { control: 7, accounts: [{ id: "fixture", version: 7 }, { id: "changed", version: 7 }] },
+    page(20, [ticket("other", { legacy_status: "confirmed" })], "new"),
+    page(20, [ticket("target", { account: "changed" })]));
+  await app.ctx.renderView();
+  app.edit(reason, "práca");
+  app.edit("lg-ext-other", "ďalší");
+  await app.submit("legacy_exclude");
+  await app.click("unknown-retry");
+  await app.more();
+  assert.equal(app.field("lg-ext-other"), undefined);
+  assert.equal(app.field(reason).value, "");
+  assert.equal(app.posts().length, 2);
 });
 
 test("dvojklik pri stránkovaní nezduplikuje dáta ani neobnoví čakajúci vstup", async () => {

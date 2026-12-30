@@ -922,7 +922,7 @@ async function renderView(force = false, ticketConflict = null) {
   const page = ticketPages.get($("#ticket-filters"));
   if (v0 !== "tickets") discardTicketPage();
   else if (page) {
-    page.pending = null;
+    if (page.pending) banner("Tikety sa načítavajú od začiatku." + cancelPendingTicket(page), "bad");
     page.overviewSeq = mySeq;
     if (ticketConflict && $("#legacy-slot")) $("#legacy-slot").inert = true;
   }
@@ -2466,11 +2466,23 @@ function legacyRecorded(action, viewSeq) {
   S.ticketCursor = null;
 }
 
-function ticketRefreshFailed(page, seq, conflict) {
-  Object.assign(page, { seq, overviewSeq: null, pending: null, loading: false });
+function cancelPendingTicket(page) {
+  if (!page.pending) return "";
+  page.pending = null;
+  return " Čakajúci vstup bol zrušený.";
+}
+
+function ticketRefreshFailed(page, seq, conflict, retryPage = false) {
+  Object.assign(page, { seq, overviewSeq: null, loading: false });
   const slot = $("#legacy-slot");
-  if (!conflict && !page.blocked && !slot?.inert) return banner("Tikety sa nepodarilo obnoviť. Zobrazené údaje sú pôvodné.", "bad");
-  // Po 409 nesmie starý formulár odoslať ďalší príkaz. Nechaj hodnoty v DOM na skopírovanie.
+  if (!conflict && !page.blocked && !slot?.inert) {
+    const note = retryPage && page.pending
+      ? " Rozpracovaný vstup čaká. Znova zvoľ „Načítať ďalšie tikety“."
+      : cancelPendingTicket(page);
+    return banner("Tikety sa nepodarilo obnoviť. Zobrazené údaje sú pôvodné." + note, "bad");
+  }
+  // Po odmietnutí nesmie starý formulár odoslať ďalší príkaz. Hodnoty ostanú na skopírovanie.
+  page.pending = null;
   page.blocked = true;
   if (slot) {
     slot.inert = false;
@@ -2484,12 +2496,16 @@ function ticketRefreshFailed(page, seq, conflict) {
       }
     }
   }
-  banner("Nič sa nezapísalo. Aktuálne údaje sa nepodarilo načítať. Pôvodné vstupy sú len na čítanie. Pred opätovným otvorením Tiketov si ich skopíruj.", "bad");
+  banner((conflict?.rejection || "Nič sa nezapísalo.") + " Aktuálne údaje sa nepodarilo načítať. Pôvodné vstupy sú len na čítanie. Pred opätovným otvorením Tiketov si ich skopíruj.", "bad");
 }
 
 function legacyIdentity(t, action) {
   if (!t?.id || !t.op || !acctOf(t.account) || t.legacy_status !== "unreviewed" ||
-      t.decisions?.length || (t.result && t.result !== "none")) return null;
+      typeof t.id !== "string" || typeof t.op !== "string" || typeof t.account !== "string" ||
+      !["unknown", "legacy_unverified"].includes(t.submission) || !actionAllowed(action) ||
+      (t.allowed_actions !== undefined && (!Array.isArray(t.allowed_actions) || !t.allowed_actions.includes(action))) ||
+      !Number.isSafeInteger(t.version) || !Number.isSafeInteger(t.op_version) ||
+      !Array.isArray(t.decisions) || t.decisions.length || t.result !== "none") return null;
   return JSON.stringify([t.id, action, t.op, t.account, t.book, t.submission]);
 }
 
@@ -2532,6 +2548,27 @@ function captureLegacyEdits(items) {
   return edits;
 }
 
+function ticketFilters() {
+  const q = {};
+  for (const name of ["account", "book", "basis", "credit", "from", "to", "state", "result", "sport"]) {
+    const value = $("#f-" + name)?.value;
+    if (value) q[name === "credit" ? "credit_pending" : name] = value;
+  }
+  return q;
+}
+
+// Server viaže kurzor iba na čas a ID. Filter a snímku preto over aj po návrate GET.
+function sameTicketPage(page, filter) {
+  return page === ticketPages.get($("#ticket-filters")) && page.generation === S.generation &&
+    page.seq === S.renderSeq && page.filter === filter && page.cursor === S.ticketCursor &&
+    !!page.cursor && Number.isSafeInteger(page.asOf) && page.asOf === S.ticketAsOf;
+}
+
+function rejectTicketPage(page) {
+  page.loading = false;
+  banner("Filter alebo snímka tiketov sa zmenili. Použi „Filtrovať“ na načítanie prvej strany." + cancelPendingTicket(page), "bad");
+}
+
 async function renderTickets(more = false, seq = null, ticketConflict = null) {
   if (!S.key || S.view !== "tickets") return;
   const previous = ticketPages.get($("#ticket-filters"));
@@ -2541,39 +2578,47 @@ async function renderTickets(more = false, seq = null, ticketConflict = null) {
   if (seq === null) seq = more ? S.renderSeq : ++S.renderSeq;
   const generation = S.generation;
   const current = () => S.key && S.view === "tickets" && generation === S.generation && seq === S.renderSeq;
-  if (more && (!previous || previous.seq !== seq || !S.ticketCursor)) return;
-  if (more && previous.loading) { previous.pending = null; return; }
-  if (more) previous.loading = true;
-  else if (previous) previous.pending = null;
-  const q = {};
-  const fAcct = $("#f-account")?.value, fBook = $("#f-book")?.value, fBasis = $("#f-basis")?.value,
-    fCredit = $("#f-credit")?.value, fFrom = $("#f-from")?.value, fTo = $("#f-to")?.value, fState = $("#f-state")?.value, fResult = $("#f-result")?.value, fSport = $("#f-sport")?.value;
-  if (fAcct) q.account = fAcct;
-  if (fBook) q.book = fBook;
-  if (fBasis) q.basis = fBasis;
-  if (fCredit) q.credit_pending = fCredit;
-  if (fFrom) q.from = fFrom;
-  if (fTo) q.to = fTo;
-  if (fState) q.state = fState;
-  if (fResult) q.result = fResult;
-  if (fSport) q.sport = fSport;
+  const q = ticketFilters();
   const filter = JSON.stringify(q);
-  if (more && S.ticketCursor) q.cursor = S.ticketCursor;
-  if (more && S.ticketAsOf != null) q.as_of_seq = S.ticketAsOf;
+  if (more) {
+    if (!previous || previous.seq !== seq || (!S.ticketCursor && !previous.pending)) return;
+    if (previous.loading) {
+      if (previous.pending) banner("Strana sa už načítava." + cancelPendingTicket(previous), "bad");
+      return;
+    }
+    if (!sameTicketPage(previous, filter)) return rejectTicketPage(previous);
+    previous.loading = true;
+    q.cursor = previous.cursor;
+    q.as_of_seq = previous.asOf;
+  } else if (previous?.pending) {
+    banner("Tikety sa načítavajú od začiatku." + cancelPendingTicket(previous), "bad");
+  }
   let d;
   try {
     d = await apiGet("/tickets", { query: { limit: 50, ...q } });
-    if (!Array.isArray(d?.items)) throw new Error("Chýba zoznam tiketov.");
+    if (!Array.isArray(d?.items) || d.items.some(t => !t?.id) ||
+        ((more || ticketConflict) && (!Number.isSafeInteger(d.as_of_seq) || d.as_of_seq < 0)) ||
+        (d.next_cursor != null && (typeof d.next_cursor !== "string" || !d.next_cursor || d.next_cursor === q.cursor))) {
+      throw new Error("Neplatná strana tiketov.");
+    }
   } catch (e) {
     if (!current()) return;
-    if (previous) return ticketRefreshFailed(previous, seq, ticketConflict);
+    // Iba výpadok spojenia. HTTP odmietnutie ani chybná odpoveď nepotvrdzujú platnosť strany.
+    const retryPage = more && d === undefined && !e.status && sameTicketPage(previous, JSON.stringify(ticketFilters()));
+    if (previous) return ticketRefreshFailed(previous, seq, ticketConflict, retryPage);
     banner("Tikety sa nepodarilo načítať: " + e.message, "bad");
     return;
   }
   if (!current()) return;
+  if (more && (!sameTicketPage(previous, JSON.stringify(ticketFilters())) || d.as_of_seq !== previous.asOf)) {
+    return rejectTicketPage(previous);
+  }
+  if (ticketConflict && previous &&
+      ((ticketConflict.rejection && previous.filter !== filter) || filter !== JSON.stringify(ticketFilters()))) {
+    return ticketRefreshFailed(previous, seq, ticketConflict);
+  }
   let edits = new Map(), pending = null;
-  if (previous && !previous.blocked && previous.filter === filter &&
-      (ticketConflict || (more && d.as_of_seq === S.ticketAsOf))) {
+  if (previous && !previous.blocked && previous.filter === filter && (ticketConflict || more)) {
     // Čítaj až tesne pred výmenou DOM, vrátane úprav počas čakania na GET.
     edits = captureLegacyEdits(S.ticketItems || []);
     pending = ticketConflict
@@ -2586,6 +2631,8 @@ async function renderTickets(more = false, seq = null, ticketConflict = null) {
   if (!more || S.ticketAsOf == null) S.ticketAsOf = d.as_of_seq ?? null;
   S.ticketCursor = nextCursor;
   S.ticketItems = more ? [...(S.ticketItems || []), ...items] : items;
+  const { account: fAcct, book: fBook, basis: fBasis, credit_pending: fCredit, from: fFrom,
+    to: fTo, state: fState, result: fResult, sport: fSport } = q;
   const opts = (sel, pairs) => pairs.map(([v, t]) => `<option value="${v}"${v === sel ? " selected" : ""}>${t}</option>`).join("");
   const rows = (S.ticketItems || items).map((t) => {
     const a = acctOf(t.account);
@@ -2631,13 +2678,23 @@ async function renderTickets(more = false, seq = null, ticketConflict = null) {
   <section class="card" id="ticket-detail-slot"><h2>Detail tiketu</h2><p class="muted">Klikni na riadok.</p></section>
   ${legacyTickets.length ? `<section class="card"><h2>Tikety na overenie po migrácii</h2><div id="legacy-slot"></div></section>` : ""}`;
   const filters = $("#ticket-filters");
-  const page = { seq, filter, pending: nextCursor && pending && !allTicketItems.some(t => String(t.id) === pending.ticket) ? pending : null };
+  const page = { seq, generation, filter, cursor: nextCursor, asOf: S.ticketAsOf, pending: null };
+  if (pending && nextCursor && Number.isSafeInteger(page.asOf) && !allTicketItems.some(t => String(t.id) === pending.ticket)) {
+    page.pending = pending;
+  }
   ticketPages.set(filters, page);
   for (const event of ["input", "change"]) {
-    filters.addEventListener(event, () => { page.pending = null; });
+    filters.addEventListener(event, () => {
+      if (page.pending) banner("Filter sa zmenil." + cancelPendingTicket(page), "bad");
+    });
   }
   filters.addEventListener("submit", (e) => { e.preventDefault(); renderTickets(); });
   if (legacyTickets.length) renderLegacyForms(legacyTickets, edits);
+  if (pending && more) {
+    if (page.pending) banner("Rozpracovaný vstup čaká. Načítaj ďalšiu stranu.");
+    else if (edits.has(pending.key)) banner("Čakajúci vstup bol zrušený. Zhodný tiket na overenie sa nenašiel.", "bad");
+    else banner("Rozpracovaný vstup bol obnovený. Skontroluj aktuálne údaje a znova ho potvrď.");
+  }
   edits.clear();
 }
 
@@ -2704,6 +2761,7 @@ function renderLegacyForms(legacyTickets, edits = null) {
         el.value = value;
         el.dataset.edited = "1";
       }
+      edits.delete(key);
     }
   }
   slot.querySelectorAll("[data-form='legacy_confirm']").forEach((form) => form.addEventListener("submit", async (e) => {
@@ -4309,7 +4367,15 @@ document.addEventListener("click", async (e) => {
         S.lastUnknown = null; hideUnknownRetry();
         await staleVersion(u.action, u.payload.data.ticket, viewSeq);
       }
-      else if (rr.status === 409 || rr.status === 422) { banner("Opakované odoslanie bolo odmietnuté (" + ((rr.data && rr.data.error) || rr.status) + "). Skontroluj aktuálny stav.", "bad"); await reloadPreservingDraft(); }
+      else if (rr.status === 409 || rr.status === 422) {
+        const rejection = "Opakované odoslanie bolo odmietnuté (" + (rr.data?.error || rr.status) + "). Skontroluj aktuálny stav.";
+        banner(rejection, "bad");
+        if (viewSeq !== null && S.lastUnknown === u) S.lastUnknown = null;
+        if (viewSeq === (S.view === "tickets" ? S.renderSeq : null)) {
+          // Prenes iba zhodné viditeľné polia. Na ďalšiu stranu čaká výlučne stale_version.
+          await reloadPreservingDraft(viewSeq === null ? null : { rejection });
+        }
+      }
       else banner("Stav stále neznámy (" + rr.status + "). ID zostáva uložené; nepokračuj novým ID.", "bad");
     } catch { if (S.generation === generation) banner("Sieť stále nedostupná. ID zostáva uložené; nepokračuj novým ID.", "bad"); }
     if (S.generation === generation) S.busy = false;
