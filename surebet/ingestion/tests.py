@@ -9,6 +9,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
@@ -2763,106 +2764,200 @@ def _json_digest(value) -> str:
     return hashlib.sha256(json.dumps(value).encode()).hexdigest()
 
 
-def test_http_json_decode_matches_stdlib() -> None:
-    """`decode_body` (orjson + guard + fallback) je so `json.loads` zhodný: rovnaké typy a hodnoty,
-    rovnaké reserializované bajty (SHA256) aj rovnaká chybová správa. Kryje pasce orjsonu: celé čísla
-    mimo 64 bitov, NaN/Infinity/1e999, UTF-16/32 BOM, osamotené surrogáty a hĺbku vnorenia >1024."""
-    from .transport.http import decode_body
+def _nest_shape(value) -> tuple[int, str, object]:
+    """Iteratívne (bez rekurzie a bez `json.dumps`): hĺbka rebríka a koncová hodnota."""
+    depth, node = 0, value
+    while isinstance(node, (list, dict)) and node:
+        depth += 1
+        node = node[0] if isinstance(node, list) else node["a"]
+    return depth, type(node).__name__, None if isinstance(node, (list, dict)) else node
 
+
+class _BodyStream:
+    """Streamovaná odpoveď s telom: núti `PoliteHTTP` do reálnej cesty `_read_body` + `_ok`."""
+
+    status_code, headers, history = 200, {}, ()
+
+    def __init__(self, body: bytes):
+        self.body = body
+
+    def iter_content(self, chunk: int = 65536):
+        for i in range(0, len(self.body), chunk):
+            yield self.body[i:i + chunk]
+
+    def close(self):
+        pass
+
+
+class _BodySession:
+    headers: dict = {}
+
+    def __init__(self, bodies):
+        self.bodies, self.calls = list(bodies), 0
+
+    def get(self, *args, **kwargs):
+        self.calls += 1
+        return _BodyStream(self.bodies.pop(0))
+
+    def close(self):
+        pass
+
+
+def _decode_bodies(bodies) -> list[tuple[object, str | None]]:
+    """Každé telo prejde produkčnou cestou `PoliteHTTP._ok` -> (dáta, error). `RecursionError` letí von."""
+    from .transport.http import PoliteHTTP
+
+    session = _BodySession(bodies)
+    h = PoliteHTTP("http://test", {}, "decode", min_interval=0.5, session=session, clock=Clock(1000.0),
+                   rate_wait=lambda *_: None)
+    out = []
+    for _ in bodies:
+        r = h.get("/d", endpoint="detail")
+        out.append((r.data, r.error))
+    return out
+
+
+def test_http_json_decode_matches_stdlib() -> None:
+    """Telo dekódované cez `_ok` je so `json.loads` zhodné: rovnaké typy a hodnoty, rovnaké reserializované
+    bajty (SHA256) a rovnaké prijatie/odmietnutie. Kryje pasce orjsonu: celé čísla mimo 64 bitov,
+    NaN/Infinity/1e999, UTF-16/32 BOM, osamotené surrogáty a hĺbku vnorenia >1024."""
     fixture = (Path(__file__).parents[1] / "fortuna" / "fixtures" / "overview_prematch.json").read_bytes()
     bodies = [b'{"a":1,"b":[true,null,1.25,"x"]}', b'{"a":1,"a":2}', b"  []  ", b"null", b"<html>login</html>",
               b'{"id":9223372036854775808}', b'{"id":18446744073709551616}', b'{"n":' + b"1" * 70 + b"}",
               b'["' + b"9" * 30 + b'"]', b'{"a":NaN}', b"[-Infinity,Infinity,1e999]", b'{"a":1e-999}',
               b"\xef\xbb\xbf" + b'{"a":1}', b"\xff\xfe" + '{"a":"\u017e"}'.encode("utf-16-le"),
               b'{"a":"\\ud800"}', b"[" * 1200 + b"]" * 1200, b'{"a":"\xff"}', b"", b'{"a":"x\\u0000y"}',
-              fixture, bytearray(fixture[:4096])]
+              b'{"a":"t\\u00edm\\u010d"}', fixture, bytearray(fixture[:4096])]
     for body in bodies:
         try:
-            expected = json.loads(body)
-        except Exception as e:                    # noqa: BLE001 – porovnávame aj chybovú cestu
-            try:
-                decode_body(body)
-            except Exception as other:            # noqa: BLE001
-                assert type(other) is type(e) and str(other) == str(e), (body[:40], type(other), str(other))
-            else:
-                raise AssertionError(f"decode_body prijal {body[:40]!r}, čo stdlib odmieta")
+            expected = ("data", json.loads(bytes(body)))
+        except ValueError:
+            expected = ("invalid", None)
+        except RecursionError:
+            expected = ("recursion", None)
+        try:
+            data, error = _decode_bodies([body])[0]
+        except RecursionError:
+            got = ("recursion", None)
         else:
-            assert _json_digest(decode_body(body)) == _json_digest(expected), body[:60]
-    assert _json_digest(decode_body(bytearray(fixture))) == _json_digest(json.loads(fixture))
+            got = ("data", data) if error is None else ("invalid", None)
+        assert got[0] == expected[0], (body[:40], got[0], expected[0])
+        if got[0] == "data":
+            assert _json_digest(got[1]) == _json_digest(expected[1]), body[:60]
 
 
 def test_http_json_decode_guard_limits_fast_path() -> None:
-    """Fast path patrí len bezpečným telám do `ORJSON_MAX` bez 19+ číslic za sebou; každá výnimka
-    orjsonu (napr. NaN) pokračuje v pôvodnom dekodéri, takže sa správanie nemení."""
+    """`orjson_ok` pustí len bezpečnú triedu: runtime s doloženou paritou, telá do `ORJSON_MAX` bez 19+
+    číslic za sebou a len `bytes`/`bytearray`; všetko ostatné dekóduje stdlib."""
     from .transport import http
 
-    class _Fake:
+    huge = b'{"a":"' + b"x" * (http.ORJSON_MAX + 1) + b'"}'
+    at_cap = b'{"a":"' + b"x" * (http.ORJSON_MAX - 20) + b'"}'
+    real, gate = http.orjson, http._ORJSON_GATE
+    try:
+        http.orjson, http._ORJSON_GATE = object(), True
+        assert http.orjson_ok(b'{"a":1}')
+        assert http.orjson_ok(bytearray(b'{"a":1}'))
+        assert not http.orjson_ok(b'{"id":18446744073709551616}')            # 20 číslic -> float
+        assert not http.orjson_ok(b'{"id":"' + b"9" * 19 + b'"}')            # 19 číslic aj v texte
+        assert not http.orjson_ok(huge)                                      # nad stropom
+        assert http.orjson_ok(at_cap)                                        # na strope
+        assert not http.orjson_ok('{"a":1}') and not http.orjson_ok(memoryview(b"{}"))
+        http._ORJSON_GATE = False                                            # runtime bez parity
+        assert not http.orjson_ok(b'{"a":1}')
+        http._ORJSON_GATE, http.orjson = True, None                          # bez orjsonu
+        assert not http.orjson_ok(b'{"a":1}')
+    finally:
+        http.orjson, http._ORJSON_GATE = real, gate
+
+
+def test_http_json_decode_depth_parity_at_default_limit() -> None:
+    """Hĺbka vnorenia pri **default** recursion limite a bez dvíhania limitu: `_ok` nesmie vrátiť dáta pre
+    telo, ktoré `json.loads` odmieta `RecursionError` (na 3.11 je to okno ~995-1024, lebo orjson prijme
+    do 1024). `_ok` volá `json.loads` vo svojom rámci, preto je hranica transportu ≤ hranica baseline.
+    Test si obe hranice zmeria z bežiaceho interpretra – platí na 3.11 aj 3.13."""
+    from .transport import http
+
+    def body_at(depth: int) -> bytes:
+        return b"[" * depth + b"]" * depth
+
+    def stdlib_accepts(depth: int) -> bool:
+        try:
+            json.loads(body_at(depth))
+        except RecursionError:
+            return False
+        return True
+
+    def transport_accepts(depth: int) -> bool:
+        try:
+            return _decode_bodies([body_at(depth)])[0][1] is None
+        except RecursionError:
+            return False
+
+    def cliff(accepts) -> int:
+        lo, hi = 1, 12000
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            if accepts(mid):
+                lo = mid
+            else:
+                hi = mid - 1
+        return lo
+
+    deepest_stdlib, deepest_transport = cliff(stdlib_accepts), cliff(transport_accepts)
+    assert deepest_stdlib >= 500, deepest_stdlib
+    assert deepest_transport <= deepest_stdlib, (deepest_transport, deepest_stdlib)
+    for depth in (100, 500):                                    # bezpečná oblasť: rovnaké dáta
+        data, error = _decode_bodies([body_at(depth)])[0]
+        assert error is None and _json_digest(data) == _json_digest(json.loads(body_at(depth)))
+
+    seen = []
+    real = http.orjson
+
+    class _Spy:
         JSONDecodeError = ValueError
 
-        def __init__(self):
-            self.calls = 0
-
         def loads(self, body):
-            self.calls += 1
-            if b"NaN" in body:
-                raise ValueError("unexpected character")
-            return {"fast": True}
+            seen.append(len(body))
+            if real is None:
+                raise ValueError("orjson nie je nainštalovaný")
+            return real.loads(body)
 
-    safe, big = b'{"a":1}', b'{"id":18446744073709551616}'
-    nan_body, huge = b'{"a":NaN}', b'{"a":"' + b"x" * (http.ORJSON_MAX + 1) + b'"}'
-    at_cap = b'{"a":"' + b"x" * (http.ORJSON_MAX - 20) + b'"}'
-    real, fake = http.orjson, _Fake()
     try:
-        http.orjson = fake
-        assert http.decode_body(safe) == {"fast": True} and fake.calls == 1
-        assert http.decode_body(bytearray(safe)) == {"fast": True} and fake.calls == 2
-        assert http.decode_body(big) == {"id": 18446744073709551616} and fake.calls == 2   # guard: 20 číslic
-        nan_value = http.decode_body(nan_body)["a"]
-        assert isinstance(nan_value, float) and nan_value != nan_value and fake.calls == 3  # fallback
-        assert http.decode_body(huge)["a"].startswith("x") and fake.calls == 3             # nad stropom
-        assert http.decode_body(at_cap) == {"fast": True} and fake.calls == 4              # na strope
-        http.orjson = None                                                                 # bez orjsonu
-        assert http.decode_body(safe) == {"a": 1} and fake.calls == 4
+        http.orjson = _Spy()
+        _decode_bodies([body_at(300)])
+        assert bool(seen) == http._ORJSON_GATE, (seen, http._ORJSON_GATE)   # bez gate sa orjson nesmie použiť
     finally:
         http.orjson = real
+
+
+def test_http_json_decode_runtime_gate() -> None:
+    """Fast path je len na runtime s doloženou paritou (`ORJSON_DEPTH_PARITY`); 3.11 je vylúčený, lebo
+    jeho stdlib zvládne vnorenie len po ~995, kým orjson prijme 1024."""
+    from .transport import http
+
+    assert (3, 11) not in http.ORJSON_DEPTH_PARITY, http.ORJSON_DEPTH_PARITY
+    assert http._ORJSON_GATE == (sys.version_info[:2] in http.ORJSON_DEPTH_PARITY), sys.version_info
+    gate = http._ORJSON_GATE
+    try:
+        http._ORJSON_GATE = False
+        data, error = _decode_bodies([b'{"a":[1,2]}'])[0]                 # stdlib vetva, rovnaký výsledok
+        assert error is None and data == {"a": [1, 2]}
+    finally:
+        http._ORJSON_GATE = gate
 
 
 def test_http_response_body_decoding_through_transport() -> None:
     """Cez `PoliteHTTP` sa transportná politika nemení: platné telo vráti dáta (aj NaN alebo celé číslo
     mimo 64 bitov) a neplatné telo `invalid_json` s počtom bajtov; telo nad `ORJSON_MAX` ide ďalej."""
-    from .transport.http import ORJSON_MAX, PoliteHTTP
-
-    class _Stream:
-        status_code, headers, history = 200, {}, ()
-
-        def __init__(self, body: bytes):
-            self.body = body
-
-        def iter_content(self, chunk: int = 65536):
-            for i in range(0, len(self.body), chunk):
-                yield self.body[i:i + chunk]
-
-        def close(self):
-            pass
-
-    class _Session:
-        headers: dict = {}
-
-        def __init__(self, bodies):
-            self.bodies, self.calls = list(bodies), 0
-
-        def get(self, *args, **kwargs):
-            self.calls += 1
-            return _Stream(self.bodies.pop(0))
-
-        def close(self):
-            pass
+    from .transport.http import ORJSON_MAX
 
     good = '{"id":18446744073709551616,"o":[1.5,2.5],"n":"tím"}'.encode()
     nan_body = b'{"a":NaN}'
     big = b'["' + b"x" * (ORJSON_MAX + 1) + b'"]'
     bad = b"<html>login</html>"
-    session = _Session([good, bad, nan_body, big])
+    session = _BodySession([good, bad, nan_body, big])
+    from .transport.http import PoliteHTTP
     h = PoliteHTTP("http://test", {}, "decode", min_interval=0.5, session=session, clock=Clock(1000.0),
                    rate_wait=lambda *_: None)
     results = [h.get("/d", endpoint="detail") for _ in range(4)]
