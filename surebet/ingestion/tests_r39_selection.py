@@ -47,6 +47,125 @@ class Receipts(unittest.TestCase):
         self.b = self.bb.build([item(fixture(1000., 1002., 1004.))], OK)
         self.gw.apply(self.a)
 
+    def test_receipt_index_reuses_rows_and_rejects_nonadjacent_duplicates(self):
+        row, = self.b.selection_confirmed
+        other = ('f', 'other', *row[2:])
+        sibling = ('second', *row[1:])
+        last = ('f', 'm', 'last', *row[3:])
+        rows = (row, other, sibling, last)
+        wire_batch = replace(self.b, selection_confirmed=rows)
+        self.assertEqual(c.from_json(c.to_json(wire_batch)).selection_confirmed, rows)
+        receipts = c._ReceiptIndex()
+        self.assertEqual(c._batch_problems(replace(self.b, selection_confirmed=rows), receipts), [])
+        index = receipts.current(1010., 1010.)
+        self.assertIs(index['f']['m'][row[2]], row)
+        self.assertIs(index['f']['m']['last'], last)
+        self.assertIs(index['second']['m'][row[2]], sibling)
+        self.assertIs(index['f']['other'][row[2]], other)
+        for duplicate in (row, row[:3] + (9., None, 2000.)):
+            bad = replace(self.b, selection_confirmed=(*rows, duplicate))
+            self.assertTrue(c.batch_problems(bad))
+            with self.assertRaises(c.ContractError):
+                c.from_json(c.to_json(bad))
+            self.assertEqual(self.gw.apply(bad).status, 'rejected')
+            self.assertEqual(stamps(self.gw), (1000., 1000., 1004.))
+
+    def test_validate_sparse_wire_receipts_and_reject_late_duplicate(self):
+        row, = self.b.selection_confirmed
+        rows = tuple((str(i), *row[1:]) for i in range(5000))
+        payload = c.to_json(replace(self.b, selection_confirmed=rows))
+        self.assertEqual(c.from_json(payload).selection_confirmed, rows)
+        payload['selection_confirmed'].append(list(rows[0]))
+        with self.assertRaises(c.ContractError):
+            c.from_json(payload)
+
+    def test_future_receipt_does_not_reorder_valid_fixtures(self):
+        first, = self.a.fixtures
+        second = replace(first, id='second')
+        row, = self.b.selection_confirmed
+        for limit in ('batch', 'clock'):
+            with self.subTest(limit=limit):
+                store = OddsStore(self.clock)
+                store.apply(replace(self.a, fixtures=(first, second)))
+                snap = store.changes(self.a.bookmaker, self.a.source)
+                future = ('f', 'm', first.markets[0].selections[0].id, 2.1, 'home', 1009.)
+                self.clock.t = 1008. if limit == 'clock' else 1010.
+                b = replace(self.b, at=1008. if limit == 'batch' else 1010.,
+                            selection_confirmed=(future, ('second', *row[1:]), row))
+                self.assertEqual(store.apply(b).status, 'applied')
+                out = store.changes(b.bookmaker, b.source, snap.epoch, snap.seq, market_level=True)
+                self.assertEqual(out.selection_confirmed, (row, ('second', *row[1:])))
+                fx = store.entry_fixture(b.bookmaker, b.source, 'f')
+                self.assertEqual(tuple(s.extra['confirmed_at'] for s in fx.markets[0].selections),
+                                 (1000., 1002., 1004.))
+
+    def test_wire_receipts_keep_tracked_revision_on_exact_retransmission(self):
+        delta, _, store = self.local_delta()
+        a, b, d = delta.selection_confirmed
+        rows = (a, b, (*d[:5], 1008))
+        batch = c.from_json(c.to_json(replace(delta, selection_confirmed=rows)))
+        self.assertEqual(store.apply(batch).status, 'applied')
+        f, = store.changes(delta.bookmaker, delta.source).fixtures
+        first, second, third = f.markets[0].selections
+        tracked = store.track_content(delta.bookmaker, delta.source, f.id)
+        retransmit = replace(delta, after=delta.seq, seq=delta.seq + 1, selection_confirmed=(),
+                             confirmed=(), market_confirmed=(), fixtures=(f,))
+        self.assertEqual(store.apply(c.from_json(c.to_json(retransmit))).status, 'applied')
+        self.assertEqual(store.track_content(delta.bookmaker, delta.source, f.id), tracked)
+        self.assertIsNot(first.extra, second.extra)
+        self.assertIs(type(first.extra), dict)
+        self.assertIs(type(first.extra['confirmed_at']), float)
+        self.assertIs(type(third.extra['confirmed_at']), int)
+        self.assertEqual(stamps(store), (1008., 1008., 1008))
+        self.assertEqual(c.selection_min_multiple(first), 1)
+        self.assertEqual(c.selection_min_multiple(replace(first, extra={'min_multiple': 3})), 3)
+
+    def test_receipt_positions_are_compact_and_preserve_interleaved_relay(self):
+        f, = self.a.fixtures
+        m, = f.markets
+        n = replace(m, id='n')
+        store = OddsStore(self.clock)
+        self.assertEqual(store.apply(replace(self.a, fixtures=(replace(f, markets=(m, n)),))).status,
+                         'applied')
+        b, src = self.a.bookmaker, self.a.source
+        start = store.changes(b, src)
+        def line(market, idx, at):
+            s = market.selections[idx]
+            return f.id, market.id, s.id, s.price, s.role, at
+        a, other = line(m, 2, 1005.), line(n, 0, 1005.)
+        self.assertEqual(store.apply(replace(self.b, selection_confirmed=(other, a))).status, 'applied')
+        mid = store.changes(b, src, start.epoch, start.seq, market_level=True)
+        self.assertEqual(mid.selection_confirmed, (a, other))
+        updated, new, last = line(m, 2, 1007.), line(m, 0, 1007.), line(n, 2, 1007.)
+        third = replace(self.b, seq=self.b.seq+1, after=self.b.seq, selection_confirmed=(last, new, updated))
+        self.assertEqual(store.apply(third).status, 'applied')
+        self.assertEqual(store.changes(b, src, start.epoch, start.seq, market_level=True).selection_confirmed,
+                         (updated, other, new, last))
+        self.assertEqual(store.changes(b, src, mid.epoch, mid.seq, market_level=True).selection_confirmed,
+                         (updated, new, last))
+        self.assertTrue(all(type(k) is int for k in store._sources[b, src].entries[f.id].receipts))
+
+    def test_receipt_metadata_fallback_and_invalid_timestamps(self):
+        f, = self.a.fixtures
+        m, = f.markets
+        left, middle, right = m.selections
+        for extra, expected in (
+                ({'confirmed_at': 1000., 'other': 1}, {'confirmed_at': 1002., 'other': 1}),
+                ({'cdp': {'confirmed_at': 1000.}}, {'cdp': {'confirmed_at': 1002.}}),
+                ({'cdp': {'confirmed_at': 1000., 'legacy': True}}, None),
+                ({'confirmed_at': 1001., 'cdp': {'confirmed_at': 1000.}}, None),
+                ({'confirmed_at': float('nan')}, None), ({'confirmed_at': -1.}, None)):
+            store = OddsStore(self.clock)
+            sel = replace(middle, extra=extra)
+            fx = replace(f, markets=(replace(m, selections=(left, sel, right)),))
+            self.assertEqual(store.apply(replace(self.a, fixtures=(fx,))).status, 'applied')
+            self.assertEqual(store.apply(self.b).status, 'applied')
+            updated = store.entry_fixture(self.b.bookmaker, self.b.source, 'f').markets[0].selections[1]
+            if expected is None:
+                self.assertIs(updated, sel)
+            else:
+                self.assertEqual(updated.extra, expected)
+
     def local_delta(self):
         old = self.a.fixtures[0].markets[0]
         fresh = restamp_identical(old, 1008., share=True)
