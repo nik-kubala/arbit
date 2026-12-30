@@ -263,6 +263,47 @@ def test_compact_page_aggregate_single_scan_shape() -> None:
     h.close()
 
 
+def test_compact_page_aggregate_literal_filter_guard() -> None:
+    """Gate je doslovný `base == "1 = 1"`, nie „bez args" (P2-1 z recenzie).
+
+    Kladný prípad: bez parametrov vracia `_filters` presne tautológiu s prázdnymi args → fast path
+    s jedným agregátom. Simulovaný parameterless restriktívny predikát (`lane = 'A'` bez `?`, teda
+    aj bez args) musí ostať na pôvodnej dvojagregátovej vetve — inak `gf` zmizne, filter sa stratí
+    a do strany pribudnú skupiny mimo filtra.
+    """
+    h = ArbHistory(":memory:", clock=_Clock())
+    _put(h, "a", [(100.0, 100.0, "invalid")], lane="A")
+    _put(h, "b", [(110.0, 110.0, "invalid")], lane="A")
+    _put(h, "c", [(120.0, 120.0, "invalid")], lane="B")
+    seen: list[str] = []
+    h._con.set_trace_callback(seen.append)
+    assert h._filters("", **_KW) == ("1 = 1", [])         # presne sentinel + prázdne args
+    h.episodes(compact=True, limit=20)
+    page = [s for s in seen if "AS MATERIALIZED" in s]
+    assert len(page) == 1 and page[0].count("FROM episodes") == 1 and "MAX(last)" not in page[0], page
+    orig = ArbHistory._filters
+
+    def literal(self, prefix, **kw):
+        base, args = orig(self, prefix, **kw)
+        return (base, args) if args else ("lane = 'A'", [])
+
+    ArbHistory._filters = literal
+    try:
+        seen.clear()
+        got = h.episodes(compact=True, limit=20)
+        want = _reference(h, limit=20, base={"lane": "A"})
+    finally:
+        ArbHistory._filters = orig
+    page = [s for s in seen if "AS MATERIALIZED" in s]
+    assert len(page) == 1 and "MAX(last) AS glast" in page[0] and "JOIN" in page[0], page
+    assert got["total"] == want["total"] == 2, (got["total"], want["total"])
+    assert [(g["group_key"], g["sort_key"]) for g in got["rows"]] == [
+        (g["group_key"], g["sort_key"]) for g in want["rows"]]
+    assert got["rows"] == want["rows"] and got["next_cursor"] == want["next_cursor"]
+    h._con.set_trace_callback(None)
+    h.close()
+
+
 def run() -> None:
     test_compact_page_aggregate_empty_archive()
     test_compact_page_aggregate_null_columns_and_end_kind()
@@ -270,6 +311,7 @@ def run() -> None:
     test_compact_page_aggregate_filters_and_cursor()
     test_compact_page_aggregate_concurrent_append()
     test_compact_page_aggregate_single_scan_shape()
+    test_compact_page_aggregate_literal_filter_guard()
     print("inspector history aggregate: OK")
 
 
