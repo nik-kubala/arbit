@@ -1,6 +1,8 @@
 // Node UI test výberu epizódy v detaile Arbitráže: vybraný detail drží epizódu príležitosti
 // (`key` + `first_seen`), takže nová epizóda tej istej row key po expirovanej medzere nesmie
 // ticho prepísať to, čo operátor otvoril — musí ju pomenovať a prechod nechať na klik.
+// Pokrýva aj novosť ponuky náhrady (oneskorený časovač, refilter, klik), priamu obnovu bez medzery,
+// odstránenie len hlásenej epizódy, fokus vo vklade a filter, ktorý novú ponuku skryje.
 // Bez prehliadača, siete a zápisu: mini-DOM a fake hodiny poháňajú REÁLNY mount() z arbitrage.js
 // nad REÁLNYMI readCurrent()/readOperatorCurrent() (current_model.js).
 // Spustenie: node --test surebet/inspector/redesign/static/arbitrage_selection_episode.test.mjs
@@ -12,6 +14,7 @@ const POLL_SEC = 5;
 const KEY = `ver:["inst-A","h2h",[["Fortuna","fx-1","mkt-1","sel-1"],["Tipsport","fx-2","mkt-2","sel-2"]]]`;
 const F1 = T0 - 100;          // epizóda A: nájdená pred začiatkom merania
 const F2 = T0 + 40;           // epizóda B: tá istá row key, nový first_seen po medzere
+const F2_DIRECT = T0 + 25;    // epizóda B': tá istá row key, nový first_seen bez medzery
 const HOME = "Novak A";
 const AWAY = "Rival B";
 const START = new Date((T0 + 3600) * 1000).toISOString();   // zápas začína hodinu po T0
@@ -173,6 +176,13 @@ const createDocument = () => {
 // ---------------------------------------------------------------- fake hodiny
 const RealDate = Date;
 const realSetImmediate = setImmediate;
+// Pôvodné globály sa vracajú v dispose(), aby po testoch ostal proces čistý.
+const REAL_GLOBALS = {
+  document: globalThis.document, window: globalThis.window, Node: globalThis.Node, Element: globalThis.Element,
+  localStorage: globalThis.localStorage, sessionStorage: globalThis.sessionStorage, location: globalThis.location,
+  setTimeout: globalThis.setTimeout, setInterval: globalThis.setInterval,
+  clearTimeout: globalThis.clearTimeout, clearInterval: globalThis.clearInterval, Date: globalThis.Date,
+};
 
 function installEnv(nowSec) {
   const doc = createDocument();
@@ -219,6 +229,8 @@ function installEnv(nowSec) {
 
   const clock = {
     nowSec: () => nowMs / 1000,
+    // Posun hodín bez doručenia časovačov = oneskorený (throttlovaný) timer v prehliadači.
+    jump(sec) { nowMs = Math.round(nowMs + sec * 1000); return clock.nowSec(); },
     advance(sec) {
       const target = nowMs + Math.round(sec * 1000);
       for (let guard = 0; guard < 10000; guard++) {
@@ -236,7 +248,8 @@ function installEnv(nowSec) {
   };
   // Moduly sa importujú raz; mikrotrašky dobehnú pred ďalším krokom hodín.
   const flush = async (n = 10) => { for (let i = 0; i < n; i++) await new Promise((r) => realSetImmediate(r)); };
-  return { document: doc, window: win, clock, flush };
+  const restore = () => { Object.assign(globalThis, REAL_GLOBALS); };
+  return { document: doc, window: win, clock, flush, restore };
 }
 
 // ---------------------------------------------------------------- reálne moduly (import až po inštalácii DOM)
@@ -258,7 +271,7 @@ const publicEnvelope = (asOf, firstSeen, prices) => ({
   source: "scanner.prematch", as_of: asOf, expires_at: asOf + 30, state: "available", count: 1,
   opportunities: [{
     key: KEY, live: false, klass: "confirmed", settlement: "verified", identity_verified: true,
-    profit: 4.2, expires_at: asOf + 25, first_seen: firstSeen,
+    profit: firstSeen === F1 ? 4.2 : 5.0, expires_at: asOf + 25, first_seen: firstSeen,
     sport: "tennis", league: "ATP Finals", home: HOME, away: AWAY, start: START,
     market: "h2h", label: "Víťaz zápasu", payout_basis: "market_outcomes",
     legs: [leg("Fortuna", "fortuna", prices[0], asOf, "home", "fx-1", "mkt-1", "sel-1"),
@@ -270,7 +283,7 @@ const unavailableEnvelope = (asOf) => ({
 });
 
 const operatorRow = (asOf, firstSeen, prices) => ({
-  state: "active", lane: "A", key: KEY, first_seen: firstSeen, active_since: firstSeen, profit: 4.2,
+  state: "active", lane: "A", key: KEY, first_seen: firstSeen, active_since: firstSeen, profit: firstSeen === F1 ? 4.2 : 5.0,
   market: "h2h", label: "Víťaz zápasu", live: false,
   identity_verified: true, identity_valid_until: asOf + 20,
   actionable: true, actionable_until: asOf + 25, settlement_status: "compatible",
@@ -294,19 +307,45 @@ const feedFor = (operator) => (off) => {
   return empty;
 };
 
+// Priama obnova tej istej row key: nová epizóda hneď v ďalšej snímke, bez medzery.
+const feedDirect = (off) => {
+  const asOf = T0 + off;
+  return off <= 20 ? publicEnvelope(asOf, F1, [2.0, 2.1]) : publicEnvelope(asOf, F2_DIRECT, [2.05, 2.15]);
+};
+
+// Mock režim (`/api/app/arb`): riadky idú do UI priamo, bez readCurrent().
+const mockRow = (firstSeen, prices) => ({
+  key: KEY, first_seen: firstSeen, active_since: firstSeen, profit: firstSeen === F1 ? 4.2 : 5.0,
+  actionable: true, identity_verified: true, settlement_status: "compatible", live: false,
+  market: "h2h", label: "Víťaz zápasu", payout_basis: "market_outcomes",
+  expires_at: T0 + 3600,
+  event: { sport: "tennis", league: "ATP Finals", home: HOME, away: AWAY, start: T0 + 3600, live: false },
+  legs: [
+    { book: "fortuna", bookmaker: "Fortuna", price: prices[0], outcome: "home", selection_name: "Domáci", quote_age_sec: 3,
+      market_name: "Víťaz zápasu", native_event: { home: HOME, away: AWAY, competition: "ATP Finals", start_at: T0 + 3600 } },
+    { book: "tipsport", bookmaker: "Tipsport", price: prices[1], outcome: "away", selection_name: "Hostia", quote_age_sec: 4,
+      market_name: "Víťaz zápasu", native_event: { home: HOME, away: AWAY, competition: "ATP Finals", start_at: T0 + 3600 } },
+  ],
+});
+const feedMock = (off) => {
+  const asOf = T0 + off;
+  return { now: asOf, opportunities: [off <= 20 ? mockRow(F1, [2.0, 2.1]) : mockRow(F2, [2.05, 2.15])] };
+};
+
 // ---------------------------------------------------------------- jeden reálny mount()
-async function mountView({ operator = false } = {}) {
+async function mountView({ operator = false, mock = false, feed = null, deferPost = false } = {}) {
   const env = installEnv(T0);
   const { core, arb } = await loadReal();
-  core.shared.set({ meta: { mode: "production" } });
-  const net = { writes: [], opens: 0, paths: [] };
-  const feed = feedFor(operator);
+  core.shared.set({ meta: { mode: mock ? "mock" : "production" } });
+  const net = { writes: [], opens: 0, paths: [], resolvePost: null };
+  const source = feed || (mock ? feedMock : feedFor(operator));
+  const dataPath = mock ? "/api/app/arb" : operator ? "/api/arb" : "/api/app/current";
   core.api.get = async (path) => {
     const off = Math.round(env.clock.nowSec() - T0);
     net.paths.push(path);
-    if (path === (operator ? "/api/arb" : "/api/app/current")) {
-      if (!OFFSETS.includes(off)) throw new Error(`feed: neočakávaný offset ${off}`);
-      return feed(off);
+    if (path === dataPath) {
+      if (!mock && !OFFSETS.includes(off)) throw new Error(`feed: neočakávaný offset ${off}`);
+      return source(off);
     }
     if (path === "/api/arb/pending") return { pending: [], now: env.clock.nowSec() };
     if (path === "/api/app/balances") return { balances: {} };
@@ -315,6 +354,9 @@ async function mountView({ operator = false } = {}) {
   };
   for (const m of ["post", "put", "del"]) {
     core.api[m] = async (p) => { net.writes.push(`${m.toUpperCase()} ${p}`); throw new Error("offline: zápis zakázaný"); };
+  }
+  if (deferPost) {
+    core.api.post = (p) => { net.writes.push(`POST ${p}`); return new Promise((res) => { net.resolvePost = () => res({}); }); };
   }
   env.window.open = () => { net.opens += 1; return null; };
 
@@ -348,6 +390,8 @@ async function mountView({ operator = false } = {}) {
   return {
     rows, detail,
     steps: async (n) => { for (let i = 0; i < n; i++) { env.clock.advance(POLL_SEC); await env.flush(); } },
+    // Posun hodín bez doručenia časovačov: oneskorený timer, na ktorý reaguje až prekres.
+    jump: async (sec) => { env.clock.jump(sec); await env.flush(); },
     clickRow: (key) => {
       const b = (root.querySelector(".arb-current")?.querySelectorAll(".arb-row") || [])
         .find((el) => el.getAttribute("data-key") === key);
@@ -359,9 +403,39 @@ async function mountView({ operator = false } = {}) {
       if (b) b.dispatch("click");
       return !!b;
     },
+    // Prekres cez filter (refilter): zapíše ROI filter a vyvolá jeho oninput.
+    setRoiFilter: (value) => {
+      const input = (root.querySelectorAll(".arb-filters input") || [])
+        .find((el) => el.getAttribute("aria-label") === "ROI od (%)");
+      if (!input) return false;
+      input.value = value;
+      input.dispatch("input");
+      return true;
+    },
+    focusFirstStake: () => {
+      const input = root.querySelector(".arb-detail .stake-in");
+      if (input) input.focus();
+      return !!input;
+    },
+    focusedStake: () => {
+      const el = env.document.activeElement;
+      const detail = root.querySelector(".arb-detail");
+      return !!el && !!detail?.contains(el) && el.classList.contains("stake-in");
+    },
+    openReport: () => {
+      const b = root.querySelector(".det-report .linklike");
+      if (b) b.dispatch("click");
+      return !!b;
+    },
+    sendReport: () => {
+      const b = env.document.body.querySelector(".modal .btn.danger");
+      if (b) b.dispatch("click");
+      return !!b;
+    },
+    resolvePost: async () => { net.resolvePost?.(); await env.flush(); },
     writes: () => net.writes.slice(),
     opens: () => net.opens,
-    dispose: () => { view.unmount(); env.document.body.replaceChildren(); },
+    dispose: () => { view.unmount(); env.document.body.replaceChildren(); env.restore(); },
   };
 }
 
@@ -381,7 +455,9 @@ test("verejná snímka: nová epizóda tej istej key neprepíše vybraný detail
     const d = v.detail();
     assert.deepEqual(d.odds, PRICES_A, "vybraný detail drží epizódu A, nie novú B");
     assert.equal(d.episodeSwitch, episodeOf(F2), "nová epizóda je pomenovaná svojou identitou");
-    assert.match(d.noteText, /Nová epizóda/, "oznámenie hovorí, že ide o novú epizódu");
+    assert.match(d.noteText, /znova objavila/, "oznámenie hovorí, že sa príležitosť znova objavila");
+    assert.equal(/kľúč/.test(d.noteText), false, "oznámenie nepoužíva interný pojem kľúča");
+    assert.equal(/kurz/.test(d.noteText), false, "oznámenie netvrdí nič o zámene kurzov");
     assert.deepEqual(v.rows()[0].odds, ["2.05", "2.15"], "zoznam ukazuje novú epizódu s jej kurzami");
     assert.equal(v.rows()[0].selected, false, "nová epizóda nie je ticho vybraná");
     assert.deepEqual(d.pills, ["Zanikla"], "vybraná epizóda A je zaniknutá");
@@ -444,5 +520,90 @@ test("kontrola: opakovaná snímka s tou istou epizódou nemení výber ani nehl
     assert.equal(v.detail().episodeSwitch, null, "žiadne oznámenie o novej epizóde");
     assert.equal(v.rows()[0].selected, true, "riadok zostáva vybraný");
     assert.equal(v.detail().count, "1 príležitostí", "počítadlo ostáva konzistentné");
+  } finally { v.dispose(); }
+});
+
+// ---------------------------------------------------------------- novosť ponuky náhrady
+test("oneskorený časovač a refilter neponúknu už expirovanú novú ponuku", async () => {
+  const v = await mountView();
+  try {
+    v.clickRow(KEY);
+    await v.steps(8);   // T0+40: nová ponuka tej istej key je v zozname
+    assert.equal(v.detail().episodeSwitch, episodeOf(F2), "čerstvá nová ponuka sa ponúka");
+    await v.jump(26);   // T0+66: riadok novej ponuky expiroval, obal snímky ešte platí
+    assert.equal(v.setRoiFilter("0,5"), true, "refilter prekreslí bez doručenia časovačov");
+    assert.equal(v.detail().episodeSwitch, null, "expirovaný riadok sa nesmie ponúknuť");
+    await v.jump(5);    // T0+71: expiruje aj obal snímky
+    v.setRoiFilter("0,6");
+    assert.equal(v.detail().episodeSwitch, null, "po expirácii obalu sa nič neponúka");
+    assert.deepEqual(v.detail().odds, PRICES_A, "detail ostáva na pôvodnom výbere");
+    assert.deepEqual(v.writes(), [], "žiadny zápis");
+  } finally { v.dispose(); }
+});
+
+test("klik na už expirovanú novú ponuku detail neprepne", async () => {
+  const v = await mountView();
+  try {
+    v.clickRow(KEY);
+    await v.steps(8);
+    assert.equal(v.detail().episodeSwitch, episodeOf(F2), "ponuka je vykreslená");
+    await v.jump(40);   // T0+80: riadok aj obal expirovali, časovač ešte nedorazil
+    assert.equal(v.clickEpisodeSwitch(), true, "tlačidlo z DOM zmizne až pri ďalšom prekrese");
+    assert.deepEqual(v.detail().odds, PRICES_A, "detail ostáva na pôvodnom výbere");
+    assert.deepEqual(v.detail().pills, ["Zanikla"], "pôvodný výber je stále zaniknutý");
+    assert.equal(v.rows()[0].selected, false, "nič sa ticho nevybralo");
+    assert.deepEqual(v.writes(), [], "žiadny zápis");
+    assert.equal(v.opens(), 0, "žiadne window.open");
+  } finally { v.dispose(); }
+});
+
+test("priama obnova tej istej key bez medzery detail neprepne a novú ponuku pomenuje", async () => {
+  const v = await mountView({ feed: feedDirect });
+  try {
+    assert.equal(v.clickRow(KEY), true, "operátor vybral riadok");
+    assert.deepEqual(v.detail().odds, PRICES_A, "detail zobrazuje vybraný výber");
+    await v.steps(5);   // T0+25: tá istá key hneď s novým first_seen, bez medzery
+    assert.deepEqual(v.detail().odds, PRICES_A, "detail ostáva na vybranom výbere");
+    assert.equal(v.detail().episodeSwitch, episodeOf(F2_DIRECT), "nová ponuka je pomenovaná");
+    assert.deepEqual(v.rows()[0].odds, ["2.05", "2.15"], "zoznam ukazuje novú ponuku");
+  } finally { v.dispose(); }
+});
+
+test("hlásenie nesprávnej zhody odstráni len hlásenú epizódu, nie novšiu", async () => {
+  const v = await mountView({ mock: true, deferPost: true });
+  try {
+    assert.equal(v.rows().length, 1, "mock snímka má jeden riadok");
+    assert.equal(v.clickRow(KEY), true, "operátor vybral riadok");
+    assert.equal(v.openReport(), true, "hlásenie sa dá otvoriť");
+    assert.equal(v.sendReport(), true, "odoslanie hlásenia");
+    await v.steps(8);   // počas POSTu príde novšia epizóda tej istej key
+    await v.resolvePost();
+    assert.equal(v.rows().length, 1, "novšia epizóda ostáva v zozname");
+    assert.deepEqual(v.rows()[0].odds, ["2.05", "2.15"], "v zozname je novšia epizóda");
+    assert.deepEqual(v.detail().odds, PRICES_B, "detail ukazuje novšiu epizódu, nie prázdno");
+  } finally { v.dispose(); }
+});
+
+// ---------------------------------------------------------------- fokus a filter
+test("fokus v poli vkladu prežije obnovu tej istej key", async () => {
+  const v = await mountView();
+  try {
+    assert.equal(v.clickRow(KEY), true, "operátor vybral riadok");
+    assert.equal(v.focusFirstStake(), true, "fokus v prvom poli vkladu");
+    await v.steps(8);   // T0+40: nová ponuka tej istej key
+    assert.deepEqual(v.detail().odds, PRICES_A, "detail drží vybraný výber");
+    assert.equal(v.focusedStake(), true, "fokus ostal v poli vkladu detailu");
+  } finally { v.dispose(); }
+});
+
+test("filter, ktorý novú ponuku skryje, nič neponúka a výber nemení", async () => {
+  const v = await mountView();
+  try {
+    assert.equal(v.clickRow(KEY), true, "operátor vybral riadok");
+    await v.steps(8);
+    assert.equal(v.detail().episodeSwitch, episodeOf(F2), "bez filtra sa nová ponuka ponúka");
+    assert.equal(v.setRoiFilter("6"), true, "ROI od 6 % skryje novú ponuku s 5 %");
+    assert.equal(v.detail().episodeSwitch, null, "skrytá nová ponuka sa neponúka");
+    assert.deepEqual(v.detail().odds, PRICES_A, "detail ostáva na pôvodnom výbere");
   } finally { v.dispose(); }
 });

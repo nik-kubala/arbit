@@ -228,8 +228,9 @@ export function mount(root, ctx) {
       ? ordered.sort((a, b) => (score(b) ?? -1) - (score(a) ?? -1)) : ordered;
   };
   const visible = () => filtered(S.rows);
-  const current = () => (S.selected ? S.rows.find((r) => episodeOf(r) === S.selected
-    && (mock || Math.min(r.expires_at, S.envelope?.expires_at) > Date.now() / 1000)) || null : null);
+  // Riadok platí len s platným obalom snímky; oneskorený časovač nesmie ponúknuť už expirovaný riadok.
+  const fresh = (r) => mock || Math.min(r.expires_at, S.envelope?.expires_at) > Date.now() / 1000;
+  const current = () => (S.selected ? S.rows.find((r) => episodeOf(r) === S.selected && fresh(r)) || null : null);
   const ended = () => !!S.selected && !current() && S.snapshots.has(S.selected);
   const shown = () => current() || (S.selected ? S.snapshots.get(S.selected) : null);
   // Nová epizóda tej istej row key sa nesmie prevziať ticho: výber je viazaný na epizódu
@@ -237,7 +238,7 @@ export function mount(root, ctx) {
   const successor = () => {
     const r = shown();
     if (!r || !ended()) return null;
-    return visible().find((x) => x.key === r.key && x.first_seen !== r.first_seen) || null;
+    return visible().find((x) => x.key === r.key && x.first_seen !== r.first_seen && fresh(x)) || null;
   };
 
   function syncSelection() {
@@ -258,6 +259,12 @@ export function mount(root, ctx) {
     paintList();
     paintDetail();
     applyMobile();
+  }
+
+  // Klik na ponuku je samostatná akcia: riadok musí v tom čase platiť a mať ponúknutú identitu.
+  function selectSuccessor(episode) {
+    const row = S.rows.find((x) => episodeOf(x) === episode && fresh(x));
+    if (row) select(row);
   }
 
   // ------------------------------------------------------------------------------------------ filtre
@@ -508,9 +515,9 @@ export function mount(root, ctx) {
             r.revalidation?.status === "confirmed" ? h("span", { class: "pill ok", title: "Kurzy overené kontrolou" }, ico("shield", { size: 12 }), "Overené") : null)),
         gone ? h("div", { class: "banner bad" }, ico("warn", { size: 18 }), h("div", "Táto príležitosť už nie je v ponuke. Zobrazený je jej posledný známy stav; nedá sa pridať do BetTrackera.")) : null,
         next ? h("div", { class: "banner info det-episode", "data-episode-switch": episodeOf(next) }, ico("swap", { size: 18 }),
-          h("div", h("b", "Nová epizóda tej istej príležitosti"),
-            h("p", "Príležitosť s rovnakým kľúčom medzitým zanikla a vrátila sa s novými kurzami. Zobrazený je pôvodný výber s pôvodnými sumami; novú epizódu otvoríš tlačidlom."),
-            h("button", { class: "btn sm det-episode-go", type: "button", onclick: () => select(next) }, "Zobraziť novú epizódu"))) : null,
+          h("div", h("b", "Príležitosť sa znova objavila v ponuke"),
+            h("p", "Zobrazený je pôvodný výber s pôvodnými sumami; nič sa neprepne samo. Novú ponuku otvoríš tlačidlom."),
+            h("button", { class: "btn sm det-episode-go", type: "button", onclick: () => selectSuccessor(episodeOf(next)) }, "Zobraziť novú ponuku"))) : null,
         w.length ? h("div", { class: "det-warns" }, w.map((x) => h("div", { class: `banner ${x.level === "bad" ? "bad" : x.level === "info" ? "info" : "warn"}` }, ico(x.level === "info" ? "info" : "warn", { size: 18 }), h("div", x.text)))) : null,
         h("div", { class: "det-legs" }, ui.legs.map((x) => x.el)),
         h("div", { class: "det-link-hint muted" }, ico("link", { size: 14 }), "Sumy sú prepojené: zmeň vklad pri ktorejkoľvek stávkovke a ostatné sa dopočítajú tak, aby výplata vyšla rovnako."),
@@ -912,7 +919,7 @@ export function mount(root, ctx) {
             m.close();
             toast("Odoslané do Review Queue", "ok");
             S.picked = false; S.snapshots.delete(episodeOf(r));
-            S.rows = S.rows.filter((x) => x.key !== r.key);
+            S.rows = S.rows.filter((x) => episodeOf(x) !== episodeOf(r));
             S.selected = null; syncSelection(); paintFilters(false); paintList(); paintDetail();
           } catch (e) { toast(e.body?.message || "Odoslanie zlyhalo", "error"); }
           finally { sending = false; }
