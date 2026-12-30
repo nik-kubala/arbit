@@ -463,7 +463,12 @@ export function mountCatalogue(root, {
     }
   }
 
-  book.addEventListener("change", () => { filters.sport = ""; filters.comp = ""; load(); });
+  // Zmena stávkovky zruší oba facety; vyčistiť treba aj DOM selecty, inak ich
+  // syncFacetSelects() obnoví z predošlého stromu ako zdroj pravdy.
+  book.addEventListener("change", () => {
+    filters.sport = ""; filters.comp = ""; sportSel.value = ""; compSel.value = "";
+    load();
+  });
   search.addEventListener("input", () => { resetPaging(); paint(); });
   removedChk.addEventListener("change", () => { filters.removed = removedChk.checked; resetPaging(); paint(); });
   for (const sel of [sportSel, compSel]) {
