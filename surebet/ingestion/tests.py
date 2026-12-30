@@ -34,6 +34,7 @@ from .store import APPLIED, DUPLICATE, GAP, REJECTED, OddsStore
 OK = Health(True, "ok", (), 30.0)
 W3 = Semantics(WINNER, 3)
 W2 = Semantics(WINNER, 2, scope=NOT_APPLICABLE)
+vectors = wire.vectors       # voliteľné kódovanie trhov patrí k drôtu; testy ho volajú priamo
 
 
 class Clock:
@@ -1758,6 +1759,246 @@ def test_wire_vector_finishes_each_fixture_once() -> None:
     assert after.markets[1] is not before.markets[0]
     assert after.markets[1].selections is before.markets[0].selections
     assert after.markets[1].extra is before.markets[0].extra
+
+
+def test_wire_vector_roundtrip_fixed_seed() -> None:
+    """Fixný seed: snímka, delty s hitom aj zmenený trh musia po dekódovaní dať tie isté bajty.
+    Základ odosielateľa drží len 16-bajtové odtlačky, základ príjemcu samotné trhy."""
+    import random
+
+    rng = random.Random(20261230)
+    sent, received = {}, {}
+
+    def market(i: int) -> Market:
+        at = 5000.0 + rng.choice((0., .5, 1., 3.))
+        extra = ({"note": rng.choice(("Žilina 🏒", "Áno", "x")),
+                  "nested": [rng.choice((0, 1.5, True, None)), 2 ** 70 + i]} if rng.random() < .4 else None)
+        kw = dict(observed_at=at, confirmed_at=None if rng.random() < .3 else at,
+                  transport=rng.choice(("wire", "rest", "ws")), status=rng.choice((OPEN, CLOSED, SUSPENDED)),
+                  **({"extra": extra} if extra is not None else {}))
+        if rng.random() < .5:
+            return winner3(f"m{i}", rng.uniform(1.01, 12.), rng.uniform(1.01, 12.), rng.uniform(1.01, 12.),
+                           type_id=rng.choice(("", "1x2")), **kw)
+        return two(f"m{i}", Semantics(TOTALS, 2, unit="goals", line=rng.choice((1, 1., -0., 0, 2.5))),
+                   rng.uniform(1.01, 12.), rng.uniform(1.01, 12.), **kw)
+
+    def transfer(batch: Batch) -> None:
+        chunks = list(vectors.encode(batch, sent))
+        header, *rows = [json.loads(chunk) for chunk in chunks]
+        assert all(chunk.endswith(b"\n") and chunk.count(b"\n") == 1 for chunk in chunks[1:]), "riadok na zápas"
+        assert all(type(k) is bytes and len(k) == 16 and type(v) is int
+                   for index in sent.values() for k, v in index.items()), "odtlačok 16 B -> index"
+        decoded = vectors.decode(header, rows, received)
+        assert to_json(decoded) == to_json(batch)
+        assert b"".join(iter_json(decoded, framed=True)) == b"".join(iter_json(batch, framed=True))
+        assert all(type(m) is Market for ms in received.values() for m in ms), "základ príjemcu = trhy"
+
+    fixtures = {f"f{i}": fix(f"f{i}", (), 5000., refs={"match": f"{i:03d}"}) for i in range(3)}
+    for round_ in range(8):
+        for fid, fx in fixtures.items():
+            fixtures[fid] = replace(fx, confirmed_at=5000. + round_,
+                                    markets=tuple(market(i) for i in range(rng.randrange(0, 5))))
+        transfer(snap(list(fixtures.values()), 5000. + round_) if round_ == 0 else
+                 delta(5000. + round_, round_ + 1, round_, list(fixtures.values())))
+    assert set(received) == {"f0", "f1", "f2"} and any(received.values())
+
+    # zmenený trh ide celý, nezmenený ostáva referenciou – deterministicky, bez ohľadu na seed
+    fixed = fix("fz", [winner3("z0", 2., 3., 4.), winner3("z1", 2.1, 3.1, 4.1)], 5000.)
+    transfer(snap([fixed], 5000.))
+    touched = replace(fixed.markets[1], status=CLOSED, observed_at=5100.)
+    changed = delta(5100., 99, 98, [replace(fixed, markets=(fixed.markets[0], touched), confirmed_at=5100.)])
+    chunks = [json.loads(chunk) for chunk in vectors.encode(changed, sent)]
+    assert [type(m) for m in chunks[1]["markets"]] == [list, dict], chunks[1]["markets"]
+    assert to_json(vectors.decode(chunks[0], chunks[1:], received)) == to_json(changed)
+
+    # obojstranná strata základu: ďalší upsert ide celý; referencia bez základu sa nesmie aplikovať
+    sent.clear()
+    received.clear()
+    whole = delta(5200., 5, 4, [replace(fixed, markets=(market(0), market(1)), confirmed_at=5200.)])
+    assert [type(m) for m in [json.loads(chunk) for chunk in vectors.encode(whole, {})][1]["markets"]] == [dict, dict]
+    transfer(whole)
+    kept = winner3("k", 2., 3., 4.)
+    transfer(snap([fix("fk", [kept], 5300.)], 5300.))
+    referenced = [json.loads(chunk) for chunk in vectors.encode(
+        delta(5301., 2, 1, [fix("fk", [kept], 5301.)]), sent)]
+    assert type(referenced[1]["markets"][0]) is list
+    try:
+        vectors.decode(referenced[0], referenced[1:], {})
+    except ContractError:
+        pass
+    else:
+        raise AssertionError("referencia bez základu sa aplikovala")
+
+
+def test_wire_vector_reference_boundaries() -> None:
+    """Hranice referenčného riadka `[pos, observed_at, confirmed_at, transport]` a bloku trhov:
+    dokumentované neplatné vstupy sú `ContractError`, platné hranice sa dekódujú presne."""
+    a = winner3("m0", 2., 3., 4., observed_at=100., confirmed_at=100., transport="wire")
+    b = two("m1", Semantics(TOTALS, 2, unit="goals", line=2.5), 1.9, 1.9, observed_at=100., transport="rest")
+    f = fix("f", (a, b), 100.)
+    full = to_json(snap([f], 100.))
+    header, row = {k: v for k, v in full.items() if k != "fixtures"}, full["fixtures"][0]
+
+    def decode(row_markets):
+        return vectors.decode(header, [{**row, "markets": row_markets}], {"f": f.markets})
+
+    for label, bad in {
+        "krátky riadok": [0, 100., 100.],
+        "dlhý riadok": [0, 100., 100., "wire", 0],
+        "bool namiesto indexu": [True, 100., 100., "wire"],
+        "float namiesto indexu": [0., 100., 100., "wire"],
+        "záporný index": [-1, 100., 100., "wire"],
+        "index za koncom": [2, 100., 100., "wire"],
+        "nan observed_at": [0, float("nan"), 100., "wire"],
+        "inf confirmed_at": [0, 100., float("inf"), "wire"],
+        "bool observed_at": [0, True, 100., "wire"],
+        "transport nie je reťazec": [0, 100., 100., 1],
+    }.items():
+        try:
+            decode([bad])
+        except ContractError as e:
+            assert str(e) == "Neplatný odkaz na trh", (label, e)
+        else:
+            raise AssertionError(f"prijatý neplatný riadok: {label}")
+
+    for label, bad in {"chýba markets": {k: v for k, v in row.items() if k != "markets"},
+                       "markets nie je zoznam": {**row, "markets": {"0": 0}},
+                       "riadok nie je objekt": ["0"]}.items():
+        try:
+            vectors.decode(header, [bad], {"f": f.markets})
+        except ContractError as e:
+            assert str(e) == "Chýba vektor trhov", (label, e)
+        else:
+            raise AssertionError(f"prijatý neplatný riadok: {label}")
+
+    # platné hranice: prvý aj posledný trh; nezmenený trh sa znovupoužije, zmenený sa vytvorí znova
+    for pos in (0, len(f.markets) - 1):
+        m = f.markets[pos]
+        assert decode([[pos, m.observed_at, m.confirmed_at, m.transport]]).fixtures[0].markets[0] is m
+        moved = decode([[pos, m.observed_at + .5, m.confirmed_at, m.transport]]).fixtures[0].markets[0]
+        assert moved is not m and moved.observed_at == m.observed_at + .5
+
+    # hranica bloku 64/65 trhov: stále jeden riadok, hit v druhom bloku má index >= 64
+    for count in (vectors._MARKETS_PER_BLOCK, vectors._MARKETS_PER_BLOCK + 1):
+        markets = [winner3(f"b{i}", 2., 3., 4.) for i in range(count)]
+        big = fix("big", markets, 100.)
+        sent, received = {}, {}
+        chunks = list(vectors.encode(snap([big], 100.), sent))
+        assert len(chunks) == 2 and chunks[1].count(b"\n") == 1 and len(json.loads(chunks[1])["markets"]) == count
+        assert to_json(vectors.decode(json.loads(chunks[0]), [json.loads(chunks[1])], received)) == to_json(snap([big], 100.))
+        changed = [replace(markets[-1], status=CLOSED, observed_at=101.)] + list(markets[:-1])
+        d = delta(101., 2, 1, [fix("big", changed, 101.)])
+        rows = list(vectors.encode(d, sent))
+        marks = json.loads(rows[1])["markets"]
+        assert type(marks[0]) is dict and sum(type(m) is list for m in marks) == count - 1, count
+        assert to_json(vectors.decode(json.loads(rows[0]), [json.loads(rows[1])], received)) == to_json(d)
+
+
+def test_wire_read_changes_vector_base_boundaries() -> None:
+    """`read_changes` prijme vektor len s platným základom a kurzorom: chýbajúci či zdeformovaný
+    token, cudzí základ, snímka s vlastným základom, cudzia identita aj nadväznosť mimo kurzora
+    sú `ContractError`; platný prenos uloží nový token a základ viazaný na kurzor."""
+    f = fix("f", [winner3("m0", 2., 3., 4.), winner3("m1", 2.1, 3.1, 4.1)], 100.)
+    sent = {}
+    body = b"".join(vectors.encode(snap([f], 100.), sent)) + b"null\n"
+    token = "a" * 32
+
+    class Http:
+        """`requests.get` bez siete: telo a hlavičky pripraví test, hlavičky požiadavky sa zaznamenajú."""
+
+        def __init__(self, media, headers, payload):
+            self.media, self.headers, self.payload, self.seen = media, headers, payload, []
+
+        def get(self, url, params=None, headers=None, timeout=None, stream=False):
+            self.seen.append(dict(headers or {}))
+            r = requests.Response()
+            r.status_code = 200
+            r.headers["Content-Type"] = self.media
+            r.headers.update(self.headers)
+            r._content, r._content_consumed = self.payload, True
+            return r
+
+    url, params = "http://collector/odds/v1/changes", {"bookmaker": "BookA", "source": "prematch",
+                                                       "epoch": "", "after": ""}
+
+    def read(media=vectors.MEDIA, headers=None, payload=body, params=params, cache=None):
+        return wire.read_changes(Http(media, headers or {}, payload), url, dict(params), {}, 5,
+                                 reader="scanner", cache={} if cache is None else cache)
+
+    for label, headers in {"chýba token": {}, "krátky token": {vectors.HEADER: "-:abc"},
+                           "31 znakov": {vectors.HEADER: "-:" + "a" * 31},
+                           "token nie je hex": {vectors.HEADER: "-:" + "g" * 32}}.items():
+        try:
+            read(headers=headers)
+        except ContractError as e:
+            assert str(e) == "Chýba základ vektora trhov", (label, e)
+        else:
+            raise AssertionError(f"prijatý vektor bez základu: {label}")
+
+    # základ, ktorý drží čitateľ, sa musí zhodovať s tým, na ktorý producent nadväzuje
+    try:
+        read(headers={vectors.HEADER: "f" * 32 + ":" + token},
+             cache={("BookA", "prematch"): (url, "", "", "e" * 32, {})})
+    except ContractError as e:
+        assert str(e) == "Chýba základ vektora trhov", e
+    else:
+        raise AssertionError("cudzí základ sa použil")
+
+    # snímka s vlastným základom: čitateľ žiadal prvý prenos, producent poslal nadväznosť
+    try:
+        read(headers={vectors.HEADER: "e" * 32 + ":" + token},
+             cache={("BookA", "prematch"): (url, "", "", "e" * 32, {})})
+    except ContractError as e:
+        assert str(e) == "Nesúhlasí kurzor vektora trhov", e
+    else:
+        raise AssertionError("snímka sa prijala ako delta")
+
+    # platný prenos: token sa uloží k základu; nadväznosť pošle práve ten token a kurzor
+    cache = {}
+    got, size = read(headers={vectors.HEADER: "-:" + token}, cache=cache)
+    assert got.kind == SNAPSHOT and got.fixtures[0].id == "f" and size == len(body)
+    stored = cache[("BookA", "prematch")]
+    assert stored[:3] == (url, "e1", 1) and stored[3] == token and stored[4]["f"] == got.fixtures[0].markets
+    db = b"".join(vectors.encode(delta(101., 2, 1, [f]), sent)) + b"null\n"
+    http = Http(vectors.MEDIA, {vectors.HEADER: token + ":" + "b" * 32}, db)
+    again, _ = wire.read_changes(http, url, {"bookmaker": "BookA", "source": "prematch", "epoch": "e1",
+                                             "after": 1}, {}, 5, reader="scanner", cache=cache)
+    assert http.seen[0][vectors.HEADER] == "scanner:" + token
+    assert again.kind == DELTA and cache[("BookA", "prematch")][3] == "b" * 32
+    assert cache[("BookA", "prematch")][4] is stored[4]      # základ patrí kurzoru, nie odpovedi
+
+    # nadväznosť mimo kurzora: delta s `after`, ktorý čitateľ nežiadal
+    sent2 = {}
+    list(vectors.encode(snap([f], 100.), sent2))
+    db7 = b"".join(vectors.encode(delta(101., 2, 7, [f]), sent2)) + b"null\n"
+    try:
+        read(headers={vectors.HEADER: token + ":" + "b" * 32}, payload=db7,
+             params={"bookmaker": "BookA", "source": "prematch", "epoch": "e1", "after": 1},
+             cache={("BookA", "prematch"): (url, "e1", 1, token, {"f": f.markets})})
+    except ContractError as e:
+        assert str(e) == "Nesúhlasí kurzor vektora trhov", e
+    else:
+        raise AssertionError("delta mimo kurzora sa prijala")
+
+    # cudzia identita v hlavičke dávky
+    other = Batch("BookB", "prematch", "e1", 1, SNAPSHOT, 100., OK, fixtures=(f,))
+    try:
+        read(headers={vectors.HEADER: "-:" + token}, payload=b"".join(vectors.encode(other, {})) + b"null\n")
+    except ContractError as e:
+        assert str(e) == "Nesúhlasí kurzor vektora trhov", e
+    else:
+        raise AssertionError("cudzia identita sa prijala")
+
+    # vektor bez základu sa nesmie čítať ani priamym dekódovaním
+    r = requests.Response()
+    r.status_code, r._content, r._content_consumed = 200, body, True
+    r.headers["Content-Type"] = vectors.MEDIA
+    try:
+        wire.decode_changes(r)
+    except ContractError as e:
+        assert str(e) == "Neočakávaný vektor trhov", e
+    else:
+        raise AssertionError("vektor sa dekódoval bez základu")
 
 
 def test_wire_market_vector() -> None:
