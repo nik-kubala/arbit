@@ -1428,6 +1428,161 @@ def test_pending_verify_never_delivered_to_disabled_site() -> None:
             locks.release_all()
 
 
+class PendingVerifyQueueTests(unittest.TestCase):
+    """Verejný životný cyklus fronty čakajúcich revalidácií (C4 §3c) v podobe, ktorú číta zberač
+    z `/api/ingest-verify`: `request_refresh` lístok zaradí, `pending_verifications` ho doručí a
+    `submit_verify_result` ho dokončí. Strop je `MAX_VERIFY_PER_SITE` na povolenú stránku, opakovaný
+    pohľad je len čítanie (lístky nespotrebuje, poradie nezmení) a slot sa uvoľní hneď, ako lístok
+    skončí alebo zanikne – prepadnutý termín = `timeout`, nová generácia stránky = `error` bez čakania
+    na deadline. Zámerne sa neassertuje súkromný dict `_pending_verifies` ani prepis duplicitného
+    `request_id`: dispatch taký stav odmieta (`duplicate_request_id`).
+    """
+
+    def setUp(self) -> None:
+        other = BookmakerInfo("other", "Other", "Other", "https://other.example/", True, False)
+        self.clock = _Clock()
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.gw = Gateway(["fakebook", "other"], tmp, clock=self.clock, lock_dir="", modules={
+            "fakebook": _verify_module(), "other": _verify_module("other", ("other.example",), other)})
+        self.threads: list[threading.Thread] = []
+        self.results: dict[str, list] = {}
+
+    def tearDown(self) -> None:
+        try:
+            self._finish()
+        finally:
+            for th in self.threads:
+                th.join(timeout=2.0)
+            locks.release_all()
+
+    def _finish(self) -> None:
+        """Dokončí doručené lístky, aby po teste nezostal čakajúci refresh ani plný slot."""
+        for _ in range(4):
+            rows = self.gw.pending_verifications()["items"]
+            if not rows:
+                return
+            for row in rows:
+                self.gw.submit_verify_result(row["request_id"], ok_flag=False)
+
+    def _start(self, fid: str, *, bookmaker: str = "FakeBook", deadline_ms: int = 60_000,
+               force_fresh: bool = False) -> None:
+        req = _refresh_req(fid, deadline_ms=deadline_ms, force_fresh=force_fresh)
+        if bookmaker != req.bookmaker:
+            from dataclasses import replace
+            req = replace(req, bookmaker=bookmaker)
+        box = self.results.setdefault(fid, [])
+        th = threading.Thread(target=lambda: box.append(self.gw.request_refresh(req)), daemon=True)
+        th.start()
+        self.threads.append(th)
+
+    def _wait(self, wanted: int, timeout: float = 5.0) -> dict:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            view = self.gw.pending_verifications()
+            if len(view["items"]) >= wanted:
+                return view
+            time.sleep(0.01)
+        self.fail(f"pohľad nedoručil {wanted} lístkov: {self.gw.pending_verifications()}")
+
+    def _wait_fixture(self, site: str, fid: str, timeout: float = 5.0) -> None:
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            rows = [row for row in self.gw.pending_verifications()["items"]
+                    if row["site"] == site and row["fixture_id"] == fid]
+            if rows:
+                self.assertEqual(len(rows), 1, "uvoľnený slot sa doručí práve raz")
+                return
+            time.sleep(0.01)
+        self.fail(f"uvoľnený slot nedoručil {site}/{fid}")
+
+    def test_view_is_read_only_and_capped_per_site(self) -> None:
+        empty = self.gw.pending_verifications()
+        self.assertEqual(empty, {"at": self.clock.t, "items": [], "by_site": {}})
+        self.assertEqual(json.loads(json.dumps(empty)), empty, "prázdny pohľad je serializovateľný bez NaN")
+
+        fixtures = {"FakeBook": [f"eb{i}" for i in range(6)], "Other": [f"eo{i}" for i in range(6)]}
+        for bookmaker, fids in fixtures.items():
+            for fid in fids:
+                self._start(fid, bookmaker=bookmaker)
+
+        view = self._wait(10)
+        rows = view["items"]
+        self.assertEqual(view["at"], self.clock.t)
+        self.assertEqual(len(rows), 10, "strop platí na stránku, nie na celú bránu")
+        self.assertEqual({site: len(rs) for site, rs in view["by_site"].items()},
+                         {"fakebook": 5, "other": 5})
+        self.assertEqual(len({row["request_id"] for row in rows}), 10, "jeden lístok = jeden riadok")
+        for row in rows:
+            self.assertLessEqual({"request_id", "fixture_id", "market_ids", "selection_ids",
+                                  "force_fresh", "deadline_at"}, set(row))
+            self.assertNotIn("generation", row, "nefencovaná stránka generáciu neexportuje")
+            self.assertEqual((row["market_ids"], row["selection_ids"]), (["1x2"], ["1"]))
+            self.assertFalse(row["force_fresh"])
+            self.assertGreater(row["deadline_at"], view["at"])
+        # Opakovaný pohľad je len čítanie: nič nespotrebuje, poradie ani stav lístkov nezmení.
+        self.assertEqual(self.gw.pending_verifications()["items"], rows)
+        self.assertTrue(all(th.is_alive() for th in self.threads), "pohľad nesmie dokončiť refresh")
+        self.assertEqual([fid for fid, box in self.results.items() if box], [], "pohľad nespotrebuje lístok")
+
+        # Uvoľnenie jedného slotu sprístupní práve ten lístok, ktorý sa do pohľadu nevošiel.
+        for site, bookmaker in (("fakebook", "FakeBook"), ("other", "Other")):
+            waiting, = set(fixtures[bookmaker]) - {row["fixture_id"] for row in rows if row["site"] == site}
+            rid = next(row["request_id"] for row in rows if row["site"] == site)
+            self.assertIs(self.gw.submit_verify_result(rid, ok_flag=False), True)
+            self._wait_fixture(site, waiting)
+            released = self.gw.pending_verifications()
+            self.assertEqual(len(released["items"]), 10)
+            self.assertEqual(len(released["by_site"][site]), 5, "slot sa uvoľní len o jeden")
+            self.assertEqual(len({row["request_id"] for row in released["items"]}), 10)
+
+    def test_view_retires_expired_ticket_and_reuses_slot(self) -> None:
+        from ..ingestion.refresh import STATUS_TIMEOUT
+
+        for fid in (f"el{i}" for i in range(4)):
+            self._start(fid)
+        self._start("short", deadline_ms=3000, force_fresh=True)
+        view = self._wait(5)                     # päť slotov je plných
+        short = [row for row in view["items"] if row["fixture_id"] == "short"]
+        self.assertEqual(len(short), 1, view["items"])
+        self.assertTrue(short[0]["force_fresh"])
+
+        self.clock.t += 5.0                      # termín krátkeho lístka prepadol
+        view = self.gw.pending_verifications()
+        self.assertNotIn("short", {row["fixture_id"] for row in view["items"]}, "prepadnutý lístok sa nedoručí")
+        self.assertEqual(len(view["items"]), 4, "prepadnutý lístok sa z fronty odstráni, nie len skryje")
+
+        # Uvoľnený slot naozaj prijme nový lístok; bez odstránenia by bol šiesty lístok nad stropom.
+        self._start("queued")
+        self._wait_fixture("fakebook", "queued")
+        view = self.gw.pending_verifications()
+        self.assertEqual(len(view["items"]), 5)
+        self.assertEqual(len({row["request_id"] for row in view["items"]}), 5)
+
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end and not self.results.get("short"):
+            time.sleep(0.01)
+        self.assertTrue(self.results.get("short"), "prepadnutý lístok musí refresh ukončiť")
+        self.assertEqual(self.results["short"][0].status, STATUS_TIMEOUT)
+        self._finish()
+
+    def test_view_retires_ticket_when_generation_changes(self) -> None:
+        from ..ingestion.refresh import STATUS_ERROR
+
+        self._start("gen")
+        view = self._wait(1)
+        self.assertEqual([row["fixture_id"] for row in view["items"]], ["gen"])
+        _state(self.gw, "disable")
+        _state(self.gw, "enable")                # nová generácia zruší revalidáciu hneď
+        end = time.monotonic() + 5.0
+        while time.monotonic() < end and not self.results.get("gen"):
+            self.gw.pending_verifications()
+            time.sleep(0.01)
+        self.assertTrue(self.results.get("gen"))
+        self.assertEqual(self.results["gen"][0].status, STATUS_ERROR)
+        self.assertEqual(self.results["gen"][0].error, "generation_changed_during_verify")
+        self.assertEqual(self.gw.pending_verifications()["items"], [])
+
+
 def test_structure_grant_changes_before_first_sync() -> None:
     clock = _Clock()
     module = _fake_module()
@@ -3770,6 +3925,7 @@ def run() -> None:
     test_verify_end_to_end_store_proof()
     test_verify_result_after_reenable_denied()
     test_pending_verify_never_delivered_to_disabled_site()
+    unittest.defaultTestLoader.loadTestsFromTestCase(PendingVerifyQueueTests).debug()
     test_generation_fencing_and_reenable_invalidation()
     test_structure_grant_changes_before_first_sync()
     test_stake_requires_lease_and_preserves_query_start()
