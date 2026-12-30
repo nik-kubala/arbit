@@ -363,6 +363,47 @@ class WriteDiagnostics(unittest.TestCase):
                         self.tick()
             self.assertEqual(sorted(e["result"] for e in self.events()), ["error", "error", "ok", "ok"])
 
+    def test_stranded_sample_lock_cannot_stop_replay_or_scanner_tick(self):
+        from .__main__ import _archive_replay
+
+        class InterruptedLock:
+            held = False
+
+            def acquire(self, blocking=True):
+                if blocking:
+                    raise AssertionError("diagnostika čaká na zámok")
+                if self.held:
+                    return False
+                self.held = True
+                raise KeyboardInterrupt  # Po získaní, pred vstupom do try/finally.
+
+            __enter__ = acquire
+
+            def release(self):
+                self.held = False
+
+            def __exit__(self, *_):
+                self.release()
+
+        writer = self.enterContext(closing(ArchiveWriter(self.h, self.path + ".pending", timeout=0)))
+        self.assertTrue(writer.recover())
+        lock = InterruptedLock()
+        with patch.object(history, "_write_sample_lock", lock):
+            with closing(sqlite3.connect(self.path)) as holder:
+                holder.execute("BEGIN IMMEDIATE")
+                with self.assertRaises(KeyboardInterrupt):
+                    writer.write(self.rows)
+                self.assertEqual(writer.pending, 1)
+            with patch.object(writer, "flush", wraps=writer.flush) as flush:
+                _archive_replay(writer, Mock(wait=Mock(side_effect=[False, False, False, True])))
+                self.assertEqual(flush.call_count, 3)
+            self.tick()
+            self.assertTrue(lock.held)
+        self.assertFalse(self.events())
+        self.assertEqual(writer.pending, 0)
+        self.assertEqual(_raw(self.path, "SELECT seen_count FROM episodes"), [(1,)])
+        self.assertEqual(_raw(self.path, "SELECT COUNT(*) FROM history_replays"), [(1,)])
+
     def test_inspector_output_failure_outside_writer_and_archive(self):
         from .__main__ import _archive_replay
         w = self.enterContext(closing(ArchiveWriter(self.h, self.path + ".pending")))

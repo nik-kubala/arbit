@@ -883,12 +883,16 @@ def _flush_write_diagnostics():
     if now is None:
         return
     for result in ("error", "ok"):
-        with _write_sample_lock:
+        if not _write_sample_lock.acquire(blocking=False):
+            return  # Ani pri prerušenom držiteľovi nesmie stáť replay alebo Scanner.
+        try:
             last = _last_write_log.get(result)
             if result not in _pending_writes or (last is not None and now - last < _WRITE_LOG_INTERVAL_NS):
                 continue
             finished, event = _pending_writes.pop(result)
             _last_write_log[result] = now
+        finally:
+            _write_sample_lock.release()
         try:
             event["age_ms"] = _elapsed_ms(finished, now)
             log.warning("arb_history_write %s", json.dumps(event, separators=(",", ":")))
