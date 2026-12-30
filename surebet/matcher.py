@@ -3241,6 +3241,11 @@ def _hsig_matches_list(flat: list[Event], cached: list[tuple]) -> bool:
     return True
 
 
+def _copy_verified_decisions(decisions):
+    """V riadku z decision() sú meniteľné len dva zoznamy reťazcov a samotný slovník."""
+    return [{**d, "members": d["members"].copy(), "reasons": d["reasons"].copy()} for d in decisions]
+
+
 def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrides=None, propose=None,
                      spelling: bool = True, anchor_bridge: bool = False,
                      anchor_auto_dt: float = 120.0, anchor_max_dt: float = 900.0) -> Resolution:
@@ -3263,7 +3268,10 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
         opts_key = (ev_rev, ov_norm, denied_key, spelling, anchor_bridge, anchor_auto_dt, anchor_max_dt,
                     bool(getattr(evidence, "available", False)), propose is not None)
         if memo._vp_opts == opts_key and _hsig_matches_list(flat, memo._vp_sigs):
-            by_id_fast = {ev.id: ev for ev in flat}
+            # Podpis zahŕňa aj všetky duplicity v pôvodnom poradí. Ich vetá sú
+            # v rozhodnutiach, ale rovnako ako pri plnom výpočte nesmú byť členmi.
+            duplicates = memo._vp_duplicates
+            by_id_fast = {ev.id: ev for ev in flat if ev.id not in duplicates}
             # Rovnaké poradie kotiev a čerstvý svedok pre každé volanie. Plán
             # nedrží callback, natívne zápasy ani meniteľné slovníky svedkov.
             for a, sa, b, sb, anchor in memo._vp_proposals:
@@ -3292,13 +3300,11 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
             memo.calls += 1
             memo.components += memo._vp_stats[0]
             memo.hits += memo._vp_stats[1]
-            return Resolution(confirmed_fast, decisions=copy.deepcopy(memo._vp_decisions))
-        memo._vp_opts = None
+            return Resolution(confirmed_fast, decisions=_copy_verified_decisions(memo._vp_decisions))
+        memo.clear_verified_plan()
         cur_hsigs = [_ev_header_sig(ev) for ev in flat]
 
     duplicates = {mid for mid, n in Counter(ev.id for ev in flat).items() if n > 1}
-    if duplicates:
-        opts_key = None  # by_id_fast by zlúčil rôzne hlavičky toho istého ID
     events = sorted((ev for ev in flat if ev.id not in duplicates), key=lambda ev: ev.id)
     by_id = {ev.id: ev for ev in events}
     if memo is not None and hasattr(memo, "_ev_sigs"):
@@ -3694,9 +3700,10 @@ def resolve_verified(sources: list[list[Event]], *, evidence, memo=None, overrid
                 plan.append((1, fid, peers, p.signatures.copy(), p.instance, p.contexts,
                              p.anchor_bridge, p.anchor_dt_sec, p.fixture_scoped, p._sig_key))
         memo._vp_sigs = cur_hsigs
+        memo._vp_duplicates = duplicates
         memo._vp_plan = plan
         memo._vp_proposals = proposal_pairs
-        memo._vp_decisions = copy.deepcopy(decisions_sorted)
+        memo._vp_decisions = _copy_verified_decisions(decisions_sorted)
         memo._vp_stats = (len(instances), verified_hits_delta)
         memo._vp_opts = opts_key
     return Resolution(confirmed_sorted, decisions=decisions_sorted)

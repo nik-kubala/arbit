@@ -1107,6 +1107,10 @@ def memo_proposals() -> None:
         warm, _ = compare(sources)
         assert build.call_count == 1, "unchanged headers rebuilt the candidate index"
     assert next(g for g in warm.confirmed if g.id == a[2].id).orient[b[2].id] == "swapped"
+    warm.decisions[0]["members"].clear()
+    warm.decisions[0]["reasons"].clear()
+    warm.decisions[0]["outcome"] = "changed"
+    compare(sources)
     # Zápis môže zlyhať. Chyba musí prejsť rovnako ako pri plnom výpočte a
     # ďalší cyklus musí znovu ponúknuť úplný zoznam.
     def reject(**kw):
@@ -1131,11 +1135,35 @@ def memo_proposals() -> None:
                      EvidenceSnapshot(STALE, True, (replace(records[0], active=False),), frozenset()), snap):
         compare(sources, registry)
         compare(sources, registry)
-    dup = [*sources, [replace(b[0], home="Conflict")]]
+    dup = [*sources, [replace(b[0], home="Conflict", refs=b[0].refs.copy())]]
     with patch.object(matcher, "_verified_candidates", wraps=matcher._verified_candidates) as build:
         for _ in range(2):
-            compare(dup)
-        assert build.call_count == 4  # plný aj inkrementálny výpočet v oboch kolách
+            result, calls = compare(dup)
+            assert all(b[0].id not in g.members for g in result.confirmed)
+            assert [kw["kind"] for kw in calls] == ["participant", "competition"]
+        assert build.call_count == 3  # dva plné výpočty a iba jedno zostavenie plánu
+        dup[-1][0].refs["sportradar"] = b[2].refs["sportradar"]
+        result, calls = compare(dup)
+        assert build.call_count == 5 and not any(len(g.members) > 1 for g in result.confirmed)
+        assert [kw["kind"] for kw in calls] == ["participant"]
+        compare(dup)
+        compare(sources)
+
+    # Samotný návrh môže držať starú kotvu, aj keď nevznikla overená skupina.
+    import gc
+    import weakref
+    memo = MatchMemo()
+    # Prázdny scope zdieľa LRU s predchádzajúcimi volaniami zachytenými cez wraps.
+    derive = snap.bindings("FortunaSK", "prematch", "soccer").derive
+    derive.cache_clear()
+    compare([[a[1]], [b[1]]])
+    retired = weakref.ref(memo._ev_sigs[a[1].id][1].anchors)
+    derive.cache_clear()
+    assert retired() is not None
+    for _ in range(2):
+        compare([[a[0]], [b[0], b[0]]], registry=EvidenceSnapshot(STALE, True, (), frozenset()))
+    gc.collect()
+    assert retired() is None, "duplicitné ID ponechalo predchádzajúci plán návrhov"
 
 
 def opportunity_identity_control() -> dict:

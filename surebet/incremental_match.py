@@ -119,13 +119,18 @@ class MatchMemo:
         self._sig_ids: dict = {}
         self._ev_rev = None
         self._ev_sigs: dict = {}
+        self.clear_verified_plan()
+        self._reset()
+
+    def clear_verified_plan(self) -> None:
+        """Uvoľni aj dôkazy starého plánu pred prípadným neúspešným prepočtom."""
         self._vp_opts = None
         self._vp_sigs: list = []
+        self._vp_duplicates: set[str] = set()
         self._vp_plan: list = []
         self._vp_proposals: list = []
         self._vp_decisions: list = []
         self._vp_stats: tuple[int, int] = (0, 0)
-        self._reset()
 
     def _reset(self) -> None:
         self.nodes: dict[str, tuple] = {}            # id -> (identita, vlastné kľúče)
