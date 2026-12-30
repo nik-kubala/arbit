@@ -2,6 +2,7 @@ import { h } from './core.js';
 
 let closeCurrent;
 const seq = q => Number.isSafeInteger(q) && q >= 0;
+export const RESTART_GAP = 'Po reštarte môžu v histórii chýbať zmeny.';
 
 // Only the trusted /operator host mounts this module. The read-only proxy does not import it.
 export function mountOperatorStream(root, { bookmaker, inspectorOrigin, redesignOperator = false } = {}) {
@@ -63,7 +64,8 @@ export function mountOperatorStream(root, { bookmaker, inspectorOrigin, redesign
     });
     listen('gap', d => {
       if (!seq(d.after) || !seq(d.oldest) || d.oldest <= d.after) throw Error();
-      note.textContent = `Medzera v histórii: #${d.after + 1} – #${d.oldest - 1}.`;
+      const range = d.oldest > d.after + 1 ? `Medzera v histórii: #${d.after + 1} – #${d.oldest - 1}.` : '';
+      note.textContent = d.reason === 'unclean_restart' ? `${range} ${RESTART_GAP}`.trim() : range;
       after = Math.max(after, d.oldest - 1); save();
     });
     listen('entries', (rows, event) => {

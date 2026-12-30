@@ -164,6 +164,26 @@ async function main() {
     ok("SSE reconnect uses new epoch and cursor", old.closed && current.url === "/api/stream?bk=BookA&epoch=next&after=2");
     current.hello({ data: JSON.stringify({ epoch: "next", after: 2, seq: 3 }) });
     ok("SSE clean restart preserves subscription", S().es === current && !current.closed && S().lastQ === 2);
+    let received = 0;
+    ctx.onEntries = rows => { received += rows.length; };
+    const batch = { data: JSON.stringify([{ q: 3, k: "src_error" }]) };
+    const feed = S().feed;
+    old.entries(batch);
+    old.gap({ data: JSON.stringify({ after: 5, oldest: 10 }) });
+    old.onerror();
+    old.hello({ data: JSON.stringify({ epoch: "stale", after: 9, seq: 9 }) });
+    ok("SSE ignores stale entries, gap, error and hello", !received && S().feed === feed && S().lastQ === 2 &&
+      S().es === current && rootEl("#conn").classList.has("live"));
+    current.gap({ data: JSON.stringify({ after: 2, oldest: 3, reason: "unclean_restart" }) });
+    ok("SSE crash gap has no invented range", S().lastQ === 2 && S().feed[0].x.includes("reštarte") && !S().feed[0].x.includes("#"));
+    current.entries(batch);
+    ok("SSE accepts current entries once", received === 1);
+    current.gap({ data: JSON.stringify({ after: 3, oldest: 7 }) });
+    ok("SSE known gap still shows range", S().lastQ === 6 && S().feed[0].x.includes("#4 – #6"));
+    current.gap({ data: JSON.stringify({ after: 6, oldest: 9, reason: "unclean_restart" }) });
+    ok("SSE catch-up across restart shows both warnings", S().lastQ === 8 &&
+      S().feed[0].x.includes("#7 – #8") && S().feed[0].x.includes("reštarte"));
+    ok("Historical feed marks the restart", ctx.feRow({ q: 2, k: "src_error", t: NOW0, gap_after: true }).includes("reštarte"));
     ctx.closeStream();
   }
 

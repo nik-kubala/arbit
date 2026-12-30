@@ -2281,6 +2281,8 @@ function fillSportFilter() {
 
 // ------------------------------------------------------------------ kanál zmien
 
+const RESTART_GAP = "Po reštarte môžu v histórii chýbať zmeny.";
+
 function closeStream() { if (S.es) { S.es.close(); S.es = null; } }
 
 async function startFeed() {
@@ -2332,18 +2334,23 @@ function openStream(bk, after) {
       if (S.route.fid) loadEvent();
     }
   });
-  es.addEventListener("entries", (m) => onEntries(JSON.parse(m.data)));
+  es.addEventListener("entries", (m) => {
+    if (S.es === es) onEntries(JSON.parse(m.data));
+  });
   es.addEventListener("gap", (m) => {
+    if (S.es !== es) return;
     const d = JSON.parse(m.data);
+    const restart = d.reason === "unclean_restart";
+    if (restart && d.oldest === d.after + 1) return sysEntry(RESTART_GAP);
     // prehliadač bol pozadu: kanál preskočí na novšie záznamy; staršie zobrazené by za dierou klamali o súvislosti
     S.feed = S.feed.filter((x) => x.k === "client" || x.q >= d.oldest);
     S.lastQ = Math.max(S.lastQ, d.oldest - 1);
     S.floor = d.oldest; S.oldestDone = false;
-    sysEntry(`Kanál preskočil záznamy #${d.after + 1} – #${d.oldest - 1} (prehliadač bol pozadu alebo odpojený). Ak ich retencia ešte nezmazala, sú v histórii – „Načítať staršie“. Aktuálny stav zápasov je správny.`);
+    sysEntry(`Kanál preskočil záznamy #${d.after + 1} – #${d.oldest - 1}. ${restart ? RESTART_GAP + " " : ""}Dostupné záznamy nájdete cez „Načítať staršie“.`);
     loadTree(true);
     if (S.route.fid) loadEvent();
   });
-  es.onerror = () => setConn("wait", "obnovuje spojenie…");
+  es.onerror = () => { if (S.es === es) setConn("wait", "obnovuje spojenie…"); };
 }
 
 function sysEntry(msg) {
@@ -2411,11 +2418,12 @@ function feedPass(e) {
 
 function feRow(e) {
   const [label, cls] = K[e.k] || [e.k, "info"];
+  const gap = e.gap_after ? `<span class="tag rs">${RESTART_GAP}</span>` : "";
   const tip = `#${e.q} · prijaté inšpektorom ${fmtFull(e.t)}${e.ot ? `\npozorované zberačom ${fmtFull(e.ot)}` : ""}${e.st ? `\nčas zdroja ${fmtFull(e.st)}` : ""}`;
   if (e.k.startsWith("src_") || e.k === "client") {
     return `<div class="fe sys${cls === "bad" ? " bad" : ""}" title="${esc(tip)}"><span class="fe-t">${fmtT(e.t, true)}</span>
       <div class="fe-main"><span class="fe-k k-${cls}" style="display:inline-flex"><i></i>${label}</span>
-      ${e.s ? `<span class="tag">${esc(e.s)}</span>` : ""} ${esc(e.x || "")}</div></div>`;
+      ${gap}${e.s ? `<span class="tag">${esc(e.s)}</span>` : ""} ${esc(e.x || "")}</div></div>`;
   }
   let val = "";
   if (e.k === "price_up" || e.k === "price_down") {
@@ -2429,7 +2437,7 @@ function feRow(e) {
   return `<div class="fe${sel}" data-b="${esc(e.b)}" data-s="${esc(e.s)}" data-f="${esc(e.f)}" title="${esc(tip)}">
     <span class="fe-t">${fmtT(e.t, true)}</span>
     <span class="fe-k k-${cls}"><i></i>${label}</span>
-    <div class="fe-main"><div class="fe-ev">${e.l ? '<span class="live-b">LIVE</span> ' : ""}${esc(e.e || e.f)}
+    <div class="fe-main"><div class="fe-ev">${gap}${e.l ? '<span class="live-b">LIVE</span> ' : ""}${esc(e.e || e.f)}
       <span class="ctx">· ${esc(sportName(e.sp, e.sp))}${e.c ? ` · ${esc(e.c)}` : ""}${e.rs ? ' · <span class="tag rs" title="Zmena zistená porovnaním po resynchronizácii – medzikroky nie sú známe">resync</span>' : ""}</span></div>
       <div class="fe-mk">${mk || ""}${val}${e.x ? ` <span class="dim">${esc(e.x)}</span>` : ""}</div></div></div>`;
 }

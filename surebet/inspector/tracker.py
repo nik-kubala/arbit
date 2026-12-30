@@ -141,10 +141,12 @@ class Tracker:
             if self._recent and after + 1 >= self._recent[0][0]:
                 i = after + 1 - self._recent[0][0]
                 rows = [self._recent[k][1] for k in range(i, min(len(self._recent), i + limit))]
-                return rows, False, after + len(rows)
+                # _recent obsahuje iba aktuálny beh, hranica môže byť tesne pred ním.
+                return rows, after in self.history.breaks, after + len(rows)
         rows = self.history.since(after, limit)     # súvislý úsek; prvý za stratou = retencia alebo diera
         if rows:
-            return [j for _q, j in rows], rows[0][0] > after + 1, rows[-1][0]
+            lost = rows[0][0] > after + 1 or after in self.history.breaks
+            return [j for _q, j in rows], lost, rows[-1][0]
         with self._cond:                            # na disku ani vo fronte nič: zvyšok je len v pamäti alebo stratený
             nxt = self._recent[0][0] - 1 if self._recent else self._seq
         return [], nxt > after, max(after, nxt)
@@ -156,7 +158,18 @@ class Tracker:
     def page(self, before: int | None, limit: int, kinds: set[str] | None = None, fixture: str | None = None,
              sport: str | None = None, live: bool | None = None, source: str | None = None) -> list[str]:
         """História od najnovších (stránkovanie posúvaním `before`), z trvalej histórie stávkovky."""
-        return [j for _q, j in self.history.page(before, limit, kinds, fixture, sport, live, source)]
+        rows = self.history.page(before, limit, kinds, fixture, sport, live, source)
+        # Zostupná stránka: označ prvý viditeľný riadok na staršej strane hranice
+        # aj keď filter vynechal jej susedov. Uložený JSON ostáva nezmenený.
+        breaks = sorted(q for q in self.history.breaks if before is None or q < before)
+        out = []
+        for q, j in rows:
+            if breaks and q <= breaks[-1]:
+                j = _encode_event({**json.loads(j), "gap_after": True})
+                while breaks and q <= breaks[-1]:
+                    breaks.pop()
+            out.append(j)
+        return out
 
     # ------------------------------------------------------------------ príjem dávok
 

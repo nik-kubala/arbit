@@ -740,12 +740,16 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                 if ln is None:
                     return self._json(200, {"epoch": None, "seq": 0, "entries": []})
                 live = {"1": True, "0": False}.get(q.get("live", ""))
-                rows = ln.tracker.page(_num(q, "before"), max(1, min(_num(q, "limit", 200), 2000)),
-                                       kinds=set(q["kinds"].split(",")) if q.get("kinds") else None,
-                                       fixture=q.get("fid") or None, sport=q.get("sp") or None, live=live,
-                                       source=q.get("src") or None)
-                head = json.dumps({"epoch": ln.tracker.epoch, "seq": ln.tracker.seq})[:-1]
-                # záznamy sú uložené ako hotový JSON – neserializujú sa znova
+                # Stránku aj následné SSE ohraničí ten istý zverejnený kurzor.
+                # Počas čítania SQLite nemusíme držať zámok príjmu.
+                tr = ln.tracker
+                seq = tr.seq
+                before = min(_num(q, "before", seq + 1), seq + 1)
+                rows = tr.page(before, max(1, min(_num(q, "limit", 200), 2000)),
+                               kinds=set(q["kinds"].split(",")) if q.get("kinds") else None,
+                               fixture=q.get("fid") or None, sport=q.get("sp") or None, live=live,
+                               source=q.get("src") or None)
+                head = json.dumps({"epoch": tr.epoch, "seq": seq})[:-1]
                 return self._send(200, (head + ',"entries":[' + ",".join(rows) + "]}").encode())
             if path == "/api/diag":
                 return self._json(200, hub.diag(q.get("bk", "")))
@@ -1379,21 +1383,32 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
                         self.wfile.write(b": ping\n\n")
                         self.wfile.flush()
                 tr = ln.tracker
+                seq = tr.seq
+
+                def send_gap(after, oldest, *, delivering):
+                    gap = {"after": after, "oldest": oldest}
+                    # Pri preskoku ešte nedoručujeme riadok `oldest`. Hranicu tesne
+                    # pred ním ohlási až jeho dávka, inak by prišla dvakrát.
+                    end = oldest if delivering else oldest - 1
+                    if any(after <= q < end for q in tr.history.breaks):
+                        gap["reason"] = "unclean_restart"
+                    self._event("gap", json.dumps(gap), None)
+
                 last = self.headers.get("Last-Event-ID") or q.get("after")
                 try:
-                    after = int(last) if last not in (None, "") else tr.seq
+                    after = int(last) if last not in (None, "") else seq
                 except ValueError:
-                    after = tr.seq
-                if q.get("epoch") != tr.epoch or after > tr.seq:
-                    after = tr.seq                   # iná história (napr. zmazaný adresár): začne od teraz
-                self._event("hello", json.dumps({"epoch": tr.epoch, "seq": tr.seq, "after": after}), None)
-                if tr.seq - after > SSE_CATCHUP:     # dlhý výpadok: prúdom len koniec, staršie stránkovaním
-                    self._event("gap", json.dumps({"after": after, "oldest": tr.seq - SSE_CATCHUP + 1}), None)
-                    after = tr.seq - SSE_CATCHUP
+                    after = seq
+                if q.get("epoch") != tr.epoch or after > seq:
+                    after = seq                   # iná história (napr. zmazaný adresár): začne od teraz
+                self._event("hello", json.dumps({"epoch": tr.epoch, "seq": seq, "after": after}), None)
+                if seq - after > SSE_CATCHUP:     # dlhý výpadok: prúdom len koniec, staršie stránkovaním
+                    send_gap(after, seq - SSE_CATCHUP + 1, delivering=False)
+                    after = seq - SSE_CATCHUP
                 while True:
                     rows, lost, upto = tr.since(after, SSE_BATCH)
                     if lost:
-                        self._event("gap", json.dumps({"after": after, "oldest": upto - len(rows) + 1}), None)
+                        send_gap(after, upto - len(rows) + 1, delivering=bool(rows))
                     after = upto
                     if rows:
                         self._event("entries", "[" + ",".join(rows) + "]", after)

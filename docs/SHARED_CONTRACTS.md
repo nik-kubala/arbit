@@ -21,7 +21,11 @@ Inspector pri nezmenenom otvorenom trhu počíta potvrdenia bez druhej mapy výb
 **Kanál zmien Inspectora:** kurzor `/api/feed` a SSE `/api/stream` tvorí `(epoch, seq)` pre jednu stávkovku.
 Po úspešnom zatvorení vrátane SIGTERM pokračuje pôvodná epocha. Po páde alebo zlyhaní zápisu pri zatváraní
 sa epocha zmení aj vtedy, keď nové `seq` už dobehlo starý kurzor. Klient prevezme `hello.after` a novú epochu;
-staršie záznamy dočíta cez `/api/feed`. Počet stratených udalostí z RAM je neznámy, do `missing` patria len známe diery.
+staršie záznamy dočíta cez `/api/feed`. Stránka obsahuje len `q ≤ seq` z okamihu pred čítaním; SSE pokračuje za týmto `seq`.
+Ak zostali uložené riadky, `history.breaks` uvádza hranice za posledným známym `q`. `since` tam ukončí dávku
+a pri prechode vráti `lost=true`. SSE ohlási `gap.reason=unclean_restart` aj pri susedných číslach.
+`/api/feed` označí prvý viditeľný starší riadok `gap_after=true`. Počet stratených udalostí z RAM je neznámy;
+do `missing` patria len známe diery.
 
 ## PREMATCH – prenos zmien R5
 

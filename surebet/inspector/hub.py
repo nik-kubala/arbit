@@ -546,12 +546,14 @@ class Hub:
             with self._lock:
                 lanes, self._lanes = list(self._lanes.values()), {}
                 self._active.clear()
-            with ExitStack() as cleanup:
-                for ln in lanes:
-                    cleanup.callback(self._close_lane, ln)
-            if self._tmp:
-                shutil.rmtree(self.history_dir, ignore_errors=True)
-            self._closed = True
+            try:
+                with ExitStack() as cleanup:
+                    for ln in lanes:
+                        cleanup.callback(self._close_lane, ln)
+            finally:
+                self._closed = True
+                if self._tmp:
+                    shutil.rmtree(self.history_dir, ignore_errors=True)
 
     @staticmethod
     def _close_lane(ln: Lane) -> None:
