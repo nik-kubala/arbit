@@ -13,6 +13,7 @@ from copy import deepcopy
 from decimal import Decimal, InvalidOperation
 
 from ...server.collection_ops import BOOKS
+from .bettracker_accounts import _payment_existing
 from .bettracker_store import BetError, _json
 
 __all__ = ["apply", "effective_decisions"]
@@ -27,7 +28,7 @@ _NOT_SUBMITTED_FROM = ("planned", "preparing", "prepared", "awaiting_manual",
                        "unknown")
 _SUBMITTED_FROM = ("intent_recorded", "attempted", "unknown")
 _DEPENDENT_KINDS = ("decision", "credit", "accept", "reject", "not_submitted",
-                    "unknown", "submitted")
+                    "unknown", "submitted", "record_external")
 
 
 def _invalid(msg):
@@ -212,6 +213,15 @@ def _decisions(db, events, tid):
 
 def effective_decisions(db, tid):
     return _decisions(db, _load_events(db, tid), tid)
+
+
+def has_pending_reopen(db, tid):
+    """Nezávislé od administratívneho stavu kontroly aj od vyrovnanej istiny."""
+    return db.execute("""
+        SELECT 1 FROM events e WHERE e.ticket=? AND e.kind='decision'
+        AND json_extract(e.data,'$.reopen_pending')=1 AND e.reverses IS NULL
+        AND NOT EXISTS (SELECT 1 FROM events r WHERE r.reverses=e.seq) LIMIT 1
+    """, (tid,)).fetchone() is not None
 
 
 def _pending_math(tx, ticket):
@@ -466,6 +476,12 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
                           "ticket": tid, "kind": "decision", "seq": reopens_seq}
     if cost > math_["open_minor"] + excluded_cost:
         raise _invalid("Súčet rozhodnutých častí presahuje prijatú sumu")
+    if fields["result"] == "lost" and not reopens_seq and not extra_data and tx.db.execute("""
+        SELECT 1 FROM events WHERE ticket=? AND kind='decision'
+          AND json_extract(data,'$.result')='lost' AND json_extract(data,'$.unverified') IS NOT 1
+          AND json_extract(evidence,'$.reference')=? LIMIT 1
+    """, (tid, evidence.get("reference"))).fetchone():
+        raise _conflict("Každá časť prehry vyžaduje samostatnú referenciu dokladu", ticket=tid)
     event_data = {"op": op_id, "ticket": tid, "result": fields["result"],
                   "decided_us": fields["decided_us"], "cost_minor": cost}
     for k in ("reopens_seq", "debited_us", "debit_minor"):
@@ -510,7 +526,7 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
         else:
             seq = tx.event("decision", {**event_data, "reopen_pending": True},
                            op=op_id, ticket=tid, account=acct,
-                           effective_us=fields["decided_us"], evidence=evidence)
+                           effective_us=fields["debited_us"], evidence=evidence)
             if debit:
                 # doložený spätný odpis je skutočný pohyb hotovosti; rozpis
                 # istiny ostáva sporom, preto settled/open_cost nemeníme.
@@ -862,8 +878,7 @@ def _action_credit(tx, data):
     _eff = {d["seq"] for d in _decisions(tx.db, events, tid)}
     if dec_seq not in _eff:
         raise _transition("Rozhodnutie nie je efektívne")
-    pay = tx.db.execute("SELECT * FROM payments WHERE account=? AND reference=?",
-                        (acct, ref)).fetchone()
+    pay = _payment_existing(tx, acct, ref)
     if pay:
         orig = ev_by_seq.get(pay["event_seq"])
         if orig and orig["_active"] and orig["kind"] == "credit" \
@@ -1063,9 +1078,7 @@ def _action_legacy_confirm(tx, data):
         if ref in seen_refs:
             raise _conflict("Duplicitná referencia platby", ticket=tid)
         seen_refs.add(ref)
-        existing_pay = tx.db.execute(
-            "SELECT 1 FROM payments WHERE account=? AND reference=?",
-            (acct, ref)).fetchone()
+        existing_pay = _payment_existing(tx, acct, ref)
         if existing_pay:
             raise _conflict("Referencia platby už existuje", ticket=tid)
         existing_cred = tx.db.execute(
@@ -1173,13 +1186,13 @@ def _dep_evidence(dep):
     return ev if isinstance(ev, dict) and ev else None
 
 
-def _reversal_event(tx, e, reason):
+def _reversal_event(tx, e, reason, evidence=None):
     """Vlastný reverzný event pre jeden článok reťazca (entries negované)."""
     seq = tx.event("correct",
                    {"target_seq": e["seq"], "reason": reason,
                     "replaces_kind": e["kind"]},
                    op=e["op"], ticket=e["ticket"], account=e["account"],
-                   effective_us=e["effective_us"], evidence=None,
+                   effective_us=e["effective_us"], evidence=evidence,
                    reverses=e["seq"])
     for en in _entries_of(tx, e["seq"]):
         tx.entry(seq, en["account"], en["ticket"], kind="correction_reversal",
@@ -1263,6 +1276,16 @@ def _replay_dependent(tx, dep, evidence, *, head=False, merged=None,
         r = _do_decision(tx, ticket, ddata, ev, extra_data=extra)
         replay_map[dep["seq"]] = r["seq"]
         return r
+    if kind == "record_external":
+        submission = ddata.get("submission")
+        if submission == "accepted":
+            return _do_accept(tx, ticket, ddata, ev, event_kind=kind, check_transition=False,
+                              settled_basis=settled_basis, extra_data=dict(extra, submission=submission))
+        if submission == "rejected":
+            return _do_reject(tx, ticket, ddata, ev, event_kind=kind, extra_data=extra)
+        if submission == "unknown":
+            return _do_unknown(tx, ticket, ddata, ev, event_kind=kind, extra_data=extra, replay=True)
+        raise _transition("Nejednoznačný externý doklad nemožno prehrať")
     if kind == "accept":
         _live = _hold_amount(tx, dep["ticket"])
         return _do_accept(tx, ticket, ddata, ev, check_transition=False,
@@ -1330,6 +1353,8 @@ def _action_correct(tx, data):
     for k in ("op", "ticket", "account"):
         if k in replacement and replacement[k] != head.get(k):
             raise _conflict("replacement mení identitu cieľa", ticket=tid)
+    if head["kind"] == "adjust" and replacement.get("review", head["_data"]["review"]) != head["_data"]["review"]:
+        raise _conflict("Oprava úpravy musí zachovať pôvodnú kontrolu")
     merged = deepcopy(head["_data"])
     for k, v in replacement.items():
         if k in ("op", "ticket", "account", "evidence"):
@@ -1364,6 +1389,15 @@ def _action_correct(tx, data):
         return {"seq": seq, "disputed": True}
     chain = [head] + dependents
 
+    if head["kind"] in ("cash", "adjust", "credit"):
+        # The correction proof belongs to the reversal. Only a separate receipt
+        # inside replacement can change the movement's own reference.
+        original = _dep_evidence(head) or {}
+        evidence = replacement.get("evidence") or original or evidence
+        ref = evidence.get("reference")
+        if ref != original.get("reference") and _payment_existing(tx, acct, ref):
+            raise _conflict("Referencia platby už existuje", ticket=tid)
+
     old_payments = {}
     for e in chain:
         r = tx.db.execute("SELECT * FROM payments WHERE event_seq=?",
@@ -1375,7 +1409,7 @@ def _action_correct(tx, data):
     # effective_us; payment projekcie článkov sa odstránia (obnoví replay).
     correct_seq = None
     for e in reversed(chain):
-        s = _reversal_event(tx, e, data.get("reason"))
+        s = _reversal_event(tx, e, data.get("reason"), data["evidence"] if e is head else None)
         if e["seq"] == head["seq"]:
             correct_seq = s
         tx.db.execute("DELETE FROM payments WHERE event_seq=?", (e["seq"],))
@@ -1429,7 +1463,7 @@ def _action_correct(tx, data):
                                    old_payments=old_payments)
     replayed = 0
     for dep in dependents:
-        if head["kind"] == "submitted" and dep["kind"] in ("unknown", "accept"):
+        if head["kind"] == "submitted" and dep["kind"] in ("unknown", "accept", "record_external"):
             # Aj verdikt môže obsahovať kópiu opraveného údaja o pokuse.
             for key in ("submitted_us", "attempted_minor"):
                 if key in replacement and key in dep["_data"]:

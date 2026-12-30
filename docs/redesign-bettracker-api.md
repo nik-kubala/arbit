@@ -184,10 +184,19 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   kontroly, výsledky príkazov a audit. Oprava potrebuje pôvodné `seq`, dôvod,
   doklad a náhradu; reverz nemení pôvodnú udalosť. Nevkladaj osobné doklady,
   cookies ani odkazy na reláciu, len typ, referenciu a čas dôkazu.
+- Pri `cash`, `adjust` a `credit` patrí `correct.evidence` oprave. Zmenu referencie
+  pohybu uveď výslovne v `replacement.evidence`; pôvodná ostáva rezervovaná na účte.
+  Každá čiastková prehra na tikete potrebuje vlastnú referenciu. Oprava neistého
+  pokusu prehrá aj neskôr pripojené doklady `record_external`.
+- Snímka z výpisu vyžaduje jediný účet, platný riadok, zhodnú stávkovku, menu,
+  mierku a jednoznačný čas. Ručné pozorovanie bez `row_id` má zdroj `manual`.
+  Ak neskorší zápis zmení hotovosť k času zhody vrátane, po celom príkaze sa
+  `reconciled_us` vymaže. Znova porovnaj výpis. Budúci čas nikdy nie je čerstvý.
 - `adjust` účtuje rozdiel k `observed_us` výpisu. Musí sedieť s pôvodnou
   nezhodou aj s aktuálnou knihou k tomuto času. Ak sa rozdiel zmenil alebo už
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
-  Pri rovnakom čase rozhoduje poradie `seq` vrátane náhrad úpravy.
+  Pri rovnakom čase rozhoduje poradie `seq` vrátane náhrad úpravy. Oprava
+  zachováva pôvodné `review`, aj keď stornuje celý rozdiel.
 - Výkazy používajú `Europe/Bratislava`, týždeň od pondelka, dátumy `[od, do)`.
   Pri dvojznačnom čase zvoľ posun. Obrat patrí do dátumu prijatia, výsledok do
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×
@@ -197,7 +206,9 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   alebo zaúčtovaného pohybu vyrovnania k `as_of_seq`. Zmena výsledku ponechá
   v knihe pôvodné pripísanie či automatickú prehru aj všetky odpisy vrátane
   odpisu s nulovou zmenou hotovosti. Pri `correct` platia časy náhrad.
-  Denný výkaz ponechá každý pohyb v jeho dni. Kým je oprava sporná, výsledok
+  Odpis patrí do dňa `debited_us`, verdikt do `decided_us`. Čiastočný odpis
+  najprv oprav cez `correct` podľa konečného dokladu, potom vyrieš `reopen_partial`.
+  Samotné uzavretie kontroly nestačí na `close`. Kým je oprava sporná, výsledok
   aj rozklad chýbajú a operácia sa počíta medzi nevyrovnané. Pri stránkovaní
   zachovaj filtre aj `as_of_seq` z prvej strany, aby stav, plán a otvorené
   kontroly patrili k tej istej chvíli.

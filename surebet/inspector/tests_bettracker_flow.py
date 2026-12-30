@@ -185,6 +185,8 @@ def blocked_continuation(f, cause):
 
 
 def external_overlap(f):
+    # Keep the acceptance strictly after the opening statement so quote tests native overlap.
+    f.refresh(1)
     a = f.accounts[0]
     fields = f.selection['legs'][0]
     native = dict(zip(('bookmaker', 'source', 'fixture', 'market_id', 'selection_id', 'outcome'), fields))

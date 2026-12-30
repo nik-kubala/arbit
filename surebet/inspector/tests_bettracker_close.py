@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from .redesign.bettracker_accounts import _book_at
 from .redesign.bettracker_schema import migrate
 from .redesign.bettracker_store import BetError, BetStore, Ledger
 from .redesign.tests_bettracker import _ROWS, _payload, _resolve
@@ -31,8 +32,8 @@ class CloseTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.path = self.root / 'v2.db'
 
-    def open_book(self):
-        self.book = self.enterContext(Ledger(self.path, now=lambda: NOW))
+    def open_book(self, now=NOW):
+        self.book = self.enterContext(Ledger(self.path, now=lambda: now))
 
     def detail(self):
         return self.book.read('operations', {'id': self.op})['items'][0]
@@ -190,16 +191,24 @@ class CloseTests(unittest.TestCase):
                           accepted_us=?, accepted_odds='2', external_id='orphan' WHERE id=?""", (START, ticket))
         self.blocked()
 
-    def external_split(self):
+    def external(self, now=NOW, *, unknown=False):
         migrate(None, self.path, now=START)
-        self.open_book()
+        self.open_book(now)
         account = configure(self.book, 'fortuna', START)
         data = dict(account=account, submission='accepted', details=acceptance(0, 2000),
                     snapshot=dict(sport='tennis', home='A', away='B', canonical_market='h2h'),
-                    native=dict(bookmaker='fortuna', outcome='home', description='test'))
+                    native=dict(bookmaker='fortuna', outcome='home', description='test', source='manual',
+                                fixture='fixture', market_id='market', selection_id='selection'))
+        if unknown:
+            data.update(submission='unknown', details=dict(reason='neisté', effective_us=START,
+                                                          upper_minor=2000, evidence=proof('unknown')))
         version = self.book.read('overview')['accounts'][0]['version']
         cmd = request('record_external', data, accounts={account: version})
         self.op = self.book.apply('owner', cmd)['detail']['op']
+        return data
+
+    def external_split(self, now=NOW):
+        self.external(now)
         self.apply('decision', **decision(800))
         self.blocked()
         seq = self.apply('decision', **decision(1200, 'void'))['detail']['seq']
@@ -216,6 +225,102 @@ class CloseTests(unittest.TestCase):
         self.correct(0, pending['seq'], dict(debit, debit_minor=1200))
         self.blocked()
         self.resolve('reopen_partial')
+        self.close_operation()
+
+    def test_partial_debit_cannot_be_resolved_administratively(self):
+        credit = self.external_split()
+        debit = decision(1200, reopens_seq=credit, debit_minor=500, debited_us=START + 4, decided_us=START + 3)
+        pending = self.apply('decision', **debit)['detail']
+        with self.assertRaises(BetError) as err:
+            self.resolve('reopen_partial')
+        self.assertEqual(err.exception.code, 'invalid_transition')
+        self.blocked()
+        self.correct(0, pending['seq'], dict(debit, debit_minor=1200))
+        self.resolve('reopen_partial')
+        self.close_operation()
+
+    def test_previously_resolved_review_cannot_hide_active_debit(self):
+        credit = self.external_split()
+        debit = decision(1200, reopens_seq=credit, debit_minor=500, debited_us=START + 4, decided_us=START + 3)
+        pending = self.apply('decision', **debit)['detail']
+        # Projekcia starej knihy, v ktorej operátor smel predčasne vyriešiť kontrolu.
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE reviews SET resolved_seq=opened_seq WHERE reason='reopen_partial'")
+        self.blocked()
+        self.correct(0, pending['seq'], dict(debit, debit_minor=1200))
+        self.close_operation()
+
+    def test_partial_debit_uses_debit_time_across_local_midnight_and_correction(self):
+        midnight = 1_700_002_800_000_000  # 15. 11. 2023, Europe/Bratislava
+        credit = self.external_split(midnight + 10)
+        account = self.detail()['tickets'][0]['account']
+        with self.book.locked() as db:
+            before = _book_at(db, account, midnight - 1)
+        debit = decision(1200, reopens_seq=credit, debit_minor=500, debited_us=midnight, decided_us=midnight - 1)
+        pending = self.apply('decision', **debit)['detail']
+        with self.book.locked() as db:
+            self.assertTrue(_book_at(db, account, midnight - 1) == before)
+            self.assertTrue(_book_at(db, account, midnight) == before - debit['debit_minor'])
+        pin = self.book.read('audit')['as_of_seq']
+        self.correct(0, pending['seq'], dict(debit, debit_minor=1200, debited_us=midnight + 1))
+        with self.book.locked() as db:
+            self.assertTrue(_book_at(db, account, midnight) == before)
+            self.assertTrue(_book_at(db, account, midnight + 1) == before - debit['cost_minor'])
+        old, = self.book.read('tickets', {'op': self.op, 'as_of_seq': pin})['items']
+        self.assertEqual(old['reopen_debits'][0]['at_us'], midnight)
+        self.assertEqual(self.detail()['tickets'][0]['decided_us'], midnight - 1)
+
+    def test_correction_replays_attached_external_acceptance(self):
+        data = self.external(unknown=True)
+        tid = self.detail()['tickets'][0]['id']
+        identity = dict(op=self.op, ticket=tid)
+        seq = self.apply('unknown', **identity, **data['details'])['detail']['seq']
+        self.apply('record_external', **identity, **dict(data, submission='accepted', details=acceptance(0, 2000)))
+        self.correct(0, seq, dict(data['details'], reason='opravené'))
+        ticket, = self.detail()['tickets']
+        self.assertEqual((ticket['submission'], ticket['hold_minor'], ticket['open_minor']), ('accepted', 0, 2000))
+        with self.book.locked() as db:
+            self.assertEqual(db.execute('SELECT provider_state FROM attempts WHERE ticket=?', (tid,)).fetchone()[0],
+                             'accepted')
+            self.assertEqual(tuple(db.execute('SELECT SUM(held), SUM(turnover), SUM(open_cost), SUM(cash) '
+                                              'FROM entries WHERE ticket=?', (tid,)).fetchone()), (0, 2000, 2000, -2000))
+        listed, = self.book.read('tickets', {'op': self.op})['items']
+        self.assertEqual((listed['submission'], listed['hold_minor']), ('accepted', 0))
+
+    def test_correction_replays_external_uncertainty_then_rejection(self):
+        data = self.external(unknown=True)
+        identity = dict(op=self.op, ticket=self.detail()['tickets'][0]['id'])
+        seq = self.apply('unknown', **identity, **data['details'])['detail']['seq']
+        self.apply('record_external', **identity, **dict(data, details=dict(data['details'], upper_minor=2100)))
+        rejection = dict(reason='zamietnuté', effective_us=START + 1, evidence=proof('rejected'))
+        self.apply('record_external', **identity, **dict(data, submission='rejected', details=rejection))
+        fixed = self.correct(0, seq, dict(data['details'], reason='opravené'))
+        self.assertEqual(fixed['detail']['replayed'], 2)
+        ticket, = self.detail()['tickets']
+        self.assertEqual((ticket['submission'], ticket['hold_minor'], ticket['upper_minor']), ('rejected', 0, 2100))
+
+    def test_loss_part_requires_distinct_receipt_on_same_ticket(self):
+        self.external()
+        loss = decision(1000)
+        self.apply('decision', **loss)
+        with self.assertRaises(BetError) as err:
+            self.apply('decision', **loss)
+        self.assertEqual(err.exception.code, 'external_conflict')
+        self.blocked()
+        self.apply('decision', **dict(loss, evidence=proof('second-part')))
+        self.close_operation()
+
+    def test_credit_reference_stays_reserved_after_explicit_replacement(self):
+        credit = self.external_split()
+        ticket, = self.detail()['tickets']
+        seq = next(d['seq'] for d in ticket['decisions'] if d['result'] == 'void')
+        replacement = dict(decision_seq=seq, cost_minor=1200, gross_minor=1200, fee_minor=0,
+                           credited_us=START + 2, evidence=proof('corrected-refund'))
+        self.correct(0, credit, replacement)
+        with self.assertRaises(BetError) as err:
+            self.apply('cash', account=ticket['account'], kind='deposit', amount_minor=1200,
+                       effective_us=START + 2, evidence=proof('refund'))
+        self.assertEqual(err.exception.code, 'external_conflict')
         self.close_operation()
 
     def test_full_reversal_needs_new_credit_and_counts_its_sign(self):

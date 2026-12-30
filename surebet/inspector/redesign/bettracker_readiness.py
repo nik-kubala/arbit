@@ -409,7 +409,7 @@ def readiness_report(
     accounts_rows: list[dict] | None = None,
 ) -> dict:
     """Build complete Readiness Center (`GET /v2/readiness`) payload."""
-    from .bettracker_accounts import accounts as _accounts_fn
+    from .bettracker_accounts import accounts as _accounts_fn, statement_fresh as is_fresh
 
     now_us = int(now_us)
     ctl = dict(db.execute("SELECT * FROM control WHERE id=1").fetchone())
@@ -505,9 +505,7 @@ def readiness_report(
         max_age_s = rules.get("max_balance_age_s") if has_policy else None
         rec_us = acc.get("reconciled_us")
         age_s = max(0, (now_us - int(rec_us)) // US) if rec_us is not None else None
-        statement_fresh = bool(
-            rec_us is not None and (max_age_s is None or (age_s is not None and age_s <= int(max_age_s)))
-        )
+        statement_fresh = is_fresh(rec_us, now_us, max_age_s)
         open_revs = open_reviews_by_acc.get(aid, 0)
         unk_cnt = unknown_by_acc.get(aid, 0)
         total_unknown_tickets += unk_cnt

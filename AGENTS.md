@@ -105,6 +105,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   `python -m surebet.tests` isolates each suite (default up to 6 workers); use `--jobs 1` for serial
   diagnostics and `--list` for the same manifest. Keep the release self-test serial, including older launchers.
   Test the runner via `python -m unittest surebet.tests_runner`.
+- Výpisy BetTrackera, spätne účinné pohyby a referencie po oprave over cez
+  `python -m surebet.inspector.tests_bettracker_accounting`.
 - Pri zmene [uzavretia BetTrackera](docs/redesign-bettracker-api.md#kontá-a-účtovanie) over ponuku aj zápis
   medzi dvoma opravami cez `python -m surebet.inspector.tests_bettracker_close`.
 - [Kurzor kanála Inspectora](docs/SHARED_CONTRACTS.md#prematch--výpočet-a-história-r5): pri zmenách histórie

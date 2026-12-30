@@ -226,6 +226,11 @@ def ensure_health_reviews(tx, account):
     return created
 
 
+def statement_fresh(reconciled_us, now_us, max_age_s=None):
+    return (reconciled_us is not None and reconciled_us <= now_us
+            and (max_age_s is None or now_us - reconciled_us <= max_age_s * 1_000_000))
+
+
 def accounts(db, now_us, *, exclude_op=None):
     """Overview account rows per contract (all §6 constraints)."""
     rows = []
@@ -272,11 +277,8 @@ def accounts(db, now_us, *, exclude_op=None):
             if not (acc["currency"] == "EUR" and acc["scale"] == 2):
                 add("currency", "EUR/2", f"{acc['currency']}/{acc['scale']}")
             max_age_us = rules["max_balance_age_s"] * 1_000_000
-            if acc["reconciled_us"] is None:
-                add("reconciled_us", max_age_us, None)
-            elif now_us - acc["reconciled_us"] > max_age_us:
-                add("reconciled_us", max_age_us,
-                    max(0, acc["reconciled_us"] + max_age_us - now_us))
+            if not statement_fresh(acc["reconciled_us"], now_us, rules["max_balance_age_s"]):
+                add("reconciled_us", max_age_us, None if acc["reconciled_us"] is None else 0)
             limit_rows = [
                 ("turnover_day", rules["turnover_day"] - today["turnover"] - held_lim),
                 ("turnover_week", rules["turnover_week"] - week["turnover"] - held_lim),
@@ -366,7 +368,16 @@ def _validate_rules(rules):
 def _payment_existing(tx, account, reference):
     row = tx.db.execute("SELECT * FROM payments WHERE account=? AND reference=?",
                         (account, reference)).fetchone()
-    return dict(row) if row else None
+    if row:
+        return dict(row)
+    # payments contains only the current projection. Retired receipt references
+    # remain reserved in the immutable journal, including pre-upgrade corrections.
+    if tx.db.execute("""
+        SELECT 1 FROM events WHERE account=? AND kind IN ('cash','adjust','credit')
+          AND json_extract(evidence,'$.reference')=? LIMIT 1
+    """, (account, reference)).fetchone():
+        raise _conflict("Referencia patrí k skoršej platbe. Overte pôvodný doklad.")
+    return None
 
 
 def _payment_event(tx, event_seq):
@@ -463,7 +474,7 @@ def _status(tx, data):
             raise BetError("not_actionable", 422,
                            "Aktivácia vyžaduje zosúladený výpis")
         _, rules = _policy(tx.db, acc)
-        if rules and tx.now - row["reconciled_us"] > rules["max_balance_age_s"] * 1_000_000:
+        if not statement_fresh(row["reconciled_us"], tx.now, rules and rules["max_balance_age_s"]):
             raise BetError("not_actionable", 422, "Rekonciliácia účtu je zastaraná")
     if target == "restricted":
         tx.db.execute("UPDATE accounts SET status=?, reconciled_us=NULL WHERE id=?",
@@ -528,6 +539,26 @@ def _book_at(db, account, observed_us):
         f" WHERE x.account=? AND {_EFFECTIVE} AND e.effective_us<=?",
         (account, observed_us)).fetchone()
     return row["c"]
+
+
+def recheck_reconciliation(db, request_id, account):
+    """Compare the final book, including all reversals and replacements, at the matched cutoff."""
+    row = db.execute("""
+        SELECT a.reconciled_us, (
+          SELECT e.data FROM events e WHERE e.account=a.id AND e.kind='reconcile'
+            AND e.effective_us=a.reconciled_us AND json_extract(e.data,'$.matched')=1
+          ORDER BY e.seq DESC LIMIT 1
+        ) AS proof FROM accounts a
+        WHERE a.id=? AND a.reconciled_us IS NOT NULL AND EXISTS (
+          SELECT 1 FROM events e JOIN entries x ON e.seq=x.seq
+          WHERE e.request_id=? AND x.account=a.id AND x.cash<>0 AND e.effective_us<=a.reconciled_us
+        )""", (account, request_id)).fetchone()
+    if row is None:
+        return
+    observed, proof = row
+    statement = json.loads(proof).get("statement_minor") if proof else None
+    if not _is_int(statement) or statement != _book_at(db, account, observed):
+        db.execute("UPDATE accounts SET reconciled_us=NULL WHERE id=?", (account,))
 
 
 def _reconcile(tx, data):

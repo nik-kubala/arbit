@@ -152,7 +152,10 @@ class Transaction:
         return rid
 
     def finish(self):
+        from .bettracker_accounts import recheck_reconciliation
         for account in list(self.touched['accounts']):
+            if self.lines:
+                recheck_reconciliation(self.db, self.request_id, account)
             if self.db.execute('SELECT SUM(cash-held)<0 FROM entries WHERE account=?', (account,)).fetchone()[0] and not self.db.execute(
                     "SELECT 1 FROM reviews WHERE account=? AND reason='overdrawn' AND resolved_seq IS NULL", (account,)).fetchone():
                 self.review('overdrawn', self.event('overdrawn', {}, account=account), account=account)
