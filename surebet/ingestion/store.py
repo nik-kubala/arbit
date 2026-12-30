@@ -24,7 +24,7 @@ from dataclasses import dataclass, fields, replace
 
 from ..identity import exact_name, participant_parts
 from .contract import (CLOCK_AHEAD_SEC, DELTA, OPEN, SNAPSHOT, Batch, Coverage, Fixture, Health, Market,
-                       Selection, _finite, batch_problems, fixture_problems, market_confirmed_at,
+                       Selection, _finite, _batch_problems, _ReceiptIndex, fixture_problems, market_confirmed_at,
                        market_problems, selection_stamp, _Stamp)
 
 _INF = math.inf
@@ -85,12 +85,12 @@ def _matches_receipts(current, candidate, wanted):
             continue
         if (type(new) is not Selection or type(new.extra) is not _Stamp or not old.offered
                 or old != new or len(old.extra) != 1 or "confirmed_at" not in old.extra
-                or type(new.price) is not type(old.price) or change[0] != old.price
-                or change[1] != old.role or type(change[2]) is not type(new.extra.confirmed_at)
-                or change[2] != new.extra.confirmed_at):
+                or type(new.price) is not type(old.price) or change[3] != old.price
+                or change[4] != old.role or type(change[5]) is not type(new.extra.confirmed_at)
+                or change[5] != new.extra.confirmed_at):
             return False
         previous = selection_stamp(old)
-        if previous is None or change[2] <= previous:
+        if previous is None or change[5] <= previous:
             return False
         remaining -= 1
     return not remaining
@@ -190,7 +190,8 @@ class _Entry:
     mrev: int = 0   # revízia posledného potvrdenia jednotlivého trhu (`market_confirmed`)
     mconf: dict[str, int] | None = None   # ID trhu -> revízia jeho posledného potvrdenia
     safe_markets: bool = False  # True = tuple(Market) s tuple(Selection), hĺbkovo nemenné pre bad_markets
-    receipts: dict[tuple[int, int], int] | None = None  # positions within this immutable content revision
+    # Počet trhov je v rámci revízie obsahu pevný. Nový obsah vždy dostane nový _Entry.
+    receipts: dict[int, int] | None = None  # výber * počet trhov + trh -> revízia
     tracked_revision: tuple[int, str, int] | None = None  # lazy, survives only exact retransmissions
 
 
@@ -412,7 +413,8 @@ class OddsStore:
 
     def apply(self, b: Batch, *, validated: dict[str, Fixture | None] | None = None) -> Applied:
         """Voliteľný výstup pre históriu: posledný výsledok validácie každého zápasu v tejto dávke."""
-        bad = batch_problems(b)
+        receipts = _ReceiptIndex()
+        bad = _batch_problems(b, receipts)
         if (not isinstance(b, Batch) or not isinstance(b.bookmaker, str) or not b.bookmaker
                 or not isinstance(b.source, str) or not b.source):
             return Applied(REJECTED, "; ".join(bad))
@@ -476,8 +478,8 @@ class OddsStore:
                         self._dirty(src)
                 if b.market_confirmed:
                     self._market_confirmed(src, b, now, validated)
-                if b.selection_confirmed:
-                    self._selection_confirmed(src, b, now)
+                if receipts.by_fixture:
+                    self._selection_confirmed(src, b, receipts.current(now, b.at))
             seen_in_batch: dict[str, float] = {}
             for fx in b.fixtures:
                 fid = getattr(fx, "id", None)
@@ -709,18 +711,15 @@ class OddsStore:
             if validated is not None:
                 validated[fid] = e.fixture
 
-    def _selection_confirmed(self, src, batch, now):
+    def _selection_confirmed(self, src, batch, updates):
         """Overlay native evidence only. No market/fixture clock, price, continuity or TTL change."""
-        updates = {}
         hints = getattr(batch, "_local_selections", None)
-        for fid, mid, sid, price, role, at in batch.selection_confirmed:
-            if at <= now and at <= batch.at:
-                updates.setdefault(fid, {}).setdefault(mid, {})[sid] = (price, role, at)
         for fid, by_market in updates.items():
             entry = src.entries.get(fid)
             if not entry or entry.fixture.live or entry.fixture.status != OPEN:
                 continue
             fx = entry.fixture
+            width = len(fx.markets)
             markets = None
             for i, m in enumerate(fx.markets):
                 wanted = by_market.get(m.id)
@@ -734,17 +733,24 @@ class OddsStore:
                     if not change:
                         continue
                     if not shared:
-                        if not s.offered or change[0] != s.price or change[1] != s.role:
+                        if not s.offered or change[3] != s.price or change[4] != s.role:
                             continue
-                        stamp = selection_stamp(s)
-                        at = change[2]
-                        if stamp is None or at <= stamp:
-                            continue
-                        extra = dict(s.extra)
-                        if "cdp" in extra:
-                            extra["cdp"] = {**extra["cdp"], "confirmed_at": at}
-                        if "confirmed_at" in extra:
-                            extra["confirmed_at"] = at
+                        at = change[5]
+                        metadata = s.extra
+                        if (type(metadata) is dict and len(metadata) == 1
+                                and type(stamp := metadata.get("confirmed_at")) is float):
+                            if not 0.0 < stamp < _INF or at <= stamp:
+                                continue
+                            extra = {"confirmed_at": at}
+                        else:
+                            stamp = selection_stamp(s)
+                            if stamp is None or at <= stamp:
+                                continue
+                            extra = dict(metadata)
+                            if "cdp" in extra:
+                                extra["cdp"] = {**extra["cdp"], "confirmed_at": at}
+                            if "confirmed_at" in extra:
+                                extra["confirmed_at"] = at
                         if sels is None:
                             sels = list(m.selections)
                         sels[j] = Selection(s.id, s.name, s.price, s.status, s.role, extra)
@@ -753,7 +759,7 @@ class OddsStore:
                         rev = self._bump()
                         if entry.receipts is None:
                             entry.receipts = {}
-                    entry.receipts[i, j] = rev
+                    entry.receipts[j * width + i] = rev
                 if sels is not None:
                     markets[i] = _clone_market(m, tuple(sels), m.confirmed_at)
             if markets is not None:
@@ -1253,8 +1259,10 @@ class OddsStore:
                     fixtures.append(src.masked.get(fid, e.fixture))
                     continue
                 if e.receipts:
-                    for (i, j), rev in e.receipts.items():
+                    width = len(e.fixture.markets)
+                    for position, rev in e.receipts.items():
                         if rev > after:
+                            j, i = divmod(position, width)
                             m = e.fixture.markets[i]
                             s = m.selections[j]
                             receipts.append((fid, m.id, s.id, s.price, s.role, selection_stamp(s)))

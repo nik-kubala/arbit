@@ -357,6 +357,9 @@ class _Stamp(Mapping):
 
 def selection_stamp(s: Selection) -> float | None:
     """Only explicit evidence; legacy captures have no request provenance."""
+    if type(s.extra) is _Stamp:
+        at = s.extra.confirmed_at
+        return at if _finite(at) and at > 0 else None
     cdp = s.extra.get("cdp")
     at = s.extra.get("confirmed_at")
     if cdp is not None:
@@ -369,19 +372,79 @@ def selection_stamp(s: Selection) -> float | None:
     return at if _finite(at) and at > 0 else None
 
 
-def _check_receipts(rows) -> bool:
+class _ReceiptIndex:
+    """Platí iba pre jedno apply; po získaní zámku sa ešte overí čas."""
+    __slots__ = ("by_fixture", "ordered", "latest")
+
+    def __init__(self):
+        self.by_fixture = {}
+        self.ordered = []
+        self.latest = 0.
+
+    def current(self, now, batch_at):
+        if (type(now) in (float, int) and type(batch_at) in (float, int)
+                and self.latest < _INF and self.latest <= now and self.latest <= batch_at):
+            return self.by_fixture
+        # Poradie revízií určuje prvý platný riadok zápasu, nie prvý budúci.
+        self.by_fixture.clear()
+        for row in self.ordered:
+            fid, mid, sid, _, _, at = row
+            if at <= now and at <= batch_at:
+                self.by_fixture.setdefault(fid, {}).setdefault(mid, {})[sid] = row
+        return self.by_fixture
+
+
+def _check_receipts(rows, index=None) -> bool:
     if not isinstance(rows, (tuple, list)):
         return False
-    seen = set()
+    # Pri čítaní stačia kľúče aktuálneho zápasu. Pri zápise ponechaj celý
+    # index pre store, aby ho nemusel znova zostavovať pod zámkom.
+    seen_fids = set()
+    unordered = False
+    ordered = index.ordered if index is not None else []
+    latest = 0.
+    last_fid = last_mid = None
     for row in rows:
         if not isinstance(row, tuple) or len(row) != 6:
             return False
         fid, mid, sid, price, role, at = row
         if (not fid or not mid or not sid or type(fid) is not str or type(mid) is not str or type(sid) is not str
-                or not valid_price(price) or (role is not None and type(role) is not str)
-                or not _finite(at) or at <= 0 or row[:3] in seen):
+                or (role is not None and type(role) is not str)):
             return False
-        seen.add(row[:3])
+        if type(price) is float and type(at) is float:
+            if not (1.0 < price < _INF and 0.0 < at < _INF):
+                return False
+            if at > latest:
+                latest = at
+        else:
+            if not valid_price(price) or not _finite(at) or at <= 0:
+                return False
+            latest = _INF  # iné číselné typy porovnaj po jednom
+        if fid != last_fid:
+            if index is None:
+                if fid in seen_fids:
+                    unordered = True
+                seen_fids.add(fid)
+                markets = {}
+            else:
+                markets = index.by_fixture.setdefault(fid, {})
+            last_fid, last_mid = fid, None
+        if mid != last_mid:
+            cells = markets.setdefault(mid, {})
+            last_mid = mid
+        if sid in cells:
+            return False
+        if type(row) is not tuple:
+            row = (fid, mid, sid, price, role, at)
+        cells[sid] = row
+        ordered.append(row)
+    if unordered:
+        # Riadky toho istého zápasu môžu prísť aj vo viacerých blokoch.
+        seen_fids.clear()
+        markets.clear()
+        return len({row[:3] for row in ordered}) == len(ordered)
+    if index is not None:
+        index.latest = latest
     return True
 
 
@@ -532,6 +595,10 @@ def bad_markets(fx: Fixture) -> dict[str, list[str]]:
 
 def batch_problems(b: Batch) -> list[str]:
     """Chyby obálky (celá dávka sa odmietne). Chyby jednotlivých zápasov rieši store po jednom."""
+    return _batch_problems(b, None)
+
+
+def _batch_problems(b: Batch, receipts: _ReceiptIndex | None) -> list[str]:
     if not isinstance(b, Batch):
         return ["neplatná dávka"]
     out = []
@@ -583,7 +650,7 @@ def batch_problems(b: Batch) -> list[str]:
                     and _finite(x[2]) and x[2] > 0):
                 out.append("neplatné market_confirmed")
                 break
-    if b.selection_confirmed != () and not _check_receipts(b.selection_confirmed):
+    if b.selection_confirmed != () and not _check_receipts(b.selection_confirmed, receipts):
         out.append("neplatné selection_confirmed")
     if not _finite(b.at):
         out.append("chýba čas dávky")
