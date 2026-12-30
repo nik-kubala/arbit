@@ -4775,7 +4775,9 @@ class ArbSearch:
             rec = row["rec"]
             legs = rec.get("legs") or []
             ev = rec.get("event") or {}
-            if (row["group_key"] in shown or ev.get("live") or not legs
+            # Inspector používa aktuálne poradie účastníkov, Scanner drží kľúč od začiatku epizódy.
+            observed = rec.get("observed_group_key") or row["group_key"]
+            if (observed in shown or ev.get("live") or not legs
                     or not all(l.get("bookmaker") and l.get("source") and l.get("fixture") and l.get("market_id")
                                and l.get("selection_id") for l in legs)):
                 continue
@@ -4805,7 +4807,7 @@ class ArbSearch:
                             "event": ev, "legs": out_legs, "identity_verified": bool(rec.get("identity_verified")),
                             "settlement": rec.get("settlement"), "klass": rec.get("klass"),
                             "publication_verified": False})     # čakajúci nikdy nie overený, nech zapísal čokoľvek
-                shown.add(row["group_key"])        # rows: najnovší `last` prvý → jedna karta na skupinu
+                shown.add(observed)        # rows: najnovší `last` prvý → jedna karta na skupinu
         return out
 
     def leg_view(self, book, source, fid, mid, sid):

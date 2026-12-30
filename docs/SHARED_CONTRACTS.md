@@ -18,6 +18,8 @@ V druhom behu Scannera s `exclude=SILENT_BOOKS` sa využíva iba `confirmed`. Pr
 
 Inspector pri nezmenenom otvorenom trhu počíta potvrdenia bez druhej mapy výberov. Skratka platí len po validácii jedinečných ID a zhode stavu a výberov. Zmeny, pozastavenie a návrat trhu naďalej posudzuje história osobitne.
 
+Scanner zachováva `group_key` aktívnej epizódy: trh, fázu a zoradené šestice `(bookmaker, source, outcome, fixture, market_id, selection_id)`. Otočenie účastníkov musí doložiť matcher pre každú nohu. Scanner spolu otočí názvy strán, trh aj výsledky vrátane čiar a intervalov. Neúplný dôkaz alebo nevratný zápis trhu ponechá v pôvodnom tvare. Pri otočení nesie snapshot navyše `observed_group_key` pre porovnanie s aktuálnym nálezom Inspectora. Po zániku začína nový výskyt vo vlastnom poradí. SQLite schéma, čítanie a import starých kľúčov zostávajú rovnaké; migrácia sa nevyžaduje a staré výskyty sa spätne nezlučujú.
+
 ## PREMATCH – prenos zmien R5
 
 `GET /odds/v1/changes` zachováva JSON aj pôvodný NDJSON. Pri `Accept: application/vnd.surebet.odds-stream+ndjson` môže čítač pridať `X-Odds-Vector: scanner:-` alebo `inspector:-`. Producent podporujúci vektory odpovie typom `application/vnd.surebet.market-vector-v1+ndjson` a hlavičkou `X-Odds-Vector: základ:nový_token`. Token z poslednej úplnej odpovede nahradí v ďalšej požiadavke `-` len pre tú istú adresu, zdroj, epochu a kurzor.

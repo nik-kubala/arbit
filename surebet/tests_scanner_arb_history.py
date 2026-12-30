@@ -1,5 +1,8 @@
 """Detekcia v Scanneri prežije odmietnutie, opakovanie skenu aj nový proces."""
 import tempfile
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from datetime import datetime, timezone
 from types import SimpleNamespace as NS
@@ -70,6 +73,232 @@ def run():
     test_fallback_keys_and_defaults()
     test_run_inheritance_and_wrapper_failsafe()
     test_graceful_shutdown_interrupts_only_own_run()
+    test_founder_flip_spool()
+    test_founder_flip_markets_and_opposites()
+    test_founder_flip_legacy_archive()
+    test_founder_flip_requires_evidence()
+    test_founder_flip_pending()
+    test_founder_flip_revalidation_order()
+
+
+def _founders():
+    from . import publication_tests as pt
+    return [pt._case(pt._duo(extra_founder=flip)) for flip in (False, True)]
+
+
+def test_founder_flip_spool():
+    """Jeden čas pre matcher, bránu, skeny a FIFO, vrátane pre-gate identity_verified=False."""
+    from functools import partial
+    from unittest import TestCase
+    from unittest.mock import patch
+    from . import publication, publication_tests as pt, scanner_arb_history as sah
+    from .ingestion.refresh import STATUS_REFRESHED
+    from .inspector import analytics_overview, arb_analytics, archive_browse, telegram_digest
+    from .inspector.arb_history import ArbHistory, _decode, group_key
+
+    a, b = _founders()
+    assert a[3].home == b[3].away and a[3].id != b[3].id
+    assert group_key(sah._row(a[4])) != group_key(sah._row(b[4]))
+    first = pt.NOW + 1
+    for scans in ((a, b), (a, b, a), (b, a, b)):
+        at = first
+        expected = group_key(sah._row(scans[0][4]))
+        with tempfile.TemporaryDirectory() as d, _capture_logs(), patch.object(
+                sah, "ArbHistory", partial(ArbHistory, clock=lambda: at)):
+            path = Path(d) / 'history.db'
+            sink = sah.HistorySink(path, Path(d) / 'spool.db', 'flip')
+            r = sah.ScannerHistory(sink)
+            assert r.can_admit_scan()
+            with closing(sqlite3.connect(path)) as con, TestCase().assertLogs('surebet.inspector', 'ERROR'):
+                con.execute('BEGIN IMMEDIATE')
+                for i, (_, evidence, _, _, tip) in enumerate(scans):
+                    at = first + i * 5
+                    sb = replace(tip, identity_verified=False)
+                    r.detected(False, [sb], [], at)
+                    assert publication.validate(sb, evidence, at) is None
+                    outcomes = {(l.bookmaker, l.quote.ref, l.quote.trace): dict(
+                        started_at=at - .5, completed_at=at, status=STATUS_REFRESHED,
+                        updated=l.updated, price=l.price) for l in sb.legs}
+                    r.decided(False, [sb], [], at, outcomes=outcomes)
+                assert con.execute('SELECT count(*) FROM episodes').fetchone() == (0,)
+                batches = sink.queue.execute('SELECT batch FROM pending ORDER BY rowid').fetchall()
+                assert len(batches) >= len(scans)
+                con.rollback()
+                assert r.drain() and sink.close()
+                assert con.execute('SELECT batch_id FROM history_replays ORDER BY rowid').fetchall() == batches
+                rows = con.execute('SELECT key,group_key,since,last,state,end_cause,publication_verified '
+                                   'FROM episodes').fetchall()
+                assert rows == [(expected, expected, first, at, 'active', None, 1)], rows
+                assert con.execute('SELECT key,since,last,state FROM opps').fetchall() == [
+                    (expected, first, at, 'active')]
+                for key, gk, blob in con.execute('SELECT key,group_key,data FROM transitions'):
+                    rec = _decode(blob)
+                    assert key == gk == rec['key'] == group_key(rec) == expected
+                    assert rec['event']['home'] == scans[0][3].home
+                    if rec.get('revalidation'):
+                        assert [(l['selection_id'], l['outcome']) for l in rec['revalidation']['post_refresh_legs']] == [
+                            (l['selection_id'], l['outcome']) for l in rec['legs']]
+                assert len(con.execute(archive_browse._GROUPS).fetchall()) == 1
+            stats = arb_analytics.analytics(path)
+            assert stats['episodes_total'] == stats['roi']['n'] == stats['pairs'][0]['episodes'] == 1
+            assert stats['end_causes'] == {}
+            assert analytics_overview._opportunities(path, first - 1, at + 1)['count'] == 1
+            digest = telegram_digest.collect_window_opportunities(path, window_start=first - 1, window_end=at + 1)
+            assert digest['detected'] == digest['unique'] == 1
+
+
+def test_founder_flip_markets_and_opposites():
+    """Tie isté hrubé natívne ID: dva opačné tipy sa nesmú zameniť ani pri súčasnom prehodení."""
+    from .inspector.arb_history import ArbHistory, _decode
+    from .scanner_arb_history import ScannerHistory
+    a, b = (case[4] for case in _founders())
+    # Zápis: trh a výsledky AlphaSK/BetaSK v poradí A, potom tá istá stávka v poradí B.
+    cases = [
+        ('h2h', 'home', 'away', 'h2h', 'away', 'home'),
+        ('dc', '1X', 'X2', 'dc', 'X2', '1X'),
+        ('margin', '1:', ':0', 'margin', ':-1', '0:'),
+        ('home_totals_2.5', 'over', 'under', 'away_totals_2.5', 'over', 'under'),
+        ('home_oddeven', 'odd', 'even', 'away_oddeven', 'odd', 'even'),
+        ('home_range', '2:', ':1', 'away_range', '2:', ':1'),
+        ('games_ah_0.0', 'home', 'away', 'games_ah_0.0', 'away', 'home'),
+        ('ah_+1.5', 'home', 'away', 'ah_-1.5', 'away', 'home'),
+        ('eh_-1.0', 'home', 'away', 'eh_+1.0', 'away', 'home'),
+        ('ah_+2.5~ah_-1.5', 'home', 'away', 'ah_+1.5~ah_-2.5', 'away', 'home'),
+        ('ah_+1.5=home~margin=:-2', 'home', ':-2', 'margin=2:~ah_-1.5=away', 'away', '2:'),
+        ('x:h2h&totals_2.5', 'home+over', 'away+under', 'x:h2h&totals_2.5', 'away+over', 'home+under'),
+        ('crossot_home', 'home', 'X2', 'crossot_away', 'away', '1X'),
+        ('dnb_home', 'home', 'X2', 'dnb_away', 'away', '1X'),
+    ]
+
+    def tip(event, market, alpha, beta, profit):
+        return replace(a, event=event, market=market, profit_pct=profit,
+                       legs=[replace(l, outcome=o) for l, o in zip(a.legs, (alpha, beta), strict=True)])
+
+    with tempfile.TemporaryDirectory() as d, closing(ArbHistory(str(Path(d)/'h.db'), producer='scanner')) as h:
+        for i, (m, x, y, n, u, v) in enumerate(cases):
+            r = ScannerHistory(h, run=str(i))
+            r.detected(False, [tip(a.event, m, x, y, 5), tip(a.event, n, u, v, 7)], [], 100.)
+            r.detected(False, [tip(b.event, n, u, v, 6), tip(b.event, m, x, y, 8)], [], 105.)
+            rows = h._con.execute('SELECT since,last,first_profit,profit,latest_data FROM episodes '
+                                  'WHERE run=? ORDER BY first_profit', (str(i),)).fetchall()
+            assert [row[:4] for row in rows] == [(100., 105., 5., 6.), (100., 105., 7., 8.)], m
+            assert [_decode(row[4])['market'] for row in rows] == [m, n]
+            assert [tuple(l['outcome'] for l in _decode(row[4])['legs']) for row in rows] == [(x, y), (u, v)]
+
+        # Rovnaký pôvodný kľúč pri zmene poradia teraz označuje opačné priradenie.
+        r = ScannerHistory(h, 'replacement')
+        r.detected(False, [a], [], 100.)
+        r.detected(False, [replace(a, event=b.event)], [], 105.)
+        rows = h._con.execute("SELECT since,state,end_cause FROM episodes WHERE run='replacement' "
+                              "ORDER BY since").fetchall()
+        assert rows == [(100., 'invalid', 'scan_combination_absent'), (105., 'active', None)]
+
+
+def test_founder_flip_legacy_archive():
+    """Oba staré kľúče sú legitímne: import opps, nový výskyt v poradí B, návrat po zániku."""
+    import json
+    from .inspector.arb_history import ArbHistory, group_key
+    from .inspector.tests_history_migration import _pre_migration_db
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    key_a = ('["h2h","prematch",[["AlphaSK","prematch","home","1","AlphaSK-m1","AlphaSK-home"],'
+             '["BetaSK","prematch","away","2","BetaSK-m1","BetaSK-away"]]]')
+    key_b = ('["h2h","prematch",[["AlphaSK","prematch","away","1","AlphaSK-m1","AlphaSK-home"],'
+             '["BetaSK","prematch","home","2","BetaSK-m1","BetaSK-away"]]]')
+    with tempfile.TemporaryDirectory() as d:
+        path = str(Path(d)/'h.db')
+        _pre_migration_db(path)
+        with closing(sqlite3.connect(path)) as con:
+            for sb, key in ((a, key_a), (b, key_b)):
+                rec = dict(_row(sb), key=key, state='invalid', active_since=10., last_seen=15., invalid_at=15.)
+                assert group_key(rec) == key
+                con.execute("INSERT INTO opps (lane,run,key,since,last,ended,state,verified,diagnostic,profit,best,data) "
+                            "VALUES ('scanner','old',?,10,15,15,'invalid',0,1,5,5,?)", (key, json.dumps(rec)))
+            con.commit()
+        with closing(ArbHistory(path, producer='scanner')) as h:
+            def legacy(db):
+                return (db.execute("SELECT * FROM opps WHERE run='old' ORDER BY key").fetchall(),
+                        db.execute("SELECT * FROM episodes WHERE run='old' ORDER BY key").fetchall(),
+                        db.execute("SELECT * FROM transitions WHERE episode_id IN "
+                                   "(SELECT id FROM episodes WHERE run='old') ORDER BY id").fetchall())
+            before = legacy(h._con)
+            assert [len(rows) for rows in before] == [2, 2, 2]
+            r = ScannerHistory(h, 'new')
+            for at, bets in ((20, [b]), (25, [a]), (30, []), (35, [a]), (40, [b]), (45, [])):
+                r.detected(False, bets, [], at)
+        with closing(ArbHistory(path, producer='scanner')) as h:
+            assert legacy(h._con) == before
+            rows = h._con.execute("SELECT key,group_key,since,last,end_cause FROM episodes "
+                                  "WHERE run='new' ORDER BY since").fetchall()
+            assert rows == [(key_b, key_b, 20., 30., 'scan_combination_absent'),
+                            (key_a, key_a, 35., 45., 'scan_combination_absent')], rows
+            assert h._con.execute('PRAGMA integrity_check').fetchone() == ('ok',)
+
+
+def test_founder_flip_requires_evidence():
+    """Bez dôkazu orientácie a pri rôznych výberoch ostáva presná pôvodná identita."""
+    from .inspector.arb_history import ArbHistory
+    from .scanner_arb_history import ScannerHistory
+    a, b = (case[4] for case in _founders())
+    with tempfile.TemporaryDirectory() as d, closing(ArbHistory(str(Path(d)/'h.db'), producer='scanner')) as h:
+        changed = replace(b.legs[0], quote=NS(trace='prematch|BetaSK-m1|other', ref='2', expires=300))
+        for i, (original, other) in enumerate((
+                (a, replace(b, event=replace(b.event, identity_proof=None))),
+                (a, replace(b, event=replace(b.event, identity_proof=NS(instance='unknown')))),
+                (a, replace(b, event=replace(b.event, orient={b.event.id: 'same'}))),
+                (a, replace(b, legs=[replace(l, quote=None) for l in b.legs])),
+                (a, replace(b, legs=[changed, b.legs[1]])),
+                (replace(a, market='ah_-1.5'), replace(b, market='ah_1.5')),
+                (replace(a, market='ah_1.5'), replace(b, market='ah_-1.5')),
+                (replace(a, market='home_totals_2.5'), replace(b, market='away_totals_-2.5')))):
+            r = ScannerHistory(h, str(i))
+            r.detected(False, [original], [], 10.)
+            r.detected(False, [other], [], 15.)
+            assert h._con.execute('SELECT since,state FROM episodes WHERE run=? ORDER BY since',
+                                  (str(i),)).fetchall() == [(10., 'invalid'), (15., 'active')]
+
+
+def test_founder_flip_pending():
+    """Inspector už pozná aktuálne B, aj keď Scanner drží epizódu od A."""
+    from .inspector.arb_history import ArbHistory
+    from .inspector.tests_pending_active import T, _Hub, _pending, _search
+    from .scanner_arb_history import ScannerHistory, _row
+    a, b = (case[4] for case in _founders())
+    with tempfile.TemporaryDirectory() as d, closing(ArbHistory(str(Path(d)/'h.db'), producer='scanner')) as h:
+        r = ScannerHistory(h)
+        r.detected(False, [a], [], T - 10)
+        r.detected(False, [b], [], T - 5)
+        r.decided(False, [], [], T - 5)
+        search = _search(h, _Hub(_row(b)['legs']))
+        assert [p['since'] for p in _pending(search)] == [T - 10]
+        assert _pending(search, [_row(b)]) == []
+        r.detected(False, [a], [], T - 2)
+        r.decided(False, [], [], T - 2)
+        assert _pending(search, [_row(a)]) == []
+
+
+def test_founder_flip_revalidation_order():
+    """Prehodené poradie nôh nesmie zahodiť dôkaz nezmeneného kurzu ani ho preniesť na nový."""
+    from .ingestion.refresh import STATUS_REFRESHED
+    from .inspector.arb_history import ArbHistory
+    from .scanner_arb_history import ScannerHistory
+    a, b = (case[4] for case in _founders())
+    with tempfile.TemporaryDirectory() as d, closing(ArbHistory(str(Path(d)/'h.db'), producer='scanner')) as h:
+        r = ScannerHistory(h)
+        outcomes = {(l.bookmaker, l.quote.ref, l.quote.trace): dict(
+            started_at=99., completed_at=100., status=STATUS_REFRESHED, updated=l.updated, price=l.price)
+                    for l in a.legs}
+        r.decided(False, [a], [], 100., outcomes=outcomes)
+        r.detected(False, [b], [], 105.)
+        r.decided(False, [b], [], 106., outcomes={})
+        row, = r.rows[False].values()
+        assert row.get('revalidation', {}).get('status') == 'confirmed'
+        assert [leg['selection_id'] for leg in row['revalidation']['post_refresh_legs']] == [
+            leg['selection_id'] for leg in row['legs']]
+        b.legs[0].updated += 1
+        r.decided(False, [b], [], 111., outcomes={})
+        row, = r.rows[False].values()
+        assert 'revalidation' not in row
 
 
 def _arc_sb(ev, *, key='k', profit=5., verified=False, settlement='unverified', price=2.1, trace=True):
