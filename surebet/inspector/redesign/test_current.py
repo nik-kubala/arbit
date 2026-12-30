@@ -171,5 +171,13 @@ class CurrentSnapshot(unittest.TestCase):
         self.assertEqual(d, before)
 
 
+def run() -> None:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__, fromlist=["*"]))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful():
+        raise AssertionError("current.snapshot tests failed")
+    print("OK: current.snapshot fail-closed states, freshness clocks, identity and native legs")
+
+
 if __name__ == "__main__":
     unittest.main()
