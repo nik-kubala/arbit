@@ -109,6 +109,14 @@ nedostupnosť (napr. zmena generácie, skok hodín späť, vynechané okno). Sn�
 - `later_single_match` ráta každé sledované ID najviac raz, keď v tom istom okne príde neskôr
   jediná zhodná hlavička. Nedokazuje úplnosť, prijatie Gateway ani obnovu kurzov. Asynchrónna
   fronta môže položku zahodiť alebo doručiť neskôr; `detail.empty_events` meria až odmietnutia.
+- Odstup naozaj prázdneho detailu (`#102`) žije iba v RAM generácie: brána taký detail odmietne ako
+  `detail.empty_events` a nezapamätá si ho, takže riadok plánu ostáva „missing“. Po `raw_empty`
+  zberač odloží ďalší pokus o 30 s, po každom ďalšom ho zdvojnásobí do stropu (kandidátsky TTL,
+  najviac 300 s); po 30 min ticha začína od nuly. Zmena riadka plánu (kľúče, potvrdenie, začiatok,
+  single-market) odstup ruší okamžite, kľúče v pláne ho obchádzajú a každá neprázdna odpoveď ho
+  vyčistí. C4 overenie ani hot lane sa ním neriadia. Snímka stavu nesie `empty_cooldowns`
+  (`active`, `tracked`, `cap`), `empty_cooldowns_recorded` a `empty_cooldown_skips`; do fronty,
+  `status.json` ani perzistentného stavu sa nič nepridáva.
 
 ## Známe obmedzenia
 
