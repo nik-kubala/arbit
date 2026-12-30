@@ -643,6 +643,7 @@ def _lifecycle_report(site: str, data: Any, now: float) -> dict | None:
 class _RefreshBudget:
     end: float
     phase: str = "gateway"
+    decided_at: float | None = None
 
     def remaining(self) -> float:
         return max(0.0, self.end - time.monotonic())
@@ -1798,11 +1799,12 @@ class Gateway:
         start = time.monotonic() if received_at is None else received_at
         budget = _RefreshBudget(start + req.deadline_ms / 1000)
         result = self._refresh(req, budget)
+        decided_at = budget.decided_at if budget.decided_at is not None else time.monotonic()
         return RefreshResult(
             request_id=result.request_id, candidate_id=result.candidate_id,
             bookmaker=result.bookmaker, fixture_id=result.fixture_id, status=result.status,
             source_state=result.source_state, deduplicated=result.deduplicated,
-            elapsed_ms=int((time.monotonic() - start) * 1000),
+            elapsed_ms=int((decided_at - start) * 1000),
             fixture_confirmed_at=result.fixture_confirmed_at, markets=result.markets,
             matched_requested_markets=result.matched_requested_markets,
             matched_requested_selections=result.matched_requested_selections,
@@ -1849,7 +1851,6 @@ class Gateway:
             return ("HEALTHY" if usable else st_name), usable
 
         def _perform(r_req: RefreshRequest):
-            budget.phase = "gateway"
             if not self._verify_cond.acquire(timeout=budget.remaining()):
                 return None
             try:
@@ -1936,13 +1937,23 @@ class Gateway:
             return STATUS_REFRESHED, fx, None
 
         while True:
+            budget.phase = "gateway"
             result = self._refresh_coordinator.execute(
                 req, get_current=_current, get_source_state=_source_state, perform_refresh=_perform,
                 wait_inflight=budget.wait_inflight,
             )
+            # Až teraz je hotový aj dôkaz a výsledok koordinátora. Termín platí len pre
+            # tohto volajúceho: zdieľaný výsledok môže byť pre iného čakateľa ešte včas.
+            budget.decided_at = time.monotonic()
+            if budget.decided_at >= budget.end:
+                return RefreshResult(
+                    req.request_id, req.candidate_id, req.bookmaker, req.fixture_id,
+                    STATUS_TIMEOUT, source_state=result.source_state, deduplicated=result.deduplicated,
+                    error=f"{budget.phase}_deadline_exceeded",
+                )
             # Vlastníkovi vypršal čas pred odoslaním lístka. Pre čakateľa ešte neprebehol žiaden zber.
             if not (result.deduplicated and result.status == STATUS_TIMEOUT
-                    and result.error == "gateway_deadline_exceeded" and budget.remaining()):
+                    and result.error == "gateway_deadline_exceeded"):
                 return result
 
     def _build_site_plans(self, now: float, names: list[str], peers: dict[str, Any], *,
