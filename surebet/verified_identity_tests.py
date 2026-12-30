@@ -18,6 +18,7 @@ samostatný `python -m surebet.verified_identity_bench`, aby plná sada ostala r
 from __future__ import annotations
 
 import json
+import random
 import tempfile
 import unicodedata
 from dataclasses import dataclass
@@ -1109,6 +1110,79 @@ def r19_subset_identity_soundness_regressions() -> None:
             assert not matcher.cohort_compatible(g_base, snap, untouched + [rot_2hop, same_book]), f"B3 {tag}"
 
 
+# ---------------------------------------------------------------- normalization invariance
+
+INVARIANCE_SEED = 20261230
+_INVARIANCE_START = 1_765_000_000.0
+_INVARIANCE_ANCHOR = "74000001"
+
+
+def _invariance_natives() -> tuple[Native, ...]:
+    """Ten istý zápas v troch zápisoch (plný názov, holý názov, klubová skratka) na jednej kotve."""
+    return (
+        Native("FortunaSK", "inv-f", "Arsenal FC", "Chelsea FC", _INVARIANCE_START, f"sr:{_INVARIANCE_ANCHOR}",
+               refs=(("sportradar", _INVARIANCE_ANCHOR),)),
+        Native("NikeSK", "inv-n", "Arsenal", "Chelsea", _INVARIANCE_START + 60, f"sr:{_INVARIANCE_ANCHOR}",
+               refs=(("nike-betradar", _INVARIANCE_ANCHOR),)),
+        Native("Synottip", "inv-s", "FC Arsenal", "FC Chelsea", _INVARIANCE_START, f"sr:{_INVARIANCE_ANCHOR}",
+               refs=(("synottip-statistics", _INVARIANCE_ANCHOR),)),
+    )
+
+
+def normalization_invariance() -> None:
+    """Overená identita nesmie závisieť od zápisu mien ani od poradia zdrojov (fixný seed 20261230).
+
+    Tri zápisy toho istého zápasu na jednej audítovanej kotve sú jedna skupina s orientáciou
+    „same“ bez ohľadu na poradie zdrojov a zápasov v dávke; poradie sa ťahá z pevného seedu.
+    Ovládacie (nie ekvivalentné) prípady zostávajú oddelené: iná kotva, chýbajúca kotva
+    a dt > 900 s, ktoré sa nikdy nesmú spojiť automaticky.
+    """
+    empty = EvidenceSnapshot(0.0, True, (), frozenset())
+    natives = _invariance_natives()
+    books = tuple(dict.fromkeys(n.book for n in natives))
+    want = [tuple(sorted(n.id for n in natives))]
+
+    def groups(resolution) -> list[tuple[str, ...]]:
+        return sorted(tuple(sorted(ev.members)) for ev in resolution.confirmed)
+
+    def orients(resolution) -> dict[str, str]:
+        return {mid: rel for ev in resolution.confirmed for mid, rel in ev.orient.items()}
+
+    rng = random.Random(INVARIANCE_SEED)
+    first = None
+    for trial in range(9):
+        sources = [[_event(n) for n in natives if n.book == book] for book in books]
+        if trial:
+            rng.shuffle(sources)
+            for source in sources:
+                rng.shuffle(source)
+        res = matcher.resolve_verified(sources, evidence=empty, anchor_bridge=True)
+        assert groups(res) == want, f"poradie (seed {INVARIANCE_SEED}, beh {trial}) zmenilo skupiny: {groups(res)}"
+        assert not res.provisional, f"zápis mien nesmie skončiť provizórne: {res.provisional}"
+        if first is None:
+            first = orients(res)
+        else:
+            assert orients(res) == first, f"orientácia sa zmenila poradím: {orients(res)} != {first}"
+    [group] = res.confirmed
+    assert group.identity_proof is not None and group.identity_proof.anchor_bridge is True
+    assert group.identity_proof.anchor_dt_sec == 60.0
+
+    def apart(label: str, pair: tuple[Native, Native]) -> None:
+        res = matcher.resolve_verified([[_event(n) for n in pair]], evidence=empty, anchor_bridge=True)
+        assert groups(res) == sorted((n.id,) for n in pair), f"{label}: nesmie sa spojiť {groups(res)}"
+        assert not res.provisional, label
+
+    fortuna = natives[0]
+    apart("iná audítovaná kotva", (fortuna, Native(
+        "NikeSK", "inv-x", "Arsenal", "Chelsea", _INVARIANCE_START, None,
+        refs=(("nike-betradar", "74000009"),))))
+    apart("chýbajúca kotva", (Native("FortunaSK", "inv-p1", "Arsenal FC", "Chelsea FC", _INVARIANCE_START, None),
+                              Native("NikeSK", "inv-p2", "Arsenal", "Chelsea", _INVARIANCE_START, None)))
+    apart("dt > 900 s", (fortuna, Native(
+        "NikeSK", "inv-late", "Arsenal", "Chelsea", _INVARIANCE_START + 1000, None,
+        refs=(("nike-betradar", _INVARIANCE_ANCHOR),))))
+
+
 # ---------------------------------------------------------------- runner
 
 def run() -> None:
@@ -1125,6 +1199,7 @@ def run() -> None:
     memo_header_transitions()
     control = opportunity_identity_control()
     r19_subset_identity_soundness_regressions()
+    normalization_invariance()
     from .identity_resolver_tests import run as run_identity_resolver
     run_identity_resolver()
     fp = sum(m["fp"] for m in metrics)
