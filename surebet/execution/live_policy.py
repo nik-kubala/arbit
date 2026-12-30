@@ -66,6 +66,30 @@ def eligible(net, total, bp):
     return net is not None and total > 0 and net * 10000 >= bp * total
 
 
+def fixed_hedge_cents(first, accepted_odds, hedge_odds, cap, bp):
+    """Rank only feasible second stakes, with the same exact ROI/net priority as allocation."""
+    from .calculator import worst_net_cents
+
+    if (type(first) is not int or first < 100 or first % 100
+            or type(bp) is not int or not 100 <= bp <= 10000
+            or cap.total_cap_cents is None or not 200 <= cap.total_cap_cents <= 4500):
+        return 0
+    available = cap.total_cap_cents - first
+    if cap.leg_cap_euros is not None:
+        available = min(available, 100 * cap.leg_cap_euros)
+    # At most 44 whole euros. Enumerate after the fill; the global optimum
+    # could require changing the accepted stake, and minimax ignores the floor.
+    best = None
+    for second in range(100, available + 1, 100):
+        total = first + second
+        net = worst_net_cents(first, accepted_odds, second, hedge_odds)
+        if eligible(net, total, bp):
+            rank = Fraction(net, total), net
+            if best is None or rank > best[0]:
+                best = rank, second
+    return best[1] if best else 0
+
+
 def allocation(a, b, limit, bp, left=None, right=None):
     # For a fixed left stake the ROI peaks at equal payout, or at the right cap.
     from .pilot_engine import parse_price_fraction

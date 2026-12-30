@@ -7,6 +7,10 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from unittest.mock import patch
 
 from ..ingestion import contract, refresh as refresh_mod
 from .revalidator import ArbRevalidator
@@ -364,19 +368,23 @@ def test_post_reprice_mid_tier_keeps_existing_gate():
 
 class _GatedHub:
     """Každý refresh blokuje na vlastnej bráne; entered[i] signalizuje štart volania i."""
-    def __init__(self):
+    def __init__(self, foreign_id=None):
+        self.foreign_id = foreign_id
         self.calls = []
         self.entered = [threading.Event() for _ in range(4)]
         self.gates = [threading.Event() for _ in range(4)]
 
     def refresh_market(self, bk, src, req):
         idx = len(self.calls)
-        self.calls.append(req)
+        self.calls.append((bk, src, req))
         self.entered[idx].set()
         assert self.gates[idx].wait(timeout=10), f"hub gate {idx} never released"
-        return refresh_mod.RefreshResult(req.request_id, req.candidate_id, bk, req.fixture_id,
-                                         refresh_mod.STATUS_REFRESHED, elapsed_ms=idx + 1,
-                                         matched_requested_markets=True, matched_requested_selections=True)
+        result = refresh_mod.RefreshResult(
+            req.request_id, req.candidate_id, bk, req.fixture_id,
+            refresh_mod.STATUS_REFRESHED, elapsed_ms=idx + 1,
+            markets={"m1": {"prices": {"s1": 2.20}}},
+            matched_requested_markets=True, matched_requested_selections=True)
+        return replace(result, **{self.foreign_id: "other"}) if self.foreign_id else result
 
 
 def _leg_req(rid, cand):
@@ -385,53 +393,84 @@ def _leg_req(rid, cand):
                                       force_fresh=True, max_confirmed_age_sec=30.0)
 
 
-def test_replaced_leader_survives_old_leader_completion_third_joins():
-    """Starý leader nesmie pri dokončení zmazať registráciu náhradníka: tretí
-    volajúci s cutoffom == čas náhradníka sa pripojí k náhradníkovi
-    (deduplicated), nie je tretí súbežný leader."""
+def _join_leg(rev, req, started_at, release):
+    # Uvoľni Hub až pri čakaní na konkrétneho lídra, nezávisle od počítadiel.
+    with rev._lock:
+        (done, _, _), = rev._inflight_legs.values()
+    wait = done.wait
+
+    def release_and_wait(timeout):
+        release.set()
+        return wait(timeout)
+
+    with patch.object(done, "wait", release_and_wait):
+        return rev._call_leg_refresh("BookA", "prematch", req, started_at=started_at)
+
+
+def _leg_counts(rev):
+    stats = rev.stats()
+    return stats["refresh_calls"], stats["deduped_leg"]
+
+
+def _replacement_counts(*, third):
     clock = _Clock(1000.0)
     hub = _GatedHub()
-    rev = ArbRevalidator(hub, clock=clock, auto_enabled=False)
-    out = {}
-
-    def call(name, req, started_at):
+    req_a, req_b = _leg_req("reqA", "candA"), _leg_req("reqB", "candB")
+    with closing(ArbRevalidator(hub, clock=clock, auto_enabled=False)) as rev, ThreadPoolExecutor(2) as pool:
         try:
-            out[name] = rev._call_leg_refresh("BookA", "prematch", req, started_at=started_at)
-        except BaseException as e:  # noqa: BLE001
-            out[name + "_err"] = e
+            first = pool.submit(rev._call_leg_refresh, "BookA", "prematch", req_a, clock.t)
+            assert hub.entered[0].wait(5), "leader A never entered hub"
+            clock.t = 1001.0
+            second = pool.submit(rev._call_leg_refresh, "BookA", "prematch", req_b, clock.t)
+            assert hub.entered[1].wait(5), "replacement leader B never entered hub"
+            during = _leg_counts(rev)
+            hub.gates[0].set()
+            a = first.result(timeout=5)  # A dobehne, kým B ešte beží.
+            if third:
+                hub.gates[2].set()  # Prípadné chybné tretie volanie nesmie uviaznuť.
+                c = _join_leg(rev, _leg_req("reqC", "candC"), clock.t, hub.gates[1])
+                assert (c.request_id, c.candidate_id, c.elapsed_ms, c.deduplicated) == ("reqC", "candC", 2, True)
+        finally:
+            for gate in hub.gates:
+                gate.set()
+        b = second.result(timeout=5)
+        assert hub.calls == [("BookA", "prematch", req_a), ("BookA", "prematch", req_b)]
+        assert (a.request_id, a.candidate_id, a.elapsed_ms, a.deduplicated) == ("reqA", "candA", 1, False)
+        assert (b.request_id, b.candidate_id, b.elapsed_ms, b.deduplicated) == ("reqB", "candB", 2, False)
+        return during, _leg_counts(rev)
 
-    tA = threading.Thread(target=call, args=("A", _leg_req("reqA", "candA"), 1000.0))
-    tA.start()
-    assert hub.entered[0].wait(timeout=5), "leader A never entered hub"
-    clock.t = 1001.0
-    tB = threading.Thread(target=call, args=("B", _leg_req("reqB", "candB"), 1001.0))
-    tB.start()
-    assert hub.entered[1].wait(timeout=5), "replacement leader B never entered hub"
-    hub.gates[0].set()          # starý leader A dobehne, kým B ešte beží
-    tA.join(timeout=10)
-    assert not tA.is_alive(), "leader A never finished"
-    tC = threading.Thread(target=call, args=("C", _leg_req("reqC", "candC"), 1001.0))
-    tC.start()
-    # Condition-based sync bez sleepu: C sa pripojil k B (deduped_leg==2) alebo,
-    # ak registrácia náhradníka zmizla, stal sa tretím leaderom (hub volanie 3).
-    deadline = time.monotonic() + 5.0
-    with rev._lock:
-        while rev._stats["deduped_leg"] < 2 and len(hub.calls) < 3:
-            left = deadline - time.monotonic()
-            assert left > 0, "third caller neither joined replacement nor called hub"
-            rev._lock.wait(timeout=min(0.05, left))
-    hub.gates[1].set()
-    hub.gates[2].set()
-    tB.join(timeout=10)
-    tC.join(timeout=10)
-    assert not tB.is_alive() and not tC.is_alive(), out
-    assert not any(k.endswith("_err") for k in out), out
-    assert len(hub.calls) == 2, f"expected exactly 2 hub refreshes, got {len(hub.calls)}"
-    assert out["A"].request_id == "reqA" and out["A"].elapsed_ms == 1 and not out["A"].deduplicated, out["A"]
-    assert out["B"].request_id == "reqB" and out["B"].elapsed_ms == 2 and not out["B"].deduplicated, out["B"]
-    assert out["C"].request_id == "reqC" and out["C"].candidate_id == "candC", out["C"]
-    assert out["C"].deduplicated and out["C"].elapsed_ms == 2, out["C"]
-    rev.close(wait=False)
+
+def test_replacement_is_a_second_hub_call_without_a_follower():
+    counts = _replacement_counts(third=False)
+    assert counts == ((2, 0), (2, 0)), counts
+
+
+def test_replaced_leader_survives_old_leader_completion_third_joins():
+    """Po dokončení A sa C s rovnakým cutoffom ako B pripojí k B."""
+    counts = _replacement_counts(third=True)
+    assert counts == ((2, 0), (2, 1)), counts
+
+
+def test_original_leader_shares_only_bound_evidence_with_follower():
+    for foreign_id in (None, "request_id", "candidate_id"):
+        clock = _Clock()
+        hub = _GatedHub(foreign_id)
+        req = _leg_req("reqA", "candA")
+        with closing(ArbRevalidator(hub, clock=clock, auto_enabled=False)) as rev, ThreadPoolExecutor(1) as pool:
+            first = pool.submit(rev._call_leg_refresh, "BookA", "prematch", req, clock.t)
+            try:
+                assert hub.entered[0].wait(5)
+                hub.gates[1].set()
+                follower = _join_leg(rev, _leg_req("reqB", "candB"), clock.t, hub.gates[0])
+            finally:
+                hub.gates[0].set()
+            leader = first.result(timeout=5)
+            assert hub.calls == [("BookA", "prematch", req)]
+            assert _leg_counts(rev) == (1, 1)
+            assert not leader.deduplicated and follower.deduplicated
+            assert (follower.request_id, follower.candidate_id) == ("reqB", "candB")
+            expected = {} if foreign_id else {"m1": {"prices": {"s1": 2.20}}}
+            assert leader.markets == follower.markets == expected, foreign_id
 
 
 def test_failed_pool_submit_preserves_concurrent_manual_record():
@@ -755,7 +794,9 @@ def run() -> None:
     test_post_reprice_high_roi_requires_post_request_confirmation()
     test_post_reprice_high_roi_post_request_confirmation_confirms()
     test_post_reprice_mid_tier_keeps_existing_gate()
+    test_replacement_is_a_second_hub_call_without_a_follower()
     test_replaced_leader_survives_old_leader_completion_third_joins()
+    test_original_leader_shares_only_bound_evidence_with_follower()
     test_failed_pool_submit_preserves_concurrent_manual_record()
     test_timings_sync_roundtrip_total_and_no_refresh_leg()
     test_timings_async_pool_queue_wait()

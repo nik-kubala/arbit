@@ -7,13 +7,14 @@ kľúča v tej istej dráhe zostáva nákladných.
 
 ## Interné meranie zápisov Scannera a Inspectora
 
-`arb_history_write` vzorkuje vonkajšie zápisové transakcie od vstupu pred `RLock`
-po koniec `COMMIT` (úspechy od 50 ms a chyby). `items` je počet vstupov.
-`rlock_ms` meria vstup do zámku archívu, `begin_ms` až následné volanie SQLite.
-`transaction_ms` a `thread_cpu_ms` začínajú po úspešnom `BEGIN` a zahŕňajú
-`commit_ms`. Pri chybe končia pred rollbackom; pri zlyhaní `BEGIN` sú `null`.
-`phase` označuje poslednú fázu, neznámy údaj je `null`. Čítanie, vnorené volania
-a samostatný `save_run` bez explicitného `BEGIN` sa nemerajú.
+`arb_history_write` vzorkuje vonkajšie zápisy od vstupu pred `RLock` po uvoľnenie
+zámku transakcie (úspechy od 50 ms a chyby). `items` je počet vstupov.
+`rlock_ms` meria vstup do zámku, `begin_ms` následný `BEGIN`. `transaction_ms`
+a CPU čas vlákna `thread_cpu_ms` začínajú po úspešnom `BEGIN`, `commit_ms` pred
+`COMMIT`. Tieto tri intervaly končia po uprataní vrátane prípadného rollbacku;
+pri zlyhaní `BEGIN` sú `null`. `phase` označuje poslednú fázu, neznámy údaj je `null`.
+Pri neistom výsledku `COMMIT` alebo neúspešnom rollbacku sa vzorka vynechá.
+Čítanie, vnorené volania a samostatný `save_run` bez explicitného `BEGIN` sa nemerajú.
 
 Proces drží najviac poslednú chybu a posledný pomalý úspech, pre každý výsledok
 vypíše najviac jednu vzorku za 10 s. Výpis prebehne až v cykle diagnostík Scannera

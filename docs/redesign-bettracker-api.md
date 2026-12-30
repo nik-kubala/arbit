@@ -201,6 +201,11 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   aj rozklad chýbajú a operácia sa počíta medzi nevyrovnané. Pri stránkovaní
   zachovaj filtre aj `as_of_seq` z prvej strany, aby stav, plán a otvorené
   kontroly patrili k tej istej chvíli.
+- Pri oprave prijatia cez `correct` môže aj pri nulovom `open_cost` chýbať časť
+  vyrovnania. `close` je dostupný až po vyrovnaní celej aktuálne prijatej istiny
+  na každom tikete, pripísaní čakajúcich platieb a vyriešení kontrol a rezervácií.
+  Pri nesúlade vráti nový `close` chybu `409 invalid_transition`. Dolož postupne
+  aj príslušné opravy rozhodnutí alebo platieb. Staršie uzavretie ostáva v audite.
 
 ## Ručný postup a neistý výsledok
 

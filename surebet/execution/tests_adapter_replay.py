@@ -1335,6 +1335,84 @@ class FaultModeReplayTests(unittest.TestCase):
                 self.assertTrue(len(viols) >= 1)
 
 
+class HedgedAuditTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.sc = _make_pair_scenario("audit", price1="2.15", price2="2.15", anchor_euros=2,
+                                      policy=ExecutionPolicy(per_arb_cap_cents=400))
+        self.adapter = DeterministicMockAdapter(env={})
+
+    def _begin_second(self, journal: ExecutionJournal, first: Fraction | str) -> ExecutionStateMachine:
+        sc = self.sc
+        t = sc.now_ts
+        sm = ExecutionStateMachine.plan(journal, "plan", sc.execution_id, legs=sc.legs, policy=sc.policy,
+                                        now_ts=t, anchor_euros=sc.anchor_euros, event=sc.event, detected_at=sc.detected_at)
+        sm.begin_leg1_submit("begin1", t)
+        sm.confirm_leg1("fill1", t, ticket_id="T1", accepted_cents=200, accepted_odds=first, accepted_at=t)
+        sm.enter_leg2_recalc("recalc", t + 1, leg2_quote=replace(sm.leg2, confirmed_at=t + 1))
+        self.assertTrue(sm.evaluate_and_begin_leg2_submit("begin2", t + 2).external_submit_allowed)
+        return sm
+
+    def _audit(self, journal: ExecutionJournal) -> tuple[str, ...]:
+        return verify_run_invariants(journal, self.sc.execution_id, self.adapter, original_legs=self.sc.legs,
+                                     result_final_state=ExecutionState.HEDGED)
+
+    def test_exact_accepted_odds_on_either_leg_survive_recovery(self) -> None:
+        t = self.sc.now_ts
+        for price in (Fraction(43, 20) + Fraction(1, 10**100),
+                      Fraction(43, 20) + Fraction(1, 10**101), Fraction(7, 3)):
+            for leg in (1, 2):
+                with self.subTest(price=price, leg=leg), tempfile.TemporaryDirectory() as tmp:
+                    db = Path(tmp) / "audit.sqlite3"
+                    with ExecutionJournal(db) as journal:
+                        sm = self._begin_second(journal, price if leg == 1 else "2.15")
+                        sm.confirm_leg2("fill2", t + 2, ticket_id="T2", accepted_cents=200,
+                                        accepted_odds=price if leg == 2 else "2.15", accepted_at=t + 2)
+                        self.assertEqual(sm.state, ExecutionState.HEDGED)
+                        self.assertEqual(sm.runtime["final_worst_net_cents"], 30)
+                        self.assertEqual(Fraction(sm.runtime[f"leg{leg}_accepted_odds"]), price)
+                        with self.subTest(stage="confirmed"):
+                            self.assertEqual(self._audit(journal), ())
+                    with ExecutionJournal(db) as journal:
+                        recovered, _ = ExecutionStateMachine.recover(journal, self.sc.execution_id, now_ts=t + 3)
+                        self.assertEqual(recovered.state, ExecutionState.HEDGED)
+                        with self.subTest(stage="recovered"):
+                            self.assertEqual(self._audit(journal), ())
+
+    def test_recompute_nonpositive_net_and_reject_invalid_journal_ratios(self) -> None:
+        # A real confirm would send nonpositive fills to manual intervention. Feed the
+        # auditor an inconsistent HEDGED record with an optimistic cached result.
+        tiny = Fraction(1, 10**101)
+        cases = [(str(2 + tiny), "0"), (str(2 - tiny), "-1"), ("7/3", None)]
+        for raw in ("7/0", "7//3", "7/3/1", "-7/3", "-7/-3", "7/-3", "1/1", "1/3",
+                    "07/3", "7/03", "14/6", "+7/3", "7 /3", "٧/٣", "7_0/3", "43/20",
+                    "1" + "0" * 640 + "/3", "1" + "0" * 10000 + "/3", "2e999999999"):
+            cases.append((raw, "None"))
+        for i, (raw, expected) in enumerate(cases):
+            with self.subTest(case=i), ExecutionJournal(":memory:") as journal:
+                sm = self._begin_second(journal, "2.15")
+                journal.record_transition(
+                    "fill2", sm.execution_id, command_kind="LEG2_CONFIRM", event_type="HEDGED",
+                    allowed_from={ExecutionState.LEG2_SUBMITTING}, to_state=ExecutionState.HEDGED,
+                    payload={"accepted_odds": raw, "accepted_cents": 200}, recorded_at=self.sc.now_ts + 2,
+                    intent_status_update=("LEG2", "CONFIRMED"),
+                    runtime_updater=lambda rt: dict(rt, leg2_accepted_cents=200, leg2_accepted_odds=raw,
+                                                    final_worst_net_cents=30),
+                )
+                want = () if expected is None else (f"hedged_non_positive_worst_net:{expected}",)
+                self.assertEqual(self._audit(journal), want)
+
+    def test_runtime_ratio_must_match_the_correct_receipt(self) -> None:
+        with ExecutionJournal(":memory:") as journal:
+            sm = self._begin_second(journal, "2.15")
+            sm.confirm_leg2("fill2", self.sc.now_ts + 2, ticket_id="T2", accepted_cents=200,
+                            accepted_odds=Fraction(7, 3), accepted_at=self.sc.now_ts + 2)
+            journal.connection.execute(
+                "UPDATE executions SET runtime_json = json_set(runtime_json, '$.leg1_accepted_odds', '7/3') "
+                "WHERE execution_id = ?", (sm.execution_id,),
+            )
+            self.assertEqual(self._audit(journal), ("hedged_non_positive_worst_net:None",))
+
+
 class RandomizedFaultInjectionSuiteTests(unittest.TestCase):
     def _build_randomized_batch(
         self,

@@ -21,6 +21,7 @@ from .calculator import (
     caps_whole,
     fit_fixed,
     fit_suggested,
+    is_over_cap_fixed,
     parse_price,
     parse_price_fraction,
     whole_euros,
@@ -122,7 +123,8 @@ def _is_strict_int(value: Any) -> bool:
 
 def _format_exact_price(value: Any) -> str:
     d = parse_price(value)
-    if d is not None:
+    # Keep rational storage when the exact expansion exceeds the decimal reader's limit.
+    if d is not None and (not isinstance(value, Fraction) or parse_price(d) is not None):
         return format(d, "f")
     f = parse_price_fraction(value)
     if f is not None:
@@ -698,6 +700,8 @@ class ExecutionStateMachine:
         policy: ExecutionPolicy | Mapping[str, Any] | None = None,
         now_ts: float,
         anchor_euros: int | None = None,
+        pilot_stakes_cents: tuple[int, int] | None = None,
+        pilot_min_roi_bp: int | None = None,
         event: EventIdentity | Mapping[str, Any] | None = None,
         detected_at: float | None = None,
         roi_pct: float | int | Decimal | Fraction | None = None,
@@ -728,9 +732,26 @@ class ExecutionStateMachine:
         leg2_q = ordered[1].leg
 
         cap = caps_whole(pol)
-        anchor = _select_initial_anchor_euros(leg1_q.price, leg2_q.price, cap, anchor_euros)
-        s1_cents, s2_cents = fit_suggested(0, anchor, (leg1_q.price, leg2_q.price), cap)
+        if pilot_stakes_cents is None:
+            if pilot_min_roi_bp is not None:
+                raise ValueError("Pilot ROI floor requires the approved pair")
+            anchor = _select_initial_anchor_euros(leg1_q.price, leg2_q.price, cap, anchor_euros)
+            s1_cents, s2_cents = fit_suggested(0, anchor, (leg1_q.price, leg2_q.price), cap)
+        else:
+            # Stakes belong to the input selections, even if storno ordering swaps them.
+            if (anchor_euros is not None or not isinstance(pilot_stakes_cents, tuple)
+                    or len(pilot_stakes_cents) != 2
+                    or any(type(s) is not int or s < 100 or s % 100 for s in pilot_stakes_cents)
+                    or is_over_cap_fixed(pilot_stakes_cents, cap)):
+                raise ValueError("Invalid pilot stakes")
+            s1_cents, s2_cents = (pilot_stakes_cents[item.original_index] for item in ordered)
         w_cents = worst_net_cents(s1_cents, leg1_q.price, s2_cents, leg2_q.price)
+        if pilot_min_roi_bp is not None:
+            from .live_policy import fixed_hedge_cents
+
+            # Detect any disagreement with full-fill sizing BEFORE opening exposure.
+            if fixed_hedge_cents(s1_cents, leg1_q.price, leg2_q.price, cap, pilot_min_roi_bp) != s2_cents:
+                raise ValueError("Invalid pilot ROI floor or allocation")
 
         leg1_dict = _leg_to_dict(leg1_q)
         leg2_dict = _leg_to_dict(leg2_q)
@@ -808,6 +829,9 @@ class ExecutionStateMachine:
             "is_live": bool(is_live),
             "event": ev_dict,
         }
+        if pilot_min_roi_bp is not None:
+            # Bind the sizing rule to the new command and retain it across recovery.
+            snapshot["pilot_min_roi_bp"] = payload["pilot_min_roi_bp"] = pilot_min_roi_bp
         # Normalization can move the other book to Leg 1. A malformed flag must
         # never grant that direction; bind the refusal to the plan's command too.
         if any(type(getattr(leg, field) if isinstance(leg, LegQuote) else leg.get(field, True)) is not bool
@@ -1645,6 +1669,17 @@ class ExecutionStateMachine:
 
     abort_leg2_to_storno = fail_leg2_prepare
 
+    def pilot_hedge_cents(self, price: Any, remaining_cents: int | None = None) -> int:
+        """Size against the journaled fill. This calculation never authorizes a submit."""
+        from .live_policy import fixed_hedge_cents
+
+        first = self.runtime.get("leg1_accepted_cents")
+        odds = _parse_stored_price(self.runtime.get("leg1_accepted_odds"))
+        if first != self.snapshot["planned_leg1_cents"] or odds is None:
+            return 0
+        cap = _cap_for_leg2(self.policy, remaining_cents)
+        return fixed_hedge_cents(first, odds, price, cap, self.snapshot.get("pilot_min_roi_bp"))
+
     def enter_leg2_recalc(
         self,
         command_id: str,
@@ -1696,7 +1731,13 @@ class ExecutionStateMachine:
 
         self._assert_state_in({ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED}, "enter_leg2_recalc")
 
-        if identity_changed or invalid_start or (unavail_reasons and storno_on_unavailable):
+        pilot = "pilot_min_roi_bp" in self.snapshot
+        pilot_s2 = None
+        if pilot and not unavail_reasons:
+            pilot_s2 = self.pilot_hedge_cents(f_l2, daily_turnover_remaining_cents)
+            if not pilot_s2:
+                unavail_reasons.append("post_rounding_roi_below_floor")
+        if identity_changed or invalid_start or (unavail_reasons and (storno_on_unavailable or pilot)):
             reason_str = ",".join(unavail_reasons)
 
             def _upd_fail(r: dict[str, Any]) -> dict[str, Any]:
@@ -1731,8 +1772,11 @@ class ExecutionStateMachine:
         if not _is_strict_int(leg1_cents) or leg1_cents <= 0 or leg1_odds_frac is None:
             raise InvalidStateTransitionError("Leg 1 accepted cents/odds missing before LEG2_RECALC")
 
-        cap = _cap_for_leg2(self.policy, daily_turnover_remaining_cents)
-        s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
+        if pilot_s2 is not None:
+            s1, s2 = leg1_cents, pilot_s2
+        else:
+            cap = _cap_for_leg2(self.policy, daily_turnover_remaining_cents)
+            s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
         w = worst_net_cents(s1, leg1_odds_frac, s2, f_l2)
         l2_price_str = _format_exact_price(l2_q.price)
 
@@ -1907,7 +1951,15 @@ class ExecutionStateMachine:
         if f_l2 is None:
             reasons.append("invalid_leg2_price")
         else:
-            s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
+            if "pilot_min_roi_bp" in snap:
+                from .live_policy import fixed_hedge_cents
+
+                s1 = leg1_cents
+                s2 = fixed_hedge_cents(s1, leg1_odds_frac, f_l2, cap, snap["pilot_min_roi_bp"])
+                if s1 != snap["planned_leg1_cents"] or s2 != rt["leg2_recalc_cents"]:
+                    reasons.append("leg2_recalc_stake_changed")
+            else:
+                s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
             w = worst_net_cents(s1, leg1_odds_frac, s2, f_l2)
             if s2 <= 0 or s2 % 100 != 0:
                 reasons.append("no_valid_whole_euro_leg2")

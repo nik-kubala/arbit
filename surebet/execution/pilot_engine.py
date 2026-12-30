@@ -2,8 +2,8 @@
 
 Orchestrates:
 - PREMATCH: FortunaSK × NikeSK; Tipos only as a dry preparation partner.
-- ``WholeEuroAlloc`` exact rational/integer-cent stake solver (<= ``max_stake_eur`` <= 15 EUR,
-  0 float drift; preserves exact cents on capped Leg 1 fills via ``fit_fixed``).
+- Exact whole-euro gate pair (DRY: net first, LIVE: ROI first). Only a full first
+  fill permits repricing the second leg against the accepted amount and odds.
 - ``allow_unverified_pilot`` override (DRY-RUN ONLY: permits ``unverified`` settlement and
   diagnostic identity for approved pairs while STRICTLY HARD-BLOCKING known ``INCOMPATIBLE``
   settlement, non-exhaustive 3-way markets, and mismatched/conflicting/expired event or team
@@ -60,7 +60,6 @@ from .calculator import (
     actual_roi_fraction,
     actual_roi_pct,
     best_counterpart,
-    fit_fixed,
     implied_roi_pct,
     parse_price_fraction,
     worst_net_cents,
@@ -3416,6 +3415,10 @@ class PilotEngine:
             if l1_acc_c and l2_acc_c and l1_acc_o and l2_acc_o:
                 r = actual_roi_pct(l1_acc_c, l1_acc_o, l2_acc_c, l2_acc_o)
                 roi_val = float(r) if r is not None else None
+            elif (status_val == PilotAttemptStatus.DRY_RUN_COMPLETE and leg1_obs_odds and leg2_obs_odds
+                  and "no_profitable_whole_euro_allocation" not in gate.live_would_skip_reasons):
+                r = actual_roi_pct(l1_stake_c, leg1_obs_odds, l2_stake_c, leg2_obs_odds)
+                roi_val = float(r) if r is not None else None
             elif gate.actual_roi_pct is not None:
                 roi_val = float(gate.actual_roi_pct)
             eff_wf = dict(latency_waterfall) if isinstance(latency_waterfall, Mapping) else _build_waterfall(finished_ts)
@@ -3575,11 +3578,8 @@ class PilotEngine:
             raw_sett_completed = opportunity.settlement_completed or (
                 opportunity.settlement_tiers.get("completed") if isinstance(opportunity.settlement_tiers, Mapping) else None
             ) or "unverified"
-            # ExecutionStateMachine.plan applies anchor_euros to select_leg_order((q1, q2))[0],
-            # which can reverse (q1, q2) on dry-only/unverified or equal-rank pairs.
-            sm_leg1_is_q2 = select_leg_order((q1, q2))[0].original_index == 1
-            plan_anchor_cents = gate.leg2_stake_cents if sm_leg1_is_q2 else gate.leg1_stake_cents
-            if policy and sm_leg1_is_q2:
+            ordered = select_leg_order((q1, q2))
+            if policy and ordered[0].original_index == 1:
                 raise ValueError('unsafe_leg_order')
             sm = ExecutionStateMachine.plan(
                 self.journal,
@@ -3588,7 +3588,8 @@ class PilotEngine:
                 legs=(q1, q2),
                 policy=exec_policy,
                 now_ts=clock_now,
-                anchor_euros=plan_anchor_cents // 100,
+                pilot_stakes_cents=(planned_s1, planned_s2),
+                pilot_min_roi_bp=bp,
                 event=ev_meta,
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
@@ -3598,6 +3599,18 @@ class PilotEngine:
                 identity_verified=bool(opportunity.identity_verified),
                 is_live=False,
             )
+            # The reservation and requests stay in gate order. Refuse any discrepancy
+            # with the durable plan before preparing either selection.
+            for i, (item, saved) in enumerate(zip(ordered, sm.ordered_legs), 1):
+                quote = item.leg
+                expected = (planned_s1, planned_s2)[item.original_index]
+                if (any(getattr(quote, key) != getattr(saved, key)
+                        for key in ("bookmaker", "fixture", "market_id", "selection_id", "outcome"))
+                        or parse_price_fraction(saved.price) != parse_price_fraction(quote.price)
+                        or any(record[f"planned_leg{i}_cents"] != expected
+                               or record["planned_worst_net_cents"] != gate.worst_net_cents
+                               for record in (sm.snapshot, sm.runtime))):
+                    raise ValueError("pilot_plan_mismatch")
 
             audit.record_step(
                 bookmaker="engine",
@@ -3626,18 +3639,6 @@ class PilotEngine:
             # STEP 1 (R24): Parallel Leg Preparation (both selected bookmakers)
             # + Synchronized Pre-Submit Barrier BEFORE any Submit click!
             # ------------------------------------------------------------------
-            planned_s1 = int(sm.runtime["planned_leg1_cents"])
-            planned_s2 = int(sm.runtime["planned_leg2_cents"])
-            if canonical_bookmaker(sm.leg1.bookmaker) == book2:
-                planned_s1, planned_s2 = planned_s2, planned_s1
-            if (
-                eff_dry_only
-                and "no_profitable_whole_euro_allocation" in gate.live_would_skip_reasons
-                and gate.leg1_stake_cents >= 100
-                and gate.leg2_stake_cents >= 100
-                and (gate.leg1_stake_cents + gate.leg2_stake_cents) <= eff_max_stake_eur * 100
-            ):
-                planned_s1, planned_s2 = gate.leg1_stake_cents, gate.leg2_stake_cents
             exp_odds1 = coerce_exact_odds(q1.price, "q1.price")
             exp_odds2 = coerce_exact_odds(q2.price, "q2.price")
 
@@ -4068,6 +4069,8 @@ class PilotEngine:
             elif prep2.max_stake_cents is not None and prep2.max_stake_cents < planned_s2:
                 barrier_fail_reason = f"leg2_prepare_capped_below_planned:{prep2.max_stake_cents}<{planned_s2}"
                 leg2_outcome_label = "CAPPED_ABORT"
+            elif is_dry_run and PrepareStatus.CAPPED in (prep1.status, prep2.status):
+                barrier_fail_reason = "prepare_capped"
 
             if barrier_fail_reason is not None:
                 _clear_both_betslips_and_park(park=True)
@@ -4926,14 +4929,8 @@ class PilotEngine:
             deferred_halt_reason: str = ""
             deferred_halt_bm: str | None = None
 
-            leg2_cap = CapSpec(
-                leg_cap_euros=eff_max_stake_eur - 1,
-                total_cap_cents=max_stake_cents,
-                total_cap_euros=eff_max_stake_eur,
-            )
-            _, est_s2 = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, prep2.live_odds or exp_odds2), leg2_cap)
-            req_s2 = est_s2 if est_s2 >= 100 else max(100, min(planned_s2, max_stake_cents - leg1_acc_cents))
-            req_s2 = (req_s2 // 100) * 100
+            initial_limit = prep2.max_stake_cents
+            req_s2 = sm.pilot_hedge_cents(eff_l2_odds, initial_limit)
             clock_now = max(clock_now, self._now())
             if not leg1_bt_op_id or not leg1_bt_ticket_id:
                 raise RuntimeError("leg1_ledger_not_confirmed")
@@ -5049,13 +5046,8 @@ class PilotEngine:
                                 reason=prep2.reason or f"leg2_prepare_{prep2.status.value.lower()}",
                             )
                         else:
-                            eff_rem_cents: int | None = None
-                            l2_status = "open"
-                            if prep2.max_stake_cents is not None:
-                                if prep2.max_stake_cents < 100:
-                                    l2_status = "capped_below_1eur"
-                                else:
-                                    eff_rem_cents = (prep2.max_stake_cents // 100) * 100
+                            eff_rem_cents = min((c for c in (initial_limit, prep2.max_stake_cents)
+                                                 if c is not None), default=None)
                             fresh_q2 = LegQuote(
                                 bookmaker=book2,
                                 price=prep2.live_odds,
@@ -5064,7 +5056,7 @@ class PilotEngine:
                                 market_id=leg2_in.market_id,
                                 selection_id=leg2_in.selection_id,
                                 confirmed_at=prep2.observed_at,
-                                status=l2_status,
+                                status="capped_below_1eur" if eff_rem_cents is not None and eff_rem_cents < 100 else "open",
                                 currency="EUR",
                                 semantics=live.semantics(opportunity.market, leg2_in) if policy else leg2_in.semantics,
                                 event_start_at=ev_start_l2,
@@ -5105,6 +5097,7 @@ class PilotEngine:
                                 prep_meta_cents = _parse_minor_cents(prep2.metadata.get("prepared_stake_cents"))
                                 if prep_meta_cents is None and "stake_eur" in prep2.metadata:
                                     prep_meta_cents = _parse_eur_to_cents(prep2.metadata.get("stake_eur"))
+                                leg_details[1]["prepared_cents"] = prep_meta_cents
                                 prepared_s2_cents = prep_meta_cents if prep_meta_cents is not None else req_s2
 
                                 need_reprepare = (
@@ -5228,20 +5221,9 @@ class PilotEngine:
                                                     reason=f"leg2_reprepare_capped:{prep2_re.max_stake_cents}<{recalc_s2}",
                                                 )
                                             else:
-                                                re_eff_rem: int | None = None
-                                                if prep2_re.max_stake_cents is not None:
-                                                    re_eff_rem = (prep2_re.max_stake_cents // 100) * 100
-                                                re_leg_cap_eur = (
-                                                    min(eff_max_stake_eur, re_eff_rem // 100)
-                                                    if re_eff_rem is not None
-                                                    else eff_max_stake_eur
-                                                )
-                                                re_cap = CapSpec(
-                                                    leg_cap_euros=re_leg_cap_eur,
-                                                    total_cap_cents=max_stake_cents,
-                                                    total_cap_euros=eff_max_stake_eur,
-                                                )
-                                                _, s2_after_re = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, prep2_re.live_odds), re_cap)
+                                                re_eff_rem = min((c for c in (eff_rem_cents, prep2_re.max_stake_cents)
+                                                                  if c is not None), default=None)
+                                                s2_after_re = sm.pilot_hedge_cents(prep2_re.live_odds, re_eff_rem)
                                                 w_after_re = worst_net_cents(leg1_acc_cents, leg1_acc_odds, s2_after_re, prep2_re.live_odds)
                                                 if s2_after_re != recalc_s2 or w_after_re is None or w_after_re <= 0:
                                                     leg2_outcome_label = "REPREP_ODDS_DRIFT"
@@ -5252,6 +5234,7 @@ class PilotEngine:
                                                     )
                                                 else:
                                                     prep2 = prep2_re
+                                                    leg_details[1]["prepared_cents"] = re_meta_cents
                                                     prepared_s2_cents = re_prepared_cents
                                                     eff_rem_cents = re_eff_rem
                                                     fresh_q2 = LegQuote(
@@ -5274,17 +5257,7 @@ class PilotEngine:
 
                                 # Belt-and-suspenders: verify exact planned submit stake == prepared betslip stake BEFORE entering LEG2_SUBMITTING
                                 if sm.state == ExecutionState.LEG2_RECALC and recalc_w is not None and int(recalc_w) > 0:
-                                    chk_leg_cap_eur = (
-                                        min(eff_max_stake_eur, eff_rem_cents // 100)
-                                        if eff_rem_cents is not None
-                                        else eff_max_stake_eur
-                                    )
-                                    chk_cap = CapSpec(
-                                        leg_cap_euros=chk_leg_cap_eur,
-                                        total_cap_cents=max_stake_cents,
-                                        total_cap_euros=eff_max_stake_eur,
-                                    )
-                                    _, chk_s2 = fit_fixed(0, leg1_acc_cents, (leg1_acc_odds, fresh_q2.price), chk_cap)
+                                    chk_s2 = sm.pilot_hedge_cents(fresh_q2.price, eff_rem_cents)
                                     if chk_s2 != prepared_s2_cents:
                                         leg2_outcome_label = "PREPARED_STAKE_MISMATCH"
                                         sm.fail_leg2_prepare(

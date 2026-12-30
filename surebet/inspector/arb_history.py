@@ -835,11 +835,10 @@ def _elapsed_ms(start, end):
 class _WriteTiming:
     """Časy vonkajšieho zápisu. Žiadne uchovanie výnimky, riadkov ani spojenia."""
     phase = "begin"
-    began = committing = cpu_start = cpu_end = None
+    locked = began = committing = finished = cpu_start = cpu_end = None
 
-    def __init__(self, requested):
-        self.requested = requested
-        self.locked = _ns()
+    def __init__(self):
+        self.requested = _ns()
 
     def finish(self):
         self.finished = _ns()
@@ -905,7 +904,7 @@ class ArbHistory:
         self.producer = producer or "inspector"
         self._clock = clock
         self._lock = threading.RLock()
-        self._txn_depth = 0          # hĺbka vnorenia _transaction() na tomto vlákne (RLock drží len vlastník)
+        self._txn = threading.local()
         self._timeout = float(timeout)
         self._init_timeout = max(self._timeout, _INIT_MIN_TIMEOUT)
         self._write_gen = 0          # monotónna in-process generácia commitnutých zápisov (invalidácia cache)
@@ -941,11 +940,12 @@ class ArbHistory:
             # can create the schema between the first read and BEGIN IMMEDIATE.
             any_object = "SELECT 1 FROM main.sqlite_master LIMIT 1"
             if self._con.execute(any_object).fetchone() is None:
-                with self._transaction(operation="schema"):
+                def create_indexes():
                     if self._con.execute(any_object).fetchone() is None and (path == ":memory:" or self._disk_ok()):
                         self._con.execute(_EPISODES_TABLE)
                         for name in _LOOKUP_INDEXES:
                             _create_lookup_index(self._con, name)
+                self._run_transaction(create_indexes, operation="schema")
             self._con.executescript(_SCHEMA)
             self._con.executescript(_SCHEMA2)
             def _alter(table: str, col: str, typ: str) -> bool:
@@ -1005,68 +1005,113 @@ class ArbHistory:
             raise
 
     @property
+    def _txn_depth(self) -> int:
+        """Čítač WAL rozhoduje pred vstupom do RLock. Vnorenie platí len pre vlastné vlákno."""
+        return getattr(self._txn, "depth", 0)
+
+    @property
     def write_generation(self) -> int:
         """Monotonic counter bumped on every committed write transaction of this instance."""
         return self._write_gen
 
+    def _run_transaction(self, body, *, immediate: bool = True, operation: str | None = None,
+                         items: int | None = None):
+        """Telo musí bežať priamo v chránenom try. Pri chybe SQL môže prerušenie
+        v contextlib.__exit__ pred gen.throw() nechať generátor aj s nepotvrdeným
+        receiptom visieť v tracebacku. Výsledok odovzdaj až po uvoľnení zámku."""
+        with self._transaction(immediate=immediate, body=body, operation=operation, items=items) as result:
+            return result
+
     @contextmanager
-    def _transaction(self, *, immediate: bool = True, operation: str | None = None, items: int | None = None):
+    def _transaction(self, *, immediate: bool = True, body=None, operation: str | None = None,
+                     items: int | None = None):
         """Jediná transakčná hranica: zámok + BEGIN..COMMIT, rollback pri akejkoľvek výnimke
         (aj nesql) ešte pod zámkom — druhý thread nikdy nevstúpi do otvorenej transakcie.
         Vnorenie na tom istom vlákne sa pripojí k vonkajšej (bez vlastného BEGIN/COMMIT);
-        vonkajšia rozhoduje. `immediate=False` = odložený BEGIN pre čítacie snapshoty."""
-        requested = _ns() if immediate else None
+        vonkajšia rozhoduje. `immediate=False` = odložený BEGIN pre čítacie snapshoty.
+        Blok bez `body` slúži na ručné skladanie transakcií; archív používa `_run_transaction`."""
         timing = None
+        if immediate and not self._txn_depth:
+            try:
+                timing = _WriteTiming()
+            except Exception:
+                pass
+        failed = False
         try:
             with self._lock:
-                if self._txn_depth:
-                    self._txn_depth += 1
+                depth = self._txn_depth
+                already_open = self._con.in_transaction
+                if depth or already_open:
+                    timing = None
+                elif timing is not None:
                     try:
-                        yield
+                        timing.locked = _ns()
+                    except Exception:
+                        timing = None
+                try:
+                    if not depth:
+                        self._con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                        if timing is not None:
+                            try:
+                                timing.phase = "body"
+                                timing.began = _ns()
+                                timing.cpu_start = _ns(cpu=True)
+                            except Exception:
+                                timing = None
+                    try:
+                        self._txn.depth = depth + 1
+                        if body is None:
+                            yield
+                        else:
+                            result = body()
                     finally:
-                        self._txn_depth -= 1
-                    return
-                if immediate:
-                    timing = _WriteTiming(requested)
-                try:
-                    self._con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                        # Len telo prijíma vnorené zápisy. Python setter by mohol
+                        # doručiť KeyboardInterrupt ešte pred resetom a rollbackom.
+                        self._txn.depth = depth
+                    if not depth:
+                        if timing is not None:
+                            try:
+                                timing.committing = _ns()
+                                timing.phase = "commit"
+                            except Exception:
+                                timing = None
+                        self._con.execute("COMMIT")
+                        if immediate:
+                            self._write_gen += 1
                 except BaseException:
-                    if timing:
-                        timing.finish()
-                    raise
-                self._txn_depth = 1
-                try:
-                    if timing:
-                        timing.began = _ns()
-                        timing.cpu_start = _ns(cpu=True)
-                        timing.phase = "body"
-                    yield
-                    if timing:
-                        timing.phase = "commit"
-                        timing.committing = _ns()
-                    self._con.execute("COMMIT")
-                    if immediate:
-                        self._write_gen += 1
-                except BaseException:
-                    if timing:
-                        timing.finish()
-                    self._txn_depth = 0
-                    if self._con.in_transaction:
+                    # Prerušený mohol byť aj prvý riadok finally. Inak by ďalšia
+                    # dávka po rollbacku zapisovala bez BEGIN, po jednom príkaze.
+                    self._txn.depth = depth
+                    # BEGIN sa mohol vykonať tesne pred prerušením návratu zo SQLite.
+                    if not depth and not already_open and self._con.in_transaction:
                         try:
                             self._con.execute("ROLLBACK")
                         except sqlite3.Error:
                             pass
+                        else:
+                            failed = True
+                    elif timing is not None and timing.phase != "commit":
+                        # Pri prerušení návratu z COMMIT už môže byť zápis trvalý.
+                        failed = True
                     raise
-                self._txn_depth = 0
-                if timing:
-                    timing.finish()
         except BaseException as exc:
-            if timing:
-                timing.sample(self.producer, operation, items, exc)
+            # Pred ukončením vlastnej transakcie žiadny diagnostický callback.
+            if failed and timing is not None:
+                try:
+                    timing.finish()
+                    timing.sample(self.producer, operation, items, exc)
+                except Exception:
+                    pass
             raise
-        else:
-            if timing:
+        if timing is not None:
+            # Po COMMIT už ani prerušenie merania nesmie vytvoriť vzorku chyby.
+            try:
+                timing.finish()
                 timing.sample(self.producer, operation, items)
+            except Exception:
+                pass
+        if body is not None:
+            yield result
 
     @contextmanager
     def _read_snapshot(self):
@@ -1075,8 +1120,8 @@ class ArbHistory:
         File+WAL: nové ro spojenie na volanie v odloženej transakcii – zapisovateľ
         (rovnaká inštancia, iné vlákno) commitne súbežne pod WAL; snímka vidí jeden
         commitnutý okamih a nikdy nečaká na `_lock`. Payloady sa fetchujú vnútri,
-        dekomprimujú/odvodzujú vonku. Žiadny pool/TLS: spojenie žije len počas
-        volania. `:memory:` / non-WAL / vnorené v transakcii volajúceho: historická
+        dekomprimujú/odvodzujú vonku. Spojenie žije len počas volania.
+        `:memory:` / non-WAL / vnorené v transakcii toho istého vlákna: historická
         `_con` + `_lock` cesta (jedno zdieľané spojenie)."""
         if not self._use_reader or self._txn_depth:
             with self._lock:
@@ -1171,13 +1216,12 @@ class ArbHistory:
             if _v2_pending():
                 self._normalize_interrupted()
             if _v3_pending():
-                with self._transaction(operation="backfill"):
-                    self._backfill_scan_absent_body()
+                self._run_transaction(self._backfill_scan_absent_body, operation="backfill")
             if _lifecycle_pending():
-                with self._transaction(operation="backfill"):
-                    self._backfill_lifecycle_body()
+                self._run_transaction(self._backfill_lifecycle_body, operation="backfill")
             return
-        with self._transaction(operation="backfill"):
+
+        def backfill():
             def _chunks(sql: str, key_col: str):
                 # keyset po PK: trvalý archív nikdy celý v RAM, len jeden chunk blobov
                 last_id = 0
@@ -1334,6 +1378,8 @@ class ArbHistory:
             self._backfill_scan_absent_body()
             self._backfill_lifecycle_body()
 
+        self._run_transaction(backfill, operation="backfill")
+
     def _backfill_lifecycle_body(self) -> None:
         """Strictly additive, non-destructive backfill of lifecycle timestamps & verification spans."""
         self._con.execute("UPDATE episodes SET detected_at = since WHERE detected_at IS NULL")
@@ -1447,10 +1493,11 @@ class ArbHistory:
                         " ORDER BY id LIMIT 500", "data", "transitions")
             # opps.data sa na zápise NEprepisuje (byte-for-byte dôkaz); projekcia je čítacia v page()
         if _own_txn:
-            with self._transaction(operation="backfill"):
+            def normalize():
                 _body()
                 self._con.execute(
                     "INSERT OR IGNORE INTO history_meta (key, value) VALUES ('backfill_v2', '1')")
+            self._run_transaction(normalize, operation="backfill")
         else:
             _body()
 
@@ -1550,7 +1597,7 @@ class ArbHistory:
         ph = ",".join("?" * len(lanes))
         run_sql_f, run_args = (" AND run = ?", [only_run]) if only_run is not None else ("", [])
         try:
-            with self._transaction(operation="recovery" if only_run is None else "interrupt"):
+            def interrupt():
                 repaired: dict[tuple, bytes] = {}
                 sweep_key = f"json_repaired:{self.producer}"   # per-producer: scanner sweep nesmie umlčať inspector
                 sweep = only_run is None and not self._con.execute(
@@ -1630,6 +1677,8 @@ class ArbHistory:
                          (None if m[12] is None else int(m[12])), int(m[4]), blob))
                 if only_run is None:
                     self._import_legacy()
+
+            self._run_transaction(interrupt, operation="recovery" if only_run is None else "interrupt")
         except sqlite3.Error as e:
             self.last_error = str(e)
             self.errors += 1
@@ -1749,13 +1798,12 @@ class ArbHistory:
             profit = _profit(rec)
             best_cand = rec.get("best_profit") if rec.get("best_profit") is not None else profit
             items.append((lane, run, rec, meta, profile, inp, since, last, state, profit, best_cand))
-        applied = 0
         try:
-            with self._transaction(operation="write", items=len(items)):
+            def apply_batch():
                 if batch_id is not None:
                     if self._con.execute("SELECT 1 FROM history_replays WHERE batch_id = ?",
                                          (batch_id,)).fetchone():
-                        return False
+                        return None
                     self._con.execute("INSERT INTO history_replays (batch_id, applied_at) VALUES (?, ?)",
                                       (batch_id, self._clock()))
                 data = []
@@ -1801,7 +1849,6 @@ class ArbHistory:
                                  inp.get("seq"), inp.get("digest"), int(bool(rec.get("identity_verified"))),
                                  int(bool(rec.get("identity_provisional"))), profit, best,
                                  rec.get("reason"), blob))
-                applied = len(data)
                 if data:
                     self._con.executemany(
                         "INSERT INTO opps (lane, run, key, since, last, ended, state, profile, profile_version,"
@@ -1811,6 +1858,11 @@ class ArbHistory:
                         " state=excluded.state, input_seq=excluded.input_seq, input_digest=excluded.input_digest,"
                         " verified=excluded.verified, profit=excluded.profit, best=excluded.best,"
                         " reason=excluded.reason, data=excluded.data WHERE excluded.last >= opps.last", data)
+                return len(data)
+
+            applied = self._run_transaction(apply_batch, operation="write", items=len(items))
+            if applied is None:
+                return False
             self.written += applied
             self.last_error = None
             if applied:
@@ -1985,6 +2037,10 @@ class ArbHistory:
             return False
         try:
             with self._lock:
+                # Tento jediný zápis používa autocommit. Po neúspešnom ROLLBACK
+                # ho pred cudzou transakciou nechráni BEGIN ako ostatné zápisy.
+                if self._con.in_transaction and not self._txn_depth:
+                    raise sqlite3.OperationalError("save_run: neukončená transakcia archívu")
                 self._con.execute(
                     "INSERT INTO runs (id, started, ended, updated, data) VALUES (?,?,?,?,?) ON CONFLICT (id) DO "
                     "UPDATE SET ended=excluded.ended, updated=excluded.updated, data=excluded.data",
@@ -2018,7 +2074,8 @@ class ArbHistory:
             return 0
         count = len(lanes)
         ph = ",".join("?" * count)
-        with self._transaction(operation="clear", items=count):
+
+        def delete_lanes():
             n = self._con.execute(f"DELETE FROM opps WHERE lane IN ({ph})", lanes).rowcount
             self._con.execute(f"DELETE FROM transitions WHERE lane IN ({ph})", lanes)
             self._con.execute(f"DELETE FROM episodes WHERE lane IN ({ph})", lanes)
@@ -2026,6 +2083,9 @@ class ArbHistory:
             self._con.execute(
                 "INSERT INTO history_meta (key, value) VALUES ('history_gen', '1')"
                 " ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1")
+            return n
+
+        n = self._run_transaction(delete_lanes, operation="clear", items=count)
         for lane in lanes:
             self.cleared[lane] = self._clock()
         return n
@@ -2229,7 +2289,7 @@ class ArbHistory:
                 cur_args = [c_last, c_last, c_key]
         before_sql, before_args = (" AND g.glast < ?", [before]) if before is not None else ("", [])
         if not compact:
-            with self._transaction(immediate=False):
+            def read_groups():
                 legacy_sql = (f"SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key")
                 total = self._con.execute(
                     f"WITH g AS ({legacy_sql})"
@@ -2242,6 +2302,9 @@ class ArbHistory:
                     base_args + cur_args + before_args + state_args + ek_args + [limit + 1]).fetchall()
                 groups = rows[:limit]
                 out = [self._group(gk, episodes_limit=episodes_limit, compact=False, **kw) for gk, _gl in groups]
+                return rows, groups, out, total
+
+            rows, groups, out, total = self._run_transaction(read_groups, immediate=False)
             next_cursor = next_before = None
             if len(rows) > limit and groups:
                 next_cursor = self._legacy_cursor(groups[-1][1], groups[-1][0])
@@ -3051,7 +3114,8 @@ class ArbHistory:
         pid = str(prep_id or "").strip() or f"prep_{uuid.uuid4().hex[:16]}"
         if not self._disk_ok():
             raise OSError(self.last_error or "disk_paused")
-        with self._transaction(operation="prep_start", items=1):
+
+        def start():
             existing = self._con.execute(
                 "SELECT prep_id, group_key, key, episode_id, episode_since, prep_started_at, status"
                 " FROM prep_sessions WHERE prep_id = ?",
@@ -3103,6 +3167,9 @@ class ArbHistory:
                     "prep_started_at": st_ts,
                     "status": "in_progress",
                 }
+            return out
+
+        out = self._run_transaction(start, operation="prep_start", items=1)
         out["prep_stats"] = self.prep_time_stats()
         return out
 
@@ -3146,10 +3213,12 @@ class ArbHistory:
         fail_str = str(failure_reason).strip()[:200] if failure_reason else None
         k = str(key or "").strip()
         gk = str(group_key or "").strip()
-        pid = str(prep_id or "").strip()
+        requested_pid = str(prep_id or "").strip()
         if not self._disk_ok():
             raise OSError(self.last_error or "disk_paused")
-        with self._transaction(operation="prep_finish", items=1):
+
+        def finish():
+            pid = requested_pid
             existing = None
             _sel = ("SELECT prep_id, group_key, key, episode_id, episode_since, books, sport, market_family,"
                     " source, status, verified_prep, counted_as_sample, prep_started_at, prep_finished_at,"
@@ -3292,6 +3361,9 @@ class ArbHistory:
                     "prep_duration_sec": dur_sec if st != "accepted" else None,
                     "verified_prep": bool(is_ver), "counted_as_sample": bool(counted_now),
                 }
+            return out
+
+        out = self._run_transaction(finish, operation="prep_finish", items=1)
         out["prep_stats"] = self.prep_time_stats()
         return out
 

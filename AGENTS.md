@@ -7,7 +7,7 @@ Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARE
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
 Stromy služieb a okná HTTP 403/429: `surebet/server/monitor.py` + `http_status.py`, kontrakt C14.
 `arb_history_write`: [interné vzorky zápisov](docs/Operations/INSPECTOR_HISTORY.md#interné-meranie-zápisov-scannera-a-inspectora)
-vypisuj až mimo zámkov archívu a producentov. Nepoužívaj ich ako ACK ani dôkaz držiteľa zámku.
+dokonči až po ukončení transakcie, vypisuj mimo zámkov archívu a producentov. Nie sú ACK ani dôkaz držiteľa zámku.
 Prázdne detaily Niké: [lokálne počty pre agentov](docs/bookmakers/nike/INTEGRATION.md#prázdne-detaily-v-automate), bez histórie a zásahu do fronty.
 SYNOTtip: [lokálne počty plných pokusov](docs/bookmakers/synottip/INTEGRATION.md#plné-pokusy-v-automate) vrátane kategórií mimo F2.
 Operátorská diagnostika (`#server`, `GET /api/resources`): `surebet/inspector/redesign/resources.py`,
@@ -56,10 +56,13 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - **LIVE stays off:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0` on every deploy unless the owner explicitly
   changes them. Never weaken a gate, limit, HALT or kill switch to make a test or deploy pass. Unbound submit
   receipts (including refusals and conflicting intent IDs) require HALT. LIVE requires verified receipt binding on
-  both legs. Preserve the earliest cancellation deadline through both clicks. Recovery must never extend protection
-  or treat a missing provider record as a rejection (see the execution guide).
+  both legs. Keep both approved stakes bound to their selections. Preserve the earliest cancellation deadline
+  through both clicks. Recovery must never extend protection or treat a missing provider record as a rejection
+  (see the execution guide).
 - **Prefill:** `stake_prefill.filled=false` does not prove the field is empty. If `typing_started=true` and
   verification fails, warn the operator to check the stake manually and avoid submission. Never clear or retry.
+  For external BetTracker tickets, HUD `event_name` is native and `outcome` follows Inspector order.
+  Keep home, away and outcome manual when the canonical pair is absent.
 - **Secrets:** never print, log, commit or show unmasked in the UI numeric account balances, proxy
   hosts/IPs/ports/credentials, cookies, session tokens, passwords, API keys, chat IDs or PII. This includes
   reports, screenshots, fixtures, diffs and delegated prompts. Raw HAR files and production state never enter Git.
@@ -102,6 +105,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   `python -m surebet.tests` isolates each suite (default up to 6 workers); use `--jobs 1` for serial
   diagnostics and `--list` for the same manifest. Keep the release self-test serial, including older launchers.
   Test the runner via `python -m unittest surebet.tests_runner`.
+- Pri zmene [uzavretia BetTrackera](docs/redesign-bettracker-api.md#kontá-a-účtovanie) over ponuku aj zápis
+  medzi dvoma opravami cez `python -m surebet.inspector.tests_bettracker_close`.
 - [Profiling](tools/profiling/README.md): only an authorized operator may sample production; keep redacted profiles in a private directory outside Git.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
   actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.

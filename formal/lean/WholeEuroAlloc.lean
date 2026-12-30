@@ -1194,6 +1194,80 @@ theorem r21_pair_floor_safety (o1 o2 : ValidOdds) (e1 e2 : Nat)
     100 * e1 + 100 * e2 + 1 ≤ floorPayout o2 (100 * e2) := by
   exact ⟨by omega, (whole_euro_strict_floor_profit2_iff o1 o2 e1 e2).mpr ⟨h1, h2⟩⟩
 
+/-! LIVE pilot only: keep the full first fill at its accepted price. The
+    caller supplies the remaining whole-euro ceiling after all caps. -/
+def pilotEligible (s : Nat) (a b : ValidOdds) (bp e : Nat) : Bool :=
+  let net := worstFloorNet s a b e
+  decide (0 < e ∧ 0 < net ∧ (↑(bp * (s + 100 * e)) : Int) ≤ net * 10000)
+
+def pilotBetter (s : Nat) (a b : ValidOdds) (i j : Nat) : Bool :=
+  let x := worstFloorNet s a b i
+  let y := worstFloorNet s a b j
+  let lhs := x * ↑(s + 100 * j)
+  let rhs := y * ↑(s + 100 * i)
+  decide (rhs < lhs ∨ (lhs = rhs ∧ y < x))
+
+/-- Ascending scan as in `fixed_hedge_cents`; zero signals no permissible stake. -/
+def pilotHedge (s : Nat) (a b : ValidOdds) (bp : Nat) : Nat → Nat
+  | 0 => 0
+  | n + 1 =>
+    let prev := pilotHedge s a b bp n
+    if pilotEligible s a b bp (n + 1) && (prev == 0 || pilotBetter s a b (n + 1) prev)
+    then n + 1 else prev
+
+theorem pilot_hedge_bounds (s : Nat) (a b : ValidOdds) (bp cap : Nat) :
+    pilotHedge s a b bp cap ≤ cap ∧
+    (pilotHedge s a b bp cap ≠ 0 → pilotEligible s a b bp (pilotHedge s a b bp cap) = true) ∧
+    (∀ e, 0 < e → e ≤ cap → pilotEligible s a b bp e = true → pilotHedge s a b bp cap ≠ 0) := by
+  induction cap with
+  | zero =>
+    simp only [pilotHedge]
+    exact ⟨by omega, by intro h; contradiction, by intros; omega⟩
+  | succ n ih =>
+    simp only [pilotHedge]
+    split
+    · rename_i h
+      exact ⟨by omega, fun _ => ((Bool.and_eq_true _ _).mp h).1, by intros; omega⟩
+    · rename_i h
+      refine ⟨by omega, ih.2.1, ?_⟩
+      intro e pos bound good empty
+      by_cases last : e = n + 1
+      · subst e
+        simp [empty, good] at h
+      · exact ih.2.2 e pos (by omega) good empty
+
+/-- If the approved stake remains eligible and strictly first in the pilot
+    ranking for this fill, every scan at the same prices and cap returns it. -/
+theorem pilot_hedge_stable (s : Nat) (a b : ValidOdds) (bp cap e : Nat)
+    (pos : 0 < e) (bound : e ≤ cap) (good : pilotEligible s a b bp e = true)
+    (best : ∀ j, 0 < j → j ≤ cap → j ≠ e → pilotEligible s a b bp j = true →
+      pilotBetter s a b e j = true ∧ pilotBetter s a b j e = false) :
+    pilotHedge s a b bp cap = e := by
+  induction cap with
+  | zero => omega
+  | succ n ih =>
+    rw [pilotHedge]
+    by_cases last : e = n + 1
+    · subst e
+      have prev := pilot_hedge_bounds s a b bp n
+      by_cases empty : pilotHedge s a b bp n = 0
+      · simp [empty, good]
+      · have win := (best _ (Nat.pos_of_ne_zero empty) (by omega) (by omega) (prev.2.1 empty)).1
+        simp [good, win]
+    · have kept := ih (by omega) (fun j hj lim => best j hj (by omega))
+      by_cases ok : pilotEligible s a b bp (n + 1) = true
+      · have lose := (best (n + 1) (by omega) (by omega) (by omega) ok).2
+        simp [kept, lose, Nat.ne_of_gt pos]
+      · simp [kept, ok]
+
+/-- 3.04 / 1.69: 7 cents on five euros qualifies; 8 on six does not. -/
+theorem pilot_floor_vs_minimax :
+    let a : ValidOdds := ⟨304, 100, by decide, by decide⟩
+    let b : ValidOdds := ⟨169, 100, by decide, by decide⟩
+    pilotHedge 200 a b 140 4 = 3 ∧ pilotHedge 200 a b 141 4 = 0 ∧
+    minimaxEuro 200 a b 4 = 4 ∧ worstFloorNet 200 a b 3 = 7 ∧ worstFloorNet 200 a b 4 = 8 := by
+  decide
+
 end WholeEuroAlloc
 
 -- ============================================================================
@@ -1225,3 +1299,6 @@ end WholeEuroAlloc
 #print axioms WholeEuroAlloc.counterexample_execution_js_epsilon_suboptimal
 #print axioms WholeEuroAlloc.r21_leg2_minimum_at_target
 #print axioms WholeEuroAlloc.r21_pair_floor_safety
+#print axioms WholeEuroAlloc.pilot_hedge_bounds
+#print axioms WholeEuroAlloc.pilot_hedge_stable
+#print axioms WholeEuroAlloc.pilot_floor_vs_minimax

@@ -2,7 +2,9 @@
 
 ## Exekúcia – potvrdenie tiketu a obnova
 
+- Brána pilota viaže oba celoeurové vklady na výbery aj pri zmene poradia. Rezervácia, plán a príprava používajú tú istú dvojicu. DRY uprednostňuje čisté minimum, potom ROI. Nový plán LIVE uchová `pilot_min_roi_bp`; po plnom prijatí zostáva prvá suma aj kurz pevný. Pri čerstvom druhom kurze sa spomedzi prípustných súm vyberá najvyššie ROI, potom čisté minimum. Platí `čisté minimum v centoch × 10000 ≥ prah v bp × súčet centov`. Zmena sumy vyžaduje overenú prípravu v existujúcom limite pokusov. Audit odlišuje plán, pozorovanú prípravu a prijatie.
 - Smerová kontrola pilota: `PilotLedgerBridge.open_positions()` zachováva neisté podania, rezervácie aj každý nerozhodnutý zvyšok prijatého tiketu. `open_minor` je `open_cost_cents` po odpočítaní účinných rozhodnutí čakajúcich na kredit. Tie zostávajú vo finančnom limite. Samotné `result` nedokazuje uzavretie. Pri nejasnom párovaní sa podanie blokuje. Historická ochrana zostáva aj po uzavretí; druhá noha vyžaduje celú otvorenú prvú nohu.
+- BetTracker v2 pri [novom `close`](redesign-bettracker-api.md#kontá-a-účtovanie) overuje v transakcii zápisu každý prijatý tiket zvlášť: kladná `tickets.accepted_minor` sa musí rovnať `SUM(entries.settled_cost)` vrátane záporných položiek storna. Tá istá podmienka platí pre `allowed_actions`. Opakovanie úspešného príkazu vracia uložený výsledok.
 - Pred LIVE musia oba adaptéry preukázať `receipt_binding_verified` (predvolene `false`). Broker túto hodnotu zapisuje do metadát prípravy a pred podaním znova kontroluje adaptér, `market_id`, `selection_id`, vklad a kurz. Žiadny produkčný adaptér zatiaľ väzbu nepotvrdil.
 - `submit_leg` prenáša `bookmaker`, `fixture`, `market_id`, `selection_id`, `outcome`. Pri `ACCEPTED`, `CAPPED` aj `REJECTED` musia všetky polia pochádzať z jediného potvrdenia a zodpovedať plánu. Prijatý tiket môže vynechať `intent_id`; ak ho uvádza, musí sa zhodovať s pokynom aj pri čiastočnom prijatí. Viac potvrdení alebo nezhoda znamená `UNCERTAIN` a HALT bez ďalšieho podania či storna. Audit `leg1/leg2.submit_identity` oddelí odtlačky plánovaných a pozorovaných polí a označí rozdiely. Ledger ponechá neznámy výber a pozorovaný tiket a sumu na ručné overenie.
 - Priame `REJECTED` musí uviesť zhodný `intent_id` z odpovede bez tiketu, prijatia či storno podmienok. Pilot vyžaduje `podanie ≤ observed_at < podanie + 15 s`. Broker navyše vyžaduje jediný stisk a `stisk ≤ observed_at ≤ prijatie odpovede < stisk + 15 s`. Banner ani chýbajúci čas nestačia. Pred oboma podaniami aj stornom musí byť aktuálny čas aspoň najvyšší čas záznamu danej exekúcie.
@@ -1235,8 +1237,10 @@ medzi full collectmi (na full ticku sa preskočí – žiadny duplicit). `--inte
 `memory.process_totals` vzniká pred orezaním náhľadu `processes` (40 PID na službu,
 240 spolu). Monitor raz prejde `/proc` (do 4 000 PID), overí členstvo aj po čítaní
 a priradí každý proces najhlbšej jednoznačnej sledovanej cgroup vrátane vnorených
-procesov Chromium. Vlákna sa rátajú len na kontrolu pokrytia cez `pids.current`
-vrátane potomkov; ak chýba, kontroluje sa aspoň skorší `TasksCurrent`.
+procesov Chromium. Po `smaps_rollup` číta `Threads` po skupinách od potomkov k rodičom,
+znova overí identitu a členstvo a porovná počet vlákien s `pids.current` vrátane potomkov.
+Ak je dostupný len skorší `TasksCurrent`, `Threads` číta už pri `smaps_rollup`.
+Pri strate `pids.current` po odklade možno voči `TasksCurrent` preukázať len jedno vlákno na PID.
 Pri medzere v členstve sú oba súčty neznáme. Z `smaps_rollup` sa sčíta každá
 metrika osobitne, iba pri úplnom pokrytí. `VmRSS` môže nahradiť RSS; PSS môže chýbať
 pre oprávnenia monitora (`smaps_denied`). `rss_partial` signalizuje chýbajúce meranie.

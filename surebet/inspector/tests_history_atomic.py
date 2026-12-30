@@ -6,12 +6,18 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import zlib
 import json
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, suppress
+from unittest.mock import patch
 
+from ..scanner_arb_history import HistorySink
 from .arb_history import ArbHistory, _end_kind
+from .archive_writer import ArchiveWriter
 
 
 class _Clock:
@@ -51,6 +57,307 @@ def _raw(path: str, sql: str, args=()):
         return con.execute(sql, args).fetchall()
     finally:
         con.close()
+
+
+class _TestInterrupt(KeyboardInterrupt):
+    pass
+
+
+class _InterruptAtReset(ArbHistory):
+    """Jeden čakajúci signál pri vstupe do Python setteru, iba na tejto inštancii."""
+    armed = False
+
+    def __setattr__(self, name, value):
+        if name == "_txn_depth" and value == 0 and self.armed:
+            self.armed = False
+            raise _TestInterrupt("reset")
+        super().__setattr__(name, value)
+
+
+def test_scanner_busy_commit_then_forced_close_keeps_batch() -> None:
+    """Čitateľ v rollback journale blokuje až COMMIT. Pri close musí byť replay trvalý."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path, spool = _db(tmp), os.path.join(tmp, "pending.db")
+        sink = HistorySink(path, spool, "s", min_free_mb=0)
+        h = sink.db = _InterruptAtReset(path, producer="scanner", defer_recovery=True, timeout=0)
+        try:
+            assert sink.can_admit_scan()
+            assert h._con.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+            h._use_reader = False
+            generation = h.write_generation
+            boundaries = []
+
+            def trace(sql):
+                if sql in ("BEGIN IMMEDIATE", "COMMIT", "ROLLBACK"):
+                    boundaries.append(sql)
+
+            h._con.set_trace_callback(trace)
+            with closing(sqlite3.connect(path)) as reader:
+                reader.execute("BEGIN")
+                reader.execute("SELECT COUNT(*) FROM episodes").fetchone()
+                h.armed = True
+                with suppress(_TestInterrupt):
+                    sink.write([("scanner", "s", _rec("busy"), {})])
+                h.armed = False
+                failed = h._txn_depth, h._con.in_transaction, h.write_generation
+        finally:
+            sink.close(force=True)
+        assert sink.lost_batches == 0
+        assert _raw(path, "SELECT producer, key FROM episodes") == [("scanner", "busy")]
+        assert _raw(path, "SELECT COUNT(*) FROM history_replays") == [(1,)]
+        assert _raw(spool, "SELECT COUNT(*) FROM pending") == [(0,)]
+        assert failed == (0, False, generation)
+        assert boundaries == ["BEGIN IMMEDIATE", "COMMIT", "ROLLBACK", "BEGIN IMMEDIATE", "COMMIT"]
+
+
+def test_successful_commit_does_not_leave_next_write_in_autocommit() -> None:
+    """Falošné vnorenie po úspechu by ďalšiu dávku uložilo po príkazoch aj pri zákaze COMMIT."""
+    with tempfile.TemporaryDirectory() as tmp, closing(_InterruptAtReset(_db(tmp))) as h:
+        assert h._use_reader
+        generation = h.write_generation
+        h.armed = True
+        with suppress(_TestInterrupt):
+            h.write([("A", "i", _rec("ok"), {})], batch_id="ok")
+        h.armed = False
+        assert _raw(h.path, "SELECT batch_id FROM history_replays") == [("ok",)]
+
+        def deny_commit(action, name, *_):
+            if action == sqlite3.SQLITE_TRANSACTION and name == "COMMIT":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+
+        h._con.set_authorizer(deny_commit)
+        try:
+            h.write([("A", "i", _rec("denied"), {})], batch_id="denied")
+        except sqlite3.DatabaseError as exc:
+            assert exc.sqlite_errorcode == sqlite3.SQLITE_AUTH
+        else:
+            raise AssertionError("zápis potvrdil dávku bez vlastného COMMIT")
+        finally:
+            h._con.set_authorizer(None)
+        assert h.write_generation == generation + 1 and not h._con.in_transaction
+        assert _raw(h.path, "SELECT batch_id FROM history_replays") == [("ok",)]
+        assert _raw(h.path, "SELECT key FROM episodes") == [("ok",)]
+
+
+def test_inspector_interrupted_body_replays_before_next_writer() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = _db(tmp)
+        with (closing(_InterruptAtReset(path, defer_recovery=True)) as h,
+              closing(ArchiveWriter(h, os.path.join(tmp, "pending.db"))) as writer):
+            assert writer.recover() and h._use_reader
+            generation = h.write_generation
+            # Receipt už je v transakcii, no epizóda ešte chýba.
+            h.armed = True
+            with patch.object(h, "_upsert_episode", side_effect=_TestInterrupt), suppress(_TestInterrupt):
+                writer.write([("A", "i", _rec("first"), {})], batch_id="first")
+            h.armed = False
+            assert writer.pending == 1 and h.write_generation == generation
+            assert not _raw(path, "SELECT batch_id FROM history_replays")
+            assert writer.flush() and writer.pending == 0
+            assert _raw(path, "SELECT key FROM episodes") == [("first",)]
+            assert h._txn_depth == 0 and not h._con.in_transaction
+            with ThreadPoolExecutor(1) as pool:
+                rows = [("A", "i", _rec("next"), {})]
+                assert pool.submit(writer.write, rows, batch_id="next").result(timeout=10)
+            assert h.write_generation == generation + 2
+        assert _raw(path, "SELECT batch_id FROM history_replays ORDER BY batch_id") == [("first",), ("next",)]
+        with closing(ArbHistory(path)) as reopened:
+            assert _raw(path, "SELECT key, state FROM episodes ORDER BY key") == [
+                ("first", "interrupted"), ("next", "interrupted")]
+            assert not reopened.write(rows, batch_id="next")
+
+
+def _oversized_rows(lane):
+    # Platný JSON. Až druhá epizóda s kľúčom aj fallback group_key prekročí 4096 B.
+    return [(lane, "run", _rec(key, legs=[]), {}) for key in ("first", "x" * 2500)]
+
+
+def _interrupt_sql(h, operation, *, site="handoff", code=sqlite3.SQLITE_TOOBIG):
+    """Preruš prvé Python volanie po chybe SQL (predtým contextlib.__exit__)
+    alebo návrat chyby po rollbacku, ak už žiadne volanie nepredchádza.
+    Osobitne skús okamih chyby a prvý riadok upratovania. Drž traceback cez replay."""
+    seen = []
+    transaction = ArbHistory._transaction.__wrapped__.__code__
+
+    def trace(frame, event, arg):
+        if (event == "exception" and frame.f_locals.get("self") is h
+                and isinstance(arg[1], sqlite3.Error) and not seen):
+            seen.append((arg[1].sqlite_errorcode, h._con.in_transaction,
+                         h._con.execute("SELECT COUNT(*) FROM history_replays").fetchone()[0]))
+            if site == "error":
+                raise _TestInterrupt
+        elif seen and site == "cleanup" and frame.f_code is transaction and event == "line":
+            raise _TestInterrupt
+        elif seen and site == "handoff" and (event == "call" or
+                                             (event == "exception" and not h._con.in_transaction)):
+            raise _TestInterrupt
+        return trace
+
+    previous = sys.gettrace()
+    try:
+        sys.settrace(trace)
+        operation()
+    except _TestInterrupt as exc:
+        assert seen == [(code, True, 1)], seen
+        return exc
+    finally:
+        sys.settrace(previous)
+    raise AssertionError("prerušenie po chybe SQL neprebehlo")
+
+
+def _assert_batch(path, *, next_write=False, shutdown=False):
+    keys = ["first", "x" * 2500] + (["next"] if next_write else [])
+    assert _raw(path, "SELECT COUNT(*) FROM history_replays") == [(2 if next_write else 1,)]
+    assert _raw(path, "SELECT key, seen_count FROM episodes ORDER BY id") == [(k, 1) for k in keys]
+    assert _raw(path, "SELECT key FROM opps ORDER BY key") == [(k,) for k in sorted(keys)]
+    assert _raw(path, "SELECT key FROM transitions WHERE kind='appeared' ORDER BY id") == [(k,) for k in keys]
+    assert _raw(path, "SELECT COUNT(*) FROM transitions") == [(len(keys) * (2 if shutdown else 1),)]
+
+
+def test_scanner_sql_error_interrupted_at_first_call_then_force_close() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path, spool = _db(tmp), os.path.join(tmp, "pending.db")
+        sink = HistorySink(path, spool, "run", min_free_mb=0)
+        assert sink.can_admit_scan()
+        h = sink.db
+        old = h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+        try:
+            interrupted = _interrupt_sql(h, lambda: sink.write(_oversized_rows("scanner")))
+            assert sink.volatile_count == 1 and not os.path.exists(spool)
+            assert not _raw(path, "SELECT batch_id FROM history_replays")
+        finally:
+            h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, old)
+            sink.close(force=True)
+        assert interrupted.__traceback__ and not sink.volatile_count and not sink.lost_batches
+        _assert_batch(path)
+
+
+def test_scanner_sql_error_during_spool_replay_keeps_pending_until_commit() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path, spool = _db(tmp), os.path.join(tmp, "pending.db")
+        rows = _oversized_rows("scanner")
+        with closing(HistorySink(path, spool, "run", min_free_mb=0)) as sink:
+            assert sink.can_admit_scan()
+            h = sink.db
+            old = h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+            sink.write(rows)
+            [(batch,)] = _raw(spool, "SELECT batch FROM pending")
+            generation = h.write_generation
+            interrupted = _interrupt_sql(h, sink.drain)
+            assert not sink.volatile_count and not sink.drain()
+            assert _raw(spool, "SELECT batch FROM pending") == [(batch,)]
+            assert not _raw(path, "SELECT batch_id FROM history_replays")
+            assert h._txn_depth == 0 and not h._con.in_transaction and h.write_generation == generation
+            h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, old)
+            assert sink.drain() and sink.drain() and sink.health()["durable"]
+            assert h.write_generation == generation + 1 and not h.write(rows, batch_id=batch)
+            _assert_batch(path)
+            sink.write([("scanner", "run", _rec("next"), {})])
+            assert sink.drain()
+            sink.interrupt_run("shutdown")
+            assert sink.close() and not sink.lost_batches
+        assert interrupted.__traceback__ and not _raw(spool, "SELECT batch FROM pending")
+        assert not _raw(spool, "SELECT batch FROM quarantine")
+        _assert_batch(path, next_write=True, shutdown=True)
+
+
+def test_inspector_sql_error_interrupted_before_early_flush() -> None:
+    for site in ("handoff", "error", "cleanup"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path, outbox = _db(tmp), os.path.join(tmp, "pending.db")
+            rows = _oversized_rows("A")
+            with (closing(ArbHistory(path, defer_recovery=True)) as h,
+                  closing(ArchiveWriter(h, outbox)) as writer):
+                assert writer.recover() and h._use_reader
+                generation = h.write_generation
+                old = h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+                interrupted = _interrupt_sql(h, lambda: writer.write(rows, batch_id="one"), site=site)
+                assert writer.pending == 1 and writer.ram_pending == 0
+                if site == "cleanup":
+                    # Pri zabudnutej hĺbke by sa receipt a prvá epizóda uložili v autocommite.
+                    assert not writer.flush() and writer.pending == 1
+                assert not _raw(path, "SELECT batch_id FROM history_replays")
+                h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, old)
+                assert writer.flush() and writer.pending == 0
+                _assert_batch(path)
+                assert h._txn_depth == 0 and not h._con.in_transaction and h.write_generation == generation + 1
+                assert not h.write(rows, batch_id="one")
+                assert writer.write([("A", "run", _rec("next"), {})], batch_id="two")
+                assert writer.flush()
+            assert interrupted.__traceback__ and not _raw(outbox, "SELECT op_id FROM archive_pending")
+            assert _raw(path, "SELECT batch_id FROM history_replays ORDER BY batch_id") == [("one",), ("two",)]
+            _assert_batch(path, next_write=True)
+
+
+def test_interrupted_clear_must_not_own_the_next_outbox_batch() -> None:
+    """Aj cudzia nedokončená operácia môže pohltiť úplne novú dávku."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path, outbox = _db(tmp), os.path.join(tmp, "pending.db")
+        with (closing(ArbHistory(path, defer_recovery=True)) as h,
+              closing(ArchiveWriter(h, outbox)) as writer):
+            assert writer.recover() and writer.write(_oversized_rows("A"), batch_id="one")
+
+            # Čisté SQL: Python authorizer by pridal vlastné volanie aj pri ROLLBACK.
+            h._con.execute("CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON transitions "
+                           "BEGIN SELECT RAISE(ABORT, 'delete'); END")
+            interrupted = _interrupt_sql(h, lambda: h.clear(["A"]), code=sqlite3.SQLITE_CONSTRAINT_TRIGGER)
+            assert writer.write([("A", "run", _rec("next"), {})], batch_id="two")
+            assert writer.pending == 0
+        assert interrupted.__traceback__ and not _raw(outbox, "SELECT op_id FROM archive_pending")
+        _assert_batch(path, next_write=True)
+
+
+def test_failed_rollback_cannot_ack_run_in_stranded_transaction() -> None:
+    def deny_rollback(action, name, *_):
+        if action == sqlite3.SQLITE_TRANSACTION and name == "ROLLBACK":
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path, outbox = _db(tmp), os.path.join(tmp, "pending.db")
+        with (closing(ArbHistory(path, defer_recovery=True)) as h,
+              closing(ArchiveWriter(h, outbox)) as writer):
+            assert writer.recover()
+            h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+            h._con.set_authorizer(deny_rollback)
+            try:
+                h.write(_oversized_rows("A"), batch_id="failed")
+            except sqlite3.DataError as exc:
+                assert exc.sqlite_errorcode == sqlite3.SQLITE_TOOBIG
+            finally:
+                h._con.set_authorizer(None)
+            assert h._con.in_transaction and not h._txn_depth
+            assert not writer.save_run({"id": "run", "started": 100.})
+            assert not writer.flush() and writer.pending == 1
+        assert _raw(outbox, "SELECT kind FROM archive_pending") == [("save_run",)]
+        assert not _raw(path, "SELECT batch_id FROM history_replays") and not _raw(path, "SELECT id FROM runs")
+        with (closing(ArbHistory(path, defer_recovery=True)) as h,
+              closing(ArchiveWriter(h, outbox)) as writer):
+            assert writer.recover() and writer.pending == 0
+        assert _raw(path, "SELECT id FROM runs") == [("run",)]
+
+
+def test_interrupt_after_begin_rolls_back_only_own_transaction() -> None:
+    class InterruptAfterBegin(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            cursor = super().execute(sql, parameters)
+            if sql.startswith("BEGIN"):
+                raise _TestInterrupt
+            return cursor
+
+    with tempfile.TemporaryDirectory() as tmp, closing(ArbHistory(_db(tmp))) as h:
+        with (closing(sqlite3.connect(h.path, isolation_level=None, factory=InterruptAfterBegin)) as con,
+              patch.object(h, "_con", con)):
+            for immediate in (True, False):
+                with suppress(_TestInterrupt), h._transaction(immediate=immediate):
+                    raise AssertionError("prerušený BEGIN nesmie spustiť telo")
+                assert not con.in_transaction and h._txn_depth == 0
+            con.cursor().execute("BEGIN")
+            with suppress(sqlite3.OperationalError), h._transaction():
+                raise AssertionError("BEGIN nad otvorenou transakciou mal zlyhať")
+            assert con.in_transaction
+            con.execute("ROLLBACK")
 
 
 def test_transaction_rolls_back_non_sqlite_and_retry_works() -> None:
@@ -243,6 +550,15 @@ def test_end_kind_interrupted_wins_over_leftovers() -> None:
 
 
 def run() -> None:
+    test_scanner_busy_commit_then_forced_close_keeps_batch()
+    test_successful_commit_does_not_leave_next_write_in_autocommit()
+    test_inspector_interrupted_body_replays_before_next_writer()
+    test_scanner_sql_error_interrupted_at_first_call_then_force_close()
+    test_scanner_sql_error_during_spool_replay_keeps_pending_until_commit()
+    test_inspector_sql_error_interrupted_before_early_flush()
+    test_interrupted_clear_must_not_own_the_next_outbox_batch()
+    test_failed_rollback_cannot_ack_run_in_stranded_transaction()
+    test_interrupt_after_begin_rolls_back_only_own_transaction()
     test_transaction_rolls_back_non_sqlite_and_retry_works()
     test_second_thread_cannot_enter_during_rollback_gap()
     test_clear_rolls_back_on_non_sqlite()

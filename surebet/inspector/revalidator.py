@@ -507,21 +507,19 @@ class ArbRevalidator:
                 ev, box, leader_at = existing
                 # #4: nesmie sa pripojiť k skoršiemu leaderovi, ktorého dôkaz predchádza náš cutoff
                 if join_cutoff and leader_at < join_cutoff - 1e-9:
-                    self._stats["deduped_leg"] += 1
                     box = [None]
                     ev = threading.Event()
                     entry = (ev, box, self._clock())
                     self._inflight_legs[key] = entry
                     leader = True
-                else:
-                    self._stats["deduped_leg"] += 1
             else:
                 ev = threading.Event()
                 box = [None]
                 entry = (ev, box, self._clock())
                 self._inflight_legs[key] = entry
-                self._stats["refresh_calls"] += 1
                 leader = True
+            # Každý líder vrátane náhradníka volá Hub. Čakateľ sa iba pripojí.
+            self._stats["refresh_calls" if leader else "deduped_leg"] += 1
         if not leader:
             ev.wait(timeout=self.deadline_sec + 1.0)
             shared = box[0]

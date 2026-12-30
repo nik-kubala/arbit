@@ -187,6 +187,25 @@ def parse_price_fraction(value: Any) -> Fraction | None:
     return _fraction_from_decimal(d)
 
 
+def _terminating_decimal(value: Fraction) -> Decimal | None:
+    """Return the exact base-10 expansion, or None for a repeating fraction."""
+    den = value.denominator
+    twos = fives = 0
+    while den % 2 == 0:
+        den //= 2
+        twos += 1
+    while den % 5 == 0:
+        den //= 5
+        fives += 1
+    if den != 1:
+        return None
+    scale = max(twos, fives)
+    coefficient = value.numerator * 2 ** (scale - twos) * 5 ** (scale - fives)
+    # Construct the exponent directly: scaleb would round to the active context.
+    sign, digits, _ = Decimal(coefficient).as_tuple()
+    return Decimal((sign, digits, -scale))
+
+
 def parse_price(value: Any) -> Decimal | None:
     """Parse decimal odds > 1 as exact Decimal (supporting ',' or '.' and finite scientific notation)."""
     if value is None or isinstance(value, bool):
@@ -207,23 +226,7 @@ def parse_price(value: Any) -> Decimal | None:
         d = Decimal(str(value))
         return d if d > Decimal("1") else None
     if isinstance(value, Fraction):
-        if value <= 1:
-            return None
-        # Convert terminating decimal Fractions losslessly without float drift.
-        den = value.denominator
-        p2 = 0
-        while den % 2 == 0:
-            den //= 2
-            p2 += 1
-        p5 = 0
-        while den % 5 == 0:
-            den //= 5
-            p5 += 1
-        if den != 1:
-            return None
-        scale = max(p2, p5)
-        scaled_num = value.numerator * (2 ** (scale - p2)) * (5 ** (scale - p5))
-        return Decimal(scaled_num).scaleb(-scale)
+        return _terminating_decimal(value) if value > 1 else None
     if not isinstance(value, str):
         return None
     s = re.sub(r"\s+", "", value.strip()).replace(",", ".")

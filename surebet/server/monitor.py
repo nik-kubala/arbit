@@ -16,7 +16,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, NamedTuple
 
 from .http_status import collect_http_sources
 from .memory_monitor import (GUARD_UNIT, compute_growth as _sustained_growth,
@@ -198,25 +198,40 @@ def read_memory_stat_anon(proc_root: str, unit: str, control_group: Any = None) 
     return None
 
 
-def _process_memory(directory: Path) -> tuple[float | None, float | None, int, bool]:
-    """Keep KiB precision until aggregation. VmRSS can only substitute for RSS."""
-    values = {}
+class _PendingProcess(NamedTuple):
+    pid: int
+    identity: os.stat_result
+    paths: list[str]
+    matches: list[str]
+    name: str
+    rollup: dict[str, float | None]
+    denied: bool
+    status: tuple[float | None, int] | None
+
+
+def _process_rollup(directory: Path) -> tuple[dict[str, float | None], bool]:
+    """Keep KiB precision and distinguish a duplicate Rss from an absent one."""
+    try:
+        lines = (directory / "smaps_rollup").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return {}, isinstance(exc, PermissionError)
+    values: dict[str, float | None] = {}
+    for line in lines:
+        if match := re.fullmatch(r"(Rss|Pss):\s+([0-9]{1,16}) kB", line):
+            field = match[1]
+            values[field] = int(match[2]) / 1024 if field not in values else None
+    return values, False
+
+
+def _process_status(directory: Path, rollup: dict[str, float | None]) -> tuple[float | None, int]:
     threads = 1  # a verified PID accounts for at least one task
-    denied = False
-    for file, fields in (("smaps_rollup", ("Rss", "Pss")), ("status", ("VmRSS",))):
-        try:
-            lines = (directory / file).read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError as exc:
-            if file == "smaps_rollup":
-                denied = isinstance(exc, PermissionError)
-            continue
-        for line in lines:
-            if file == "status" and (match := re.fullmatch(r"Threads:\s+([1-9][0-9]{0,9})", line)):
-                threads = int(match[1])
-            elif (match := re.fullmatch(r"(\w+):\s+([0-9]{1,16}) kB", line)) and match[1] in fields:
-                field = match[1]
-                values[field] = int(match[2]) / 1024 if field not in values else None
-    return values.get("Rss", values.get("VmRSS")), values.get("Pss"), threads, denied
+    vm_rss = []
+    for line in _read_lines(directory / "status") or ():
+        if match := re.fullmatch(r"Threads:\s+([1-9][0-9]{0,9})", line):
+            threads = int(match[1])
+        elif match := re.fullmatch(r"VmRSS:\s+([0-9]{1,16}) kB", line):
+            vm_rss.append(int(match[1]) / 1024)
+    return rollup.get("Rss", vm_rss[0] if len(vm_rss) == 1 else None), threads
 
 
 def _comm(path: Path) -> str:
@@ -301,6 +316,12 @@ def scan_processes(proc_root: str, units: list[str], now: float,
         return [], None, False
     groups = {u: _cg_rel((control_groups or {}).get(u), u) for u in sorted(set(units))}
     targets = {u: "/" + rel for u, rel in groups.items() if rel}
+    directories = {u: _cgroup_dir(proc_root, rel) if rel else None for u, rel in groups.items()}
+    # Scheduling hint only. With just the earlier TasksCurrent, delaying Threads
+    # could let a new thread cover a missing descendant. This applies to ancestors too.
+    early = {u for u, group in directories.items() if (task_counts or {}).get(u)
+             and (group is None or not os.access(group / "pids.current", os.R_OK))}
+    pending: dict[str, list[_PendingProcess]] = {u: [] for u in groups}
     by_unit: dict[str, list[dict]] = {u: [] for u in groups}
     members: dict[str, set[int]] = {u: set() for u in groups}
     tasks = dict.fromkeys(groups, 0)
@@ -308,14 +329,18 @@ def scan_processes(proc_root: str, units: list[str], now: float,
     gaps = {u: set() for u in groups}
     pids, complete = _proc_pids(root) if groups else (set(), True)
     unknown_member = False
+
+    def matching_units(paths: list[str]) -> list[str]:
+        return [u for u, target in targets.items()
+                if any(p == target or p.startswith(target + "/") for p in paths)]
+
     for pid in pids:
         directory = root / str(pid)
         paths = _cgroup_paths(root, pid)
         if paths is None:
             unknown_member = True
             continue
-        matches = [u for u, target in targets.items()
-                   if any(p == target or p.startswith(target + "/") for p in paths)]
+        matches = matching_units(paths)
         if not matches:
             continue
         owner = max(matches, key=lambda u: len(targets[u]))
@@ -323,9 +348,11 @@ def scan_processes(proc_root: str, units: list[str], now: float,
             for u in matches:
                 gaps[u].add("ambiguous")
             continue
+        after = None
         try:
             identity = directory.stat()
-            rss, pss, threads, forbidden = _process_memory(directory)
+            rollup, forbidden = _process_rollup(directory)
+            status = None if early.isdisjoint(matches) else _process_status(directory, rollup)
             name = _comm(directory / "comm")
             after = _cgroup_paths(root, pid)
             if after == []:  # confirmed exit, not an inaccessible PID
@@ -336,28 +363,57 @@ def scan_processes(proc_root: str, units: list[str], now: float,
         except OSError:
             stable = False
         if not stable:
-            for u in matches:
+            if after is None:  # An unreadable destination could be any monitored subtree.
+                unknown_member = True
+            # A move leaves both trees without a verified sample of this PID.
+            for u in matching_units(paths + (after or [])):
                 gaps[u].add("changed")
             continue
-        for u in matches:
-            members[u].add(pid)
-            tasks[u] += threads
-        denied[owner] += int(forbidden)
-        by_unit[owner].append(dict(unit=owner, pid=pid, name=name, rss_mb=rss, pss_mb=pss))
+        pending[owner].append(_PendingProcess(pid, identity, paths, matches, name, rollup, forbidden, status))
+
+    # Finish all expensive rollups before sampling deferred Threads. Reverse path-component
+    # order keeps subtrees together and accounts for descendants before their parent.
+    counts = {}
+    for owner in sorted(groups, key=lambda u: (groups[u] or "").split("/"), reverse=True):
+        for process in pending[owner]:
+            directory = root / str(process.pid)
+            rss, threads = process.status or _process_status(directory, process.rollup)
+            # A previously verified member lost during the delay leaves a gap.
+            after = _cgroup_paths(root, process.pid)
+            try:
+                stable = after == process.paths and os.path.samestat(process.identity, directory.stat())
+            except OSError:
+                stable = False
+            if not stable:
+                if after is None:
+                    unknown_member = True
+                for u in matching_units(process.paths + (after or [])):
+                    gaps[u].add("changed")
+                continue
+            for u in process.matches:
+                members[u].add(process.pid)
+                tasks[u] += threads
+            denied[owner] += int(process.denied)
+            by_unit[owner].append(dict(unit=owner, pid=process.pid, name=process.name,
+                                       rss_mb=rss, pss_mb=process.rollup.get("Pss")))
+        counts[owner] = _task_count(directories[owner])
 
     rows: list[dict[str, Any]] = []
     truncated = not complete
     for unit, rel in groups.items():
-        group = _cgroup_dir(proc_root, rel) if rel else None
+        group = directories[unit]
         issues = gaps[unit]
-        current = _task_count(group)
+        current = counts[unit]
         if not complete or (unknown_member and current != tasks[unit]):
             issues.add("proc")
         if not rel or not _check_direct(group, root, members[unit]):
             issues.add("membership")
         earlier = (task_counts or {}).get(unit)
+        # If pids.current became unreadable after deferral, only one task per
+        # verified PID is certain at the earlier point, regardless of later growth.
+        prior_tasks = tasks[unit] if unit in early else len(members[unit])
         if ((current is not None and current != tasks[unit])
-                or (current is None and earlier and tasks[unit] < earlier)):
+                or (current is None and earlier and prior_tasks < earlier)):
             issues.add("tasks")
         main = (main_pids or {}).get(unit)
         if main and main not in members[unit]:
