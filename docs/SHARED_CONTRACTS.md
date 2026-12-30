@@ -29,6 +29,8 @@ do `missing` patria len známe diery.
 
 ## PREMATCH – prenos zmien R5
 
+`ingestion.vectors` overí odkaz pred zostavením celého trhu. Časy a transport odkazu preberá z aktuálnej dávky. Pri zistenej zmene obsahu plného trhu počas kódovania bloku preruší prúd bez platného konca. Všetky formáty zachovávajú pôvodné bajty JSON aj hranice riadkov.
+
 `GET /odds/v1/changes` zachováva JSON aj pôvodný NDJSON. Pri `Accept: application/vnd.surebet.odds-stream+ndjson` môže čítač pridať `X-Odds-Vector: scanner:-` alebo `inspector:-`. Producent podporujúci vektory odpovie typom `application/vnd.surebet.market-vector-v1+ndjson` a hlavičkou `X-Odds-Vector: základ:nový_token`. Token z poslednej úplnej odpovede nahradí v ďalšej požiadavke `-` len pre tú istú adresu, zdroj, epochu a kurzor.
 
 Základ je posledný prenesený zápis zápasu v poradí na drôte, **nie** stav po validácii v OddsStore. Potvrdenia ho nemenia. Zoznam trhov je úplný: každý prvok je celý trh alebo `[index_v_základe, observed_at, confirmed_at, transport]`. Pri zmene iných polí vrátane vnorených `extra` ide celý trh. Vymazanie ruší základ zápasu, snímka všetky základy zdroja. Pri nezhode tokenu producent posiela celé zmenené zápasy, pri medzere kurzora zostáva autoritatívna snímka. Bez koncového `null` sa dávka neprijme. História, validácia, TTL a kontinuita sa počítajú až po rekonštrukcii. Tracker pri samotnom potvrdení otvoreného trhu bez zmeny výberov nebuduje pomocné indexy, naďalej však započíta skutočné potvrdenia.

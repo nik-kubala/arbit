@@ -13,6 +13,12 @@ adaptéra skončí s chybou. Pri zlyhaní `start()` Runner uvoľní vlastné zdr
 zapíše `start_failed` aj pri oneskorenej chybe a štart neopakuje. Dávku s cudzou
 identitou alebo zápasom mimo povolených režimov odmietne celú pred zápisom.
 
+`ingestion.fragments` kóduje JSON, NDJSON aj vektory po blokoch najviac
+64 trhov. Drží rozpracovaný riadok jedného zápasu, medzi odpoveďami
+neuchováva projekcie ani bajty trhov. Pre bežné hodnoty používa `orjson`,
+pri nekompatibilnom vstupe alebo chýbajúcej knižnici pôvodný `json`.
+Základy jednotlivých čitateľov spravuje `ingestion.vectors`.
+
 - **HTTP:** `ingestion.adapter.BaseHttpAdapter` poskytuje oddelené `BatchBuilder`
   a resync PREMATCH a prípadného in-play prúdu. MonacoBet používa iba PREMATCH.
   Klienta, mapovanie, plánovanie a životný cyklus vlákien riadi príslušný adaptér.

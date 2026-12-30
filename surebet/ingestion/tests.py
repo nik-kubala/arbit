@@ -1870,6 +1870,249 @@ def test_wire_vector_roundtrip_fixed_seed() -> None:
         raise AssertionError("referencia bez základu sa aplikovala")
 
 
+def test_wire_delta_before_projection() -> None:
+    """Čas ani transport nevstupujú do verzie pri odkaze, a to aj v druhom bloku."""
+    import marshal
+    from unittest.mock import patch
+    from . import contract as c
+
+    markets = tuple(winner3(f"reuse-{i}", 2., 3., 4., extra={"evidence": [i]}) for i in range(65))
+    basis = {}
+    list(vectors.encode(snap([fix("f", markets, 100.)], 100.), basis))
+    touched = tuple(replace(m, observed_at=101., confirmed_at=100.5, transport="ws") for m in markets)
+    batch = delta(101., 2, 1, [fix("f", touched, 101.)])
+    project, dumps = c._market_out, marshal.dumps
+    projected = []
+
+    def track(market, compact):
+        projected.append(market.id)
+        return project(market, compact)
+
+    def content_only(value, *args):
+        assert value != (101., 100.5, "ws"), "full fragment version on a reference"
+        return dumps(value, *args)
+
+    with patch.object(c, "_market_out", track), patch.object(marshal, "dumps", content_only):
+        _, line = vectors.encode(batch, basis)
+        assert json.loads(line)["markets"] == [[i, 101., 100.5, "ws"] for i in range(65)]
+        assert not projected
+        touched[-1].extra["evidence"].append(False)
+        _, changed = vectors.encode(replace(batch, after=2, seq=3), basis)
+        assert projected == ["reuse-64"]
+        rows = json.loads(changed)["markets"]
+        assert rows[:-1] == json.loads(line)["markets"][:-1]
+        assert rows[-1]["extra"] == {"evidence": [64, False]}
+
+
+def test_wire_alternating_formats_do_not_retain_bodies() -> None:
+    """Tri formáty po sebe nesmú v procese nechať tri kópie údajov."""
+    import tracemalloc
+
+    markets = tuple(winner3(str(i), 2., 3., 4., extra={"text": "x" * 2048}) for i in range(1024))
+    batch = snap([fix(str(i), markets[i:i + 32], 100.) for i in range(0, len(markets), 32)], 100.)
+    trace = not tracemalloc.is_tracing()
+    if trace:
+        tracemalloc.start()
+    try:
+        for _ in range(2):
+            for stream in (iter_json(batch), iter_json(batch, framed=True), vectors.encode(batch, {})):
+                assert sum(map(len, stream)) > 2 << 20
+        if trace:
+            retained, _ = tracemalloc.get_traced_memory()
+            assert retained < 2 << 20, retained
+    finally:
+        if trace:
+            tracemalloc.stop()
+
+
+def test_wire_wide_json_projection_is_bounded() -> None:
+    """Široký riadok nesmie držať naraz všetky projekcie trhov a ich kópie."""
+    import tracemalloc
+
+    markets = tuple(winner3(str(i), 2., 3., 4.) for i in range(2048))
+    batch = snap([fix("f", markets, 100.)], 100.)
+    want = json.dumps(to_json(batch), ensure_ascii=False, separators=(",", ":")).encode()
+    trace = not tracemalloc.is_tracing()
+    if trace:
+        tracemalloc.start()
+    try:
+        chunks = list(iter_json(batch))
+        if trace:
+            _, peak = tracemalloc.get_traced_memory()
+            assert peak < 3 * len(want), (peak, len(want))
+        assert len(chunks) == 3 and b"".join(chunks) == want
+    finally:
+        if trace:
+            tracemalloc.stop()
+
+
+def test_wire_number_and_mapping_boundaries() -> None:
+    """Presné bajty JSON vrátane čísel mimo spoločného rozsahu a zmeny vnoreného slovníka."""
+    from . import contract as c
+
+    market = winner3("bounded", 2., 3., 4., extra={"v": [0]})
+    batch = snap([fix("f", (market,), 100.)], 100.)
+    for value in (True, 1, 1., -0., 0., 1e-4, 1e-5, -1e-6, 1e16, 2 ** 80, {3: "x"}, "x" * 80000,
+                  {"nested": (True, "Ž\n😀", 1.2345678901234567)}):
+        market.extra["v"][0] = value
+        want = json.dumps(to_json(batch), ensure_ascii=False, separators=(",", ":")).encode()
+        assert b"".join(iter_json(batch)) == want
+        row = c._fixture_out(batch.fixtures[0], compact=True)
+        assert list(iter_json(batch, framed=True))[1] == (
+            json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+        vectors._reorder_market_row(row["markets"][0])
+        assert list(vectors.encode(batch, {}))[1] == (
+            json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode()
+    for value in (float("nan"), float("inf"), -float("inf")):
+        market.extra["v"][0] = value
+        for stream in (iter_json(batch), iter_json(batch, framed=True), vectors.encode(batch, {})):
+            next(stream)
+            try:
+                next(stream)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("neplatný trh sa dostal na drôt")
+    for extra in ({}, types.MappingProxyType({})):
+        f = fix("f", (replace(market, extra=extra),), 100.)
+        _, row, _ = iter_json(snap([f], 100.), framed=True)
+        assert ("extra" in json.loads(row)["markets"][0]) == (type(extra) is not dict)
+
+    basis = {}
+    for now in (100., 101.):
+        tagged = replace(market.selections[0], extra=c._Stamp(now))
+        m = replace(market, selections=(tagged, *market.selections[1:]), extra={})
+        update = snap([fix("f", (m,), now)], now)
+        for line in (list(iter_json(update, framed=True))[1], list(vectors.encode(update, basis))[1]):
+            assert json.loads(line)["markets"][0]["selections"][0]["extra"] == {"confirmed_at": now}
+
+
+def test_wire_market_changed_while_encoding() -> None:
+    """Zmena cudzieho trhu v tom istom bloku nesmie uložiť základ ani dokončiť riadok."""
+    from unittest.mock import patch
+    from . import contract as c
+
+    original = c._market_out
+    market = winner3("race", 2., 3., 4., extra={"nested": [0]})
+    other = winner3("other", 2., 3., 4.)
+    batch = snap([fix("f", (market, other), 100.)], 100.)
+
+    def concurrent_update(m, compact):
+        if m is trigger:
+            market.extra["nested"][0] += 1
+        return original(m, compact)
+
+    for trigger in (market, other):
+        basis = {}
+        with patch.object(c, "_market_out", concurrent_update):
+            stream = vectors.encode(batch, basis)
+            next(stream)
+            try:
+                next(stream)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("zmena počas projekcie vytvorila neplatný základ")
+            assert not basis
+
+
+def test_wire_json_checked_values_are_private() -> None:
+    """Po kontrole dát nesmie neskorý zápis zaviesť do enkodéra NaN (orjson ho mení na null)."""
+    from unittest.mock import patch
+    from . import fragments
+
+    if fragments.orjson is None:
+        return
+    encode = fragments.orjson.dumps
+    evidence = {"nested": [{"proof": 1.5}]}
+    market = winner3("proof", 2., 3., 4., extra=evidence)
+    batch = snap([fix("f", (market,), 100.)], 100.)
+
+    def concurrent_write(row):
+        evidence["nested"][0]["proof"] = float("nan")
+        return encode(row)
+
+    for framed in (False, True):
+        evidence["nested"][0]["proof"] = 1.5
+        with patch.object(fragments.orjson, "dumps", concurrent_write):
+            _, line, _ = iter_json(batch, framed=framed)
+            assert json.loads(line)["markets"][0]["extra"]["nested"][0]["proof"] == 1.5
+
+
+def test_wire_market_fragments_match_uncached_stream() -> None:
+    """Porovnanie s pôvodnou projekciou celých riadkov vrátane stavu dvoch čitateľov."""
+    from . import contract as c
+
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
+
+    def reference(batch, mode, basis):
+        head = encode(c._batch_out(batch))
+        yield (head[:-1] + ',"fixtures":[' if mode == "json" else head + "\n").encode()
+        for fid in batch.removed:
+            basis.pop(fid, None)
+        for n, f in enumerate(batch.fixtures):
+            row = c._fixture_out(f, compact=mode != "json")
+            if mode == "vector":
+                prev, current = basis.get(f.id, {}), {}
+                for i, m in enumerate(f.markets):
+                    key = vectors._market_key(m)
+                    pos = prev.get(key)
+                    row["markets"][i] = ([pos, m.observed_at, m.confirmed_at, m.transport] if pos is not None
+                                         else vectors._reorder_market_row(row["markets"][i]))
+                    current[key] = i
+                basis[f.id] = current
+            yield (("," if n and mode == "json" else "") + encode(row) + ("" if mode == "json" else "\n")).encode()
+        if mode != "vector":
+            yield b"]}" if mode == "json" else b"null\n"
+
+    for book in ("BookA", "BookB"):
+        bases = {reader: ({}, {}) for reader in ("fast", "slow")}
+        a = winner3("a", 2., 3., 4., extra={"book": book, "nested": [{"x": 0., "y": True}]})
+        b = two("b", Semantics(TOTALS, 2, unit="goals", line=-0.), 1.8, 2.1, transport="ws")
+        proof = b.selections[0].extra
+        proof["evidence"] = [1]
+        f = fix("f", (a, b), 100., extra={"header": "Ž\n😀"})
+
+        def check(batch):
+            for mode in ("json", "ndjson", "full", "fast", "slow"):
+                if mode == "slow" and batch.seq % 2 == 0:
+                    continue
+                expected, sent = bases.get(mode, ({}, {}))
+                if batch.kind == SNAPSHOT:
+                    expected.clear()
+                    sent.clear()
+                if mode in ("json", "ndjson"):
+                    want = list(reference(batch, mode, {}))
+                    got = list(iter_json(batch, framed=mode == "ndjson"))
+                else:
+                    update = (replace(batch, after=batch.seq - 2)
+                              if mode == "slow" and batch.kind == DELTA else batch)
+                    want = list(reference(update, "vector", expected))
+                    got = list(vectors.encode(update, sent))
+                    assert sent == expected
+                assert got == want, (book, batch.seq, mode)
+                assert hashlib.sha256(b"".join(got)).digest() == hashlib.sha256(b"".join(want)).digest()
+
+        check(snap([f, fix("empty", (), 100.)], 100., book=book))
+        nested = a.extra["nested"][0]
+        nested["x"] = -0.
+        check(delta(101., 2, 1, [f], book=book))
+        nested["x"] = nested.pop("x")  # zmena poradia bez zmeny rovnosti dict
+        proof["evidence"][0] = True
+        check(delta(102., 3, 2, [f], book=book))
+        proof["evidence"][0] = 1.
+        moved = replace(f, markets=(b, a), confirmed_at=103.)
+        check(delta(103., 4, 3, [moved], book=book))
+        timed = replace(a, observed_at=104., confirmed_at=104., transport="rest")
+        check(delta(104., 5, 4, [replace(f, markets=(timed,))], book=book))
+        changed = replace(b, source_ts=105., max_age=1., selections=b.selections[::-1],
+                          semantics=replace(b.semantics, line=0.))
+        check(delta(105., 6, 5, [replace(f, markets=(changed, timed))], book=book))
+        check(delta(106., 7, 6, removed=("f",), book=book))
+        check(delta(107., 8, 7, [f], removed=("f",), book=book))
+        check(snap([moved], 108., book=book, epoch="new"))
+
+
 def test_wire_vector_reference_boundaries() -> None:
     """Hranice referenčného riadka `[pos, observed_at, confirmed_at, transport]` a bloku trhov:
     dokumentované neplatné vstupy sú `ContractError`, platné hranice sa dekódujú presne."""

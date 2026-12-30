@@ -68,6 +68,7 @@ permission to continue unchanged.
   Preserve their source, timestamps and unknown values; never add overlapping windows.
 - Gateway (C4/C12): keep one post-ACK pump worker per site and verify each ticket independently.
   Never publish a retired source's package or review evidence after rotation.
+- PREMATCH export: check vector references before projecting markets. Keep current timestamps, strict JSON and one complete line per fixture across block boundaries.
 - Log timestamp, source, operation, method, path, status, content type, `Retry-After`, safe parameters and
   correlation ID. Never log cookies, tokens, credentials or sensitive bodies.
 - Never return an empty market list for an access challenge without a clear source status and reason.

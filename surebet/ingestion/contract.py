@@ -795,14 +795,22 @@ def to_json(b: Batch) -> dict:
 def iter_json(b: Batch, *, framed: bool = False):
     """JSON dávka po zápasoch, voliteľne s oddelenými riadkami pre čítačku."""
     import json
+    from .fragments import MARKETS_PER_BLOCK, json_bytes, wide_line
 
     encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode
     header = encode(_batch_out(b))
     yield (header + "\n" if framed else header[:-1] + ',"fixtures":[').encode()
-    sep = ""
+    sep = b""
+    suffix = b"\n" if framed else b""
     for f in b.fixtures:
-        yield (sep + encode(_fixture_out(f, compact=framed)) + ("\n" if framed else "")).encode()
-        sep = "" if framed else ","
+        if len(f.markets) <= MARKETS_PER_BLOCK:
+            yield sep + json_bytes(_fixture_out(f, compact=framed)) + suffix
+        else:
+            head = _fixture_out(f, compact=framed, markets=False)
+            blocks = (json_bytes([_market_out(m, framed) for m in f.markets[i:i + MARKETS_PER_BLOCK]])
+                      for i in range(0, len(f.markets), MARKETS_PER_BLOCK))
+            yield wide_line(head, blocks, sep, suffix)
+        sep = b"" if framed else b","
     yield b"null\n" if framed else b"]}"
 
 
