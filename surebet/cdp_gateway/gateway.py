@@ -2050,21 +2050,24 @@ class Gateway:
             result, sources = self._status_snapshot(_timing)
             with self._control_lock:
                 sites = result["sites"]
-                changed = [name for name, site in self.sites.items()
+                changed = {name for name, site in self.sites.items()
                            if site.source is not sources[name]
                            or site.gen_seen != sites[name]["generation"]
-                           or site.gen_seen != self.states.generation(name)]
-                if not changed:
-                    return result
-                if attempt == 0:
+                           or site.gen_seen != self.states.generation(name)}
+                if changed and attempt == 0:
                     continue
-                # Ani druhá snímka nie je stabilná. Neprenášaj dôkazy do ďalšej generácie.
-                for name in changed:
-                    site = self.sites[name]
+                if changed:
+                    result["disabled"] = self.disabled()
+                # Pri zlyhaní výmeny zostane starý objekt aj pod novou generáciou.
+                # Blokáciu over aj po čítaní balíka, pod tým istým zámkom ako výmenu.
+                for name, site in self.sites.items():
+                    if not site.capture_blocked and name not in changed:
+                        continue
+                    error = "capture_blocked" if site.capture_blocked else "generation_changed"
                     sites[name].update(self._status_control(name, result["at"]), lifecycle=None,
-                                       package={"error": "generation_changed"},
+                                       package={"error": error},
                                        source=_source_summary(site.module.SOURCE, None, result["at"]))
-                result["disabled"] = self.disabled()
+                break
         return result
 
     def _status_control(self, name: str, now: float) -> dict:
@@ -2138,8 +2141,8 @@ class Gateway:
                 _timing.store_ns += time.monotonic_ns() - start
         for name, src in site_sources.items():
             site = self.sites[name]
-            if site.source is not src:
-                continue  # status() obnoví snímku, na vyradený zdroj už nečakaj
+            if site.capture_blocked or site.source is not src:
+                continue  # status() uzavrie snímku bez čakania na vyradený zdroj
             bookmaker, source_name = src.info.bookmaker, site.module.SOURCE
             if _timing is not None:
                 start = time.monotonic_ns()

@@ -2248,6 +2248,46 @@ def test_market_review_survives_package_bounding() -> None:
             locks.release_all()
 
 
+def test_status_hides_blocked_capture_source_until_replacement() -> None:
+    from ..bookmakers.synottip.tests_replay_generation import _binding
+    from ..bookmakers.synottip.tests_wave2b_source import T0, _full_detail_item
+
+    with tempfile.TemporaryDirectory() as tmp:
+        clock = _Clock(T0)
+        gw = Gateway(["synottip", "fakebook"], tmp, clock=clock, lock_dir="",
+                     modules={"fakebook": _fake_module()})
+
+        def rotate():
+            for state in (mod.DISABLED, mod.ENABLED):
+                assert gw.states.set("synottip", state, None, "operator")
+            return gw.status()["sites"]
+
+        item = _binding(gw) | _full_detail_item(T0)
+        assert gw.ingest([item, _item("peer", at=T0)])["accepted"] == 2
+        gw.pump()
+        assert gw.status()["sites"]["synottip"]["package"].get("market_review")
+
+        with patch.object(gw, "_new_source", side_effect=RuntimeError("synthetic")), \
+                patch.object(mod.log, "exception"):
+            failed = rotate()
+        assert gw.sites["synottip"].capture_blocked
+        for sites in (failed, gw.status()["sites"]):
+            row = sites["synottip"]
+            assert row["generation"] == 1 and row["source"]["state"] == "no_data"
+            assert "market_review" not in row["package"], "zlyhaná výmena preniesla staré dôkazy"
+            assert row["package"] == {"error": "capture_blocked"}
+            assert sites["fakebook"]["package"]["fixtures"] == 1
+
+        fresh = rotate()["synottip"]
+        assert fresh["generation"] == 2 and fresh["package"]["fixtures"] == 0
+        assert not fresh["package"].get("market_review")
+        assert gw.ingest([_binding(gw) | _full_detail_item(T0)])["accepted"] == 1
+        gw.pump()
+        assert gw.status()["sites"]["synottip"]["package"]["fixtures"] == 1
+        clock.t += 31  # prvý status novej generácie uložil prázdne market_review na 30 s
+        assert gw.status()["sites"]["synottip"]["package"].get("market_review")
+
+
 def test_http_refresh_roundtrip_and_denials() -> None:
     """End-to-end cez HTTP: POST /odds/v1/refresh → /api/ingest-verify → upload → verify-result → store."""
     from ..ingestion.refresh import STATUS_ERROR, STATUS_NOT_FOUND, STATUS_REFRESHED
@@ -4084,6 +4124,7 @@ def run() -> None:
     test_continuation_vs_advance_invalidation()
     test_claim_endpoint_http()
     test_market_review_survives_package_bounding()
+    test_status_hides_blocked_capture_source_until_replacement()
     test_http_refresh_roundtrip_and_denials()
     test_nike_generation_cas_semantics()
     test_nike_generation_cas_http()
