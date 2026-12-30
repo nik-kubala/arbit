@@ -20,6 +20,7 @@ import threading
 import time
 from collections import deque
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -3737,6 +3738,208 @@ def test_selection_observation_evidence():
     assert all("confirmed_at" not in s.extra for m in live_fx.markets for s in m.selections)
     # Compat: selection() bez explicitného času nedáva dôkaz.
     assert "confirmed_at" not in mapping.selection({"TipID": "1", "Name": "A", "Rate": 2.0, "State": 2}, None).extra
+
+
+# --- PREMATCH výkop: `Date.Value` [ms] -> unix s (UTC) -------------------------------------------
+# Očakávania sa počítajú z UTC epochy, nikdy z lokálneho času procesu; procesné pásmo sa nemení.
+MISSING = object()
+PATH_28 = ({"Id": "28", "Name": "Futbal"},)
+# Hranice EÚ letného času 2027 (posledná nedeľa marca/októbra, 01:00 UTC) ako pevné offsety:
+# zima +01:00, leto +02:00. Fixný offset drží test nezávislý od tzdata hostiteľa.
+SPRING_UTC = datetime(2027, 3, 28, 1, 0, tzinfo=timezone.utc)
+FALL_UTC = datetime(2027, 10, 31, 1, 0, tzinfo=timezone.utc)
+
+
+def _ms(dt: datetime) -> int:
+    """UTC datetime -> milisekundy (jediný zdroj očakávaní; nikdy lokálny čas)."""
+    return round(dt.timestamp() * 1000)
+
+
+def _start(value=MISSING, *, date=MISSING, complete: bool = True):
+    """`mapping.prematch()` na minimálnom zápase; vráti iba `fixture.start`."""
+    event = {"Id": 1, "Name": "A - B"}
+    if date is not MISSING:
+        event["Date"] = date
+    elif value is not MISSING:
+        event["Date"] = {"Value": value}
+    fx = mapping.prematch("28", PATH_28, event, confirmed_at=CAPTURE_AT, max_age=300.0,
+                          observed_at=CAPTURE_AT, complete=complete)
+    return fx.start
+
+
+def _utc_whole(dt: datetime) -> float:
+    return float(int(dt.timestamp()))
+
+
+def test_prematch_start_scales_ms_exactly():
+    """`Date.Value` [ms] -> `start` [unix s] je presné delenie 1000 pre celé sekundy a je to UTC epoch."""
+    instants = [
+        datetime(2026, 11, 17, 19, 30, tzinfo=timezone.utc),          # uložené zachytenie
+        SPRING_UTC, SPRING_UTC.replace(minute=30), FALL_UTC, FALL_UTC.replace(minute=30),
+        datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
+        datetime(2027, 12, 31, 23, 59, 59, tzinfo=timezone.utc),      # max. v okne zberu
+    ]
+    for dt in instants:
+        ms = _ms(dt)
+        start = _start(ms)
+        assert start == ms / 1000, (dt.isoformat(), ms, start)
+        assert start == _utc_whole(dt), (dt.isoformat(), start, _utc_whole(dt))
+        assert round(start * 1000) == ms, (ms, start)
+        # Celé sekundy: spätný prevod na milisekundy nesmie stratiť ani jeden dielik.
+        assert int(start) == ms // 1000, (ms, start)
+
+
+def test_prematch_start_offset_and_order_relations():
+    """Metamorfná relácia: posun vstupu o k sekúnd posunie `start` presne o k a poradie zostane ostré."""
+    base = datetime(2027, 3, 28, 0, 0, tzinfo=timezone.utc)
+    base_ms = _ms(base)
+    base_start = _start(base_ms)
+    # Posuny prechádzajú zimný aj letný režim (01:00 UTC) aj jesenný prechod (2027-10-31 01:00 UTC).
+    for off_s in (0, 1, 3599, 3600, 3601, 7200, -1, -3600, 86400, 7 * 86400, 30 * 86400, 31 * 86400):
+        got = _start(base_ms + off_s * 1000)
+        assert got - base_start == float(off_s), (off_s, got, base_start)
+        assert got == base_start + off_s, (off_s, got)
+    series = sorted({base_ms + k * 1000 for k in (-7200, -3600, -1, 0, 1, 3600, 7200)})
+    starts = [_start(ms) for ms in series]
+    assert all(a < b for a, b in zip(starts, starts[1:])), starts
+
+
+def test_prematch_start_is_absolute_epoch_across_eu_dst():
+    """`start` je absolútna UTC epocha: na hraniciach EÚ času 2027 ho lokálne pásmo nemení.
+
+    Procesné pásmo sa neprepína (`time.tzset` by bol globálny stav procesu). Stena sa overuje fixnými
+    offsetmi (+01:00 zima / +02:00 leto), takže test nepotrebuje tzdata hostiteľa a nie je prázdny.
+    """
+    instants = [SPRING_UTC.replace(minute=30), SPRING_UTC,
+                FALL_UTC.replace(minute=30), FALL_UTC,
+                datetime(2026, 11, 17, 19, 30, tzinfo=timezone.utc)]
+    for dt in instants:
+        ms = _ms(dt)
+        assert _start(ms) == dt.timestamp(), (dt.isoformat(), _start(ms), dt.timestamp())
+        assert _start(ms) == ms / 1000, (dt.isoformat(), ms, _start(ms))
+    # Obe strany hranice: zima +01:00 vs leto +02:00, rozdiel výkopov presne 3600 s.
+    winter = SPRING_UTC.replace(hour=0, minute=30)                 # 01:30 stena, ešte +01:00
+    summer = SPRING_UTC.replace(minute=30)                         # 03:30 stena, už +02:00
+    assert winter.astimezone(timezone(timedelta(hours=1))).strftime("%H:%M") == "01:30"
+    assert summer.astimezone(timezone(timedelta(hours=2))).strftime("%H:%M") == "03:30"
+    assert _start(_ms(summer)) - _start(_ms(winter)) == 3600.0
+    assert _start(_ms(winter)) == winter.timestamp() == _ms(winter) / 1000
+
+
+def test_prematch_start_fall_back_wall_clock_collision():
+    """Jesenný prechod: dve epochy so zhodným lokálnym časom 02:30 zostávajú 3600 s od seba."""
+    first = FALL_UTC.replace(hour=0, minute=30)          # 00:30 UTC = 02:30 CEST (+02:00)
+    second = FALL_UTC.replace(minute=30)                 # 01:30 UTC = 02:30 CET  (+01:00)
+    assert first.astimezone(timezone(timedelta(hours=2))).strftime("%H:%M") == "02:30"
+    assert second.astimezone(timezone(timedelta(hours=1))).strftime("%H:%M") == "02:30"
+    a, b = _start(_ms(first)), _start(_ms(second))
+    assert a == first.timestamp() and b == second.timestamp(), (a, b)
+    assert b - a == 3600.0, (a, b)
+
+
+def test_prematch_start_spring_forward_naive_wall_time_not_accepted():
+    """Jarný prechod: neexistujúca stena 02:30 sa nesmie doplniť a ISO reťazec bez pásma je None."""
+    before = SPRING_UTC.replace(hour=0, minute=30)       # 00:30 UTC = 01:30 CET (+01:00)
+    after = SPRING_UTC.replace(minute=30)                # 01:30 UTC = 03:30 CEST (+02:00)
+    assert before.astimezone(timezone(timedelta(hours=1))).strftime("%H:%M") == "01:30"
+    assert after.astimezone(timezone(timedelta(hours=2))).strftime("%H:%M") == "03:30"
+    assert _start(_ms(before)) == before.timestamp()
+    assert _start(_ms(after)) == after.timestamp()
+    assert _start(_ms(after)) - _start(_ms(before)) == 3600.0
+    # Stena 02:30 medzi nimi neexistuje; bez pásma ju parser nesmie prijať ani dopočítať.
+    for naive in ("2027-03-28 02:30", "2027-03-28T02:30:00", "2027-10-31T02:30:00"):
+        assert _start(naive) is None, naive
+        assert _start({"Value": naive}) is None, naive
+
+
+def test_prematch_start_rejects_non_ms_payloads():
+    """`start` vzniká iba z celočíselných ms: reťazec, float, bool a zložené hodnoty sú fail-closed None."""
+    good = _ms(SPRING_UTC)
+    assert _start(good) == good / 1000
+    bad = (None, True, False, 0.0, 1.0, float(good), f"{good}", f"{good}.0", b"1794943800000",
+           bytearray(b"1794943800000"), [], [good], {}, {"Value": good}, str(good / 1000), object())
+    for value in bad:
+        try:
+            start = _start(value)
+        except Exception as exc:                                # noqa: BLE001 – zlyhanie musí byť None, nie pád
+            raise AssertionError(f"{value!r} vyhodilo {type(exc).__name__}") from exc
+        assert start is None, (value, start)
+    # Kontrola: tie isté čísla ako int sú prijaté (rozdiel je iba v type, nie v hodnote).
+    for value in (good, 0, 1000, -1000, 1794920764980):
+        assert _start(value) == value / 1000, value
+
+
+def test_prematch_start_date_payload_shapes():
+    """Iný tvar `Date` než {"Value": int} nikdy nezaloží `start` (žiadny odhad, žiadne 0)."""
+    good = _ms(FALL_UTC)
+    for date in (MISSING, None, [], (), {}, {"Value": None}, {"Value": ""}, {"Value": []},
+                 {"Value": {"Value": good}}, good, str(good), {"value": good},
+                 {"Value": True}, {"Value": "0"}):          # `good` = holé číslo miesto objektu Date
+        try:
+            start = _start(date=date)
+        except Exception as exc:                                # noqa: BLE001
+            raise AssertionError(f"Date={date!r} vyhodilo {type(exc).__name__}") from exc
+        assert start is None, (date, start)
+    assert _start(date={"Value": good}) == good / 1000
+    assert _start(date={"Value": good, "Nested": {"Value": 1}}) == good / 1000
+
+
+def test_prematch_start_subsecond_and_overflow():
+    """Podsekundové ms ostávajú presné na milisekundu; nepredstaviteľne veľké číslo sa odmietne bez výnimky."""
+    ms = _ms(datetime(2026, 11, 17, 13, 6, 5, tzinfo=timezone.utc)) - 20   # 13:06:04.980
+    start = _start(ms)
+    assert start is not None and round(start * 1000) == ms, (ms, start)
+    assert abs(start - ms / 1000) <= 1e-9, (ms, start)
+    for value in (10 ** 400, -(10 ** 400), 10 ** 400 + 999):
+        assert _start(value) is None, value
+    # `complete=False` (rýchla vrstva) nesie ten istý čas ako úplný záznam.
+    for dt in (SPRING_UTC.replace(minute=30), FALL_UTC.replace(minute=30)):
+        assert _start(_ms(dt), complete=False) == _start(_ms(dt), complete=True) == dt.timestamp()
+
+
+def test_prematch_start_recorded_captures_and_decode_parity():
+    """Nahraté záznamy (155 zápasov): ms -> s presne, zhodné pre `decode` aj `decode_raw_events` cestu."""
+    files = sorted(FIX.glob("events_*.json.gz"))
+    assert files, "chýbajú záznamy fixtures/events_*.json.gz"
+    checked = 0
+    seen: set[int] = set()
+    for path in files:
+        with gzip.open(path) as fh:
+            response = json.loads(fh.read())["response"]
+        full = [event for _p, event in api.walk((api.decode(response, "Events") or {}).get("EventTree"))]
+        raw = [api.decode_event_bytes(blob) for _p, blob in
+               api.walk_raw((api.decode_raw_events(response, "Events") or {}).get("EventTree"))]
+        assert len(full) == len(raw), (path.name, len(full), len(raw))
+        for event, raw_event in zip(full, raw):
+            assert event.get("Date") == raw_event.get("Date"), (path.name, event.get("Id"))
+            value = (event.get("Date") or {}).get("Value")
+            assert type(value) is int and value > 0, (path.name, event.get("Id"), value)
+            start = _start(value)
+            assert start == value / 1000, (path.name, event.get("Id"), value, start)
+            utc = datetime.fromtimestamp(value // 1000, tz=timezone.utc).timestamp()
+            assert start == utc + (value % 1000) / 1000, (path.name, event.get("Id"), value, start)
+            seen.add(value)
+            checked += 1
+    assert checked == 155, checked          # fixtures/README.md: 155 zápasov v zoznamoch
+    assert len(seen) > 50, len(seen)        # rôzne časy štartu, nie jedna konštanta pre všetko
+
+
+def test_prematch_kickoff_utc_equivalence_with_nike():
+    """Ten istý reálny výkop = rovnaký unix čas v Niké (`expiration` s offsetom) aj Tipos (`Date.Value` ms)."""
+    from ..nike import mapping as nike_mapping
+    instants = [datetime(2026, 11, 17, 19, 30, tzinfo=timezone.utc), SPRING_UTC, SPRING_UTC.replace(minute=30),
+                FALL_UTC, FALL_UTC.replace(minute=30), datetime(2027, 1, 1, 0, 0, tzinfo=timezone.utc),
+                datetime(2026, 11, 24, 18, 45, tzinfo=timezone.utc)]        # kotva oracle z Niké sady
+    for dt in instants:
+        want, ms = dt.timestamp(), _ms(dt)
+        assert _start(ms) == want, (dt.isoformat(), ms, _start(ms), want)
+        # Niké posiela stenu s offsetom +01:00 / +02:00 / holé UTC (`Z`).
+        for offset in (3600, 7200, 0):
+            text = dt.astimezone(timezone(timedelta(seconds=offset))).isoformat(timespec="seconds")
+            assert nike_mapping._start(text) == _start(ms) == want, (text, ms, nike_mapping._start(text))
+    # Bez offsetu Niké výkop neuzná; Tipos drží ten istý okamih ako celé ms.
+    assert nike_mapping._start("2027-03-28T02:30:00") is None
+    assert _start(_ms(SPRING_UTC.replace(minute=30))) == SPRING_UTC.replace(minute=30).timestamp()
 
 
 def run() -> None:
