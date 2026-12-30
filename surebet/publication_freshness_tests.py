@@ -309,6 +309,95 @@ def _current_selection_hidden():
                 assert not sb.identity_verified and sb.identity_valid_until is None
 
 
+def _current_fixture_format():
+    """Aj neponúkaný výber iného trhu dokladá formát zdroja, nikdy čas vybranej ceny."""
+    from .ingestion.contract import SUSPENDED, _Stamp
+
+    fx = _duo()["AlphaSK"]
+    market, = fx.markets
+    home, away = market.selections
+    legacy = {"cdp": {"legacy": True, "request_started_at": None, "confirmed_at": NOW - 60}}
+
+    def check(selected, other):
+        cell = replace(home, extra=selected)
+        current = replace(market, confirmed_at=NOW, selections=(cell,))
+        neighbour = replace(market, id="other", transport="detail", confirmed_at=NOW - 60,
+                            semantics=None, selections=(replace(other, role=None),))
+        return publication._prematch_confirmation(replace(fx, markets=(current, neighbour)),
+                                                  current, cell, NOW, 5.)
+
+    assert check({}, away) == (NOW, None)
+    assert check({}, replace(away, extra=legacy)) == (NOW, None)
+    for extra in (_Stamp(NOW - 60), {"confirmed_at": None}, {"cdp": {"confirmed_at": NOW}},
+                  {"cdp": {}}, {"cdp": None}, {"cdp": {"legacy": True, "request_started_at": NOW}}):
+        for other in (replace(away, extra=extra), replace(away, status=SUSPENDED, extra=extra),
+                      replace(away, price=None, extra=extra)):
+            assert check({"label": "old"}, other) == (None, "native_unconfirmed")
+            assert check(legacy, other) == (NOW, None)
+            assert check(_Stamp(NOW - 2), other) == (NOW - 2, None)
+
+
+def _current_fixture_versions():
+    """Rovnaké ID, kontinuita a ceny; zmena iba v extra musí byť viditeľná aj v jednej dávke."""
+    from .ingestion.refresh import RefreshRequest
+
+    for mode in ("legacy", "unified_300s"):
+        policy = PrematchFreshnessPolicy(mode=mode)
+        store = OddsStore(lambda: NOW, identity_index=True)
+        fixtures, tokens = _duo(), {}
+        fx = fixtures["AlphaSK"]
+        market, = fx.markets
+        other = replace(market.selections[1], role=None, id="other-pick")
+        neighbour = replace(market, id="other", semantics=None, selections=(other,))
+        original = fixtures["AlphaSK"] = replace(fx, markets=(market, neighbour))
+        for book, f in fixtures.items():
+            batch = Batch(book, SOURCE, "e", 1, SNAPSHOT, NOW, Health(True, "up"), fixtures=(f,))
+            assert store.apply(batch).status == "applied"
+            tokens[book] = store.authoritative_fixture(book, SOURCE, f.id, NOW)[2]
+        _, evidence, _, _, sb = _case(fixtures, tokens=tokens)
+
+        def versions():
+            yield sb
+            assert sb.identity_verified
+            stamped = replace(neighbour, selections=(replace(other, extra={"confirmed_at": NOW}),))
+            updated = replace(fx, markets=(market, stamped))
+            assert updated == original and updated is not original
+            delta = Batch("AlphaSK", SOURCE, "e", 2, DELTA, NOW, Health(True, "up"), after=1, fixtures=(updated,))
+            assert store.apply(delta).status == "applied"
+            current, _, token = store.authoritative_fixture("AlphaSK", SOURCE, fx.id, NOW)
+            assert token == tokens["AlphaSK"] and current.markets[1].selections[0].extra["confirmed_at"] == NOW
+            yield sb
+
+        with patch("time.time", return_value=NOW):
+            assert not publication.validate_current(versions(), evidence, 300, store, policy=policy)
+            assert not sb.identity_verified and sb.identity_valid_until is None
+            store.await_receipt(RefreshRequest("AlphaSK", fx.id, market_ids=(neighbour.id,),
+                                               selection_ids=(other.id,)), None)
+            masked = store.authoritative_fixture("AlphaSK", SOURCE, fx.id, NOW)[0].markets[1].selections[0]
+            assert masked.price is None and masked.extra["confirmed_at"] == NOW
+            assert publication.validate(sb, evidence, NOW, current=store.authoritative_fixture,
+                                        policy=policy) == "native_unconfirmed"
+
+
+def _current_cdp_anchor():
+    """Kompaktná delta môže posunúť iba potvrdenie; explicitná kotva musí zostať platná."""
+    fx = _duo()["AlphaSK"]
+    market, = fx.markets
+
+    def check(cdp):
+        cell = replace(market.selections[0], extra={"cdp": cdp})
+        current = replace(market, confirmed_at=NOW, selections=(cell,))
+        return publication._prematch_confirmation(replace(fx, markets=(current,)), current, cell, NOW, 5.)
+
+    for meta in ({"confirmed_at": NOW - 2}, {"legacy": False, "confirmed_at": NOW - 2}):
+        assert check(meta) == (NOW - 2, None)
+        for at in (NOW - 2, int(NOW) - 60):
+            assert check({**meta, "request_started_at": at}) == (NOW - 2, None)
+        for bad in (None, True, False, 0, -1, "1", [], {}, float("inf"), float("-inf"), float("nan"),
+                    10**400, NOW - 1):
+            assert check({**meta, "request_started_at": bad}) == (None, "native_unconfirmed")
+
+
 def _current_legacy_clock():
     """Starý CDP príjem nie je stropom po tiku. Aj tak musí rešpektovať toleranciu budúcnosti."""
     from .ingestion.contract import CLOCK_AHEAD_SEC
@@ -503,6 +592,9 @@ def run() -> None:
     _current_selection_limits()
     _current_selection_evidence()
     _current_selection_hidden()
+    _current_fixture_format()
+    _current_fixture_versions()
+    _current_cdp_anchor()
     _current_legacy_clock()
     _guard_publish_path()
     _failed_exact_refresh()
