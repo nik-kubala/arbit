@@ -72,6 +72,16 @@ class AccountingTests(unittest.TestCase):
                         confirm_balance_reconcile={'confirmed': True, 'row_id': row['row_id']})
                 row[key] = original
 
+    def test_conflicting_columns_cannot_silently_select_first_receipt(self):
+        for field, a, b in [('bookmaker', self.book, 'other'), ('currency', 'EUR', 'USD'),
+                            ('date', '2026-12-14 08:00', '2026-12-14 09:00')]:
+            with self.subTest(field=field):
+                raw = (f'{field};{field};type;balance;date\n'
+                       f'{a};{b};balance;1;2026-12-14 09:00\n').encode()
+                parsed = statements.parse_statement_bytes(raw, 'statement.csv', bookmaker=self.book)
+                preview = statements.preview_statement_reconciliation(self.ledger, bookmaker=self.book, rows=parsed)
+                self.assertEqual(len(preview['balance_snapshots']), 0)
+
     def test_foreign_currency_cannot_match_same_cashflow_amount(self):
         self.apply('cash', **self.deposit())
         units, cents = divmod(_MOVE, 100)

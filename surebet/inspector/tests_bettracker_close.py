@@ -231,6 +231,7 @@ class CloseTests(unittest.TestCase):
         credit = self.external_split()
         debit = decision(1200, reopens_seq=credit, debit_minor=500, debited_us=START + 4, decided_us=START + 3)
         pending = self.apply('decision', **debit)['detail']
+        self.assertNotIn('resolve_review', self.detail()['allowed_actions'])
         with self.assertRaises(BetError) as err:
             self.resolve('reopen_partial')
         self.assertEqual(err.exception.code, 'invalid_transition')
@@ -321,6 +322,17 @@ class CloseTests(unittest.TestCase):
             self.apply('cash', account=ticket['account'], kind='deposit', amount_minor=1200,
                        effective_us=START + 2, evidence=proof('refund'))
         self.assertEqual(err.exception.code, 'external_conflict')
+        self.close_operation()
+
+    def test_correction_cannot_assign_another_loss_to_the_same_receipt_part(self):
+        self.external()
+        self.apply('decision', **decision(1000))
+        pending = self.apply('decision', **dict(decision(1000, 'void'), evidence=proof('second-part')))['detail']
+        with self.assertRaises(BetError) as err:
+            self.correct(0, pending['seq'], decision(1000))
+        self.assertEqual(err.exception.code, 'external_conflict')
+        self.blocked()
+        self.correct(0, pending['seq'], dict(decision(1000), evidence=proof('second-part')))
         self.close_operation()
 
     def test_full_reversal_needs_new_credit_and_counts_its_sign(self):

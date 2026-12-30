@@ -163,7 +163,7 @@ def test_full_pro_endpoints_and_security():
         _write_auth(auth)
 
         # --- Phase A: WITHOUT --bettracker-backups (MANUAL_FACTS_ONLY) ---
-        clock = feed.MutableClock()
+        clock = feed.MutableClock(1_767_268_800)  # Keep the whole lifecycle within one Bratislava backup day.
         db_path = root / "v2_nobackup.db"
         scanner_path = root / "scanner.json"
         migrate(None, db_path, now=clock.us())
@@ -221,6 +221,7 @@ def test_full_pro_endpoints_and_security():
             new_acc = _cmd(co, "account", book="fortuna", alias="extra", currency="EUR", scale=2)["detail"]["account"]
 
             # Owner deposit + withdrawal on acc_ids[0] (must NOT look like drawdown!)
+            clock.advance(1)  # Both movements are later than the reconciled opening.
             ev_dep = {"type": "account_statement", "reference": "dep-1", "at_us": clock.us()}
             _cmd(co, "cash", account=acc_ids[0], kind="deposit", amount_minor=5000,
                  effective_us=clock.us(), evidence=ev_dep)

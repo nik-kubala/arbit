@@ -1796,6 +1796,13 @@ def parse_statement_bytes(
 
     prefer_comma_decimal = delimiter == ";"
     canon_to_col = {canon: col_i for col_i, canon in col_to_canon.items()}
+    # Header discovery keeps the first alias. Never silently discard a second
+    # populated origin, amount or observation time that contradicts it.
+    duplicate_columns = [
+        (i, canon) for i, header in enumerate(headers_raw)
+        if i not in col_to_canon and (canon := _HEADER_ALIASES.get(_norm_token(header)))
+        in {"bookmaker", "currency", "balance", "timestamp", "time"}
+    ]
 
     parsed_rows: list[dict[str, Any]] = []
     all_errors: list[dict[str, Any]] = []
@@ -1835,6 +1842,11 @@ def parse_statement_bytes(
                 return None
             s = _cell_to_display_str(val).strip()
             return s if s else None
+
+        for i, canon in duplicate_columns:
+            value = _cell_to_display_str(cells[i]).strip() if i < len(cells) else ""
+            if value and value != _get_str(canon):
+                row_errors.append(f"conflicting_columns:{canon}")
 
         # Ticket ID
         ext_id = _get_str("external_ticket_id")
