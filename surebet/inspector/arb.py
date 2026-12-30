@@ -4772,21 +4772,22 @@ class ArbSearch:
                 return (f"{who}: kurz starší než limit {opp['max_age']:.0f} s", "over_age")
         return None
 
-    def _pending_rows(self, now: float) -> tuple[list[dict], set]:
-        """I/O pre `_pending` mimo `_lock`: aktívne epizódy Scannera v TTL a skupiny, ktoré Inspector
-        v rovnakom okne sám zaznamenal (overené aj zamietnuté – po orezaní RAM ich nesmie ukázať ako čakajúce)."""
+    def _pending_rows(self, now: float, known: set[str] | None = None) -> tuple[list[dict], set[str]]:
+        """Pred limitom vylúč skupiny z dráhy A aj z histórie Inspectora v TTL (vrátane zamietnutých)."""
         if self.history is None:
             return [], set()
+        if known is None:
+            with self._lock:
+                known = {_history_group_key(o) for o in self.lanes["A"].opps.values()}
         since = now - (config.MAX_ODDS_AGE_MIN * 60 or 300.0)   # 0 = bez limitu kurzov; kandidát má vždy TTL 300 s
         try:
-            rows = self.history.active_records("scanner", "scanner", since_last=since)
-            if not rows:
-                return [], set()
+            rows = self.history.active_records("scanner", "scanner", since_last=since,
+                                               exclude_producer="inspector", exclude_groups=known)
             rotated = {k for row in rows for k in _pending_frames(row["rec"]).values()}
             if rotated:
                 founders = self.history._pending_founders({r["group_key"] for r in rows}, rotated, since_last=since)
-                return rows, _known_pending(rows, founders)
-            return rows, self.history.recent_groups("inspector", since_last=since)
+                return rows, known | _known_pending(rows, founders)
+            return rows, known
         except Exception:
             log.warning("arb: čítanie kandidátov Scannera zlyhalo", exc_info=True)
             return [], set()
@@ -4796,11 +4797,17 @@ class ArbSearch:
         (posledný zápis ≤ TTL kandidáta – mŕtvy Scanner neostane navždy) a KAŽDÁ noha je práve teraz
         autoritatívne v natívnej ponuke za rovnaký kurz v TTL (`_leg_terminal` + `current_fixture`). Nikdy nie akčné."""
         max_age = config.MAX_ODDS_AGE_MIN * 60 or 300.0
-        rows, known = loaded if loaded is not None else self._pending_rows(now)
-        # Inspector skupinu pozná (aktívna = overená sekcia, inak ju zamietol) → nie je „čakajúca"
+        # _state drží zámok aj snímku Hubu. Bez prednačítaných dát tam nesmieme
+        # znovu zamknúť dráhu ani čítať SQLite, a to ani pri prázdnej dráhe A.
+        if loaded is None and self._lock.locked():
+            return []
+        # Dráha mohla počas čítania SQLite pribrať ďalšie skupiny.
         founders = {}
         for opp in lane_opps:
             founders.setdefault(_history_group_key(opp), set()).add((opp.get("event") or {}).get("id"))
+        if loaded is None:
+            loaded = self._pending_rows(now, set(founders)) if founders else self._pending_rows(now)
+        rows, known = loaded
         hidden = known | _known_pending(rows, founders)
         emitted, observed = set(), set()
         families, out = {}, []
@@ -4913,7 +4920,7 @@ class ArbSearch:
                 }
             now = self._clock()
             evidence = evidence_snapshot(now=now)             # I/O registra: nikdy pod zámkom
-            pending_rows = self._pending_rows(now)            # SQLite + zlib: nikdy pod zámkom
+            pending_rows = self._pending_rows(now, {gk for gk, _, _ in lanes_meta["A"]})
             history_ctx = self._history_context(now, lanes_meta)
             with self._lock:
                 if generation == self.runs:

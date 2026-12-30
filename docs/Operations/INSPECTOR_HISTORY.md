@@ -12,9 +12,11 @@ sa pri štarte o tieto indexy nedopĺňa. **Bez údržby existujúca databáza
 nezíska plné zrýchlenie.**
 
 Pri čítaní skupín z jednej dráhy sa využije prefix `(lane, group_key)`.
-Poradie je dôležité: pri `recent_groups()` bez filtra dráhy by index začínajúci
-skupinou mohol po `ANALYZE` vyvolať čítanie času z tabuľky pre každú starú
-epizódu producenta. Samotný filter producenta bez dráhy tento prefix nevyužíva.
+Pre čakajúce karty `active_records()` vyberá aktívne epizódy Scannera cez
+`episodes_prod_lane_state_last`. Pred limitom 200 vylúči skupiny z pamäte dráhy A
+aj skupiny známe Inspectoru v TTL naprieč dráhami. Na kontrolu histórie slúži
+`episodes_group_last` (`group_key`, `last`); samostatný výpis `recent_groups()`
+sa pri obnove kariet nenačítava.
 
 ## Jednorazová údržba existujúceho archívu
 

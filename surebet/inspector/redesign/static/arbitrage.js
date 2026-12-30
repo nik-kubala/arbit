@@ -40,9 +40,9 @@ export function mount(root, ctx) {
     candidates: [], candidatesState: "loading",
     preliminary: [],
     filters: loadJson(FILTER_KEY, DEFAULT_FILTERS),
-    selected: null,          // kľúč vybranej príležitosti
+    selected: null,          // epizóda vybranej príležitosti (key:first_seen)
     picked: false,           // používateľ vybral ručne → automatika už nemení výber
-    snapshots: new Map(),    // posledný známy riadok vybraných kľúčov (aj po zániku príležitosti)
+    snapshots: new Map(),    // posledný známy riadok vybraných epizód (aj po zániku príležitosti)
     stakes: new Map(),       // episode → {eur:[text], anchor, sug, budget}
     open: { alt: false, details: false },
     mobileDetail: false,
@@ -158,7 +158,10 @@ export function mount(root, ctx) {
         applyCurrent();
       }
       S.error = null;
-      for (const r of S.rows) if (S.snapshots.has(r.key) || r.key === S.selected) S.snapshots.set(r.key, r);
+      for (const r of S.rows) { const ep = episodeOf(r); if (S.snapshots.has(ep) || ep === S.selected) S.snapshots.set(ep, r); }
+      // Posledný známy riadok sa drží len pre vybranú epizódu; ostatné záznamy už nemajú riadok v ponuke.
+      const liveEpisodes = new Set(S.rows.map(episodeOf));
+      for (const ep of S.snapshots.keys()) if (ep !== S.selected && !liveEpisodes.has(ep)) S.snapshots.delete(ep);
       refreshStaleSuggestions();
     } catch (e) {
       if (!alive) return;
@@ -225,29 +228,43 @@ export function mount(root, ctx) {
       ? ordered.sort((a, b) => (score(b) ?? -1) - (score(a) ?? -1)) : ordered;
   };
   const visible = () => filtered(S.rows);
-  const current = () => (S.selected ? S.rows.find((r) => r.key === S.selected
-    && (mock || Math.min(r.expires_at, S.envelope?.expires_at) > Date.now() / 1000)) || null : null);
+  // Riadok platí len s platným obalom snímky; oneskorený časovač nesmie ponúknuť už expirovaný riadok.
+  const fresh = (r) => mock || Math.min(r.expires_at, S.envelope?.expires_at) > Date.now() / 1000;
+  const current = () => (S.selected ? S.rows.find((r) => episodeOf(r) === S.selected && fresh(r)) || null : null);
   const ended = () => !!S.selected && !current() && S.snapshots.has(S.selected);
   const shown = () => current() || (S.selected ? S.snapshots.get(S.selected) : null);
+  // Nová epizóda tej istej row key sa nesmie prevziať ticho: výber je viazaný na epizódu
+  // a prechod na novšiu ponúka až pomenované oznámenie v detaile.
+  const successor = () => {
+    const r = shown();
+    if (!r || !ended()) return null;
+    return visible().find((x) => x.key === r.key && x.first_seen !== r.first_seen && fresh(x)) || null;
+  };
 
   function syncSelection() {
     const vis = visible();
     if (!S.picked || (!current() && !ended())) {
       const best = pickInitial(vis.length ? vis : []);
-      if (!S.picked) { if (best && best.key !== S.selected) { S.selected = best.key; S.snapshots.set(best.key, best); } else if (!best) S.selected = null; }
-      else if (!current()) { S.picked = false; S.selected = best?.key ?? null; if (best) S.snapshots.set(best.key, best); }
+      const bestEp = best ? episodeOf(best) : null;
+      if (!S.picked) { if (bestEp && bestEp !== S.selected) { S.selected = bestEp; S.snapshots.set(bestEp, best); } else if (!bestEp) S.selected = null; }
+      else if (!current()) { S.picked = false; S.selected = bestEp; if (best) S.snapshots.set(bestEp, best); }
     }
   }
 
-  function select(key, user = true) {
-    S.selected = key;
-    S.picked = user;
-    const r = S.rows.find((x) => x.key === key);
-    if (r) S.snapshots.set(key, r);
-    if (user) S.mobileDetail = true;
+  function select(row) {
+    S.selected = row ? episodeOf(row) : null;
+    S.picked = !!row;
+    if (row) S.snapshots.set(S.selected, row);
+    S.mobileDetail = true;
     paintList();
     paintDetail();
     applyMobile();
+  }
+
+  // Klik na ponuku je samostatná akcia: riadok musí v tom čase platiť a mať ponúknutú identitu.
+  function selectSuccessor(episode) {
+    const row = S.rows.find((x) => episodeOf(x) === episode && fresh(x));
+    if (row) select(row);
   }
 
   // ------------------------------------------------------------------------------------------ filtre
@@ -326,14 +343,14 @@ export function mount(root, ctx) {
   // ------------------------------------------------------------------------------------------ zoznam
 
   function rowEl(r, timeOf) {
-    const sel = r.key === S.selected;
+    const sel = episodeOf(r) === S.selected;
     const flags = warnings(r, S.now).filter((x) => x.level !== "info");
     const badges = [
       r.live && rowBadge("LIVE", "bad"),
       flags.length > 0 && rowBadge("Pozor", "warn", flags.map((x) => x.text).join("\n")),
       S.tracked.has(episodeOf(r)) && rowBadge("V trackeri", "ok"),
     ].filter(Boolean);
-    return h("button", { class: `arb-row ref-row ${sel ? "sel" : ""}`, type: "button", role: "option", "aria-selected": String(sel), "data-key": r.key, onclick: () => select(r.key) },
+    return h("button", { class: `arb-row ref-row ${sel ? "sel" : ""}`, type: "button", role: "option", "aria-selected": String(sel), "data-key": r.key, onclick: () => select(r) },
       rowCells(r, { now: S.now, ageText: fmt.age(duration(r, S.now)), ageTitle: "Čas od nájdenia príležitosti",
         badges, market: marketTitle(r), roiCls: r.actionable === false ? "prelim" : "",
         roiTitle: r.actionable === false ? "Predbežné ROI – nejde o zaručený zisk" : "ROI z aktuálnych kurzov", timeFmt: timeOf }));
@@ -472,6 +489,7 @@ export function mount(root, ctx) {
     }
     const st = stakeState(r);
     const gone = ended();
+    const next = successor();
     const w = warnings(r, S.now);
     const si = sportInfo(r.event.sport);
 
@@ -496,6 +514,10 @@ export function mount(root, ctx) {
             gone ? h("span", { class: "pill bad" }, "Zanikla") : r.actionable ? h("span", { class: "pill ok" }, "Použiteľná") : h("span", { class: "pill warn" }, "Predbežná"),
             r.revalidation?.status === "confirmed" ? h("span", { class: "pill ok", title: "Kurzy overené kontrolou" }, ico("shield", { size: 12 }), "Overené") : null)),
         gone ? h("div", { class: "banner bad" }, ico("warn", { size: 18 }), h("div", "Táto príležitosť už nie je v ponuke. Zobrazený je jej posledný známy stav; nedá sa pridať do BetTrackera.")) : null,
+        next ? h("div", { class: "banner info det-episode", "data-episode-switch": episodeOf(next) }, ico("swap", { size: 18 }),
+          h("div", h("b", "Príležitosť sa znova objavila v ponuke"),
+            h("p", "Zobrazený je pôvodný výber s pôvodnými sumami; nič sa neprepne samo. Novú ponuku otvoríš tlačidlom."),
+            h("button", { class: "btn sm det-episode-go", type: "button", onclick: () => selectSuccessor(episodeOf(next)) }, "Zobraziť novú ponuku"))) : null,
         w.length ? h("div", { class: "det-warns" }, w.map((x) => h("div", { class: `banner ${x.level === "bad" ? "bad" : x.level === "info" ? "info" : "warn"}` }, ico(x.level === "info" ? "info" : "warn", { size: 18 }), h("div", x.text)))) : null,
         h("div", { class: "det-legs" }, ui.legs.map((x) => x.el)),
         h("div", { class: "det-link-hint muted" }, ico("link", { size: 14 }), "Sumy sú prepojené: zmeň vklad pri ktorejkoľvek stávkovke a ostatné sa dopočítajú tak, aby výplata vyšla rovnako."),
@@ -859,7 +881,7 @@ export function mount(root, ctx) {
       if (!alive) return;
       toast("Odoslané do Review Queue", "ok");
       S.rows = S.rows.filter(r => r.key !== token.key || r.active_since !== token.episode_since);
-      if (S.snapshots.get(token.key)?.active_since === token.episode_since) S.snapshots.delete(token.key);
+      for (const [episode, row] of S.snapshots) if (row.key === token.key && row.active_since === token.episode_since) S.snapshots.delete(episode);
       repaint();
     } catch (e) {
       if (alive) toast(`Odoslanie zlyhalo: ${e.body?.error || e.message || "bez potvrdenia"}`, "error");
@@ -896,8 +918,8 @@ export function mount(root, ctx) {
             await api.post("/api/app/review/incorrect", { key: r.key, reason: reason.value.trim(), episode: r.active_since, snapshot: r });
             m.close();
             toast("Odoslané do Review Queue", "ok");
-            S.picked = false; S.snapshots.delete(r.key);
-            S.rows = S.rows.filter((x) => x.key !== r.key);
+            S.picked = false; S.snapshots.delete(episodeOf(r));
+            S.rows = S.rows.filter((x) => episodeOf(x) !== episodeOf(r));
             S.selected = null; syncSelection(); paintFilters(false); paintList(); paintDetail();
           } catch (e) { toast(e.body?.message || "Odoslanie zlyhalo", "error"); }
           finally { sending = false; }

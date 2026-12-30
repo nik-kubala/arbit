@@ -22,7 +22,7 @@ from __future__ import annotations
 import json
 import logging
 import math
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import os
 import shutil
 import sqlite3
@@ -542,8 +542,8 @@ CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, produ
 # Independent identities across runs. Repeated sightings change state and last.
 _LOOKUP_INDEXES = {
     "episodes_key_producer_lane": ("key", "producer", "lane"),
-    # A group-first index can make recent_groups() read last from every
-    # producer row after ANALYZE. Context lookups already constrain the lane.
+    # Context lookups constrain the lane. The cross-lane exclusion in
+    # active_records() uses episodes_group_last (group_key, last) for the TTL.
     "episodes_lane_group_producer": ("lane", "group_key", "producer"),
 }
 
@@ -1964,13 +1964,23 @@ class ArbHistory:
                                      (max(1, min(limit, 200)),)).fetchall()
         return [json.loads(r[0]) for r in rows]
 
-    def active_records(self, producer: str, lane: str, *, since_last: float) -> list[dict]:
-        """Aktívne epizódy producenta s `last >= since_last` (index producer/lane/state/last), najnovší záznam."""
+    def active_records(self, producer: str, lane: str, *, since_last: float,
+                       exclude_producer: str | None = None, exclude_groups: set[str] | None = None) -> list[dict]:
+        """Najnovších 200 aktívnych epizód v okne po vylúčení známych skupín."""
+        sql = ("SELECT e.id, e.group_key, e.since, e.last, e.latest_data FROM episodes e"
+               " WHERE e.producer = ? AND e.lane = ? AND e.state = 'active' AND e.last >= ?")
+        args = [producer, lane, since_last]
+        if exclude_producer is not None:
+            # Aj zamietnutie v inej dráhe platí. Bez kandidátov sa poddotaz nespustí.
+            sql += (" AND NOT EXISTS (SELECT 1 FROM episodes k WHERE k.group_key = e.group_key"
+                    " AND k.producer = ? AND k.last >= ?)")
+            args.extend((exclude_producer, since_last))
+        if exclude_groups:
+            # Jediný parameter aj pri veľkej dráhe v RAM.
+            sql += " AND e.group_key NOT IN (SELECT value FROM json_each(?))"
+            args.append(json.dumps(list(exclude_groups)))
         with self._read_snapshot() as con:
-            rows = con.execute(
-                "SELECT id, group_key, since, last, latest_data FROM episodes"
-                " WHERE producer = ? AND lane = ? AND state = 'active' AND last >= ? ORDER BY last DESC LIMIT 200",
-                (producer, lane, since_last)).fetchall()
+            rows = con.execute(sql + " ORDER BY e.last DESC LIMIT 200", args).fetchall()
         out = []
         for eid, gk, since, last, blob in rows:
             rec = _safe_decode(blob)
@@ -2888,9 +2898,11 @@ class ArbHistory:
         """Detail epizódy: metadáta + prvá/posledná strana prechodov vrátane plných snapshotov,
         zoradených podľa času vzostupne. `before_cursor` = `next_cursor` predchádzajúcej strany
         (JSON pár `[at, id]` posledného vráteného prechodu); návrat obsahuje `transitions_total`,
-        `next_cursor` a `returned`."""
+        `next_cursor` a `returned`. Každá strana vrátane počtu a metadát číta jednu snímku."""
         limit = max(1, min(int(limit or 200), PAGE_MAX))
-        with self._lock:
+        # Zámok chráni spojenie iba v tomto procese. BEGIN drží snímku aj pri zápise Scannera.
+        # Už otvorenú transakciu ukončí výlučne volajúci.
+        with self._lock, (nullcontext() if self._con.in_transaction else self._transaction(immediate=False)):
             total = self._con.execute(
                 "SELECT COUNT(*) FROM transitions WHERE episode_id = ?", (episode_id,)).fetchone()[0]
             row = self._con.execute(f"SELECT {self._EP_COLS} FROM episodes WHERE id = ?", (episode_id,)).fetchone()
