@@ -141,7 +141,29 @@ def _leg_key(leg: dict, fixture_key: str) -> tuple:
             leg.get("market_id"), leg.get("selection_id"))
 
 
+def _native_key(leg):
+    return (*_leg_key(leg, "fixture_id"), leg.get("source"))
+
+
+class _ScanOpportunity(dict):
+    """Interné údaje skenu ostávajú mimo JSON, kľúča príležitosti aj cenového odtlačku."""
+    __slots__ = ("continuity", "archived_at")
+
+    def __init__(self, fields, continuity, archived_at):
+        super().__init__(fields)
+        self.continuity = continuity
+        self.archived_at = archived_at
+
+    def matches(self, proofs):
+        return (len(proofs) == len(self.continuity) == len(self["legs"])
+                and None not in self.continuity.values()
+                and self.continuity == {_native_key(p): p.get("continuity") for p in proofs})
+
+
 def _proof_matches(row, rv):
+    if (isinstance(row, _ScanOpportunity) and rv.get("status") in (STATE_CONFIRMED, STATE_ESTIMATED)
+            and not row.matches(rv.get("legs") or ())):
+        return False
     fp = rv.get("fingerprint")
     if fp == _opp_fingerprint(row):
         return True
@@ -378,6 +400,16 @@ class ArbRevalidator:
             log.debug("zápis high-ROI anomálie do ReviewQueue zlyhal", exc_info=True)
             return None
 
+    def _previous(self, key, row):
+        """Cudzí dôkaz nesmie potlačiť nový job ani dodať časy pri jeho zlyhaní."""
+        prev = self._records.get(key)
+        if prev is not None and isinstance(row, _ScanOpportunity):
+            if prev.episode_since is not None and prev.episode_since != row["active_since"]:
+                return None
+            if prev.status in (STATE_CONFIRMED, STATE_ESTIMATED) and not row.matches(prev.legs):
+                return None
+        return prev
+
     def _in_cooldown(self, prev, row, fp, episode, now):
         if (prev is None or prev.completed_at is None or not 0 <= now - prev.completed_at < self.cooldown_sec
                 or (prev.episode_since is not None and episode is not None and prev.episode_since != episode)):
@@ -405,7 +437,7 @@ class ArbRevalidator:
                 self._stats["deduped_opp"] += 1
                 rec = self._records.get(opp_key)
                 return rec.to_dict() if rec is not None else RevalidationRecord(opp_key=opp_key, status=STATE_REFRESHING).to_dict()
-            prev = self._records.get(opp_key)
+            prev = self._previous(opp_key, opp_rec)
             if not force and self._in_cooldown(prev, opp_rec, fp, ep_tag, t):
                 self._stats["deduped_opp"] += 1
                 return prev.to_dict()
@@ -463,7 +495,7 @@ class ArbRevalidator:
         fp = _opp_fingerprint(opp_rec)
         ep_tag = float(opp_rec["active_since"]) if isinstance(opp_rec.get("active_since"), (int, float)) and not isinstance(opp_rec.get("active_since"), bool) else None
         with self._lock:
-            prev = self._records.get(opp_key)
+            prev = self._previous(opp_key, opp_rec)
             if (not force and opp_key not in self._inflight_opps
                     and self._in_cooldown(prev, opp_rec, fp, ep_tag, t)):
                 self._stats["deduped_opp"] += 1

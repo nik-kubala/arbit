@@ -909,7 +909,10 @@ def _queued_alert(mode, *, price=2.10, before_transition=None, before_apply=None
                     change(i, "reconfirm")
             proof = rev.revalidate_sync(row)
             assert proof["status"] == ("confirmed" if mode == "confirmed" else "estimated")
-            assert len(jobs) == 1 and not sent
+            # Pri prerušení medzi snímkou a apply už callback odmietne
+            # dôkaz iného výskytu, ešte pred zaradením správy.
+            changed = before_apply and before_apply[1] == "continuity"
+            assert len(jobs) == (0 if changed else 1) and not sent
             clock.t += 1
             if late_apply:
                 assert inp.now < proof["completed_at"] < clock()
@@ -1904,7 +1907,9 @@ def test_telegram_fresh_proof_after_continuity_break():
     for mode in ("confirmed", "provisional"):
         with _queued_alert(mode, before_apply=(0, "continuity")) as case:
             assert not case.offered()
-            assert not case.deliver() and not case.sent
+            assert not case.jobs and not case.sent
+            view, = case.search.lanes["A"].view(True)
+            assert not view["publication_verified"] and not view["revalidation"]["quotes_fresh"]
 
 
 def test_telegram_late_delta_and_state_while_queued():

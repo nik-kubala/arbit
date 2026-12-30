@@ -1073,10 +1073,11 @@ class ExportPublication(unittest.TestCase):
     def test_other_leg_reprice_after_lost_detail(self):
         for key in ("fortuna", "tipos", "monacobet"):
             for mode in ("empty", "partial", "populated", "receiptless", "delivered"):
-                with self.subTest(key=key, mode=mode):
-                    self.episode(key, mode)
+                for resync in (False, True):
+                    with self.subTest(key=key, mode=mode, resync=resync):
+                        self.episode(key, mode, resync=resync)
 
-    def episode(self, key, mode):
+    def episode(self, key, mode, *, resync):
         from .tests import FakeAdapter
 
         clock = Clock(NOW)
@@ -1118,8 +1119,11 @@ class ExportPublication(unittest.TestCase):
 
         def second(seq, price):
             fx = quote(other, clock(), 1.8, price)
-            batch = c.Batch(peer.bookmaker, "prematch", "peer", seq, "snapshot", clock(),
-                            c.Health(True, "ok"), fixtures=(fx,))
+            # A second snapshot emits removed + fixture to the reader. Only
+            # a contiguous delta models repricing within the original episode.
+            snapshot = seq == 1 or resync
+            batch = c.Batch(peer.bookmaker, "prematch", "peer", seq, c.SNAPSHOT if snapshot else c.DELTA,
+                            clock(), c.Health(True, "ok"), fixtures=(fx,), after=None if snapshot else seq - 1)
             self.assertEqual(store.apply(batch).status, "applied")
             return fx
 
@@ -1186,6 +1190,7 @@ class ExportPublication(unittest.TestCase):
             self.assertEqual(lane.opps[row["key"]]["publication_verified"], delivered)
             loop.drop = False
             clock.t += .1
+            repriced_at = clock()
             second(2, 2.12)
             hub._pull(ep, (peer.bookmaker, "prematch"))
             cycle()
@@ -1194,7 +1199,7 @@ class ExportPublication(unittest.TestCase):
             self.assertEqual(len(replies), 1)
             state = rev.state_for(row["key"])
             if current["publication_verified"]:
-                self.assertEqual(current["active_since"], NOW)
+                self.assertEqual(current["active_since"], repriced_at if resync else NOW)
                 self.assertEqual(current["revalidation"]["generation"], 2)
                 self.assertEqual(current["revalidation"]["reason"], "fresh_enough")
             self.assertEqual(current["publication_verified"], delivered, (state["reason"], state["generation"]))
