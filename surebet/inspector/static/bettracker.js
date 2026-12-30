@@ -2262,11 +2262,12 @@ function externalFormHtml({ opId = "", ticketId = "", leg = null } = {}) {
   const bookKey = leg ? bookKeyOf(leg[0]) : "";
   const accts = leg ? [...S.accounts.values()].filter((a) => bookKeyOf(a.book) === bookKey) : [];
   const onlyAcct = accts.length === 1 ? accts[0].id : "";
-  const evParts = leg && leg[7] ? String(leg[7]).split(/\s+[-–]\s+/) : [];
+  // HUD posiela natívny názov udalosti, ale outcome patrí k poradiu Inspectora.
+  // Bez event.home/away nechaj všetky tri polia na obsluhu.
   const startVal = leg && Number.isFinite(+leg[10]) && +leg[10] > 0 ? localInputValue(+leg[10] * 1000000) : "";
   const v = (x) => esc(x ?? "");
   return `<form class="fin" id="form-external">
-    ${leg ? `<p class="hint" role="status">Predvyplnené len nefinančné údaje vybranej nohy z HUD: <b>${esc(legText(leg, 0))}</b>. Prijatú sumu ani kurz sem neprepisujeme — vyplň ich podľa dokladu, alebo nechaj skutočnosť inú. Režim pripojenia a konto vyber sám; predvolene nič nezapisujeme a nevytvárame samostatnú operáciu automaticky.</p>` : ""}
+    ${leg ? `<p class="hint" role="status">Z HUD: <b>${v(leg[0])} · ${v(leg[7])} › ${v(leg[8])} › ${v(leg[9]) || "výber bez názvu"}</b>. Skontroluj konto a spôsob pripojenia. Prijatú sumu a kurz doplň podľa dokladu. Bez potvrdenia sa nič nezapíše.</p>` : ""}
     ${accountSelect("ext-account", "Konto", { preselect: onlyAcct })}
     <div class="field"><label for="ext-mode">Pripojiť</label>
       <select id="ext-mode">
@@ -2281,19 +2282,21 @@ function externalFormHtml({ opId = "", ticketId = "", leg = null } = {}) {
       <div class="field"><label for="ext-ticket">Cieľový tiket (len s operáciou)</label><input id="ext-ticket" type="text" value="${esc(ticketId)}" maxlength="80"></div>
     </div>
     <h3>Snímka zápasu</h3>
+    ${leg ? `<p class="hint">Stávkovka môže uvádzať účastníkov v opačnom poradí. Ručne doplň obe mená a výsledok v poradí z Inspectora. Pri pripojení k existujúcej nohe použi poradie danej operácie.</p>` : ""}
     <div class="row2">
       <div class="field"><label for="ext-sport">Šport</label><input id="ext-sport" type="text" maxlength="40"></div>
       <div class="field"><label for="ext-market">Kanonický trh</label><input id="ext-market" type="text" maxlength="80"></div>
     </div>
     <div class="row2">
-      <div class="field"><label for="ext-home">Domáci</label><input id="ext-home" type="text" value="${v(evParts[0])}" maxlength="120"></div>
-      <div class="field"><label for="ext-away">Hostia</label><input id="ext-away" type="text" value="${v(evParts[1])}" maxlength="120"></div>
+      <div class="field"><label for="ext-home">Domáci</label><input id="ext-home" type="text" autocomplete="off" maxlength="120" required></div>
+      <div class="field"><label for="ext-away">Hostia</label><input id="ext-away" type="text" autocomplete="off" maxlength="120" required></div>
     </div>
     ${datetimeField("ext-start", "Štart zápasu (nepovinné, sekundy)", { optional: true }).replace('value=""', `value="${esc(startVal)}"`)}
     <h3>Údaje z tiketu stávkovky</h3>
     ${bookSelect("ext-book", "Stávkovka", bookKey)}
-    <div class="field"><label for="ext-outcome">Výsledok/výber (outcome)</label><input id="ext-outcome" type="text" value="${v(leg?.[5])}" maxlength="120"></div>
-    <div class="field"><label for="ext-desc">Popis tiketu</label><input id="ext-desc" type="text" value="${v(leg ? (leg[9] || leg[5]) : "")}" maxlength="300"></div>
+    <div class="field"><label for="ext-outcome">Výsledok/výber (outcome)</label><input id="ext-outcome" type="text" autocomplete="off" maxlength="120" required>
+      <span class="hint">„home“ označuje domácich, „away“ hostí podľa mien v snímke zápasu.</span></div>
+    <div class="field"><label for="ext-desc">Popis tiketu</label><input id="ext-desc" type="text" value="${v(leg?.[9])}" maxlength="300"></div>
     <div class="row2">
       <div class="field"><label for="ext-fid">Natívne ID zápasu (nepovinné)</label><input id="ext-fid" type="text" value="${v(leg?.[2])}" maxlength="80"></div>
       <div class="field"><label for="ext-mid">Natívne ID trhu (nepovinné)</label><input id="ext-mid" type="text" value="${v(leg?.[3])}" maxlength="80"></div>
@@ -2397,7 +2400,8 @@ function bindExternalForm(opts = {}) {
     }
     const r = await sendCommand("record_external", data, {
       title: "Zaevidovať externý tiket", summaryRows: [["Konto", esc(acctLabel(account))], ["Skutočnosť", esc(submission)],
-        ["Tiket", `${esc(native.bookmaker)} · ${esc(native.outcome)} ${esc(native.description)}`],
+        ["Domáci", esc(snapshot.home)], ["Hostia", esc(snapshot.away)], ["Výsledok", esc(native.outcome)],
+        ["Tiket", `${esc(native.bookmaker)} · ${esc(native.description)}`],
         ["Pripojenie", mode === "parent" ? "parent " + esc(parentId) : mode === "op" ? "op+ticket " + esc(opId) + "/" + esc(tkId) : "samostatne"],
         ["Identita", hasNative ? "natívne ID zadané" : "identity_unverified (bez natívnych ID)"], ["Doklad", evSummary(evd)]],
       accounts: [account] });
