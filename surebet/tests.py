@@ -1456,6 +1456,7 @@ def _manifest() -> list[str]:
         "surebet.ingestion.tests_rate_floor",
         "surebet.ingestion.tests_refresh_health",
         "surebet.wave1_matching_tests",
+        "surebet.anchor_bridge_dt_tests",
         "surebet.wave2a_integration_tests",
         "surebet.wave2b_integration_tests",
         "surebet.overlap_delivery_tests",
