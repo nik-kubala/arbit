@@ -63,6 +63,7 @@ def run():
     test_search_across_episodes_before_pagination()
     test_phase_end_kind_and_bookmaker()
     test_active_groups_keep_history_and_skip_closed_groups()
+    test_capacity_rejects_wide_then_narrows_and_continues()
 
 
 def test_active_groups_keep_history_and_skip_closed_groups():
@@ -223,6 +224,40 @@ def test_unknown_numbers_and_missing_archive():
         finally:
             path.parent.with_name('offline').rename(path.parent)
             db.close()
+
+
+def test_capacity_rejects_wide_then_narrows_and_continues():
+    from .archive_browse import ArchiveBrowse, BrowseCapacity
+    # Strop medzi zúženou (4 167 B) a širokou (12 501 B) snímkou tohto fixture-u.
+    class Small(ArchiveBrowse):
+        MAX_BYTES = 8_000
+    assert Small.MAX_BYTES < ArchiveBrowse.MAX_BYTES      # produkčná hranica zostáva nedotknutá
+    with tempfile.TemporaryDirectory() as tmp:
+        db = ArbHistory(_db(tmp), clock=_Clock())
+        rows = []
+        for i in range(9):
+            rec = _rec(key=f'k{i}', market=f'm{i}', since=1000+i, last=1100+i, profit=float(i+1))
+            rec['event'].update(sport=('soccer', 'tennis', 'hockey')[i//3], start=5000+i)
+            rows.append(rec)
+        assert db.write([('A', 'r', rec, META) for rec in rows])
+        browse = Small(clock=lambda: 1_700_000_000.0)
+        narrow = {'sports': 'tennis', 'limit': '2'}
+        # Široký kurzorless výpis prekročí strop: odmietnutie, nie tichá skrátená strana.
+        try:
+            browse.page(db, {'limit': '2'})
+        except BrowseCapacity as exc:
+            assert str(exc) == 'snapshot_too_large'
+        else:
+            raise AssertionError('oversized snapshot was not rejected')
+        # Zúženie na šport sa zmestí; kurzor patrí zúženej snímke a vráti presne zvyšok.
+        first = browse.page(db, narrow)
+        assert (first['total'], len(first['rows'])) == (3, 2)
+        assert [r['key'] for r in first['rows']] == ['k5', 'k4']
+        second = browse.page(db, {**narrow, 'cursor': first['next_cursor']})
+        assert [r['key'] for r in second['rows']] == ['k3']
+        assert (second['total'], second['next_cursor'], second['as_of']) == (3, None, first['as_of'])
+        assert {r['sport'] for r in first['rows'] + second['rows']} == {'tennis'}
+        db.close()
 
 
 if __name__ == '__main__':
