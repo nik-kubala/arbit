@@ -4,7 +4,7 @@ import uuid
 
 from .bettracker_commands import digest
 from .bettracker_journal import Transaction, conflict
-from .bettracker_views import last_data, tickets
+from .bettracker_views import last_data, ticket_can_close, tickets
 from .bettracker_store import _json
 
 
@@ -129,9 +129,7 @@ def close(tx):
     ts = tickets(tx.db, tx.op)
     conflict(ts and row['closed_us'] is None and not tx.db.execute(
         'SELECT 1 FROM reviews WHERE op=? AND resolved_seq IS NULL', (tx.op,)).fetchone())
-    for t in ts:
-        conflict(t['submission'] in ('accepted', 'rejected', 'not_submitted') and not t['open_minor']
-                 and not t['hold_minor'] and not t['pending_cost_minor'] and t['legacy_status'] != 'unreviewed')
+    conflict(all(ticket_can_close(t) for t in ts))
     tx.event('close', {'final': row['state']}, op=tx.op)
     tx.db.execute("UPDATE operations SET state='closed',closed_us=? WHERE id=?", (tx.now, tx.op))
     return {'final': row['state']}

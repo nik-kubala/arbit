@@ -3,7 +3,7 @@ import json
 from collections import defaultdict
 
 from ...bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES, SK_BOOKS
-from .bettracker_commands import require, check_id
+from .bettracker_commands import MAX_INT, require, check_id
 from .bettracker_store import BetError
 
 
@@ -35,7 +35,8 @@ def tickets(db, op):
     rows = db.execute('''SELECT t.*, a.id AS attempt_id,a.upper_minor,a.attempted_minor,a.declared_minor,a.declared_odds,
           a.intent_until_us,a.decided_us AS verdict_us,h.kind AS hold_kind,h.deadline_us,
           COALESCE(h.amount,0) AS hold_minor,COALESCE(SUM(i.open_cost),0) AS outstanding,
-          COALESCE(SUM(i.pnl),0) AS pnl, l.status AS legacy_status FROM tickets t
+          SUM(i.settled_cost) AS _settled_cost, COALESCE(SUM(i.pnl),0) AS pnl,
+          l.status AS legacy_status FROM tickets t
           LEFT JOIN attempts a ON t.id=a.ticket LEFT JOIN holds h ON t.id=h.ticket
           LEFT JOIN entries i ON t.id=i.ticket LEFT JOIN legacy_map l ON l.ticket=t.id
           WHERE t.op=? GROUP BY t.id ORDER BY t.ordinal''', (op,))
@@ -67,6 +68,16 @@ def plans(db, op):
         'SELECT * FROM plans WHERE op=? AND rev BETWEEN ? AND ? ORDER BY rev', (op['id'], low, high))]
 
 
+def ticket_can_close(t):
+    if t['legacy_status'] == 'unreviewed' or t['open_minor'] or t['hold_minor'] or t['pending_cost_minor']:
+        return False
+    if t['submission'] != 'accepted':
+        return t['submission'] in ('not_submitted', 'rejected')
+    # Pri vyrovnanom importe môže aj po zvýšení prijatia cez correct zostať open_cost nulový.
+    accepted, settled = t.get('accepted_minor'), t.get('_settled_cost')
+    return type(accepted) is int and 0 < accepted <= MAX_INT and type(settled) is int and settled == accepted
+
+
 def actions(op, stopped):
     if op['closed_us'] is not None:
         return []
@@ -95,8 +106,7 @@ def actions(op, stopped):
                 result.update(('prepared', 'prepare_failed'))
     if op['reviews']:
         result.add('resolve_review')
-    if ts and not op['reviews'] and all(t['submission'] in ('accepted','not_submitted','rejected') and
-            not (t['open_minor'] or t['hold_minor'] or t['pending_cost_minor']) for t in ts):
+    if ts and not op['reviews'] and all(ticket_can_close(t) for t in ts):
         result.add('close')
     if not stopped and op['origin'] == 'scanner' and not op['reviews'] and not op['revoked']:
         result.update({'selected': ['quote'], 'allocated': ['quote', 'reserve'], 'reserved': ['prepare'],
@@ -126,6 +136,8 @@ def operation(db, id, now, stopped=False):
     outcomes = [leg['outcome'] for leg in op['snapshot']['legs']] if op['origin'] == 'scanner' else None
     op['exposure'] = exposure(op['tickets'], outcomes) if op['tickets'] else None
     op['allowed_actions'] = actions(op, stopped)
+    for t in op['tickets']:
+        del t['_settled_cost']
     return op
 
 
