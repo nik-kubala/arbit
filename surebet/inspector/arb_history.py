@@ -916,10 +916,6 @@ class ArbHistory:
         """Čítač WAL rozhoduje pred vstupom do RLock. Vnorenie platí len pre vlastné vlákno."""
         return getattr(self._txn, "depth", 0)
 
-    @_txn_depth.setter
-    def _txn_depth(self, depth: int) -> None:
-        self._txn.depth = depth
-
     @property
     def write_generation(self) -> int:
         """Monotonic counter bumped on every committed write transaction of this instance."""
@@ -932,29 +928,35 @@ class ArbHistory:
         Vnorenie na tom istom vlákne sa pripojí k vonkajšej (bez vlastného BEGIN/COMMIT);
         vonkajšia rozhoduje. `immediate=False` = odložený BEGIN pre čítacie snapshoty."""
         with self._lock:
-            if self._txn_depth:
-                self._txn_depth += 1
+            depth = self._txn_depth
+            if depth:
+                self._txn.depth = depth + 1
                 try:
                     yield
                 finally:
-                    self._txn_depth -= 1
+                    self._txn.depth = depth
                 return
-            self._con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
-            self._txn_depth = 1
+            already_open = self._con.in_transaction
             try:
-                yield
+                self._con.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
+                try:
+                    self._txn.depth = 1
+                    yield
+                finally:
+                    # Len telo prijíma vnorené zápisy. Python setter by mohol
+                    # doručiť KeyboardInterrupt ešte pred resetom a rollbackom.
+                    self._txn.depth = 0
                 self._con.execute("COMMIT")
                 if immediate:
                     self._write_gen += 1
             except BaseException:
-                self._txn_depth = 0
-                if self._con.in_transaction:
+                # BEGIN sa mohol vykonať tesne pred prerušením návratu zo SQLite.
+                if not already_open and self._con.in_transaction:
                     try:
                         self._con.execute("ROLLBACK")
                     except sqlite3.Error:
                         pass
                 raise
-            self._txn_depth = 0
 
     @contextmanager
     def _read_snapshot(self):
