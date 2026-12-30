@@ -104,14 +104,13 @@ const INCOMPLETE_BASE_SEC = 60;        // exponenciálny odstup pre opakovane ne
 const INCOMPLETE_MAX_SEC = 600;
 const STALE_VETO_EXPIRE_SEC = 90;      // po 90 s bez potvrdenia bránou veto vyprší (zahodený upload / parse_error)
 const HORIZON_GOALS = {lt_1h: 30, h1_6: 60, h6_24: 120, gt_24h: 180, unmatched_bg: 240};
-// #102: brána odmietne prázdny detail ako `detail.empty_events` a nezapamätá si ho, takže riadok
-// ostáva „missing“ a zberač ho (lane `first`) žiadal v každom kole. Naozaj prázdny zápas preto
-// dostane ohraničený odstup iba v RAM generácie; rastie po sebe idúcimi prázdnymi odpoveďami,
-// strop drží kandidátsky TTL a akákoľvek zmena riadka plánu ho ruší okamžite.
-const EMPTY_COOLDOWN_BASE_SEC = 30;
-const EMPTY_COOLDOWN_MAX_SEC = 300;
-const EMPTY_COOLDOWN_RESET_SEC = 1800; // bez prázdneho detailu 30 min = čistý štart
-const EMPTY_COOLDOWN_IDS = 512;        // ohraničená pamäť: najviac 512 ID
+// #102: brána odmietne prázdny detail ako `detail.empty_events` a nič si nezapamätá, takže riadok
+// ostáva „missing“ a lane `first` ho skúšala v každom kole. Naozaj prázdny zápas preto dostane pevné
+// okno iba v RAM generácie: ďalší pokus najviac raz za `EMPTY_PROBE_SEC`. Okno je kratšie než bežná
+// obnova ceny, takže kurzy, ktoré sa medzitým objavia bez zmeny plánu, objaví najbližší pokus a nič
+// sa nezahodí. Zmena riadka plánu, neprázdna odpoveď aj spätný skok hodín ho rušia (fail-open).
+const EMPTY_PROBE_SEC = REFRESH_SEC / 2;   // 30 s: polovica bežnej obnovy ceny
+const EMPTY_PROBE_IDS = 512;               // ohraničená pamäť: najviac 512 ID
 
 // Len pre lokálnu snímku agenta. Do fronty ani do perzistentného stavu AdaptiveRate nič nepridávame.
 const EMPTY_REASONS = new Set(['first', 'recheck', 'partial', 'refresh', 'hot', 'c4', 'legacy']);
@@ -198,41 +197,38 @@ class EmptyDetails {
   }
 }
 
-// #102: odstup jedného zápasu, ktorý naozaj vrátil prázdny detail. `sig` je podpis stavu/overview
-// riadka plánu v čase prázdnej odpovede – zmena (kľúče, potvrdenie, začiatok, single-market) ho
-// ruší, takže skutočné kurzy sa nikdy nezdržia. Hot lane a C4 overenie odstup obchádzajú.
+// #102: okno jedného zápasu, ktorý naozaj vrátil prázdny detail. `sig` je podpis stavu/overview
+// riadka plánu v čase prázdnej odpovede – jeho zmena okno ruší, takže nové dôkazy zo zoznamu ani
+// potvrdenie z detailu nečakajú. Hot lane a C4 overenie okno obchádzajú.
 class EmptyCooldowns {
   #map = new Map();
 
-  constructor(cap) {
-    this.cap = Math.max(EMPTY_COOLDOWN_BASE_SEC,
-      Math.min(EMPTY_COOLDOWN_MAX_SEC, Number.isFinite(cap) ? cap : EMPTY_COOLDOWN_MAX_SEC));
-  }
-
   record(id, sig, at) {
     if (typeof id !== 'string' || !Number.isFinite(at)) return 0;
-    const prev = this.#map.get(id);
-    const empty = prev && at >= prev.at && at - prev.at <= EMPTY_COOLDOWN_RESET_SEC ? prev.empty + 1 : 1;
-    const delay = Math.min(this.cap, EMPTY_COOLDOWN_BASE_SEC * (2 ** Math.min(4, empty - 1)));
     this.#map.delete(id);                      // poradie v mape = najstarší prvý (prune)
-    this.#map.set(id, {until: at + delay, at, empty, sig});
-    for (const [key, e] of this.#map) if (at - e.at > EMPTY_COOLDOWN_RESET_SEC) this.#map.delete(key);
-    while (this.#map.size > EMPTY_COOLDOWN_IDS) this.#map.delete(this.#map.keys().next().value);
-    return delay;
+    this.#map.set(id, {until: at + EMPTY_PROBE_SEC, at, sig});
+    for (const [key, e] of this.#map) if (at - e.at >= EMPTY_PROBE_SEC) this.#map.delete(key);
+    while (this.#map.size > EMPTY_PROBE_IDS) this.#map.delete(this.#map.keys().next().value);
+    return EMPTY_PROBE_SEC;
   }
 
-  // Expired entry sa neodstraňuje: po ďalšom prázdnom detaile musí odstup rásť, nie resetovať.
+  // Nejasný čas (NaN, spätný skok hodín) okno ruší, aby sa blok nepredĺžil: fail-open, nový pokus.
   blocks(id, sig, at) {
     const e = this.#map.get(id);
-    return !!e && Number.isFinite(at) && at < e.until && e.sig === sig;
+    if (!e) return false;
+    if (!Number.isFinite(at) || at < e.at || at - e.at >= EMPTY_PROBE_SEC || e.sig !== sig) {
+      this.#map.delete(id);
+      return false;
+    }
+    return true;
   }
 
   clear(id) { this.#map.delete(id); }
 
   snapshot(at) {
     let active = 0;
-    for (const e of this.#map.values()) if (Number.isFinite(at) && at < e.until) active++;
-    return {active, tracked: this.#map.size, cap: this.cap};
+    for (const e of this.#map.values()) if (Number.isFinite(at) && at >= e.at && at - e.at < EMPTY_PROBE_SEC) active++;
+    return {active, tracked: this.#map.size, probe_sec: EMPTY_PROBE_SEC};
   }
 }
 
@@ -346,7 +342,7 @@ export class NikeCollector {
       if (Number.isSafeInteger(d.generation) && d.generation > 0) {
         this.#emptyDetails = new EmptyDetails(this.stat.born, d.generation);
       }
-      this.#emptyCooldowns = new EmptyCooldowns(this.candidateTtlSec);
+      this.#emptyCooldowns = new EmptyCooldowns();
       this.inflightDetails = new Set();   // čakajúci detail nesmie spotrebovať druhý slot
       this.verifyWanted = new Map();      // ID -> počet aktívnych C4 verify požiadaviek čakajúcich na receipt
     }
@@ -487,8 +483,8 @@ export class NikeCollector {
     if (this.#emptyDetails && kind === 'refresh' && !this.disposed && this.#emptyDetails.generation === this.d.generation) {
       this.#emptyDetails.observe(capturedAt, opts?.fixtureId, opts?.reason, data, out);
     }
-    // #102: odstup drží iba naozaj prázdny detail (`raw_empty`); akýkoľvek obsah alebo iný tvar ho ruší,
-    // takže skutočné kurzy sa nikdy neodkladajú. Poradie vo frontách sa nemení.
+    // #102: okno drží iba naozaj prázdny detail (`raw_empty`); akýkoľvek obsah alebo iný tvar ho ruší.
+    // Nové kurzy preto objaví najbližší pokus (najviac EMPTY_PROBE_SEC), nič sa nezahadzuje.
     if (this.#emptyCooldowns && kind === 'refresh' && opts?.fixtureId != null) {
       const id = String(opts.fixtureId);
       if (data.sportEvents.length || out.sportEvents.length) this.#emptyCooldowns.clear(id);
@@ -773,8 +769,9 @@ export class NikeCollector {
     return [row.prior ? 1 : 0, num(row.keys), num(row.capture), num(row.start),
       row.singleOk ? 1 : 0, row.eligibleKeys === undefined ? 'p' : num(row.eligibleKeys), num(row.incompleteCount)].join('|');
   }
-  // Odstup sa uplatní iba na riadok bez použiteľných kľúčov: plán hlási kľúče = môžu existovať
-  // skutočné kurzy, takže sa neodkladá nič. C4 overenie a hot lane idú mimo tejto metódy.
+  // Okno sa uplatní iba na riadok bez použiteľných kľúčov: plán hlási kľúče = môžu existovať skutočné
+  // kurzy, takže sa neodkladá nič. C4 overenie a hot lane idú mimo tejto metódy. Počet preskočení
+  // (`emptyCooldownSkips`) ráta vyhodnotenia riadka, nie unikátne požiadavky.
   emptyCooldownBlocks(row, now = this.d.now()) {
     const cd = this.#emptyCooldowns;
     if (!cd || (row.keys ?? 0) > 0 || (row.eligibleKeys ?? 0) > 0) return false;
@@ -813,7 +810,7 @@ export class NikeCollector {
       if (tried?.has(r.id) || this.pending.has(r.id) || !this.eligible(r, now)) continue;
       // Úloha už čaká vo fronte poolu (v zahltení cez 10 s): re-pick by spálil slot dávky duplicitou.
       if (this.inflightDetails.has(r.id)) { skips++; continue; }
-      // Naozaj prázdny detail drží ohraničený odstup (#102); zmena riadka plánu ho ruší okamžite.
+      // Naozaj prázdny detail čaká na ďalší pokus (#102); zmena riadka plánu okno ruší okamžite.
       if (this.emptyCooldownBlocks(r, now)) { if (!dryRun) this.stat.emptyCooldownSkips++; continue; }
       // 1-trhový zápas potvrdený zoznamom: preskočí detail až do periodickej kontroly (`row.target`).
       if (r.singleOk && now < r.target) { if (!dryRun) this.stat.singleSkipped++; continue; }
@@ -1012,7 +1009,9 @@ export class NikeCollector {
       let n = 0;
       for (const r of pool) {
         if (todo.length >= room || n >= cap) break;
-        if (picked.has(r.id) || this.emptyCooldownBlocks(r, now) || !this.due(r.id, REFRESH_SEC)) continue;
+        // Legacy plán (staršia brána) má vlastnú obnovu REFRESH_SEC; okno prázdnych detailov je
+        // kratšie (EMPTY_PROBE_SEC), takže tam nikdy neblokuje a netreba ho ani počítať.
+        if (picked.has(r.id) || !this.due(r.id, REFRESH_SEC)) continue;
         picked.add(r.id); todo.push(r); n++;
       }
     };

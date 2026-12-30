@@ -113,9 +113,10 @@ for (const distinct of [false, true]) {
     const windows = [];
     for (let i = 1; i <= 89; i++) {
       w.t = 1019 + i * 618 / 89;
-      // #102: totožný naozaj prázdny riadok sa už neposiela v každom kole, preto okná plníme
-      // priamymi zachyteniami – výpočet okien a snímky sa nemenia.
-      await c.detail(distinct ? String(i) : '1');
+      // #102: okno prázdnych detailov je krátke (30 s), preto každé kolo nesie novší začiatok zo
+      // zoznamu – je to skutočná zmena overview, cesta plán -> lane ostáva pokrytá a počty okien sa menia len časom.
+      w.plan = {at: w.t, detail: {nike: [[distinct ? String(i) : '1', 0, 0, w.t + 600 + i, null, 0, 0, 0, 0]]}};
+      await c.details();
       const sample = c.emptyDetailSnapshot(w.t, generation);
       if (generation === undefined) assert.equal(sample, null);
       else if ([26, 69, 89].includes(i)) windows.push(sample.current);
@@ -1648,10 +1649,9 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
 }
 
 // -----------------------------------------------------------------------------------------------
-// #102 Prázdne detaily: jeden naozaj prázdny zápas (raw_empty) nesmie vyžrať dávku detailov.
-// Brána prázdny detail odmietne (`detail.empty_events`) a nezapamätá si ho, riadok plánu preto
-// ostáva „missing“ a zberač ho žiadal v každom kole. Odstup žije iba v RAM generácie, rastie po
-// sebe idúcimi prázdnymi odpoveďami, strop drží kandidátsky TTL a zmena riadka ho ruší okamžite.
+// #102 Prázdne detaily: jeden naozaj prázdny zápas (raw_empty) nesmie vyžrať dávku detailov, ale
+// jeho okno (EMPTY_PROBE_SEC = REFRESH_SEC/2 = 30 s) nesmie potlačiť skutočné kurzy: po štyroch
+// prázdnych odpovediach musia nové kurzy odísť do brány najneskôr do 30 s aj bez zmeny plánu.
 {
   const EMPTY = {sportEvents: [], markets: [], bets: []};
   const payload = id => ({sportEvents: [{sportEventId: id}], markets: [{marketId: 1, name: 'Zápas'}],
@@ -1661,9 +1661,8 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     ? new URL(path, 'https://www.nike.sk').searchParams.get('sportEventId') : null;
   const callsOf = (w, id) => w.calls.filter(c => detailOf(c.path) === id);
   const missing = id => [id, 0, 0, null, null, 0, 0, 0, 0];
-  const cd = (c, w) => c.state().empty_cooldowns;
-
-  // (a) Ohraničený odstup + parita skutočných kurzov: 3 zápasy s kurzami, 30 kôl × 10 s.
+  const cd = c => c.state().empty_cooldowns;
+  // (a) Ohraničené okno + parita skutočných kurzov: 3 zápasy s kurzami, 30 kôl × 10 s.
   const runWindow = async withPhantom => {
     const w = world(path => detailOf(path) === PH ? EMPTY : payload(detailOf(path) || '0'),
       {cfg: {freshness_mode: 'unified_300s'}});
@@ -1671,122 +1670,172 @@ assert.ok(w.sent.some(x => /search\/portal/.test(x.url) && x.data.extra === 'x' 
     const real = ['42', '43', '44'];
     w.plan.detail = {nike: [...(withPhantom ? [missing(PH)] : []),
       ...real.map(id => [id, w.t - 300, 1, w.t + 1800, 2, w.t - 300, 0, 0, 2])]};
-    for (let i = 0; i < 30; i++) { await c.details(); w.t += 10; }
-    return {w, c, real};
+    let mid = null;
+    for (let i = 0; i < 30; i++) { await c.details(); if (i === 0) mid = c.state().empty_cooldowns; w.t += 10; }
+    return {w, c, real, mid};
   };
   const red = await runWindow(true), control = await runWindow(false);
   const phantom = callsOf(red.w, PH).length;
-  assert.ok(phantom >= 2 && phantom <= 5, `prázdny detail sa za 300 s žiadal ${phantom}× (max 5)`);
+  assert.ok(phantom <= 12, `prázdny detail sa za 300 s žiadal ${phantom}× (max 12)`);
+  assert.ok(phantom >= 5, `prázdny detail sa za 300 s žiadal len ${phantom}× – potlačenie skutočných obnov`);
   assert.equal(callsOf(control.w, PH).length, 0, 'kontrola bez prázdneho zápasu nesmie žiadať PH');
   for (const id of red.real) {
     const a = callsOf(red.w, id), b = callsOf(control.w, id);
     assert.equal(a.length, b.length, `obnovy kurzov ${id} sa nesmú zmeniť prázdnym zápasom (${a.length} vs ${b.length})`);
     assert.ok(a.length >= 8, `kurzy ${id} sa musia obnovovať ďalej (${a.length} za 300 s)`);
     assert.ok(a.every((x, i) => i === 0 || x.t - a[i - 1].t <= 61), `medzera obnov ${id} nesmie presiahnuť cieľ`);
+    assert.ok(phantom <= b.length, 'prázdny zápas sa nesmie skúšať častejšie než reálna obnova');
   }
-  assert.ok(cd(red.c, red.w).tracked >= 1 && cd(red.c, red.w).active >= 1, 'snímka odstupu nevidí držaný zápas');
-  assert.ok(red.c.stat.emptyCooldowns >= 2 && red.c.stat.emptyCooldownSkips > 0, 'chýba telemetria odstupu');
-  assert.equal(cd(control.c, control.w).tracked, 0, 'bez prázdneho detailu nesmie vzniknúť žiadny odstup');
+  assert.ok(red.mid?.active === 1 && red.mid?.tracked === 1, 'snímka okna nevidí držaný zápas');
+  assert.equal(cd(red.c).probe_sec, 30, 'okno musí byť polovica bežnej obnovy (30 s)');
+  assert.ok(red.c.stat.emptyCooldowns >= 5 && red.c.stat.emptyCooldownSkips > 0, 'chýba telemetria okna');
+  assert.equal(cd(control.c).tracked, 0, 'bez prázdneho detailu nesmie vzniknúť žiadne okno');
   assert.equal(control.c.stat.emptyCooldownSkips, 0, 'bez prázdneho detailu sa nesmie nič preskočiť');
-  assert.ok(!JSON.stringify(red.c.state()).includes('empty_details'), 'odstup nepatrí do snímky empty_details');
+  assert.ok(!JSON.stringify(red.c.state()).includes('empty_details'), 'okno nepatrí do snímky empty_details');
 
-  // (b) Odstup rastie 30 → 60 → 120 → 240 → strop 300 s (kandidátsky TTL) a strop drží.
+  // (b) Okno je pevné: žiadna eskalácia, najviac 30 s medzi pokusmi (1000 s).
   {
     const w = world(path => detailOf(path) === PH ? EMPTY : payload('0'), {cfg: {freshness_mode: 'unified_300s'}});
     const c = new NikeCollector({...w.d, generation: 7, networkPaced: true});
     w.plan.detail = {nike: [missing(PH)]};
     for (let i = 0; i < 200; i++) { await c.details(); w.t += 5; }
     const at = callsOf(w, PH).map(x => x.t), gaps = at.slice(1).map((t, i) => t - at[i]);
-    assert.deepEqual(gaps, [30, 60, 120, 240, 300], `odstup musí rásť a držať strop: ${gaps}`);
+    assert.ok(gaps.length >= 20, `málo pokusov na dôkaz okna: ${gaps.length}`);
+    assert.deepEqual([...new Set(gaps)], [30], `okno musí byť pevné 30 s, nie eskalácia: ${gaps.slice(0, 6)}`);
+    // Tlak na cadence okno nevidí (P2 review): zostáva true, ale počet žiadostí drží okno, nie regulátor.
+    assert.equal(c.hasCadencePressure(), true, 'tlak musí ostať pravdivý pre regulátor');
+    assert.equal(callsOf(w, PH).length, at.length, 'počet pokusov musí ostať ohraničený oknom');
   }
 
-  // (c) Zmena riadka plánu (začiatok, potom kľúče) ruší odstup v tom istom kole a odpoveď ide do brány.
+  // (c) Zmena riadka plánu (začiatok) ruší okno okamžite; blízky zápas s kľúčmi (cieľ 30 s -> minGap 15 s)
+  // obchádza okno a jeho kurzy idú do brány nezmenené.
   {
     let data = EMPTY;
     const w = world(path => detailOf(path) === PH ? data : payload('0'), {cfg: {freshness_mode: 'unified_300s'}});
     const c = new NikeCollector({...w.d, generation: 7, networkPaced: true});
     w.plan.detail = {nike: [missing(PH)]};
     await c.details();
-    assert.equal(cd(c, w).active, 1, 'prázdny detail musí držať odstup');
+    assert.equal(cd(c).active, 1, 'prázdny detail musí držať okno');
     w.t += 5;
     w.plan.detail = {nike: [[PH, 0, 0, w.t + 3600, null, 0, 0, 0, 0]]};     // zoznam posunul začiatok
     await c.details();
-    assert.equal(callsOf(w, PH).length, 2, 'zmena začiatku musí zrušiť odstup okamžite');
-    // Eskalácia bez zmeny riadka: 30 -> 60 -> 120 -> 240 -> strop 300 s (odpočet sa nesmie resetovať).
-    for (const at of [1066, 1187, 1428]) { w.t = at; await c.details(); }
-    assert.equal(callsOf(w, PH).length, 5, 'odstup sa musí predlžovať, nie štartovať od 30 s');
-    // Plán hlási kľúče: čakať 300 s neslobodno, skutočné kurzy majú prednosť.
+    assert.equal(callsOf(w, PH).length, 2, 'zmena začiatku musí zrušiť okno okamžite');
+    // Blízky zápas s kľúčmi: minGap 15 s, okno 30 s -> bez bypassu by čakal 30 s.
     data = payload(PH);
-    w.t = 1460;
-    w.plan.detail = {nike: [[PH, w.t - 300, 1, w.t + 1800, 2, w.t, 0, 0, 2]]};
+    w.t += 16;
+    w.plan.detail = {nike: [[PH, w.t - 300, 1, w.t + 1200, 2, w.t, 0, 0, 2]]};
     await c.details();
-    assert.equal(callsOf(w, PH).length, 6, 'kľúče v pláne musia obnoviť detail napriek odstupu');
+    assert.equal(callsOf(w, PH).length, 3, 'kľúče v pláne musia obnoviť detail napriek oknu');
     assert.deepEqual(w.sent.at(-1).data, trimNike(payload(PH)), 'skutočné kurzy sa musia odoslať nezmenené');
     assert.equal(c.lastDetail.get(PH), w.t);
-    assert.equal(cd(c, w).tracked, 0, 'skutočné kurzy musia odstup vyčistiť');
+    assert.equal(cd(c).tracked, 0, 'skutočné kurzy musia okno vyčistiť');
   }
 
-  // (d) C4 overenie a hot lane odstup obchádzajú – potlačené nesmú byť skutočné kurzy.
+  // (d) C4 overenie a hot lane okno obchádzajú – potlačené nesmú byť skutočné kurzy.
   {
     let data = EMPTY;
     const w = world(path => detailOf(path) === PH ? data : payload('0'), {cfg: {freshness_mode: 'unified_300s'}});
     const c = new NikeCollector({...w.d, generation: 7, networkPaced: true});
     w.plan.detail = {nike: [missing(PH)]};
     await c.details();
-    assert.equal(cd(c, w).active, 1);
+    assert.equal(cd(c).active, 1);
     data = payload(PH);
     const v = await c.verifyFixture({fixture_id: PH, deadline_at: w.t + 30});
-    assert.equal(v.ok, true, 'C4 overenie musí prejsť aj počas odstupu');
+    assert.equal(v.ok, true, 'C4 overenie musí prejsť aj počas okna');
     assert.equal(callsOf(w, PH).length, 2);
     data = EMPTY;
     w.t += 6;
-    await c.details();                                   // ďalší prázdny detail -> odstup 30 s
-    assert.equal(cd(c, w).active, 1);
+    await c.details();                                   // ďalší prázdny detail -> nové okno
+    assert.equal(cd(c).active, 1);
     w.t += 6;
     data = payload(PH);
     w.plan.at = w.t; w.plan.hot = {nike: [PH]};
     await c.hotOnce();
-    assert.equal(callsOf(w, PH).length, 4, 'hot lane musí poslať detail napriek odstupu');
-    assert.equal(cd(c, w).tracked, 0, 'hot lane so skutočnými kurzami musí odstup vyčistiť');
+    assert.equal(callsOf(w, PH).length, 4, 'hot lane musí poslať detail napriek oknu');
+    assert.equal(cd(c).tracked, 0, 'hot lane so skutočnými kurzami musí okno vyčistiť');
   }
 
-  // (e) Pamäť odstupu je ohraničená 512 ID; najstarší záznam sa vypratá, najnovší drží.
+  // (e) Pamäť okna je ohraničená 512 ID; najstarší záznam sa vypratá, najnovší drží.
   {
     const w = world(path => /extended\/sport-event-id/.test(path) ? EMPTY : payload('0'),
       {cfg: {freshness_mode: 'unified_300s'}});
     const c = new NikeCollector({...w.d, generation: 7, networkPaced: true});
     const ids = Array.from({length: 600}, (_, i) => String(100000 + i));
     w.plan.detail = {nike: ids.map(id => missing(id))};
-    for (let i = 0; i < 10; i++) { await c.details(); w.t += 10; }
-    assert.equal(cd(c, w).tracked, 512, 'pamäť odstupu musí ostať na 512 ID');
-    assert.equal(cd(c, w).cap, 300);
-    w.t = 1105;
+    for (let i = 0; i < 10; i++) { await c.details(); w.t += 1; }   // 600 pokusov za 10 s
+    assert.equal(cd(c).tracked, 512, 'pamäť okna musí ostať na 512 ID');
+    w.t += 6;
     w.plan.detail = {nike: [missing(ids[0])]};
     const before = callsOf(w, ids[0]).length;
     await c.details();
     assert.equal(callsOf(w, ids[0]).length, before + 1, 'vyprataný záznam musí dovoliť nový pokus');
-    w.t = 1110;
     w.plan.detail = {nike: [missing(ids.at(-1))]};
     const beforeLast = callsOf(w, ids.at(-1)).length;
     await c.details();
-    assert.equal(callsOf(w, ids.at(-1)).length, beforeLast, 'najnovší záznam ostáva v odstupe');
+    assert.equal(callsOf(w, ids.at(-1)).length, beforeLast, 'najnovší záznam ostáva v okne');
   }
 
-  // (f) Po 30 min ticha bez prázdneho detailu začína odstup od nuly – žiadne večné potlačenie.
+  // (f) Recovery pri NEZMENENOM overview: po štyroch prázdnych odpovediach sa objavia kurzy a musia
+  // odísť do brány najneskôr do 30 s (žiadne potlačenie skutočnej obnovy).
   {
-    const w = world(path => /extended\/sport-event-id/.test(path) ? EMPTY : payload('0'),
-      {cfg: {freshness_mode: 'unified_300s'}});
+    let data = EMPTY;
+    const w = world(path => detailOf(path) === PH ? data : payload('0'), {cfg: {freshness_mode: 'unified_300s'}});
     const c = new NikeCollector({...w.d, generation: 7, networkPaced: true});
-    w.plan.detail = {nike: [missing('700001')]};
+    w.plan.detail = {nike: [missing(PH)]};
+    for (let i = 0; i < 600 && callsOf(w, PH).length < 4; i++) { await c.details(); w.t += 1; }
+    assert.equal(callsOf(w, PH).length, 4, 'chyba: bez štyroch prázdnych odpovedí nemá test zmysel');
+    const before = callsOf(w, PH).length, t0 = w.t;
+    data = payload(PH);                                  // kurzy bez zmeny plánu
+    let delay = null;
+    for (let i = 0; i < 120 && delay === null; i++) {
+      const at = w.t;
+      await c.details();
+      if (callsOf(w, PH).length > before) delay = at - t0;
+      w.t += 1;
+    }
+    assert.ok(delay !== null && delay <= 30, `objavenie kurzov trvalo ${delay} s (max 30)`);
+    const odds = w.sent.filter(x => x.data && x.data.sportEvents && x.data.sportEvents.length).at(-1);
+    assert.deepEqual(odds?.data, trimNike(payload(PH)), 'odoslané kurzy nesú iný obsah než odpoveď');
+    assert.equal(c.lastDetail.get(PH), odds.captured_at, 'čas potvrdenia nesedí s odoslanou odpoveďou');
+    assert.equal(cd(c).tracked, 0, 'po skutočných kurzoch musí okno zmiznúť');
+  }
+
+  // (g) Hodiny: spätný skok okno zruší (fail-open), malý spätný skok ho nepredĺži, dopredný ho ukončí.
+  {
+    const w = world(path => detailOf(path) === PH ? EMPTY : payload('0'), {cfg: {freshness_mode: 'unified_300s'}});
+    const c = new NikeCollector({...w.d, generation: 7, networkPaced: true});
+    w.plan.detail = {nike: [missing(PH)]};
+    for (let i = 0; i < 600 && callsOf(w, PH).length < 4; i++) { await c.details(); w.t += 1; }
+    const t0 = w.t;
+    w.t -= 3600;                                          // veľký spätný skok
     await c.details();
-    w.t = 4000;
-    w.plan.detail = {nike: [missing('700002')]};
+    assert.equal(cd(c).active, 0, 'spätný skok hodín nesmie okno predĺžiť');
+    w.t = t0 - 10;                                        // malý spätný skok
+    const before = callsOf(w, PH).length;
+    let delay = null;
+    for (let i = 0; i < 120 && delay === null; i++) {
+      const at = w.t;
+      await c.details();
+      if (callsOf(w, PH).length > before) delay = at - (t0 - 10);
+      w.t += 1;
+    }
+    assert.ok(delay !== null && delay <= 40, `čakanie po spätnom skoku ${delay} s (max 40)`);
+    const beforeFwd = callsOf(w, PH).length;
+    w.t += 3600;
     await c.details();
-    assert.equal(cd(c, w).tracked, 1, 'po 30 min ticha musí starý záznam zmiznúť');
-    w.t = 4005;
-    w.plan.detail = {nike: [missing('700001')]};
-    await c.details();
-    assert.equal(callsOf(w, '700001').length, 2, 'po vyprataní sa zápas žiada znova');
+    assert.ok(callsOf(w, PH).length > beforeFwd, 'dopredný skok hodín musí okno ukončiť');
+  }
+
+  // (h) Legacy plán bez polí riadka má vlastnú obnovu REFRESH_SEC (60 s); okno doň nezasahuje.
+  {
+    const w = world(path => detailOf(path) === PH ? EMPTY : payload('0'), {cfg: {freshness_mode: 'unified_300s'}});
+    const c = new NikeCollector({...w.d, generation: 7, networkPaced: true});
+    w.plan.wanted = {nike: [PH]};
+    for (let i = 0; i < 700; i++) { await c.details(); w.t += 1; }
+    const at = callsOf(w, PH).map(x => x.t), gaps = at.slice(1).map((t, i) => t - at[i]);
+    assert.ok(at.length >= 6, `legacy plán má len ${at.length} pokusov za 700 s`);
+    assert.ok(Math.max(...gaps) <= 60, `legacy medzera ${Math.max(...gaps)} s (max 60)`);
+    assert.equal(c.stat.emptyCooldownSkips, 0, 'legacy vetva nemá čo preskakovať (vlastná obnova 60 s)');
   }
 }
 
