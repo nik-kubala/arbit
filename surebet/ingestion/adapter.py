@@ -130,9 +130,10 @@ def same_selection_metadata(a, b):
             == {k: v for k, v in b.extra.items() if k != "confirmed_at"})
 
 
-def restamp_identical(market, at, *, share=False):
+def restamp_identical(market, at, *, share=False, stamp=None):
     """Only for a byte-identical native response, never a partial merge or heartbeat."""
-    stamp = _Stamp(at) if share else None
+    if share and (type(stamp) is not _Stamp or stamp.confirmed_at is not at):
+        stamp = _Stamp(at)
     out = None
     for i, s in enumerate(market.selections):
         if not s.offered or "confirmed_at" not in s.extra:
