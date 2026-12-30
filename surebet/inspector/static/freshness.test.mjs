@@ -1,5 +1,5 @@
 // Node unit tests for shared zero-build freshness helper (surebet/inspector/static/freshness.js).
-// Run: node --test surebet/inspector/static/freshness.node-test.mjs
+// Run: node --test surebet/inspector/static/freshness.test.mjs
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
