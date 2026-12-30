@@ -65,7 +65,12 @@ def _roles(fx: fm.Fixture) -> tuple:
 
 # ------------------------------------------------------------------- šport: tabuľky a krížové kontrakty
 def test_sport_tables_agree() -> None:
-    """Mapovanie športu musí poznať len športy kontraktu a obe nezávislé orákulá musia na zdieľaných kľúčoch sedieť."""
+    """Mapovanie športu musí pokryť obe nezávislé orákulá a na ich kľúčoch s nimi sedieť.
+
+    Chýbajúci kľúč orákula je RED: bez toho by odstránenie dvojice z `SPORTS` zmazalo aj testovaný
+    riadok a šport by ticho vypadol z PREMATCH kontraktu. Podmnožinový smer zámerne nezmrazuje nové
+    športy; odobratie športu musí v tom istom commite upraviť aj orákulum.
+    """
     assert mapping.SPORTS, "prázdna tabuľka SPORTS"
     assert set(mapping.SPORTS.values()) <= set(semantics.SPORTS), \
         sorted(set(mapping.SPORTS.values()) - set(semantics.SPORTS))
@@ -74,9 +79,10 @@ def test_sport_tables_agree() -> None:
         assert key.startswith("ufo:sprt:"), key
         assert isinstance(value, str) and value, key
     for oracle in (normalize.SPORTS, legacy.SPORTS):
-        shared = set(oracle) & set(mapping.SPORTS)
-        assert shared, "orákulum nemá spoločný kľúč s produkciou"
-        wrong = {k: (oracle[k], mapping.SPORTS[k]) for k in shared if oracle[k] != mapping.SPORTS[k]}
+        assert oracle, "prázdne orákulum"
+        missing = set(oracle) - set(mapping.SPORTS)
+        assert not missing, (sorted(missing), sorted(mapping.SPORTS))
+        wrong = {k: (oracle[k], mapping.SPORTS[k]) for k in oracle if oracle[k] != mapping.SPORTS[k]}
         assert not wrong, wrong
 
 
