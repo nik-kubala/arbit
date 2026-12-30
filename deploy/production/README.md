@@ -83,10 +83,13 @@ Ide o kód, nie o obraz servera. Zber a čítače používajú Python 3.13.5, re
 
 `surebet-server-monacobet` je samostatný natívny producent na `127.0.0.1:8773`,
 nie karta automatu. Vyžaduje aktívny guard, schválenie a `monacobet` v centrálnej
-konfigurácii aj v `sources.conf`. DIRECT, jeden worker, spoločný strop 1 požiadavka/s
+konfigurácii aj v `sources.conf`. PREMATCH vyžaduje vlastnú schválenú proxy pre `monacobet`.
+Pri chýbajúcej, vypnutej alebo neplatnej trase sa zber zablokuje bez prechodu na DIRECT.
+Jeden worker, spoločný strop 1 požiadavka/s
 pre katalóg, detaily aj presné overenie. `monacobet.env`: `BOOKMAKERS=monacobet`,
 prázdne `INGEST_REMOTE`, rovnaký `INGEST_LOCK_DIR` a `SUREBET_OVERLAP_URL` ako Tipos.
 Pracovný adresár `/var/lib/surebet-server/monacobet` vlastní aj `ACCESS-STOP`.
+Overenie trasy neruší `ACCESS-STOP` ani samostatný zákaz prístupu k účtu.
 
 Scanner a Inspector potrebujú adresu v `INGEST_REMOTE`, Inspector aj `--export`,
 `--ops-export` a `--ops-file`. Všetky tri služby musia mať rovnaký neprázdny

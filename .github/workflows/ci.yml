@@ -199,4 +199,6 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
         with:
           node-version: "22"
-      - run: node --test surebet/inspector/redesign/static/*.test.mjs surebet/inspector/static/*.test.mjs tools/bet365-cdp/test-traffic-abort.mjs
+      - run: >-
+          node --test surebet/inspector/redesign/static/*.test.mjs surebet/inspector/static/*.test.mjs
+          surebet/inspector/test_*_dom.mjs tools/bet365-cdp/test-traffic-abort.mjs

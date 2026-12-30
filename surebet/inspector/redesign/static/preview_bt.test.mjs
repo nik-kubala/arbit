@@ -644,7 +644,8 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
         if (init.method === "POST") posted.push({ url, body: JSON.parse(init.body) });
         if (url === "/api/bettracker/v2/overview") {
           return jsonResponse(200, {
-            stopped: false,
+            stopped: posted.some((p) => p.url.endsWith("/statements/confirm")),
+            restore_pending: false,
             backup_verified: true,
             backup_meta: { verified: true, latest_filename: "book-20261216.db", last_seq: 42, age_seconds: 120, sha256_prefix: "abcdef12" },
             accounts: [{ id: "acc-fortuna-1", book: "fortuna", alias: "hlavny", currency: "EUR", scale: 2 }],
@@ -653,6 +654,7 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
         }
         if (url === "/api/bettracker/v2/daily") {
           return jsonResponse(200, {
+            stopped: false, backup_verified: true,
             date: "2026-12-16",
             placed_vs_limit: { count: 4, limit: 4, remaining: 0, exceeded: true },
             totals_by_currency: [{ currency: "EUR", scale: 2, pnl_minor: 1840, turnover_minor: 63000, roi_pct: "3.83", open_count: 2, active_exposure_minor: 35000 }],
@@ -823,6 +825,9 @@ describe("DOM rendering across all 5 Pro views, statement confirm & privacy wipe
       assert.equal(posted[1].body.selections[0].action, "attach_external_id");
       assert.equal(posted[1].body.selections[1].action, "ignore");
       assert.match(root.textContent, /Import výpisu bol potvrdený/);
+      assert.match(root.textContent, /Pozastavené/);
+      assert.match(root.textContent, /Zastavené \(STOP\)/);
+      assert.doesNotMatch(root.textContent, /Pripravené|Nová expozícia povolená/);
 
       // 7. pagehide immediately wipes state & DOM back to clean lock screen
       dom.window.firePageHide();
@@ -1049,6 +1054,116 @@ function withMiniDom(fn) {
     }
   };
 }
+
+describe("BetTracker header across refreshes", () => {
+  const overview = { stopped: false, restore_pending: false, backup_verified: true, accounts: [] };
+  const ready = {
+    stopped: false, restore_pending: false, mode_label: "MANUAL_BACKUP_VERIFIED",
+    new_exposure_allowed: true, backup: { verified: true }, checks: [],
+  };
+
+  function withHeader(run) {
+    return withMiniDom(async (dom) => {
+      const responses = {
+        overview: jsonResponse(200, overview),
+        readiness: jsonResponse(200, ready),
+        daily: jsonResponse(200, { stopped: false, backup_verified: true }),
+      };
+      const fetchFn = async (url) => responses[url.split("/").at(-1)] ?? jsonResponse(200, { items: [] });
+      const root = dom.document.createElement("section");
+      const ctrl = createBetTrackerV2Controller({ fetchFn, pilotAvailable: false });
+      const refresh = () => ctrl.mount(root, "tracker");
+      try {
+        await refresh();
+        await ctrl.unlockWithKey(VALID_KEY);
+        assert.match(root.textContent, /Pripravenosť: Pripravené/);
+        root.find((e) => e.attrs["aria-controls"] === "p-bt-readiness-drawer").dispatch("click");
+        assert.match(root.textContent, /Nová expozícia povolená/);
+        await run({ root, responses, refresh, ctrl });
+      } finally {
+        ctrl.lock();
+        ctrl.unmount();
+      }
+    });
+  }
+
+  function assertStopped(root) {
+    assert.match(root.textContent, /Pozastavené/);
+    assert.match(root.textContent, /Zastavené \(STOP\)/);
+    assert.match(root.textContent, /Nová expozícia blokovaná/);
+    assert.doesNotMatch(root.textContent, /Záloha overená|Pripravené|Nová expozícia povolená/);
+  }
+
+  it("replaces cached readiness with overview STOP even when readiness fails", withHeader(async ({ responses, refresh, root }) => {
+    responses.overview = jsonResponse(200, { ...overview, stopped: true });
+    responses.readiness = jsonResponse(503, {});
+    await refresh();
+    assertStopped(root);
+    responses.overview = jsonResponse(200, overview);
+    await refresh();
+    assert.doesNotMatch(root.textContent, /Pripravené|Nová expozícia povolená/);
+    responses.readiness = jsonResponse(200, ready);
+    await refresh();
+    assert.match(root.textContent, /Pripravenosť: Pripravené/);
+  }));
+
+  it("shows restore pending on both badges and prioritizes daily STOP over it", withHeader(async ({ responses, refresh, root }) => {
+    responses.overview = jsonResponse(200, { ...overview, restore_pending: true });
+    await refresh();
+    assert.equal(root.textContent.match(/Čaká na obnovu/g)?.length, 2);
+    assert.doesNotMatch(root.textContent, /Záloha overená|Pripravené|Nová expozícia povolená/);
+    responses.daily = jsonResponse(200, { stopped: true });
+    await refresh();
+    assertStopped(root);
+  }));
+
+  it("keeps a readiness STOP visible when overview fails", withHeader(async ({ responses, refresh, root }) => {
+    responses.overview = jsonResponse(503, {});
+    responses.readiness = jsonResponse(200, { ...ready, mode_label: "STOPPED", stopped: true, new_exposure_allowed: false });
+    await refresh();
+    assertStopped(root);
+    responses.readiness = jsonResponse(200, ready);
+    await refresh();
+    assert.doesNotMatch(root.textContent, /Pripravené|Nová expozícia povolená/);
+  }));
+
+  it("does not grant exposure from partial or contradictory status data", withHeader(async ({ responses, refresh, root }) => {
+    for (const partial of [{}, { ...overview, backup_verified: false }]) {
+      responses.overview = jsonResponse(200, partial);
+      await refresh();
+      assert.doesNotMatch(root.textContent, /Záloha overená|Pripravené|Nová expozícia povolená/);
+    }
+    responses.overview = jsonResponse(200, overview);
+    responses.readiness = jsonResponse(200, { new_exposure_allowed: true });
+    await refresh();
+    assert.doesNotMatch(root.textContent, /Záloha overená|Pripravené|Nová expozícia povolená/);
+  }));
+
+  it("shows STOP while readiness is pending and ignores older successes arriving last", withHeader(async ({ responses, refresh, root }) => {
+    const older = Promise.withResolvers();
+    responses.readiness = older.promise;
+    const oldRefresh = refresh();
+    const current = Promise.withResolvers();
+    responses.overview = jsonResponse(200, { ...overview, stopped: true });
+    responses.readiness = current.promise;
+    const newRefresh = refresh();
+    await new Promise(setImmediate);
+    assertStopped(root);
+    current.resolve(jsonResponse(200, ready));
+    await newRefresh;
+    older.resolve(jsonResponse(200, ready));
+    await oldRefresh;
+    assertStopped(root);
+  }));
+
+  it("clears the private header on a rejected readiness read", withHeader(async ({ responses, refresh, root, ctrl }) => {
+    responses.readiness = jsonResponse(401, {});
+    await refresh();
+    assert.equal(ctrl.isUnlocked(), false);
+    assert.match(root.textContent, /BetTracker je zamknutý/);
+    assert.doesNotMatch(root.textContent, /Pripravenosť|Nová expozícia|Záloha overená/);
+  }));
+});
 
 describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
   it("[P2-4] fmtPct guards null, empty string, whitespace, and booleans on both pct and bps", () => {
@@ -1305,13 +1420,18 @@ describe("AG-REVIEW Round 1 regressions (P1-6, P1-8, P2-4..P2-7)", () => {
     const mockFetch = async (url) => {
       calls.push(url);
       if (url === "/api/bettracker/v2/overview") {
-        return jsonResponse(200, { stopped: false, backup_verified: true, accounts: [], totals_by_currency: [{ currency: "EUR", scale: 2, available: 50000 }] });
+        return jsonResponse(200, { stopped: false, restore_pending: false, backup_verified: true, accounts: [], totals_by_currency: [] });
       }
+      if (url === "/api/bettracker/v2/daily") return jsonResponse(200, { stopped: false, backup_verified: true });
       if (url === "/api/bettracker/v2/readiness") {
         if (readinessVersion === 1) {
-          return jsonResponse(200, { mode_label: "MANUAL_BACKUP_VERIFIED", new_exposure_allowed: true, checks: [], remediation_steps: [] });
+          return jsonResponse(200, {
+            stopped: false, restore_pending: false, backup: { verified: true },
+            mode_label: "MANUAL_BACKUP_VERIFIED", new_exposure_allowed: true, checks: [], remediation_steps: [],
+          });
         }
         return jsonResponse(200, {
+          stopped: false, restore_pending: false, backup: { verified: false },
           mode_label: "MANUAL_FACTS_ONLY",
           new_exposure_allowed: false,
           checks: [{ id: "backup", ok: false, severity: "critical", title: "Záloha vypršala" }],

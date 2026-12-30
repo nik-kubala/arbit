@@ -62,7 +62,9 @@ Každý riadok vyžaduje presnú kombináciu športu, `bc`, špecifikátora, ná
 
 ## Konfigurácia, spustenie, testy
 
-Základ `9c5a9dc` už obsahuje rozpočet i predvolený režim native. V centrálnej konfigurácii je zdroj bez položky vypnutý. Po schválení Main: `monacobet` s `enabled=true`, `mode=native`, `workers=1`, `desired_max_rps=1`, `initial_rps=1`, DIRECT. Použiť `SUREBET_BOOKMAKERS_CONFIG` a samostatný zapisovateľný trvalý adresár, `SUREBET_NATIVE_STOP_FILE` ako absolútnu cestu v ňom, voliteľne `SUREBET_OVERLAP_FILE`.
+V centrálnej konfigurácii je zdroj bez položky vypnutý. Po schválení Main: `monacobet` s `enabled=true`, `mode=native`, `workers=1`, `desired_max_rps=1`, `initial_rps=1`. Použiť `SUREBET_BOOKMAKERS_CONFIG` a samostatný zapisovateľný trvalý adresár, `SUREBET_NATIVE_STOP_FILE` ako absolútnu cestu v ňom, voliteľne `SUREBET_OVERLAP_FILE`.
+
+PREMATCH vyžaduje schválenú proxy s vlastnou položkou `monacobet` v `proxies.json`. Chýbajúca, nečitateľná, vypnutá alebo neplatná konfigurácia zablokuje zber bez prechodu na DIRECT. Overenie trasy neruší `ACCESS-STOP` ani samostatný zákaz prístupu k účtu (`account_access_stopped=True`).
 
 Producent: `BOOKMAKERS=monacobet python -m surebet.ingestion serve --port 8773`, bez vlastnej položky v `INGEST_REMOTE`. Odberatelia používajú `monacobet=http://127.0.0.1:8773` vo svojom `INGEST_REMOTE`, nie ďalší internetový zber. Zachovať existujúce zdroje. Na POST (boost, revalidácia) treba aj na loopbacku zhodný neprázdny `INGEST_REMOTE_TOKEN` na oboch stranách. Offline: `python -m surebet.bookmakers.monacobet.tests`.
 
