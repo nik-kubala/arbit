@@ -239,8 +239,27 @@ def _leg(sb, leg, native_map, evidence, now: float, max_age: float | None, curre
     return (why, (), None) if why else (None, more, at)
 
 
+def _historical_market(market, *, legacy_cdp: bool) -> bool:
+    """Formát prezrádzajú aj pozastavené výbery a výbery s dočasne skrytou cenou."""
+    for cell in market.selections:
+        extra = cell.extra
+        if not isinstance(extra, Mapping) or "confirmed_at" in extra:
+            return False
+        if "cdp" in extra:
+            cdp = extra["cdp"]
+            if (not legacy_cdp or not isinstance(cdp, Mapping) or cdp.get("legacy") is not True
+                    or cdp.get("request_started_at") is not None):
+                return False
+    return True
+
+
 def _prematch_confirmation(fx, market, selection, now: float, clock_ahead: float) -> tuple[float | None, str | None]:
-    """Presný výber môže iba skrátiť platnosť potvrdenia trhu, nikdy ju neobnoví."""
+    """C2: skorší čas striktného potvrdenia trhu a dôkazu presného výberu.
+
+    Čas trhu sám stačí vo formáte bez pečiatok alebo pri legacy CDP bez moderného dôkazu
+    v celom trhu. Čas prijatia legacy odpovede nedokazuje začiatok požiadavky a po
+    kompaktnej delte môže zostať starý; kontrolujeme iba platnosť a posun do budúcnosti.
+    """
     at, _ = market_confirmed_at(fx, market, strict=True)
     extra = selection.extra
     if at is None or not isinstance(extra, Mapping):
@@ -250,18 +269,20 @@ def _prematch_confirmation(fx, market, selection, now: float, clock_ahead: float
         if not isinstance(cdp, Mapping) or type(cdp.get("legacy", False)) is not bool:
             return None, "native_unconfirmed"
         if cdp.get("legacy"):
-            # Starý upload bez začiatku požiadavky uvádza iba čas zachytenia.
-            if "confirmed_at" in extra or cdp.get("request_started_at") is not None:
+            if not _historical_market(market, legacy_cdp=True):
                 return None, "native_unconfirmed"
-            captured = cdp.get("confirmed_at")
-            if "confirmed_at" in cdp and not (type(captured) in (int, float) and 0 < captured <= now + CLOCK_AHEAD_SEC):
-                return None, "native_unconfirmed"
+            for key in ("confirmed_at", "captured_at"):
+                if key not in cdp:
+                    continue
+                captured = cdp[key]
+                if type(captured) not in (int, float) or not 0 < captured <= now + CLOCK_AHEAD_SEC:
+                    return None, "native_unconfirmed"
+                if captured - now > clock_ahead:
+                    return None, "clock_ahead"
             return at, None
     elif "confirmed_at" not in extra:
-        # Samotný čas trhu stačí iba pri formáte bez dôkazov jednotlivých ponúk.
-        for s in market.selections:
-            if s.offered and (not isinstance(s.extra, Mapping) or "confirmed_at" in s.extra or "cdp" in s.extra):
-                return None, "native_unconfirmed"
+        if not _historical_market(market, legacy_cdp=False):
+            return None, "native_unconfirmed"
         return at, None
     stamp = selection_stamp(selection)
     if stamp is None:

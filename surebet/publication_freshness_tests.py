@@ -203,7 +203,7 @@ def _current_selection_limits():
 
 def _current_selection_evidence():
     """Historická snímka bez pečiatok ostáva použiteľná. Poškodený dôkaz sa za ňu nevydáva."""
-    from .ingestion.contract import CLOCK_AHEAD_SEC
+    from .ingestion.contract import CLOCK_AHEAD_SEC, _Stamp
 
     for live in (False, True):
         fixtures = {book: replace(fx, live=live) for book, fx in _duo().items()}
@@ -224,9 +224,16 @@ def _current_selection_evidence():
             assert check({"confirmed_at": "bad"}) is None
             continue
         exact = {"confirmed_at": NOW}
+        legacy = {"cdp": {"legacy": True, "request_started_at": None, "confirmed_at": NOW}}
         assert check({"label": "old"}) is None
         assert check({"cdp": {"legacy": True}}) is None
-        assert check({"cdp": {"legacy": True, "request_started_at": None, "confirmed_at": NOW}}, exact) is None
+        assert check(legacy, legacy) is None
+        assert check(exact, legacy) is None
+        assert check({}, legacy) == "native_unconfirmed"
+        assert check(legacy, exact) == "native_unconfirmed"
+        assert check(legacy, {"cdp": exact}) == "native_unconfirmed"
+        assert check(legacy, {"cdp": {}}) == "native_unconfirmed"
+        assert check(legacy, {"cdp": {"legacy": True, "request_started_at": NOW}}) == "native_unconfirmed"
         assert check(exact, {"confirmed_at": NOW - 60}) is None
         assert check({**exact, "cdp": {"confirmed_at": int(NOW)}}) is None
         assert check({"confirmed_at": NOW + CLOCK_AHEAD_SEC}) is None
@@ -246,6 +253,83 @@ def _current_selection_evidence():
         strict = PrematchFreshnessPolicy(clock_ahead_sec=1.)
         assert check({"confirmed_at": NOW + 2}, policy=strict) == "clock_ahead"
         assert check(exact, market_at=NOW + 2, policy=strict) == "clock_ahead"
+        assert check(_Stamp(NOW), legacy) is None
+        assert check(_Stamp(NOW - 6), exact) == "native_confirmation_older"
+        assert check(_Stamp(True)) == "native_unconfirmed"
+        assert check(_Stamp(NOW + 2), policy=strict) == "clock_ahead"
+
+
+def _current_selection_hidden():
+    """Aj neponúkaný sused prezrádza formát trhu. Ani jeho potvrdenie po tiku nestačí."""
+    from .ingestion.contract import SUSPENDED, _Stamp, selection_stamp
+    from .ingestion.refresh import RefreshRequest
+
+    legacy = {"cdp": {"legacy": True, "confirmed_at": NOW, "captured_at": NOW}}
+    for selected in ({}, legacy):
+        for state in ("suspended", "suspended_no_price", "no_price", "masked"):
+            now = NOW
+            fixtures, tokens = _duo(), {}
+            store = OddsStore(lambda: now, identity_index=True)
+            health = Health(True, "up")
+            for book, fx in fixtures.items():
+                market, = fx.markets
+                home, away = market.selections
+                if book == "AlphaSK":
+                    home = replace(home, extra=selected)
+                    away = replace(away, extra=_Stamp(NOW))
+                    if state.startswith("suspended"):
+                        away = replace(away, status=SUSPENDED)
+                    if state.endswith("no_price"):
+                        away = replace(away, price=None)
+                market = replace(market, confirmed_at=now, selections=(home, away))
+                fixtures[book] = replace(fx, markets=(market,))
+                batch = Batch(book, SOURCE, "e", 1, SNAPSHOT, now, health, fixtures=(fixtures[book],))
+                assert store.apply(batch).status == "applied"
+                tokens[book] = store.authoritative_fixture(book, SOURCE, fx.id, now)[2]
+            _, evidence, _, _, sb = _case(fixtures, tokens=tokens)
+            if state == "masked":
+                now += 10
+                fx = fixtures["AlphaSK"]
+                market, = fx.markets
+                away = market.selections[1]
+                delta = Batch("AlphaSK", SOURCE, "e", 2, DELTA, now, health, after=1,
+                              market_confirmed=((fx.id, market.id, now),),
+                              selection_confirmed=((fx.id, market.id, away.id, away.price, away.role, now),))
+                assert store.apply(delta).status == "applied"
+                req = RefreshRequest("AlphaSK", fx.id, market_ids=(market.id,), selection_ids=(away.id,))
+                store.await_receipt(req, None)
+            current = store.authoritative_fixture("AlphaSK", SOURCE, fixtures["AlphaSK"].id, now)[0]
+            first, second = current.markets[0].selections
+            assert first.offered and selection_stamp(first) is None
+            assert not second.offered and selection_stamp(second) == now
+            for mode in ("legacy", "unified_300s"):
+                policy = PrematchFreshnessPolicy(mode=mode)
+                why = publication.validate(sb, evidence, now, 300, current=store.authoritative_fixture, policy=policy)
+                assert why == "native_unconfirmed", (state, mode, why)
+                assert not sb.identity_verified and sb.identity_valid_until is None
+
+
+def _current_legacy_clock():
+    """Starý CDP príjem nie je stropom po tiku. Aj tak musí rešpektovať toleranciu budúcnosti."""
+    from .ingestion.contract import CLOCK_AHEAD_SEC
+
+    fx = _duo()["AlphaSK"]
+    market, = fx.markets
+    old = {"legacy": True, "request_started_at": None, "confirmed_at": NOW - 3600, "captured_at": NOW - 3600}
+
+    def check(cdp, tolerance=1.):
+        home, away = market.selections
+        cells = replace(home, extra={"cdp": cdp}), replace(away, extra={"cdp": old})
+        current = replace(market, confirmed_at=NOW, selections=cells)
+        return publication._prematch_confirmation(fx, current, cells[0], NOW, tolerance)
+
+    assert check(old) == (NOW, None)
+    for field in ("confirmed_at", "captured_at"):
+        assert check({**old, field: NOW + 1}) == (NOW, None)
+        assert check({**old, field: NOW + 1.001}) == (None, "clock_ahead")
+        assert check({**old, field: NOW + CLOCK_AHEAD_SEC}, CLOCK_AHEAD_SEC) == (NOW, None)
+        for invalid in (None, True, 0, "bad", float("nan"), float("inf"), 10**400, NOW + CLOCK_AHEAD_SEC + .001):
+            assert check({**old, field: invalid}, 10.) == (None, "native_unconfirmed")
 
 
 def _guard_publish_path():
@@ -418,6 +502,8 @@ def run() -> None:
     _current_selection_delta()
     _current_selection_limits()
     _current_selection_evidence()
+    _current_selection_hidden()
+    _current_legacy_clock()
     _guard_publish_path()
     _failed_exact_refresh()
     _telegram_actionable()
