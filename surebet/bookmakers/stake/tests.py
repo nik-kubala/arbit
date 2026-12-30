@@ -10,7 +10,8 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-from ...ingestion import bridge, testkit, wire
+from ...identity import esport_game
+from ...ingestion import bridge, semantics, testkit, wire
 from ...ingestion.adapter import BatchBuilder, Item
 from ...ingestion.contract import OPEN, SUSPENDED, Fixture, Health, batch_problems, market_confirmed_at
 from ...ingestion.semantics import engine_market
@@ -1639,6 +1640,89 @@ def test_oddeven_and_esports_maps_wave2b():
     assert not testkit.surebets(
         [ev_soc], [testkit.rival(ev_soc, "Rival", {"1h_oddeven": {"odd": 5.0, "even": 5.0},
                                                    "corners_oddeven": {"odd": 5.0, "even": 5.0}}, updated=now)])
+
+
+# ------------------------------------------------------------- hlavička PREMATCH: šport a čas štartu
+KICKOFF = 1795542300.0              # 2026-11-24T17:45:00Z, tvar z fixtures/prematch.json
+HDR_ID = "47000001"
+
+
+def _header(sport: str, *, start_time: str | None = None, outright: bool = False) -> Fixture:
+    """Hlavička priamo z `mapping.fixture_header` – minimálny natívny riadok zberača bez odovzdávok."""
+    data: dict = {"__typename": "SportFixtureDataMatch", "isOutright": outright,
+                  "teams": [{"name": "Alpha FC", "qualifier": "home"},
+                            {"name": "Beta FC", "qualifier": "away"}]}
+    if start_time is not None:
+        data["startTime"] = start_time
+    row = {"id": HDR_ID, "slug": "alpha-fc-beta-fc", "name": "Alpha FC vs Beta FC", "status": "active",
+           "data": data}
+    return mapping.fixture_header(HDR_ID, sport, "england/premier-league", row, tournament=None,
+                                  confirmed_at=0.0, max_age=300.0, transport="cdp:graphql")
+
+
+def test_header_sport_aliases_share_the_scanner_namespace():
+    """Doložený slug športu -> presne hodnota scannera + natívny `sport_raw`; oba aliasy sú v jednom
+    menovom priestore `semantics.SPORTS`, bez ktorého arbitráž zápas nevyhodnotí. Iteruje tabuľky
+    (legitímne rozšírenie test nerozbije), nepinnuje hardkódovanú množinu slugov."""
+    assert set(mapping.SPORTS.values()) | {"esports"} <= set(semantics.SPORTS)
+    assert not set(mapping.SPORTS) & set(mapping.ESPORT_GAMES)       # slug nemá dva výklady
+    for slug, expected in mapping.SPORTS.items():
+        fx = _header(slug)
+        assert (fx.sport, fx.sport_raw) == (expected, slug)
+        assert "esport_game" not in fx.extra
+
+
+def test_header_esport_slug_carries_the_canonical_title():
+    """Esportový slug -> `sport="esports"` + kanonický titul v `extra["esport_game"]`; titul musí prejsť
+    `identity.esport_game` bez premenovania – alias namiesto titulu by esporty prestal párovať."""
+    for slug, game in mapping.ESPORT_GAMES.items():
+        fx = _header(slug)
+        assert (fx.sport, fx.sport_raw, fx.extra.get("esport_game")) == ("esports", slug, game)
+        assert esport_game("", fx.extra) == game
+
+
+def test_header_unknown_sport_slug_keeps_the_whole_header_raw():
+    """Úplne nemapovaný slug (`golf`): `sport=None`, ale zber sa nezužuje – id, účastníci, štart aj súťaž
+    zostávajú. Trhy sa netvrdia: hlavička ich neplní (`fixture_markets` je samostatné volanie), takže
+    `markets == ()` by bola vakuová asercia."""
+    fx = _header("golf", start_time="2026-11-24T17:45:00.000Z")
+    assert (fx.sport, fx.sport_raw) == (None, "golf")
+    assert fx.id == HDR_ID
+    assert (fx.home, fx.away) == ("Alpha FC", "Beta FC")
+    assert fx.start == KICKOFF
+    assert fx.competition == "england/premier-league"
+    assert "esport_game" not in fx.extra
+
+
+def test_header_outright_never_carries_a_scanner_sport():
+    """Outright (víťaz turnaja, nie zápas) nemá šport scannera ani pri doloženom slugu, inak by vošiel do
+    párovania zápasov. Ten istý slug bez outright šport má – kontrola, že `None` spôsobuje outright."""
+    for slug in ("soccer", "counter-strike"):
+        assert _header(slug).sport is not None
+        fx = _header(slug, outright=True)
+        assert fx.sport is None, slug
+        assert fx.sport_raw == slug
+        assert fx.extra["outright"] is True
+
+
+def test_header_kickoff_text_forms_resolve_to_one_instant():
+    """Živá cesta nesie len `data.startTime` (zberač `stake.mjs` `trimFixture`; číselné `start` negeneruje):
+    ISO s `Z` vrátane repo tvaru `.000Z`, ISO s offsetom aj RFC-822 `" GMT"` = ten istý okamih v sekundách."""
+    for raw in ("2026-11-24T17:45:00.000Z",         # tvar z fixtures/prematch.json (zberač aj repo)
+                "2026-11-24T17:45:00Z",
+                "2026-11-24T17:45:00+00:00",
+                "2026-11-24T19:45:00+02:00",
+                "2026-11-24T12:45:00-05:00",
+                "Tue, 24 Nov 2026 17:45:00 GMT"):
+        assert _header("soccer", start_time=raw).start == KICKOFF, raw
+
+
+def test_header_kickoff_without_offset_stays_unknown():
+    """Bez offsetu niet dôkazu o tz: naivný ISO, prázdny aj nezmyselný text -> `None`. Žiadne domýšľanie
+    lokálneho času a žiadna nula – chýbajúci čas nesmie vyzerať ako dávno odohraný zápas."""
+    for raw in ("2026-11-24T17:45:00", "", "neznámy čas", "24.11.2026 17:45"):
+        assert _header("soccer", start_time=raw).start is None, raw
+    assert _header("soccer").start is None
 
 
 def run() -> None:
