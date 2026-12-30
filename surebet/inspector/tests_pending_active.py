@@ -122,6 +122,41 @@ def test_pending_read_failure_warns_and_hides_candidate():
             assert len(_pending(s)) == 1
 
 
+def test_pending_under_state_lock_only_uses_preloaded_rows():
+    with tempfile.TemporaryDirectory() as tmp:
+        sca, ins = _setup(tmp)
+        with closing(sca), closing(ins):
+            _scan(sca)
+            s = _search(ins, _Hub(_rec()["legs"]))
+            lock, snapshot, reads = s._lock, ins._read_snapshot, []
+
+            class CheckedLock:
+                locked = lock.locked
+
+                def __enter__(self):
+                    assert lock.acquire(blocking=False), "pending re-entered the state lock"
+
+                def __exit__(self, *exc):
+                    lock.release()
+
+            @contextmanager
+            def observed_snapshot():
+                reads.append(lock.locked())
+                with snapshot() as con:
+                    yield con
+
+            s._lock = CheckedLock()
+            ins._read_snapshot = observed_snapshot
+            loaded = s._pending_rows(T, set())
+            with s._lock:
+                assert [p["key"] for p in ArbSearch._pending(s, T, [], loaded)] == ["ver:s1"]
+                assert ArbSearch._pending(s, T, [], None) == []
+                assert ArbSearch._pending(s, T, [_rec()], None) == []
+            assert reads == [False]
+            assert [p["key"] for p in ArbSearch.pending_view(s)["pending"]] == ["ver:s1"]
+            assert reads == [False, False]
+
+
 def test_active_unverified_candidate_is_pending_not_actionable():
     with tempfile.TemporaryDirectory() as tmp:
         sca, ins = _setup(tmp)
@@ -277,6 +312,7 @@ def test_pending_excludes_known_groups_before_limit():
                                _rec(key=f"i{i}", legs=_legs(i), state="invalid",
                                     since=T - 400, last=T - (300 if i < 200 else 301)), META)
                               for i in range(201)])
+            ins._con.execute("ANALYZE")
             assert [p["key"] for p in _pending(s)] == ["s200"]
             assert _pending(s, [candidates[-1]]) == []
 
@@ -340,6 +376,7 @@ def test_started_prematch_fixture_excluded_from_pending():
 def run() -> None:
     test_pending_reads_candidates_and_inspector_groups_in_one_statement()
     test_pending_read_failure_warns_and_hides_candidate()
+    test_pending_under_state_lock_only_uses_preloaded_rows()
     test_active_unverified_candidate_is_pending_not_actionable()
     test_pending_view_is_read_only()
     test_transition_to_verified_and_inspector_rejection_hide_pending()

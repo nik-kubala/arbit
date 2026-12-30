@@ -542,8 +542,8 @@ CREATE TABLE IF NOT EXISTS episodes (id INTEGER PRIMARY KEY AUTOINCREMENT, produ
 # Independent identities across runs. Repeated sightings change state and last.
 _LOOKUP_INDEXES = {
     "episodes_key_producer_lane": ("key", "producer", "lane"),
-    # A group-first index can make recent_groups() read last from every
-    # producer row after ANALYZE. Context lookups already constrain the lane.
+    # Context lookups constrain the lane. The cross-lane exclusion in
+    # active_records() uses episodes_group_last (group_key, last) for the TTL.
     "episodes_lane_group_producer": ("lane", "group_key", "producer"),
 }
 

@@ -4767,6 +4767,10 @@ class ArbSearch:
         (posledný zápis ≤ TTL kandidáta – mŕtvy Scanner neostane navždy) a KAŽDÁ noha je práve teraz
         autoritatívne v natívnej ponuke za rovnaký kurz v TTL (`_leg_terminal` + `current_fixture`). Nikdy nie akčné."""
         max_age = config.MAX_ODDS_AGE_MIN * 60 or 300.0
+        # _state drží zámok aj snímku Hubu. Bez prednačítaných dát tam nesmieme
+        # znovu zamknúť dráhu ani čítať SQLite, a to ani pri prázdnej dráhe A.
+        if loaded is None and self._lock.locked():
+            return []
         # Dráha mohla počas čítania SQLite pribrať ďalšie skupiny.
         shown = {_history_group_key(o) for o in lane_opps}
         if loaded is None:
