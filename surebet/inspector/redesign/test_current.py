@@ -88,6 +88,15 @@ class CurrentSnapshot(unittest.TestCase):
         self.assertEqual(snapshot(data(count=2), T)["reason"], "count_mismatch")
         self.assertEqual(snapshot(data(count=0), T)["state"], "unavailable")
 
+    def test_truncated_snapshot_fails_closed_not_partial(self):
+        rows = [row(key=f"k{i}") for i in range(200)]
+        out = snapshot(data(rows, count=201), T)  # Scanner detected more than it transmitted
+        self.assertEqual((out["state"], out["reason"]), ("unavailable", "scanner_snapshot_truncated"))
+        self.assertEqual((out["opportunities"], out["expires_at"], out["as_of"]), ([], None, T - 5))
+        full = snapshot(data(rows), T)  # 200/200 is the supported shape and stays usable
+        self.assertEqual((full["state"], full["reason"]), ("available", "ok"))
+        self.assertEqual((full["count"], len(full["opportunities"])), (200, 200))
+
     def test_empty_requires_strictly_fresh_state(self):
         out = snapshot({"updated": T - 30, "surebets_count": 0, "surebets": []}, T)
         self.assertEqual(out["state"], "unavailable")  # now == updated+30 is already stale
@@ -160,6 +169,14 @@ class CurrentSnapshot(unittest.TestCase):
         before = copy.deepcopy(d)
         snapshot(d, T)
         self.assertEqual(d, before)
+
+
+def run() -> None:
+    suite = unittest.defaultTestLoader.loadTestsFromModule(__import__(__name__, fromlist=["*"]))
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    if not result.wasSuccessful():
+        raise AssertionError("current.snapshot tests failed")
+    print("OK: current.snapshot fail-closed states, freshness clocks, identity and native legs")
 
 
 if __name__ == "__main__":
