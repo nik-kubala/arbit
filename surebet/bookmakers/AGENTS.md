@@ -66,6 +66,8 @@ permission to continue unchanged.
   429/401/challenge is not a new upstream response.
 - Monitor counts PREMATCH responses from `PoliteHTTP.metrics()` and CDP `traffic.mjs` windows (C14).
   Preserve their source, timestamps and unknown values; never add overlapping windows.
+- Gateway (C4/C14): keep one post-ACK pump worker per site and verify each ticket independently.
+  Never publish a retired source's package or review evidence after rotation.
 - Log timestamp, source, operation, method, path, status, content type, `Retry-After`, safe parameters and
   correlation ID. Never log cookies, tokens, credentials or sensitive bodies.
 - Never return an empty market list for an access challenge without a clear source status and reason.

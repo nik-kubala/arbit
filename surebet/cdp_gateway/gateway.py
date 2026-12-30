@@ -41,6 +41,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Iterable
 from urllib.parse import parse_qs, urlparse
+from weakref import WeakSet
 
 from ..bookmaker_config import load_bookmaker_config
 from ..ingestion import locks, registry, wire
@@ -791,13 +792,15 @@ class Gateway:
                 continue
             if parent in self.sites and aux not in self._centrally_disabled:
                 self.aux[aux] = _Aux(host, parent)
-        # Per-site nezávislé C4 refresh pumpy (každá stávkovka má vlastné vlákno + per-site koalescenciu).
+        # Najviac jeden C4 worker na stránku. Po timeoute smie zaniknúť čakateľ,
+        # posledný ACK však držíme aj bez neho, aby sa prijatá dávka vždy spracovala.
         self._refresh_workers = ThreadPoolExecutor(
             max_workers=max(4, len(self.sites) or 1),
             thread_name_prefix="cdp-refresh",
         )
         self._pump_lock = threading.Lock()
         self._refresh_pumps: dict[str, Future[None]] = {}
+        self._pump_waiters: dict[str, WeakSet[Future[None]]] = {}
 
     def _new_source(self, mod: ModuleType) -> Any:
         if getattr(mod, "PERSIST_STRUCTURE", False) and self.states.get(mod.SITE)["state"] == ENABLED:
@@ -1457,6 +1460,37 @@ class Gateway:
         with self._verify_cond:
             self._verify_cond.notify_all()
 
+    def _queue_refresh_pump(self, name: str) -> Future[None]:
+        """Každý ACK dostane vlastný nezrušiteľný lístok v spoločnom zbere stránky."""
+        with self._pump_lock:
+            if name not in self._pump_waiters:
+                self._refresh_workers.submit(self._drain_refresh_pumps, name)
+                self._pump_waiters[name] = WeakSet()
+            ticket = Future()
+            ticket.set_running_or_notify_cancel()
+            self._refresh_pumps[name] = ticket
+            self._pump_waiters[name].add(ticket)
+            return ticket
+
+    def _drain_refresh_pumps(self, name: str) -> None:
+        while True:
+            with self._pump_lock:
+                waiters = self._pump_waiters[name]
+                if not waiters:
+                    del self._pump_waiters[name]
+                    return
+                # Rozbehnutý zber už mohol minúť nový upload. Všetky ďalšie ACK
+                # preto patria do nasledujúceho spoločného prechodu.
+                self._pump_waiters[name] = WeakSet()
+            try:
+                self.pump(name)
+            except BaseException as exc:
+                for ticket in waiters:
+                    ticket.set_exception(exc)
+            else:
+                for ticket in waiters:
+                    ticket.set_result(None)
+
     def plan(self, *, site_filter: str | None = None) -> dict:
         """Súbežné polly dostanú tú istú odpoveď aj čas. Pomalý plán nevytvorí rad ďalších výpočtov.
         Voliteľný `site_filter` postaví/vráti len fragment jednej stávkovky bez čakania na ostatné."""
@@ -1901,11 +1935,7 @@ class Gateway:
             if rec["status"] == STATUS_TIMEOUT:
                 return STATUS_TIMEOUT, None, "verify_deadline_exceeded"
             budget.phase = "pump"
-            with self._pump_lock:
-                pump = self._refresh_pumps.get(site_name)
-                # Rozbehnutý pump už mohol prejsť tento zdroj pred prijatím uploadu.
-                if pump is None or pump.running() or pump.done():
-                    pump = self._refresh_pumps[site_name] = self._refresh_workers.submit(self.pump, site_name)
+            pump = self._queue_refresh_pump(site_name)
             done, _ = wait([pump], timeout=budget.remaining())
             if not done or not budget.remaining():
                 return STATUS_TIMEOUT, None, "pump_deadline_exceeded"
@@ -2014,9 +2044,39 @@ class Gateway:
                 and hasattr(lock, "__enter__"))
 
     def status(self, *, _timing: _StatusTiming | None = None) -> dict:
+        # Rotácia pod _control_lock mení naraz export aj zdroj. Samotné status()
+        # ani sumarizácia nesmú držať tento zámok; skontroluj až hotovú snímku.
+        for attempt in range(2):
+            result, sources = self._status_snapshot(_timing)
+            with self._control_lock:
+                sites = result["sites"]
+                changed = [name for name, site in self.sites.items()
+                           if site.source is not sources[name]
+                           or site.gen_seen != sites[name]["generation"]
+                           or site.gen_seen != self.states.generation(name)]
+                if not changed:
+                    return result
+                if attempt == 0:
+                    continue
+                # Ani druhá snímka nie je stabilná. Neprenášaj dôkazy do ďalšej generácie.
+                for name in changed:
+                    site = self.sites[name]
+                    sites[name].update(self._status_control(name, result["at"]), lifecycle=None,
+                                       package={"error": "generation_changed"},
+                                       source=_source_summary(site.module.SOURCE, None, result["at"]))
+                result["disabled"] = self.disabled()
+        return result
+
+    def _status_control(self, name: str, now: float) -> dict:
+        state, reason = self.site_state(name, now)
+        st = self.states.get(name)
+        return {"state": state, "reason": reason, "since": st["since"], "by": st["by"],
+                "generation": self.states.generation(name)}
+
+    def _status_snapshot(self, _timing: _StatusTiming | None) -> tuple[dict, dict[str, Any]]:
         now = self._clock()
         sites = {}
-        site_sources: dict[str, tuple[Any, str, str]] = {}
+        site_sources = {}
         # Rýchly sync mimo globálneho `_lock` (poriadok zámkov: site.lock -> _control_lock).
         if _timing is not None:
             start = time.monotonic_ns()
@@ -2024,17 +2084,12 @@ class Gateway:
             self._sync_states()
         finally:
             if _timing is not None:
-                _timing.sync_ns = time.monotonic_ns() - start
+                _timing.sync_ns += time.monotonic_ns() - start
         for name, site in self.sites.items():
-            state, reason = self.site_state(name, now)
-            st = self.states.get(name)
-            src = site.source
-            site_sources[name] = (src, src.info.bookmaker, site.module.SOURCE)
+            src = site_sources[name] = site.source
             lc = site.lifecycle
             sites[name] = {
-                "bookmaker": src.info.bookmaker, "state": state, "reason": reason,
-                "since": st["since"], "by": st["by"],
-                "generation": self.states.generation(name),
+                "bookmaker": src.info.bookmaker, **self._status_control(name, now),
                 "lifecycle": dict(lc) if lc else None,
                 "disabled_contacts": site.disabled_contacts,
                 "disabled_contact_at": site.disabled_contact_at,
@@ -2080,23 +2135,22 @@ class Gateway:
             views = {(v.bookmaker, v.source): v for v in self.store.sources(now=now)}
         finally:
             if _timing is not None:
-                _timing.store_ns = time.monotonic_ns() - start
-        for name, (src, bookmaker, source_name) in site_sources.items():
+                _timing.store_ns += time.monotonic_ns() - start
+        for name, src in site_sources.items():
+            site = self.sites[name]
+            if site.source is not src:
+                continue  # status() obnoví snímku, na vyradený zdroj už nečakaj
+            bookmaker, source_name = src.info.bookmaker, site.module.SOURCE
             if _timing is not None:
                 start = time.monotonic_ns()
-            if self._has_internal_lock(src):
-                try:
+            try:
+                if self._has_internal_lock(src):
                     pkg = src.status()
-                except Exception as e:
-                    pkg = {"error": f"{type(e).__name__}: {e}"}
-            else:
-                site_obj = self.sites[name]
-                with site_obj.lock:
-                    cur_src = site_obj.source
-                    try:
-                        pkg = cur_src.status()
-                    except Exception as e:
-                        pkg = {"error": f"{type(e).__name__}: {e}"}
+                else:
+                    with site.lock:
+                        pkg = site.source.status()
+            except Exception as e:
+                pkg = {"error": f"{type(e).__name__}: {e}"}
             if _timing is not None:
                 fetched = time.monotonic_ns()
             sites[name]["package"] = _bounded_package(pkg)
@@ -2105,7 +2159,7 @@ class Gateway:
             sites[name]["source"] = _source_summary(source_name, views.get((bookmaker, source_name)), now)
             if _timing is not None:
                 _timing.observe(name, start, fetched, bounded, time.monotonic_ns())
-        return result
+        return result, site_sources
 
 
 def _source_summary(name: str, v, now: float) -> dict:

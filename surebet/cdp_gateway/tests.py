@@ -739,6 +739,70 @@ class StatusTimingTests(unittest.TestCase):
         handler.headers, handler.wfile = {"X-Surebet-Automat": "private-header"}, output
         return handler
 
+    def _rotate(self, *names):
+        operator = mod.SiteStates(self.gw.states.path, self.clock)
+        for name in names:
+            self.assertTrue(operator.set(name, mod.DISABLED, "údržba", "operator"))
+            self.assertTrue(operator.set(name, mod.ENABLED, None, "operator"))
+        self.gw._sync_states()
+
+    def test_status_rotation_before_store_snapshot_replaces_package(self):
+        self.assertEqual(self.gw.ingest([_item("a", at=self.clock.t, host="sport.synottip.sk"),
+                                         _item("b", at=self.clock.t)])["accepted"], 2)
+        self.gw.pump()
+        sources = self.gw.store.sources
+        old = self.gw.sites["synottip"].source
+
+        def rotate_once(*args, **kwargs):
+            if self.gw.sites["synottip"].source is old:
+                self._rotate("synottip", "fakebook")
+            return sources(*args, **kwargs)
+
+        with patch.object(self.gw.store, "sources", rotate_once):
+            sites = self.gw.status()["sites"]
+        self.assertIsNot(old, self.gw.sites["synottip"].source)
+        for name in ("synottip", "fakebook"):
+            self.assertEqual(sites[name]["package"]["fixtures"], 0, name)
+            self.assertEqual(sites[name]["source"]["state"], "no_data", name)
+            self.assertEqual(sites[name]["generation"], 1, name)
+
+    def test_status_rotation_during_package_discards_retired_review_and_export(self):
+        self.assertEqual(self.gw.ingest([_item("a", at=self.clock.t, host="sport.synottip.sk")])["accepted"], 1)
+        self.gw.pump()
+        old = self.gw.sites["synottip"].source
+
+        def retired_status():
+            self._rotate("synottip")
+            return {"fixtures": 1, "market_review": [{"type_id": "retired"}]}
+
+        with patch.object(old, "status", retired_status):
+            site = self.gw.status()["sites"]["synottip"]
+        self.assertIsNot(old, self.gw.sites["synottip"].source)
+        self.assertNotIn("market_review", site["package"])
+        self.assertEqual(site["package"]["fixtures"], 0)
+        self.assertEqual(site["source"]["state"], "no_data")
+        self.assertEqual(site["generation"], 1)
+
+    def test_status_repeated_rotation_omits_unstable_evidence(self):
+        self.clock.t += SILENT_SEC + 1
+        source_type = type(self.gw.sites["synottip"].source)
+        rotations = []
+
+        def unstable_status(source):
+            if len(rotations) < 2:
+                rotations.append(source)
+                self._rotate("synottip")
+            return {"market_review": [{"type_id": "unstable"}]}
+
+        with patch.object(source_type, "status", unstable_status):
+            sites = self.gw.status()["sites"]
+        self.assertNotIn("market_review", sites["synottip"]["package"])
+        self.assertEqual(sites["synottip"]["package"]["error"], "generation_changed")
+        self.assertEqual(sites["synottip"]["source"]["state"], "no_data")
+        self.assertEqual(sites["synottip"]["generation"], 2)
+        self.assertEqual(sites["synottip"]["state"], mod.SILENT)
+        self.assertEqual(sites["fakebook"]["package"]["fixtures"], 0)
+
     def test_http_slow_status_phase_costs_and_bytes(self):
         from ..bookmakers.synottip.tests import prematch_fixture
 
@@ -1494,6 +1558,89 @@ class PendingVerifyQueueTests(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail(f"uvoľnený slot nedoručil {site}/{fid}")
+
+    def test_busy_site_coalesces_late_acks_without_starving_other_site(self) -> None:
+        # Presne jedno vlákno na stránku. Prvý prechod už exportoval dáta, keď prídu ďalšie ACK.
+        workers = self.enterContext(ThreadPoolExecutor(max_workers=2))
+        self.enterContext(patch.object(self.gw, "_refresh_workers", workers))
+        pump, wait = self.gw.pump, mod.wait
+        exported, release, queued = threading.Event(), threading.Event(), threading.Event()
+        passes = []
+
+        def slow_pump(name):
+            pump(name)
+            if name == "fakebook":
+                passes.append(name)
+                exported.set()
+                release.wait(10)
+
+        def wait_for_pump(*args, **kwargs):
+            queued.set()  # nasledujúci ACK smie prísť až po zaradení predchádzajúceho
+            return wait(*args, **kwargs)
+
+        def verify(fid, bookmaker="FakeBook", host="fake.example", deadline_ms=8000):
+            self._start(fid, bookmaker=bookmaker, force_fresh=True, deadline_ms=deadline_ms)
+            row, = self._wait(1)["items"]
+            self.assertEqual(row["fixture_id"], fid)
+            self.clock.t += 0.1
+            self.assertEqual(self.gw.ingest([_item(fid, at=self.clock.t, host=host)])["accepted"], 1)
+            queued.clear()
+            self.assertIs(self.gw.submit_verify_result(row["request_id"], ok_flag=True), True)
+            self.assertTrue(queued.wait(2))
+
+        with patch.object(self.gw, "pump", slow_pump), patch.object(mod, "wait", wait_for_pump):
+            try:
+                verify("first")
+                self.assertTrue(exported.wait(2))
+                verify("late1")
+                verify("late2")
+                verify("fast", "Other", "other.example", deadline_ms=1500)
+                self.threads[-1].join(3)
+                fast, = self.results["fast"]
+                self.assertEqual(fast.status, "refreshed", fast.error)
+                self.assertIsNone(self.gw.store.find_fixture("FakeBook", "late1", self.clock.t))
+            finally:
+                release.set()
+                for th in self.threads:
+                    th.join(3)
+        self.assertEqual(len(passes), 2)
+        for fid in ("first", "late1", "late2"):
+            result, = self.results[fid]
+            self.assertEqual(result.status, "refreshed", (fid, result.error))
+            self.assertEqual(result.fixture_id, fid)
+
+    def test_timed_out_followup_still_pumps_after_first_pass_fails(self) -> None:
+        pump = self.gw.pump
+        entered, release, applied = threading.Event(), threading.Event(), threading.Event()
+
+        def fail_first(name):
+            if not entered.is_set():
+                entered.set()
+                release.wait(5)
+                raise RuntimeError("prvý prechod")
+            pump(name)
+            applied.set()
+
+        with patch.object(self.gw, "pump", fail_first):
+            try:
+                self._start("first")
+                row, = self._wait(1)["items"]
+                self.assertIs(self.gw.submit_verify_result(row["request_id"], ok_flag=True), True)
+                self.assertTrue(entered.wait(2))
+                self._start("late", deadline_ms=400)
+                row, = self._wait(1)["items"]
+                self.assertEqual(self.gw.ingest([_item("late", at=self.clock.t)])["accepted"], 1)
+                self.assertIs(self.gw.submit_verify_result(row["request_id"], ok_flag=True), True)
+                self.threads[-1].join(2)
+                late, = self.results["late"]
+                self.assertEqual((late.status, late.error), ("timeout", "pump_deadline_exceeded"))
+                self.assertFalse(late.markets)
+            finally:
+                release.set()
+                self.threads[0].join(2)
+            self.assertTrue(applied.wait(2))
+        self.assertEqual(self.results["first"][0].status, "error")
+        self.assertIsNotNone(self.gw.store.find_fixture("FakeBook", "late", self.clock.t))
 
     def test_view_is_read_only_and_capped_per_site(self) -> None:
         empty = self.gw.pending_verifications()

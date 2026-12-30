@@ -413,6 +413,7 @@ Ohraničená žiadosť o potvrdenie kurzov pred publikáciou (`surebet/ingestion
 #### 3c. Gateway → JS Automat mostík (`/api/ingest-verify` + `/api/ingest-verify-result`) `[IMPLEMENTOVANÉ VO VLNE 0]`
 - `GET /api/ingest-verify` (`surebet/cdp_gateway/gateway.py`) vracia najviac 5 lístkov na povolenú stránku. Obsahujú `request_id`, `fixture_id`, `market_ids`, `selection_ids`, `force_fresh`, `deadline_at` a pri Niké aj `generation`.
 - `POST /api/ingest-verify-result` prijíma výsledok z `createVerifyPoller()` a budí čakajúcu bránu. Kladný ACK sám osebe nie je dôkaz: stále sa vyžaduje správna generácia a presný trh a výber z pozorovania od odoslania lístka.
+- Po ACK prenáša dáta do OddsStore najviac jedno vlákno na stránku. ACK prijaté počas prenosu obslúži ďalší spoločný prechod. Každý lístok má vlastný termín a vlastnú kontrolu dôkazu.
 - V CDP Gateway plynie `deadline_ms` od vstupu do obsluhy POST. Čakanie na zámky, rovnakú rozbehnutú požiadavku aj prenos do OddsStore sa počíta do `elapsed_ms`. Čas čakania sa nepripočíta k `deadline_at`. Ak prvý volajúci nestihol odoslať lístok, čakateľ s vlastným zvyšným rozpočtom môže overenie prevziať.
 - Pri vypršaní termínu vracia brána HTTP 200 so `status=timeout` bez potvrdených trhov. Pole `error` rozlišuje `gateway_deadline_exceeded` (pred odoslaním), `inflight_deadline_exceeded` (čakanie na rovnaký dôkaz), `verify_deadline_exceeded` (čakanie na zberač) a `pump_deadline_exceeded` (spracovanie po ACK). Vypršanie pred odoslaním nespustí cooldown. Prijaté dáta sa spracujú aj po odpovedi, ale spätne ju nemenia. Zastavenie celého procesu napríklad pri GC môže oneskoriť aj odoslanie timeoutu.
 - Ak sa klient odpojí pri zápise hotovej odpovede POST refresh (`BrokenPipeError`, `ConnectionResetError`), brána zapíše `refresh_client_disconnected` s portom klienta, stavom revalidácie a `elapsed_ms`. Stav popisuje výsledok práce, nie doručenie odpovede. Odpojenie nespúšťa ďalšie overenie.
@@ -1027,6 +1028,7 @@ Jednotný slovník metrík, jednotiek a významov pre všetky stávkovky, aby bo
 
 ### 2. Producent a konzument
 - **Producenti:** Natívne zberače (`ingest_status.json`), Gateway (`/api/status`), JS automat (`/__surebet_traffic`, `/__surebet_state`), Host monitor (`monitor/status.json`), Scanner (`revalidation` štatistiky).
+- Gateway pri výmene zdroja počas `/api/status` načíta snímku ešte raz. Pri ďalšej výmene vráti pre dotknutú stránku `package.error=generation_changed` bez dôkazov `market_review` a `source.state=no_data`. Ostatné stránky si údaje zachovajú.
 - **Konzument:** Inspector (`quality.py`, `bandwidth.py`, `quality_resources.py`, `/api/telemetry/summary` `[NOVÉ]`).
 - [Profily služieb v1](../tools/profiling/README.md#výstup-pre-s2): `python3 -m tools.profiling` zapisuje súkromný `index.json` (`{"version":1,"profiles":[...]}`); S2 číta súhrny CPU (`samples`), RAM a diskového I/O (`bytes`) a čakania na socket (`ns`). Prefix `offline-` označuje replay.
 
