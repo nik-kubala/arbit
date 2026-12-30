@@ -13,7 +13,7 @@ import os
 import sqlite3
 import tempfile
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -512,6 +512,111 @@ def test_incorrect_match_writer_flips_during_lookup():
             hist.min_free_mb = 0
             writer.close()
             hist.close()
+
+
+@contextmanager
+def _reported_pair(*, fail_enqueue=False):
+    from .archive_writer import ArchiveWriter
+
+    clock = _Clock()
+    with tempfile.TemporaryDirectory() as d:
+        arb, _, _, hist, _, queue, registry = _setup(clock, d, block=False)
+        with closing(hist), closing(ArchiveWriter(hist, os.path.join(d, "pending.db"), clock=clock)) as writer, \
+                patch.object(config, "MATCH_STORE_FILE", registry):
+            arb.archive_writer = writer
+            arb.revalidator.auto_enabled = False
+            try:
+                arb.set_compare(enabled=True, max_cpu_share=1.)
+                arb.run_once()
+                key, = arb.lanes["A"]._active
+                assert key in arb.lanes["B"]._active
+                clock.t += .25
+                target, method = (writer, "_enqueue_locked") if fail_enqueue else (arb, "_im_finish_rows")
+                with patch.object(target, method, side_effect=OSError("archive unavailable")):
+                    old = arb.report_incorrect_match(key, episode_since=1_000_000.)
+                assert old["override_recorded"] and not old["archived"] and not queue.submitted
+                assert all(key not in lane._active for lane in arb.lanes.values())
+                with closing(MatchStore(registry, panel=True)) as store:
+                    assert store.revoke_override("pair", old["pair_key"])
+                clock.t += 1.25
+                yield arb, clock, key, old["report_id"]
+            finally:
+                arb.stop()
+                arb.revalidator.close()
+                arb.hub.close()
+
+
+def test_operator_end_enqueue_error_keeps_backpressure() -> None:
+    with _reported_pair(fail_enqueue=True) as (arb, _, key, rid):
+        writer = arb.archive_writer
+        assert writer.ram_pending == 1 and arb.im_has_unarchived()
+        _blocked(lambda: arb.set_compare(enabled=False), "terminal in RAM")
+        assert writer.flush() and not writer.ram_pending
+        assert arb.report_incorrect_match(key, report_id=rid)["ok"]
+        assert len(arb.review_queue.submitted) == 1
+
+
+def test_operator_end_retry_loses_reserve_after_admission() -> None:
+    with _reported_pair() as (arb, _, key, rid):
+        writer, hist = arb.archive_writer, arb.history
+        enqueue = writer._enqueue_locked
+
+        def reserve_lost(*args):
+            hist.min_free_mb = 10**9
+            return enqueue(*args)
+
+        try:
+            with patch.object(writer, "_enqueue_locked", reserve_lost):
+                ack = arb.report_incorrect_match(key, report_id=rid)
+            assert not ack["archived"] and not arb.review_queue.submitted
+        finally:
+            hist.min_free_mb = 0
+        assert writer.flush() and writer.pending_count() == 0
+        assert arb.report_incorrect_match(key, report_id=rid)["ok"]
+        for lane in ("A", "B"):
+            ep = hist.episode_by_key_since(key, 1_000_000., lane=lane)
+            assert [t["kind"] for t in ep["transitions"]] == ["appeared", "invalidated"]
+
+
+def test_operator_end_precedes_successor_in_durable_fifo() -> None:
+    """Výpadok pri dokončení hlásenia, potom aj cieľa: po páde musí stačiť trvalé FIFO."""
+    with _reported_pair() as (arb, clock, key, rid):
+        writer, hist = arb.archive_writer, arb.history
+        with patch.object(arb, "_im_finish_rows", return_value=False), \
+                patch.object(hist, "write", side_effect=sqlite3.OperationalError("offline")):
+            arb.run_once()
+        assert all(key in lane._active for lane in arb.lanes.values())
+        report = arb._imj_read(report_id=rid)
+        assert not report["archived"] and not arb.review_queue.submitted
+        with closing(sqlite3.connect(writer.pending_path)) as db:
+            batches = db.execute("SELECT op_id,payload FROM archive_pending WHERE kind='write' ORDER BY seq").fetchall()
+        assert [op == report["archive_batch_id"] for op, _ in batches] == [True, False, False]
+        assert [[(lane, rec["active_since"], rec["state"]) for lane, _, rec, _ in json.loads(payload)
+                 if rec["key"] == key] for _, payload in batches] == [
+            [("A", 1_000_000., "invalid"), ("B", 1_000_000., "invalid")],
+            [("A", 1_000_001.5, "active")], [("B", 1_000_001.5, "active")]]
+        assert writer.flush() and arb.im_has_unarchived()
+        for lane in ("A", "B"):
+            assert hist.episode_by_key_since(key, clock(), lane=lane)["state"] == "active"
+
+
+def test_report_successor_before_original_ack() -> None:
+    """Druhé hlásenie nesmie získať dôkaz z prvého cez alias ani stratiť vlastné prechody."""
+    with _reported_pair() as (arb, clock, key, rid):
+        with patch.object(arb, "_im_finish_rows", side_effect=OSError("archive unavailable")):
+            arb.run_once()
+        assert arb.im_has_unarchived()
+        clock.t += 1
+        new = arb.report_incorrect_match(key, episode_since=1_000_001.5)
+        assert new["ok"] and not new["replayed"] and new["report_id"] != rid
+        assert arb.report_incorrect_match(key, report_id=rid)["ok"]
+        assert not arb.im_has_unarchived() and len(arb.review_queue.submitted) == 2
+        for lane in ("A", "B"):
+            for since, end in ((1_000_000., 1_000_000.25), (1_000_001.5, 1_000_002.5)):
+                ep = arb.history.episode_by_key_since(key, since, lane=lane)
+                assert (ep["since"], ep["ended_at"], ep["end_cause"]) == (
+                    since, end, "operator_incorrect_match")
+                assert [t["kind"] for t in ep["transitions"]] == ["appeared", "invalidated"]
 
 
 def test_locked_review_queue_survives_tick_prune_and_restart():
@@ -1053,6 +1158,10 @@ def run() -> None:
         test_promote_rechecks_evidenced_run()
         test_incorrect_match_episode_refence()
         test_incorrect_match_writer_flips_during_lookup()
+        test_operator_end_enqueue_error_keeps_backpressure()
+        test_operator_end_retry_loses_reserve_after_admission()
+        test_operator_end_precedes_successor_in_durable_fifo()
+        test_report_successor_before_original_ack()
         test_locked_review_queue_survives_tick_prune_and_restart()
         test_report_drive_releases_locks_during_review_submit()
         test_held_drain_prioritizes_unarchived_over_review_only()

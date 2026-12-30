@@ -4156,31 +4156,32 @@ class ArbSearch:
             raise IncorrectMatchJournalError(
                 f"incorrect-match journal čítanie zlyhalo pred efektom: {_err_str(e)}") from e
 
+    @staticmethod
+    def _im_archive_rows(row):
+        return [(lane, run, opp, meta) for lane, opp, run, meta in row["finish_rows"]]
+
     def _im_finish_rows(self, row) -> bool:
-        """Zápis terminálnych riadkov s ORIGINÁLNYM run/meta z journalu.
-        True len pri overenej durable aplikácii: writer True ≠ dôkaz (history.write
-        ovú True aj pri closed-target skip), preto sa terminál číta späť z histórie.
+        """Dokončenie terminálnych riadkov s ORIGINÁLNYM run/meta z journalu.
+        Samotná dávka sa môže potvrdiť aj pri preskočení uzavretého cieľa,
+        preto sa terminál číta späť z histórie.
         Empty finish_rows = archived bez writera."""
         fr = row.get("finish_rows") or []
         if not fr:
             return True
         if self.history is None and getattr(self, "archive_writer", None) is None:
             return True
-        out = []
-        for lane_key, opp, run_id, meta in fr:
-            out.append((lane_key, run_id, copy.deepcopy(opp), copy.deepcopy(meta)))
+        out = self._im_archive_rows(row)
         sink = self._archive_sink()
         if sink is None:
             return True
         writer = getattr(self, "archive_writer", None)
-        if writer is not None:
-            if isinstance(writer, ArchiveWriter):
-                applied = bool(writer.write(out, batch_id=row.get("archive_batch_id") or row.get("report_id"),
-                                             before_recovery=True))
-            else:
-                applied = bool(writer.write(out, batch_id=row.get("archive_batch_id") or row.get("report_id")))
+        batch_id = row.get("archive_batch_id") or row["report_id"]
+        if isinstance(writer, ArchiveWriter):
+            applied = writer.finish_terminal(batch_id)
+        elif writer is not None:
+            applied = bool(writer.write(copy.deepcopy(out), batch_id=batch_id))
         else:
-            applied = sink.write(out)
+            applied = sink.write(copy.deepcopy(out))
             if applied is False:
                 raise OSError("disk_paused: priamy zápis histórie zamietnutý (False), nič sa neuložilo")
             applied = bool(applied)
@@ -4270,6 +4271,13 @@ class ArbSearch:
                     pass
                 row["override_done"] = 0
                 row["override_error"] = err
+        # Od zneplatnenia môže ďalší sken založiť nový výskyt rovnakého kľúča.
+        # Zámky Arb → writer držíme až po dokončenie. Aj pri jeho výpadku musí
+        # pôvodná dávka už stáť pred každým zápisom nástupcu, vrátane druhého POST.
+        writer = getattr(self, "archive_writer", None)
+        durable = True
+        if not row.get("archived") and row.get("finish_rows") and isinstance(writer, ArchiveWriter):
+            durable = writer.enqueue_terminal(self._im_archive_rows(row), batch_id=row.get("archive_batch_id") or rid)
         live_closed = []
         for item in (row.get("finish_rows") or []):
             lane_key, snap = item[0], item[1]
@@ -4298,7 +4306,7 @@ class ArbSearch:
                 self.compare.closed(lane_key, cur)
         if not row.get("archived"):
             try:
-                if not self._im_finish_rows(row):
+                if not durable or not self._im_finish_rows(row):
                     err = "archive_outbox_pending"
                     try:
                         self._imj().update_phase(rid, archive_error=err)
