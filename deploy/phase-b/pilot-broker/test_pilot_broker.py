@@ -28,6 +28,7 @@ SYSTEMD_DIR = BROKER_DIR / "systemd"
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from surebet import bookmaker_registry  # noqa: E402
 from surebet.inspector.pilot_routes import (  # noqa: E402
     PilotApiError,
     UnixSocketAuditReader,
@@ -580,8 +581,14 @@ class TestPilotBroker(unittest.TestCase):
         ):
             self.assertIn(req, exec_svc)
 
+    def _r22_parent_stops(self) -> Path:
+        stops = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="r22_stops_")))
+        self.enterContext(mock.patch.object(bookmaker_registry, "ACCOUNT_STOP_DIR", stops))
+        return stops
+
     def test_r22_session_broker_keepalive_relogin_hardened_systemd_and_headroom_defers(self) -> None:
         """R22 Fix #2: verify keepalive/relogin transient systemd-run unit (0 CPUQuota=) + pre-spawn & rc11/rc14 defers."""
+        self._r22_parent_stops()
         relogin_bin = BROKER_DIR / "phaseb-session-relogin"
         self.assertTrue(relogin_bin.is_file(), "phaseb-session-relogin script missing")
         self.assertTrue(os.access(str(relogin_bin), os.X_OK), "phaseb-session-relogin must be executable")
@@ -755,6 +762,7 @@ class TestPilotBroker(unittest.TestCase):
 
     def test_r22_session_cli_default_exec_socket_fails_closed(self) -> None:
         """Omitting --exec-broker-socket must still coordinate with the exec broker."""
+        self._r22_parent_stops()
         with tempfile.TemporaryDirectory(prefix="r22_", dir="/tmp") as td:
             helper = Path(td) / "vnc-login-profile"
             helper.touch()
@@ -778,6 +786,7 @@ class TestPilotBroker(unittest.TestCase):
 
     def test_r22_linux_session_handler_defaults(self) -> None:
         """Exercise automatic runner selection and both default /proc reads without host I/O."""
+        self._r22_parent_stops()
         cpu, mem = "/proc/pressure/cpu", "/proc/meminfo"
         samples = {cpu: "some avg10=28.00 total=1\n", mem: "MemAvailable: 8388608 kB\n"}
         request = {"action": "keepalive", "bookmaker": "FortunaSK"}
@@ -819,10 +828,13 @@ class TestPilotBroker(unittest.TestCase):
 
     def test_r22_bare_stdlib_session_broker_keepalive_and_relogin_roundtrip(self) -> None:
         """Verify bare python3 -B -S session broker serves keepalive & relogin over AF_UNIX."""
+        parent_stops = self._r22_parent_stops()
         # Keep AF_UNIX names short even with a long macOS TMPDIR. mkdtemp creates a private 0700 directory.
         with tempfile.TemporaryDirectory(prefix="r22_", dir="/tmp") as td:
             td_p = Path(td)
             self.assertEqual(stat.S_IMODE(td_p.stat().st_mode), 0o700)
+            child_stops = td_p / "child-stops"
+            child_stops.mkdir(mode=0o700)
             fake_vnc = td_p / "vnc-login-profile"
             fake_vnc.write_text("#!/usr/bin/env python3\nimport json; print(json.dumps({'ok': True}))\n", encoding="utf-8")
             os.chmod(str(fake_vnc), 0o700)
@@ -830,9 +842,10 @@ class TestPilotBroker(unittest.TestCase):
             fake_relogin = td_p / "phaseb-session-relogin"
             fake_relogin.write_text(
                 "#!/usr/bin/env python3\n"
-                "import json, sys\n"
+                "import json, os, sys\n"
                 "from pathlib import Path\n"
                 "with Path(__file__).with_name('calls').open('a') as calls: calls.write('x')\n"
+                "assert os.environ.get('PHASE_B_LIVE_EXECUTION') == '0'\n"
                 "act = sys.argv[sys.argv.index('--action') + 1]\n"
                 "bm = sys.argv[sys.argv.index('--bookmaker') + 1]\n"
                 "print(json.dumps({'ok': True, 'action': act, 'bookmaker': bm, 'status': 'logged_in', 'logged_in': True, 'balance_minor': 7700, 'relogin_attempted': act == 'relogin'}))\n",
@@ -874,6 +887,8 @@ def ready(sock, backlog):
 socket.socket.listen = ready
 
 broker = runpy.run_path(sys.argv[0])
+# The bare interpreter has its own registry, independent of the client's STOP markers.
+sys.modules["surebet.bookmaker_registry"].ACCOUNT_STOP_DIR = root / "child-stops"
 main = broker["main"]
 main.__globals__["SessionBrokerHandler"] = partial(
     broker["SessionBrokerHandler"], cpu_psi_path=str(root / "cpu"), meminfo_path=str(root / "meminfo"),
@@ -949,6 +964,26 @@ raise SystemExit(main())
                     self.assertTrue(busy["deferred"])
                     self.assertEqual(busy["defer_reason"], "exec_attempt_busy")
                 self.assertEqual((td_p / "calls").read_text(), "xx")
+
+                # The same request must stop before connect in the bridge, or at the remote broker.
+                key = bookmaker_registry.BOOK_KEYS["FortunaSK"]
+                parent_marker = parent_stops / key
+                parent_marker.touch()
+                with self.subTest(stop="parent"), mock.patch.object(socket.socket, "connect") as connect:
+                    with self.assertRaises(PilotApiError) as error:
+                        bridge.keepalive("FortunaSK")
+                    self.assertEqual((error.exception.status, error.exception.code), (409, "access_stop"))
+                    connect.assert_not_called()
+                    self.assertEqual((td_p / "calls").read_text(), "xx")
+                parent_marker.unlink()
+
+                with self.subTest(stop="child"):
+                    (child_stops / key).touch()
+                    self.assertFalse(bridge.access_stopped("FortunaSK"))
+                    with self.assertRaises(PilotApiError) as error:
+                        bridge.keepalive("FortunaSK")
+                    self.assertEqual((error.exception.status, error.exception.code), (409, "access_stop"))
+                    self.assertEqual((td_p / "calls").read_text(), "xx")
             finally:
                 proc.terminate()
                 try:
