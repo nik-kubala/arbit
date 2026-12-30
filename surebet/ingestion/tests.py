@@ -545,6 +545,44 @@ def test_store_export_readd_breaks_continuity() -> None:
     assert near.fixture("BookA", "prematch", "f1", 1003.0)[2] != token
 
 
+def test_store_kickoff_change_breaks_continuity_unchanged_preserves_it() -> None:
+    """Výkop je súčasťou kontinuity zápasu: ten istý výkop s bit-identickými kúrzmi a čerstvým
+    potvrdením token zachová, jednoznačné preloženie (+1800 s) vynúti nový token a čitateľ
+    dostane `removed` aj zápas. Nesúvisiaci zápas v tom istom zdroji sa nesmie pohnúť."""
+    clock = Clock(1000.0)
+    producer, consumer = OddsStore(clock), OddsStore(clock, identity_index=True)
+    start = 4600.0
+    f1 = fix("f1", [winner3("m", 2.1, 3.4, 3.6)], 1000.0, start=start)
+    f2 = fix("f2", [winner3("om", 1.8, 3.9, 4.2)], 1000.0, start=start)
+    assert producer.apply(snap([f1, f2], 1000.0)).status == APPLIED
+    first = producer.changes("BookA", "prematch")
+    assert consumer.apply(first).status == APPLIED
+    token = consumer.fixture("BookA", "prematch", "f1", clock())[2]
+    scope_token = consumer.fixture("BookA", "prematch", "f2", clock())[2]
+
+    clock.t = 1002.0
+    assert producer.apply(delta(clock(), 2, 1, [replace(f1, confirmed_at=clock())])).status == APPLIED
+    same = producer.changes("BookA", "prematch", first.epoch, first.seq)
+    assert same.kind == DELTA and same.removed == () and [fx.id for fx in same.fixtures] == ["f1"]
+    assert consumer.apply(same).status == APPLIED
+    assert consumer.fixture("BookA", "prematch", "f1", clock())[2] == token
+
+    clock.t = 1003.0
+    moved = replace(f1, start=start + 1800.0, confirmed_at=clock())
+    assert producer.apply(delta(clock(), 3, 2, [moved])).status == APPLIED
+    rescheduled = producer.changes("BookA", "prematch", same.epoch, same.seq)
+    assert rescheduled.kind == DELTA and "f1" in rescheduled.removed, rescheduled.removed
+    assert [fx.id for fx in rescheduled.fixtures] == ["f1"]
+    assert consumer.apply(rescheduled).status == APPLIED
+    fx, _, moved_token = consumer.fixture("BookA", "prematch", "f1", clock())
+    assert moved_token != token and fx.start == start + 1800.0
+    assert [(m.id, [s.price for s in m.selections]) for m in fx.markets] == [("m", [2.1, 3.4, 3.6])]
+
+    kept, _, kept_token = consumer.fixture("BookA", "prematch", "f2", clock())
+    assert kept_token == scope_token and "f2" not in rescheduled.removed
+    assert [(m.id, [s.price for s in m.selections]) for m in kept.markets] == [("om", [1.8, 3.9, 4.2])]
+
+
 def test_wire_coalesced_loss_does_not_restore_old_authority():
     for mode in ("identity", "source", "expired_fixture"):
         clock = Clock(1000.)
