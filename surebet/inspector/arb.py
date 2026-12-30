@@ -50,6 +50,8 @@ from .arb_history import (
     MIN_PREP_SAMPLES,
     SCAN_ABSENT_CAUSE,
     _fingerprint as _archive_fingerprint,
+    _known_pending,
+    _pending_identity,
     group_key as _history_group_key,
 )
 from .freshness_ux import build_opportunity_freshness
@@ -2184,8 +2186,13 @@ def _im_retryable(e: BaseException) -> bool:
     return isinstance(e, (sqlite3.Error, OSError, TimeoutError))
 
 
-
-
+def _lane_founders(opps, meta=None):
+    """Nemenné ID zakladateľov v okamihu čítania dráhy, aj pre zamietnuté tipy."""
+    founders = {}
+    for i, opp in enumerate(opps):
+        key = meta[i][0] if meta is not None else _history_group_key(opp)
+        founders.setdefault(key, set()).add((opp.get("event") or {}).get("id"))
+    return founders
 
 
 class ArbSearch:
@@ -4746,18 +4753,20 @@ class ArbSearch:
                 return (f"{who}: kurz starší než limit {opp['max_age']:.0f} s", "over_age")
         return None
 
-    def _pending_rows(self, now: float, known: set[str] | None = None) -> tuple[list[dict], set[str]]:
+    def _pending_rows(self, now: float, known: dict[str, set[str]] | set[str] | None = None) -> tuple[list[dict], set[str]]:
         """Pred limitom vylúč skupiny z dráhy A aj z histórie Inspectora v TTL (vrátane zamietnutých)."""
         if self.history is None:
             return [], set()
         if known is None:
             with self._lock:
-                known = {_history_group_key(o) for o in self.lanes["A"].opps.values()}
+                known = _lane_founders(self.lanes["A"].opps.values())
+        elif isinstance(known, set):
+            known = {key: set() for key in known}
         since = now - (config.MAX_ODDS_AGE_MIN * 60 or 300.0)   # 0 = bez limitu kurzov; kandidát má vždy TTL 300 s
         try:
             rows = self.history.active_records("scanner", "scanner", since_last=since,
                                                exclude_producer="inspector", exclude_groups=known)
-            return rows, known
+            return rows, set()   # oba zdroje sú už vylúčené pred limitom
         except Exception:
             log.warning("arb: čítanie kandidátov Scannera zlyhalo", exc_info=True)
             return [], set()
@@ -4772,17 +4781,20 @@ class ArbSearch:
         if loaded is None and self._lock.locked():
             return []
         # Dráha mohla počas čítania SQLite pribrať ďalšie skupiny.
-        shown = {_history_group_key(o) for o in lane_opps}
+        founders = _lane_founders(lane_opps)
         if loaded is None:
-            loaded = self._pending_rows(now, shown) if shown else self._pending_rows(now)
+            loaded = self._pending_rows(now, founders) if founders else self._pending_rows(now)
         rows, known = loaded
-        shown.update(known)
+        emitted, observed = set(), set()
         families, out = {}, []
         for row in rows:
             rec = row["rec"]
             legs = rec.get("legs") or []
             ev = rec.get("event") or {}
-            if (row["group_key"] in shown or ev.get("live") or not legs
+            current = _pending_identity(row)
+            if (row["group_key"] in known or _known_pending(row, founders)
+                    or row["group_key"] in emitted or current in observed
+                    or ev.get("live") or not legs
                     or not all(l.get("bookmaker") and l.get("source") and l.get("fixture") and l.get("market_id")
                                and l.get("selection_id") for l in legs)):
                 continue
@@ -4812,7 +4824,9 @@ class ArbSearch:
                             "event": ev, "legs": out_legs, "identity_verified": bool(rec.get("identity_verified")),
                             "settlement": rec.get("settlement"), "klass": rec.get("klass"),
                             "publication_verified": False})     # čakajúci nikdy nie overený, nech zapísal čokoľvek
-                shown.add(row["group_key"])        # rows: najnovší `last` prvý → jedna karta na skupinu
+                # Rezervuj až po kontrole nôh. Uložený a pozorovaný kľúč nesmú zdieľať množinu.
+                emitted.add(row["group_key"])
+                observed.add(current)
         return out
 
     def leg_view(self, book, source, fid, mid, sid):
@@ -4881,9 +4895,10 @@ class ArbSearch:
                     ]
                     for lk, lane in self.lanes.items()
                 }
+                known = _lane_founders(self.lanes["A"].opps.values(), lanes_meta["A"])
             now = self._clock()
             evidence = evidence_snapshot(now=now)             # I/O registra: nikdy pod zámkom
-            pending_rows = self._pending_rows(now, {gk for gk, _, _ in lanes_meta["A"]})
+            pending_rows = self._pending_rows(now, known)
             history_ctx = self._history_context(now, lanes_meta)
             with self._lock:
                 if generation == self.runs:

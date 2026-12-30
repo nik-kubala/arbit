@@ -15,6 +15,7 @@ from pathlib import Path
 
 from .inspector.arb_history import ArbHistory, group_key
 from .inspector.history import MIN_FREE_MB
+from .markets import combo_outcomes, parse, role_interval, swapped_key, swapped_outcome
 from .publication import native_fields
 
 
@@ -28,6 +29,82 @@ def _row(sb):
             'klass': sb.klass, 'identity_verified': bool(sb.identity_verified),
             'identity_provisional': not sb.identity_verified, 'settlement': sb.settlement,
             'actionable': False}
+
+
+def _frame(event, legs):
+    """Poradie účastníkov podľa dôkazu každej nohy, nezávislé od ostatných členov kohorty.
+
+    Matcher má dôkaz už pri detected(), skôr než brána nastaví identity_verified.
+    Samotné ID trhu/výberu nerozlišujú vždy stranu. Bez dôkazu poradie nehádame.
+    """
+    from .matcher import EventIdentityProof
+
+    proof = getattr(event, 'identity_proof', None)
+    if not isinstance(proof, EventIdentityProof) or not proof.contexts:
+        return None
+    founder = proof.signatures.get(event.id)
+    if not founder or event.orient.get(event.id) != 'same':
+        return None
+    home, away = [], []
+    for leg in legs:
+        member = f"{leg['bookmaker']}:{leg['fixture']}"
+        sig = proof.signatures.get(member)
+        rel = event.orient.get(member)
+        if (not sig or member not in proof.native or sig.scope != (leg['bookmaker'], leg['source'])
+                or rel not in ('same', 'swapped')
+                or sig.sides[0] == sig.sides[1]):
+            return None
+        sides = sig.sides if rel == 'same' else sig.sides[::-1]
+        if not proof.anchor_bridge and (sig.instance != founder.instance or sides != founder.sides):
+            return None
+        home.append((member, sig.instance, sides[0]))
+        away.append((member, sig.instance, sides[1]))
+    return tuple(sorted(home)), tuple(sorted(away))
+
+
+def _opposite_row(rec):
+    """Otoč iba archívnu kópiu. Na osi rozdielu sa obracia aj poradie intervalov."""
+    from .arbitrage import leg_market
+
+    def supported(key, outcome):
+        # swapped_outcome ponecháva aj nerozpoznané roly nezmenené.
+        if parse(key).family in ('margin', 'range'):
+            return role_interval(outcome) is not None
+        if key.startswith('x:'):
+            return outcome in (combo_outcomes(key, rec['event'].get('sport')) or ())
+        return True
+
+    market = rec['market']
+    if market.startswith(('cross_', 'crossot_', 'dnb_')):
+        prefix, _, side = market.partition('_')
+        if side not in ('home', 'away', 'draw'):
+            return None
+        opposite = prefix + '_' + swapped_outcome('h2h', side)
+    else:
+        parts = []
+        components = market.split('~')
+        for part in components:
+            key, sep, outcome = part.partition('=')
+            mirrored = swapped_key(key)
+            if not parse(key).way or swapped_key(mirrored) != key or (sep and not supported(key, outcome)):
+                return None  # neznáme a nekanonické zápisy nemajú jednoznačný spätný obraz
+            parts.append(mirrored + sep + swapped_outcome(key, outcome))
+        if len(parts) > 1 and parse(components[0].partition('=')[0]).family not in ('totals', 'range'):
+            parts.reverse()
+        opposite = '~'.join(parts)
+    legs = []
+    for leg in rec['legs']:
+        outcome = leg['outcome']
+        key = leg_market(market, outcome)
+        if not parse(key).way or not supported(key, outcome):
+            return None
+        flipped = swapped_outcome(key, outcome)
+        if (leg_market(opposite, flipped) != swapped_key(key)
+                or swapped_outcome(swapped_key(key), flipped) != outcome):
+            return None
+        legs.append({**leg, 'outcome': flipped})
+    ev = rec['event']
+    return {**rec, 'market': opposite, 'legs': legs, 'event': {**ev, 'home': ev['away'], 'away': ev['home']}}
 
 
 class HistorySink:
@@ -592,6 +669,7 @@ class ScannerHistory:
             raise ValueError('run ScannerHistory sa nezhoduje s run HistorySink')
         self.run = run or sink_run or uuid.uuid4().hex
         self.rows = {False: {}, True: {}}          # live -> group_key -> posledný záznam epizódy
+        self._frames = {False: {}, True: {}}       # len dôkazy aktívnych epizód tohto behu
         self.lock = threading.Lock()
 
     @staticmethod
@@ -627,7 +705,9 @@ class ScannerHistory:
                     rv.update(status='invalidated', cause='price_moved_unprofitable')
         return rv
 
-    def _apply(self, live, confirmed, provisional, at, final, outcomes=None):
+    def _scan_rows(self, live, confirmed, provisional, final):
+        frames = self._frames[live].copy()
+        known = set(frames.values())
         rows = {}
         for bets in (provisional, confirmed):
             for sb in bets:
@@ -641,9 +721,27 @@ class ScannerHistory:
                 if rec['legs'] and all(all(leg.get(f) for f in
                         ('bookmaker', 'source', 'outcome', 'fixture', 'market_id', 'selection_id'))
                         for leg in rec['legs']):
+                    frame = _frame(sb.event, rec['legs'])
+                    if frame and frame[::-1] in known and (flipped := _opposite_row(rec)):
+                        other = group_key(flipped)
+                        # Aj zhoda pôvodného kľúča môže po prehodení znamenať OPAČNÚ
+                        # stávku. Pred deduplikáciou otoč celý trh a všetky výsledky.
+                        if frame[::-1] in (frames.get(key), frames.get(other)):
+                            frame = frame[::-1]
+                            flipped['observed_group_key'] = key
+                            rec, key = flipped, other
+                    if frame:
+                        frames[key] = frame
+                        known.add(frame)
+                    else:
+                        frames.pop(key, None)
                     rec['key'] = key
                 rows[key] = rec
+        return rows, frames
+
+    def _apply(self, live, confirmed, provisional, at, final, outcomes=None):
         with self.lock:
+            rows, frames = self._scan_rows(live, confirmed, provisional, final)
             previous = self.rows[live]
             current = {}
             changes = []
@@ -685,9 +783,38 @@ class ScannerHistory:
                     # settlement/ceny z bucketu ostanú skutočne pozorované.
                     rec['identity_verified'] = prior['identity_verified']
                     rec['identity_provisional'] = prior.get('identity_provisional')
+                if (prior and key in frames and frames[key] == self._frames[live].get(key)
+                        and (prior.get('group_frames') or rec.get('observed_group_key')
+                             or prior.get('observed_group_key'))):
+                    # Pre Inspector stačí posledný doložený zakladateľ v každom z dvoch poradí.
+                    # Po návrate A→B→A ešte môže mať dráha A v pamäti alebo histórii B.
+                    observed = rec.get('observed_group_key', key)
+                    founder = rec['event']['id']
+                    before = prior.get('group_frames') or {prior['event']['id']: prior.get('observed_group_key', key)}
+                    other = {f: k for f, k in before.items() if k != observed and f != founder}
+                    if other:
+                        rec['group_frames'] = {**other, founder: observed}
+                if prior and (prior.get('observed_group_key') or rec.get('observed_group_key')):
+                    # Revalidácia nižšie porovnáva nohy po poradí. Kľúč už potvrdil
+                    # zhodu celej množiny výberov, zoradíme ich ako v prvom rámci.
+                    def leg_id(leg):
+                        return leg['bookmaker'], leg['fixture'], leg['trace'], leg['outcome']
+                    order = {leg_id(leg): i for i, leg in enumerate(prior['legs'])}
+                    rec['legs'].sort(key=lambda leg: order[leg_id(leg)])
                 if prior is not None and not final and unchanged(prior, rec):
                     # Nerozhodnutý opakovaný sken neruší dôkaz predošlého skenu. Nové ceny
                     # ukladáme hneď; nezmenený nález dostane čas a výsledok v decided().
+                    # Zmenu poradia musí vidieť aj druhé spojenie pred decided() alebo po páde.
+                    # Ponechaj čas aj výsledok starej publikácie: zmena poradia ju neobnovuje.
+                    fields = ('observed_group_key', 'group_frames')
+                    if any(prior.get(f) != rec.get(f) for f in fields):
+                        prior = {**prior, 'event': rec['event']}
+                        for f in fields:
+                            if f in rec:
+                                prior[f] = rec[f]
+                            else:
+                                prior.pop(f, None)
+                        changes.append(prior)
                     current[key] = prior
                     continue
                 since = prior['active_since'] if prior is not None else at
@@ -743,6 +870,8 @@ class ScannerHistory:
                     current[key] = prior
             self.history.write([('scanner', self.run, rec, {}) for rec in changes])
             self.rows[live] = current
+            self._frames[live] = {k: frames[k] for k, row in current.items()
+                                  if row['state'] == 'active' and k in frames}
 
     def can_admit_scan(self):
         if _quiesced.is_set():   # shutdown handshake: po quiesce už žiadny nový sken
