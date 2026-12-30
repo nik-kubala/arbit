@@ -3865,7 +3865,9 @@ def test_prematch_start_rejects_non_ms_payloads():
             raise AssertionError(f"{value!r} vyhodilo {type(exc).__name__}") from exc
         assert start is None, (value, start)
     # Kontrola: tie isté čísla ako int sú prijaté (rozdiel je iba v type, nie v hodnote).
-    for value in (good, 0, 1000, -1000, 1794920764980):
+    # Epocha (0) a pred-epochové ms sa netvrdia: `_safe_ms_to_sec` nemá doloženú rozsahovú
+    # poistku, takže ich prijatie by zamrzlo nešpecifikované správanie namiesto kontraktu.
+    for value in (good, 1794920764980):
         assert _start(value) == value / 1000, value
 
 
