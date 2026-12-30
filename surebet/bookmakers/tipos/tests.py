@@ -3702,6 +3702,91 @@ def test_wave2b_oddeven_and_corners():
     assert {sb.market for sb in arb.find_surebets([ev_ok])} == {"corners_totals_9.5", "corners_ah_-1.5", "oddeven"}
 
 
+def test_race_delayed_full_pass_keeps_newer_fast_header_and_prices():
+    """Deterministické poradie bariér, žiadne vlákna ani reálny čas: plný prechod začatý v 110 je v letu,
+    keď rýchla vrstva (start 112, príjem 113) prinesie novšiu hlavičku, cenu a trh, ktorý plná odpoveď
+    nemá; plný prechod sa dokončí až v 120. Novšia rýchla vrstva sa nesmie vrátiť späť – hlavička (názov,
+    štart, refs) aj jej trhy si držia vlastný čas a cenu, plný prechod doplní len chýbajúci trh vlastným
+    časom príjmu a jeho start (110) sa stane hranicou autority pre ďalšie rýchle vrstvy."""
+    from ...ingestion.contract import market_confirmed_at
+
+    clock = Clock(100.0)
+    client = FakeClient(("28",), clock, live=None)
+    ad = adapter_for(client, clock, live_sec=0, fast_cycle_sec=0)
+    store = OddsStore(clock=clock)
+    fid = "2999001"
+    path = ({"Id": "28", "Name": "Futbal"}, {"Id": "1", "Name": "Liga"}, {"Id": "77", "Name": "Test"})
+    base_ms = 1794920764000
+
+    def event_row(name, start_ms, statistics_id, markets):
+        details = [{"ID": int(mid), "State": 2, "OddsList": [
+            {"TipID": str(tip), "Name": label, "Rate": rate, "State": state}
+            for tip, label, rate, state in odds]} for mid, odds in markets]
+        return {"Id": int(fid), "Name": name, "Date": {"Value": start_ms},
+                "StatisticsExternalId": statistics_id, "DetailCount": len(details),
+                "GameGroups": [{"ID": 1, "Name": "Hlavné", "Games": [
+                    {"ID": "19", "Name": "1X2", "State": 2, "Details": details}]}]}
+
+    def put(row, at, *, started, authoritative, transport):
+        with ad._lock:
+            ad._put_prematch(fid, "28", path, row, at, req_started=started,
+                             authoritative=authoritative, transport=transport)
+        batch, result = _pump(ad, store)["prematch"]
+        assert result.status == APPLIED
+        return batch
+
+    def current():
+        item = ad._items["prematch"][fid]
+        return item, item.make()
+
+    # 1. Kotva: starší úplný prechod s inou hlavičkou aj trhom 102.
+    put(event_row("Starý domáci - Starý hostia", base_ms + 3_600_000, 111111,
+                  [(101, [("1", "Domáci", 2.55, 2), ("2", "Hostia", 1.60, 2)]),
+                   (102, [("1", "Domáci", 1.90, 2), ("2", "Hostia", 2.00, 2)])]),
+        101.0, started=100.0, authoritative=True, transport="rest:events")
+    # 2. Rýchla vrstva dobehne prvá: novšia hlavička, novšia cena trhu 101 a trh 103, ktorý plná odpoveď nemá.
+    fast = event_row("Domáci - Hostia", base_ms, 222222,
+                     [(101, [("1", "Domáci", 3.50, 2), ("2", "Hostia", 1.30, 2)]),
+                      (103, [("1", "Domáci", 1.50, 2), ("2", "Hostia", 2.40, 2)])])
+    fast_fx, = put(fast, 113.0, started=112.0, authoritative=False,
+                   transport="rest:events_fast").fixtures
+    _, mid = current()
+    assert fast_fx.id == fid and mid.extra["partial_overview"] is True
+    assert mid.name == "Domáci - Hostia" and mid.refs == {"sportradar": "222222"}
+    assert {m.id: m.confirmed_at for m in mid.markets} == {"101": 113.0, "102": 101.0, "103": 113.0}
+    # 3. Plný prechod sa dokončí v 120 so staršou hlavičkou aj staršou cenou trhu 101 (2.55).
+    delayed = event_row("Starý domáci - Starý hostia", base_ms + 3_600_000, 111111,
+                        [(101, [("1", "Domáci", 2.55, 2), ("2", "Hostia", 1.60, 2)]),
+                         (102, [("1", "Domáci", 1.95, 2), ("2", "Hostia", 2.00, 2)])])
+    put(delayed, 120.0, started=110.0, authoritative=True, transport="rest:events")
+    item, fx = current()
+    # Hlavička zostáva z novšej rýchlej vrstvy: názov, štart (+3600 s v plnej odpovedi) ani refs sa nevrátia.
+    assert fx.name == "Domáci - Hostia" and fx.start == base_ms / 1000
+    assert fx.refs == {"sportradar": "222222"} and fx.extra["statistics_id"] == 222222
+    assert fx.confirmed_at == 120.0 and fx.complete is True and "partial_overview" not in fx.extra
+    # Novšia rýchla cena a trh mimo plnej odpovede prežijú; plný prechod doplní trh 102 vlastným časom príjmu.
+    markets = {m.id: m for m in fx.markets}
+    assert set(markets) == {"101", "102", "103"}
+    assert [s.price for s in markets["101"].selections] == [3.50, 1.30] and markets["101"].confirmed_at == 113.0
+    assert [s.price for s in markets["103"].selections] == [1.50, 2.40] and markets["103"].confirmed_at == 113.0
+    assert [s.price for s in markets["102"].selections] == [1.95, 2.00] and markets["102"].confirmed_at == 120.0
+    # Žiadny trh nededí čas hlavičky: proveniencia je vlastný čas trhu, aj pre čitateľa v store.
+    assert {mid: market_confirmed_at(fx, m, strict=True) for mid, m in markets.items()} == {
+        "101": (113.0, "market"), "102": (120.0, "market"), "103": (113.0, "market")}
+    assert dict(item.markets) == {"101": 113.0, "102": 120.0, "103": 113.0}
+    assert next(f for f in store.changes("Tipos", "prematch").fixtures if f.id == fid) == fx
+    # 4. Hranicou autority je start plného prechodu (110), hoci hlavička zostala z rýchlej vrstvy:
+    #    rýchla vrstva začatá pred ním sa zahodí vrátane trhu, ktorý stav nemá (neskorší príjem ju neoživí).
+    ignored = ad._scheduler_stats["stale_responses_ignored"]
+    stale = event_row("Ešte starší - Starší", base_ms + 60_000, 333333,
+                      [(104, [("1", "Domáci", 9.99, 2), ("2", "Hostia", 1.01, 2)])])
+    with ad._lock:
+        ad._put_prematch(fid, "28", path, stale, 130.0, req_started=109.0,
+                         authoritative=False, transport="rest:events_fast")
+    assert ad._scheduler_stats["stale_responses_ignored"] == ignored + 1
+    assert ad._items["prematch"][fid] is item                              # stav sa nezmenil
+
+
 def test_selection_observation_evidence():
     """Selection.extra['confirmed_at'] = observed_at surovej odpovede (len PREMATCH, len OPEN s platným kurzom);
     stamp sa musí zhodovať so strict potvrdením trhu, inak publikácia odmietne fail-closed."""
