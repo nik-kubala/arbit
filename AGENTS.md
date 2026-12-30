@@ -5,6 +5,7 @@ Scanner, Inspector and BetTracker. Architecture: `docs/ARCHITECTURE.md`, contrac
 `docs/SHARED_CONTRACTS.md`, deployment: `deploy/production/README.md`.
 Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARED_CONTRACTS.md`,
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
+Obnovu po krátkom zápise a hranice lokálnych dní (23/25 h) over cez `python -m surebet.server.tests_ram_history`.
 Stromy služieb a okná HTTP 403/429: `surebet/server/monitor.py` + `http_status.py`, kontrakt C14.
 Prázdne detaily Niké: [lokálne počty pre agentov](docs/bookmakers/nike/INTEGRATION.md#prázdne-detaily-v-automate), bez histórie a zásahu do fronty.
 SYNOTtip: [lokálne počty plných pokusov](docs/bookmakers/synottip/INTEGRATION.md#plné-pokusy-v-automate) vrátane kategórií mimo F2.
@@ -105,6 +106,7 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   Test the runner via `python -m unittest surebet.tests_runner`.
 - Pri zmene [uzavretia BetTrackera](docs/redesign-bettracker-api.md#kontá-a-účtovanie) over ponuku aj zápis
   medzi dvoma opravami cez `python -m surebet.inspector.tests_bettracker_close`.
+- Pri zmene `/recent` over zhodu stránok, prerušenia a vlastníctvo WAL snímky cez `python -m surebet.inspector.tests_history_recent`.
 - [Profiling](tools/profiling/README.md): only an authorized operator may sample production; keep redacted profiles in a private directory outside Git.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and
   actual test count; green CI alone does not establish Lean coverage. A mock does not prove real provider behavior.

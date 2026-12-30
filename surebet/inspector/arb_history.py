@@ -2838,14 +2838,28 @@ class ArbHistory:
             anchor = (f"SELECT MAX(t.id) AS tid, e.id AS eid FROM transitions t"
                       f" JOIN episodes e ON e.id = t.episode_id WHERE {term} AND t.id <= ?"
                       f" AND ({base}) GROUP BY e.id")
-            total = con.execute(
-                f"SELECT COUNT(*) FROM ({anchor})", [head] + base_args).fetchone()[0]
+            # Only _read_snapshot's private mode=ro connection owns its TEMP
+            # schema. Interrupted DDL on _con can roll back the caller's writes.
+            # Check the snapshot's actual journal mode; it can change after init.
+            materialize = (con is not self._con
+                           and con.execute("PRAGMA main.journal_mode").fetchone()[0] == "wal")
+            anchor_args = [head] + base_args
+            if materialize:
+                con.execute(f"CREATE TEMP TABLE recent_anchor AS {anchor}", anchor_args)
+                source, anchor_args = "temp.recent_anchor", []
+            else:
+                source = f"({anchor})"
+            total = con.execute(f"SELECT COUNT(*) FROM {source}", anchor_args).fetchone()[0]
             rows = con.execute(
-                f"SELECT a.eid, a.tid, t.at AS tat FROM ({anchor}) a"
+                f"SELECT a.eid, a.tid, t.at AS tat FROM {source} a"
                 f" JOIN transitions t ON t.id = a.tid"
                 + (" WHERE (t.at < ? OR (t.at = ? AND a.tid < ?))" if cursor else "")
                 + " ORDER BY t.at DESC, a.tid DESC LIMIT ?",
-                [head] + base_args + cur_args + [limit + 1]).fetchall()
+                anchor_args + cur_args + [limit + 1]).fetchall()
+            if materialize:
+                # On error _read_snapshot rolls back and closes the reader;
+                # issuing another DROP during unwinding could mask the interrupt.
+                con.execute("DROP TABLE temp.recent_anchor")
             eids = [r[0] for r in rows[:limit]]
             by_id: dict[int, tuple] = {}
             if eids:

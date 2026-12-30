@@ -1217,12 +1217,12 @@ s retention 14 dní pre trendové analýzy, reserve warning a detekciu udržané
 
 | Parameter | Hodnota |
 |---|---|
-| Retention | 14 dní |
+| Retention | 14 × 24 h; pri čítaní aj mazaní končí denný súbor nasledujúcou lokálnou polnocou (aj po 23 či 25 h) |
 | Max denný súbor | 16 MiB (kontrola PRED appendom) |
 | Max adresár | 256 MiB (izolovaný 32-service workload: 15.14 MiB/deň → ~212 MiB/14 dní; závisí od dĺžky mien) |
 | Súbory | 0600, `O_NOFOLLOW`, `lstat` kontrola (žiadny symlink) |
 | Preagregácia | stream riadok po riadku, nikdy celý raw do RAM |
-| Zlyhanie | tiché preskočenie + `incomplete` flag per stream v statuse |
+| Zápis | NDJSON pod neblokujúcim zámkom súboru; pri krátkom zápise jeden pokus dopísať zvyšok. Ďalší zápis oddelí neukončený riadok znakom LF započítaným do stropu súboru. |
 
 **Cadencie:** `--interval` (15 s) = full collect; `--host-interval` (5 s) = lacné host vzorky
 medzi full collectmi (na full ticku sa preskočí – žiadny duplicit). `--interval 0` = one-shot.
@@ -1235,7 +1235,9 @@ medzi full collectmi (na full ticku sa preskočí – žiadny duplicit). `--inte
   full statuse (nie 240 s cache). Guard sa nemodifikuje.
 - `growth`: udržaný rast per (služba, MainPID) – online akumulátor O(1) pamäť, reset pri
   PID zmene/medzere/chýbajúcom PID, filter voči live MainPID. Missing data ≠ growth.
-- `incomplete`: bounded telemetry – ktorý stream má zlyhaný zápis (host/svc/rss/readers/rss_partial)
+- `incomplete` (host/svc/rss/readers): zlyhanie zápisu sa hlási aspoň v najbližšom súhrne
+  a až do úspešného zápisu príslušného streamu. Pri štarte sa rovnako hlási chýbajúci LF
+  na konci jeho najnovšieho súboru. Príznak neoveruje úplnosť celej histórie.
 - `oldest_at`/`newest_at`: z filtrovaného streamu
 
 `memory.process_totals` vzniká pred orezaním náhľadu `processes` (40 PID na službu,

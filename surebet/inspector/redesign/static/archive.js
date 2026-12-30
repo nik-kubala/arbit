@@ -25,6 +25,10 @@ export function mountArchive(root) {
   let alive = true;
   // Modály epizód otvorené týmto mountom; unmount ich musí zavrieť, inak overlay prežije odchod z routy.
   const episodeDialogs = new Set();
+  // Poradie požiadaviek na prechody je spoločné pre celý mount, nie per modal: zdieľaný objekt
+  // epizódy smie prevziať počet len z najnovšej požiadavky, takže oneskorená staršia odpoveď
+  // nevráti kartu na nižší počet (7 → 5).
+  const episodeLoadSeq = new WeakMap();
   const isDefault = (f) => !f.q.trim() && !f.sports.length && !f.excludeBooks.length && !f.minProfit && !f.maxProfit
     && f.live === "all" && f.endKind === "all" && !f.bookmaker
     && f.state === DEFAULT_FILTERS.state && f.sort === DEFAULT_FILTERS.sort;
@@ -540,6 +544,8 @@ export function mountArchive(root) {
     };
     async function loadPage(first) {
       const seq = ++st.seq;
+      const epSeq = (episodeLoadSeq.get(ep) || 0) + 1;
+      episodeLoadSeq.set(ep, epSeq);
       st.loading = true; st.err = null;
       if (!first) renderBody();
       try {
@@ -548,7 +554,9 @@ export function mountArchive(root) {
         st.transitions = first ? (d.transitions || []) : [...st.transitions, ...(d.transitions || [])];
         st.nextCursor = d.next_cursor || null;
         st.total = isNum(d.transitions_total) ? d.transitions_total : st.transitions.length;
-        ep.transitions_count = st.total;
+        // Počet prechodov preberá iba najnovšia požiadavka na tú istú epizódu — oneskorená
+        // staršia odpoveď ho nesmie prepísať nižšou hodnotou.
+        if (epSeq === episodeLoadSeq.get(ep)) ep.transitions_count = st.total;
       } catch (e) {
         if (stale() || seq !== st.seq) return;
         st.err = e;
