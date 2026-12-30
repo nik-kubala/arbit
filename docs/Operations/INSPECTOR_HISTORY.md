@@ -5,6 +5,25 @@ výskyty naprieč behmi. Štatistiky návratov hľadá podľa `group_key`, živo
 podľa `key`. Obe čítania rozlišujú producenta a dráhu. Veľa výskytov toho istého
 kľúča v tej istej dráhe zostáva nákladných.
 
+## Interné meranie zápisov Scannera a Inspectora
+
+`arb_history_write` vzorkuje vonkajšie zápisy od vstupu pred `RLock` po uvoľnenie
+zámku transakcie (úspechy od 50 ms a chyby). `items` je počet vstupov.
+`rlock_ms` meria vstup do zámku, `begin_ms` následný `BEGIN`. `transaction_ms`
+a CPU čas vlákna `thread_cpu_ms` začínajú po úspešnom `BEGIN`, `commit_ms` pred
+`COMMIT`. Tieto tri intervaly končia po uprataní vrátane prípadného rollbacku;
+pri zlyhaní `BEGIN` sú `null`. `phase` označuje poslednú fázu, neznámy údaj je `null`.
+Pri neistom výsledku `COMMIT` alebo neúspešnom rollbacku sa vzorka vynechá.
+Čítanie, vnorené volania a samostatný `save_run` bez explicitného `BEGIN` sa nemerajú.
+
+Proces drží najviac poslednú chybu a posledný pomalý úspech, pre každý výsledok
+vypíše najviac jednu vzorku za 10 s. Výpis prebehne až v cykle diagnostík Scannera
+alebo po cykle replayu Inspectora (`age_ms` je oneskorenie od konca merania).
+Pri výpadku, zastavení či vypnutých diagnostikách Scannera môžu vzorky chýbať.
+Záznam nepotvrdzuje replay ani neurčuje držiteľa zámku, vplyv GIL alebo disku.
+
+## Indexy
+
 **Nový archív.** `ArbHistory` vytvorí indexy `episodes_key_producer_lane`
 a `episodes_lane_group_producer` iba v prázdnej schéme pri dostupnej diskovej
 rezerve. Existujúci archív vrátane prázdnej tabuľky alebo čiastočnej inštalácie

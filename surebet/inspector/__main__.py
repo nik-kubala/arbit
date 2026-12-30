@@ -26,7 +26,7 @@ from ..proxy_probe import inspector_probe
 from ..match_profiles import ProfileStore
 from ..review_queue import ReviewQueue, register_review_routes
 from .arb import ArbSearch
-from .arb_history import ArbHistory
+from .arb_history import ArbHistory, _flush_write_diagnostics
 from .archive_writer import ArchiveWriter
 from .collection_routes import register_collection_routes
 from .outages import OutageMonitor, register_outage_routes
@@ -389,6 +389,7 @@ def _archive_replay(writer, stopped, interval=3.0, journal_path=None, drain_pend
                 writer.flush()
         except Exception:
             logging.getLogger("surebet.inspector").exception("Prehratie histórie zlyhalo; fronta ostáva na ďalší pokus.")
+        _flush_write_diagnostics()
 
 
 def _families(pairs: list[str]) -> dict[str, str]:

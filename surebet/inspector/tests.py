@@ -2031,6 +2031,8 @@ def run() -> None:
         from . import (tests_history_atomic, tests_history_economic, tests_history_migration,
                        tests_history_migration_interrupted)
         tests_history_atomic.run()
+        from .tests_history_write_diagnostics import run as run_write_diagnostics
+        run_write_diagnostics()
         from .tests_archive_writer import run as run_archive_writer
         run_archive_writer()              # trvalý outbox archívu: poradie, replay, karanténa, RAM pri dvojitej chybe
         from .tests_archive_mutations import run as run_archive_mutations
