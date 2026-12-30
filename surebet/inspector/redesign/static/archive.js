@@ -23,6 +23,8 @@ export function mountArchive(root) {
     detail: null,   // {groupKey, row, episodes, total, nextCursor, loading, loadingMore, err}
   };
   let alive = true;
+  // Modály epizód otvorené týmto mountom; unmount ich musí zavrieť, inak overlay prežije odchod z routy.
+  const episodeDialogs = new Set();
   const isDefault = (f) => !f.q.trim() && !f.sports.length && !f.excludeBooks.length && !f.minProfit && !f.maxProfit
     && f.live === "all" && f.endKind === "all" && !f.bookmaker
     && f.state === DEFAULT_FILTERS.state && f.sort === DEFAULT_FILTERS.sort;
@@ -290,6 +292,8 @@ export function mountArchive(root) {
     } catch (e) {
       if (!alive || seq !== S.seq) return;
       S.err = e;
+      // Prvá strana sa nenačítala: hlásenie o obnove snímky by tvrdilo stav, ktorý neplatí.
+      S.notice = null;
     } finally {
       if (alive && seq === S.seq) S.loading = false;
     }
@@ -362,7 +366,7 @@ export function mountArchive(root) {
     const ev = eventOf(ep);
     const endBits = [];
     if (ep.end_kind) endBits.push(endKindLabel(ep.end_kind));
-    if (ep.end_cause) endBits.push(h("span", { class: "mono muted" }, String(ep.end_cause)));
+    if (ep.end_cause) endBits.push(String(ep.end_cause));
     if (ep.reason) endBits.push(String(ep.reason));
     return h("div", { class: "ax-ep card" },
       h("div", { class: "ax-ep-top" },
@@ -484,8 +488,14 @@ export function mountArchive(root) {
   // ------------------------------------------------------------------------------------------ epizóda (modal)
   function openEpisode(ep) {
     const bodyEl = h("div", { class: "ax-episode" }, skeleton(3));
-    const modal = openModal({ title: `Epizóda #${ep.id} — prechody`, body: bodyEl, wide: true });
-    const st = { transitions: [], nextCursor: null, total: null, err: null, loading: true, seq: 0 };
+    const st = { transitions: [], nextCursor: null, total: null, err: null, loading: true, seq: 0, closed: false };
+    const modal = openModal({
+      title: `Epizóda #${ep.id} — prechody`, body: bodyEl, wide: true,
+      onClose: () => { st.closed = true; episodeDialogs.delete(modal); },
+    });
+    episodeDialogs.add(modal);
+    // Zavretý (alebo odmontovaný) modal už nesmie kresliť ani prepisovať dáta epizódy.
+    const stale = () => !alive || st.closed;
     const renderBody = () => {
       clear(bodyEl);
       const ev = eventOf(ep);
@@ -534,23 +544,22 @@ export function mountArchive(root) {
       if (!first) renderBody();
       try {
         const d = await api.get(episodeUrl(ep.id, first ? null : st.nextCursor, 100));
-        if (seq !== st.seq) return;
+        if (stale() || seq !== st.seq) return;
         st.transitions = first ? (d.transitions || []) : [...st.transitions, ...(d.transitions || [])];
         st.nextCursor = d.next_cursor || null;
         st.total = isNum(d.transitions_total) ? d.transitions_total : st.transitions.length;
         ep.transitions_count = st.total;
       } catch (e) {
-        if (seq !== st.seq) return;
+        if (stale() || seq !== st.seq) return;
         st.err = e;
       } finally {
-        if (seq === st.seq) st.loading = false;
+        if (!stale() && seq === st.seq) st.loading = false;
       }
-      if (seq !== st.seq) return;
+      if (stale() || seq !== st.seq) return;
       renderBody();
     }
     renderBody();
     loadPage(true);
-    void modal;
   }
 
   // ------------------------------------------------------------------------------------------ zoznam
@@ -624,6 +633,7 @@ export function mountArchive(root) {
     alive = false;
     clearTimeout(filterTimer);
     S.seq++;
+    for (const m of episodeDialogs) m.close();
     clear(root);
   };
 }
