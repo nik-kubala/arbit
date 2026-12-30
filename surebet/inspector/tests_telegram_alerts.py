@@ -332,6 +332,25 @@ def test_format_direct() -> None:
     assert tg.ARB_URL in text and tg.BETTRACKER_URL in text and "Platné do" in text
 
 
+def test_format_settlement_exceptions() -> None:
+    for sport in ("tennis", "tabletennis"):
+        row = _row(settlement_tiers={"completed": "verified", "postponement": "unverified"},
+                   settlement_warning="Skreč <i>private_marker</i>", settlement_warning_reason="private_marker")
+        row["event"]["sport"] = sport
+        for roi in (None, 5.0):
+            text = format_alert(row, roi_from=roi)
+            assert "PLNE OVERENÁ" not in text and "private_marker" not in text
+            assert "Pravidlá dohraného zápasu zhodné" in text and "Odklad a prerušenie: neoverené" in text
+            assert all(term in text.lower() for term in ("skreč", "nenastúpenie", "minimálne trvanie"))
+        conflict = format_alert(dict(row, settlement_status="incompatible"))
+        assert "Nekompatibilné" in conflict and "PLNE OVERENÁ" not in conflict
+        assert "Pravidlá dohraného zápasu zhodné" not in conflict
+        clean = format_alert(_row(event=row["event"]))
+        assert "PLNE OVERENÁ" in clean and "skreč" not in clean.lower()
+        assert tg.alertable(row, NOW) and not tg.alertable(dict(row, settlement_status="incompatible"), NOW)
+        assert not tg.alertable(dict(row, live=True), NOW)
+
+
 # ---------- reálny offline integration test: Lane.view + skutočný ArbRevalidator ----------
 
 class _Clock:
@@ -2311,6 +2330,7 @@ def run() -> None:
     test_exception_never_raises_or_leaks()
     test_cli_test_sends_once()
     test_format_direct()
+    test_format_settlement_exceptions()
     test_real_lane_view_and_revalidator_integration()
     test_sync_hook_no_deadlock_and_pending_recheck()
     test_manual_review_accepts_each_unverified_axis()

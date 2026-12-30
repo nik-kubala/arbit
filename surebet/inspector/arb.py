@@ -3969,8 +3969,10 @@ class ArbSearch:
         verdict = sb.settlement if live else completed_verdict(legs, tiers, sb.settlement, st_code)
         if verdict == "verified" or (live and st_code == settlement.VERIFIED):
             settlement_status = "compatible"
-            settlement_warning = None
-            settlement_warning_reason = None
+            # Natívny dôkaz riadneho dohrania nepokrýva predčasný koniec zápasu.
+            warn_retirement = not live and "retirement" in st_risks
+            settlement_warning = "Skreč a nenastúpenie: pravidlá neoverené" if warn_retirement else None
+            settlement_warning_reason = risk_text if warn_retirement else None
         elif verdict == "incompatible" or st_code == settlement.INCOMPATIBLE:
             settlement_status = "incompatible"
             settlement_warning = "Confirmed incompatible settlement rules"

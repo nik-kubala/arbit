@@ -4311,9 +4311,11 @@ function manualReady(o, n) {
     && estimatedRvAllocs(o, o.preliminary_allocation);
 }
 function proofBadges(o, verified) {
-  const blocked = o.settlement === "incompatible" || o.settlement_status === "incompatible";
   const tiers = o.settlement_tiers || {};
+  const blocked = o.settlement === "incompatible" || o.settlement_status === "incompatible" || tiers.completed === "incompatible";
   const completed = tiers.completed === "verified";
+  const exception = !o.live && !blocked && completed && o.settlement_warning
+    ? `<span class="tag warn">⚠️ ${esc(o.settlement_warning)}</span>` : "";
   const postponed = tiers.postponement === "verified";
   const rules = blocked ? "Nekompatibilné pravidlá · nepoužiť" : completed
     ? "✅ Pravidlá dohraného zápasu zhodné" : "⚠️ Neoverené pravidlá dohraného zápasu";
@@ -4321,6 +4323,7 @@ function proofBadges(o, verified) {
     : tiers.postponement === "different" ? "⚠️ Rozdiel pri odložení alebo prerušení zápasu"
     : "⚠️ Odklad a prerušenie: neoverené pravidlá";
   return `<span class="tag ${blocked ? "bad" : completed ? "ok" : "warn"}" title="${esc(o.settlement_warning_reason || "")}">${rules}</span>
+    ${exception}
     <span class="tag ${postponed ? "ok" : "warn"}">${delay}</span>
     <span class="tag ${verified ? "ok" : "warn"}">${verified ? "✅ Overená identita" : "⚠️ Diagnostický zápas — skontroluj tímy a výkop"}</span>`;
 }

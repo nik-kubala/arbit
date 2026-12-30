@@ -38,7 +38,7 @@ RISKS = {
 }
 
 # Dvojcestné trhy jednotlivých športov, kde rozhoduje odstúpenie súpera (tenis a pod.)
-_INDIVIDUAL = frozenset({"tennis", "tabletennis"})
+RETIREMENT_SPORTS = frozenset({"tennis", "tabletennis"})
 # Športy, kde „víťaz“ môže znamenať riadny čas aj vrátane predĺženia (K5)
 _EXTENSION = frozenset({"icehockey", "basketball", "handball", "esports"})
 
@@ -71,7 +71,7 @@ def market_family(market: str) -> str:
 def risk_lines(market: str, sport: str) -> list[str]:
     """Kódy rizík, ktoré sa otvárajú pri kombinácii dvoch stávkoviek na jednej rodine trhu."""
     fams = set(market_families(market))
-    if sport in _INDIVIDUAL:                                # odstúpenie: víťaz, sety, gemy aj body
+    if sport in RETIREMENT_SPORTS:                          # odstúpenie: víťaz, sety, gemy aj body
         return ["retirement", "player_not_starting", "min_duration"]
     if fams & {"crossot", "cross", "dnb"}:                  # kríž: hokej OT vs. futbal DNB (aj v osovom trhu)
         return ["regulation_vs_overtime", "postponement"]

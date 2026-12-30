@@ -5,7 +5,7 @@ import { rowCells, rowBadge } from "./row_ui.js";
 import { suggest, linkedStakes, evaluate, supports, toCents, fromCents, validPrices, TIER_LABEL } from "./optimizer.js";
 import {
   SORTS, START_OPTIONS, DEFAULT_FILTERS, applyFilters, sortRows, pickInitial, sportCounts, marketTitle, warnings, minSimilarity,
-  duration, parseEur, eurText,
+  duration, parseEur, eurText, settlementLabel,
 } from "./arbitrage_model.js";
 import { readCurrent, readOperatorCurrent, selectionLabel } from "./current_model.js";
 import { pendingReports, sendReport, dismissReport } from "./operator_reports.js";
@@ -845,7 +845,7 @@ export function mount(root, ctx) {
       row("Overené ID zápasu", h("div", r.legs.map((l) => h("div", { class: "id-row" }, `${l.bookmaker}: `, h("code", l.fixture ?? "–"), " ", r.identity_verified ? h("span", { class: "pill ok" }, "overené") : h("span", { class: "pill warn" }, "neoverené"))))),
       row("Cesta v ponuke", h("div", r.legs.map((l) => h("div", `${l.bookmaker}: ${pathOf(l)}`)))),
       row("Identita zápasu", r.identity_verified ? "Overená" : r.identity_provisional ? "Predbežná" : "Neoverená"),
-      row("Vyhodnotenie trhu", { compatible: "Zhodné pravidlá", unknown: "Nepotvrdené", incompatible: "Nezhodné" }[r.settlement_status] || r.settlement_status || "–"),
+      row("Vyhodnotenie trhu", settlementLabel(r)),
       row("Kontrola kurzov", { confirmed: "Potvrdené", estimated: "Odhad", invalidated: "Zneplatnené" }[r.revalidation?.status] || "–"),
       row("Kľúč príležitosti", h("code", r.key))));
   }

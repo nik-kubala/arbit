@@ -995,6 +995,18 @@ export function classifySettlement(row) {
   }
 
   if (tiers) {
+    const warning = row?.settlement_warning ?? src.settlement_warning;
+    if (completed === 'verified' && settlement === 'verified' && warning) {
+      const delay = postponement === 'verified' ? '' : ' Pravidlá pri odložení zatiaľ nie sú overené.';
+      return {
+        status: 'unverified',
+        tone: 'warn',
+        label: warning,
+        tooltip: `Riadne dohranie je overené. Neoverené výnimky: ${warnReason || warning}.${delay}`,
+        completed,
+        postponement,
+      };
+    }
     if (completed === 'verified' && postponement === 'verified') {
       return {
         status: 'verified',

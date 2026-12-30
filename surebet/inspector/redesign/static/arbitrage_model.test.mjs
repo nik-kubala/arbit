@@ -1,6 +1,6 @@
 // node surebet/inspector/redesign/static/arbitrage_model.test.mjs
 import assert from "node:assert/strict";
-import { applyFilters, sortRows, pickInitial, warnings, parseEur, DEFAULT_FILTERS, sportCounts } from "./arbitrage_model.js";
+import { applyFilters, sortRows, pickInitial, warnings, settlementLabel, parseEur, DEFAULT_FILTERS, sportCounts } from "./arbitrage_model.js";
 
 const NOW = 1_800_000_000;
 const row = (key, o = {}) => ({
@@ -40,6 +40,21 @@ const w = warnings(row("x", { actionable: false, identity_verified: false,
   legs: [{ book: "fortuna", bookmaker: "Fortuna", quote_age_sec: 400, name_similarity: { home: 60, away: 90 } }, { book: "tipos", bookmaker: "Tipos", quote_age_sec: 3 }] }), NOW).map((x) => x.id);
 for (const id of ["identity", "names", "stale"]) assert.ok(w.includes(id), id);
 assert.deepEqual(warnings(rows[0], NOW), []);
+
+const tennis = row("tennis", {
+  event: { sport: "tennis" }, live: false, settlement: "verified",
+  settlement_tiers: { completed: "verified", postponement: "unverified" },
+  settlement_warning: "Skreč a nenastúpenie", settlement_warning_reason: "minimálne trvanie",
+});
+const exception = warnings(tennis, NOW).find(x => x.id === "settlement");
+assert.equal(exception?.level, "warn");
+assert.match(exception.text, /Skreč.*minimálne trvanie/);
+assert.match(settlementLabel(tennis), /riadne dohranie.*skreč/i);
+assert.equal(settlementLabel(rows[0]), "Zhodné pravidlá");
+const conflict = { ...tennis, settlement_status: "incompatible" };
+assert.equal(warnings(conflict, NOW).find(x => x.id === "settlement").level, "bad");
+assert.equal(settlementLabel(conflict), "Nezhodné");
+assert.deepEqual(warnings({ ...tennis, live: true }, NOW).map(x => x.id), ["live"]);
 
 // zadanie sumy
 assert.equal(parseEur("12,5"), 12.5);

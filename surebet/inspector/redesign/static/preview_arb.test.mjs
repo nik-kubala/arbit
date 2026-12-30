@@ -901,6 +901,23 @@ test('classifySettlement and renderSettlementBadge handle all two-tier states ho
   assert.ok(badgeEl.textContent.includes('Odloženie: odlišné pravidlá'));
 });
 
+test('verified tennis completion still shows the retirement warning and unknown postponement', () => {
+  const row = sampleRow({
+    settlement: 'verified', settlement_status: 'compatible',
+    settlement_tiers: { completed: 'verified', postponement: 'unverified' },
+    settlement_warning: 'Skreč a nenastúpenie: pravidlá neoverené',
+    settlement_warning_reason: 'odstúpenie/walkover; minimálne odohraná doba',
+  });
+  const info = classifySettlement(row);
+  assert.equal(info.tone, 'warn');
+  assert.equal(info.completed, 'verified');
+  assert.equal(info.postponement, 'unverified');
+  assert.match(info.tooltip, /riadne dohranie/i);
+  assert.match(info.tooltip, /odložen/i);
+  assert.ok(info.tooltip.includes(row.settlement_warning_reason));
+  assert.match(renderSettlementBadge(row, { compact: true }).textContent, /skreč/i);
+});
+
 test('getReturnCount and renderReturnBadge return null for brand-new and pill for returning rows', () => {
   assert.equal(getReturnCount(sampleRow()), 0);
   assert.equal(renderReturnBadge(sampleRow()), null);

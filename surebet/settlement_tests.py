@@ -1458,8 +1458,61 @@ def test_tipsport_total_mixed_versions():
         assert row["settlement"] == expected and row["verified_at"] is None
         assert row["settlement_status"] == ("compatible" if expected == "verified" else "unknown")
         assert row["settlement_verified"] is (expected == "verified")
+        if expected == "verified":
+            assert row["settlement_warning"] is row["settlement_warning_reason"] is None
         row["legs"][0].pop("tipsport_total_pair", None)
         assert settlement_tiers("soccer", sb.market, row["legs"])["completed"] == "unverified"
+
+
+def test_tennis_completion_preserves_exception_warnings() -> None:
+    from unittest.mock import patch
+    from .ingestion.contract import Fixture, Market, Selection, Semantics
+    from .inspector.arb import ArbSearch
+    from .models import Event, Leg
+
+    now = 1800000000.0
+    fixtures = {}
+
+    class Offline:
+        def current_fixture(self, book, source, fid, at, market_id):
+            return fixtures[book], None
+
+    arb = ArbSearch(Offline(), clock=lambda: now)
+    for sport, key, period, book, family, typ, title, pick, other_typ, other_title in (
+        ("tennis", "h2h", "match", "FortunaSK", "Fortuna", "ufo:mtyp:0x-01", "Víťaz zápasu", "1", "2", "Víťaz zápasu"),
+        ("tennis", "set1_h2h", "set1", "NikeSK", "Nike", "235", "1.set", "Alpha", "6", "1. set - Víťaz"),
+        ("tabletennis", "h2h", "match", "FortunaSK", "Fortuna", "ufo:mtyp:0j-00", "Víťaz zápasu", "1", "2", "Víťaz zápasu"),
+    ):
+        event = Event("e", sport, "Cup", "Alpha", "Beta", datetime.fromtimestamp(now + 600, timezone.utc))
+        sem = Semantics("winner", 2, period, "na")
+        families = {book: family, "Tipos": "Tipos"}
+        legs = []
+        for b, t, name, label, role in (
+            (book, typ, title, pick, "home"), ("Tipos", other_typ, other_title, "2", "away"),
+        ):
+            sel = Selection(role, label, 2.1, role=role)
+            market = Market("m", name, (sel,), type_id=t, semantics=sem)
+            fixtures[b] = Fixture("1", "Alpha - Beta", sport, now, 30, (market,), sport=sport,
+                                  home="Alpha", away="Beta", start=now + 600)
+            q = Quote(b, sel.price, updated=now, ref="1", trace=f"prematch|m|{role}")
+            legs.append(Leg(role, b, q.price, 10.0, updated=now, quote=q))
+        sb = Surebet(event, key, 1.0, 20.0, legs)
+        row = arb._record(sb, False, 30, now, families, {}, False)
+        assert row["settlement_tiers"] == {"completed": "verified", "postponement": "unverified"}
+        assert row["settlement_verified"] and row["settlement_status"] == "compatible"
+        assert row["settlement_warning"]
+        for risk in ("retirement", "player_not_starting", "min_duration"):
+            assert settlement.RISKS[risk] in row["settlement_warning_reason"]
+        evidence = (sport, "h2h", (family, "Tipos"))
+        with patch.dict(settlement.EVIDENCE, {evidence: "incompatible"}):
+            conflict = arb._record(sb, False, 30, now, families, {}, False)
+            assert conflict["settlement_status"] == "incompatible" and not conflict["settlement_verified"]
+        with patch.dict(settlement.EVIDENCE, {evidence: "verified"}):
+            proven = arb._record(sb, False, 30, now, families, {}, False)
+            assert proven["settlement_warning"] is proven["settlement_warning_reason"] is None
+        sb.settlement = "verified"
+        live = arb._record(sb, True, 30, now, families, {}, False)
+        assert live["settlement_tiers"] is None and live["settlement_warning"] is None
 
 
 def test_six_book_matrix():
@@ -1715,14 +1768,21 @@ def test_native_signoff() -> None:
     host = dict(away, outcome="home", selection_id="1", selection_name="Tím 1 (-1.5)")
     peer = dict(f, selection_name="2 (+1.5)", outcome="away", selection_id="2")
     check("basketball", "pts_ah_-1.5", [host, peer])
-    check("basketball", "pts_ah_+0.5", [
-        dict(host, selection_name="Tím 1 (+0.5)", semantics=dict(ah, line=0.5)),
-        dict(peer, selection_name="2 (-0.5)", market_name="Handicap (vrátane predĺženia) 0.5",
-             semantics=dict(ah, line=0.5))])
+    plus = dict(host, selection_name="Tím 1 (+0.5)", semantics=dict(ah, line=0.5))
+    minus = dict(peer, selection_name="2 (-0.5)", market_name="Handicap (vrátane predĺženia) 0.5",
+                 semantics=dict(ah, line=0.5))
+    check("basketball", "pts_ah_+0.5", [plus, minus])
     peer25 = dict(peer, selection_name="2 (+2.5)", market_name="Handicap (vrátane predĺženia) -2.5",
                   semantics=dict(ah, line=-2.5))
     middle = "pts_ah_-1.5~pts_ah_-2.5"
     check("basketball", middle, [host, peer25])
+    for label in ("-2", "-2.0", "1.5", "-1.50000000000000001", "-1.5e0"):
+        wrong = dict(host, selection_name=f"Tím 1 ({label})")
+        check("basketball", "pts_ah_-1.5", [wrong, peer], "unverified")
+        check("basketball", middle, [wrong, peer25], "unverified")
+    for label in ("+0", "+0.0", "0.5", "-0.5"):
+        check("basketball", "pts_ah_+0.5", [dict(plus, selection_name=f"Tím 1 ({label})"), minus], "unverified")
+    check("basketball", "pts_ah_-1.5", [f, dict(away, selection_name="Tím 2 (+2)")], "unverified")
     check("basketball", "pts_ah_-2.5~pts_ah_-1.5", [host, peer25], "unverified")
     check("basketball", "pts_ah_-1.5=home~pts_ah_-2.5=away", [host, peer25], "unverified")
     with patch.dict(st.SIGNOFFS, {("basketball", "tipos_182_home"): {}}):
@@ -1760,6 +1820,7 @@ def test_native_signoff() -> None:
 
 def run() -> None:
     test_native_signoff()
+    test_tennis_completion_preserves_exception_warnings()
     test_completed_exact_native_thresholds()
     test_six_book_matrix()
     test_tipsport_total_mixed_versions()
