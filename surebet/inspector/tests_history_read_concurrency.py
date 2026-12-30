@@ -155,6 +155,55 @@ def test_writer_commits_during_reader_snapshot() -> None:
         h.close()
 
 
+def test_episode_page_keeps_one_snapshot_during_scanner_append() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "h.db")
+        with (closing(ArbHistory(path, defer_recovery=True)) as reader,
+              closing(ArbHistory(path, producer="scanner", defer_recovery=True)) as scanner):
+            assert reader._use_reader
+            assert scanner.write([("scanner", "s", _rec(last=100 + i, profit=4 + i), META)
+                                  for i in range(3)])
+            eid = reader.episodes()["rows"][0]["latest_episode_id"]
+            cursor = reader.episode(eid, limit=1)["next_cursor"]
+            generation = reader.write_generation
+            committed = []
+
+            def append_before_page(sql):
+                # The count and metadata are already read. Commit on a separate WAL connection.
+                if "FROM transitions" in sql and "ORDER BY" in sql:
+                    committed.append(scanner.write([("scanner", "s", _rec(last=103, profit=7), META)]))
+
+            reader._con.set_trace_callback(append_before_page)
+            try:
+                page = reader.episode(eid, limit=2, before_cursor=cursor)
+            finally:
+                reader._con.set_trace_callback(None)
+            assert committed == [True]  # sqlite3 swallows exceptions in trace callbacks
+            assert (page["transitions_total"], page["returned"], page["next_cursor"]) == (3, 2, None)
+            assert (page["last_seen"], page["profit"], page["latest"]["profit"]) == (102, 6, 6)
+            assert [t["profit"] for t in page["transitions"]] == [5, 6]
+            assert not reader._con.in_transaction and reader.write_generation == generation
+            fresh = reader.episode(eid, limit=2, before_cursor=cursor)
+            assert fresh["transitions_total"] == 4 and fresh["last_seen"] == 103
+            assert json.loads(fresh["next_cursor"]) == [102, page["transitions"][-1]["id"]]
+            tail = reader.episode(eid, before_cursor=fresh["next_cursor"])
+            assert [t["profit"] for t in tail["transitions"]] == [7] and tail["next_cursor"] is None
+
+
+def test_episode_leaves_caller_transaction_open() -> None:
+    with tempfile.TemporaryDirectory() as tmp, closing(ArbHistory(os.path.join(tmp, "h.db"))) as h:
+        assert h.write([("A", "i", _rec(), META)])
+        eid = h.episodes()["rows"][0]["latest_episode_id"]
+        h._con.execute("BEGIN")
+        try:
+            h._con.execute("UPDATE episodes SET seen_count = 42 WHERE id = ?", (eid,))
+            assert h.episode(eid)["seen_count"] == 42
+            assert h.episode(eid + 1) is None and h._con.in_transaction
+        finally:
+            h._con.rollback()
+        assert h.episode(eid)["seen_count"] == 1
+
+
 def test_active_page_during_inspector_write_keeps_scanner_delta() -> None:
     """A reader starting *after* the writer must also get one committed snapshot."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -213,7 +262,9 @@ def test_nested_reader_sees_own_write_until_rollback() -> None:
             with suppress(Abort), h._transaction(immediate=immediate):
                 assert h.write(rows, batch_id="nested")
                 with h._transaction():
-                    assert h.episodes(compact=True)["rows"][0]["key"] == "nested"
+                    group = h.episodes(compact=True)["rows"][0]
+                    assert group["key"] == "nested"
+                    assert h.episode(group["latest_episode_id"])["key"] == "nested"
                     raise Abort
             assert not h._con.in_transaction and h.episodes(compact=True)["total"] == 0
             with suppress(Abort), h._read_snapshot() as con:
@@ -476,6 +527,8 @@ def bench_same_instance() -> None:
 def run() -> None:
     test_page_statement_budget()
     test_writer_commits_during_reader_snapshot()
+    test_episode_page_keeps_one_snapshot_during_scanner_append()
+    test_episode_leaves_caller_transaction_open()
     test_active_page_during_inspector_write_keeps_scanner_delta()
     test_nested_reader_sees_own_write_until_rollback()
     test_non_wal_keeps_shared_connection()
