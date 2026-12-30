@@ -3412,6 +3412,19 @@ def verify_recovered_protection(ex: Any, stats: VerifierStats) -> None:
                         book, "query", queried, ticket_id="t", intent_id=eid + ":LEG1", accepted_at=accepted,
                         fixture="fx-1", market_id="m-1", selection_id="s-1", outcome="home",
                         storno_activated=case != "inactive", ticket_storno_deadline_at=reported)
+                if case == "open":
+                    for mutation in (dict(bookmaker=book + "2"), dict(ticket_storno_deadline_at=accepted * 1000)):
+                        try:
+                            sm.reconcile_leg1("bad", queried, outcome="capped" if capped else "confirmed",
+                                              proof=replace(proof, **mutation), **terms)
+                        except ex.ExecutionError:
+                            pass
+                        stats.check(sm.state == ex.ExecutionState.LEG1_UNCERTAIN, suite, eid,
+                                    "aliased bookmaker or millisecond deadline restored protection")
+                        if sm.state != ex.ExecutionState.LEG1_UNCERTAIN:
+                            break
+                    if sm.state != ex.ExecutionState.LEG1_UNCERTAIN:
+                        continue
                 sm.reconcile_leg1("query", queried, outcome="capped" if capped else "confirmed",
                                   proof=proof, **terms, storno_activated=True, ticket_storno_deadline_at=T0 + 240)
             with ex.ExecutionJournal(path) as journal:
@@ -3444,7 +3457,8 @@ def verify_submission_proofs(ex: Any, stats: VerifierStats) -> None:
     with ex.ExecutionJournal(":memory:") as journal:
         for phase, outcome in ((1, "rejected"), (2, "rejected"), (2, "confirmed")):
             for case in ("valid", "absent", "plain", "wrong_kind", "intent", "ticket", "fixture", "market_id",
-                         "selection_id", "outcome", "bookmaker", "early", "future", "accepted_at", "amount", "odds"):
+                         "selection_id", "outcome", "bookmaker", "alias", "decimal_time", "early", "future",
+                         "accepted_at", "amount", "odds"):
                 sequences += 1
                 eid = f"{phase}-{outcome}-{case}"
                 sm, _ = _reach_state(ex, journal, eid, f"LEG{phase}_UNCERTAIN")
@@ -3456,6 +3470,7 @@ def verify_submission_proofs(ex: Any, stats: VerifierStats) -> None:
                 changes = {
                     "wrong_kind": {"evidence_type": "provider_rejection_receipt" if filled else "provider_receipt"},
                     "intent": {"intent_id": "unrelated"}, "ticket": {"ticket_id": "different"},
+                    "alias": {"bookmaker": proof.bookmaker + "2"}, "decimal_time": {"observed_at": Decimal(T0+6)},
                     "bookmaker": {"bookmaker": "Tipos"}, "early": {"observed_at": T0},
                     "future": {"observed_at": T0+8}, "accepted_at": {"accepted_at": T0+3},
                     "amount": {"accepted_cents": 1}, "odds": {"accepted_odds": "1.01"},
@@ -3478,6 +3493,46 @@ def verify_submission_proofs(ex: Any, stats: VerifierStats) -> None:
                 stats.check(len(journal.list_intents(eid)) == phase, suite, eid, "unexpected new intent")
                 journal.verify_execution_integrity(eid)
                 transitions += len(journal.list_entries(eid))
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
+def verify_receipt_replay_and_refund(ex: Any, stats: VerifierStats) -> None:
+    suite = "receipt_replay_and_refund"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    with ex.ExecutionJournal(":memory:") as j:
+        for action in ("confirm_leg1", "cap_leg1", "confirm_leg2"):
+            sequences += 1
+            sm, _ = _reach_state(ex, j, action, "LEG2_SUBMITTING" if action.endswith("2") else "LEG1_SUBMITTING")
+            cents = sm.runtime["leg2_recalc_cents" if action.endswith("2") else "planned_leg1_cents"]
+            fill = dict(ticket_id="ticket", accepted_cents=cents-int(action == "cap_leg1"),
+                        accepted_odds="2.10", accepted_at=T0+7)
+            first = getattr(sm, action)(action, T0+7, **fill)
+            try:
+                replay = getattr(sm, action)(action, T0+6, **fill)
+                ok = replay.replayed and not replay.external_submit_allowed and replay.seq == first.seq
+            except ValueError:
+                ok = False
+            stats.check(ok, suite, action, "clock rollback broke committed replay")
+            transitions += len(j.list_entries(action))
+        for recover, part, fault in itertools.product((False, True), ("refund", "cancel"), ("alias", "ms", "future")):
+            sequences += 1
+            eid = f"{recover}-{part}-{fault}"
+            sm, _ = _reach_state(ex, j, eid, "STORNO_UNCERTAIN" if recover else "STORNO_SUBMITTING")
+            cp, lr = _valid_cancel_proof(ex, sm, T0+9), _valid_ledger_refund(ex, sm, T0+9)
+            ts = (T0+9)*1000 if fault == "ms" else T0+10
+            if part == "cancel":
+                cp = replace(cp, bookmaker=cp.bookmaker+"2") if fault == "alias" else replace(cp, cancelled_at=ts)
+            else:
+                lr = replace(lr, bookmaker=lr.bookmaker+"2") if fault == "alias" else replace(lr, confirmed_at=ts)
+            finish = sm.reconcile_storno if recover else sm.confirm_storno
+            try:
+                finish(eid, T0+9, cancellation_proof=cp, ledger_refund=lr)
+            except ex.StornoConfirmationError:
+                pass
+            stats.check(sm.state.value in ("STORNO_SUBMITTING", "STORNO_UNCERTAIN"), suite, eid,
+                        "accepted an unbound cancellation or refund")
+            transitions += len(j.list_entries(eid))
     stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
 
 
@@ -3610,6 +3665,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_protected_hedge(ex, stats)
                 verify_recovered_protection(ex, stats)
                 verify_submission_proofs(ex, stats)
+                verify_receipt_replay_and_refund(ex, stats)
                 verify_recorded_expiry(ex, stats)
                 verify_pilot_order(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"

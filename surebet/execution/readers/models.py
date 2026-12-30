@@ -953,7 +953,8 @@ class TicketIdCancelledProof:
     source_url: str = ""
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        # Validate the route without overwriting the name on the proof.
+        canonical_bookmaker(self.bookmaker)
         if not _is_finite_number(self.cancelled_at):
             raise ValueError("TicketIdCancelledProof.cancelled_at must be a finite number")
 
@@ -985,7 +986,7 @@ class LedgerCreditProof:
     raw_description: str = ""
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        canonical_bookmaker(self.bookmaker)
         if isinstance(self.refunded_cents, bool) or not isinstance(self.refunded_cents, int):
             raise TypeError("LedgerCreditProof.refunded_cents must be an int")
         if not _is_finite_number(self.confirmed_at):

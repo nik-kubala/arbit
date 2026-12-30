@@ -142,7 +142,7 @@ from .pilot_store import (
     _SyncRead,
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
-from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after
+from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after, _is_receipt_time
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
 
 log = logging.getLogger("surebet.execution.pilot_engine")
@@ -1744,12 +1744,17 @@ def _resolve_leg1_storno_deadline(
     ticket_deadline_at: float | None = None,
     prior_deadline_at: float | None = None,
     storno_activated: bool | None = None,
+    window_seconds: int | float | None = None,
+    submitted_at: float | None = None,
 ) -> float | None:
     """Compute effective Leg 1 storno deadline without TypeError on conditional (`None`) windows."""
     canon = canonical_bookmaker(bookmaker)
     cap = LIVE_CAPABILITIES.get(canon)
     if cap is None or not cap.online_cancel_supported:
         return None
+    if not _is_receipt_time(accepted_at) or any(t is not None and not _is_receipt_time(t)
+            for t in (ticket_deadline_at, prior_deadline_at, event_start_at, window_seconds, submitted_at)):
+        raise ValueError("Invalid storno terms")
     # Resolve missing ticket terms before applying a plan/preparation bound.
     if cap.cancel_conditional and ticket_deadline_at is None:
         if storno_activated is not True or not evaluate_storno_window(
@@ -1759,7 +1764,11 @@ def _resolve_leg1_storno_deadline(
     fixed = _deadline_after(accepted_at, cap.cancel_window_sec) if cap.cancel_window_sec is not None else None
     if fixed is None and ticket_deadline_at is None:
         return None
-    limits = (fixed, ticket_deadline_at, prior_deadline_at, event_start_at)
+    # A duration limits independently established protection. It is not a ticket deadline.
+    duration_cap = _deadline_after(accepted_at, window_seconds) if window_seconds is not None else None
+    skew_cap = (_conditional_deadline(canon, accepted_at) if cap.cancel_conditional
+                and submitted_at is not None and accepted_at < submitted_at else None)
+    limits = (fixed, ticket_deadline_at, prior_deadline_at, event_start_at, duration_cap, skew_cap)
     return min(require_finite_ts(t, "storno_limit") for t in limits if t is not None)
 
 
@@ -1774,6 +1783,9 @@ def _remaining_storno_sec(
 ) -> float | None:
     if accepted_at is None:
         return None
+    if (not _is_receipt_time(accepted_at) or not _is_receipt_time(now_ts)
+            or any(t is not None and not _is_receipt_time(t) for t in (event_start_at, ticket_deadline_at))):
+        return 0.0
     canon = canonical_bookmaker(bookmaker)
     cap = LIVE_CAPABILITIES.get(canon)
     if cap is None or not cap.online_cancel_supported:
@@ -3871,7 +3883,7 @@ class PilotEngine:
                 assert p1_res is not None and p2_res is not None
                 prep1, prep2 = p1_res, p2_res
 
-            clock_now = max(clock_now, prep1.observed_at, prep2.observed_at)
+            clock_now = max(clock_now, self._now())
             self._refresh_session_from_prepare_meta(book1, prep1, clock_now)
             self._refresh_session_from_prepare_meta(book2, prep2, clock_now)
             for detail, prep in zip(leg_details, (prep1, prep2)):
@@ -3896,6 +3908,9 @@ class PilotEngine:
                 if snapshot.active_attempt_id != attempt_id:
                     raise PilotConflictError("attempt_not_active", "Pilot attempt is no longer active")
                 reasons: list[str] = []
+                if any(t is not None and not _is_receipt_time(t) for t in (
+                        leg1_in.ticket_storno_deadline_at, prep1.ticket_storno_deadline_at, ev_start_l1)):
+                    reasons.append("invalid_storno_time")
                 if access_stopped():
                     reasons.append("access_stop")
                 if not is_dry_run and snapshot.dry_run:
@@ -4258,7 +4273,12 @@ class PilotEngine:
                         dry_run=True,
                         audit=audit,
                     )
-                    clock_now = max(clock_now, sub1_dry.observed_at)
+                    clock_now = max(clock_now, self._now())
+                    if sub1_dry.status == PilotSubmitStatus.DRY_RUN_STOPPED and (
+                            not _is_receipt_time(sub1_dry.observed_at) or sub1_dry.observed_at > clock_now):
+                        sub1_dry = replace(sub1_dry, status=PilotSubmitStatus.UNCERTAIN, reason="invalid_dry_observation")
+                    if sub1_dry.status == PilotSubmitStatus.UNCERTAIN:
+                        leg_details[0]["submit_identity"] = sub1_dry.audit_identity(leg1_in)
                     leg1_outcome_label = sub1_dry.status.value
                     if sub1_dry.anomaly_code in CRITICAL_HALT_ANOMALIES or sub1_dry.status != PilotSubmitStatus.DRY_RUN_STOPPED:
                         final_anomaly = (
@@ -4310,7 +4330,12 @@ class PilotEngine:
                             dry_run=True,
                             audit=audit,
                         )
-                        clock_now = max(clock_now, sub2_dry.observed_at)
+                        clock_now = max(clock_now, self._now())
+                        if sub2_dry.status == PilotSubmitStatus.DRY_RUN_STOPPED and (
+                                not _is_receipt_time(sub2_dry.observed_at) or sub2_dry.observed_at > clock_now):
+                            sub2_dry = replace(sub2_dry, status=PilotSubmitStatus.UNCERTAIN, reason="invalid_dry_observation")
+                        if sub2_dry.status == PilotSubmitStatus.UNCERTAIN:
+                            leg_details[1]["submit_identity"] = sub2_dry.audit_identity(leg2_in)
                         leg2_outcome_label = sub2_dry.status.value
                         if sub2_dry.anomaly_code in CRITICAL_HALT_ANOMALIES or sub2_dry.status != PilotSubmitStatus.DRY_RUN_STOPPED:
                             final_anomaly = (
@@ -4579,19 +4604,21 @@ class PilotEngine:
                 selection_id=leg1_in.selection_id,
             )
             sub1: PilotSubmitResult = fortuna.submit_leg(request1, dry_run=False, audit=audit)
-            sub1 = sub1.bind(request1, LegRole.LEG1)
+            received = self._now()
+            clock_now = max(clock_now, received)
+            sub1 = sub1.bind(request1, LegRole.LEG1, received=received)
             if sub1.status == PilotSubmitStatus.UNCERTAIN:
+                leg1_ticket_id = sub1.ticket_id
                 leg_details[0]["submit_identity"] = sub1.audit_identity(leg1_in)
             leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value)
             observed_s1 = sub1.accepted_cents
             self.store.observe_submit(attempt_id, "LEG1", observed_s1, leg_details[0]['timeline'])
-            if sub1.bookmaker != book1:
+            if sub1.status != PilotSubmitStatus.UNCERTAIN and sub1.bookmaker != book1:
                 raise ValueError("leg1_submit_identity_mismatch")
             l1_confirmed_mono = time.monotonic()
             wf_live_submit["leg1_submit_ms"] = round(max(0.0, (l1_confirmed_mono - l1_submit_mono_t0) * 1000.0), 2)
             if sub1.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub1.ticket_id:
                 wf_live_submit["leg1_confirmed_at"] = _wf_now()
-            clock_now = max(clock_now, sub1.observed_at)
             if LIVE_CAPABILITIES[book1].cancel_conditional or sub1.storno_activated is not None:
                 leg1_storno_activated = leg1_storno_activated is True and sub1.storno_activated is True
 
@@ -4751,8 +4778,9 @@ class PilotEngine:
                 ticket_deadline_at=sub1.ticket_storno_deadline_at,
                 prior_deadline_at=leg1_ticket_deadline_at,
                 storno_activated=leg1_storno_activated,
+                window_seconds=sub1.storno_window_seconds,
+                submitted_at=leg1_submitted_at,
             )
-            clock_now = max(clock_now, leg1_acc_at)
 
             # Stop before recording an anomalous fill; still preserve actual spend.
             if leg1_acc_cents > planned_s1 or leg1_acc_cents > max_stake_cents:
@@ -5030,7 +5058,7 @@ class PilotEngine:
                             log.warning("Audit record_step failed during leg2 prepare exception: %s", type(audit_exc).__name__)
                         sm.fail_leg2_prepare(next_cmd("fail_leg2_exc"), clock_now, reason=deferred_halt_reason)
                     else:
-                        clock_now = max(clock_now, prep2.observed_at)
+                        clock_now = max(clock_now, self._now())
                         leg2_obs_odds = prep2.live_odds
                         if prep2.anomaly_code in CRITICAL_HALT_ANOMALIES:
                             deferred_halt_anomaly = prep2.anomaly_code
@@ -5039,7 +5067,7 @@ class PilotEngine:
                             leg2_outcome_label = prep2.anomaly_code.value.upper()
                             sm.fail_leg2_prepare(next_cmd("fail_leg2_anom"), clock_now, reason=deferred_halt_reason)
                         elif (prep2.status in (PrepareStatus.REJECTED, PrepareStatus.UNCERTAIN, PrepareStatus.CAPPED)
-                              or prep2.bookmaker != book2 or prep2.observed_at < leg1_acc_at
+                              or prep2.bookmaker != book2 or not leg1_acc_at <= prep2.observed_at <= clock_now
                               or prep2.live_odds is None or prep2.live_odds < floor2
                               or (prep2.max_stake_cents is not None and prep2.max_stake_cents < req_s2)):
                             leg2_outcome_label = prep2.status.value
@@ -5189,7 +5217,7 @@ class PilotEngine:
                                                 log.warning("Audit record_step failed during leg2 reprepare exception: %s", type(audit_exc).__name__)
                                             sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_exc"), clock_now, reason=deferred_halt_reason)
                                         else:
-                                            clock_now = max(clock_now, prep2_re.observed_at)
+                                            clock_now = max(clock_now, self._now())
                                             if prep2_re.live_odds is not None:
                                                 leg2_obs_odds = prep2_re.live_odds
                                             re_meta_cents = _parse_minor_cents(prep2_re.metadata.get("prepared_stake_cents"))
@@ -5204,7 +5232,7 @@ class PilotEngine:
                                                 sm.fail_leg2_prepare(next_cmd("fail_leg2_reprep_anom"), clock_now, reason=deferred_halt_reason)
                                             elif (prep2_re.status != PrepareStatus.READY or prep2_re.live_odds is None
                                                   or prep2_re.live_odds < prep2.live_odds or prep2_re.bookmaker != book2
-                                                  or prep2_re.observed_at < prep2.observed_at
+                                                  or not prep2.observed_at <= prep2_re.observed_at <= clock_now
                                                   or (prep2_re.max_stake_cents is not None
                                                       and prep2_re.max_stake_cents < recalc_s2)):
                                                 leg2_outcome_label = f"REPREP_{prep2_re.status.value}"
@@ -5394,13 +5422,16 @@ class PilotEngine:
                                         selection_id=leg2_in.selection_id,
                                     )
                                     sub2: PilotSubmitResult = nike.submit_leg(request2, dry_run=False, audit=audit)
-                                    sub2 = sub2.bind(request2, LegRole.LEG2)
+                                    received = self._now()
+                                    clock_now = max(clock_now, received)
+                                    sub2 = sub2.bind(request2, LegRole.LEG2, received=received)
                                     if sub2.status == PilotSubmitStatus.UNCERTAIN:
+                                        leg2_ticket_id = sub2.ticket_id
                                         leg_details[1]["submit_identity"] = sub2.audit_identity(leg2_in)
                                     leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value)
                                     observed_s2 = sub2.accepted_cents
                                     self.store.observe_submit(attempt_id, "LEG2", observed_s2, leg_details[1]['timeline'])
-                                    if sub2.bookmaker != book2:
+                                    if sub2.status != PilotSubmitStatus.UNCERTAIN and sub2.bookmaker != book2:
                                         raise ValueError("leg2_submit_identity_mismatch")
                                     l2_done_mono = time.monotonic()
                                     if wf_live_submit is not None:
@@ -5409,7 +5440,6 @@ class PilotEngine:
                                         )
                                         if sub2.status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED) and sub2.ticket_id:
                                             wf_live_submit["leg2_confirmed_at"] = _wf_now()
-                                    clock_now = max(clock_now, sub2.observed_at)
                                     has_l2_fill = bool(
                                         sub2.ticket_id and sub2.accepted_cents and sub2.accepted_odds and sub2.accepted_at is not None
                                     )
@@ -5417,9 +5447,7 @@ class PilotEngine:
                                         leg2_ticket_id = str(sub2.ticket_id)
                                         leg2_acc_cents = int(sub2.accepted_cents)
                                         leg2_acc_odds = sub2.accepted_odds
-                                        # Guard against slight bookmaker clock skew behind local submitted_at
-                                        leg2_acc_at = max(float(sub2.accepted_at), float(leg2_submitted_at))
-                                        clock_now = max(clock_now, leg2_acc_at)
+                                        leg2_acc_at = float(sub2.accepted_at)
                                         is_leg2_capped = (sub2.status == PilotSubmitStatus.CAPPED) or (leg2_acc_cents < s2_sub)
                                         leg2_outcome_label = "PARTIAL_ACCEPT" if is_leg2_capped else "ACCEPTED"
 
@@ -5861,7 +5889,7 @@ class PilotEngine:
                     dry_run=False,
                     audit=audit,
                 )
-                clock_now = max(clock_now, cres.observed_at)
+                clock_now = max(clock_now, self._now())
                 storno_confirmed, storno_status_label, st_anom, st_reason = self._handle_storno_result(
                     sm=sm,
                     fortuna=fortuna,
@@ -6403,6 +6431,11 @@ class PilotEngine:
     ) -> tuple[bool, str, PilotAnomalyCode, str]:
         """Validate storno response + strict dual-proof confirmation (0 retries on UNCERTAIN)."""
         book1 = sm.leg1.bookmaker
+        if (cres.bookmaker != book1 or cres.ticket_id != leg1_ticket_id
+                or not _is_receipt_time(cres.observed_at) or not leg1_acc_at <= cres.observed_at <= clock_now):
+            sm.mark_storno_uncertain(next_cmd("bad_cancel"), clock_now, reason="unbound_cancel")
+            sm.reconcile_storno(next_cmd("esc_bad_cancel"), clock_now, escalate_reason="unbound_cancel")
+            return (False, "STORNO_UNCERTAIN", PilotAnomalyCode.UNCERTAIN, "unbound_cancel")
         if cres.status in (
             PilotCancelStatus.REJECTED_WINDOW_EXPIRED,
             PilotCancelStatus.REJECTED_UNAVAILABLE,
@@ -6481,7 +6514,11 @@ class PilotEngine:
                     ),
                     audit=audit,
                 )
-                clock_now = max(clock_now, qres.observed_at)
+                clock_now = max(clock_now, self._now())
+                if (qres.bookmaker != book1 or qres.ticket_id != leg1_ticket_id
+                        or not _is_receipt_time(qres.observed_at) or not leg1_acc_at <= qres.observed_at <= clock_now):
+                    sm.reconcile_storno(next_cmd("esc_bad_query"), clock_now, escalate_reason="unbound_query")
+                    return (False, "STORNO_UNCERTAIN", PilotAnomalyCode.UNCERTAIN, "unbound_query")
                 if qres.anomaly_code in CRITICAL_HALT_ANOMALIES:
                     reason = qres.reason or qres.anomaly_code.value
                     sm.reconcile_storno(next_cmd("esc_poll_anomaly"), clock_now, escalate_reason=reason)

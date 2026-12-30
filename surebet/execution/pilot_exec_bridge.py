@@ -57,7 +57,6 @@ from .pilot_contracts import (
     PilotSessionStatus,
     PilotSubmitRequest,
     PilotSubmitResult,
-    PilotSubmitStatus,
     PilotTicketStatusResult,
     PilotUnavailableError,
     SessionHealthResult,
@@ -69,8 +68,8 @@ from .pilot_contracts import (
     _coerce_anomaly_code,
     _coerce_cancel_status,
     _coerce_prepare_status,
-    _coerce_submit_status,
-    _submit_amount,
+    parse_submit_receipt,
+    receipt_deadline,
     _parse_minor_cents,
     coerce_exact_odds,
     sanitize_pilot_payload,
@@ -286,10 +285,10 @@ def _build_dual_proof_from_dict(raw_ev: Any) -> DualProofCancellationEvidence:
     if isinstance(raw_cp, Mapping):
         try:
             cp = CancellationProof(
-                ticket_id=str(raw_cp.get("ticket_id") or ""),
-                bookmaker=str(raw_cp.get("bookmaker") or ""),
+                ticket_id=raw_cp.get("ticket_id"),
+                bookmaker=raw_cp.get("bookmaker"),
                 cancellation_ref=str(raw_cp.get("cancellation_ref") or ""),
-                cancelled_at=float(raw_cp.get("cancelled_at")),
+                cancelled_at=raw_cp.get("cancelled_at"),
                 evidence_type=str(raw_cp.get("evidence_type") or "provider_cancellation_receipt"),
             )
         except Exception:
@@ -299,11 +298,11 @@ def _build_dual_proof_from_dict(raw_ev: Any) -> DualProofCancellationEvidence:
     if isinstance(raw_lr, Mapping):
         try:
             lr = LedgerRefundConfirmation(
-                ticket_id=str(raw_lr.get("ticket_id") or ""),
-                bookmaker=str(raw_lr.get("bookmaker") or ""),
+                ticket_id=raw_lr.get("ticket_id"),
+                bookmaker=raw_lr.get("bookmaker"),
                 ledger_entry_id=str(raw_lr.get("ledger_entry_id") or ""),
-                refunded_cents=int(raw_lr.get("refunded_cents")),
-                confirmed_at=float(raw_lr.get("confirmed_at")),
+                refunded_cents=raw_lr.get("refunded_cents"),
+                confirmed_at=raw_lr.get("confirmed_at"),
                 currency=str(raw_lr.get("currency") or "EUR"),
                 source=str(raw_lr.get("source") or "ledger_payment"),
             )
@@ -883,7 +882,10 @@ class UnixSocketBookmakerAdapter:
             status = PrepareStatus.UNCERTAIN
             sel_open = False
         obs_at = _finite_float_or_none(raw.get("observed_at")) or request.requested_at
-        dl = raw.get("ticket_storno_deadline_at", raw.get("storno_deadline_at"))
+        try:
+            dl = receipt_deadline(raw)
+        except ValueError:
+            dl, status, sel_open = None, PrepareStatus.UNCERTAIN, False
         if raw.get("max_stake_cents") is not None and max_cents is None:
             raise ValueError("Invalid stake limit")
         meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {}
@@ -1021,37 +1023,7 @@ class UnixSocketBookmakerAdapter:
         raw = resp.get("result")
         if not isinstance(raw, Mapping):
             raise PilotUnavailableError("invalid_broker_reply", "Chýba submit_leg result.")
-        obs = _finite_float_or_none(raw.get("observed_at")) or request.submitted_at
-        status = _coerce_submit_status(raw.get("status") or PilotSubmitStatus.UNCERTAIN)
-        acc_cents = _submit_amount(raw, status, request)
-        acc_odds = _dec_or_none(raw.get("accepted_odds"))
-        acc_at = _finite_float_or_none(raw.get("accepted_at"))
-        anom = _coerce_anomaly_code(raw.get("anomaly_code"))
-        if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
-            anom = PilotAnomalyCode.UNCERTAIN
-        dl = raw.get("ticket_storno_deadline_at", raw.get("storno_deadline_at"))
-        if dl is None and acc_at is not None:
-            win = raw.get("storno_window_seconds")
-            if isinstance(win, (int, float)) and not isinstance(win, bool) and win > 0:
-                dl = acc_at + float(win)
-        return PilotSubmitResult(
-            status=status,
-            bookmaker=self._bookmaker,
-            observed_at=obs,
-            ticket_id=raw.get("ticket_id") if isinstance(raw.get("ticket_id"), str) else None,
-            fixture=raw.get("fixture"),
-            market_id=raw.get("market_id"),
-            selection_id=raw.get("selection_id"),
-            outcome=raw.get("outcome"),
-            accepted_cents=acc_cents,
-            accepted_odds=acc_odds,
-            accepted_at=acc_at,
-            storno_activated=raw.get("storno_activated"),
-            ticket_storno_deadline_at=dl,
-            anomaly_code=anom,
-            reason=str(raw.get("reason") or ""),
-            metadata=dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {},
-        ).bind(request, request.leg_role, raw=raw)
+        return parse_submit_receipt(raw, request, received=time.time())
 
     def cancel_leg_online(
         self,

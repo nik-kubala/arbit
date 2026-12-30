@@ -109,7 +109,7 @@ from ..readers.selectors import (
 from ..readers import waf
 from ...session_evidence import check_navigation, http_problem, marker_problem
 from ..readers.waf import _extract_response_meta, detect_access_gate
-from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
+from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof, _is_receipt_time
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
     ActiveCdpClient,
@@ -998,7 +998,9 @@ class SubmitLegResult:
             raise TypeError("SubmitLegResult.dry_run must be a bool")
         if not isinstance(self.anomaly_code, AnomalyCode):
             raise TypeError("SubmitLegResult.anomaly_code must be an AnomalyCode")
-        object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        # A routing alias must not overwrite the name on the response before binding.
+        if type(self.bookmaker) is not str or not self.bookmaker.strip():
+            raise ValueError("SubmitLegResult.bookmaker must be a non-empty string")
         if self.ticket_id is not None:
             if not isinstance(self.ticket_id, str):
                 raise TypeError("SubmitLegResult.ticket_id must be a str or None")
@@ -1032,32 +1034,35 @@ class SubmitLegResult:
         meta["adapter_submit_status"] = self.status.value
         meta["anomaly_code"] = self.anomaly_code.value
         meta["dry_run"] = self.dry_run
-        if self.status == AdapterSubmitStatus.ACCEPTED:
+        if not _is_receipt_time(self.observed_at):
             return CoreSubmitLegResult(
-                status=SubmitStatus.ACCEPTED,
-                bookmaker=self.bookmaker,
-                observed_at=self.observed_at,
-                ticket_id=self.ticket_id,
-                accepted_cents=self.accepted_stake_cents,
-                accepted_odds=self.accepted_odds,
-                accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
-                ticket_storno_deadline_at=self.storno_deadline_at,
-                reason=self.reason or "accepted",
-                metadata=meta,
+                status=SubmitStatus.UNCERTAIN, bookmaker=self.bookmaker, observed_at=None,
+                ticket_id=self.ticket_id, accepted_cents=self.accepted_stake_cents, accepted_odds=self.accepted_odds,
+                reason="invalid_observation", metadata=meta,
             )
-        if self.status == AdapterSubmitStatus.CAPPED:
+        if self.status in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED):
+            # The core DTO normalizes names. Never let that turn a foreign fill
+            # into a canonical one or substitute observation for acceptance.
+            if (self.bookmaker != canonical_bookmaker(self.bookmaker)
+                    or not _is_receipt_time(self.accepted_at) or not _is_receipt_time(self.observed_at)
+                    or self.accepted_at > self.observed_at
+                    or (self.storno_deadline_at is not None and not _is_receipt_time(self.storno_deadline_at))):
+                return CoreSubmitLegResult(
+                    status=SubmitStatus.UNCERTAIN, bookmaker=self.bookmaker, observed_at=self.observed_at,
+                    ticket_id=self.ticket_id, accepted_cents=self.accepted_stake_cents, accepted_odds=self.accepted_odds,
+                    reason="unbound_fill", metadata=meta,
+                )
             return CoreSubmitLegResult(
-                status=SubmitStatus.CAPPED,
+                status=SubmitStatus(self.status.value),
                 bookmaker=self.bookmaker,
                 observed_at=self.observed_at,
                 ticket_id=self.ticket_id,
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
-                accepted_at=self.accepted_at or self.observed_at,
+                accepted_at=self.accepted_at,
                 storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
                 ticket_storno_deadline_at=self.storno_deadline_at,
-                reason=self.reason or "capped",
+                reason=self.reason or self.status.value.lower(),
                 metadata=meta,
             )
         # This conversion has no request to bind a provider refusal against.
@@ -1075,6 +1080,8 @@ class SubmitLegResult:
             bookmaker=self.bookmaker,
             observed_at=self.observed_at,
             ticket_id=self.ticket_id,
+            accepted_cents=self.accepted_stake_cents,
+            accepted_odds=self.accepted_odds,
             reason=self.reason or "uncertain",
             metadata=meta,
         )
@@ -5682,10 +5689,11 @@ class BaseBrowserExecutionAdapter:
                         or _norm_ci(el.inner_text()) not in ("", "rejected")
                         or any(el.get_attribute(k) is not None for k in (
                             "data-id", "data-stake-cents", "data-stake", "data-odds", "data-accepted-at",
-                            "data-storno-activated", "data-storno-deadline"))
+                            "data-storno-activated", "data-storno-deadline", "data-storno-window-seconds"))
                         or any(el.query_all(sel) for sel in (
                             "[data-intent-id]", "[data-ticket-status]", "[data-status]", "[data-stake-cents]",
-                            "[data-stake]", "[data-odds]", "[data-accepted-at]",
+                            "[data-stake]", "[data-odds]", "[data-accepted-at]", "[data-storno-activated]",
+                            "[data-storno-deadline]", "[data-storno-window-seconds]",
                             *TICKET_ID_SUBSELECTORS, *TICKET_ODDS_SUBSELECTORS,
                             *TICKET_STAKE_SUBSELECTORS, *TICKET_STATUS_SUBSELECTORS))):
                     parsed_status = TicketReadStatus.UNKNOWN
@@ -6556,7 +6564,6 @@ class BaseBrowserExecutionAdapter:
                     outcome=receipt.get("outcome"),
                     intent_id=receipt.get("intent_id"),
                     observed_odds=live_odds,
-                    storno_window_seconds=self.storno_window_seconds,
                     submit_selector=sub_sel,
                     submit_xy=submit_xy,
                     anomaly_code=AnomalyCode.NONE,
@@ -6996,7 +7003,15 @@ class BaseBrowserExecutionAdapter:
             raise TypeError("cancel_leg_online(dry_run=...) must be a strict bool")
 
         raw_ticket_id: Any = ticket_id
+        # Check both sources before a conversion or min() can hide an invalid limit.
+        if any(t is not None and not _is_receipt_time(t) for t in (
+                accepted_at, placed_at, requested_at, ticket_storno_deadline_at, event_start_at, now_ts)):
+            raise ValueError("Invalid cancellation time")
         if not isinstance(ticket_id, str) and hasattr(ticket_id, "ticket_id"):
+            for name in ("accepted_at", "placed_at", "requested_at", "ticket_storno_deadline_at", "event_start_at"):
+                value = getattr(ticket_id, name, None)
+                if value is not None and not _is_receipt_time(value):
+                    raise ValueError("Invalid cancellation request time")
             req_bm = getattr(ticket_id, "bookmaker", None)
             if req_bm is not None and canonical_bookmaker(str(req_bm)) != self._bookmaker:
                 raise ValueError(
@@ -7079,8 +7094,7 @@ class BaseBrowserExecutionAdapter:
             )
 
         deadline = ticket_storno_deadline_at
-        if deadline is not None and (type(deadline) not in (int, float) or not math.isfinite(deadline)
-                                     or eff_accepted_at_arg is None):
+        if deadline is not None and eff_accepted_at_arg is None:
             raise ValueError("Invalid ticket cancellation limit")
         if eff_accepted_at_arg is not None:
             win_status = evaluate_storno_window(

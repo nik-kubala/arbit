@@ -671,7 +671,9 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         from unittest.mock import Mock
 
         for index, book in enumerate(("FortunaSK", "NikeSK")):
-            for fault in ("foreign", "absent", "intent", "ticket", "missing_press", "late", "stale", "bound", "old_fill"):
+            for fault in ("foreign", "absent", "intent", "ticket", "missing_press", "late", "stale", "bound",
+                          "old_fill", "stale_fill", "future_fill", "no_press_fill", "bound_fill",
+                          "alias_fill", "alias_refusal", "shadowed_deadline"):
                 with self.subTest(book=book, fault=fault):
                     h = EXEC_BROKER.ExecBrokerHandler.__new__(EXEC_BROKER.ExecBrokerHandler)
                     h._active_dry_run = False
@@ -693,13 +695,24 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
                     def refuse(*args, **kwargs):
                         trace = adapter._submit_trace
-                        if fault != "missing_press":
+                        if fault not in ("missing_press", "no_press_fill"):
                             self.assertTrue(trace.authorize() and trace.before_press())
-                        if fault == "old_fill":
-                            return SubmitLegResult(AdapterSubmitStatus.ACCEPTED, book, False, time.time(),
+                        if fault == "alias_refusal":
+                            return SubmitLegResult(AdapterSubmitStatus.REJECTED, book + "2", False, time.time(),
+                                fixture="f", market_id="m", selection_id="s", outcome="home", intent_id="intent")
+                        if fault == "shadowed_deadline":
+                            at = time.time()
+                            return SimpleNamespace(status=AdapterSubmitStatus.ACCEPTED, bookmaker=book, dry_run=False,
+                                observed_at=at, accepted_at=at, ticket_id="ticket", accepted_stake_cents=500,
+                                accepted_odds=Decimal("2.10"), fixture="f", market_id="m", selection_id="s",
+                                outcome="home", intent_id="intent", storno_deadline_at=None, ticket_storno_deadline_at=at)
+                        if fault.endswith("_fill"):
+                            at = time.time() + {"stale_fill": -1, "future_fill": 1}.get(fault, 0)
+                            reported = book + "2" if fault == "alias_fill" else book
+                            return SubmitLegResult(AdapterSubmitStatus.ACCEPTED, reported, False, at,
                                 ticket_id="ticket", accepted_stake_cents=500, accepted_odds=Decimal("2.10"),
-                                accepted_at=time.time(), fixture="f", market_id="m", selection_id="s",
-                                outcome="home", intent_id="other")
+                                accepted_at=at, fixture="f", market_id="m", selection_id="s",
+                                outcome="home", intent_id="other" if fault == "old_fill" else "intent")
                         return SimpleNamespace(status=AdapterSubmitStatus.REJECTED, bookmaker=book, dry_run=False,
                             observed_at=time.time() + {"late": 60, "stale": -1}.get(fault, 0),
                             fixture="f", market_id="m", outcome="home",
@@ -714,8 +727,11 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     req = dict(attempt_id="offline", dry_run=False, request=request, _proof=lambda: True)
                     out = h._run_bookmaker_op("submit_leg", req, (book,), "offline", h._active_audit_session)
                     self.assertEqual(adapter.submit_leg.call_count, 1)
-                    self.assertEqual(out["result"]["status"], "REJECTED" if fault == "bound" else "UNCERTAIN")
-                    self.assertEqual(h._first_accepted, bool(index))
+                    expected = {"bound": "REJECTED", "bound_fill": "ACCEPTED", "shadowed_deadline": "ACCEPTED"}.get(fault, "UNCERTAIN")
+                    self.assertEqual(out["result"]["status"], expected)
+                    if fault == "shadowed_deadline":
+                        self.assertEqual(out["result"]["storno_deadline_at"], out["result"]["accepted_at"])
+                    self.assertEqual(h._first_accepted, bool(index) or expected == "ACCEPTED")
                     self.assertNotIn(book, h._submit_ready)
 
     def test_expired_or_backdated_storno_never_reaches_adapter(self):
@@ -1690,7 +1706,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
                     exec_client=ec,
                     env=live_env,
-                    clock=lambda: now_ts,
+                    clock=lambda: t_live[0],
                 )
                 opp = _warm_request(now_ts)
                 assert opp is not None

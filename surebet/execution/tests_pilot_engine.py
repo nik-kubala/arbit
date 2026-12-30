@@ -845,6 +845,18 @@ class TestSessionBookmakers(unittest.TestCase):
 
 
 class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
+    def test_invalid_press_preserves_exposure_without_changing_the_claim_time(self):
+        with PilotStore(":memory:", env={}, clock=lambda: T0) as store:
+            store.reserve_attempt(attempt_id="a", execution_id="pair", mode="DRY_RUN", started_at=T0,
+                                  match_name="A - B", sport="soccer", market="h2h", unverified_pilot_override=False)
+            with store._conn:
+                store._conn.execute("INSERT INTO pilot_submit_intents VALUES('a','LEG1',?,'intent','FortunaSK',"
+                                    "500,?,NULL,NULL)", ("a"*64, T0))
+            with self.assertRaises(ValueError):
+                store.observe_submit("a", "LEG1", 600, [{"kind": "submit_press", "at": T0*1000}])
+            claim, = store.pending_submits()
+            self.assertEqual((claim["observed_cents"], claim["submitted_at"], claim["outcome"]), (600, T0, None))
+
     def test_phase_b_offline_guard_untouched_and_pilot_env_fail_closed(self) -> None:
         # Frozen Phase B offline guard MUST keep raising LiveExecutionForbiddenError
         for val in ("1", "true", "yes"):
@@ -1003,6 +1015,32 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
 
 
 class TestPilotEngineExecutionFlows(unittest.TestCase):
+    def test_dry_receipt_never_sets_local_time_or_loses_attempt_audit(self):
+        for phase in (0, 1):
+            for ts in (T0+900, T0*1000, 253402300799):
+                with self.subTest(phase=phase, ts=ts), _tmp_root() as tmp:
+                    class Future(MockPilotAdapter):
+                        def submit_leg(self, request, *, dry_run=True, audit=None):
+                            assert dry_run
+                            result = super().submit_leg(request, dry_run=True, audit=audit)
+                            return replace(result, observed_at=ts, status=PilotSubmitStatus.UNCERTAIN)
+
+                    adapters = [(Future if i == phase else MockPilotAdapter)(book, emit_screenshots=False)
+                                for i, book in enumerate(("FortunaSK", "NikeSK"))]
+                    env = {"PHASE_B_LIVE_EXECUTION": "0"}
+                    audit = PilotAuditStore(Path(tmp) / "audit")
+                    with PilotStore(":memory:", env=env, clock=lambda: T0) as store, ExecutionJournal(":memory:") as j:
+                        engine = PilotEngine(store, j, audit, fortuna_adapter=adapters[0], nike_adapter=adapters[1],
+                                             env=env, clock=lambda: T0)
+                        engine.update_config({"mode": "dry_run"})
+                        res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                        self.assertTrue(res.halt_triggered)
+                        self.assertFalse(j.list_intents(res.execution_id))
+                        self.assertTrue(all(entry.recorded_at <= T0 for entry in j.list_entries(res.execution_id)))
+                        self.assertEqual(store.get_attempt(res.attempt_id)["finished_at"], T0)
+                        summary = json.loads((audit.audit_root / res.attempt_id / "attempt.json").read_text())
+                        self.assertEqual(summary["finished_at"], T0)
+
     def test_unverified_receipt_on_either_adapter_prevents_both_live_submits(self):
         for phase in (1, 2):
             with self.subTest(phase=phase), _tmp_root() as tmp:
@@ -1114,7 +1152,7 @@ class TestPilotEngineExecutionFlows(unittest.TestCase):
                             ids = (("fx-f-101", "mkt-f-1", "sel-f-1", "over") if phase == "LEG1"
                                    else ("fx-n-202", "mkt-n-1", "sel-n-2", "under"))
                             return PilotSubmitResult(PilotSubmitStatus.REJECTED, self.bookmaker,
-                                request.submitted_at + {"stale": -1, "late": 60}.get(fault, 0.1),
+                                request.submitted_at + {"stale": -1, "late": 60}.get(fault, 0),
                                 fixture=ids[0], market_id=ids[1], selection_id=ids[2], outcome=ids[3],
                                 intent_id={"absent": None, "intent": "foreign"}.get(fault, f"pilot-{audit.attempt_id}:{phase}"),
                                 ticket_storno_deadline_at=T0 + 100 if fault == "deadline" else None,
@@ -2042,6 +2080,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
         self.assertEqual(str(PilotSessionStatus.LOGGED_IN), "logged_in")
         self.assertEqual(str(PilotSubmitStatus.ACCEPTED), "ACCEPTED")
 
+        local_time = [T0]
+
         class _AgHealth(str, Enum):
             HEALTHY = "HEALTHY"
             CHALLENGE_2FA = "CHALLENGE_2FA"
@@ -2147,6 +2187,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 if dry_run:
                     return _ShadowSubmitResp(status=_AgSubmit.DRY_RUN_HALT, ticket_id=None, accepted_stake_cents=None)
                 assert pilot_guard is not None and pilot_guard["armed"]
+                local_time[0] = T0 + 2
                 return _ShadowSubmitResp(status=_AgSubmit.ACCEPTED, accepted_at=T0 + 2, observed_at=T0 + 2)
 
             def cancel_leg_online(
@@ -2163,6 +2204,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 audit: Any = None,
                 leg: Any = None,
             ) -> Any:
+                local_time[0] = T0 + 5
                 cancel_seen.update(
                     {
                         "ticket_id": ticket_id_or_request,
@@ -2252,7 +2294,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     pilot_guard_factory=guard_factory,
                     ledger_bridge=bridge,
                     env={PHASE_B_LIVE_EXECUTION_ENV: "1"},
-                    clock=lambda: T0,
+                    clock=lambda: local_time[0],
                 )
                 # ISO-8601 + StrEnum session update on PilotStore works cleanly
                 s_iso, _ = store.update_session_state(
@@ -2453,7 +2495,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     return PilotSubmitResult(
                         status=PilotSubmitStatus.CAPPED,
                         bookmaker=self._bookmaker,
-                        observed_at=request.submitted_at + 0.1,
+                        observed_at=request.submitted_at,
                         ticket_id=f"{'FT' if self._bookmaker == PILOT_LEG1_BOOKMAKER else 'NK'}-SKEW-1",
                         accepted_cents=request.stake_cents,  # == planned!
                         accepted_odds=request.expected_odds,
@@ -2494,7 +2536,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                     return PilotSubmitResult(
                         status=PilotSubmitStatus.REJECTED,
                         bookmaker=self._bookmaker,
-                        observed_at=request.submitted_at + 0.1,
+                        observed_at=request.submitted_at,
                         fixture="fx-f-101", market_id="mkt-f-1", selection_id="sel-f-1", outcome="over",
                         intent_id=f"pilot-{audit.attempt_id}:LEG1",
                         anomaly_code=PilotAnomalyCode.LOGGED_OUT,
@@ -2930,7 +2972,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             class _ShiftedOddsNikeAdapter(MockPilotAdapter):
                 def prepare_leg(self, request: Any, *, audit: Any = None) -> PilotPrepareResult:
                     self.prepare_calls.append(request)
-                    obs = request.requested_at + 0.1
+                    obs = request.requested_at
                     # Call #1: odds jumped 2.10 -> 2.50 (recalc changes Leg 2 stake from 700c -> 600c!)
                     # Call #2 (re-prepare): confirms READY at 2.50 with updated 600c stake
                     is_first = len(self.prepare_calls) == 1
@@ -2974,7 +3016,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     return PilotPrepareResult(
                         status=PrepareStatus.READY,
                         bookmaker=self._bookmaker,
-                        observed_at=request.requested_at + 0.1,
+                        observed_at=request.requested_at,
                         live_odds=Decimal("2.50"),
                         selection_open=True,
                         prepare_token=f"tok-bad-{len(self.prepare_calls)}",
@@ -3492,6 +3534,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             fa = MockPilotAdapter(PILOT_LEG1_BOOKMAKER)
             nike_prep_stakes: list[int] = []
             nike_submits: list[int] = []
+            local_time = [T0]
 
             class _KwargNikeBetslipAdapter:
                 adapter_name = "nike_kwarg_betslip_sim"
@@ -3520,6 +3563,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 ) -> dict[str, Any]:
                     self._call_idx += 1
                     nike_prep_stakes.append(stake_eur)
+                    local_time[0] = T0 + 0.3 * self._call_idx
                     is_first = self._call_idx == 1
                     return {
                         "status": "ODDS_DROPPED" if is_first else "READY",
@@ -3539,6 +3583,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     audit: Any = None,
                 ) -> dict[str, Any]:
                     nike_submits.append(stake_eur)
+                    local_time[0] = T0 + 0.7
                     return {
                         "status": "ACCEPTED",
                         "ticket_id": "NK-REPREP-1",
@@ -3546,13 +3591,13 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                         "selection_id": "sel-n-2", "outcome": "under",
                         "accepted_stake_cents": stake_eur * 100,
                         "accepted_odds": "2.50",
-                        "accepted_at": T0 + 0.5,
-                        "observed_at": T0 + 0.5,
+                        "accepted_at": T0 + 0.7,
+                        "observed_at": T0 + 0.7,  # Local read follows the second preparation at T0 + 0.6.
                     }
 
             na_kw = _KwargNikeBetslipAdapter()
             engine, store, journal, _, _, bt_ledger = _setup_live_engine(
-                tmp, fortuna=fa, nike=na_kw, with_real_ledger_and_telegram=True
+                tmp, fortuna=fa, nike=na_kw, with_real_ledger_and_telegram=True, now_ref=local_time
             )
             try:
                 res = engine.execute_opportunity(_make_opp(price1="2.15", price2="2.10"), now_ts=T0)

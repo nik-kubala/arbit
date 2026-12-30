@@ -181,7 +181,10 @@ Automatické riešenie alebo obchádzanie CAPTCHA / 2FA je prísne zakázané. K
 
 ## 6. Master kill-switch (hardcoded OFF) — priorita, arm a disarm
 
-**Kompatibilita storna pred LIVE:** klienta aj exec brokera nasaď spolu pri vypnutom LIVE.
+**Kompatibilita potvrdenia a storna pred LIVE:** klienta aj exec brokera nasaď spolu pri vypnutom LIVE.
+Broker overí jediný stisk a čas pozorovania do doručenia odpovede. Klient nezávisle
+overí časy a odlíši trvanie okna od absolútneho termínu podľa
+[kontraktu tiketu](../../docs/SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 Nový broker odmietne LIVE `cancel_leg_online` od starého klienta bez `requested_at` a
 `ticket_storno_deadline_at`. Starý broker tieto polia od nového klienta ignoruje, takže
 nevynúti skorší termín tiketu. Pred povolením LIVE over rovnakú revíziu oboch procesov

@@ -16,6 +16,163 @@ ROW = '[data-test="betslip-leg"]'
 FIELD = 'input[data-test="betslip-payin-input"]'
 
 
+class ReceiptBoundaryTest(unittest.TestCase):
+    def setUp(self):
+        self.t = 1797332400
+        self.ids = dict(fixture="f", market_id="m", selection_id="s", outcome="home")
+        self.fill = dict(status="ACCEPTED", bookmaker="NikeSK", accepted_at=self.t, observed_at=self.t,
+                         ticket_id="ticket", accepted_cents=500, accepted_odds="2.10", **self.ids)
+
+    def convert(self, raw, bridge, role):
+        from unittest.mock import Mock, patch
+        from ..pilot_contracts import KwargPilotAdapterWrapper, PilotSubmitRequest
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+        book = "NikeSK" if raw.get("bookmaker") != "TipsportSK" else "TipsportSK"
+        request = PilotSubmitRequest("a", "pair", "intent", "cmd", role, book, 500, Decimal("2.10"), self.t, **self.ids)
+        client = Mock()
+        if bridge == "rpc":
+            client.call.return_value = {"ok": True, "result": raw}
+            adapter = UnixSocketBookmakerAdapter(book, client)
+        else:
+            client.submit_leg.return_value = raw
+            adapter = KwargPilotAdapterWrapper(client, bookmaker=book, clock=lambda: self.t+1)
+        with patch("time.time", return_value=self.t+1):
+            return adapter.submit_leg(request, dry_run=True), request
+
+    def test_wire_faults_preserve_only_observed_exposure(self):
+        from ..adapter import LegRole
+        from ..pilot_contracts import PilotSubmitStatus
+        for bridge in ("rpc", "kwargs"):
+            for role in (LegRole.LEG1, LegRole.LEG2):
+                for fault in (dict(bookmaker="NikeSK2"), dict(status="UNCERTAIN", bookmaker="NikeSK2"),
+                              dict(observed_at=None), dict(accepted_at="invalid"), dict(accepted_at=None),
+                              dict(ticket_storno_deadline_at="invalid"), dict(dry_run=True),
+                              dict(observed_at=self.t+300, accepted_at=self.t+300),
+                              dict(observed_at=253402300799), dict(storno_window_seconds=-1),
+                              dict(storno_window_seconds="60"), dict(storno_window_seconds=float("nan")),
+                              dict(storno_deadline_at=self.t+1, ticket_storno_deadline_at=self.t+60)):
+                    with self.subTest(bridge=bridge, role=role, fault=fault):
+                        result, request = self.convert(self.fill | fault, bridge, role)
+                        self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN)
+                        self.assertEqual((result.ticket_id, result.accepted_cents), ("ticket", 500))
+                        identity = result.audit_identity(request)
+                        self.assertEqual(identity["mismatches"], ["bookmaker"] if "bookmaker" in fault else [])
+                        self.assertNotIn("NikeSK2", json.dumps(identity))
+                        self.assertTrue(identity["ticket"])
+                        self.assertIsNone(result.ticket_storno_deadline_at)
+
+    def test_wire_duration_never_grants_or_extends_protection(self):
+        from ..adapter import LegRole
+        from ..pilot_contracts import PilotSubmitStatus
+        from ..pilot_engine import _resolve_leg1_storno_deadline
+        for bridge in ("rpc", "kwargs"):
+            for window, absolute, bound in ((600, None, 30), (60, 300, 60), (60, 8, 8), (10, None, 10)):
+                with self.subTest(bridge=bridge, window=window, absolute=absolute):
+                    raw = dict(self.fill, bookmaker="TipsportSK", storno_activated=True,
+                               ticket_storno_deadline_at=None, storno_window_seconds=window,
+                               storno_deadline_at=self.t+absolute if absolute else None)
+                    result, _ = self.convert(raw, bridge, LegRole.LEG1)
+                    self.assertEqual(result.status, PilotSubmitStatus.ACCEPTED)
+                    self.assertEqual(result.ticket_storno_deadline_at, raw["storno_deadline_at"])
+                    limit = _resolve_leg1_storno_deadline("TipsportSK", self.t, event_start_at=self.t+3600,
+                        ticket_deadline_at=result.ticket_storno_deadline_at, storno_activated=result.storno_activated,
+                        window_seconds=result.storno_window_seconds)
+                    self.assertEqual(limit, self.t+bound)
+
+    def test_prepare_deadlines_preserved_or_rejected_on_conflict(self):
+        from types import SimpleNamespace
+        from ..adapter import LegRole, PrepareStatus
+        from ..pilot_contracts import PilotPrepareRequest
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+        from ..tests_pilot_warm_parallel import EXEC_BROKER
+        req = PilotPrepareRequest("a", "pair", "cmd", LegRole.LEG1, "FortunaSK", 500, Decimal("2.10"), self.t)
+        for a, b in ((None, self.t+8), (self.t+8, None), (self.t+8, self.t+60), (None, self.t*1000)):
+            raw = dict(status="READY", observed_at=self.t, bookmaker="FortunaSK", live_odds="2.10",
+                       storno_deadline_at=a, ticket_storno_deadline_at=b)
+            for serialized in (False, True):
+                with self.subTest(a=a, b=b, serialized=serialized):
+                    obj = SimpleNamespace(**raw, ready=True, observed_odds=Decimal("2.10"))
+                    wire = EXEC_BROKER._serialize_prepare_result(obj) if serialized else raw
+                    result = UnixSocketBookmakerAdapter.deserialize_prepare_result("FortunaSK", wire, req)
+                    if (a and b) or b == self.t*1000:
+                        self.assertEqual(result.status, PrepareStatus.UNCERTAIN)
+                    else:
+                        self.assertEqual(result.ticket_storno_deadline_at, self.t+8)
+
+    def test_refund_reader_preserves_the_original_name(self):
+        from ..readers.models import LedgerCreditProof, TicketIdCancelledProof
+        cp = TicketIdCancelledProof("t", "FortunaSK2", "ref", self.t).to_cancellation_proof()
+        lr = LedgerCreditProof("t", "FortunaSK2", "entry", 500, self.t).to_ledger_refund_confirmation()
+        self.assertEqual((cp.bookmaker, lr.bookmaker), ("FortunaSK2", "FortunaSK2"))
+
+    def test_expired_first_fill_cannot_be_revived_by_absolute_terms(self):
+        from ..adapter import LegRole
+        from ..pilot_contracts import PilotSubmitStatus
+        for bridge in ("rpc", "kwargs"):
+            for age in (30, self.t - 1):
+                with self.subTest(bridge=bridge, age=age):
+                    raw = dict(self.fill, bookmaker="TipsportSK", accepted_at=self.t-age,
+                               storno_activated=True, storno_deadline_at=self.t+600)
+                    result, _ = self.convert(raw, bridge, LegRole.LEG1)
+                    self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN)
+                    self.assertEqual((result.ticket_id, result.accepted_cents), ("ticket", 500))
+                    self.assertIsNone(result.ticket_storno_deadline_at)
+
+    def test_refusal_with_a_window_is_not_a_clean_refusal(self):
+        from ..adapter import LegRole
+        from ..pilot_contracts import PilotSubmitStatus
+        raw = dict(status="REJECTED", bookmaker="NikeSK", intent_id="intent", observed_at=self.t,
+                   storno_window_seconds=300, **self.ids)
+        for bridge in ("rpc", "kwargs"):
+            with self.subTest(bridge=bridge):
+                result, _ = self.convert(raw, bridge, LegRole.LEG2)
+                self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN)
+
+    def test_cancel_request_and_direct_adapter_reject_millisecond_terms(self):
+        from ..adapter import CancelTicketRequest
+        driver, _ = _build_fortuna_match_driver()
+        adapter = FortunaSKAdapter(driver)
+        for field in ("accepted_at", "event_start_at", "ticket_storno_deadline_at", "requested_at"):
+            times = dict(accepted_at=self.t, event_start_at=self.t+600, requested_at=self.t+1,
+                         ticket_storno_deadline_at=self.t+30)
+            times[field] *= 1000
+            with self.subTest(field=field, path="request"), self.assertRaises(ValueError):
+                CancelTicketRequest("pair", "intent", "cmd", "FortunaSK", "t", 500, **times)
+            with self.subTest(field=field, path="adapter"), self.assertRaises(ValueError):
+                adapter.cancel_leg_online("t", dry_run=True, expected_refund_cents=500, now_ts=self.t+2, **times)
+
+    def test_broker_cancel_needs_seconds_even_if_start_is_also_in_ms(self):
+        from ..tests_pilot_warm_parallel import EXEC_BROKER
+        valid = dict(accepted_at=self.t, requested_at=self.t+1, ticket_storno_deadline_at=self.t+30,
+                     event_start_at=self.t+3600)
+        self.assertTrue(EXEC_BROKER._valid_storno_window(valid, self.t+2))
+        for fault in (dict(accepted_at=-1), dict(requested_at=True), dict(event_start_at=self.t*1000),
+                      dict(ticket_storno_deadline_at=(self.t+30)*1000, event_start_at=(self.t+3600)*1000)):
+            self.assertFalse(EXEC_BROKER._valid_storno_window(valid | fault, self.t+2))
+
+    def test_no_direct_completion_from_unproven_time(self):
+        from ..adapter import LegRole, SubmitStatus
+        from ..pilot_contracts import PilotSubmitRequest, PilotSubmitResult, PilotSubmitStatus
+        from ..state_machine import _is_receipt_time
+        from .base import SubmitLegResult
+        for ts in (None, float("nan"), "invalid", 253402300799):
+            with self.subTest(ts=ts):
+                self.assertFalse(_is_receipt_time(ts))
+                raw = SubmitLegResult(AdapterSubmitStatus.ACCEPTED, "NikeSK", False, ts, ticket_id="ticket",
+                    accepted_stake_cents=500, accepted_odds=Decimal("2.10"), accepted_at=self.t)
+                core = raw.to_core_result()
+                self.assertEqual((core.status, core.ticket_id, core.accepted_cents), (SubmitStatus.UNCERTAIN, "ticket", 500))
+        req = PilotSubmitRequest("a", "pair", "intent", "cmd", LegRole.LEG2, "NikeSK", 500,
+                                 Decimal("2.10"), self.t, **self.ids)
+        for intent in (None, "intent"):
+            for accepted, observed in ((1, self.t), (self.t+1, self.t+1)):
+                with self.subTest(intent=intent, accepted=accepted):
+                    response = PilotSubmitResult(PilotSubmitStatus.ACCEPTED, "NikeSK", observed, "ticket", 500,
+                                                 Decimal("2.10"), accepted, intent_id=intent, **self.ids)
+                    self.assertEqual(response.bind(req, LegRole.LEG2).status, PilotSubmitStatus.UNCERTAIN)
+                    self.assertEqual(response.bind(req, LegRole.LEG2, received=self.t).status, PilotSubmitStatus.UNCERTAIN)
+
+
 class LegIdentityTest(unittest.TestCase):
     def test_refusal_cannot_be_hidden_by_an_accepted_status_on_the_same_receipt(self):
         from .tests_r36_submit import leg
@@ -78,7 +235,8 @@ class LegIdentityTest(unittest.TestCase):
                     payload = EXEC_BROKER._serialize_submit_result(result)
                     client = Mock()
                     client.call.return_value = {"ok": True, "result": payload}
-                    observed = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(request, dry_run=False)
+                    with patch("time.time", return_value=1001.):
+                        observed = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(request, dry_run=False)
                     expected = PilotSubmitStatus.REJECTED if kind == "bound" else PilotSubmitStatus.UNCERTAIN
                     self.assertEqual(observed.status, expected)
                     if kind in ("foreign", "bound", "missing_intent"):
@@ -100,6 +258,31 @@ class LegIdentityTest(unittest.TestCase):
                     observed_at=ts))
                 result = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(req, dry_run=False)
                 self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN)
+
+    def test_rpc_fill_cannot_substitute_or_coerce_receipt_times(self):
+        from unittest.mock import Mock
+        from ..adapter import LegRole
+        from ..pilot_contracts import PilotSubmitRequest, PilotSubmitStatus
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+
+        ids = dict(fixture="42", market_id="555", selection_id="777", outcome="away")
+        t = 1797332400
+        for role in (LegRole.LEG1, LegRole.LEG2):
+            req = PilotSubmitRequest("a", "e", "intent", "cmd", role, "NikeSK", 500, Decimal("1.95"), t, **ids)
+            raw = dict(bookmaker="NikeSK", ticket_id="ticket", accepted_cents=500, accepted_odds="1.95",
+                       accepted_at=t, observed_at=t + 0.25, **ids)
+            for status in ("ACCEPTED", "CAPPED"):
+                for change in ({}, {"observed_at": None}, {"observed_at": False}, {"observed_at": float("nan")},
+                               {"observed_at": str(t)}, {"observed_at": t - 1}, {"observed_at": t * 1000},
+                               {"accepted_at": 0}, {"accepted_at": f"{t}.00000001"}, {"accepted_at": t + 0.5},
+                               {"storno_deadline_at": (t + 1) * 1000},
+                               {"storno_deadline_at": t + 1, "ticket_storno_deadline_at": t + 60}):
+                    with self.subTest(role=role, status=status, change=change):
+                        client = Mock()
+                        client.call.return_value = dict(ok=True, result=dict(raw | change, status=status))
+                        result = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(req, dry_run=False)
+                        self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN if change else PilotSubmitStatus(status))
+                        self.assertEqual((result.ticket_id, result.accepted_cents), ("ticket", 500))
 
     def test_wire_cannot_replace_conflicting_typed_refusal_evidence(self):
         from ..adapter import LegRole
@@ -233,6 +416,19 @@ class LegIdentityTest(unittest.TestCase):
                 self.assertNotIn("777", observed.reason)
                 if kind in ("foreign", "match"):
                     self.assertEqual(observed.selection_id, "888" if kind == "foreign" else "777")
+
+    def test_core_bridge_cannot_replace_the_bookmaker_or_acceptance_time(self):
+        from .base import SubmitLegResult
+        from ..adapter import SubmitStatus
+
+        for status in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED):
+            for book, at in (("NikeSK2", 1001.), ("NikeSK", None), ("NikeSK", 0), ("NikeSK", 1002.)):
+                with self.subTest(status=status, book=book, at=at):
+                    result = SubmitLegResult(status, book, False, 1001., ticket_id="ticket",
+                        accepted_stake_cents=500, accepted_odds=Decimal("1.95"), accepted_at=at)
+                    core = result.to_core_result()
+                    self.assertEqual(core.status, SubmitStatus.UNCERTAIN)
+                    self.assertEqual(core.ticket_id, "ticket")
 
     def test_core_bridge_does_not_infer_ticket_activation_from_book_capability(self):
         from .base import SubmitLegResult

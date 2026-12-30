@@ -961,23 +961,148 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
     sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
 
 
+def _suite_receipt_reload(sa: _StatsAdapter) -> None:
+    """Run the actual journal gates in both R35 and the execution verifier."""
+    from surebet.execution import ExecutionJournal, ExecutionStateMachine, SubmissionProof
+    from surebet.execution.tests_state_machine import ReceiptProtectionTests, load_legacy_leg2
+
+    suite = "receipt_reload"
+    a0, d0 = sa.assertions, sa.div_count()
+    seqs = trans = 0
+    fixture = ReceiptProtectionTests()
+    fixture.setUp()
+    t = fixture.now
+    for path in ("protected", "refused", "direct", "recovered"):
+        for checked in ((True, False) if path in ("protected", "refused") else (False,)):
+            seqs += 1
+            case = f"{path}:{checked}"
+            with _real_tmpdir("r35_reload_") as tmp:
+                db = Path(tmp) / "old.db"
+                with ExecutionJournal(db) as j:
+                    if path in ("direct", "recovered"):
+                        load_legacy_leg2(j)
+                    else:
+                        phase = 1 if path == "protected" else 2
+                        sm = fixture._uncertain(j, phase)
+                        if phase == 1:
+                            fixture._accept(sm, "confirmed")
+                            sm.fail_leg2_prepare("failed", t+3)
+                        else:
+                            proof = SubmissionProof("Tipos", "query", t+4, intent_id="pair:LEG2", fixture="f",
+                                market_id="m", selection_id="away", outcome="away", evidence_type="provider_rejection_receipt")
+                            sm.reconcile_leg2("query", t+4, outcome="rejected", proof=proof)
+                        if not checked:
+                            j.connection.execute("UPDATE executions SET runtime_json=json_remove(runtime_json,?)",
+                                                 (f"$.leg{phase}_receipt_checked",))
+                with ExecutionJournal(db) as j:
+                    sm = ExecutionStateMachine(j, "pair")
+                    if path != "direct":
+                        sm, _ = ExecutionStateMachine.recover(j, "pair", now_ts=t+5)
+                    if path in ("protected", "refused"):
+                        out = sm.begin_storno("cancel", t+5)
+                    else:
+                        terms = dict(ticket_id="second", accepted_cents=1000, accepted_odds="2.10", accepted_at=t+6)
+                        if path == "direct":
+                            out = sm.confirm_leg2("fill", t+6, **terms)
+                        else:
+                            proof = SubmissionProof("Tipos", "query", t+6, intent_id="pair:LEG2",
+                                fixture="f", market_id="m", selection_id="away", outcome="away", **terms)
+                            out = sm.reconcile_leg2("fill", t+6, outcome="confirmed", proof=proof, **terms)
+                        sa.check(sm.runtime["leg1_ticket_id"] == "foreign" and sm.runtime["leg2_ticket_id"] == "second",
+                                 suite, case, "lost ticket evidence")
+                    expected = "STORNO_SUBMITTING" if checked else "MANUAL_INTERVENTION_REQUIRED"
+                    sa.check(out.state.value == expected and out.external_submit_allowed is checked, suite, case,
+                             "unchecked reconciliation authorized continuation or hid a checked one")
+                    j.verify_execution_integrity("pair")
+                    trans += len(j.list_entries("pair"))
+    sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
+
+
+def _suite_receipt_clock(sa: _StatsAdapter) -> None:
+    """Local receipt is supplied independently, including for previously downgraded replies."""
+    from surebet.execution.adapter import LegRole
+    from surebet.execution.pilot_contracts import PilotSubmitRequest, PilotSubmitStatus, parse_submit_receipt
+    from surebet.execution.pilot_engine import _resolve_leg1_storno_deadline
+
+    suite = "receipt_clock"
+    a0, d0 = sa.assertions, sa.div_count()
+    seqs = 0
+    t = 1797418800
+    ids = dict(fixture="f", market_id="m", selection_id="s", outcome="home")
+    for role, book in ((LegRole.LEG1, "TipsportSK"), (LegRole.LEG2, "NikeSK")):
+        req = PilotSubmitRequest("a", "pair", "intent", "cmd", role, book, 500, Decimal("2.10"), t, **ids)
+        fill = dict(status="ACCEPTED", bookmaker=book, observed_at=t+1, accepted_at=t, ticket_id="ticket",
+                    accepted_cents=500, accepted_odds="2.10", **ids)
+        for fault, change in (
+            ("valid", {}), ("skew", dict(accepted_at=t-2)),
+            ("old", dict(accepted_at=1)), ("old_bound", dict(accepted_at=1, intent_id="intent")),
+            ("future", dict(observed_at=t+300, accepted_at=t+300)), ("ms", dict(observed_at=t*1000)),
+            ("malformed", dict(accepted_at="invalid")), ("missing", dict(observed_at=None)),
+            ("alias", dict(bookmaker=book+"2", status="UNCERTAIN")), ("dry", dict(dry_run=True)),
+            ("bad_limit", dict(ticket_storno_deadline_at="invalid")), ("conflict", dict(
+                ticket_storno_deadline_at=t+300, storno_deadline_at=t+1)),
+        ):
+            seqs += 1
+            case = f"{role.value}:{fault}"
+            result = parse_submit_receipt(fill | change, req, received=t+1)
+            allowed = fault == "valid" or (role == LegRole.LEG1 and fault == "skew")
+            expected = PilotSubmitStatus.ACCEPTED if allowed else PilotSubmitStatus.UNCERTAIN
+            sa.check(result.status == expected, suite, case, "incorrect receipt disposition")
+            sa.check((result.ticket_id, result.accepted_cents) == ("ticket", 500)
+                     and result.audit_identity(req)["mismatches"] == (["bookmaker"] if fault == "alias" else []),
+                     suite, case, "lost or substituted evidence")
+            if not allowed:
+                sa.check(result.ticket_storno_deadline_at is None and result.storno_activated is None,
+                         suite, case, "protection on uncertain receipt")
+            elif fault == "skew":
+                limit = _resolve_leg1_storno_deadline(book, result.accepted_at, submitted_at=t,
+                    ticket_deadline_at=t+600, storno_activated=True)
+                sa.check(limit == t+28, suite, case, "skew extended conditional protection")
+        for duration, deadline, expected in ((600, None, 30), (60, 300, 60), (60, 8, 8), (10, None, 10)):
+            if role == LegRole.LEG1:
+                seqs += 1
+                wire = None if deadline is None else t+deadline
+                result = parse_submit_receipt(dict(fill, ticket_storno_deadline_at=None, storno_deadline_at=wire,
+                    storno_activated=True, storno_window_seconds=duration), req, received=t+1)
+                limit = _resolve_leg1_storno_deadline(book, t, event_start_at=t+3600, storno_activated=result.storno_activated,
+                    ticket_deadline_at=result.ticket_storno_deadline_at, window_seconds=result.storno_window_seconds)
+                sa.check(result.ticket_storno_deadline_at == wire and limit == t+expected, suite,
+                         f"{duration}:{deadline}", "duration granted or extended protection")
+    sa.record_suite(suite, seqs, 0, sa.assertions - a0, d0)
+
+
 def _suite_submit_receipt(sa: _StatsAdapter) -> None:
     """Compare wrong_submit_receipt_manual to actual pilot transitions and side effects."""
     from surebet.execution import tests_pilot_engine as eng
-    from surebet.execution.pilot_contracts import MockPilotAdapter, PilotAttemptStatus, PilotSubmitStatus
+    from surebet.execution.adapters.base import AdapterSubmitStatus, SubmitLegResult
+    from surebet.execution.pilot_contracts import MockPilotAdapter, PilotAttemptStatus, PilotSubmitStatus, submit_selection_matches
 
     suite = "native_submit_receipt"
     a0, d0 = sa.assertions, sa.div_count()
     seqs = trans = 0
+    for book, status in itertools.product(("FortunaSK", "NikeSK"), ("ACCEPTED", "CAPPED", "REJECTED")):
+        seqs += 1
+        ids = dict(fixture="f", market_id="m", selection_id="s", outcome="home")
+        terms = {} if status == "REJECTED" else dict(ticket_id="ticket", accepted_stake_cents=500,
+                                                      accepted_odds=Decimal("2.10"), accepted_at=eng.T0)
+        answer = SubmitLegResult(AdapterSubmitStatus(status), book + "2", False, eng.T0, **ids, **terms)
+        sa.check(not submit_selection_matches(dict(bookmaker=book, **ids), answer), suite,
+                 f"{book}:{status}:alias", "adapter erased the original bookmaker before binding")
     for phase, status, field in itertools.product(
         ("LEG1", "LEG2"), (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED),
-        ("bookmaker", "fixture", "market_id", "selection_id", "outcome", "intent_id"),
+        ("bookmaker", "fixture", "market_id", "selection_id", "outcome", "intent_id",
+         "accepted_at", "observed_at", "ticket_storno_deadline_at"),
     ):
         values = (None, "other")
         if field == "bookmaker":
             values = ("NikeSK" if phase == "LEG1" else "FortunaSK",)
         elif field == "intent_id":
             values = ("other",)  # Absence on refusals is tested in direct_refusal.
+        elif field in ("accepted_at", "observed_at", "ticket_storno_deadline_at"):
+            if status == PilotSubmitStatus.REJECTED:
+                continue
+            values = {"accepted_at": (0, "after_observation"), "observed_at": (eng.T0 - 1, eng.T0 * 1000),
+                      "ticket_storno_deadline_at": ((eng.T0 + 1) * 1000,)}[field]
         for value in values:
             seqs += 1
             case = f"{phase}:{status.value}:{field}:{value}"
@@ -992,7 +1117,11 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
                     submit = adapter.submit_leg
 
                     def wrong_receipt(*args: Any, **kwargs: Any) -> Any:
-                        return replace(submit(*args, **kwargs), **{field: value})
+                        reply = submit(*args, **kwargs)
+                        if field == "observed_at" and value < eng.T0:
+                            return replace(reply, observed_at=value, accepted_at=value)
+                        changed = math.nextafter(reply.observed_at, math.inf) if value == "after_observation" else value
+                        return replace(reply, **{field: changed})
 
                     with patch.object(adapter, "submit_leg", wrong_receipt):
                         result = engine.execute_opportunity(eng._make_opp(), now_ts=eng.T0)
@@ -1002,11 +1131,15 @@ def _suite_submit_receipt(sa: _StatsAdapter) -> None:
                              suite, case, "unbound response did not halt")
                     sa.check([e.to_state.value for e in entries[-2:]] == [
                         phase + "_UNCERTAIN", "MANUAL_INTERVENTION_REQUIRED"], suite, case, "wrong journal path")
-                    summary = json.loads((audits.audit_root / result.attempt_id / "attempt.json").read_text())
+                    summary_path = audits.audit_root / result.attempt_id / "attempt.json"
+                    if not summary_path.is_file():
+                        sa.check(False, suite, case, "invalid response prevented audit completion")
+                        continue
+                    summary = json.loads(summary_path.read_text())
                     identity = summary[phase.lower()].get("submit_identity", {})
-                    if field == "intent_id":
+                    if field in ("intent_id", "accepted_at", "observed_at", "ticket_storno_deadline_at"):
                         sa.check(identity.get("mismatches") == [] and "other" not in json.dumps(identity),
-                                 suite, case, "foreign intent misreported as a different selection")
+                                 suite, case, "wrong intent or timing misreported as a different selection")
                     else:
                         sa.check(field in identity.get("mismatches", ()) and identity["planned"][field] != identity["observed"][field]
                                  and "other" not in json.dumps(identity), suite, case, "receipt identity not separated")
@@ -1600,30 +1733,51 @@ def _suite_r35_2_ledger(sa: _StatsAdapter) -> None:
                     if o is not None:
                         o.close()
 
-    # Leg 2 rejected with expired storno window -> direct fail-closed HALT, 0 cancels!
-    with _real_tmpdir("r35_2_expst_") as td:
-        clk = [now]
-        fa = MockPilotAdapter("FortunaSK", emit_screenshots=False)
-        na = MockPilotAdapter("NikeSK", emit_screenshots=False, submit_status=PilotSubmitStatus.REJECTED)
-        engine, store, journal, _, _, bt_led = eng._setup_live_engine(
-            os.path.realpath(td), fortuna=fa, nike=na, now_ref=clk, with_real_ledger_and_telegram=True
-        )
-        try:
-            orig_n_sub = na.submit_leg
-            def _expire_then_reject(*args: Any, **kw: Any) -> Any:
-                clk[0] = now + 700.0
-                return orig_n_sub(*args, **kw)
-            with patch.object(na, "submit_leg", _expire_then_reject):
-                res = engine.execute_opportunity(eng._make_opp(opp_id="l2-rej-exp", now_ts=now), now_ts=now)
-            sa.check(res.halt_triggered is True, suite, "route:l2_rej_expired:halt", res.reason)
-            sa.check(len(fa.cancel_calls) == 0, suite, "route:l2_rej_expired:zero_cancels", f"cancels={len(fa.cancel_calls)}")
-            sa.check(sum(engine.ledger_bridge.exposure_cents().values()) == res.leg1_accepted_cents, suite, "route:l2_rej_expired:exposure", "Leg 1 exposure preserved")
-            seqs += 1
-            trans += 1
-        finally:
-            for o in (store, journal, bt_led):
-                if o is not None:
-                    o.close()
+    # Distinguish a late refusal (both stakes at risk) from a timely refusal
+    # followed by a delay before cancellation (only Leg 1 at risk).
+    for late_reply in (True, False):
+        with _real_tmpdir("r35_2_expst_") as td:
+            clk = [now]
+            fa = MockPilotAdapter("FortunaSK", emit_screenshots=False)
+            na = MockPilotAdapter("NikeSK", emit_screenshots=False, submit_status=PilotSubmitStatus.REJECTED)
+            engine, store, journal, _, _, bt_led = eng._setup_live_engine(
+                os.path.realpath(td), fortuna=fa, nike=na, now_ref=clk, with_real_ledger_and_telegram=True
+            )
+            try:
+                submit, resolve = na.submit_leg, store.resolve_submit
+
+                def refuse(*args: Any, **kw: Any) -> Any:
+                    if late_reply:
+                        clk[0] = now + 700.0
+                    return submit(*args, **kw)
+
+                def settle(attempt, phase, outcome):
+                    result = resolve(attempt, phase, outcome)
+                    if phase == "LEG2" and outcome == "REJECTED":
+                        clk[0] = now + 700.0
+                    return result
+
+                with patch.object(na, "submit_leg", refuse), patch.object(store, "resolve_submit", settle):
+                    res = engine.execute_opportunity(eng._make_opp(opp_id="l2-rej-exp", now_ts=now), now_ts=now)
+                case = "route:l2_reply_late" if late_reply else "route:l2_rej_expired"
+                sa.check(res.halt_triggered is True, suite, case+":halt", res.reason)
+                sa.check(len(fa.cancel_calls) == 0, suite, case+":zero_cancels", "unexpected cancel")
+                exposure = engine.ledger_bridge.exposure_cents()
+                sa.check(sum(exposure.values()) == (sum(r.stake_cents for r, _ in fa.submit_calls + na.submit_calls)
+                         if late_reply else res.leg1_accepted_cents), suite, case+":total", "wrong total exposure")
+                sa.check(exposure["FortunaSK"] == res.leg1_accepted_cents and
+                         len(na.submit_calls) == 1 and exposure["NikeSK"] == (
+                             na.submit_calls[0][0].stake_cents if late_reply else 0),
+                         suite, case+":exposure", "incorrect exposure after expiry")
+                states = [e.to_state.value for e in journal.list_entries(res.execution_id)]
+                expected = "LEG2_UNCERTAIN" if late_reply else "LEG2_REJECTED_STORNO_NEEDED"
+                sa.check(states[-2:] == [expected, "MANUAL_INTERVENTION_REQUIRED"], suite, case, "wrong journal path")
+                seqs += 1
+                trans += 1
+            finally:
+                for o in (store, journal, bt_led):
+                    if o is not None:
+                        o.close()
 
     sa.record_suite(suite, seqs, trans, sa.assertions - a0, d0)
 
@@ -2275,6 +2429,8 @@ def run_execution_r35_suites(
     _ensure_repo_on_path()
     sa = _StatsAdapter(stats, strict_upstream=strict_upstream)
     _suite_r35_1_capability(sa)
+    _suite_receipt_reload(sa)
+    _suite_receipt_clock(sa)
     _suite_submit_receipt(sa)
     _suite_direct_refusal(sa)
     _suite_multiple_receipts(sa)

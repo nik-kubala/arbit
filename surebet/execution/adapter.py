@@ -38,6 +38,7 @@ from .state_machine import (
     OFFLINE_ONLY_PHASE_B,
     PHASE_B_LIVE_EXECUTION_ENV,
     ProviderOutcomeProof,
+    _is_receipt_time,
     assert_offline_only,
 )
 from .storno import canonical_bookmaker
@@ -288,7 +289,8 @@ class DualProofCancellationEvidence:
             raise StornoConfirmationError(
                 f"CancellationProof.ticket_id {self.cancellation_proof.ticket_id!r} != {expected_tid!r}"
             )
-        if canonical_bookmaker(self.cancellation_proof.bookmaker) != expected_book:
+        if (self.cancellation_proof.bookmaker != bookmaker
+                or canonical_bookmaker(self.cancellation_proof.bookmaker) != expected_book):
             raise StornoConfirmationError(
                 f"CancellationProof.bookmaker {self.cancellation_proof.bookmaker!r} != {expected_book!r}"
             )
@@ -296,7 +298,7 @@ class DualProofCancellationEvidence:
             raise StornoConfirmationError(
                 f"LedgerRefundConfirmation.ticket_id {self.ledger_refund.ticket_id!r} != {expected_tid!r}"
             )
-        if canonical_bookmaker(self.ledger_refund.bookmaker) != expected_book:
+        if self.ledger_refund.bookmaker != bookmaker or canonical_bookmaker(self.ledger_refund.bookmaker) != expected_book:
             raise StornoConfirmationError(
                 f"LedgerRefundConfirmation.bookmaker {self.ledger_refund.bookmaker!r} != {expected_book!r}"
             )
@@ -328,7 +330,11 @@ class DualProofCancellationEvidence:
                 "CancellationProof.cancellation_ref and LedgerRefundConfirmation.ledger_entry_id "
                 "must be distinct independent references"
             )
+        if not all(_is_receipt_time(t) for t in (self.cancellation_proof.cancelled_at, self.ledger_refund.confirmed_at)):
+            raise StornoConfirmationError("Invalid cancellation or refund time")
         if accepted_at is not None:
+            if not _is_receipt_time(accepted_at):
+                raise StornoConfirmationError("Invalid ticket acceptance time")
             if float(self.cancellation_proof.cancelled_at) < accepted_at:
                 raise StornoConfirmationError("CancellationProof.cancelled_at precedes accepted_at")
             if float(self.ledger_refund.confirmed_at) < accepted_at:
@@ -529,7 +535,7 @@ class SubmitLegResult:
 
     status: SubmitStatus
     bookmaker: str
-    observed_at: float
+    observed_at: float | None
     ticket_id: str | None = None
     accepted_cents: int | None = None
     accepted_odds: Decimal | None = None
@@ -543,7 +549,8 @@ class SubmitLegResult:
         if not isinstance(self.status, SubmitStatus):
             raise TypeError("status must be a SubmitStatus")
         object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
-        object.__setattr__(self, "observed_at", _require_finite_ts(self.observed_at, "observed_at"))
+        if self.observed_at is not None or self.status != SubmitStatus.UNCERTAIN:
+            object.__setattr__(self, "observed_at", _require_finite_ts(self.observed_at, "observed_at"))
         object.__setattr__(self, "ticket_id", _freeze_optional_str(self.ticket_id, "ticket_id"))
         if self.accepted_cents is not None:
             object.__setattr__(
@@ -701,6 +708,10 @@ class CancelTicketRequest:
             "expected_refund_cents",
             _require_strict_int(self.expected_refund_cents, "expected_refund_cents"),
         )
+        if (not _is_receipt_time(self.accepted_at) or not _is_receipt_time(self.requested_at)
+                or any(t is not None and not _is_receipt_time(t)
+                       for t in (self.event_start_at, self.ticket_storno_deadline_at))):
+            raise ValueError("Invalid cancellation time")
         object.__setattr__(self, "accepted_at", _require_finite_ts(self.accepted_at, "accepted_at"))
         object.__setattr__(self, "requested_at", _require_finite_ts(self.requested_at, "requested_at"))
         if self.event_start_at is not None:
