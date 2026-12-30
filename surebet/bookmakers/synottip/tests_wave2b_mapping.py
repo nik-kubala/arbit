@@ -10,6 +10,8 @@ import functools
 import gzip
 import json
 import tempfile
+from collections.abc import Mapping
+from datetime import datetime, timezone
 from pathlib import Path
 
 from ...ingestion.contract import OVERTIME, REGULATION, Fixture, Semantics
@@ -25,6 +27,16 @@ PROBES = {                        # detailné záznamy produkčnej sondy 29. 11.
     "Tenis": "probe_ext_3993929",          # Bataljin - Becerra Otarola, 12/12
 }
 
+# Attested verejné hodnoty tých istých záznamov (5-synottip-promotion): presné nativne labely účastníkov
+# a začiatok ako UTC okamih. Sú to verejné športové údaje z fixtures/README.md, nie odvodené tvary.
+ATTESTED = {
+    "Hokej": ("Toronto Marlies", "Rochester Americans", datetime(2026, 11, 29, 21, 0, tzinfo=timezone.utc)),
+    "Futbal": ("Deportes Concepcion", "Universidad de Chile", datetime(2026, 11, 29, 21, 0, tzinfo=timezone.utc)),
+    "Basketbal": ("SL Benfica B", "SC Lusitania", datetime(2026, 11, 29, 20, 30, tzinfo=timezone.utc)),
+    "Tenis": ("Bataljin, Lawrence", "Becerra Otarola, Ignacio Antonio",
+              datetime(2026, 11, 29, 20, 40, tzinfo=timezone.utc)),
+}
+
 
 @functools.lru_cache(maxsize=None)
 def _probe(name: str) -> dict:
@@ -32,11 +44,22 @@ def _probe(name: str) -> dict:
         return json.loads(f.read())
 
 
-def probe_fixture(sport: str) -> Fixture:
-    rec = copy.deepcopy(_probe(PROBES[sport]))
+def _wire(name: str) -> tuple[dict, tuple, dict]:
+    """(záznam, path, event) – jediná dekódovacia cesta pre `probe_fixture` aj `probe_wire`."""
+    rec = copy.deepcopy(_probe(name))
     (path, event), = walk(decode(rec["response"], "Ext")["Event"]["EventTree"])
+    return rec, path, event
+
+
+def probe_fixture(sport: str) -> Fixture:
+    rec, path, event = _wire(PROBES[sport])
     assert str((path[0] or {}).get("Name")) == sport
     return mapping.prematch(sport, path, event, confirmed_at=rec["t"], max_age=360.0, complete=True)
+
+
+def probe_wire(sport: str) -> tuple[tuple, dict]:
+    """Surový (`path`, `event`) toho istého záznamu – pre invarianty, ktoré `Fixture` nedrží."""
+    return _wire(PROBES[sport])[1:]
 
 
 def probe_fixtures() -> list[Fixture]:
@@ -63,6 +86,23 @@ def test_probe_fixtures_decode_and_cover_everything():
     assert len(probe_fixture("Futbal").markets) == 72
     assert len(probe_fixture("Basketbal").markets) == 65
     assert len(probe_fixture("Tenis").markets) == 12
+
+
+def test_probe_participants_and_start_are_attested_utc():
+    """Účastníci a začiatok na attested záznamoch: presné nativne labely bez normalizácie, round-trip mena
+    a `start` ako UTC okamih odvodený z protobuf `Date.Value` v ms – nie z lokálneho času hostiteľa.
+    Zámerne mimo: ISO/offsetless `Date` (na attested drôte nevzniká) a tvary s medzerovým zvyškom."""
+    for sport, (home, away, start) in ATTESTED.items():
+        fx = probe_fixture(sport)
+        assert (fx.home, fx.away) == (home, away), (sport, fx.home, fx.away)
+        assert f"{fx.home} - {fx.away}" == fx.name, (sport, fx.name)      # `_teams` nenechá zvyšok
+        _, event = probe_wire(sport)
+        date = event["Date"]
+        assert isinstance(date, Mapping), (sport, type(date).__name__)    # protobuf {Value: ms}
+        ms = date["Value"]
+        assert isinstance(ms, (int, float)) and not isinstance(ms, bool), (sport, ms)
+        assert fx.start == ms / 1000, (sport, fx.start, ms)               # ms -> s, bez TZ konverzie
+        assert datetime.fromtimestamp(fx.start, timezone.utc) == start, (sport, fx.start)
 
 
 def test_proven_rules_hold_on_production_probes():
@@ -234,13 +274,14 @@ def test_native_identifiers_and_states_survive():
 
 def run():
     test_probe_fixtures_decode_and_cover_everything()
+    test_probe_participants_and_start_are_attested_utc()
     test_proven_rules_hold_on_production_probes()
     test_unproven_families_stay_unclassified_on_probes()
     test_ambiguous_variants_fail_closed()
     test_market_review_evidence_shape()
     test_review_queue_roundtrip_offline()
     test_native_identifiers_and_states_survive()
-    print("synottip wave2b mapping: OK – 7 testov")
+    print("synottip wave2b mapping: OK – 8 testov")
 
 
 if __name__ == "__main__":
