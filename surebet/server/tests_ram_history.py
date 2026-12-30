@@ -10,12 +10,14 @@ Všetky vstupy sú syntetické v tmp adresároch. Žiadny skutočný /proc, syst
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 import stat
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from unittest import mock
 
@@ -831,6 +833,107 @@ def test_corrupted_stream_preserves_valid_rows() -> None:
 
 # === 7. Bezpečnosť zápisu =====================================================
 
+def test_short_write_completes_only_the_missing_suffix() -> None:
+    """Krátky zápis môže urobiť skutočný pokrok; dokončenie nesmie duplikovať prefix."""
+    at = 1_700_000_000.0
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        write = os.write
+
+        def partial(fd, data):
+            return write(fd, data[:7] if data.startswith(b"{") else data)
+
+        with mock.patch("os.write", partial):
+            assert rh.append_service(d, at, {"svc": (123.0, None, 42)})
+        rows = list(rh._stream_files(d, "svc", at, at))
+        assert rows == [{"at": at, "u": {"svc": [123.0, None, 42]}}], rows
+
+
+def test_failed_partial_write_preserves_neighbors_and_reports_recovery() -> None:
+    at = 1_700_000_000.0
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        hist = DurableRamHistory(d)
+        hist.record_host(at, 11000.0, None, None)
+        write = os.write
+
+        def interrupted(fd, data):
+            if data.startswith(b"{"):
+                return write(fd, data[:9])
+            raise OSError("disk full")
+
+        with mock.patch("os.write", interrupted):
+            hist.record_host(at + 5, 10500.0, None, None)
+        failed = hist.snapshot(at + 5)
+        assert failed["incomplete"]["host"] is True
+        assert "RAM história neúplná: hostiteľské vzorky" in _minimal_build_status(failed)[1]
+        hist.record_host(at + 10, 10000.0, None, None)
+        rows = list(rh._stream_files(d, "host", at, at + 10))
+        assert [r["av"] for r in rows] == [11000.0, 10000.0], rows
+        recovered = hist.snapshot(at + 10)
+        assert recovered["newest_at"] == at + 10, recovered
+        assert recovered["incomplete"]["host"] is False
+        assert not any("neúplná" in a for a in _minimal_build_status(recovered)[1])
+
+
+def test_torn_write_before_restart_is_reported_even_after_next_poll() -> None:
+    at = 1_700_000_000.0
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        write = os.write
+        with mock.patch("os.write", lambda fd, data: write(fd, data[:len(data) // 2])):
+            assert rh.append_host(d, at, 11000.0, None, None) is False
+        hist = DurableRamHistory(d)
+        hist.record_host(at + 5, 10900.0, None, None)
+        snap = hist.snapshot(at + 5)
+        assert snap["oldest_at"] == snap["newest_at"] == at + 5, snap
+        assert "RAM história neúplná: hostiteľské vzorky" in _minimal_build_status(snap)[1]
+        assert hist.snapshot(at + 10)["incomplete"]["host"] is False
+
+
+def test_reader_retry_after_zero_progress_keeps_one_sample_and_warning() -> None:
+    at = 1_700_000_000.0
+    with tempfile.TemporaryDirectory() as tmp:
+        hist = DurableRamHistory(tmp)
+        sample = {"at": at, "pid": 42, "role": "scanner", "fixtures": 3}
+        write = os.write
+
+        def stalled(fd, data):
+            return write(fd, data[:5]) if data.startswith(b"{") else 0
+
+        with mock.patch("os.write", stalled):
+            hist.record_reader(sample)
+        hist.record_reader(sample)
+        hist.record_reader(sample)
+        assert rh.read_reader_history(tmp, role="scanner", now=at) == [sample]
+        assert hist.snapshot(at)["incomplete"]["readers"] is True
+        assert hist.snapshot(at + 15)["incomplete"]["readers"] is False
+
+
+def test_repair_counts_separator_and_preserves_complete_unterminated_row() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "rss-2026-10-25.ndjson"
+        line = '{"at":2}'
+        for tail in (b'{"at":1}', b'{"bad":"\xc3'):
+            path.write_bytes(tail)
+            cap = len(tail) + len(line) + 1
+            assert not rh._append_line(path, line, cap)
+            assert path.read_bytes() == tail
+            assert rh._append_line(path, line, cap + 1)
+            assert path.read_bytes() == tail + b'\n{"at":2}\n'
+
+
+def test_busy_stream_rejects_append_without_interleaving_frames() -> None:
+    at = 1_700_000_000.0
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / f"rss-{rh._day_stamp(at)}.ndjson"
+        with path.open("wb") as writer:
+            fcntl.flock(writer, fcntl.LOCK_EX)
+            assert not rh.append_rss(tmp, at, {"svc": (10.0, 8.0)})
+        assert path.stat().st_size == 0
+        assert rh.append_rss(tmp, at, {"svc": (10.0, 8.0)})
+
+
 def test_bytes_enforced_before_append() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp) / "rh"
@@ -903,6 +1006,60 @@ def test_line_too_long_rejected() -> None:
 
 
 # === 8. Retention =============================================================
+
+@contextmanager
+def _bratislava():
+    try:
+        with mock.patch.dict(os.environ, TZ="Europe/Bratislava"):
+            time.tzset()
+            yield
+    finally:
+        time.tzset()
+
+
+def test_fall_back_rebuild_and_prune_keep_full_elapsed_window() -> None:
+    """25. 10. 2026 23:30 CET – posledných 120 vzoriek dňa patrí do okna."""
+    since = 1_792_967_400.0
+    now = since + 86400
+    with _bratislava(), tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        for i in range(-1, 5762):  # jedna vzorka navyše na oboch stranách
+            assert rh.append_service(d, since + 15 * i, {"svc": (1000.0 + i, None, 42)})
+        hist = DurableRamHistory(d)
+        snap = hist.snapshot(now, live_pids={"svc": 42})
+        run = hist._growth._runs["svc"]
+        assert run["steps"] + 1 == 5761, run
+        assert (snap["oldest_at"], snap["newest_at"]) == (since, now)
+        assert snap["ranges"]["24h"][0]["units_mb"]["svc"] == 1119.5
+        assert snap["growth"] == [{"unit": "svc", "pid": 42, "since": since,
+                                   "from_mb": 1000.0, "to_mb": 6760.0}]
+        # Aj na hranici 14-dňovej retencie musia prežiť presne všetky vzorky v okne.
+        assert rh.prune(d, now=since + 14 * 86400)["removed_files"] == 0
+        ats = [r["at"] for r in rh._stream_files(d, "svc", since, now)]
+        assert ats == [since + 15 * i for i in range(5761)], len(ats)
+        assert rh.prune(d, now=since + 14 * 86400 + 1801)["removed_files"] == 1
+
+
+def test_fall_back_growth_alert_includes_last_half_hour_of_long_day() -> None:
+    # 144 krokov po 0,7 MB = 100,8 MB; bez prvých 3 krokov iba 98,7 MB.
+    since = 1_792_967_400.0
+    now = since + 86400
+    with _bratislava(), tempfile.TemporaryDirectory() as tmp:
+        for i in range(145):
+            assert rh.append_service(tmp, since + i * 600, {"svc": (1000.0 + i * 0.7, None, 42)})
+        snap = DurableRamHistory(tmp).snapshot(now, live_pids={"svc": 42})
+        _, alerts = _minimal_build_status(snap, now=now)
+        assert "svc: trvalý rast RAM 1000.0 → 1100.8 MB" in alerts, alerts
+
+
+def test_prune_uses_next_local_midnight_on_short_and_long_days() -> None:
+    with _bratislava(), tempfile.TemporaryDirectory() as tmp:
+        for midnight in (1_774_821_600.0, 1_792_969_200.0):  # 30. 3. a 26. 10. 2026
+            assert rh.append_host(tmp, midnight - 60, 11000.0, None, None)
+            cutoff = midnight + 14 * 86400
+            assert rh.prune(tmp, now=cutoff - 60)["removed_files"] == 0
+            assert rh.prune(tmp, now=cutoff + 1)["removed_files"] == 1
+
 
 def test_retention_size_projection() -> None:
     """Izolovaný 32-service workload: 15.14 MiB/deň → ~212 MiB/14 dní."""
