@@ -11,11 +11,13 @@ Dokumentované pravidlo (`docs/Matching/IMPLEMENTATION.md:69-74`):
 Úmyslne sa netestuje kohorta so span > 900 s (freezes nezdokumentovanej suppressie)
 ani `anchor_max_dt` mimo defaultu (freezes nekonzistenciu resolve/verify).
 
-Manifest `surebet/tests.py` sa nemenil; spustenie:
-`python -m unittest surebet.anchor_bridge_dt_tests`.
+Sada je registrovaná v `_manifest()` (`surebet/tests.py`) vedľa `wave1_matching_tests`, takže
+ju spúšťa `python -m surebet.tests`; `run()` je vstupný bod, ktorý `_worker` volá.
+Samostatne: `python -m unittest surebet.anchor_bridge_dt_tests`.
 """
 from __future__ import annotations
 
+import sys
 import unittest
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
@@ -146,9 +148,9 @@ class AnchorBridgeDtBoundaryTests(unittest.TestCase):
 
     def test_float_reconstruction_does_not_move_the_boundary(self):
         """R5: `start.timestamp()` (identity.py:492) nesmie posunúť hranicu naprieč epochami."""
-        bases = ((T, "stred dňa"),
-                 (1795911540.0, "23:39 UTC, na východe už ďalší deň"),
-                 (1835394600.0, "23:50 UTC pred priestupným dňom"))
+        bases = ((T, "stred dňa 18:00Z"),
+                 (1795911540.0, "00:19Z tesne po polnoci"),
+                 (1835394600.0, "28. 2. 23:50Z; +900 s = 29. 2. 00:05Z"))
         for index, (base, label) in enumerate(bases):
             ref = f"775{index}"
             with self.subTest(base=base, dt=900.0, label=label):
@@ -161,6 +163,13 @@ class AnchorBridgeDtBoundaryTests(unittest.TestCase):
                                 [_event("Tipos", base + 900.000001, ref=ref)]])
                 self.assertEqual([], _multi(res), f"float šum posunul hranicu: {_view(res)}")
                 self.assertIn("identity_anchor_rescheduled", _reasons(res))
+
+
+def run() -> None:
+    """Vstupný bod pre `python -m surebet.tests` – `_worker` čaká výnimku pri zlyhaní."""
+    suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
+    result = unittest.TextTestRunner().run(suite)
+    assert result.wasSuccessful(), "anchor bridge dt hranice: regresia kontraktu"
 
 
 if __name__ == "__main__":
