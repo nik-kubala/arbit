@@ -202,6 +202,77 @@ class SnapshotMarkets(Mapping):
                             values.append(now - at)
         return True
 
+    def diagnostic_parts(self) -> tuple | None:
+        """Len celé natívne projekcie. Pri kolízii môže _get_market vynechať časť kurzov."""
+        parts = self._parts or ((self, False),)
+        for src, swapped in parts:
+            if not src.single:
+                return None
+            if swapped:
+                if len(src._swap_map()) != len(src._data):
+                    return None
+                for key, rows in src._data.items():
+                    roles = {r[0] for r in rows}
+                    if len({_swapped_outcome(key, o) for o in roles}) != len(roles):
+                        return None
+        return parts
+
+    def diagnostic_ids(self, individual: set[int]) -> list[int]:
+        """Natívne kurzy viditeľné po jednom už musia byť v cache. Nové čítania ju iba dopĺňajú."""
+        assert self.single
+        shared = []
+        if individual and self._mcache:
+            shared = [id(q) for outs in tuple(self._mcache.values())
+                      for qs in outs.values() for q in qs if id(q) in individual]
+        if shared:
+            remaining = sum(map(len, self._data.values())) > len(shared)
+        else:
+            remaining = any(self._data.values())
+        if remaining:
+            shared.append(id(self))
+        return shared
+
+    def diagnostic_books(self, by_market: dict | None = None) -> set[str] | None:
+        """Pokrytie bez kurzov. Voliteľne aj podľa kľúča v poradí zlúčenej ponuky."""
+        parts = self.diagnostic_parts()
+        if parts is None:
+            return None
+        books = set()
+        if by_market is not None:
+            by_market.update((key, set()) for key in self)
+        for src, swapped in parts:
+            for key, rows in src._data.items():
+                if not rows:
+                    continue
+                target = by_market[_swapped_key(key) if swapped else key] if by_market is not None else books
+                if src._meta is not None and len(rows[0]) == 5:
+                    target.add(src._meta[0])
+                else:
+                    target.update(row[1] for row in rows)
+                if by_market is not None:
+                    books.update(target)
+        return books
+
+    def diagnostic_items(self, keys, parts):
+        """Po jednom trhu v poradí _get_market, bez filtrov cien, veku alebo platnosti."""
+        for key in keys:
+            outs = {}
+            for src, swapped in parts:
+                orig = src._swap_map().get(key) if swapped else key
+                rows = src._data.get(orig)
+                if not rows:
+                    continue
+                compact = src._meta is not None and len(rows[0]) == 5
+                for row in rows:
+                    if compact:
+                        role, price, slot, _, _ = row
+                        book, ref = src._meta[0], src._meta[2]
+                    else:
+                        role, book, price, _, slot, ref, _, _ = row
+                    outcome = _swapped_outcome(orig, role) if swapped else role
+                    outs.setdefault(outcome, []).append((book, price, src._slot_updates[slot], ref))
+            yield key, outs
+
     def _keys(self) -> tuple[str, ...]:
         if self.single:
             return tuple(self._data)

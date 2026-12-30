@@ -1032,7 +1032,7 @@ def memo_header_transitions() -> None:
         ("esport_game", "cs", "lol", "identity_insufficient_or_competing"),
         ("identity_conflict", False, True, "identity_anchor_conflict"),
     )
-    # Scanner s návrhmi preskakuje plán, Inspector ho môže prehrať celý.
+    # Rovnaké podmienky platia pre Scanner s návrhmi aj Inspector bez nich.
     proposals = (None, lambda **kw: None)
     for (field, valid, invalid, reason), propose in product(changes, proposals):
         left, right = event("FortunaSK"), event("Tipos")
@@ -1062,6 +1062,108 @@ def memo_header_transitions() -> None:
             assert list(_groups(full).values()) == ([(left.id, right.id)] if game == "cs" else [])
             cached = matcher.resolve_verified(cohort, evidence=snap, memo=memo, propose=propose)
             assert resolution_view(cached) == resolution_view(full)
+
+
+def memo_proposals() -> None:
+    """Prehratie plánu nesmie stratiť zápis návrhu ani znovu použiť staré kurzy."""
+    from dataclasses import replace
+    from unittest.mock import patch
+    from .match_store import EvidenceRecord
+
+    def event(book, n):
+        ev = Event(f"{book}:{n}", "soccer", "Cup", f"North {n}", f"South {n}",
+                   datetime.fromtimestamp(STALE + 60 * n, timezone.utc), start_real=True,
+                   identity_source=(book, "prematch"), refs={"sportradar": str(810000 + n)})
+        ev.add_quote("h2h", "home", Quote(book, 2.))
+        return ev
+
+    a, b = sources = [[event(book, n) for n in range(3)] for book in ("FortunaSK", "Tipos")]
+    b[2].home, b[2].away = b[2].away, b[2].home
+    records = (EvidenceRecord("competition", "Tipos", "prematch", "soccer", "name:cup", "cup",
+                              1., "test", "test", STALE, None, None, True),
+               EvidenceRecord("participant", "Tipos", "prematch", "soccer", "north 1", "one",
+                              1., "test", "test", STALE, None, None, True))
+    snap = EvidenceSnapshot(STALE, True, records, frozenset())
+    memo = MatchMemo()
+
+    def compare(inputs, registry=snap, **opts):
+        wanted, got = [], []
+        full = matcher.resolve_verified(inputs, evidence=registry, propose=lambda **kw: wanted.append(kw), **opts)
+        cached = matcher.resolve_verified(inputs, evidence=registry, memo=memo, propose=lambda **kw: got.append(kw), **opts)
+        assert got == wanted
+        assert resolution_view(cached) == resolution_view(full)
+        for g, ref in zip(cached.confirmed, full.confirmed):
+            assert g.identity_proof == ref.identity_proof and g.registry_revision == ref.registry_revision
+            if g.identity_proof:
+                assert all(ev is ref.identity_proof.native[mid] for mid, ev in g.identity_proof.native.items())
+        return cached, got
+
+    cold, calls = compare(sources)
+    assert [kw["kind"] for kw in calls] == ["competition", "participant", "competition"]
+    calls[0]["evidence"]["native_events"].clear()
+    cold.decisions[0]["reasons"].clear()
+    a[2] = replace(a[2], markets={"h2h": {"home": [Quote("FortunaSK", 3.)]}})
+    with patch.object(matcher, "_verified_candidates", wraps=matcher._verified_candidates) as build:
+        warm, _ = compare(sources)
+        assert build.call_count == 1, "unchanged headers rebuilt the candidate index"
+    assert next(g for g in warm.confirmed if g.id == a[2].id).orient[b[2].id] == "swapped"
+    warm.decisions[0]["members"].clear()
+    warm.decisions[0]["reasons"].clear()
+    warm.decisions[0]["outcome"] = "changed"
+    compare(sources)
+    # Zápis môže zlyhať. Chyba musí prejsť rovnako ako pri plnom výpočte a
+    # ďalší cyklus musí znovu ponúknuť úplný zoznam.
+    def reject(**kw):
+        raise OSError("proposal")
+
+    try:
+        matcher.resolve_verified(sources, evidence=snap, memo=memo, propose=reject)
+    except OSError as exc:
+        assert str(exc) == "proposal"
+    else:
+        raise AssertionError("proposal callback was skipped")
+    compare(sources)
+    matcher.resolve_verified(sources, evidence=snap, memo=memo)
+    compare(sources)
+    compare(sources[::-1])
+    denied = f"{a[0].id}|{b[0].id}"
+    for opts in (dict(overrides={denied: "different"}), dict(anchor_bridge=True), dict(spelling=False)):
+        compare(sources, **opts)
+        compare(sources, **opts)
+    for registry in (EvidenceSnapshot(STALE, True, records, frozenset({denied})),
+                     EvidenceSnapshot(STALE, False, (), frozenset()),
+                     EvidenceSnapshot(STALE, True, (replace(records[0], active=False),), frozenset()), snap):
+        compare(sources, registry)
+        compare(sources, registry)
+    dup = [*sources, [replace(b[0], home="Conflict", refs=b[0].refs.copy())]]
+    with patch.object(matcher, "_verified_candidates", wraps=matcher._verified_candidates) as build:
+        for _ in range(2):
+            result, calls = compare(dup)
+            assert all(b[0].id not in g.members for g in result.confirmed)
+            assert [kw["kind"] for kw in calls] == ["participant", "competition"]
+        assert build.call_count == 3  # dva plné výpočty a iba jedno zostavenie plánu
+        dup[-1][0].refs["sportradar"] = b[2].refs["sportradar"]
+        result, calls = compare(dup)
+        assert build.call_count == 5 and not any(len(g.members) > 1 for g in result.confirmed)
+        assert [kw["kind"] for kw in calls] == ["participant"]
+        compare(dup)
+        compare(sources)
+
+    # Samotný návrh môže držať starú kotvu, aj keď nevznikla overená skupina.
+    import gc
+    import weakref
+    memo = MatchMemo()
+    # Prázdny scope zdieľa LRU s predchádzajúcimi volaniami zachytenými cez wraps.
+    derive = snap.bindings("FortunaSK", "prematch", "soccer").derive
+    derive.cache_clear()
+    compare([[a[1]], [b[1]]])
+    retired = weakref.ref(memo._ev_sigs[a[1].id][1].anchors)
+    derive.cache_clear()
+    assert retired() is not None
+    for _ in range(2):
+        compare([[a[0]], [b[0], b[0]]], registry=EvidenceSnapshot(STALE, True, (), frozenset()))
+    gc.collect()
+    assert retired() is None, "duplicitné ID ponechalo predchádzajúci plán návrhov"
 
 
 def opportunity_identity_control() -> dict:
@@ -1294,6 +1396,7 @@ def run() -> None:
     doubles_derivation_guards()
     memo_identity_stability()
     memo_header_transitions()
+    memo_proposals()
     control = opportunity_identity_control()
     r19_subset_identity_soundness_regressions()
     normalization_invariance()

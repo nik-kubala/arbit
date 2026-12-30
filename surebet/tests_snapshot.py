@@ -75,7 +75,72 @@ def _diagnostic(now):
     assert tip.event.registry_revision == 'v2' and not memo.failures
 
 
+def _scanner_diagnostics():
+    """Celý PREMATCH výstup vrátane poradia, s rovnakými objektmi v oboch rozdeleniach."""
+    from datetime import datetime, timezone
+    from unittest.mock import patch
+    from . import main
+    from .models import Event, SnapshotMarkets, Quote
+    from .providers.bet365_pulsescore import LEAGUE_OF_FI
+
+    now = 1700000000.
+
+    def event(book, data, compact=True):
+        meta = (book, '', book, 'prematch', None) if compact else None
+        rows = {key: tuple((role, p, i % 2, key, str(i)) if compact else
+                           (role, book, p, '', i % 2, book, str(i), None)
+                           for i, (role, p) in enumerate(values)) for key, values in data.items()}
+        m = SnapshotMarkets.native(rows, None, 1, (now + 5, now + 6), (now - 3, 0), meta)
+        return Event(book, 'soccer', 'Cup', 'North', 'South', datetime.fromtimestamp(now, timezone.utc), m)
+
+    a = event('TipsportCZ', {'h2h': [('away', 3.), ('home', 2.), ('away', 4.)],
+                             'totals_2.5': [('over', 1.8)], 'empty': []})
+    b = event('Bet365', {'h2h': [('home', 1.7), ('away', 2.2)], 'ah_+1.5': [('home', 2.)]}, False)
+    c = event('Pinnacle', {'h2h': [('home', 2.), ('away', 3.)]})
+    empty = event('Empty', {'empty': []})
+    mixed = replace(a, markets={'h2h': {'home': [Quote('Other', 2.)]}})
+    ab = replace(a, markets=a.markets.join(b.markets, True))
+    ac = replace(a, markets=a.markets.join(c.markets, False))
+    current, other = [ab, c, empty, mixed], [ac, b, empty, mixed]
+
+    def outputs(events, alternative):
+        with (patch.object(main, '_MDIFF', {'at': 0.}), patch.object(main, '_NEAR', {'at': 0.}),
+              patch.object(main, 'merge_sources', return_value=alternative),
+              patch.object(main.time, 'time', return_value=now), patch.dict(LEAGUE_OF_FI, {'Bet365': 'Cup'})):
+            data = main._diag_run((now, [], events, False))
+            data['books'] = main._book_stats(events)
+            data['self'] = main._pair_stats(events, 'TipsportCZ', 'TipsportCZ')
+            return data
+
+    got = outputs(current, other)
+    assert got['pairs']['soccer'] == {'events': 4, 'both': 1, 'markets': {'h2h': 1},
+                                      'only_a': {'totals': 1}, 'only_b': {'ah': 1}}
+    assert got['league_gaps']['gaps'] == [('Cup', 1)]
+    assert got['match_diff']['other_joins'] and got['match_diff']['other_splits']
+    assert got['ext_check']['Bet365']['h2h']['bad'] == 1
+    assert all(ev.markets._view is None and ev.markets._mcache is None for ev in (a, b, c, ab, ac, empty))
+
+    def plain(events):
+        return [replace(e, markets=e.markets.mutable()) if type(e.markets) is SnapshotMarkets else e
+                for e in events]
+
+    assert json.dumps(got) == json.dumps(outputs(plain(current), plain(other)))
+    # Zdieľané dáta po retime nie sú rovnaký kurz. Odpojený slovník však môže
+    # obsahovať presne pôvodný kurz, iba z jedného trhu.
+    held = a.markets['h2h']['home'][0]
+    detached = replace(a, markets={'h2h': a.markets['h2h']})
+    newer = replace(b, markets=b.markets.retime(now + 2))
+    collision = event('Bet365', {'ah_1.5': [('away', 3.)], 'ah_+1.5': [('home', 2.)]})
+    flipped = replace(a, markets=a.markets.join(collision.markets, True))
+    nested = replace(c, markets=c.markets.join(ab.markets, True))
+    for left, right in (([a, newer], [ab]), ([a, b], [ab, detached]), ([a, b, ab], [a, b]),
+                        ([a, collision], [flipped]), ([ab, c], [nested])):
+        assert outputs(left, right) == outputs(plain(left), plain(right))
+    assert ab.markets['h2h']['home'][0] is held
+
+
 def run():
+    _scanner_diagnostics()
     clock = Clock(1000.)
     store = OddsStore(clock, identity_index=True)
     memo = {}
