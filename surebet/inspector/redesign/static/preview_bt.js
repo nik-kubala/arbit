@@ -169,23 +169,33 @@ export function normalizeUnlockKey(raw) {
   return { ok: true, key: trimmed.toLowerCase(), error: null };
 }
 
+function blockingMode(...sources) {
+  if (sources.some((s) => s?.stopped || s?.mode_label === "STOPPED")) return "STOPPED";
+  if (sources.some((s) => s?.restore_pending || s?.mode_label === "RESTORE_PENDING")) return "RESTORE_PENDING";
+  return null;
+}
+
 /**
  * Odvodí stav zálohy a prevádzkový režim z /readiness, /overview a /daily.
  */
-export function deriveBackupStatus(readiness, overview, daily) {
-  const stopped = Boolean(readiness?.stopped ?? overview?.stopped ?? daily?.stopped);
-  const restorePending = Boolean(readiness?.restore_pending ?? overview?.restore_pending);
+export function deriveBackupStatus(readiness, overview, daily, complete = true) {
   const backup = readiness?.backup || overview?.backup_meta || daily?.backup_meta || null;
   const backupVerified = backup
     ? Boolean(backup.verified)
     : Boolean(overview?.backup_verified ?? daily?.backup_verified);
 
-  let modeLabel = readiness?.mode_label || null;
+  let modeLabel = blockingMode(readiness, overview, daily);
   if (!modeLabel) {
-    if (stopped) modeLabel = "STOPPED";
-    else if (restorePending) modeLabel = "RESTORE_PENDING";
-    else if (backupVerified) modeLabel = "MANUAL_BACKUP_VERIFIED";
-    else modeLabel = "MANUAL_FACTS_ONLY";
+    if (!complete) {
+      return {
+        modeLabel: "UNKNOWN", tone: "warn", labelSk: "Stav nepotvrdený", newExposureAllowed: false,
+        detail: "Chýbajú aktuálne údaje BetTrackera. Obnovte stav pred novou expozíciou.",
+      };
+    }
+    const veto = readiness?.new_exposure_allowed === false || readiness?.backup?.verified === false
+      || [overview, daily].some((s) => s?.backup_verified === false || s?.backup_meta?.verified === false);
+    modeLabel = veto ? "MANUAL_FACTS_ONLY" : readiness?.mode_label
+      || (backupVerified ? "MANUAL_BACKUP_VERIFIED" : "MANUAL_FACTS_ONLY");
   }
 
   const metaBits = [];
@@ -213,14 +223,11 @@ export function deriveBackupStatus(readiness, overview, daily) {
     };
   }
   if (modeLabel === "MANUAL_BACKUP_VERIFIED") {
-    const allowed = typeof readiness?.new_exposure_allowed === "boolean"
-      ? readiness.new_exposure_allowed && !stopped && !restorePending
-      : !stopped && !restorePending && backupVerified;
     return {
       modeLabel: "MANUAL_BACKUP_VERIFIED",
       tone: "ok",
       labelSk: "Záloha overená",
-      newExposureAllowed: allowed,
+      newExposureAllowed: readiness ? readiness.new_exposure_allowed === true : backupVerified,
       detail: metaBits.length
         ? `Overená denná záloha · ${metaBits.join(" · ")}`
         : "Denná záloha je overená; ručná evidencia aj nová expozícia sú povolené.",
@@ -239,18 +246,20 @@ export function deriveBackupStatus(readiness, overview, daily) {
 /**
  * Odvodí zhrnutie pripravenosti pre hlavičkový indikátor a rozbaľovací panel.
  */
-export function deriveReadinessSummary(readiness) {
-  if (!readiness || typeof readiness !== "object") {
+export function deriveReadinessSummary(readiness, modeLabel = readiness?.mode_label) {
+  const stopped = modeLabel === "STOPPED" || Boolean(readiness?.stopped);
+  const restorePending = modeLabel === "RESTORE_PENDING" || Boolean(readiness?.restore_pending);
+  if (!stopped && !restorePending && (modeLabel === "UNKNOWN" || !readiness || typeof readiness !== "object")) {
     return {
       ok: false,
       tone: "warn",
-      labelSk: "Pripravenosť neznáma",
+      labelSk: "Neznáma",
       blockersCount: 0,
       checks: [],
       remediationSteps: [],
     };
   }
-  const checks = (Array.isArray(readiness.checks) ? readiness.checks : []).map((c) => ({
+  const checks = (Array.isArray(readiness?.checks) ? readiness.checks : []).map((c) => ({
     id: String(c?.id || ""),
     ok: Boolean(c?.ok),
     severity: c?.severity || (c?.ok ? "ok" : "warn"),
@@ -260,9 +269,9 @@ export function deriveReadinessSummary(readiness) {
     targetView: c?.target_view || null,
   }));
 
-  const rawRem = Array.isArray(readiness.remediation_steps) && readiness.remediation_steps.length
+  const rawRem = Array.isArray(readiness?.remediation_steps) && readiness.remediation_steps.length
     ? readiness.remediation_steps
-    : (Array.isArray(readiness.backup?.remediation) ? readiness.backup.remediation : []);
+    : (Array.isArray(readiness?.backup?.remediation) ? readiness.backup.remediation : []);
   const remediationSteps = rawRem.filter(Boolean).map((s) => {
     if (typeof s === "string") {
       return { priority: null, code: "", title: "Krok nápravy", actionText: s, targetView: null };
@@ -278,9 +287,7 @@ export function deriveReadinessSummary(readiness) {
   });
 
   const failedChecks = checks.filter((c) => !c.ok);
-  const stopped = Boolean(readiness.stopped);
-  const restorePending = Boolean(readiness.restore_pending);
-  const newExposureAllowed = readiness.new_exposure_allowed !== false;
+  const newExposureAllowed = modeLabel !== "MANUAL_FACTS_ONLY" && readiness?.new_exposure_allowed === true;
   let blockersCount = failedChecks.length;
   if (blockersCount === 0 && (stopped || restorePending || !newExposureAllowed)) {
     blockersCount = Math.max(remediationSteps.length, 1);
@@ -718,6 +725,7 @@ export function createBetTrackerV2Controller({
   let authKey = null;
   let generation = 0;
   let viewRequestSeq = 0;
+  let statusRequestSeq = 0;
   let mountedRoot = null;
   let currentView = "tracker";
   let readinessOpen = false;
@@ -751,6 +759,7 @@ export function createBetTrackerV2Controller({
     overview: null,
     daily: null,
     readiness: null,
+    statusComplete: false,
     operations: null,
     overviewAttribution: null,
     bankroll: null,
@@ -840,6 +849,7 @@ export function createBetTrackerV2Controller({
     cache.overview = null;
     cache.daily = null;
     cache.readiness = null;
+    cache.statusComplete = false;
     cache.operations = null;
     cache.overviewAttribution = null;
     cache.bankroll = null;
@@ -1000,6 +1010,40 @@ export function createBetTrackerV2Controller({
     }
   }
 
+  // Hlavičku obnovuje aj potvrdenie importu mimo načítavania pohľadu.
+  async function refreshStatus({ skipOverview = false } = {}) {
+    const gen = generation;
+    const seq = ++statusRequestSeq;
+    const isStale = () => !authKey || gen !== generation || seq !== statusRequestSeq;
+    cache.statusComplete = false;
+    paint();
+    const read = async (name) => {
+      const data = await safeOptionalGet(`/${name}`);
+      // STOP zobrazíme hneď. Kladné údaje zverejníme len spolu.
+      if (!isStale() && blockingMode(data)) {
+        cache[name] = data;
+        paint();
+      }
+      return data;
+    };
+    const [ov, readiness, daily] = await Promise.all([
+      skipOverview && cache.overview ? cache.overview : read("overview"),
+      read("readiness"),
+      read("daily"),
+    ]);
+    if (isStale()) return;
+    if (ov) cache.overview = ov;
+    if (daily) cache.daily = daily;
+    cache.readiness = readiness;
+    cache.statusComplete = Array.isArray(readiness?.checks) && [
+      ov?.stopped, ov?.restore_pending, ov?.backup_verified,
+      daily?.stopped, daily?.backup_verified,
+      readiness.stopped, readiness.restore_pending, readiness.new_exposure_allowed, readiness.backup?.verified,
+    ].every((flag) => typeof flag === "boolean");
+    if (ov) notifyWallet(extractWalletFromOverview(ov));
+    return ov;
+  }
+
   async function loadViewData(view, { skipOverview = false, force = false } = {}) {
     if (!authKey) return;
     const gen = generation;
@@ -1007,7 +1051,9 @@ export function createBetTrackerV2Controller({
     const isStale = () => !authKey || gen !== generation || seq !== viewRequestSeq;
     viewLoading = true;
     viewError = null;
-    if (mountedRoot) paint();
+    const statusTask = view === "tracker" || force || !cache.statusComplete
+      ? refreshStatus({ skipOverview }) : null;
+    if (!statusTask) paint();
 
     try {
       if (view === "tracker") {
@@ -1015,23 +1061,18 @@ export function createBetTrackerV2Controller({
           if (!isStale() && avail) return pilotCtrl.load({ includeAudits: true });
           return null;
         });
-        const [ov, daily, readiness, ops, opsAttr, bankroll] = await Promise.all([
-          !force && skipOverview && cache.overview ? Promise.resolve(cache.overview) : apiRequest("GET", "/overview"),
-          safeOptionalGet("/daily"),
-          safeOptionalGet("/readiness"),
+        const [ov, ops, opsAttr, bankroll] = await Promise.all([
+          statusTask,
           safeOptionalGet("/operations", { query: { limit: 20 } }),
           safeOptionalGet("/attribution", { query: { limit: 20 } }),
           safeOptionalGet("/bankroll"),
           pilotTask,
         ]);
         if (isStale()) return;
-        cache.overview = ov;
+        if (ov === null) viewError = "Nepodarilo sa načítať údaje BetTrackera.";
         if (bankroll !== null) cache.bankroll = bankroll;
-        if (daily !== null) cache.daily = daily;
-        if (readiness !== null) cache.readiness = readiness;
         if (ops !== null) cache.operations = ops;
         if (opsAttr !== null) cache.overviewAttribution = opsAttr;
-        notifyWallet(extractWalletFromOverview(ov));
       } else if (view === "bt-bankroll") {
         const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
           ? ensurePilotAvailability({ force }).then((avail) => {
@@ -1039,21 +1080,13 @@ export function createBetTrackerV2Controller({
             return null;
           })
           : Promise.resolve(null);
-        const [bankroll, readiness, ov, daily] = await Promise.all([
+        const [bankroll] = await Promise.all([
           apiRequest("GET", "/bankroll"),
-          force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
-          force ? safeOptionalGet("/overview") : Promise.resolve(null),
-          force ? safeOptionalGet("/daily") : Promise.resolve(null),
+          statusTask,
           pilotTask,
         ]);
         if (isStale()) return;
         cache.bankroll = bankroll;
-        if (readiness !== null) cache.readiness = readiness;
-        if (ov !== null) {
-          cache.overview = ov;
-          notifyWallet(extractWalletFromOverview(ov));
-        }
-        if (daily !== null) cache.daily = daily;
       } else if (view === "bt-actions") {
         const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
           ? ensurePilotAvailability({ force }).then((avail) => {
@@ -1061,21 +1094,13 @@ export function createBetTrackerV2Controller({
             return null;
           })
           : Promise.resolve(null);
-        const [actions, readiness, ov, daily] = await Promise.all([
+        const [actions] = await Promise.all([
           apiRequest("GET", "/actions"),
-          force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
-          force ? safeOptionalGet("/overview") : Promise.resolve(null),
-          force ? safeOptionalGet("/daily") : Promise.resolve(null),
+          statusTask,
           pilotTask,
         ]);
         if (isStale()) return;
         cache.actions = actions;
-        if (readiness !== null) cache.readiness = readiness;
-        if (ov !== null) {
-          cache.overview = ov;
-          notifyWallet(extractWalletFromOverview(ov));
-        }
-        if (daily !== null) cache.daily = daily;
       } else if (view === "bt-attribution") {
         const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
           ? ensurePilotAvailability({ force }).then((avail) => {
@@ -1083,42 +1108,22 @@ export function createBetTrackerV2Controller({
             return null;
           })
           : Promise.resolve(null);
-        const [attribution, readiness, ov, daily] = await Promise.all([
+        const [attribution] = await Promise.all([
           apiRequest("GET", "/attribution"),
-          force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(cache.readiness),
-          force ? safeOptionalGet("/overview") : Promise.resolve(null),
-          force ? safeOptionalGet("/daily") : Promise.resolve(null),
+          statusTask,
           pilotTask,
         ]);
         if (isStale()) return;
         cache.attribution = attribution;
-        if (readiness !== null) cache.readiness = readiness;
-        if (ov !== null) {
-          cache.overview = ov;
-          notifyWallet(extractWalletFromOverview(ov));
-        }
-        if (daily !== null) cache.daily = daily;
       } else if (view === "bt-statements") {
-        if (force || !cache.readiness || !pilotMetaChecked) {
+        if (statusTask || !pilotMetaChecked) {
           const pilotTask = (force || !pilotMetaChecked || (resolvedPilotAvailable && !pilotCtrl.getStatus()))
             ? ensurePilotAvailability({ force }).then((avail) => {
               if (!isStale() && avail) return pilotCtrl.load({ includeAudits: false });
               return null;
             })
             : Promise.resolve(null);
-          const [readiness, ov, daily] = await Promise.all([
-            force || !cache.readiness ? safeOptionalGet("/readiness") : Promise.resolve(null),
-            force ? safeOptionalGet("/overview") : Promise.resolve(null),
-            force ? safeOptionalGet("/daily") : Promise.resolve(null),
-            pilotTask,
-          ]);
-          if (isStale()) return;
-          if (readiness !== null) cache.readiness = readiness;
-          if (ov !== null) {
-            cache.overview = ov;
-            notifyWallet(extractWalletFromOverview(ov));
-          }
-          if (daily !== null) cache.daily = daily;
+          await Promise.all([statusTask, pilotTask]);
         }
       }
     } catch (err) {
@@ -1282,8 +1287,8 @@ export function createBetTrackerV2Controller({
   }
 
   function renderStatusHeader() {
-    const backupStatus = deriveBackupStatus(cache.readiness, cache.overview, cache.daily);
-    const rdSum = deriveReadinessSummary(cache.readiness);
+    const backupStatus = deriveBackupStatus(cache.readiness, cache.overview, cache.daily, cache.statusComplete);
+    const rdSum = deriveReadinessSummary(cache.readiness, backupStatus.modeLabel);
     const actionCount = cache.actions?.counts?.total ?? (Array.isArray(cache.actions?.items) ? cache.actions.items.length : null);
 
     return h("div", { class: "p-bt-topbar" },
@@ -1841,11 +1846,7 @@ export function createBetTrackerV2Controller({
       cache.stmtPreview = null;
       cache.stmtFile = null;
       cache.stmtSelections = {};
-      const ov = await safeOptionalGet("/overview");
-      if (authKey && gen === generation && ov) {
-        cache.overview = ov;
-        notifyWallet(extractWalletFromOverview(ov));
-      }
+      await refreshStatus();
     } catch (err) {
       if (!authKey || gen !== generation || err?.status === 401 || err?.status === 403 || err?.stale) return;
       cache.stmtError = `Potvrdenie importu zlyhalo: ${err?.message || "chyba"}`;
