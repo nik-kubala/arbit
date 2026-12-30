@@ -595,6 +595,39 @@ def test_detail_pagination_and_list_no_unbounded_snapshots() -> None:
         h.close()
 
 
+def test_detail_equal_at_page_boundary_exact_once() -> None:
+    """Detail prechodov: rovnaké `at` z verejného `write` cez hranicu stránky musí doručiť každý
+    prechod práve raz a v poradí `(at, id)`. Oracle je plán zápisov, nie dopyt nad tabuľkou."""
+    t0, t1 = 1_700_000_000.1234567, 1_700_000_005.6234567
+    plan = [(t0, 4.0), (t0, 5.0), (t0, 6.0), (t0, 7.0), (t1, 8.0), (t1, 9.0), (t1, 10.0)]
+    with tempfile.TemporaryDirectory() as tmp:
+        h = ArbHistory(_db(tmp), clock=_Clock())
+        for at, profit in plan:                     # 4 prechody na t0, 3 na t1; žiadny SQL zápis
+            h.write([("A", "run1", _rec(last=at, profit=profit), META)])
+        eid = h.episodes()["rows"][0]["episodes"][0]["id"]
+        ats, ids, profits, pages, cursor = [], [], [], 0, None
+        while True:
+            d = h.episode(eid, limit=3, before_cursor=cursor)
+            assert d["returned"] == len(d["transitions"]) <= 3
+            pages += 1
+            ats += [t["at"] for t in d["transitions"]]
+            ids += [t["id"] for t in d["transitions"]]
+            profits += [t["profit"] for t in d["transitions"]]
+            cursor = d["next_cursor"]
+            if cursor is None:
+                break
+            last = d["transitions"][-1]
+            assert json.loads(cursor) == [last["at"], last["id"]] and pages < 10
+        assert ats == [at for at, _ in plan], ats
+        assert profits == [p for _, p in plan], profits   # práve raz: identita aj poradie
+        assert len(set(ids)) == len(ids) == len(plan), ids
+        assert ids == sorted(ids), ids
+        assert pages == 3 and d["returned"] == 1, pages   # t0 skupina pretína hranicu stránok 1|2
+        full = h.episode(eid, limit=1000)              # rovnaká identita jednou stranou
+        assert [t["id"] for t in full["transitions"]] == ids and full["next_cursor"] is None
+        h.close()
+
+
 def test_low_disk_visible_in_health_and_stats() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         path = _db(tmp)
@@ -1488,6 +1521,7 @@ def run() -> None:
     test_record_producer_guard_and_disk_skip()
     test_active_filter_excludes_shadow_only_after_restart()
     test_detail_pagination_and_list_no_unbounded_snapshots()
+    test_detail_equal_at_page_boundary_exact_once()
     test_low_disk_visible_in_health_and_stats()
     test_end_kind_from_explicit_and_cause()
     test_end_kind_precedence_inheritance_and_coexistence()
