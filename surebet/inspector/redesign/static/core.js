@@ -72,6 +72,18 @@ const nf = (min, max) => new Intl.NumberFormat("sk-SK", { minimumFractionDigits:
 const NF2 = nf(2, 2);
 const NF0 = nf(0, 0);
 export const isNum = (v) => typeof v === "number" && Number.isFinite(v);
+// Formátovač „HH:MM“ pre jeden synchronný prekres zoznamu: vytvorí sa raz namiesto raz na riadok.
+// Žiadna trvalá cache – nový prekres = nový formátovač, takže zmena časovej zóny sa prejaví hneď.
+const TIME_OPTS = { hour: "2-digit", minute: "2-digit" };
+export const timeFmt = () => {
+  const f = new Intl.DateTimeFormat("sk-SK", TIME_OPTS);
+  // Mimo rozsah Date (`|ms| > 8.64e15`) `format()` hádže RangeError; `fmt.time` vtedy vracia „Invalid Date“.
+  return (ts) => {
+    if (!isNum(ts)) return "–";
+    const d = new Date(ts * 1000);
+    return Number.isFinite(d.getTime()) ? f.format(d) : "Invalid Date";
+  };
+};
 export const fmt = {
   eur: (v, { sign = false } = {}) => !isNum(v) ? "–" : `${sign && v > 0 ? "+" : ""}${NF2.format(Math.abs(v) < 0.005 ? 0 : v).replace("−", "-")} €`,
   num: (v) => !isNum(v) ? "–" : NF0.format(v),
@@ -87,7 +99,7 @@ export const fmt = {
     return `${Math.floor(sec / 86400)} d ${Math.floor((sec % 86400) / 3600)} h`;
   },
   ago: (sec) => (isNum(sec) ? `pred ${fmt.age(sec)}` : "–"),
-  time: (ts) => (isNum(ts) ? new Date(ts * 1000).toLocaleTimeString("sk-SK", { hour: "2-digit", minute: "2-digit" }) : "–"),
+  time: (ts) => (isNum(ts) ? new Date(ts * 1000).toLocaleTimeString("sk-SK", TIME_OPTS) : "–"),
   dateTime: (ts) => {
     if (!isNum(ts)) return "–";
     const d = new Date(ts * 1000);
