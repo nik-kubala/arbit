@@ -93,10 +93,13 @@ export const fmt = {
   pct: (v, d = 2) => !isNum(v) ? "–" : `${nf(d, d).format(v)} %`,
   age(sec) {
     if (!isNum(sec) || sec < 0) return "–";
-    if (sec < 60) return `${Math.round(sec)} s`;
-    if (sec < 3600) return `${Math.floor(sec / 60)} min`;
-    if (sec < 86400) { const m = Math.floor((sec % 3600) / 60); return `${Math.floor(sec / 3600)} h${m ? ` ${m} min` : ""}`; }
-    return `${Math.floor(sec / 86400)} d ${Math.floor((sec % 86400) / 3600)} h`;
+    // Najprv zaokrúhli na celé sekundy, až potom bucketuje — rovnaké pravidlo ako kanonický
+    // `SurebetFreshness.formatAge`, takže sekundový bucket nikdy nevypíše „60 s“ (59,6 s → „1 min“).
+    const s = Math.round(sec);
+    if (s < 60) return `${s} s`;
+    if (s < 3600) return `${Math.floor(s / 60)} min`;
+    if (s < 86400) { const m = Math.floor((s % 3600) / 60); return `${Math.floor(s / 3600)} h${m ? ` ${m} min` : ""}`; }
+    return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h`;
   },
   ago: (sec) => (isNum(sec) ? `pred ${fmt.age(sec)}` : "–"),
   time: (ts) => (isNum(ts) ? new Date(ts * 1000).toLocaleTimeString("sk-SK", TIME_OPTS) : "–"),
