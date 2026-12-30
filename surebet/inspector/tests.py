@@ -2039,6 +2039,8 @@ def run() -> None:
         tests_history_migration_interrupted.run()
         from .tests_history_read_concurrency import run as run_read_concurrency
         run_read_concurrency()          # offline: same-instance reader/writer, statement budget
+        from .tests_history_aggregate import run as run_history_aggregate
+        run_history_aggregate()         # offline: compact strana = jeden agregát, zhoda s referenciou
         from .tests_bandwidth import run as run_bandwidth
         run_bandwidth()                 # prenos dát zberačov
         from .tests_arbview import run as run_arbview
