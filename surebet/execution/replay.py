@@ -10,6 +10,7 @@ Pure Python stdlib only, 100% offline. ZERO live bookmaker submission capability
 """
 from __future__ import annotations
 
+import sys
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -53,6 +54,7 @@ from .journal import (
     ExecutionJournal,
     ExecutionNotFoundError,
     ExecutionState,
+    JournalEntry,
     RecoveredExecution,
     StornoConfirmationError,
     TERMINAL_STATES,
@@ -69,7 +71,13 @@ from .policy import (
     OpenExposure,
     evaluate_policy,
 )
-from .state_machine import ExecutionStateMachine, _conditional_deadline, active_holds_from_journal
+from .state_machine import (
+    ExecutionStateMachine,
+    _conditional_deadline,
+    _format_exact_price,
+    _parse_stored_price,
+    active_holds_from_journal,
+)
 from .storno import VERIFIED_ONLINE_CANCELLABLE, canonical_bookmaker
 
 
@@ -220,6 +228,22 @@ def _coerce_decimal_roi(val: Decimal | None) -> Decimal | None:
     return val
 
 
+def _audit_accepted_odds(value: Any, entries: Sequence[JournalEntry], *states: ExecutionState) -> Fraction | None:
+    """Only the verified fill for this leg can attest a journal-only rational price."""
+    if not isinstance(value, str) or "/" not in value:
+        return _parse_stored_price(value)
+    # Bound both integer conversions even if Python's digit limit is disabled.
+    limit = sys.int_info.str_digits_check_threshold
+    if len(value) > 2 * limit + 1 or any(len(part) > limit for part in value.split("/", 1)):
+        return None
+    if not any(e.to_state in states and isinstance(e.payload, Mapping) and e.payload.get("accepted_odds") == value
+               for e in entries):
+        return None
+    price = _parse_stored_price(value)
+    # The recovery reader tolerates spellings (e.g. -7/-3) the writer never emits.
+    return price if price is not None and _format_exact_price(price) == value else None
+
+
 def verify_run_invariants(
     journal: ExecutionJournal,
     execution_id: str,
@@ -335,8 +359,9 @@ def verify_run_invariants(
             recalc2 = rt.get("leg2_recalc_cents")
             if recalc2 is not None and leg2_cents != recalc2:
                 violations.append(f"hedged_leg2_cents_mismatch:{leg2_cents}!={recalc2}")
-            l1_odds = rt.get("leg1_accepted_odds")
-            l2_odds = rt.get("leg2_accepted_odds")
+            l1_odds = _audit_accepted_odds(rt.get("leg1_accepted_odds"), entries,
+                                           ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG1_CAPPED)
+            l2_odds = _audit_accepted_odds(rt.get("leg2_accepted_odds"), entries, ExecutionState.HEDGED)
             w = worst_net_cents(leg1_cents, l1_odds, leg2_cents, l2_odds)
             if w is None or w <= 0:
                 violations.append(f"hedged_non_positive_worst_net:{w}")

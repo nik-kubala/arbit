@@ -21,7 +21,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
-from .calculator import parse_price
+from .calculator import _terminating_decimal, parse_price
 from .journal import (
     BalanceDeltaInsufficientError,
     ExecutionError,
@@ -156,24 +156,6 @@ def _require_finite_ts(value: Any, name: str) -> float:
     return fval
 
 
-def _fraction_to_exact_decimal(frac: Fraction, name: str) -> Decimal:
-    """Convert a terminating rational ``Fraction`` to exact ``Decimal``, rejecting repeating decimals."""
-    den = frac.denominator
-    twos = 0
-    while den % 2 == 0:
-        den //= 2
-        twos += 1
-    fives = 0
-    while den % 5 == 0:
-        den //= 5
-        fives += 1
-    if den != 1:
-        raise ValueError(f"{name} Fraction {frac!r} is non-terminating in base 10")
-    scale = max(twos, fives)
-    scaled_num = frac.numerator * (5 ** (scale - fives)) * (2 ** (scale - twos))
-    return Decimal(scaled_num).scaleb(-scale)
-
-
 def coerce_exact_odds(value: Decimal | Fraction | str | int, name: str = "odds") -> Decimal:
     """Validate and coerce decimal odds > 1 to exact ``Decimal`` (raw ``float`` is forbidden)."""
     if isinstance(value, float):
@@ -181,7 +163,10 @@ def coerce_exact_odds(value: Decimal | Fraction | str | int, name: str = "odds")
     if isinstance(value, bool):
         raise TypeError(f"{name} must not be a bool")
     if isinstance(value, Fraction):
-        value = _fraction_to_exact_decimal(value, name)
+        decimal_value = _terminating_decimal(value)
+        if decimal_value is None:
+            raise ValueError(f"{name} Fraction {value!r} is non-terminating in base 10")
+        value = decimal_value
     parsed = parse_price(value)
     if parsed is None:
         raise ValueError(f"{name} must be finite decimal odds > 1, got {value!r}")
