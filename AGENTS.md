@@ -97,6 +97,7 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - For bugs, preserve evidence and find the root cause before fixing or restarting. Trace every path that can cause
   the state; separate proof from hypothesis.
 - Run proportionate targeted tests first; required safety and formal checks are in `surebet/execution/AGENTS.md`.
+- Pri zmenách vyhodnotenia over aj prenos tenisových výnimiek do Inspectora (`surebet.settlement_tests`, `preview_arb.test.mjs`).
 - Test runtimes: Python 3.11, 3.13 (production) and 3.15 (MacBook default). Tests write runtime JSON into the current
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).

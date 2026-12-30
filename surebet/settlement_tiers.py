@@ -1385,11 +1385,10 @@ def _selection(sport: str, leg: dict, sem: Semantics, home: str, away: str,
         if book in ('NikeSK', 'TipsportSK') or (book == 'FortunaSK' and typ == 'ufo:mtyp:0m-01'):
             team = home if role == 'home' else away
             return name == f'{team} {signed:+}'
-        if book == 'Tipos':
-            if role == 'home':  # len celá čiara v overenom dvojčiarovom trhu
-                return name in (f'Tím 1 ({signed:+.0f})', f'Tím 1 ({signed:+.1f})')
-            return name == f'Tím 2 ({signed:+})'
-        if book == 'Synottip':
+        if book == 'Tipos' and typ == '24' and role == 'home' and signed % 1 == 0:
+            # Len futbalový dvojčiarový trh má dva zápisy celej čiary. Typ 182 nikdy nezaokrúhľuj.
+            return name in (f'Tím 1 ({int(signed):+})', f'Tím 1 ({int(signed):+}.0)')
+        if book in ('Tipos', 'Synottip'):
             team = 'Tím 1' if role == 'home' else 'Tím 2'
             return name == f'{team} ({signed:+})'
         if book == 'FortunaSK':
