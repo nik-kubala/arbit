@@ -1,9 +1,10 @@
 // Spoločný riadok zoznamu podľa predlohy: ROI | dva riadky (dátum + tímy + výber + logo + kurz) | ikona športu.
 import { h, fmt, isNum, referenceBookBadge as bookBadge, bookInfo, sportInfo, ico } from "./core.js";
 
-/** Vráti [ROI bunka, hlavný stĺpec, bunka športu]. `o`: now, ageText, ageTitle, badges[], roiTitle, roiCls, market */
+/** Vráti [ROI bunka, hlavný stĺpec, bunka športu]. `o`: now, ageText, ageTitle, badges[], roiTitle, roiCls, market, timeFmt */
 export function rowCells(r, o) {
-  const ok = isNum(r.event.start), when = ok ? fmt.dayLabel(r.event.start, o.now) : "—", time = ok ? fmt.time(r.event.start) : "";
+  const timeOf = o.timeFmt || fmt.time;
+  const ok = isNum(r.event.start), when = ok ? fmt.dayLabel(r.event.start, o.now) : "—", time = ok ? timeOf(r.event.start) : "";
   const bet = (l) => [
     h("span", { class: "c-sel", title: l.selection_name || l.outcome }, l.selection_name || l.outcome),
     h("span", { class: "c-logo" }, bookBadge(l.book, { size: "sm" })),

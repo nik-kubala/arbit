@@ -1,6 +1,6 @@
 // Arbitráž: vľavo filtre + zoznam, vpravo detail vybranej príležitosti (vklady, zostatky, Kurzy inde, Detaily).
 // Nikdy nesadzuje: „Pridať do BetTrackera“ iba založí evidenčný záznam (POST /api/app/bets).
-import { h, api, ApiError, shared, fmt, isNum, ico, btn, referenceBookBadge as bookBadge, bookKey, bookInfo, sportInfo, emptyState, skeleton, toast, openModal, render, clear } from "./core.js";
+import { h, api, ApiError, shared, fmt, isNum, timeFmt, ico, btn, referenceBookBadge as bookBadge, bookKey, bookInfo, sportInfo, emptyState, skeleton, toast, openModal, render, clear } from "./core.js";
 import { rowCells, rowBadge } from "./row_ui.js";
 import { suggest, linkedStakes, evaluate, supports, toCents, fromCents, validPrices, TIER_LABEL } from "./optimizer.js";
 import {
@@ -325,7 +325,7 @@ export function mount(root, ctx) {
 
   // ------------------------------------------------------------------------------------------ zoznam
 
-  function rowEl(r) {
+  function rowEl(r, timeOf) {
     const sel = r.key === S.selected;
     const flags = warnings(r, S.now).filter((x) => x.level !== "info");
     const badges = [
@@ -336,7 +336,7 @@ export function mount(root, ctx) {
     return h("button", { class: `arb-row ref-row ${sel ? "sel" : ""}`, type: "button", role: "option", "aria-selected": String(sel), "data-key": r.key, onclick: () => select(r.key) },
       rowCells(r, { now: S.now, ageText: fmt.age(duration(r, S.now)), ageTitle: "Čas od nájdenia príležitosti",
         badges, market: marketTitle(r), roiCls: r.actionable === false ? "prelim" : "",
-        roiTitle: r.actionable === false ? "Predbežné ROI – nejde o zaručený zisk" : "ROI z aktuálnych kurzov" }));
+        roiTitle: r.actionable === false ? "Predbežné ROI – nejde o zaručený zisk" : "ROI z aktuálnych kurzov", timeFmt: timeOf }));
   }
 
   function paintList() {
@@ -366,7 +366,8 @@ export function mount(root, ctx) {
       return render(currentEl, emptyState("Filtre nezodpovedajú žiadnej príležitosti", `V ponuke je ${S.rows.length} príležitostí, ale žiadna nevyhovuje zvoleným filtrom.`, "filter"),
         h("div", { class: "empty-act" }, btn("Zrušiť filtre", { icon: "x", onClick: () => { S.filters = { ...DEFAULT_FILTERS }; refilter(); } })));
     }
-    render(currentEl, vis.map(rowEl));
+    const timeOf = timeFmt();   // jeden časový formátovač na celý prekres zoznamu
+    render(currentEl, vis.map((r) => rowEl(r, timeOf)));
     listEl.scrollTop = top;
     updateCount();
   }
