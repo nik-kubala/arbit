@@ -37,7 +37,7 @@ from ..ingestion import bridge, deeplink, freshness
 from ..ingestion.contract import market_confirmed_at, selection_min_multiple, selection_stamp
 from ..incremental import ArbMemo
 from ..incremental_match import MatchMemo
-from ..matcher import current_cohort, resolve_verified, verify_event_group
+from ..matcher import _denied_members, current_cohort, resolve_verified, verify_event_group
 from ..match_store import MatchStore, evidence_snapshot
 from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
@@ -1247,6 +1247,9 @@ class Lane:
                 active_sbs = [sb for sb, live, _, _ in comp.found if live or sb.event.sport != "esports"]
                 active_sbs.extend(sb for sb, _, native in self._active.values()
                                   if native is None and sb.identity_verified and id(sb.event) in verified_esports)
+                if not check.same_registry:
+                    verified_events, diag_cands, active_sbs = _recheck_overlap(
+                        inp.evidence, check.evidence, verified_events, diag_cands, active_sbs)
                 search.overlap_producer.build_and_publish(
                     verified_events=verified_events,
                     diagnostic_candidates=diag_cands,
@@ -2078,6 +2081,45 @@ class Lane:
 class _DiagOverlapGroup:
     events: list
     score: float = 0.0
+
+
+def _recheck_overlap(previous, evidence, verified, diagnostics, active):
+    """C3 po zmene registra počas výpočtu. Pôvodný plán ostáva pre ručnú revíziu."""
+    if not evidence.available:
+        return [], [], []
+
+    def allowed(members):
+        return not _denied_members(sorted(members), evidence.denied)
+
+    # Producent priraďuje zisk podľa natívneho ID. Zamietnutá skupina môže
+    # zdieľať člena s platnou skupinou, preto filtrujeme aj samotný zdroj príznaku.
+    verified = [ev for ev in verified if allowed(ev.members)]
+    diagnostics = [group for group in diagnostics if allowed(ev.id for ev in group.events)]
+    active = [sb for sb in active if allowed(sb.event.members)]
+    if previous.records == evidence.records:
+        # Samotný zákaz páru nevyžaduje nové odvodenie podpisov ani čítanie hubu.
+        return verified, diagnostics, active
+
+    revoked, errors = set(), 0
+    for ev in verified:
+        if not ev.live and ev.sport == "esports":
+            continue  # current_cohort už overil aj dôkaz s novým registrom
+        try:
+            # EvidenceSnapshot zdieľa nezmenené väzby podľa knihy, zdroja a športu.
+            if all(previous.bindings(*sig.scope, ev.sport) is evidence.bindings(*sig.scope, ev.sport)
+                   for sig in ev.identity_proof.signatures.values()):
+                continue
+            if verify_event_group(ev, evidence):
+                continue
+        except Exception:
+            # Zverejni novú generáciu aj pri chybe jedného dôkazu.
+            errors += 1
+        revoked.add(id(ev))
+    if errors:
+        log.warning("Overenie dôkazu pre overlap zlyhalo pri %d skupinách", errors)
+    return ([ev for ev in verified if id(ev) not in revoked], diagnostics,
+            [sb for sb in active if id(sb.event) not in revoked])
+
 
 TIPSPORT_BOOK = "TipsportSK"
 # Rovnaký kľúč ako pri audite: nerozdeľ rozhodnutie o jednom natívnom zápase do dvoch návrhov.
