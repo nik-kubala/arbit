@@ -87,6 +87,21 @@ test("rendered čas sedí s orákulom v aktuálnej zóne, vrátane DST hrán", (
   for (const ts of EPOCHS) assert.equal(timeFmt()(ts), fmt.time(ts), `parita pre ${ts}`);
 });
 
+// |ts*1000| mimo rozsah Date (±8.64e15) alebo nekonečný súčin: `Intl.DateTimeFormat.format()` hádže
+// RangeError, kým baseline `fmt.time` (toLocaleTimeString) vracia presne „Invalid Date“. Riadok zoznamu
+// sa musí vykresliť s baseline textom, nie zhodiť celý prekres v `paintList()`.
+test("konečný čas mimo rozsah Date drží baseline „Invalid Date“ a nehádže", () => {
+  const beyond = [1e13, -1e13, 8.64e12 + 1, -(8.64e12 + 1), 1e308, -1e308, Number.MAX_VALUE, -Number.MAX_VALUE];
+  // Hranica rozsahu Date je ešte platná – assertion má zuby.
+  assert.notEqual(timeFmt()(8.64e12), "Invalid Date", "hranica 8.64e12 zostáva platná");
+  for (const ts of beyond) {
+    assert.equal(fmt.time(ts), "Invalid Date", `baseline fmt.time pre ${ts}`);
+    assert.equal(timeFmt()(ts), fmt.time(ts), `timeFmt parita s baseline pre ${ts}`);
+    const cell = rowCells(row(ts), { ...OPTS, timeFmt: timeFmt() });
+    assert.equal(cell[1].spans("c-when")[1].textContent, "Invalid Date", `vykreslený riadok pre ${ts}`);
+  }
+});
+
 test("fallback neplatných vstupov zostáva „–“ a prázdny čas riadku", () => {
   const invalids = [null, undefined, NaN, Infinity, -Infinity, "1780000000", {}, [], true];
   for (const v of invalids) {

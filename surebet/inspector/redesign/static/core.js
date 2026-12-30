@@ -77,7 +77,12 @@ export const isNum = (v) => typeof v === "number" && Number.isFinite(v);
 const TIME_OPTS = { hour: "2-digit", minute: "2-digit" };
 export const timeFmt = () => {
   const f = new Intl.DateTimeFormat("sk-SK", TIME_OPTS);
-  return (ts) => (isNum(ts) ? f.format(new Date(ts * 1000)) : "–");
+  // Mimo rozsah Date (`|ms| > 8.64e15`) `format()` hádže RangeError; `fmt.time` vtedy vracia „Invalid Date“.
+  return (ts) => {
+    if (!isNum(ts)) return "–";
+    const d = new Date(ts * 1000);
+    return Number.isFinite(d.getTime()) ? f.format(d) : "Invalid Date";
+  };
 };
 export const fmt = {
   eur: (v, { sign = false } = {}) => !isNum(v) ? "–" : `${sign && v > 0 ? "+" : ""}${NF2.format(Math.abs(v) < 0.005 ? 0 : v).replace("−", "-")} €`,
