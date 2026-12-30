@@ -2009,6 +2009,8 @@ def run() -> None:
         test_history()
         test_history_storage()
         test_history_queue_cap_with_flush_in_flight()
+        from . import tests_history_lifecycle
+        tests_history_lifecycle.run()
         test_lane_isolation()
         test_persistent_restart()
         test_owner_stake_restart()

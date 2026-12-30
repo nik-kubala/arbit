@@ -1361,7 +1361,7 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
         def _stream(self, q: dict) -> None:
             """SSE jednej stávkovky: `hello` (epocha + seq), `entries` (dávky záznamov, id = posledné seq), `gap`
             (časť záznamov klient nedostane prúdom – dočíta ich cez /api/feed), komentár ako ping.
-            Obnova cez Last-Event-ID; epocha je stabilná aj cez reštart inšpektora (história na disku)."""
+            Obnova cez Last-Event-ID: čistý reštart zachová epochu, po páde sa kurzor obnoví z hello."""
             bk = q.get("bk", "")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")

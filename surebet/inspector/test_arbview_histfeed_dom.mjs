@@ -147,6 +147,26 @@ async function main() {
   const results = [];
   const ok = (name, cond, detail = "") => { results.push(`${cond ? "PASS" : "FAIL"} ${name}${cond ? "" : " — " + detail}`); assert.ok(cond, name + " " + detail); };
 
+  // EventSource pri ďalšom odpojení znovu použije pôvodnú URL vrátane epochy.
+  {
+    const { ctx, S } = await boot(async () => resp({ books: [], entries: [], epoch: "next" }));
+    ctx.EventSource = class {
+      constructor(url) { this.url = url; }
+      addEventListener(name, fn) { this[name] = fn; }
+      close() { this.closed = true; }
+    };
+    ctx.loadTree = ctx.renderFeed = () => {};
+    Object.assign(S(), { route: { bk: "BookA" }, feedEpoch: "old", lastQ: 5 });
+    ctx.openStream("BookA", 5);
+    const old = S().es;
+    old.hello({ data: JSON.stringify({ epoch: "next", after: 2, seq: 2 }) });
+    const current = S().es;
+    ok("SSE reconnect uses new epoch and cursor", old.closed && current.url === "/api/stream?bk=BookA&epoch=next&after=2");
+    current.hello({ data: JSON.stringify({ epoch: "next", after: 2, seq: 3 }) });
+    ok("SSE clean restart preserves subscription", S().es === current && !current.closed && S().lastQ === 2);
+    ctx.closeStream();
+  }
+
   // ---------------------------------------------------------- autoload + Load More
   {
     let histCalls = 0;

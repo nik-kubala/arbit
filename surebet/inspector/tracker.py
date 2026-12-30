@@ -88,7 +88,7 @@ class Tracker:
     def __init__(self, history: History, clock=time.time, recent: int = RECENT_MAX):
         self._clock = clock
         self.history = history
-        self.epoch = history.epoch                  # stabilné aj po reštarte inšpektora (kanál pokračuje)
+        self.epoch = history.epoch                  # po čistom reštarte kanál pokračuje
         self._cond = threading.Condition()          # RLock: hub pod ním zapisuje store aj tracker naraz
         self.lock = self._cond
         self._recent: deque[tuple[int, str]] = deque(maxlen=recent)
@@ -105,8 +105,8 @@ class Tracker:
 
     def _emit(self, kind: str, t: float, bk: str, src: str, fx: Fixture | None = None, m: Market | None = None,
               s: Selection | None = None, old=None, new=None, rs: bool = False, msg: str | None = None) -> None:
-        self._seq += 1
-        e = {"q": self._seq, "t": round(t, 3), "k": kind, "b": bk, "s": src}
+        q = self._seq + 1
+        e = {"q": q, "t": round(t, 3), "k": kind, "b": bk, "s": src}
         if fx is not None:
             e.update(f=fx.id, e=_label(fx), sp=fx.sport or fx.sport_raw, c=fx.competition, l=fx.live)
             origin = m or fx
@@ -127,16 +127,17 @@ class Tracker:
         if msg:
             e["x"] = msg
         j = _encode_event(e)
-        self._recent.append((self._seq, j))
-        self.history.add((self._seq, e["t"], kind, src, e.get("f"), e.get("sp"),
-                          None if fx is None else int(bool(fx.live)), j))
+        if self.history.add((q, e["t"], kind, src, e.get("f"), e.get("sp"),
+                             None if fx is None else int(bool(fx.live)), j)):
+            self._seq = q
+            self._recent.append((q, j))
 
     def since(self, after: int, limit: int = 500) -> tuple[list[str], bool, int]:
-        """Záznamy (JSON) so seq > after, najstaršie prvé; či časť už zmazala retencia; seq, po ktoré sa čítalo.
+        """Záznamy (JSON) so seq > after, najstaršie prvé; strata alebo kurzor za koncom; posledné seq.
         Nedávne idú z pamäte, staršie (dobiehanie po odpojení) z trvalej histórie."""
         with self._cond:
             if after >= self._seq:
-                return [], False, self._seq
+                return [], after > self._seq, self._seq
             if self._recent and after + 1 >= self._recent[0][0]:
                 i = after + 1 - self._recent[0][0]
                 rows = [self._recent[k][1] for k in range(i, min(len(self._recent), i + limit))]

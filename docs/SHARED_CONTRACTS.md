@@ -18,6 +18,11 @@ V druhom behu Scannera s `exclude=SILENT_BOOKS` sa využíva iba `confirmed`. Pr
 
 Inspector pri nezmenenom otvorenom trhu počíta potvrdenia bez druhej mapy výberov. Skratka platí len po validácii jedinečných ID a zhode stavu a výberov. Zmeny, pozastavenie a návrat trhu naďalej posudzuje história osobitne.
 
+**Kanál zmien Inspectora:** kurzor `/api/feed` a SSE `/api/stream` tvorí `(epoch, seq)` pre jednu stávkovku.
+Po úspešnom zatvorení vrátane SIGTERM pokračuje pôvodná epocha. Po páde alebo zlyhaní zápisu pri zatváraní
+sa epocha zmení aj vtedy, keď nové `seq` už dobehlo starý kurzor. Klient prevezme `hello.after` a novú epochu;
+staršie záznamy dočíta cez `/api/feed`. Počet stratených udalostí z RAM je neznámy, do `missing` patria len známe diery.
+
 ## PREMATCH – prenos zmien R5
 
 `GET /odds/v1/changes` zachováva JSON aj pôvodný NDJSON. Pri `Accept: application/vnd.surebet.odds-stream+ndjson` môže čítač pridať `X-Odds-Vector: scanner:-` alebo `inspector:-`. Producent podporujúci vektory odpovie typom `application/vnd.surebet.market-vector-v1+ndjson` a hlavičkou `X-Odds-Vector: základ:nový_token`. Token z poslednej úplnej odpovede nahradí v ďalšej požiadavke `-` len pre tú istú adresu, zdroj, epochu a kurzor.

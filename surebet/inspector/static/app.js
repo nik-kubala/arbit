@@ -2311,15 +2311,17 @@ function openStream(bk, after) {
   const es = new EventSource(`/api/stream?bk=${enc(bk)}&epoch=${enc(S.feedEpoch || "")}&after=${after}`);
   S.es = es;
   es.addEventListener("hello", (m) => {
+    if (S.es !== es) return;
     const d = JSON.parse(m.data);
     setConn("live", "živý kanál");
     if (d.epoch && d.epoch !== S.feedEpoch) {
-      // iná história (zmazaný alebo iný adresár histórie): seq starých záznamov neplatia, kanál sa načíta znova
-      if (S.feedEpoch) sysEntry("História inšpektora pre túto stávkovku je iná než pri poslednom načítaní (zmazaná alebo iný adresár histórie) – kanál sa načítal odznova.");
+      // Po páde alebo zmene súboru neplatia staré poradové čísla.
+      if (S.feedEpoch) sysEntry("História má novú epochu. Niektoré zmeny môžu chýbať. Kanál sa načítal odznova.");
       S.feedEpoch = d.epoch;
       S.lastQ = d.after;
       S.feed = S.feed.filter((x) => x.k === "client");
       S.floor = d.after + 1; S.oldestDone = false;
+      openStream(bk, d.after);  // ďalšia automatická obnova musí použiť URL s novou epochou
       api(`/api/feed?bk=${enc(bk)}&before=${d.after + 1}&limit=300`).then((f) => {
         if (f.epoch !== S.feedEpoch || bk !== S.route.bk) return;
         S.feed = S.feed.concat(f.entries);
