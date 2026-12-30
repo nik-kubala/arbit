@@ -111,6 +111,13 @@ class _BrokerServerThread:
             pass
 
 
+def _private_account_stops(case: unittest.TestCase) -> Path:
+    """Keep admission checks real, with per-test runtime markers."""
+    stops = Path(case.enterContext(tempfile.TemporaryDirectory(prefix="broker_stops_")))
+    case.enterContext(mock.patch.object(bookmaker_registry, "ACCOUNT_STOP_DIR", stops))
+    return stops
+
+
 class TestPilotBroker(unittest.TestCase):
     def test_empty_allowlist_and_unicode_digits_fail_closed(self) -> None:
         s1, s2 = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -286,6 +293,7 @@ class TestPilotBroker(unittest.TestCase):
                 atk.join(timeout=2.0)
 
     def test_session_broker_roundtrip_and_explicit_stop_bookmaker(self) -> None:
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory(prefix="pilot_broker_sess_") as td:
             helper = Path(td) / "fake_vnc_login_profile.py"
             helper.write_text(
@@ -314,7 +322,10 @@ class TestPilotBroker(unittest.TestCase):
             os.chmod(str(helper), 0o700)
 
             sock_path = Path("/tmp") / f"sb_sess_test_{os.getpid()}.sock"
-            handler = BROKER.SessionBrokerHandler(helper, use_systemd_run_for_probe=False)
+            handler = BROKER.SessionBrokerHandler(
+                helper, use_systemd_run_for_probe=False, exec_broker_socket=Path(td) / "exec.sock",
+                probe_pythonpath=str(REPO_ROOT),
+            )
             with _BrokerServerThread(sock_path, handler, allowed_uids={os.geteuid()}):
                 bridge = UnixSocketSessionBridge(sock_path)
                 res_start = bridge.login_start("FortunaSK")
@@ -345,6 +356,7 @@ class TestPilotBroker(unittest.TestCase):
 
     def test_session_broker_systemd_run_hardening_and_timeout_cleanup(self) -> None:
         """P1-1: Guard BindsTo, RuntimeMaxSec=36, --timeout-sec 32, sandbox props, and systemctl stop on timeout."""
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory(prefix="pilot_broker_sd_") as td:
             helper = Path(td) / "vnc-login-profile"
             helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
@@ -368,7 +380,9 @@ class TestPilotBroker(unittest.TestCase):
 
             BROKER.shutil.which = _fake_which
             try:
-                handler = BROKER.SessionBrokerHandler(helper, run_fn=_fake_run, use_systemd_run_for_probe=True)
+                handler = BROKER.SessionBrokerHandler(
+                    helper, run_fn=_fake_run, use_systemd_run_for_probe=True, exec_broker_socket=Path(td) / "exec.sock",
+                )
                 res = handler.handle({"action": "check", "bookmaker": "FortunaSK", "mode": "probe"})
                 self.assertEqual(res["http_status"], 503)
                 self.assertEqual(res["error"], "vnc_helper_timeout")
@@ -476,6 +490,7 @@ class TestPilotBroker(unittest.TestCase):
 
     def test_session_broker_check_retries_once_on_transient_rc11(self) -> None:
         """R21.1: transient rc=11 right after VNC stop retries once and succeeds."""
+        stops = _private_account_stops(self)
         with tempfile.TemporaryDirectory(prefix="pilot_broker_rc11_") as td:
             helper = Path(td) / "vnc-login-profile"
             helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
@@ -501,23 +516,24 @@ class TestPilotBroker(unittest.TestCase):
             orig_sleep = BROKER.time.sleep
             BROKER.time.sleep = lambda _s: None
             try:
-                handler = BROKER.SessionBrokerHandler(helper, run_fn=_fake_run, use_systemd_run_for_probe=False)
+                handler = BROKER.SessionBrokerHandler(
+                    helper, run_fn=_fake_run, use_systemd_run_for_probe=False, exec_broker_socket=Path(td) / "exec.sock",
+                )
                 res = handler.handle({"action": "check", "bookmaker": "FortunaSK", "mode": "probe"})
                 self.assertEqual(res["http_status"], 200)
                 self.assertTrue(res["logged_in"])
                 self.assertEqual(len(calls), 2)
-                from surebet import bookmaker_registry
                 calls.clear()
-                with mock.patch.object(bookmaker_registry, "ACCOUNT_STOP_DIR", Path(td)):
-                    marker = Path(td) / bookmaker_registry.BOOK_KEYS["FortunaSK"]
-                    BROKER.time.sleep = lambda _s: marker.touch()
-                    res = handler.handle({"action": "check", "bookmaker": "FortunaSK", "mode": "probe"})
-                    self.assertEqual((res["http_status"], res["error"]), (409, "access_stop"))
-                    self.assertEqual(len(calls), 1)
+                marker = stops / bookmaker_registry.BOOK_KEYS["FortunaSK"]
+                BROKER.time.sleep = lambda _s: marker.touch()
+                res = handler.handle({"action": "check", "bookmaker": "FortunaSK", "mode": "probe"})
+                self.assertEqual((res["http_status"], res["error"]), (409, "access_stop"))
+                self.assertEqual(len(calls), 1)
             finally:
                 BROKER.time.sleep = orig_sleep
 
     def test_session_broker_journals_only_fixed_waf_marker_codes(self) -> None:
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory() as td:
             helper = Path(td) / "vnc-login-profile"
             helper.write_text("#!/usr/bin/env python3\n", encoding="utf-8")
@@ -533,10 +549,12 @@ class TestPilotBroker(unittest.TestCase):
             ):
                 reply = json.dumps({"ok": True, "bookmaker": "TipsportSK", **fields})
                 handler = BROKER.SessionBrokerHandler(
-                    helper, use_systemd_run_for_probe=False,
+                    helper, use_systemd_run_for_probe=False, exec_broker_socket=Path(td) / "exec.sock",
                     run_fn=lambda cmd, _r=reply, **_kw: subprocess.CompletedProcess(cmd, 0, stdout=_r, stderr=""))
                 with self.subTest(fields=fields), redirect_stderr(io.StringIO()) as err:
-                    handler.handle({"action": "check", "bookmaker": "TipsportSK", "mode": "probe"})
+                    res = handler.handle({"action": "check", "bookmaker": "TipsportSK", "mode": "probe"})
+                    self.assertEqual(res["http_status"], 200)
+                    self.assertEqual(res["status"], fields["status"])
                     self.assertEqual(err.getvalue(), line)
 
     def test_exec_broker_systemd_hardening_and_double_lock(self) -> None:
@@ -1000,6 +1018,7 @@ raise SystemExit(main())
 
     def test_r24_session_broker_pre_spawn_warm_teardown_and_busy_conflict(self) -> None:
         """R24: session-broker tears down exec-broker warm browser BEFORE touching 0700 profile; 0 SingletonLock collision."""
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory(prefix="pilot_broker_r24_td_") as td:
             td_p = Path(td)
             fake_vnc = td_p / "vnc-login-profile"
@@ -1131,6 +1150,7 @@ raise SystemExit(main())
         import errno as _errno
         from unittest.mock import patch
 
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory(prefix="pilot_broker_p02_") as td:
             td_p = Path(td)
             fake_vnc = td_p / "vnc-login-profile"
@@ -1244,6 +1264,7 @@ raise SystemExit(main())
         """P0 regression: warm_sync(True, blocking=False) must release _pool_lock before warm_status() acquires slot.lock."""
         import importlib.machinery as _imach
 
+        _private_account_stops(self)
         exec_path = Path(__file__).resolve().parent / "phaseb-exec-broker"
         loader = _imach.SourceFileLoader("phaseb_exec_broker_deadlock_test", str(exec_path))
         spec = importlib.util.spec_from_loader(loader.name, loader)
@@ -1258,8 +1279,12 @@ raise SystemExit(main())
             psi_ok.write_text("some avg10=4.20 avg60=4.00 avg300=3.50 total=1\n", encoding="utf-8")
             mem_ok.write_text("MemAvailable:   16777216 kB\n", encoding="utf-8")
 
+            launched = threading.Event()
+
             def _fake_launcher(bk: str, *, pilot_guard=None):
                 del pilot_guard
+                if bk == "FortunaSK" and threading.current_thread() is mgr._warm_thread:
+                    launched.set()
                 return {
                     "adapter": object(),
                     "driver": object(),
@@ -1312,6 +1337,7 @@ raise SystemExit(main())
                 self.assertTrue(slot_done.wait(timeout=3.0), "AB-BA deadlock: holder holding slot.lock starved on _pool_lock")
                 self.assertTrue(sync_done.wait(timeout=3.0), "AB-BA deadlock: warm_sync(blocking=False) hung on slot.lock")
                 self.assertEqual(errors, [])
+                self.assertTrue(launched.wait(timeout=3.0), "Async warmup never launched the locked slot")
             finally:
                 mgr.warm_sync(False, reason="test_done", blocking=True)
                 t1.join(timeout=2.0)
@@ -1320,6 +1346,7 @@ raise SystemExit(main())
 
     def test_seven_canonical_books_cli_mapping_no_warm_and_fail_closed(self) -> None:
         """Only admitted actions reach the helper. Local status, stop, offline check and logout stay available."""
+        stops = _private_account_stops(self)
         books = ("FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK")
         self.assertEqual(BROKER.CANONICAL_SESSION_BOOKMAKERS, books)
         self.assertEqual(BROKER.ALLOWED_BOOKMAKERS, frozenset(books))
@@ -1419,6 +1446,7 @@ raise SystemExit(main())
                             continue
                         self.assertEqual(resp["http_status"], 200, (act, ok_bk, resp))
                         self.assertEqual(len([ev for ev in events if ev[0] == "exec_rpc"]), 1, (act, ok_bk, events))
+                        self.assertEqual([ev[0] for ev in events], ["exec_rpc", "helper_run"])
                     events.clear()
                     resp = h.handle({"action": act, "bookmaker": "Stake"})
                     self.assertEqual(resp["http_status"], 400, (act, "Stake", resp))
@@ -1487,10 +1515,19 @@ raise SystemExit(main())
                 self.assertEqual(resp["http_status"], 503, resp)
                 self.assertEqual(resp["error"], "vnc_helper_error", resp)
 
+                # The same handler must see a new STOP before teardown or helper dispatch.
+                (stops / bookmaker_registry.BOOK_KEYS["FortunaSK"]).touch()
+                for act in ("login-start", "check", "keepalive", "relogin"):
+                    events.clear()
+                    resp = h.handle({"action": act, "bookmaker": "FortunaSK"})
+                    self.assertEqual((resp["http_status"], resp.get("error")), (409, "access_stop"))
+                    self.assertEqual(events, [])
+
     def test_r31c_fork_exhaustion_deferral_and_non_masking(self) -> None:
         """Fork/thread exhaustion defers keepalive, defers relogin only with submit_started=false, and marks check transient without masking gates."""
         from unittest.mock import patch
 
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory(prefix="pilot_broker_r31c_") as td:
             td_p = Path(td)
             fake_vnc = td_p / "vnc-login-profile"
@@ -1599,6 +1636,7 @@ raise SystemExit(main())
                     )
                 )
                 r_chk = h_perm.handle({"action": "check", "bookmaker": "TipsportSK", "mode": "probe"})
+                self.assertEqual(r_chk["http_status"], 200)
                 self.assertNotIn("defer_reason", r_chk, (payload, r_chk))
                 self.assertNotIn("transient", r_chk, (payload, r_chk))
                 r_ka = h_perm.handle({"action": "keepalive", "bookmaker": "FortunaSK"})
@@ -1607,6 +1645,7 @@ raise SystemExit(main())
 
     def test_session_handle_strictly_serialized_and_stop_owns_active_login(self) -> None:
         """Serialized handle calls; login-stop forwards only the named bookmaker, never a bare stop."""
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory(prefix="pilot_broker_serial_") as td:
             td_p = Path(td)
             fake_vnc = td_p / "vnc-login-profile"
@@ -1660,6 +1699,7 @@ raise SystemExit(main())
             self.assertEqual(len(results), 3, results)
             self.assertTrue(all(r["http_status"] == 200 for r in results), results)
             self.assertEqual(state["peak"], 1, state)
+            self.assertCountEqual([c[3] for c in cmds], ["start", "check-session", "stop"])
             # Anchor after the executable: [python, "-B", <helper>, "stop", <bookmaker>, "--json"].
             stop_cmds = [c for c in cmds if c[3] == "stop"]
             self.assertEqual(len(stop_cmds), 1, cmds)
@@ -1712,6 +1752,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
         from surebet.execution.pilot_contracts import NON_LIVE_BOOKMAKERS, PILOT_DRY_PAIRS
         from surebet.execution import tests_pilot_warm_parallel as warm
 
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory() as td:
             ads = {b: warm._FakeWarmAdapter(b, clock=lambda: 1790000000.0) for b in (
                 "FortunaSK", "NikeSK", "Tipos", "TipsportSK", "Synottip", "Stake", "MonacoBetSK"
@@ -1740,9 +1781,13 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
                     })
                     if "MonacoBetSK" in pair:
                         self.assertEqual((res_ok["ok"], res_ok.get("error")), (False, "access_stop"))
+                        self.assertEqual(res_ok["http_status"], 409)
                         self.assertIsNone(handler._active_attempt_id)
+                        self.assertIsNone(handler._lock_fd)
+                        self.assertFalse((Path(td) / "audit" / aid).exists())
                         continue
                     self.assertTrue(res_ok["ok"], (pair, res_ok))
+                    self.assertEqual(handler._active_attempt_id, aid)
                     if pair != ("FortunaSK", "NikeSK"):
                         for bk in pair:
                             for forbidden_op in ("submit_leg", "recheck_prepared_leg", "cancel_leg_online", "prepare_leg"):
@@ -1808,6 +1853,7 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
     def test_r32_warm_teardown_includes_tier23_slots_and_reports_unconfirmed_close(self) -> None:
         from surebet.execution import tests_pilot_warm_parallel as warm
 
+        _private_account_stops(self)
         with tempfile.TemporaryDirectory() as td:
             active_books = ("FortunaSK", "NikeSK", "Tipos", "Synottip", "MonacoBetSK", "TipsportSK")
             ads = {
@@ -1904,6 +1950,8 @@ class TestExecBrokerR27DryOnlyPairs(unittest.TestCase):
         from surebet.execution.adapters.driver import NavigationResponse
         from surebet.execution.readers.models import AccessGateKind, AccessGateSignals, AccessGateVerdict
         from surebet.execution import tests_pilot_warm_parallel as warm
+
+        _private_account_stops(self)
 
         class _StubDriver:
             def __init__(self, url: str) -> None:
