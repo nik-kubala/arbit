@@ -20,12 +20,14 @@ Kľúčové vlastnosti:
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import math
 import os
 import re
 import stat
 import time
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any, Callable
 
@@ -91,6 +93,16 @@ def _day_epoch(stamp: str) -> float | None:
         return None
 
 
+def _day_bounds(stamp: str) -> tuple[float, float] | None:
+    """Lokálne polnoci ohraničujú súbor aj počas 23- a 25-hodinového dňa."""
+    try:
+        tomorrow = date.fromisoformat(stamp) + timedelta(days=1)
+    except (ValueError, OverflowError):
+        return None
+    start, end = _day_epoch(stamp), _day_epoch(tomorrow.isoformat())
+    return None if start is None or end is None else (start, end)
+
+
 def _safe_num(v: Any, ndigits: int = 1) -> float | None:
     """Konečné nezáporné číslo alebo None (nikdy vymyslená nula, nikdy NaN/inf)."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
@@ -141,34 +153,69 @@ def _json_loads_bounded(text: str) -> Any:
 
 # === Bezpečný append-only zápis (0600, O_NOFOLLOW, bytes PRED zápisom) ========
 
-def _append_line(path: Path, line: str, max_bytes: int) -> bool:
-    """Atomický append jedného riadku so stropom kontrolovaným PRED zápisom.
-    Súbor 0600, O_NOFOLLOW (žiadny symlink). Detekcia short write.
-    Chyba = False, nikdy výnimka."""
+def _unterminated(fd: int, size: int) -> bool:
+    return size > 0 and os.pread(fd, 1, size - 1) != b"\n"
+
+
+def _torn_streams(directory: Path) -> set[str]:
+    """Pri štarte skontroluj len posledný bajt najnovšieho súboru každého streamu."""
+    latest: dict[str, Path] = {}
     try:
-        parent = path.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        # Kontrola symlinku a typu súboru cez lstat (nesleduje symlinky)
+        for path in directory.iterdir():
+            match = _STREAM_RE.fullmatch(path.name)
+            if match:
+                stream = match.group(1)
+                if stream not in latest or path.name > latest[stream].name:
+                    latest[stream] = path
+    except OSError:
+        return set()
+    torn = set()
+    for stream, path in latest.items():
         try:
-            st = os.lstat(path)
-            if not stat.S_ISREG(st.st_mode):
-                return False     # nie je regulárny súbor (symlink, fifo, device...)
-            current_size = st.st_size
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                st = os.fstat(fd)
+                if stat.S_ISREG(st.st_mode) and _unterminated(fd, st.st_size):
+                    torn.add(stream)
+            finally:
+                os.close(fd)
         except OSError:
-            current_size = 0
+            continue
+    return torn
+
+
+def _append_line(path: Path, line: str, max_bytes: int) -> bool:
+    """Pridaj celý rámec. Po prerušení ďalší zápis oddelí fragment bez prepisu dát."""
+    try:
         encoded = (line + "\n").encode("utf-8")
-        if len(encoded) > _MAX_LINE_BYTES:
-            return False     # riadok príliš dlhý
-        if current_size + len(encoded) > max_bytes:
-            return False     # strop by sa prekročil – nezapisuj
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        if len(encoded) > min(_MAX_LINE_BYTES, max_bytes):
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
         try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                return False
+        except FileNotFoundError:
+            pass
+        fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            # Kontrola konca, strop aj prípadné dopísanie patria pod ten istý zámok.
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                return False
+            if _unterminated(fd, st.st_size):
+                encoded = b"\n" + encoded
+            if st.st_size + len(encoded) > max_bytes:
+                return False
             written = os.write(fd, encoded)
-            if written != len(encoded):
-                return False     # short write – disk full alebo iná chyba
+            if 0 < written < len(encoded):
+                # Jeden pokus dopísať zvyšok; monitor nesmie uviaznuť v slučke.
+                written += os.write(fd, encoded[written:])
+            return written == len(encoded)
         finally:
             os.close(fd)
-        return True
     except OSError:
         return False
 
@@ -333,12 +380,12 @@ def prune(directory: str | Path, *, now: float | None = None) -> dict[str, int]:
             m = _STREAM_RE.match(p.name)
             if not m:
                 continue
-            day = _day_epoch(m.group(2))
-            if day is None:
+            bounds = _day_bounds(m.group(2))
+            if bounds is None:
                 continue
-            entries.append((day, p))
-        for day, p in entries:
-            if day + 86400.0 < cutoff:
+            entries.append((bounds[1], p))
+        for end, p in entries:
+            if end < cutoff:
                 try:
                     freed += p.stat().st_size
                     p.unlink()
@@ -386,8 +433,8 @@ def _stream_files(directory: Path, prefix: str, since: float, until: float):
             m = _STREAM_RE.match(p.name)
             if not m or m.group(1) != prefix:
                 continue
-            day = _day_epoch(m.group(2))
-            if day is None or day > until or day + 86400.0 < since:
+            bounds = _day_bounds(m.group(2))
+            if bounds is None or bounds[0] > until or bounds[1] < since:
                 continue
             # lstat kontrola – nesleduj symlinky, len regulárne súbory
             try:
@@ -761,13 +808,16 @@ class DurableRamHistory:
         self._growth = _GrowthTracker()
         # Posledný známy trend reserve (z cache) pre refresh_reserve
         self._last_trend: str | None = None
-        # Bounded telemetry: ktorý stream má zlyhaný zápis (True = incomplete)
-        self._incomplete: dict[str, bool] = {
-            "host": False, "svc": False, "rss": False, "readers": False,
-        }
+        # Medzi dvoma statusmi môže prebehnúť viac zápisov vrátane opravy.
+        self._unreported = _torn_streams(self.dir)
+        self._incomplete = {s: s in self._unreported for s in ("host", "svc", "rss", "readers")}
 
     def _mark_write(self, stream: str, ok: bool) -> None:
-        """Zaznamenaj úspech/zlyhanie zápisu pre bounded telemetry."""
+        """Zlyhanie sa musí objaviť aspoň v jednom statuse aj po rýchlej obnove."""
+        if not ok:
+            self._unreported.add(stream)
+        elif self._incomplete[stream] and stream in ("host", "svc"):
+            self._cache = None  # pri obnove zobraz aj prvú úspešnú vzorku
         self._incomplete[stream] = not ok
 
     def _maybe_rollup(self, at: float) -> None:
@@ -846,7 +896,9 @@ class DurableRamHistory:
                 self._cache["growth"] = self._growth.all_growth(now, live_pids)
         # Pripoj bounded telemetry o incomplete streamoch
         if self._cache is not None:
-            self._cache["incomplete"] = dict(self._incomplete)
+            self._cache["incomplete"] = {s: failed or s in self._unreported
+                                         for s, failed in self._incomplete.items()}
+            self._unreported.clear()
         return self._cache
 
     def refresh_reserve(self, available_mb: float | None, *, now: float) -> dict[str, Any]:
