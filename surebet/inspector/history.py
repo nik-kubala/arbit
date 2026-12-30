@@ -11,10 +11,12 @@ JSON z ~300 B na ~70–140 B. Staré súbory s nekomprimovaným JSON (`z` = NULL
 Retencia: najstaršie záznamy sa mažú podľa veku (`retain_days`) a veľkosti (`retain_mb`) – platí to, čo nastane
 skôr – vždy len od začiatku. Ak zápis nemohol prebehnúť (málo miesta na disku pod `min_free_mb`, chyba SQLite,
 plná fronta), chýbajúci úsek seq sa uloží ako „diera“ a čitateľ ju dostane ako stratu, nikdy ako súvislý kanál.
+Po páde nepoznáme koniec fronty viditeľnej čitateľom. Nová epocha zneplatní staré kurzory, dáta na disku ostanú.
 História sú pozorovania z minulosti; aktuálne kurzy z nej nikdy nevznikajú (tie drží OddsStore).
 """
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -23,7 +25,7 @@ import threading
 import time
 import uuid
 import zlib
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from itertools import chain, islice
 from sys import maxsize
 
@@ -87,15 +89,27 @@ class History:
         self._w.executescript(_SCHEMA)
         if "z" not in {c[1] for c in self._w.execute("PRAGMA table_info(entries)")}:
             self._w.execute("ALTER TABLE entries ADD COLUMN z INTEGER")     # súbor zo staršej verzie (JSON text)
-        row = self._w.execute("SELECT v FROM meta WHERE k='epoch'").fetchone()
-        if row is None:
-            row = (uuid.uuid4().hex[:12],)
-            self._w.execute("INSERT INTO meta VALUES ('epoch', ?)", row)
-        self.epoch: str = row[0]                # stabilná identita kanála (prežije reštart inšpektora)
-        issued = self._w.execute("SELECT v FROM meta WHERE k='issued'").fetchone()
+        # Pred prvým vydaným seq musí byť na disku značka otvoreného behu. Staré súbory
+        # bez značky zachovajú epochu. FULL len na hraniciach behu, bez I/O v add().
+        self._w.execute("PRAGMA synchronous=FULL")
+        self._w.execute("BEGIN IMMEDIATE")
+        meta = dict(self._w.execute("SELECT k, v FROM meta"))
+        self.epoch = meta["epoch"] if "epoch" in meta and "active" not in meta else uuid.uuid4().hex[:12]
         self.last_q: int = max(self._w.execute("SELECT coalesce(max(q), 0) FROM entries").fetchone()[0],
                                self._w.execute("SELECT coalesce(max(hi), 0) FROM holes").fetchone()[0],
-                               int(issued[0]) if issued else 0)
+                               int(meta.get("issued", 0)))
+        # Hranica za posledným trvalým q nie je číselná diera. Bez uloženého prefixu
+        # stačí nová epocha. Aj kurzor tesne pred prvým zachovaným riadkom je platný.
+        first = self._w.execute("SELECT min(q) FROM entries").fetchone()[0] or self.last_q
+        breaks = {q for q in json.loads(meta.get("breaks", "[]")) if first - 1 <= q <= self.last_q}
+        if "active" in meta and self.last_q:
+            breaks.add(self.last_q)
+        self.breaks = frozenset(breaks)
+        if breaks or "breaks" in meta:
+            self._w.execute("INSERT OR REPLACE INTO meta VALUES ('breaks', ?)", (json.dumps(sorted(breaks)),))
+        self._w.execute("INSERT OR REPLACE INTO meta VALUES ('epoch', ?), ('active', ?)", (self.epoch, self.epoch))
+        self._w.execute("COMMIT")
+        self._w.execute("PRAGMA synchronous=NORMAL")
         self.restored = self.last_q             # posledné seq z predošlého behu (0 = nová história)
         self._wl, self._rl = threading.Lock(), threading.Lock()
         self._cond = threading.Condition()
@@ -115,6 +129,7 @@ class History:
         self.flush_sec = 0.0                    # súčet času zápisov (priemer = flush_sec / flushes)
         self.flushes = 0
         self._stop = threading.Event()
+        self._close_lock = threading.Lock()
         self._thread: threading.Thread | None = None
 
     # ------------------------------------------------------------------ kompresia
@@ -162,8 +177,11 @@ class History:
 
     # ------------------------------------------------------------------ zápis
 
-    def add(self, row: Row) -> None:
+    def add(self, row: Row) -> bool:
+        """False = zatvárame, seq sa už nesmie zverejniť. Pri plnej fronte seq platí aj pre dieru."""
         with self._cond:
+            if self._stop.is_set():
+                return False
             self.last_q = row[0]
             # strop platí na CELÚ nezapísanú frontu (aj práve zapisovanú dávku): inak by sa počas zápisu fronta
             # naplnila znova a po chybe zápisu by sa obe časti zlúčili nad strop
@@ -173,15 +191,17 @@ class History:
                     self._holes[-1][1] = row[0]
                 else:
                     self._holes.append([row[0], row[0]])
-                return
-            self._pending.append(row)
+            else:
+                self._pending.append(row)
+            return True
 
     def room(self, timeout: float = 30.0) -> bool:
         """Spätný tlak: počká, kým zapisovač nestiahne frontu pod limit (blokuje len príjem tejto stávkovky).
         Pri pozastavenom zápise (málo miesta) nečaká – živý kanál beží ďalej, história dostane dieru."""
         with self._cond:
             return self._cond.wait_for(
-                lambda: self.paused or len(self._pending) + len(self._flushing) < self.pending_max, timeout)
+                lambda: self._stop.is_set() or self.paused or len(self._pending) + len(self._flushing) < self.pending_max,
+                timeout)
 
     def queue_view(self) -> dict:
         with self._cond:
@@ -209,6 +229,20 @@ class History:
                 self._cond.notify_all()
         return self.paused is None
 
+    @contextmanager
+    def _owned_write(self):
+        """Kontrola patrí do tej istej transakcie ako zápis, aj pri dobehu starého procesu."""
+        self._w.execute("BEGIN IMMEDIATE")
+        try:
+            if self._w.execute("SELECT v FROM meta WHERE k='active'").fetchone() != (self.epoch,):
+                raise sqlite3.OperationalError("Históriu prevzal iný zapisovateľ")
+            yield
+            self._w.execute("COMMIT")
+        except BaseException:
+            if self._w.in_transaction:
+                self._w.execute("ROLLBACK")
+            raise
+
     def flush(self) -> int:
         with self._wl:
             if not self._check_disk():
@@ -218,23 +252,22 @@ class History:
                 holes, self._holes = self._holes, (self._holes[-1:] if self._holes and self._holes[-1][1] == self.last_q
                                                    else [])
                 self._flushing = rows
+            previous_zid = self._zid
             try:
                 if rows or holes:
                     started = time.perf_counter()
-                    self._w.execute("BEGIN")
-                    self._w.executemany("INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,?,?,?,?)", self._encode(rows))
-                    self._w.executemany("INSERT OR REPLACE INTO holes VALUES (?, ?)", holes)
-                    self._w.execute("COMMIT")
+                    with self._owned_write():
+                        self._w.executemany("INSERT OR IGNORE INTO entries VALUES (?,?,?,?,?,?,?,?,?)", self._encode(rows))
+                        self._w.executemany("INSERT OR REPLACE INTO holes VALUES (?, ?)", holes)
                     self.flush_sec += time.perf_counter() - started
                     self.flushes += 1
                     self.written += len(rows)
             except BaseException:
-                if self._w.in_transaction:
-                    self._w.execute("ROLLBACK")
-                    self._load_dicts()          # slovník vložený v tejto transakcii neexistuje
                 with self._cond:                # nič sa nestratilo: záznamy a diery späť na začiatok fronty
                     self._pending = rows + self._pending
                     self._holes = holes + [h for h in self._holes if all(h is not x for x in holes)]
+                if self._zid != previous_zid:
+                    self._load_dicts()          # slovník vložený v tejto transakcii neexistuje
                 raise
             finally:
                 with self._cond:
@@ -243,15 +276,18 @@ class History:
             return len(rows)
 
     def start(self) -> None:
-        self._thread = threading.Thread(target=self._loop, daemon=True, name=f"inspector-history-{self.path}")
-        self._thread.start()
+        with self._cond:
+            if self._stop.is_set() or self._thread is not None:
+                return
+            self._thread = threading.Thread(target=self._loop, daemon=True, name=f"inspector-history-{self.path}")
+            self._thread.start()
 
     def _loop(self) -> None:
         next_prune = 0.0
         while not self._stop.wait(FLUSH_SEC):
             try:
                 self.flush()
-                if time.monotonic() >= next_prune:
+                if not self._stop.is_set() and time.monotonic() >= next_prune:
                     self.prune()
                     next_prune = time.monotonic() + PRUNE_SEC
             except sqlite3.Error as e:              # disk plný a pod.: záznamy ostanú vo fronte (do stropu RAM)
@@ -260,25 +296,40 @@ class History:
                 log.error("história %s: %s", self.path, e)
 
     def close(self) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-        try:
-            if self.flush() == 0 and self.paused:   # málo miesta: neuložené záznamy sú stratené, uloží sa len diera
+        with self._close_lock:
+            with self._cond:
+                if self._stop.is_set():
+                    return
+                self._stop.set()
+                self._cond.notify_all()
+            if self._thread is not None:
+                self._thread.join()  # ani rozbehnutý prune nesmie použiť zatvorené spojenia
+            try:
+                self.flush()
+                with self._wl:
+                    self._finish()
+            finally:
+                try:
+                    with self._wl:
+                        self._w.close()
+                finally:
+                    with self._rl:
+                        self._r.close()
+
+    def _finish(self) -> None:
+        """Diery, koniec kurzora a odstránenie značky sa potvrdia naraz. Chyba ponechá značku."""
+        self._w.execute("PRAGMA synchronous=FULL")
+        with self._owned_write():
+            if self._w.execute("DELETE FROM meta WHERE k='active' AND v=?", (self.epoch,)).rowcount != 1:
+                raise sqlite3.OperationalError("Značku zapisovateľa sa nepodarilo odstrániť")
+            if self.paused:
                 with self._cond:
                     if self._pending:
                         self._holes.append([self._pending[0][0], self._pending[-1][0]])
                         self._pending = []
                     holes = self._holes
                 self._w.executemany("INSERT OR REPLACE INTO holes VALUES (?, ?)", holes)
-        finally:
-            try:
-                self._w.execute("INSERT OR REPLACE INTO meta VALUES ('issued', ?)", (str(self.last_q),))
-            finally:
-                try:
-                    self._w.close()
-                finally:
-                    self._r.close()
+            self._w.execute("INSERT OR REPLACE INTO meta VALUES ('issued', ?)", (str(self.last_q),))
 
     # ------------------------------------------------------------------ retencia
 
@@ -299,7 +350,7 @@ class History:
     def _delete_before(self, cutoff: int) -> int:
         total = 0
         while True:
-            with self._wl:
+            with self._wl, self._owned_write():
                 lo = self._w.execute("SELECT min(q) FROM entries").fetchone()[0]
                 if lo is None or lo >= cutoff:
                     break
@@ -325,7 +376,7 @@ class History:
                 drop = int((hi - lo + 1) * min(1.0, (used - budget * 0.9) / used)) + 1
                 self.deleted_mb += self._delete_before(lo + drop)
                 self._note_mb_cut(now)
-        with self._wl:
+        with self._wl, self._owned_write():
             lo = self._w.execute("SELECT min(q) FROM entries").fetchone()[0]
             if lo is not None:
                 self._w.execute("DELETE FROM holes WHERE hi < ?", (lo,))
@@ -336,6 +387,7 @@ class History:
                 if keep:                            # slovníky už nikým nepoužité (id rastie so seq)
                     self._stale = [r[0] for r in self._w.execute("SELECT id FROM dicts WHERE id < ?", keep)]
                     self._w.execute("DELETE FROM dicts WHERE id < ?", keep)
+        with self._wl:
             # executescript krokuje príkaz do konca (každý krok uvoľní stránku); execute v Pythone 3.11 urobí len jeden
             self._w.executescript("PRAGMA incremental_vacuum;")
             self._w.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -378,7 +430,7 @@ class History:
         if len(out) < limit:
             out += [(r[0], r[7]) for r in unsaved if r[0] > top][:limit - len(out)]
         for i in range(1, len(out)):
-            if out[i][0] != out[i - 1][0] + 1:
+            if out[i][0] != out[i - 1][0] + 1 or out[i - 1][0] in self.breaks:
                 return out[:i]
         return out
 
@@ -459,7 +511,7 @@ class History:
                 "flush_ms": round(1000 * self.flush_sec / self.flushes, 2) if self.flushes else None,
                 "retain_days": self.retain_days, "retain_mb": self.retain_mb, "min_free_mb": self.min_free_mb,
                 "disk_free_mb": free_mb, "paused": self.paused, "dropped": self.dropped, "holes": holes,
-                "missing": missing, "errors": self.errors, "last_error": self.last_error,
+                "missing": missing, "breaks": sorted(self.breaks), "errors": self.errors, "last_error": self.last_error,
                 "bytes_per_row": round(per_row) if per_row else None,
                 "json_ratio": round(self.raw_bytes / self.stored_bytes, 2) if self.stored_bytes else None,
                 "rate_per_sec": round(rate, 2) if rate else None,

@@ -10,7 +10,7 @@
 //   pageFeed(ctx, root) { mountFeedBrowser(root, {}); }  – viď transport na konci súboru.
 import { h, api, fmt, isNum, bookInfo, sportInfo, ico, btn, emptyState, skeleton, render, clear } from "./core.js";
 import { renderEventDiagnostic } from "./event_diag.js";
-import { mountOperatorStream } from "./operator_stream.js";
+import { mountOperatorStream, RESTART_GAP } from "./operator_stream.js";
 
 // Wire mená stávkoviek (parameter bk); názvy na zobrazenie rieši core.bookInfo.
 export const FEED_BOOKS = ["FortunaSK", "NikeSK", "Tipos", "Synottip", "Stake", "TipsportSK"];
@@ -171,6 +171,7 @@ function feedRow(e) {
     h("span", { class: `pill ${tone}`.trim() }, label),
     h("div", { class: "fb-main" },
       h("div", { class: "fb-ev" },
+        e.gap_after ? h("span", { class: "pill bad" }, RESTART_GAP) : null,
         e.l ? h("span", { class: "pill bad" }, "LIVE") : null,
         h("span", null, e.e || e.f || ""),
         h("span", { class: "muted" },

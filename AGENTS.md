@@ -106,6 +106,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   Test the runner via `python -m unittest surebet.tests_runner`.
 - Pri zmene [uzavretia BetTrackera](docs/redesign-bettracker-api.md#kontá-a-účtovanie) over ponuku aj zápis
   medzi dvoma opravami cez `python -m surebet.inspector.tests_bettracker_close`.
+- [Kurzor kanála Inspectora](docs/SHARED_CONTRACTS.md#prematch--výpočet-a-história-r5): pri zmenách histórie
+  over SIGKILL, SIGTERM a súbeh zatvárania cez `python -m unittest surebet.inspector.tests_history_lifecycle`.
 - Pri zmene `/recent` over zhodu stránok, prerušenia a vlastníctvo WAL snímky cez `python -m surebet.inspector.tests_history_recent`.
 - [Profiling](tools/profiling/README.md): only an authorized operator may sample production; keep redacted profiles in a private directory outside Git.
 - Report tests as passed / failed / not run / blocked. Match each claim to the revision, command, exit code and

@@ -423,6 +423,8 @@ class Hub:
         self._refresh_fn = None                         # voliteľný hook pre deterministické offline testy revalidácie
         self._local = threading.local()
         self._stop = threading.Event()
+        self._close_lock = threading.Lock()
+        self._closed = False
         self._started = False
         self._change_lock = threading.Lock()
         self._change_listeners = []
@@ -442,6 +444,8 @@ class Hub:
 
     def lane(self, bookmaker: str, create: bool = True) -> Lane | None:
         with self._lock:
+            if self._stop.is_set():
+                return None
             ln = self._lanes.get(bookmaker)
             if ln is None and create:
                 hist = History(os.path.join(self.history_dir, _filename(bookmaker)), self.retain_days,
@@ -459,14 +463,17 @@ class Hub:
             return list(self._lanes.values())
 
     def admit(self, bookmaker: str, limit: int) -> Lane | None:
-        """Dráha pre nový push prúd; None = aktívnych stávkoviek je už `limit`. Počíta sa len to, čo práve
+        """Dráha pre nový push prúd; None = zastavenie alebo dosiahnutý `limit`. Počíta sa len to, čo práve
         prijíma dáta – zabudnutý prúd miesto uvoľní (`release`), dráha s históriou ostáva čitateľná."""
         with self._lock:
-            if bookmaker not in self._active and len(self._active) >= limit:
+            if self._stop.is_set() or (bookmaker not in self._active and len(self._active) >= limit):
                 return None
             self._active[bookmaker] = self._active.get(bookmaker, 0) + 1
         try:
-            return self.lane(bookmaker)
+            ln = self.lane(bookmaker)
+            if ln is None:
+                self.release(bookmaker)
+            return ln
         except BaseException:               # dráha nevznikla (disk a pod.): miesto sa nesmie počítať ako obsadené
             self.release(bookmaker)
             raise
@@ -510,33 +517,49 @@ class Hub:
                 log.debug("Hub change listener zlyhal", exc_info=True)
 
     def start(self) -> None:
-        self._started = True
-        for ln in self.lanes():
-            ln.history.start()
-        for ep in self.endpoints:
-            threading.Thread(target=self._loop, args=(ep,), daemon=True, name=f"inspector-{ep.url}").start()
-        threading.Thread(target=self._maintain, daemon=True, name="inspector-prune").start()
-        self._quality_thread = threading.Thread(target=self._sample_quality_loop, daemon=True,
-                                                name="inspector-quality")
-        self._quality_thread.start()
+        with self._lock:
+            if self._started or self._stop.is_set():
+                return
+            self._started = True
+            for ln in self._lanes.values():
+                ln.history.start()
+            for ep in self.endpoints:
+                threading.Thread(target=self._loop, args=(ep,), daemon=True, name=f"inspector-{ep.url}").start()
+            threading.Thread(target=self._maintain, daemon=True, name="inspector-prune").start()
+            self._quality_thread = threading.Thread(target=self._sample_quality_loop, daemon=True,
+                                                    name="inspector-quality")
+            self._quality_thread.start()
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
 
     def close(self) -> None:
-        if self._stop.is_set() and not self._lanes:
-            return
-        self.stop()
-        with self._change_lock:
-            self._change_listeners.clear()
-        if self._quality_thread is not None:
-            self._quality_thread.join()
-        with self._lock:
-            lanes, self._lanes = list(self._lanes.values()), {}
-        for ln in lanes:
+        with self._close_lock:
+            if self._closed:
+                return
+            self.stop()  # pod tým istým zámkom ako lane(); počas dobehu už nevznikne druhá History
+            with self._change_lock:
+                self._change_listeners.clear()
+            if self._quality_thread is not None:
+                self._quality_thread.join()
+            with self._lock:
+                lanes, self._lanes = list(self._lanes.values()), {}
+                self._active.clear()
+            try:
+                with ExitStack() as cleanup:
+                    for ln in lanes:
+                        cleanup.callback(self._close_lane, ln)
+            finally:
+                self._closed = True
+                if self._tmp:
+                    shutil.rmtree(self.history_dir, ignore_errors=True)
+
+    @staticmethod
+    def _close_lane(ln: Lane) -> None:
+        # Rozpracovaný apply dokončí celú dávku. Nečakáme na sieť ani nedržíme Hub._lock.
+        with ln.tracker.lock:
             ln.history.close()
-        if self._tmp:
-            shutil.rmtree(self.history_dir, ignore_errors=True)
 
     def _loop(self, ep: Endpoint) -> None:
         """Zoznam zdrojov exportu; každý vlastnený zdroj číta samostatné vlákno (_work)."""
@@ -784,6 +807,8 @@ class Hub:
                         "fleet_available": fleet_ok}
     def _list(self, ep: Endpoint) -> list[tuple[str, str]] | None:
         """Zdroje, ktoré číta tento export. Chyba prenosu = zdroje bez dávky po ttl samy prejdú do stale."""
+        if self._stop.is_set():
+            return None
         try:
             listed, _n = self._get(ep, "/odds/v1/sources")
             if not isinstance(listed, list):
@@ -794,7 +819,8 @@ class Hub:
         if ep.reachable is False:
             log.info("%s: export znovu dostupný", ep.url)
             for bk, src in ep.listed:
-                self.lane(bk).tracker.source_event(bk, src, "src_reachable", f"export {ep.url} znovu dostupný")
+                if (ln := self.lane(bk)) is not None:
+                    ln.tracker.source_event(bk, src, "src_reachable", f"export {ep.url} znovu dostupný")
         ep.reachable, ep.error, ep.last_ok = True, None, self._clock()
         mine, dupes = [], set()
         for s in listed:
@@ -837,6 +863,8 @@ class Hub:
     def _pull_locked(self, ep: Endpoint, pair: tuple[str, str]) -> tuple[bool, SourceRead | None]:
         epoch, after = ep.cursor.get(pair) or (None, None)
         ln = self.lane(pair[0])
+        if ln is None:
+            return False, None
         sent = self._clock()
         try:
             path = "/odds/v1/changes"
@@ -862,6 +890,8 @@ class Hub:
             self._source_error(ep, ln, pair, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
             return False, None
         applied = self._apply(ln, b, size, sent=sent)
+        if self._stop.is_set():
+            return False, None
         if applied.resync:
             ep.cursor[pair] = None
             ep.vectors.pop(pair, None)       # resync začína novú kontinuitu, starý základ vektorov je neplatný
@@ -885,6 +915,10 @@ class Hub:
         ln.history.room(room_sec)                   # spätný tlak len pre túto stávkovku
         waited = time.perf_counter() - started
         with ln.tracker.lock:                       # dávka sa do store a trackera zapíše atomicky
+            # Samostatný model spracovania dávky nemá životný cyklus vlákien Hubu.
+            stop = getattr(self, "_stop", None)
+            if stop is not None and stop.is_set():
+                return Applied(REJECTED, "Inspector sa zastavuje")
             validated: dict[str, Fixture | None] = {}
             applied = ln.store.apply(b, validated=validated)
             ln.tracker.ingest(b, applied.status, validated)
@@ -906,13 +940,17 @@ class Hub:
         if bookmaker in self._disabled_books:
             return Applied(REJECTED, "disabled (bookmakers.json)")
         ln = self.lane(bookmaker)
+        if ln is None:
+            return Applied(REJECTED, "Inspector sa zastavuje")
         try:
             b = from_json({**data, "bookmaker": bookmaker, "source": stream})
         except (ContractError, ValueError, KeyError, TypeError, AttributeError) as e:
             why = f"{type(e).__name__}: {e}"
             with ln.tracker.lock:
+                if self._stop.is_set():
+                    return Applied(REJECTED, "Inspector sa zastavuje")
                 applied = ln.store.reject(bookmaker, stream, why)
-            ln.tracker.source_event(bookmaker, stream, "src_error", f"dávka odmietnutá: {why}; čaká sa snapshot")
+                ln.tracker.source_event(bookmaker, stream, "src_error", f"dávka odmietnutá: {why}; čaká sa snapshot")
             return applied
         # prázdny heartbeat nepridá riadky histórie: nečaká za záplavou iného producenta tej istej stávkovky
         return self._apply(ln, b, size, PUSH_ROOM_SEC if b.fixtures or b.removed or b.kind != "delta" else 0.0,
@@ -1073,7 +1111,8 @@ class Hub:
         if ep.reachable is not False:
             log.warning("%s: export nedostupný (%s)", ep.url, why)
             for bk, src in ep.listed:
-                self.lane(bk).tracker.source_event(bk, src, "src_unreachable", f"export {ep.url} nedostupný: {why}")
+                if (ln := self.lane(bk)) is not None:
+                    ln.tracker.source_event(bk, src, "src_unreachable", f"export {ep.url} nedostupný: {why}")
         ep.reachable, ep.error = False, why
 
     # ------------------------------------------------------------------ záložky

@@ -312,6 +312,14 @@ Scanner a Inspector majú oddelené úložiská aj pamäte výpočtov. Pri čít
 dekódovaní všetkých trhov riadka ich doň vloží a rovnakú n-ticu uloží ako
 základ ďalšej delty. Predtým odovzdané zápasy nemení.
 
+`Hub` Inspectora otvára jednu `History` na stávkovku. Pred zverejnením zmien zapíše `History`
+do SQLite `meta.active`. Pri vypínaní Hub zastaví príjem a pod zámkom trackera počká na rozpracovanú dávku.
+Po dopísaní fronty sa `issued`, prípadné diery pri diskovej pauze a odstránenie značky potvrdia naraz.
+Ak značka ostala, štart zmení epochu a v rovnakej transakcii uloží do `meta.breaks` posledné známe
+číslo pred prerušením. `since` oddelí dávky aj po ďalšom čistom reštarte. Zápis, retencia aj zatvorenie
+overujú vlastníka priamo v transakcii. Staršie súbory bez značky pokračujú s pôvodnou epochou.
+[Kontrakt kurzora](SHARED_CONTRACTS.md#prematch--výpočet-a-história-r5).
+
 Pri prijatí obsahu `OddsStore` priradí zápasu lokálnu revíziu spolu s epochou a poradím dávky
 producenta (rovnako po vektorovom prenose). Potvrdenie ju mení, prázdny heartbeat
 nie. `bridge` oddelí nemenné riadky cien od času, dokedy zdroj smie mlčať.
