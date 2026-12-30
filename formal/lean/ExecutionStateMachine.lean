@@ -4630,6 +4630,21 @@ theorem protected_hedge_intent (m m' : ExecMachine) (c : SkLegCandidate)
   · cases step
     contradiction
 
+/-- Pilot refinement of the final gate: the accepted first amount is fixed;
+    a change since preparation cannot authorize another second-leg stake. -/
+theorem pilot_hedge_stake_binding (m : ExecMachine) (prepared checked : Nat) (otherChecks : Bool)
+    (phase : m.state = .leg2Recalc) :
+    let gate := otherChecks && decide (m.leg1AcceptedCents = m.plannedLeg1Cents ∧
+      0 < checked ∧ checked = m.leg2RecalcCents ∧ prepared = checked)
+    execStep m (.beginLeg2Submit gate) =
+      some { m with state := .leg2Submitting, leg2SubmitCount := m.leg2SubmitCount + 1 } ↔
+      otherChecks = true ∧ m.leg1AcceptedCents = m.plannedLeg1Cents ∧
+      0 < checked ∧ checked = m.leg2RecalcCents ∧ prepared = checked := by
+  simp only [execStep, phase, Bool.and_eq_true, decide_eq_true_eq]
+  split <;> simp_all
+  · omega
+  · assumption
+
 /-- The supervised pilot supplies a manual-only reversal gate for Tipos
     (`is_dry_only_pair`). The generic `execStep` accepts a caller-supplied
     Boolean and does not impose this pilot policy on direct journal users. -/
@@ -4685,6 +4700,7 @@ end Surebet.ExecutionStateMachine
 #print axioms Surebet.ExecutionStateMachine.hedge_identity_fail_closed
 #print axioms Surebet.ExecutionStateMachine.final_hedge_prerequisites
 #print axioms Surebet.ExecutionStateMachine.protected_hedge_intent
+#print axioms Surebet.ExecutionStateMachine.pilot_hedge_stake_binding
 #print axioms Surebet.ExecutionStateMachine.tipos_manual_reversal
 #print axioms Surebet.ExecutionStateMachine.storno_confirmed_refund_timing
 #print axioms Surebet.ExecutionStateMachine.allExecStates_complete

@@ -1002,6 +1002,161 @@ class TestPilotStoreSafetyLocksAndDstDailyCap(unittest.TestCase):
             store.close()
 
 
+class TestPilotStakePlan(unittest.TestCase):
+    def test_bad_pair_or_inconsistent_floor_never_creates_a_plan(self):
+        from . import ExecutionPolicy, LegQuote
+
+        legs = [LegQuote(leg.bookmaker, leg.price, outcome=leg.outcome, fixture=leg.fixture,
+                         market_id=leg.market_id, selection_id=leg.selection_id,
+                         confirmed_at=T0-1, event_start_at=T0+3600)
+                for leg in _make_opp(price1="3.04", price2="1.69").legs]
+        for pair, floor, limit, leg_cap in (
+            ((200, 300), 141, 600, 400),   # 7c on 500c is exactly 140 bp.
+            ((200, 400), 134, 600, 400),   # 8c on 600c is below 134 bp.
+            ((200, 400), 133, 600, 400),   # Eligible but would drift to 300 after a full fill.
+            ((200, 300), 140, 499, 400), ((200, 300), 140, 600, 299),
+            ((200, 301), None, 600, 400), ((False, 300), None, 600, 400),
+            ((200, 0), None, 600, 400), ((200, 300), True, 600, 400),
+        ):
+            with self.subTest(pair=pair, floor=floor, limit=limit, leg_cap=leg_cap), ExecutionJournal(":memory:") as j:
+                policy = ExecutionPolicy(per_arb_cap_cents=limit, per_leg_cap_cents=leg_cap)
+                with self.assertRaises(ValueError):
+                    ExecutionStateMachine.plan(j, "plan", "pair", now_ts=T0, legs=legs, policy=policy,
+                                               pilot_stakes_cents=pair, pilot_min_roi_bp=floor)
+                self.assertFalse(j.list_executions())
+
+    def test_dry_gate_pair_survives_reservation_journal_barrier_and_audit(self):
+        for maximum, reverse, quote, net, roi in (
+            (1000, False, "1.60", 40, "2.8571"),
+            (900, True, "1.60", 40, "2.8571"),
+            (999, False, "1.62", 58, "4.1428"),
+        ):
+            with self.subTest(maximum=maximum), ExitStack() as stack:
+                root = stack.enter_context(_tmp_root())
+                first = MockPilotAdapter("FortunaSK", prepare_max_stake_cents=500)
+                second = MockPilotAdapter("NikeSK", prepare_max_stake_cents=maximum, prepare_odds=quote)
+                engine, store, journal, *_ = _setup_live_engine(
+                    root, fortuna=first, nike=second, arm_live=False, env={PHASE_B_LIVE_EXECUTION_ENV: "0"})
+                stack.callback(store.close)
+                stack.callback(journal.close)
+                engine.update_config({"mode": "dry_run", "max_stake_eur": 15}, now_ts=T0)
+                opp = _make_opp(price1="3.08", price2="1.60")
+                result = engine.execute_opportunity(replace(opp, legs=opp.legs[::-1]) if reverse else opp,
+                                                    now_ts=T0, expected_mode="dry_run")
+                self.assertEqual(result.status, PilotAttemptStatus.DRY_RUN_COMPLETE, result.reason)
+                self.assertEqual(result.guaranteed_net_cents, net)
+                rec = journal.get_execution(result.execution_id)
+                for data in (rec.snapshot, rec.runtime):
+                    self.assertEqual((data["planned_leg1_cents"], data["planned_leg2_cents"],
+                                      data["planned_worst_net_cents"]), (500, 900, 40))
+                for adapter, leg, cents in zip((first, second), opp.legs, (500, 900)):
+                    self.assertEqual(len(adapter.prepare_calls), 1)
+                    self.assertEqual(len(adapter.submit_calls), 1)
+                    self.assertTrue(adapter.submit_calls[0][1])
+                    for req in (adapter.prepare_calls[0], adapter.submit_calls[0][0]):
+                        self.assertEqual((req.bookmaker, req.selection_id, req.stake_cents),
+                                         (leg.bookmaker, leg.selection_id, cents))
+                self.assertFalse(journal.list_intents(result.execution_id))
+                self.assertIsNone(store.get_config().active_attempt_id)
+                self.assertFalse(store.pending_submits())
+                self.assertEqual([leg["planned_cents"] for leg in store.history()["rows"][0]["legs"]], [500, 900])
+                audit = engine.get_audit_detail(result.attempt_id)
+                steps = {step["action"]: step for step in audit["timeline"]}
+                for stage in ("plan_execution", "pre_submit_barrier"):
+                    self.assertEqual(steps[stage]["stake_cents"], 1400)
+                summary = audit["summary"]
+                self.assertEqual((summary["total_stake_cents"], summary["guaranteed_net_profit_cents"],
+                                  Decimal(str(summary["roi_pct"]))), (1400, net, Decimal(roi)))
+
+    def test_dry_lower_limit_or_capped_result_never_substitutes_another_pair(self):
+        for maximum, status in ((899, PrepareStatus.READY), (900, PrepareStatus.CAPPED)):
+            with self.subTest(status=status), ExitStack() as stack:
+                root = stack.enter_context(_tmp_root())
+                second = MockPilotAdapter("NikeSK", prepare_max_stake_cents=maximum, prepare_status=status)
+                engine, store, journal, *_ = _setup_live_engine(
+                    root, nike=second, arm_live=False, env={PHASE_B_LIVE_EXECUTION_ENV: "0"})
+                stack.callback(store.close)
+                stack.callback(journal.close)
+                engine.update_config({"mode": "dry_run", "max_stake_eur": 15}, now_ts=T0)
+                result = engine.execute_opportunity(_make_opp(price1="3.08", price2="1.60"), now_ts=T0)
+                self.assertEqual(result.status, PilotAttemptStatus.ABORTED)
+                self.assertEqual([r.stake_cents for r in second.prepare_calls], [900])
+                self.assertFalse(second.submit_calls or journal.list_intents(result.execution_id))
+                self.assertIsNone(store.get_config().active_attempt_id)
+
+    def test_threshold_pair_uses_actual_fill_and_fresh_quote_through_final_intent(self):
+        # Default test policy: 25 EUR, 100 bp. At 6.31 the extra euro takes 24c below 1%.
+        for price, accepted, fresh, initial_max, requests, net in (
+            ("6.31", "6.31", "1.212", None, [2000, 2000], 24),
+            ("6.30", "6.31", "1.212", None, [2000, 2000], 24),
+            ("6.30", "6.30", "1.272", None, [2000, 2000, 1900], 116),
+            ("6.30", "6.31", "1.272", None, [2000, 2000], 124),
+            # The first maximum still binds when the recheck omits a maximum.
+            ("6.30", "6.35", "1.212", 2099, [2000, 2000], 24),
+        ):
+            with self.subTest(price=price, accepted=accepted, fresh=fresh), ExitStack() as stack:
+                root = stack.enter_context(_tmp_root())
+
+                class Repriced(MockPilotAdapter):
+                    def prepare_leg(self, request, *, audit=None):
+                        if self.prepare_calls:
+                            self.prepare_odds = Decimal(fresh)
+                            self.prepare_max_stake_cents = None
+                        result = super().prepare_leg(request, audit=audit)
+                        return replace(result, metadata={"prepared_stake_cents": request.stake_cents})
+
+                first = MockPilotAdapter("FortunaSK", submit_accepted_odds=accepted)
+                second = Repriced("NikeSK", prepare_max_stake_cents=initial_max)
+                engine, store, journal, _, _, ledger = _setup_live_engine(root, fortuna=first, nike=second)
+                for resource in (store, journal, ledger):
+                    stack.callback(resource.close)
+                result = engine.execute_opportunity(_make_opp(price1=price, price2="1.212"), now_ts=T0)
+                self.assertEqual(result.status, PilotAttemptStatus.HEDGED, result.reason)
+                self.assertEqual([r.stake_cents for r in second.prepare_calls], requests)
+                self.assertEqual([r.stake_cents for r, _ in first.submit_calls], [400])
+                self.assertEqual([r.stake_cents for r, _ in second.submit_calls], [requests[-1]])
+                self.assertEqual(result.guaranteed_net_cents, net)
+                rec = journal.get_execution(result.execution_id)
+                self.assertEqual(rec.runtime["planned_leg2_cents"], 2000)
+                self.assertEqual(rec.runtime["leg2_recalc_cents"], requests[-1])
+                self.assertEqual(rec.runtime["leg2_recalc_worst_net_cents"], net)
+                self.assertEqual({i.bookmaker: i.stake_cents for i in journal.list_intents(result.execution_id)},
+                                 {"FortunaSK": 400, "NikeSK": requests[-1]})
+                self.assertFalse(first.cancel_calls or store.pending_submits())
+                self.assertIsNone(store.get_config().active_attempt_id)
+                summary = engine.get_audit_detail(result.attempt_id)["summary"]
+                self.assertEqual((summary["leg2"]["planned_cents"], summary["leg2"]["stake_cents"]),
+                                 (2000, requests[-1]))
+                self.assertEqual(summary["leg2"]["prepared_cents"], requests[-1])
+                self.assertEqual(summary["total_stake_cents"], 400 + requests[-1])
+
+    def test_new_limit_or_second_price_change_requires_storno_without_another_attempt(self):
+        for failure, requests in (("cap", [2000, 2000]), ("drift", [2000, 2000, 1900])):
+            with self.subTest(failure=failure), ExitStack() as stack:
+                root = stack.enter_context(_tmp_root())
+
+                class Repriced(MockPilotAdapter):
+                    def prepare_leg(self, request, *, audit=None):
+                        if self.prepare_calls:
+                            self.prepare_odds = Decimal("1.272" if len(self.prepare_calls) == 1 else "1.40")
+                            if failure == "cap":
+                                self.prepare_max_stake_cents = 1900
+                        return super().prepare_leg(request, audit=audit)
+
+                first = MockPilotAdapter("FortunaSK", submit_accepted_odds="6.31" if failure == "cap" else "6.30")
+                second = Repriced("NikeSK")
+                engine, store, journal, _, _, ledger = _setup_live_engine(root, fortuna=first, nike=second)
+                for resource in (store, journal, ledger):
+                    stack.callback(resource.close)
+                result = engine.execute_opportunity(_make_opp(price1="6.30", price2="1.212"), now_ts=T0)
+                self.assertEqual(result.status, PilotAttemptStatus.STORNO_CONFIRMED, result.reason)
+                self.assertEqual([r.stake_cents for r in second.prepare_calls], requests)
+                self.assertEqual(len(first.submit_calls), 1)
+                self.assertEqual(len(first.cancel_calls), 1)
+                self.assertFalse(second.submit_calls or store.pending_submits())
+                self.assertNotIn("LEG2", [i.phase for i in journal.list_intents(result.execution_id)])
+
+
 class TestPilotEngineExecutionFlows(unittest.TestCase):
     def test_unverified_receipt_on_either_adapter_prevents_both_live_submits(self):
         for phase in (1, 2):
@@ -3771,6 +3926,8 @@ class TestRound2ReviewRegressions(unittest.TestCase):
         cases = (
             # Exact #19 repro: TipsportSK@1.85 + Synottip@2.46, both storno_verified=False -> select_leg_order puts Synottip first
             ("TipsportSK", "Synottip", "1.85", "2.46", False, 15, 8, 6, 76, True),
+            # The journal orders 3.08 first. Its minimax tie-break would silently turn 9 into 10.
+            ("TipsportSK", "Synottip", "1.60", "3.08", False, 15, 9, 5, 40, True),
             # Opposite odds direction on the same swapped pair
             ("TipsportSK", "Synottip", "2.46", "1.85", False, 15, 6, 8, 76, True),
             # #03/#05 pair: Tipos + Synottip (Synottip sorts before Tipos when unverified)
