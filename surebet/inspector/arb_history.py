@@ -2183,9 +2183,17 @@ class ArbHistory:
                 # COUNT (total) aj keyset strane. disc = MAX(id) cez VŠETKY riadky
                 # skupiny (globálne, ako delta) – kurzor drží aj pod filtrami.
                 disc_all = "SELECT group_key, MAX(id) AS disc FROM episodes GROUP BY group_key"
-                disc_sql = (f"SELECT gf.group_key, d.disc, gf.glast FROM"
-                            f" (SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key) gf"
-                            f" JOIN ({disc_all}) d USING (group_key)")
+                if base == "1 = 1" and not base_args:
+                    # Bez base filtra je `gf` tá istá množina skupín ako `disc_all` a `glast` sa
+                    # v compact režime nečíta: jeden agregát namiesto dvoch skenov + join,
+                    # identická strana aj `total`. Gate je doslovný `_filters` sentinel, takže
+                    # parameterless restriktívny predikát (napr. `live = 1` bez args) fast path
+                    # nikdy nezapne; prázdne args držia zhodu s počtom placeholderov v `disc_all`.
+                    disc_sql = disc_all
+                else:
+                    disc_sql = (f"SELECT gf.group_key, d.disc, gf.glast FROM"
+                                f" (SELECT group_key, MAX(last) AS glast FROM episodes WHERE {base} GROUP BY group_key) gf"
+                                f" JOIN ({disc_all}) d USING (group_key)")
                 all_sql = (f"WITH g AS MATERIALIZED ({disc_sql}) SELECT"
                            f" (SELECT COUNT(*) FROM g WHERE 1 = 1{state_sql}{ek_sql}) AS total,"
                            f" g.group_key, g.disc FROM g"
