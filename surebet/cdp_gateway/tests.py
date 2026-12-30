@@ -294,6 +294,37 @@ def _cli(*argv) -> tuple[int, str]:
     return rc, err.getvalue()
 
 
+def test_serve_batches_short_lived_allocations() -> None:
+    """Nastavenie patrí iba procesu serve, rešpektuje vlastnú konfiguráciu GC."""
+    import gc
+
+    original = gc.get_threshold()
+    enabled = gc.isenabled()
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for young in (700, 2000, 0, 12345):
+                gc.set_threshold(young, 27, 38)
+                before = gc.get_threshold()
+                assert _cli("list", "--state-dir", tmp)[0] == 0
+                assert gc.get_threshold() == before
+                seen = []
+
+                def stop_before_server(*args, **kwargs):
+                    seen.append(gc.get_threshold())
+                    raise StopIteration
+
+                with patch.object(cli, "Gateway", stop_before_server), contextlib.suppress(StopIteration):
+                    cli.main(["serve", "--state-dir", tmp])
+                (after,) = seen
+                if young in (700, 2000):
+                    assert after[0] > 30_000 and after[1:] == before[1:]
+                else:
+                    assert after == before
+                assert gc.isenabled() == enabled
+    finally:
+        gc.set_threshold(*original)
+
+
 def test_operator_cli_semantics() -> None:
     """Odmietnutie prístupu zmaže iba `resume`; `enable`/`disable` ho nesmú potichu prepísať."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -3713,6 +3744,7 @@ def run() -> None:
     test_silent_and_resync()
     test_chance_aux()
     test_lock_prevents_second_producer()
+    test_serve_batches_short_lived_allocations()
     test_operator_cli_semantics()
     test_resume_cas()
     test_corrupt_runtime_holds_denial()

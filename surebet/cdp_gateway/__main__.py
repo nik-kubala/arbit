@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import logging
 import signal
@@ -20,6 +21,14 @@ KNOWN = set(KNOWN_SITES) | {x for x, _ in AUX.values()} | {TELEMETRY_SITE}
 def _states(state_dir: str) -> SiteStates:
     from pathlib import Path
     return SiteStates(Path(state_dir) / "sites.json")
+
+
+def _configure_gc() -> None:
+    # Krátkodobé riadky potvrdení pri pumpovaní a exporte majú zaniknúť
+    # pred prechodom mladej generácie. Staršie generácie ostávajú automatické.
+    young, middle, old = gc.get_threshold()
+    if young in (700, 2000):
+        gc.set_threshold(150_000, middle, old)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -92,6 +101,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     from ..ingestion.overlap import default_overlap_consumer
+    _configure_gc()
     sites = [x.strip() for x in a.sites.split(",") if x.strip()]
     overlap = default_overlap_consumer(path=a.overlap_file, url=a.overlap_url)
     gw = Gateway(sites, a.state_dir, overlap=overlap)
