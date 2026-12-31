@@ -203,11 +203,11 @@ def operation_at_seq(db, op_item, now, pin, stopped=False):
     t_res = listing(db, 'tickets', {'op': op['id'], 'as_of_seq': pin}, now)
     tks = sorted(t_res['items'], key=lambda t: (t.get('ordinal', 0), t['id']))
     for t in tks:
-        if op['origin'] == 'legacy' and any(d['superseded'] and d['result'] == 'lost' for d in t['decisions']):
-            # Aj pri chybnom staršom rozpise v2 má detail k pinu ukázať tú
-            # istú zaúčtovanú expozíciu ako tickets() pred ďalším zápisom.
-            posted = db.execute('''SELECT SUM(i.open_cost) FROM entries i JOIN events e ON e.seq=i.seq
-                WHERE i.ticket=? AND i.seq<=?
+        if op['origin'] == 'legacy':
+            # Zoznam počíta S − Z − P. Detail aj pri neúplnom importe
+            # zobrazuje vtedy zaúčtované O − P vrátane všetkých reverzov.
+            posted = db.execute('''SELECT SUM(i.open_cost) FROM events e JOIN entries i ON i.seq=e.seq
+                WHERE e.ticket=? AND i.ticket=e.ticket AND e.seq<=?
                 HAVING MAX(e.kind='legacy_confirm' AND json_extract(e.data,'$.basis')='settled')''',
                 (t['id'], pin)).fetchone()
             if posted:

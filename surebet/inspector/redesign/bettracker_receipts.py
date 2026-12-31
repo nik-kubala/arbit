@@ -246,46 +246,66 @@ def _settled_basis(tx, tid):
     return _json_decode(r["data"]).get("basis") == "settled"
 
 
-def _from_reopened_cost(events, decision_seq):
-    """Čerpá rozhodnutie z už znovuotvorenej istiny tohto tiketu?
-
-    Plný reverz obnoví istinu prehry alebo kreditu bez ohľadu na poplatok.
-    Časť obsadí už rozhodnutie, aj keď platby prídu v opačnom poradí.
-    Pri correct počítame iba aktívne väzby do daného rozhodnutia.
-    """
-    losses = {}
-    credits = {}
-    accepted = None
-    opening_complete = None
-    remaining = 0
+def _opening_parts(events):
+    """Doklady z pôvodného legacy_confirm vrátane ich následných verzií."""
+    request = next((e["request_id"] for e in events if e["kind"] == "legacy_confirm"
+                    and e["_data"].get("basis") == "settled"), None)
+    parts = {}
     for event in events:
-        if not event["_active"]:
+        if event["kind"] not in ("decision", "credit"):
             continue
         data = event["_data"]
-        if event["kind"] == "legacy_confirm":
-            accepted = data["accepted_minor"]
-        if event["kind"] == "credit":
-            credits[event["seq"]] = data["cost_minor"]
-        if event["kind"] != "decision" or data.get("unverified") or data.get("reopen_pending"):
-            continue
-        cost = data["cost_minor"]
-        if event["seq"] == decision_seq:
-            return cost <= remaining
-        if data.get("reopen_reversed"):
-            if opening_complete is None:
-                # Po correct môže pôvodné vyrovnanie chýbať. Vtedy nerozširuj
-                # pravidlo pre prehry o kredity s nejasným pôvodom zvyšku.
-                opening_complete = sum(losses.values()) + sum(credits.values()) == accepted
-            previous = data["reopens_seq"]
-            restored = losses.get(previous)
-            if opening_complete and previous in credits:
-                restored = credits[previous]
-            if restored is not None:
-                remaining = max(0, remaining + restored - cost)
-        else:
-            remaining = max(0, remaining - cost)
-        if data["result"] == "lost":
-            losses[event["seq"]] = cost
+        # Pri oprave prijatia majú aj neskoršie verdikty rovnaké nové request_id.
+        # Väzbu sleduj aj cez neaktívne verzie, do súčtu patrí iba účinná.
+        prior = data.get("corrects_seq") or data.get("replays_seq")
+        if event["request_id"] == request or prior in parts:
+            parts[event["seq"]] = event
+    return parts
+
+
+def _settled_part(tx, ticket, events, fields, extra_data):
+    """Po importe je v počiatočnej hotovosti len oprava pôvodnej časti.
+
+    Nový verdikt ani platba nesmú zaplniť medzeru v pôvodnom vyrovnaní.
+    Pri úplnom krytí už bežná kontrola S − Z − P rozlišuje voľnú istinu
+    od častí čakajúcich na platbu bez ohľadu na poradie verdiktov.
+    """
+    opening = _opening_parts(events)
+    links = extra_data or {}
+    prior = links.get("corrects_seq") or links.get("replays_seq")
+    decision = fields.get("decision_seq")
+    if decision is not None and (decision in opening) != (prior in opening):
+        raise _transition("Kredit musí zachovať väzbu na pôvodné vyrovnanie")
+    if prior in opening:
+        if fields.get("reopens_seq") or (decision is None and opening[prior]["_data"]["result"] == "lost"
+                                         and fields["result"] != "lost"):
+            raise _transition("Zmena pôvodnej prehry vyžaduje samostatné znovuotvorenie")
+        return True
+
+    posted = {row["seq"]: row for row in tx.db.execute("""
+        SELECT i.seq, SUM(i.open_cost + i.settled_cost) AS principal,
+               SUM(CASE WHEN i.kind='credit' THEN i.settled_cost END) AS credit_cost
+        FROM events e JOIN entries i ON i.seq=e.seq
+        WHERE e.ticket=? AND i.ticket=e.ticket GROUP BY i.seq
+    """, (ticket["id"],))}
+    # Plný reverz nezruší dôkaz pôvodného vyrovnania. Jeho záporná
+    # položka už je zahrnutá v Z, druhýkrát ju neodpočítavaj.
+    covered = sum(row["principal"] for seq, row in posted.items()
+                  if seq in opening and opening[seq]["_active"] and row["principal"] == row["credit_cost"])
+    if covered != ticket["accepted_minor"]:
+        raise _transition("Najprv dolož a oprav celé pôvodné vyrovnanie starého tiketu")
+    # S − Z nesmie sľúbiť viac než zaúčtované O. Prípadný prebytok O
+    # nezväčšuje limit S − Z a nebráni platbe inej doloženej časti.
+    if sum(row["principal"] for row in posted.values()) < covered:
+        raise _transition("V knihe chýba znovuotvorená istina")
+    target = fields.get("reopens_seq")
+    if target is not None and (target not in posted or not posted[target]["credit_cost"]):
+        raise _transition("Chýba pôvodná položka vyrovnania")
+    # Starý zapisovač mohol aj novú časť zaúčtovať ako počiatočnú.
+    # Nesmie sa potichu opraviť prehratím iného dokladu ani odpísať znova.
+    for seq in (links.get("replays_seq"), target):
+        if seq in posted and seq not in opening and posted[seq]["principal"] != 0:
+            raise _transition("Najprv oprav priamo nesprávne zaúčtovanú časť tiketu")
     return False
 
 
@@ -481,7 +501,7 @@ def _check_loss_part(tx, tid, reference, reopens_seq, extra_data):
         raise _conflict("Každá časť prehry vyžaduje samostatnú referenciu dokladu", ticket=tid)
 
 
-def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
+def _do_decision(tx, ticket, fields, evidence, *, extra_data=None, in_opening=False):
     tid, op_id, acct = ticket["id"], ticket["op"], ticket["account"]
     stake = ticket.get("accepted_minor") or 0
     cost = fields["cost_minor"]
@@ -541,6 +561,11 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
     if extra_data:
         event_data.update(extra_data)
     settled_basis = _settled_basis(tx, tid)
+    if in_opening and reopens_seq:
+        raise _transition("Znovuotvorenie vyžaduje už potvrdený import")
+    if settled_basis and not in_opening:
+        events = _evs_now if reopens_seq else _load_events(tx.db, tid)
+        in_opening = _settled_part(tx, ticket, events, fields, extra_data)
 
     if reopens_seq:
         gross = credit_row["_data"].get("gross_minor") or 0
@@ -597,8 +622,6 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
     _upd_ticket(tx, tid, decided_us=fields["decided_us"])
     credited = False
     if fields["result"] == "lost":
-        in_opening = (settled_basis and not reopens_seq
-                      and not _from_reopened_cost(_load_events(tx.db, tid), seq))
         tx.entry(seq, acct, tid, kind="credit", cash=0, open_cost=0 if in_opening else -cost,
                  settled_cost=cost, pnl=-cost)
         tx.db.execute(
@@ -640,11 +663,9 @@ def _ticket_fresh(tx, tid):
     return dict(tx.db.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone())
 
 
-def _do_credit(tx, ticket, fields, evidence, *, settled_basis=None, extra_data=None):
+def _do_credit(tx, ticket, fields, evidence, *, in_opening=False, extra_data=None):
     tid, op_id, acct = ticket["id"], ticket["op"], ticket["account"]
     decision = _event_by_seq(tx, fields["decision_seq"])
-    if settled_basis is None:
-        settled_basis = _settled_basis(tx, tid) and not decision["_data"].get("reopens_seq")
     ref = (evidence or {}).get("reference")
     cost = fields["cost_minor"]
     gross = fields["gross_minor"]
@@ -661,6 +682,8 @@ def _do_credit(tx, ticket, fields, evidence, *, settled_basis=None, extra_data=N
         raise _invalid("Kredit nezodpovedá doloženému rozhodnutiu")
     if fee > gross:
         raise _invalid("Poplatok nesmie presiahnuť hrubú sumu")
+    if not in_opening and _settled_basis(tx, tid):
+        in_opening = _settled_part(tx, ticket, _evs_cred, fields, extra_data)
     event_data = {"op": op_id, "ticket": tid,
                   "decision_seq": fields["decision_seq"], "cost_minor": cost,
                   "gross_minor": gross, "fee_minor": fee,
@@ -670,7 +693,7 @@ def _do_credit(tx, ticket, fields, evidence, *, settled_basis=None, extra_data=N
         event_data.update(extra_data)
     seq = tx.event("credit", event_data, op=op_id, ticket=tid, account=acct,
                    effective_us=fields["credited_us"], evidence=evidence)
-    if settled_basis and not _from_reopened_cost(_evs_cred, decision["seq"]):
+    if in_opening:
         tx.entry(seq, acct, tid, kind="credit", cash=0, open_cost=0,
                  settled_cost=cost, pnl=gross - fee - cost)
     else:
@@ -1111,7 +1134,8 @@ def _action_legacy_confirm(tx, data):
     for dec in (data.get("decisions") or []):
         df = dict(dec)
         decision_evidence = df.pop("evidence", None) or evidence
-        dec_seqs.append(_do_decision(tx, _ticket_fresh(tx, tid), df, decision_evidence)["seq"])
+        dec_seqs.append(_do_decision(tx, _ticket_fresh(tx, tid), df, decision_evidence,
+                                     in_opening=not basis_pending)["seq"])
     credit_seqs = []
     seen_decisions = set()
     seen_refs = set()
@@ -1152,8 +1176,8 @@ def _action_legacy_confirm(tx, data):
             raise _conflict("Táto časť rozhodnutia už bola pripísaná", ticket=tid)
         cf["result"] = dec_data.get("result")
         cf.pop("decision_index", None)
-        credit_seqs.append(_do_credit(tx, _ticket_fresh(tx, tid), cf,
-                                      c_evidence)["seq"])
+        credit_seqs.append(_do_credit(tx, _ticket_fresh(tx, tid), cf, c_evidence,
+                                      in_opening=not basis_pending)["seq"])
     if not basis_pending and _pending_math(tx, _ticket_fresh(tx, tid))["settled_cost_minor"] != accept_fields["accepted_minor"]:
         raise _invalid("Starý vyrovnaný tiket vyžaduje doložené vyrovnanie celej istiny")
     tx.db.execute("UPDATE legacy_map SET status='confirmed' WHERE ticket=?", (tid,))

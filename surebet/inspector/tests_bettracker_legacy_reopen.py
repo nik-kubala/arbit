@@ -10,7 +10,7 @@ from .redesign.bettracker_journal import Transaction
 from .redesign.bettracker_store import BetError, BetStore, Ledger
 from .redesign.tests_bettracker import _ROWS, _payload, _resolve
 from .redesign.tests_bettracker_accounts import us
-from .tests_bettracker_history import _acc, _cmd, _cmd_correct, _ev, _ticket_detail
+from .tests_bettracker_history import _acc, _cmd, _cmd_correct, _ev, _snapshot, _ticket_detail
 from .tests_bettracker_v2 import configure, request
 
 
@@ -21,9 +21,9 @@ PAID = us(2023, 11, 17)
 NOW = us(2023, 11, 18)
 
 
-def verdict(result, cost, at, **extra):
+def verdict(result, cost, at, *, ref=None, **extra):
     return dict(result=result, cost_minor=cost, decided_us=at,
-                evidence=_ev(result, at_us=at), **extra)
+                evidence=_ev(ref or f"{result}-{at}", at_us=at), **extra)
 
 
 def payment(cost, gross, at, ref, **extra):
@@ -62,7 +62,7 @@ class LegacyReopen(unittest.TestCase):
                 v1.set_available(book, sum(payload["stakes_eur"]))
             bet, _ = v1.add_bet(payload)
             clock[0] = paid["credited_us"] // 1_000_000
-            if mode == "loss":
+            if mode in ("loss", "pair"):
                 v1.settle(bet["id"], ["lost", "lost"], True)
             elif mode != "pending":
                 v1.settle(bet["id"], [dict(result="won", actual_payout_eur=25.2), dict(result="lost")], True)
@@ -81,6 +81,10 @@ class LegacyReopen(unittest.TestCase):
                          [verdict("lost", 2100, REOPEN - 1_000_000)], [])
             if mode == "loss":
                 result = self.confirm(first, accept, [dict(loss, cost_minor=2000)], [])
+            elif mode == "pair":
+                result = self.confirm(first, accept, [
+                    loss, verdict("lost", 1200, REOPEN - 2_000_000, ref="other")], [])
+                self.other = result["decisions"][1]
             else:
                 result = self.confirm(first, accept, [loss, win], [dict(paid, decision_index=1)])
                 self.win_credit = result["credits"][0]
@@ -89,7 +93,7 @@ class LegacyReopen(unittest.TestCase):
             self.original = result["seq"], accept
             self.assertEqual(_acc(self.book, self.account)["cash"] - before, 520 if mode == "pending" else 0)
         self.cash = _acc(self.book, self.account)["cash"]
-        self.check_split(0, 0, 0, -2000 if mode == "loss" else 520)
+        self.check_split(0, 0, 0, -2000 if mode in ("loss", "pair") else 520)
 
     def restart(self, now=NOW):
         if hasattr(self, "book"):
@@ -121,6 +125,7 @@ class LegacyReopen(unittest.TestCase):
     def check_split(self, undecided, pending, received, pnl):
         account = _acc(self.book, self.account)
         self.assertEqual(account["cash"] - self.cash, received)
+        self.assertEqual(account["held"], 0)
         self.assertEqual(account["open_cost"], undecided + pending)
         t, = self.book.read("tickets", {"id": self.ticket})["items"]
         self.assertEqual((t["turnover_minor"], t["settled_cost_minor"], t["pnl"]),
@@ -130,6 +135,215 @@ class LegacyReopen(unittest.TestCase):
         positions = self.bridge.open_positions(["FortunaSK"])
         self.assertEqual([(p["open_minor"], p["open_cost_cents"]) for p in positions],
                          [(undecided, undecided + pending)] if undecided else [])
+
+    def measures(self):
+        account = _acc(self.book, self.account)
+        t, = self.book.read("tickets", {"id": self.ticket})["items"]
+        op = _ticket_detail(self.book, self.op)
+        values = (account["cash"] - self.cash, account["held"], account["open_cost"],
+                  t["accepted_minor"], t["settled_cost_minor"], t["pnl"],
+                  op["tickets"][0]["open_minor"], t["pending_cost_minor"],
+                  op["exposure"]["open_stake_minor"])
+        self.assertTrue(all(type(v) is int for v in values))
+        return values
+
+    def denied(self, action):
+        before = _snapshot(self.book, self.op)
+        alerts = self.book.read("overview")["alerts"]
+        with self.assertRaises(BetError) as err:
+            action()
+        self.assertEqual(err.exception.status, 409)
+        self.assertTrue(_snapshot(self.book, self.op) == before)
+        self.assertTrue(self.book.read("overview")["alerts"] == alerts)
+
+    def resize(self, cost):
+        target, original = self.original
+        return _cmd_correct(self.book, target, original["evidence"], dict(original, accepted_minor=cost))
+
+    def shorten_other(self):
+        shorter = verdict("lost", 900, REOPEN - 2_000_000, ref="other")
+        return _cmd_correct(self.book, self.other, shorter["evidence"], shorter)
+
+    def test_incomplete_opening_never_funds_a_new_part(self):
+        for mode in ("settled", "pair"):
+            for first in ("void", "lost"):
+                with self.subTest(mode=mode, first=first):
+                    self.start(mode)
+                    if mode == "settled":
+                        self.resize(2300)
+                        expected = (0, 0, 0, 2300, 2000, 520, 0, 0, 0)
+                    else:
+                        self.shorten_other()
+                        expected = (0, 0, 0, 2000, 1700, -1700, 0, 0, 0)
+                    parts = _ticket_detail(self.book, self.op)["tickets"][0]["decisions"]
+                    self.assertEqual(self.measures(), expected)
+                    # Ani presná zhoda s medzerou nedokazuje pôvod chýbajúcej časti.
+                    self.denied(lambda: self.post("decision", verdict(first, 300, NEXT)))
+                    for part in parts:
+                        debit = 2520 if part["result"] == "won" else 0
+                        change = verdict(first, 500, NEXT, reopens_seq=part["credit_seq"],
+                                         debit_minor=debit, debited_us=NEXT)
+                        self.denied(lambda: self.post("decision", change))
+                    self.denied(lambda: _cmd(self.book, "close", {}, op=self.op))
+                    self.assertEqual(self.measures(), expected)
+                    with self.assertRaises(PilotLedgerError) as err:
+                        self.bridge.open_positions(["FortunaSK"])
+                    self.assertEqual(err.exception.code, "invalid_ticket_split")
+
+    def old_verdict(self, part=None):
+        """Staršia v2 dovolila reverz aj samostatný verdikt pri neúplnom importe."""
+        with self.book.locked(write=True) as db:
+            tx = Transaction(db, "owner", request("decision", {}), NOW)
+            data = dict(op=self.op, ticket=self.ticket, result="void", cost_minor=300, decided_us=NEXT)
+            if part:
+                net = 2520 if part["result"] == "won" else 0
+                cost = part["cost_minor"]
+                data.update(result="lost", cost_minor=cost - (100 if net else 300),
+                            reopens_seq=part["credit_seq"], reopen_reversed=True,
+                            debit_minor=net, debited_us=NEXT)
+            seq = tx.event("decision", data, op=self.op, ticket=self.ticket, account=self.account,
+                           effective_us=NEXT, evidence=_ev(f"old-{data['cost_minor']}", at_us=NEXT))
+            if part:
+                tx.entry(seq, self.account, self.ticket, kind="correction_reversal", cash=-net,
+                         open_cost=cost, settled_cost=-cost, pnl=cost - net)
+                tx.entry(seq, self.account, self.ticket, kind="credit", open_cost=-data["cost_minor"],
+                         settled_cost=data["cost_minor"], pnl=-data["cost_minor"])
+                db.execute("DELETE FROM payments WHERE event_seq=?", (part["credit_seq"],))
+                db.execute("INSERT INTO payments VALUES (?,?,?,?)", (self.account, f"loss:{seq}", seq, seq))
+            tx.finish()
+            db.execute("INSERT INTO commands VALUES (?, 'owner', ?, ?, '{}')", (tx.request_id, "0" * 64, NOW))
+        return seq
+
+    def test_old_mixed_remainder_blocks_both_orders_and_late_credit(self):
+        for mode in ("settled", "pair"):
+            for first in ("void", "lost", "credit"):
+                with self.subTest(mode=mode, first=first):
+                    self.start(mode)
+                    if mode == "settled":
+                        self.resize(2300)
+                        expected = (-2520, 0, 400, 2300, 1600, -1600, 400, 0, 400)
+                    else:
+                        self.shorten_other()
+                        expected = (0, 0, 300, 2000, 1400, -1400, 300, 0, 300)
+                    parts = _ticket_detail(self.book, self.op)["tickets"][0]["decisions"]
+                    self.old_verdict(parts[0])
+                    if mode == "settled":
+                        self.old_verdict(parts[1])
+                    self.restart()
+                    self.assertEqual(self.measures(), expected)
+                    if first == "credit":
+                        pending = self.old_verdict()
+                        credit = payment(300, 300, PAID, "late", decision_seq=pending)
+                        self.denied(lambda: self.post("credit", credit))
+                        alerts = self.book.read("overview")["alerts"]
+                        self.assertTrue(any(a["reason"] == "credit_pending" for a in alerts))
+                        continue
+                    cost = expected[2] if first == "void" else 300
+                    self.denied(lambda: self.post("decision", verdict(first, cost, PAID)))
+                    self.assertEqual(self.measures(), expected)
+
+    def test_gap_cannot_reclassify_an_existing_payment_or_pending_part(self):
+        for mode in ("settled", "pair"):
+            for first in ("void", "lost"):
+                with self.subTest(mode=mode, first=first):
+                    self.start(mode)
+                    self.reopen("lost", 200)
+                    for result in (first, "lost" if first == "void" else "void"):
+                        seq = self.post("decision", verdict(result, 300, NEXT))
+                        if result == "void":
+                            refund = seq
+                    pnl = 820 if mode == "settled" else -1700
+                    self.assertEqual(self.measures(), (0, 0, 300, 2000, 1700, pnl, 0, 300, 300))
+                    change = self.shorten_other if mode == "pair" else lambda: self.resize(2300)
+                    self.denied(change)
+                    for rows in (self.book.read("overview")["alerts"], self.book.read("actions")["items"]):
+                        alerts = [a for a in rows if a.get("ticket_id") == self.ticket
+                                  and a["reason"] == "credit_pending"]
+                        self.assertEqual([a["amount_at_risk_minor"] for a in alerts], [300])
+                    paid = payment(300, 300, PAID, "refund", decision_seq=refund)
+                    cmd = self.credit_request(paid)
+                    self.book.apply("owner", cmd)
+                    self.denied(change)
+                    self.assertTrue(self.book.apply("owner", cmd)["duplicate"])
+                    self.assertEqual(self.measures(), (300, 0, 0, 2000, 2000, pnl, 0, 0, 0))
+                    self.resize(2000)
+                    self.resize(2000)
+                    self.check_split(0, 0, 300, pnl)
+
+    def test_opening_gap_requires_correction_of_the_documented_part(self):
+        self.start("pair")
+        self.shorten_other()
+        pin = self.book.read("overview")["last_seq"]
+        before = _ticket_detail(self.book, self.op)
+        self.resize(2000)
+        original = verdict("lost", 1200, REOPEN - 2_000_000, ref="other")
+        _cmd_correct(self.book, self.other, original["evidence"], original)
+        self.check_split(0, 0, 0, -2000)
+        self.restart()
+        old = self.book.read("operations", {"id": self.op, "as_of_seq": pin})["items"][0]
+        self.assertEqual(old["tickets"][0]["open_minor"], 0)
+        self.assertEqual(old["exposure"], before["exposure"])
+        self.loss = _ticket_detail(self.book, self.op)["tickets"][0]["decisions"][0]["seq"]
+        self.reopen("lost", 500)
+        self.denied(lambda: self.post("decision", verdict("lost", 300, NEXT, ref="other")))
+        self.post("decision", verdict("lost", 300, NEXT))
+        self.check_split(0, 0, 0, -2000)
+
+    def test_missing_opening_credit_cannot_create_negative_open_cost(self):
+        self.start("loss")
+        void = verdict("void", 2000, REOPEN)
+        self.denied(lambda: _cmd_correct(self.book, self.loss, void["evidence"], void))
+        self.check_split(0, 0, 0, -2000)
+
+    def test_missing_booked_reversal_cannot_fund_a_verdict_or_credit(self):
+        self.start("old")
+        entry = Transaction.entry
+
+        def missing_cost(tx, *args, **kwargs):
+            entry(tx, *args, **dict(kwargs, open_cost=0))
+
+        with patch.object(Transaction, "entry", missing_cost):
+            refund = self.reopen("void", 300)
+        self.restart()
+        credit = payment(300, 300, PAID, "refund", decision_seq=refund)
+        with self.subTest("kredit bez obnovenej istiny"):
+            self.denied(lambda: self.post("credit", credit))
+        with self.subTest("nepriama oprava cez skorší doklad"):
+            self.denied(lambda: self.resize(2000))
+        self.denied(lambda: self.post("decision", verdict("void", 500, NEXT)))
+        seq, change = self.reversal
+        _cmd_correct(self.book, seq, change["evidence"], change)
+        self.check_split(500, 300, 0, 1320)
+
+    def test_credit_only_history_preserves_booked_exposure(self):
+        self.start("old")
+        self.post("decision", verdict("lost", 900, REOPEN, reopens_seq=self.win_credit,
+                                      debit_minor=2520, debited_us=REOPEN))
+        refund = self.post("decision", verdict("void", 300, NEXT))
+        credit = payment(300, 300, PAID, "refund", decision_seq=refund)
+        entry = Transaction.entry
+
+        def old_credit(tx, *args, **kwargs):
+            entry(tx, *args, **dict(kwargs, cash=0, open_cost=0))
+
+        # Starý zápis po reverze kreditu: platba aj istina zostali mimo knihy.
+        with patch.object(Transaction, "entry", old_credit):
+            seq = self.post("credit", credit)
+        pin = self.book.read("overview")["last_seq"]
+        before = _ticket_detail(self.book, self.op)
+        self.assertEqual(before["tickets"][0]["open_minor"], 300)
+        self.restart()
+        with self.assertRaises(PilotLedgerError) as err:
+            self.bridge.open_positions(["FortunaSK"])
+        self.assertEqual(err.exception.code, "invalid_ticket_split")
+        reverse = verdict("lost", 300, PAID + 1, reopens_seq=seq, debit_minor=300, debited_us=PAID + 1)
+        self.denied(lambda: self.post("decision", reverse))
+        self.denied(lambda: self.resize(2000))
+        _cmd_correct(self.book, seq, credit["evidence"], credit)
+        self.check_split(0, 0, -2220, -1700)
+        old = self.book.read("operations", {"id": self.op, "as_of_seq": pin})["items"][0]
+        self.assertEqual(old["tickets"][0]["open_minor"], 300)
+        self.assertEqual(old["exposure"], before["exposure"])
 
     def days(self, **filters):
         report = self.book.read("report", {"account": self.account, "period": "day",

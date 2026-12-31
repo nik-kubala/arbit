@@ -77,9 +77,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
   `verify-latest` a `status --strict --verify-all`. [Predeploy](docs/redesign-bettracker-api.md#zálohy-pred-nasadením)
   musí vrátiť `created=true`, `verified=true` a zhodné meno i SHA-256. Limit, chyba alebo nejasný
   pôvod znamenajú STOP. Nikdy nenuluj počítadlá ani nezahadzuj SQLite sidecary.
-- **Staršie tikety:** pri [rozdelení znovuotvorenej prehry](docs/redesign-bettracker-api.md#kontá-a-účtovanie)
-  over obe poradia verdiktov, ďalší plný reverz kreditu aj pôvodný `as_of_seq`.
-  Nesúlad `invalid_ticket_split` musí pilot blokovať.
+- **Staršie tikety:** pri [znovuotvorení vyrovnaného importu](docs/redesign-bettracker-api.md#kontá-a-účtovanie)
+  over pôvod dokladov po `correct`, obe poradia verdiktov, odmietnutie pri neúplnom krytí,
+  `invalid_ticket_split` a pôvodný `as_of_seq` cez `python -m surebet.inspector.tests_bettracker_legacy_reopen`.
 - **After deploy:** verify running code by SHA-256 through `/proc/<pid>/root`, then real data flow. An active
   systemd unit is not proof of collection.
 - **Collection guard:** `surebet/server/collection_guard.py` defines the thresholds; verify the running values, do

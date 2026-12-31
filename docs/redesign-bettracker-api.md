@@ -203,15 +203,18 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   podania bez ohľadu na poradie stĺpcov. Uzavretie nedokazuje vyhodnotenie.
   Ak sa časy líšia, zostatok na tikete nemá jednoznačný čas (`ambiguous_balance_time`)
   a neslúži na potvrdenie ani na určenie rozporu.
-- Pri `legacy_confirm` s `basis=settled` je pôvodné vyrovnanie už v počiatočnej
-  hotovosti. Pri úplne doloženom importe vráti každý plný reverz prehry
-  alebo kreditu do O celú jeho istinu. Pri reverze kreditu sa z C odpíše čistá platba
-  po poplatku. Nová prehra uberie z O iba svoju časť. Zvyšok môže zahŕňať
-  aj skoršie otvorené časti. Pri `void` zostáva istina v O až do doloženého
-  kreditu, ktorý zvýši C o čistú platbu a zníži O o istinu.
-  Ak stará kniha nesedí, over doklady a cez `correct` oprav dotknutý verdikt
-  alebo kredit. Pôvodnú prehru kvôli rozdeleniu nezmenšuj. Detail operácie
-  k starému `as_of_seq` zachová vtedy zaúčtovanú expozíciu.
+- Pri `legacy_confirm` s `basis=settled` je v počiatočnej hotovosti zahrnuté
+  pôvodné vyrovnanie tiketu. Jeho doklady určuje pôvodný príkaz a väzby `corrects_seq`
+  a `replays_seq`. Ak po `correct` chýba krytie časti prijatej istiny, nový
+  verdikt, kredit ani prehratie závislých pohybov ju nesmú doplniť. Príkaz
+  vyžadujúci také krytie sa odmietne celý (`409 invalid_transition`).
+  Over a oprav priamo chybný doklad. Pôvodnú prehru kvôli rozdeleniu nezmenšuj.
+  Ak pôvod časti nemožno doložiť, ponechaj tiket na ručné posúdenie.
+- Plný reverz prehry alebo kreditu vráti do O celú jeho istinu. Pri kredite
+  sa z C odpíše čistá platba po poplatku. Nová prehra uberie z O iba svoju
+  časť. Pri `void` zostáva istina v O až do doloženého kreditu, ktorý zvýši C
+  o čistú platbu a zníži O o istinu. Detail operácie k starému `as_of_seq`
+  zachová vtedy zaúčtovanú expozíciu aj pri chybnom rozpise starej knihy.
 - `adjust` účtuje rozdiel k `observed_us` výpisu. Musí sedieť s pôvodnou
   nezhodou aj s aktuálnou knihou k tomuto času. Ak sa rozdiel zmenil alebo už
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
