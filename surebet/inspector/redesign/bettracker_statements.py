@@ -1778,6 +1778,16 @@ def parse_statement_bytes(
             "message": "Nenašli sa rozpoznané hlavičky stĺpcov.",
         })
 
+    # Either label alone is a legacy placement alias. With both, match tickets
+    # by placement regardless of column order. Other duplicates stay strict.
+    header_tokens = [_norm_token(h) for h in headers_raw]
+    timestamp_headers = [t for t in header_tokens if _HEADER_ALIASES.get(t) == "timestamp"]
+    ticket_close_col = None
+    if sorted(timestamp_headers) == ["datum_podania", "datum_uzavretia"]:
+        ticket_close_col = header_tokens.index("datum_uzavretia")
+        col_to_canon.pop(ticket_close_col, None)
+        col_to_canon[header_tokens.index("datum_podania")] = "timestamp"
+
     # Disambiguate raw header labels so raw dict never overwrites duplicate/blank columns
     unique_headers: list[str] = []
     seen_header_counts: dict[str, int] = defaultdict(int)
@@ -1796,11 +1806,10 @@ def parse_statement_bytes(
 
     prefer_comma_decimal = delimiter == ";"
     canon_to_col = {canon: col_i for col_i, canon in col_to_canon.items()}
-    # Header discovery keeps the first alias. Never silently discard a second
-    # populated origin, amount or observation time that contradicts it.
+    # Never silently discard a second populated origin, balance or observation time.
     duplicate_columns = [
-        (i, canon) for i, header in enumerate(headers_raw)
-        if i not in col_to_canon and (canon := _HEADER_ALIASES.get(_norm_token(header)))
+        (i, canon) for i, token in enumerate(header_tokens)
+        if i not in col_to_canon and (canon := _HEADER_ALIASES.get(token))
         in {"bookmaker", "currency", "balance", "timestamp", "time"}
     ]
 
@@ -1842,11 +1851,6 @@ def parse_statement_bytes(
                 return None
             s = _cell_to_display_str(val).strip()
             return s if s else None
-
-        for i, canon in duplicate_columns:
-            value = _cell_to_display_str(cells[i]).strip() if i < len(cells) else ""
-            if value and value != _get_str(canon):
-                row_errors.append(f"conflicting_columns:{canon}")
 
         # Ticket ID
         ext_id = _get_str("external_ticket_id")
@@ -1994,6 +1998,20 @@ def parse_statement_bytes(
                 balance_delta_minor=balance_delta_minor,
                 event_text=event_text,
             )
+
+        for i, canon in duplicate_columns:
+            value = _cell_to_display_str(cells[i]).strip() if i < len(cells) else ""
+            if not value or value == _get_str(canon):
+                continue
+            if i == ticket_close_col and row_kind == "bet" and ts_us is not None:
+                # The closing date is not proof of settlement or of the time
+                # of a balance printed on the same ticket.
+                closed_us, _, _, _, _ = _parse_timestamp(cells[i], tz=tz, date1904=date1904)
+                if closed_us is not None:
+                    if balance_minor is not None:
+                        row_warnings.append("ambiguous_balance_time")
+                    continue
+            row_errors.append(f"conflicting_columns:{canon}")
 
         # For bet rows in transaction-ledger statements using a single signed `amount` column
         if row_kind == "bet" and amount_minor is not None:
@@ -2214,30 +2232,51 @@ def statement_scale(store_or_conn, bookmaker, currency, account_id):
             db, bookmaker=_require_bookmaker(bookmaker), currency=_validate_currency(currency), account_id=account_id))
 
 
-def _row_matches_account(row, book, currency, scale):
+def _same_account_origin(row, book, currency, scale):
     return (row.get("bookmaker") == book and row.get("currency") == currency
-            and type(row.get("scale")) is int and row["scale"] == scale
+            and type(row.get("scale")) is int and row["scale"] == scale)
+
+
+def _row_matches_account(row, book, currency, scale):
+    return (_same_account_origin(row, book, currency, scale)
             and row.get("parse_ok") is True and not row.get("errors"))
 
 
 def _snapshot_time(row):
     ts = row.get("timestamp_us")
     if (type(ts) is not int or not 0 < ts <= MAX_INT or type(row.get("balance_minor")) is not int
-            or {"ambiguous_dst_time", "summary_or_footer_row"}.intersection(row.get("warnings") or [])):
+            or {"ambiguous_dst_time", "ambiguous_balance_time", "summary_or_footer_row"}.intersection(
+                row.get("warnings") or [])):
         return None
     if row.get("timestamp_precision") == "date":
         return _local_day_bounds(ts)[1] - 1
     return ts if row.get("timestamp_precision") == "datetime" else None
 
 
+_NON_BALANCE_FIELDS = frozenset({
+    "odds", "stake", "payout", "amount", "fee", "balance_delta", "settled_timestamp",
+    "unsafe_external_ticket_id",
+})
+
+
+def _observation_time(row, book, currency, scale):
+    """A readable balance can contradict another row without qualifying for confirmation."""
+    if not _same_account_origin(row, book, currency, scale):
+        return None
+    # Only errors unrelated to the observation are safe to ignore. In particular,
+    # an invalid currency may leave the default currency in the parsed row.
+    for error in row.get("errors") or ():
+        if not isinstance(error, str) or error.partition(":")[0] not in _NON_BALANCE_FIELDS:
+            return None
+    return _snapshot_time(row)
+
+
 def _conflicting_snapshot_times(rows, book, currency, scale):
-    """Compare eligible observations at the same ledger cutoff, independent of row order."""
+    """Compare readable observations at the same ledger cutoff, independent of row order."""
     first = {}
     conflicts = set()
     for row in rows:
-        if not _row_matches_account(row, book, currency, scale):
-            continue
-        when = _snapshot_time(row)
+        when = _observation_time(row, book, currency, scale)
         if when is not None and first.setdefault(when, row["balance_minor"]) != row["balance_minor"]:
             conflicts.add(when)
     return conflicts
@@ -2937,7 +2976,7 @@ def preview_statement_reconciliation(
         cands = candidates or []
         diff_list = diffs or []
         note_list = list(notes or [])
-        if conflicts and _row_matches_account(row, book, cur, scale) and _snapshot_time(row) in conflicts:
+        if conflicts and _observation_time(row, book, cur, scale) in conflicts:
             note_list.append("Výpis uvádza pre rovnaký čas rôzne zostatky. Overte poradie pohybov.")
         is_balance_only = classification == "balance_only_row"
         is_ambiguous = classification == "ambiguous"

@@ -85,6 +85,108 @@ class AccountingTests(unittest.TestCase):
                 self.assertEqual(err.exception.status, 422)
         self.assertIsNone(self.account()['reconciled_us'])
 
+    def test_bad_odds_cannot_hide_a_readable_conflicting_balance(self):
+        tomorrow = NOW + 86_400_000_000
+        header = 'date;type;bookmaker;currency;stake;odds;amount;balance'
+        for stamp, cutoff in [('2026-12-14', TODAY + 15 * 3_600_000_000 - 1),
+                              ('2026-12-14 09:10', TODAY + 600_000_000)]:
+            bet = f'{stamp};bet;{self.book};EUR;{money(_MOVE)};2.25;;{money(_OPENING)}'
+            deposit = f'{stamp};deposit;{self.book};EUR;;0;{money(_MOVE)};{money(_OPENING + _MOVE)}'
+            for first, second in [(bet, deposit), (deposit, bet)]:
+                raw = f'{header}\n{first}\n{second}\n'.encode()
+                for choice in ('preview', 'bet', 'deposit', 'manual'):
+                    with self.subTest(stamp=stamp, reversed=first == deposit, choice=choice), \
+                            _cash_ledger() as ledger:
+                        review = _statement(ledger)['review']
+                        before = ledger.read('audit')
+                        ledger.now = lambda: tomorrow
+                        api = Coordinator(ledger, None, None, None, ledger.now)
+                        payload = dict(content_base64=base64.b64encode(raw).decode(), bookmaker=self.book,
+                                       account=ledger.read('overview')['accounts'][0]['id'],
+                                       filename='statement.csv', currency='EUR')
+                        preview = api.statement_preview(payload)
+                        rows = {r['row_kind']: r for r in preview['rows']}
+                        self.assertEqual(rows['deposit']['statement']['errors'], ['odds:must_be_gt_1'])
+                        self.assertEqual(rows['deposit']['classification'], 'unmatched_statement')
+                        self.assertTrue(rows['bet']['statement']['parse_ok'])
+                        if choice == 'preview':
+                            self.assertEqual(len(preview['balance_snapshots']), 0)
+                            self.assertIn('conflicting_balance_snapshots', preview['warnings'])
+                        else:
+                            selection = (dict(observed_us=cutoff, statement_minor=_OPENING) if choice == 'manual'
+                                         else dict(row_id=rows[choice]['row_id']))
+                            with self.assertRaises(BetError) as err:
+                                api.statement_confirm(dict(payload, request_id=str(uuid.uuid4()), confirmed=True,
+                                    preview_id=preview['preview_id'], selections=[],
+                                    confirm_balance_reconcile=dict(confirmed=True, **selection)))
+                            self.assertEqual(err.exception.status, 422)
+                        self.assertIsNone(ledger.read('overview')['accounts'][0]['reconciled_us'])
+                        with ledger.locked() as db:
+                            self.assertIsNone(db.execute(
+                                'SELECT resolved_seq FROM reviews WHERE id=?', (review,)).fetchone()[0])
+                        self.assertTrue(ledger.read('audit') == before)
+
+    def test_unrelated_invalid_rows_neither_supply_nor_block_a_snapshot(self):
+        stamp = '2026-12-14 09:10'
+        other = 'nike' if self.book != 'nike' else 'fortuna'
+        amount = money(_OPENING + _MOVE)
+        for label, when, book, currency, value in (
+                ('same', stamp, self.book, 'EUR', money(_OPENING)),
+                ('other time', '2026-12-14 09:11', self.book, 'EUR', amount),
+                ('invalid time', 'invalid', self.book, 'EUR', amount),
+                ('foreign', stamp, other, 'EUR', amount),
+                ('unknown', stamp, 'unknown-book', 'EUR', amount),
+                ('other currency', stamp, self.book, 'USD', amount),
+                ('unknown currency', stamp, self.book, '?', amount),
+                ('mixed', stamp, self.book, 'EUR', amount + ' USD'),
+                ('missing', stamp, self.book, 'EUR', ''),
+                ('unreadable', stamp, self.book, 'EUR', 'invalid')):
+            with self.subTest(case=label), _cash_ledger() as ledger:
+                raw = ('date;type;bookmaker;currency;odds;balance\n'
+                       f'{stamp};bet;{self.book};EUR;2.25;{money(_OPENING)}\n'
+                       f'{when};deposit;{book};{currency};0;{value}\n').encode()
+                parsed = statements.parse_statement_bytes(raw, 'statement.csv', bookmaker=self.book)
+                self.assertIn('odds:must_be_gt_1', parsed['rows'][1]['errors'])
+                preview = statements.preview_statement_reconciliation(ledger, bookmaker=self.book, rows=parsed)
+                self.assertNotIn('conflicting_balance_snapshots', preview['warnings'])
+                self.assertEqual([s['row_id'] for s in preview['balance_snapshots']], [parsed['rows'][0]['row_id']])
+                good, bad = parsed['rows']
+                with self.assertRaises(BetError) as err:
+                    statements.apply_statement_confirmation(
+                        ledger, preview=preview, selections=[],
+                        confirm_balance_reconcile=dict(confirmed=True, row_id=bad['row_id']))
+                self.assertEqual(err.exception.status, 422)
+                result = statements.apply_statement_confirmation(
+                    ledger, preview=preview, selections=[],
+                    confirm_balance_reconcile=dict(confirmed=True, row_id=good['row_id']))
+                self.assertTrue(result['balance_reconcile']['matched'])
+
+    def test_conflict_requires_unambiguous_origin_scale_balance_and_time(self):
+        stamp = '2026-12-14 09:00'
+        for field, second in [('date', '2026-12-14 10:00'), ('bookmaker', 'unknown-book'),
+                              ('currency', 'USD'), ('balance', money(_OPENING))]:
+            with self.subTest(field=field):
+                raw = (f'date;type;bookmaker;currency;balance;odds;{field}\n'
+                       f'{stamp};bet;{self.book};EUR;{money(_OPENING)};2.25;\n'
+                       f'{stamp};deposit;{self.book};EUR;{money(_OPENING + _MOVE)};0;{second}\n').encode()
+                parsed = statements.parse_statement_bytes(raw, 'statement.csv', bookmaker=self.book)
+                preview = statements.preview_statement_reconciliation(self.ledger, bookmaker=self.book, rows=parsed)
+                self.assertEqual(len(preview['balance_snapshots']), 1)
+                self.assertNotIn('conflicting_balance_snapshots', preview['warnings'])
+        raw = ('date;type;balance;stake\n'
+               f'{stamp};bet;{money(_OPENING)};{money(_MOVE)}\n'
+               f'{stamp};deposit;{money(_OPENING + _MOVE)};invalid\n').encode()
+        good, bad = statements.parse_statement_bytes(raw, 'statement.csv', bookmaker=self.book)['rows']
+        self.assertEqual(bad['errors'], ['stake:invalid_number'])
+        for change in ({'scale': 3}, {'scale': None}, {'warnings': ['ambiguous_dst_time']},
+                       {'warnings': ['summary_or_footer_row']}, {'errors': ['unknown']},
+                       {'errors': [None]}, {}):
+            with self.subTest(change=change):
+                preview = statements.preview_statement_reconciliation(
+                    self.ledger, bookmaker=self.book, rows=[good, dict(bad, **change)])
+                self.assertEqual(len(preview['balance_snapshots']), 1 if change else 0)
+                self.assertEqual('conflicting_balance_snapshots' in preview['warnings'], not change)
+
     def test_consistent_observations_still_confirm_at_an_uncontested_time(self):
         _statement(self.ledger)
         stamp, later = '2026-12-14 09:00', '2026-12-14 09:01'
@@ -146,6 +248,28 @@ class AccountingTests(unittest.TestCase):
                 parsed = statements.parse_statement_bytes(raw, 'statement.csv', bookmaker=self.book)
                 preview = statements.preview_statement_reconciliation(self.ledger, bookmaker=self.book, rows=parsed)
                 self.assertEqual(len(preview['balance_snapshots']), 0)
+
+    def test_ticket_dates_cannot_choose_an_ambiguous_snapshot_time(self):
+        placed, closed = '2026-12-14 09:00', '2026-12-14 10:00'
+        for headers, times, kind, valid_ticket in (
+                ('datum_podania;datum_uzavretia', f'{placed};{closed}', 'bet', True),
+                ('datum_uzavretia;datum_podania', f'{closed};{placed}', 'bet', True),
+                ('datum_podania;datum_uzavretia', f'{placed};{closed}', 'deposit', False),
+                ('datum_podania;datum_uzavretia', f'{placed};invalid', 'bet', False),
+                ('datum_podania;datum_podania', f'{placed};{closed}', 'bet', False)):
+            with self.subTest(headers=headers, times=times, kind=kind):
+                raw = (f'{headers};type;balance\n{times};{kind};{money(_OPENING)}\n').encode()
+                parsed = statements.parse_statement_bytes(raw, 'statement.csv', bookmaker=self.book)
+                preview = statements.preview_statement_reconciliation(self.ledger, bookmaker=self.book, rows=parsed)
+                self.assertEqual(len(preview['balance_snapshots']), 0)
+                with self.assertRaises(BetError) as err:
+                    statements.confirm_statement_bytes(
+                        self.ledger, raw_bytes=raw, filename='statement.csv', bookmaker=self.book,
+                        preview_id=preview['preview_id'], selections=[], confirm_balance_reconcile={
+                            'confirmed': True, 'row_id': parsed['rows'][0]['row_id']})
+                self.assertEqual(err.exception.status, 422)
+                self.assertEqual(parsed['rows'][0]['parse_ok'], valid_ticket)
+        self.assertIsNone(self.account()['reconciled_us'])
 
     def test_foreign_currency_cannot_match_same_cashflow_amount(self):
         self.apply('cash', **self.deposit())

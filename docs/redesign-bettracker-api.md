@@ -192,12 +192,18 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   aj neskôr pripojené doklady `record_external`.
 - Snímka z výpisu vyžaduje jediný účet, platný riadok, zhodnú stávkovku, menu,
   mierku a jednoznačný čas. Ručné pozorovanie bez `row_id` má zdroj `manual`.
-  Ak platné riadky uvádzajú pre rovnaký okamih rôzne zostatky, náhľad vynechá
-  všetky snímky pre tento okamih (`conflicting_balance_snapshots`). Potvrdenie
-  výpisu ho odmietne aj pri ručnom výbere a staršia nezhoda zostane otvorená.
+  Ak výpis pre rovnaký okamih uvádza rôzne čitateľné zostatky toho istého účtu,
+  náhľad vynechá všetky snímky pre tento okamih (`conflicting_balance_snapshots`).
+  Aj riadok s chybným kurzom alebo vkladom môže preukázať rozpor, ak má jednoznačný
+  pôvod, mierku, menu, čas a zostatok. Sám nemôže potvrdiť zhodu. Pri rozpore
+  neuspeje ani ručný výber toho času a staršia nezhoda zostane otvorená.
   Dátum bez času označuje koniec miestneho dňa. Vyžiadaj si presnejší výpis.
   Ak neskorší zápis zmení hotovosť k času zhody vrátane, po celom príkaze sa
   `reconciled_us` vymaže. Znova porovnaj výpis. Budúci čas nikdy nie je čerstvý.
+- Pri dvojici stĺpcov `datum_podania` a `datum_uzavretia` sa tiket páruje podľa
+  podania bez ohľadu na poradie stĺpcov. Uzavretie nedokazuje vyhodnotenie.
+  Ak sa časy líšia, zostatok na tikete nemá jednoznačný čas (`ambiguous_balance_time`)
+  a neslúži na potvrdenie ani na určenie rozporu.
 - `adjust` účtuje rozdiel k `observed_us` výpisu. Musí sedieť s pôvodnou
   nezhodou aj s aktuálnou knihou k tomuto času. Ak sa rozdiel zmenil alebo už
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
