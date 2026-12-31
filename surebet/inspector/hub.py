@@ -662,17 +662,15 @@ class Hub:
                 if ln is None:
                     continue
                 with ln.tracker.lock:
-                    if now - ln.last_at.get(pair[1], now) < PULL_FORGET_SEC:
-                        continue
                     view = next((v for v in ln.store.sources(pair[0], now, fixtures=False)
                                  if v.source == pair[1]), None)
-                    if view is None or view.usable:
+                    if view is not None and view.usable:
                         continue
                     # Uchovaj aj nedostupné LIVE zápasy: môžu vetovať zápas z iného prúdu.
                     if any(tr.fx.live for (_, source, _), tr in ln.tracker.tracks.items() if source == pair[1]):
                         continue
                     why = f"PREMATCH export bez dát najmenej {PULL_FORGET_SEC} s"
-                    self._forget_locked(ln, pair, why, ep, version, offline=True)
+                    self._forget_locked(ln, pair, why, ep, version, offline_at=now)
             finally:
                 if lock:
                     lock.release()
@@ -1075,10 +1073,18 @@ class Hub:
         with ln.tracker.lock:
             self._forget_locked(ln, pair, why, ep, version)
 
-    def _forget_locked(self, ln, pair, why, ep, version, *, offline=False) -> bool:
+    def _forget_locked(self, ln, pair, why, ep, version, *, offline_at=None) -> None:
         with self._lock:
-            if self._stop.is_set() or not self._same_owner(pair, ep, version) or (offline and ep and ep.reachable):
-                return False
+            if self._stop.is_set() or not self._same_owner(pair, ep, version):
+                return
+            if offline_at is not None:
+                if ep is not None and ep.reachable is not False:
+                    return
+                # Po zabudnutí predchodcu až do prvej dávky chýba aj pohľad v store.
+                # Posledný úspešný katalóg kontroluj spolu s dostupnosťou tesne pred odobratím.
+                last = ln.last_at.get(pair[1], ep.last_ok if ep else None)
+                if last is None or offline_at - last < PULL_FORGET_SEC:
+                    return
             self._release_locked(pair)
         ln.store.drop_source(*pair)
         ln.last_at.pop(pair[1], None)
@@ -1091,7 +1097,6 @@ class Hub:
         ln.tracker.drop_source(*pair, why)
         with self._lock:
             self._waiting.discard(pair)
-        return True
 
     # ------------------------------------------------------------------ zjednotený pohľad stávkovky
 
