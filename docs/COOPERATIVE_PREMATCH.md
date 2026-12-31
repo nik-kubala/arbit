@@ -96,6 +96,13 @@ výlučné vlastníctvo, plný výkon aj automatické prevzatie v oboch smeroch.
   Až ten istý uzol s platnými vstupmi môže nahlásiť `ready`. Pri voliteľnom prevzatí sa známe zákazy
   a pozastavenia ukladajú na oboch uzloch. Vzdialený `hold` uvoľní iba potvrdená výmena.
   Samotné `offline` ho nezruší. Nečitateľný guard, symlink či chýbajúci adresár sú neisté vstupy.
+- Pred povolením pripraví autorita pre každý zdroj a pôvodcu `state/<book>.<node>.hold.pending`
+  (jeden bajt `1`). Ak zápis `.hold` zlyhá, prenájom je už odvolaný. Autorita skráti pripravený
+  súbor na nulu; prázdny súbor po reštarte znamená `hold`. Ďalšie hlásenie zopakuje zápis `.hold`.
+  Chyba zápisu ani odstránenia nezruší blokovanie a nepreruší `hello` ani prenos STOP iného zdroja.
+  Neznámy záznam (`hold_record_unknown`) vyžaduje ručnú kontrolu. Pri zlyhaní oboch zápisov
+  ostáva zákaz iba v pamäti: pred reštartom over stav na oboch uzloch. Pri návrate na staršiu verziu
+  musí mať každý prázdny `.hold.pending` aj príslušný `.hold`.
 - `backoff` bez dôkazu o trvaní vytvorí `state/<book>.backoff` a spoločný `hold`.
   Súbor nesie čas posledného hlásenia `backoff` a pri Fortune identitu pauzy
   (`[unixové sekundy, "<proces>.<poradie>"]`), platí aj po reštarte sidecaru.

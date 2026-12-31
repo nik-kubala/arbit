@@ -191,8 +191,8 @@ class PairHarness(unittest.TestCase):
                 self.assertLessEqual(sum(at <= t < at + 1.15 for t in stamps), cap, book)
 
     @contextmanager
-    def pause_disk_full(self, node, stage, suffix=".pause.tmp"):
-        """Only the chosen peer's pause I/O fails. A real STOP can still be written."""
+    def marker_disk_full(self, node, stage, suffix=".pause.tmp"):
+        """Fail only the selected marker operation on one peer."""
         original = getattr(Path, stage)
         faults = []
 
@@ -276,6 +276,101 @@ class TerminalStop(PairHarness):
         self.assertIn(reply, (b"ok\n", b""))
         self.assertEqual(paid() - before, int(bool(reply)))
         return bool(reply)
+
+    def test_hello_hold_enospc_isolates_stop_in_both_orders_and_directions(self):
+        root = self.root
+        nodes = (MAC, BACK)
+        for receiver, origin, (held, stopped) in itertools.product(
+                nodes, nodes, ((self.primary, "nike"), ("nike", self.primary))):
+            with self.subTest(receiver=receiver, stop_origin=origin, held=held, stopped=stopped):
+                self.new_pair(Path(tempfile.mkdtemp(dir=root)))
+                self.guarded_pair()
+                reporter = BACK if receiver == MAC else MAC
+                session = self.peers[MAC]._session
+                self.assertTrue(session)
+                config = self.gates[reporter].config
+                original = config.read_text()
+                policy = json.loads(original)
+                policy["bookmakers"][held]["enabled"] = False
+                config.write_text(json.dumps(policy))
+                self.assertEqual(self.gates[reporter].decision(held), ("hold", None))
+                self.deny(origin, stopped)
+
+                with self.marker_disk_full(receiver, "touch", f"{held}.{reporter}.hold"):
+                    # No lease or heartbeat can carry STOP on behalf of this exchange.
+                    self.now += .25
+                    try:
+                        self.peers[MAC].discover()
+                    except OSError as exc:
+                        self.fail(f"hold I/O escaped hello: errno={exc.errno}")
+                    self.assertTrue(self.peers[MAC]._challenge, "hello did not return a challenge")
+                    for node in nodes:
+                        self.assertTrue((self.root / node / f"{stopped}.stop").is_file())
+                    self.gates[origin].sites.write_text('{"version":1,"sites":{}}')
+                    for _ in range(20):  # beyond session expiry and the solo takeover delay
+                        for node, book in itertools.product(nodes, (held, stopped)):
+                            self.assertFalse(self.paid_permit(node, book))
+                        self.assertFalse(self.step().keys() & {held, stopped})
+                        self.assertTrue(all(p._session == session for p in self.peers.values()))
+                    self.assert_no_stop(held)
+                    self.link = "down"
+                    self.boot(receiver)
+                    self.now += 25
+                    grants = set()
+                    for _ in range(28):
+                        grants.update(self.step((receiver,)))
+                    self.assertEqual(grants, {"synottip"})
+
+                # Disk recovery and an unconfirmed probe cannot lift the remote hold.
+                config.write_text(original)
+                self.link = "up"
+                self.peers[MAC].discover()
+                self.workers[receiver][held].heartbeat()
+                self.assertFalse(self.paid_permit(receiver, held))
+                grants = set()
+                for _ in range(32):
+                    grants.update(self.step())
+                self.assertIn(held, grants)
+                self.assertNotIn(stopped, grants)
+                self.assert_no_stop(held)
+
+    def test_failed_hold_release_does_not_interrupt_hello_or_release_early(self):
+        self.guarded_pair()
+        held, stopped = self.primary, "nike"
+        gate = self.gates[MAC]
+        original = gate.config.read_text()
+        gate.config.write_text("{}")
+        self.peers[MAC].discover()
+        gate.config.write_text(original)
+        marker = f"{held}.{MAC}.hold"
+        self.assertTrue((self.root / BACK / marker).is_file())
+        self.deny(BACK, stopped)
+        with self.marker_disk_full(BACK, "unlink", marker):
+            self.peers[MAC].discover()
+            self.assertTrue((self.root / MAC / f"{stopped}.stop").is_file())
+            for _ in range(20):
+                self.assertFalse(self.step().keys() & {held, stopped})
+        grants = set()
+        for _ in range(24):
+            grants.update(self.step())
+        self.assertIn(held, grants)
+        self.assertNotIn(stopped, grants)
+
+    def test_unknown_hold_journal_blocks_only_one_book_and_cannot_mask_stop(self):
+        self.guarded_pair()
+        held, stopped = self.primary, "nike"
+        journal = self.root / BACK / f"{held}.{MAC}.hold.pending"
+        journal.write_bytes(b"?")
+        self.boot(BACK)
+        self.now += 25
+        self.deny(BACK, stopped)
+        grants = set()
+        for _ in range(32):
+            grants.update(self.step())
+        self.assertEqual(grants, {"synottip"})
+        self.assertTrue((self.root / MAC / f"{stopped}.stop").is_file())
+        self.assertEqual(journal.read_bytes(), b"?")
+        self.assert_no_stop(held)
 
     def test_denial_fences_paid_partner_with_and_without_stop_disk_full(self):
         root = self.root
@@ -1454,7 +1549,7 @@ class FortunaTransport(PairHarness):
                 old = self.workers[MAC][book].lease["fence"]
                 started = self.now
                 response = SimpleNamespace(status_code=503, headers={"Retry-After": "12"})
-                with self.pause_disk_full(failed, stage):
+                with self.marker_disk_full(failed, stage):
                     self.assertEqual(self.fortuna_report(origin, [response]), "backoff")
                     for _ in range(8):
                         self.assertNotIn(book, self.step())
@@ -1483,7 +1578,7 @@ class FortunaTransport(PairHarness):
         book = "fortuna"
         http = self.fortuna_transport(MAC, [])
         self.gates[MAC].stops[book] = http._stop_file
-        with self.pause_disk_full(BACK, "replace"):
+        with self.marker_disk_full(BACK, "replace"):
             self.peers[MAC].local("pause", dict(book=book, seconds=60))
             self.assertNotIn(book, self.step())
             self.assert_no_stop(book)
@@ -1535,7 +1630,7 @@ class FortunaTransport(PairHarness):
 class PairProtocol(PairHarness):
     def test_pause_persistence_failure_prevents_new_leases(self):
         self.paired()
-        with self.pause_disk_full(BACK, "replace"):
+        with self.marker_disk_full(BACK, "replace"):
             self.peers[BACK].local("pause", dict(book="nike", seconds=3))
             for _ in range(20):
                 self.assertNotIn("nike", self.step())
@@ -1552,7 +1647,7 @@ class PairProtocol(PairHarness):
                 self.new_pair(Path(tempfile.mkdtemp(dir=root)))
                 self.paired()
                 self.peers[MAC].local("pause", dict(book=book, seconds=3))
-                with self.pause_disk_full(failed, stage):
+                with self.marker_disk_full(failed, stage):
                     self.peers[MAC].local("pause", dict(book=book, seconds=60))
                     self.assertNotIn(book, self.step())
                     self.assert_no_stop(book)
@@ -1574,7 +1669,7 @@ class PairProtocol(PairHarness):
     def test_pause_persistence_interrupted_journal_survives_restart_and_ready(self):
         self.paired()
         self.peers[MAC].local("pause", dict(book="nike", seconds=3))
-        with self.pause_disk_full(MAC, "open", ".pending"):
+        with self.marker_disk_full(MAC, "open", ".pending"):
             self.peers[MAC].local("pause", dict(book="nike", seconds=60))
             self.assertNotIn("nike", self.step())
         self.link = "down"
@@ -1592,7 +1687,7 @@ class PairProtocol(PairHarness):
         self.paired()
         self.peers[MAC].local("pause", dict(book="nike", seconds=2))
         self.peers[BACK].local("pause", dict(book="nike", seconds=4))
-        with self.pause_disk_full(BACK, "unlink", ".pause"):
+        with self.marker_disk_full(BACK, "unlink", ".pause"):
             for tick in range(1, 21):
                 self.assertNotIn("nike", self.step())
                 for node, duration in ((MAC, 2), (BACK, 4)):

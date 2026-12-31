@@ -14,6 +14,7 @@ from typing import Callable
 
 from ..ingestion.registry import infos
 from ..ingestion.transport.http import PaidResponse, PaidStart
+from .hold import HoldMarker
 from .markets import MAX_AGE, Catalogue, bounds, conflicts, translate
 from .schema import identifier, native, number, registered, require, validate
 from .stop import StopMarker
@@ -187,17 +188,16 @@ class Authority(LocalView):
         self._boot, self._origin = monotonic(), clock()
         self._halted = set()
         self._stop_markers = {}
-        self._holds = set()
+        self._holds = {}
         self._clock_fault = False
 
-    def _held_by(self, book, node):
+    def _hold_marker(self, book, node):
         if (book, node) not in self._holds:
-            try:
-                (self.state / f"{book}.{node}.hold").lstat()
-            except FileNotFoundError:
-                return False
-            self._holds.add((book, node))
-        return True
+            self._holds[book, node] = HoldMarker(self.state, book, node)
+        return self._holds[book, node]
+
+    def _held_by(self, book, node):
+        return self._hold_marker(book, node).held()
 
     def _held(self, book):
         return any(self._held_by(book, node) for node in (PRIMARY, BACKSTOP))
@@ -250,17 +250,11 @@ class Authority(LocalView):
         if status == "stop" or book in self._halted:
             self._stop_book(book)
         elif status == "hold":
-            # A reported veto survives a disconnect and an authority restart.
-            # Only the reporting node can attest its own inputs again.
-            self._holds.add((book, node))
             self._revoke(book)
-            path = self.state / f"{book}.{node}.hold"
-            if not path.exists():
-                path.touch(exist_ok=False)
-        elif status == "ready" and (book, node) in self._holds:
-            (self.state / f"{book}.{node}.hold").unlink(missing_ok=True)
-            self._holds.remove((book, node))
-            return True
+            self._hold_marker(book, node).persist()
+        elif status == "ready":
+            # Only the reporting node can attest its own inputs again.
+            return self._hold_marker(book, node).clear()
         return False
 
     def _may_refresh(self, book, node):

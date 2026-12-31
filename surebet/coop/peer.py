@@ -81,6 +81,8 @@ class Peer(Authority):
                 self._slot_epoch = epoch
         self._pauses = {(book, owner): Pause(state, book, owner, self._boot)
                         for book in self.limits for owner in (PRIMARY, BACKSTOP)}
+        for book, owner in self._pauses:
+            self._hold_marker(book, owner)
         self.view = self
         if node == PRIMARY:
             # A change of writer must also fence the cursor, C4 and the export.
@@ -158,7 +160,8 @@ class Peer(Authority):
         status, cap = policy(self.ceiling, book)
         if veto := self._stop_veto(book, status):
             return veto
-        if (self._pause_veto(book, include_timer=False) or status not in ("ready", "unapproved")
+        if (any(self._hold_marker(book, owner).pending is None for owner in (PRIMARY, BACKSTOP))
+                or self._pause_veto(book, include_timer=False) or status not in ("ready", "unapproved")
                 or not number(cap) or not self.limits[book] <= cap <= 100
                 or self._held_by(book, self.node) or (self.state / f"{book}.backoff").exists()):
             return "hold"

@@ -66,7 +66,8 @@ Niké: známe `recovering`, `reconnecting`, `lost` sú `stale`, adaptívne `paus
 na `backoff` identita pauzy AdaptiveRate, ktorej termín presahuje začiatok zberu aktuálnej dávky.
 Bez dôkazu o rozsahu platí spoločný `hold`. Pri chybe uloženia spoločnej pauzy platí
 [dočasný `hold` pre danú stávkovku](COOPERATIVE_PREMATCH.md#kedy-zber-stojí). Skutočný zákaz má prednosť:
-odvolá prenájom a pri prevzatí sa prenáša ako `stop` aj pri chybe zápisu `.stop`.
+odvolá prenájom a pri prevzatí sa prenáša ako `stop` aj pri chybe zápisu `.stop`
+alebo `.hold` inej stávkovky v tej istej výmene `hello`.
 Voliteľné prevzatie pridáva `coop_pause=2`: `health.reasons` potom smie niesť `[local|pair, začiatok, koniec]`, pri Fortune
 s identitou pauzy na konci, a tiež `[hold, pauza]` alebo `[clear, začiatok, koniec, pauza]`. Len pri `coop_pause=2`
 a `backoff` s identitou je `Batch.at` čas pôvodnej dávky producenta. Ďalšie čítanie tej istej dávky ho neposunie.
