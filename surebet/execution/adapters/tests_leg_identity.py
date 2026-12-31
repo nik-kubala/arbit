@@ -17,6 +17,32 @@ FIELD = 'input[data-test="betslip-payin-input"]'
 
 
 class LegIdentityTest(unittest.TestCase):
+    def test_receipt_must_match_the_reserved_leg_even_for_the_same_price(self):
+        from .provider_receipts import ReceiptError, bind_provider_receipt
+        from .tests_provider_receipts import _case
+
+        for leg in (1, 2):
+            for rejected in (False, True):
+                row, context = _case(leg, rejected)
+                other, swapped = _case(3 - leg, rejected)
+                for wrong, expected in ((dict(row, leg=3 - leg), context), (other, context),
+                                        (row, context | dict(request=swapped["request"]))):
+                    with self.subTest(leg=leg, rejected=rejected), self.assertRaises(ReceiptError) as error:
+                        bind_provider_receipt([wrong], **expected)
+                    self.assertEqual(error.exception.reason_code, "receipt_unbound")
+
+    def test_provider_binding_cannot_be_enabled_by_page_data(self):
+        from .tests_r36_submit import leg
+
+        for book in ("FortunaSK", "NikeSK"):
+            with self.subTest(book=book):
+                driver, state, adapter, prep = leg(book)
+                driver.elements["body"][0].attrs["data-receipt-binding-verified"] = "true"
+                self.assertIs(adapter.receipt_binding_verified, False)
+                self.assertFalse(adapter._safe_odds_policies)
+                self.assertEqual(adapter.submit_leg(prep, dry_run=False).reason, "receipt_binding_unverified")
+                self.assertEqual(state["submit_btn"].click_count, 0)
+
     def test_refusal_cannot_be_hidden_by_an_accepted_status_on_the_same_receipt(self):
         from .tests_r36_submit import leg
         for conflict in ("attribute", "child", "text"):

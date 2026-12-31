@@ -30,6 +30,34 @@ TICKET = '''<div data-atid="open-ticket-row" data-ticket-id="NK-2002" data-ticke
 <button type="button" data-atid="ticket-storno-btn">Storno tiketu</button></div>'''
 
 
+class NikePolicyTests(unittest.TestCase):
+    def test_supervised_policy_needs_positive_proof_even_without_prompt(self):
+        from .tests_r36_submit import leg
+        from .submit_trace import SubmitTrace
+
+        for label in ("", "Prijať všetky zmeny kurzov", "Prijať iba vyšší kurz"):
+            with self.subTest(label=label):
+                driver, state, adapter, _ = leg("NikeSK")
+                driver.elements['[data-atid="te-slip"]'][0].text += "\n" + label
+                adapter._submit_trace = SubmitTrace(lambda: False, 1)
+                self.assertIsNotNone(adapter._odds_policy())
+                self.assertNotIn(adapter._odds_policy(), adapter._safe_odds_policies)
+                self.assertEqual(state["submit_btn"].click_count, 0)
+
+    def test_worse_odds_choice_vetoes_even_untraced_submit(self):
+        from .tests_r36_submit import leg
+
+        for label in ("Prijať všetky zmeny kurzov", "Prijať aj nižší kurz", "Accept any odds change"):
+            with self.subTest(label=label):
+                driver, state, adapter, prep = leg("NikeSK")
+                driver.elements['[data-atid="te-slip"]'][0].text += "\n" + label
+                adapter.receipt_binding_verified = True
+                result = adapter.submit_leg(prep, dry_run=False)
+                self.assertEqual(result.status, AdapterSubmitStatus.ABORTED)
+                self.assertEqual(result.reason, "pre_submit_odds_policy_unproven")
+                self.assertEqual(state["submit_btn"].click_count, 0)
+
+
 class NikeGuardTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
