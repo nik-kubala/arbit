@@ -1317,8 +1317,11 @@ private theorem mem_liveEuros (i cap : Nat) :
     i ∈ liveEuros cap ↔ 0 < i ∧ i ≤ cap := by
   induction cap with
   | zero =>
-    simp only [liveEuros, List.not_mem_nil]
-    omega
+    change i ∈ ([] : List Nat) ↔ 0 < i ∧ i ≤ 0
+    constructor
+    · intro h; cases h
+    · intro h
+      exact False.elim (Nat.lt_irrefl 0 (Nat.lt_of_lt_of_le h.1 h.2))
   | succ n ih =>
     rw [liveEuros, List.mem_cons, ih]
     omega
