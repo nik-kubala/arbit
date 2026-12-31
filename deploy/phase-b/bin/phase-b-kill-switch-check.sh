@@ -8,11 +8,10 @@
 # 1. PHASE_B_LIVE_EXECUTION=1 (a PHASE_B_EXECUTION_MODE, ak je nastavené, musí byť 'live').
 # 2. Súbor kill-switchu (/etc/surebet-phase-b/kill-switch/live-armed) existuje, nie je symlink ani FIFO,
 #    vlastní ho root (uid 0) v root-owned adresári bez g+w/o+w, má práva 0400/0600/0440/0640
-#    a obsahuje PHASE_B_ARMED=1, ARMED_BY=..., ARMED_REASON=... (a prípadné EXPIRES_AT_EPOCH > teraz).
+#    a obsahuje PHASE_B_ARMED=1, ARMED_BY=..., ARMED_REASON=... a EXPIRES_AT_EPOCH > teraz.
 # 3. Hardvérový sentinel (/run/surebet-phase-b-hw/hw-killswitch-present) existuje v samostatnom
 #    root-owned adresári (oddelenom od RuntimeDirectory=surebet-phase-b) s prísnymi právami
-#    a obsahom HW_SENTINEL_PRESENT=1 (pokiaľ root v arm súbore explicitne nepodpísal HW_SENTINEL_WAIVED=1
-#    pri PHASE_B_REQUIRE_HW_SENTINEL=0).
+#    a obsahom HW_SENTINEL_PRESENT=1. Výnimka nie je prípustná.
 # 4. MemAvailable z /proc/meminfo (jednotka kB) >= 12 GiB (8 GiB prah Guard STOP na proxmox2 + 4 GiB strop Phase B).
 set -euo pipefail
 
@@ -66,13 +65,13 @@ while [ "$#" -gt 0 ]; do
     --test-expected-uid=*)
       TEST_EXPECTED_UID="${1#*=}"; shift ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "Neznámy argument: $1" >&2; usage; exit 2 ;;
+    *) echo "Neznámy argument." >&2; usage; exit 2 ;;
   esac
 done
 
 case "$MODE" in
   live|dry-run|status) ;;
-  *) echo "Neplatný režim --mode=$MODE (povolené: live, dry-run, status)." >&2; exit 2 ;;
+  *) echo "Neplatný režim --mode (povolené: live, dry-run, status)." >&2; exit 2 ;;
 esac
 
 if [ -n "$TEST_EXPECTED_UID" ] && [ "$ARM_FILE_EXPLICIT" != "1" ]; then
@@ -80,7 +79,7 @@ if [ -n "$TEST_EXPECTED_UID" ] && [ "$ARM_FILE_EXPLICIT" != "1" ]; then
   exit 2
 fi
 
-exec "$PY" - "$MODE" "$ARM_FILE" "$HW_SENTINEL" "$MEMINFO_PATH" "$TEST_EXPECTED_UID" <<'PYEOF'
+exec "$PY" -IB - "$MODE" "$ARM_FILE" "$HW_SENTINEL" "$MEMINFO_PATH" "$TEST_EXPECTED_UID" <<'PYEOF'
 import os
 import stat
 import sys
@@ -98,7 +97,7 @@ ALLOWED_FILE_MODES = frozenset({0o400, 0o600, 0o440, 0o640})
 
 
 def is_ascii_uint(val: str) -> bool:
-    return bool(val) and val.isascii() and val.isdigit()
+    return 0 < len(val) <= 20 and val.isascii() and val.isdigit()
 
 
 if test_uid_raw:
@@ -106,14 +105,14 @@ if test_uid_raw:
         print("KILL-SWITCH FAIL-CLOSED: neplatné --test-expected-uid", file=sys.stderr)
         raise SystemExit(2)
     expected_uid = int(test_uid_raw)
-    print(f"[TEST-OVERRIDE] očakávané UID vlastníka={expected_uid}", file=sys.stderr)
+    print("[TEST-OVERRIDE] kontrola vlastníka v izolácii", file=sys.stderr)
 else:
     expected_uid = 0
 
-live_env = os.environ.get("PHASE_B_LIVE_EXECUTION", "0").strip()
-exec_mode_env = os.environ.get("PHASE_B_EXECUTION_MODE", "").strip()
-require_hw_raw = os.environ.get("PHASE_B_REQUIRE_HW_SENTINEL", "1").strip()
-min_mem_raw = os.environ.get("PHASE_B_MIN_MEM_AVAILABLE_GIB", str(HARD_MIN_GIB)).strip()
+live_env = os.environ.get("PHASE_B_LIVE_EXECUTION", "0")
+exec_mode_env = os.environ.get("PHASE_B_EXECUTION_MODE")
+require_hw_raw = os.environ.get("PHASE_B_REQUIRE_HW_SENTINEL", "1")
+min_mem_raw = os.environ.get("PHASE_B_MIN_MEM_AVAILABLE_GIB", str(HARD_MIN_GIB))
 
 
 def parse_kv(text: str) -> tuple[dict[str, str], list[str]]:
@@ -127,9 +126,10 @@ def parse_kv(text: str) -> tuple[dict[str, str], list[str]]:
             errs.append(f"neplatný riadok {lineno}")
             continue
         k, _, v = line.partition("=")
-        k, v = k.strip(), v.strip()
+        if raw != line or k != k.strip() or v != v.strip():
+            errs.append(f"nejednoznačný riadok {lineno}")
         if k in kv:
-            errs.append(f"duplicitný kľúč {k}")
+            errs.append(f"duplicitný kľúč na riadku {lineno}")
             continue
         kv[k] = v
     return kv, errs
@@ -139,17 +139,17 @@ def check_parent_dir(path: str, label: str) -> list[str]:
     parent = os.path.dirname(os.path.abspath(path))
     try:
         st = os.lstat(parent)
-    except OSError as exc:
-        return [f"{label}: rodičovský adresár '{parent}' nedostupný ({exc.strerror})"]
+    except OSError:
+        return [f"{label}: rodičovský adresár nedostupný"]
     if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        return [f"{label}: rodič '{parent}' nie je priamy adresár"]
+        return [f"{label}: rodič nie je priamy adresár"]
     errs: list[str] = []
     if st.st_uid != expected_uid:
-        errs.append(f"{label}: rodičovský adresár '{parent}' vlastní UID {st.st_uid}, vyžadované UID {expected_uid}")
+        errs.append(f"{label}: rodičovský adresár má nesprávneho vlastníka, vyžadované UID {expected_uid}")
     dmode = stat.S_IMODE(st.st_mode)
     if dmode & 0o022:
         errs.append(
-            f"{label}: rodičovský adresár '{parent}' je group/world-writable ({oct(dmode)}; zakázané g+w a o+w)"
+            f"{label}: rodičovský adresár je group/world-writable ({oct(dmode)}; zakázané g+w a o+w)"
         )
     return errs
 
@@ -163,14 +163,14 @@ def check_arm_file(path: str) -> tuple[dict[str, str], list[str]]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError as exc:
-        return kv, errs + [f"arm súbor '{path}' neexistuje, je symlink alebo sa nedá otvoriť ({exc.strerror})"]
+    except OSError:
+        return kv, errs + ["arm súbor neexistuje, je symlink alebo sa nedá otvoriť"]
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return kv, errs + [f"arm súbor '{path}' nie je obyčajný súbor"]
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return kv, errs + ["arm súbor nie je samostatný obyčajný súbor"]
         if st.st_uid != expected_uid:
-            errs.append(f"arm súbor vlastní UID {st.st_uid}, vyžadované UID {expected_uid}")
+            errs.append(f"arm súbor: vyžadované UID {expected_uid}")
         fmode = stat.S_IMODE(st.st_mode)
         if fmode not in ALLOWED_FILE_MODES:
             errs.append(f"nebezpečné práva arm súboru: {oct(fmode)} (povolené: 0400, 0600, 0440, 0640)")
@@ -197,35 +197,29 @@ def check_arm_file(path: str) -> tuple[dict[str, str], list[str]]:
         errs.append("arm súbor neobsahuje neprázdne ARMED_BY")
     if not kv.get("ARMED_REASON"):
         errs.append("arm súbor neobsahuje neprázdne ARMED_REASON")
-    if "EXPIRES_AT_EPOCH" in kv:
-        exp_raw = kv["EXPIRES_AT_EPOCH"]
-        if not is_ascii_uint(exp_raw):
-            errs.append("arm súbor: neplatný formát EXPIRES_AT_EPOCH")
-        elif int(exp_raw) <= int(time.time()):
-            errs.append(f"arm súbor vypršal (EXPIRES_AT_EPOCH={exp_raw})")
+    if set(kv) != {"PHASE_B_ARMED", "ARMED_BY", "ARMED_REASON", "EXPIRES_AT_EPOCH"}:
+        errs.append("arm súbor: neúplné alebo neznáme polia")
+    if not is_ascii_uint(kv.get("EXPIRES_AT_EPOCH", "")):
+        errs.append("arm súbor: neplatný formát EXPIRES_AT_EPOCH")
     return kv, errs
 
 
-def check_hw_sentinel(path: str, arm_kv: dict[str, str]) -> list[str]:
-    if require_hw_raw == "0":
-        if arm_kv.get("HW_SENTINEL_WAIVED") == "1":
-            return []
-        return ["PHASE_B_REQUIRE_HW_SENTINEL=0 vyžaduje explicitný záznam HW_SENTINEL_WAIVED=1 v root arm súbore"]
+def check_hw_sentinel(path: str) -> list[str]:
     if require_hw_raw != "1":
-        return [f"neplatná hodnota PHASE_B_REQUIRE_HW_SENTINEL={require_hw_raw!r} (musí byť 1 alebo 0)"]
+        return ["PHASE_B_REQUIRE_HW_SENTINEL musí byť 1"]
     if not path:
         return ["hardvérový sentinel: prázdna cesta"]
     errs = check_parent_dir(path, "hardvérový sentinel")
     # Najprv lstat len pre detekciu symlinku alebo blokového/znakového zariadenia (ktoré neotvárame).
     try:
         lst = os.lstat(path)
-    except OSError as exc:
-        return errs + [f"hardvérový sentinel '{path}' chýba ({exc.strerror})"]
+    except OSError:
+        return errs + ["hardvérový sentinel chýba"]
     if stat.S_ISLNK(lst.st_mode):
-        return errs + [f"hardvérový sentinel '{path}' nesmie byť symlink"]
+        return errs + ["hardvérový sentinel nesmie byť symlink"]
     if stat.S_ISCHR(lst.st_mode) or stat.S_ISBLK(lst.st_mode):
         if lst.st_uid != expected_uid:
-            errs.append(f"hardvérový sentinel vlastní UID {lst.st_uid}, vyžadované UID {expected_uid}")
+            errs.append(f"hardvérový sentinel: vyžadované UID {expected_uid}")
         dmode = stat.S_IMODE(lst.st_mode)
         if dmode & 0o027:
             errs.append(f"nebezpečné práva hardvérového sentinelu: {oct(dmode)} (zakázané g+w alebo o+rwx)")
@@ -235,14 +229,14 @@ def check_hw_sentinel(path: str, arm_kv: dict[str, str]) -> list[str]:
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
         fd = os.open(path, flags)
-    except OSError as exc:
-        return errs + [f"hardvérový sentinel '{path}' sa nedá otvoriť ({exc.strerror})"]
+    except OSError:
+        return errs + ["hardvérový sentinel sa nedá otvoriť"]
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            return errs + [f"hardvérový sentinel '{path}' musí byť obyčajný súbor alebo zariadenie"]
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            return errs + ["hardvérový sentinel musí byť samostatný obyčajný súbor alebo zariadenie"]
         if st.st_uid != expected_uid:
-            errs.append(f"hardvérový sentinel vlastní UID {st.st_uid}, vyžadované UID {expected_uid}")
+            errs.append(f"hardvérový sentinel: vyžadované UID {expected_uid}")
         fmode = stat.S_IMODE(st.st_mode)
         if fmode & 0o027:
             errs.append(f"nebezpečné práva hardvérového sentinelu: {oct(fmode)} (zakázané g+w alebo o+rwx)")
@@ -263,7 +257,7 @@ def check_hw_sentinel(path: str, arm_kv: dict[str, str]) -> list[str]:
         return errs + ["hardvérový sentinel nie je platné UTF-8"]
     kv, parse_errs = parse_kv(data)
     errs.extend(f"hardvérový sentinel: {e}" for e in parse_errs)
-    if kv.get("HW_SENTINEL_PRESENT") != "1":
+    if kv != {"HW_SENTINEL_PRESENT": "1"}:
         errs.append("hardvérový sentinel neobsahuje HW_SENTINEL_PRESENT=1")
     return errs
 
@@ -271,45 +265,45 @@ def check_hw_sentinel(path: str, arm_kv: dict[str, str]) -> list[str]:
 def check_memavailable(path: str) -> tuple[float | None, list[str]]:
     errs: list[str] = []
     if not is_ascii_uint(min_mem_raw):
-        return None, [f"neplatné PHASE_B_MIN_MEM_AVAILABLE_GIB={min_mem_raw!r}"]
+        return None, ["neplatné PHASE_B_MIN_MEM_AVAILABLE_GIB"]
     min_gib = int(min_mem_raw)
     if min_gib < HARD_MIN_GIB:
         return None, [
             f"PHASE_B_MIN_MEM_AVAILABLE_GIB={min_gib} pod tvrdým minimom {HARD_MIN_GIB} GiB "
             f"({GUARD_STOP_GIB} GiB Guard STOP + {PHASE_B_HEADROOM_GIB} GiB Phase B)"
         ]
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
     try:
         fd = os.open(path, flags)
-    except OSError as exc:
-        return None, [f"nedá sa prečítať meminfo '{path}': {exc.strerror} (chýbajúca metrika je STOP)"]
+    except OSError:
+        return None, ["nedá sa prečítať meminfo (chýbajúca metrika je STOP)"]
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            return None, [f"meminfo '{path}' nie je obyčajný súbor (chýbajúca metrika je STOP)"]
+            return None, ["meminfo nie je obyčajný súbor (chýbajúca metrika je STOP)"]
         with os.fdopen(fd, "rb") as f:
             fd = -1
             raw = f.read(MAX_MEMINFO_BYTES + 1)
         if len(raw) > MAX_MEMINFO_BYTES:
-            return None, [f"meminfo '{path}' prekračuje limit {MAX_MEMINFO_BYTES} B"]
+            return None, [f"meminfo prekračuje limit {MAX_MEMINFO_BYTES} B"]
         content = raw.decode("utf-8", errors="strict")
-    except (OSError, UnicodeDecodeError) as exc:
-        return None, [f"nedá sa prečítať meminfo '{path}': {exc} (chýbajúca metrika je STOP)"]
+    except (OSError, UnicodeDecodeError):
+        return None, ["nedá sa prečítať meminfo (chýbajúca metrika je STOP)"]
     finally:
         if fd >= 0:
             os.close(fd)
 
     avail_values: list[int] = []
     for line in content.splitlines():
-        if line.startswith("MemAvailable:"):
+        if line.lstrip().startswith("MemAvailable"):
             parts = line.split()
             if len(parts) != 3 or parts[0] != "MemAvailable:" or not is_ascii_uint(parts[1]) or parts[2] != "kB":
                 return None, [
-                    f"neplatný formát riadku MemAvailable v '{path}' (vyžadované '<ASCII-int> kB'; chýbajúca metrika je STOP)"
+                    "neplatný formát riadku MemAvailable (vyžadované '<ASCII-int> kB'; chýbajúca metrika je STOP)"
                 ]
             avail_values.append(int(parts[1]))
     if len(avail_values) != 1:
-        return None, [f"v '{path}' chýba jednoznačný riadok MemAvailable: (nájdené: {len(avail_values)})"]
+        return None, [f"chýba jednoznačný riadok MemAvailable: (nájdené: {len(avail_values)})"]
     avail_kib = avail_values[0]
     avail_gib = avail_kib / (1024.0 * 1024.0)
     required_kib = min_gib * 1024 * 1024
@@ -322,15 +316,15 @@ def check_memavailable(path: str) -> tuple[float | None, list[str]]:
 
 
 if mode == "dry-run":
-    if live_env not in ("0", ""):
+    if live_env != "0":
         print(
-            f"KILL-SWITCH FAIL-CLOSED: --mode=dry-run odmieta PHASE_B_LIVE_EXECUTION={live_env!r} (musí byť 0)",
+            "KILL-SWITCH FAIL-CLOSED: --mode=dry-run vyžaduje PHASE_B_LIVE_EXECUTION=0",
             file=sys.stderr,
         )
         raise SystemExit(11)
-    if exec_mode_env and exec_mode_env != "dry-run":
+    if exec_mode_env not in (None, "dry-run"):
         print(
-            f"KILL-SWITCH FAIL-CLOSED: --mode=dry-run odmieta PHASE_B_EXECUTION_MODE={exec_mode_env!r}",
+            "KILL-SWITCH FAIL-CLOSED: nesúlad PHASE_B_EXECUTION_MODE",
             file=sys.stderr,
         )
         raise SystemExit(11)
@@ -339,22 +333,26 @@ if mode == "dry-run":
 
 reasons: list[str] = []
 if live_env != "1":
-    reasons.append(f"PHASE_B_LIVE_EXECUTION={live_env!r} (vyžadované 1)")
-if exec_mode_env and exec_mode_env != "live":
-    reasons.append(f"PHASE_B_EXECUTION_MODE={exec_mode_env!r} (vyžadované 'live')")
+    reasons.append("PHASE_B_LIVE_EXECUTION (vyžadované 1)")
+if exec_mode_env not in (None, "live"):
+    reasons.append("PHASE_B_EXECUTION_MODE (vyžadované 'live')")
+if os.environ.get("PHASE_B_KILL_SWITCH", "0") != "0":
+    reasons.append("STOP: PHASE_B_KILL_SWITCH")
 
 arm_kv, arm_errs = check_arm_file(arm_file)
 reasons.extend(arm_errs)
-reasons.extend(check_hw_sentinel(hw_sentinel, arm_kv))
+reasons.extend(check_hw_sentinel(hw_sentinel))
 avail_gib, mem_errs = check_memavailable(meminfo_path)
 reasons.extend(mem_errs)
+if not arm_errs and int(arm_kv["EXPIRES_AT_EPOCH"]) <= time.time():
+    reasons.append("arm súbor vypršal")
 
 mem_str = f"{avail_gib:.2f}GiB" if avail_gib is not None else "UNKNOWN"
 
 if mode == "status":
     allowed = 1 if not reasons else 0
     print(
-        f"KILL-SWITCH STATUS: LIVE_ALLOWED={allowed} PHASE_B_LIVE_EXECUTION={live_env or '0'} "
+        f"KILL-SWITCH STATUS: LIVE_ALLOWED={allowed} PHASE_B_LIVE_EXECUTION={int(live_env == '1')} "
         f"MEM_AVAILABLE={mem_str} FAILURES={len(reasons)}"
     )
     for r in reasons:
@@ -368,7 +366,7 @@ if reasons:
     raise SystemExit(10)
 
 print(
-    f"KILL-SWITCH LIVE ARMED OK: armed_by={arm_kv['ARMED_BY']} "
+    "KILL-SWITCH LIVE ARMED OK: "
     f"mem_available={mem_str} (min={min_mem_raw}GiB)"
 )
 PYEOF

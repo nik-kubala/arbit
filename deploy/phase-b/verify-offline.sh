@@ -76,6 +76,7 @@ for broker_script in (
     root / "pilot-broker" / "phaseb-session-relogin",
     root / "pilot-broker" / "phaseb-exec-broker",
     root / "pilot-broker" / "phaseb-exec-units",
+    root / "pilot-broker" / "financial_preflight.py",
 ):
     src = broker_script.read_text(encoding="utf-8")
     tree = ast.parse(src, filename=str(broker_script))

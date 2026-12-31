@@ -11,6 +11,8 @@ Requisite=surebet-server-collection-guard.service
 StopPropagatedFrom=surebet-server-collection-guard.service
 AssertPathExists=/run/surebet-server/live-approved
 AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/active
+# Only while phaseb-exec-units holds the lock for explicit start.
+AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/socket-start
 
 [Socket]
 ListenStream=/run/surebet-phase-b-broker/exec-broker.sock

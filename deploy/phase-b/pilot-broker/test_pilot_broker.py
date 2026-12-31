@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 from contextlib import redirect_stderr
+from dataclasses import asdict, replace
 import errno
+import hashlib
 import importlib.machinery
 import importlib.util
 import io
@@ -116,6 +118,349 @@ def _private_account_stops(case: unittest.TestCase) -> Path:
     stops = Path(case.enterContext(tempfile.TemporaryDirectory(prefix="broker_stops_")))
     case.enterContext(mock.patch.object(bookmaker_registry, "ACCOUNT_STOP_DIR", stops))
     return stops
+
+
+def _offline_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class TestFinancialPreflight(unittest.TestCase):
+    def setUp(self):
+        source = BROKER_DIR / "financial_preflight.py"
+        self.assertTrue(source.is_file(), "missing independent financial gate")
+        self.fp = fp = _offline_module("financial_preflight", source)
+        self.stops = _private_account_stops(self)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / "owner"
+        self.entropy = os.urandom(32)
+        self.plan = fp.FinancialApproval(
+            approval_id="offline", revision="a" * 40, pair=("fortuna", "nike"),
+            market_id="synthetic:full_time:totals:2.5", selection_ids=("left", "right"),
+            stakes_cents=(100, 100), max_loss_cents=200, daily_loss_cap_cents=200,
+            issued_at=100, expires_at=150, revoked=False,
+            one_shot_token_digest=hashlib.sha256(self.entropy).hexdigest(),
+        )
+        self.assertEqual(self.plan.schema, "financial_approval/v1")
+        self.path.write_text(json.dumps(asdict(self.plan)))
+        self.path.chmod(0o600)
+        self.mem = self.root / "mem"
+        self.cpu = self.root / "cpu"
+        self.mem.write_text("MemAvailable: 12582912 kB\n")
+        self.cpu.write_text("some avg10=34.99 avg60=0.00 avg300=0.00 total=42\n")
+        self.now = 100
+        self.clear = True
+        self.routes = {book: (book, "proxy", True) for book in self.plan.pair}
+        self.enterContext(mock.patch.multiple(
+            fp, OWNER_FILE=self.path, OWNER_UID=os.getuid(), MEMINFO=self.mem, CPU_PSI=self.cpu,
+        ))
+        self.enterContext(mock.patch.object(fp.time, "time", side_effect=lambda: self.now))
+        self.enterContext(mock.patch.object(fp, "_master_clear", return_value=True))
+        self.production_policy = fp.APPROVED_MARKETS
+        self.enterContext(mock.patch.object(
+            fp, "APPROVED_MARKETS", frozenset({(self.plan.pair, self.plan.market_id)}),
+        ))
+
+    def gate(self):
+        return self.fp.FinancialPreflight(
+            safety_clear=lambda: self.clear,
+            verified_route=lambda key: self.routes.get(key),
+        )
+
+    def check(self, gate=None, plan=None, **changes):
+        args = dict(one_shot_token=self.entropy, worst_loss_cents=200)
+        return (gate or self.gate()).check(plan or self.plan, **(args | changes))
+
+    def denied(self, reason, *args, **kwargs):
+        with self.assertRaises(self.fp.PreflightDenied) as err:
+            self.check(*args, **kwargs)
+        self.assertEqual(err.exception.reason_code, reason)
+        self.assertEqual(str(err.exception), reason)
+
+    def test_exact_boundary_and_empty_production_policy(self):
+        self.assertFalse(self.production_policy)
+        with mock.patch.object(self.fp, "APPROVED_MARKETS", self.production_policy):
+            self.denied("approval_mismatch")
+        self.assertEqual(self.check(), self.plan)
+        self.assertNotIn(self.plan.one_shot_token_digest, repr(self.plan))
+        self.now = 150
+        self.denied("approval_expired")
+        self.now = 99
+        self.denied("approval_invalid")
+
+    def test_owner_replacement_or_clock_regression_cannot_extend_window(self):
+        self.now = 125
+        gate = self.gate()
+        self.check(gate)
+        self.now = 124
+        self.denied("approval_invalid", gate)
+        gate = self.gate()
+        self.check(gate)
+        other = replace(self.plan, expires_at=151)
+        self.path.write_text(json.dumps(asdict(other)))
+        self.denied("approval_mismatch", gate, other)
+
+    def test_master_denies_live_off_without_invoking_script(self):
+        fp = _offline_module("financial_preflight", BROKER_DIR / "financial_preflight.py")
+        with mock.patch.dict(os.environ, {"PHASE_B_LIVE_EXECUTION": "0"}, clear=True):
+            self.assertFalse(fp._master_clear())
+
+    def test_no_route_work_before_master_or_on_master_loss(self):
+        def unexpected(_key):
+            raise AssertionError("route probe while stopped")
+
+        gate = self.fp.FinancialPreflight(safety_clear=lambda: True, verified_route=unexpected)
+        with mock.patch.object(self.fp, "_master_clear", return_value=False):
+            self.denied("approval_invalid", gate)
+        with mock.patch.object(self.fp, "_master_clear", side_effect=[True, False]):
+            self.denied("approval_invalid")
+
+    def test_untrusted_or_unreadable_owner_file_fails_closed(self):
+        self.path.unlink()
+        self.denied("approval_invalid")
+        self.path.symlink_to(self.cpu)
+        self.denied("approval_invalid")
+        self.path.unlink()
+        os.mkfifo(self.path, 0o600)
+        self.denied("approval_invalid")
+        self.path.unlink()
+        self.path.write_text(json.dumps(asdict(self.plan)))
+        self.path.chmod(0o644)
+        self.denied("approval_invalid")
+        self.path.chmod(0o600)
+        with mock.patch.object(self.fp, "OWNER_UID", os.getuid() + 1):
+            self.denied("approval_invalid")
+        self.root.chmod(0o770)
+        self.denied("approval_invalid")
+        self.root.chmod(0o700)
+        os.link(self.path, self.root / "alias")
+        self.denied("approval_invalid")
+
+    def test_schema_including_duplicates_and_wrong_types(self):
+        data = asdict(self.plan)
+        for field in data:
+            with self.subTest(field=field):
+                self.path.write_text(json.dumps({k: v for k, v in data.items() if k != field}))
+                self.denied("schema_invalid")
+        for change in ({"schema": "financial_approval/v2"}, {"approved": True}, {"revoked": 0},
+                       {"issued_at": True}, {"expires_at": float("inf")}, {"expires_at": None},
+                       {"pair": ["fortuna"]}, {"selection_ids": ["", "right"]},
+                       {"stakes_cents": [True, 100]}, {"stakes_cents": [100.0, 100]},
+                       {"max_loss_cents": True}, {"daily_loss_cap_cents": "200"},
+                       {"revision": "a" * 7}, {"one_shot_token_digest": "A" * 64}):
+            with self.subTest(field=next(iter(change))):
+                self.path.write_text(json.dumps(data | change))
+                self.denied("schema_invalid")
+        self.path.write_text('{"revoked":true,' + json.dumps(data)[1:])
+        self.denied("schema_invalid")
+
+    def test_no_scope_substitution_or_digest_as_bearer(self):
+        for field, value in (("approval_id", "other"), ("revision", "b" * 40),
+                             ("pair", self.plan.pair[::-1]), ("market_id", "synthetic:first_half:totals:2.5"),
+                             ("market_id", "synthetic:full_time:totals:3.5"),
+                             ("selection_ids", self.plan.selection_ids[::-1]), ("expires_at", 151),
+                             ("stakes_cents", (100, 101)), ("one_shot_token_digest", "b" * 64)):
+            with self.subTest(field=field):
+                self.denied("approval_mismatch", plan=replace(self.plan, **{field: value}))
+        self.denied("schema_invalid", plan=replace(self.plan, revoked=0))
+        self.denied("schema_invalid", plan=replace(self.plan, stakes_cents=(100.0, 100)))
+        for value in (None, b"", os.urandom(32), self.plan.one_shot_token_digest.encode()):
+            self.denied("approval_mismatch", one_shot_token=value)
+
+    def test_owner_cannot_raise_caps_or_override_registry(self):
+        for change in ({"max_loss_cents": 201}, {"daily_loss_cap_cents": 201},
+                       {"stakes_cents": (101, 99)}, {"stakes_cents": (0, 100)},
+                       {"daily_loss_cap_cents": 199}, {"max_loss_cents": 199}):
+            plan = replace(self.plan, **change)
+            self.path.write_text(json.dumps(asdict(plan)))
+            self.denied("approval_invalid", plan=plan)
+        self.path.write_text(json.dumps(asdict(self.plan)))
+        for loss in (201, None, False, -1, 200.0):
+            self.denied("approval_invalid", worst_loss_cents=loss)
+        for pair in (("stake", "nike"), ("fortuna", "stake"), ("synottip", "nike"),
+                     ("fortuna", "monacobet"), ("nike", "nike"), ("fortuna", "unknown")):
+            plan = replace(self.plan, pair=pair)
+            self.path.write_text(json.dumps(asdict(plan)))
+            with mock.patch.object(self.fp, "APPROVED_MARKETS", frozenset({(pair, plan.market_id)})):
+                self.denied("approval_invalid", plan=plan)
+
+    def test_exact_metrics_never_round_up_or_default(self):
+        self.mem.write_text("MemAvailable: 12582911 kB\n")
+        self.denied("ram_insufficient")
+        for text in ("", "MemAvailable: 12582912 B\n", "MemAvailable: 12582912 kB\n" * 2):
+            self.mem.write_text(text)
+            self.denied("metrics_unavailable")
+        self.mem.unlink()
+        self.denied("metrics_unavailable")
+        self.mem.write_text("MemAvailable: 12582912 kB\n")
+        for text in ("", "full avg10=0.00", "some avg10=NaN", "some avg10=-1", "some avg10=35.00",
+                     "some avg10=0.00 avg10=0.00", "some avg10=0.00\n" * 2,
+                     "some avg10=0.00 avg60=. avg300=0.00 total=42"):
+            self.cpu.write_text(text)
+            self.denied("metrics_unavailable")
+        self.cpu.unlink()
+        self.denied("metrics_unavailable")
+        with mock.patch.object(self.fp, "_metrics", return_value=(None, None)):
+            self.denied("metrics_unavailable")
+
+    def test_every_route_rechecked_without_direct_fallback(self):
+        for key in self.plan.pair:
+            for value in (None, True, (key, "direct", True), ("other", "proxy", True),
+                          (key, "proxy", False), (key, "proxy", 1)):
+                with mock.patch.dict(self.routes, {key: value}):
+                    self.denied("account_route_missing")
+        with mock.patch.object(self, "routes", mock.Mock(get=mock.Mock(side_effect=OSError))):
+            self.denied("account_route_missing")
+        gate = self.gate()
+        self.check(gate)
+        del self.routes["fortuna"]
+        self.denied("account_route_missing", gate)
+
+    def test_stop_between_legs_latches_until_new_independent_decision(self):
+        for state in (False, None, 1):
+            gate = self.gate()
+            self.check(gate)
+            self.clear = state
+            self.denied("approval_invalid", gate)
+            self.clear = True
+            self.denied("approval_invalid", gate)
+        with mock.patch.object(self.fp, "_master_clear", side_effect=OSError):
+            self.denied("approval_invalid")
+        with mock.patch.object(self.fp, "_master_clear", return_value=False):
+            self.denied("approval_invalid")
+        (self.stops / "nike").touch()
+        self.denied("approval_invalid")
+
+    def test_revocation_expiry_or_stop_during_route_check(self):
+        def verify(key):
+            if key == "nike":
+                change()
+            return self.routes[key]
+
+        for change, code in (
+            (lambda: setattr(self, "clear", False), "approval_invalid"),
+            (lambda: setattr(self, "now", 150), "approval_expired"),
+            (lambda: self.path.write_text(json.dumps(asdict(self.plan) | {"revoked": True})), "approval_revoked"),
+        ):
+            self.clear, self.now = True, 100
+            gate = self.fp.FinancialPreflight(safety_clear=lambda: self.clear, verified_route=verify)
+            self.denied(code, gate)
+        self.denied("approval_revoked")
+
+
+class TestMasterStop(unittest.TestCase):
+    def test_never_echo_unreadable_input_paths(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        path = root / "synthetic-label"
+        result = subprocess.run(
+            ["bash", BROKER_DIR.parent / "bin/phase-b-kill-switch-check.sh", "--mode=status",
+             "--arm-file", path, "--hw-sentinel", path, "--meminfo", path],
+            env={"PATH": os.defpath, "PHASE_B_PYTHON": sys.executable}, capture_output=True, timeout=5,
+        )
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"LIVE_ALLOWED=0", result.stdout)
+        self.assertFalse(b"synthetic-label" in result.stdout + result.stderr)
+
+    def test_no_optional_expiry_sentinel_waiver_or_ambiguous_live_env(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        arm, hw, mem = (root / name for name in ("arm", "hw", "mem"))
+        mem.write_text("MemAvailable: 12582912 kB\n")
+        hw.write_text("HW_SENTINEL_PRESENT=1\n")
+        hw.chmod(0o600)
+        header = "PHASE_B_ARMED=1\nARMED_BY=synthetic-label\nARMED_REASON=offline\n"
+        expiry = f"EXPIRES_AT_EPOCH={int(time.time()) + 60}\n"
+        for extra, env in (("", {}), (expiry, {"PHASE_B_KILL_SWITCH": "1"}),
+                           (expiry, {"PHASE_B_KILL_SWITCH": "unknown"}),
+                           (expiry, {"PHASE_B_LIVE_EXECUTION": " 1 "}),
+                           (expiry + "HW_SENTINEL_WAIVED=1\n", {"PHASE_B_REQUIRE_HW_SENTINEL": "0"})):
+            with self.subTest(case=tuple(env)):
+                arm.write_text(header + extra)
+                arm.chmod(0o600)
+                result = subprocess.run(
+                    ["bash", BROKER_DIR.parent / "bin/phase-b-kill-switch-check.sh", "--mode=live",
+                     "--arm-file", arm, "--hw-sentinel", hw, "--meminfo", mem,
+                     "--test-expected-uid", str(os.getuid())],
+                    env={"PATH": os.defpath, "PHASE_B_PYTHON": sys.executable,
+                         "PHASE_B_LIVE_EXECUTION": "1"} | env,
+                    capture_output=True, timeout=5,
+                )
+                self.assertEqual(result.returncode, 10)
+                self.assertNotIn(b"synthetic-label", result.stdout + result.stderr)
+
+
+class TestExecStopRaces(unittest.TestCase):
+    def setUp(self):
+        # Reuse the recording manager and private cgroup/UNIX fixtures; never call systemctl.
+        fixture = _offline_module("exec_activation", BROKER_DIR.parent / "test_exec_activation.py")
+        self.case = fixture.ExecUnits()
+        self.addCleanup(self.case.doCleanups)
+        self.case.setUp()
+        self.case.arm_fixture()
+        self.ops = self.case.ops
+
+    def test_stalled_start_cannot_overtake_a_completed_stop(self):
+        acquire = self.ops.acquire
+
+        def delayed(lock, *, stopping):
+            if not stopping:
+                self.case.apply("stop")
+            acquire(lock, stopping=stopping)
+
+        with mock.patch.object(self.ops, "acquire", delayed), self.assertRaises(SystemExit):
+            self.case.apply("start")
+        self.assertNotIn(("start", self.ops.SOCKET), self.case.commands)
+
+    def test_socket_requires_transient_permit_only_during_explicit_start(self):
+        ctl = self.ops.ctl
+        permit = self.ops.ACTIVE.parent / "socket-start"
+        self.assertFalse(permit.exists())
+
+        def guarded(*args):
+            if args[0] == "start":
+                self.assertTrue(permit.is_symlink())
+                self.assertEqual(os.readlink(permit), f"/proc/{os.getpid()}/task")
+            return ctl(*args)
+
+        with mock.patch.object(self.ops, "ctl", guarded):
+            self.case.apply("start")
+        self.assertFalse(permit.is_symlink())
+        self.case.apply("stop")
+        self.assertFalse(permit.is_symlink())
+        socket_unit = (SYSTEMD_DIR / self.ops.SOCKET).read_text()
+        self.assertIn("AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/socket-start", socket_unit)
+        service_unit = (SYSTEMD_DIR / self.ops.SERVICE).read_text()
+        self.assertIn("AssertPathExistsGlob=!/run/surebet-phase-b-exec-stop.pending*", service_unit)
+
+    def test_guard_replacement_while_starting_fences_both_units(self):
+        ctl = self.ops.ctl
+
+        def restart(*args):
+            result = ctl(*args)
+            if args[0] == "start":
+                self.ops.ACTIVE.rename(self.ops.ACTIVE.with_name("old"))
+                self.ops.ACTIVE.mkdir()
+            return result
+
+        with mock.patch.object(self.ops, "ctl", restart), self.assertRaises(SystemExit):
+            self.case.apply("start")
+        for unit in (self.ops.SOCKET, self.ops.SERVICE):
+            self.assertEqual(self.case.states[unit], "inactive")
+
+    def test_stop_during_start_acknowledgement_prevents_reactivation(self):
+        acknowledge = self.ops.acknowledge
+
+        def interrupt(path, identity):
+            with mock.patch("time.monotonic", side_effect=[0, 60]), self.assertRaises(SystemExit):
+                self.case.apply("stop")
+            acknowledge(path, identity)
+
+        with mock.patch.object(self.ops, "acknowledge", interrupt), self.assertRaises(SystemExit):
+            self.case.apply("start")
+        self.assertEqual(self.case.states[self.ops.SOCKET], "inactive")
+        with self.assertRaises(SystemExit):
+            self.case.apply("start")
 
 
 class TestPilotBroker(unittest.TestCase):
