@@ -1131,6 +1131,23 @@ _PRE_TO_PERIOD = {
 }
 
 
+def pilot_totals_risks(pair: tuple[str, str], market_types: tuple[str, str]) -> tuple[str, ...]:
+    """Nezávislé veto podľa lokálnych profilov; samotný typ nikdy nepovolí pilot."""
+    families = set()
+    codes = []
+    for book, typ in zip(pair, market_types, strict=True):
+        if book in _BOOKS:
+            families.add(_BOOKS[book][0])
+            rule = _RULES["soccer"].get((book, typ, "totals"))
+            if not rule or not rule.citation.strip():
+                codes.append("settlement_scope_mismatch")
+    if families:
+        status = postponement_status("soccer", "totals_2.5", families)
+        if status != VERIFIED:
+            codes.append(f"settlement_postponement_{status}")
+    return tuple(codes)
+
+
 def _leg_book_ok(sport: str, leg: dict) -> tuple[bool, str | None]:
     """Overí, že noha patrí do známeho PREMATCH zdroja; vráti (ok, postponement_window)."""
     book = leg.get('bookmaker')

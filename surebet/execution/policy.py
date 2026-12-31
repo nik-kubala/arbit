@@ -19,6 +19,7 @@ from fractions import Fraction
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from . import settlement_gate
 from .calculator import (
     _fraction_floor_decimal_4,
     parse_price_fraction,
@@ -714,6 +715,69 @@ def _compute_effective_roi_fraction(
     return (max(candidates) if candidates else None), False
 
 
+_LEGACY = object()
+
+
+def evaluate_pilot_policy(policy: ExecutionPolicy, legs: Sequence[LegQuote], now_ts, **kwargs) -> PolicyEvaluation:
+    """L8: use at both pilot barriers, even for an old or incomplete publication.
+
+    Supply settlement_proof explicitly or on event. The event mapping must
+    independently carry the current v1 scope (market_id is canonical) and
+    settlement_risk_codes. Pair and sides come from the ordered quotes.
+    is_live means in-play and cannot identify real-money execution.
+    """
+    event = kwargs.get("event")
+    if not isinstance(event, Mapping) or "settlement_proof" not in event:
+        kwargs.setdefault("settlement_proof", None)
+    return evaluate_policy(policy, legs, now_ts, **kwargs)
+
+
+def _pilot_settlement_risks(legs, event, proof, completed, postponement, status):
+    row = event if isinstance(event, Mapping) else {}
+    revalidation = row.get("revalidation")
+    if (proof is _LEGACY and "settlement_proof" not in row and "settlement_risk_codes" not in row
+            and "pilot" not in row and not (isinstance(revalidation, Mapping) and "pilot" in revalidation)):
+        return ()  # Old R16/R18 and replay; never a pilot authorization.
+    codes = []
+    if proof is not _LEGACY and "settlement_proof" in row:
+        codes.append("schema_invalid")
+    if proof is _LEGACY:
+        proof = row.get("settlement_proof")
+    current = dict(row, pair=tuple(leg.bookmaker for leg in legs), sides=tuple(leg.outcome for leg in legs))
+    for key in ("pair", "sides"):
+        if key in row and row[key] not in (current[key], list(current[key])):
+            codes.append("settlement_side_mismatch" if key == "sides" else "settlement_scope_mismatch")
+    codes.extend(settlement_gate.evaluate_settlement(proof, current=current).risk_codes)
+    codes.extend(settlement_gate.published_risks(row.get("settlement_risk_codes")))
+
+    # Do not let an explicit verified tier erase conflicting publication data.
+    tiers = row.get("settlement_tiers")
+    if "settlement_tiers" in row and not isinstance(tiers, Mapping):
+        codes.append("schema_invalid")
+    for key, value, aliases in (
+        ("completion", completed, ("settlement", "settlement_completed")),
+        ("postponement", postponement, ("settlement_postponement", "postponement_tier")),
+    ):
+        values = [value, *(row[k] for k in aliases if k in row)]
+        if isinstance(tiers, Mapping):
+            values.append(tiers.get("completed" if key == "completion" else key))
+        for state in values:
+            if state != "verified":
+                reason = state if state in ("different", "incompatible", "unverified") else "missing"
+                codes.append(f"settlement_{key}_{reason}")
+    for value in (status, row.get("settlement_status"), row.get("settlement_compatibility")):
+        if value is not None and value not in ("compatible", "verified"):
+            codes.append("settlement_completion_incompatible" if value == "incompatible" else "settlement_risk_unknown")
+    return tuple(dict.fromkeys(codes))
+
+
+def _settlement_label(value: object) -> str | None:
+    if value is None:
+        return None
+    return value if type(value) is str and value in ("compatible", "verified", "incompatible",
+                                                      "different", "unverified") else "unknown"
+
+
 def evaluate_policy(
     policy: ExecutionPolicy,
     legs: Sequence[LegQuote],
@@ -732,6 +796,7 @@ def evaluate_policy(
     settlement_status: str | None = None,
     settlement_postponement: str | None = None,
     settlement_tiers: Mapping[str, Any] | None = None,
+    settlement_proof: object = _LEGACY,
     identity_verified: bool = False,
     is_live: bool = False,
     review_approved: bool = False,
@@ -828,7 +893,7 @@ def evaluate_policy(
                 PolicyIssue(
                     "settlement_tiers_invalid",
                     "settlement_tiers must be a mapping with 'completed' and 'postponement'",
-                    {"settlement_tiers": repr(eff_tiers)},
+                    {"settlement_tiers": "invalid"},
                 )
             )
         else:
@@ -868,9 +933,9 @@ def evaluate_policy(
                 "settlement_completed_incompatible",
                 "Settlement rules are incompatible",
                 {
-                    "settlement_completed": settlement_completed,
-                    "settlement_status": eff_status,
-                    "tiers_completed": tiers_completed,
+                    "settlement_completed": _settlement_label(settlement_completed),
+                    "settlement_status": _settlement_label(eff_status),
+                    "tiers_completed": _settlement_label(tiers_completed),
                 },
             )
         )
@@ -881,8 +946,8 @@ def evaluate_policy(
                     "settlement_completed_unverified",
                     "Settlement completed tier must be 'verified'",
                     {
-                        "settlement_completed": settlement_completed,
-                        "tiers_completed": tiers_completed,
+                        "settlement_completed": _settlement_label(settlement_completed),
+                        "tiers_completed": _settlement_label(tiers_completed),
                     },
                 )
             )
@@ -891,11 +956,12 @@ def evaluate_policy(
                 PolicyIssue(
                     "settlement_status_unverified",
                     "Settlement status must be 'verified' or 'compatible'",
-                    {"settlement_status": eff_status},
+                    {"settlement_status": _settlement_label(eff_status)},
                 )
             )
 
-    # R41: valid Tier-2 differences are informational. Malformed or conflicting input is not.
+    pilot_risks = _pilot_settlement_risks(legs, event, settlement_proof, sc_norm, sp_norm, eff_status)
+    # R41: differences are informational only for the historical non-pilot policy.
     if sp_direct == "incompatible" or sp_from_tiers == "incompatible":
         requires_review = True
         blocks.append(
@@ -903,8 +969,8 @@ def evaluate_policy(
                 "settlement_postponement_incompatible",
                 "Tier-2 postponement settlement rules are incompatible",
                 {
-                    "settlement_postponement": eff_postponement,
-                    "tiers_postponement": tiers_postponement,
+                    "settlement_postponement": _settlement_label(eff_postponement),
+                    "tiers_postponement": _settlement_label(tiers_postponement),
                 },
             )
         )
@@ -922,15 +988,22 @@ def evaluate_policy(
                 p_code,
                 p_msg,
                 {
-                    "settlement_postponement": eff_postponement,
-                    "tiers_postponement": tiers_postponement,
+                    "settlement_postponement": _settlement_label(eff_postponement),
+                    "tiers_postponement": _settlement_label(tiers_postponement),
                 },
             )
-            if policy.require_verified_postponement_settlement or sp_conflict or sp_norm not in ("unverified", "different"):
+            if (pilot_risks or policy.require_verified_postponement_settlement or sp_conflict
+                    or sp_norm not in ("unverified", "different")):
                 requires_review = True
                 blocks.append(p_issue)
             else:
                 warnings.append(p_issue)
+
+    if pilot_risks:
+        requires_review = True
+        existing = {issue.code for issue in blocks}
+        blocks.extend(PolicyIssue(code, "Pilot requires matching settlement proof and no open risks")
+                      for code in pilot_risks if code not in existing)
 
     # Pair risk block (e.g. Stake x SYNOTtip — symmetric, canonical/alias-safe).
     if legs and policy.blocked_bookmaker_pairs:

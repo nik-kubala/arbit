@@ -1458,6 +1458,9 @@ def test_tipsport_total_mixed_versions():
         assert row["settlement"] == expected and row["verified_at"] is None
         assert row["settlement_status"] == ("compatible" if expected == "verified" else "unknown")
         assert row["settlement_verified"] is (expected == "verified")
+        assert "settlement_postponement_different" in row.get("settlement_risk_codes", ())
+        assert "settlement_proof_missing" in row["settlement_risk_codes"]
+        assert ("settlement_completion_unverified" in row["settlement_risk_codes"]) == (expected != "verified")
         if expected == "verified":
             assert row["settlement_warning"] is row["settlement_warning_reason"] is None
         row["legs"][0].pop("tipsport_total_pair", None)
@@ -1501,12 +1504,16 @@ def test_tennis_completion_preserves_exception_warnings() -> None:
         assert row["settlement_tiers"] == {"completed": "verified", "postponement": "unverified"}
         assert row["settlement_verified"] and row["settlement_status"] == "compatible"
         assert row["settlement_warning"]
+        assert {"settlement_retirement_unverified", "settlement_walkover_unverified",
+                "settlement_minimum_duration_unverified", "settlement_postponement_unverified",
+                "settlement_proof_missing"}.issubset(row.get("settlement_risk_codes", ()))
         for risk in ("retirement", "player_not_starting", "min_duration"):
             assert settlement.RISKS[risk] in row["settlement_warning_reason"]
         evidence = (sport, "h2h", (family, "Tipos"))
         with patch.dict(settlement.EVIDENCE, {evidence: "incompatible"}):
             conflict = arb._record(sb, False, 30, now, families, {}, False)
             assert conflict["settlement_status"] == "incompatible" and not conflict["settlement_verified"]
+            assert "settlement_completion_incompatible" in conflict["settlement_risk_codes"]
         with patch.dict(settlement.EVIDENCE, {evidence: "verified"}):
             proven = arb._record(sb, False, 30, now, families, {}, False)
             assert proven["settlement_warning"] is proven["settlement_warning_reason"] is None
