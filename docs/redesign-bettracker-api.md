@@ -209,7 +209,11 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   verdikt, kredit ani prehratie závislých pohybov ju nesmú doplniť. Príkaz
   vyžadujúci také krytie sa odmietne celý (`409 invalid_transition`).
   Over a oprav priamo chybný doklad. Pôvodnú prehru kvôli rozdeleniu nezmenšuj.
-  Ak pôvod časti nemožno doložiť, ponechaj tiket na ručné posúdenie.
+  Ak stará kniha pri novej prehre neodpočítala otvorenú istinu a neskoršia
+  oprava zvýšila prijatú sumu, oprava prehry môže zlyhať pre chýbajúce krytie
+  a oprava prijatia či pôvodného vyrovnania pri prehratí tej istej prehry.
+  Ak žiadne poradie jednotlivých opráv nie je bezpečné alebo pôvod časti nemožno
+  doložiť, ponechaj tiket na ručné posúdenie. Chýbajúce krytie nedopĺňaj platbou.
 - Plný reverz prehry alebo kreditu vráti do O celú jeho istinu. Pri kredite
   sa z C odpíše čistá platba po poplatku. Nová prehra uberie z O iba svoju
   časť. Pri `void` zostáva istina v O až do doloženého kreditu, ktorý zvýši C

@@ -1,10 +1,12 @@
 """Rozdelenie znovuotvorenej prehry cez skutočnú migráciu, knihu a pilot."""
 import tempfile
 import unittest
+from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
 
 from ..execution.pilot_ledger import PilotLedgerBridge, PilotLedgerError
+from .redesign import bettracker_receipts as receipts
 from .redesign import bettracker_schema as schema
 from .redesign.bettracker_journal import Transaction
 from .redesign.bettracker_store import BetError, BetStore, Ledger
@@ -163,6 +165,75 @@ class LegacyReopen(unittest.TestCase):
     def shorten_other(self):
         shorter = verdict("lost", 900, REOPEN - 2_000_000, ref="other")
         return _cmd_correct(self.book, self.other, shorter["evidence"], shorter)
+
+    def test_pinned_split_keeps_each_legacy_ticket_separate(self):
+        for mode in ("settled", "pending"):
+            with self.subTest(mode=mode):
+                self.start(mode)
+                self.reopen("lost", 200)
+                self.post("decision", verdict("void", 300, NEXT))
+                second = _ticket_detail(self.book, self.op)["tickets"][1]
+                change = verdict("lost", 1700, REOPEN, reopens_seq=second["decisions"][0]["credit_seq"],
+                                 debit_minor=0, debited_us=REOPEN)
+                _cmd(self.book, "decision", change, op=self.op, ticket=second["id"])
+                pin = self.book.read("overview")["last_seq"]
+                self.post("decision", verdict("lost", 300, NEXT))
+                _cmd(self.book, "decision", verdict("lost", 400, NEXT), op=self.op, ticket=second["id"])
+                self.assertEqual(_ticket_detail(self.book, self.op)["exposure"]["open_stake_minor"], 300)
+                old, = self.book.read("operations", {"id": self.op, "as_of_seq": pin})["items"]
+                self.assertEqual([(t["open_minor"], t["pending_cost_minor"]) for t in old["tickets"]],
+                                 [(300, 300), (400, 0)])
+                self.assertEqual(old["exposure"]["open_stake_minor"], 1000)
+
+    def test_old_loss_and_raised_acceptance_require_manual_review(self):
+        self.start("pair")
+        self.reopen("void", 300)
+        loss = verdict("lost", 500, NEXT)
+
+        # Starý zapisovač považoval samostatnú prehru za pôvodnú aj pri
+        # prehratí po zvýšení prijatej istiny. Simuluj iba vznik starej knihy.
+        def old_part(tx, ticket, events, fields, extra_data):
+            return not fields.get("reopens_seq")
+
+        with patch.object(receipts, "_settled_part", old_part):
+            seq = self.post("decision", loss)
+            pin = self.book.read("overview")["last_seq"]
+            self.resize(2300)
+        self.restart()
+        end = self.book.read("overview")["last_seq"]
+        self.assertEqual(self.measures(), (0, 0, 800, 2300, 1700, -1700, 500, 300, 800))
+        parts = _ticket_detail(self.book, self.op)["tickets"][0]["decisions"]
+        pending, = [d for d in parts if not d["credited"]]
+        credit = payment(300, 300, PAID, "late", decision_seq=pending["seq"])
+        opening = verdict("lost", 1500, REOPEN - 2_000_000, ref="other")
+        corrections = {
+            "loss": lambda: _cmd_correct(self.book, seq, loss["evidence"], loss),
+            "accept": lambda: self.resize(2000),
+            "opening": lambda: _cmd_correct(self.book, self.other, opening["evidence"], opening),
+        }
+
+        def state():
+            with self.assertRaises(PilotLedgerError) as err:
+                self.bridge.open_positions(["FortunaSK"])
+            self.assertEqual(err.exception.code, "invalid_ticket_split")
+            alerts = self.book.read("overview")["alerts"]
+            self.assertEqual([a["amount_at_risk_minor"] for a in alerts if a.get("ticket_id") == self.ticket
+                              and a["reason"] == "credit_pending"], [300])
+            pins = [self.book.read("operations", {"id": self.op, "as_of_seq": at}) for at in (pin, end)]
+            self.assertEqual([p["items"][0]["exposure"]["open_stake_minor"] for p in pins], [800, 800])
+            return _snapshot(self.book, self.op), alerts, pins
+
+        before = state()
+        for order in permutations(corrections):
+            with self.subTest(order=order):
+                for key in order:
+                    with self.assertRaises(BetError) as err:
+                        corrections[key]()
+                    self.assertEqual((err.exception.status, err.exception.code), (409, "invalid_transition"))
+                    self.assertTrue(state() == before)
+        self.denied(lambda: self.post("credit", credit))
+        self.denied(lambda: _cmd(self.book, "close", {}, op=self.op))
+        self.assertTrue(state() == before)
 
     def test_incomplete_opening_never_funds_a_new_part(self):
         for mode in ("settled", "pair"):

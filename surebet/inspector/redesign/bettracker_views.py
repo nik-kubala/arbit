@@ -208,6 +208,7 @@ def operation_at_seq(db, op_item, now, pin, stopped=False):
             # zobrazuje vtedy zaúčtované O − P vrátane všetkých reverzov.
             posted = db.execute('''SELECT SUM(i.open_cost) FROM events e JOIN entries i ON i.seq=e.seq
                 WHERE e.ticket=? AND i.ticket=e.ticket AND e.seq<=?
+                GROUP BY e.ticket
                 HAVING MAX(e.kind='legacy_confirm' AND json_extract(e.data,'$.basis')='settled')''',
                 (t['id'], pin)).fetchone()
             if posted:
