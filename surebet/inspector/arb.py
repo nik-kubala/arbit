@@ -1799,6 +1799,10 @@ class Lane:
             actionable = bool(verified and exact_ids and proved and not reval_invalid)
             view = dict(row, identity_verified=verified, actionable=actionable,
                         allocation=alloc if guarantee_safe else None)
+            if isinstance(row.get("settlement_risk_codes"), list):
+                view["settlement_risk_codes"] = list(row["settlement_risk_codes"])
+            if isinstance(row.get("settlement_tiers"), dict):
+                view["settlement_tiers"] = dict(row["settlement_tiers"])
             view["actionable_until"] = None
             # Finding #4: zamietnuté/neaktuálne confirmed pole nesmie leaknúť cez
             # revalidation.allocation/confirmed_profit do UI (app.js fallback).
@@ -2291,6 +2295,7 @@ class ArbSearch:
                             or _opp_fingerprint(row) != fingerprint
                             or any(row.get(k) != view.get(k) for k in (
                                 "identity_verified", "identity_valid_until", "settlement", "settlement_status",
+                                "settlement_tiers", "settlement_risk_codes",
                                 "klass", "pending_recheck", "identity_provisional"))):
                         return False
                     # A forced revalidation can revoke a proof without publishing a new snapshot.
@@ -2642,6 +2647,7 @@ class ArbSearch:
                         or not row or any(row.get(k) != view.get(k) for k in (
                             "state", "live", "active_since", "identity_verified",
                             "identity_provisional", "settlement", "settlement_status", "settlement_tiers",
+                            "settlement_risk_codes",
                             "klass", "pending_recheck", "event", "market", "publication_verified"))):
                     return False
                 # A resync between _check and revalidation can give the same IDs and
@@ -3987,6 +3993,8 @@ class ArbSearch:
                 "identity_verified": sb.identity_verified, "publication_verified": False,
                 "settlement": verdict, "settlement_verified": verdict == settlement.VERIFIED, "klass": sb.klass,
                 "settlement_tiers": tiers,
+                **({"settlement_risk_codes": settlement.publication_risks(verdict, tiers, st_risks)}
+                   if tiers is not None else {}),
                 "settlement_status": settlement_status,
                 "settlement_warning": settlement_warning,
                 "settlement_warning_reason": settlement_warning_reason,

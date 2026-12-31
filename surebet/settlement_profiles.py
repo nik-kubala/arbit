@@ -31,6 +31,31 @@ log = logging.getLogger("surebet.settlement")
 
 VERIFIED, UNVERIFIED, INCOMPATIBLE = "verified", "unverified", "incompatible"
 
+# settlement_proof/v1: aj neaplikovateľnosť výnimky vyžaduje samostatný dôkaz zhody.
+EXCEPTION_KEYS = (
+    "completion", "postponement", "interruption", "abandonment", "replay",
+    "retirement", "walkover", "minimum_duration", "overtime", "shootout",
+    "venue_change", "unknown_result", "correction",
+)
+EXCEPTION_STATES = (VERIFIED, "different", UNVERIFIED, INCOMPATIBLE)
+EXCEPTION_CODES = {
+    (key, state): f"settlement_{key}_{state}"
+    for key in EXCEPTION_KEYS for state in (*EXCEPTION_STATES, "missing") if state != VERIFIED
+}
+
+
+def exception_risk_codes(statuses) -> tuple[str, ...]:
+    """Stabilné poradie a uzavretá množina kódov pre Inspector aj exekúciu."""
+    codes = []
+    for key in EXCEPTION_KEYS:
+        status = statuses.get(key)
+        if type(status) is not str or status not in EXCEPTION_STATES:
+            status = "missing"
+        if status != VERIFIED:
+            codes.append(EXCEPTION_CODES[key, status])
+    return tuple(codes)
+
+
 # Kanonický trh každej rodiny: na ňom sa počítajú otvorené riziká pre odvodenie tabuľky
 # (settlement.risk_lines). Musí zodpovedať rodine cez settlement.market_family.
 CANONICAL_MARKETS: dict[str, str] = {

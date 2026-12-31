@@ -18,7 +18,7 @@ import itertools
 import logging
 
 from .markets import combo_parts, leg_key, parse
-from .settlement_profiles import POSTPONEMENT, TEAM_SPORTS
+from .settlement_profiles import POSTPONEMENT, TEAM_SPORTS, exception_risk_codes
 
 log = logging.getLogger("surebet.settlement")
 
@@ -78,6 +78,18 @@ def risk_lines(market: str, sport: str) -> list[str]:
     if sport in _EXTENSION and "h2h" in fams:               # h2h bez rt_ = víťaz aj s OT, podľa stávkovky
         return ["regulation_vs_overtime"]
     return []
+
+
+def publication_risks(verdict: str, tiers: dict[str, str], risks: list[str]) -> list[str]:
+    """PREMATCH: dve staré vrstvy sú iba čiastkové dôkazy, nikdy settlement_proof/v1."""
+    statuses = {"completion": verdict, "postponement": tiers.get("postponement")}
+    if "retirement" in risks:
+        statuses.update(retirement=UNVERIFIED, walkover=UNVERIFIED, minimum_duration=UNVERIFIED)
+    if "regulation_vs_overtime" in risks:
+        statuses["overtime"] = UNVERIFIED
+    if "result_correction" in risks:
+        statuses["correction"] = UNVERIFIED
+    return ["settlement_proof_missing", *exception_risk_codes(statuses)]
 
 
 # --- Fáza 2 (WP3.3): tabuľka odvodená z profilov --------------------------------------------------
