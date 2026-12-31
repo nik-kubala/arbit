@@ -72,6 +72,21 @@ dočasnom adresári s nastaveným `PYTHONPATH` a izolovanou konfiguráciou
 `python -m surebet.main --demo --once --profile-scan`. Iné kombinácie s `--profile-scan` nie sú povolené.
 Demo nemení produkčný súbor, ak beží v oddelenom adresári.
 
+### Offline kontrola anotácií párovania
+
+Pred `surebet.match_eval report` spusti nad anonymizovanými súbormi
+`python -m tools.pair_consistency pairs.jsonl --identities identities.jsonl`.
+Použi samostatné riadky párov ako z `silver`. Výstup `curated` je spoločný objekt, jeho polia
+`pairs` a `identities` treba najprv zapísať do samostatných súborov JSONL.
+Kontrola prejde celý graf. Voliteľné `--identities` doplní počty chýbajúcich identít
+a párov mimo hodnotenia. Kód 1 znamená rozpor alebo nejednoznačnosť, 2 chybný vstup.
+
+Podľa čísel riadkov prever rozpory identity a orientácie aj kombinácie `unsure` s rozhodným
+verdiktom a viac zdrojov pre jeden pár. Spoločné externé ID samo nepotvrdzuje orientáciu.
+Pre každý hodnotený pár ponechaj po ručnom posúdení jedinú kombináciu `label` a `source`
+(chýbajúci zdroj je `?`). Zhodné opakovania aj v opačnom poradí sa rátajú raz.
+Pri nejednoznačnosti hodnotenie skončí bez prepísania reportu.
+
 ## Prevádzka
 
 Produkcia beží na proxmox2 ako systemd jednotky `surebet-server-*` ovládané cez `surebetctl` (root).

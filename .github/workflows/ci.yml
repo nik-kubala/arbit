@@ -54,6 +54,8 @@ jobs:
             python3 -m surebet.arbitrage_alt_tests
             python3 -m unittest discover -s "$GITHUB_WORKSPACE/tests/analytics" -t "$GITHUB_WORKSPACE"
             cd "$(mktemp -d)"
+            python3 -m unittest tools.test_pair_consistency
+            cd "$(mktemp -d)"
             python3 -m surebet.inspector.tests_publication_verified
             cd "$(mktemp -d)"
             python3 -m unittest surebet.inspector.tests_episode_verification

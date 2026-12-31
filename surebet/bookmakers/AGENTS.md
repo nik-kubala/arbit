@@ -157,6 +157,8 @@ selection never confirms another. An absent, stale or unconfirmed leg blocks ver
 ## 10. Matching and Review Queue
 
 - Use the shared matcher. Similar prices do not prove a match, and no internal conflict does not prove a mapping.
+- Before offline `match_eval report`, [check annotations](../../README.md#offline-kontrola-anotácií-párovania).
+  Resolve conflicting verdicts or sources manually, including `unsure` alongside a decisive label.
 - Keep evidence and confidence for automatic mappings; ambiguous ones stay reviewable.
 - Unknown markets go to the shared Review Queue/export, never dropped or guessed.
 - An opportunity marked as wrongly matched goes to the Review Queue with its evidence. Manual corrections feed the
