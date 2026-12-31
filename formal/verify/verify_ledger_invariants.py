@@ -862,6 +862,79 @@ def suite_daily_snapshot(stats: VerifierStats) -> None:
     stats.record_suite("suite_daily_snapshot", sequences, transitions, checks)
 
 
+def suite_unknown_attempt(stats: VerifierStats) -> None:
+    """The same active evidence costs one slot and the same cents in either order."""
+    sequences = transitions = checks = 0
+    for initial in (0, 99, 100, 101):
+        for late, replay in ((False, False), (True, False), (False, True), (True, True)):
+            with _tmp_dir() as tmp:
+                f = Flow(tmp, t0=T0 // 1_000_000)
+                try:
+                    details = dict(reason="pending", effective_us=T0, evidence=f.evidence("pending"))
+                    if initial:
+                        details["upper_minor"] = initial
+                    if not late:
+                        details["attempted_minor"] = 100
+                    fact = f.act("record_external", account=f.accounts[0], submission="unknown", details=details,
+                                 native=dict(bookmaker=feed.BOOKS[0][0], source="prematch", fixture="d",
+                                             market_id="m", selection_id="s", outcome="home", description="x"),
+                                 snapshot=dict(sport="soccer", event_id="d", canonical_market="other",
+                                               home="X", away="Y"))
+                    f.op = fact["op"]
+                    before = fact["hold_minor"]
+                    assert before == (initial if late else max(initial, 100))
+                    cmd = f.cmd("submitted", 0, submitted_us=T0 - 1, attempted_minor=100)
+                    result = f.co.command(cmd)
+                    assert result["state"] == "submission_unknown"
+                    assert result["detail"]["hold_minor"] == max(initial, 100)
+                    assert result["summary"]["exposure"]["bounded"] == bool(initial)
+                    with f.co.store.locked() as db:
+                        delta = list(db.execute("SELECT cash,held,open_cost,turnover,settled_cost,pnl FROM entries "
+                                                "WHERE seq=?", (result["detail"]["seq"],)))
+                        assert [tuple(row) for row in delta] == ([(0, 100 - before, 0, 0, 0, 0)] if before < 100 else [])
+                        assert P._active_other_holds(db) == (1, max(initial, 100))
+                        assert P._active_other_holds(db, f.op) == (0, 0)
+                        snap = _db_fingerprint(db)
+                    assert f.co.command(cmd)["duplicate"]
+                    with f.co.store.locked() as db:
+                        assert snap == _db_fingerprint(db)
+                    # A second time opens a dispute. Replacing the first amount
+                    # must not promote the replay of the second, even repeatedly.
+                    if replay:
+                        conflict = f.act("submitted", 0, submitted_us=T0, attempted_minor=200)
+                        transitions += 1
+                        for amount in (102, 98):
+                            corrected = f.act("correct", 0, target_seq=result["detail"]["seq"],
+                                              reason="proof", evidence=f.evidence("amend"),
+                                              replacement=dict(submitted_us=T0 - 1, attempted_minor=amount))
+                            pin = corrected["seq"] + 1
+                            expected = max(before, amount)
+                            live = f.detail()
+                            listed = f.co.read("tickets", {"op": f.op, "as_of_seq": pin})["items"][0]
+                            for item in (live["tickets"][0], listed):
+                                assert (item["submitted_us"], item["attempted_minor"]) == (T0 - 1, amount)
+                                assert (item["upper_minor"], item["hold_minor"]) == (initial or None, expected)
+                            assert [r["opened_seq"] for r in live["reviews"]
+                                    if r["reason"] == "submitted_conflict"] == [conflict["seq"]]
+                            assert live["exposure"]["worst_minor"] == (-max(initial, amount) if initial else None)
+                            with f.co.store.locked() as db:
+                                assert not db.execute("SELECT 1 FROM entries WHERE seq=?", (pin,)).fetchone()
+                                assert P._active_other_holds(db) == (1, expected)
+                                _assert_v2_conservation(db, f.accounts, T0, "unknown_replay")
+                            checks += 9
+                            transitions += 1
+                    f.act("reject", 0, reason="verified", effective_us=T0, evidence=f.evidence("no"))
+                    with f.co.store.locked() as db:
+                        assert P._active_other_holds(db) == (0, 0)
+                        _assert_v2_conservation(db, f.accounts, T0, "unknown_attempt")
+                    sequences += 1
+                    transitions += 4
+                    checks += 10
+                finally:
+                    f.co.close()
+    stats.record_suite("suite_unknown_attempt", sequences, transitions, checks)
+
+
 # --------------------------------------------------------------------------- #
 # Suite 5: Exhaustive Same-Direction Match Exposure Symmetry & Overlap Attacks
 # --------------------------------------------------------------------------- #
@@ -1113,6 +1186,7 @@ def main() -> int:
         suite_3_idempotency_and_unverified,
         suite_4_daily_cap_attacks,
         suite_daily_snapshot,
+        suite_unknown_attempt,
         suite_5_match_exposure_symmetry,
         suite_6_v1_betstore_and_migration,
     ):

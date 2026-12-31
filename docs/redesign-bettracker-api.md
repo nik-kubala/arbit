@@ -177,6 +177,19 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
 - Pred ďalšou rezerváciou alebo pokračovaním sa prijatia po opravách a aktívne
   rezervácie čítajú z tej istej aktuálnej transakcie. Aj pri posune hodín späť
   určuje deň obratu čas prijatia; historické výkazy si zachovávajú vlastné `seq`.
+- Pri rovnakom `seq` ukazujú operácia aj tiket posledný účinný čas a sumu
+  `submitted`. Chýbajúci údaj môže doplniť doklad. `submitted_conflict` ostáva
+  v audite aj po oprave, vrátane všetkých následných prehratí. Nevstupuje do
+  pokusu ani rezervácie. Oprava kopírovaných údajov platí aj pre pripojený
+  `record_external`; rozporný doklad alebo pokus po prijatí opravu zablokuje.
+- Pri `unknown` sa rezervácia zvýši o rozdiel do najvyššieho účinného pokusu.
+  Nižší pokus ju nezníži. Bez kurzu počíta najhorší scenár aj pri storne iného
+  tiketu s vyššou z doloženej hranice a známej sumy pokusu. Ak hranica chýba,
+  riziko ostáva neohraničené. Neskorší pokus nemení spätne `unknown_volume_minor`.
+- V staršej v2 započíta kontrola denných limitov aj nezaúčtovaný rozdiel a tiket
+  bez rezervácie s doloženým pokusom. Pri verdikte sa uvoľní iba skutočne viazaná
+  suma. Externý `unknown` bez akejkoľvek doloženej sumy nevytvorí rezerváciu. Pri importe
+  v1 čakajúcom na kontrolu `submitted` nemení pôvodnú rezerváciu ani po oprave.
 - `operations`, `plans`, `tickets`, `holds` a `attempts` oddeľujú zámer, jednu
   externú transakciu a jej výsledok. Skutočné prijatie s referenciou odpíše
   prijatú sumu a vytvorí obrat. Rozhodnutie a pripísanie platby sú rôzne udalosti.

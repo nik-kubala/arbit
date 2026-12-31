@@ -22,6 +22,7 @@ from ...execution_policy import (
     policy as _policy_record,
 )
 from .bettracker_reports import TZ, boundaries, _local_date, _active_events, _verdict, report, verdict_metrics
+from .bettracker_receipts import submitted_conflicts, submitted_floor
 from .bettracker_store import BetError, _BOOK_ALIASES
 from .bettracker_views import last_seq
 
@@ -112,15 +113,25 @@ def _active_other_holds(db, exclude_op=None):
     tiketov; vlastná operácia (`exclude_op`) je vylúčená (jej zostávajúce nohy sú
     započítané cez `remaining_count`/`remaining_cents`)."""
     count, cents = 0, 0
-    for amount, currency, scale in db.execute(
-            """SELECT h.amount, a.currency, a.scale
-               FROM holds h
-               JOIN tickets t ON t.id = h.ticket
+    conflicts = None
+    for tid, submission, amount, currency, scale in db.execute(
+            """SELECT t.id, t.submission, COALESCE(h.amount,0), a.currency, a.scale
+               FROM tickets t
+               LEFT JOIN holds h ON t.id = h.ticket
                JOIN operations o ON o.id = t.op
                JOIN accounts a ON a.id = t.account
                WHERE o.id <> ? AND o.closed_us IS NULL
-                 AND h.amount > 0 AND h.kind <> 'legacy_unknown'""",
+                 AND (h.amount > 0 OR t.submission='unknown')
+                 AND (h.kind IS NULL OR h.kind <> 'legacy_unknown')""",
             (exclude_op or "",)):
+        # Stará v2 uložila neskorý pokus bez pohybu. Doplň len deficit pri
+        # povoľovaní; výkaz aj uvoľnenie naďalej pracujú so zaúčtovaným holdom.
+        if submission == "unknown":
+            if conflicts is None:
+                conflicts = submitted_conflicts(db)
+            amount = max(amount, submitted_floor(db, tid, conflicts))
+        if not amount:
+            continue
         count += 1
         if currency == "EUR":
             c = _minor_to_cents(amount, scale)

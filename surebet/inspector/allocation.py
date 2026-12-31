@@ -887,6 +887,8 @@ def exposure(tickets, outcomes=None):
                                            "confirmed_minor", "planned_minor")))
             planned_price = _frac_price(_first(srcs, ("planned_odds", "declared_odds")))
             observed_price = _frac_price(_first(srcs, ("observed_odds",)))
+            if planned_price is None and observed_price is None:
+                obs_stake = max(obs_stake or 0, _int(_first(srcs, ("attempted_minor",))) or 0)
             unknowns.append((_ticket_outcome(t, idx), obs_stake, upper, planned_price, observed_price))
             continue
         accepted = _int(t.get("accepted_minor"))
@@ -930,7 +932,7 @@ def exposure(tickets, outcomes=None):
             opts = [0]
             prices = [p for p in (pfr, ofr) if p is not None]
             if upper is not None and not prices:
-                opts.append(-upper)
+                opts.append(-max(upper, obs_stake or 0))
             elif upper is not None:
                 for fr in prices:
                     for st in {obs_stake, upper} - {None}:
@@ -954,7 +956,7 @@ def exposure(tickets, outcomes=None):
             opts = [0]
             prices = [p for p in (pfr, ofr) if p is not None]
             if upper is not None and not prices:
-                opts.append(-upper)
+                opts.append(-max(upper, obs_stake or 0))
             elif upper is not None:
                 for fr in prices:
                     for st in {obs_stake, upper} - {None}:
