@@ -426,17 +426,23 @@ def _do_unknown(tx, ticket, fields, evidence, *, event_kind="unknown",
             "op": op_id, "ticket": tid, "account": acct}
 
 
-def _check_loss_part(tx, tid, reference, extra_data):
-    if extra_data:
-        prior = _event_by_seq(tx, extra_data.get("corrects_seq") or extra_data["replays_seq"])
-        if (prior["_data"].get("result") == "lost" and not prior["_data"].get("unverified")
-                and (_dep_evidence(prior) or {}).get("reference") == reference):
-            return  # replaying the same loss, not assigning a second one
-    if tx.db.execute("""
-        SELECT 1 FROM events WHERE ticket=? AND kind='decision'
+def _check_loss_part(tx, tid, reference, reopens_seq, extra_data):
+    used = dict(tx.db.execute("""
+        SELECT seq, data FROM events WHERE ticket=? AND kind='decision'
           AND json_extract(data,'$.result')='lost' AND json_extract(data,'$.unverified') IS NOT 1
-          AND json_extract(evidence,'$.reference')=? LIMIT 1
-    """, (tid, reference)).fetchone():
+          AND json_extract(evidence,'$.reference')=?
+    """, (tid, reference)))
+    if extra_data:
+        # Only the internal replay can remap an earlier credit. A correction
+        # pointing at another credit would assign this receipt to a new part.
+        prior = extra_data.get("corrects_seq") or extra_data["replays_seq"]
+        while prior in used:
+            data = _json_decode(used[prior])
+            if prior == extra_data.get("corrects_seq") and data.get("reopens_seq") != reopens_seq:
+                break
+            del used[prior]
+            prior = data.get("corrects_seq") or data.get("replays_seq")
+    if used:
         raise _conflict("Každá časť prehry vyžaduje samostatnú referenciu dokladu", ticket=tid)
 
 
@@ -490,8 +496,8 @@ def _do_decision(tx, ticket, fields, evidence, *, extra_data=None):
                           "ticket": tid, "kind": "decision", "seq": reopens_seq}
     if cost > math_["open_minor"] + excluded_cost:
         raise _invalid("Súčet rozhodnutých častí presahuje prijatú sumu")
-    if fields["result"] == "lost" and not reopens_seq:
-        _check_loss_part(tx, tid, evidence.get("reference"), extra_data)
+    if fields["result"] == "lost":
+        _check_loss_part(tx, tid, evidence.get("reference"), reopens_seq, extra_data)
     event_data = {"op": op_id, "ticket": tid, "result": fields["result"],
                   "decided_us": fields["decided_us"], "cost_minor": cost}
     for k in ("reopens_seq", "debited_us", "debit_minor"):

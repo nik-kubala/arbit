@@ -2230,6 +2230,19 @@ def _snapshot_time(row):
     return ts if row.get("timestamp_precision") == "datetime" else None
 
 
+def _conflicting_snapshot_times(rows, book, currency, scale):
+    """Compare eligible observations at the same ledger cutoff, independent of row order."""
+    first = {}
+    conflicts = set()
+    for row in rows:
+        if not _row_matches_account(row, book, currency, scale):
+            continue
+        when = _snapshot_time(row)
+        if when is not None and first.setdefault(when, row["balance_minor"]) != row["balance_minor"]:
+            conflicts.add(when)
+    return conflicts
+
+
 def _load_ledger_tickets(db: sqlite3.Connection, account_ids: list[str]) -> list[dict[str, Any]]:
     if not account_ids:
         return []
@@ -2856,11 +2869,12 @@ def preview_statement_reconciliation(
         single_account_id = account_ids[0] if len(account_ids) == 1 else None
         balance_snapshots: list[dict[str, Any]] = []
         now = _now_us_of(store_or_conn, now_us)
+        conflicts = _conflicting_snapshot_times(row_list, book, cur, scale)
         for row in row_list:
             if not single_account_id or not _row_matches_account(row, book, cur, scale):
                 continue
             obs_us = _snapshot_time(row)
-            if obs_us is not None and obs_us <= now:
+            if obs_us is not None and obs_us <= now and obs_us not in conflicts:
                 book_bal = _book_at(db, single_account_id, obs_us)
                 diff_bal = row["balance_minor"] - book_bal
                 balance_snapshots.append({
@@ -2880,6 +2894,8 @@ def preview_statement_reconciliation(
     warnings: list[str] = []
     if not account_ids:
         warnings.append("no_matching_account")
+    if conflicts:
+        warnings.append("conflicting_balance_snapshots")
 
     # Index ledger tickets by external_id (trimmed)
     tickets_by_ext: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2921,6 +2937,8 @@ def preview_statement_reconciliation(
         cands = candidates or []
         diff_list = diffs or []
         note_list = list(notes or [])
+        if conflicts and _row_matches_account(row, book, cur, scale) and _snapshot_time(row) in conflicts:
+            note_list.append("Výpis uvádza pre rovnaký čas rôzne zostatky. Overte poradie pohybov.")
         is_balance_only = classification == "balance_only_row"
         is_ambiguous = classification == "ambiguous"
         manual_req = classification in ("discrepancy", "ambiguous", "unmatched_statement")
@@ -3531,6 +3549,11 @@ def _normalize_balance_reconcile(
         raise BetError("invalid_request", 422, "statement_minor musí byť celé číslo minor.")
     if type(obs_us) is not int or obs_us <= 0:
         raise BetError("invalid_request", 422, "observed_us musí byť platný čas v mikrosekundách.")
+    # Recheck source rows even if an earlier preview omitted a competing snapshot.
+    if obs_us in _conflicting_snapshot_times(
+            (item["statement"] for item in preview["rows"]),
+            preview["bookmaker"], preview["currency"], preview["scale"]):
+        raise BetError("invalid_request", 422, "Výpis uvádza pre rovnaký čas rôzne zostatky.")
     reason_raw = confirm_balance_reconcile.get("reason")
     if reason_raw is None or (isinstance(reason_raw, str) and not reason_raw.strip()):
         reason_clean = "výpis z účtu"

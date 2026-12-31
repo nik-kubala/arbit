@@ -186,10 +186,16 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   cookies ani odkazy na reláciu, len typ, referenciu a čas dôkazu.
 - Pri `cash`, `adjust` a `credit` patrí `correct.evidence` oprave. Zmenu referencie
   pohybu uveď výslovne v `replacement.evidence`; pôvodná ostáva rezervovaná na účte.
-  Každá čiastková prehra na tikete potrebuje vlastnú referenciu. Oprava neistého
-  pokusu prehrá aj neskôr pripojené doklady `record_external`.
+  Každá časť prehry na tikete potrebuje vlastnú referenciu aj pri `reopens_seq`.
+  Tú istú referenciu môže zachovať oprava alebo prehratie tej istej časti.
+  Pri zmene cieľového kreditu dolož nový doklad. Oprava neistého pokusu prehrá
+  aj neskôr pripojené doklady `record_external`.
 - Snímka z výpisu vyžaduje jediný účet, platný riadok, zhodnú stávkovku, menu,
   mierku a jednoznačný čas. Ručné pozorovanie bez `row_id` má zdroj `manual`.
+  Ak platné riadky uvádzajú pre rovnaký okamih rôzne zostatky, náhľad vynechá
+  všetky snímky pre tento okamih (`conflicting_balance_snapshots`). Potvrdenie
+  výpisu ho odmietne aj pri ručnom výbere a staršia nezhoda zostane otvorená.
+  Dátum bez času označuje koniec miestneho dňa. Vyžiadaj si presnejší výpis.
   Ak neskorší zápis zmení hotovosť k času zhody vrátane, po celom príkaze sa
   `reconciled_us` vymaže. Znova porovnaj výpis. Budúci čas nikdy nie je čerstvý.
 - `adjust` účtuje rozdiel k `observed_us` výpisu. Musí sedieť s pôvodnou

@@ -209,7 +209,7 @@ class CloseTests(unittest.TestCase):
 
     def external_split(self, now=NOW):
         self.external(now)
-        self.apply('decision', **decision(800))
+        self.apply('decision', **dict(decision(800), evidence=proof('first-loss')))
         self.blocked()
         seq = self.apply('decision', **decision(1200, 'void'))['detail']['seq']
         self.blocked()
@@ -309,6 +309,63 @@ class CloseTests(unittest.TestCase):
         self.assertEqual(err.exception.code, 'external_conflict')
         self.blocked()
         self.apply('decision', **dict(loss, evidence=proof('second-part')))
+        self.close_operation()
+
+    def test_reopened_loss_cannot_reuse_another_parts_receipt(self):
+        credit = self.external_split()
+        void = next(d for d in self.detail()['tickets'][0]['decisions'] if d['result'] == 'void')
+        loss = decision(1200, reopens_seq=credit, debit_minor=1200, debited_us=START + 3, decided_us=START + 3)
+        before = self.book.read('audit')
+        with self.assertRaises(BetError) as err:
+            self.apply('decision', **dict(loss, evidence=proof('first-loss')))
+        self.assertEqual(err.exception.code, 'external_conflict')
+        self.assertTrue(self.book.read('audit') == before)
+        cmd = self.command('decision', **loss)
+        reopened = self.book.apply('owner', cmd)['detail']
+        self.assertTrue(reopened['credited'])
+        self.assertTrue(self.book.apply('owner', cmd)['duplicate'])
+        self.correct(0, reopened['seq'], dict(loss, decided_us=START + 4))
+        # Replaying the same loss after a credit correction remaps reopens_seq.
+        self.correct(0, credit, dict(decision_seq=void['seq'], cost_minor=1200, gross_minor=1200, fee_minor=0,
+                                     credited_us=START + 2, evidence=proof('refund')))
+        current = self.detail()['tickets'][0]['decisions']
+        self.assertEqual(len(current), 2)
+        self.assertTrue(all(d['result'] == 'lost' and d['credited'] for d in current))
+        self.assertNotEqual(current[-1]['reopens_seq'], credit)
+        self.close_operation()
+
+    def test_partial_reopen_cannot_claim_another_loss_reference_on_correction(self):
+        credit = self.external_split()
+        debit = decision(1200, reopens_seq=credit, debit_minor=500, debited_us=START + 3, decided_us=START + 3)
+        with self.assertRaises(BetError) as err:
+            self.apply('decision', **dict(debit, evidence=proof('first-loss')))
+        self.assertEqual(err.exception.code, 'external_conflict')
+        pending = self.apply('decision', **debit)['detail']
+        before = self.book.read('audit')
+        with self.assertRaises(BetError) as err:
+            self.correct(0, pending['seq'], dict(debit, debit_minor=1200, evidence=proof('first-loss')))
+        self.assertEqual(err.exception.code, 'external_conflict')
+        self.assertTrue(self.book.read('audit') == before)
+        self.blocked()
+        self.correct(0, pending['seq'], dict(debit, debit_minor=1200))
+        self.resolve('reopen_partial')
+        self.close_operation()
+
+    def test_correction_cannot_move_a_loss_receipt_to_a_different_credit(self):
+        self.external()
+        credits = []
+        for ref in ('first', 'second'):
+            seq = self.apply('decision', **decision(1000, 'void'))['detail']['seq']
+            credits.append(self.apply('credit', decision_seq=seq, cost_minor=1000, gross_minor=1000,
+                                      fee_minor=0, credited_us=START + 2, evidence=proof(ref))['detail']['seq'])
+        loss = decision(1000, reopens_seq=credits[0], debit_minor=1000, debited_us=START + 3, decided_us=START + 3)
+        seq = self.apply('decision', **loss)['detail']['seq']
+        before = self.book.read('audit')
+        with self.assertRaises(BetError) as err:
+            self.correct(0, seq, dict(loss, reopens_seq=credits[1]))
+        self.assertEqual(err.exception.code, 'external_conflict')
+        self.assertTrue(self.book.read('audit') == before)
+        self.correct(0, seq, dict(loss, decided_us=START + 4))
         self.close_operation()
 
     def test_credit_reference_stays_reserved_after_explicit_replacement(self):
