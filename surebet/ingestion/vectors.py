@@ -11,9 +11,9 @@ import secrets
 import threading
 from dataclasses import replace
 from hashlib import blake2b
-from io import BytesIO
 
 from . import contract as c
+from .fragments import MARKETS_PER_BLOCK as _MARKETS_PER_BLOCK, json_bytes, wide_line
 from .store import _clone_fixture
 
 MEDIA = 'application/vnd.surebet.market-vector-v1+ndjson'
@@ -21,7 +21,6 @@ HEADER = 'X-Odds-Vector'
 LOCK = threading.Lock()
 _UNTRACKED = object()
 _encode = json.JSONEncoder(ensure_ascii=False, separators=(',', ':'), allow_nan=False).encode
-_MARKETS_PER_BLOCK = 64
 
 
 def _key(row):
@@ -42,10 +41,6 @@ def _key(row):
     return blake2b(raw, digest_size=16).digest()
 
 
-_dumps = marshal.dumps
-_blake2b = blake2b
-
-
 def _sem_key(sem):
     if sem is None:
         return None
@@ -55,8 +50,8 @@ def _sem_key(sem):
             tuple(_sem_key(p) for p in sem.parts))
 
 
-def _market_key(m):
-    # Neprenáša sa po drôte ani nedrží odkazy na objekty; basis ostáva čistých 16 B/trh.
+def _market_content(m):
+    # Rovnosť dátových tried ignoruje extra. Záleží aj na poradí máp a typoch čísel.
     sels = [(s.id, s.name, s.price, s.status, s.role,
              None if not s.extra else (s.extra if type(s.extra) is dict else dict(s.extra)))
             for s in m.selections]
@@ -64,10 +59,16 @@ def _market_key(m):
     tup = (m.id, m.name, m.type_id, m.status, _sem_key(m.semantics), m.note, m.source_ts, m.max_age,
            None if not me else (me if type(me) is dict else dict(me)), sels)
     try:
-        raw = _dumps(tup, 2)
+        return marshal.dumps(tup, 2)
     except ValueError:
-        raw = _encode(tup).encode()
-    return _blake2b(raw, digest_size=16).digest()
+        return _encode(tup).encode()
+
+
+def _market_key(m, *, with_content=False):
+    # Iba pri príprave bloku potrebujeme aj obsah. V základe ostáva len 16 B/trh.
+    content = _market_content(m)
+    key = blake2b(content, digest_size=16).digest()
+    return (key, content) if with_content else key
 
 
 def _reorder_market_row(row):
@@ -81,17 +82,26 @@ def _reorder_market_row(row):
     return row
 
 
-def _market_rows(markets, prev, index, start=0):
+def _market_rows(markets, prev, index, start=0, head=None):
     rows = []
+    check = []
     for i, m in enumerate(markets, start):
-        key = _market_key(m)
+        key, content = _market_key(m, with_content=True)
         pos = prev.get(key) if prev else None
         if pos is not None:
-            rows.append([pos, m.observed_at, m.confirmed_at, m.transport])
+            rows.append((pos, m.observed_at, m.confirmed_at, m.transport))
         else:
             rows.append(_reorder_market_row(c._market_out(m, True)))
+            check.append((m, content))
         index[key] = i
-    return rows
+    if head is not None:
+        head['markets'] = rows
+    data = json_bytes(rows if head is None else head)
+    # A later projection in this block may have mutated shared evidence.
+    for m, content in check:
+        if _market_content(m) != content:
+            raise ValueError("Trh sa zmenil počas serializácie")
+    return data
 
 
 def _fixture_line(fixture, prev, index):
@@ -103,20 +113,11 @@ def _fixture_line(fixture, prev, index):
         fixture = replace(fixture, markets=())
     head = c._fixture_out(fixture, compact=True, markets=False)
     if len(markets) <= _MARKETS_PER_BLOCK:
-        head['markets'] = _market_rows(markets, prev, index)
-        return (_encode(head) + '\n').encode()
+        return _market_rows(markets, prev, index, head=head) + b'\n'
 
-    # Držíme jediný riadok UTF-8, ale slovníky a Unicode JSON iba za blok.
-    # Pri chybe aj v poslednom bloku sa z tohto zápasu neodošle nič.
-    line = BytesIO()
-    line.write((_encode(head)[:-1] + ',"markets":[').encode())
-    for start in range(0, len(markets), _MARKETS_PER_BLOCK):
-        if start:
-            line.write(b',')
-        block = markets[start:start + _MARKETS_PER_BLOCK]
-        line.write(_encode(_market_rows(block, prev, index, start))[1:-1].encode())
-    line.write(b']}\n')
-    return line.getvalue()
+    blocks = (_market_rows(markets[i:i + _MARKETS_PER_BLOCK], prev, index, i)
+              for i in range(0, len(markets), _MARKETS_PER_BLOCK))
+    return wide_line(head, blocks)
 
 
 def encode(batch, basis):
