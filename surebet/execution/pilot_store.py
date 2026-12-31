@@ -25,7 +25,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -434,6 +434,36 @@ _FINANCE_SCHEMA.update({
 })
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class OneShotReservation:
+    reservation_id: str
+    approval_id: str
+    one_shot_token_digest: str
+    reserved_at: float
+    schema: str = field(default="one_shot_reservation/v1", init=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class CrashBarrier:
+    generation: int
+    reservation_id: str
+    opened_at: float
+    resolved_at: float | None
+    schema: str = field(default="crash_barrier/v1", init=False)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class OverfillIncident:
+    reservation_id: str
+    intent_id: str
+    leg: int
+    approved_cents: int
+    accepted_cents: int
+    exposure_upper_cents: int | None
+    observed_at: float
+    schema: str = field(default="overfill_incident/v1", init=False)
+
+
 @dataclass(repr=False, slots=True)
 class _SyncRead:
     book: str
@@ -731,6 +761,22 @@ class PilotStore:
                 db.execute(ddl)
         elif existing != _FINANCE_SCHEMA:
             raise PilotUnavailableError("schema_invalid", "Unexpected financial evidence schema")
+        for event, table in (("one_shot_consumed", "reservations"), ("external_overfill", "incidents"),
+                             ("crash_reconciled", "resolutions")):
+            if db.execute(f"SELECT (SELECT COUNT(*) FROM pilot_config_events WHERE event_type=?) "
+                          f"<> (SELECT COUNT(*) FROM pilot_finance_v1_{table})", (event,)).fetchone()[0]:
+                raise PilotUnavailableError("schema_invalid", "Incomplete financial evidence")
+        # Also import negative evidence from an older writer after rollback.
+        # No historic attempt is given a grant or deemed reconciled.
+        db.execute("""INSERT INTO pilot_finance_v1_crashes(reservation_id,opened_at)
+            SELECT attempt_id,MAX(started_at,COALESCE(finished_at,started_at)) FROM pilot_attempts
+            WHERE mode='LIVE' AND anomaly_code='crash_recovery_uncertain'
+            AND NOT EXISTS (SELECT 1 FROM pilot_finance_v1_crashes WHERE reservation_id=attempt_id)
+            ORDER BY started_at,attempt_id""")
+        for claim in db.execute("""SELECT * FROM pilot_submit_intents i WHERE observed_cents>cents
+                AND NOT EXISTS (SELECT 1 FROM pilot_finance_v1_incidents f
+                    WHERE f.intent_id=i.intent_id AND f.accepted_cents=i.observed_cents)""").fetchall():
+            self._incident_tx(claim, claim["observed_cents"], claim["submitted_at"])
 
     def _has_sync_evidence_tx(self) -> bool:
         """Only a legacy database may lack the entire evidence schema."""
@@ -1136,6 +1182,7 @@ class PilotStore:
             blockers.append("master_env_disabled")
         if cfg.halted:
             blockers.append("halted")
+        blockers.extend(self._finance_blockers_tx())
         if session_action_active:
             blockers.append("execution_in_progress")
         # Global VNC detection across all session books; login freshness only for the pair.
@@ -2655,11 +2702,86 @@ class PilotStore:
                 "WHERE i.outcome IS NULL"
             )]
 
+    def crash_barriers(self) -> tuple[CrashBarrier, ...]:
+        with self._lock:
+            return tuple(CrashBarrier(*row) for row in self._conn.execute(
+                "SELECT generation,reservation_id,opened_at,resolved_at FROM pilot_finance_v1_crashes "
+                "LEFT JOIN pilot_finance_v1_resolutions USING(generation) ORDER BY generation"))
+
+    def _resolve_pre_dispatch_tx(self, generation, verify_abort, ledger_seq):
+        """Caller holds both independent journals until our resolution commits."""
+        with self._sync_transaction():
+            barriers = {b.generation: b for b in self.crash_barriers()}
+            if type(generation) is not int or generation not in barriers:
+                raise PilotConflictError("crash_barrier_open")
+            barrier = barriers[generation]
+            if barrier.resolved_at is not None:
+                return barrier
+            now = self._now()
+            cfg = self._read_config_tx()
+            self._require_idle_tx(cfg)
+            row = self._conn.execute("SELECT * FROM pilot_attempts WHERE attempt_id=?",
+                                     (barrier.reservation_id,)).fetchone()
+            if (not row or now < barrier.opened_at or cfg.live_enabled or cfg.dry_run
+                    or row["status"] != "MANUAL_INTERVENTION_REQUIRED" or row["execution_state"] != "PLANNED"
+                    or row["anomaly_code"] != PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value
+                    or any(row[k] is not None for k in ("leg1_ticket_id", "leg2_ticket_id", "leg1_bt_ticket_id",
+                                                       "leg1_bt_op_id", "leg1_stake_cents", "leg2_stake_cents"))
+                    or self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE attempt_id=? "
+                                          "OR outcome IS NULL OR outcome='AMBIGUOUS_SUBMIT'",
+                                          (barrier.reservation_id,)).fetchone()):
+                raise PilotConflictError("crash_barrier_open")
+            seq = verify_abort(row, now)
+            self._conn.execute("INSERT INTO pilot_finance_v1_resolutions VALUES(?,?,?,?)",
+                               (generation, now, seq, ledger_seq))
+            self._append_event_tx("crash_reconciled", now, {"generation": generation})
+            return replace(barrier, resolved_at=now)
+
+    def overfill_incidents(self) -> tuple[OverfillIncident, ...]:
+        with self._lock:
+            return tuple(OverfillIncident(*row) for row in self._conn.execute(
+                "SELECT * FROM pilot_finance_v1_incidents ORDER BY observed_at,leg,accepted_cents"))
+
+    def _finance_blockers_tx(self):
+        db = self._conn
+        blockers = []
+        if db.execute("SELECT 1 FROM pilot_finance_v1_crashes LEFT JOIN pilot_finance_v1_resolutions "
+                      "USING(generation) WHERE resolved_at IS NULL LIMIT 1").fetchone():
+            blockers.append("crash_barrier_open")
+        if db.execute("SELECT 1 FROM pilot_finance_v1_incidents LIMIT 1").fetchone():
+            blockers.append("external_overfill")
+        if db.execute("SELECT 1 FROM pilot_submit_intents WHERE outcome='AMBIGUOUS_SUBMIT' LIMIT 1").fetchone():
+            blockers.append("exposure_unknown")
+        if db.execute("SELECT 1 FROM pilot_finance_v1_reservations LIMIT 1").fetchone():
+            # No issuer, approved market or final press authority in this wave.
+            # Even a successfully consumed reservation conveys no dispatch right.
+            blockers.append("one_shot_consumed")
+        if is_pilot_env_live_allowed():
+            # The deployed process must not reach the legacy simulator path
+            # when the master switch is on. L8 must supply a trusted preflight.
+            blockers.append("approval_invalid")
+        return blockers
+
+    def _incident_tx(self, claim, accepted, now, *, upper=None):
+        """Record a financial fact without resolving it as an ordinary acceptance."""
+        aid = claim["attempt_id"]
+        added = self._conn.execute(
+            "INSERT INTO pilot_finance_v1_incidents VALUES(?,?,?,?,?,?,?) "
+            "ON CONFLICT(intent_id,accepted_cents) DO NOTHING",
+            (aid, claim["intent_id"], 1 if claim["phase"] == "LEG1" else 2, claim["cents"],
+             accepted, upper, now))
+        if added.rowcount:
+            self._append_event_tx("external_overfill", now, {"phase": claim["phase"]})
+        if not self._read_config_tx().halted:
+            self._write_halt_tx(PilotAnomalyCode.UNCERTAIN.value, "external_overfill", now, aid)
+
     def submit_block(self, opportunity_id, exposure, stakes, *, phase="LEG1"):
         if not isinstance(opportunity_id, str) or not opportunity_id.strip():
             return "missing_opportunity_id"
         key = hashlib.sha256(opportunity_id.strip().encode()).hexdigest()
         with self._lock:
+            if blockers := self._finance_blockers_tx():
+                return blockers[0]
             if self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE opportunity_hash=? AND phase=?",
                                   (key, phase)).fetchone():
                 return "duplicate_submit"
@@ -2669,10 +2791,14 @@ class PilotStore:
 
     def exposure_block(self, exposure, stakes):
         # Also used after claim: the active attempt's own intent is not a duplicate.
+        with self._lock:
+            if blockers := self._finance_blockers_tx():
+                return blockers[0]
         policy = self.live_policy()
         limits = {b: r['exposure_eur'] * 100 for b, r in policy['books'].items()}
         limits['GLOBAL'] = policy['global_eur'] * 100
-        if (exposure.keys() != LIVE_CAPABILITIES.keys() or not stakes or not stakes.keys() <= exposure.keys()
+        if (not isinstance(exposure, Mapping) or not isinstance(stakes, Mapping)
+                or exposure.keys() != LIVE_CAPABILITIES.keys() or not stakes or not stakes.keys() <= exposure.keys()
                 or any(type(c) is not int or c < 0 for c in exposure.values())
                 or any(type(c) is not int or c <= 0 for c in stakes.values())):
             return "invalid_exposure"
@@ -2689,6 +2815,8 @@ class PilotStore:
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                if blockers := self._finance_blockers_tx():
+                    raise PilotConflictError(blockers[0])
                 cfg = self._read_config_tx()
                 attempt = self._conn.execute(
                     "SELECT * FROM pilot_attempts WHERE attempt_id=? AND mode='LIVE' AND status='IN_PROGRESS'",
@@ -2726,14 +2854,18 @@ class PilotStore:
 
     def observe_submit(self, attempt_id, phase, cents, timeline=()):
         """Charge the actual browser press day, including hedges crossing midnight."""
-        pressed = next((e.get('at') for e in timeline if e.get('kind') == 'submit_press'), None)
-        if pressed is not None and (type(pressed) not in (int, float) or not 0 < pressed <= self._now()):
-            raise ValueError('Invalid press timestamp')
-        if cents is None and pressed is None:
+        presses = [e.get("at") for e in timeline if e.get("kind") == "submit_press"]
+        pressed = presses[0] if presses else None
+        invalid = bool(presses) and (len(presses) != 1 or type(pressed) not in (int, float)
+                                     or not 0 < pressed <= self._now())
+        if invalid:
+            pressed = None
+        if cents is None and pressed is None and not invalid:
             return
         if cents is not None and (type(cents) is not int or cents <= 0):
             raise ValueError("Invalid observed submit amount")
-        with self._lock, self._conn:
+        # isolation_level=None: the connection context alone is not a transaction.
+        with self._sync_transaction():
             updated = self._conn.execute(
                 "UPDATE pilot_submit_intents SET observed_cents=coalesce(max(coalesce(observed_cents,0),?),observed_cents), "
                 "submitted_at=max(submitted_at,coalesce(?,submitted_at)) "
@@ -2741,11 +2873,46 @@ class PilotStore:
             )
             if updated.rowcount != 1:
                 raise PilotConflictError("submit_conflict", "Missing or resolved submit intent")
+            claim = self._conn.execute("SELECT * FROM pilot_submit_intents WHERE attempt_id=? AND phase=?",
+                                       (attempt_id, phase)).fetchone()
+            if cents is not None and cents > claim["cents"]:
+                self._incident_tx(claim, cents, self._now(), upper=claim["observed_cents"])
+            if invalid and not self._read_config_tx().halted:
+                self._write_halt_tx(PilotAnomalyCode.UNCERTAIN.value, "receipt_time_invalid", self._now(), attempt_id)
+        if invalid:
+            raise ValueError("Invalid press timestamp")
 
     def resolve_submit(self, attempt_id, phase, outcome):
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
+                claim = self._conn.execute("SELECT * FROM pilot_submit_intents "
+                                           "WHERE attempt_id=? AND phase=? AND outcome IS NULL",
+                                           (attempt_id, phase)).fetchone()
+                if claim is None:
+                    raise PilotConflictError("submit_conflict", "Missing or resolved submit intent")
+                if type(outcome) is OverfillIncident:
+                    inc = outcome
+                    if (inc.schema != "overfill_incident/v1" or inc.reservation_id != attempt_id
+                            or inc.intent_id != claim["intent_id"] or type(inc.leg) is not int
+                            or inc.leg != (1 if phase == "LEG1" else 2)
+                            or type(inc.approved_cents) is not int or inc.approved_cents != claim["cents"]
+                            or type(inc.accepted_cents) is not int or inc.accepted_cents <= claim["cents"]
+                            or type(inc.observed_at) not in (int, float)
+                            or not 0 < inc.observed_at <= self._now()
+                            or (inc.exposure_upper_cents is not None
+                                and (type(inc.exposure_upper_cents) is not int
+                                     or inc.exposure_upper_cents < inc.accepted_cents))):
+                        raise PilotConflictError("schema_invalid")
+                    self._incident_tx(claim, inc.accepted_cents, inc.observed_at, upper=inc.exposure_upper_cents)
+                    self._conn.execute("UPDATE pilot_submit_intents SET observed_cents=max(coalesce(observed_cents,0),?) "
+                                       "WHERE intent_id=?", (inc.accepted_cents, inc.intent_id))
+                    outcome = "AMBIGUOUS_SUBMIT"
+                elif (claim["observed_cents"] or 0) > claim["cents"]:
+                    self._incident_tx(claim, claim["observed_cents"], self._now(), upper=claim["observed_cents"])
+                    outcome = "AMBIGUOUS_SUBMIT"
+                if outcome == "AMBIGUOUS_SUBMIT" and not self._read_config_tx().halted:
+                    self._write_halt_tx(PilotAnomalyCode.UNCERTAIN.value, "exposure_unknown", self._now(), attempt_id)
                 updated = self._conn.execute(
                     # The trusted click can cross midnight after the press marker. Single-flight
                     # prevents a new admission until resolution. Charge the later day, including recovery.
@@ -2780,7 +2947,8 @@ class PilotStore:
         pair: tuple[str, str] = PILOT_BOOKMAKERS,
         position=None, expected_policy=None, decision=None,
         allow_single_dry_run_when_off: bool = False,
-    ) -> None:
+        _one_shot=None,
+    ) -> OneShotReservation | None:
         """Atomically acquire single-attempt lock and enforce DST-safe bookmaker limits for LIVE mode."""
         if not live.valid_pair(pair, mode):
             raise PilotValidationError("invalid_pair", "Unsupported pilot pair for this mode")
@@ -2794,6 +2962,11 @@ class PilotStore:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
                 cfg = self._read_config_tx()
+                if mode == "LIVE" and (blockers := self._finance_blockers_tx()):
+                    raise PilotConflictError(blockers[0])
+                if _one_shot is not None and (mode != "LIVE" or cfg.live_enabled or cfg.dry_run
+                                              or unverified_pilot_override or cfg.allow_unverified_pilot):
+                    raise PilotConflictError("approval_invalid")
                 if cfg.halted:
                     raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
                 self._require_idle_tx(cfg)
@@ -2874,7 +3047,31 @@ class PilotStore:
                     "UPDATE pilot_config SET active_attempt_id = ?, updated_at = ? WHERE id = 1",
                     (attempt_id, ts),
                 )
+                receipt = None
+                if _one_shot is not None:
+                    approval, binding = _one_shot
+                    # The locked ledger snapshot proved zero previous exposure.
+                    block = self.exposure_block(dict.fromkeys(LIVE_CAPABILITIES, 0),
+                                                dict(zip(pair, approval["stakes_cents"], strict=True)))
+                    if block:
+                        raise PilotConflictError(block)
+                    now = self._now()
+                    if not ts <= now < approval["expires_at"] or bratislava_day_bounds(ts) != bratislava_day_bounds(now):
+                        raise PilotConflictError("approval_expired")
+                    start, end = bratislava_day_bounds(now)
+                    if self._conn.execute("""SELECT 1 FROM pilot_attempts WHERE mode='LIVE' AND attempt_id<>?
+                            AND (status IN ('IN_PROGRESS','MANUAL_INTERVENTION_REQUIRED')
+                            OR (started_at>=? AND started_at<? AND
+                                (leg1_bookmaker IN (?,?) OR leg2_bookmaker IN (?,?)))) LIMIT 1""",
+                            (attempt_id, start, end, *pair, *pair)).fetchone() or self.pending_submits():
+                        raise PilotConflictError("one_shot_consumed")
+                    receipt = OneShotReservation(attempt_id, approval["approval_id"],
+                                                 approval["one_shot_token_digest"], now)
+                    self._conn.execute("INSERT INTO pilot_finance_v1_reservations VALUES(?,?,?,?,?)",
+                                       (attempt_id, receipt.approval_id, receipt.one_shot_token_digest, now, binding))
+                    self._append_event_tx("one_shot_consumed", now, {})
                 self._conn.execute("COMMIT")
+                return receipt
             except BaseException:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
@@ -3037,6 +3234,9 @@ class PilotStore:
                     "WHERE id = 1 AND active_attempt_id = ?",
                     (ts, attempt_id),
                 )
+                if self._conn.execute("SELECT 1 FROM pilot_finance_v1_reservations WHERE reservation_id=?",
+                                      (attempt_id,)).fetchone():
+                    self._conn.execute("UPDATE pilot_config SET live_enabled=0,dry_run=0 WHERE id=1")
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:
@@ -3062,6 +3262,8 @@ class PilotStore:
                     aid = str(row["attempt_id"])
                     mode = str(row["mode"])
                     if mode == "LIVE":
+                        self._conn.execute("INSERT INTO pilot_finance_v1_crashes(reservation_id,opened_at) VALUES(?,?)",
+                                           (aid, max(row["started_at"], now)))
                         self._conn.execute(
                             "UPDATE pilot_attempts SET "
                             "status = 'MANUAL_INTERVENTION_REQUIRED', finished_at = ?, "
@@ -3098,18 +3300,20 @@ class PilotStore:
                         )
                         recovered.append({"attempt_id": aid, "mode": mode, "halted": False})
 
-                # Also clear orphaned active_attempt_id if the referenced row is no longer IN_PROGRESS
+                # Never release an unidentified owner. A dangling LIVE pointer
+                # cannot establish that the last financial write completed.
                 cfg = self._read_config_tx()
                 if cfg.active_attempt_id is not None:
-                    still_open = self._conn.execute(
-                        "SELECT 1 FROM pilot_attempts WHERE attempt_id = ? AND status = 'IN_PROGRESS'",
+                    owner = self._conn.execute(
+                        "SELECT mode FROM pilot_attempts WHERE attempt_id = ?",
                         (cfg.active_attempt_id,),
                     ).fetchone()
-                    if still_open is None:
-                        self._conn.execute(
-                            "UPDATE pilot_config SET active_attempt_id = NULL, updated_at = ? WHERE id = 1",
-                            (now,),
-                        )
+                    if owner is None or owner["mode"] == "LIVE":
+                        raise PilotUnavailableError("crash_barrier_open", "Unresolved reservation owner")
+                    self._conn.execute(
+                        "UPDATE pilot_config SET active_attempt_id = NULL, updated_at = ? WHERE id = 1",
+                        (now,),
+                    )
                 self._conn.execute("COMMIT")
             except BaseException:
                 if self._conn.in_transaction:

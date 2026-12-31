@@ -1336,6 +1336,49 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         self.clock.advance_sec(3_600)
         self.assertEqual(self.bridge.live_blockers(books), [])
 
+    def test_recover_overfill_is_never_an_ordinary_acceptance(self):
+        fill = self._leg1_fill(stake_cents=101)
+        first = self.bridge.record_leg1_placed(fill)
+        claim = dict(attempt_id=fill.audit_attempt_id, phase="LEG1", bookmaker=fill.bookmaker,
+                     intent_id="first", cents=100)
+        for _ in range(2):
+            incident = self.bridge.recover_submit(claim)
+            self.assertEqual(getattr(incident, "schema", None), "overfill_incident/v1")
+            self.assertEqual((incident.leg, incident.accepted_cents), (1, 101))
+        self.assertTrue(self.bridge.record_leg1_placed(fill).duplicate)
+        second = self._leg2_fill(attempt_id=fill.audit_attempt_id, stake_cents=101)
+        self.bridge.record_leg2_unhedged(second, leg1_op_id=first.op_id, reason="external_overfill")
+        incident = self.bridge.recover_submit(dict(claim, phase="LEG2", bookmaker=second.bookmaker,
+                                                   intent_id="second", leg1_bt_op_id=first.op_id))
+        self.assertEqual((incident.leg, incident.accepted_cents), (2, 101))
+        self.assertEqual(sum(self.bridge.exposure_cents().values()), 202)
+
+    def test_fee_is_bound_to_credit_and_counted_only_once(self):
+        fill = self._leg1_fill(stake_cents=100)
+        ticket = self.bridge.record_leg1_placed(fill)
+        self.assertEqual(self.bridge.financial_risk(), (0, 100))
+        proof = dict(ticket_id=ticket.ticket_id, at_us=self.clock.advance_sec(1),
+                     evidence_ref="void", credit_ref="credit", gross_cents=100, fee_cents=1)
+        for _ in range(2):
+            self.bridge.reconcile_ticket("VOID", **proof)
+            self.assertEqual(self.bridge.financial_risk(), (1, 0))
+        with self.assertRaises(BetError):
+            self.bridge.reconcile_ticket("VOID", **dict(proof, fee_cents=0))
+        self.clock.advance_sec(26 * 3600)
+        self.assertEqual(self.bridge.financial_risk(), (0, 0))
+
+    def test_known_upper_bound_takes_maximum_not_sum(self):
+        rec = dict(audit_attempt_id="uncertain", phase="LEG1", bookmaker="FortunaSK",
+                   stake_cents=100, observed_cents=101, exposure_upper_cents=102,
+                   effective_us=self.clock(), home="A", away="B")
+        self.bridge.record_submit_uncertain(rec)
+        self.assertEqual(sum(self.bridge.exposure_cents().values()), 102)
+        self.assertTrue(self.bridge.record_submit_uncertain(rec).duplicate)
+        with self.assertRaises(BetError):
+            self.bridge.record_submit_uncertain(dict(rec, exposure_upper_cents=101))
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.financial_risk()
+
     def test_open_positions_expose_real_ids_and_no_balances(self) -> None:
         books = self._configure_all_six()
         self.assertEqual(self.bridge.open_positions(books), [])
@@ -1492,6 +1535,58 @@ class PilotPositionTests(unittest.TestCase):
         self.assertGreater(net, 0)
         self.assertEqual(self.sm.state.value, "PLANNED")
         return result
+
+    def test_partial_loss_and_pending_credit_occupy_different_principal(self):
+        ids = self._accept("mixed")
+        self._command(ids, "decision", result="lost", cost_minor=350)
+        self.assertEqual(self.bridge.financial_risk(), (350, 350))
+        void = self._command(ids, "decision", result="void", cost_minor=350)
+        self.assertEqual(self.bridge.financial_risk(), (350, 350))
+        self._command(ids, "credit", decision_seq=void["seq"], cost_minor=350)
+        self.assertEqual(self.bridge.financial_risk(), (350, 0))
+        with self.bridge.submission_snapshot() as db:
+            db.execute("UPDATE tickets SET accepted_minor=accepted_minor+1 WHERE id=?", (ids[1],))
+            with self.assertRaisesRegex(PilotLedgerError, "split"):
+                self.bridge.financial_risk()
+            self.assertTrue(db.in_transaction)
+
+    def test_only_pre_dispatch_abort_can_close_without_provider_proofs(self):
+        self.store.reserve_attempt(attempt_id="slot", execution_id="next", mode="LIVE", started_at=self.now,
+                                   match_name="A - B", sport="tennis", market="h2h",
+                                   pair=self.books, unverified_pilot_override=False)
+        self.store.recover_crashed_in_flight()
+        barrier, = self.store.crash_barriers()
+
+        def resolve(generation=barrier.generation):
+            return self.bridge.resolve_pre_dispatch_crash(self.store, self.sm.journal, generation)
+
+        with self.assertRaises(PilotConflictError):
+            resolve()
+        self.sm.abort("stop", self.now)
+        with self.assertRaises(PilotConflictError):
+            resolve(barrier.generation + 1)
+        with patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                resolve()
+        self.assertIsNone(self.store.crash_barriers()[0].resolved_at)
+        self.assertTrue(self.store.get_config().halted)
+        resolved = resolve()
+        self.assertEqual(resolved.resolved_at, self.now)
+        self.assertEqual(resolve(), resolved)
+        self.assertTrue(self.store.get_config().halted)
+        self.assertFalse(self.store.get_config().live_enabled)
+
+    def test_zero_exposure_includes_pending_credits_of_other_attempts(self):
+        self.store.reserve_attempt(attempt_id="slot", execution_id="next", mode="LIVE", started_at=self.now,
+                                   match_name="A - B", sport="tennis", market="h2h",
+                                   pair=self.books, unverified_pilot_override=False)
+        self.store.recover_crashed_in_flight()
+        self.sm.abort("stop", self.now)
+        ids = self._accept("other")
+        self._command(ids, "decision", result="void", cost_minor=700)
+        with self.assertRaises(PilotConflictError):
+            self.bridge.resolve_pre_dispatch_crash(self.store, self.sm.journal, 1)
+        self.assertIsNone(self.store.crash_barriers()[0].resolved_at)
 
     def test_partial_decision_cannot_admit_opposite_direction_without_pilot_history(self):
         for manual in (True, False):

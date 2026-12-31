@@ -2,11 +2,318 @@
 import sqlite3
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from datetime import datetime
 from pathlib import Path
+from threading import Barrier
+from unittest.mock import patch
+from zoneinfo import ZoneInfo
 
-from .pilot_contracts import PilotUnavailableError
+from ..inspector.redesign.bettracker_schema import migrate
+from ..inspector.redesign.bettracker_store import Ledger
+from ..inspector.tests_bettracker_v2 import configure
+from .pilot_contracts import PilotAttemptStatus, PilotConflictError, PilotUnavailableError
+from .pilot_ledger import PilotLedgerBridge, PilotLedgerError, PilotLegFill
 from .pilot_store import PilotStore, _PILOT_DDL
+from .policy import bratislava_day_bounds
+from .tests_r46_sync import verified_check
+
+PAIR = ("FortunaSK", "NikeSK")
+T0 = datetime(2026, 12, 16, 11, tzinfo=ZoneInfo("Europe/Bratislava")).timestamp()
+
+
+def _reserve(store, aid="attempt"):
+    store.reserve_attempt(attempt_id=aid, execution_id="execution-" + aid, mode="LIVE", started_at=T0,
+                          match_name="A - B", sport="soccer", market="h2h", unverified_pilot_override=False)
+
+
+def _claim(store, leg=1, aid="attempt"):
+    # Simulate the durable pre-crash fact, without arming, dispatch or provider I/O.
+    store._conn.execute("INSERT INTO pilot_submit_intents VALUES(?,?,?,?,?,?,?,NULL,NULL)",
+                        (aid, f"LEG{leg}", "a" * 64, f"intent-{leg}", PAIR[leg - 1], 100, T0))
+
+
+class BarrierTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.path = self.root / "pilot.db"
+        self.store = self.enterContext(PilotStore(self.path, clock=lambda: T0))
+
+    def test_crash_and_ack_never_free_the_financial_slot(self):
+        _reserve(self.store)
+        with patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.store.recover_crashed_in_flight()
+        self.assertEqual(self.store.get_config().active_attempt_id, "attempt")
+        self.store.recover_crashed_in_flight()
+        with PilotStore(self.path, clock=lambda: T0 + 86400) as peer:
+            for _ in range(2):
+                peer.update_config({"acknowledge_halt": True})
+                self.assertFalse(peer.get_config().live_enabled)
+                self.assertEqual(peer.recover_crashed_in_flight(), [])
+                self.assertIn("crash_barrier_open", peer.build_status()["enable_live_blockers"])
+                with self.assertRaisesRegex(PilotConflictError, "crash_barrier_open"):
+                    _reserve(peer, "again")
+            barrier, = peer.crash_barriers()
+            self.assertEqual((barrier.schema, barrier.generation, barrier.reservation_id, barrier.resolved_at),
+                             ("crash_barrier/v1", 1, "attempt", None))
+
+    def test_observed_excess_survives_resolution_ack_and_restart(self):
+        _reserve(self.store)
+        for leg in (1, 2):
+            _claim(self.store, leg)
+            for amount in (101, 101, 100):
+                self.store.observe_submit("attempt", f"LEG{leg}", amount)
+            self.assertTrue(self.store.get_config().halted)
+            self.store.resolve_submit("attempt", f"LEG{leg}", "ACCEPTED")
+        self.store.finalize_attempt("attempt", status=PilotAttemptStatus.FAILED, execution_state=None,
+                                    finished_at=T0, counts_toward_daily_cap=False)
+        with PilotStore(self.path, clock=lambda: T0) as peer:
+            peer.update_config({"acknowledge_halt": True})
+            self.assertIn("external_overfill", peer.build_status()["enable_live_blockers"])
+            self.assertEqual([(i.leg, i.accepted_cents) for i in peer.overfill_incidents()], [(1, 101), (2, 101)])
+            self.assertEqual(peer.submit_block("next", {}, {}), "external_overfill")
+            self.assertFalse(peer._conn.execute(
+                "SELECT 1 FROM pilot_submit_intents WHERE outcome='ACCEPTED'").fetchone())
+
+    def test_unknown_upper_never_becomes_a_zero(self):
+        _reserve(self.store)
+        _claim(self.store)
+        self.store.resolve_submit("attempt", "LEG1", "AMBIGUOUS_SUBMIT")
+        self.assertTrue(self.store.get_config().halted)
+        self.assertIn("exposure_unknown", self.store.build_status()["enable_live_blockers"])
+
+    def test_existing_stricter_policy_remains_binding(self):
+        self.store.set_exposure_limit("GLOBAL", 0)
+        self.assertTrue(self.store.exposure_block(None, None))
+
+    def test_overfill_and_halt_are_atomic(self):
+        _reserve(self.store)
+        _claim(self.store)
+        with patch.object(self.store, "_write_halt_tx", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.store.observe_submit("attempt", "LEG1", 101)
+        self.assertIsNone(self.store.pending_submits()[0]["observed_cents"])
+        self.assertEqual(self.store.overfill_incidents(), ())
+        self.store.recover_crashed_in_flight()
+        self.assertTrue(self.store.get_config().halted)
+
+    def test_unknown_orphan_cannot_release_an_unidentified_slot(self):
+        self.store._conn.execute("UPDATE pilot_config SET active_attempt_id='missing'")
+        with self.assertRaises(PilotUnavailableError):
+            self.store.recover_crashed_in_flight()
+        self.assertEqual(self.store.get_config().active_attempt_id, "missing")
+
+    def test_incident_is_not_lost_to_invalid_press_time(self):
+        _reserve(self.store)
+        _claim(self.store)
+        with self.assertRaises(ValueError):
+            self.store.observe_submit("attempt", "LEG1", 101, [{"kind": "submit_press", "at": T0 + 1}])
+        self.assertTrue(self.store.get_config().halted)
+        self.assertEqual(self.store.overfill_incidents()[0].accepted_cents, 101)
+
+
+class OneShotTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.now = T0
+        self.path = self.root / "pilot.db"
+        self.store = self.enterContext(PilotStore(self.path, clock=lambda: self.now))
+        ledger_path = self.root / "ledger.db"
+        migrate(None, ledger_path, now=self.us())
+        self.ledger = self.enterContext(Ledger(ledger_path, now=self.us))
+        self.accounts = tuple(configure(self.ledger, key, self.us()) for key in ("fortuna", "nike"))
+        self.bridge = PilotLedgerBridge(self.ledger)
+        self.plan = dict(revision="a" * 40, pair=PAIR, market_id="soccer:full:totals:2.5",
+                         selection_ids=("over", "under"), stakes_cents=(100, 100))
+        self.approval = dict(self.plan, schema="financial_approval/v1", approval_id="synthetic",
+                             max_loss_cents=200, daily_loss_cap_cents=200, issued_at=T0 - 1,
+                             expires_at=T0 + 60, revoked=False, one_shot_token_digest="b" * 64)
+
+    def us(self):
+        return int(self.now * 1_000_000)
+
+    def reserve(self, store=None, aid="attempt", **changes):
+        with self.ledger.locked() as db:
+            balances = tuple(db.execute("SELECT SUM(cash) FROM entries WHERE account=?", (account,)).fetchone()[0]
+                             for account in self.accounts)
+        args = dict(self.plan, approval=self.approval, attempt_id=aid, execution_id="execution-" + aid,
+                    balances_cents=balances, fees_cents=(0, 0))
+        args.update(changes)
+        return self.bridge.reserve_one_shot(store or self.store, **args)
+
+    def test_parallel_reservations_cannot_duplicate_or_replenish(self):
+        peer = self.enterContext(PilotStore(self.path, clock=lambda: self.now))
+        start = Barrier(2)
+
+        def reserve(store):
+            start.wait(timeout=5)
+            try:
+                return self.reserve(store)
+            except PilotConflictError as exc:
+                return exc.code
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(reserve, (self.store, peer)))
+        self.assertEqual(results.count("one_shot_consumed"), 1)
+        receipt, = (r for r in results if not isinstance(r, str))
+        self.assertEqual((receipt.schema, receipt.reservation_id), ("one_shot_reservation/v1", "attempt"))
+        self.assertFalse(self.store.get_config().live_enabled)
+        _claim(peer)
+        peer.resolve_submit("attempt", "LEG1", "REJECTED")
+        peer.finalize_attempt("attempt", status=PilotAttemptStatus.ABORTED, execution_state="ABORTED",
+                              finished_at=self.now, counts_toward_daily_cap=False)
+        for edits in (dict(approval_id="another"), dict(one_shot_token_digest="c" * 64),
+                      dict(approval_id="another", one_shot_token_digest="c" * 64)):
+            with self.assertRaisesRegex(PilotConflictError, "one_shot_consumed"):
+                self.reserve(aid="again", approval=dict(self.approval, **edits))
+        self.now += 86400
+        with PilotStore(self.path, clock=lambda: self.now) as reopened:
+            reopened.update_config({"acknowledge_halt": True})
+            with self.assertRaisesRegex(PilotConflictError, "one_shot_consumed"):
+                self.reserve(reopened, aid="again", approval=dict(self.approval, expires_at=self.now + 10))
+
+    def test_binding_types_expiry_and_missing_capacity_fail_closed(self):
+        for edits in (dict(schema="financial_approval/v2"), dict(extra=True), dict(revoked=0),
+                      dict(revoked=True), dict(expires_at=T0), dict(issued_at=T0 + 1),
+                      dict(expires_at=float("nan")), dict(max_loss_cents=True), dict(daily_loss_cap_cents=201),
+                      dict(selection_ids=("under", "over")), dict(revision="c" * 40),
+                      dict(pair=PAIR[::-1]), dict(stakes_cents=(101, 100)), dict(one_shot_token_digest="A" * 64)):
+            with self.assertRaises(PilotConflictError):
+                self.reserve(approval=dict(self.approval, **edits))
+        for balances in (None, (None, None), (True, None)):
+            with self.assertRaisesRegex(PilotLedgerError, "availability_unknown"):
+                self.reserve(balances_cents=balances)
+        for fees in ((1, 0), (0, 1), (None, 0), (False, 0)):
+            with self.assertRaises(PilotConflictError):
+                self.reserve(fees_cents=fees)
+        self.assertIsNone(self.store.get_config().active_attempt_id)
+
+    def test_exposure_limit_zero_prevents_consumption(self):
+        self.store.set_exposure_limit("GLOBAL", 0)
+        with self.assertRaisesRegex(PilotConflictError, "exposure_limit"):
+            self.reserve()
+
+    def test_equal_float_is_not_an_integer_grant(self):
+        with self.assertRaisesRegex(PilotConflictError, "schema_invalid"):
+            self.reserve(approval=dict(self.approval, stakes_cents=(100.0, 100)))
+
+    def test_outstanding_replaces_reservation_leg_by_leg_and_refund_does_not_refill(self):
+        self.reserve()
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 200))
+        _claim(self.store)
+        self.now += 1
+        fill = PilotLegFill(audit_attempt_id="attempt", bookmaker=PAIR[0], ticket_id="ticket", stake_cents=100,
+                            odds="2.1", accepted_us=self.us(), home="A", away="B")
+        ticket = self.bridge.record_leg1_placed(fill)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 200))
+        self.store.resolve_submit("attempt", "LEG1", "ACCEPTED")
+        self.bridge.reconcile_ticket("REFUND", ticket_id=ticket.ticket_id, at_us=self.us(),
+                                     evidence_ref="void", credit_ref="credit", gross_cents=100)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 100))
+        self.store.finalize_attempt("attempt", status=PilotAttemptStatus.STORNO_CONFIRMED,
+                                    execution_state="STORNO_CONFIRMED", finished_at=self.now,
+                                    counts_toward_daily_cap=False)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 0))
+        with self.assertRaises(PilotConflictError):
+            _reserve(self.store, "retry")
+
+    def test_adjustment_alone_is_not_an_opening(self):
+        path = self.root / "adjust.db"
+        migrate(None, path, now=self.us())
+        self.ledger = self.enterContext(Ledger(path, now=self.us))
+        first = configure(self.ledger, "fortuna", self.us())
+        self.bridge = PilotLedgerBridge(self.ledger)
+        self.store.update_config({"mode": "dry_run"})
+        self.now += 1
+        with self.ledger.locked() as db:
+            sample = db.execute("SELECT SUM(cash) FROM entries").fetchone()[0]
+        raw = dict(bookmaker=PAIR[1], status="logged_in", logged_in=True, checked_at=self.now,
+                   currency="EUR", balance_minor=sample)
+        session = verified_check(self.store, PAIR[1], raw, lambda: self.now)
+        with self.store.session_action() as owner:
+            self.bridge.sync_live_account(session, proof=self.store.sync_proof(session, owner, 0))
+        self.accounts = first, self.bridge.resolve_account_id(PAIR[1])
+        self.store.update_config({"mode": "off"})
+        with self.assertRaisesRegex(PilotLedgerError, "account_unverified"):
+            self.reserve()
+        with self.assertRaisesRegex(PilotLedgerError, "account_unverified"):
+            self.bridge.exposure_cents(require_active=PAIR)
+
+    def test_consumption_marker_prevents_reinitialization_after_loss_of_all_tables(self):
+        self.reserve()
+        self.store.close()
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+            for (name,) in db.execute(
+                    "SELECT name FROM sqlite_schema WHERE type='table' AND name GLOB 'pilot_finance_*'"
+            ).fetchall():
+                db.execute(f"DROP TABLE {name}")
+        with self.assertRaises(PilotUnavailableError):
+            with PilotStore(self.path):
+                pass
+
+    def test_charged_loss_and_credit_fee_prevent_next_reservation(self):
+        self.now += 1
+        fill = PilotLegFill(audit_attempt_id="old", bookmaker=PAIR[0], ticket_id="ticket", stake_cents=100,
+                            odds="2.1", accepted_us=self.us(), home="A", away="B")
+        ticket = self.bridge.record_leg1_placed(fill)
+        self.bridge.reconcile_ticket("REFUND", ticket_id=ticket.ticket_id, at_us=self.us(),
+                                     evidence_ref="void", credit_ref="credit", gross_cents=100, fee_cents=1)
+        with self.assertRaisesRegex(PilotConflictError, "daily_loss_limit"):
+            self.reserve()
+
+    def test_open_review_blocks_without_exposure(self):
+        with self.ledger.locked(write=True) as db:
+            db.execute("INSERT INTO reviews(id,account,reason,opened_seq) "
+                       "SELECT 'dispute',?,'dispute',MIN(seq) FROM events", (self.accounts[0],))
+        with self.assertRaises(PilotLedgerError):
+            self.reserve()
+
+    def test_crash_after_ledger_commit_before_store_resolution(self):
+        _reserve(self.store)
+        _claim(self.store)
+        self.now += 1
+        fill = PilotLegFill(audit_attempt_id="attempt", bookmaker=PAIR[0], ticket_id="ticket", stake_cents=101,
+                            odds="2.1", accepted_us=self.us(), sport="soccer", home="A", away="B", outcome="over")
+        self.bridge.record_leg1_placed(fill)
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            peer.recover_crashed_in_flight()
+            claim, = peer.pending_submits()
+            outcome = self.bridge.recover_submit(claim)
+            self.assertEqual(getattr(outcome, "schema", None), "overfill_incident/v1")
+            peer.resolve_submit("attempt", "LEG1", outcome)
+            self.assertEqual(peer.overfill_incidents(), (outcome,))
+            self.assertTrue(self.bridge.record_leg1_placed(fill).duplicate)
+            self.assertEqual(self.bridge.financial_risk(), (0, 101))
+            peer.update_config({"acknowledge_halt": True})
+            self.assertIn("crash_barrier_open", peer.build_status()["enable_live_blockers"])
+
+    def test_interruption_rolls_back_both_reservation_and_attempt(self):
+        with patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.reserve()
+        self.assertFalse(self.store.get_config().active_attempt_id)
+        self.assertEqual(self.reserve().reservation_id, "attempt")
+        self.store.recover_crashed_in_flight()
+        self.store.update_config({"acknowledge_halt": True})
+        with self.assertRaises(PilotConflictError):
+            self.reserve(aid="again")
+
+    def test_dst_loss_windows(self):
+        for month, day, hours in ((3, 28, 23), (10, 31, 25)):
+            local = datetime(2027, month, day, 12, tzinfo=ZoneInfo("Europe/Bratislava"))
+            start, end = bratislava_day_bounds(local.timestamp())
+            self.assertEqual(end - start, hours * 3600)
+            self.now = start
+            fill = PilotLegFill(audit_attempt_id=f"dst-{month}", bookmaker=PAIR[0], ticket_id=f"dst-{month}",
+                                stake_cents=100, odds="2.1", accepted_us=self.us(), home="A", away="B")
+            ticket = self.bridge.record_leg1_placed(fill)
+            self.bridge.reconcile_ticket("LOSS", ticket_id=ticket.ticket_id, at_us=self.us(), evidence_ref="loss")
+            self.now = end - 1
+            self.assertEqual(self.bridge.financial_risk(), (100, 0))
+            self.now = end
+            self.assertEqual(self.bridge.financial_risk(), (0, 0))
 
 
 class MigrationTests(unittest.TestCase):

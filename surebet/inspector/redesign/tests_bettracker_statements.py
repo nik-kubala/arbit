@@ -17,6 +17,7 @@ import unittest
 import uuid
 import zipfile
 from datetime import datetime
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -423,6 +424,18 @@ def _seed_v2_ledger(tmpdir: Path, now_us: int) -> tuple[Ledger, str, dict[str, s
 
 
 class TestCsvStatementParser(unittest.TestCase):
+    def test_exact_scale_before_decimal_context_can_round(self):
+        long = "1." + "0" * 29 + "1"
+        data = f"ticket_id;date;stake;odds;status\nAA;2026-03-29;{long};2.00;open\n"
+        row, = S.parse_statement_bytes(data.encode(), "stake.csv", bookmaker="fortuna")["rows"]
+        self.assertIn("stake:sub_minor_precision", row["errors"])
+        with localcontext() as ctx:
+            ctx.prec = 2
+            for value, expected in (("-1.230000", (-123, None)), ("1.231", (None, "sub_minor_precision")),
+                                    ("1.23E+2", (12300, None)), ("0E-999999", (0, None)),
+                                    ("1E+30", (None, "amount_overflow"))):
+                self.assertEqual(S._decimal_to_minor(Decimal(value), scale=2, allow_negative=True), expected)
+
     def test_slovak_semicolon_bom_comma_decimals_and_preamble(self):
         csv_text = (
             "Výpis účtu FortunaSK\r\n"
