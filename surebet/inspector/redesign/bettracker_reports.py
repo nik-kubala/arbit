@@ -443,11 +443,19 @@ def _ticket_state(db, pin: int, *, historical: bool = False):
     events, by_seq = _active_events(db, pin)
     st: dict[str, dict] = {}
     versions: dict[str, int] = {}
+    conflicts_by_op = {}
     for ev in events:
-        if historical and ev["kind"] == "versions":
+        if ev["kind"] == "versions":
+            # A sibling write may observe a conflict without changing this ticket
+            # or even the operation state. Only use evidence available at the pin.
+            changes = ev["data"].get("changes") or {}
+            for oid in changes.get("operations") or {}:
+                conflicts_by_op.pop(oid, None)
+            conflicts_by_op.update(ev["data"].get("submission_conflicts") or {})
+            if not historical:
+                continue
             # A correction can remove the original fact before its replacement.
             # Keep version history separate: it cannot establish ticket visibility.
-            changes = ev["data"].get("changes") or {}
             tickets = changes.get("tickets")
             if isinstance(tickets, dict):
                 for tid, pair in tickets.items():
@@ -479,6 +487,10 @@ def _ticket_state(db, pin: int, *, historical: bool = False):
                     "not_submitted": "not_submitted"}.get(_verdict(ev["kind"], ev["data"]))
         if kind:
             s[kind].append(ev)
+    for tids in conflicts_by_op.values():
+        for tid in tids:
+            if tid in st:
+                st[tid]["submission_conflict"] = True
     if historical:
         for tid, s in st.items():
             s["version"] = versions.get(tid, 0)
@@ -498,6 +510,8 @@ def _ticket_item(db, trow: dict, st: dict, by_seq, pin: int) -> dict:
                             "decisions": [], "credits": [], "not_submitted": [], "holds": []})
     if "version" in s:
         item["version"] = s["version"]
+    if s.get("submission_conflict"):
+        item.setdefault("submission_conflict", True)
     s.setdefault("not_submitted", []); s.setdefault("holds", [])
     accepted_minor = accepted_us = 0
     turnover = settled = pnl = held = 0

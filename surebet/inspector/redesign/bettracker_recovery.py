@@ -4,7 +4,7 @@ import uuid
 
 from .bettracker_commands import digest
 from .bettracker_journal import Transaction, conflict
-from .bettracker_views import last_data, ticket_can_close, tickets
+from .bettracker_views import last_data, submission_conflict, submission_rows, ticket_can_close, tickets
 from .bettracker_store import _json
 
 
@@ -97,6 +97,7 @@ def control(tx, data):
     else:
         conflict(current['stopped'] and not db.execute("SELECT 1 FROM tickets WHERE submission='unknown'").fetchone())
         conflict(not db.execute('SELECT 1 FROM reviews WHERE resolved_seq IS NULL').fetchone())
+        conflict(not any(submission_conflict(row) for row in submission_rows(db)))
         if current['restore_pending']:
             marker = db.execute("SELECT seq,recorded_us FROM events WHERE kind='restore' ORDER BY seq DESC LIMIT 1").fetchone()
             conflict(marker is not None and not db.execute('''SELECT 1 FROM accounts a WHERE NOT EXISTS (

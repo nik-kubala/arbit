@@ -561,5 +561,194 @@ class CloseTests(unittest.TestCase):
         self.close_operation()
 
 
+class ImplicitCloseTests(unittest.TestCase):
+    """Zápis na druhej nohe nesmie uvoľniť identitu spornej operácie."""
+
+    def scanner(self, *, intent_b=False):
+        from .tests_bettracker_flow import Flow
+
+        f = Flow(Path(self.enterContext(tempfile.TemporaryDirectory())), t0=1_750_000_000)
+        self.addCleanup(f.co.close)
+        f.ready()
+        a, b = f.detail()['tickets']
+        f.accept(0, a['planned_minor'], a['planned_odds'])
+        if intent_b:
+            f.refresh(12)  # Snímka potvrdzuje B až po prijatí A.
+            proposal = f.act('continuation')
+            f.act('intent', 1, consent_hash=f.consent, declared_minor=b['planned_minor'],
+                  declared_odds=b['planned_odds'], continuation_hash=proposal['continuation_hash'])
+        return f
+
+    def settle(self, f, i, result='refunded'):
+        cost = f.detail()['tickets'][i]['planned_minor']
+        d = f.act('decision', i, result=result, cost_minor=cost, decided_us=f.clock.us(),
+                  evidence=f.evidence(f'decision-{i}'))
+        if result == 'refunded':
+            f.act('credit', i, decision_seq=d['seq'], cost_minor=cost, gross_minor=cost, fee_minor=0,
+                  credited_us=f.clock.us(), evidence=f.evidence(f'credit-{i}'))
+
+    def stale(self, f, sub='not_submitted'):
+        from .redesign.bettracker_journal import verify
+
+        # Iba projekcia A; pôvodné udalosti, obrat a vyrovnanie ostávajú.
+        with f.co.store.locked(write=True) as db:
+            db.execute('UPDATE tickets SET submission=? WHERE op=? AND ordinal=0', (sub, f.op))
+            verify(db)
+        a, b = f.detail()['tickets']
+        self.assertTrue(a['submission_conflict'])
+        self.assertFalse(a['reviews'] or a['hold_minor'] or b['submission_conflict'])
+
+    def no_b(self, f):
+        f.act('not_submitted', 1, reason='nepodané', effective_us=f.clock.us(), evidence=f.evidence('B'))
+
+    def protected(self, f):
+        op = f.detail()
+        self.assertNotIn('close', op['allowed_actions'])
+        tid = op['tickets'][0]['id']
+        alert, = [a for a in f.co.read('overview', {})['alerts'] if a['ticket_id'] == tid]
+        self.assertTrue(alert['submission_conflict'] and alert['severity'] == 'critical')
+        self.assertEqual(f.co.read('attribution', {'op': f.op})['items'][0]['status'], 'unsettled')
+        f.refresh()
+        f.op = None
+        try:
+            with self.assertRaises(BetError) as err:
+                f.act('select', **f.selection)
+            self.assertEqual((err.exception.status, err.exception.code), (409, 'external_conflict'))
+        finally:
+            f.op = op['id']
+        self.assertEqual(op['state'], 'recovery_required')
+        self.assertIsNone(op['closed_us'])
+
+    def test_last_sibling_review_preserves_identity_and_pinned_conflict(self):
+        for sub in ('not_submitted', 'rejected'):
+            with self.subTest(sub=sub):
+                f = self.scanner()
+                f.act('unknown', 1, reason='kontrola', effective_us=f.clock.us(), evidence=f.evidence('check'),
+                      upper_minor=f.detail()['tickets'][1]['planned_minor'])
+                self.no_b(f)
+                self.settle(f, 0)
+                before = f.co.read('overview', {})['last_seq']
+                self.stale(f, sub)
+                review, = f.detail()['reviews']
+                self.assertFalse(review['resolution_blocked'])
+                f.act('resolve_review', 1, review=review['id'], reason='overené', evidence=f.evidence('ok'))
+                self.assertFalse(f.detail()['reviews'])
+                self.protected(f)
+                pin = f.co.read('overview', {})['last_seq']
+                f.act('stop', reason='kontrola')
+                for seq, disputed in ((before, False), (pin, True)):
+                    op, = f.co.read('operations', {'id': f.op, 'as_of_seq': seq})['items']
+                    self.assertEqual((op['state'], op['closed_us']), ('recovery_required', None))
+                    self.assertFalse(op['allowed_actions'])
+                    self.assertEqual(bool(op['reviews']), not disputed)
+                    self.assertEqual(op['tickets'][0]['submission'], 'accepted')
+                    self.assertEqual(bool(op['tickets'][0].get('submission_conflict')), disputed)
+                item, = f.co.read('attribution', {'op': f.op, 'as_of_seq': pin})['items']
+                self.assertEqual(item['status'], 'unsettled')
+                self.assertIsNone(item['final_pnl_minor'])
+
+    def test_not_submitted_releases_only_sibling(self):
+        f = self.scanner()
+        self.settle(f, 0)
+        self.stale(f)
+        self.no_b(f)
+        self.assertFalse(f.detail()['tickets'][1]['hold_minor'])
+        self.protected(f)
+
+    def test_resume_requires_consistency_even_without_open_review(self):
+        f = self.scanner()
+        self.no_b(f)
+        self.settle(f, 0)
+        self.stale(f)
+        self.assertFalse(f.detail()['reviews'])
+        f.act('stop', reason='kontrola')
+        cmd = f.cmd('resume', reason='overené')
+        with self.assertRaises(BetError) as err:
+            f.co.command(cmd)
+        self.assertEqual((err.exception.status, err.exception.code), (409, 'invalid_transition'))
+        self.assertTrue(f.co.read('overview', {})['stopped'])
+        with f.co.store.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='accepted' WHERE op=? AND ordinal=0", (f.op,))
+        self.assertFalse(f.co.command(cmd)['detail']['stopped'])
+
+    def test_sibling_uncertainty_remains_visible_through_recovery(self):
+        f = self.scanner(intent_b=True)
+        self.settle(f, 0)
+        self.stale(f)
+        f.act('submitted', 1, submitted_us=f.clock.us())
+        self.assertEqual(f.detail()['state'], 'submitting')
+        f.co.recover(f.clock.us(), startup=True)
+        self.assertEqual(f.detail()['state'], 'submission_unknown')
+        self.assertTrue(f.detail()['tickets'][1]['hold_minor'])
+        self.assertIn('accept', f.detail()['allowed_actions'])
+
+    def test_sibling_settlement_does_not_finalize_disputed_operation(self):
+        for first, second in (('lost', 'lost'), ('refunded', 'refunded'), ('refunded', 'lost')):
+            with self.subTest(first=first, second=second):
+                f = self.scanner(intent_b=True)
+                b = f.detail()['tickets'][1]
+                f.accept(1, b['planned_minor'], b['planned_odds'])
+                self.settle(f, 0, first)
+                self.stale(f)
+                self.settle(f, 1, second)
+                self.assertEqual(f.detail()['tickets'][1]['result'], second)
+                self.protected(f)
+
+    def test_matched_statement_cannot_abandon_operation(self):
+        import base64
+        import uuid
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        for action, count in (('acknowledge_match', 'acknowledged'), ('ignore', 'ignored')):
+            with self.subTest(action=action):
+                f = self.scanner()
+                self.no_b(f)
+                self.settle(f, 0)
+                before = f.co.read('overview', {})['last_seq']
+                self.stale(f)
+                a = f.detail()['tickets'][0]
+                when = datetime.fromtimestamp(f.clock(), ZoneInfo('Europe/Bratislava'))
+                stake = a['planned_minor']
+                csv = (f"ticket_id;datum;vklad;kurz;stav\n{a['external_id']};{when:%d.%m.%Y %H:%M:%S};"
+                       f"{stake//100},{stake%100:02d};{a['planned_odds']};void\n")
+                data = dict(bookmaker='tipos', account=a['account'], filename='fixture.csv',
+                            content_base64=base64.b64encode(csv.encode()).decode())
+                preview = f.co.statement_preview(data)
+                row, = preview['rows']
+                self.assertEqual(row['ledger_match']['ticket_id'], a['id'])
+                selection = dict(row_id=row['row_id'], action=action)
+                reply = f.co.statement_confirm(dict(data, selections=[selection], preview_id=preview['preview_id'],
+                                                    confirmed=True, request_id=str(uuid.uuid4())))
+                self.assertEqual(reply['applied'][count], 1)
+                self.protected(f)
+                f.act('stop', reason='kontrola')
+                for seq, status in ((before, 'settled'), (reply['last_seq'], 'unsettled')):
+                    item, = f.co.read('attribution', {'op': f.op, 'as_of_seq': seq})['items']
+                    self.assertEqual(item['status'], status)
+
+    def test_sibling_legacy_exclusion_checks_even_zero_turnover(self):
+        from .tests_bettracker_history import _cmd, _legacy_resolution, _pending_legacy, _ticket_detail
+
+        for conflict in (False, True):
+            with self.subTest(conflict=conflict):
+                root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+                book = self.enterContext(Ledger(_pending_legacy(root, NOW), now=lambda: NOW))
+                op = book.read('operations')['items'][0]['id']
+                a, b = _ticket_detail(book, op)['tickets']
+                data = _legacy_resolution('legacy_exclude', NOW)
+                _cmd(book, 'legacy_exclude', data, op=op, ticket=a['id'])
+                if conflict:
+                    with book.locked(write=True) as db:
+                        db.execute("UPDATE legacy_map SET status='confirmed' WHERE ticket=?", (a['id'],))
+                        self.assertFalse(db.execute('SELECT SUM(turnover) FROM entries WHERE ticket=?',
+                                                    (a['id'],)).fetchone()[0])
+                _cmd(book, 'legacy_exclude', data, op=op, ticket=b['id'])
+                detail = _ticket_detail(book, op)
+                self.assertEqual(detail['tickets'][1]['legacy_status'], 'excluded')
+                self.assertEqual(detail['state'], 'recovery_required' if conflict else 'abandoned')
+                self.assertEqual(detail['closed_us'] is None, conflict)
+
+
 if __name__ == '__main__':
     unittest.main()

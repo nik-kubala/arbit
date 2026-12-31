@@ -110,7 +110,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - [Rozpory vo výpise BetTrackera](docs/redesign-bettracker-api.md#kontá-a-účtovanie) aj pri chybnom kurze,
   časy tiketu a spätne účinné pohyby over cez `python -m unittest surebet.inspector.tests_bettracker_accounting surebet.inspector.redesign.tests_bettracker_statements`.
 - Pri zmene [uzavretia BetTrackera](docs/redesign-bettracker-api.md#kontá-a-účtovanie) over ponuku aj zápis
-  medzi opravami, jedinečnosť dokladu pri `reopens_seq` a blokovanie revízie aj uzavretia pri rozpore po vratke
+  medzi opravami, jedinečnosť dokladu pri `reopens_seq`, blokovanie revízie aj uzavretia pri rozpore po vratke
+  a zachovanie identity aj `as_of_seq` pri zápise na druhej nohe či vo výpise
   cez `python -m surebet.inspector.tests_bettracker_close`, `python -m surebet.inspector.tests_bettracker_history`
   a `node --test surebet/inspector/static/bettracker_conflict.test.mjs`.
 - [Kurzor kanála Inspectora](docs/SHARED_CONTRACTS.md#prematch--výpočet-a-história-r5): pri zmenách histórie

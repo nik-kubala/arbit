@@ -5,6 +5,7 @@ from collections import defaultdict
 
 from .bettracker_commands import AUTHORITY, MAX_INT, require, validate_data
 from .bettracker_store import BetError, _json
+from .bettracker_views import submission_conflict, submission_rows
 
 
 def new_id():
@@ -159,13 +160,10 @@ class Transaction:
             if self.db.execute('SELECT SUM(cash-held)<0 FROM entries WHERE account=?', (account,)).fetchone()[0] and not self.db.execute(
                     "SELECT 1 FROM reviews WHERE account=? AND reason='overdrawn' AND resolved_seq IS NULL", (account,)).fetchone():
                 self.review('overdrawn', self.event('overdrawn', {}, account=account), account=account)
+        conflicts = {}
         for op in list(self.touched['operations']):
             record = self.get('operations', op)
-            state = derive(self.db, record)
-            if state != record['state']:
-                self.event('state', {'before': record['state'], 'after': state}, op=op)
-                self.db.execute('UPDATE operations SET state=?,closed_us=? WHERE id=?',
-                                (state, self.now if state == 'abandoned' else None, op))
+            finish_operation(self.db, record, self.now, self.event, conflicts)
         if self.n:
             versions = {}
             for table, ids in self.touched.items():
@@ -174,23 +172,43 @@ class Transaction:
                     before = self.get(table, id)['version']
                     self.db.execute(f'UPDATE {table} SET version=version+1 WHERE id=?', (id,))
                     versions[table][id] = [before, before + 1]
-            self.event('versions', {'changes': versions, 'control': self.get('control', 1)['version']})
+            self.event('versions', version_data(versions, self.get('control', 1)['version'], conflicts))
             balances(self.db)
 
 
-def derive(db, op):
+def version_data(changes, control, conflicts):
+    # Aj keď už platí recovery_required, nová verzia musí zachytiť dôvod pre as_of_seq.
+    data = {'changes': changes, 'control': control}
+    if conflicts:
+        data['submission_conflicts'] = conflicts
+    return data
+
+
+def finish_operation(db, op, now, event, conflicts):
+    """Rovnaké ukončenie príkazu aj potvrdenia výpisu."""
+    state = derive(db, op, conflicts=conflicts)
+    if state != op['state']:
+        event('state', {'before': op['state'], 'after': state}, op=op['id'])
+        db.execute('UPDATE operations SET state=?,closed_us=? WHERE id=?',
+                   (state, now if state == 'abandoned' else None, op['id']))
+
+
+def derive(db, op, *, conflicts=None):
+    """Vráť stav; zapisovač môže zbierať rozpory pre udalosť versions."""
     if op['closed_us'] is not None:
         return op['state']
-    rows = db.execute('''SELECT t.submission, t.result, h.amount FROM tickets t
-                         LEFT JOIN holds h ON t.id=h.ticket WHERE t.op=?''', (op['id'],)).fetchall()
+    rows = submission_rows(db, op['id']).fetchall()
     if not rows:
         return op['state']
-    states = [r[0] for r in rows]
+    disputed = [r['id'] for r in rows if submission_conflict(r)]
+    if disputed and conflicts is not None:
+        conflicts[op['id']] = disputed
+    states = [r['submission'] for r in rows]
     if 'unknown' in states:
         return 'submission_unknown'
     if {'intent_recorded', 'attempted'}.intersection(states):
         return 'submitting'
-    if db.execute('SELECT 1 FROM reviews WHERE op=? AND resolved_seq IS NULL', (op['id'],)).fetchone():
+    if disputed or db.execute('SELECT 1 FROM reviews WHERE op=? AND resolved_seq IS NULL', (op['id'],)).fetchone():
         return 'recovery_required'
     if 'accepted' in states:
         cost, refund, remaining = db.execute('''SELECT SUM(i.turnover),
@@ -200,7 +218,7 @@ def derive(db, op):
               SUM(i.open_cost) FROM entries i JOIN tickets t ON t.id=i.ticket JOIN events e ON e.seq=i.seq
               LEFT JOIN payments p ON p.event_seq=e.seq WHERE t.op=?''',
               (op['id'],)).fetchone()
-        if not remaining and any(h for _, _, h in rows):
+        if not remaining and any(r['amount'] for r in rows):
             return 'recovery_required'
         if refund:
             return 'fully_refunded' if refund == cost else 'partially_refunded'
@@ -211,7 +229,7 @@ def derive(db, op):
         return 'all_accepted' if states.count('accepted') == len(rows) else 'partially_submitted'
     if 'rejected' in states:
         return 'submission_rejected'
-    if all(s == 'not_submitted' and h is None for s, _, h in rows):
+    if all(r['submission'] == 'not_submitted' and r['amount'] is None for r in rows):
         return 'abandoned'
     if 'not_submitted' in states or 'prepare_failed' in states or 'legacy_unverified' in states:
         return 'recovery_required'

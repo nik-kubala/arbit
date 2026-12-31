@@ -1,5 +1,6 @@
 """Čítacie projekcie v rámci jednej snímky. Žiadne overenie ponuky ani mutácie."""
 import json
+import sqlite3
 from collections import defaultdict
 
 from ...bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES, SK_BOOKS
@@ -38,6 +39,20 @@ def submission_conflict(ticket):
         return legacy in ('excluded', 'unreviewed')
     return bool(ticket['booked_turnover'] or legacy == 'confirmed' or
                 (legacy == 'excluded' and sub != 'not_submitted'))
+
+
+def submission_rows(db, op=None):
+    """Podklady pre odvodenie stavu jednej operácie alebo kontrolu celej knihy pri resume."""
+    # Potvrdenie výpisu môže dostať aj spojenie bez row_factory.
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    sql = '''SELECT t.id, t.submission, h.amount, l.status AS legacy_status,
+                    SUM(i.turnover) AS booked_turnover
+             FROM tickets t LEFT JOIN holds h ON h.ticket=t.id
+             LEFT JOIN legacy_map l ON l.ticket=t.id LEFT JOIN entries i ON i.ticket=t.id'''
+    if op is not None:
+        return cursor.execute(sql + ' WHERE t.op=? GROUP BY t.id', (op,))
+    return cursor.execute(sql + ' GROUP BY t.id')
 
 
 def tickets(db, op):

@@ -226,7 +226,12 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   `resolution_blocked` označí blokovanú revíziu. Nové `resolve_review` pre taký
   tiket či celú operáciu a `close` vrátia `409 invalid_transition` bez zápisu.
   Kritické upozornenie zostane aj bez otvorenej revízie či po staršom uzavretí.
-  Aktuálna atribúcia označí operáciu ako nevyrovnanú; staršie snímky ostanú zachované.
+  Druhú nohu možno samostatne doložiť. Ani jej posledná revízia, vylúčenie z v1
+  či potvrdenie výpisu neuzavrú spornú operáciu a neuvoľnia jej identitu v Scanneri.
+  Pri neistom podaní má prednosť `submission_unknown` alebo `submitting`, inak
+  sa pri zápise odvodí `recovery_required`. Rozpor blokuje aj `resume` (409).
+  Atribúcia ostane nevyrovnaná. Pri zápise príkazu alebo výpisu zachytí `versions`
+  sporné tikety aj pri nezmenenom stave. Staršie `as_of_seq` ich spätne nepreberú.
   Porovnaj audit s dokladmi prijatia a vratky, zaznamenaj `seq` a odovzdaj rozpor
   na ručné účtovné posúdenie. Tiket nepodávaj znova, nemeň denník ani projekciu priamo.
 - Pri nevyriešenom tikete z v1 použi po overení dokladov iba `legacy_confirm`
