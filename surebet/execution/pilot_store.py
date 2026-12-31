@@ -393,6 +393,47 @@ _SYNC_SCHEMA = {
 }
 
 
+# Install as a unit in the existing WAL migration transaction. Keep the legacy
+# attempt/intent rows, including their column order and historical counters.
+# A missing subset must never look like a fresh, unused authorization.
+_FINANCE_TABLES = {
+    "reservations": """(
+        reservation_id TEXT PRIMARY KEY REFERENCES pilot_attempts(attempt_id),
+        approval_id TEXT NOT NULL UNIQUE CHECK(length(approval_id)>0),
+        one_shot_token_digest TEXT NOT NULL UNIQUE CHECK(length(one_shot_token_digest)=64
+            AND one_shot_token_digest NOT GLOB '*[^a-f0-9]*'),
+        reserved_at REAL NOT NULL CHECK(reserved_at>0),
+        binding TEXT NOT NULL CHECK(length(binding)=64)) STRICT""",
+    "incidents": """(
+        reservation_id TEXT NOT NULL REFERENCES pilot_attempts(attempt_id),
+        intent_id TEXT NOT NULL REFERENCES pilot_submit_intents(intent_id),
+        leg INTEGER NOT NULL CHECK(leg IN (1,2)),
+        approved_cents INTEGER NOT NULL CHECK(approved_cents>0),
+        accepted_cents INTEGER NOT NULL CHECK(accepted_cents>approved_cents),
+        exposure_upper_cents INTEGER CHECK(exposure_upper_cents>=accepted_cents),
+        observed_at REAL NOT NULL CHECK(observed_at>0),
+        PRIMARY KEY(intent_id,accepted_cents)) STRICT""",
+    "crashes": """(
+        generation INTEGER PRIMARY KEY AUTOINCREMENT,
+        reservation_id TEXT NOT NULL UNIQUE REFERENCES pilot_attempts(attempt_id),
+        opened_at REAL NOT NULL CHECK(opened_at>0)) STRICT""",
+    "resolutions": """(
+        generation INTEGER PRIMARY KEY REFERENCES pilot_finance_v1_crashes(generation),
+        resolved_at REAL NOT NULL CHECK(resolved_at>0),
+        journal_seq INTEGER NOT NULL CHECK(journal_seq>0),
+        ledger_seq INTEGER NOT NULL CHECK(ledger_seq>=0)) STRICT""",
+}
+_FINANCE_SCHEMA = {
+    f"pilot_finance_v1_{name}": f"CREATE TABLE pilot_finance_v1_{name}{ddl}"
+    for name, ddl in _FINANCE_TABLES.items()
+}
+_FINANCE_SCHEMA.update({
+    f"{table}_no_{op}": f"""CREATE TRIGGER {table}_no_{op} BEFORE {op} ON {table}
+        BEGIN SELECT RAISE(ABORT,'immutable financial evidence'); END"""
+    for table in tuple(_FINANCE_SCHEMA) for op in ("update", "delete")
+})
+
+
 @dataclass(repr=False, slots=True)
 class _SyncRead:
     book: str
@@ -651,6 +692,7 @@ class PilotStore:
 
                 self._ensure_active_hours_schedule_tx(now)
 
+                self._init_finance_tx()
                 self._init_sync_evidence_tx()
                 for bm in SESSION_BOOKMAKERS:
                     existing = self._conn.execute(
@@ -679,6 +721,16 @@ class PilotStore:
                 raise
             finally:
                 self._conn.execute("PRAGMA foreign_keys=ON")
+
+    def _init_finance_tx(self) -> None:
+        db = self._conn
+        existing = dict(db.execute(
+            "SELECT name,sql FROM sqlite_schema WHERE name GLOB 'pilot_finance_*'"))
+        if not existing:
+            for ddl in _FINANCE_SCHEMA.values():
+                db.execute(ddl)
+        elif existing != _FINANCE_SCHEMA:
+            raise PilotUnavailableError("schema_invalid", "Unexpected financial evidence schema")
 
     def _has_sync_evidence_tx(self) -> bool:
         """Only a legacy database may lack the entire evidence schema."""
