@@ -413,6 +413,15 @@ _FINANCE_TABLES = {
         exposure_upper_cents INTEGER CHECK(exposure_upper_cents>=accepted_cents),
         observed_at REAL NOT NULL CHECK(observed_at>0),
         PRIMARY KEY(intent_id,accepted_cents)) STRICT""",
+    # Keep the original incident immutable. A second source can increase its
+    # upper bound or invalidate it without changing the amount actually booked.
+    "incident_bounds": """(
+        intent_id TEXT NOT NULL,
+        accepted_cents INTEGER NOT NULL,
+        exposure_upper_cents INTEGER CHECK(exposure_upper_cents>=accepted_cents),
+        observed_at REAL NOT NULL CHECK(observed_at>0),
+        FOREIGN KEY(intent_id,accepted_cents) REFERENCES pilot_finance_v1_incidents(intent_id,accepted_cents),
+        UNIQUE(intent_id,accepted_cents,exposure_upper_cents)) STRICT""",
     "crashes": """(
         generation INTEGER PRIMARY KEY AUTOINCREMENT,
         reservation_id TEXT NOT NULL UNIQUE REFERENCES pilot_attempts(attempt_id),
@@ -432,6 +441,14 @@ _FINANCE_SCHEMA.update({
         BEGIN SELECT RAISE(ABORT,'immutable financial evidence'); END"""
     for table in tuple(_FINANCE_SCHEMA) for op in ("update", "delete")
 })
+_FINANCE_BEFORE_BOUNDS = {name: ddl for name, ddl in _FINANCE_SCHEMA.items()
+                          if not name.startswith("pilot_finance_v1_incident_bounds")}
+_INCIDENT_HISTORY = """SELECT * FROM pilot_finance_v1_incidents
+    UNION ALL
+    SELECT i.reservation_id,i.intent_id,i.leg,i.approved_cents,i.accepted_cents,
+           b.exposure_upper_cents,b.observed_at
+    FROM pilot_finance_v1_incident_bounds b
+    JOIN pilot_finance_v1_incidents i USING(intent_id,accepted_cents)"""
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -756,15 +773,16 @@ class PilotStore:
         db = self._conn
         existing = dict(db.execute(
             "SELECT name,sql FROM sqlite_schema WHERE name GLOB 'pilot_finance_*'"))
-        if not existing:
-            for ddl in _FINANCE_SCHEMA.values():
-                db.execute(ddl)
-        elif existing != _FINANCE_SCHEMA:
+        if existing and existing not in (_FINANCE_BEFORE_BOUNDS, _FINANCE_SCHEMA):
             raise PilotUnavailableError("schema_invalid", "Unexpected financial evidence schema")
-        for event, table in (("one_shot_consumed", "reservations"), ("external_overfill", "incidents"),
-                             ("crash_reconciled", "resolutions")):
+        for name, ddl in _FINANCE_SCHEMA.items():
+            if name not in existing:
+                db.execute(ddl)
+        for event, table in (("one_shot_consumed", "pilot_finance_v1_reservations"),
+                             ("external_overfill", f"({_INCIDENT_HISTORY})"),
+                             ("crash_reconciled", "pilot_finance_v1_resolutions")):
             if db.execute(f"SELECT (SELECT COUNT(*) FROM pilot_config_events WHERE event_type=?) "
-                          f"<> (SELECT COUNT(*) FROM pilot_finance_v1_{table})", (event,)).fetchone()[0]:
+                          f"<> (SELECT COUNT(*) FROM {table})", (event,)).fetchone()[0]:
                 raise PilotUnavailableError("schema_invalid", "Incomplete financial evidence")
         # Also import negative evidence from an older writer after rollback.
         # No historic attempt is given a grant or deemed reconciled.
@@ -2740,7 +2758,8 @@ class PilotStore:
     def overfill_incidents(self) -> tuple[OverfillIncident, ...]:
         with self._lock:
             return tuple(OverfillIncident(*row) for row in self._conn.execute(
-                "SELECT * FROM pilot_finance_v1_incidents ORDER BY observed_at,leg,accepted_cents"))
+                f"SELECT * FROM ({_INCIDENT_HISTORY}) ORDER BY observed_at,leg,accepted_cents,"
+                "exposure_upper_cents IS NULL,exposure_upper_cents"))
 
     def _finance_blockers_tx(self):
         db = self._conn
@@ -2775,12 +2794,21 @@ class PilotStore:
     def _incident_tx(self, claim, accepted, now, *, upper=None):
         """Record a financial fact without resolving it as an ordinary acceptance."""
         aid = claim["attempt_id"]
-        added = self._conn.execute(
-            "INSERT INTO pilot_finance_v1_incidents VALUES(?,?,?,?,?,?,?) "
-            "ON CONFLICT(intent_id,accepted_cents) DO NOTHING",
-            (aid, claim["intent_id"], 1 if claim["phase"] == "LEG1" else 2, claim["cents"],
-             accepted, upper, now))
-        if added.rowcount:
+        # All callers hold the SQLite writer. NULL dominates every finite
+        # bound; exact or weaker replays cannot replace or multiply evidence.
+        key = (claim["intent_id"], accepted)
+        prior = self._conn.execute(
+            f"SELECT exposure_upper_cents FROM ({_INCIDENT_HISTORY}) WHERE intent_id=? AND accepted_cents=?",
+            key).fetchall()
+        stronger = all(bound is not None and (upper is None or upper > bound) for (bound,) in prior)
+        if not prior:
+            self._conn.execute("INSERT INTO pilot_finance_v1_incidents VALUES(?,?,?,?,?,?,?)",
+                               (aid, claim["intent_id"], 1 if claim["phase"] == "LEG1" else 2,
+                                claim["cents"], accepted, upper, now))
+        elif stronger:
+            self._conn.execute("INSERT INTO pilot_finance_v1_incident_bounds VALUES(?,?,?,?)",
+                               (*key, upper, now))
+        if stronger:
             self._append_event_tx("external_overfill", now, {"phase": claim["phase"]})
         if not self._read_config_tx().halted:
             self._write_halt_tx(PilotAnomalyCode.UNCERTAIN.value, "external_overfill", now, aid)
@@ -2974,7 +3002,8 @@ class PilotStore:
                 cfg = self._read_config_tx()
                 if mode == "LIVE" and (blockers := self._finance_blockers_tx()):
                     raise PilotConflictError(blockers[0])
-                if _one_shot is not None and (mode != "LIVE" or cfg.live_enabled or cfg.dry_run
+                if _one_shot is not None and (mode != "LIVE" or is_pilot_env_live_allowed(self._env)
+                                              or cfg.live_enabled or cfg.dry_run
                                               or unverified_pilot_override or cfg.allow_unverified_pilot):
                     raise PilotConflictError("approval_invalid")
                 if cfg.halted:

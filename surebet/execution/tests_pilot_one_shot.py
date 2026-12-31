@@ -14,8 +14,8 @@ from ..inspector.redesign.bettracker_schema import migrate
 from ..inspector.redesign.bettracker_store import Ledger
 from ..inspector.tests_bettracker_v2 import configure
 from .pilot_contracts import PilotAttemptStatus, PilotConflictError, PilotUnavailableError
-from .pilot_ledger import PilotLedgerBridge, PilotLedgerError, PilotLegFill
-from .pilot_store import PilotStore, _PILOT_DDL
+from .pilot_ledger import PilotArbComplete, PilotLedgerBridge, PilotLedgerError, PilotLegFill
+from .pilot_store import OverfillIncident, PilotStore, _PILOT_DDL
 from .policy import bratislava_day_bounds
 from .tests_r46_sync import verified_check
 
@@ -198,6 +198,132 @@ class OneShotTests(unittest.TestCase):
     def test_equal_float_is_not_an_integer_grant(self):
         with self.assertRaisesRegex(PilotConflictError, "schema_invalid"):
             self.reserve(approval=dict(self.approval, stakes_cents=(100.0, 100)))
+
+    def test_injected_master_veto_does_not_consume_offline_grant(self):
+        with PilotStore(self.path, clock=lambda: self.now, env={"PHASE_B_LIVE_EXECUTION": "1"}) as peer:
+            with self.assertRaisesRegex(PilotConflictError, "approval_invalid"):
+                self.reserve(peer)
+        self.assertIsNone(self.store.get_config().active_attempt_id)
+        self.assertEqual(self.reserve().reservation_id, "attempt")
+
+    def _overfill_ticket(self):
+        self.reserve()
+        _claim(self.store)
+        self.now += 1
+        fill = PilotLegFill(audit_attempt_id="attempt", bookmaker=PAIR[0], ticket_id="first", stake_cents=101,
+                            odds="2.1", accepted_us=self.us(), home="A", away="B")
+        return self.bridge.record_leg1_placed(fill)
+
+    def _assert_unknown(self, store):
+        with self.assertRaises(PilotLedgerError) as denied:
+            self.bridge.one_shot_risk(store)
+        self.assertEqual(denied.exception.code, "exposure_unknown")
+
+    def test_unknown_incident_overrides_a_booked_debit(self):
+        self._overfill_ticket()
+        self.store.resolve_submit("attempt", "LEG1",
+                                  OverfillIncident("attempt", "intent-1", 1, 100, 101, None, self.now))
+        self.assertEqual(self.bridge.financial_risk(), (0, 101))
+        self._assert_unknown(self.store)
+
+    def test_each_leg_adds_only_excess_above_its_own_debit_even_after_refund(self):
+        first = self._overfill_ticket()
+        self.store.resolve_submit("attempt", "LEG1",
+                                  OverfillIncident("attempt", "intent-1", 1, 100, 101, 109, self.now))
+        _claim(self.store, 2)
+        self.now += 1
+        fill = PilotLegFill(audit_attempt_id="attempt", bookmaker=PAIR[1], ticket_id="second", stake_cents=102,
+                            odds="2.1", accepted_us=self.us(), home="A", away="B")
+        self.bridge.record_arb_complete(PilotArbComplete(
+            "attempt", first.op_id, first.ticket_id, "first", 101, "2.1", fill, 9))
+        self.store.resolve_submit("attempt", "LEG2",
+                                  OverfillIncident("attempt", "intent-2", 2, 100, 102, 106, self.now))
+        self.assertEqual(self.bridge.financial_risk(), (0, 203))
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 215))
+        self.bridge.reconcile_ticket("REFUND", ticket_id=first.ticket_id, at_us=self.us(),
+                                     evidence_ref="void", credit_ref="credit", gross_cents=101, fee_cents=1)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (1, 114))
+
+    def test_same_fill_higher_upper_survives_interruption_and_reopen(self):
+        self._overfill_ticket()
+        self.store.observe_submit("attempt", "LEG1", 101)
+        incident = OverfillIncident("attempt", "intent-1", 1, 100, 101, 111, self.now)
+        with patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.store.resolve_submit("attempt", "LEG1", incident)
+        self.assertEqual(len(self.store.overfill_incidents()), 1)
+        self.assertEqual(len(self.store.pending_submits()), 1)
+        self.store.resolve_submit("attempt", "LEG1", incident)
+        for _ in range(2):
+            with PilotStore(self.path, clock=lambda: self.now) as peer:
+                self.assertEqual([i.exposure_upper_cents for i in peer.overfill_incidents()], [101, 111])
+                self.assertTrue(peer.get_config().halted)
+                self.assertEqual(self.bridge.one_shot_risk(peer), (0, 211))
+
+    def test_same_fill_unknown_survives_ack_replay_and_crash(self):
+        self._overfill_ticket()
+        self.store.observe_submit("attempt", "LEG1", 101)
+        self.store.resolve_submit("attempt", "LEG1",
+                                  OverfillIncident("attempt", "intent-1", 1, 100, 101, None, self.now))
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            peer.recover_crashed_in_flight()
+            peer.update_config({"acknowledge_halt": True})
+            with self.assertRaises(PilotConflictError):
+                peer.resolve_submit("attempt", "LEG1", "ACCEPTED")
+            self.assertIn("crash_barrier_open", peer.build_status()["enable_live_blockers"])
+            self.assertIn("external_overfill", peer.build_status()["enable_live_blockers"])
+            self._assert_unknown(peer)
+            self.assertEqual([i.exposure_upper_cents for i in peer.overfill_incidents()], [101, None])
+
+    def test_migrated_unknown_stays_unknown_after_bounded_recovery(self):
+        self._overfill_ticket()
+        self.store._conn.execute("UPDATE pilot_submit_intents SET observed_cents=101 WHERE phase='LEG1'")
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            claim, = peer.pending_submits()
+            peer.resolve_submit("attempt", "LEG1", self.bridge.recover_submit(claim))
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            self.assertIsNone(peer.overfill_incidents()[0].exposure_upper_cents)
+            self._assert_unknown(peer)
+
+    def test_incident_cannot_follow_a_changed_claim_binding(self):
+        self._overfill_ticket()
+        self.store.observe_submit("attempt", "LEG1", 101)
+        self.store._conn.execute("UPDATE pilot_submit_intents SET bookmaker=? WHERE phase='LEG1'", (PAIR[1],))
+        self._assert_unknown(self.store)
+
+    def test_unknown_second_leg_remains_unknown_during_ledger_review(self):
+        first = self._overfill_ticket()
+        self.store.resolve_submit("attempt", "LEG1",
+                                  OverfillIncident("attempt", "intent-1", 1, 100, 101, 105, self.now))
+        _claim(self.store, 2)
+        self.now += 1
+        fill = PilotLegFill(audit_attempt_id="attempt", bookmaker=PAIR[1], ticket_id="second", stake_cents=102,
+                            odds="2.1", accepted_us=self.us(), home="A", away="B")
+        self.bridge.record_leg2_unhedged(fill, leg1_op_id=first.op_id, reason="external_overfill")
+        self.store.observe_submit("attempt", "LEG2", 102)
+        self.store.resolve_submit("attempt", "LEG2",
+                                  OverfillIncident("attempt", "intent-2", 2, 100, 102, None, self.now))
+        self._assert_unknown(self.store)
+
+    def test_upgrade_preserves_prior_incident_and_detects_lost_escalation(self):
+        self._overfill_ticket()
+        self.store.observe_submit("attempt", "LEG1", 101)
+        # Reconstruct the exact pre-extension schema with its first observation.
+        self.store._conn.execute("DROP TABLE IF EXISTS pilot_finance_v1_incident_bounds")
+        self.store.close()
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            peer.resolve_submit("attempt", "LEG1",
+                                OverfillIncident("attempt", "intent-1", 1, 100, 101, 120, self.now))
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            self.assertEqual(self.bridge.one_shot_risk(peer), (0, 220))
+            self.assertEqual(peer._conn.execute(
+                "SELECT COUNT(*) FROM pilot_config_events WHERE event_type='external_overfill'").fetchone()[0], 2)
+            with self.assertRaises(sqlite3.IntegrityError):
+                peer._conn.execute("DELETE FROM pilot_finance_v1_incident_bounds")
+            peer._conn.execute("DROP TABLE pilot_finance_v1_incident_bounds")
+        with self.assertRaises(PilotUnavailableError):
+            with PilotStore(self.path):
+                pass
 
     def test_finalizing_an_unknown_micro_submit_never_confirms_zero(self):
         self.reserve()

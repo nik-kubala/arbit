@@ -1107,17 +1107,32 @@ class PilotLedgerBridge:
         V1 admits exactly one whole euro per leg and no additional cost. Replace
         each reservation with its own immutable BT debit (even during the commit
         gap). Settled portions then count only through the effective decisions.
+        A larger incident bound retains just the excess over that leg's original
+        debit, independently of any later settlement of the booked principal.
         No result authorizes a press; missing upper bounds are not numeric.
         """
         with self.submission_snapshot() as db, store._sync_transaction(guard=True):
-            loss, outstanding = self._financial_risk_tx(db, self._now_us())
+            incidents = store.overfill_incidents()
+            unbooked = 0
             for attempt in store._conn.execute(
                     "SELECT a.* FROM pilot_finance_v1_reservations r "
                     "JOIN pilot_attempts a ON a.attempt_id=r.reservation_id"):
                 aid = attempt["attempt_id"]
-                for phase in ("LEG1", "LEG2"):
+                for leg, phase in enumerate(("LEG1", "LEG2"), 1):
+                    book = attempt[phase.lower() + "_bookmaker"]
                     claim = store._conn.execute(
                         "SELECT * FROM pilot_submit_intents WHERE attempt_id=? AND phase=?", (aid, phase)).fetchone()
+                    if claim and (claim["bookmaker"] != book or claim["cents"] != 100):
+                        raise PilotLedgerError("exposure_unknown", "Conflicting claim")
+                    upper = None
+                    for incident in incidents:
+                        if incident.reservation_id != aid or incident.leg != leg:
+                            continue
+                        if (not claim or incident.intent_id != claim["intent_id"]
+                                or incident.approved_cents != claim["cents"]
+                                or incident.exposure_upper_cents is None):
+                            raise PilotLedgerError("exposure_unknown", "Unbound or unbounded incident")
+                        upper = max(upper or 0, incident.exposure_upper_cents)
                     facts = db.execute("""SELECT a.book,t.submission,t.accepted_minor
                         FROM events e JOIN tickets t ON e.ticket=t.id JOIN accounts a ON t.account=a.id
                         WHERE e.request_id IN (?,?,?) AND e.kind='record_external'""", tuple(
@@ -1125,16 +1140,22 @@ class PilotLedgerBridge:
                             for suffix in ("_placed", "_unhedged", "_submit_uncertain"))).fetchall()
                     if facts:
                         if (not claim or len(facts) != 1 or facts[0]["submission"] != "accepted"
-                                or facts[0]["book"] != _CANON_TO_BT_BOOK[attempt[phase.lower() + "_bookmaker"]]
+                                or type(facts[0]["accepted_minor"]) is not int or facts[0]["accepted_minor"] <= 0
+                                or facts[0]["book"] != _CANON_TO_BT_BOOK[book]
                                 or claim["outcome"] == "REJECTED"
                                 or (claim["observed_cents"] or 0) > facts[0]["accepted_minor"]):
                             raise PilotLedgerError("exposure_unknown", "Conflicting ticket")
+                        if upper is not None:
+                            unbooked += max(0, upper - facts[0]["accepted_minor"])
                     elif claim:
-                        if claim["outcome"] != "REJECTED" or claim["observed_cents"] is not None:
+                        if upper is not None or claim["outcome"] != "REJECTED" or claim["observed_cents"] is not None:
                             raise PilotLedgerError("exposure_unknown", "Missing ticket")
                     elif attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
-                        outstanding += 100
-            return loss, outstanding
+                        unbooked += 100
+            # Report a missing bound even when the same ticket has a BT review.
+            # Still require full reconciliation checks before returning numbers.
+            loss, outstanding = self._financial_risk_tx(db, self._now_us())
+            return loss, outstanding + unbooked
 
     def financial_risk(self) -> tuple[int, int]:
         """Internal EUR cents: today's losses including fees, then outstanding principal.
