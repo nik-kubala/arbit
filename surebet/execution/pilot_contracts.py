@@ -35,13 +35,17 @@ from .adapter import (
     coerce_exact_odds,
 )
 from ..session_evidence import http_problem, is_session_gate_code, valid_http_status
-from .journal import ExecutionState
+from .journal import ExecutionError, ExecutionState
 from .storno import CANONICAL_BOOKMAKERS, STORNO_MATRIX
 from .policy import BRATISLAVA_TZ, EventIdentity
-from .readers.models import AccessGateKind
+from .readers.models import AccessGateKind, LedgerCreditProof, TicketIdCancelledProof
 from .state_machine import (
     BalanceDeltaObservation,
     CancellationProof,
+    CreditFinality,
+    REFUND_SCHEMA,
+    _SimulatorStatus,
+    validate_refund_finality,
     LedgerRefundConfirmation,
     PHASE_B_LIVE_EXECUTION_ENV,
     ProviderOutcomeProof,
@@ -1405,7 +1409,8 @@ class PilotCancelResult:
         validate_pilot_bookmaker(self.bookmaker)
         if not isinstance(self.ticket_id, str) or not self.ticket_id.strip():
             raise ValueError("ticket_id must be non-empty")
-        object.__setattr__(self, "ticket_id", self.ticket_id.strip())
+        if self.ticket_id != self.ticket_id.strip():
+            raise ValueError("refund_unbound")
         object.__setattr__(self, "observed_at", require_finite_ts(self.observed_at, "observed_at"))
         if not isinstance(self.evidence, DualProofCancellationEvidence):
             raise TypeError("evidence must be a DualProofCancellationEvidence")
@@ -2146,131 +2151,111 @@ def _safe_ts(val: Any, fallback: float) -> float:
     return parsed if parsed is not None else float(fallback)
 
 
-def _coerce_cancellation_proof(
-    raw_cp: Any,
-    *,
-    default_bookmaker: str,
-    default_ticket_id: str,
-    default_ts: float,
-) -> CancellationProof | None:
-    if raw_cp is None:
-        return None
-    if isinstance(raw_cp, CancellationProof):
-        return raw_cp
-    to_cp = getattr(raw_cp, "to_cancellation_proof", None)
-    if callable(to_cp):
-        try:
-            built = to_cp()
-            if isinstance(built, CancellationProof):
-                return built
-        except Exception:
-            return None
-    ref = _first_attr(raw_cp, "cancellation_ref", "provider_reference", "reference", "ref", "receipt_id")
-    if not isinstance(ref, str) or not ref.strip():
-        return None
-    tid = _first_attr(raw_cp, "ticket_id", default=default_ticket_id)
-    bm = _first_attr(raw_cp, "bookmaker", default=default_bookmaker)
-    ts = _safe_ts(_first_attr(raw_cp, "cancelled_at", "observed_at", "timestamp"), default_ts)
-    ev_type = _enum_str(_first_attr(raw_cp, "evidence_type", "source", "kind", default="provider_storno_receipt"))
-    try:
-        return CancellationProof(
-            ticket_id=str(tid),
-            bookmaker=str(bm),
-            cancellation_ref=ref.strip(),
-            cancelled_at=ts,
-            evidence_type=ev_type.strip() or "provider_storno_receipt",
-        )
-    except Exception:
-        return None
+def _plain_proof_fields(value: Any, names: tuple[str, ...]) -> dict[str, Any]:
+    from dataclasses import MISSING, fields
+
+    # Compatibility with explicit dataclass DTOs only. Defaults and aliases are
+    # indistinguishable from missing provider data once an object is constructed.
+    schema = fields(value)
+    required = {f.name for f in schema if f.default is MISSING and f.default_factory is MISSING}
+    if required != set(names) or len(schema) != len(names):
+        raise ValueError("Missing explicit proof fields")
+    return {key: getattr(value, key) for key in names}
 
 
-def _coerce_ledger_refund(
-    raw_lr: Any,
-    *,
-    default_bookmaker: str,
-    default_ticket_id: str,
-    default_ts: float,
-) -> LedgerRefundConfirmation | None:
-    if raw_lr is None:
-        return None
-    if isinstance(raw_lr, LedgerRefundConfirmation):
-        return raw_lr
-    to_lr = getattr(raw_lr, "to_ledger_refund_confirmation", None)
-    if callable(to_lr):
-        try:
-            built = to_lr()
-            if isinstance(built, LedgerRefundConfirmation):
-                return built
-        except Exception:
-            return None
-    entry_id = _first_attr(raw_lr, "ledger_entry_id", "ledger_refund_ref", "entry_id", "transaction_id", "ref")
-    if not isinstance(entry_id, str) or not entry_id.strip():
-        return None
-    cents = _parse_minor_cents(_first_attr(raw_lr, "refunded_cents", "amount_cents", "credited_cents"))
-    if cents is None:
-        eur_val = _first_attr(raw_lr, "refunded_eur", "amount_eur")
-        if eur_val is not None:
-            cents = _parse_eur_to_cents(eur_val)
-    if isinstance(cents, bool) or not isinstance(cents, int) or cents <= 0:
-        return None
-    tid = _first_attr(raw_lr, "ticket_id", default=default_ticket_id)
-    bm = _first_attr(raw_lr, "bookmaker", default=default_bookmaker)
-    ts = _safe_ts(_first_attr(raw_lr, "confirmed_at", "observed_at", "timestamp"), default_ts)
-    currency = _enum_str(_first_attr(raw_lr, "currency", default="EUR")).strip().upper() or "EUR"
-    source = _enum_str(_first_attr(raw_lr, "source", "evidence_type", "kind", default="ledger_refund")).strip() or "ledger_refund"
-    try:
-        return LedgerRefundConfirmation(
-            ticket_id=str(tid),
-            bookmaker=str(bm),
-            ledger_entry_id=entry_id.strip(),
-            refunded_cents=cents,
-            confirmed_at=ts,
-            currency=currency,
-            source=source,
-        )
-    except Exception:
-        return None
-
-
-def _coerce_dual_proof(
-    raw_ev: Any,
-    *,
-    default_bookmaker: str,
-    default_ticket_id: str,
-    default_ts: float,
+def provider_refund_evidence(
+    raw: Any, *, bookmaker: str, ticket_id: str, observed_at: Any, completed_at: float,
+    allow_plain: bool = False, expected_refund_cents: int | None = None, accepted_at: float | None = None,
 ) -> DualProofCancellationEvidence | None:
-    if raw_ev is None:
-        return None
-    if isinstance(raw_ev, DualProofCancellationEvidence):
-        return raw_ev
-    to_ev = getattr(raw_ev, "to_evidence", None)
-    if callable(to_ev):
-        try:
-            built = to_ev()
-            if isinstance(built, DualProofCancellationEvidence):
-                return built
-        except Exception:
+    """Validate all supplied representations atomically, before serialization or reconciliation."""
+    candidates = [_first_attr(raw, key) for key in ("dual_proof", "evidence")]
+    if allow_plain and callable(getattr(raw, "to_core_result", None)):
+        core = raw.to_core_result()
+        if core is not None:
+            for name, value in (("bookmaker", bookmaker), ("ticket_id", ticket_id), ("observed_at", observed_at)):
+                if getattr(core, name, value) != value:
+                    raise ValueError("refund_unbound")
+            candidates.extend(_first_attr(core, key) for key in ("dual_proof", "evidence"))
+    ev = None
+    for candidate in candidates:
+        if candidate is not None:
+            if type(candidate) is not DualProofCancellationEvidence or (ev is not None and candidate != ev):
+                raise ValueError("Invalid or conflicting proof representation")
+            validate_refund_finality(
+                candidate.cancellation_proof, candidate.ledger_refund, bookmaker=bookmaker, ticket_id=ticket_id,
+                observed_at=observed_at, received_at=completed_at, expected_refund_cents=expected_refund_cents,
+                accepted_at=accepted_at,
+            )
+            ev = candidate
+
+    def single_field(first: str, second: str) -> Any:
+        a, b = _first_attr(raw, first), _first_attr(raw, second)
+        if a is not None and b is not None:
+            raise ValueError("Ambiguous provider proof")
+        return a if a is not None else b
+
+    cp = single_field("cancellation_proof", "ticket_id_cancelled_proof")
+    lr = single_field("ledger_refund", "ledger_credit_proof")
+    if cp is not None or lr is not None:
+        if type(cp) is TicketIdCancelledProof:
+            cp = cp.to_cancellation_proof()
+        elif allow_plain and cp is not None and type(cp) is not CancellationProof:
+            cp = CancellationProof(**_plain_proof_fields(cp, (
+                "ticket_id", "bookmaker", "cancellation_ref", "cancelled_at", "evidence_type",
+            )))
+        if type(lr) is LedgerCreditProof:
+            lr = lr.to_ledger_refund_confirmation()
+        elif allow_plain and lr is not None and type(lr) is not LedgerRefundConfirmation:
+            lr = LedgerRefundConfirmation(**_plain_proof_fields(lr, (
+                "ticket_id", "bookmaker", "ledger_entry_id", "refunded_cents", "confirmed_at",
+                "currency", "source", "direction", "entry_type", "schema", "credit_finality", "provider_status", "observed_at",
+            )))
+        direct = DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=lr)
+        validate_refund_finality(
+            cp, lr, bookmaker=bookmaker, ticket_id=ticket_id, observed_at=observed_at, received_at=completed_at,
+            expected_refund_cents=expected_refund_cents, accepted_at=accepted_at,
+        )
+        if ev is not None and (ev.cancellation_proof != cp or ev.ledger_refund != lr):
+            raise ValueError("Conflicting direct proof")
+        ev = ev or direct
+    if ev is not None:
+        if not (ev.has_cancellation_proof or ev.has_ledger_refund):
             return None
-    cp = _coerce_cancellation_proof(
-        _first_attr(raw_ev, "cancellation_proof", "ticket_id_cancelled_proof"),
-        default_bookmaker=default_bookmaker,
-        default_ticket_id=default_ticket_id,
-        default_ts=default_ts,
-    )
-    lr = _coerce_ledger_refund(
-        _first_attr(raw_ev, "ledger_refund", "ledger_credit_proof"),
-        default_bookmaker=default_bookmaker,
-        default_ticket_id=default_ticket_id,
-        default_ts=default_ts,
-    )
-    bd = _first_attr(raw_ev, "balance_delta")
-    if cp is None and lr is None and not isinstance(bd, BalanceDeltaObservation):
+        def flag(name, default):
+            return raw.get(name, default) if isinstance(raw, Mapping) else getattr(raw, name, default)
+
+        complete = ev.has_ledger_refund and ev.has_cancellation_proof
+        if (flag("balance_delta_only", False) is not False or flag("dry_run", False) is not False
+                or flag("dual_proof_confirmed", complete) is not complete
+                or flag("verified", complete) is not complete or not complete and ev.balance_delta is not None
+                or _first_attr(raw, "metadata") or _first_attr(raw, "provider_proof") is not None):
+            raise ValueError("Conflicting refund evidence")
+        for key, value in (("bookmaker", bookmaker), ("ticket_id", ticket_id)):
+            actual = _first_attr(raw, key)
+            if type(actual) is not str or actual != value:
+                raise ValueError("refund_unbound")
+        status = _enum_str(_first_attr(raw, "status"))
+        if status != "CANCELLED" and not (status == "STORNO_CONFIRMED" and complete):
+            raise ValueError("refund_conflict")
+        anomaly = flag("anomaly_code", "NONE")
+        if anomaly is not PilotAnomalyCode.NONE and _enum_str(anomaly) != "NONE":
+            raise ValueError("refund_conflict")
+        for name in ("accepted_cents", "accepted_stake_cents", "refunded_cents"):
+            amount = _first_attr(raw, name)
+            if amount is not None and (type(amount) is not int or
+                                       (expected_refund_cents is not None and amount != expected_refund_cents)):
+                raise ValueError("refund_conflict")
+        raw_accepted = _first_attr(raw, "accepted_at")
+        if raw_accepted is not None and (type(raw_accepted) not in (int, float) or raw_accepted != accepted_at):
+            raise ValueError("refund_time_invalid")
+    return ev
+
+
+def _wrapper_observation(raw: Any) -> float | None:
+    value = _first_attr(raw, "observed_at")
+    if type(value) is str and not re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,6})?Z", value):
         return None
-    return DualProofCancellationEvidence(
-        cancellation_proof=cp,
-        ledger_refund=lr,
-        balance_delta=bd if isinstance(bd, BalanceDeltaObservation) else None,
-    )
+    return parse_timestamp_float(value)
 
 
 class KwargPilotAdapterWrapper:
@@ -2539,6 +2524,8 @@ class KwargPilotAdapterWrapper:
         audit: AuditStepRecorder | None = None,
     ) -> PilotCancelResult:
         # P0-2: ALWAYS enforce positive integer refund cents (never allow partial-refund tautology!)
+        if request.bookmaker != self._bookmaker:
+            raise PilotUnavailableError("invalid_bookmaker", "Neplatná identita storna.")
         exp_refund = request.expected_refund_cents
         if isinstance(exp_refund, bool) or not isinstance(exp_refund, int) or exp_refund <= 0:
             raise PilotValidationError(
@@ -2580,71 +2567,30 @@ class KwargPilotAdapterWrapper:
             raw = cancel_fn(**_filter_kwargs(cancel_fn, kw_pool))
         else:
             raw = cancel_fn(request.ticket_id, **_filter_kwargs(cancel_fn, kw_pool))
-        if isinstance(raw, PilotCancelResult):
-            return raw
-
-        obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.requested_at)
-        core_res: Any = None
-        to_core = getattr(raw, "to_core_result", None)
-        if callable(to_core):
-            try:
-                core_res = to_core()
-            except Exception:
-                core_res = None
-
-        ev: DualProofCancellationEvidence | None = None
-        if core_res is not None:
-            ev = _coerce_dual_proof(
-                _first_attr(core_res, "evidence", "dual_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
+        obs = _wrapper_observation(raw)
+        try:
+            ev = provider_refund_evidence(
+                raw, bookmaker=self._bookmaker, ticket_id=request.ticket_id, observed_at=obs,
+                completed_at=self._clock(), allow_plain=True,
+                expected_refund_cents=exp_refund, accepted_at=request.accepted_at,
             )
-        if ev is None:
-            ev = _coerce_dual_proof(
-                _first_attr(raw, "evidence", "dual_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
-            )
-        if ev is None:
-            cp = _coerce_cancellation_proof(
-                _first_attr(raw, "cancellation_proof", "ticket_id_cancelled_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
-            )
-            lr = _coerce_ledger_refund(
-                _first_attr(raw, "ledger_refund", "ledger_credit_proof", default=None),
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=request.ticket_id,
-                default_ts=obs,
-            )
-            bd = _first_attr(raw, "balance_delta", default=None)
-            if bd is None and _first_attr(raw, "balance_delta_only", default=False) is True:
-                bd = BalanceDeltaObservation(
-                    bookmaker=self._bookmaker,
-                    delta_cents=request.expected_refund_cents,
-                    observed_at=obs,
-                    ticket_id=request.ticket_id,
-                )
-            ev = DualProofCancellationEvidence(
-                cancellation_proof=cp,
-                ledger_refund=lr,
-                balance_delta=bd if isinstance(bd, BalanceDeltaObservation) else None,
-            )
-
+        except (ExecutionError, AttributeError, ValueError, TypeError, OverflowError):
+            ev = None
+            obs = None
         raw_status = _first_attr(raw, "status", default=None)
-        if raw_status is None and core_res is not None:
-            raw_status = _first_attr(core_res, "status", default=None)
         status = _coerce_cancel_status(raw_status if raw_status is not None else PilotCancelStatus.UNCERTAIN)
         anom = _coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None))
         # Fail-closed: balance_delta_only or verified=False NEVER confirms storno!
         if _first_attr(raw, "balance_delta_only", default=False) is True or (
-            status == PilotCancelStatus.CANCELLED and _first_attr(raw, "verified", default=None) is False
+            status == PilotCancelStatus.CANCELLED and (
+                ev is None or not ev.has_cancellation_proof
+                or _first_attr(raw, "dry_run", default=False) is not False
+                or (type(raw) is not PilotCancelResult and _first_attr(raw, "verified") is not ev.has_ledger_refund)
+            )
         ):
             status = PilotCancelStatus.STORNO_UNVERIFIED
             anom = PilotAnomalyCode.STORNO_UNVERIFIED
+            ev = None
         if status == PilotCancelStatus.STORNO_UNVERIFIED and anom == PilotAnomalyCode.NONE:
             anom = PilotAnomalyCode.STORNO_UNVERIFIED
         elif status == PilotCancelStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
@@ -2656,8 +2602,8 @@ class KwargPilotAdapterWrapper:
             status=status,
             bookmaker=self._bookmaker,
             ticket_id=request.ticket_id,
-            observed_at=obs,
-            evidence=ev,
+            observed_at=obs if obs is not None else request.requested_at,
+            evidence=ev or DualProofCancellationEvidence(),
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
             metadata=_first_attr(raw, "metadata", default=None) or {},
@@ -2669,6 +2615,8 @@ class KwargPilotAdapterWrapper:
         *,
         audit: AuditStepRecorder | None = None,
     ) -> PilotTicketStatusResult:
+        if request.bookmaker != self._bookmaker or (request.for_cancellation and not request.ticket_id):
+            raise PilotUnavailableError("invalid_request", "Neplatná identita dotazu na tiket.")
         fn = getattr(self._inner, "query_ticket_status", None)
         if not callable(fn):
             return PilotTicketStatusResult(
@@ -2690,6 +2638,7 @@ class KwargPilotAdapterWrapper:
             "intent_id": request.intent_id,
             "expected_stake_cents": request.expected_stake_cents,
             "expected_refund_cents": request.expected_stake_cents,
+            "accepted_at": request.accepted_at,
             "for_cancellation": request.for_cancellation,
             "audit": audit,
             "leg": "LEG1" if request.for_cancellation else None,
@@ -2702,22 +2651,27 @@ class KwargPilotAdapterWrapper:
             raw = fn(**_filter_kwargs(fn, q_pool))
         else:
             raw = fn(request, **_filter_kwargs(fn, {"audit": audit}))
-        if isinstance(raw, PilotTicketStatusResult):
-            return raw
-        obs = _safe_ts(_first_attr(raw, "observed_at", default=None), request.queried_at)
+        observed = _wrapper_observation(raw)
+        obs = observed if observed is not None else request.queried_at
         tid = _first_attr(raw, "ticket_id", default=request.ticket_id)
-        dp = _coerce_dual_proof(
-            _first_attr(raw, "dual_proof", "evidence", default=None),
-            default_bookmaker=self._bookmaker,
-            default_ticket_id=str(tid or ""),
-            default_ts=obs,
-        )
-        if dp is None and (_first_attr(raw, "cancellation_proof", "ticket_id_cancelled_proof", "ledger_refund", "ledger_credit_proof") is not None):
-            dp = _coerce_dual_proof(
-                raw,
-                default_bookmaker=self._bookmaker,
-                default_ticket_id=str(tid or ""),
-                default_ts=obs,
+        try:
+            dp = provider_refund_evidence(
+                raw, bookmaker=self._bookmaker, ticket_id=request.ticket_id, observed_at=observed,
+                completed_at=self._clock(), allow_plain=True,
+                expected_refund_cents=request.expected_stake_cents, accepted_at=request.accepted_at,
+            )
+            if dp is not None and request.expected_stake_cents is None:
+                raise ValueError("refund_unbound")
+            if request.for_cancellation and (
+                _first_attr(raw, "bookmaker") != self._bookmaker or _first_attr(raw, "ticket_id") != request.ticket_id
+                or observed is None or (_coerce_ticket_status(_first_attr(raw, "status")) == TicketStatus.CANCELLED
+                                        and dp is None)
+            ):
+                raise ValueError("refund_unbound")
+        except (ExecutionError, AttributeError, ValueError, TypeError, OverflowError):
+            return PilotTicketStatusResult(
+                status=TicketStatus.UNKNOWN, bookmaker=self._bookmaker, observed_at=request.queried_at,
+                anomaly_code=PilotAnomalyCode.UNCERTAIN, reason="invalid_ticket_status_evidence",
             )
         acc_at_raw = _first_attr(raw, "accepted_at", default=None)
         return PilotTicketStatusResult(
@@ -2727,7 +2681,7 @@ class KwargPilotAdapterWrapper:
             ticket_id=tid,
             accepted_cents=_first_attr(raw, "accepted_cents", "accepted_stake_cents", default=None),
             accepted_odds=_first_attr(raw, "accepted_odds", "observed_odds", default=None),
-            accepted_at=_safe_ts(acc_at_raw, obs) if acc_at_raw is not None else None,
+            accepted_at=parse_timestamp_float(acc_at_raw) if acc_at_raw is not None else None,
             provider_proof=_first_attr(raw, "provider_proof", default=None),
             dual_proof=dp,
             anomaly_code=_coerce_anomaly_code(_first_attr(raw, "anomaly_code", default=None)),
@@ -2984,7 +2938,7 @@ class MockPilotAdapter:
         self.prepare_calls.append(request)
         if self.prepare_exception is not None:
             raise self.prepare_exception
-        obs = request.requested_at + 0.1
+        obs = request.requested_at
         live_odds = self.prepare_odds or request.expected_odds
         before_png = after_png = None
         if audit is not None and self.emit_screenshots:
@@ -3046,7 +3000,7 @@ class MockPilotAdapter:
         self.submit_calls.append((request, dry_run))
         if self.submit_exception is not None:
             raise self.submit_exception
-        obs = request.submitted_at + 0.2
+        obs = request.submitted_at
         if dry_run:
             if audit is not None and self.emit_screenshots:
                 s = self._next_step_seq()
@@ -3159,7 +3113,7 @@ class MockPilotAdapter:
         self.cancel_calls.append((request, dry_run))
         if self.cancel_exception is not None:
             raise self.cancel_exception
-        obs = request.requested_at + 0.3
+        obs = request.requested_at
         if dry_run:
             return PilotCancelResult(
                 status=PilotCancelStatus.DRY_RUN_STOPPED,
@@ -3202,6 +3156,8 @@ class MockPilotAdapter:
             confirmed_at=obs,
             currency="EUR",
             source="ledger_refund",
+            schema=REFUND_SCHEMA, provider_status=_SimulatorStatus.REFUNDED,
+            direction="credit", entry_type="storno_refund", observed_at=obs, credit_finality=CreditFinality.FINAL,
         )
         bd = BalanceDeltaObservation(
             bookmaker=self._bookmaker,
@@ -3219,26 +3175,10 @@ class MockPilotAdapter:
         elif self.cancel_mode == "ledger_only":
             ev = DualProofCancellationEvidence(ledger_refund=lr, balance_delta=bd)
         elif self.cancel_mode == "recycled_ref":
-            bad_lr = LedgerRefundConfirmation(
-                ticket_id=request.ticket_id,
-                bookmaker=self._bookmaker,
-                ledger_entry_id=cp.cancellation_ref,
-                refunded_cents=request.expected_refund_cents,
-                confirmed_at=obs,
-                currency="EUR",
-                source="ledger_refund",
-            )
+            bad_lr = replace(lr, ledger_entry_id=cp.cancellation_ref)
             ev = DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=bad_lr)
         elif self.cancel_mode == "wrong_amount":
-            bad_lr = LedgerRefundConfirmation(
-                ticket_id=request.ticket_id,
-                bookmaker=self._bookmaker,
-                ledger_entry_id=f"LREF-{request.ticket_id}",
-                refunded_cents=max(1, request.expected_refund_cents - 100),
-                confirmed_at=obs,
-                currency="EUR",
-                source="ledger_refund",
-            )
+            bad_lr = replace(lr, refunded_cents=max(1, request.expected_refund_cents - 100))
             ev = DualProofCancellationEvidence(cancellation_proof=cp, ledger_refund=bad_lr)
         elif self.cancel_mode == "split_then_dual_proof":
             ev = DualProofCancellationEvidence(cancellation_proof=cp)
@@ -3276,16 +3216,19 @@ class MockPilotAdapter:
         audit: AuditStepRecorder | None = None,
     ) -> PilotTicketStatusResult:
         self.query_calls.append(request)
-        obs = request.queried_at + 0.1
-        if request.for_cancellation and self.cancel_mode == "split_then_dual_proof" and request.ticket_id:
+        obs = request.queried_at
+        if (request.for_cancellation and self.cancel_mode == "split_then_dual_proof" and request.ticket_id
+                and request.expected_stake_cents is not None):
             lr = LedgerRefundConfirmation(
                 ticket_id=request.ticket_id,
                 bookmaker=self._bookmaker,
                 ledger_entry_id=f"LREF-DELAYED-{request.ticket_id}",
-                refunded_cents=int(request.expected_stake_cents or 100),
+                refunded_cents=request.expected_stake_cents,
                 confirmed_at=obs,
                 currency="EUR",
                 source="ledger_credit",
+                schema=REFUND_SCHEMA, provider_status=_SimulatorStatus.REFUNDED,
+                direction="credit", entry_type="storno_refund", observed_at=obs, credit_finality=CreditFinality.FINAL,
             )
             return PilotTicketStatusResult(
                 status=TicketStatus.CANCELLED,

@@ -39,6 +39,7 @@ from .state_machine import (
     PHASE_B_LIVE_EXECUTION_ENV,
     ProviderOutcomeProof,
     assert_offline_only,
+    validate_refund_finality,
 )
 from .storno import canonical_bookmaker
 
@@ -233,6 +234,20 @@ class DualProofCancellationEvidence:
             and self.ledger_refund is None
         )
 
+    def explicit_provider_evidence(self, *, observed_at: Any, completed_at: Any) -> bool:
+        """Structural validation only; the consumer also binds the requested ticket and fill."""
+        proof = self.cancellation_proof or self.ledger_refund
+        if proof is None:
+            return False
+        try:
+            validate_refund_finality(
+                self.cancellation_proof, self.ledger_refund, bookmaker=proof.bookmaker, ticket_id=proof.ticket_id,
+                observed_at=observed_at, received_at=completed_at,
+            )
+        except (ExecutionError, TypeError, ValueError):
+            return False
+        return True
+
     def validate_complete(
         self,
         *,
@@ -240,6 +255,7 @@ class DualProofCancellationEvidence:
         bookmaker: str,
         expected_refund_cents: int,
         accepted_at: float | None = None,
+        received_at: float | None = None,
     ) -> tuple[CancellationProof, LedgerRefundConfirmation]:
         """Validate BOTH proofs strictly against ticket_id, bookmaker, exact cents, and timestamp."""
         expected_tid = _require_nonempty_str(ticket_id, "ticket_id")
@@ -268,6 +284,16 @@ class DualProofCancellationEvidence:
 
         assert self.cancellation_proof is not None
         assert self.ledger_refund is not None
+
+        # Original, normalized offline replay has no provider clock or status.
+        if (received_at is not None or type(self.ledger_refund) is not LedgerRefundConfirmation
+                or not self.ledger_refund.legacy_normalized):
+            validate_refund_finality(
+                self.cancellation_proof, self.ledger_refund, bookmaker=bookmaker, ticket_id=ticket_id,
+                expected_refund_cents=expected_refund_cents, accepted_at=accepted_at, complete=True,
+                observed_at=self.ledger_refund.observed_at, received_at=received_at,
+            )
+            return self.cancellation_proof, self.ledger_refund
 
         if self.cancellation_proof.ticket_id.strip() != expected_tid:
             raise StornoConfirmationError(
@@ -327,6 +353,7 @@ class DualProofCancellationEvidence:
         bookmaker: str,
         expected_refund_cents: int,
         accepted_at: float | None = None,
+        received_at: float | None = None,
     ) -> bool:
         try:
             self.validate_complete(
@@ -334,6 +361,7 @@ class DualProofCancellationEvidence:
                 bookmaker=bookmaker,
                 expected_refund_cents=expected_refund_cents,
                 accepted_at=accepted_at,
+                received_at=received_at,
             )
         except ExecutionError:
             return False
@@ -587,6 +615,8 @@ class TicketStatusRequest:
     expected_stake_cents: int | None = None
     for_cancellation: bool = False
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_METADATA)
+    # Prior fill bound by the caller, never used to timestamp a provider result.
+    accepted_at: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "execution_id", _require_nonempty_str(self.execution_id, "execution_id"))
@@ -604,6 +634,8 @@ class TicketStatusRequest:
             )
         if type(self.for_cancellation) is not bool:
             raise TypeError("for_cancellation must be a bool")
+        if self.accepted_at is not None:
+            _require_finite_ts(self.accepted_at, "accepted_at")
         object.__setattr__(self, "metadata", _freeze_metadata(self.metadata))
 
 

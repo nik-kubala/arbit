@@ -91,8 +91,13 @@ from ..readers.models import (
     parse_odds_decimal,
     parse_stake_cap_text,
     parse_ticket_status,
+    pilot_cancelled_proof,
+    ledger_selector,
+    complete_empty_ledger,
+    scan_refund_rows,
     sanitize_payload,
     sanitize_text,
+    uses_pilot_refund_contract,
 )
 from ..readers.selectors import (
     BALANCE_DELTA_SELECTORS,
@@ -109,7 +114,7 @@ from ..readers.selectors import (
 from ..readers import waf
 from ...session_evidence import check_navigation, http_problem, marker_problem
 from ..readers.waf import _extract_response_meta, detect_access_gate
-from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof
+from ..state_machine import PHASE_B_LIVE_EXECUTION_ENV, ProviderOutcomeProof, validate_refund_finality
 from ..storno import canonical_bookmaker, evaluate_storno_window, get_storno_rule
 from .driver import (
     ActiveCdpClient,
@@ -381,6 +386,7 @@ class StornoStatus(_StrEnum):
     """Fail-closed status of ``BaseBrowserExecutionAdapter.cancel_leg_online``."""
 
     STORNO_CONFIRMED = "STORNO_CONFIRMED"
+    CANCELLED = "CANCELLED"  # Receipt only; outstanding credit, no release of exposure.
     DRY_RUN_HALT = "DRY_RUN_HALT"
     STORNO_FAILED = "STORNO_FAILED"
     STORNO_UNVERIFIED = "STORNO_UNVERIFIED"
@@ -1114,6 +1120,12 @@ class StornoResult:
         if not isinstance(self.anomaly_code, AnomalyCode):
             raise TypeError("StornoResult.anomaly_code must be an AnomalyCode")
         object.__setattr__(self, "bookmaker", canonical_bookmaker(self.bookmaker))
+        if self.status == StornoStatus.CANCELLED and (
+            self.dry_run or self.verified or self.ticket_id_cancelled_proof is None
+            or self.ledger_credit_proof is not None or self.dual_proof is None
+            or self.dual_proof.has_ledger_refund or not self.dual_proof.has_cancellation_proof
+        ):
+            raise ValueError("refund_unbound")
         if self.status == StornoStatus.STORNO_CONFIRMED:
             if self.dry_run:
                 raise ValueError("dry_run=True cannot produce STORNO_CONFIRMED")
@@ -1131,7 +1143,7 @@ class StornoResult:
         meta["dry_run"] = self.dry_run
         meta["balance_delta_only"] = self.balance_delta_only
         ev = self.dual_proof if self.dual_proof is not None else DualProofCancellationEvidence()
-        if self.status == StornoStatus.STORNO_CONFIRMED and self.verified:
+        if self.status == StornoStatus.CANCELLED or (self.status == StornoStatus.STORNO_CONFIRMED and self.verified):
             return CancelTicketResult(
                 status=CancelStatus.CANCELLED,
                 bookmaker=self.bookmaker,
@@ -1292,6 +1304,20 @@ def _clean_ticket_id(raw: Optional[str]) -> Optional[str]:
         flags=re.IGNORECASE,
     ).strip()
     return cleaned or None
+
+
+def _refund_ticket_id(raw: Any, bookmaker: str) -> Optional[str]:
+    if not uses_pilot_refund_contract(bookmaker):
+        return _clean_ticket_id(raw) if isinstance(raw, str) else None
+    # Provider identifiers are opaque, including leading "id", "ticket" and "#".
+    return raw if type(raw) is str and raw and raw == raw.strip() else None
+
+
+def _check_refund_times(bookmaker: str, *times: Any) -> None:
+    if uses_pilot_refund_contract(bookmaker):
+        for value in times:
+            if value is not None and (type(value) not in (int, float) or not math.isfinite(value) or value <= 0):
+                raise ValueError("refund_time_invalid")
 
 
 def _contains_exact_ticket_id(text: Optional[str], ticket_id: str) -> bool:
@@ -6794,11 +6820,29 @@ class BaseBrowserExecutionAdapter:
     def _find_exact_ticket_rows(self, ticket_id: str) -> tuple[Optional[str], list[BrowserElement]]:
         matched: list[BrowserElement] = []
         matched_sel: Optional[str] = None
-        for row_sel in (*self._selectors.open_ticket_row, *self._selectors.ticket_receipt):
+        selectors = (*self._selectors.open_ticket_row, *self._selectors.ticket_receipt)
+        pilot = uses_pilot_refund_contract(self._bookmaker)
+        if pilot:
+            selectors = (",".join(selectors),)
+        for row_sel in selectors:
             els = self._driver.query_all(row_sel)
             if not els:
                 continue
             for el in els:
+                if any(el is prior for prior in matched):
+                    continue
+                if pilot:
+                    tid = el.get_attribute("data-ticket-id")
+                    other = el.get_attribute("data-id")
+                    visible = _first_element_text(el, TICKET_ID_SUBSELECTORS)
+                    if ticket_id not in (tid, other, visible):
+                        continue
+                    if (not el.is_visible() or tid != ticket_id or other not in (None, ticket_id)
+                            or visible not in (None, ticket_id) or el.get_attribute("data-bookmaker") not in (None, self._bookmaker)):
+                        return None, []
+                    matched.append(el)
+                    matched_sel = row_sel
+                    continue
                 if not el.is_visible():
                     continue
                 attr_tid = _clean_ticket_id(el.get_attribute("data-ticket-id") or el.get_attribute("data-id"))
@@ -6836,6 +6880,15 @@ class BaseBrowserExecutionAdapter:
         status = parse_ticket_status(raw_status)
         if status != TicketReadStatus.CANCELLED:
             return None
+
+        if uses_pilot_refund_contract(self._bookmaker):
+            return pilot_cancelled_proof(
+                row.get_attribute, ticket_id=ticket_id, bookmaker=self._bookmaker, observed_at=observed_at,
+                raw_status=raw_status, page_url=sanitize_text(self._driver.url),
+                visible_ticket=_first_element_text(row, TICKET_ID_SUBSELECTORS),
+                visible_ref=_first_element_text(row, CANCELLATION_REF_SUBSELECTORS),
+                visible_status=_first_element_text(row, TICKET_STATUS_SUBSELECTORS),
+            )
 
         cancel_ref = (
             row.get_attribute("data-cancellation-ref")
@@ -6877,7 +6930,14 @@ class BaseBrowserExecutionAdapter:
         ticket_id: str,
         *,
         observed_at: float,
+        strict: bool = False,
     ) -> Optional[LedgerCreditProof]:
+        if uses_pilot_refund_contract(self._bookmaker):
+            return scan_refund_rows(
+                self._driver.query_all(ledger_selector(self._selectors.ledger_credit_row)),
+                bookmaker=self._bookmaker, ticket_id=ticket_id, observed_at=observed_at,
+                text=_first_element_text, strict=strict,
+            )
         for row_sel in self._selectors.ledger_credit_row:
             els = self._driver.query_all(row_sel)
             if not els:
@@ -6995,6 +7055,10 @@ class BaseBrowserExecutionAdapter:
         if type(dry_run) is not bool:
             raise TypeError("cancel_leg_online(dry_run=...) must be a strict bool")
 
+        # A request timestamp still governs the existing window checks. A receipt
+        # read after the action needs its own observation from the adapter clock.
+        observation_override = now_ts
+        _check_refund_times(self._bookmaker, accepted_at, placed_at)
         raw_ticket_id: Any = ticket_id
         if not isinstance(ticket_id, str) and hasattr(ticket_id, "ticket_id"):
             req_bm = getattr(ticket_id, "bookmaker", None)
@@ -7012,6 +7076,7 @@ class BaseBrowserExecutionAdapter:
             if req_acc is None:
                 req_acc = getattr(ticket_id, "placed_at", None)
             if req_acc is not None:
+                _check_refund_times(self._bookmaker, req_acc)
                 if accepted_at is not None and float(accepted_at) != float(req_acc):
                     raise ValueError("CancelTicketRequest.accepted_at disagrees with kwarg accepted_at")
                 accepted_at = float(req_acc)
@@ -7027,6 +7092,8 @@ class BaseBrowserExecutionAdapter:
                 requested_at = req_ts if requested_at is None else max(req_ts, requested_at)
                 if dry_run and now_ts is None:
                     now_ts = float(req_ts)
+                    if not uses_pilot_refund_contract(self._bookmaker):
+                        observation_override = now_ts
             req_meta = getattr(ticket_id, "metadata", None)
             if isinstance(req_meta, Mapping):
                 if tickets_url is None and req_meta.get("tickets_url"):
@@ -7043,7 +7110,7 @@ class BaseBrowserExecutionAdapter:
         entered = time.monotonic()
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
-        clean_tid = _clean_ticket_id(raw_ticket_id) if isinstance(raw_ticket_id, str) else None
+        clean_tid = _refund_ticket_id(raw_ticket_id, self._bookmaker)
         if not clean_tid:
             raise ValueError("ticket_id must be a non-empty string")
 
@@ -7266,7 +7333,8 @@ class BaseBrowserExecutionAdapter:
                 ticket_row, TICKET_STAKE_SUBSELECTORS
             )
             row_stake_cents = parse_eur_cents(raw_row_stake)
-        if exp_refund_cents is None and row_stake_cents is not None and row_stake_cents > 0:
+        if (not uses_pilot_refund_contract(self._bookmaker) and exp_refund_cents is None
+                and row_stake_cents is not None and row_stake_cents > 0):
             exp_refund_cents = row_stake_cents
 
         countdown_txt = _first_element_text(ticket_row, self._selectors.storno_countdown)
@@ -7569,7 +7637,7 @@ class BaseBrowserExecutionAdapter:
                     conf_els = visible_confirmations()
                     if conf_els:
                         break
-                    if self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts)) is not None:
+                    if self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(observation_override)) is not None:
                         break
                     if (
                         self._inspect_error_banner(
@@ -7734,15 +7802,15 @@ class BaseBrowserExecutionAdapter:
             cancelled_proof: Optional[TicketIdCancelledProof] = None
             storno_rejection: Optional[tuple[str, str]] = None
             while time.monotonic() < proof_deadline:
-                cancelled_proof = self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts))
-                if cancelled_proof is not None:
-                    break
+                cancelled_proof = self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(observation_override))
                 storno_rejection = self._inspect_error_banner(
                     self._selectors.storno_error_banner,
                     self._selectors.storno_reject_patterns,
                     pre_click_alerts=pre_storno_alerts,
                 )
-                if storno_rejection is not None:
+                if storno_rejection is not None and cancelled_proof is not None:
+                    raise StornoConfirmationError("refund_conflict")
+                if storno_rejection is not None or cancelled_proof is not None:
                     break
                 self._driver.wait_ms(int(self._poll_interval_s * 1000))
 
@@ -7790,7 +7858,9 @@ class BaseBrowserExecutionAdapter:
             )
 
             # 9. Verify Proof #2 (ledger_credit_proof): check current page first, then navigate to ledger if needed!
-            ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
+            ledger_proof = self._extract_ledger_credit_proof(
+                clean_tid, observed_at=self._now(observation_override), strict=True)
+            ledger_read = False
             if ledger_proof is None and self._navigate_to_ledger_view(ledger_url):
                 ledger_health = self.check_session_health(
                     observed_at=self._now(now_ts),
@@ -7800,10 +7870,12 @@ class BaseBrowserExecutionAdapter:
                     leg=leg,
                 )
                 if ledger_health.healthy:
+                    ledger_read = True
                     ledger_deadline = time.monotonic() + min(3.0, max(0.3, float(confirm_timeout_s) / 3.0))
                     while time.monotonic() < ledger_deadline:
-                        ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
-                        if ledger_proof is not None:
+                        ledger_proof = self._extract_ledger_credit_proof(
+                            clean_tid, observed_at=self._now(observation_override), strict=True)
+                        if ledger_proof is not None or self._complete_empty_ledger(clean_tid):
                             break
                         self._driver.wait_ms(int(self._poll_interval_s * 1000))
 
@@ -7821,7 +7893,7 @@ class BaseBrowserExecutionAdapter:
                 else post_tickets_health.balance_minor
             )
             balance_delta_cents = self._extract_balance_delta_cents(pre_balance_minor, eff_post_balance)
-            verify_ts = self._now(now_ts)
+            verify_ts = self._now(observation_override)
             verify_png = self._safe_screenshot()
             verify_dom = self._capture_dom_html((*self._selectors.ledger_credit_row, *self._selectors.open_ticket_row))
 
@@ -7840,6 +7912,30 @@ class BaseBrowserExecutionAdapter:
             effective_accepted_at = eff_accepted_at_arg if eff_accepted_at_arg is not None else 0.0
 
             try:
+                if uses_pilot_refund_contract(self._bookmaker):
+                    if not post_health.healthy or not post_tickets_health.healthy:
+                        raise StornoConfirmationError("refund_unbound")
+                    if row_stake_cents is not None and row_stake_cents != exp_refund_cents:
+                        raise StornoConfirmationError("refund_conflict")
+                    # Absence is safe to poll only after a complete, healthy read.
+                    if (cancelled_proof is not None and ledger_proof is None and ledger_read
+                            and effective_expected_cents > 0 and self._complete_empty_ledger(clean_tid)):
+                        cp = cancelled_proof.to_cancellation_proof()
+                        validate_refund_finality(
+                            cp, None, ticket_id=clean_tid, bookmaker=self._bookmaker, accepted_at=effective_accepted_at,
+                            observed_at=verify_ts, received_at=self._now(observation_override),
+                        )
+                        self._record_audit(
+                            audit=eff_audit, leg=leg, state="STORNO_UNVERIFIED", action="storno_confirm",
+                            ticket_id=clean_tid, outcome="awaiting_ledger_refund", meta={"dual_proof_confirmed": False},
+                        )
+                        return StornoResult(
+                            status=StornoStatus.CANCELLED, bookmaker=self._bookmaker, ticket_id=clean_tid,
+                            dry_run=False, verified=False, observed_at=verify_ts,
+                            ticket_id_cancelled_proof=cancelled_proof, session_health=post_health,
+                            dual_proof=DualProofCancellationEvidence(cancellation_proof=cp),
+                            reason="awaiting_ledger_refund",
+                        )
                 if effective_expected_cents <= 0:
                     if balance_delta_cents is not None and (cancelled_proof is None or ledger_proof is None):
                         raise BalanceDeltaInsufficientError(
@@ -7880,9 +7976,9 @@ class BaseBrowserExecutionAdapter:
                     verified=False,
                     observed_at=verify_ts,
                     storno_window_seconds=self.storno_window_seconds,
-                    ticket_id_cancelled_proof=cancelled_proof,
-                    ledger_credit_proof=ledger_proof,
-                    dual_proof=obs.to_evidence(),
+                    ticket_id_cancelled_proof=None,
+                    ledger_credit_proof=None,
+                    dual_proof=None,
                     balance_delta_only=True,
                     balance_delta_cents=balance_delta_cents,
                     storno_selector=storno_sel,
@@ -7919,9 +8015,9 @@ class BaseBrowserExecutionAdapter:
                     verified=False,
                     observed_at=verify_ts,
                     storno_window_seconds=self.storno_window_seconds,
-                    ticket_id_cancelled_proof=cancelled_proof,
-                    ledger_credit_proof=ledger_proof,
-                    dual_proof=obs.to_evidence(),
+                    ticket_id_cancelled_proof=None,
+                    ledger_credit_proof=None,
+                    dual_proof=None,
                     balance_delta_only=bool(
                         balance_delta_cents is not None and (cancelled_proof is None or ledger_proof is None)
                     ),
@@ -7971,6 +8067,12 @@ class BaseBrowserExecutionAdapter:
                 session_health=post_health,
                 audit_step_seq=conf_seq,
             )
+        except StornoConfirmationError:
+            return StornoResult(
+                status=StornoStatus.STORNO_UNVERIFIED, bookmaker=self._bookmaker, ticket_id=clean_tid,
+                dry_run=False, verified=False, observed_at=self._now(observation_override),
+                anomaly_code=AnomalyCode.STORNO_UNVERIFIED, reason="refund_conflict",
+            )
         except Exception as exc:
             after_exc_png = self._safe_screenshot()
             exc_dom = self._capture_dom_html((*self._selectors.open_ticket_row, *self._selectors.ledger_credit_row))
@@ -8016,6 +8118,10 @@ class BaseBrowserExecutionAdapter:
     # 5. query_ticket_status() — strictly read-only reconciliation & delayed dual-proof
     # ------------------------------------------------------------------
 
+    def _complete_empty_ledger(self, ticket_id: str) -> bool:
+        panels = self._driver.query_all('[data-ledger-empty="true"]')
+        return complete_empty_ledger(panels, self._bookmaker, ticket_id)
+
     def query_ticket_status(
         self,
         ticket_id: str | TicketStatusRequest,
@@ -8033,6 +8139,7 @@ class BaseBrowserExecutionAdapter:
         now_ts: Optional[float] = None,
     ) -> TicketQueryResult:
         """Read-only reconciliation query for ``ticket_id`` or ``TicketStatusRequest`` (including delayed dual-proof)."""
+        _check_refund_times(self._bookmaker, accepted_at, placed_at)
         raw_ticket_id: Any = ticket_id
         from_request_obj = False
         if not isinstance(ticket_id, str) and hasattr(ticket_id, "ticket_id"):
@@ -8044,16 +8151,19 @@ class BaseBrowserExecutionAdapter:
                 )
             raw_ticket_id = getattr(ticket_id, "ticket_id", None)
             req_exp_stake = getattr(ticket_id, "expected_stake_cents", None)
-            if req_exp_stake is not None:
-                if expected_stake_cents is not None and expected_stake_cents != req_exp_stake:
-                    raise ValueError("TicketStatusRequest.expected_stake_cents disagrees with kwarg expected_stake_cents")
-                expected_stake_cents = req_exp_stake
-            req_exp_refund = getattr(ticket_id, "expected_refund_cents", None)
-            if req_exp_refund is not None:
-                if expected_refund_cents is not None and expected_refund_cents != req_exp_refund:
-                    raise ValueError("TicketStatusRequest.expected_refund_cents disagrees with kwarg expected_refund_cents")
-                expected_refund_cents = req_exp_refund
-            if now_ts is None:
+            supplied = _resolve_expected_refund_cents(
+                expected_stake_cents=expected_stake_cents, expected_refund_cents=expected_refund_cents,
+                expected_stake_eur=expected_stake_eur)
+            if supplied is not None and supplied != req_exp_stake:
+                raise ValueError("refund_alias_mismatch")
+            expected_refund_cents = expected_stake_cents = req_exp_stake
+            prior = getattr(ticket_id, "accepted_at", None)
+            if prior is not None:
+                _check_refund_times(self._bookmaker, prior)
+                if accepted_at is not None and accepted_at != prior:
+                    raise ValueError("refund_time_invalid")
+                accepted_at = prior
+            if now_ts is None and not uses_pilot_refund_contract(self._bookmaker):
                 req_ts = getattr(ticket_id, "queried_at", None)
                 if req_ts is not None:
                     now_ts = float(req_ts)
@@ -8067,7 +8177,8 @@ class BaseBrowserExecutionAdapter:
                     tickets_url = str(req_meta["tickets_url"])
                 if ledger_url is None and req_meta.get("ledger_url"):
                     ledger_url = str(req_meta["ledger_url"])
-                if accepted_at is None and placed_at is None and req_meta.get("accepted_at") is not None:
+                if (not uses_pilot_refund_contract(self._bookmaker) and accepted_at is None
+                        and placed_at is None and req_meta.get("accepted_at") is not None):
                     accepted_at = float(req_meta["accepted_at"])
                 if "navigate" in req_meta and navigate is True:
                     navigate = bool(req_meta["navigate"])
@@ -8080,7 +8191,7 @@ class BaseBrowserExecutionAdapter:
 
         now = self._now(now_ts)
         eff_audit = self._resolve_audit(audit)
-        clean_tid = _clean_ticket_id(raw_ticket_id) if isinstance(raw_ticket_id, str) else None
+        clean_tid = _refund_ticket_id(raw_ticket_id, self._bookmaker)
         if not clean_tid:
             if from_request_obj:
                 return TicketQueryResult(
@@ -8165,10 +8276,24 @@ class BaseBrowserExecutionAdapter:
             row_odds = parse_odds_decimal(raw_o) if raw_o else None
 
         cancelled_proof = self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts))
-        ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
-        if cancelled_proof is not None and ledger_proof is None and navigate:
-            if self._navigate_to_ledger_view(ledger_url):
-                ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
+        invalid = False
+        try:
+            ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts), strict=True)
+            if cancelled_proof is not None and ledger_proof is None and navigate:
+                if self._navigate_to_ledger_view(ledger_url):
+                    if not self.check_session_health(observed_at=self._now(now_ts), record_audit=False).healthy:
+                        raise StornoConfirmationError("refund_unbound")
+                    ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts), strict=True)
+        except StornoConfirmationError:
+            invalid = True
+            ledger_proof = None
+
+        # A malformed cancellation row must not become a ledger-only answer
+        # that could silently attach to a previously persisted receipt.
+        pilot = uses_pilot_refund_contract(self._bookmaker)
+        if pilot and (invalid or cancelled_proof is None or exp_refund_cents is None
+                      or row_stake_cents is not None and row_stake_cents != exp_refund_cents):
+            cancelled_proof = ledger_proof = None
 
         balance_delta_cents = self._extract_balance_delta_cents(None, None)
         obs = DualProofRefundObservation(
@@ -8187,20 +8312,22 @@ class BaseBrowserExecutionAdapter:
         dual_confirmed = False
         validated_ev: Optional[DualProofCancellationEvidence] = None
         if cancelled_proof is not None or ledger_proof is not None or balance_delta_cents is not None:
-            validated_ev = obs.to_evidence()
-            if eff_expected > 0:
-                try:
+            try:
+                validated_ev = obs.to_evidence()
+                if eff_expected > 0 and ledger_proof and cancelled_proof:
                     validated_ev = obs.validate_or_raise(
                         expected_stake_cents=eff_expected,
                         accepted_at=eff_accepted_at_arg if eff_accepted_at_arg is not None else 0.0,
                     )
                     dual_confirmed = True
-                except (ExecutionError, ValueError, TypeError):
-                    dual_confirmed = False
+                elif pilot and not self._complete_empty_ledger(clean_tid):
+                    raise StornoConfirmationError("refund_unbound")
+            except (ExecutionError, ValueError, TypeError):
+                validated_ev = cancelled_proof = ledger_proof = None
 
         if row_status == TicketReadStatus.CANCELLED:
             t_status = TicketStatus.CANCELLED
-            anomaly = AnomalyCode.NONE if dual_confirmed else AnomalyCode.STORNO_UNVERIFIED
+            anomaly = AnomalyCode.NONE if dual_confirmed or (pilot and validated_ev) else AnomalyCode.STORNO_UNVERIFIED
             reason = "cancelled_dual_proof_confirmed" if dual_confirmed else "cancelled_pending_dual_proof"
         elif row_status == TicketReadStatus.REJECTED:
             t_status = TicketStatus.REJECTED
@@ -8240,7 +8367,7 @@ class BaseBrowserExecutionAdapter:
             observed_at=self._now(now_ts),
             accepted_stake_cents=row_stake_cents,
             accepted_odds=row_odds,
-            accepted_at=eff_accepted_at_arg,
+            accepted_at=None if pilot and t_status == TicketStatus.CANCELLED else eff_accepted_at_arg,
             ticket_id_cancelled_proof=cancelled_proof,
             ledger_credit_proof=ledger_proof,
             dual_proof=validated_ev,
