@@ -103,6 +103,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - Test runtimes: Python 3.11, 3.13 (production) and 3.15 (MacBook default). Tests write runtime JSON into the current
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
+  Pri [offline hodnotení párovania](README.md#offline-kontrola-anotácií-párovania) over jednoznačnosť
+  anotácií a rozpis podľa zdroja cez `python -m unittest tools.test_pair_consistency`.
   For PREMATCH serialization, run `python -m surebet.ingestion.tests` for byte parity, vector references and memory bounds.
   Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
   `python -m surebet.tests` isolates each suite (default up to 6 workers); use `--jobs 1` for serial

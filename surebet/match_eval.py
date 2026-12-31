@@ -4,13 +4,14 @@
   python -m surebet.match_eval silver identities.jsonl -o pairs.jsonl
   python -m surebet.match_eval curated -o curated.jsonl   (štruktúra: {identities: [...], pairs: [...]})
   python -m surebet.match_eval blind identities.jsonl pairs.jsonl -o blind.txt
+  python -m tools.pair_consistency pairs.jsonl --identities identities.jsonl
   python -m surebet.match_eval report -d názov=identity.jsonl,páry.jsonl ... -o report.json
 
 Formáty (plán 11.2–11.3):
   identity.jsonl – jedna identita na riadok: bookmaker, fixture_id, phase, sport, league,
     competition_id, home, away, start (unix), start_real, refs (menný priestor -> ID).
   pairs.jsonl – {a, b} (kľúče "<bookmaker>:<fixture_id>"), label (same|same_swapped|different|unsure),
-    source, labeller, note.
+    source (ak chýba, „?“), labeller, note. Pre hodnotený pár musí byť verdikt aj zdroj jednoznačný.
 
 Párovač sa tu volá len cez matcher.merge_sources / matcher.resolve (zmluva WP0.2). Nahrávky
 iných vetiev (Synottip) sa čítajú v izolovanom podprocese, aby ich import neovplyvnil tento strom.
@@ -27,6 +28,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from .models import Event, Quote, Resolution
+from .pair_annotations import LABELS_SAME, AnnotationError, Pair, Verdict, jsonl_objects, pair_key, verdict_source
 
 NOW = 1_800_000_000.0               # pevný čas – deterministické kurzy (párovač ceny ignoruje)
 THREE_WAY = ("soccer", "icehockey", "basketball", "handball")   # hlavný trh s remízou
@@ -38,9 +40,6 @@ EXTRA_REFS = {"statistics_id": "sportradar", "external_id": "sportradar", "sport
 # Dvojice stávkoviek, pre ktoré je rovnaký menný priestor ID overený (plán 13.3/2: inak [U]).
 # Pozitíva (spoločné ID) sú overené samy osebe; negatíva (rôzne ID) vyžadujú známy priestor.
 KNOWN_NS_PAIRS = {frozenset(("tipos", "synottip"))}
-
-LABELS_SAME = ("same", "same_swapped")
-
 
 # --------------------------------------------------------------------------- štatistika (11.5)
 
@@ -420,18 +419,30 @@ def _side_map(res: Resolution) -> dict[str, dict[str, str]]:
 def evaluate(identities: list[dict], pairs: list[dict], neutralize_phase: bool = False,
              v2: bool | None = None, store=None) -> dict:
     """Metriky aktuálneho párovača nad identitami a ohodnotenými pármi (plán 11.5).
+    Neznáme konce ostávajú mimo hodnotenia. Rozporné anotácie vyžadujú ručné rozhodnutie.
     store (WP2.B3): register aliasov – alias-equal E4 dôkaz v párovači."""
+    by_key = {_key(r): r for r in identities}
+    annotations: dict[Pair, Verdict] = {}
+    for row in pairs:
+        key = pair_key(row)
+        if key[0] not in by_key or key[1] not in by_key:
+            continue
+        value = verdict_source(row)
+        if annotations.setdefault(key, value) != value:
+            raise AnnotationError("Nejednoznačné anotácie. Skontrolujte ich cez tools.pair_consistency "
+                                  "a ručne určte jeden verdikt a zdroj pre každý pár.")
+
+    labels: dict[Pair, str] = {}
+    by_source: dict[str, dict[Pair, str]] = defaultdict(dict)
+    for key, (label, source) in sorted(annotations.items()):
+        labels[key] = label
+        by_source[source][key] = label
+
     res = run_matcher(identities, neutralize_phase, v2, store)
     clusters = cluster_membership(res)
     predicted = {tuple(sorted((clusters[i][x], clusters[i][y])))
                  for i in range(len(clusters))
                  for x in range(len(clusters[i])) for y in range(x + 1, len(clusters[i]))}
-    by_key = {_key(r): r for r in identities}
-    labels: dict[tuple[str, str], str] = {}
-    for p in pairs:
-        k = tuple(sorted((p["a"], p["b"])))
-        if k[0] in by_key and k[1] in by_key:
-            labels[k] = p["label"]
 
     # orientácia: rovnaká strana domáceho kurzu oboch členov v zlúčenom zápase
     side_by_event = _side_map(res)
@@ -464,8 +475,7 @@ def evaluate(identities: list[dict], pairs: list[dict], neutralize_phase: bool =
               r["bookmaker"] for r in identities).items())),
            "by_sport": dict(sorted(Counter(r["sport"] for r in identities).items())),
            "overall": stratum(labels, "all"),
-           "by_source": {src: stratum({k: v for k, v in labels.items() if _src(pairs, k) == src}, src)
-                         for src in sorted({_src(pairs, k) for k in labels})},
+           "by_source": {src: stratum(sub, src) for src, sub in sorted(by_source.items())},
            "breakdowns": {}}
 
     # členenie: šport × dvojica stávkoviek × fáza (11.5)
@@ -481,7 +491,8 @@ def evaluate(identities: list[dict], pairs: list[dict], neutralize_phase: bool =
     out["breakdowns"]["by_bookmaker_pair"] = cells(
         lambda k: "+".join(sorted({by_key[k[0]]["bookmaker"], by_key[k[1]]["bookmaker"]})))
     out["breakdowns"]["by_phase"] = cells(lambda k: by_key[k[0]]["phase"])
-    out["breakdowns"]["by_decision_tier"] = cells(lambda k: _tier(pairs, k))
+    # Rozhodovacia úroveň sa zatiaľ určuje podľa zdroja anotácie.
+    out["breakdowns"]["by_decision_tier"] = cells(lambda k: annotations[k][1])
     return out
 
 
@@ -498,18 +509,6 @@ def _provisional_keys(res: Resolution) -> set[tuple[str, str]]:
 
 def _rate(numer: list, denom: list) -> float | None:
     return round(len(numer) / len(denom), 4) if denom else None
-
-
-def _src(pairs: list[dict], k: tuple[str, str]) -> str:
-    for p in pairs:
-        if tuple(sorted((p["a"], p["b"]))) == k:
-            return p.get("source", "?")
-    return "?"
-
-
-def _tier(pairs: list[dict], k: tuple[str, str]) -> str:
-    """Rozhodovacia úroveň páru (tier): zatiaľ len podľa zdroja (nosič椌 plánu 8.1)."""
-    return _src(pairs, k)
 
 
 def _orientation_metrics(labels: dict[tuple[str, str], str],
@@ -772,7 +771,11 @@ def main(argv: list[str] | None = None) -> int:
             for spec in a.data:
                 name, files = spec.split("=", 1)
                 idf, pf = (Path(x) for x in files.split(",", 1))
-                report[name] = evaluate(read_jsonl(idf), read_jsonl(pf), a.neutralize_phase, a.v2, store)
+                with pf.open("rb") as stream:
+                    pairs = [row for _, row in jsonl_objects(stream)]
+                report[name] = evaluate(read_jsonl(idf), pairs, a.neutralize_phase, a.v2, store)
+        except AnnotationError as exc:
+            ap.error(str(exc))
         finally:
             if store is not None:
                 store.close()
