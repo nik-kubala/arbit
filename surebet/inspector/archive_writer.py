@@ -292,6 +292,29 @@ class ArchiveWriter:
             return False
         return self._submit(batch_id or uuid.uuid4().hex, "write", rows, before_recovery=before_recovery)
 
+    def enqueue_terminal(self, rows, *, batch_id: str) -> bool:
+        """Pod admission prijmi koniec do FIFO ešte pred zánikom živej epizódy.
+        True = v pending DB, False = len v RAM. Ani jeden výsledok nie je ACK."""
+        payload = _canonical(rows)
+        with self._lock:
+            self._ensure_open()
+            try:
+                return self._enqueue_locked(batch_id, "write", payload)
+            except (OSError, sqlite3.Error) as exc:
+                # Aj pri neistom výsledku prijatia musí zostať poradie a RAM gate.
+                self._ram.setdefault(batch_id, ("write", payload))
+                self.errors += 1
+                self.last_error = f"pending terminal: {type(exc).__name__}"
+                return False
+
+    def finish_terminal(self, batch_id: str) -> bool:
+        """Dokonči už prijatú dávku v tej istej admission, pred štartovacím markerom."""
+        with self._lock:
+            self._ensure_open()
+            if self._con is None or not self._is_pending_locked(batch_id):
+                return False
+            return self._finish_submission_locked(batch_id, before_recovery=True)
+
     def record(self, producer: str, lane: str, run: str, rec: dict, meta: dict | None = None) -> bool:
         return self._submit(uuid.uuid4().hex, "write", [(lane, run, rec, meta)])
 
@@ -399,12 +422,17 @@ class ArchiveWriter:
             self._ensure_open()
             if not before_recovery:
                 self._ensure_marker_locked()
-            elif self._recovery_held:
-                self._before_recovery.add(op_id)
             self._enqueue_locked(op_id, kind, canonical)
+            return self._finish_submission_locked(op_id, before_recovery=before_recovery)
+
+    def _finish_submission_locked(self, op_id: str, *, before_recovery: bool) -> bool:
+        if before_recovery and self._recovery_held:
+            self._before_recovery.add(op_id)
+        try:
             self._drain_locked()
-            self._before_recovery.discard(op_id)
             return not self._is_pending_locked(op_id) and not self._is_quarantined_locked(op_id)
+        finally:
+            self._before_recovery.discard(op_id)
 
     def _enqueue_locked(self, op_id: str, kind: str, payload: str) -> bool:
         """True = v pending DB; False = len RAM (dvojitá chyba). Payload je už serializovaný.
@@ -505,9 +533,15 @@ class ArchiveWriter:
             op_id = next(iter(self._ram))
             kind, payload = self._ram[op_id]
             try:
-                self._con.execute(
-                    "INSERT INTO archive_pending (op_id, kind, payload, created_at) VALUES (?,?,?,?)",
-                    (op_id, kind, payload, self._clock()))
+                inserted = self._con.execute(
+                    "INSERT INTO archive_pending (op_id, kind, payload, created_at) VALUES (?,?,?,?)"
+                    " ON CONFLICT(op_id) DO NOTHING", (op_id, kind, payload, self._clock()))
+                # Rezerva mohla pri opakovaní klesnúť pred kontrolou UUID.
+                # Staršiu pozíciu ponechaj len pre presne tú istú operáciu.
+                if not inserted.rowcount and self._con.execute(
+                        "SELECT kind, payload FROM archive_pending WHERE op_id=?", (op_id,)
+                ).fetchone() != (kind, payload):
+                    raise sqlite3.IntegrityError("nezhodná dávka v RAM a pending DB")
             except (sqlite3.Error, OSError) as e:
                 # INSERT prvej (najstaršej) RAM op zlyhal: novšie nesmú predbehnúť
                 self._db_error = f"pending DB zápis zlyhal: {e}"
