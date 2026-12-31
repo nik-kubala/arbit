@@ -3657,6 +3657,154 @@ def verify_pilot_order(stats: VerifierStats) -> None:
     stats.record_suite(suite, count, 0, count, divs)
 
 
+def verify_physical_press(stats: VerifierStats) -> None:
+    """Compare the millisecond model to the actual local trace, including time inside STOP."""
+    from unittest.mock import patch
+    from surebet.execution.adapters import submit_trace as trace
+
+    suite = "physical_press"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    for leg, start1, proof_ms, stop_ms, wall, fault in itertools.product(
+            (1, 2), (101250, 102000), (0, 125, 500), (0, 125, 375),
+            (99999, 100000, 100249, 100250, 100500), ("ok", "stop", "incident", "generation")):
+        sequences += 1
+        case = f"{leg}:{start1}:{proof_ms}:{stop_ms}:{wall}:{fault}"
+        limits = dict(plan_at=140, preparation_at=130, start1_at=start1 / 1000, start2_at=120,
+                      publication_at=118, price_at=119, identity_at=117, journal_max_at=100)
+        if leg == 1:
+            deadline = trace.PressDeadline.first(**limits)
+            end = start1
+        else:
+            deadline = trace.PressDeadline.second(
+                **limits, ticket_storno_deadline_at=124, accepted_at=99, window_s=30,
+                confirmed2_at=100, storno_activated=True, reserve_s=1, prior_storno_at=(115,))
+            end = start1 - 1000
+        stats.check(deadline.press_deadline_at * 1000 == end, suite, case, "lost earlier kickoff")
+        # Millisecond oracle: the broker clock may freeze, jump forward or regress.
+        elapsed = proof_ms + stop_ms
+        expected = (fault == "ok" and 100000 <= wall < end
+                    and elapsed < 500 and 100000 + elapsed < end)
+        ticks = [100000, 0]
+
+        def proof():
+            ticks[1] += proof_ms
+            return True
+
+        def stopped():
+            ticks[0] = wall
+            ticks[1] += stop_ms
+            return fault != "ok"
+
+        with patch.object(trace, "time") as clock:
+            clock.time.side_effect = lambda: ticks[0] / 1000
+            clock.monotonic.side_effect = lambda: ticks[1] / 1000
+            attempt = trace.SubmitTrace(proof, deadline, stopped=stopped)
+            authorized = attempt.authorize()
+            sent = authorized and attempt.before_press()
+            transitions += 1 + int(authorized)
+            stats.check(sent is expected, suite, case, "press disagrees with final gate")
+            stats.check([e["at"] for e in attempt.events if e["kind"] == "submit_press"]
+                        == ([wall / 1000] if expected else []), suite, case, "incorrect press evidence")
+            stats.check(not attempt.authorize() and not attempt.before_press(), suite, case, "rearmed")
+            transitions += 2
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
+def verify_press_binding(stats: VerifierStats) -> None:
+    """Journal drift at binding, additional press bounds and future confirmations."""
+    from unittest.mock import patch
+    from surebet.execution.adapters import submit_trace as trace
+
+    suite = "physical_binding_journal"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    limits = dict(plan_at=140, preparation_at=130, start1_at=120, start2_at=125,
+                  publication_at=118, price_at=119, identity_at=117, journal_max_at=100,
+                  other_at=(110, 100.25))
+    after = dict(ticket_storno_deadline_at=124, accepted_at=99, window_s=30,
+                 storno_activated=True, reserve_s=1, prior_storno_at=(115,))
+    for leg, bound_ms, delay_ms in itertools.product((1, 2), (99750, 100000), (0, 125, 250, 375)):
+        sequences += 1
+        case = f"{leg}:{bound_ms}:{delay_ms}"
+        with patch.object(trace, "time") as clock:
+            clock.time.return_value = 100
+            deadline = (trace.PressDeadline.first(**limits) if leg == 1 else
+                        trace.PressDeadline.second(**limits, **after, confirmed2_at=100))
+            stats.check(deadline.press_deadline_at == 100.25, suite, case, "lost extra limit")
+            clock.time.return_value = bound_ms / 1000
+            clock.monotonic.return_value = 0
+            attempt = trace.SubmitTrace(lambda: True, deadline, stopped=lambda: False)
+            stats.check((attempt.reason_code == "press_clock_regressed") == (bound_ms < 100000),
+                        suite, case, "journal watermark ignored at binding")
+            clock.time.return_value = 100
+            clock.monotonic.return_value = delay_ms / 1000
+            authorized = attempt.authorize()
+            sent = authorized and attempt.before_press()
+            transitions += 1 + int(authorized)
+            expected = 100000 <= bound_ms and bound_ms + delay_ms < 100250
+            stats.check(sent is expected and (attempt.press is not None) == expected,
+                        suite, case, "catch-up restored expired authorization")
+    with patch.object(trace, "time") as clock:
+        clock.time.return_value = 100
+        try:
+            trace.PressDeadline.second(**limits, **after, confirmed2_at=100.125)
+        except ValueError as exc:
+            stats.check(str(exc) == "press_clock_regressed", suite, "future", "wrong denial")
+        else:
+            stats.diverge(suite, "future", "future quote was accepted")
+    stats.record_suite(suite, sequences + 1, transitions, stats.assertions - start, divs)
+
+
+def verify_press_receipts(stats: VerifierStats) -> None:
+    """PressReceipt refinement only; the L2/L8 parser and transport are separate obligations."""
+    from surebet.execution.pilot_contracts import submit_selection_matches
+
+    suite = "physical_fill_binding"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = 0
+    for reverse, leg, delta, fault in itertools.product(
+            (False, True), (1, 2), (-1, 0, 1),
+            ("ok", "generic", "intent", "foreign", "amount", "odds", "multiple", "no_press", "late",
+             "inactive", "expired")):
+        sequences += 1
+        pair = [dict(bookmaker="FortunaSK", fixture="a", market_id="m", selection_id="x",
+                     outcome="home", intent_id="left", approved=700),
+                dict(bookmaker="NikeSK", fixture="b", market_id="s", selection_id="y",
+                     outcome="away", intent_id="right", approved=800)]
+        if reverse:
+            pair.reverse()
+        plan = pair[leg - 1]
+        terms = ("ticket", 101, plan["approved"] + delta, "2.10")
+        observed = {**plan, "terms": terms, "provider_at": 102, "observed_at": 103,
+                    "activated": fault != "inactive", "ticket_until": 103 if fault == "expired" else 110}
+        if fault == "foreign":
+            observed.update(pair[2 - leg])
+        elif fault == "intent":
+            observed["intent_id"] = None
+        elif fault == "amount":
+            observed["terms"] = (*terms[:2], 1, terms[3])
+        elif fault == "odds":
+            observed["terms"] = (*terms[:3], "1.01")
+        elif fault == "late":
+            observed["provider_at"] = 104
+        elif fault == "generic":
+            observed["terms"] = None
+        rows = [observed] * (2 if fault == "multiple" else 1)
+        presses = [] if fault == "no_press" else [100]
+        bound = (len(rows) == len(presses) == 1 and submit_selection_matches(plan, rows[0])
+                 and rows[0]["intent_id"] == plan["intent_id"] and rows[0]["terms"] == terms
+                 and presses[0] <= terms[1] <= rows[0]["provider_at"] <= rows[0]["observed_at"] <= 103)
+        fill = (terms[2], terms[2] > plan["approved"]) if bound else None
+        expected = (terms[2], delta > 0) if fault in ("ok", "inactive", "expired") else None
+        stats.check(fill == expected, suite, str(sequences), "misbound or clipped fill")
+        protected = (leg == 1 and bound and fill[0] == plan["approved"]
+                     and observed["activated"] and 103 < observed["ticket_until"])
+        stats.check(protected == (leg == 1 and delta == 0 and fault == "ok"),
+                    suite, str(sequences), "unsupported protection eligibility")
+    stats.record_suite(suite, sequences, 0, stats.assertions - start, divs)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Adversarial verifier for the Phase B 16-State Execution State Machine (Domain 6 / R19)."
@@ -3696,6 +3844,9 @@ def main(argv: list[str] | None = None) -> int:
                 verify_recorded_expiry(ex, stats)
                 verify_pilot_stakes(ex, stats)
                 verify_pilot_order(stats)
+                verify_physical_press(stats)
+                verify_press_binding(stats)
+                verify_press_receipts(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():
                     _load_r35_verifier().run_execution_r35_suites(stats)

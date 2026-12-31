@@ -1,7 +1,9 @@
 """Bounded, value-free audit. Never store page text, URLs, response keys or values."""
 import json
+import math
 import time
 from contextlib import suppress
+from dataclasses import dataclass, fields
 
 
 _DOM = r"""(() => {
@@ -25,13 +27,107 @@ def shape(value, depth=0):
     return type(value).__name__
 
 
+def _positive(*values):
+    try:
+        return all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in values)
+    except OverflowError:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class PressDeadline:
+    """press_deadline/v1, UTC seconds. Only the producer knows all binding limits.
+
+    L8 must compute these from the original reservation in execution order,
+    validate schema/leg and exact fields across RPC, and supply a fresh proof
+    (both selections, policy, amounts, accounts, approval, journal and barrier)
+    and an independent local STOP check. Never transfer monotonic timestamps.
+    """
+    leg: int
+    d1_at: float | None
+    d2_at: float | None
+    press_deadline_at: float
+    journal_max_at: float
+    schema: str = "press_deadline/v1"
+
+    def __post_init__(self):
+        if (type(self.schema) is not str or self.schema != "press_deadline/v1"
+                or type(self.leg) is not int or self.leg not in (1, 2)):
+            raise ValueError("schema_invalid")
+        if not _positive(self.press_deadline_at, self.journal_max_at):
+            raise ValueError("press_deadline_missing")
+        if self.leg == 1:
+            if self.d1_at is not None or self.d2_at is not None:
+                raise ValueError("schema_invalid")
+        elif not _positive(self.d1_at, self.d2_at) or not self.press_deadline_at <= self.d2_at < self.d1_at:
+            raise ValueError("press_deadline_missing")
+
+    @classmethod
+    def from_wire(cls, row, *, leg):
+        """L8 must reject duplicate JSON keys at decode time, before constructing a dict."""
+        if (type(row) is not dict or row.keys() != {f.name for f in fields(cls)}
+                or type(leg) is not int or row["leg"] != leg):
+            raise ValueError("schema_invalid")
+        try:
+            return cls(**row)
+        except ValueError:
+            raise ValueError("schema_invalid") from None
+
+    @classmethod
+    def first(cls, *, plan_at, preparation_at, start1_at, start2_at, publication_at,
+              price_at, identity_at, journal_max_at, other_at=()):
+        """Fold any further binding limits (e.g. approval expiry) into the v1 minimum."""
+        limits = plan_at, preparation_at, start1_at, start2_at, publication_at, price_at, identity_at
+        if type(other_at) is not tuple or not _positive(*limits, *other_at):
+            raise ValueError("press_deadline_missing")
+        return cls(1, None, None, min(*limits, *other_at), journal_max_at)
+
+    @classmethod
+    def second(cls, *, plan_at, preparation_at, start1_at, start2_at, publication_at,
+               price_at, identity_at, journal_max_at, ticket_storno_deadline_at, accepted_at,
+               window_s, storno_activated, reserve_s, confirmed2_at, prior_storno_at, other_at=()):
+        """Earlier storno bounds constrain D1; extra press limits constrain D2 only."""
+        if (storno_activated is not True or type(prior_storno_at) is not tuple
+                or type(other_at) is not tuple
+                or not _positive(plan_at, preparation_at, start1_at, start2_at, publication_at,
+                                 price_at, identity_at, ticket_storno_deadline_at, accepted_at,
+                                 window_s, reserve_s, confirmed2_at, *prior_storno_at, *other_at)
+                or confirmed2_at < accepted_at):
+            raise ValueError("press_deadline_missing")
+        # Check the source timestamp here; v1 carries only the resulting limits.
+        now = time.time()
+        if not _positive(now) or confirmed2_at > now:
+            raise ValueError("press_clock_regressed")
+        d1 = min(plan_at, preparation_at, ticket_storno_deadline_at,
+                 accepted_at + window_s, start1_at, *prior_storno_at)
+        d2 = min(d1 - reserve_s, start2_at, confirmed2_at + 15, publication_at, price_at, identity_at,
+                 *other_at)
+        if d2 <= confirmed2_at:
+            raise ValueError("press_deadline_expired")
+        return cls(2, d1, d2, d2, journal_max_at)
+
+
 class SubmitTrace:
-    def __init__(self, proof, deadline):
-        self.deadline = deadline
+    def __init__(self, proof, deadline, *, stopped=None):
+        self.contract = deadline if type(deadline) is PressDeadline else None
+        self.deadline = self.contract.press_deadline_at if self.contract else deadline
         self.proof = proof
+        self.stopped = stopped
         self.start = time.monotonic()
+        self._mono = self.start
+        self._wall = time.time()
+        self.reason_code = None
         self.press = None
-        self.authorized_until = 0
+        self._attempted = self._authorized = False
+        self.authorized_until = 0.0
+        if not _positive(self.deadline):
+            self.deny("press_deadline_missing")
+        elif (not _positive(self._wall) or not math.isfinite(self.start)
+              or (self.contract and self._wall < self.contract.journal_max_at)):
+            # A clock that catches up before authorization must not restore the lost budget.
+            self.deny("press_clock_regressed")
+        else:
+            self.authorized_until = self.start + (self.deadline - self._wall)
         self.events = []
         self.pending = {}
         self.client = None
@@ -57,22 +153,62 @@ class SubmitTrace:
         self.snapshot('pre_submit')
         button.submit_trace = self
 
-    def authorize(self):
+    def deny(self, code):
+        self.reason_code = self.reason_code or code
+        self._authorized = False
+        return False
+
+    def _sample(self):
+        # Anchor the remaining wall budget *before* reading UTC. A delayed
+        # read, a frozen wall clock or a later correction cannot add time.
         started = time.monotonic()
+        now = time.time()
+        mono = time.monotonic()
+        if (not _positive(now) or not math.isfinite(mono) or not self._mono <= started <= mono
+                or now < self._wall or (self.contract and now < self.contract.journal_max_at)):
+            return self.deny("press_clock_regressed")
+        self._mono, self._wall = mono, now
+        self.authorized_until = min(self.authorized_until, started + (self.deadline - now))
+        if now >= self.deadline or mono >= self.authorized_until:
+            return self.deny("press_deadline_expired")
+        return True
+
+    def authorize(self):
+        if self.reason_code or self._attempted:
+            return self.deny("press_stopped")
+        self._attempted = True
         try:
+            started = time.monotonic()
+            if not math.isfinite(started) or started < self._mono:
+                return self.deny("press_clock_regressed")
+            self._mono = started
+            self.authorized_until = min(self.authorized_until, started + 0.5)
+            if self.contract and not self._sample():
+                return False
             if self.proof() is not True:
+                return self.deny("press_stopped")
+            if self.contract and not self._sample():
                 return False
         except Exception:
-            return False
-        self.authorized_until = started + 0.5
+            return self.deny("press_stopped")
+        self._authorized = True
         return True
 
     def before_press(self):
-        now = time.time()
-        if self.press is not None or not now < self.deadline or time.monotonic() >= self.authorized_until:
-            return False
-        self.press = time.monotonic()
-        self.mark('submit_press', at=now)
+        if self.press is not None or not self._authorized:
+            return self.deny("press_stopped")
+        self._authorized = False
+        try:
+            # Scalar deadlines survive for historical trace consumers only.
+            # The physical driver requires v1, even for the first leg.
+            if self.contract and (not callable(self.stopped) or self.stopped() is not False):
+                return self.deny("press_stopped")
+            if self.reason_code or not self._sample():
+                return False
+        except Exception:
+            return self.deny("press_stopped")
+        self.press = self._mono
+        self.events.append(dict(ms=int((self.press-self.start)*1000), kind="submit_press", at=self._wall))
         return True
 
     def observe(self, msg):

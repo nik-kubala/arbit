@@ -25,6 +25,7 @@ import sqlite3
 import sys
 import tempfile
 import uuid
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from fractions import Fraction
 from pathlib import Path
@@ -1105,6 +1106,160 @@ def suite_6_v1_betstore_and_migration(stats: VerifierStats) -> None:
     stats.record_suite("suite_6_v1_betstore_and_migration", n_seqs, n_trans, n_checks)
 
 
+@dataclass(frozen=True)
+class _Position:
+    """Projection of one reservation/intent, in cents. None upper = unknown, never zero."""
+    approved: int
+    upper: int | None
+    accepted: int = 0
+
+    def observe(self, bound: int | None) -> _Position:
+        if self.upper is None or bound is None:
+            return replace(self, upper=None)
+        return replace(self, upper=max(self.approved, self.upper, bound))
+
+    def confirm(self, cents: int) -> _Position:
+        # A single definitive bound receipt replaces its hold, including on replay.
+        if self.accepted:
+            if self.accepted == cents:
+                return self
+            return replace(self, accepted=max(self.accepted, cents), upper=None)
+        return replace(self, accepted=cents, upper=cents)
+
+    @property
+    def incident(self) -> bool:
+        return self.accepted > self.approved
+
+
+@dataclass(frozen=True)
+class _Recovery:
+    """Executable crash_barrier/v1 projection; no production persistence assumed."""
+    reservation: int = 7
+    generation: int = 0
+    resolved: int = 0
+    held: bool = True
+    acknowledged: bool = False
+    live: bool = False
+    consumed: bool = True
+
+    def persist(self) -> _Recovery:
+        if not self.held or self.generation != self.resolved:
+            return self
+        return replace(self, generation=self.generation + 1, live=False, acknowledged=False)
+
+    def release(self) -> _Recovery:
+        return replace(self, held=False) if self.generation > self.resolved else self
+
+    def ack(self) -> _Recovery:
+        return replace(self, acknowledged=True)
+
+    def resolve(self, reservation, generation, journal, attempts, receipts, global_upper, pending_credit) -> _Recovery:
+        if (not self.held and reservation == self.reservation and generation == self.generation > self.resolved
+                and journal and attempts == receipts == (True, True) and global_upper == pending_credit == 0):
+            return replace(self, resolved=generation, live=False)
+        return self
+
+    def permits(self, action, positions, leg, requested) -> bool:
+        # Additional conditions only: an open generation vetoes even a fresh approval.
+        return (self.generation == self.resolved and
+                all(not p.incident and p.upper is not None for p in positions)
+                and (not self.held and not self.consumed if action in ("enable", "reserve")
+                     else self.held and self.live)
+                and 0 < requested <= positions[leg - 1].approved)
+
+
+def suite_external_fill_and_barrier(stats: VerifierStats) -> None:
+    """Compare actual durable entries to the model. Incident/ACK policy awaits L5/L8."""
+    from itertools import product
+    from formal.verify.verify_pilot_r35 import _setup_6_sk_ledger
+    from surebet.execution.pilot_ledger import PilotLedgerBridge, PilotLegFill
+
+    actions = ("enable", "reserve", "intent", "press")
+    pending = _Position(700, 700)
+    sequences = transitions = checks = 0
+    for leg, actual in product((1, 2), (699, 700, 701, 1400)):
+        sequences += 1
+        before = pending.observe(1401).observe(699)
+        assert before.upper == 1401 and before.observe(None).observe(700).upper is None
+        confirmed = before.confirm(actual)
+        assert confirmed.upper == actual and confirmed.confirm(actual) == confirmed
+        assert confirmed.incident is (actual > 700)
+        conflict = confirmed.confirm(1)
+        assert conflict.upper is None and conflict.incident is confirmed.incident
+        transitions += 7
+        checks += 4
+        with _tmp_dir() as tmp:
+            root = Path(tmp)
+            ledger, bridge, ids = _setup_6_sk_ledger(root, lambda: T0 / 1_000_000)
+            first = PilotLegFill("sample", "FortunaSK", "t1", actual if leg == 1 else 700,
+                                 "2.10", T0, home="A", away="B")
+            second = PilotLegFill("sample", "NikeSK", "t2", actual, "2.10", T0,
+                                  home="A", away="B", outcome="away")
+            # Cut immediately before the write, immediately after, and after replay.
+            for cut in range(3):
+                try:
+                    prior = 700 if leg == 2 else 0
+                    assert sum(bridge.exposure_cents().values()) == (prior + confirmed.upper if cut else 0)
+                    checks += 1
+                    if cut < 2:
+                        result = bridge.record_leg1_placed(first)
+                        if leg == 2:
+                            result = bridge.record_leg2_unhedged(second, leg1_op_id=result.op_id,
+                                                                 reason="manual_check")
+                        assert result.duplicate is bool(cut)
+                        transitions += leg
+                        checks += 1
+                    with ledger.locked() as db:
+                        J.verify(db)
+                        assert db.execute("SELECT count(*) FROM tickets").fetchone()[0] == leg
+                        checks += 1
+                finally:
+                    ledger.close()
+                if cut < 2:
+                    ledger = Ledger(root / "bettracker.sqlite3", now=lambda: T0)
+                    bridge = PilotLedgerBridge(ledger, account_ids=ids, now_us=lambda: T0)
+                    transitions += 1
+
+        positions = (confirmed, pending) if leg == 1 else (pending, confirmed)
+        for action, other in product(actions, (1, 2)):
+            ready = _Recovery(held=action in ("intent", "press"), live=True, consumed=False)
+            assert ready.permits(action, positions, other, 700) is (actual <= 700)
+            assert not ready.permits(action, positions, other, 701)
+            assert not ready.permits(action, (pending.observe(None), pending), other, 700)
+            checks += 3
+    stats.record_suite("external_fill_both_legs", sequences, transitions, checks)
+
+    sequences = transitions = checks = 0
+    for generation, journal, a, b, r, s, upper, credit in product(
+            (1, 2), *([(False, True)] * 5), (None, 0, 1, 701), (None, 0, 1)):
+        sequences += 1
+        # Durable reservation still held if the process dies before the first write.
+        boot = _Recovery(generation=1, resolved=1)
+        opened = boot.persist()
+        released = opened.release()
+        assert boot.release() == boot and opened.generation == 2 and opened.held
+        assert opened.persist() == opened and not released.held and released.persist() == released
+        transitions += 5
+        checks += 2
+        for cut in (boot, opened, released):
+            acked = cut.ack().ack()
+            assert acked == replace(cut, acknowledged=True) and not acked.live and acked.consumed
+            checks += 1
+            transitions += 2
+            for action, leg in product(actions, (1, 2)):
+                assert not acked.permits(action, (pending, pending), leg, 700)
+                checks += 1
+            assert acked.resolve(8, generation, journal, (a, b), (r, s), upper, credit) == acked
+            after = acked.resolve(7, generation, journal, (a, b), (r, s), upper, credit)
+            valid = (cut is released and generation == 2 and journal and a and b and r and s
+                     and upper == 0 and credit == 0)
+            assert after == (replace(acked, resolved=2) if valid else acked)
+            assert after.ack() == after and not after.live and after.consumed
+            checks += 3
+            transitions += 3
+    stats.record_suite("crash_generation_model", sequences, transitions, checks)
+
+
 def main() -> int:
     stats = VerifierStats()
     for fn in (
@@ -1115,6 +1270,7 @@ def main() -> int:
         suite_daily_snapshot,
         suite_5_match_exposure_symmetry,
         suite_6_v1_betstore_and_migration,
+        suite_external_fill_and_barrier,
     ):
         fn(stats)
 

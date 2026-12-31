@@ -3568,11 +3568,191 @@ theorem pilotLedger_crash_reconcile_ack_blocks_parallel_leg1_regression :
     (pilotLedgerStep s1 (.claimLeg1 2 200 .fortuna .nike 3000 2000)).tickets = s1.tickets := by
   decide
 
+/-! External facts are outside the cap-preserving transition domain above.
+    A position projects one durable (reservation, intent, phase) row. Only a
+    definitive bound receipt replaces its hold; the incident is derived from
+    durable accepted cents, independently of the notification latch. -/
+
+structure ExternalPosition where
+  approved : Nat
+  upper : Option Nat
+  accepted : Nat
+  deriving DecidableEq
+
+def observeUpper (p : ExternalPosition) (hint : Option Nat) : ExternalPosition :=
+  { p with upper := match p.upper, hint with
+    | some a, some b => some (max p.approved (max a b))
+    | _, _ => none }
+
+def confirmExternal (p : ExternalPosition) (actual : Nat) : ExternalPosition :=
+  if p.accepted = 0 then { p with accepted := actual, upper := some actual }
+  else if p.accepted = actual then p
+  else { p with accepted := max p.accepted actual, upper := none }
+
+def externalOverfill (p : ExternalPosition) : Bool := decide (p.approved < p.accepted)
+
+theorem external_upper_conservative (p : ExternalPosition) (a b : Nat)
+    (known : p.upper = some a) :
+    (observeUpper p (some b)).upper = some (max p.approved (max a b)) ∧
+    (observeUpper (observeUpper p none) (some b)).upper = none := by
+  simp [observeUpper, known]
+
+theorem external_fill_exact_once (p : ExternalPosition) (actual : Nat)
+    (pending : p.accepted = 0) (positive : 0 < actual) :
+    let q := confirmExternal p actual
+    q.upper = some actual ∧ q.accepted = actual ∧ q.approved = p.approved ∧
+    confirmExternal q actual = q ∧
+    externalOverfill q = decide (p.approved < actual) := by
+  simp [confirmExternal, pending, Nat.ne_of_gt positive, externalOverfill]
+
+theorem external_incident_latched (p : ExternalPosition) (actual : Nat)
+    (incident : externalOverfill p = true) :
+    externalOverfill (confirmExternal p actual) = true := by
+  simp only [externalOverfill, decide_eq_true_eq] at incident ⊢
+  unfold confirmExternal
+  split
+  · omega
+  · split
+    · exact incident
+    · dsimp only
+      omega
+
+/-- Durable generation and a separately acknowledged alert. `held` denotes
+    the still-owned reservation. Restart is OFF even if the barrier write
+    never committed. Repeating an interrupted recovery cannot mint a quota. -/
+structure CrashFence where
+  reservation : Nat
+  generation : Nat
+  resolved : Nat
+  held : Bool
+  acknowledged : Bool
+  live : Bool
+  consumed : Bool
+  deriving DecidableEq
+
+def restartOff (s : CrashFence) : CrashFence := { s with live := false }
+
+def persistCrash (s : CrashFence) : CrashFence :=
+  if s.held = true ∧ s.generation = s.resolved then
+    { s with generation := s.generation + 1, live := false, acknowledged := false }
+  else s
+
+def releaseCrashed (s : CrashFence) : CrashFence :=
+  if s.resolved < s.generation then { s with held := false } else s
+
+def acknowledgeAlert (s : CrashFence) : CrashFence := { s with acknowledged := true }
+
+structure Reconciliation where
+  reservation : Nat
+  generation : Nat
+  journal : Bool
+  attempts : Bool × Bool
+  receipts : Bool × Bool
+  globalUpper : Option Nat
+  pendingCredit : Option Nat
+
+def resolveCrash (s : CrashFence) (r : Reconciliation) : CrashFence :=
+  if s.held = false ∧ r.reservation = s.reservation ∧ r.generation = s.generation ∧
+     s.resolved < s.generation ∧ r.journal = true ∧ r.attempts = (true, true) ∧
+     r.receipts = (true, true) ∧ r.globalUpper = some 0 ∧ r.pendingCredit = some 0 then
+    { s with resolved := s.generation, live := false }
+  else s
+
+inductive RiskAction where
+  | enable | reserve | intent | press
+  deriving DecidableEq
+
+/-- Extra veto at every authorization point. All other existing gates still
+    apply. The inputs are both positions of the same durable reservation. -/
+def riskPermit (s : CrashFence) (first second : ExternalPosition) (action : RiskAction)
+    (phase : SubmitPhase) (requested : Nat) : Bool :=
+  decide (s.generation = s.resolved ∧
+    externalOverfill first = false ∧ externalOverfill second = false ∧
+    first.upper ≠ none ∧ second.upper ≠ none ∧
+    (if action = .enable ∨ action = .reserve then !s.held && !s.consumed
+     else s.held && s.live) = true ∧
+    0 < requested ∧ requested ≤ (if phase = .leg1 then first.approved else second.approved))
+
+theorem risk_permit_never_exceeds_approval (s : CrashFence) (a b : ExternalPosition)
+    (action : RiskAction) (phase : SubmitPhase) (n : Nat)
+    (h : riskPermit s a b action phase n = true) :
+    0 < n ∧ n ≤ (if phase = .leg1 then a.approved else b.approved) := by
+  simp only [riskPermit, decide_eq_true_eq] at h
+  exact h.2.2.2.2.2.2
+
+theorem external_incident_or_unknown_blocks_after_restart (s : CrashFence) (a b : ExternalPosition)
+    (action : RiskAction) (phase : SubmitPhase) (n : Nat)
+    (bad : externalOverfill a = true ∨ externalOverfill b = true ∨ a.upper = none ∨ b.upper = none) :
+    riskPermit s a b action phase n = false ∧
+    riskPermit (acknowledgeAlert (restartOff s)) a b action phase n = false := by
+  cases bad with
+  | inl h => simp [riskPermit, h]
+  | inr rest =>
+    cases rest with
+    | inl h => simp [riskPermit, h]
+    | inr rest =>
+      cases rest with
+      | inl h => simp [riskPermit, h]
+      | inr h => simp [riskPermit, h]
+
+theorem crash_before_and_after_write (s : CrashFence) (held : s.held = true)
+    (closed : s.generation = s.resolved) (a b : ExternalPosition)
+    (action : RiskAction) (phase : SubmitPhase) (n : Nat) :
+    let boot := restartOff s
+    let opened := persistCrash boot
+    releaseCrashed boot = boot ∧ riskPermit boot a b action phase n = false ∧
+    opened.generation = s.generation + 1 ∧ opened.held = true ∧
+    persistCrash opened = opened ∧ (releaseCrashed opened).held = false ∧
+    (releaseCrashed opened).resolved < (releaseCrashed opened).generation := by
+  cases action <;> simp [restartOff, releaseCrashed, persistCrash, riskPermit, held, closed]
+
+theorem crash_ack_is_not_recovery (s : CrashFence) (a b : ExternalPosition)
+    (action : RiskAction) (phase : SubmitPhase) (n : Nat) (openGen : s.resolved < s.generation) :
+    let after := acknowledgeAlert (restartOff s)
+    acknowledgeAlert after = after ∧ after.live = false ∧ after.consumed = s.consumed ∧
+    after.generation = s.generation ∧ after.resolved = s.resolved ∧
+    riskPermit after a b action phase n = false := by
+  simp [acknowledgeAlert, restartOff, riskPermit, Nat.ne_of_gt openGen]
+
+theorem crash_resolution_requires_global_zero (s : CrashFence) (r : Reconciliation)
+    (changed : (resolveCrash s r).resolved ≠ s.resolved) :
+    r.reservation = s.reservation ∧ r.generation = s.generation ∧
+    r.journal = true ∧ r.attempts = (true, true) ∧ r.receipts = (true, true) ∧
+    r.globalUpper = some 0 ∧ r.pendingCredit = some 0 ∧
+    (resolveCrash s r).live = false ∧ (resolveCrash s r).consumed = s.consumed := by
+  unfold resolveCrash at changed ⊢
+  split
+  · rename_i complete
+    have ⟨_, reservation, generation, _, journal, attempts, receipts, zero, pending⟩ := complete
+    exact ⟨reservation, generation, journal, attempts, receipts, zero, pending, rfl, rfl⟩
+  · rename_i missing
+    simp [missing] at changed
+
+/-- Non-vacuous control mirrored in the Python crash matrix. -/
+theorem crash_generation_witness :
+    let boot : CrashFence := ⟨7, 1, 1, true, false, false, true⟩
+    let after := acknowledgeAlert (releaseCrashed (persistCrash boot))
+    let proof : Reconciliation := ⟨7, 2, true, (true, true), (true, true), some 0, some 0⟩
+    (resolveCrash after proof).resolved = 2 ∧
+    resolveCrash after { proof with pendingCredit := some 1 } = after ∧
+    resolveCrash after { proof with globalUpper := none } = after ∧
+    resolveCrash after { proof with generation := 1 } = after := by
+  decide
+
 end Surebet.LedgerInvariants
 
 /-! ## Axiom Verification (`#print axioms` for every theorem) -/
 
 #print axioms Surebet.LedgerInvariants.init_valid
+#print axioms Surebet.LedgerInvariants.external_upper_conservative
+#print axioms Surebet.LedgerInvariants.external_fill_exact_once
+#print axioms Surebet.LedgerInvariants.external_incident_latched
+#print axioms Surebet.LedgerInvariants.risk_permit_never_exceeds_approval
+#print axioms Surebet.LedgerInvariants.external_incident_or_unknown_blocks_after_restart
+#print axioms Surebet.LedgerInvariants.crash_before_and_after_write
+#print axioms Surebet.LedgerInvariants.crash_ack_is_not_recovery
+#print axioms Surebet.LedgerInvariants.crash_resolution_requires_global_zero
+#print axioms Surebet.LedgerInvariants.crash_generation_witness
 #print axioms Surebet.LedgerInvariants.step_preserves_capitalConserved
 #print axioms Surebet.LedgerInvariants.step_preserves_stakeConserved
 #print axioms Surebet.LedgerInvariants.step_preserves_nonNegBalances
