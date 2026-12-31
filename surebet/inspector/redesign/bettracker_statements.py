@@ -36,7 +36,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .bettracker_commands import MAX_INT, _SENSITIVE
-from .bettracker_journal import balances as _verify_balances, derive as _derive_op
+from .bettracker_journal import balances as _verify_balances, finish_operation, version_data
 from .bettracker_store import V2_BOOK_KEYS, BetError, _json, transaction
 
 __all__ = [
@@ -4154,18 +4154,12 @@ def apply_statement_confirmation(
                     "can_infer_acceptance": False,
                 }
 
-        # Derive open operation state if a review was added to an open operation
+        # A matched acknowledgement or ignore also touches the operation.
+        conflicts = {}
         for op_id in sorted(touched["operations"]):
             op_row = _one_as_dict(db.execute("SELECT * FROM operations WHERE id = ?", (op_id,)))
-            if op_row is None or op_row["closed_us"] is not None:
-                continue
-            new_state = _derive_op(db, op_row)
-            if new_state != op_row["state"]:
-                _insert_event("state", {"before": op_row["state"], "after": new_state}, op=op_id)
-                db.execute(
-                    "UPDATE operations SET state = ?, closed_us = ? WHERE id = ?",
-                    (new_state, ts_now if new_state == "abandoned" else None, op_id),
-                )
+            if op_row is not None:
+                finish_operation(db, op_row, ts_now, _insert_event, conflicts)
 
         # Bump versions on touched rows & record versions event (matching Transaction.finish)
         if n_counter > 0:
@@ -4184,7 +4178,7 @@ def apply_statement_confirmation(
                 ctl_row = db.execute("SELECT version FROM control WHERE id = 1").fetchone()
                 if ctl_row is not None:
                     ctl_ver = int(ctl_row[0])
-            _insert_event("versions", {"changes": versions_changes, "control": ctl_ver})
+            _insert_event("versions", version_data(versions_changes, ctl_ver, conflicts))
             # Verify all ledger balance invariants before committing
             _verify_balances(db)
 

@@ -1,5 +1,6 @@
 """Čítacie projekcie v rámci jednej snímky. Žiadne overenie ponuky ani mutácie."""
 import json
+import sqlite3
 from collections import defaultdict
 
 from ...bookmaker_registry import BOOK_KEYS, DISPLAY_NAMES, SK_BOOKS
@@ -31,18 +32,43 @@ def last_data(db, op, kind):
     return json.loads(r[0]) if r else None
 
 
+def submission_conflict(ticket):
+    """Vratka vyrovná istinu, no neruší prijatie ani jeho obrat."""
+    sub, legacy = ticket['submission'], ticket['legacy_status']
+    if sub == 'accepted':
+        return legacy in ('excluded', 'unreviewed')
+    return bool(ticket['booked_turnover'] or legacy == 'confirmed' or
+                (legacy == 'excluded' and sub != 'not_submitted'))
+
+
+def submission_rows(db, op=None):
+    """Podklady pre odvodenie stavu jednej operácie alebo kontrolu celej knihy pri resume."""
+    # Potvrdenie výpisu môže dostať aj spojenie bez row_factory.
+    cursor = db.cursor()
+    cursor.row_factory = sqlite3.Row
+    sql = '''SELECT t.id, t.submission, h.amount, l.status AS legacy_status,
+                    SUM(i.turnover) AS booked_turnover
+             FROM tickets t LEFT JOIN holds h ON h.ticket=t.id
+             LEFT JOIN legacy_map l ON l.ticket=t.id LEFT JOIN entries i ON i.ticket=t.id'''
+    if op is not None:
+        return cursor.execute(sql + ' WHERE t.op=? GROUP BY t.id', (op,))
+    return cursor.execute(sql + ' GROUP BY t.id')
+
+
 def tickets(db, op):
     rows = db.execute('''SELECT t.*, a.id AS attempt_id,a.upper_minor,a.attempted_minor,a.declared_minor,a.declared_odds,
           a.intent_until_us,a.decided_us AS verdict_us,h.kind AS hold_kind,h.deadline_us,
           COALESCE(h.amount,0) AS hold_minor,COALESCE(SUM(i.open_cost),0) AS outstanding,
           SUM(i.settled_cost) AS _settled_cost, COALESCE(SUM(i.pnl),0) AS pnl,
-          l.status AS legacy_status FROM tickets t
+          SUM(i.turnover) AS booked_turnover, l.status AS legacy_status FROM tickets t
           LEFT JOIN attempts a ON t.id=a.ticket LEFT JOIN holds h ON t.id=h.ticket
           LEFT JOIN entries i ON t.id=i.ticket LEFT JOIN legacy_map l ON l.ticket=t.id
           WHERE t.op=? GROUP BY t.id ORDER BY t.ordinal''', (op,))
     result = []
     for row in rows:
         t = decoded(row, 'native')
+        t['submission_conflict'] = submission_conflict(row)
+        del t['booked_turnover']
         from .bettracker_receipts import effective_decisions, has_pending_reopen
         t['_reopen_pending'] = has_pending_reopen(db, t['id'])
         t['decisions'] = [dict(d['event']['_data'], seq=d['seq'], credited=d['credited'],
@@ -70,7 +96,7 @@ def plans(db, op):
 
 
 def ticket_can_close(t):
-    if t.get('_reopen_pending') or t.get('reopen_debits'):
+    if t.get('submission_conflict') or t.get('_reopen_pending') or t.get('reopen_debits'):
         return False
     if t.get('legacy_status') == 'unreviewed' or t['open_minor'] or t['hold_minor'] or t['pending_cost_minor']:
         return False
@@ -87,6 +113,8 @@ def actions(op, stopped):
     ts = op['tickets']
     result = set()
     for t in ts:
+        if t['submission_conflict']:
+            continue
         sub = t['submission']
         if t.get('legacy_status') == 'unreviewed':
             result.update(('legacy_confirm', 'legacy_exclude'))
@@ -107,9 +135,10 @@ def actions(op, stopped):
                 result.add('unknown')
             if sub == 'preparing' and t['prepare_id']:
                 result.update(('prepared', 'prepare_failed'))
-    disputed = {t['id'] for t in ts if t.get('_reopen_pending')}
-    if any(r['reason'] != 'reopen_partial' or r['ticket'] not in disputed for r in op['reviews']):
+    if any(not r['resolution_blocked'] for r in op['reviews']):
         result.add('resolve_review')
+    if any(t['submission_conflict'] for t in ts):
+        return sorted(result)
     if ts and not op['reviews'] and all(ticket_can_close(t) for t in ts):
         result.add('close')
     if not stopped and op['origin'] == 'scanner' and not op['reviews'] and not op['revoked']:
@@ -122,6 +151,7 @@ def actions(op, stopped):
 
 def operation(db, id, now, stopped=False):
     from ..allocation import exposure
+    from .bettracker_recovery import review_blocked
     op = decoded(one(db, 'SELECT * FROM operations WHERE id=?', (id,)), 'snapshot')
     op['plans'] = plans(db, op)
     op['tickets'] = tickets(db, id)
@@ -129,6 +159,8 @@ def operation(db, id, now, stopped=False):
     op['reviews'] = enrich_reviews(
         db, [dict(r) for r in db.execute('SELECT * FROM reviews WHERE op=? AND resolved_seq IS NULL', (id,))], now
     )
+    for r in op['reviews']:
+        r['resolution_blocked'] = review_blocked(r, op['tickets'])
     for t in op['tickets']:
         t['reviews'] = [r for r in op['reviews'] if r['ticket'] == t['id']]
     op['revoked'] = bool(last_data(db, id, 'revoked'))

@@ -188,8 +188,7 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   pohybu uveď výslovne v `replacement.evidence`; pôvodná ostáva rezervovaná na účte.
   Každá časť prehry na tikete potrebuje vlastnú referenciu aj pri `reopens_seq`.
   Tú istú referenciu môže zachovať oprava alebo prehratie tej istej časti.
-  Pri zmene cieľového kreditu dolož nový doklad. Oprava neistého pokusu prehrá
-  aj neskôr pripojené doklady `record_external`.
+  Pri zmene cieľového kreditu dolož nový doklad.
 - Snímka z výpisu vyžaduje jediný účet, platný riadok, zhodnú stávkovku, menu,
   mierku a jednoznačný čas. Ručné pozorovanie bez `row_id` má zdroj `manual`.
   Ak výpis pre rovnaký okamih uvádza rôzne čitateľné zostatky toho istého účtu,
@@ -209,6 +208,36 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   existuje novšia úprava či zhodný výpis, zopakuj `reconcile` s aktuálnym výpisom.
   Pri rovnakom čase rozhoduje poradie `seq` vrátane náhrad úpravy. Oprava
   zachováva pôvodné `review`, aj keď stornuje celý rozdiel.
+- Pri oprave `submitted` alebo `unknown` sa znova spracujú aj neskôr pripojené
+  doklady (`record_external`) v pôvodnom poradí, s vlastnými dôkazmi a časmi.
+  Prehratie rovnakého prijatia zachová vyriešenú kontrolu podmienok. Operácia
+  ostane uzavretá, pokiaľ pri oprave nevznikne spor, neprehrá sa neoverené
+  rozhodnutie (`correction_disputed`) alebo sa znova neotvorí vyrovnanie pri
+  zmene rozhodnutia. V týchto prípadoch sa uzavretá operácia otvorí na kontrolu
+  (`reopened`).
+  Zmenený vklad alebo kurz oproti plánu vyžaduje kontrolu. Opakované prijatie
+  vráti `seq` aktívneho dokladu. Pri rozpore súm pokusu sa oprava odmietne.
+- **Starý nesúlad sa neopraví automaticky.** Vratka vyrovná istinu, obrat ostáva.
+  Ak má `unknown` zaúčtovaný obrat, bežné prechody vrátia `409 external_conflict`.
+  Ak by sa pri oprave po prijatí prehral ďalší pokus, neistota, zamietnutie
+  alebo nepodanie, odmietne sa celá oprava bez zmeny denníka či držby.
+- Detail operácie označí `submission_conflict`, ak má neprijatý tiket obrat
+  (aj pri `rejected` alebo `not_submitted`) alebo stav odporuje záznamu z v1.
+  `resolution_blocked` označí blokovanú revíziu. Nové `resolve_review` pre taký
+  tiket či celú operáciu a `close` vrátia `409 invalid_transition` bez zápisu.
+  Kritické upozornenie zostane aj bez otvorenej revízie či po staršom uzavretí.
+  Druhú nohu možno samostatne doložiť. Ani jej posledná revízia, vylúčenie z v1
+  či potvrdenie výpisu neuzavrú spornú operáciu a neuvoľnia jej identitu v Scanneri.
+  Pri neistom podaní má prednosť `submission_unknown` alebo `submitting`, inak
+  sa pri zápise odvodí `recovery_required`. Rozpor blokuje aj `resume` (409).
+  Atribúcia ostane nevyrovnaná. Pri zápise príkazu alebo výpisu zachytí `versions`
+  sporné tikety aj pri nezmenenom stave. Staršie `as_of_seq` ich spätne nepreberú.
+  Porovnaj audit s dokladmi prijatia a vratky, zaznamenaj `seq` a odovzdaj rozpor
+  na ručné účtovné posúdenie. Tiket nepodávaj znova, nemeň denník ani projekciu priamo.
+- Pri nevyriešenom tikete z v1 použi po overení dokladov iba `legacy_confirm`
+  alebo `legacy_exclude`. Oprava staršieho `unknown` či `submitted` na takomto
+  tikete je zablokovaná aj po potvrdení alebo vylúčení (`409 invalid_transition`).
+  Pri rozpore postupuj podľa auditu rovnako ako vyššie.
 - Výkazy používajú `Europe/Bratislava`, týždeň od pondelka, dátumy `[od, do)`.
   Pri dvojznačnom čase zvoľ posun. Obrat patrí do dátumu prijatia, výsledok do
   vyrovnania: P/L = hrubá platba − poplatok − vyrovnaná istina, ROI = 100 ×

@@ -29,15 +29,19 @@ import sqlite3
 import sys
 import tempfile
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 # --- importy z Main stromu cez PYTHONPATH (žiadne hardcoded cesty) ---------
 from surebet.inspector.tests_bettracker_flow import Flow
 from surebet.inspector import tests_betproof as feed
+from surebet.inspector.redesign import bettracker_receipts as receipts
+from surebet.inspector.redesign.bettracker_journal import Transaction
 from surebet.inspector.redesign.bettracker_schema import migrate
 from surebet.inspector.redesign.bettracker_store import BetError, BetStore, Ledger
-from surebet.inspector.redesign.tests_bettracker import _payload, _resolve, _expect
+from surebet.inspector.redesign.tests_bettracker import _payload, _resolve, _expect, _ROWS
 from surebet.inspector.tests_bettracker_v2 import configure, request
 
 
@@ -75,11 +79,13 @@ def _cmd(ledger, action, data, *, op=None, ticket=None):
         detail = _ticket_detail(ledger, op) if op else None
         if detail is not None:
             expected["op"] = detail["version"]
-            data.setdefault("op", op)
+            if action not in ("legacy_confirm", "legacy_exclude", "resolve_review"):
+                data.setdefault("op", op)
         if ticket is not None:
             t = next(x for x in detail["tickets"] if x["id"] == ticket)
             expected["ticket"] = t["version"]
-            data.setdefault("ticket", ticket)
+            if action != "resolve_review":
+                data.setdefault("ticket", ticket)
     return ledger.apply("owner", request(action, data, **expected))
 
 
@@ -97,7 +103,7 @@ def _cmd_correct(ledger, target_seq, evidence, replacement):
     detail = _ticket_detail(ledger, op_id)
     t = detail["tickets"][0]
     return ledger.apply("owner", request("correct", {
-        "target_seq": target_seq, "reason": "oprava výplaty",
+        "target_seq": target_seq, "reason": "oprava údaja",
         "replacement": replacement, "evidence": evidence,
     }, control=view["control"], op=detail["version"], ticket=t["version"],
         accounts={a["id"]: a["version"] for a in view["accounts"]}))
@@ -390,6 +396,414 @@ def test_integrated_book_direct(tmp: Path):
         ledger.close()
 
 
+def _external_pending(ledger, now):
+    acc = configure(ledger, "fortuna", now - 10)
+    external = dict(account=acc, snapshot=dict(sport="soccer", home="A", away="B", canonical_market="h2h"),
+                    native=dict(bookmaker="fortuna", outcome="home", description="test", source="s",
+                                fixture="f", market_id="m", selection_id="a"))
+    pending = dict(reason="čaká sa", effective_us=now - 9, upper_minor=701, evidence=_ev("first", at_us=now))
+    first = _cmd(ledger, "record_external", dict(external, submission="unknown", details=pending))["detail"]
+    ids = dict(op=first["op"], ticket=first["ticket"])
+    return external, ids
+
+
+def _snapshot(ledger, op):
+    # Aj verzie, evidované príkazy, platby a uzavreté kontroly musia zostať bezo zmeny.
+    with ledger.locked() as db:
+        contents = tuple(db.iterdump())
+    return (contents, _ticket_detail(ledger, op), ledger.read("audit"),
+            ledger.read("tickets"), ledger.read("report"))
+
+
+def _external_refunded(ledger, now, *, submitted=False):
+    external, ids = _external_pending(ledger, now)
+    if submitted:
+        _cmd(ledger, "submitted", dict(submitted_us=now - 8, attempted_minor=701), **ids)
+    pending = dict(reason="kontrola", effective_us=now - 8, upper_minor=701)
+    seq = _cmd(ledger, "unknown", dict(pending, evidence=_ev("check", at_us=now)), **ids)["detail"]["seq"]
+    receipt = dict(external_id="receipt", accepted_minor=701, accepted_odds="2",
+                   accepted_us=now - 6, evidence=_ev("accepted", at_us=now))
+    attached = dict(external, submission="accepted", details=receipt)
+    accepted = _cmd(ledger, "record_external", attached, **ids)["detail"]["seq"]
+    decision = _cmd(ledger, "decision", dict(result="refunded", cost_minor=701, decided_us=now - 5,
+                                            evidence=_ev("decision", at_us=now)), **ids)["detail"]
+    _cmd(ledger, "credit", dict(decision_seq=decision["seq"], cost_minor=701, gross_minor=701,
+                                fee_minor=0, credited_us=now - 4, evidence=_ev("refund", at_us=now)), **ids)
+    return ids, pending, seq, attached, accepted
+
+
+def test_external_refund_after_correction(tmp):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        ids, pending, seq, attached, accepted = _external_refunded(ledger, now)
+        receipt = attached["details"]
+        duplicate = _cmd(ledger, "record_external", attached, **ids)["detail"]
+        assert duplicate["duplicate"] and duplicate["seq"] == accepted
+        before = ledger.read("report")
+        _cmd_correct(ledger, seq, _ev("fix", at_us=now), dict(pending, upper_minor=702))
+
+    with Ledger(path, now=lambda: now) as ledger:
+        # Nové request_id aj aktuálne verzie: opakovanie musí rozpoznať samotný doklad.
+        retry = _cmd(ledger, "record_external", attached, **ids)
+        after = ledger.read("report")
+        assert after["totals_by_currency"] == before["totals_by_currency"], "Druhý odpis po vratke"
+        assert retry["detail"]["duplicate"]
+        assert ledger.read("report", {"as_of_seq": before["as_of_seq"]}) == before
+        current = _ticket_detail(ledger, ids["op"])["tickets"][0]
+        rebuilt = ledger.read("tickets", {"id": ids["ticket"]})["items"][0]
+        for ticket in (current, rebuilt):
+            assert (ticket["submission"], ticket["result"], ticket["hold_minor"]) == ("accepted", "refunded", 0)
+        audit = ledger.read("audit", {"ticket": ids["ticket"]})["items"]
+        replay, = [e for e in audit if e["data"].get("replays_seq") == accepted]
+        assert replay["kind"] == "record_external" and replay["evidence"] == receipt["evidence"]
+        assert replay["effective_us"] == receipt["accepted_us"]
+        assert retry["detail"]["seq"] == replay["seq"]
+        lines = [line for e in audit for line in e["entries"]]
+        assert [sum(line[k] for line in lines) for k in
+                ("cash", "held", "open_cost", "turnover", "settled_cost", "pnl")] == [0, 0, 0, 701, 701, 0]
+        changed = dict(receipt, accepted_odds="2.1")
+        correction = _cmd_correct(ledger, accepted, _ev("new", at_us=now), changed)["detail"]
+        again = _cmd(ledger, "record_external", dict(attached, details=changed), **ids)["detail"]
+        assert again["duplicate"] and again["seq"] == correction["seq"]
+        assert ledger.read("report")["totals_by_currency"] == before["totals_by_currency"]
+
+
+def test_stale_refund_transitions(tmp):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        ids, _, _, attached, _ = _external_refunded(ledger, now)
+        # Simuluj starú projekciu bez zmeny dokladov a účtovných položiek.
+        with ledger.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='unknown' WHERE id=?", (ids["ticket"],))
+            db.execute("UPDATE operations SET state='submission_unknown' WHERE id=?", (ids["op"],))
+
+    with Ledger(path, now=lambda: now) as ledger:
+        op = _ticket_detail(ledger, ids["op"])
+        t, = op["tickets"]
+        assert (op["state"], t["submission"], t["result"]) == ("submission_unknown", "unknown", "refunded")
+        totals, = ledger.read("report")["totals_by_currency"]
+        assert totals["turnover"] == totals["settled_cost"] == totals["refunds_cost_minor"] == 701
+        before = _snapshot(ledger, ids["op"])
+        reject = dict(reason="zamietnutie", effective_us=now, evidence=_ev("denied", at_us=now))
+        unknown = dict(reject, upper_minor=800)
+        weak = dict(attached["details"], accepted_minor=800, evidence=_ev("weak", "operator_attestation", now))
+        attempts = [
+            ("reject", reject), ("not_submitted", reject), ("unknown", unknown),
+            ("submitted", dict(submitted_us=now - 8)), ("accept", attached["details"]), ("accept", weak),
+            ("record_external", attached), ("record_external", dict(attached, details=weak)),
+            ("record_external", dict(attached, submission="rejected", details=reject)),
+            ("record_external", dict(attached, submission="unknown", details=unknown)),
+        ]
+
+        def blocked(pair):
+            action, data = pair
+            _expect_code(lambda: _cmd(ledger, action, data, **ids), "external_conflict", 409)
+
+        with ThreadPoolExecutor(4) as pool:
+            list(pool.map(blocked, attempts))
+        assert _snapshot(ledger, ids["op"]) == before
+        assert op["allowed_actions"] == []
+
+
+def test_refunded_attempt_replay(tmp, late):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        ids, pending, unknown, attached, _ = _external_refunded(ledger, now, submitted=True)
+        submitted, = ledger.read("audit", {"kind": "submitted"})["items"]
+        if late is None:
+            # Platná oprava prehrá neistotu ešte pred prijatím a vratkou.
+            _cmd_correct(ledger, unknown, _ev("first-fix", at_us=now), dict(pending, upper_minor=702))
+        else:
+            # Syntetická história: po účinnom prijatí ostal v audite ďalší
+            # pokus/verdikt. Starý correct presunul unknown za externý doklad.
+            with ledger.locked(write=True) as db:
+                tx = Transaction(db, "owner", request("correct", {}), now)
+                target = dict(ids, account=attached["account"])
+                facts = dict(ids, reason="starý doklad", effective_us=now - 7)
+                kind = late
+                if late == "unknown":
+                    tx.event("correct", {"target_seq": unknown}, **target, reverses=unknown)
+                    facts.update(upper_minor=702, corrects_seq=unknown)
+                elif late.startswith("external_"):
+                    kind = "record_external"
+                    facts["submission"] = late.removeprefix("external_")
+                elif late == "submitted":
+                    facts = dict(ids, submitted_us=now - 8)
+                seq = tx.event(kind, facts, **target, effective_us=now - 7, evidence=_ev("old", at_us=now))
+                if late == "unknown":
+                    tx.entry(seq, target["account"], ids["ticket"], kind="unknown_upper", held=702)
+                    db.execute("INSERT INTO holds VALUES (?, 'unknown_upper', 702, ?, NULL)", (ids["ticket"], now))
+                    db.execute("UPDATE tickets SET submission='unknown' WHERE id=?", (ids["ticket"],))
+                tx.finish()
+                db.execute("INSERT INTO commands VALUES (?, 'owner', ?, ?, '{}')", (tx.request_id, "0" * 64, now))
+
+    with Ledger(path, now=lambda: now) as ledger:
+        before = _snapshot(ledger, ids["op"])
+        totals, = ledger.read("report")["totals_by_currency"]
+        assert totals["turnover"] == totals["settled_cost"] == totals["refunds_cost_minor"] == 701
+        replacement = dict(submitted_us=now - 8, attempted_minor=7401)
+        if late is None:
+            _cmd_correct(ledger, submitted["seq"], _ev("fix", at_us=now), replacement)
+            t, = _ticket_detail(ledger, ids["op"])["tickets"]
+            assert (t["submission"], t["result"], t["attempted_minor"]) == ("accepted", "refunded", 7401)
+            assert t["hold_minor"] == t["open_minor"] == 0
+            assert ledger.read("report")["totals_by_currency"] == [totals]
+            return
+        if late == "unknown":
+            op = _ticket_detail(ledger, ids["op"])
+            assert op["allowed_actions"] == [] and op["tickets"][0]["hold_minor"] == 702
+            weak = _ev("weak", "operator_attestation", now)
+            _expect_code(lambda: _cmd_correct(ledger, submitted["seq"], weak, replacement), "external_conflict", 409)
+            assert _snapshot(ledger, ids["op"]) == before
+        _expect_code(lambda: _cmd_correct(ledger, submitted["seq"], _ev("fix", at_us=now), replacement),
+                     "external_conflict", 409)
+        assert _snapshot(ledger, ids["op"]) == before
+
+
+def test_stale_manual_check(tmp, resolved):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        ids, _, _, _, _ = _external_refunded(ledger, now)
+        if resolved:
+            for review in _ticket_detail(ledger, ids["op"])["reviews"]:
+                _cmd(ledger, "resolve_review", dict(review=review["id"], reason="overené",
+                                                   evidence=_ev("verified", at_us=now)), **ids)
+        with ledger.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='unknown' WHERE id=?", (ids["ticket"],))
+            db.execute("UPDATE operations SET state='submission_unknown' WHERE id=?", (ids["op"],))
+        assert _ticket_detail(ledger, ids["op"])["allowed_actions"] == []
+        for rows in (ledger.read("actions")["items"], ledger.read("overview")["alerts"]):
+            items = [i for i in rows if i["ticket_id"] == ids["ticket"]]
+            assert items and all((i["review_id"] is None) == resolved for i in items)
+            for item in items:
+                text = item["exact_next_manual_check"].lower()
+                assert "účtovn" in text and "audit" in text
+                assert not any(word in text for word in ("accept", "reject", "not_submitted", "resolve_review"))
+                assert item["auto_retry_allowed"] is False
+
+
+def test_resolved_terms_after_replay(tmp):
+    f = Flow(tmp)
+    try:
+        f.ready()
+        now = f.clock.us()
+        pending = dict(reason="neisté", effective_us=now, upper_minor=4760)
+        seq = f.act("unknown", 0, **pending, evidence=f.evidence("check"))["seq"]
+        native = dict(zip(("bookmaker", "source", "fixture", "market_id", "selection_id", "outcome"),
+                          f.selection["legs"][0]), description="test")
+        receipt = dict(external_id="test", accepted_minor=4759, accepted_odds="2.2", accepted_us=now)
+        accepted = f.act("record_external", 0, account=f.accounts[0], submission="accepted", native=native,
+                         snapshot=dict(sport="soccer", home="A", away="B", canonical_market="h2h"),
+                         details=dict(receipt, evidence=f.evidence("accepted")))["seq"]
+        decision = f.act("decision", 0, result="refunded", cost_minor=4759, decided_us=now,
+                         evidence=f.evidence("refund"))
+        f.act("credit", 0, decision_seq=decision["seq"], cost_minor=4759, gross_minor=4759,
+              fee_minor=0, credited_us=now, evidence=f.evidence("paid"))
+        f.act("not_submitted", 1, reason="bez pokusu", effective_us=now, evidence=f.evidence("second"))
+        reviews = f.detail()["reviews"]
+        assert sorted(r["reason"] for r in reviews) == ["terms_changed", "unknown"]
+        for r in reviews:
+            f.act("resolve_review", 0, review=r["id"], reason="overené", evidence=f.evidence("resolved"))
+        assert f.detail()["state"] == "fully_refunded" and f.detail()["allowed_actions"] == ["close"]
+        f.act("close")
+        before = f.detail()
+        report = f.co.store.read("report")
+        assert report["totals_by_currency"][0]["refunds_cost_minor"] == 4759
+        f.refresh(1)
+        result = f.co.command(f.cmd("correct", 0, target_seq=seq, reason="spresnenie", evidence=f.evidence("fix"),
+                                    replacement=dict(pending, upper_minor=4761)))
+        after = f.detail()
+        assert not after["reviews"], [r["reason"] for r in after["reviews"]]
+        assert after["state"] == result["state"] == "closed" and after["closed_us"] == before["closed_us"]
+        assert after["allowed_actions"] == result["allowed_actions"] == []
+        assert after["tickets"][0]["hold_minor"] == after["tickets"][0]["open_minor"] == 0
+        assert f.co.store.read("report")["totals_by_currency"] == report["totals_by_currency"]
+        f.act("correct", 0, target_seq=accepted, reason="iný kurz", evidence=f.evidence("new"),
+              replacement=dict(receipt, accepted_odds="2.21"))
+        changed = f.detail()
+        assert changed["state"] == "recovery_required" and changed["closed_us"] is None
+        assert [r["reason"] for r in changed["reviews"]].count("terms_changed") == 1
+        assert changed["allowed_actions"] == ["resolve_review"]
+    finally:
+        f.co.close()
+
+
+def test_external_unknown_and_rejection_after_correction(tmp):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        external, ids = _external_pending(ledger, now)
+        pending = dict(reason="kontrola", effective_us=now - 8, upper_minor=701)
+        seq = _cmd(ledger, "unknown", dict(pending, evidence=_ev("check", at_us=now)), **ids)["detail"]["seq"]
+        later = dict(pending, effective_us=now - 7, upper_minor=710, evidence=_ev("later", at_us=now))
+        _cmd(ledger, "record_external", dict(external, submission="unknown", details=later), **ids)
+        reviews = _ticket_detail(ledger, ids["op"])["reviews"]
+        _cmd_correct(ledger, seq, _ev("fix", at_us=now), dict(pending, upper_minor=702))
+        assert ledger.read("report")["totals_by_currency"][0]["unknown_volume_minor"] == 710
+        assert _acc(ledger, external["account"])["held"] == 710
+        assert _ticket_detail(ledger, ids["op"])["reviews"] == reviews
+        rejected = dict(reason="odmietnuté", effective_us=now - 6, evidence=_ev("rejected", at_us=now))
+        _cmd(ledger, "record_external", dict(external, submission="rejected", details=rejected), **ids)
+        _cmd_correct(ledger, seq, _ev("fix-again", at_us=now), dict(pending, upper_minor=711))
+        ticket = _ticket_detail(ledger, ids["op"])["tickets"][0]
+        assert ticket["submission"] == "rejected" and ticket["hold_minor"] == 0
+        assert ledger.read("report")["totals_by_currency"][0]["rejected"] == 1
+
+
+def test_external_attempt_correction_rollback(tmp):
+    now = 1_700_000_000_000_000
+    path = tmp / "book.db"
+    migrate(None, path, now=now - 11)
+    with Ledger(path, now=lambda: now) as ledger:
+        external, ids = _external_pending(ledger, now)
+        seq = _cmd(ledger, "submitted", dict(submitted_us=now - 8), **ids)["detail"]["seq"]
+        receipt = dict(external_id="receipt", accepted_minor=701, accepted_odds="2", submitted_us=now - 8,
+                       accepted_us=now - 6, evidence=_ev("accepted", at_us=now))
+        _cmd(ledger, "record_external", dict(external, submission="accepted", details=receipt), **ids)
+        audit = ledger.read("audit")
+        original = _ticket_detail(ledger, ids["op"])
+        _expect_code(lambda: _cmd_correct(ledger, seq, _ev("late", at_us=now), dict(submitted_us=now - 5)),
+                     "invalid_request", 422)
+        assert ledger.read("audit") == audit and _ticket_detail(ledger, ids["op"]) == original
+        _cmd_correct(ledger, seq, _ev("earlier", at_us=now), dict(submitted_us=now - 7))
+        event = ledger.read("audit", {"kind": "record_external"})["items"][0]
+        assert event["data"]["submitted_us"] == now - 7
+
+
+def test_rejected_attempt(tmp, external_verdict):
+    now = 1_700_000_000_000_000
+    for amount in (701, 703):
+        path = tmp / f"book-{amount}.db"
+        migrate(None, path, now=now - 11)
+        with Ledger(path, now=lambda: now) as ledger:
+            external, ids = _external_pending(ledger, now)
+            attempt = dict(submitted_us=now - 8, attempted_minor=701)
+            seq = _cmd(ledger, "submitted", attempt, **ids)["detail"]["seq"]
+            rejected = dict(effective_us=now - 6, reason="zamietnuté", attempted_minor=amount,
+                            evidence=_ev("reject", at_us=now))
+            if external_verdict:
+                cmd = dict(external, submission="rejected", details=rejected)
+                verdict = _cmd(ledger, "record_external", cmd, **ids)
+            else:
+                verdict = _cmd(ledger, "reject", rejected, **ids)
+            original = verdict["detail"]["seq"]
+            replacement = dict(attempt, attempted_minor=702)
+            before = _snapshot(ledger, ids["op"])
+            if amount != attempt["attempted_minor"]:
+                _expect_code(lambda: _cmd_correct(ledger, seq, _ev("fix", at_us=now), replacement),
+                             "external_conflict", 409)
+                assert _snapshot(ledger, ids["op"]) == before
+                continue
+            _cmd_correct(ledger, seq, _ev("fix", at_us=now), replacement)
+            audit = ledger.read("audit", {"ticket": ids["ticket"]})["items"]
+            old, = [e for e in audit if e["seq"] == original]
+            replay, = [e for e in audit if e["data"].get("replays_seq") == original]
+            assert replay["data"]["attempted_minor"] == 702 and old["data"]["attempted_minor"] == 701
+            assert replay["evidence"] == old["evidence"] == rejected["evidence"]
+            assert replay["kind"] == old["kind"] and replay["effective_us"] == old["effective_us"]
+            op = _ticket_detail(ledger, ids["op"])
+            assert op["state"] == "recovery_required" and op["allowed_actions"] == ["resolve_review"]
+            assert op["tickets"][0]["attempted_minor"] == 702 and op["tickets"][0]["hold_minor"] == 0
+            totals, = ledger.read("report")["totals_by_currency"]
+            assert (totals["rejected_volume_minor"], totals["turnover"]) == (702, 0)
+
+
+def _pending_legacy(tmp, now):
+    source, path = tmp / "v1.db", tmp / "v2.db"
+    store = BetStore(source, now=lambda: 1_700_000_000., resolve=_resolve)
+    for book in ("fortuna", "tipsport"):
+        store.set_available(book, 100.)
+    try:
+        store.add_bet(_payload(key="pending-history", stakes=(20., 21.)))
+    finally:
+        _ROWS.pop(("pending-history", 123.), None)
+    migrate(source, path, now=now)
+    return path
+
+
+def _legacy_attempt(action, now):
+    if action == "submitted":
+        return dict(submitted_us=now - 8, attempted_minor=2000)
+    return dict(reason="kontrola", effective_us=now - 8, upper_minor=2000, evidence=_ev("check", at_us=now))
+
+
+def _legacy_resolution(action, now):
+    ev = _ev("legacy", "legacy", now)
+    if action == "legacy_exclude":
+        return dict(reason="vylúčené", evidence=ev)
+    return dict(accept=dict(external_id="old", accepted_minor=2000, accepted_odds="2.1",
+                            accepted_us=now - 6, evidence=ev),
+                decisions=[dict(result="refunded", decided_us=now - 5, cost_minor=2000, evidence=ev)],
+                credits=[dict(decision_index=0, credited_us=now - 4, cost_minor=2000, gross_minor=2000,
+                              fee_minor=0, evidence=ev)])
+
+
+def test_pending_legacy_transitions(tmp):
+    now = 1_700_000_001_000_000
+    with Ledger(_pending_legacy(tmp, now), now=lambda: now) as ledger:
+        op = ledger.read("operations")["items"][0]["id"]
+        detail = _ticket_detail(ledger, op)
+        assert detail["allowed_actions"] == ["legacy_confirm", "legacy_exclude"]
+        t = detail["tickets"][0]
+        assert (t["legacy_status"], t["submission"], t["hold_minor"]) == ("unreviewed", "unknown", 2000)
+        item, = [i for i in ledger.read("actions")["items"] if i["ticket_id"] == t["id"]]
+        check = item["exact_next_manual_check"]
+        assert "legacy_confirm" in check and "legacy_exclude" in check and "reject" not in check
+        before = _snapshot(ledger, op)
+        for action in ("unknown", "submitted"):
+            _expect_code(lambda: _cmd(ledger, action, _legacy_attempt(action, now), op=op, ticket=t["id"]),
+                         "invalid_transition", 409)
+            assert _snapshot(ledger, op) == before
+
+
+def test_legacy_history(tmp, action, resolution):
+    now = 1_700_000_001_000_000
+    path = _pending_legacy(tmp, now)
+    with Ledger(path, now=lambda: now) as ledger:
+        op = ledger.read("operations")["items"][0]["id"]
+        t = _ticket_detail(ledger, op)["tickets"][0]
+        ids = dict(op=op, ticket=t["id"])
+        attempt = _legacy_attempt(action, now)
+        # Staršie verzie pri týchto dvoch príkazoch nečítali legacy_map.
+        with patch.object(receipts, "_legacy_row", return_value=None):
+            seq = _cmd(ledger, action, attempt, **ids)["detail"]["seq"]
+        data = _legacy_resolution(resolution, now)
+        resolved = _cmd(ledger, resolution, data, **ids)["detail"]["seq"]
+
+    with Ledger(path, now=lambda: now) as ledger:
+        detail = _ticket_detail(ledger, op)
+        ticket = detail["tickets"][0]
+        confirmed = resolution == "legacy_confirm"
+        assert ticket["submission"] == ("accepted" if confirmed else "not_submitted")
+        assert ticket["hold_minor"] == ticket["open_minor"] == 0
+        assert detail["state"] == "submission_unknown"  # druhá noha ešte čaká
+        assert {"legacy_confirm", "legacy_exclude"} <= set(detail["allowed_actions"])
+        totals, = ledger.read("report")["totals_by_currency"]
+        assert totals["turnover"] == totals["refunds_cost_minor"] == (2000 if confirmed else 0)
+        replacement = dict(attempt)
+        replacement["upper_minor" if action == "unknown" else "attempted_minor"] = 2001
+        replacement.pop("evidence", None)
+        before = _snapshot(ledger, op)
+        for kind in ("account_history", "operator_attestation"):
+            _expect_code(lambda: _cmd_correct(ledger, seq, _ev("fix", kind, now), replacement),
+                         "invalid_transition", 409)
+            assert _snapshot(ledger, op) == before
+        if confirmed:
+            # Hranica sa týka skoršieho pokusu, samotné potvrdenie ostáva opraviteľné.
+            _cmd_correct(ledger, resolved, _ev("proof", "legacy", now), dict(data["accept"], accepted_us=now - 7))
+            assert _ticket_detail(ledger, op)["tickets"][0]["accepted_us"] == now - 7
+            assert ledger.read("report")["totals_by_currency"] == [totals]
+
+
 def run():
     # samostatné adresáre (migrate má rád existujúci 0700 adresár)
     def _case(fn, name):
@@ -401,6 +815,21 @@ def run():
 
     _case(lambda b: test_v1_settled_win_migration(b), "v1-settled-win")
     _case(lambda b: test_integrated_book_direct(b), "integrated-book-15.2")
+    _case(test_external_refund_after_correction, "external-refund-after-correction")
+    _case(test_external_unknown_and_rejection_after_correction, "external-unknown-rejection")
+    _case(test_external_attempt_correction_rollback, "external-attempt-rollback")
+    _case(test_stale_refund_transitions, "stale-refund-transitions")
+    for late in (None, "unknown", "submitted", "reject", "not_submitted", "external_unknown", "external_rejected"):
+        _case(lambda b: test_refunded_attempt_replay(b, late), f"refunded-replay-{late or 'valid'}")
+    _case(lambda b: test_stale_manual_check(b, False), "stale-manual-review")
+    _case(lambda b: test_stale_manual_check(b, True), "stale-manual-no-review")
+    _case(test_resolved_terms_after_replay, "resolved-terms-after-replay")
+    _case(test_pending_legacy_transitions, "pending-legacy-transitions")
+    for act in ("unknown", "submitted"):
+        for resolution in ("legacy_confirm", "legacy_exclude"):
+            _case(lambda b: test_legacy_history(b, act, resolution), f"{act}-{resolution}")
+    _case(lambda b: test_rejected_attempt(b, False), "rejected-attempt")
+    _case(lambda b: test_rejected_attempt(b, True), "external-rejected-attempt")
     print("§15.1–2 história prešla")
 
 
