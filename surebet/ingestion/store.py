@@ -1219,7 +1219,8 @@ class OddsStore:
         return dropped
 
     def changes(self, bookmaker: str, source: str, epoch: str | None = None, after: int | None = None,
-                now: float | None = None, *, market_level: bool = False, coop_health: bool = False) -> Batch | None:
+                now: float | None = None, *, market_level: bool = False, coop_health: bool = False,
+                coop_pause: int = 0) -> Batch | None:
         """Dávka pre čitateľa s kurzorom (epoch, after): delta, ak sa dá nadviazať, inak snapshot.
         None = taký zdroj store nepozná.
         Odstránený a medzi dvoma odbermi znovu pridaný zápas delta nesie v `removed` aj vo `fixtures`
@@ -1237,9 +1238,12 @@ class OddsStore:
             # predĺžiť život o ďalšie celé ttl (inak by scanner veril dátam dlhšie než zberač).
             ttl = max(0.1, src.health.ttl - (now - src.received)) if usable else src.health.ttl
             if coop_health:
-                from ..coop.health import public_state
-                state = public_state(src.health, gap=bool(src.gap), silent=src.health.usable and not usable)
-                health = Health(usable, state, (), ttl)
+                from ..coop.health import generation, project_health
+                health = project_health(src.health, usable, ttl, gap=bool(src.gap), pauses=coop_pause)
+                if coop_pause == 2 and health.state == "backoff" and generation(health) and src.at > 0:
+                    # Rereading the same veto after expiry is not a newer producer
+                    # observation. A restored clear is dated by the actual deadline.
+                    now = src.at
             else:
                 health = Health(usable, src.health.state if usable else "unusable", reasons, ttl)
             if (epoch != self.id or after is None

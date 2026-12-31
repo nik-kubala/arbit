@@ -719,29 +719,47 @@ class FortunaAdapter(BaseHttpAdapter):
         raw_state = str(status.get("state") or "").upper()
         if cooperative and (http._access_stopped() or http_stat.get("terminal")):
             return Health(False, "stopped", (), HEALTH_TTL)
+        t = self.clock() if now is None else now
         paused = callable(getattr(http, "paused", None)) and http.paused()
         if paused or (cooperative and raw_state == "PAUSED"):
-            reason = (getattr(http, "pause_reason", None) if paused else http_stat.get("pause_reason")) or "HTTP pauza"
-            if (cooperative and not http._access_stopped()
-                    and reason in ("uložený backoff", "adaptívne spomalenie", "HTTP 503")):
-                return Health(False, "backoff", (), HEALTH_TTL)
-            return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
+            reported = http_stat.get("pause_reason")
+            reason = getattr(http, "pause_reason", None) if paused else reported
+            if cooperative:
+                from ...coop.health import TransportPause
+                # AdaptiveRate can brake before _sync_rate publishes the first HTTP reason.
+                # An identified pause without a proven scope must hold both peers.
+                proof, generation = http.coop_pause_snapshot(
+                    http_stat.get("paused_until"), observed_at=t if reason is None else None)
+                temporary = (None, "uložený backoff", "adaptívne spomalenie", "HTTP 503")
+                if (http._access_stopped() or reported not in temporary or reason not in temporary
+                        or (reason is None and not generation)):
+                    return Health(False, "stopped", (), HEALTH_TTL)
+                return TransportPause(False, "backoff", (), HEALTH_TTL, *(proof or ("hold", 0., 0.)), generation)
+            return Health(False, "paused", (f"blokované: {reason or 'HTTP pauza'}",), HEALTH_TTL)
         if http_stat.get("terminal"):
             reason = http_stat.get("pause_reason") or "HTTP klient je zastavený"
             return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
         if raw_state == "PAUSED":
             reason = http_stat.get("pause_reason") or "HTTP klient je v pauze"
             return Health(False, "paused", (reason,), HEALTH_TTL)
+
+        def report(usable: bool, state: str, reasons: tuple[str, ...] = ()) -> Health:
+            unpaused = getattr(http, "coop_unpaused", None)
+            if cooperative and callable(unpaused) and (proof := unpaused(http_stat, t)):
+                from ...coop.health import TransportPause
+                since, pause = proof
+                return TransportPause(usable, state, reasons, HEALTH_TTL, "clear", since, t + HEALTH_TTL, pause)
+            return Health(usable, state, reasons, HEALTH_TTL)
+
         if raw_state == "ERROR":
             reasons = tuple(str(r) for r in (status.get("reasons") or ()) if r)
             if cooperative and http_stat.get("terminal") is False:
-                return Health(False, "stale", reasons, HEALTH_TTL)
+                return report(False, "stale", reasons)
             return Health(False, "error", reasons or ("chyba PRE-MATCH štruktúry",), HEALTH_TTL)
-        t = self._clock() if now is None else now
         if raw_state in ("OK", "DEGRADED"):
             degraded = _prematch_degraded_reasons(status, ready=self._ready, now=t)
             if degraded:
-                return Health(True, "degraded", degraded, HEALTH_TTL)
+                return report(True, "degraded", degraded)
             if raw_state == "DEGRADED":
                 sports = status.get("sports") if isinstance(status.get("sports"), dict) else {}
                 tournaments = status.get("tournaments") if isinstance(status.get("tournaments"), dict) else {}
@@ -758,8 +776,8 @@ class FortunaAdapter(BaseHttpAdapter):
                                         or t_pending > 0 or t_never > 0 or sp_pending > 0))
                     or (prematch > 0 and fresh == 0 and overdue == 0)
                 ):
-                    return Health(True, "syncing", (), HEALTH_TTL)
-            return Health(True, "ok", (), HEALTH_TTL)
+                    return report(True, "syncing")
+            return report(True, "ok")
         state = raw_state.lower()
         if not state:
             state = "ok" if self._cycle_at else "syncing"

@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
 import secrets
+import stat
 import threading
 import time
 from collections import Counter, OrderedDict
@@ -25,10 +28,11 @@ from ..ingestion.refresh import (
 from ..ingestion.registry import infos
 from ..ingestion.store import APPLIED, OddsStore
 from ..ingestion.transport.http import PaidResponse, PaidStart
+from ..ingestion.transport.rate import pause_covers
 from .authority import (
-    Authority, BACKSTOP, GRANT_TTL, MAX_LAG_MS, MAX_STARTS, PRIMARY, PRIMARY_ADVANTAGE_MS, SEND_WINDOW, policy,
+    Authority, BACKSTOP, GRANT_TTL, LEASE, MAX_LAG_MS, MAX_STARTS, PRIMARY, PRIMARY_ADVANTAGE_MS, SEND_WINDOW, policy,
 )
-from .health import READY, public_state
+from .health import READY, clear_evidence, generation, identified, pause_evidence, public_state
 from .markets import Catalogue, MAX_AGE, cell_key, coverage_hash, fixture_key, market_key, project
 from .protocol import _unique, socket_time
 from .schema import identifier, native, number, registered, require, validate
@@ -44,24 +48,33 @@ class Gate:
         return bool(self(book, refresh=True))
 
     def __call__(self, book, *, refresh=False):
-        return self.decision(book, refresh=refresh)[1]
+        status, cap = self.decision(book, refresh=refresh)
+        return cap if status == "ready" else None
 
     def decision(self, book, *, refresh=False):
         """Only positive evidence of an access restriction latches a STOP.
 
-        Check independent vetoes even if another input is unreadable. A missing
-        guard or an uncertain policy must prevent *both* owners from starting.
+        Check independent vetoes even if another input is unreadable. Only
+        absence of the local approval in an existing directory is host-local.
         """
         if not registered(book) or book not in self.stops:
             return "hold", None
         stop = self.stops[book]
         valid = False
         try:
-            valid = stop.parent.is_dir() and self.approval.is_file()
+            valid = stop.parent.is_dir()
             stop.lstat()
             return "stop", None
         except FileNotFoundError:
             pass
+        except OSError:
+            valid = False
+        approved = False
+        try:
+            approved = stat.S_ISREG(self.approval.lstat().st_mode)
+            valid = valid and approved
+        except FileNotFoundError:
+            valid = valid and self.approval.parent.is_dir()
         except OSError:
             valid = False
         try:
@@ -74,7 +87,8 @@ class Gate:
         try:
             states = json.loads(self.sites.read_bytes())
             state = states["sites"].get(book, {"state": "enabled"})["state"]
-            if state in ("denied", "auth_required", "rate_limited", "challenge", "denied_403"):
+            if state in ("denied", "auth_required", "rate_limited", "challenge", "denied_403",
+                         "stop", "stopped", "access_stop", "manual_stop"):
                 return "stop", None
             valid = valid and type(states["version"]) is int and states["version"] == 1 and state == "enabled"
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
@@ -86,7 +100,7 @@ class Gate:
                 return "stop", None
             if (valid and central.authoritative_source == "bookmakers.json" and central.permits(book)
                     and row.enabled and (not refresh or row.revalidation_enabled and row.revalidation_max_per_scan)):
-                return "ready", row.effective_ceiling_rps
+                return ("ready" if approved else "unapproved"), row.effective_ceiling_rps
         except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
             pass
         return "hold", None
@@ -138,13 +152,15 @@ class _Write:
 
 class Producer:
     """Talk to a fixed local wire export. Neither URLs nor its credentials leave this host."""
+    pauses = False
     _write: _Write | None = None
     _fresh = False
 
-    def __init__(self, book, port, source, token):
+    def __init__(self, book, port, source, token, *, pauses=False):
         require(registered(book) and type(port) is int and 0 < port < 65536)
         require(source in ("prematch", "prematch-cdp") and token)
         self.source = source
+        self.pauses = pauses
         self.info = infos()[book]
         self.url = f"http://127.0.0.1:{port}"
         self.http = _Loopback()
@@ -172,6 +188,8 @@ class Producer:
     def changes(self):
         write, self._write, self._fresh = self._write, None, False
         params = dict(bookmaker=self.info.bookmaker, source=self.source, coop_health=1, **self.cursor)
+        if self.pauses:
+            params["coop_pause"] = 2
         self.cursor = {}  # on any loss the next read must start with a snapshot
         batch, _ = wire.read_changes(self.http, self.url + wire.PREFIX + "changes",
                                      params, self.headers, (.25, 2.))
@@ -319,7 +337,7 @@ class _Issued:
 class Worker:
     """One heartbeat and a single ordered data pump per book; permits never wait on a batch."""
     def __init__(self, book, gate, call, producer, *, authority=None, clock=time.time, can_refresh=None,
-                 state=None, monotonic=time.monotonic):
+                 state=None, budget_wait=None, monotonic=time.monotonic):
         require(registered(book))
         self.book, self.gate, self.call, self.clock = book, gate, call, clock
         self.producer, self.authority = producer, authority
@@ -335,19 +353,54 @@ class Worker:
         self.catalogue = Catalogue()
         self.lease = {}
         self._admitted = (None, None)
+        self._budget_wait, self._waiting = budget_wait, (None, None)
         self._stop = threading.Event()
         self._pause_file = state / f"{book}.backoff" if state else None
         self._backoff = bool(self._pause_file and self._pause_file.exists())
+        self._backoff_at, self._pause_id = self._saved_backoff() if self._backoff else (0., None)
+        self._saved = self._backoff_at, self._pause_id
+        self._paused_until = 0.
+        self._last_pause = None
         self._withdraw_until = self._last_data = 0.
         self._sent, self._handled = {}, None
         self._retired = set()
         self._epoch, self._seq = None, 0
 
-    def _allowed(self, *, poll=False):
-        status, cap = policy(self.gate, self.book)
+    def _saved_backoff(self):
+        """Last reported backoff and its pause. An unknown one outlasts every later report."""
+        try:
+            at, *pause = json.loads(self._pause_file.read_bytes())
+            require(number(at) and at > 0 and len(pause) <= 1 and all(map(identified, pause)))
+            if self._budget_wait and self.book == "fortuna":
+                require(len(pause) == 1)
+            return at, *(pause or (None,))
+        except (OSError, ValueError, TypeError, RecursionError):
+            return math.inf, None
+
+    def _save_backoff(self):
+        # Truncate in place: a failed write must leave an unknown time, never an older one.
+        with self._pause_file.open("w") as f:
+            json.dump([self._backoff_at, *([self._pause_id] if self._pause_id else [])], f)
+            f.flush()
+            os.fsync(f.fileno())
+        self._saved = self._backoff_at, self._pause_id
+
+    def _note_backoff(self, at, pause):
+        """Hold for the latest pause. A report of an earlier one cannot replace it."""
+        self._backoff_at = max(self._backoff_at, at)
+        if not self._backoff or pause_covers(pause, self._pause_id):
+            self._pause_id = pause
+        elif pause != self._pause_id and not pause_covers(self._pause_id, pause):
+            self._backoff_at = math.inf  # unrelated pauses: the end of one never proves the end of the other
+        self._backoff = True
+        if self._pause_file and (self._saved != (self._backoff_at, self._pause_id) or not self._pause_file.exists()):
+            self._save_backoff()
+
+    def _allowed(self, *, poll=False, decision=None):
+        status, cap = decision or policy(self.gate, self.book)
         if status == "stop":
             self._stop.set()
-        if (status == "ready" and not self._stop.is_set() and (poll or not self._backoff)
+        if (status == "ready" and not self._stop.is_set() and (poll or not (self._backoff or self._paused_until))
                 and number(cap) and .05 <= cap <= 100):
             return cap
         return None
@@ -379,18 +432,41 @@ class Worker:
         # A failed heartbeat must not leave the previous admission open.
         previous = self._native_fence
         self._native_fence = None
-        cap, now = self._allowed(), self.clock()
+        decision = policy(self.gate, self.book)
+        cap, now = self._allowed(decision=decision), self.clock()
         if self._native and (incompatible or not cap or not self._stable(now, self._mono())
                              or not self._compatible() or not self._stable(self.clock(), self._mono())):
             self._issued.clear()
             self.lease = {"fence": None}
             cap = None
-        lag = int(max(0, now - self._last_data) * 1000) if cap and self.lease.get("fence") else 0
+        start = self._last_data
+        leased = self.lease.get("fence")
+        if self._budget_wait:
+            # A clock correction or long sleep can leave a stale worker timer.
+            # The authority separately fences all work and drains on clock faults.
+            if self._withdraw_until > now + 15:
+                self._withdraw_until = 0.
+            if leased and not self.lease["since"] <= now <= self.lease["until"] + LEASE:
+                leased = None
+            if leased:
+                wait, joined = self._budget_wait(self.book)
+                start += wait
+                if self._waiting[0] == leased:
+                    start = min(start, self._waiting[1])
+                    # A paid slow first response needs a chance to complete.
+                    # Bound the grace to one outstanding interval; subsequent
+                    # starts cannot reset it. No price or data TTL is extended.
+                    if not joined or not self.lease["seq"]:
+                        start += 8.
+        lag = int(max(0, now - start) * 1000) if cap and leased else 0
         if lag >= MAX_LAG_MS:
             self._withdraw_until = now + 15
         status = "offline" if now < self._withdraw_until else "ready"
         if not cap:
             status = "stop" if self._stop.is_set() else "hold"
+            if (self._budget_wait and status == "hold" and not self._backoff
+                    and (decision[0] == "unapproved" or (decision[0] == "ready" and self._paused_until))):
+                status = "offline"
         body = {"book": self.book, "instance": self.instance, "status": status,
                 "ceiling": cap or 1., "lag_ms": min(lag, 3600000)}
         if self._native:
@@ -422,6 +498,8 @@ class Worker:
             return False
         if self._admitted[0] != lease["fence"]:
             self._admitted = lease["fence"], self.clock()
+        if self._budget_wait and self._waiting[0] != lease["fence"]:
+            self._waiting = lease["fence"], self.clock()
         return True
 
     def _native_ready(self, fence):
@@ -476,6 +554,8 @@ class Worker:
         start = PaidStart(result["grant_id"], self.book, node, self.instance, fence, purpose, ticket,
                           admitted, result["granted_at"])
         self._issued[start.id] = _Issued(start, received_tick, target)
+        if self._budget_wait and self._waiting[0] != fence:
+            self._waiting = fence, admitted
         return start
 
     def valid(self, fence, *, paid=None):
@@ -598,6 +678,7 @@ class Worker:
             return 0
         self._seq += 1
         self._last_data = self.clock()
+        self._waiting = (None, None)
         if len(self._sent) > 250000:
             self._sent = {key: at for key, at in self._sent.items() if self._last_data - at <= MAX_AGE}
         for r in rows:
@@ -618,7 +699,8 @@ class Worker:
 
     def pump(self):
         lease = self.lease
-        if not self._allowed(poll=True) or not (lease.get("fence") or self.authority or self._backoff):
+        if not self._allowed(poll=True) or not (lease.get("fence") or self.authority or self._backoff
+                                                or self._paused_until):
             return 0
         if self._native:
             with self._admission_lock:
@@ -636,7 +718,7 @@ class Worker:
         self._seq = max(self._seq, lease.get("seq", 0))
         if not self._withdraw():
             return 0
-        ticket = lease.get("verify") if not self._backoff else None
+        ticket = lease.get("verify") if not (self._backoff or self._paused_until) else None
         receipt = verified = asked = None
         if ticket and ticket["id"] != self._handled and self.can_refresh(self.book):
             if self._native and not self.valid(lease["fence"]):
@@ -660,19 +742,43 @@ class Worker:
         now = self.clock()
         state = public_state(batch.health)
         if state == "backoff":
-            self._backoff = True
+            proof = pause_evidence(self.book, batch.health) if self._budget_wait else None
+            if proof:
+                # The producer remains ineligible until it reports the end of
+                # the pause. A pair timer is independent of every open-ended veto.
+                scope, started, until = proof
+                self._paused_until = max(self._paused_until, until)
+                if self._backoff:
+                    self._note_backoff(batch.at, generation(batch.health))
+                if scope == "pair" and self._last_pause != (batch.epoch, proof):
+                    self.call("pause", dict(book=self.book, seconds=until - started))
+                    self._last_pause = batch.epoch, proof
+                self.heartbeat()
+                return 0
             try:
-                if self._pause_file and not self._pause_file.exists():
-                    self._pause_file.touch(exist_ok=False)
+                self._note_backoff(batch.at, generation(batch.health))
             finally:
                 self.heartbeat()
             return 0
-        if (self._backoff and state in READY | {"stale", "syncing"}
+        if (self._paused_until and self._paused_until <= batch.at and 0 <= now - batch.at < batch.health.ttl
+                and state in READY | {"stale", "syncing"}):
+            self._paused_until = 0.
+        clear = clear_evidence(self.book, batch.health) if self._budget_wait else None
+        cleared = bool(clear and not self._paused_until and self._backoff_at <= clear[0] <= batch.at
+                       and clear[0] <= now < clear[1] <= batch.at + 300)
+        if not self._budget_wait:
+            recovered = state in READY | {"stale", "syncing"}
+        elif self.book == "fortuna" or self._pause_id:
+            # An unidentified Fortuna hold cannot be cleared by two missing identities.
+            recovered = cleared and pause_covers(generation(batch.health), self._pause_id)
+        else:
+            recovered = state in READY and not generation(batch.health)
+        if (self._backoff and recovered and self._backoff_at <= batch.at
                 and 0 <= now - batch.at < batch.health.ttl):
             # Only a current producer report can end a transport pause.
             if self._pause_file:
                 self._pause_file.unlink(missing_ok=True)
-            self._backoff = False
+            self._backoff, self._pause_id = False, None
             return 0
         if state not in READY:
             if state == "stopped":

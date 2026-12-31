@@ -57,7 +57,8 @@ Každé rozhranie je označené štítkom:
 ## PREMATCH – lokálny stav pre koordináciu
 
 Voliteľný `python -m surebet.coop` spája lokálne exporty cez [protokol `coop/3`](COOPERATIVE_PREMATCH.md).
-Proxmox2 prideľuje prenájom po stávkovkách. Každý štart potrebuje povolenie; verejné pozorovania a stiahnutia
+V základnom režime prideľuje prenájom po stávkovkách iba proxmox2. Pri voliteľnom prevzatí tak robí počas spojenia; po spárovaní
+a strate spojenia prideľuje každý uzol sám sebe, iba v medziach svojho podielu. Každý štart potrebuje povolenie; verejné pozorovania a stiahnutia
 majú spoločné poradie v rámci prenájmu. Mac číta prijaté zmeny cez `pull`. Každý uzol klasifikuje lokálne
 a používa vlastný C4 `refresh`. Cez VPN idú len odtlačky identít, ceny, časy, zdravie a riadenie práce.
 
@@ -65,8 +66,22 @@ Pri `GET /odds/v1/changes?…&coop_health=1` export `OddsStore` zachová `usable
 Pod rovnakým zámkom vráti prázdne `health.reasons` a obmedzený `health.state`: `ok`, `healthy`, `connected`,
 `degraded`, `syncing`, `stale`, `silent`, `disconnected`, `gap`, `backoff` alebo `stopped`. Po vypršaní `ok` je stav `silent`.
 Niké: známe `recovering`, `reconnecting`, `lost` sú `stale`, adaptívne `paused` je `backoff`.
-`backoff` drží pauzu na oboch uzloch, `stopped` trvalý STOP.
-Chýbajúci guard, vypnutie a nečitateľná konfigurácia blokujú oba uzly cez `hold` až do potvrdenia platných vstupov.
+`backoff` drží pauzu na oboch uzloch, `stopped` trvalý STOP. Pri Fortune stačí pri chýbajúcom dôvode HTTP
+na `backoff` identita pauzy AdaptiveRate, ktorej termín presahuje začiatok zberu aktuálnej dávky.
+Bez dôkazu o rozsahu platí spoločný `hold`. Pri chybe uloženia spoločnej pauzy platí
+[dočasný `hold` pre danú stávkovku](COOPERATIVE_PREMATCH.md#kedy-zber-stojí). Skutočný zákaz má prednosť:
+odvolá prenájom a pri prevzatí sa prenáša ako `stop` aj pri chybe zápisu `.stop`
+alebo `.hold` inej stávkovky v tej istej výmene `hello`.
+Voliteľné prevzatie pridáva `coop_pause=2`: `health.reasons` potom smie niesť `[local|pair, začiatok, koniec]`, pri Fortune
+s identitou pauzy na konci, a tiež `[hold, pauza]` alebo `[clear, začiatok, koniec, pauza]`. Len pri `coop_pause=2`
+a `backoff` s identitou je `Batch.at` čas pôvodnej dávky producenta. Ďalšie čítanie tej istej dávky ho neposunie.
+Hodnota `1` pozná iba `local|pair`.
+`local` (len Fortuna) vyradí iba svoj uzol, `pair` oba na daný čas. `clear` (len Fortuna) dokladá koniec pauzy,
+ktorú producent pozná; chýbajúci alebo nečitateľný stav AdaptiveRate dôkazom nie je. Identita `<32 hex>.<poradie>` je
+v stave natívneho AdaptiveRate ako `pause: [identita, termín]` a platí iba pri zhode s `backoff`. Sidecar uvoľní uloženú
+pauzu len dôkazom pre ňu alebo jej neskoršie predĺženie v tom istom procese; samotný čas hlásenia nestačí.
+Vypnutie a nečitateľná konfigurácia blokujú oba uzly cez `hold` až do potvrdenia platných vstupov. Chýbajúce
+miestne schválenie guardu blokuje v základnom režime oba uzly, pri voliteľnom prevzatí iba daný uzol.
 Explicitný zákaz má prednosť. Len prvé štyri stavy s `usable=true`
 dovoľujú prijímať dáta. Starý export môže parameter ignorovať: neurčité `unusable` blokuje koordináciu až do
 manuálneho vyriešenia. Bez voľby sa pôvodný kontrakt nemení. Tento lokálny export sa medzi uzlami neprenáša.

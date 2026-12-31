@@ -1,6 +1,7 @@
 """Authenticated one-shot RPC. Encryption and peer routing belong to the VPN."""
 from __future__ import annotations
 
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -18,11 +19,13 @@ from collections import OrderedDict
 from ..ingestion.transport.http import PaidResponse, PaidStart
 from .authority import BACKSTOP, PRIMARY, SEND_WINDOW
 from .markets import bounds, translate
-from .schema import check_change, check_ticket, fields, identifier, native, number, registered, require, validate
+from .schema import (check_change, check_hello, check_pause, check_ticket, fields, identifier, native, number, registered,
+                     require, validate)
 
 MAX_FRAME = 128 * 1024
 REQUEST = b"coop/3/request"
 REPLY = b"coop/3/reply"
+PAIR_REVISION = 4  # native v3 grants and failover fencing must be negotiated together
 NETWORKS = tuple(map(ipaddress.ip_network, ("100.64.0.0/10", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 
 
@@ -32,10 +35,38 @@ def overlay(local, peer):
             any(a in net and b in net for net in NETWORKS))
 
 
-def _tunnel(interface):
+def check_interface(interface):
     pattern = {"darwin": r"utun[0-9]+", "linux": r"(?:tailscale|wg)[0-9]+"}.get(sys.platform)
     require(pattern and type(interface) is str and re.fullmatch(pattern, interface))
-    return socket.if_nametoindex(interface)
+
+
+def _tunnel(interface):
+    check_interface(interface)
+    index = socket.if_nametoindex(interface)
+    require(index > 0)  # IP_BOUND_IF=0 would remove the binding.
+    return index
+
+
+def _darwin_tunnel(sock, local):
+    """Resolve a renumbered utun by its exact configured IPv4, never by route."""
+    import fcntl
+    owners = []
+    for index, name in socket.if_nameindex():
+        if not re.fullmatch(r"utun[0-9]+", name):
+            continue
+        try:
+            # Darwin SIOCGIFADDR: _IOWR('i', 33, struct ifreq), sockaddr_in
+            # follows the 16-byte name. An IPv6-only utun has no IPv4.
+            result = fcntl.ioctl(sock.fileno(), 0xc0206921, struct.pack("16s16x", name.encode("ascii")))
+        except OSError as exc:
+            if exc.errno == errno.EADDRNOTAVAIL:
+                continue
+            raise
+        require(len(result) == 32 and result[17] == socket.AF_INET)
+        if result[20:24] == socket.inet_aton(local):
+            owners.append((name, index))
+    require(len(owners) == 1)
+    return owners[0]
 
 
 def _pin(sock, interface):
@@ -45,6 +76,7 @@ def _pin(sock, interface):
         sock.setsockopt(socket.IPPROTO_IP, getattr(socket, "IP_BOUND_IF", 25), index)
     else:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, interface.encode("ascii") + b"\0")
+    return index
 
 
 def _unique(items):
@@ -55,7 +87,9 @@ def _unique(items):
 
 def _response(op, book, body):
     require(type(body) is dict)
-    if op == "permit" and native(book):
+    if op == "hello":
+        check_hello(body, reply=True)
+    elif op == "permit" and native(book):
         fields(body, "ok", "grant_id", "granted_at")
         require(type(body["ok"]) is bool)
         if body["ok"]:
@@ -87,8 +121,10 @@ def _response(op, book, body):
 
 class Channel:
     """Only Mac mini is a remote principal; the backstop calls the authority locally."""
-    def __init__(self, key: bytes, clock=time.time):
+    def __init__(self, key: bytes, clock=time.time, *, failover=False):
         require(type(key) is bytes and len(key) == 32)
+        require(type(failover) is bool)
+        self.failover = failover
         self._key, self._clock = key, clock
         self._seen = OrderedDict()
         self._lock = threading.Lock()
@@ -107,14 +143,30 @@ class Channel:
         require(type(body) is dict)
         return body
 
-    def request(self, op, body):
-        validate(op, body)
+    def _validate(self, op, body, session):
+        if self.failover and op == "hello":
+            require(session is None)
+            check_hello(body)
+        else:
+            require(identifier(session) if self.failover else session is None)
+            if self.failover and op == "pause":
+                check_pause(body)
+            else:
+                validate(op, body)
+
+    def request(self, op, body, *, session=None):
+        self._validate(op, body, session)
         msg = {"op": op, "body": body, "at": self._clock(), "nonce": secrets.token_hex(16)}
+        if self.failover:
+            msg["session"] = session
+            msg["revision"] = PAIR_REVISION
         if op == "ingest" and not native(body["book"]):
             with self._lock:
-                fence, anchor = self._anchors.get(body["book"], (None, None))
+                fence, anchor, offset = self._anchors.get(body["book"], (None, None, None))
             require(fence == body["fence"])
             msg["anchor"] = anchor
+            if self.failover:
+                msg["offset"] = offset
         elif op == "verify":
             with self._lock:
                 fence, offset = self._pulls.get(body["book"], (None, None))
@@ -125,10 +177,15 @@ class Channel:
     def receive(self, data, authority):
         msg = self._open(REQUEST, data)
         body = msg.get("body")
-        require(type(body) is dict and registered(body.get("book")))
-        book = body["book"]
+        require(type(body) is dict)
+        book = body.get("book")
         anchored = msg.get("op") == "ingest" and not native(book)
-        fields(msg, "op", "body", "at", "nonce", *(("anchor",) if anchored else ()))
+        evidence = ("anchor", "offset") if self.failover else ("anchor",)
+        fields(msg, "op", "body", "at", "nonce", *(evidence if anchored else ()),
+               *(("session", "revision") if self.failover else ()))
+        if self.failover:
+            require(type(msg["revision"]) is int and msg["revision"] == PAIR_REVISION)
+        self._validate(msg["op"], msg["body"], msg.get("session"))
         nonce = msg["nonce"]
         require(identifier(nonce) and number(msg["at"]))
         with self._lock:
@@ -138,15 +195,17 @@ class Channel:
                 self._seen.popitem(last=False)
             require(nonce not in self._seen and len(self._seen) < 8192)
             self._seen[nonce] = now
-        validate(msg["op"], body)
+        opts = {"session": msg["session"]} if self.failover else {}
         if anchored:
             require(number(msg["anchor"]) and all(bounds(r)[1] <= msg["at"] for r in msg["body"]["rows"]))
-            result = authority.call(PRIMARY, "ingest", msg["body"], peer_anchor=msg["anchor"])
+            opts["peer_anchor"] = msg["anchor"]
+            if self.failover:
+                require(number(msg["offset"]) and abs(msg["offset"]) <= .5)
+                opts["peer_offset"] = msg["offset"]
         elif native(book):
             # Only the authenticated envelope supplies the peer's send time.
-            result = authority.call(PRIMARY, msg["op"], body, peer_sent=msg["at"])
-        else:
-            result = authority.call(PRIMARY, msg["op"], msg["body"])
+            opts["peer_sent"] = msg["at"]
+        result = authority.call(PRIMARY, msg["op"], body, **opts)
         _response(msg["op"], book, result)
         granted = msg["op"] == "permit" and native(book) and result["ok"]
         at = result["granted_at"] if granted else self._clock()
@@ -156,17 +215,24 @@ class Channel:
         msg = self._open(REQUEST, request)
         reply = self._open(REPLY + hashlib.sha256(request).digest(), data)
         fields(reply, "at", "body")
-        op, book, result = msg["op"], msg["body"]["book"], reply["body"]
+        op, book, result = msg["op"], msg["body"].get("book"), reply["body"]
         _response(op, book, result)
         sent, remote, now = msg["at"], reply["at"], self._clock()
         require(number(remote) and 0 <= now - sent <= .5 and abs(now - remote) <= .5 and abs(sent - remote) <= .5)
+        if op == "hello":
+            return result
         if op == "permit" and result["ok"] and native(book):
             require(result["granted_at"] == remote and now < sent + SEND_WINDOW)
-        elif op == "permit" and result["ok"]:
-            fence = msg["body"]["fence"]
+        elif (op == "permit" and result["ok"]) or (op == "lease" and result["fence"]):
+            fence = msg["body"]["fence"] if op == "permit" else result["fence"]
             with self._lock:
-                if self._anchors.get(book, (None,))[0] != fence:
-                    self._anchors[book] = fence, now
+                prior, anchor, offset = self._anchors.get(book, (None, None, None))
+                # The signed response predates receipt. Keep the largest
+                # observed upper bound on the Mac's lead for this lease.
+                if prior == fence:
+                    self._anchors[book] = fence, anchor, max(offset, now - remote)
+                elif op == "permit":
+                    self._anchors[book] = fence, now, now - remote
         if op in ("pull", "lease") and result["fence"]:
             # Server's signed reply was emitted between our send and receive.
             # Use the earlier bound for expiry, the later for a lease start.
@@ -223,14 +289,24 @@ def handle(sock, channel, authority):
 
 def client(local, peer, port, channel, *, interface=None):
     overlay(local, peer)
-    _tunnel(interface)
+    if not channel.failover:
+        _tunnel(interface)
+    else:
+        check_interface(interface)
 
-    def call(op, body):
-        raw = channel.request(op, body)
+    def call(op, body, **kwargs):
+        raw = channel.request(op, body, **kwargs)
         with socket.socket() as sock:
             sock.settimeout(.3)
-            _pin(sock, interface)
+            rebind = channel.failover and sys.platform == "darwin"
+            if rebind:
+                name, index = _darwin_tunnel(sock, local)
+                require(_pin(sock, name) == index)
+            else:
+                _pin(sock, interface)
             sock.bind((local, 0))
+            if rebind:
+                require(_tunnel(name) == index)
             sock.connect((peer, port))
             return channel.reply(raw, exchange(sock, raw))
 
@@ -273,6 +349,15 @@ def server(address, handler, *, peer=None, interface=None):
             pass  # close without echoing details, incoming bytes or peer identity
 
     return Server(address, None)
+
+
+def serve_peer(stop, address, handler, *, peer, interface):
+    """Re-enter on tunnel recreation. Never fall back to an unpinned socket."""
+    index = _tunnel(interface)
+    with server(address, handler, peer=peer, interface=interface) as srv:
+        srv.timeout = .5
+        while not stop.is_set() and _tunnel(interface) == index:
+            srv.handle_request()
 
 
 def socket_time(value):
