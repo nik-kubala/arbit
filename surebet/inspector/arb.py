@@ -55,7 +55,9 @@ from .arb_history import (
 from .freshness_ux import build_opportunity_freshness
 from .fleet import STALE_SEC
 from .hub import Hub, Snapshot
-from .revalidator import ArbRevalidator, _leg_key, _num, _opp_fingerprint, _proof_matches
+from .revalidator import (
+    ArbRevalidator, _ScanOpportunity, _leg_key, _native_key, _num, _opp_fingerprint, _proof_matches,
+)
 log = logging.getLogger("surebet.inspector")
 _timing = log.getChild("timing")
 if not _timing.hasHandlers():
@@ -108,7 +110,10 @@ def _clone_value(v):
 
 
 def _clone_opp(opp: dict) -> dict:
-    return {k: _clone_value(v) for k, v in opp.items()}
+    fields = {k: _clone_value(v) for k, v in opp.items()}
+    if isinstance(opp, _ScanOpportunity):
+        return _ScanOpportunity(fields, opp.continuity.copy(), opp.archived_at)
+    return fields
 
 
 def _prematch_event_url(book: str, fx: Fixture) -> str | None:
@@ -246,6 +251,16 @@ def _identity_revoked(cause: str | None) -> bool:
     c = str(cause or "").removeprefix("blocked:")
     return c in _IDENTITY_REVOKE or c.startswith("identity_") \
         or c in ("native_conflict", "native_header")
+
+
+def _invalidate(opp, now, reason, cause):
+    if cause == "continuity_changed" and isinstance(opp, _ScanOpportunity):
+        now = max(now, opp["last_seen"], opp.archived_at)
+    opp.update(state="invalid", invalid_at=now, reason=reason, publication_verified=False,
+               last_seen=max(float(opp.get("last_seen") or 0.0), float(now)),
+               end_cause=cause, end_kind=_end_kind_for_cause(cause))
+    if _identity_revoked(cause):
+        opp["identity_verified"] = False
 
 
 # ------------------------------------------------------------------ 3-tier feasibility & storno order
@@ -1107,6 +1122,32 @@ class Lane:
 
     # ------------------------------------------------------------------ kontrola a životný cyklus (pod zámkom)
 
+    def _check_continuity(self, old, rec, inp, changes):
+        if old["state"] == "active":
+            # Iba tá istá natívna noha. Samotná zmena výberu ani poradia
+            # nepreukazuje, že zdroj prerušil kontinuitu zápasu.
+            previous = getattr(old, "continuity", {})
+            if not any(k in previous and previous[k] != token for k, token in rec.continuity.items()):
+                rec["last_seen"] = max(inp.now, old["active_since"])
+                rec.archived_at = max(rec["last_seen"], getattr(old, "archived_at", old["last_seen"]))
+                return
+            _invalidate(old, inp.now, "continuity_changed", "continuity_changed")
+            changes.append(old)  # v jednej dávke pred prvým zápisom nového výskytu
+        if old.get("end_cause") != "continuity_changed":
+            return
+        # Aj pri skoršom state() musí since ležať mimo starej epizódy.
+        # V rovnakom takte potrebuje SQLite odlišný kľúč. Skutočné časy
+        # detekcie a dôkazov nemeníme.
+        since = max(inp.now, old["last_seen"], math.nextafter(old["active_since"], math.inf))
+        if self.key == "B":
+            # Callback na A mohol počas výpočtu posunúť posledný zápis.
+            primary = self.search.opps.get(rec["key"])
+            if (isinstance(primary, _ScanOpportunity) and primary.get("input_seq") == inp.seq
+                    and primary.continuity == rec.continuity):
+                since = max(since, primary["active_since"])
+        rec.update(active_since=since, first_seen=since, last_seen=since)
+        rec.archived_at = since
+
     def apply(self, comp: Computation, inp: Input, check: Check) -> list[dict]:
         """Kontrola výsledku v spoločnom okamihu `check`; vráti zmenené záznamy (nové, iný zisk, ukončené)."""
         search, now, family, el, counts = self.search, inp.now, inp.family, inp.eligibility, comp.counts
@@ -1155,6 +1196,8 @@ class Lane:
             if not live and False in inp.phases:
                 rec["budget"] = inp.phases[False].options["total_stake"]
             old = self.opps.get(rec["key"])
+            if old is not None and isinstance(rec, _ScanOpportunity):
+                self._check_continuity(old, rec, inp, changes)
             if old is not None and old["state"] == "active":
                 rec["first_seen"] = old["first_seen"]
                 rec["detected_at"] = old.get("detected_at") or old["first_seen"]
@@ -1191,16 +1234,10 @@ class Lane:
         for key, opp in self.opps.items():
             if key not in current and opp["state"] == "active":
                 if not el["ok"]:
-                    reason, cause, kind = el["reason"], "eligibility", "ended"
+                    reason, cause = el["reason"], "eligibility"
                 else:
                     reason, cause = search._terminal_reason(opp, now)
-                    kind = _end_kind_for_cause(cause)
-                fields = {"state": "invalid", "invalid_at": now, "publication_verified": False,
-                          "last_seen": max(float(opp.get("last_seen") or 0.0), float(now)),
-                          "reason": reason, "end_cause": cause, "end_kind": kind}
-                if _identity_revoked(cause):
-                    fields["identity_verified"] = False
-                opp.update(fields)
+                _invalidate(opp, now, reason, cause)
                 changes.append(opp)
         self._diagnostic_stamps = {
             live: {m: st[m] for m in mems if m in st}
@@ -1393,13 +1430,7 @@ class Lane:
             else:
                 why = None
             if why is not None:
-                wcause = cause or "native_invalid"
-                fields = {"state": "invalid", "invalid_at": now, "reason": why, "publication_verified": False,
-                          "last_seen": max(float(self.opps[key].get("last_seen") or 0.0), float(now)),
-                          "end_cause": wcause, "end_kind": _end_kind_for_cause(wcause)}
-                if _identity_revoked(wcause):
-                    fields["identity_verified"] = False
-                self.opps[key].update(fields)
+                _invalidate(self.opps[key], now, why, cause or "native_invalid")
                 del self._active[key]
                 changes.append(self.opps[key])
             else:
@@ -1429,7 +1460,9 @@ class Lane:
         stake = (getattr(self.search, "params", None) or {}).get("stake")
         if stake is not None and row.get("budget", row.get("stake")) != stake:
             return False
-        return not reval.get("fingerprint") or _proof_matches(row, reval)
+        if not reval.get("fingerprint"):
+            return not reval or not isinstance(row, _ScanOpportunity)
+        return _proof_matches(row, reval)
 
     def _current_proof(self, row: dict, reval: dict | None, alloc: dict | None,
                        now=_MISSING, live_deadline=_MISSING) -> bool:
@@ -2939,7 +2972,7 @@ class ArbSearch:
                 if cur.get("state") != "active":
                     return
                 fp = str(reval.get("fingerprint") or "")
-                if fp and not _proof_matches(cur, reval):
+                if (fp or isinstance(cur, _ScanOpportunity)) and not _proof_matches(cur, reval):
                     return
                 ep_tag = _num(reval.get("episode_since"))
                 ep_cur = _num(cur.get("active_since"))
@@ -3002,6 +3035,10 @@ class ArbSearch:
                         self.running = False
                     return
                 self._reval_last[key] = sig          # až po admission ACK
+                if isinstance(cur, _ScanOpportunity):
+                    # Aj zamietnutie počas skenu posúva koniec v archíve,
+                    # ale nie čas posledného pozorovania ponuky v Inspectore.
+                    cur.archived_at = max(cur.archived_at, opp["last_seen"])
                 if not opp.get("live") and ((_proved and reval.get("status") == "confirmed")
                         or (clean.get("status") == "estimated" and clean.get("quotes_fresh"))):
                     _alert_key = key                   # len kandidát; _alert až mimo zámku
@@ -3983,7 +4020,7 @@ class ArbSearch:
             settlement_warning_reason = risk_text or "kompatibilita vyhodnotenia medzi stávkovkami zatiaľ nie je overená"
         reval_state = {"status": "detected"}
 
-        return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
+        row = {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
                 "identity_verified": sb.identity_verified, "publication_verified": False,
                 "settlement": verdict, "settlement_verified": verdict == settlement.VERIFIED, "klass": sb.klass,
                 "settlement_tiers": tiers,
@@ -4010,6 +4047,11 @@ class ArbSearch:
                 "equivalence": {"engine_key": sb.market,
                                 "period_scope": sorted({f"{x['period']}/{x['scope']}" for x in sems}),
                                 "verified": len(sems) == len(legs)}}
+        if not live:
+            continuity = {_native_key(l): getattr(leg.quote, "continuity", None)
+                          for l, leg in zip(legs, sb.legs)}
+            return _ScanOpportunity(row, continuity, now)
+        return row
 
     def revalidate_opportunity(self, opp_key: str, *, force: bool = True) -> dict:
         """Manuálna/API revalidácia. LIVE príležitosť nikdy neprejde refresh cestou
@@ -4030,7 +4072,7 @@ class ArbSearch:
             for ln in self.lanes.values():
                 if opp_key in ln.opps:
                     lane = ln
-                    opp = dict(ln.opps[opp_key], legs=[dict(l) for l in ln.opps[opp_key]["legs"]])
+                    opp = _clone_opp(ln.opps[opp_key])
                     active_tuple = ln._active.get(opp_key)
                     sb = active_tuple[0] if active_tuple is not None else None
                     break
@@ -4070,7 +4112,7 @@ class ArbSearch:
                     if res.get("status") != "invalidated" or not clean.get("reason"):
                         clean["reason"] = "opportunity_invalid"
             else:
-                cur = dict(cur, legs=[dict(l) for l in cur["legs"]])
+                cur = _clone_opp(cur)
                 proved = lane._current_proof(
                     cur, res, res.get("allocation"), now=now,
                     live_deadline=lane._live_deadline(cur, now) if cur.get("live") else None)
