@@ -1112,7 +1112,11 @@ class PilotLedgerBridge:
         No result authorizes a press; missing upper bounds are not numeric.
         """
         with self.submission_snapshot() as db, store._sync_transaction(guard=True):
-            incidents = store.overfill_incidents()
+            # Imported attempts have no v1 grant. Never discard their evidence
+            # just because the reservation scan cannot bind it to a debit.
+            unbound: dict[tuple[str, int], list[OverfillIncident]] = {}
+            for incident in store.overfill_incidents():
+                unbound.setdefault((incident.reservation_id, incident.leg), []).append(incident)
             unbooked = 0
             for attempt in store._conn.execute(
                     "SELECT a.* FROM pilot_finance_v1_reservations r "
@@ -1125,9 +1129,7 @@ class PilotLedgerBridge:
                     if claim and (claim["bookmaker"] != book or claim["cents"] != 100):
                         raise PilotLedgerError("exposure_unknown", "Conflicting claim")
                     upper = None
-                    for incident in incidents:
-                        if incident.reservation_id != aid or incident.leg != leg:
-                            continue
+                    for incident in unbound.pop((aid, leg), ()):
                         if (not claim or incident.intent_id != claim["intent_id"]
                                 or incident.approved_cents != claim["cents"]
                                 or incident.exposure_upper_cents is None):
@@ -1152,6 +1154,8 @@ class PilotLedgerBridge:
                             raise PilotLedgerError("exposure_unknown", "Missing ticket")
                     elif attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
                         unbooked += 100
+            if unbound:
+                raise PilotLedgerError("exposure_unknown", "Incident without a matching reservation")
             # Report a missing bound even when the same ticket has a BT review.
             # Still require full reconciliation checks before returning numbers.
             loss, outstanding = self._financial_risk_tx(db, self._now_us())
