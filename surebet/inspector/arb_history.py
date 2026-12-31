@@ -470,6 +470,45 @@ def _econ_legs_align(econ: dict | None, legs) -> bool:
     return True
 
 
+def _fresh_pair_proof(rec, rv, matched, since, completed) -> bool:
+    """Čerstvá dvojica v čase kontroly, aj keď zdroj potvrdil výber tesne pred detekciou."""
+    from ..ingestion.contract import valid_price
+    from ..ingestion.freshness import DEFAULT_PREMATCH_POLICY as policy
+    from .revalidator import _proof_matches
+
+    requested = _finite_ts(rv.get("requested_at"))
+    if (not rec.get("key") or rv.get("opp_key") != rec["key"] or _live(rec)
+            or not requested or not since <= requested <= completed):
+        return False
+    if "fingerprint" in rv:
+        try:
+            if not _proof_matches(rec, rv):
+                return False
+        except (KeyError, TypeError, AttributeError):
+            return False
+    profit = rv.get("confirmed_profit", rec.get("profit"))
+    forced = rv.get("force_fresh") or rec.get("pending_recheck") or policy.requires_high_roi_review(profit)
+    for leg, proof, stamp in matched:
+        cat = _finite_ts(proof.get("confirmed_at"))
+        quote = _finite_ts(proof.get("quote_updated_at"))
+        until = _finite_ts(proof.get("native_valid_until"))
+        updated = _finite_ts(leg.get("updated"))
+        if (not cat or not quote or not updated or not until or until <= completed
+                or not valid_price(proof["price"]) or not leg.get("native_role")
+                or leg["native_role"] != proof.get("native_role")
+                or cat < since - policy.clock_ahead_sec or updated > quote
+                or not max(cat, quote) <= stamp <= completed
+                or completed - min(cat, quote) > policy.publish_age_limit(profit)):
+            return False
+        if proof.get("status") == "fresh_enough":
+            # The store can receive a newer quote while the job is queued.
+            if forced or policy.requires_fresh_confirmation(max(0.0, requested - cat), profit_pct=profit):
+                return False
+        elif proof.get("status") != "refreshed" or cat < requested:
+            return False
+    return True
+
+
 def _last_pair_confirmation(rec: dict, previous) -> float | None:
     """Čas oboch výberov v tejto epizóde. `last` môže byť čas zneplatnenia."""
     legs = rec.get("legs") or ()
@@ -494,20 +533,38 @@ def _last_pair_confirmation(rec: dict, previous) -> float | None:
         if (rv.get("status") != "confirmed" or rv.get("quotes_fresh") is not True
                 or not since or _finite_ts(rv.get("episode_since")) != since
                 or not completed or not seen or not since <= completed <= seen
+                or (end and completed >= end)
+                or any(k in rv and rv[k] != rec.get("key") for k in ("key", "opp_key"))
                 or not isinstance(proofs, (tuple, list)) or len(proofs) != 2):
             return prior
-        stamps = []
+        matched = []
         for leg in legs:
+            # A different refreshed price cannot confirm this detected quote.
+            # Price loss itself is classified from the terminal cause, separately.
             matches = [p for p in proofs if isinstance(p, dict) and leg.get("fixture")
                        and leg["fixture"] == p.get("fixture_id")
                        and all(leg.get(k) and leg[k] == p.get(k) for k in (
                            "bookmaker", "market_id", "selection_id", "source", "price", "outcome"))]
             if len(matches) != 1:
                 return prior
-            stamps.append(_finite_ts(matches[0].get("selection_confirmed_at")))
-        seen = completed
-    else:
-        stamps = [_finite_ts(leg.get("selection_confirmed_at", leg.get("confirmed_at"))) for leg in legs]
+            proof = matches[0]
+            stamp = _finite_ts(proof.get("selection_confirmed_at"))
+            if (not stamp or stamp > completed or proof.get("native_role") != leg.get("native_role")
+                    or ("status" in proof and proof["status"] not in ("fresh_enough", "refreshed"))):
+                return prior
+            matched.append((leg, proof, stamp))
+        observed = min(stamp for _, _, stamp in matched)
+        # Older summaries can supply only the two exact selection timestamps.
+        # They cannot justify extending an observation to completion.
+        if observed < since or any("status" in proof for _, proof, _ in matched):
+            if not _fresh_pair_proof(rec, rv, matched, since, completed):
+                return prior
+        if observed < since:
+            # Only the observation of the pair moves to completion. The native
+            # timestamps in the revalidation and the two legs remain unchanged.
+            observed = completed
+        return max(prior or 0, observed)
+    stamps = [_finite_ts(leg.get("selection_confirmed_at", leg.get("confirmed_at"))) for leg in legs]
     if not seen or any(t is None or t > seen or (end and t >= end) for t in stamps):
         return prior
     return max(prior or 0, min(stamps))
@@ -1562,11 +1619,15 @@ class ArbHistory:
                         blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
                                                          default=str).encode(), LEVEL)
                     m = _meaningful(rec)
+                    # Interruption changes state/reason only. Preserve the active
+                    # summary, including legacy absence of the confirmation key:
+                    # ended=last is a real observation here, not a clamped close.
+                    summary = previous_summary or _blob(_list_summary(rec))
                     self._con.execute(
                         "UPDATE episodes SET state = 'interrupted', ended = ?, invalid_at = ?, reason = ?, latest_data = ?,"
                         " latest_summary = ?, end_kind = NULL, end_cause = NULL,"
                         " publication_verified = ?, identity_verified = ? WHERE id = ?",
-                        (last, last, reason, blob, _blob(_list_summary(rec, previous_summary)),
+                        (last, last, reason, blob, summary,
                          (None if _pub_verified(rec) is None else int(_pub_verified(rec))),
                          int(bool(rec.get("identity_verified"))), eid))
                     self._con.execute(

@@ -273,9 +273,9 @@ class KaplanMeierCurve:
         cleaned: list[tuple[float, bool]] = []
         for dur, observed in observations:
             d = _opt_float(dur)
-            if d is None:
+            if d is None or d < 0 or (d == 0 and not observed):
                 continue
-            cleaned.append((max(0.0, d), bool(observed)))
+            cleaned.append((d, bool(observed)))
         cleaned.sort(key=lambda item: item[0])
 
         self._all_durs: list[float] = [d for d, _ in cleaned]
@@ -325,12 +325,20 @@ class KaplanMeierCurve:
             return 1.0
         return self.survival[idx]
 
+    def supported_survival_at(self, t: float) -> float | None:
+        """A positive plateau after the last censor has no support at this horizon."""
+        s = self.survival_at(t)
+        return s if s == 0.0 or self.n_at_risk_at(t) else None
+
     def survival_ci_at(self, t: float, z: float = _Z_95) -> ProportionCI:
         """Return survival probability with Greenwood CI (Wilson fallback at 0/1 edges)."""
         if self.n_total == 0:
             return wilson_ci(0, 0, z=z)
         t_val = max(0.0, float(t))
-        s = self.survival_at(t_val)
+        s = self.supported_survival_at(t_val)
+        if s is None:
+            return ProportionCI(k=0, n=self.n_total, rate=None, ci_low=None, ci_high=None,
+                                low_sample=self.n_total < LOW_SAMPLE_THRESHOLD)
         k_est = int(round(s * self.n_total))
         idx = bisect_right(self.times, t_val) - 1
 
@@ -375,7 +383,8 @@ class KaplanMeierCurve:
         ]
         if not valid:
             return None
-        return sum(self.survival_at(t) for t in valid) / len(valid)
+        rates = [self.supported_survival_at(t) for t in valid]
+        return None if None in rates else sum(rates) / len(rates)
 
 
 def fit_lognormal_sec(ms_values: Sequence[float]) -> tuple[float, float]:
@@ -556,9 +565,9 @@ def _pair_survival_metrics(
     # A bound computed only on rows retaining a confirmation can exceed the
     # estimate for the full cohort when legacy price exits lack that timestamp.
     surv_lb = None
-    if lb_durs and len(lb_durs) == km.n_total:
+    if surv_prep.rate is not None and lb_durs and len(lb_durs) == km.n_total:
         surv_lb = KaplanMeierCurve([(d, True) for d in lb_durs]).survival_at(exec_prep_latency_sec)
-    if km.n_events > 0:
+    if km.n_events > 0 and surv_prep.rate is not None:
         t0 = max(0.0, exec_prep_latency_sec - gap_sec)
         s_t0 = km.survival_at(t0)
         s_t1 = km.survival_at(t0 + gap_sec)
@@ -829,9 +838,12 @@ def extract_from_local_sqlite(
             # format means the episode has no proven two-selection observation.
             legacy = "last_pair_confirmed_at" not in ls and "last_pair_confirmed_at" not in fs
             observed = ls.get("last_pair_confirmed_at")
-            if legacy and last and (not ended or last < ended):
+            # Only recovery closes an active row *at* its last real sighting.
+            # For price/feed closes last may have been clamped to invalid_at.
+            if legacy and last and ((state == "active" and not ended) or
+                                    (ended and (last < ended or (state == "interrupted" and last == ended)))):
                 observed = last
-            dur_last = (observed - since if since and observed and last and since <= observed <= last
+            dur_last = (observed - since if since and observed and last and since < observed <= last
                         and (not ended or observed <= ended) else None)
             dur_end = max(0.0, ended - since) if (since is not None and ended is not None) else None
 
@@ -877,17 +889,12 @@ def extract_from_local_sqlite(
                     pb["dur_all"].append(dur_last)
 
             if is_market_ended or is_right_censored:
-                # The old writer clamped last to at least invalid_at. Detection
-                # still establishes entry and a price loss establishes exit.
-                # With no independent last sighting, censor at entry instead of
-                # crediting time through a feed gap or administrative close.
-                follow_up = dur_last
-                if legacy and since and ended and last and since <= ended <= last:
-                    follow_up = 0.0
-                if follow_up is None:
+                # Detection establishes entry. A proved price loss establishes
+                # exit even at t=0. Only censors require positive follow-up.
+                duration = dur_end if is_market_ended else dur_last
+                if duration is None:
                     funnel_counts["km_excluded"] += 1
                 else:
-                    duration = dur_end if is_market_ended else follow_up
                     if dur_last is not None:
                         pb["dur_lb"].append(dur_last)
                     for bucket in (pb, sb, mb):
@@ -1202,8 +1209,8 @@ def extract_from_local_sqlite(
         out: list[GroupEmpiricalStats] = []
         for grp, b in buckets.items():
             km = KaplanMeierCurve(b["km_obs"])
-            s6 = km.survival_at(6.0) if km.n_total > 0 else None
-            s12 = km.survival_at(12.0) if km.n_total > 0 else None
+            s6 = km.supported_survival_at(6.0)
+            s12 = km.supported_survival_at(12.0)
             n_mkt = int(b["n_market_ended"])
             out.append(
                 GroupEmpiricalStats(
@@ -1492,7 +1499,7 @@ def fit_ln(ms_vals):
 
 class KM:
     def __init__(self, obs):
-        cl = sorted((max(0.0, d), bool(o)) for d, o in obs if opt_float(d) is not None)
+        cl = sorted((d, bool(o)) for d, o in obs if opt_nonneg(d) is not None and (d > 0 or o))
         self.durs = [d for d, _ in cl]
         self.n = len(cl)
         self.times, self.surv, self.gws = [], [], []
@@ -1513,10 +1520,15 @@ class KM:
         if not self.n or not self.times: return 1.0
         idx = bisect_right(self.times, max(0.0, t)) - 1
         return 1.0 if idx < 0 else self.surv[idx]
+    def supported_at(self, t):
+        s = self.s_at(t)
+        return s if s == 0.0 or (self.n and self.durs[-1] >= t) else None
     def ci_at(self, t):
         if not self.n: return wilson(0, 0)
         tv = max(0.0, t)
-        s = self.s_at(tv)
+        s = self.supported_at(tv)
+        if s is None:
+            return {"k": 0, "n": self.n, "rate": None, "ci_low": None, "ci_high": None, "low_sample": self.n < LOW_N}
         idx = bisect_right(self.times, tv) - 1
         if 0.0 < s < 1.0 and idx >= 0 and self.gws[idx] > 0.0:
             se = s * math.sqrt(self.gws[idx])
@@ -1671,9 +1683,10 @@ try:
         if fp is not None: bkt["ra"].append(fp)
         legacy = "last_pair_confirmed_at" not in ls and "last_pair_confirmed_at" not in fs
         observed = ls.get("last_pair_confirmed_at")
-        if legacy and last and (not ended or last < ended):
+        if legacy and last and ((st == "active" and not ended) or
+                                (ended and (last < ended or (st == "interrupted" and last == ended)))):
             observed = last
-        dl = observed - since if since and observed and last and since <= observed <= last and (not ended or observed <= ended) else None
+        dl = observed - since if since and observed and last and since < observed <= last and (not ended or observed <= ended) else None
         de = max(0.0, ended - since) if (since and ended) else None
         is_rej = (not is_end) and (not is_cen) and ek in ("rejected", "expired")
         if is_end:
@@ -1695,13 +1708,10 @@ try:
             funnel["other_ended"] += 1
             if dl is not None: bkt["da"].append(dl)
         if is_end or is_cen:
-            follow_up = dl
-            if legacy and since and ended and last and since <= ended <= last:
-                follow_up = 0.0
-            if follow_up is None:
+            duration = de if is_end else dl
+            if duration is None:
                 funnel["km_excluded"] += 1
             else:
-                duration = de if is_end else follow_up
                 if dl is not None: bkt["dl"].append(dl)
                 for bucket in (bkt, sgrp, mgrp):
                     bucket["km"].append((duration, is_end))
@@ -1866,8 +1876,9 @@ for p in SK_PAIRS:
     ep_sec = max(p50_sec(a), p50_sec(b)) + GAP_SEC
     eh_sec = med_qa + ep_sec
     km = KM(bkt["km"]); kmlb = KM([(d, True) for d in bkt["dl"]])
-    slb = kmlb.s_at(ep_sec) if kmlb.n and kmlb.n == km.n else None
-    if km.times:
+    prep = km.ci_at(ep_sec)
+    slb = kmlb.s_at(ep_sec) if prep["rate"] is not None and kmlb.n and kmlb.n == km.n else None
+    if km.times and prep["rate"] is not None:
         t0 = max(0.0, ep_sec - GAP_SEC); s0, s1 = km.s_at(t0), km.s_at(t0 + GAP_SEC)
         cs = clamp01(s1 / s0) if s0 > 0 else 0.0
         hz = max(0.001, min(0.25, -math.log(max(0.01, cs)) / max(0.5, GAP_SEC)))
@@ -1886,7 +1897,7 @@ for p in SK_PAIRS:
         "lifespan_ended_sec": qsum(bkt["de"]), "lifespan_lower_bound_sec": qsum(bkt["dl"]),
         "lifespan_all_sec": qsum(bkt["da"]), "lockup_hours": qsum(bkt["lk"]),
         "exec_prep_latency_sec": ep_sec, "exec_total_horizon_sec": eh_sec,
-        "survival_at_prep_exec": km.ci_at(ep_sec), "survival_at_total_horizon": km.ci_at(eh_sec),
+        "survival_at_prep_exec": prep, "survival_at_total_horizon": km.ci_at(eh_sec),
         "survival_lower_bound_at_prep": slb, "cond_survive_leg2_gap": cs, "hazard_per_sec": hz,
         "pilot_attempts_n": sum(v for k, v in pc.items() if k != "running"),
         "pilot_completed_n": int(pc["success"]), "pilot_odds_dropped_n": int(by_p_od[p]),
@@ -1901,8 +1912,8 @@ def grp_list(bkts):
         out.append({"group": g, "n_all_2leg": b["n_all"], "n_market_ended": b["n_mkt"], "n_identity_verified": b["n_ver"],
                     "freq_per_day_market": (b["n_mkt"] / arb_span) if arb_span > 0 else 0.0,
                     "roi_pct_market": qsum(b["rm"]), "lifespan_ended_sec": qsum(b["de"]), "lockup_hours": qsum(b["lk"]),
-                    "survival_at_6s": km.s_at(6.0) if km.n > 0 else None,
-                    "survival_at_12s": km.s_at(12.0) if km.n > 0 else None,
+                    "survival_at_6s": km.supported_at(6.0),
+                    "survival_at_12s": km.supported_at(12.0),
                     "pilot_attempts_n": b["pa"], "pilot_completed_n": b["pc"],
                     "pilot_odds_dropped_n": b["po"], "pilot_technical_n": b["pt"], "pilot_guard_n": b["pg"]})
     out.sort(key=lambda x: (-x["n_all_2leg"], x["group"]))
