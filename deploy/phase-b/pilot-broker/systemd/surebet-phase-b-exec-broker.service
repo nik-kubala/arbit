@@ -7,6 +7,8 @@ Requisite=surebet-server-collection-guard.service
 StopPropagatedFrom=surebet-server-collection-guard.service
 AssertPathExists=/run/surebet-server/live-approved
 AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/active
+# Includes a pending or interrupted start until its final acknowledgement.
+AssertPathExistsGlob=!/run/surebet-phase-b-exec-stop.pending*
 
 [Service]
 Type=simple

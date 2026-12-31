@@ -10,6 +10,9 @@ Conflicts=shutdown.target
 Requisite=surebet-server-collection-guard.service
 StopPropagatedFrom=surebet-server-collection-guard.service
 AssertPathExists=/run/surebet-server/live-approved
+# Both directory assertions are mandatory. Keep the guard last for the
+# service graph's single-value projection of AssertPathIsDirectory.
+AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/socket-start
 AssertPathIsDirectory=/run/surebet-phase-b-exec-guard/active
 
 [Socket]

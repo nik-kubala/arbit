@@ -108,7 +108,9 @@ je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu
 3. Až po diagnostike, samostatnom schválení zberu a overení všetkých STOP použi `start --apply`.
    Overí načítané väzby a odmietne dodatočné drop-iny exec páru. Len tento príkaz po overení
    odstavenia oboch jednotiek uvoľní prípadný `failed` na exec páre. Spustí len socket.
-   Obnova zberu sama socket nespúšťa. LIVE ostáva vypnuté.
+   Socket vyžaduje aj dočasný odkaz `socket-start` na živý proces správcu v adresári guardu.
+   Príkaz overí, že proces guardu aj schválenie ostali rovnaké. Obnova zberu sama socket
+   nespúšťa. LIVE ostáva vypnuté.
 4. Pred návratom staršieho brokera pri odstavenom zbere použi `rollback --apply`: zastaví a zamaskuje
    obe exec jednotky a odstráni vlastný drop-in. Starý neviazaný socket neobnovuj. Návrat do prevádzky
    vyžaduje opätovnú inštaláciu opravenej verzie a samostatný štart.
@@ -117,7 +119,9 @@ je to iba náhľad. Skutočná zmena vyžaduje root, súhlas vlastníka, zálohu
 30 s; ostatné akcie pri obsadení končia ihneď. Každé volanie `systemctl` má samostatný limit 30 s.
 Pri nepotvrdenom STOP môžu jednotky stále bežať. Každá operácia má vlastnú značku
 `/run/surebet-phase-b-exec-stop.pending.v1-*`. Prerušený štart, výmena jednotiek aj neúspešné
-odstavenie blokujú ďalší štart cez CLI. Po páde zopakuj `stop --apply`: po overení oboch stavov
+odstavenie blokujú ďalší štart cez CLI aj aktiváciu služby. Generácia `...exec-stop.generation`
+sa pri overenom STOP atómovo zmení, preto starší čakajúci štart stratí platnosť. Po páde
+zopakuj `stop --apply`: po overení oboch stavov
 odstráni iba rozpoznané opustené požiadavky zachytené pred STOP. Súbežné požiadavky ostávajú chránené.
 Starú značku `.pending`, neznámy súbor alebo symlink ponechá na kontrolu operátorovi. Blokujú štart,
 odstavenie je naďalej možné. Zámok ani značky neodstraňuj ručne.
@@ -196,7 +200,7 @@ aj po prípadnom návrate na predošlú verziu. Pri nezhode nechaj LIVE vypnuté
 
 Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
 
-1. `PHASE_B_LIVE_EXECUTION=1` (a `PHASE_B_EXECUTION_MODE=live`).
+1. Presne `PHASE_B_LIVE_EXECUTION=1`; ak sú nastavené, aj `PHASE_B_EXECUTION_MODE=live` a `PHASE_B_KILL_SWITCH=0`.
 2. Root-owned arm súbor `/etc/surebet-phase-b/kill-switch/live-armed` (`root:surebet-exec`, `0440` alebo `0640`, nie symlink, v adresári bez `o+w`) s povinným obsahom:
    ```ini
    PHASE_B_ARMED=1
@@ -204,14 +208,37 @@ Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
    ARMED_REASON=<schvalenie-vlastnika>
    EXPIRES_AT_EPOCH=<unix-timestamp-v-buducnosti>
    ```
-3. Hardvérový sentinel `/run/surebet-phase-b-hw/hw-killswitch-present` (v samostatnom root-owned adresári `0750 root:surebet-exec` mimo `RuntimeDirectory=surebet-phase-b`, napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, veľkosť ≤ 4096 B, obsah `HW_SENTINEL_PRESENT=1`). Odvolanie sentinelu cez `PHASE_B_REQUIRE_HW_SENTINEL=0` je neplatné, pokiaľ v root arm súbore nie je explicitne zapísané `HW_SENTINEL_WAIVED=1`.
+3. Hardvérový sentinel `/run/surebet-phase-b-hw/hw-killswitch-present` (v samostatnom root-owned adresári `0750 root:surebet-exec` mimo `RuntimeDirectory=surebet-phase-b`, napr. udev marker z fyzického USB kľúča operátora, vlastník `root`, práva bez `g+w`/`o+rwx`, veľkosť ≤ 4096 B, obsah `HW_SENTINEL_PRESENT=1`). Expirácia arm súboru a sentinel sú povinné aj pri starej dvojitej výnimke. Neznáme a duplicitné polia znamenajú zákaz.
 4. `MemAvailable >= 12 GiB` v `/proc/meminfo` (jednoznačný riadok s jednotkou `kB`; `8 GiB` Guard STOP + `4 GiB` Phase B strop; tvrdé minimum `12 GiB`).
 
 > **Poznámka:** V tomto offline blueprinte `bin/phase-b-exec-entrypoint.sh` aj po prejdení kill-switchu zlyhá fail-closed s kódom `20`, pretože živý produkčný adaptér nie je v Phase B povolený.
 
+### Finančný preflight pilota (L6, výlučne offline)
+
+Pre operátora a vývojárov: súhlas so zberom ani štart socketu neoprávňujú finančný pokus.
+`pilot-broker/financial_preflight.py` nemá vydavateľa súhlasu, povolený pár ani trh.
+Broker ho zatiaľ nevolá. L8 musí kontrolovať tú istú inštanciu `FinancialPreflight` pri prijatí
+plánu a tesne pred každým stiskom pod zámkom akcie. Každé zamietnutie ju trvalo uzavrie.
+
+- `check(plan, one_shot_token=…, worst_loss_cents=…)` porovná nezávisle zostavený plán s aktuálnym
+  súborom vlastníka `/etc/surebet-phase-b/kill-switch/financial-approval.json` (root, chránený adresár,
+  samostatný súbor, rovnaké režimy ako arm). `financial_approval/v1` má presne polia `FinancialApproval`,
+  vrátane celej revízie, poradia kanonických kľúčov, trhu s obdobím a čiarou, výberov, vkladov,
+  limitov a odtlačku SHA-256. Platí `issued_at ≤ teraz < expires_at` a `revoked=false`.
+  Tajomstvo ostáva mimo záznamov. Navonok iba kód `PreflightDenied.reason_code`.
+- Strop je 100 centov na nohu, 200 spolu aj na najhoršiu stratu vrátane nákladov a denný limit.
+  L5 musí pred akciou trvalo a atómovo spotrebovať ID aj odtlačok a preveriť dennú stratu.
+  Odmietnutie, pád, vratka, polnoc ani ACK neobnovia pokus.
+- Lokálne sondy musia zakaždým potvrdiť aktívny guard, neprítomnosť STOP/HALT a skutočnú zhodu
+  trasy každého účtu s pridelenou proxy. Bez priamej náhrady. Vyžaduje sa master kontrola,
+  `MemAvailable ≥ 12 GiB` bez zaokrúhľovania a CPU PSI `some avg10 < 35 %`; neznáma metrika blokuje.
+  Prísnejšie kontroly WARM ostávajú samostatné. Zmena prostredia mimo procesu nepotvrdzuje STOP.
+
 ### Okamžité odzbrojenie (DISARM — emergency stop)
 
-Ktorýkoľvek z nasledujúcich krokov okamžite zabráni spusteniu živej exekúcie; kompletné odzbrojenie vykoná všetky:
+Pri pilote vyžaduj trvalý HALT a vypnutie režimov, nezávisle over STOP oboch exec jednotiek
+postupom vyššie. Pri možnom podaní zachovaj expozíciu, over obe nohy a neopakuj akciu.
+Tvrdý STOP platí aj pre storno. Pre staršiu službu vykonaj všetky kroky:
 
 ```bash
 systemctl stop surebet-phase-b-exec.service surebet-phase-b-vnc.service surebet-phase-b-xvfb.service

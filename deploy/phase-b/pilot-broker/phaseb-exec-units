@@ -119,8 +119,57 @@ def stop():
     verify_stopped()
 
 
-def approved():
-    return APPROVAL.is_file() and ACTIVE.is_dir() and prop(GUARD, "ActiveState") == "active"
+def guard_identity():
+    # A new guard can already be active by the time systemctl returns. A
+    # replacement marker or approval requires a new operator decision too.
+    try:
+        approval = APPROVAL.lstat()
+        marker = ACTIVE.lstat()
+        task = ACTIVE.stat()
+    except FileNotFoundError:
+        return None
+    if (not stat.S_ISREG(approval.st_mode) or not stat.S_ISDIR(task.st_mode)
+            or prop(GUARD, "ActiveState") != "active"):
+        return None
+    return (approval.st_dev, approval.st_ino, approval.st_ctime_ns,
+            marker.st_dev, marker.st_ino, marker.st_ctime_ns, task.st_dev, task.st_ino)
+
+
+def stop_generation(stack):
+    # Keep the old inode pinned until the decision, even over multiple STOPs.
+    path = LOCK.with_name("surebet-phase-b-exec-stop.generation")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    stack.callback(os.close, fd)
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise SystemExit("Neplatná značka generácie STOP.")
+    return info.st_dev, info.st_ino
+
+
+def finish_stop():
+    # Publish a new inode under the same lock, before acknowledging STOP.
+    # No timestamp granularity assumption, including multiple fast stops.
+    with tempfile.NamedTemporaryFile(dir=LOCK.parent, delete=False) as generation:
+        os.replace(generation.name, LOCK.with_name("surebet-phase-b-exec-stop.generation"))
+    permit = ACTIVE.parent / "socket-start"
+    if permit.is_symlink() and re.fullmatch(r"/proc/[0-9]+/task", os.readlink(permit)):
+        permit.unlink()
+
+
+@contextmanager
+def socket_start():
+    # The socket assertion follows the caller's lifetime. Guard teardown
+    # removes the entire runtime directory. A killed start still leaves its
+    # pending request, inhibiting service activation until verified STOP.
+    permit = ACTIVE.parent / "socket-start"
+    permit.symlink_to(f"/proc/{os.getpid()}/task")
+    try:
+        yield
+    finally:
+        permit.unlink()
 
 
 def requests(pending):
@@ -208,28 +257,35 @@ def start(pending):
         if (prop(unit, "DropInPaths") or GUARD not in prop(unit, "Requisite").split()
                 or GUARD not in prop(unit, "StopPropagatedFrom").split()):
             raise SystemExit("Neočakávané efektívne väzby alebo override exec jednotiek.")
-    if any(prop(u, "NeedDaemonReload") != "no" for u in (GUARD, SOCKET, SERVICE)) or not approved():
+    guard = guard_identity()
+    if not guard or any(prop(u, "NeedDaemonReload") != "no" for u in (GUARD, SOCKET, SERVICE)):
         raise SystemExit("Chýba aktívny, schválený guard s aktuálnymi jednotkami.")
-    with intent(pending) as own:
-        failed = [unit for unit in (SOCKET, SERVICE) if prop(unit, "ActiveState") == "failed"]
-        if failed:
-            verify_stopped()
-            for unit in failed:
+    starting = False
+    try:
+        with intent(pending) as own:
+            failed = [unit for unit in (SOCKET, SERVICE) if prop(unit, "ActiveState") == "failed"]
+            if failed:
+                verify_stopped()
+                for unit in failed:
+                    reject_pending_stop(pending, own)
+                    if guard_identity() != guard or prop(unit, "ActiveState") != "failed":
+                        raise SystemExit("Pred obnovou sa zmenil guard alebo stav exec jednotky.")
+                    ctl("reset-failed", unit)
+            starting = True
+            if guard_identity() != guard:
+                raise SystemExit("Guard sa zmenil alebo už nie je schválený.")
+            with socket_start():
                 reject_pending_stop(pending, own)
-                if not approved() or prop(unit, "ActiveState") != "failed":
-                    raise SystemExit("Pred obnovou sa zmenil guard alebo stav exec jednotky.")
-                ctl("reset-failed", unit)
-        try:
-            if not approved():
-                raise SystemExit("Guard nie je aktívny a schválený.")
-            reject_pending_stop(pending, own)
-            ctl("start", SOCKET)
-            if not approved() or prop(SOCKET, "ActiveState") != "active":
+                ctl("start", SOCKET)
+            if prop(SOCKET, "ActiveState") != "active" or guard_identity() != guard:
                 raise SystemExit("Guard alebo socket nie je aktívny.")
             reject_pending_stop(pending, own)
-        except BaseException:
+        # A waiter can publish STOP during acknowledgement, then time out.
+        reject_pending_stop(pending)
+    except BaseException:
+        if starting:
             stop()
-            raise
+        raise
 
 
 def replace_units(rollback):
@@ -289,17 +345,23 @@ def main(argv=None):
     pending = LOCK.with_name("surebet-phase-b-exec-stop.pending")
     try:
         with LOCK.open("a") as lock, ExitStack() as stack:
+            if args.action == "start":
+                before = stop_generation(stack)
+                reject_pending_stop(pending)
             if stopping:
                 own = stack.enter_context(intent(pending))
             acquire(lock, stopping=stopping)
             if stopping:
                 previous = list(abandoned(pending, own))
                 stop()
+                finish_stop()
                 for path, identity in previous:
                     acknowledge(path, identity)
                 if any(path != own for path in requests(pending)):
                     print("STOP overený, ďalšia alebo neznáma značka stále blokuje štart.")
             elif args.action == "start":
+                if before != stop_generation(stack):
+                    raise SystemExit("Medzitým prebehol STOP. Vyžaduje sa nový výslovný štart.")
                 start(pending)
             else:
                 if APPROVAL.exists() or prop(GUARD, "ActiveState") not in ("inactive", "failed"):
