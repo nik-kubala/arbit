@@ -15,6 +15,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from zoneinfo import ZoneInfo
 
+from .bettracker_journal import ACCOUNTING_EVENTS
 from .bettracker_store import BetError
 
 TZ = ZoneInfo("Europe/Bratislava")
@@ -189,7 +190,7 @@ def _limit(filters: dict) -> int:
 def _active_events(db, pin: int):
     """(events, entries_by_seq) active at pin; entries joined in seq order."""
     rows = db.execute(
-        f"SELECT e.* FROM events e WHERE e.seq <= ? AND {_ACTIVE} ORDER BY e.seq",
+        f"SELECT e.* FROM {ACCOUNTING_EVENTS} e WHERE e.seq <= ? AND {_ACTIVE} ORDER BY e.seq",
         (pin, pin)).fetchall()
     events = [dict(r) for r in rows]
     for ev in events:
@@ -988,7 +989,7 @@ def _listing_audit(db, filters: dict, as_of_us, pin: int) -> dict:
     query_text = (filters.get("q") or "").strip().casefold()
 
     if query_text:
-        all_rows = db.execute(f"SELECT * FROM events WHERE {base_where} ORDER BY seq DESC", args).fetchall()
+        all_rows = db.execute(f"SELECT * FROM {ACCOUNTING_EVENTS} WHERE {base_where} ORDER BY seq DESC", args).fetchall()
         matched = []
         for r in all_rows:
             bk = acc_books.get(r["account"]) or ""
@@ -1004,12 +1005,12 @@ def _listing_audit(db, filters: dict, as_of_us, pin: int) -> dict:
             matched = [r for r in matched if r["seq"] < int(cwhen)]
         window = matched[offset:offset + limit + 1]
     else:
-        total = int(db.execute(f"SELECT COUNT(*) FROM events WHERE {base_where}", args).fetchone()[0])
+        total = int(db.execute(f"SELECT COUNT(*) FROM {ACCOUNTING_EVENTS} WHERE {base_where}", args).fetchone()[0])
         page_clauses, page_args = list(clauses), list(args)
         if filters.get("cursor"):
             cwhen, _ = _cursor_decode(filters["cursor"])
             page_clauses.append("seq < ?"); page_args.append(int(cwhen))
-        sql = "SELECT * FROM events WHERE " + " AND ".join(page_clauses) + " ORDER BY seq DESC"
+        sql = f"SELECT * FROM {ACCOUNTING_EVENTS} WHERE " + " AND ".join(page_clauses) + " ORDER BY seq DESC"
         window = db.execute(sql + " LIMIT ? OFFSET ?", (*page_args, limit + 1, offset)).fetchall()
 
     items = []

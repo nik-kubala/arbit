@@ -3,8 +3,58 @@ import json
 import uuid
 from collections import defaultdict
 
-from .bettracker_commands import AUTHORITY, MAX_INT, require, validate_data
+from .bettracker_commands import AUTHORITY, DOCUMENT_TYPES, MAX_INT, require, validate_data
 from .bettracker_store import BetError, _json
+
+
+# Staršia v2 účtovala čiastočný odpis k rozhodnutiu. Dôkaz musí sedieť
+# s prijatím platným pri odpise: tickets.accepted_us môže byť už opravený.
+# SQLite trim() bez druhého argumentu pozná iba obyčajnú medzeru.
+_SPACE = ("char(9,10,11,12,13,28,29,30,31,32,133,160,5760,8192,8193,8194,8195,"
+          "8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)")
+PARTIAL_DEBITS = f"""(
+    SELECT d.seq, d.ticket, d.account, d.effective_us,
+           CASE WHEN json_type(d.data,'$.reopen_pending')='true'
+             AND json_type(d.data,'$.decided_us')='integer'
+             AND json_extract(d.data,'$.decided_us') BETWEEN 1 AND d.recorded_us
+             AND json_type(d.data,'$.debited_us')='integer'
+             AND json_extract(d.data,'$.debited_us') BETWEEN 1 AND d.recorded_us
+             AND d.effective_us IN (json_extract(d.data,'$.decided_us'),json_extract(d.data,'$.debited_us'))
+             AND json_type(d.data,'$.debit_minor')='integer'
+             AND x.cash<0 AND x.cash=-json_extract(d.data,'$.debit_minor')
+             AND json_extract(d.evidence,'$.type') IN {DOCUMENT_TYPES}
+             AND json_type(d.evidence,'$.reference')='text'
+             AND length(json_extract(d.evidence,'$.reference')) BETWEEN 1 AND 512
+             AND trim(json_extract(d.evidence,'$.reference'),{_SPACE})=json_extract(d.evidence,'$.reference')
+             AND json_type(d.evidence,'$.at_us')='integer'
+             AND json_extract(d.evidence,'$.at_us') BETWEEN 1 AND d.recorded_us
+             AND EXISTS (
+                 SELECT 1 FROM events a JOIN entries i ON i.seq=a.seq
+                 WHERE a.ticket=d.ticket AND a.account=d.account AND a.seq<d.seq
+                   AND i.kind='accept' AND i.ticket=d.ticket AND i.account=d.account
+                   AND json_type(a.data,'$.accepted_us')='integer'
+                   AND a.effective_us=json_extract(a.data,'$.accepted_us')
+                   AND a.effective_us BETWEEN 1 AND min(json_extract(d.data,'$.decided_us'),
+                                                        json_extract(d.data,'$.debited_us'))
+                   AND NOT EXISTS (SELECT 1 FROM events r WHERE r.reverses=a.seq AND r.seq<d.seq)
+             )
+           THEN json_extract(d.data,'$.debited_us') END AS debited_us
+    FROM events d JOIN entries x ON x.seq=d.seq
+    WHERE d.kind='decision' AND x.kind='reopen_debit' AND x.ticket=d.ticket AND x.account=d.account
+)"""
+
+# Aj reverz používa pôvodný doklad. Pri rozpore ostáva čas zaúčtovaný
+# v pôvodnom denníku; neskoršia náhrada nesmie zmeniť starý pin.
+ACCOUNTING_EVENTS = f"""(
+    SELECT e.seq, e.event_id, e.request_id, e.n, e.kind, e.actor, e.op, e.ticket, e.account,
+           COALESCE(CASE WHEN e.kind IN ('decision','correct') THEN (
+               SELECT COALESCE(d.debited_us,d.effective_us) FROM {PARTIAL_DEBITS} d
+               WHERE d.seq=COALESCE(e.reverses,e.seq) AND d.seq<=e.seq
+                 AND d.ticket=e.ticket AND d.account=e.account
+           ) END, e.effective_us) AS effective_us,
+           e.recorded_us, e.evidence, e.data, e.reverses
+    FROM events e
+)"""
 
 
 def new_id():

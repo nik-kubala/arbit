@@ -35,6 +35,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .bettracker_accounts import _book_at
 from .bettracker_commands import MAX_INT, _SENSITIVE
 from .bettracker_journal import balances as _verify_balances, derive as _derive_op
 from .bettracker_store import V2_BOOK_KEYS, BetError, _json, transaction
@@ -2156,17 +2157,6 @@ def _now_us_of(store_or_conn, now_us: int | None) -> int:
     if hasattr(store_or_conn, "now") and callable(store_or_conn.now):
         return int(store_or_conn.now())
     return time.time_ns() // 1000
-
-
-def _book_at(db: sqlite3.Connection, account_id: str, observed_us: int) -> int:
-    row = db.execute(
-        "SELECT COALESCE(SUM(x.cash), 0) FROM entries x JOIN events e ON e.seq = x.seq"
-        " WHERE x.account = ? AND e.reverses IS NULL"
-        " AND NOT EXISTS (SELECT 1 FROM events r WHERE r.reverses = e.seq)"
-        " AND e.effective_us <= ?",
-        (account_id, observed_us),
-    ).fetchone()
-    return int(row[0] or 0)
 
 
 # --------------------------------------------------------------------------- #

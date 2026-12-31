@@ -170,6 +170,10 @@ týždenný obrat **oddelene** od rozpočtov straty, limit tiketu, súbežné ri
 minimum a rezervu hotovosti, vek výpisu, čiastočnú stratu, podiel kapitálu,
 rozsah kurzov, prah výnosu, minimum a kroky vkladov. Sleduj vzorku, zmeny a
 týždne s prekročením prahu (`report`, `review`, `pause`). Nepreberaj čísla z testov.
+Pri `review` vyžaduje každý sledovaný ukončený týždeň s kladným ziskom aspoň na úrovni prahu vlastné potvrdenie.
+Presun starého odpisu medzi týždňami ponechá jeho pôvodnú aj novú väzbu na kontrolu.
+Otvorené kontroly toho istého účtu, revízie a týždňa vyrieš jednotlivo cez `resolve_review`,
+aj po oprave sporu `reopen_partial`. Pri `pause` samotné potvrdenie účet neuvoľní.
 Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
 
 - C = hotovosť, H = viazané, O = nevyrovnaná istina. Disponibilné C − H nie je
@@ -180,6 +184,14 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
 - `operations`, `plans`, `tickets`, `holds` a `attempts` oddeľujú zámer, jednu
   externú transakciu a jej výsledok. Skutočné prijatie s referenciou odpíše
   prijatú sumu a vytvorí obrat. Rozhodnutie a pripísanie platby sú rôzne udalosti.
+- Kladný odpis pri znovuotvorení musí mať `accepted_us ≤ debited_us ≤ teraz`.
+  Môže predchádzať otvoreniu lokálneho účtu aj novému rozhodnutiu `decided_us`.
+  Pri čiastočnom spore účtuj odpis aj jeho storno k doloženému `debited_us`.
+  Nulový spor nemá pohyb hotovosti. Spor nemení P/L ani istinu.
+- Pri staršom čiastočnom odpise v2 rozhoduje prijatie platné pri jeho zápise.
+  Ak je doklad neúplný alebo čas rozporný, výkaz, audit aj storno zachovajú
+  pôvodný účtovný čas. Najprv cez `correct` oprav sporné rozhodnutie podľa dokladu,
+  potom nadväzujúci reťazec (napr. pôvodný kredit). Denník sa neprepisuje.
 - `payments`, `reviews`, `commands`, `events` a `entries` uchovávajú platby,
   kontroly, výsledky príkazov a audit. Oprava potrebuje pôvodné `seq`, dôvod,
   doklad a náhradu; reverz nemení pôvodnú udalosť. Nevkladaj osobné doklady,

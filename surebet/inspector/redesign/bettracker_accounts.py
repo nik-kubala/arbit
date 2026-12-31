@@ -14,6 +14,7 @@ import sqlite3
 import uuid
 from decimal import Decimal, InvalidOperation
 
+from .bettracker_journal import ACCOUNTING_EVENTS
 from .bettracker_reports import boundaries as _boundaries, completed_weeks as _completed_weeks, verdict_metrics
 from .bettracker_store import V2_BOOK_KEYS, BetError, _json
 
@@ -75,7 +76,7 @@ def _sums(db, account, *, since=None, until=None, op=None):
            f" AND rd.reverses IS NULL AND NOT EXISTS"
            f" (SELECT 1 FROM events r2 WHERE r2.reverses=rd.seq))"
            f" THEN -x.pnl ELSE 0 END),0) loss"
-           f" FROM entries x JOIN events e ON e.seq=x.seq WHERE x.account=?"
+           f" FROM entries x JOIN {ACCOUNTING_EVENTS} e ON e.seq=x.seq WHERE x.account=?"
            f" AND {_EFFECTIVE}")
     params = [account]
     if since is not None:
@@ -160,11 +161,15 @@ def _health(db, account, rules, rev, now_us):
     weeks = []
     for start, end in _completed_weeks(now_us, rules["health_weeks"]):
         w = _diag(db, account, start, end)
+        # Starý odpis môže po prepočte opustiť týždeň ešte pred recover().
+        # V odtlačku zachovaj pôvodnú aj účtovnú príslušnosť, každú položku
+        # najviac raz. Samotné metriky sa stále riadia časom pohybu.
         seqs = db.execute(
-            f"SELECT x.seq, x.pnl, x.settled_cost FROM entries x JOIN events e"
-            f" ON e.seq=x.seq WHERE x.account=? AND {_EFFECTIVE}"
-            " AND e.effective_us>=? AND e.effective_us<? ORDER BY x.seq, x.line",
-            (account, start, end)).fetchall()
+            f"SELECT x.seq, x.pnl, x.settled_cost FROM entries x JOIN {ACCOUNTING_EVENTS} e"
+            f" ON e.seq=x.seq JOIN events original ON original.seq=x.seq WHERE x.account=? AND {_EFFECTIVE}"
+            " AND ((original.effective_us>=? AND original.effective_us<?) OR"
+            " (x.kind='reopen_debit' AND e.effective_us>=? AND e.effective_us<?)) ORDER BY x.seq, x.line",
+            (account, start, end, start, end)).fetchall()
         digest = hashlib.sha256(_json({
             "account": account, "week": [start, end], "rev": rev,
             "threshold": rules["profit_threshold"],
@@ -181,6 +186,15 @@ def _health(db, account, rules, rev, now_us):
         resolved = db.execute(
             "SELECT 1 FROM reviews WHERE account=? AND reason=? AND resolved_seq IS NOT NULL"
             " LIMIT 1", (account, w["review"])).fetchone()
+        if resolved:
+            # Oprava môže obnoviť potvrdený odtlačok. Na otvorenú kontrolu
+            # toho istého účtu, revízie a sledovaného týždňa sa súhlas nevzťahuje.
+            pending = db.execute(
+                "SELECT reason FROM reviews WHERE account=? AND reason GLOB ? AND resolved_seq IS NULL"
+                " ORDER BY opened_seq LIMIT 1", (account, f"health:{rev}:{w['from']}:*")).fetchone()
+            if pending:
+                w["review"] = pending["reason"]
+                resolved = None
         w["resolved"] = resolved is not None
         if resolved is None and health_review is None:
             health_review = w["review"]
@@ -524,10 +538,10 @@ def _cash(tx, data):
 
 def _book_at(db, account, observed_us):
     row = db.execute(
-        f"SELECT COALESCE(SUM(x.cash),0) c FROM entries x JOIN events e ON e.seq=x.seq"
+        f"SELECT COALESCE(SUM(x.cash),0) c FROM entries x JOIN {ACCOUNTING_EVENTS} e ON e.seq=x.seq"
         f" WHERE x.account=? AND {_EFFECTIVE} AND e.effective_us<=?",
         (account, observed_us)).fetchone()
-    return row["c"]
+    return row[0]
 
 
 def _reconcile(tx, data):
