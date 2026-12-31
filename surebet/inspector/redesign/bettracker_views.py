@@ -203,6 +203,16 @@ def operation_at_seq(db, op_item, now, pin, stopped=False):
     t_res = listing(db, 'tickets', {'op': op['id'], 'as_of_seq': pin}, now)
     tks = sorted(t_res['items'], key=lambda t: (t.get('ordinal', 0), t['id']))
     for t in tks:
+        if op['origin'] == 'legacy':
+            # Zoznam počíta S − Z − P. Detail aj pri neúplnom importe
+            # zobrazuje vtedy zaúčtované O − P vrátane všetkých reverzov.
+            posted = db.execute('''SELECT SUM(i.open_cost) FROM events e JOIN entries i ON i.seq=e.seq
+                WHERE e.ticket=? AND i.ticket=e.ticket AND e.seq<=?
+                GROUP BY e.ticket
+                HAVING MAX(e.kind='legacy_confirm' AND json_extract(e.data,'$.basis')='settled')''',
+                (t['id'], pin)).fetchone()
+            if posted:
+                t['open_minor'] = posted[0] - t['pending_cost_minor']
         if t.get('submission') == 'unknown':
             fact = db.execute(
                 "SELECT data FROM events WHERE ticket=? AND kind='unknown' AND seq<=? ORDER BY seq DESC LIMIT 1",
