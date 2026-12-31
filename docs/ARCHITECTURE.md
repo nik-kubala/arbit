@@ -307,6 +307,19 @@ plánov zdrojov. Štatistika ponúkaných výberov sa ráta zo snímky mimo zám
 
 ### Opakované čítanie PREMATCH
 
+V Inspectore číta pár `(stávkovka, zdroj)` prvý export, ktorý ho ohlásil.
+Kým ho ponúka viac exportov, `duplicate_producer` blokuje použitie kurzov.
+Po odobratí z úspešného katalógu, odstránení exportu alebo zabudnutí zdroja
+`Hub` pridelí čítanie prvému dostupnému nástupcovi v poradí konfigurácie.
+Pri odovzdaní zahodí staré duplicity nedostupných exportov. Ak niet nástupcu,
+pár zostane voľný do ďalšej úspešnej ponuky. Do prijatia úplnej snímky slúžia
+pôvodné dáta iba na diagnostiku a kontrolu LIVE zápasov. Pri nedostupnom
+vlastníkovi prúdov `prematch` a `prematch-cdp` sa hodinová lehota na zabudnutie
+ráta od poslednej dávky. Ak po zabudnutí predchodcu ešte neprišla prvá dávka,
+rozhoduje posledný úspešný katalóg vlastníka. Dostupnému vlastníkovi zostáva
+pár aj bez prvej dávky. Oneskorené dáta, chyby aj zabudnutie kontrolujú
+vlastníka a počet jeho odobratí pod zámkom trackera.
+
 Scanner a Inspector majú oddelené úložiská aj pamäte výpočtov. Pri čítaní vektora
 `vectors.decode` vytvorí z hlavičky každého riadka nový `Fixture`. Po úspešnom
 dekódovaní všetkých trhov riadka ich doň vloží a rovnakú n-ticu uloží ako

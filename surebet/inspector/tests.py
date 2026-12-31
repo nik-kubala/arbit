@@ -12,6 +12,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -28,7 +29,7 @@ from ..ingestion.store import APPLIED
 from .arb import ArbSearch
 from .devsource import A, B, Demo, DevSource, _totals, _x12, pump
 from .history import History
-from .hub import Endpoint, Hub, _endpoint_for, endpoints_from_config
+from .hub import PULL_FORGET_SEC, Endpoint, Hub, _endpoint_for, endpoints_from_config
 from .server import make_server
 from .tracker import Tracker
 
@@ -370,6 +371,11 @@ def test_vector_basis_follows_cursor_expiry_and_recovery() -> None:
     publish(dev, "BookA", "prematch", "a1", 2.1)
     hub.poll(ep)
     assert "a1" in ep.vectors[pair_a][4]
+    lane = hub.lane("BookA")
+    with hub.snapshot() as old:
+        assert hub.export("BookA", False, clock())[0]
+        assert list(old.candidates("soccer", False, START, (), (("BookA", "a1"),)))
+    assert lane.memo and lane.static[False] and "prematch" in lane._ident_cache
 
     # výpadok /sources prvý: čítania sa zastavia a základ v ep.vectors dovtedy prežíva (únik pred opravou)
     http.fail_sources.add(DEV)
@@ -381,6 +387,11 @@ def test_vector_basis_follows_cursor_expiry_and_recovery() -> None:
     assert pair_a not in ep.cursor and pair_a not in ep.vectors      # oprava: základ sa uvoľnil s kurzorom
     assert pair_cdp not in ep.cursor and pair_cdp not in ep.vectors
     assert hub.event("BookA", "prematch", "a1") is None
+    assert not lane.last_at and not lane.memo and not lane.static and not lane._ident_cache
+    with hub.snapshot(reuse=old):
+        assert hub.export("BookA", False, old.now)[0]
+        assert list(old.candidates("soccer", False, START, (), (("BookA", "a1"),)))
+    assert not lane.memo and not lane.static and not lane._ident_cache
     # živý zdroj sa pri expiry nemaže (LIVE bezpečnosť sa neuvoľňuje): kurzor aj základ ostanú na nadviazanie
     assert pair_live in ep.cursor and pair_live in ep.vectors
     assert hub.event("BookB", "live", "b1") is not None
@@ -1353,6 +1364,347 @@ def test_producer_conflicts() -> None:
     assert not [c for c in conf if c["kind"] == "duplicate_producer"], conf
 
 
+def _two_exports():
+    clock = _Clock()
+    a, b = Endpoint(DEV, "test"), Endpoint("http://two.test", "test")
+    http = _VectorHTTP({a.url: DevSource(clock), b.url: DevSource(clock)})
+    hub = _mkhub([a, b], {}, clock=clock, http=http)
+    pair = ("BookA", "prematch")
+    for ep, fid in ((a, "a1"), (b, "a2")):
+        http.devs[ep.url].publish(*pair, [_fx(fid, [_x12(2.0, 3.0, 4.0)], clock())])
+        hub.poll(ep)
+    assert pair in a.vectors and pair in b.dupes and not b.cursor
+    assert [c["owner_export"] for c in hub.conflicts()] == [a.url]
+    return hub, clock, http, pair, a, b
+
+
+def test_producer_handoff() -> None:
+    hub, clock, http, pair, a, b = _two_exports()
+    first = http.devs[a.url]
+    http.devs[a.url] = DevSource(clock)  # úspešný prázdny katalóg
+    hub.poll(a)
+    assert not hub.conflicts() and pair in b.listed and pair not in b.dupes
+    assert pair not in a.cursor and pair not in a.vectors
+    # Až snímka nástupcu smie potvrdiť jeho ponuku, aj pri výpadku /changes.
+    http.fail_changes.add(b.url)
+    hub.poll(b)
+    assert not hub.streams("BookA")[0].available
+    with hub.snapshot(clock()):
+        assert not hub.export("BookA", False, clock())[0]
+        assert hub.current_fixture(*pair, "a1", clock()) is None
+    http.fail_changes.clear()
+    hub.poll(b)
+    assert set(hub.resolved("BookA")) == {"a2"}
+    assert hub.current_fixture(*pair, "a2", clock()) is not None
+    http.devs[a.url] = first
+    hub.poll(a)
+    assert pair in a.dupes and [c["owner_export"] for c in hub.conflicts()] == [b.url]
+    assert not hub.streams("BookA")[0].available
+    http.devs[b.url].store.drop_source(*pair)
+    hub.poll(b)
+    hub.poll(a)
+    # Návrat tej istej epochy musí začínať plnou snímkou, nie starou deltou.
+    assert http.requests[-1][2]["after"] == ""
+    assert set(hub.resolved("BookA")) == {"a1"} and "src_gap" not in _kinds(hub)
+    first.store.drop_source(*pair)
+    hub.poll(a)
+    assert pair not in hub._owner and not hub.conflicts()
+    clock.t += 3601
+    hub._expire_pull()
+    assert not hub.streams("BookA") and _kinds(hub)[-1] == "src_forgotten"
+
+
+def test_producer_forget_and_expiry() -> None:
+    hub, clock, http, pair, a, b = _two_exports()
+    http.fail_sources.add(a.url)
+    hub.poll(a)
+    clock.t += 60
+    hub._expire_pull()
+    assert pair in b.dupes and pair in a.vectors  # krátky výpadok nie je odobratie
+    clock.t += 3601
+    hub.poll(b)  # B stále ponúka pár
+    hub._expire_pull()
+    assert not hub.conflicts() and not hub.streams("BookA")
+    assert pair not in a.listed and pair not in a.cursor and pair not in a.vectors
+    assert hub._owner[pair] is b and pair in b.listed
+    http.devs[b.url].publish(*pair, [_fx("a2", [_x12(2.4, 3.0, 4.0)], clock())])
+    hub.poll(b)
+    assert hub.current_fixture(*pair, "a2", clock()) is not None
+    http.fail_sources.clear()
+    hub.poll(a)
+    assert pair in a.dupes and [c["owner_export"] for c in hub.conflicts()] == [b.url]
+    assert hub.current_fixture(*pair, "a2", clock()) is None
+    hub.forget(*pair, "test")
+    assert not hub.streams("BookA") and not hub.conflicts()
+    hub.poll(a)
+    assert set(hub.resolved("BookA")) == {"a1"} and http.requests[-1][2]["after"] == ""
+    assert pair not in b.listed and pair not in b.cursor and pair not in b.vectors
+    # Neskorá údržba bývalého vlastníka nesmie zmazať nový, stále ponúkaný prúd.
+    clock.t += 3601
+    hub._expire_pull()
+    assert hub.event(*pair, "a1") is not None
+
+
+def test_producer_recovery_after_shared_outage() -> None:
+    hub, clock, http, pair, a, b = _two_exports()
+    http.fail_sources.update((a.url, b.url))
+    http.fail_changes.update((a.url, b.url))
+    hub.poll(a)
+    hub.poll(b)
+    clock.t += 3601
+    hub._expire_pull()
+    assert not hub.streams("BookA") and "src_forgotten" in _kinds(hub)
+    assert pair not in hub._owner and pair not in b.dupes
+
+    # A sa vráti s tou istou epochou. B ostáva nedostupný aj počas ďalších štyroch hodín.
+    http.fail_sources.remove(a.url)
+    http.fail_changes.remove(a.url)
+    for i in range(5):
+        if i:
+            clock.t += 3600
+        fid = f"fresh{i}"
+        http.devs[a.url].publish(*pair, [_fx(fid, [_x12(2.2, 3.0, 4.0)], clock())])
+        hub.poll(b)
+        hub.poll(a)
+        hub._expire_pull()
+        assert hub.current_fixture(*pair, fid, clock()) is not None
+        assert hub._owner[pair] is a and not hub.conflicts()
+        params = http.requests[-1][2]
+        if i == 0:
+            assert (params["epoch"], params["after"]) == ("", "")
+        else:
+            assert params["epoch"] and params["after"]
+    assert set(hub.resolved("BookA")) == {"fresh4"} and "src_gap" not in _kinds(hub)
+
+    # Až úspešný katalóg B znovu potvrdí duplicitu a zablokuje aj čerstvé ceny A.
+    http.fail_sources.clear()
+    http.fail_changes.clear()
+    hub.poll(b)
+    assert [c["owner_export"] for c in hub.conflicts()] == [a.url]
+    assert hub.current_fixture(*pair, "fresh4", clock()) is None
+    http.devs[b.url].store.drop_source(*pair)
+    hub.poll(b)
+    assert not hub.conflicts() and hub.current_fixture(*pair, "fresh4", clock()) is not None
+
+
+def _handoff_before_snapshot():
+    hub, clock, http, pair, a, b = _two_exports()
+    http.fail_sources.add(a.url)
+    hub.poll(a)
+    clock.t += PULL_FORGET_SEC + 1
+    hub.poll(b)  # B je dostupný, kým ako duplikát ešte nečíta dávky.
+    hub._expire_pull()
+    assert hub._owner[pair] is b and b.reachable and pair in b.listed
+    assert pair[1] not in hub.lane(pair[0]).last_at and not hub.streams(pair[0])
+    assert not a.cursor and not a.vectors and not b.cursor and not b.vectors
+    http.fail_sources.remove(a.url)
+    http.requests.clear()
+    return hub, clock, http, pair, a, b
+
+
+def test_offline_handoff_before_snapshot() -> None:
+    for outage in (48 * 3600, PULL_FORGET_SEC):
+        hub, clock, http, pair, a, b = _handoff_before_snapshot()
+        http.fail_sources.add(b.url)
+        hub.poll(b)
+        clock.t += PULL_FORGET_SEC - 1
+        hub.poll(a)
+        hub._expire_pull()
+        assert hub._owner[pair] is b and pair in a.dupes and not b.reachable
+
+        clock.t += outage - (PULL_FORGET_SEC - 1)
+        http.devs[a.url].publish(*pair, [_fx("fresh", [_x12(2.2, 3.0, 4.0)], clock())])
+        hub.poll(b)  # ďalšia chyba nesmie obnoviť čas posledného úspechu
+        hub.poll(a)
+        hub._expire_pull()
+        hub.poll(a)
+        assert hub._owner[pair] is a and not hub.conflicts(), outage
+        assert pair not in b.listed and pair not in b.dupes and b.removals[pair] == 1
+        assert hub.current_fixture(*pair, "fresh", clock()) is not None
+        assert hub.lane(pair[0]).tracker.sources[pair].reachable
+        hub.poll(a)
+        reads = [p for base, path, p in http.requests if base == a.url and path == "/odds/v1/changes"]
+        first, delta = reads
+        assert (first["epoch"], first["after"]) == ("", "") and delta["epoch"] and delta["after"]
+        assert pair in a.vectors and "src_gap" not in _kinds(hub)
+
+
+def test_reachable_handoff_before_snapshot() -> None:
+    hub, clock, http, pair, a, b = _handoff_before_snapshot()
+    clock.t += 48 * 3600
+    hub.poll(a)
+    hub._expire_pull()
+    assert hub._owner[pair] is b and pair in a.dupes and not a.cursor
+    http.devs[b.url].publish(*pair, [_fx("new", [_x12(2.2, 3.0, 4.0)], clock())])
+    hub.poll(b)
+    assert hub.current_fixture(*pair, "new", clock()) is None  # potvrdená duplicita
+    http.devs[a.url].store.drop_source(*pair)
+    hub.poll(a)
+    assert hub.current_fixture(*pair, "new", clock()) is not None and not hub.conflicts()
+
+
+def test_removed_export_cannot_reclaim_source() -> None:
+    hub, clock, http, pair, a, b = _two_exports()
+    http.fail_sources.add(a.url)
+    hub.poll(a)
+    assert _kinds(hub)[-1] == "src_unreachable"
+    hub.endpoints.remove(a)
+    assert hub.current_fixture(*pair, "a1", clock()) is None
+    hub.poll(b)
+    http.fail_sources.clear()
+    hub.poll(a)  # dobeh starej slučky
+    assert not hub.conflicts() and pair not in a.listed
+    assert hub.current_fixture(*pair, "a2", clock()) is not None
+    assert hub.lane("BookA").tracker.sources[pair].reachable
+
+
+def test_shutdown_during_producer_handoff() -> None:
+    for request in ("catalogue", "catalogue_error", "changes_error"):
+        hub, _, http, pair, a, b = _two_exports()
+        cursor = a.cursor[pair]
+
+        def finish_after_close(*args, **kwargs):
+            hub.close()
+            if request == "catalogue":
+                return [], 2
+            raise requests.Timeout()
+
+        if request == "changes_error":
+            with patch.object(http, "get", finish_after_close):
+                assert hub._read_source(a, pair) == (False, None)
+        else:
+            with patch.object(hub, "_get", finish_after_close):
+                assert hub._list(a) is None
+        assert not hub.lanes() and hub._owner[pair] is a and pair in b.dupes
+        assert a.cursor[pair] == cursor and a.reachable
+
+
+def test_late_catalogue_error_cannot_mark_successor_unreachable() -> None:
+    hub, clock, http, pair, a, b = _two_exports()
+    http.fail_sources.add(a.url)
+    paused, resume = threading.Event(), threading.Event()
+    lane = hub.lane
+
+    def delayed_lane(*args, **kwargs):
+        ln = lane(*args, **kwargs)
+        if not paused.is_set():
+            paused.set()
+            assert resume.wait(5)
+        return ln
+
+    with patch.object(hub, "lane", delayed_lane), ThreadPoolExecutor(1) as pool:
+        late = pool.submit(hub.poll, a)
+        try:
+            assert paused.wait(5)
+            hub.forget(*pair, "test")
+            hub.poll(b)
+            seq = _seq(hub)
+        finally:
+            resume.set()
+        late.result(timeout=5)
+    assert _seq(hub) == seq and lane("BookA").tracker.sources[pair].reachable
+    assert hub.current_fixture(*pair, "a2", clock()) is not None
+
+
+def test_late_forget_cannot_drop_successor() -> None:
+    _late_forget(reclaim=False)
+    _late_forget(reclaim=True)
+
+
+def _late_forget(*, reclaim: bool) -> None:
+    hub, clock, http, pair, a, b = _two_exports()
+    lane = hub.lane("BookA")
+    tracker = lane.tracker
+    lock, entered = tracker.lock, threading.Event()
+
+    @contextmanager
+    def entering():
+        entered.set()
+        with lock:
+            yield
+
+    # Zabudnutie začalo na A, na dráhu sa však dostane až po prevzatí B.
+    with ThreadPoolExecutor(1) as pool:
+        with lock:
+            with patch.object(tracker, "lock", entering()):
+                late = pool.submit(hub.forget, *pair, "test")
+                assert entered.wait(5)
+            first = http.devs[a.url]
+            http.devs[a.url] = DevSource(clock)
+            hub.poll(a)
+            hub.poll(b)
+            if reclaim:  # už aj A je späť, ale s novou generáciou
+                http.devs[a.url] = first
+                hub.poll(a)
+                http.devs[b.url].store.drop_source(*pair)
+                hub.poll(b)
+                hub.poll(a)
+            owner, fid = (a, "a1") if reclaim else (b, "a2")
+            assert hub._owner[pair] is owner and hub.current_fixture(*pair, fid, clock()) is not None
+            epoch = lane._cache_epoch
+            seq = _seq(hub)
+        late.result(timeout=5)
+    assert hub.current_fixture(*pair, fid, clock()) is not None
+    assert _seq(hub) == seq and owner.cursor[pair] == lane.store.cursor(*pair)
+    assert lane._cache_epoch == epoch and pair in owner.vectors
+
+
+def test_late_pull_after_handoff() -> None:
+    """Pozastav skutočný vektorový prenos v HTTP alebo po dekódovaní pred zápisom."""
+    for interruption in ("http", "error", "before_apply", "return", "forget"):
+        hub, clock, http, pair, a, b = _two_exports()
+        lane = hub.lane("BookA")
+        first = http.devs[a.url]
+        if interruption == "http":
+            first.restart()  # oneskorená snímka inej epochy by prepísala aj celý stav B
+        first.publish(*pair, [_fx("late", [_x12(2.2, 3.0, 4.0)], clock())])
+        paused, resume = threading.Event(), threading.Event()
+        target, method = ((http, "get") if interruption in ("http", "error") else (lane.history, "room"))
+        original = getattr(target, method)
+
+        def delayed(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not paused.is_set():
+                paused.set()
+                assert resume.wait(5)
+                if interruption == "error":
+                    raise requests.Timeout()
+            return result
+
+        with patch.object(target, method, delayed), ThreadPoolExecutor(1) as pool:
+            late = pool.submit(hub._read_source, a, pair)
+            try:
+                assert paused.wait(5)
+                if interruption == "forget":
+                    hub.forget(*pair, "test")
+                else:
+                    http.devs[a.url] = DevSource(clock)
+                    hub.poll(a)
+                hub.poll(b)
+                if interruption == "return":
+                    # A → B → A ešte pred dobehnutím pôvodnej požiadavky A.
+                    http.devs[a.url] = first
+                    hub._list(a)
+                    http.devs[b.url].store.drop_source(*pair)
+                    hub.poll(b)
+                    hub._list(a)
+                    assert pair in a.listed
+                before = lane.batches, _seq(hub), lane.last_batch, lane.store.cursor(*pair)
+                clock.t += 1
+            finally:
+                resume.set()
+            assert late.result(timeout=5) == (False, None), interruption
+        assert (lane.batches, _seq(hub), lane.last_batch, lane.store.cursor(*pair)) == before, interruption
+        assert pair not in a.cursor and pair not in a.vectors, interruption
+        assert set(hub.resolved("BookA")) == {"a2"} and "src_gap" not in _kinds(hub), interruption
+        if interruption == "return":
+            hub.poll(a)
+            assert http.requests[-1][2]["after"] == ""
+            assert hub.current_fixture(*pair, "late", clock()) is not None
+        else:
+            assert hub.current_fixture(*pair, "a2", clock()) is not None
+
+
 def test_producer_identity() -> None:
     """multiple_producers počíta producentov, nie zdroje: dve vetvy jedného exportu ani jednej inštancie
     (push prúdy `server/inštancia/zdroj`) nie sú dva producenti."""
@@ -2063,6 +2415,16 @@ def run() -> None:
         test_passive_rate_rows_from_exports()
         test_remote_split()
         test_producer_conflicts()
+        test_producer_handoff()
+        test_producer_forget_and_expiry()
+        test_producer_recovery_after_shared_outage()
+        test_offline_handoff_before_snapshot()
+        test_reachable_handoff_before_snapshot()
+        test_removed_export_cannot_reclaim_source()
+        test_shutdown_during_producer_handoff()
+        test_late_catalogue_error_cannot_mark_successor_unreachable()
+        test_late_forget_cannot_drop_successor()
+        test_late_pull_after_handoff()
         test_producer_identity()
         test_ops_monitor()
         test_central_bookmaker_states()

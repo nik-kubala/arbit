@@ -7,6 +7,8 @@ Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARE
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
 Obnovu po krátkom zápise a hranice lokálnych dní (23/25 h) over cez `python -m surebet.server.tests_ram_history`.
 Stromy služieb a okná HTTP 403/429: `surebet/server/monitor.py` + `http_status.py`, kontrakt C14.
+Pri [zmene vlastníka exportu](docs/ARCHITECTURE.md#opakované-čítanie-prematch) v `surebet/inspector/hub.py`
+zachovaj poradie zámkov tracker → Hub. Nový vlastník začína úplnou snímkou bez starého kurzora a vektorov.
 Prázdne detaily Niké: [lokálne počty pre agentov](docs/bookmakers/nike/INTEGRATION.md#prázdne-detaily-v-automate), bez histórie a zásahu do fronty.
 SYNOTtip: [lokálne počty plných pokusov](docs/bookmakers/synottip/INTEGRATION.md#plné-pokusy-v-automate) vrátane kategórií mimo F2.
 Operátorská diagnostika (`#server`, `GET /api/resources`): `surebet/inspector/redesign/resources.py`,
