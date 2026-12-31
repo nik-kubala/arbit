@@ -52,6 +52,7 @@ CREATE TABLE reviews(id TEXT PRIMARY KEY, op TEXT, ticket TEXT, account TEXT, re
  opened_seq INTEGER NOT NULL, resolved_seq INTEGER, due_us INTEGER) STRICT;
 CREATE TABLE holds(ticket TEXT PRIMARY KEY, kind TEXT NOT NULL, amount INTEGER NOT NULL,
  created_us INTEGER NOT NULL, deadline_us INTEGER) STRICT;
+CREATE TABLE legacy_map(ticket TEXT PRIMARY KEY, status TEXT NOT NULL) STRICT;
 """
 
 
@@ -142,6 +143,7 @@ class AttrFx:
         return s
 
     def accept_leg(self, oid, tid, aid, minor, odds, at_us):
+        self.db.execute("UPDATE tickets SET submission='accepted' WHERE id=?", (tid,))
         return self.ev(
             "accept", at_us, aid, tid, oid,
             data={"external_id": f"ext-{tid}", "accepted_minor": minor, "accepted_odds": odds, "accepted_us": at_us},

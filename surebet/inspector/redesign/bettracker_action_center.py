@@ -11,6 +11,11 @@ from datetime import datetime
 from .bettracker_reports import TZ, US
 
 _SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+_SUBMISSION_CONFLICT = (
+    "unknown_submission", "critical", "Stav tiketu nesúhlasí s účtovným denníkom",
+    "Porovnaj audit tiketu s pôvodnými dokladmi a odovzdaj nesúlad na ručnú účtovnú kontrolu. "
+    "Nemeň stav tiketu a nepodávaj ho znova.",
+)
 
 _UNKNOWN_SUBMISSIONS = frozenset({"unknown", "legacy_unverified", "intent_recorded", "attempted"})
 _UNKNOWN_REVIEW_REASONS = frozenset({
@@ -233,12 +238,13 @@ def build_action_center(
     ]
     reviews = enrich_reviews(db, raw_reviews, now_us)
 
-    # Pre-fetch ticket risk metrics for open operations
+    # Keep accounting conflicts visible even for previously closed operations.
     ticket_risk_map: dict[str, dict] = {}
     manual_checks = {}
+    conflicted_ops = set()
     for row in db.execute(
         """SELECT t.id ticket, t.op, t.account, t.submission, t.planned_minor,
-                  o.state, a.upper_minor, a.attempted_minor,
+                  o.state, o.closed_us, a.upper_minor, a.attempted_minor,
                   SUM(i.turnover) booked_turnover, l.status legacy_status,
                   COALESCE(h.amount, 0) + COALESCE(SUM(i.open_cost), 0) risk_minor
            FROM tickets t
@@ -247,17 +253,17 @@ def build_action_center(
            LEFT JOIN attempts a ON a.ticket = t.id
            LEFT JOIN entries i ON i.ticket = t.id
            LEFT JOIN legacy_map l ON l.ticket = t.id
-           WHERE o.closed_us IS NULL
+           WHERE o.closed_us IS NULL OR t.submission <> 'accepted' OR l.status IN ('unreviewed', 'excluded')
            GROUP BY t.id"""
     ):
         tid = row["ticket"]
-        ticket_risk_map[tid] = dict(row)
-        if submission_conflict(row):
-            manual_checks[tid] = (
-                "unknown_submission", "critical", "Stav tiketu nesúhlasí s účtovným denníkom",
-                "Porovnaj audit tiketu s pôvodnými dokladmi a odovzdaj nesúlad na ručnú účtovnú kontrolu. "
-                "Nemeň stav tiketu a nepodávaj ho znova.",
-            )
+        conflict = submission_conflict(row)
+        if row["closed_us"] is not None and not conflict:
+            continue
+        ticket_risk_map[tid] = dict(row, submission_conflict=conflict)
+        if conflict:
+            conflicted_ops.add(row["op"])
+            manual_checks[tid] = _SUBMISSION_CONFLICT
         elif row["legacy_status"] == "unreviewed":
             manual_checks[tid] = _review_instruction("legacy_unknown", acc_by_id.get(row["account"]))
 
@@ -318,7 +324,9 @@ def build_action_center(
         elif acc is not None and rev["reason"] in ("reconcile_mismatch", "overdrawn"):
             risk_minor = abs(int(acc.get("cash") or 0))
 
-        cat, sev, title, check_text = manual_checks.get(tid) or _review_instruction(rev["reason"], acc)
+        conflict = bool(tr and tr["submission_conflict"]) if tid else rev.get("op") in conflicted_ops
+        check = _SUBMISSION_CONFLICT if conflict else manual_checks.get(tid)
+        cat, sev, title, check_text = check or _review_instruction(rev["reason"], acc)
         if rev.get("state") == "submission_unknown":
             cat, sev = "unknown_submission", "critical"
         prio = {"unknown_submission": 20, "partial_leg_fill": 30, "stale_balance": 50, "open_review": 55}.get(cat, 55)
@@ -358,6 +366,7 @@ def build_action_center(
         # Overview alert keeps exact DB review columns (including `id` = reviews.id!) + Action Center metadata
         ov_alert = dict(rev)
         ov_alert.update({
+            "submission_conflict": conflict,
             "category": cat,
             "severity": sev,
             "priority_rank": prio,
@@ -455,6 +464,7 @@ def build_action_center(
         # NOTE: DO NOT set `id` on non-review overview alerts (keeps resolve_review UI & tests 100% safe!)
         overview_alerts.append({
             "ticket": tid,
+            "submission_conflict": tr["submission_conflict"],
             "op": tr["op"],
             "account": tr["account"],
             "submission": sub,

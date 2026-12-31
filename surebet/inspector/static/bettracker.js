@@ -662,7 +662,7 @@ async function loadOverview() {
   return ov;
 }
 function canFinancial() { return !!S.key && S.overview && !S.overview.stopped; }
-const OP_LIFECYCLE_ACTIONS = new Set(["select", "quote", "reserve", "prepare", "prepared", "prepare_failed", "ready", "continuation", "intent", "submitted", "accept", "reject", "unknown", "not_submitted", "decision", "credit", "close"]);
+const OP_LIFECYCLE_ACTIONS = new Set(["select", "quote", "reserve", "prepare", "prepared", "prepare_failed", "ready", "continuation", "intent", "submitted", "accept", "reject", "unknown", "not_submitted", "decision", "credit", "resolve_review", "close"]);
 function actionAllowed(action) {
   // Op-lifecycle gating platí LEN na operation viewe (S.view==="operation"). Mimo neho nikdy.
   if (S.view === "operation" && S.op && Array.isArray(S.op.allowed_actions) && OP_LIFECYCLE_ACTIONS.has(action)) {
@@ -1429,6 +1429,12 @@ function planStake(plan, i) {
   if (Array.isArray(al)) return al[i];
   return null;
 }
+function hasSubmissionConflict(tid) {
+  return tid && (S.overview?.alerts?.some(a => a.ticket_id === tid && a.submission_conflict) ||
+    S.op?.tickets?.some(t => t.id === tid && t.submission_conflict));
+}
+const submissionWarning = `<p class="bad" role="alert">Stav tiketu nesúhlasí s účtovným denníkom. Porovnaj audit s dokladmi a odovzdaj rozpor na účtovnú kontrolu. Tiket nepodávaj znova.</p>`;
+
 function renderOperationDetail(restore = false) {
   clearIntent();
   const o = S.op; if (!o) return;
@@ -1436,6 +1442,7 @@ function renderOperationDetail(restore = false) {
   const legs = snap.legs?.length ? snap.legs : o.tickets.map(t => t.native);
   const plans = o.plans || [];
   const tickets = o.tickets || [];
+  const blocked = new Set(tickets.filter(t => t.submission_conflict).map(t => t.id));
   const reviews = o.reviews || [];
   const allowed = o.allowed_actions || [];
   const ticketByOrdinal = new Map(tickets.map((t) => [Number(t.ordinal), t])); // presné riadky tickets + attempts/hold/decisions z views.tickets
@@ -1478,13 +1485,15 @@ function renderOperationDetail(restore = false) {
     return ticketSectionHtml(l, i, t, o);
   }).join("");
 
-  const reviewHtml = reviews.filter((r) => !r.resolved_seq).map((r) => `
-    <section class="card" data-review="${esc(r.id)}"><h3>Riešiť: ${esc(r.reason)} ${reviewAgeBadge(r, S.overview?.as_of_us)}</h3>
+  const reviewHtml = reviews.filter(r => !r.resolved_seq).map(r => `
+    <section class="card" data-review="${esc(r.id)}"><h3>Revízia: ${esc(r.reason)} ${reviewAgeBadge(r, S.overview?.as_of_us)}</h3>
+      ${r.resolution_blocked || blocked.has(r.ticket) || !allowed.includes("resolve_review")
+        ? '<p class="warn">Túto revíziu zatiaľ nemožno uzavrieť.</p>' : `
       <form class="fin" data-form="resolve_review" data-review="${esc(r.id)}">
         <div class="field"><label for="rr-reason-${esc(r.id)}">Ako si to zistil / čo s tým</label><input id="rr-reason-${esc(r.id)}" type="text" required maxlength="400"></div>
         ${evidenceFields("rr-ev-" + r.id)}
         <div class="row"><button type="submit" class="btn" ${disAttr("resolve_review")} data-action="resolve-review" data-review="${esc(r.id)}">Vyriešiť revíziu (nenahrádza verdikt)</button></div>
-      </form></section>`).join("");
+      </form>`}</section>`).join("");
 
   const cont = o.continuation; // dict {continuation_hash, until_us, version, accepted, remaining, scenarios, next_ticket} alebo null
   const contHtml = cont ? `<section class="card"><h2>Pokračovanie z prijatého</h2>
@@ -1500,7 +1509,7 @@ function renderOperationDetail(restore = false) {
     <dt>Udalosť</dt><dd>${esc(snap.home || "")} – ${esc(snap.away || "")} · ${esc(snap.sport || "")} · ${esc(snap.canonical_market || "")}</dd>
     <dt>Povolené kroky</dt><dd>${allowed.length ? allowed.map((a) => `<span class="tag">${esc(a)}</span>`).join(" ") : "—"}</dd>
     ${exposureHtml(o)}</dl>
-    ${nextStepHint(o)}
+    ${blocked.size ? submissionWarning : nextStepHint(o)}
     <div class="row">
       <button type="button" class="btn" data-action="refresh-operation">Načítať znova</button>
       ${allowed.includes("continuation") ? `<button type="button" class="btn primary" data-action="continuation" ${disAttr("continuation")}>Prepočítať z prijatého tiketu</button>` : ""}
@@ -1542,14 +1551,14 @@ function renderOperationDetail(restore = false) {
     <div class="row"><button type="button" class="btn primary" data-action="reserve" ${disAttr("reserve")}>Rezervovať podľa zvoleného variantu</button></div>`
       : `<p class="muted">Najprv vyber variant.</p>`}</section>` : ""}
 
-  ${contHtml}
+  ${blocked.size ? "" : contHtml}
   ${operationAttributionHtml(o, S.pro.opAttribution)}
   ${o.approved_plan ? `<details><summary>Schválený plán a pôvodné riziká</summary>${planCards}</details>` : ""}
-  ${recoverySimulatorHtml(o)}
+  ${blocked.size ? "" : recoverySimulatorHtml(o)}
   ${ticketSections}
   ${reviewHtml}
-  <section class="card"><h2>Externý tiket pripojený k operácii</h2><div id="external-form-slot"></div>
-    <div class="row"><button type="button" class="btn" data-action="open-external-op" data-op="${esc(o.id)}">Zaevidovať externý tiket k tejto operácii</button></div></section>
+  ${blocked.size ? "" : `<section class="card"><h2>Externý tiket pripojený k operácii</h2><div id="external-form-slot"></div>
+    <div class="row"><button type="button" class="btn" data-action="open-external-op" data-op="${esc(o.id)}">Zaevidovať externý tiket k tejto operácii</button></div></section>`}
   `;
   bindOperationForms(o);
 }
@@ -1581,6 +1590,10 @@ function ticketSectionHtml(l, i, t, o) {
   const tid = t ? t.id : "";
   const sub = t ? (t.submission || t.state || "?") : "nezaložený";
   const res = t ? (t.result || "none") : "—";
+  if (t?.submission_conflict) return `<section class="card" data-ticket-card="${esc(tid)}">
+    <h2>Noha ${i + 1}: ${esc(legLabel(l, i))}</h2>
+    <p><span class="tag bad">Účtovný rozpor</span> ${esc(sub)} · ${esc(res)}</p>
+    <button type="button" class="btn" data-action="open-audit-ticket" data-ticket="${esc(tid)}">História (audit)</button></section>`;
   const a = t ? acctOf(t.account) : null;
   const cur = a ? a.currency : "EUR", sc = a ? (a.scale ?? 2) : 2;
   const plannedMinor = t ? (t.planned_minor ?? t.planned_stake_minor) : null;
@@ -2453,7 +2466,7 @@ async function renderTickets(more = false) {
       <td>${t.op ? `<a href="#" data-open-op="${esc(t.op)}">operácia</a>` : "—"}</td></tr>`;
   }).join("");
   const allTicketItems = S.ticketItems || items;
-  const legacyTickets = allTicketItems.filter((t) => t.legacy_status === "unreviewed");
+  const legacyTickets = allTicketItems.filter(t => t.legacy_status === "unreviewed" && !hasSubmissionConflict(t.id));
   const isRejectedMode = fBasis === "rejected" || fState === "rejected";
   viewEl().innerHTML = `
   <section class="card"><div class="bt-head-row"><h2>Tikety${isRejectedMode ? " — odmietnuté (drilldown)" : ""}</h2>
@@ -2594,6 +2607,7 @@ async function showTicketDetail(tid) {
     const d = await apiGet("/tickets", { query: { id: tid } });
     const t = (d.items || [])[0] || d.ticket;
     if (!t) { slot.innerHTML = "<h2>Detail tiketu</h2><p class='muted'>Nenašiel sa.</p>"; return; }
+    const blocked = hasSubmissionConflict(t.id);
     if (Number.isSafeInteger(t.version)) S.versions.ticket = t.version;
     S.ticket = t;
     if (t.op) S.opId = t.op;
@@ -2615,8 +2629,8 @@ async function showTicketDetail(tid) {
       <dt>Otvorené / P/L</dt><dd class="mono">${t.open_minor != null ? fmtMinor(t.open_minor, cur, sc) : "—"} / ${t.pnl != null ? fmtMinor(t.pnl, cur, sc) : "—"}</dd></dl>
       ${decs ? `<div class="tbl-wrap"><table class="tbl"><tr><th>Seq</th><th>Výsledok</th><th class="num">K</th><th>Platba</th></tr>${decs}</table></div>` : ""}
       <div class="row"><button type="button" class="btn" data-action="open-audit-ticket" data-ticket="${esc(t.id)}">História (audit)</button>
-      <button type="button" class="btn" data-action="scroll-correct">Opraviť záznam (v audite)</button></div>
-      <div id="ticket-correct-slot">${correctHtml(t)}</div>`;
+      ${blocked ? "" : '<button type="button" class="btn" data-action="scroll-correct">Opraviť záznam (v audite)</button>'}</div>
+      ${blocked ? submissionWarning : `<div id="ticket-correct-slot">${correctHtml(t)}</div>`}`;
     const cf = slot.querySelector("[data-form='correct']");
     if (cf) {
       cf.dataset.op = t.op || "";
@@ -2863,7 +2877,7 @@ async function renderAudit(prefill = {}) {
     <td>${esc(ev.actor || "")}</td>
     <td><details><summary>ukázať</summary><pre class="codebox">${esc(JSON.stringify(ev.data || {}, null, 1))}</pre>
     ${ev.evidence ? `<div class="hint">Doklad: ${evSummary(ev.evidence)}</div>` : ""}</details></td>
-    <td><button type="button" class="btn" data-action="audit-correct" data-seq="${esc(ev.seq)}">Opraviť záznam</button></td></tr>`).join("");
+    <td>${hasSubmissionConflict(ev.ticket) ? "Účtovný rozpor" : `<button type="button" class="btn" data-action="audit-correct" data-seq="${esc(ev.seq)}">Opraviť záznam</button>`}</td></tr>`).join("");
   viewEl().innerHTML = `
   <section class="card"><h2>Audit (nemenný denník)</h2>
     <form class="filters" id="audit-filters">
@@ -3956,7 +3970,7 @@ async function renderAuditPro(prefill = {}) {
     <td>${esc(ev.actor || "")}${ev.account ? `<div class="dim">${esc(acctLabel(ev.account))}</div>` : ""}</td>
     <td><details><summary>ukázať</summary><pre class="codebox">${esc(JSON.stringify(ev.data || {}, null, 1))}</pre>
     ${ev.evidence ? `<div class="hint">Doklad: ${evSummary(ev.evidence)}</div>` : ""}</details></td>
-    <td><button type="button" class="btn sm" data-action="audit-correct" data-seq="${esc(ev.seq)}">Opraviť záznam</button></td></tr>`).join("");
+    <td>${hasSubmissionConflict(ev.ticket) ? "Účtovný rozpor" : `<button type="button" class="btn sm" data-action="audit-correct" data-seq="${esc(ev.seq)}">Opraviť záznam</button>`}</td></tr>`).join("");
   viewEl().innerHTML = `
   <section class="card"><h2>Audit (nemenný denník)</h2>
     <form class="filters" id="audit-filters">

@@ -217,13 +217,18 @@ Riadená alokácia je len pre EUR; výkaz nesčítava rôzne meny ani mierky.
   (`reopened`).
   Zmenený vklad alebo kurz oproti plánu vyžaduje kontrolu. Opakované prijatie
   vráti `seq` aktívneho dokladu. Pri rozpore súm pokusu sa oprava odmietne.
-- **Starý nesúlad sa neopraví automaticky.** Ak má `unknown` už zaúčtovaný obrat,
-  aj po úplnej vratke sa bežné prechody zastavia (`409 external_conflict`).
+- **Starý nesúlad sa neopraví automaticky.** Vratka vyrovná istinu, obrat ostáva.
+  Ak má `unknown` zaúčtovaný obrat, bežné prechody vrátia `409 external_conflict`.
   Ak by sa pri oprave po prijatí prehral ďalší pokus, neistota, zamietnutie
   alebo nepodanie, odmietne sa celá oprava bez zmeny denníka či držby.
-  Nepoužívaj `reject` ani `not_submitted`. Porovnaj audit tiketu s pôvodným
-  dokladom prijatia a vratky, zaznamenaj príslušné `seq` a odovzdaj na ručné
-  účtovné posúdenie. Nemeň denník ani projekciu priamo.
+- Detail operácie označí `submission_conflict`, ak má neprijatý tiket obrat
+  (aj pri `rejected` alebo `not_submitted`) alebo stav odporuje záznamu z v1.
+  `resolution_blocked` označí blokovanú revíziu. Nové `resolve_review` pre taký
+  tiket či celú operáciu a `close` vrátia `409 invalid_transition` bez zápisu.
+  Kritické upozornenie zostane aj bez otvorenej revízie či po staršom uzavretí.
+  Aktuálna atribúcia označí operáciu ako nevyrovnanú; staršie snímky ostanú zachované.
+  Porovnaj audit s dokladmi prijatia a vratky, zaznamenaj `seq` a odovzdaj rozpor
+  na ručné účtovné posúdenie. Tiket nepodávaj znova, nemeň denník ani projekciu priamo.
 - Pri nevyriešenom tikete z v1 použi po overení dokladov iba `legacy_confirm`
   alebo `legacy_exclude`. Oprava staršieho `unknown` či `submitted` na takomto
   tikete je zablokovaná aj po potvrdení alebo vylúčení (`409 invalid_transition`).

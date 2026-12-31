@@ -19,7 +19,7 @@ from collections import defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 
-from .bettracker_views import ticket_can_close
+from .bettracker_views import submission_conflict, ticket_can_close
 
 from .bettracker_reports import (
     _basis_times,
@@ -354,12 +354,20 @@ def attribution_report(db, filters: dict | None = None, now_us: int | None = Non
 
     # Load pinned tickets per op
     tickets_by_op: dict[str, list[dict]] = defaultdict(list)
-    for trow in db.execute("SELECT * FROM tickets ORDER BY op, ordinal, id"):
+    # A pinned reconstruction must never inherit a later projection conflict.
+    query = "SELECT * FROM tickets ORDER BY op, ordinal, id" if historical else """
+        SELECT t.*, l.status legacy_status, SUM(e.turnover) booked_turnover
+        FROM tickets t LEFT JOIN legacy_map l ON l.ticket=t.id LEFT JOIN entries e ON e.ticket=t.id
+        GROUP BY t.id ORDER BY t.op, t.ordinal, t.id"""
+    for trow in db.execute(query):
         tr = dict(trow)
         if historical and tr["id"] not in st:
             continue
         if filters.get("op") and tr["op"] != filters["op"]:
             continue
+        if not historical:
+            tr["submission_conflict"] = submission_conflict(tr)
+            del tr["legacy_status"], tr["booked_turnover"]
         item = _ticket_item(db, tr, st, by_seq, pin)
         acc = accounts.get(tr["account"]) or {}
         item["book"] = acc.get("book")

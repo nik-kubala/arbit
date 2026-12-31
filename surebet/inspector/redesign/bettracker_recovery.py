@@ -4,7 +4,6 @@ import uuid
 
 from .bettracker_commands import digest
 from .bettracker_journal import Transaction, conflict
-from .bettracker_receipts import has_pending_reopen
 from .bettracker_views import last_data, ticket_can_close, tickets
 from .bettracker_store import _json
 
@@ -110,16 +109,24 @@ def control(tx, data):
     return {'stopped': stopping}
 
 
+def review_blocked(review, ts):
+    """Kontrolu celej operácie blokuje aj rozpor na jedinej nohe."""
+    reason, tid = review['reason'], review['ticket']
+    if review['resolved_seq'] is not None or reason in ('reconcile_mismatch', 'legacy_unknown', 'legacy_unverified'):
+        return True
+    if tid is None:
+        return reason == 'reopen_partial' or any(t['submission_conflict'] for t in ts)
+    ticket = next((t for t in ts if t['id'] == tid), None)
+    if not ticket or ticket['submission_conflict'] or ticket['submission'] in POSSIBLE + ('unknown', 'legacy_unverified'):
+        return True
+    if reason == 'verification_expired':
+        return ticket['submission'] not in ('prepared', 'not_submitted')
+    return reason == 'reopen_partial' and ticket['_reopen_pending']
+
+
 def resolve(tx, data):
     review = tx.get('reviews', data['review'])
-    conflict(review['resolved_seq'] is None and review['reason'] not in ('reconcile_mismatch', 'legacy_unknown', 'legacy_unverified'))
-    if review['reason'] == 'reopen_partial':
-        conflict(tx.ticket and not has_pending_reopen(tx.db, tx.ticket))
-    if tx.ticket:
-        t = tx.get('tickets', tx.ticket)
-        conflict(t['submission'] not in POSSIBLE + ('unknown', 'legacy_unverified'))
-        if review['reason'] == 'verification_expired':
-            conflict(t['submission'] in ('prepared', 'not_submitted'))
+    conflict(not review_blocked(review, tickets(tx.db, tx.op) if tx.op else ()))
     if review['reason'] == 'overdrawn':
         conflict(tx.db.execute('SELECT sum(cash-held) FROM entries WHERE account=?', (tx.account,)).fetchone()[0] >= 0)
     seq = tx.event('resolve_review', data, evidence=data['evidence'], op=tx.op, ticket=tx.ticket, account=tx.account)

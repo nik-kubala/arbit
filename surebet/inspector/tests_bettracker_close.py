@@ -108,6 +108,160 @@ class CloseTests(unittest.TestCase):
         self.assertEqual(self.book.apply('owner', cmd), dict(closed, duplicate=True))
         return cmd, closed
 
+    def test_booked_turnover_blocks_review_and_close_over_http_and_in_ledger(self):
+        from .bettracker import Coordinator
+        from .tests_bettracker_history import _external_refunded, _snapshot
+        from .tests_bettracker_pro_api import POST_HDRS, _call, _make_static, _running, _write_auth
+
+        auth = self.root / 'auth.hash'
+        _write_auth(auth)
+        for action in ('resolve_review', 'close'):
+            for sub in ('rejected', 'not_submitted'):
+                with self.subTest(action=action, submission=sub):
+                    self.path = self.root / f'{action}-{sub}.db'
+                    migrate(None, self.path, now=START)
+                    self.open_book()
+                    ids, *_ = _external_refunded(self.book, NOW)
+                    self.op = ids['op']
+                    reviews = self.detail()['reviews']
+                    self.assertTrue(reviews)
+                    if action == 'close':
+                        for review in reviews:
+                            self.apply('resolve_review', review=review['id'], reason='overené', evidence=proof('ok'))
+                        cmd = self.command('close')
+                    else:
+                        cmd = self.command(action, review=reviews[0]['id'], reason='overené', evidence=proof('ok'))
+                    self.assertIn(action, self.detail()['allowed_actions'])
+                    # Historická projekcia po celej vratke: nulová otvorená istina aj držba.
+                    with self.book.locked(write=True) as db:
+                        db.execute('UPDATE tickets SET submission=? WHERE id=?', (sub, ids['ticket']))
+                    before = _snapshot(self.book, self.op)
+                    self.assertEqual(self.detail()['allowed_actions'], [])
+                    coord = Coordinator(self.book, None, None, None, self.book.now)
+                    with _running(coord, auth, _make_static(self.root)) as port:
+                        status, _, _ = _call(port, 'POST', '/api/bettracker/v2/command', cmd, POST_HDRS)
+                    self.assertEqual(status, 409)
+                    with self.assertRaises(BetError) as err:
+                        self.book.apply('owner', cmd)
+                    self.assertEqual((err.exception.code, err.exception.status), ('invalid_transition', 409))
+                    self.assertIsNone(self.book.lookup('owner', cmd)[1])
+                    self.assertTrue(_snapshot(self.book, self.op) == before)
+                    self.assertEqual(self.book.read('attribution', {'op': self.op})['items'][0]['status'], 'unsettled')
+                    for rows in (self.book.read('actions')['items'], self.book.read('overview')['alerts']):
+                        alerts = [r for r in rows if r['ticket_id'] == ids['ticket']]
+                        self.assertTrue(alerts)
+                        for alert in alerts:
+                            self.assertEqual(alert['severity'], 'critical')
+                            self.assertIn('účtovn', alert['exact_next_manual_check'])
+                            self.assertFalse(alert['auto_retry_allowed'])
+                    self.assertTrue(self.detail()['tickets'][0]['submission_conflict'])
+                    # Ten istý príkaz so zhodnými verziami je bez rozporu prípustný.
+                    with self.book.locked(write=True) as db:
+                        db.execute("UPDATE tickets SET submission='accepted' WHERE id=?", (ids['ticket'],))
+                    self.assertFalse(self.book.apply('owner', cmd)['duplicate'])
+
+    def test_confirmed_legacy_conflict_cannot_be_closed(self):
+        self.legacy(exclude_second=True)
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='not_submitted' WHERE ordinal=0")
+        self.blocked()
+
+    def test_excluded_legacy_conflict_cannot_be_closed_even_without_turnover(self):
+        self.legacy(exclude_second=True)
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='rejected' WHERE ordinal=1")
+        self.blocked()
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='not_submitted' WHERE ordinal=1")
+        self.close_operation()
+
+    def test_legacy_exclusion_cannot_hide_booked_turnover(self):
+        self.legacy()
+        tid = self.detail()['tickets'][0]['id']
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE legacy_map SET status='unreviewed' WHERE ticket=?", (tid,))
+            db.execute("UPDATE tickets SET submission='legacy_unverified' WHERE id=?", (tid,))
+        self.assertNotIn('legacy_exclude', self.detail()['allowed_actions'])
+        before = self.book.read('audit')
+        with self.assertRaises(BetError) as err:
+            self.apply('legacy_exclude', reason='vylúčená noha', evidence=proof('excluded'))
+        self.assertEqual(err.exception.status, 409)
+        self.assertTrue(self.book.read('audit') == before)
+
+    def test_conflicting_legacy_status_blocks_direct_correction_and_review(self):
+        from .tests_bettracker_history import _snapshot
+
+        self.legacy('pending')
+        self.correct(0, self.accepts[0], acceptance(0, 2001))
+        tid = self.detail()['tickets'][0]['id']
+        for status in ('excluded', 'unreviewed'):
+            with self.subTest(status=status):
+                with self.book.locked(write=True) as db:
+                    db.execute('UPDATE legacy_map SET status=? WHERE ticket=?', (status, tid))
+                before = _snapshot(self.book, self.op)
+                op = self.detail()
+                self.assertTrue(op['reviews'][0]['resolution_blocked'])
+                self.assertEqual(op['allowed_actions'], [])
+                commands = (
+                    self.command('resolve_review', review=op['reviews'][0]['id'], reason='overené', evidence=proof('ok')),
+                    self.command('correct', target_seq=self.losses[0], replacement=decision(2001),
+                                 reason='oprava podľa dokladu', evidence=proof('verified')),
+                    self.command('decision', **decision(1)),
+                )
+                for cmd in commands:
+                    with self.subTest(action=cmd['action']):
+                        with self.assertRaises(BetError) as err:
+                            self.book.apply('owner', cmd)
+                        self.assertEqual((err.exception.code, err.exception.status), ('invalid_transition', 409))
+                        self.assertTrue(_snapshot(self.book, self.op) == before)
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE legacy_map SET status='confirmed' WHERE ticket=?", (tid,))
+        self.correct(0, self.losses[0], decision(2001))
+        self.resolve('terms_changed')
+        self.close_operation()
+
+    def test_conflict_blocks_operation_review_and_its_instructions(self):
+        self.legacy(exclude_second=True)
+        self.close_operation()
+        self.correct(0, self.losses[0], decision(2000))
+        review, = self.detail()['reviews']
+        self.assertIsNone(review['ticket'])
+        self.assertIn('resolve_review', self.detail()['allowed_actions'])
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE tickets SET submission='rejected' WHERE ordinal=0")
+        before = self.book.read('audit')
+        self.assertNotIn('resolve_review', self.detail()['allowed_actions'])
+        with self.assertRaises(BetError) as err:
+            self.resolve('reopened')
+        self.assertEqual(err.exception.status, 409)
+        self.assertTrue(self.book.read('audit') == before)
+        alert, = [a for a in self.book.read('overview')['alerts'] if a.get('id') == review['id']]
+        self.assertEqual(alert['severity'], 'critical')
+        self.assertNotIn('resolve_review', alert['exact_next_manual_check'])
+
+    def test_old_close_does_not_hide_legacy_conflict_or_change_earlier_pin(self):
+        self.legacy()
+        pin = self.book.read('audit')['as_of_seq']
+        self.close_operation()
+        tid = self.detail()['tickets'][0]['id']
+        with self.book.locked(write=True) as db:
+            db.execute("UPDATE legacy_map SET status='excluded' WHERE ticket=?", (tid,))
+        self.assertTrue(self.detail()['tickets'][0]['submission_conflict'])
+        alert, = [a for a in self.book.read('overview')['alerts'] if a['ticket_id'] == tid]
+        self.assertTrue(alert['submission_conflict'])
+        self.assertEqual(alert['severity'], 'critical')
+        self.assertEqual(self.book.read('attribution', {'op': self.op})['items'][0]['status'], 'unsettled')
+        earlier = self.book.read('attribution', {'op': self.op, 'as_of_seq': pin})
+        self.assertEqual(earlier['items'][0]['status'], 'settled')
+
+    def test_unresolved_submission_needs_a_verdict_before_review(self):
+        self.external(unknown=True)
+        with self.assertRaises(BetError) as err:
+            self.resolve('unknown')
+        self.assertEqual(err.exception.status, 409)
+        self.assertNotIn('resolve_review', self.detail()['allowed_actions'])
+        self.assertIn('accept', self.detail()['allowed_actions'])
+
     def test_increase_second_acceptance_blocks_new_close_until_loss_is_corrected(self):
         self.legacy()
         self.assertIn('close', self.detail()['allowed_actions'])

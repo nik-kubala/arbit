@@ -655,7 +655,12 @@ def _require_ticket(tx, data):
     tid = data.get("ticket") or tx.ticket
     if not tid:
         raise _invalid("Chýba ticket")
-    return tx.get("tickets", tid)
+    ticket = tx.get("tickets", tid)
+    if ticket["submission"] == "accepted":
+        legacy = _legacy_row(tx, tid)
+        if legacy and legacy["status"] != "confirmed":
+            raise _transition("Prijatie odporuje stavu migrovaného tiketu")
+    return ticket
 
 
 def _submission_ticket(tx, data):
@@ -1127,6 +1132,7 @@ def _action_legacy_exclude(tx, data):
         raise _transition("Legacy tiket už bol vybavený")
     if ticket["submission"] == "accepted":
         raise _transition("Prijatý tiket nemožno vylúčiť ako legacy")
+    _require_unbooked(tx, tid)
     hold_amt = _hold_amount(tx, tid)
     seq = tx.event("legacy_exclude",
                    {"op": op_id, "ticket": tid, "reason": data.get("reason")},
@@ -1365,7 +1371,7 @@ def _action_correct(tx, data):
     # Ich účinky bežný replay neobnoví. Zastav sa ešte pred zápisom sporu.
     if tid and head["kind"] in ("unknown", "submitted") and _legacy_row(tx, tid):
         raise _transition("Starší pokus migrovaného tiketu vyžaduje ručnú kontrolu auditu")
-    if tid and _ticket_fresh(tx, tid)["submission"] != "accepted":
+    if tid and _require_ticket(tx, head)["submission"] != "accepted":
         if head["kind"] in ("accept", "record_external", "legacy_confirm"):
             raise _transition("Oprava prijatia vyžaduje prijatý tiket")
         # Starý nesúlad vyžaduje ručnú kontrolu aj pri slabom dôkaze,

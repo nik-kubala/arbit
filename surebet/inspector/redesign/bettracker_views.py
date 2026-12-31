@@ -31,6 +31,15 @@ def last_data(db, op, kind):
     return json.loads(r[0]) if r else None
 
 
+def submission_conflict(ticket):
+    """Vratka vyrovná istinu, no neruší prijatie ani jeho obrat."""
+    sub, legacy = ticket['submission'], ticket['legacy_status']
+    if sub == 'accepted':
+        return legacy in ('excluded', 'unreviewed')
+    return bool(ticket['booked_turnover'] or legacy == 'confirmed' or
+                (legacy == 'excluded' and sub != 'not_submitted'))
+
+
 def tickets(db, op):
     rows = db.execute('''SELECT t.*, a.id AS attempt_id,a.upper_minor,a.attempted_minor,a.declared_minor,a.declared_odds,
           a.intent_until_us,a.decided_us AS verdict_us,h.kind AS hold_kind,h.deadline_us,
@@ -43,6 +52,8 @@ def tickets(db, op):
     result = []
     for row in rows:
         t = decoded(row, 'native')
+        t['submission_conflict'] = submission_conflict(row)
+        del t['booked_turnover']
         from .bettracker_receipts import effective_decisions, has_pending_reopen
         t['_reopen_pending'] = has_pending_reopen(db, t['id'])
         t['decisions'] = [dict(d['event']['_data'], seq=d['seq'], credited=d['credited'],
@@ -70,7 +81,7 @@ def plans(db, op):
 
 
 def ticket_can_close(t):
-    if t.get('_reopen_pending') or t.get('reopen_debits'):
+    if t.get('submission_conflict') or t.get('_reopen_pending') or t.get('reopen_debits'):
         return False
     if t.get('legacy_status') == 'unreviewed' or t['open_minor'] or t['hold_minor'] or t['pending_cost_minor']:
         return False
@@ -81,13 +92,13 @@ def ticket_can_close(t):
     return type(accepted) is int and 0 < accepted <= MAX_INT and type(settled) is int and settled == accepted
 
 
-def actions(op, stopped, blocked=()):
+def actions(op, stopped):
     if op['closed_us'] is not None:
         return []
     ts = op['tickets']
     result = set()
     for t in ts:
-        if t['id'] in blocked:
+        if t['submission_conflict']:
             continue
         sub = t['submission']
         if t.get('legacy_status') == 'unreviewed':
@@ -109,11 +120,9 @@ def actions(op, stopped, blocked=()):
                 result.add('unknown')
             if sub == 'preparing' and t['prepare_id']:
                 result.update(('prepared', 'prepare_failed'))
-    disputed = {t['id'] for t in ts if t.get('_reopen_pending')}
-    if any(r['ticket'] not in blocked and (r['reason'] != 'reopen_partial' or r['ticket'] not in disputed)
-           for r in op['reviews']):
+    if any(not r['resolution_blocked'] for r in op['reviews']):
         result.add('resolve_review')
-    if blocked:
+    if any(t['submission_conflict'] for t in ts):
         return sorted(result)
     if ts and not op['reviews'] and all(ticket_can_close(t) for t in ts):
         result.add('close')
@@ -125,16 +134,9 @@ def actions(op, stopped, blocked=()):
     return sorted(result)
 
 
-def submission_conflict(ticket):
-    """Rozpor stavu tiketu s účtovaním alebo s výsledkom kontroly migrácie."""
-    sub = ticket['submission']
-    legacy = ticket['legacy_status']
-    return sub != 'accepted' and bool(ticket['booked_turnover'] or legacy == 'confirmed' or
-                                      (legacy == 'excluded' and sub != 'not_submitted'))
-
-
 def operation(db, id, now, stopped=False):
     from ..allocation import exposure
+    from .bettracker_recovery import review_blocked
     op = decoded(one(db, 'SELECT * FROM operations WHERE id=?', (id,)), 'snapshot')
     op['plans'] = plans(db, op)
     op['tickets'] = tickets(db, id)
@@ -142,11 +144,9 @@ def operation(db, id, now, stopped=False):
     op['reviews'] = enrich_reviews(
         db, [dict(r) for r in db.execute('SELECT * FROM reviews WHERE op=? AND resolved_seq IS NULL', (id,))], now
     )
-    blocked = set()
+    for r in op['reviews']:
+        r['resolution_blocked'] = review_blocked(r, op['tickets'])
     for t in op['tickets']:
-        if submission_conflict(t):
-            blocked.add(t['id'])
-        t.pop('booked_turnover')
         t['reviews'] = [r for r in op['reviews'] if r['ticket'] == t['id']]
     op['revoked'] = bool(last_data(db, id, 'revoked'))
     cont = last_data(db, id, 'continuation')
@@ -156,7 +156,7 @@ def operation(db, id, now, stopped=False):
     op['continuation_hash'] = cont and cont['continuation_hash']
     outcomes = [leg['outcome'] for leg in op['snapshot']['legs']] if op['origin'] == 'scanner' else None
     op['exposure'] = exposure(op['tickets'], outcomes) if op['tickets'] else None
-    op['allowed_actions'] = actions(op, stopped, blocked)
+    op['allowed_actions'] = actions(op, stopped)
     for t in op['tickets']:
         del t['_settled_cost']
         del t['_reopen_pending']
