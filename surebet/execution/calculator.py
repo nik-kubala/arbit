@@ -9,7 +9,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
 from typing import Any
@@ -413,6 +413,110 @@ def worst_net_cents(
     """Return exact worst-case net outcome in cents, or None if inputs are invalid."""
     nets = scenario_nets_cents(stake1_cents, price1, stake2_cents, price2)
     return min(nets) if nets is not None else None
+
+
+class NetVeto(ValueError):
+    """Stable, redacted failure shared by allocation, repricing and accounting."""
+
+    def __init__(self, reason_code: str):
+        self.reason_code = reason_code
+        super().__init__(reason_code)
+
+
+_COMPLETIONS = frozenset(("leg1", "leg2", "draw", "refund_leg1", "refund_leg2", "refund_both"))
+
+
+@dataclass(frozen=True)
+class NetOutcome:
+    """net_outcome/v1: disjoint credits and refunds; only fees not already deducted.
+
+    Internal accounting evidence, never authority to accept settlement terms.
+    Negative and zero realized results are retained. The LIVE gate checks the floor.
+    """
+
+    outcome: str
+    credited_cents: int
+    refund_cents: int
+    fee_cents: int
+    total_stake_cents: int
+    net_cents: int
+    schema: str = "net_outcome/v1"
+
+    def __post_init__(self):
+        if type(self.schema) is not str or self.schema != "net_outcome/v1":
+            raise NetVeto("schema_invalid")
+        if type(self.outcome) is not str or self.outcome not in _COMPLETIONS:
+            raise NetVeto("outcome_unknown")
+        if self.fee_cents is None:
+            raise NetVeto("fees_unknown")
+        amounts = self.credited_cents, self.refund_cents, self.fee_cents, self.total_stake_cents
+        if (any(type(n) is not int or n < 0 for n in amounts)
+                or not self.total_stake_cents or self.refund_cents > self.total_stake_cents
+                or type(self.net_cents) is not int
+                or self.net_cents != self.credited_cents + self.refund_cents - self.fee_cents - self.total_stake_cents):
+            raise NetVeto("schema_invalid")
+
+    @classmethod
+    def from_wire(cls, record: dict) -> NetOutcome:
+        """Require the explicit version even though local construction supplies it."""
+        if type(record) is not dict or record.keys() != {f.name for f in fields(cls)}:
+            raise NetVeto("schema_invalid")
+        return cls(**record)
+
+
+def net_outcome(outcome, credited_cents, refund_cents, fee_cents, total_stake_cents) -> NetOutcome:
+    """Common cent equation for a projection or a fully reconciled accounting row."""
+    if fee_cents is None:
+        raise NetVeto("fees_unknown")
+    if any(type(n) is not int for n in (credited_cents, refund_cents, fee_cents, total_stake_cents)):
+        raise NetVeto("schema_invalid")
+    net = credited_cents + refund_cents - fee_cents - total_stake_cents
+    return NetOutcome(outcome, credited_cents, refund_cents, fee_cents, total_stake_cents, net)
+
+
+def _net_price(value) -> Fraction:
+    if type(value) is str and _PRICE_RE.fullmatch(value):
+        value = parse_price_fraction(value)
+    if type(value) is Decimal:
+        value = parse_price_fraction(value)
+    if type(value) is not Fraction or value <= 1:
+        raise NetVeto("schema_invalid")
+    return value
+
+
+def completed_outcomes(first, price1, second, price2, *, outcomes=None, fees=None) -> tuple[NetOutcome, ...]:
+    """Project the explicitly proven set of completions for opposite selections.
+
+    leg1/leg2 win in execution order; draw means neither wins. A returned
+    stake is a refund, not a second payout. Other settlement rules veto.
+    `fees` maps each permitted outcome to the total remaining cost across
+    both legs, or is a trusted local tariff (first, second) -> such a map.
+    No zero default. Callers must verify scope, provenance and rounding.
+    """
+    if (type(outcomes) not in (tuple, list)
+            or any(type(o) is not str or o not in _COMPLETIONS for o in outcomes)
+            or not {"leg1", "leg2"}.issubset(outcomes)):
+        raise NetVeto("outcome_unknown")
+    if len(set(outcomes)) != len(outcomes):
+        raise NetVeto("schema_invalid")
+    if any(type(n) is not int or n <= 0 or n % 100 for n in (first, second)):
+        raise NetVeto("schema_invalid")
+    a, b = _net_price(price1), _net_price(price2)
+    costs = fees(first, second) if callable(fees) else fees
+    if costs is None:
+        raise NetVeto("fees_unknown")
+    if type(costs) is not dict or costs.keys() - set(outcomes):
+        raise NetVeto("schema_invalid")
+    total = first + second
+    branches = {
+        "leg1": (first * a.numerator // a.denominator, 0),
+        "leg2": (second * b.numerator // b.denominator, 0),
+        "draw": (0, 0),
+        "refund_leg1": (0, first),
+        "refund_leg2": (0, second),
+        "refund_both": (0, total),
+    }
+    return tuple(net_outcome(o, *branches[o], costs.get(o), total) for o in outcomes)
 
 
 def best_counterpart(

@@ -1,6 +1,13 @@
-"""LIVE-only limits and position identity; never change DRY-RUN sizing."""
+"""LIVE-only limits and position identity; never change DRY-RUN sizing.
+
+L7: net_allocation → check_net on the approved vector → net_fixed_hedge_cents
+with actual first fill and fresh second terms → check_net again. These functions
+only certify economics. The caller must bind selections, fees, settlement,
+approvals, timestamps and limits. Legacy gross quotes are not net evidence.
+"""
 from fractions import Fraction
 from math import isfinite
+from .calculator import CapSpec, NetVeto, _fraction_floor_decimal_4, _net_price, completed_outcomes
 from .pilot_contracts import LIVE_CAPABILITIES, permits_leg
 from .policy import OpenExposure, same_event, extract_direction, _is_swapped_orientation, _align_dir, _norm_team
 
@@ -63,11 +70,79 @@ def fresh_hedge(accepted, confirmed, now, kickoff):
 
 
 def eligible(net, total, bp):
-    return net is not None and total > 0 and net * 10000 >= bp * total
+    return (type(net) is int and net > 0 and type(total) is int and total > 0
+            and type(bp) is int and 100 <= bp <= 10000 and net * 10000 >= bp * total)
+
+
+def check_net(first, price1, second, price2, bp, *, outcomes=None, fees=None):
+    """Return the worst result of this exact vector, or veto with a stable code."""
+    if (type(bp) is not int or not 100 <= bp <= 10000
+            or type(first) is not int or type(second) is not int or first + second > 4500):
+        raise NetVeto("schema_invalid")
+    rows = completed_outcomes(first, price1, second, price2, outcomes=outcomes, fees=fees)
+    worst = min(rows, key=lambda row: row.net_cents)
+    if worst.net_cents <= 0:
+        raise NetVeto("net_nonpositive")
+    if not eligible(worst.net_cents, worst.total_stake_cents, bp):
+        raise NetVeto("net_roi_below_floor")
+    return worst
+
+
+def _grid(limit, left, right, min_left, min_right):
+    """All permitted pairs in cents; leg bounds and total limit in whole euros."""
+    if (type(limit) is not int or not 2 <= limit <= 45
+            or any(type(n) is not int or n < 1 for n in (min_left, min_right))
+            or any(n is not None and (type(n) is not int or n < 0) for n in (left, right))):
+        raise NetVeto("schema_invalid")
+    for i in range(min_left, min(limit - min_right, left if left is not None else limit) + 1):
+        for j in range(min_right, min(limit - i, right if right is not None else limit) + 1):
+            yield i * 100, j * 100
+
+
+def net_allocation(a, b, limit, bp, left=None, right=None, *, min_left=1, min_right=1,
+                   outcomes=None, fees=None):
+    """Exhaustive search: exact ROI, then net cents, then smaller first stake.
+
+    Only a known economic miss excludes an individual vector. Incomplete
+    terms invalidate the entire search, even after an apparently good fit.
+    """
+    x, y = _net_price(a), _net_price(b)
+    best = None
+    reason = "no_profitable_whole_euro_allocation"
+    for first, second in _grid(limit, left, right, min_left, min_right):
+        try:
+            row = check_net(first, x, second, y, bp, outcomes=outcomes, fees=fees)
+        except NetVeto as exc:
+            if exc.reason_code not in ("net_nonpositive", "net_roi_below_floor"):
+                raise
+            if reason != "net_roi_below_floor":
+                reason = exc.reason_code
+            continue
+        rank = Fraction(row.net_cents, row.total_stake_cents), row.net_cents, -first
+        if best is None or rank > best[0]:
+            best = rank, first, second
+    if best is None:
+        raise NetVeto(reason)
+    rank, first, second = best
+    return first, second, rank[1], _fraction_floor_decimal_4(rank[0] * 100)
+
+
+def net_fixed_hedge_cents(first, accepted_odds, hedge_odds, cap, bp, *, min_right=1,
+                          outcomes=None, fees=None):
+    """Full fill only. `leg_cap_euros` here limits the unplaced leg alone."""
+    if (type(first) is not int or first < 100 or first % 100
+            or type(cap) is not CapSpec or type(cap.total_cap_cents) is not int
+            or not 200 <= cap.total_cap_cents <= 4500
+            or cap.total_cap_euros not in (None, cap.total_cap_cents // 100)):
+        raise NetVeto("schema_invalid")
+    fixed = first // 100
+    return net_allocation(accepted_odds, hedge_odds, cap.total_cap_cents // 100, bp,
+                          fixed, cap.leg_cap_euros, min_left=fixed, min_right=min_right,
+                          outcomes=outcomes, fees=fees)[1]
 
 
 def fixed_hedge_cents(first, accepted_odds, hedge_odds, cap, bp):
-    """Rank only feasible second stakes, with the same exact ROI/net priority as allocation."""
+    """Legacy gross sizing/replay. Never evidence of known fees."""
     from .calculator import worst_net_cents
 
     if (type(first) is not int or first < 100 or first % 100
@@ -91,28 +166,25 @@ def fixed_hedge_cents(first, accepted_odds, hedge_odds, cap, bp):
 
 
 def allocation(a, b, limit, bp, left=None, right=None):
-    # For a fixed left stake the ROI peaks at equal payout, or at the right cap.
-    from .pilot_engine import parse_price_fraction
+    """Legacy gross quote, independent of L7 cost evidence and historical replay."""
+    from .calculator import parse_price_fraction
     x, y = parse_price_fraction(a), parse_price_fraction(b)
     if not x or not y or x <= 1 or y <= 1 or x+y >= x*y:
         return None
     best = None
-    for i in range(1, min(45, limit, left+1 if left is not None else limit)):
-        ceiling = min(limit-i, right if right is not None else limit)
-        j = i*x//y
-        for k in {min(ceiling,j), min(ceiling,j+1)}:
-            if k < 1:
-                continue
-            total = (i+k)*100
-            net = int(min(i*x,k*y)*100)-total
+    try:
+        for s1, s2 in _grid(limit, left, right, 1, 1):
+            total = s1 + s2
+            net = min(s1*x.numerator//x.denominator, s2*y.numerator//y.denominator) - total
             if eligible(net, total, bp):
-                rank = Fraction(net, total), net, -i
+                rank = Fraction(net, total), net, -s1
                 if best is None or rank > best[0]:
-                    best = rank, i*100, k*100, net
+                    best = rank, s1, s2, net
+    except NetVeto:
+        return None
     if best:
-        from .pilot_engine import actual_roi_pct
-        _, s1, s2, net = best
-        return s1, s2, net, actual_roi_pct(s1, x, s2, y)
+        rank, s1, s2, net = best
+        return s1, s2, net, _fraction_floor_decimal_4(rank[0] * 100)
 
 
 def axis(market, sem):
