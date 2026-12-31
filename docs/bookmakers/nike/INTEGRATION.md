@@ -109,6 +109,18 @@ nedostupnosť (napr. zmena generácie, skok hodín späť, vynechané okno). Sn�
 - `later_single_match` ráta každé sledované ID najviac raz, keď v tom istom okne príde neskôr
   jediná zhodná hlavička. Nedokazuje úplnosť, prijatie Gateway ani obnovu kurzov. Asynchrónna
   fronta môže položku zahodiť alebo doručiť neskôr; `detail.empty_events` meria až odmietnutia.
+- Okno naozaj prázdneho detailu (`#102`) žije iba v RAM generácie: brána taký detail odmietne ako
+  `detail.empty_events` a nezapamätá si ho, takže riadok plánu ostáva „missing“ a lane `first` by ho
+  skúšala v každom kole. Po `raw_empty` sa ďalší pokus odloží o `EMPTY_PROBE_SEC` = polovica
+  `REFRESH_SEC` (30 s) a okno sa **nepredlžuje**; nové kurzy preto objaví najbližší pokus (najviac
+  30 s), aj keď sa riadok plánu nezmení. Zmena riadka (kľúče, potvrdenie, začiatok, single-market) ho
+  ruší okamžite, kľúče v pláne ho obchádzajú, každá neprázdna odpoveď ho vyčistí a C4 overenie ani hot
+  lane sa ním neriadia. Nejasný čas alebo spätný skok hodín okno ruší (fail-open, žiadne predĺženie),
+  dopredný skok ho normálne ukončí. Starší plán bez polí riadka má vlastnú obnovu `REFRESH_SEC`, takže
+  okno doň nezasahuje. Snímka stavu nesie `empty_cooldowns` (`active`, `tracked`, `probe_sec`),
+  `empty_cooldowns_recorded` a `empty_cooldown_skips` (počet vyhodnotení riadka, ktoré okno v priority
+  vetve preskočilo, nie unikátne požiadavky); do fronty, `status.json` ani perzistentného stavu sa nič
+  nepridáva.
 
 ## Známe obmedzenia
 

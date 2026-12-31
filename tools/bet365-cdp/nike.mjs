@@ -104,6 +104,13 @@ const INCOMPLETE_BASE_SEC = 60;        // exponenciálny odstup pre opakovane ne
 const INCOMPLETE_MAX_SEC = 600;
 const STALE_VETO_EXPIRE_SEC = 90;      // po 90 s bez potvrdenia bránou veto vyprší (zahodený upload / parse_error)
 const HORIZON_GOALS = {lt_1h: 30, h1_6: 60, h6_24: 120, gt_24h: 180, unmatched_bg: 240};
+// #102: brána odmietne prázdny detail ako `detail.empty_events` a nič si nezapamätá, takže riadok
+// ostáva „missing“ a lane `first` ho skúšala v každom kole. Naozaj prázdny zápas preto dostane pevné
+// okno iba v RAM generácie: ďalší pokus najviac raz za `EMPTY_PROBE_SEC`. Okno je kratšie než bežná
+// obnova ceny, takže kurzy, ktoré sa medzitým objavia bez zmeny plánu, objaví najbližší pokus a nič
+// sa nezahodí. Zmena riadka plánu, neprázdna odpoveď aj spätný skok hodín ho rušia (fail-open).
+const EMPTY_PROBE_SEC = REFRESH_SEC / 2;   // 30 s: polovica bežnej obnovy ceny
+const EMPTY_PROBE_IDS = 512;               // ohraničená pamäť: najviac 512 ID
 
 // Len pre lokálnu snímku agenta. Do fronty ani do perzistentného stavu AdaptiveRate nič nepridávame.
 const EMPTY_REASONS = new Set(['first', 'recheck', 'partial', 'refresh', 'hot', 'c4', 'legacy']);
@@ -190,8 +197,44 @@ class EmptyDetails {
   }
 }
 
+// #102: okno jedného zápasu, ktorý naozaj vrátil prázdny detail. `sig` je podpis stavu/overview
+// riadka plánu v čase prázdnej odpovede – jeho zmena okno ruší, takže nové dôkazy zo zoznamu ani
+// potvrdenie z detailu nečakajú. Hot lane a C4 overenie okno obchádzajú.
+class EmptyCooldowns {
+  #map = new Map();
+
+  record(id, sig, at) {
+    if (typeof id !== 'string' || !Number.isFinite(at)) return 0;
+    this.#map.delete(id);                      // poradie v mape = najstarší prvý (prune)
+    this.#map.set(id, {until: at + EMPTY_PROBE_SEC, at, sig});
+    for (const [key, e] of this.#map) if (at - e.at >= EMPTY_PROBE_SEC) this.#map.delete(key);
+    while (this.#map.size > EMPTY_PROBE_IDS) this.#map.delete(this.#map.keys().next().value);
+    return EMPTY_PROBE_SEC;
+  }
+
+  // Nejasný čas (NaN, spätný skok hodín) okno ruší, aby sa blok nepredĺžil: fail-open, nový pokus.
+  blocks(id, sig, at) {
+    const e = this.#map.get(id);
+    if (!e) return false;
+    if (!Number.isFinite(at) || at < e.at || at - e.at >= EMPTY_PROBE_SEC || e.sig !== sig) {
+      this.#map.delete(id);
+      return false;
+    }
+    return true;
+  }
+
+  clear(id) { this.#map.delete(id); }
+
+  snapshot(at) {
+    let active = 0;
+    for (const e of this.#map.values()) if (Number.isFinite(at) && at >= e.at && at - e.at < EMPTY_PROBE_SEC) active++;
+    return {active, tracked: this.#map.size, probe_sec: EMPTY_PROBE_SEC};
+  }
+}
+
 export class NikeCollector {
   #emptyDetails;
+  #emptyCooldowns;
   emptyDetailSnapshot(at, generation) {
     if (!this.#emptyDetails || this.disposed || generation !== this.d.generation ||
         generation !== this.#emptyDetails.generation) return null;
@@ -294,11 +337,12 @@ export class NikeCollector {
     this.verifyPoller = d.api && this.site === 'nike' ? this.attachVerifyPoller(d.api) : null;
     this.stat = {ok: 0, fail: 0, timeout: 0, requests: 0, lastOk: 0, lastFail: 0, lastStatus: 0, rounds: 0, roundAt: 0, roundEnd: 0, born: d.now(), err: '',
       lists: 0, details: 0, events: 0, ends: {}, cut: 0, singleSkipped: 0, incompleteRetries: 0, verifyOk: 0, verifyFail: 0, missedDeadlines: 0,
-      staleKeysVetoes: 0, recheckAborts: 0, inflightSkips: 0};
+      staleKeysVetoes: 0, recheckAborts: 0, inflightSkips: 0, emptyCooldowns: 0, emptyCooldownSkips: 0};
     if (this.site === 'nike') {
       if (Number.isSafeInteger(d.generation) && d.generation > 0) {
         this.#emptyDetails = new EmptyDetails(this.stat.born, d.generation);
       }
+      this.#emptyCooldowns = new EmptyCooldowns();
       this.inflightDetails = new Set();   // čakajúci detail nesmie spotrebovať druhý slot
       this.verifyWanted = new Map();      // ID -> počet aktívnych C4 verify požiadaviek čakajúcich na receipt
     }
@@ -438,6 +482,16 @@ export class NikeCollector {
     const out = this.collectAll ? data : this.trim(path, data);
     if (this.#emptyDetails && kind === 'refresh' && !this.disposed && this.#emptyDetails.generation === this.d.generation) {
       this.#emptyDetails.observe(capturedAt, opts?.fixtureId, opts?.reason, data, out);
+    }
+    // #102: okno drží iba naozaj prázdny detail (`raw_empty`); akýkoľvek obsah alebo iný tvar ho ruší.
+    // Nové kurzy preto objaví najbližší pokus (najviac EMPTY_PROBE_SEC), nič sa nezahadzuje.
+    if (this.#emptyCooldowns && kind === 'refresh' && opts?.fixtureId != null) {
+      const id = String(opts.fixtureId);
+      if (data.sportEvents.length || out.sportEvents.length) this.#emptyCooldowns.clear(id);
+      else if (opts.emptySig != null) {
+        this.#emptyCooldowns.record(id, opts.emptySig, capturedAt);
+        this.stat.emptyCooldowns++;
+      }
     }
     // `note(out)` = diagnostické značky pre bránu (pass/strana/počet reťazcov/koniec); do požiadavky nejdú
     const needReceipt = this.site === 'nike' && kind === 'refresh'
@@ -612,7 +666,9 @@ export class NikeCollector {
     if (this.pending.has(id)) return this.pending.get(id);
     const previous = this.attempt.get(id);
     const request = {fixtureId: id, waitForReceipt: Boolean(opts?.waitForReceipt),
-      reason: opts?.waitForReceipt ? 'c4' : opts?.reason};
+      reason: opts?.waitForReceipt ? 'c4' : opts?.reason,
+      // C4 overenie (deadline, receipt) nemení plánovanie: odstup prázdnych detailov sa ho netýka.
+      emptySig: opts?.waitForReceipt ? null : (opts?.emptySig ?? null)};
     if (!stillEligible) this.attempt.set(id, this.d.now());
     const task = this.get(this.detailPath(id), undefined, stillEligible && (() => {
       if (!stillEligible()) return false;
@@ -706,6 +762,21 @@ export class NikeCollector {
     if (!(last > (row.capture || 0) + 0.1)) return true;
     return Number.isFinite(now) && now - last >= STALE_VETO_EXPIRE_SEC;
   }
+  // Podpis dôkazov riadka plánu o zápase (bez `target`, ktorý sa posúva časom). Zmena kľúčov,
+  // potvrdenia, začiatku, single-market stavu alebo neúplnosti ruší odstup prázdneho detailu.
+  emptySignature(row) {
+    const num = v => v === null || v === undefined || !Number.isFinite(Number(v)) ? 'n' : Math.round(Number(v) * 10);
+    return [row.prior ? 1 : 0, num(row.keys), num(row.capture), num(row.start),
+      row.singleOk ? 1 : 0, row.eligibleKeys === undefined ? 'p' : num(row.eligibleKeys), num(row.incompleteCount)].join('|');
+  }
+  // Okno sa uplatní iba na riadok bez použiteľných kľúčov: plán hlási kľúče = môžu existovať skutočné
+  // kurzy, takže sa neodkladá nič. C4 overenie a hot lane idú mimo tejto metódy. Počet preskočení
+  // (`emptyCooldownSkips`) ráta vyhodnotenia riadka, nie unikátne požiadavky.
+  emptyCooldownBlocks(row, now = this.d.now()) {
+    const cd = this.#emptyCooldowns;
+    if (!cd || (row.keys ?? 0) > 0 || (row.eligibleKeys ?? 0) > 0) return false;
+    return cd.blocks(row.id, this.emptySignature(row), now);
+  }
   spareDue(row, now, overlap, elapsed) {
     if (this.site !== 'nike' || elapsed < RETRY_SEC || !this.eligibleForCalc(row) || overlap.stale ||
         !(overlap.fixtures?.[row.id]?.compatible_market_families > 0) || !this.due(row.id, RETRY_SEC, now)) return false;
@@ -739,6 +810,8 @@ export class NikeCollector {
       if (tried?.has(r.id) || this.pending.has(r.id) || !this.eligible(r, now)) continue;
       // Úloha už čaká vo fronte poolu (v zahltení cez 10 s): re-pick by spálil slot dávky duplicitou.
       if (this.inflightDetails.has(r.id)) { skips++; continue; }
+      // Naozaj prázdny detail čaká na ďalší pokus (#102); zmena riadka plánu okno ruší okamžite.
+      if (this.emptyCooldownBlocks(r, now)) { if (!dryRun) this.stat.emptyCooldownSkips++; continue; }
       // 1-trhový zápas potvrdený zoznamom: preskočí detail až do periodickej kontroly (`row.target`).
       if (r.singleOk && now < r.target) { if (!dryRun) this.stat.singleSkipped++; continue; }
       const lastAt = ageOf(r);
@@ -853,7 +926,7 @@ export class NikeCollector {
           this.lanes[lane] = (this.lanes[lane] || 0) + 1;
           if (row.keys === null && (row.incompleteCount || 0) > 0) this.stat.incompleteRetries++;
           return true;
-        }, {reason: detailReason(row)}), {layer, priority: lane === 'useful' ? 5 : 10});
+        }, {reason: detailReason(row), emptySig: this.emptySignature(row)}), {layer, priority: lane === 'useful' ? 5 : 10});
         await sub.promise.catch(() => {});
         this.inflightDetails.delete(row.id);
         latestRows = this.rows();
@@ -936,6 +1009,8 @@ export class NikeCollector {
       let n = 0;
       for (const r of pool) {
         if (todo.length >= room || n >= cap) break;
+        // Legacy plán (staršia brána) má vlastnú obnovu REFRESH_SEC; okno prázdnych detailov je
+        // kratšie (EMPTY_PROBE_SEC), takže tam nikdy neblokuje a netreba ho ani počítať.
         if (picked.has(r.id) || !this.due(r.id, REFRESH_SEC)) continue;
         picked.add(r.id); todo.push(r); n++;
       }
@@ -945,7 +1020,7 @@ export class NikeCollector {
     fill(first, this.batch, reserve);               // prvý detail: zaručený, ale konečný podiel
     fill(due, this.batch, this.batch);              // rezerva sa vráti obnove, keď nové zápasy nie sú
     fill(first, this.batch, this.batch);            // a naopak voľné miesto patrí novým zápasom
-    await this.pool(todo, r => { if (this.due(r.id, REFRESH_SEC)) return this.detail(r.id, undefined, {reason: 'legacy'}); }, this.K);
+    await this.pool(todo, r => { if (this.due(r.id, REFRESH_SEC)) return this.detail(r.id, undefined, {reason: 'legacy', emptySig: this.emptySignature(r)}); }, this.K);
   }
   async hotOnce() {      // zápasy blízko surebetu: detail každých 6 s (štartujúci sa už neobnovuje)
     const now = this.d.now(), starts = new Map(this.rows().map(r => [r.id, r.start]));
@@ -1074,7 +1149,9 @@ export class NikeCollector {
     return {site: this.site, tab: 'automat', born: ago(s.born), collect: true, rps: +this.rate.toFixed(2), hidden: false, leader: true, lock_other_age: -1,
       ...(this.site === 'nike' ? {nike_lifecycle: this.nikePhase(), stale_keys_vetoes: s.staleKeysVetoes,
         recheck_aborts: s.recheckAborts, inflight_skips: s.inflightSkips, worker_activation: this.detailWorkers(),
-        inflight_details: this.inflightDetails.size} : {}),
+        inflight_details: this.inflightDetails.size,
+        empty_cooldowns: this.#emptyCooldowns ? this.#emptyCooldowns.snapshot(n) : null,
+        empty_cooldowns_recorded: s.emptyCooldowns, empty_cooldown_skips: s.emptyCooldownSkips} : {}),
       adaptive_rate: this.adaptive.snapshot(this.workload?.() ?? null),
       blocked_for: this.blocked() ? Math.max(0, Math.round(this.blockedUntil - n)) : 0, wanted: this.wanted().length, hot: this.hot().length, hybrid: false, fill: 0,
       rounds: s.rounds, round_start: ago(s.roundAt), round_end: ago(s.roundEnd), running: s.roundAt > s.roundEnd, ok: s.ok, fail: s.fail, timeout: s.timeout,
