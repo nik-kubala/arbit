@@ -3,6 +3,7 @@
 Collects bookmaker PREMATCH odds, matches events, normalizes markets, evaluates arbitrage and feeds
 Scanner, Inspector and BetTracker. Architecture: `docs/ARCHITECTURE.md`, contracts:
 `docs/SHARED_CONTRACTS.md`, deployment: `deploy/production/README.md`.
+Inspector C4: `POST /api/arb/revalidate` viaže výsledok na jedinú priloženú snímku pôvodnej dráhy a workera (`surebet/inspector/tests_revalidation_response.py`).
 Trvalá RAM história a reader-memory telemetria: kontrakt **C14** v `docs/SHARED_CONTRACTS.md`,
 implementácia `surebet/server/ram_history.py` + `surebet/ingestion/reader_memory.py`.
 Obnovu po krátkom zápise a hranice lokálnych dní (23/25 h) over cez `python -m surebet.server.tests_ram_history`.

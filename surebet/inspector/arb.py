@@ -1016,6 +1016,7 @@ class Lane:
 
     def __init__(self, search: "ArbSearch", key: str, profile: dict):
         self.search, self.key, self.profile = search, key, profile
+        self._instance = object()  # A/B sa môže znovu vytvoriť s rovnakým profilom aj kľúčmi.
         self.params = profile["params"]
         self.rules = confidence.Rules.from_params(self.params)
         self.opps: dict[str, dict] = {}
@@ -2184,8 +2185,91 @@ def _im_retryable(e: BaseException) -> bool:
     return isinstance(e, (sqlite3.Error, OSError, TimeoutError))
 
 
+class _ArbSnapshot(dict):
+    """Neprenosné údaje o vlastníctve ostávajú mimo JSON aj po uvoľnení ArbSearch._lock."""
+
+    __slots__ = ("worker", "owners", "generations")
+
+    def __init__(self, state, search):
+        super().__init__(state)
+        self.worker = search._worker_id
+        self.owners = {key: (lane._instance, frozenset(lane._active)) for key, lane in search.lanes.items()}
+        # A a B čítajú spoločnú cache postupne. Počas projekcie sa aj pod
+        # ArbSearch._lock môže začať nová generácia už prijatej požiadavky.
+        rv = search.revalidator
+        self.generations = rv.generation_snapshot() if isinstance(rv, ArbRevalidator) else {}
+
+    def original_row(self, request, proof):
+        key = request["key"]
+        owner, active = self.owners.get(request.lane, (None, ()))
+        if (not self["running"] or owner is None or owner is not request.owner or key not in active
+                or self.worker != request.worker or self.worker != proof.get("worker_id")
+                or self.generations.get(key) != proof.get("generation")):
+            return None
+        lane = self if request.lane == "A" else self["lanes"].get(request.lane, {})
+        matches = [r for r in lane.get("opportunities") or () if r.get("key") == key]
+        return matches[0] if len(matches) == 1 else None
 
 
+class ManualRevalidation(dict):
+    """Výsledok POST s pôvodom žiadosti mimo verejných polí odpovede."""
+
+    def __init__(self, lane, worker, original, proof):
+        # RevalidationRecord.to_dict() zdieľa vnorené nohy a alokáciu s cache.
+        super().__init__(ok=True, key=original["key"], revalidation=copy.deepcopy(proof))
+        self.lane = lane.key
+        self.owner = getattr(lane, "_instance", None)
+        self.worker = worker
+        self.episode = original.get("active_since")
+        self.sig = original.get("sig")
+        self.native = self._identity(original)
+
+    @staticmethod
+    def _identity(row):
+        fields = ("bookmaker", "source", "fixture", "market_id", "selection_id", "outcome", "native_role")
+        return tuple(tuple(leg.get(k) for k in fields) for leg in row["legs"])
+
+    def reconcile(self, state):
+        """Použi iba priloženú snímku. Nikdy nepreberaj novší dôkaz."""
+        proof = self["revalidation"]
+        row = state.original_row(self, proof) if isinstance(state, _ArbSnapshot) else None
+        if row is not None and self._supports(row, proof):
+            return
+        self["revalidation"] = dict(proof, status="invalidated", reason="proof_not_current",
+                                    quotes_fresh=False, guarantee_verified=False, allocation=None,
+                                    confirmed_profit=None, estimated_profit=None)
+
+    def _supports(self, row, proof):
+        if (row.get("state") != "active" or row.get("live") is not False
+                or row.get("lane") != self.lane or not self.sig or row.get("sig") != self.sig
+                or not self.episode or row.get("active_since") != self.episode
+                or self.episode != proof.get("episode_since") or self.native != self._identity(row)
+                or proof.get("key") != self["key"] or proof.get("opp_key") != self["key"]
+                or type(proof.get("generation")) is not int or proof["generation"] <= 0
+                or proof.get("quotes_fresh") is not True or proof != row.get("revalidation")
+                or not proof.get("fingerprint") or not _proof_matches(row, proof)):
+            return False
+        alloc = proof.get("allocation")
+        if not alloc or not alloc.get("valid"):
+            return False
+        # Odtlačok nezahŕňa zdroj ani orientáciu. Aj pri presnom refreshe
+        # musia sedieť ceny všetkých výberov v riadku, dôkaze a alokácii.
+        sets = _exact_leg_sets(row["legs"], proof.get("legs"), alloc.get("legs"))
+        if sets is None:
+            return False
+        evidence, stakes = sets
+        for leg in row["legs"]:
+            key = _leg_key(leg, "fixture")
+            if (any(leg.get(k) != stakes[key].get(k) for k in ("outcome", "price"))
+                    or any(leg.get(k) != evidence[key].get(k) for k in ("source", "outcome", "native_role", "price"))):
+                return False
+        if proof["status"] == "confirmed":
+            return (row.get("actionable") is True and row.get("identity_verified") is True
+                    and proof.get("guarantee_verified") is True and alloc.get("guarantee_safe") is True
+                    and row.get("allocation") == alloc and proof.get("confirmed_profit") is not None)
+        return (proof["status"] == "estimated" and proof.get("guarantee_verified") is False
+                and proof.get("confirmed_profit") is None and proof.get("estimated_profit") is not None
+                and alloc.get("preliminary") is True and row.get("preliminary_allocation") == alloc)
 
 
 class ArbSearch:
@@ -4099,6 +4183,8 @@ class ArbSearch:
                 if is_live and clean.get("status") == "estimated":
                     clean = {**clean, "estimated_profit": None, "quotes_fresh": False,
                              "allocation": None}
+        if not is_live and clean.get("status") in ("confirmed", "estimated"):
+            return ManualRevalidation(lane, stamp_worker, opp, clean)
         out = {"ok": True, "key": opp_key, "revalidation": clean}
         if is_live:
             out["live"] = True
@@ -4889,7 +4975,8 @@ class ArbSearch:
             history_ctx = self._history_context(now, lanes_meta)
             with self._lock:
                 if generation == self.runs:
-                    return self._state(now, evidence, pending_rows, history_ctx=history_ctx)
+                    state = self._state(now, evidence, pending_rows, history_ctx=history_ctx)
+                    return _ArbSnapshot(state, self)
 
     def _state(self, now, evidence, pending_rows=None, *, history_ctx: dict[str, dict] | None = None) -> dict:
         changes = []

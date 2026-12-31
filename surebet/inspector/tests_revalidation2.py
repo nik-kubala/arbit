@@ -252,23 +252,29 @@ def test_e2e_button_post_recalculation_actual_quote_age():
                 th.start()
                 base_url = f"http://127.0.0.1:{server.server_address[1]}"
                 try:
-                    # Button POST (force) -> estimated (unknown settlement, fresh exact
-                    # repriced quotes) with preliminary allocation + actual ages.
+                    # The refresh repriced both legs. The attached scan still has
+                    # the old prices, so only diagnostic prices and ages survive.
                     clock.t = now + 5
                     out = _post(base_url + "/api/arb/revalidate", {"key": key, "force": True})
-                    assert out["ok"] and out["revalidation"]["status"] == "estimated", out
-                    assert out["revalidation"].get("allocation") is None or out["revalidation"]["allocation"].get("guarantee_safe") is True \
-                        or out["revalidation"]["status"] == "estimated", out
-                    assert out["revalidation"].get("confirmed_profit") is None or out["revalidation"]["status"] == "confirmed", out
-                    legs = out["revalidation"]["legs"]
+                    proof = out["revalidation"]
+                    assert out["ok"] and proof["status"] == "invalidated" and proof["reason"]
+                    assert not proof["quotes_fresh"] and not proof["guarantee_verified"]
+                    assert all(proof[k] is None for k in ("allocation", "confirmed_profit", "estimated_profit"))
+                    legs = proof["legs"]
+                    assert sorted(l["price"] for l in legs) == [2.12, 2.18]
                     assert all(l["quote_updated_at"] is not None for l in legs), legs
                     assert all(l["quote_age_sec"] is not None and l["quote_age_sec"] <= 10 for l in legs), legs
-                    assert out["revalidation"]["allocation"] is None or out["revalidation"]["allocation"].get("valid"), out
                     prior_stamp = legs[0]["confirmed_at"]
                     row = next(o for o in out["state"]["opportunities"] if o["key"] == key)
-                    # settlement unknown (tennis) -> actionable False, view allocation legitimately None;
-                    # confirmed proof lives in revalidation.allocation (checked above).
-                    assert row["revalidation"]["allocation"] is None or row["revalidation"]["allocation"].get("valid"), row.get("revalidation")
+                    assert row["state"] == "invalid" and row["end_cause"] == "price_changed"
+                    # Once the scan catches up, unknown settlement permits a fresh estimate.
+                    arb.run_once()
+                    out = _post(base_url + "/api/arb/revalidate", {"key": key, "force": False})
+                    proof = out["revalidation"]
+                    row = next(o for o in out["state"]["opportunities"] if o["key"] == key)
+                    assert proof == row["revalidation"] and proof["status"] == "estimated"
+                    assert proof["quotes_fresh"] and proof["allocation"]["preliminary"]
+                    assert not row["actionable"] and not proof["guarantee_verified"]
                     # Wrong selection: exact leg missing -> invalidated, other leg untouched.
                     clock.t = now + 10
                     # A CDP ACK is caught by the store lookup; the native producer itself reports the absence.

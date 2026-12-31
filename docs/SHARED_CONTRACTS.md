@@ -452,6 +452,8 @@ Scanner objaví kandidáta (TTL <= 300 s; pri anomálii napr. favourite_disagree
 - **Anti-starvation:** Refresh + boost čerpajú max `hot_share` (konfigurovateľné, predvolene `0.25`).
 - **Anti-loop & Deduplikácia:** `RefreshCoordinator` vynucuje cooldown na ne-vynútené opakovania a in-flight deduplikáciu súbežných požiadaviek; Scanner má max `1` revalidačné kolo na kandidáta a strop `max_per_scan`.
 ### 6. Správanie pri zlyhaní (fail-closed)
+- **Inspector `POST /api/arb/revalidate`:** `confirmed` alebo `estimated` pre PREMATCH musí podopierať aktívny riadok pôvodnej dráhy a workera v jedinej priloženej snímke `state`. Musí sedieť epizóda, generácia, identita výberov, ceny, dôkaz podľa `_proof_matches` a príslušná alokácia (pri odhade predbežná).
+- Pri rozpore alebo STOP ostáva HTTP 200 s pôvodným kľúčom a diagnostikou. `revalidation` dostane `invalidated` a dôvod, `quotes_fresh` aj `guarantee_verified` sú `false`, alokácia a oba zisky `null`. Novší dôkaz nenahrádza pôvodný výsledok. Platnosť sa posudzuje k snímke; neskoršie veto už hotovú odpoveď nemení.
 - Ak **ktorákoľvek** požadovaná stávkovka vráti `timeout`, `rate_limited`, `source_unavailable`, `unsupported` alebo `error`, Scanner **nesmie** označiť príležitosť ako `VERIFIED`.
 - Ak `source_state` je `ACCESS_STOP` / `BLOCKED` / `DISABLED`, server okamžite vráti `source_unavailable` (< 5 ms) bez čakania na deadline a bez pokusu o pripojenie.
 

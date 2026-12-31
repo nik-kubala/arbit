@@ -276,6 +276,11 @@ class ArbRevalidator:
         with self._lock:
             return self._generations.get(opp_key, 0) == generation
 
+    def generation_snapshot(self) -> dict[str, int]:
+        """Generácie na konci projekcie dráh, vrátane rozpracovaných overení."""
+        with self._lock:
+            return self._generations.copy()
+
     def _emit_transition(self, rec: RevalidationRecord) -> None:
         hook = self._transition_hook
         if hook is None:

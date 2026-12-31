@@ -32,7 +32,7 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse, urlsplit
 from .. import match_profiles
 from . import bandwidth
-from .arb import ArbSearch
+from .arb import ArbSearch, ManualRevalidation
 from .freshness_ux import apply_latency_thresholds
 from .archive_browse import ArchiveBrowse, BrowseCapacity, CursorExpired
 from .archive_writer import ArchiveMutationBlocked
@@ -578,6 +578,8 @@ def make_server(hub: Hub, arb: ArbSearch, host: str = "127.0.0.1", port: int = 8
         def _arb_response(self, status=200, payload=None):
             try:
                 state = arb.state()
+                if isinstance(payload, ManualRevalidation):
+                    payload.reconcile(state)
                 if self._operator_ok() and os.environ.get("SUREBET_OWNER_STAKE_FILE"):
                     exec_pol = execution_policy.policy()
                     updates: dict[str, Any] = {"execution": exec_pol}
