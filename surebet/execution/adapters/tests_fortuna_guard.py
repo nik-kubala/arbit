@@ -22,6 +22,41 @@ _OWNED_MARK = _LegMark(
 )
 
 
+class FortunaPolicyTests(unittest.TestCase):
+    def test_unreadable_choice_is_unknown_and_cannot_bypass_the_base_gate(self):
+        from .tests_r36_submit import POLICY, leg
+
+        for labels in ([], [FakeElement(text=" ")], [FakeElement(text="choice", visible=False)],
+                       [FakeElement(text="choice")] * 2, BrowserDriverError("offline"), TimeoutError()):
+            with self.subTest(case=type(labels).__name__):
+                driver, state, adapter, prep = leg("FortunaSK")
+                query = driver.query_all
+
+                def read(selector):
+                    if selector != POLICY:
+                        return query(selector)
+                    if isinstance(labels, Exception):
+                        raise labels
+                    return labels
+
+                driver.query_all = read
+                self.assertIsNone(adapter._read_odds_policy())
+                # Exercise the independent veto on the offline slip.
+                adapter.receipt_binding_verified = True
+                self.assertEqual(adapter.submit_leg(prep, dry_run=False).reason, "pre_submit_odds_policy_unproven")
+                self.assertEqual(state["submit_btn"].click_count, 0)
+
+    def test_label_is_neither_authority_nor_audit_text(self):
+        from .tests_r36_submit import POLICY, leg
+
+        driver, state, adapter, prep = leg("FortunaSK")
+        driver.elements[POLICY] = [FakeElement(text="Prijať iba vyšší kurz")]
+        self.assertNotIn("vyšší", adapter._odds_policy())
+        adapter.receipt_binding_verified = True
+        self.assertEqual(adapter.submit_leg(prep, dry_run=False).reason, "pre_submit_odds_policy_unproven")
+        self.assertEqual(state["submit_btn"].click_count, 0)
+
+
 class FortunaKickoffTests(unittest.TestCase):
     body = 'Alfa - Beta\nVýsledok : Alfa\n2.15\nŠport / Liga'
 

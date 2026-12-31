@@ -852,12 +852,21 @@ class FortunaSKAdapter(BaseBrowserExecutionAdapter):
     # text equals the element's own default label. Until the owner captures it, LIVE stops here.
     submit_leg = with_submit_evidence(BaseBrowserExecutionAdapter.submit_leg)
 
-    def _odds_policy(self) -> str:
+    def _read_odds_policy(self) -> Optional[str]:
+        """A missing, ambiguous or unreadable choice never proves a refusal of lower odds."""
         try:
             labels = self._driver.query_all("#combine-betslip-odds-policy .fortuna-smart-dropdown__trigger-label")
-            return sanitize_text(" ".join(labels[0].inner_text().split()))[:80] if len(labels) == 1 else ""
-        except BrowserDriverError:
-            return ""
+            if len(labels) != 1 or labels[0].is_visible() is not True:
+                return None
+            text = labels[0].inner_text()
+            return text if type(text) is str and text.strip() else None
+        except _GUARD_ERRORS:
+            return None
+
+    def _odds_policy(self) -> str:
+        # Base treats None as "no such control" and skips the check. Translate
+        # unknown to its mandatory veto and never send a page label to audit.
+        return "" if self._read_odds_policy() is None else "unverified"
 
     def _storno_evidence(self, prepared):
         # Never infer current ticket eligibility from the operator's general time window.

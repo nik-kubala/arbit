@@ -375,6 +375,25 @@ class NikeSKAdapter(BaseBrowserExecutionAdapter):
     _submit_label_shows_stake = True
     submit_leg = with_submit_evidence(BaseBrowserExecutionAdapter.submit_leg)
 
+    def _odds_policy(self) -> Optional[str]:
+        # No verified NikeSK control proves lower odds are refused. Base
+        # interprets "" as unreadable and None as an inapplicable choice.
+        # Neither a browser nor a supervised submit may take the latter path.
+        if (getattr(self, "_submit_trace", None) is not None
+                or isinstance(self._driver, (ActiveCdpPageDriver, PlaywrightPageDriver))):
+            return ""
+        # Legacy untraced drivers: even an apparent safe label is only a veto.
+        try:
+            _, slips = self._query_visible(self._selectors.betslip_wrapper)
+            if len(slips) != 1:
+                return ""
+            text = slips[0].inner_text()
+            if type(text) is not str or not text.strip() or re.search(r"\b(?:kurz\w*|odds)\b", text, re.I):
+                return ""
+        except (BrowserDriverError, TimeoutError):
+            return ""
+        return None
+
     def _default_selector_map(self) -> ActiveSelectorMap:
         return NIKE_ACTIVE_SELECTORS
 
