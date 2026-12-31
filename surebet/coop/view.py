@@ -57,6 +57,14 @@ class LocalView:
         if not self._tickets:
             self.pending.clear()
 
+    def _cancel(self, fence):
+        for key, check in tuple(self._tickets.items()):
+            if check.fence == fence:
+                if check.done is None:
+                    self._remove(key)
+                else:
+                    check.done.set()  # refresh owns removal and checks the fence under the lock
+
     def _submit(self, book, check):
         self.pending.set()
         return True

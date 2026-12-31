@@ -16,6 +16,8 @@ import json
 import logging
 import math
 import os
+import re
+import secrets
 import tempfile
 import threading
 import time
@@ -32,6 +34,7 @@ MAX_STRIKES = 8
 REASONS = frozenset(("transient_errors", "retry_after", "latency", "healthy_recovery",
                      "freshness_pressure", "access_restricted"))
 SCHEMA = "surebet-native-rates/1"
+PAUSE_ID = re.compile(r"([0-9a-f]{32})\.([1-9][0-9]{0,14})")     # proces, ktorý pauzu vytvoril, a jej poradie
 MAX_STATE_BYTES = 256 * 1024        # 8 úprav × 2 pruhy; väčší súbor je poškodený, nie stav
 
 
@@ -45,6 +48,12 @@ def _number(value, fallback: float) -> float:
 
 def _clamp(value: float, low: float, high: float) -> float:
     return min(high, max(low, value))
+
+
+def pause_covers(later, earlier) -> bool:
+    """Pauza zahŕňa seba a skoršie pauzy toho istého procesu, lebo ten termín nikdy neskracuje."""
+    a, b = (PAUSE_ID.fullmatch(v) if isinstance(v, str) else None for v in (later, earlier))
+    return bool(a and b and a[1] == b[1] and int(a[2]) >= int(b[2]))
 
 
 def _clean_history(raw) -> list[dict]:
@@ -164,6 +173,8 @@ class AdaptiveRate:
         self.window = _clamp(_number(window_sec if window_sec is not None else DEFAULT_WINDOW, DEFAULT_WINDOW),
                              MIN_WINDOW, MAX_WINDOW)
         self.backoff = max(0.0, _number(saved.get("backoff"), 0.0))
+        self._process, self._pauses = secrets.token_hex(16), 0
+        self._pause_id = self._saved_pause(saved.get("pause"))
         self.strikes = int(_clamp(_number(saved.get("strikes"), 0.0), 0, MAX_STRIKES))
         self.baseline = _clamp(_number(saved.get("baseline"), 0.0), 0.0, BUCKETS[-1])
         self.adjustments = _clean_history(saved.get("adjustments"))
@@ -218,6 +229,29 @@ class AdaptiveRate:
     def paused(self) -> bool:
         return self.clock() < self.backoff
 
+    def _saved_pause(self, raw) -> str | None:
+        """Identita platí iba pre termín, s ktorým bola uložená."""
+        if (isinstance(raw, list) and len(raw) == 2 and isinstance(raw[0], str) and PAUSE_ID.fullmatch(raw[0])
+                and type(raw[1]) in (int, float) and 0 < raw[1] == self.backoff):
+            return raw[0]
+        return None
+
+    def _pause_to(self, until: float) -> None:
+        self._pauses += 1
+        self.backoff, self._pause_id = until, f"{self._process}.{self._pauses}"
+
+    def pause(self) -> tuple[float, str | None]:
+        """Termín poslednej pauzy a jej identita z jedného okamihu."""
+        with self._lock:
+            return self.backoff, self._pause_id
+
+    def identify_pause(self) -> None:
+        """Aktívna obnovená pauza bez platnej identity dostane novú, ktorá sa nezhoduje so žiadnou skoršou."""
+        with self._lock:
+            if self._pause_id is None and self.paused():
+                self._pause_to(self.backoff)
+                self._save()
+
     def interval(self) -> float:
         return self.margin / max(self.current, 1e-9)
 
@@ -239,7 +273,7 @@ class AdaptiveRate:
             if until > max(now, self.backoff):
                 # Exclude only the extra idle interval; keep the 429/503 streak.
                 self.since += until - max(now, self.backoff)
-                self.backoff = until
+                self._pause_to(until)
                 self._save()
 
     # ---------------------------------------------------------------- meranie
@@ -323,7 +357,7 @@ class AdaptiveRate:
         with self._lock:
             now = self.clock()
             self.strikes = min(MAX_STRIKES, self.strikes + 1)
-            self.backoff = now + max(retry, min(300.0, 5.0 * 2 ** (self.strikes - 1)))
+            self._pause_to(now + max(retry, min(300.0, 5.0 * 2 ** (self.strikes - 1))))
             self._pressure_windows = self.streak = 0
             self._change(now, max(self.floor, self.current * 0.75),
                          max(self.initial, min(self.ceiling, self.current * 0.75)), reason)
@@ -349,6 +383,7 @@ class AdaptiveRate:
             "current": self.current, "ceiling": self.ceiling, "backoff": self.backoff,
             "strikes": self.strikes, "baseline": self.baseline, "adjustments": self.adjustments[:],
             "lastChange": self.last_change,
+            **({"pause": [self._pause_id, self.backoff]} if self._pause_id else {}),
         })
 
     # ---------------------------------------------------------------- výstup

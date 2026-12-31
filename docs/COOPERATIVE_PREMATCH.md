@@ -10,9 +10,55 @@ platenej odpovede na pôvodný doklad (`bind`), ale natívny `ingest` odmieta a 
 vracia 503. Neaktivuj ich, kým nebude hotový prenos dokladu cez miestny export a jeho overené prijatie.
 CDP zdroje používajú pôvodné operácie nižšie.
 
-## Rozdelenie práce
+## Voliteľný režim s prevzatím pri výpadku
 
-- `proxmox2` je jediná autorita. `mac-mini` má prednosť pri hromadnom zbere aj overovaní.
+Oba stroje majú vlastnú autoritu a lokálneho producenta pre **každý** spoločný zdroj.
+Po prvom spárovaní vie každý samostatne pokryť všetky povolené zdroje CDP. Pri prerušení
+spojenia klesne priepustnosť. Dva uzly nevedia odlíšiť pád partnera od výpadku VPN:
+oba môžu zbierať rovnaký zápas. Bez nezávislého rozhodcu nemožno súčasne zaručiť
+výlučné vlastníctvo, plný výkon aj automatické prevzatie v oboch smeroch.
+
+- Pri funkčnom spojení vydáva všetky povolenia `proxmox2`. V zoradených kľúčoch má prednosť
+  Mac pri prvom a treťom zdroji každej trojice, `proxmox2` pri druhom. Meškanie, výpadok
+  alebo chýbajúca lokálna šablóna menia prioritu po jednotlivých stávkovkách. Pri čakaní na
+  riedke povolenia sa oneskorenie počíta najneskôr od prvého povoleného štartu bez výsledku.
+  Pri prvom prenose prenájmu alebo bez spojenia má už zaplatený štart navyše 8 s na odpoveď.
+  Ďalšie štarty túto rezervu neobnovia. Platnosť cien ani dôkazov sa nemení.
+- Mac skúša spojenie každých 250 ms, aj ako samostatný zberač. `proxmox2` obnoví posluch
+  po návrate nakonfigurovaného tunela. Mac odpovie na jednorazovú výzvu do 0,8 s.
+  Potvrdením prenechá štarty spoločnej autorite. Na `proxmox2` zaniká spojenie 2 s
+  od vydania poslednej potvrdenej výzvy. Mac prestane používať vzdialenú autoritu už po
+  1,2 s od odoslania odpovede. Samostatné štarty Macu čakajú od jej odoslania 2,25 s plus
+  rezervu `G = max(1, 1/R) + 0,15` s pre spoločný limit `R` požiadaviek/s. Platí to
+  aj pri strate potvrdenia. Spoločná autorita čaká `G` od spojenia pred použitím celého limitu.
+- Bez spojenia pri `R ≥ 2` každý uzol smie minúť najviac `floor(R/2)` povolení za 1,15 s.
+  Pri `R < 2` majú striedavé časové okná šírky `G + 1,75` s od epochy UTC.
+  Mac má párne okná, `proxmox2` nepárne. Povoľuje sa iba prvých 0,75 s okna.
+  Medzera pokrýva `G` aj odchýlku oboch hodín. Pri 1/s má uzol okno každých 5,8 s;
+  malé limity môžu predĺžiť čakanie na prvý štart. Odpojenie nedáva právo obísť tempo.
+- **Predpoklady:** stabilná synchronizácia UTC na oboch strojoch, vrátane výpadku VPN.
+  Čas použitý na rozdelenie okien musí byť na každom stroji do 0,5 s od UTC. Odchýlka
+  miestneho času od monotónneho sa kontroluje medzi vzorkami aj voči základni obnovovanej
+  po 60 s. Skok nad 0,25 s alebo návrat monotónnych hodín ruší aj samostatné prenájmy,
+  výzvu, reláciu a export. Nasleduje 21 s bez štartov. Uspanie musí potvrdiť nezávislé
+  meranie času vrátane spánku (`CLOCK_BOOTTIME` na Linuxe, `CLOCK_MONOTONIC` na macOS).
+  Po jednorazovom skoku do 0,5 s od poslednej vzorky aj od overenej základne, pri
+  pokračujúcich monotónnych hodinách, sa po 21 s obnovia iba podiely `R ≥ 2`.
+  Stav `integer` prežije reštart. Väčší nepotvrdený skok alebo návrat monotónnych hodín
+  vyžaduje novú potvrdenú výmenu. Pri zmene základne monotónnych hodín po reštarte alebo
+  posune nad 0,25 s od uloženej základne sa riedke okná uzavrú. Pri odchýlke 7 ppm od
+  posledného spárovania je to z nulového rozdielu približne 9 h 55 min (pri počiatočných
+  8 ms približne 9,6 h). Samotný reštart rozdiel nevynuluje. Na bezpečné obnovenie
+  treba nové spárovanie. Zhoda dvoch hodín nedokazuje správnosť UTC.
+  Pri neistých hodinách kooperáciu nepovoľuj.
+- Zmena relácie ruší staré prenájmy, kurzory a dôkazy. Nový prenájom má nový náhodný
+  identifikátor; počítadlá štartov a odstup sa zachovajú. Po reštarte autorita čaká 21 s,
+  počas ktorých už hlási zákazy. Vracajúci sa `proxmox2` dovtedy nežiada Mac o odovzdanie.
+  Lokálne katalógy, účty, prihlásenia, výber pre stávkovanie a BetTracker zostávajú oddelené.
+
+## Spoločné pravidlá a základný režim
+
+- V základnom režime je `proxmox2` jediná autorita. `mac-mini` má prednosť pri hromadnom zbere aj overovaní.
   Na rôznych stávkovkách môžu súčasne pracovať rôzne uzly. V jednej stávkovke drží
   celý PREMATCH jeden uzol, vrátane Tipsportu. Výber požiadaviek, priorita overenia,
   AdaptiveRate a backoff zostávajú v existujúcom zberači.
@@ -23,9 +69,7 @@ CDP zdroje používajú pôvodné operácie nižšie.
   (preferencia do 10 s, ďalší pokus po 300 s pre rovnaký odtlačok zápasu a trhu).
   Nový trh má vlastný pokus. Evidencia je obmedzená na 4 096 čakajúcich a 20 000 posledných pokusov.
   Nový držiteľ čaká na koniec prenájmu. Dostupnosť požadovaného detailu v tomto čase nie je zaručená.
-- Po štarte je autorita 21 s zatvorená. Pri výpadku autority nepovoľuje žiadny uzol
-  nové požiadavky. Automatická voľba druhej autority by pri rozdelení siete umožnila
-  dvojité čerpanie rozpočtu. Zálohovanie sa týka zberačov, vyžaduje dostupnú autoritu.
+- Po štarte je autorita 21 s zatvorená. Pri výpadku autority v základnom režime nepovoľuje nové požiadavky.
 - Po lokálnom čakaní musí každý kontrolovaný HTTP štart dostať samostatné povolenie
   cez privátny UNIX socket do 150 ms. Autorita uplatní nižší z účinných stropov
   držiteľa a miestnej konfigurácie, odstup štartov a rezervu na doručenie (kĺzavé
@@ -41,14 +85,53 @@ CDP zdroje používajú pôvodné operácie nižšie.
 ## Kedy zber stojí
 
 - `offline` označuje oneskorenie inak povoleného uzla. Druhý uzol môže prevziať prácu
-  po skončení prenájmu. Výpadok spojenia s autoritou vždy zablokuje nové štarty na Macu.
-- `hold` blokuje oboch držiteľov pri chýbajúcom schválení guardu, vypnutí alebo neplatnom
+  po skončení prenájmu. Výpadok spojenia s autoritou v základnom režime zablokuje nové štarty na Macu.
+- Iba pri voliteľnom prevzatí: keď v existujúcom adresári chýba súbor **miestneho** schválenia
+  a všetky spoločné vstupy vrátane stropu sú platné, `offline` vylúči daný uzol.
+  Jeho partner potrebuje vlastné schválenie. `proxmox2` môže účtovať povolenia Macu
+  aj bez vlastného schválenia, vrátane presného overenia pre Mac; vlastný zber a overenie má zakázané. Koordinátor
+  schválenie nikdy nevytvára. Spoločný STOP zadaj explicitne na oboch uzloch.
+- `hold` blokuje oboch držiteľov pri chýbajúcom schválení guardu v základnom režime, vypnutí alebo neplatnom
   vstupe. Autorita uloží `state/<book>.<node>.hold`. Ani odpojenie, ani reštart ho nezruší.
-  Až ten istý uzol s platnými vstupmi môže nahlásiť `ready`. Koordinátor nevytvára schválenia.
-- `backoff` je dočasné pozastavenie transportu. Pracovník uchová `state/<book>.backoff`
-  a hlási `hold` až do čerstvého hlásenia producenta po pauze. Platí aj pre adaptívne
-  `paused` Niké a dočasnú pauzu Fortuny po 503. Dĺžku `Retry-After` určuje transport.
-  Známe fázy Niké `recovering`, `reconnecting`, `lost` sú `stale`; nepotvrdia ceny.
+  Až ten istý uzol s platnými vstupmi môže nahlásiť `ready`. Pri voliteľnom prevzatí sa známe zákazy
+  a pozastavenia ukladajú na oboch uzloch. Vzdialený `hold` uvoľní iba potvrdená výmena.
+  Samotné `offline` ho nezruší. Nečitateľný guard, symlink či chýbajúci adresár sú neisté vstupy.
+- `backoff` bez dôkazu o trvaní vytvorí `state/<book>.backoff` a spoločný `hold`.
+  Súbor nesie čas posledného hlásenia `backoff` a pri Fortune identitu pauzy
+  (`[unixové sekundy, "<proces>.<poradie>"]`), platí aj po reštarte sidecaru.
+  Staršie hlásenie pauzu neuvoľní. Prázdny, poškodený alebo nečitateľný súbor (aj zo staršej verzie)
+  neuvoľní žiadne hlásenie: uzly ostanú zablokované do ručného vyriešenia.
+  Pri voliteľnom prevzatí ho uvoľní až čerstvé použiteľné hlásenie pôvodného producenta a na partnerovi
+  potvrdená výmena. `stale`, `syncing`, TTL zdravia ani iná pauza ho neuvoľnia.
+  Výnimkou je pri `coop_pause=2` iba studený štart Fortuny po skutočnom skončení pauzy, keď
+  dôkaz `[clear, začiatok, koniec, pauza]` v `syncing`/`stale` ohraničene uvoľní `fortuna.backoff`
+  na prvý platený pokus; aktívne/neznáme pauzy, STOP, zamrznutý export ani ostatné zdroje neuvoľní.
+  Producent musí ukončenú pauzu poznať. Ak skončila pred jeho štartom, `začiatok` je jej uložený termín
+  (najviac 24 h starý) a nesmie predchádzať poslednému uloženému hláseniu `backoff`, ani keď sa
+  reštartuje producent aj sidecar. Po strate alebo poškodení
+  stavu AdaptiveRate zostanú oba uzly zablokované do ručného vyriešenia.
+- Čas hlásenia sám nestačí. Každé predĺženie pauzy má novú identitu: náhodný identifikátor procesu
+  a poradie. Producent ju ukladá spolu s presným termínom v stave AdaptiveRate (`pause`), sidecar
+  v `fortuna.backoff`. Známu pauzu ukončí iba `clear` tej istej alebo neskoršej pauzy toho istého
+  procesu, aj pri `ok` a `degraded`. Keď sa zápis predĺženia u producenta nepodarí a oba procesy
+  sa reštartujú, koniec staršej uloženej pauzy nič neuvoľní. Chýbajúca, poškodená alebo nesúvisiaca
+  identita ostáva zablokovaná do ručného vyriešenia. Aktívna obnovená pauza bez identity dostane novú.
+- Voliteľné prevzatie pridáva k miestnemu `coop_health=1` voľbu `coop_pause=2`. V `health.reasons` potom môže byť pri overenej
+  pauze `[local|pair, začiatok, koniec]` v unixových sekundách, pri Fortune navyše identita pauzy.
+  Fortuna hlási aj neurčitú pauzu `[hold, pauza]` a jej koniec `[clear, začiatok, koniec, pauza]`.
+  Hodnota `1` vracia iba prvú trojicu, nikdy `clear`: producenta a sidecar aktualizuj spolu. Pôvodný export má naďalej prázdne dôvody. Bez tohto rozšírenia
+  sa pauzy považujú za neurčité. Niké: `paused` z platnej generácie s doloženým brzdením
+  AdaptiveRate a termínom je spoločná pauza. Po jej skončení môže `recovering` dostať
+  nové platené povolenie. `recovering`, `reconnecting` a `lost` nepotvrdzujú ceny.
+- Fortuna: pauza vyradí len miestneho producenta (`offline`), ak pri každom zlyhaní v sérii
+  úplný reťazec príčin dokladá `ECONNREFUSED` alebo `ENETUNREACH` pri priamom spojení bez HTTP odpovede.
+  Pri neurčitej `ConnectionError`, chybe DNS, TLS či proxy, resete, prerušenej odpovedi alebo
+  zmiešanej sérii zostanú počas pauzy zablokované oba uzly.
+  HTTP 503 s časom určeným transportom vrátane `Retry-After` blokuje oboch.
+  Oba uzly od prijatia merajú spoločnú pauzu monotónne, najviac 86 400 s;
+  dlhšia či neznáma lehota ostáva neurčitá. Ďalšie hlásenie môže čakanie predĺžiť.
+  Po reštarte sa z `state/<book>.<node>.pause` znova odčaká celá uložená dĺžka.
+  Aktívna pauza naďalej vylučuje svojho producenta aj po vypršaní spoločného čakania.
 - Explicitný zákaz, STOP a neznáme zdravie producenta majú prednosť: `stop` odvolá prenájom
   a autorita uloží `state/<book>.stop`. Bez automatickej obnovy. Pri súčasnom výpadku spojenia
   a novom zákaze na druhom stroji nemožno garantovať doručenie zákazu. Pred obnovou over oba uzly.
@@ -63,6 +146,17 @@ HMAC-SHA256 a presné UTF-8 bajty JSON. Najviac 128 KiB vrátane podpisu,
 Časy sú unixové sekundy. Čerstvý náhodný `nonce` (32 hex), odchýlka do 0,5 s,
 najviac 8192 nonce za 2 s. Neplatný rámec zavrie spojenie.
 Jediný vzdialený klient je Mac; identitu neurčuje telo. Šifrovanie zabezpečuje VPN.
+
+Pri voliteľnom prevzatí má obálka požiadavky navyše `revision: 4` (vyžaduje sa už pri `hello`) a `session`: `null` pre `hello`,
+inak identifikátor aktuálnej relácie. `hello`
+posiela `{instance,challenge,states}`, odpoveď `{session,challenge,states}`. `instance`,
+výzva a relácia sú náhodné identifikátory (32 hex). Prvá výzva, relácia pred potvrdením
+a výzva počas studeného štartu sú `null`. `states` mapuje povolené kľúče na
+`{status,limit}` (`ready/offline/hold/stop`, spoločný strop), od Macu navyše `seed` (boolean,
+potreba lokálneho katalógu). Počas spoločnej pauzy jej pôvodca pridá `pause`
+(zostávajúce sekundy). Mac hlási pauzu aj okamžite v relácii cez `pause`
+`{book,seconds}` → `{ok}`. Čas partnera sa neposiela späť. Aktivácia relácie vyžaduje zhodu zdrojov a stropov.
+Nová inštancia Macu dostáva novú reláciu. Dátové operácie oboch režimov:
 
 | Operácia | Povolené polia `body` | Odpoveď |
 |---|---|---|
@@ -84,10 +178,14 @@ Rovnaký zápis patriaci inému štartu, neskorší kurzor ani stránka s viacer
 
 Mac posiela v `anchor` čas prijatia prvého plateného povolenia daného prenájmu.
 Autorita ho vzťahuje na čas udelenia; oneskorenie odpovede sa pripočíta k veku dôkazu.
+CDP `ingest` pri voliteľnom prevzatí má v podpísanej obálke aj `offset` (±0,5 s), najvyšší rozdiel
+medzi prijatím a podpísaným časom odpovede na povolenie alebo obnovu od prvého štartu.
+Pri pomalom posune hodín smie iba zvýšiť vek dôkazu. Predchádzajúce zostavenia `coop/3`
+s inou revíziou nie sú kompatibilné, pri zmene verzie zastav a aktualizuj oba uzly.
 Pri `pull` z vlastného zberu Mac dostane pôvodné časy. Pri zbere zálohy prepočíta
 časy dôkazov podľa podpísaného času odpovede a začiatku volania. Expirácia sa zaokrúhli
 skôr, začiatok prenájmu neskôr. Čas zápasu sa nikdy neposúva. Vyžaduje sa stabilný
-rozdiel hodín. Ak sa čas autority od štartu rozíde s monotónnym časom o viac než 0,25 s,
+rozdiel hodín. V základnom režime, ak sa čas autority od štartu rozíde s monotónnym časom o viac než 0,25 s,
 autorita odvolá prenájmy pri kontrole a raz za epizódu ohlási `coop: clock_drift`.
 Over synchronizáciu na oboch uzloch; koordinátor hodiny neopravuje.
 
@@ -135,6 +233,9 @@ poradie ďalšiemu lístku. Samo nepotvrdzuje výbery a nečerpá rozpočet.
    (ASCII, aspoň 16 znakov). Oba súbory vlastní proces, režim 0600. Miestny kľúč sa
    medzi strojmi nekopíruje. Musí súhlasiť s miestnym `INGEST_REMOTE_TOKEN` producentov aj čítačov.
 2. `interface`: tunel `utunN` na macOS, `tailscaleN` alebo `wgN` na Linuxe.
+   Klient macOS pri voliteľnom prevzatí pri každom spojení nájde jediný `utunN` s presnou adresou `local`,
+   overí jeho index, nastaví `IP_BOUND_IF` a viaže len `local`. Prečíslovanie je prípustné;
+   zmena adresy, nejednoznačnosť alebo chyba väzby spojenie zastaví.
    `local` a `peer`: presné IPv4 tunela v rovnakom rozsahu Tailscale alebo RFC1918,
    na druhom stroji opačne. `port`: spoločný TCP port ≥1024. ACL povoľ iba tento pár.
    Vyžaduje sa synchronizácia hodín a väzba socketu na tunel. Na `proxmox2` nastav
@@ -149,7 +250,15 @@ poradie ďalšiemu lístku. Samo nepotvrdzuje výbery a nečerpá rozpočet.
    STOP. Oba uzly potrebujú verziu exportu s [voľbou `coop_health=1`](SHARED_CONTRACTS.md);
    neurčité `unusable` staršieho producenta blokuje zber. Over miestne povolenie revalidácie.
    MonacoBet a Chance sú vylúčené.
-4. Oba uzly vyžadujú úplný checkout s `coop/3`. Staršie verzie nie sú kompatibilné.
+4. Oba uzly vyžadujú rovnaký checkout s `coop/3`. Bez nových polí zostáva jediná autorita.
+   Pre voliteľné prevzatie pridaj na oboch strojoch `protocol: "coop/3"` a rovnaký objekt `pair_limits`
+   s číselným stropom 0,05–100 pre každý kľúč `sources`. Strop nesmie presiahnuť účinný limit
+   ani na jednom stroji. Nižší miestny limit blokuje zdroj. `enabled: false` ponechaj do schválenia.
+   Prvé potvrdenie uloží do súkromného `state/coop3.pair` rolu, limity a časovú základňu.
+   Nekopíruj tento súbor ani stav medzi strojmi. Bez prvého potvrdenia nie sú miestne štarty povolené.
+   Zmena roly, limitov alebo návrat k jedinej autorite vyžaduje zastavenie oboch uzlov a archiváciu
+    tohto súboru na každom z nich. Zachovaj všetky STOP, `hold`, `backoff` aj `pause`.
+    Pred návratom na staršiu verziu nechaj pri vypnutých zberačoch dobehnúť všetky spoločné pauzy.
    Po schválení aktivácie musí každý zúčastnený producent dostať `SUREBET_COOP_SOCKET` s absolútnou
    cestou `state/permit.sock`; natívny aj totožné `SUREBET_NATIVE_STOP_FILE`.
    V `PoliteHTTP` sa zapája výhradne `lane="prematch"`; iné prúdy nepovažuj za pokryté.
@@ -164,8 +273,34 @@ poradie ďalšiemu lístku. Samo nepotvrdzuje výbery a nečerpá rozpočet.
    aj presnú revalidáciu. Zber sa nesmie rozbehnúť bez platného guardu.
 6. Návrat: zastav oba zapojené zberače, potom koordináciu. Po vypršaní prenájmu obnov
    pôvodný export a odstráň voľbu socketu iba u jediného pôvodného producenta.
-   Zachovaj zákazy, pozastavenia, guard, naučené tempo aj históriu. Verziu protokolu
-   meň na oboch uzloch pri zastavenej koordinácii.
+    Zachovaj zákazy, pozastavenia, guard, naučené tempo aj históriu. Verziu protokolu
+    meň na oboch uzloch pri zastavenej koordinácii.
 
-Offline z dočasného adresára s `PYTHONPATH` na koreň: `python -m unittest surebet.coop.tests surebet.coop.tests_pair surebet.coop.tests_remediation`,
-`python -m surebet.coop.simulation`. Pre Node: `node --test <repo>/tools/bet365-cdp/test-coop-permit.mjs`.
+### Vypnutý príklad a hranice reštartu
+
+Príklad polí pre súkromné kópie na oboch uzloch, ak `sources` obsahuje iba Fortunu
+a Tipos. Natívny zber ostáva uzavretý aj po schválení stropov. Ide o výsek konfigurácie:
+
+```json
+{"enabled": false, "protocol": "coop/3", "pair_limits": {"fortuna": 1, "tipos": 1}}
+```
+
+Samotný dohľad obnovuje spojenie, kým bežia oba procesy. Dodaná šablóna má
+`Disabled=true`, `RunAtLoad=false`, `KeepAlive=false`. Linuxový service pre koordinátor
+sa nedodáva. Návrh pre samostatne schválené zapojenie:
+
+- Linux: osobitná jednotka pre `python -m surebet.coop <súkromná-konfigurácia>`,
+  `Restart=on-failure`, `RestartPreventExitStatus=2`, `RestartSec=10s` a limit počtu štartov.
+  Mac: osobitný LaunchAgent s `KeepAlive` → `Crashed=true` a `ThrottleInterval=10`.
+  Reštartovať iba havarovaný proces. Chybnú konfiguráciu, ručné zastavenie ani guard STOP
+  automaticky neobnovovať. Spustenie po štarte stroja vyžaduje samostatné schválenie.
+- Zachovať ten istý súkromný `state`, kľúče, zákazy a stropy. Pred návratom producentov
+  overiť ich väzbu na `permit.sock`, pri Stake aj v Gateway. Prehliadače, producenti a čítače
+  potrebujú vlastný dohľad. Po návrate overiť oba exporty cez Scanner a čerstvé dôkazy,
+  samotný úspech `ready` ani `permit` nestačí. Napríklad Tipos môže po studenom štarte
+  na `standby` čakať na ďalší cyklus až 180 s. Riedke okná môžu presiahnuť platnosť dávky.
+
+Offline z dočasného adresára s `PYTHONPATH` na koreň: `python -m unittest surebet.coop.tests surebet.coop.tests_pair surebet.coop.tests_remediation surebet.coop.tests_failover`,
+`python -m surebet.coop.simulation`. Dlhšia kontrola rozpočtov so 60 semenami:
+`python -m surebet.coop.tests_failover`. Testy vyžadujú závislosti z `requirements.txt`
+vrátane `websocket-client` a Node. Pre Node: `node --test <repo>/tools/bet365-cdp/test-coop-permit.mjs`.

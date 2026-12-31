@@ -1421,7 +1421,11 @@ class Gateway:
                         verdict = self._strict_health(name, site, now, fresh_smax=preview_smax)
                         if verdict is not None:
                             why, detail = verdict
-                            b = wire._with_health(b, Health(False, why, (f"{why}: {detail}",), b.health.ttl))
+                            health = Health(False, why, (f"{why}: {detail}",), b.health.ttl)
+                            if why == "paused":
+                                from ..coop.health import nike_pause
+                                health = nike_pause(health, site.collector_state, site.collector_state_at)
+                            b = wire._with_health(b, health)
                     validated = {} if strict_health else None
                     applied = self.store.apply(b, validated=validated)
                     if applied.resync:

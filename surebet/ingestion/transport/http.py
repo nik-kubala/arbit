@@ -34,6 +34,7 @@ a označenie v logu). Nepridáva cookies, tokeny ani falošné hlavičky.
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import logging
@@ -53,6 +54,7 @@ from urllib.parse import urlsplit
 
 import requests
 from requests.adapters import HTTPAdapter
+from urllib3.exceptions import MaxRetryError, NewConnectionError
 
 try:                                    # orjson dekóduje bežné telá 1,8–2× rýchlejšie (viď orjson_ok)
     import orjson
@@ -164,6 +166,31 @@ class Result:
     @property
     def not_found(self) -> bool:
         return self.status == 404
+
+
+def _connection_failure(exc: requests.RequestException) -> bool:
+    """Require the direct requests → urllib3 → OS connect chain, never message text."""
+    if type(exc) is not requests.ConnectionError or exc.response is not None or len(exc.args) != 1:
+        return False
+    # requests chains the retry error implicitly; any explicit cause must agree.
+    retry = exc.args[0]
+    if (type(retry) is not MaxRetryError or exc.__context__ is not retry
+            or (exc.__cause__ is not None and exc.__cause__ is not retry)):
+        return False
+    reason = retry.reason
+    if type(reason) is not NewConnectionError:
+        return False
+    cause = reason.__cause__
+    if not ((type(cause) is ConnectionRefusedError and cause.errno == errno.ECONNREFUSED)
+            or (type(cause) is OSError and cause.errno == errno.ENETUNREACH)):
+        return False
+    # urllib3 raises explicitly from each underlying error. The OS error must be terminal.
+    for outer, inner in ((retry, reason), (reason, cause), (cause, None)):
+        if (outer.__context__ is not inner or outer.__cause__ is not inner
+                or getattr(outer, "response", None) is not None):
+            return False
+    conn = getattr(reason, "conn", None)
+    return getattr(retry.pool, "proxy", True) is None and getattr(conn, "proxy", True) is None
 
 
 def retry_after(value: str | None, now: float) -> float | None:
@@ -335,7 +362,11 @@ class PoliteHTTP:
         explicit = any(v is not None for v in (rate_initial_rps, rate_adaptive_ceiling_rps, rate_hard_max_rps))
         if min_interval > 0 or explicit:     # uložené tempo prežije reštart, ale nikdy nie pod hard strop
             self.interval = min(self.max_interval, max(1.0 / self.rate.hard, self.rate.interval()))
+        if self._coop is not None:
+            self.rate.identify_pause()
         self.paused_until = self.rate.backoff if self.rate.paused() else 0.0
+        self._pause_proof = None  # a restored deadline has no proof of the failure class
+        self._connect_failures = 0
         self.pause_reason: str | None = "uložený backoff" if self.paused_until else None
         self._demand = False
         self._pending = self._overdue = 0
@@ -402,13 +433,79 @@ class PoliteHTTP:
             log.exception("%s: stav STOP sa nepodarilo uložiť", self.name)
         log.warning("%s %s: %s (%s)", self.name, self.lane, self.pause_reason, self._stop_file)
 
-    def _pause(self, seconds: float, reason: str) -> None:
+    def coop_pause(self, reported_until=None):
+        """Only evidence for this exact pause; never derive scope from an error string."""
         with self._lock:
-            until = self.clock() + seconds
+            proof = self._pause_proof
+            if (proof and not self._terminal and self.paused_until == proof[2]
+                    and self.rate.backoff <= proof[2] and (self.clock() < proof[2] or reported_until == proof[2])):
+                return proof
+
+    def _pause_id(self):
+        until, pause = self.rate.pause()
+        return pause if max(until, self.clock()) >= self.paused_until else None
+
+    def coop_generation(self):
+        """Identity of the latest pause, never of an earlier one it has extended."""
+        with self._lock:
+            return self._pause_id()
+
+    def coop_unpaused(self, http_stat=None, now=None):
+        """Positive proof that a pause known to this coop transport has ended.
+
+        Returns the time from which the proof holds and the identity of that
+        pause. Absence of a pause is not proof: lost AdaptiveRate state also
+        looks like zero pause. Neither is a deadline without its identity.
+        """
+        if (self._coop is None or self._stop_file is None or self._proxy_error is not None
+                or self._access_stopped()):
+            return None
+        with self._lock:
+            t = self.clock() if now is None else now
+            if (type(t) not in (int, float) or not math.isfinite(t) or t <= 0
+                    or self._terminal or t < self.paused_until or self.clock() < self.paused_until
+                    or t < self.rate.backoff or self.rate.paused()):
+                return None
+            if not isinstance(http_stat, dict):
+                return None
+            if http_stat.get("terminal") is not False or http_stat.get("paused_until") is not None:
+                return None
+            ar = http_stat.get("adaptive_rate")
+            if not isinstance(ar, dict) or ar.get("backoff_until") is not None:
+                return None
+            proxy = http_stat.get("proxy")
+            if isinstance(proxy, dict) and proxy.get("error"):
+                return None
+            pause = self._pause_id()
+            if not pause:
+                return None
+            if self.paused_until > 0:
+                return float(t), pause
+            # Ended before this start: date it by its own deadline, so that the
+            # sidecar rejects a record older than the pause it has seen.
+            return (self.rate.backoff, pause) if self.rate.backoff > 0 else None
+
+    def _pause(self, seconds: float, reason: str, *, scope=None) -> None:
+        with self._lock:
+            now = self.clock()
+            until = now + seconds
+            if self._coop is not None:
+                # An overlapping provider wait must never become host-local,
+                # even if it is shorter than a late connection failure's wait.
+                prior = self._pause_proof
+                if scope == "local" and self._connect_failures != self._fails:
+                    scope = None
+                if self.paused_until > now:
+                    if not prior or prior[2] != self.paused_until:
+                        scope = None
+                    elif scope and prior[0] == "pair":
+                        scope = "pair"
+                self._pause_proof = (scope, now, max(until, self.paused_until)) if scope else None
             if until > self.paused_until:
                 self.paused_until, self.pause_reason = until, reason
                 log.warning("%s %s: pauza %.0f s (%s)", self.name, self.lane, seconds, reason)
-        self.rate.note_pause(until)
+            # Pod zámkom: hlásenie nesmie spojiť nový termín s identitou predchádzajúcej pauzy.
+            self.rate.note_pause(until)
 
     def _slow_down(self) -> None:
         """Volať pod zámkom: dočasné zlyhanie servera -> väčší odstup štartov.
@@ -420,16 +517,28 @@ class PoliteHTTP:
             self.interval = max(1.0 / self.rate.hard, BACKOFF_FLOOR, min(self.max_interval, self.interval * 2))
             self.rate.note_interval(1.0 / self.interval)
 
-    def _sync_rate(self) -> None:
+    def _sync_rate(self, *, scope=None) -> None:
         """Premietne rozhodnutie regulátora do odstupu; bez explicitného povolenia len spomaľuje."""
         rate = self.rate
         with self._lock:                     # súbežné _slow_down nesmie byť prepísané starým odstupom
             target = rate.interval()
             if rate.authorized or target > self.interval:
                 self.interval = min(self.max_interval, max(1.0 / rate.hard, target))
-        if rate.paused() and rate.backoff > self.paused_until:
-            with self._lock:
-                self.paused_until, self.pause_reason = rate.backoff, "adaptívne spomalenie"
+            until = rate.backoff
+            if rate.paused() and until > self.paused_until:
+                if self._coop is not None:
+                    now = self.clock()
+                    snapshot = rate.snapshot()
+                    change = snapshot["last_adjustment"] or {}
+                    if change.get("reason") == "latency" and self._since <= change["at"] <= now:
+                        scope, now = "pair", change["at"]
+                    if scope == "local" and (change.get("reason") != "transient_errors"
+                                             or self._connect_failures != self._fails):
+                        scope = None
+                    if self.paused_until > now or snapshot["backoff_until"] != until:
+                        scope = None  # concurrent, unclassified extension
+                    self._pause_proof = (scope, now, until) if scope else None
+                self.paused_until, self.pause_reason = until, "adaptívne spomalenie"
 
     def metrics(self, window: float = 60.0) -> dict:
         with self._lock:
@@ -651,7 +760,10 @@ class PoliteHTTP:
             self._count_traffic(endpoint, None, None, False, 0)
             name = type(e).__name__
             detail = name if getattr(requests.exceptions, name, None) is type(e) else "RequestException"
+            direct = (not self._proxy.enabled and getattr(self.session, "trust_env", None) is False
+                      and getattr(self.session, "proxies", None) == {})
             return self._fail(endpoint, None, "connection", started, detail, kind=kind, demand=demand,
+                              connect_failure=direct and _connection_failure(e),
                               timing=(queue_wait, None))
         # stream=True (aj interne pri POST): send() sa vráti až po prijatí hlavičiek odpovede, pred čítaním
         # tela – bez ohľadu na to, či sa telo použije ako JSON alebo text. Latencia zdroja pre regulátor
@@ -693,7 +805,7 @@ class PoliteHTTP:
         finished = self.clock()
         if status == 404:
             with self._lock:
-                self._fails = 0
+                self._fails = self._connect_failures = 0
             self._record(endpoint, "not_found", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "other", kind, demand)
             return Result(False, status, None, "not_found", finished - started, started, finished)
@@ -716,6 +828,7 @@ class PoliteHTTP:
             return Result(False, status, None, "blocked", finished - started, started, finished)
         if status in (429, 503):
             with self._lock:
+                self._connect_failures = 0
                 self._rate_hits += 1
                 hits = self._rate_hits
                 self._slow_down()
@@ -726,10 +839,11 @@ class PoliteHTTP:
             self.last_error = f"HTTP {status}"
             self._record(endpoint, "rate_limited", started, finished, 0, 0, status, timing)
             self.rate.observe(started, "transient", kind, demand, retry=retry or 0.0)
-            self._sync_rate()
+            scope = "pair" if status == 503 else None
+            self._sync_rate(scope=scope)
             reason = (f"HTTP {status}" if self._private_proxy or self._coop is not None
                       else f"HTTP {status}, Retry-After {r.headers.get('Retry-After')!r}")
-            self._pause(max(wait, 1.0), reason)
+            self._pause(max(wait, 1.0), reason, scope=scope)
             return Result(False, status, None, "rate_limited", finished - started, started, finished)
         return self._fail(endpoint, status, "server_error" if status >= 500 else f"http_{status}", started,
                           kind=kind, demand=demand, timing=timing)
@@ -773,7 +887,7 @@ class PoliteHTTP:
                 return self._fail(endpoint, 200, "invalid_json", started, kind=kind, demand=demand, timing=timing)
         finished = self.clock()
         with self._lock:
-            self._fails = self._rate_hits = 0
+            self._fails = self._connect_failures = self._rate_hits = 0
             self._ok_streak += 1
             if not self.rate.authorized and self.adaptive and self.interval > self.min_interval \
                     and self._ok_streak >= RECOVER_AFTER:
@@ -825,11 +939,14 @@ class PoliteHTTP:
                                   timing[0], timing[1]))
 
     def _fail(self, endpoint: str, status: int | None, error: str, started: float, detail: str = "",
-              wire: int = 0, body: int = 0, *, kind: str, demand: bool, timing: tuple[float, float | None] = (0.0, None)) -> Result:
+              wire: int = 0, body: int = 0, *, kind: str, demand: bool, connect_failure: bool = False,
+              timing: tuple[float, float | None] = (0.0, None)) -> Result:
         finished = self.clock()
         with self._lock:
             self._fails += 1
             fails = self._fails
+            self._connect_failures = self._connect_failures + 1 if connect_failure else 0
+            scope = "local" if self._connect_failures == fails and fails >= 3 else None
             if error in ("timeout", "connection", "server_error"):
                 self._slow_down()
         self.last_error = f"{error} {detail}".strip()
@@ -837,7 +954,7 @@ class PoliteHTTP:
         outcome = "transient" if error in ("timeout", "connection", "server_error") else "invalid"
         self.rate.observe(started, outcome, kind, demand)
         legacy_pause = min(300.0, 5.0 * 2 ** (fails - 5)) * random.uniform(1.0, 1.3) if fails >= 5 else 0.0
-        self._sync_rate()
+        self._sync_rate(scope=scope)
         adaptive_pause = max(0.0, self.rate.backoff - finished)
         pause = max(legacy_pause, adaptive_pause)
         if fails in (1, 5) or fails % 50 == 0:
@@ -846,5 +963,5 @@ class PoliteHTTP:
         if pause > 0:
             self._pause(pause, f"{fails} zlyhaní po sebe"
                         if self._coop is None and fails >= 5 and legacy_pause >= adaptive_pause
-                        else "adaptívne spomalenie")
+                        else "adaptívne spomalenie", scope=scope)
         return Result(False, status, None, error, finished - started, started, finished, wire, body)

@@ -4,6 +4,7 @@ import re
 from ..ingestion.registry import infos
 
 ID = re.compile("[0-9a-f]{32}")
+MAX_PAUSE = 86400
 SHA = re.compile("[0-9a-f]{64}")
 
 
@@ -31,6 +32,11 @@ def digest(value):
 def registered(book):
     return (type(book) is str and book not in ("chance", "monacobet") and
             book in infos() and infos()[book].prematch)
+
+
+def check_pause(body):
+    fields(body, "book", "seconds")
+    require(registered(body["book"]) and number(body["seconds"]) and 0 < body["seconds"] <= MAX_PAUSE)
 
 
 def native(book):
@@ -74,6 +80,27 @@ def check_change(change):
         for row in change["rows"]:
             check_row(row)
     require(type(change["seq"]) is int and 0 < change["seq"] < 2**53)
+
+
+def check_hello(body, *, reply=False):
+    fields(body, "challenge", "states", "session" if reply else "instance")
+    if reply:
+        require(identifier(body["challenge"]) or body["challenge"] is None and body["session"] is None)
+        require(body["session"] is None or identifier(body["session"]))
+    else:
+        require(identifier(body["instance"]))
+        require(body["challenge"] is None or identifier(body["challenge"]))
+    states = body["states"]
+    require(type(states) is dict and 1 <= len(states) <= 16)
+    for book, row in states.items():
+        require(registered(book))
+        require(type(row) is dict)
+        fields(row, "status", "limit", *(() if reply else ("seed",)), *(("pause",) if "pause" in row else ()))
+        if "pause" in row:
+            require(number(row["pause"]) and 0 < row["pause"] <= MAX_PAUSE)
+        require(row["status"] in ("ready", "offline", "hold", "stop"))
+        require(number(row["limit"]) and .05 <= row["limit"] <= 100)
+        require(reply or type(row["seed"]) is bool)
 
 
 def _purpose(body):

@@ -1,4 +1,4 @@
-"""Single writer on proxmox2. The existing per-book scheduler still chooses the work."""
+"""One writer per grant. The existing per-book scheduler still chooses the work."""
 from __future__ import annotations
 
 import json
@@ -20,6 +20,7 @@ from .view import Check, LocalView
 
 PRIMARY, BACKSTOP = "mac-mini", "proxmox2"
 LEASE = 3.0
+COLD_DRAIN = 21.
 SEND_WINDOW = .15  # maximum from starting a permit call to transport admission
 MAX_LAG_MS = 8000
 PRIMARY_ADVANTAGE_MS = 2000
@@ -150,15 +151,15 @@ class Lane:
         while len(self.retry) > 20000:
             self.retry.popitem(last=False)
 
-    def preferred(self, now, missing):
+    def preferred(self, now, missing, home=PRIMARY):
         ready = {node: lag for node, (seen, lag, _) in self.health.items()
                  if now - seen < LEASE and lag < MAX_LAG_MS}
         # A cold receiver needs local discovery to classify foreign prices. Hand
         # it the whole book for a bounded turn, still under the same budget.
         if BACKSTOP in ready and missing:
             return BACKSTOP
-        # A small head start for the primary keeps minor jitter from moving the book.
-        return min(ready, key=lambda n: (ready[n] + (PRIMARY_ADVANTAGE_MS if n == BACKSTOP else 0), n),
+        # A small head start for the preferred node avoids handoffs on minor jitter.
+        return min(ready, key=lambda n: (ready[n] + (PRIMARY_ADVANTAGE_MS if n != home else 0), n),
                    default=None)
 
     def grant(self, now, tick, cap):
@@ -187,20 +188,22 @@ class Authority(LocalView):
         self._holds = set()
         self._clock_fault = False
 
-    def _held(self, book):
-        for node in (PRIMARY, BACKSTOP):
-            if (book, node) in self._holds:
-                return True
+    def _held_by(self, book, node):
+        if (book, node) not in self._holds:
             try:
                 (self.state / f"{book}.{node}.hold").lstat()
-                self._holds.add((book, node))
-                return True
             except FileNotFoundError:
-                pass
-        return False
+                return False
+            self._holds.add((book, node))
+        return True
 
-    def _active(self, book, now):
-        status, cap = policy(self.ceiling, book)
+    def _held(self, book):
+        return any(self._held_by(book, node) for node in (PRIMARY, BACKSTOP))
+
+    def _active(self, book, now, node=None):
+        return self._checked_cap(book, now, *policy(self.ceiling, book))
+
+    def _checked_cap(self, book, now, status, cap):
         if status == "stop":
             self._stop_book(book)
         if status != "ready":
@@ -211,7 +214,7 @@ class Authority(LocalView):
             logging.getLogger(__name__).warning("coop: clock_drift")
         self._clock_fault = drift
         # Cold drain covers the smallest supported ceiling (.05/s), lease and replay TTL.
-        if (elapsed < 21 or drift
+        if (elapsed < COLD_DRAIN or drift
                 or book in self._halted or (self.state / (book + ".stop")).exists() or self._held(book)
                 or not number(cap) or not .05 <= cap <= 100):
             self._revoke(book)
@@ -221,6 +224,7 @@ class Authority(LocalView):
     def _revoke(self, book):
         lane = self._lanes.get(book)
         if lane and lane.until:
+            self._cancel(lane.fence)
             lane.starts.clear()
             lane.until = 0
             lane.fence = ""
@@ -233,12 +237,9 @@ class Authority(LocalView):
         if not path.exists():
             path.touch(exist_ok=False)
 
-    def _lease(self, lane, node, body, now, cap, *, peer=False):
-        book = body["book"]
-        status, lag, instance = body["status"], body["lag_ms"], body["instance"]
+    def _veto(self, book, node, status):
         if status == "stop":
             self._stop_book(book)
-            cap = None
         elif status == "hold":
             # A reported veto survives a disconnect and an authority restart.
             # Only the reporting node can attest its own inputs again.
@@ -247,18 +248,33 @@ class Authority(LocalView):
             path = self.state / f"{book}.{node}.hold"
             if not path.exists():
                 path.touch(exist_ok=False)
-            cap = None
         elif status == "ready" and (book, node) in self._holds:
             (self.state / f"{book}.{node}.hold").unlink(missing_ok=True)
             self._holds.remove((book, node))
-            cap = self._active(book, now)
-        if not cap:
+            return True
+        return False
+
+    def _may_refresh(self, book, node):
+        return self.can_refresh(book)
+
+    def _preferred(self, book, lane, now, missing):
+        return lane.preferred(now, missing)
+
+    def _grant(self, book, lane, now, cap):
+        return lane.grant(now, self._mono(), cap)
+
+    def _lease(self, lane, node, body, now, cap, *, peer=False):
+        book = body["book"]
+        status, lag, instance = body["status"], body["lag_ms"], body["instance"]
+        if self._veto(book, node, status):
+            cap = self._active(book, now, node)
+        if not cap or status in ("stop", "hold"):
             return {"fence": None}
         if lane.until > now and node == lane.node and (instance != lane.instance or peer != lane.peer):
             return {"fence": None}
         lane.health[node] = now, lag if status == "ready" else MAX_LAG_MS, body["ceiling"]
         missing = lane.needs_turn(now, self.feed.templates.get(book))
-        preferred = lane.preferred(now, missing)
+        preferred = self._preferred(book, lane, now, missing)
         if lane.until > now and node != lane.node:
             return {"fence": None}
         if lane.health[node][1] >= MAX_LAG_MS or (lane.until <= now and node != preferred):
@@ -302,7 +318,7 @@ class Authority(LocalView):
 
     def _holder(self, node, book, instance, fence, now):
         lane = self._lanes.get(book)
-        cap = self._active(book, now)
+        cap = self._active(book, now, node)
         if (cap and lane and lane.since <= now < lane.until
                 and (lane.node, lane.instance, lane.fence) == (node, instance, fence)
                 and lane.health[node][1] < MAX_LAG_MS):
@@ -348,7 +364,7 @@ class Authority(LocalView):
                     or peer_sent is not None and (not rpc or node != PRIMARY or not number(peer_sent)
                                                   or abs(now - peer_sent) > .5)):
                 return None
-            if not lane.grant(now, tick, cap):
+            if not self._grant(book, lane, now, cap):
                 return None
             start = PaidStart(gid, book, node, instance, fence, "verify" if ticket else "collect", ticket, now, now)
             lane.starts[gid] = _Admission(start, tick, job, rpc=grant)
@@ -543,7 +559,7 @@ class Authority(LocalView):
         entry.binding = binding
         return True
 
-    def call(self, node: str, op: str, body: dict, *, peer_anchor=None, peer_sent=None) -> dict:
+    def call(self, node: str, op: str, body: dict, *, peer_anchor=None, peer_offset=None, peer_sent=None) -> dict:
         require(node in (PRIMARY, BACKSTOP))
         require(type(body) is dict and registered(body.get("book")))
         if op in ("valid", "bind"):
@@ -579,7 +595,7 @@ class Authority(LocalView):
                     return {"ok": self._bind_rpc(node, body, peer_sent, receipt)}
                 # Native ingest still requires projection validation and store readback.
                 return {"ok": False}
-            cap = self._active(book, now)
+            cap = self._active(book, now, node)
             if op == "lease":
                 return self._lease(lane, node, body, now, cap, peer=peer)
             active = (cap and lane.since <= now < lane.until and lane.health[lane.node][1] < MAX_LAG_MS)
@@ -591,7 +607,7 @@ class Authority(LocalView):
                 return {"ok": False}
             if op == "verify":
                 ticket = body["ticket"]
-                if (node != PRIMARY or not self.can_refresh(book) or now >= lane.data_until
+                if (node != PRIMARY or not self._may_refresh(book, node) or now >= lane.data_until
                         or not now < ticket["deadline"] <= now + 30.5 or len(self._tickets) >= 32
                         or ticket["id"] in self._tickets
                         or not self.feed.observed(book, ticket["fixture"], ticket["market"])):
@@ -603,7 +619,7 @@ class Authority(LocalView):
             if node != lane.node:
                 return {"ok": False}
             if op == "permit":
-                return {"ok": lane.grant(now, self._mono(), min(cap, lane.health[node][2]))}
+                return {"ok": self._grant(book, lane, now, min(cap, lane.health[node][2]))}
             if op == "valid":
                 return {"ok": True}
             if body["seq"] != lane.seq + 1:
@@ -622,13 +638,18 @@ class Authority(LocalView):
                 require(node == PRIMARY and number(peer_anchor) and abs(peer_anchor - lane.first_send) <= .5)
                 require(lane.peer_anchor in (None, peer_anchor))
                 require(all(bounds(r)[0] >= peer_anchor for r in rows))
-                rows = [translate(r, peer_anchor, lane.first_send) for r in rows]
+                # A faster Mac can gain time over a long lease. A subsequent
+                # signed round trip may only age evidence, never rejuvenate it.
+                origin, target = peer_anchor, lane.first_send
+                if peer_offset is not None and peer_offset > peer_anchor - lane.first_send:
+                    origin, target = peer_offset, 0.
+                rows = [translate(r, origin, target) for r in rows]
             if ticket_id:
                 # Only a CDP ticket can be confirmed using this row interface.
                 if infos()[book].collector_mode != "cdp":
                     return {"ok": False}
                 job = self._tickets.get(ticket_id)
-                if not job or job.fence != lane.fence or len(rows) != 1 or not self.can_refresh(book):
+                if not job or job.fence != lane.fence or len(rows) != 1 or not self._may_refresh(book, node):
                     return {"ok": False}
                 target = job.ticket
                 row = rows[0]
@@ -655,10 +676,28 @@ class Authority(LocalView):
 
 class Mirror(LocalView):
     """The Mac can read accepted evidence and request a check. It cannot grant work."""
-    def __init__(self, ceiling, call, *, clock=time.time, can_refresh=None):
+    def __init__(self, ceiling, call, *, clock=time.time, can_refresh=None, lock=None):
         super().__init__(ceiling, clock, can_refresh)
+        if lock is not None:
+            self._lock = lock
         self.call = call
         self._readers = {}
+        self._generation = {}
+
+    def invalidate(self, book=None):
+        with self._lock:
+            for key, lane in self._lanes.items():
+                if book is None or book == key:
+                    self._generation[key] = self._generation.get(key, 0) + 1
+                    self._cancel(lane.fence)
+                    lane.missing.clear()
+                    lane.seed_until = 0.
+                    self._reset(key, lane)
+
+    def needs_turn(self, book):
+        with self._lock:
+            lane = self._lanes.get(book)
+            return bool(lane and lane.needs_turn(self.clock(), self.feed.templates.get(book)))
 
     def _active(self, book, now):
         return self.ceiling(book)
@@ -683,7 +722,9 @@ class Mirror(LocalView):
             lane = self._lanes.setdefault(book, Lane())
         with reader:
             try:
-                body = {"book": book, "fence": lane.fence or None, "after": lane.seq}
+                with self._lock:
+                    generation = self._generation.get(book, 0)
+                    body = {"book": book, "fence": lane.fence or None, "after": lane.seq}
                 reply = self.call("pull", body) if self.ceiling(book) else {"fence": None}
             except Exception:
                 with self._lock:
@@ -692,7 +733,8 @@ class Mirror(LocalView):
             # Keep the exported store and pull cursor atomic for local readers.
             with self._lock, self.store.read_lock():
                 try:
-                    self._apply(book, lane, reply)
+                    if generation == self._generation.get(book, 0):
+                        self._apply(book, lane, reply)
                 except Exception:
                     self._reset(book, lane)
                     raise
@@ -739,6 +781,10 @@ class Mirror(LocalView):
         self.feed.withdraw(book, retired, now, superseded)
         if rows:
             require(self.feed.ingest(book, staged, rows, now))
+            if reply["owner"] == BACKSTOP:
+                lane.discover(rows, catalogue, now)
+            elif lane.missing and not lane.seed_until:
+                lane.start_turn(now)
         lane.fence, lane.seq = staged.fence, reply["seq"]
         lane.first_send, lane.until = staged.first_send, staged.until
         for ticket, row in proofs.items():

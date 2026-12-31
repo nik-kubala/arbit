@@ -15,7 +15,8 @@ from pathlib import Path
 from ..ingestion import wire
 from ..server.collection_guard import APPROVAL
 from .authority import Authority, BACKSTOP, Mirror, PRIMARY
-from .protocol import Channel, client, handle, overlay, server
+from .peer import Peer
+from .protocol import Channel, check_interface, client, handle, overlay, serve_peer, server
 from .schema import fields, require
 from .worker import Gate, Producer, Worker, admit
 
@@ -41,9 +42,10 @@ def _loop(stop, fn, delay):
 
 
 def _serve(cfg, stack, stop):
+    failover = cfg.get("protocol") == "coop/3"
     fields(cfg, "enabled", "node", "local", "peer", "interface", "port", "key_file", "wire_key_file",
            "state", "approval_file", "bookmakers_file", "sites_file", "denials_file",
-           "sources", "export_port")
+           "sources", "export_port", *(("protocol", "pair_limits") if failover else ()))
     node, local, peer, port = (cfg[k] for k in ("node", "local", "peer", "port"))
     require(node in (PRIMARY, BACKSTOP) and type(port) is int and 1024 <= port <= 65535)
     overlay(local, peer)
@@ -56,7 +58,8 @@ def _serve(cfg, stack, stop):
     approval = Path(cfg["approval_file"])
     require(node != BACKSTOP or approval == APPROVAL)
     key = _private(cfg["key_file"])
-    channel = Channel(key)
+    require(failover or not (state / "coop3.pair").exists())
+    channel = Channel(key, failover=failover)
     token = _private(cfg["wire_key_file"]).decode("ascii").strip()
     require(len(token) >= 16 and token.isprintable() and token.encode() != key)
     sources = cfg["sources"]
@@ -73,7 +76,20 @@ def _serve(cfg, stack, stop):
     if node == BACKSTOP or export is not None:
         require(type(export) is int and 1024 <= export <= 65535
                 and all(row["port"] != export for row in sources.values()))
-    if node == BACKSTOP:
+    tasks = []
+    if failover:
+        check_interface(cfg["interface"])
+        require(type(cfg["pair_limits"]) is dict and cfg["pair_limits"].keys() == sources.keys())
+        rpc = client(local, peer, port, channel, interface=cfg["interface"]) if node == PRIMARY else None
+        coordinator = Peer(node, cfg["pair_limits"], state, gate, rpc=rpc, can_refresh=gate.can_refresh)
+        view, call = coordinator.view, coordinator.local
+        if node == PRIMARY:
+            tasks.append(coordinator.discover)
+        else:
+            tasks.append(functools.partial(serve_peer, stop, (local, port),
+                                           lambda sock: handle(sock, channel, coordinator),
+                                           peer=peer, interface=cfg["interface"]))
+    elif node == BACKSTOP:
         view = Authority(state, gate, can_refresh=gate.can_refresh)
         call = functools.partial(view.call, BACKSTOP)
     else:
@@ -82,13 +98,14 @@ def _serve(cfg, stack, stop):
     workers = {}
     for book, row in sources.items():
         fields(row, "port", "stream", "stop_file")
-        producer = Producer(book, row["port"], row["stream"], token)
+        producer = Producer(book, row["port"], row["stream"], token, pauses=failover)
         stack.callback(producer.close)
-        workers[book] = Worker(book, gate, call, producer, authority=view, can_refresh=gate.can_refresh, state=state)
-    if node == BACKSTOP:
+        workers[book] = Worker(book, gate, call, producer, authority=view, can_refresh=gate.can_refresh,
+                               state=state, budget_wait=coordinator.budget_wait if failover else None)
+    if node == BACKSTOP and not failover:
         listen(server((local, port), lambda sock: handle(sock, channel, view), peer=peer,
                       interface=cfg["interface"]))
-    if view:
+    if export is not None:
         export_server = wire.serve(view.store, port=export, token=token, refresh=view.refresh)
         stack.callback(export_server.server_close)
         stack.callback(export_server.shutdown)
@@ -99,13 +116,13 @@ def _serve(cfg, stack, stop):
     stack.callback(path.unlink, missing_ok=True)
     listen(local_server)
     for w in workers.values():
-        tasks = [w.heartbeat, w.pump]
+        tasks.extend([w.heartbeat, w.pump])
         if isinstance(view, Mirror):
             tasks.append(functools.partial(view.sync, w.book))
-        for fn in tasks:
-            thread = threading.Thread(target=_loop, args=(stop, fn, .25), daemon=True)
-            thread.start()
-            stack.callback(thread.join, 1)
+    for fn in tasks:
+        thread = threading.Thread(target=_loop, args=(stop, fn, .25), daemon=True)
+        thread.start()
+        stack.callback(thread.join, 1)
     stack.callback(stop.set)
     stop.wait()
 
