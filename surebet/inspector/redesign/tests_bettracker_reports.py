@@ -1501,7 +1501,7 @@ class TicketVersionTests(unittest.TestCase):
             self.assertEqual(code, 200)
             return json.loads(raw)
 
-        def post(action, row, version, status, **data):
+        def post(action, row, version, status, *, error="stale_version", **data):
             view = get("overview")
             account = next(a for a in view["accounts"] if a["id"] == row["account"])
             cmd = request(action, dict(ticket=row["id"], **data), control=view["control"],
@@ -1509,13 +1509,17 @@ class TicketVersionTests(unittest.TestCase):
             code, _, raw = http._call(port, "POST", "/api/bettracker/v2/command", body=cmd, headers=http.POST_HDRS)
             self.assertEqual(code, status)
             if status == 409:
-                self.assertEqual(json.loads(raw)["error"], "stale_version")
+                self.assertEqual(json.loads(raw)["error"], error)
                 self.assertEqual(get("overview")["last_seq"], view["last_seq"])
 
         first = get("tickets", limit=1)
         query = dict(limit=1, as_of_seq=pin, cursor=first["next_cursor"])
         before, = get("tickets", **query)["items"]
-        post("submitted", before, 1, 200, op=before["op"], submitted_us=NOW_US)
+        post("submitted", before, 1, 409, error="invalid_transition", op=before["op"], submitted_us=NOW_US)
+        evidence = dict(type="account_history", reference="fixture", at_us=NOW_US)
+        accept = dict(external_id="fixture", accepted_minor=before["planned_minor"],
+                      accepted_odds=before["planned_odds"], accepted_us=NOW_US, evidence=evidence)
+        post("legacy_confirm", before, 1, 200, accept=accept, decisions=[], credits=[])
         mark = get("overview")["last_seq"]
         old, = get("tickets", **query)["items"]
         nested, = get("operations", id=old["op"], as_of_seq=pin)["items"]
@@ -1525,11 +1529,13 @@ class TicketVersionTests(unittest.TestCase):
         self.assertEqual([t["version"] for t in (before, old, child, gap, fresh)], [1, 1, 1, 1, 2])
         self.assertTrue(old == before)
         self.assertEqual((old["op_version"], nested["version"], fresh["op_version"]), (1, 1, 2))
-        data = dict(reason="fixture", evidence=dict(type="account_history", reference="fixture", at_us=NOW_US))
-        post("legacy_exclude", fresh, old["version"], 409, **data)
-        post("legacy_exclude", fresh, fresh["version"], 200, **data)
+        post("legacy_exclude", fresh, old["version"], 409, reason="fixture", evidence=evidence)
+        data = dict(op=fresh["op"], result="lost", decided_us=NOW_US, cost_minor=accept["accepted_minor"],
+                    evidence=evidence)
+        post("decision", fresh, old["version"], 409, **data)
+        post("decision", fresh, fresh["version"], 200, **data)
         current, = get("tickets", id=old["id"])["items"]
-        self.assertEqual((current["legacy_status"], current["version"]), ("excluded", 3))
+        self.assertEqual((current["legacy_status"], current["result"], current["version"]), ("confirmed", "lost", 3))
         self.assertTrue(get("tickets", **query)["items"] == [before])
 
 
