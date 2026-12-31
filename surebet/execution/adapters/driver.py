@@ -1879,7 +1879,8 @@ class ActiveCdpElement:
             bound = getattr(self, "_wager_deadline", None)
             if trace is not None or bound is not None:
                 allowed = False
-                if trace is None or trace.contract is None or bound != trace.contract.press_deadline_at:
+                if (trace is None or trace.contract is None or type(bound) not in (int, float)
+                        or bound != trace.contract.press_deadline_at):
                     if trace is not None:
                         trace.deny("press_deadline_missing")
                 elif trace.authorize():

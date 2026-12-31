@@ -71,6 +71,24 @@ class PressTests(unittest.TestCase):
     def test_old_scalar_rpc_cannot_dispatch_physical_press(self):
         self.refused(Target(submit_trace.SubmitTrace(lambda: True, 112)))
 
+    def test_journal_regression_at_binding_survives_catch_up_before_authorize(self):
+        # 250 ms left at the journal watermark, but 375 ms elapse before authorization.
+        self.clock.wall = 99.75
+        trace = self.trace(until=100.25, journal=100)
+        self.clock.mono += .375
+        self.clock.wall = 100
+        self.refused(Target(trace))
+        self.assertEqual(trace.reason_code, "press_clock_regressed")
+        self.assertFalse(trace.authorize())
+
+    def test_bool_is_not_a_bound_timestamp(self):
+        self.clock.wall = .75
+        deadline = submit_trace.PressDeadline(1, None, None, 1, .5)
+        target = Target(submit_trace.SubmitTrace(lambda: True, deadline, stopped=lambda: False))
+        target._wager_deadline = True
+        self.refused(target)
+        self.assertEqual(target.submit_trace.reason_code, "press_deadline_missing")
+
     def test_deadline_must_match_the_fenced_slip(self):
         target = Target(self.trace())
         target._wager_deadline = 112
@@ -223,6 +241,25 @@ class DeadlineTests(unittest.TestCase):
                 d = submit_trace.PressDeadline.first(**{**self.common, field: 102})
                 self.assertEqual(asdict(d), dict(schema="press_deadline/v1", leg=1, d1_at=None,
                                                  d2_at=None, press_deadline_at=102, journal_max_at=100))
+
+    def test_future_confirmation_cannot_extend_the_second_window(self):
+        with patch.object(submit_trace, "time", Clock()):
+            with self.assertRaisesRegex(ValueError, "press_clock_regressed"):
+                submit_trace.PressDeadline.second(**self.common, **{**self.after, "confirmed2_at": 100.125})
+            current = submit_trace.PressDeadline.second(**self.common, **self.after)
+            self.assertEqual(current.d2_at, 115)
+
+    def test_other_limits_shorten_both_presses_without_changing_protection(self):
+        for build, args in ((submit_trace.PressDeadline.first, self.common),
+                            (submit_trace.PressDeadline.second, {**self.common, **self.after})):
+            with self.subTest(builder=build.__name__):
+                deadline = build(**args, other_at=(108, 102, 110))
+                self.assertEqual(deadline.press_deadline_at, 102)
+                if deadline.leg == 2:
+                    self.assertEqual((deadline.d1_at, deadline.d2_at), (120, 102))
+                for bad in (None, [], (None,), (False,), (0,), (float("nan"),)):
+                    with self.assertRaises(ValueError):
+                        build(**args, other_at=bad)
 
     def test_earlier_first_start_and_nonrenewable_protection(self):
         for change, d1, d2 in (({}, 120, 115), ({"start1_at": 103}, 103, 101),

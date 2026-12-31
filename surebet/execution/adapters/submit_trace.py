@@ -75,26 +75,33 @@ class PressDeadline:
 
     @classmethod
     def first(cls, *, plan_at, preparation_at, start1_at, start2_at, publication_at,
-              price_at, identity_at, journal_max_at):
+              price_at, identity_at, journal_max_at, other_at=()):
+        """Fold any further binding limits (e.g. approval expiry) into the v1 minimum."""
         limits = plan_at, preparation_at, start1_at, start2_at, publication_at, price_at, identity_at
-        if not _positive(*limits):
+        if type(other_at) is not tuple or not _positive(*limits, *other_at):
             raise ValueError("press_deadline_missing")
-        return cls(1, None, None, min(limits), journal_max_at)
+        return cls(1, None, None, min(*limits, *other_at), journal_max_at)
 
     @classmethod
     def second(cls, *, plan_at, preparation_at, start1_at, start2_at, publication_at,
                price_at, identity_at, journal_max_at, ticket_storno_deadline_at, accepted_at,
-               window_s, storno_activated, reserve_s, confirmed2_at, prior_storno_at):
-        """Earlier storno bounds are mandatory as a tuple (empty if none). No default reserve."""
+               window_s, storno_activated, reserve_s, confirmed2_at, prior_storno_at, other_at=()):
+        """Earlier storno bounds constrain D1; extra press limits constrain D2 only."""
         if (storno_activated is not True or type(prior_storno_at) is not tuple
+                or type(other_at) is not tuple
                 or not _positive(plan_at, preparation_at, start1_at, start2_at, publication_at,
                                  price_at, identity_at, ticket_storno_deadline_at, accepted_at,
-                                 window_s, reserve_s, confirmed2_at, *prior_storno_at)
+                                 window_s, reserve_s, confirmed2_at, *prior_storno_at, *other_at)
                 or confirmed2_at < accepted_at):
             raise ValueError("press_deadline_missing")
+        # Check the source timestamp here; v1 carries only the resulting limits.
+        now = time.time()
+        if not _positive(now) or confirmed2_at > now:
+            raise ValueError("press_clock_regressed")
         d1 = min(plan_at, preparation_at, ticket_storno_deadline_at,
                  accepted_at + window_s, start1_at, *prior_storno_at)
-        d2 = min(d1 - reserve_s, start2_at, confirmed2_at + 15, publication_at, price_at, identity_at)
+        d2 = min(d1 - reserve_s, start2_at, confirmed2_at + 15, publication_at, price_at, identity_at,
+                 *other_at)
         if d2 <= confirmed2_at:
             raise ValueError("press_deadline_expired")
         return cls(2, d1, d2, d2, journal_max_at)
@@ -115,7 +122,9 @@ class SubmitTrace:
         self.authorized_until = 0.0
         if not _positive(self.deadline):
             self.deny("press_deadline_missing")
-        elif not _positive(self._wall) or not math.isfinite(self.start):
+        elif (not _positive(self._wall) or not math.isfinite(self.start)
+              or (self.contract and self._wall < self.contract.journal_max_at)):
+            # A clock that catches up before authorization must not restore the lost budget.
             self.deny("press_clock_regressed")
         else:
             self.authorized_until = self.start + (self.deadline - self._wall)

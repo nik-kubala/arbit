@@ -3711,6 +3711,51 @@ def verify_physical_press(stats: VerifierStats) -> None:
     stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
 
 
+def verify_press_binding(stats: VerifierStats) -> None:
+    """Journal drift at binding, additional press bounds and future confirmations."""
+    from unittest.mock import patch
+    from surebet.execution.adapters import submit_trace as trace
+
+    suite = "physical_binding_journal"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    limits = dict(plan_at=140, preparation_at=130, start1_at=120, start2_at=125,
+                  publication_at=118, price_at=119, identity_at=117, journal_max_at=100,
+                  other_at=(110, 100.25))
+    after = dict(ticket_storno_deadline_at=124, accepted_at=99, window_s=30,
+                 storno_activated=True, reserve_s=1, prior_storno_at=(115,))
+    for leg, bound_ms, delay_ms in itertools.product((1, 2), (99750, 100000), (0, 125, 250, 375)):
+        sequences += 1
+        case = f"{leg}:{bound_ms}:{delay_ms}"
+        with patch.object(trace, "time") as clock:
+            clock.time.return_value = 100
+            deadline = (trace.PressDeadline.first(**limits) if leg == 1 else
+                        trace.PressDeadline.second(**limits, **after, confirmed2_at=100))
+            stats.check(deadline.press_deadline_at == 100.25, suite, case, "lost extra limit")
+            clock.time.return_value = bound_ms / 1000
+            clock.monotonic.return_value = 0
+            attempt = trace.SubmitTrace(lambda: True, deadline, stopped=lambda: False)
+            stats.check((attempt.reason_code == "press_clock_regressed") == (bound_ms < 100000),
+                        suite, case, "journal watermark ignored at binding")
+            clock.time.return_value = 100
+            clock.monotonic.return_value = delay_ms / 1000
+            authorized = attempt.authorize()
+            sent = authorized and attempt.before_press()
+            transitions += 1 + int(authorized)
+            expected = 100000 <= bound_ms and bound_ms + delay_ms < 100250
+            stats.check(sent is expected and (attempt.press is not None) == expected,
+                        suite, case, "catch-up restored expired authorization")
+    with patch.object(trace, "time") as clock:
+        clock.time.return_value = 100
+        try:
+            trace.PressDeadline.second(**limits, **after, confirmed2_at=100.125)
+        except ValueError as exc:
+            stats.check(str(exc) == "press_clock_regressed", suite, "future", "wrong denial")
+        else:
+            stats.diverge(suite, "future", "future quote was accepted")
+    stats.record_suite(suite, sequences + 1, transitions, stats.assertions - start, divs)
+
+
 def verify_press_receipts(stats: VerifierStats) -> None:
     """PressReceipt refinement only; the L2/L8 parser and transport are separate obligations."""
     from surebet.execution.pilot_contracts import submit_selection_matches
@@ -3800,6 +3845,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_pilot_stakes(ex, stats)
                 verify_pilot_order(stats)
                 verify_physical_press(stats)
+                verify_press_binding(stats)
                 verify_press_receipts(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():

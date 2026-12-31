@@ -4783,12 +4783,18 @@ structure PressSample where
 def pressOpen (s : PressSample) (limit : Nat) : Bool :=
   decide (s.authorized = true ∧ s.stopped = false ∧ s.alreadyPressed = false ∧
     s.generation = s.resolved ∧ s.incident = false ∧ s.exposureKnown = true ∧
-    0 < s.journalMax ∧ s.journalMax ≤ s.authWall ∧
+    (0 < s.journalMax ∧ s.journalMax ≤ s.boundWall) ∧ s.journalMax ≤ s.authWall ∧
     s.boundWall ≤ s.authWall ∧ s.authWall ≤ s.proofWall ∧ s.proofWall ≤ s.wall ∧
     s.boundMono ≤ s.authMono ∧ s.authMono ≤ s.proofMono ∧ s.proofMono ≤ s.mono ∧
     s.wall < limit ∧ s.mono < s.authMono + 500 ∧
     s.boundWall + (s.mono - s.boundMono) < limit ∧
     s.authWall + (s.mono - s.authMono) < limit ∧ s.proofWall + (s.mono - s.proofMono) < limit)
+
+/-- Wall time catching up at authorization cannot repair a backdated binding. -/
+theorem physical_binding_journal (s : PressSample) (limit : Nat)
+    (h : pressOpen s limit = true) : s.journalMax ≤ s.boundWall := by
+  simp only [pressOpen, decide_eq_true_eq] at h
+  exact h.2.2.2.2.2.2.1.2
 
 theorem physical_clock_and_stop (s : PressSample) (limit : Nat) (h : pressOpen s limit = true) :
     s.stopped = false ∧ s.alreadyPressed = false ∧ s.generation = s.resolved ∧
@@ -4819,7 +4825,8 @@ def pressLimit (m : ExecMachine) (p : PressPlan) (d : PressLimits)
 def physicalPress (m : ExecMachine) (planned fresh : PressPlan) (d : PressLimits)
     (rows : List PressReceipt) (s : PressSample) : Option PressSample :=
   if planned = fresh ∧ planned.firstCents = m.plannedLeg1Cents ∧
-     0 < planned.firstCents ∧ 0 < planned.secondCents then
+     0 < planned.firstCents ∧ 0 < planned.secondCents ∧
+     (m.state = .leg2Submitting → d.confirmed2 ≤ s.boundWall) then
     match pressLimit m planned d rows s.wall with
     | some limit => if pressOpen s limit then some { s with alreadyPressed := true } else none
     | none => none
@@ -4890,6 +4897,7 @@ end Surebet.ExecutionStateMachine
 
 #print axioms Surebet.ExecutionStateMachine.state_machine_cardinality
 #print axioms Surebet.ExecutionStateMachine.physical_fill_bound_both_legs
+#print axioms Surebet.ExecutionStateMachine.physical_binding_journal
 #print axioms Surebet.ExecutionStateMachine.physical_clock_and_stop
 #print axioms Surebet.ExecutionStateMachine.physical_dispatch_once
 #print axioms Surebet.ExecutionStateMachine.first_physical_press_bounds
