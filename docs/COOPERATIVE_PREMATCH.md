@@ -99,6 +99,7 @@ výlučné vlastníctvo, plný výkon aj automatické prevzatie v oboch smeroch.
 - `backoff` bez dôkazu o trvaní vytvorí `state/<book>.backoff` a spoločný `hold`.
   Súbor nesie čas posledného hlásenia `backoff` a pri Fortune identitu pauzy
   (`[unixové sekundy, "<proces>.<poradie>"]`), platí aj po reštarte sidecaru.
+  Pri `coop_pause=2` opakované čítanie identifikovanej pauzy zachová čas dávky producenta.
   Staršie hlásenie pauzu neuvoľní. Prázdny, poškodený alebo nečitateľný súbor (aj zo staršej verzie)
   neuvoľní žiadne hlásenie: uzly ostanú zablokované do ručného vyriešenia.
   Pri voliteľnom prevzatí ho uvoľní až čerstvé použiteľné hlásenie pôvodného producenta a na partnerovi
@@ -133,8 +134,17 @@ výlučné vlastníctvo, plný výkon aj automatické prevzatie v oboch smeroch.
   spoločný `hold`. Výslovný zákaz alebo `ACCESS-STOP` má prednosť aj počas pauzy.
   Oba uzly od prijatia merajú spoločnú pauzu monotónne, najviac 86 400 s;
   dlhšia či neznáma lehota ostáva neurčitá. Ďalšie hlásenie môže čakanie predĺžiť.
-  Po reštarte sa z `state/<book>.<node>.pause` znova odčaká celá uložená dĺžka.
   Aktívna pauza naďalej vylučuje svojho producenta aj po vypršaní spoločného čakania.
+- Pri prijatí spoločnej pauzy uzol odvolá prenájom a zapamätá si termín ešte pred zápisom.
+  Pre každého pôvodcu má v `state/` vopred pripravený `<book>.<node>.pending` (`[]` bez pauzy).
+  Pred atómovou výmenou `.pause` uloží do `.pending` celú dĺžku `[sekundy]`. Po reštarte
+  odčaká nanovo dlhšiu z oboch hodnôt. Partnerovi posiela iba zvyšok vlastnej pauzy.
+  Chyba zápisu alebo odstránenia (`pause_io_hold`) spôsobí spoločný `hold`. Uzol zápis opakuje
+  bez posunu termínu. Pokračovať možno až po úspešnom zápise, vypršaní oboch lehôt a uvoľnení
+  všetkých zákazov. Vzdialený `hold` vyžaduje potvrdenú výmenu.
+  Nečitateľný či neúplný záznam alebo osamotený `.pause.tmp` bez doloženej dĺžky
+  (`pause_record_unknown`) blokuje danú stávkovku do ručného preverenia na oboch uzloch.
+  Pred ďalším štartom zachovaj všetky súbory a over posledné hlásenie producenta.
 - Explicitný zákaz, STOP a neznáme zdravie producenta majú prednosť: `stop` odvolá prenájom
   a autorita uloží `state/<book>.stop`. Bez automatickej obnovy. Pri súčasnom výpadku spojenia
   a novom zákaze na druhom stroji nemožno garantovať doručenie zákazu. Pred obnovou over oba uzly.
@@ -260,7 +270,7 @@ poradie ďalšiemu lístku. Samo nepotvrdzuje výbery a nečerpá rozpočet.
    Prvé potvrdenie uloží do súkromného `state/coop3.pair` rolu, limity a časovú základňu.
    Nekopíruj tento súbor ani stav medzi strojmi. Bez prvého potvrdenia nie sú miestne štarty povolené.
    Zmena roly, limitov alebo návrat k jedinej autorite vyžaduje zastavenie oboch uzlov a archiváciu
-    tohto súboru na každom z nich. Zachovaj všetky STOP, `hold`, `backoff` aj `pause`.
+     tohto súboru na každom z nich. Zachovaj všetky STOP, `hold`, `backoff`, `pause` aj `pending`.
     Pred návratom na staršiu verziu nechaj pri vypnutých zberačoch dobehnúť všetky spoločné pauzy.
    Po schválení aktivácie musí každý zúčastnený producent dostať `SUREBET_COOP_SOCKET` s absolútnou
    cestou `state/permit.sock`; natívny aj totožné `SUREBET_NATIVE_STOP_FILE`.

@@ -1238,8 +1238,12 @@ class OddsStore:
             # predĺžiť život o ďalšie celé ttl (inak by scanner veril dátam dlhšie než zberač).
             ttl = max(0.1, src.health.ttl - (now - src.received)) if usable else src.health.ttl
             if coop_health:
-                from ..coop.health import project_health
+                from ..coop.health import generation, project_health
                 health = project_health(src.health, usable, ttl, gap=bool(src.gap), pauses=coop_pause)
+                if coop_pause == 2 and health.state == "backoff" and generation(health) and src.at > 0:
+                    # Rereading the same veto after expiry is not a newer producer
+                    # observation. A restored clear is dated by the actual deadline.
+                    now = src.at
             else:
                 health = Health(usable, src.health.state if usable else "unusable", reasons, ttl)
             if (epoch != self.id or after is None

@@ -8,6 +8,7 @@ import sys
 import time
 
 from .authority import Authority, BACKSTOP, COLD_DRAIN, Mirror, PRIMARY, SEND_WINDOW, policy
+from .pause import Pause
 from .schema import MAX_PAUSE, check_hello, check_pause, number, registered, require, validate
 
 
@@ -56,16 +57,6 @@ class Peer(Authority):
         super().__init__(state, ceiling, clock=clock, monotonic=monotonic, can_refresh=can_refresh)
         self.node, self.rpc = node, rpc
         self.limits = {k: float(limits[k]) for k in sorted(limits)}
-        self._pauses = {}
-        for book in self.limits:
-            for owner in (PRIMARY, BACKSTOP):
-                try:
-                    seconds = json.loads((state / f"{book}.{owner}.pause").read_bytes())
-                except FileNotFoundError:
-                    continue
-                check_pause(dict(book=book, seconds=seconds))
-                # Restart cannot establish how much time elapsed. Wait in full.
-                self._pauses[book, owner] = self._boot + seconds, seconds
         self._homes = {k: (BACKSTOP if i % 3 == 1 else PRIMARY) for i, k in enumerate(self.limits)}
         self._instance = secrets.token_hex(16)
         self._challenge = self._remote = self._partner = self._session = None
@@ -88,6 +79,8 @@ class Peer(Authority):
                 self._drain_until = self._boot + COLD_DRAIN
             elif abs(epoch - self._epoch) <= MAX_DRIFT:
                 self._slot_epoch = epoch
+        self._pauses = {(book, owner): Pause(state, book, owner, self._boot)
+                        for book in self.limits for owner in (PRIMARY, BACKSTOP)}
         self.view = self
         if node == PRIMARY:
             # A change of writer must also fence the cursor, C4 and the export.
@@ -166,7 +159,8 @@ class Peer(Authority):
         if status == "stop" or book in self._halted or (self.state / (book + ".stop")).exists():
             self._stop_book(book)
             return "stop"
-        if (status not in ("ready", "unapproved") or not number(cap) or not self.limits[book] <= cap <= 100
+        if (self._pause_veto(book, include_timer=False) or status not in ("ready", "unapproved")
+                or not number(cap) or not self.limits[book] <= cap <= 100
                 or self._held_by(book, self.node) or (self.state / f"{book}.backoff").exists()):
             return "hold"
         if status == "unapproved":
@@ -184,37 +178,29 @@ class Peer(Authority):
             self.view.invalidate(book)
 
     def _pause(self, book, owner, seconds):
-        until = self._mono() + seconds
-        prior, stored = self._pauses.get((book, owner), (0., 0.))
-        if until <= prior:
+        now = self._mono()
+        pause = self._pauses[book, owner]
+        if now + seconds <= pause.until:
             return
         self._revoke(book)
-        if seconds > stored:
-            path = self.state / f"{book}.{owner}.pause"
-            tmp = path.with_suffix(".pause.tmp")
-            try:
-                tmp.write_text(json.dumps(seconds))
-                tmp.replace(path)
-            except OSError:
-                # The supervisor retries failed tasks. Never let the next
-                # heartbeat issue a new lease after a failed safety write.
-                self._stop_book(book)
-                raise
-        self._pauses[book, owner] = until, max(stored, seconds)
+        pause.extend(now, seconds)
+
+    def _pause_veto(self, book, *, include_timer):
+        # Service both origins even while another veto already blocks this book.
+        now = self._mono()
+        veto = False
+        for owner in (PRIMARY, BACKSTOP):
+            pause = self._pauses[book, owner]
+            pause.sync(now)
+            if pause.unknown or pause.retry_at or (include_timer and pause.seconds):
+                veto = True
+        return veto
 
     def _remaining(self, book, owner):
-        pause = self._pauses.get((book, owner))
-        if not pause:
-            return 0.
-        left = pause[0] - self._mono()
-        if left > 0:
-            return min(MAX_PAUSE, left)
-        (self.state / f"{book}.{owner}.pause").unlink(missing_ok=True)
-        del self._pauses[book, owner]
-        return 0.
+        return max(0., min(MAX_PAUSE, self._pauses[book, owner].until - self._mono()))
 
     def _held(self, book):
-        return super()._held(book) or any(self._remaining(book, owner) for owner in (PRIMARY, BACKSTOP))
+        return self._pause_veto(book, include_timer=True) or super()._held(book)
 
     def _states(self):
         states = {}
@@ -232,11 +218,12 @@ class Peer(Authority):
         matches = {k: row["limit"] for k, row in states.items()} == self.limits
         for book in self.limits:
             status = states.get(book, {}).get("status")
-            if left := states.get(book, {}).get("pause"):
-                self._pause(book, other, left)
             if status == "stop":
                 self._stop_book(book)
-            elif not matches or status == "hold":
+                continue
+            if left := states.get(book, {}).get("pause"):
+                self._pause(book, other, left)
+            if not matches or status == "hold":
                 self._veto(book, other, "hold")
             elif status == "offline":
                 self._offline(book, other)

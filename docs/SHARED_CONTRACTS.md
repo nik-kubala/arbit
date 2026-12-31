@@ -64,9 +64,12 @@ Pod rovnakým zámkom vráti prázdne `health.reasons` a obmedzený `health.stat
 Niké: známe `recovering`, `reconnecting`, `lost` sú `stale`, adaptívne `paused` je `backoff`.
 `backoff` drží pauzu na oboch uzloch, `stopped` trvalý STOP. Pri Fortune stačí pri chýbajúcom dôvode HTTP
 na `backoff` identita pauzy AdaptiveRate, ktorej termín presahuje začiatok zberu aktuálnej dávky.
-Bez dôkazu o rozsahu platí spoločný `hold`.
+Bez dôkazu o rozsahu platí spoločný `hold`. Pri chybe uloženia spoločnej pauzy platí
+[dočasný `hold` pre danú stávkovku](COOPERATIVE_PREMATCH.md#kedy-zber-stojí); zákaz má vždy prednosť.
 Voliteľné prevzatie pridáva `coop_pause=2`: `health.reasons` potom smie niesť `[local|pair, začiatok, koniec]`, pri Fortune
-s identitou pauzy na konci, a tiež `[hold, pauza]` alebo `[clear, začiatok, koniec, pauza]`. Hodnota `1` pozná iba `local|pair`.
+s identitou pauzy na konci, a tiež `[hold, pauza]` alebo `[clear, začiatok, koniec, pauza]`. Len pri `coop_pause=2`
+a `backoff` s identitou je `Batch.at` čas pôvodnej dávky producenta. Ďalšie čítanie tej istej dávky ho neposunie.
+Hodnota `1` pozná iba `local|pair`.
 `local` (len Fortuna) vyradí iba svoj uzol, `pair` oba na daný čas. `clear` (len Fortuna) dokladá koniec pauzy,
 ktorú producent pozná; chýbajúci alebo nečitateľný stav AdaptiveRate dôkazom nie je. Identita `<32 hex>.<poradie>` je
 v stave natívneho AdaptiveRate ako `pause: [identita, termín]` a platí iba pri zhode s `backoff`. Sidecar uvoľní uloženú

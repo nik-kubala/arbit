@@ -13,7 +13,10 @@ Pred zmenou prečítaj [protokol a návrat](../../docs/COOPERATIVE_PREMATCH.md) 
   (iba výslovný dôkaz `clear` po skončení pauzy Fortuny pri studenom štarte). Dôkaz musí niesť identitu
   uloženej pauzy alebo jej neskoršieho predĺženia; čas hlásenia nestačí. Pri Fortune over aj prvú
   pauzu medzi `rate.observe()` a `_sync_rate()`: vyžaduje spoločný `hold` s identitou, zákaz má prednosť.
-  Žiadne automatické schvaľovanie, zásahy do účtov ani exekúcie.
+  Opakované čítanie nesmie posunúť čas hlásenia. Žiadne automatické schvaľovanie, zásahy do účtov ani exekúcie.
+- `pause.py`: pri chybe zápisu časovača odvolaj prenájom a hlás `hold` do obnovy zápisu. Chyba disku
+  nesmie vytvoriť STOP. Over oba uzly, reštart s dlhším `.pending` než `.pause` a izoláciu poškodenej
+  stávkovky. Neznámy záznam nesmie prepísať nová pauza ani uvoľniť `ready`.
 - `schema.py` a `protocol.py` kontrolujú oba smery. Iba verejné ceny, odtlačky, časy, stav a rozdelenie práce.
   Žiadny voľný text, interné ID kandidátov, `extra`, adresy ani tajomstvá. Význam a pravidlá trhu vždy pochádzajú
   z lokálneho `Catalogue`. `Mirror` nemá právomoc prideliť prenájom ani povoliť požiadavku.

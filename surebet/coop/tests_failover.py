@@ -98,7 +98,10 @@ class PairHarness(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
+        self.new_pair(Path(temp.name))
+
+    def new_pair(self, root):
+        self.root = root
         self.now = 1000.
         self.skew = {MAC: 0., BACK: 0.}
         self.limits = {self.primary: 6., "nike": 4., "synottip": 1.}
@@ -164,6 +167,21 @@ class PairHarness(unittest.TestCase):
         self.assertEqual(self.owners(self.primary), {MAC})
         self.assertEqual(self.owners("nike"), {BACK})
 
+    def guarded_pair(self):
+        self.limits[self.primary] = load_source_budgets()[self.primary].legacy_operating_rps
+        for node in (MAC, BACK):
+            path = self.root / node
+            gate = self.gates[node] = Gate(path / "policy", path / "guard", path / "sites", path / "denials",
+                                           {book: path / f"{book}.access" for book in self.limits})
+            gate.config.write_text(json.dumps({"schema": "surebet-bookmakers-config/1",
+                "bookmakers": {k: {"enabled": True, "desired_max_rps": v} for k, v in self.limits.items()}}))
+            gate.approval.touch()
+            gate.sites.write_text('{"version":1,"sites":{}}')
+            gate.denials.write_text("{}")
+            self.boot(node)
+        self.now += 23
+        self.paired()
+
     def budget(self, books=None):
         for book in self.limits if books is None else books:
             cap = self.limits[book]
@@ -171,6 +189,28 @@ class PairHarness(unittest.TestCase):
             self.assertTrue(stamps)
             for at in stamps:
                 self.assertLessEqual(sum(at <= t < at + 1.15 for t in stamps), cap, book)
+
+    @contextmanager
+    def pause_disk_full(self, node, stage, suffix=".pause.tmp"):
+        """Only the chosen peer's pause I/O fails. A real STOP can still be written."""
+        original = getattr(Path, stage)
+        faults = []
+
+        def fail(path, *args, **kwargs):
+            if path.parent == self.root / node and path.name.endswith(suffix):
+                faults.append(path)
+                raise OSError(errno.ENOSPC, "full")
+            return original(path, *args, **kwargs)
+
+        with patch.object(Path, stage, fail):
+            yield
+        self.assertTrue(faults)
+
+    def assert_no_stop(self, book):
+        for node, peer in self.peers.items():
+            self.assertNotIn(book, peer._halted)
+            self.assertFalse((self.root / node / f"{book}.stop").exists())
+            self.assertFalse(self.workers[node][book]._stop.is_set())
 
     def connect_store(self, worker, store):
         token = secrets.token_hex(24)
@@ -553,21 +593,6 @@ class Failover(PairHarness):
             self.assertFalse(any(MAC in nodes for nodes in grants.values()))
         self.paired()
 
-    def guarded_pair(self):
-        self.limits[self.primary] = load_source_budgets()[self.primary].legacy_operating_rps
-        for node in (MAC, BACK):
-            path = self.root / node
-            gate = self.gates[node] = Gate(path / "policy", path / "guard", path / "sites", path / "denials",
-                                           {book: path / f"{book}.access" for book in self.limits})
-            gate.config.write_text(json.dumps({"schema": "surebet-bookmakers-config/1",
-                "bookmakers": {k: {"enabled": True, "desired_max_rps": v} for k, v in self.limits.items()}}))
-            gate.approval.touch()
-            gate.sites.write_text('{"version":1,"sites":{}}')
-            gate.denials.write_text("{}")
-            self.boot(node)
-        self.now += 23
-        self.paired()
-
     def test_missing_local_guard_before_death_and_after_return(self):
         self.guarded_pair()
         for dead, alive in ((BACK, MAC), (MAC, BACK)):
@@ -860,6 +885,54 @@ class FortunaTransport(PairHarness):
         for node in (MAC, BACK):
             self.assertFalse((self.root / node / "fortuna.stop").exists())
         self.assertTrue(any("fortuna" in self.step() for _ in range(20)))
+
+    def check_repeated_backoff(self, restart):
+        self.paired()
+        worker = self.workers[MAC]["fortuna"]
+        rate_file = self.root / "rate.json"
+        http = self.fortuna_transport(MAC, [], rate_state=rate_file, rate_initial_rps=2.)
+        adapter = self.fortuna_adapter(http)
+        store = OddsStore(clock=worker.clock)
+        self.connect_store(worker, store)
+        name = infos()["fortuna"].bookmaker
+        marker = self.root / MAC / "fortuna.backoff"
+        http.rate.observe(self.now, "transient", "discovery", retry=12.)
+        until, pause = http.rate.pause()
+        self.assertEqual(until, self.now + 12.)
+        self.assertIsNone(http.pause_reason)
+        health = adapter._prematch_health({"state": "PAUSED", "http": http.stats()})
+        batch = Batch(name, "prematch", "a", 1, "snapshot", self.now, health)
+        self.assertEqual(store.apply(batch).status, APPLIED)
+        worker.pump()
+        self.assertEqual(json.loads(marker.read_text()), [batch.at, pause])
+        self.assertNotIn("fortuna", self.step())
+        self.now = until + .25
+        worker.pump()  # No collect: the export still contains the original backoff.
+        self.assertNotIn("fortuna", self.step())
+        self.assertTrue(marker.exists())
+        self.assertEqual(store.changes(name, "prematch", coop_health=True).at, self.now)
+        self.assertEqual(store.changes(name, "prematch", coop_health=True, coop_pause=1).at, self.now)
+        if restart:
+            http = self.fortuna_transport(MAC, [], rate_state=rate_file, rate_initial_rps=2.)
+            adapter = self.fortuna_adapter(http)
+        else:
+            http._sync_rate(scope="pair")
+        self.assertEqual(http.coop_unpaused(http.stats()), (until, pause))
+        end = adapter._prematch_health({"state": "ERROR", "http": http.stats()})
+        for seq, proof in enumerate((replace(end, started=batch.at - 1.),
+                                     replace(end, generation="b" * 32 + ".1"), end), 2):
+            self.assertEqual(store.apply(replace(batch, seq=seq, at=self.now, health=proof)).status, APPLIED)
+            worker.pump()
+            self.assertEqual(marker.exists(), proof is not end)
+        self.assert_no_stop("fortuna")
+        worker.producer = Source("fortuna", worker.clock)
+        self.assertTrue(any("fortuna" in self.step() for _ in range(20)))
+
+    def test_repeated_backoff_after_expiry_before_late_sync(self):
+        self.check_repeated_backoff(restart=False)
+
+    def test_repeated_backoff_after_expiry_before_producer_restart(self):
+        self.check_repeated_backoff(restart=True)
 
     def test_first_rate_pause_never_masks_a_denial_or_unknown_pause(self):
         from .health import public_state
@@ -1182,6 +1255,60 @@ class FortunaTransport(PairHarness):
         self.now += 2
         self.assertIn("fortuna", self.step((BACK,)))
 
+    def test_pause_disk_full_on_either_peer_during_retry_after(self):
+        book = "fortuna"
+        root = self.root
+        for origin, failed, stage in itertools.product((MAC, BACK), (MAC, BACK), ("open", "replace")):
+            with self.subTest(origin=origin, failed=failed, stage=stage):
+                self.new_pair(Path(tempfile.mkdtemp(dir=root)))
+                self.paired()
+                old = self.workers[MAC][book].lease["fence"]
+                started = self.now
+                response = SimpleNamespace(status_code=503, headers={"Retry-After": "12"})
+                with self.pause_disk_full(failed, stage):
+                    self.assertEqual(self.fortuna_report(origin, [response]), "backoff")
+                    for _ in range(8):
+                        self.assertNotIn(book, self.step())
+                        self.assertFalse(self.owners(book))
+                        self.assert_no_stop(book)
+                    for node, peer in self.peers.items():
+                        row = peer._states()[book]
+                        self.assertEqual(row.get("pause"), 10. if node == origin else None)
+                        if node == failed:
+                            self.assertEqual(row["status"], "hold")
+                worker = self.workers[origin][book]
+                worker.producer = Source(book, worker.clock)
+                while self.now < started + 11.75:
+                    worker.pump()
+                    self.assertNotIn(book, self.step())
+                self.assertTrue((self.root / failed / f"{book}.{origin}.pause").is_file())
+                self.now = started + 12.
+                worker.pump()
+                self.assertTrue(any(book in self.step() for _ in range(12)))
+                self.assertFalse(self.workers[MAC][book].valid(old))
+                self.assert_no_stop(book)
+                self.budget()
+
+    def test_pause_disk_failure_cannot_mask_native_denial(self):
+        self.guarded_pair()
+        book = "fortuna"
+        http = self.fortuna_transport(MAC, [])
+        self.gates[MAC].stops[book] = http._stop_file
+        with self.pause_disk_full(BACK, "replace"):
+            self.peers[MAC].local("pause", dict(book=book, seconds=60))
+            self.assertNotIn(book, self.step())
+            self.assert_no_stop(book)
+            denied = SimpleNamespace(status_code=403, headers={})
+            http._handle(denied, "sports", self.now, "discovery", False, (0., None))
+            self.assertTrue(http._stop_file.is_file())
+            self.assertNotIn(book, self.step())
+        for node in (MAC, BACK):
+            self.assertTrue((self.root / node / f"{book}.stop").is_file())
+            self.boot(node)
+        self.now += 90
+        for _ in range(8):
+            self.assertNotIn(book, self.step())
+
     def test_fortuna_mixed_failure_streak_is_never_local(self):
         self.paired()
         failures = [SimpleNamespace(status_code=500, headers={})] + [requests.ConnectionError()] * 4
@@ -1219,9 +1346,95 @@ class FortunaTransport(PairHarness):
 class PairProtocol(PairHarness):
     def test_pause_persistence_failure_prevents_new_leases(self):
         self.paired()
-        with patch.object(Path, "replace", side_effect=OSError), self.assertRaises(OSError):
-            self.peers[BACK].local("pause", dict(book="nike", seconds=120))
-        self.now += 4
+        with self.pause_disk_full(BACK, "replace"):
+            self.peers[BACK].local("pause", dict(book="nike", seconds=3))
+            for _ in range(20):
+                self.assertNotIn("nike", self.step())
+                self.assertFalse(self.owners("nike"))
+            self.assert_no_stop("nike")
+        self.assertTrue(any("nike" in self.step() for _ in range(8)))
+        self.assert_no_stop("nike")
+
+    def test_pause_persistence_restart_cannot_restore_shorter_wait(self):
+        root = self.root
+        book = "nike"
+        for failed, stage in itertools.product((MAC, BACK), ("open", "replace")):
+            with self.subTest(failed=failed, stage=stage):
+                self.new_pair(Path(tempfile.mkdtemp(dir=root)))
+                self.paired()
+                self.peers[MAC].local("pause", dict(book=book, seconds=3))
+                with self.pause_disk_full(failed, stage):
+                    self.peers[MAC].local("pause", dict(book=book, seconds=60))
+                    self.assertNotIn(book, self.step())
+                    self.assert_no_stop(book)
+                    self.link = "down"
+                    for node in (MAC, BACK):
+                        self.boot(node)
+                self.now += 23
+                for _ in range(8):
+                    self.assertNotIn(book, self.step())
+                self.assertNotIn("pause", self.peers[BACK]._states()[book])
+                self.link = "up"
+                for _ in range(8):
+                    self.assertNotIn(book, self.step())
+                self.now += 32
+                self.assertNotIn(book, self.step())
+                self.assertTrue(any(book in self.step() for _ in range(16)))
+                self.assert_no_stop(book)
+
+    def test_pause_persistence_interrupted_journal_survives_restart_and_ready(self):
+        self.paired()
+        self.peers[MAC].local("pause", dict(book="nike", seconds=3))
+        with self.pause_disk_full(MAC, "open", ".pending"):
+            self.peers[MAC].local("pause", dict(book="nike", seconds=60))
+            self.assertNotIn("nike", self.step())
+        self.link = "down"
+        self.boot(MAC)
+        self.now += 25
+        self.assertNotIn("nike", self.step((MAC,)))
+        self.link = "up"
+        self.now += 120
+        for _ in range(16):
+            self.assertNotIn("nike", self.step())
+        self.assertEqual(self.peers[MAC]._states()["nike"]["status"], "hold")
+        self.assert_no_stop("nike")
+
+    def test_pause_persistence_cleanup_must_succeed_without_echoing_either_timer(self):
+        self.paired()
+        self.peers[MAC].local("pause", dict(book="nike", seconds=2))
+        self.peers[BACK].local("pause", dict(book="nike", seconds=4))
+        with self.pause_disk_full(BACK, "unlink", ".pause"):
+            for tick in range(1, 21):
+                self.assertNotIn("nike", self.step())
+                for node, duration in ((MAC, 2), (BACK, 4)):
+                    left = max(0., duration - tick * .25)
+                    self.assertEqual(self.peers[node]._states()["nike"].get("pause", 0), left)
+            self.assertEqual(self.peers[BACK]._states()["nike"]["status"], "hold")
+        self.assertTrue(any("nike" in self.step() for _ in range(8)))
+        self.assert_no_stop("nike")
+
+    def test_pause_persistence_corrupt_record_isolated_until_manual_resolution(self):
+        self.paired()
+        path = self.root / MAC / f"nike.{BACK}.pause"
+        for bad in (b"", b"{", b"false", b"-1", b"86401", b"NaN", b"\xff"):
+            with self.subTest(content=bad):
+                path.write_bytes(bad)
+                self.boot(MAC)
+                self.assertEqual(self.peers[MAC]._states()["nike"]["status"], "hold")
+                self.peers[BACK].local("pause", dict(book="nike", seconds=2))
+                self.assertNotIn("nike", self.step())
+                self.now += 90
+                other = set()
+                for _ in range(16):
+                    grants = self.step()
+                    self.assertNotIn("nike", grants)
+                    other.update(grants)
+                self.assertIn("doxxbet", other)
+                self.assertEqual(path.read_bytes(), bad)
+                self.assert_no_stop("nike")
+        self.link = "down"
+        self.boot(BACK)
+        self.now += 90
         self.assertNotIn("nike", self.step((BACK,)))
 
     def test_pause_frames_reject_malformed_or_legacy_waits(self):
