@@ -209,8 +209,11 @@ def _test_ledger(tmp, clock):
         bt_migrate(None, path, now=now())
     ledger = Ledger(path, now=now)
     if new:
+        # A frozen test clock can place the first debit at now(). The opening
+        # statement covers an inclusive interval ending just before that debit.
+        opening_us = now() - 1
         for book in ("fortuna", "nike"):
-            bt_configure(ledger, book, now())
+            bt_configure(ledger, book, opening_us)
     return ledger, PilotLedgerBridge(ledger, now_us=now)
 
 

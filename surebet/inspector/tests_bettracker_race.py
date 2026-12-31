@@ -40,12 +40,13 @@ def http_race(f):
         ev = dict(type='account_statement', reference='deposit'+str(i), at_us=now)
         f.act('cash', account=aid, kind='deposit', amount_minor=40000, effective_us=now, evidence=ev)
         f.act('reconcile', account=aid, statement_minor=50000, observed_us=now, reason='výpis', evidence=ev)
+    f.refresh(1)  # Prijatie až po výpise, aby preteky začali s dvoma platnými účtami.
     f.act('record_external', account=f.accounts[0], submission='accepted',
           snapshot=dict(sport='tennis', home='X', away='Y', event_id='other', canonical_market='other'),
           native=dict(bookmaker='Tipos', outcome='home', description='výpis', source='prematch',
                       fixture='ext', market_id='m', selection_id='s'),
           details=dict(external_id='R320', accepted_minor=32000, accepted_odds='2.2',
-                       accepted_us=now, evidence=f.evidence('R320')))
+                       accepted_us=f.clock.us(), evidence=f.evidence('R320')))
     f.co.command(reserve_cmd(f, [3000, 3300]))
     assert account(f, 0)['max_minor'] == 15000
 

@@ -19,6 +19,8 @@ from collections import defaultdict
 from decimal import ROUND_HALF_UP, Decimal
 from fractions import Fraction
 
+from .bettracker_views import ticket_can_close
+
 from .bettracker_reports import (
     _basis_times,
     _check_filters,
@@ -139,31 +141,13 @@ def _is_operation_settled(op_tickets: list[dict], open_op_reviews: list[dict]) -
         if r.get("reason") in _BLOCKING_REVIEW_REASONS:
             return False
     for t in op_tickets:
-        sub = t.get("submission")
-        if sub not in ("accepted", "rejected", "not_submitted"):
-            return False
-        if t.get("legacy_status") == "unreviewed":
-            return False
-        if (t.get("open_minor") or 0) != 0:
-            return False
-        if (t.get("hold_minor") or 0) != 0:
-            return False
-        if (t.get("pending_cost_minor") or 0) != 0:
-            return False
-        if t.get("credit_pending"):
-            return False
-        if t.get("reopen_debits"):
+        if not ticket_can_close(t) or t.get("credit_pending"):
             return False
         for d in t.get("decisions") or []:
             if not d.get("superseded") and (d.get("unverified") or d.get("reopen_pending")):
                 return False
-        if sub == "accepted":
-            acc_minor = int(t.get("accepted_minor") or 0)
-            settled_minor = int(t.get("settled_cost_minor") or 0)
-            if acc_minor <= 0 or settled_minor != acc_minor:
-                return False
-            if t.get("result") in (None, "none", "open"):
-                return False
+        if t.get("submission") == "accepted" and t.get("result") in (None, "none", "open"):
+            return False
     return True
 
 

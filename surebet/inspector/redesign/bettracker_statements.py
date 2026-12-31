@@ -1778,6 +1778,16 @@ def parse_statement_bytes(
             "message": "Nenašli sa rozpoznané hlavičky stĺpcov.",
         })
 
+    # Either label alone is a legacy placement alias. With both, match tickets
+    # by placement regardless of column order. Other duplicates stay strict.
+    header_tokens = [_norm_token(h) for h in headers_raw]
+    timestamp_headers = [t for t in header_tokens if _HEADER_ALIASES.get(t) == "timestamp"]
+    ticket_close_col = None
+    if sorted(timestamp_headers) == ["datum_podania", "datum_uzavretia"]:
+        ticket_close_col = header_tokens.index("datum_uzavretia")
+        col_to_canon.pop(ticket_close_col, None)
+        col_to_canon[header_tokens.index("datum_podania")] = "timestamp"
+
     # Disambiguate raw header labels so raw dict never overwrites duplicate/blank columns
     unique_headers: list[str] = []
     seen_header_counts: dict[str, int] = defaultdict(int)
@@ -1796,6 +1806,12 @@ def parse_statement_bytes(
 
     prefer_comma_decimal = delimiter == ";"
     canon_to_col = {canon: col_i for col_i, canon in col_to_canon.items()}
+    # Never silently discard a second populated origin, balance or observation time.
+    duplicate_columns = [
+        (i, canon) for i, token in enumerate(header_tokens)
+        if i not in col_to_canon and (canon := _HEADER_ALIASES.get(token))
+        in {"bookmaker", "currency", "balance", "timestamp", "time"}
+    ]
 
     parsed_rows: list[dict[str, Any]] = []
     all_errors: list[dict[str, Any]] = []
@@ -1911,8 +1927,8 @@ def parse_statement_bytes(
 
         if not currency_explicit and len(detected_currencies) == 1:
             row_currency = next(iter(detected_currencies))
-        elif len(detected_currencies) > 1:
-            row_warnings.append("mixed_currencies_in_row")
+        elif detected_currencies - {row_currency}:
+            row_errors.append("mixed_currencies_in_row")
 
         # Odds
         odds_str: str | None = None
@@ -1982,6 +1998,20 @@ def parse_statement_bytes(
                 balance_delta_minor=balance_delta_minor,
                 event_text=event_text,
             )
+
+        for i, canon in duplicate_columns:
+            value = _cell_to_display_str(cells[i]).strip() if i < len(cells) else ""
+            if not value or value == _get_str(canon):
+                continue
+            if i == ticket_close_col and row_kind == "bet" and ts_us is not None:
+                # The closing date is not proof of settlement or of the time
+                # of a balance printed on the same ticket.
+                closed_us, _, _, _, _ = _parse_timestamp(cells[i], tz=tz, date1904=date1904)
+                if closed_us is not None:
+                    if balance_minor is not None:
+                        row_warnings.append("ambiguous_balance_time")
+                    continue
+            row_errors.append(f"conflicting_columns:{canon}")
 
         # For bet rows in transaction-ledger statements using a single signed `amount` column
         if row_kind == "bet" and amount_minor is not None:
@@ -2187,6 +2217,69 @@ def _load_target_accounts(
         params.append(account_id)
     sql += " ORDER BY alias, id"
     return _rows_as_dicts(db.execute(sql, params))
+
+
+def _account_scale(accounts):
+    scales = {a["scale"] for a in accounts}
+    if len(scales) > 1:
+        raise BetError("invalid_request", 422, "Rôzne mierky vyžadujú výber konkrétneho účtu.")
+    return next(iter(scales), 2)
+
+
+def statement_scale(store_or_conn, bookmaker, currency, account_id):
+    with _read_db(store_or_conn) as db:
+        return _account_scale(_load_target_accounts(
+            db, bookmaker=_require_bookmaker(bookmaker), currency=_validate_currency(currency), account_id=account_id))
+
+
+def _same_account_origin(row, book, currency, scale):
+    return (row.get("bookmaker") == book and row.get("currency") == currency
+            and type(row.get("scale")) is int and row["scale"] == scale)
+
+
+def _row_matches_account(row, book, currency, scale):
+    return (_same_account_origin(row, book, currency, scale)
+            and row.get("parse_ok") is True and not row.get("errors"))
+
+
+def _snapshot_time(row):
+    ts = row.get("timestamp_us")
+    if (type(ts) is not int or not 0 < ts <= MAX_INT or type(row.get("balance_minor")) is not int
+            or {"ambiguous_dst_time", "ambiguous_balance_time", "summary_or_footer_row"}.intersection(
+                row.get("warnings") or [])):
+        return None
+    if row.get("timestamp_precision") == "date":
+        return _local_day_bounds(ts)[1] - 1
+    return ts if row.get("timestamp_precision") == "datetime" else None
+
+
+_NON_BALANCE_FIELDS = frozenset({
+    "odds", "stake", "payout", "amount", "fee", "balance_delta", "settled_timestamp",
+    "unsafe_external_ticket_id",
+})
+
+
+def _observation_time(row, book, currency, scale):
+    """A readable balance can contradict another row without qualifying for confirmation."""
+    if not _same_account_origin(row, book, currency, scale):
+        return None
+    # Only errors unrelated to the observation are safe to ignore. In particular,
+    # an invalid currency may leave the default currency in the parsed row.
+    for error in row.get("errors") or ():
+        if not isinstance(error, str) or error.partition(":")[0] not in _NON_BALANCE_FIELDS:
+            return None
+    return _snapshot_time(row)
+
+
+def _conflicting_snapshot_times(rows, book, currency, scale):
+    """Compare readable observations at the same ledger cutoff, independent of row order."""
+    first = {}
+    conflicts = set()
+    for row in rows:
+        when = _observation_time(row, book, currency, scale)
+        if when is not None and first.setdefault(when, row["balance_minor"]) != row["balance_minor"]:
+            conflicts.add(when)
+    return conflicts
 
 
 def _load_ledger_tickets(db: sqlite3.Connection, account_ids: list[str]) -> list[dict[str, Any]]:
@@ -2766,6 +2859,7 @@ def preview_statement_reconciliation(
     date_from_us: int | None = None,
     date_to_us: int | None = None,
     include_unsubmitted_ledger: bool = False,
+    now_us: int | None = None,
 ) -> dict[str, Any]:
     """Read-only reconciliation preview matching parsed statement rows against ledger records.
 
@@ -2806,31 +2900,32 @@ def preview_statement_reconciliation(
     with _read_db(store_or_conn) as db:
         target_accounts = _load_target_accounts(db, bookmaker=book, currency=cur, account_id=account_id)
         account_ids = [a["id"] for a in target_accounts]
-        scale = target_accounts[0]["scale"] if target_accounts else (2 if cur == "EUR" else 2)
+        scale = _account_scale(target_accounts)
         ledger_tickets = _load_ledger_tickets(db, account_ids)
         ledger_cashflows = _load_ledger_cashflows(db, account_ids)
 
         # Balance snapshots book comparison (strictly read-only informational)
-        single_account_id = account_ids[0] if len(account_ids) == 1 else account_id
+        single_account_id = account_ids[0] if len(account_ids) == 1 else None
         balance_snapshots: list[dict[str, Any]] = []
+        now = _now_us_of(store_or_conn, now_us)
+        conflicts = _conflicting_snapshot_times(row_list, book, cur, scale)
         for row in row_list:
-            if row.get("balance_minor") is not None and row.get("timestamp_us") is not None:
-                obs_us = row["timestamp_us"]
-                if row.get("timestamp_precision") == "date":
-                    _, day_end = _local_day_bounds(obs_us)
-                    obs_us = day_end - 1
-                book_bal = _book_at(db, single_account_id, obs_us) if single_account_id and single_account_id in account_ids else None
-                diff_bal = (row["balance_minor"] - book_bal) if book_bal is not None else None
+            if not single_account_id or not _row_matches_account(row, book, cur, scale):
+                continue
+            obs_us = _snapshot_time(row)
+            if obs_us is not None and obs_us <= now and obs_us not in conflicts:
+                book_bal = _book_at(db, single_account_id, obs_us)
+                diff_bal = row["balance_minor"] - book_bal
                 balance_snapshots.append({
                     "row_id": row["row_id"],
                     "row_number": row["row_number"],
-                    "account_id": single_account_id if single_account_id in account_ids else None,
+                    "account_id": single_account_id,
                     "statement_minor": row["balance_minor"],
                     "observed_us": obs_us,
                     "observed_iso": row.get("timestamp_iso"),
                     "book_minor": book_bal,
                     "difference_minor": diff_bal,
-                    "matched": diff_bal == 0 if diff_bal is not None else None,
+                    "matched": diff_bal == 0,
                     "informational_only": True,
                     "can_infer_acceptance": False,
                 })
@@ -2838,6 +2933,8 @@ def preview_statement_reconciliation(
     warnings: list[str] = []
     if not account_ids:
         warnings.append("no_matching_account")
+    if conflicts:
+        warnings.append("conflicting_balance_snapshots")
 
     # Index ledger tickets by external_id (trimmed)
     tickets_by_ext: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -2879,6 +2976,8 @@ def preview_statement_reconciliation(
         cands = candidates or []
         diff_list = diffs or []
         note_list = list(notes or [])
+        if conflicts and _observation_time(row, book, cur, scale) in conflicts:
+            note_list.append("Výpis uvádza pre rovnaký čas rôzne zostatky. Overte poradie pohybov.")
         is_balance_only = classification == "balance_only_row"
         is_ambiguous = classification == "ambiguous"
         manual_req = classification in ("discrepancy", "ambiguous", "unmatched_statement")
@@ -2946,6 +3045,12 @@ def preview_statement_reconciliation(
 
     for idx, row in enumerate(row_list):
         rkind = row.get("row_kind")
+        if not _row_matches_account(row, book, cur, scale):
+            results_by_idx[idx] = _make_item(
+                row, classification="unmatched_statement",
+                notes=["Neplatný riadok alebo nesúhlasí stávkovka, mena či mierka účtu."],
+            )
+            continue
         if rkind == "balance_only":
             results_by_idx[idx] = _make_item(
                 row,
@@ -2953,15 +3058,6 @@ def preview_statement_reconciliation(
                 notes=[
                     "Riadok obsahuje iba zostatok alebo zmenu zostatku; je čisto informačný a nikdy neodvodzuje prijatie tiketu."
                 ],
-            )
-            continue
-
-        # Bookmaker mismatch on row
-        if row.get("bookmaker") is not None and row["bookmaker"] != book:
-            results_by_idx[idx] = _make_item(
-                row,
-                classification="unmatched_statement",
-                notes=[f"Stávkovka v riadku ({row['bookmaker']}) nezodpovedá zvolenej stávkovke ({book})."],
             )
             continue
 
@@ -3474,12 +3570,15 @@ def _normalize_balance_reconcile(
     if snap_row_id is not None:
         if not isinstance(snap_row_id, str) or not snap_row_id.strip():
             raise BetError("invalid_request", 422, "Neplatné row_id pre snapshot zostatku.")
-        snap = next(
-            (s for s in (preview.get("balance_snapshots") or []) if s["row_id"] == snap_row_id),
-            None,
-        )
-        if snap is None:
-            raise BetError("invalid_request", 422, f"Snapshot zostatku {snap_row_id!r} sa nenašiel v preview.")
+        snaps = [s for s in preview["balance_snapshots"] if s["row_id"] == snap_row_id]
+        rows = [item["statement"] for item in preview["rows"] if item["row_id"] == snap_row_id]
+        if len(snaps) != 1 or len(rows) != 1 or preview["account_ids"] != [bal_acc]:
+            raise BetError("invalid_request", 422, "Chýba jednoznačná snímka zostatku pre tento účet.")
+        snap, row = snaps[0], rows[0]
+        if (snap["account_id"] != bal_acc or row.get("row_id") != snap_row_id
+                or not _row_matches_account(row, preview["bookmaker"], preview["currency"], preview["scale"])
+                or _snapshot_time(row) != snap["observed_us"] or row.get("balance_minor") != snap["statement_minor"]):
+            raise BetError("invalid_request", 422, "Snímka nesúhlasí s riadkom výpisu.")
         stmt_minor = snap["statement_minor"]
         obs_us = snap["observed_us"]
     else:
@@ -3489,6 +3588,11 @@ def _normalize_balance_reconcile(
         raise BetError("invalid_request", 422, "statement_minor musí byť celé číslo minor.")
     if type(obs_us) is not int or obs_us <= 0:
         raise BetError("invalid_request", 422, "observed_us musí byť platný čas v mikrosekundách.")
+    # Recheck source rows even if an earlier preview omitted a competing snapshot.
+    if obs_us in _conflicting_snapshot_times(
+            (item["statement"] for item in preview["rows"]),
+            preview["bookmaker"], preview["currency"], preview["scale"]):
+        raise BetError("invalid_request", 422, "Výpis uvádza pre rovnaký čas rôzne zostatky.")
     reason_raw = confirm_balance_reconcile.get("reason")
     if reason_raw is None or (isinstance(reason_raw, str) and not reason_raw.strip()):
         reason_clean = "výpis z účtu"
@@ -3978,6 +4082,9 @@ def apply_statement_confirmation(
             acc_row = _one_as_dict(db.execute("SELECT * FROM accounts WHERE id = ?", (bal_acc,)))
             if acc_row is None:
                 raise BetError("not_found", 404, "Účet pre zosúladenie zostatku sa nenašiel.")
+            if (acc_row["book"], acc_row["currency"], acc_row["scale"]) != (
+                    preview["bookmaker"], preview["currency"], preview["scale"]):
+                raise BetError("invalid_request", 422, "Výpis nezodpovedá účtu.")
             obs_us = norm_bal_rec["observed_us"]
             stmt_minor = norm_bal_rec["statement_minor"]
             last_rec_st = db.execute(
@@ -3993,7 +4100,9 @@ def apply_statement_confirmation(
                 )
             book_minor = _book_at(db, bal_acc, obs_us)
             diff_minor = stmt_minor - book_minor
-            rec_evd = _make_evidence(preview, "balance", obs_us)
+            row_id = norm_bal_rec["row_id"]
+            rec_evd = (_make_evidence(preview, "balance", obs_us) if row_id else
+                       {"type": "operator_attestation", "reference": f"manual:{eff_request_id}", "at_us": obs_us})
             rec_seq = _insert_event(
                 "reconcile",
                 {
@@ -4005,6 +4114,8 @@ def apply_statement_confirmation(
                     "difference_minor": diff_minor,
                     "book_minor": book_minor,
                     "preview_id": preview_id,
+                    "source": "statement_row" if row_id else "manual",
+                    "row_id": row_id,
                 },
                 account=bal_acc,
                 effective_us=obs_us,
@@ -4177,6 +4288,7 @@ def confirm_statement_bytes(
         max_bytes=max_bytes,
         max_rows=max_rows,
         default_currency=currency,
+        scale=statement_scale(store_or_conn, book, cur, account_id),
         sheet=sheet,
     )
     preview = preview_statement_reconciliation(
@@ -4186,6 +4298,7 @@ def confirm_statement_bytes(
         currency=currency,
         account_id=account_id,
         timestamp_window_s=timestamp_window_s,
+        now_us=now_us,
     )
     # If confirm_balance_reconcile was provided and request_id already existed, check replay
     # before rejecting preview_id mismatch caused by our own prior commit!

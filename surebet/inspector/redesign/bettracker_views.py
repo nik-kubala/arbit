@@ -43,7 +43,8 @@ def tickets(db, op):
     result = []
     for row in rows:
         t = decoded(row, 'native')
-        from .bettracker_receipts import effective_decisions
+        from .bettracker_receipts import effective_decisions, has_pending_reopen
+        t['_reopen_pending'] = has_pending_reopen(db, t['id'])
         t['decisions'] = [dict(d['event']['_data'], seq=d['seq'], credited=d['credited'],
                                credit_seq=d['credit_seq']) for d in effective_decisions(db, t['id'])]
         t['pending_cost_minor'] = sum(d['cost_minor'] for d in t['decisions'] if not d['credited'])
@@ -69,12 +70,14 @@ def plans(db, op):
 
 
 def ticket_can_close(t):
-    if t['legacy_status'] == 'unreviewed' or t['open_minor'] or t['hold_minor'] or t['pending_cost_minor']:
+    if t.get('_reopen_pending') or t.get('reopen_debits'):
+        return False
+    if t.get('legacy_status') == 'unreviewed' or t['open_minor'] or t['hold_minor'] or t['pending_cost_minor']:
         return False
     if t['submission'] != 'accepted':
         return t['submission'] in ('not_submitted', 'rejected')
     # Pri vyrovnanom importe môže aj po zvýšení prijatia cez correct zostať open_cost nulový.
-    accepted, settled = t.get('accepted_minor'), t.get('_settled_cost')
+    accepted, settled = t.get('accepted_minor'), t.get('_settled_cost', t.get('settled_cost_minor'))
     return type(accepted) is int and 0 < accepted <= MAX_INT and type(settled) is int and settled == accepted
 
 
@@ -104,7 +107,8 @@ def actions(op, stopped):
                 result.add('unknown')
             if sub == 'preparing' and t['prepare_id']:
                 result.update(('prepared', 'prepare_failed'))
-    if op['reviews']:
+    disputed = {t['id'] for t in ts if t.get('_reopen_pending')}
+    if any(r['reason'] != 'reopen_partial' or r['ticket'] not in disputed for r in op['reviews']):
         result.add('resolve_review')
     if ts and not op['reviews'] and all(ticket_can_close(t) for t in ts):
         result.add('close')
@@ -138,6 +142,7 @@ def operation(db, id, now, stopped=False):
     op['allowed_actions'] = actions(op, stopped)
     for t in op['tickets']:
         del t['_settled_cost']
+        del t['_reopen_pending']
     return op
 
 

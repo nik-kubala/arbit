@@ -193,7 +193,7 @@ def build_action_center(
 
     Returns `(actions_payload, overview_alerts)`.
     """
-    from .bettracker_accounts import accounts as _accounts_fn
+    from .bettracker_accounts import accounts as _accounts_fn, statement_fresh
     from .bettracker_receipts import effective_decisions
     from .bettracker_views import last_seq
 
@@ -551,13 +551,8 @@ def build_action_center(
             continue
         rules = acc.get("rules")
         rec_us = acc.get("reconciled_us")
-        stale = False
         max_age_s = rules.get("max_balance_age_s") if isinstance(rules, dict) else None
-        if rec_us is None:
-            stale = True
-        elif isinstance(max_age_s, int) and now_us - int(rec_us) > max_age_s * US:
-            stale = True
-        if not stale:
+        if statement_fresh(rec_us, now_us, max_age_s):
             continue
         bk = _book_label(acc)
         wait_s = _age_seconds(rec_us, now_us)

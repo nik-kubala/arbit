@@ -850,6 +850,33 @@ class TestXlsxStatementParserAndSecurity(unittest.TestCase):
 
 
 class TestStatementReconciliationAndConfirmation(unittest.TestCase):
+    def test_ticket_placement_and_closing_dates_have_distinct_roles(self):
+        td = self.enterContext(_tmp_dir())
+        ledger, acc, tids = _seed_v2_ledger(Path(td), _us(2026, 12, 15, 10))
+        with ledger:
+            placed, closed = "2026-12-14 10:00", "2026-12-14 12:00"
+            for headers, values in (
+                ("datum_podania", placed),
+                ("datum_uzavretia", placed),
+                ("datum_podania;datum_uzavretia", f"{placed};{closed}"),
+                ("Dátum uzavretia;Dátum podania", f"{closed};{placed}"),
+                ("datum_podania;datum_uzavretia", f"{placed};{placed}"),
+                ("datum_podania;datum_uzavretia", f"{placed};"),
+                ("datum_podania;datum_vyhodnotenia", f"{placed};{closed}"),
+            ):
+                with self.subTest(headers=headers, times=values):
+                    raw = (f"ticket_id;{headers};type;odds;status\n"
+                           f"FT-1003;{values};bet;2.1;open\n").encode()
+                    parsed = S.parse_statement_bytes(raw, "statement.csv", bookmaker="fortuna")
+                    preview = S.preview_statement_reconciliation(ledger, bookmaker="fortuna", rows=parsed,
+                                                                 account_id=acc)
+                    item, = preview["rows"]
+                    self.assertEqual(item["classification"], "exact_match")
+                    self.assertEqual(item["match_rule"], "external_ticket_id")
+                    self.assertEqual(item["ledger_match"]["ticket_id"], tids["open_exact"])
+                    self.assertEqual(item["statement"]["timestamp_us"], _us(2026, 12, 14, 10))
+                    self.assertEqual(len(preview["balance_snapshots"]), 0)
+
     def test_full_reconciliation_classification_and_confirm_flow(self):
         now_us = _us(2026, 12, 15, 10, 0, 0)
         with _tmp_dir() as td:

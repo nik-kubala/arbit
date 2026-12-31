@@ -4,6 +4,7 @@ import uuid
 
 from .bettracker_commands import digest
 from .bettracker_journal import Transaction, conflict
+from .bettracker_receipts import has_pending_reopen
 from .bettracker_views import last_data, ticket_can_close, tickets
 from .bettracker_store import _json
 
@@ -112,6 +113,8 @@ def control(tx, data):
 def resolve(tx, data):
     review = tx.get('reviews', data['review'])
     conflict(review['resolved_seq'] is None and review['reason'] not in ('reconcile_mismatch', 'legacy_unknown', 'legacy_unverified'))
+    if review['reason'] == 'reopen_partial':
+        conflict(tx.ticket and not has_pending_reopen(tx.db, tx.ticket))
     if tx.ticket:
         t = tx.get('tickets', tx.ticket)
         conflict(t['submission'] not in POSSIBLE + ('unknown', 'legacy_unverified'))

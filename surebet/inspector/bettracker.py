@@ -108,11 +108,12 @@ class Coordinator:
         sheet = payload.get('sheet')
         parsed = stmts.parse_statement_bytes(
             raw, filename, bookmaker=bookmaker, default_currency=currency, sheet=sheet,
+            scale=stmts.statement_scale(self.store, bookmaker, currency, account),
         )
         with self.store.locked() as db:
             return stmts.preview_statement_reconciliation(
                 db, bookmaker=bookmaker, rows=parsed, currency=currency,
-                account_id=account, filename=filename,
+                account_id=account, filename=filename, now_us=self.store.now(),
             )
 
     def statement_confirm(self, payload: dict, *, authorize=None) -> dict:
