@@ -57,7 +57,7 @@ _VNC_URL_PRE_RE = re.compile(r"(?i)\bvnc://[^\s\"'<>]+")
 _NON_EXECUTED_LEG_OUTCOMES: frozenset[str] = frozenset(
     {"", "NOT_RUN", "SKIPPED", "DRY_RUN_HALT"}
 )
-_PRICE_LOSS = ("price_changed", "quote_price_changed", "below_threshold")
+_PRICE_LOSS = ("price_changed", "quote_price_changed", "below_threshold", "price_moved_unprofitable")
 _FEED_GAP = ("stream_unavailable", "native_unavailable", "confirmation_time_unavailable",
              "fixture_not_observed", "market_not_observed", "selection_not_observed")
 
@@ -841,15 +841,10 @@ def extract_from_local_sqlite(
                 if dur_end is not None:
                     pb["dur_ended"].append(dur_end)
                     pb["dur_all"].append(dur_end)
-                    pb["km_obs"].append((dur_end, True))
                     sb["dur_ended"].append(dur_end)
-                    sb["km_obs"].append((dur_end, True))
                     mb["dur_ended"].append(dur_end)
-                    mb["km_obs"].append((dur_end, True))
                 elif dur_last is not None:
                     pb["dur_all"].append(dur_last)
-                if dur_last is not None:
-                    pb["dur_lb"].append(dur_last)
                 if first_profit is not None:
                     pb["roi_market"].append(first_profit)
                     sb["roi_market"].append(first_profit)
@@ -860,11 +855,7 @@ def extract_from_local_sqlite(
                     funnel_counts["feed_gap"] += 1
                 pb["n_right_censored"] += 1
                 if dur_last is not None:
-                    pb["dur_lb"].append(dur_last)
                     pb["dur_all"].append(dur_last)
-                    pb["km_obs"].append((dur_last, False))
-                    sb["km_obs"].append((dur_last, False))
-                    mb["km_obs"].append((dur_last, False))
                 if first_profit is not None:
                     pb["roi_market"].append(first_profit)
                     sb["roi_market"].append(first_profit)
@@ -880,6 +871,16 @@ def extract_from_local_sqlite(
                     pb["dur_all"].append(dur_last)
 
             if is_market_ended or is_right_censored:
+                # Require the same observation support for events and censoring.
+                # A known exit alone must not select a row into the KM risk set.
+                duration = dur_end if is_market_ended else dur_last
+                if dur_last is None or duration is None:
+                    funnel_counts["km_excluded"] += 1
+                else:
+                    pb["dur_lb"].append(dur_last)
+                    for bucket in (pb, sb, mb):
+                        bucket["km_obs"].append((duration, is_market_ended))
+
                 ev_start = fs["event_start"] if fs["event_start"] is not None else ls["event_start"]
                 if ev_start is not None and since is not None and ev_start >= since:
                     match_h = SPORT_MATCH_DURATION_HOURS.get(
@@ -956,23 +957,26 @@ def extract_from_local_sqlite(
             outcome = classify_attempt(row_for_cls, wf)
             cat = str(outcome["category"])
             code = str(outcome["code"])
-            san_reason = _sanitize_reason(row["reason"])
             classified_outcomes.append(outcome)
+            pair = canonical_pair(b1, b2)
+            m_fam = normalize_market_family(row["market"])
+            if pair in SK_PAIRS_15:
+                _record_direction(by_direction, f"{b1}__{b2}", row["mode"], m_fam, code, t_start, t_fin)
+
+            # Only DRY attempts feed preparation profiles and failure breakdowns.
+            if row["mode"] != "DRY_RUN":
+                continue
             by_code[code] += 1
+            san_reason = _sanitize_reason(row["reason"])
             if san_reason:
                 sanitized_reason_counts[san_reason] += 1
 
-            pair = canonical_pair(b1, b2)
             by_pair_cat[pair][cat] += 1
             if outcome.get("bookmaker") in SK_BOOKMAKERS_SET:
                 by_bookmaker_cat[str(outcome["bookmaker"])][cat] += 1
 
-            sport = _normalize_sport(row["sport"])
-            m_fam = normalize_market_family(row["market"])
-            if pair in SK_PAIRS_15:
-                _record_direction(by_direction, f"{b1}__{b2}", row["mode"], m_fam, code, t_start, t_fin)
-            # Pair/group pilot_* fields are DRY preparation metrics in the report.
-            if row["mode"] == "DRY_RUN" and cat != "running":
+            if cat != "running":
+                sport = _normalize_sport(row["sport"])
                 dry_by_pair[pair][cat] += 1
                 if code == "odds_dropped":
                     by_pair_odds_dropped[pair] += 1
@@ -1249,6 +1253,7 @@ def extract_from_local_sqlite(
         "strict_2leg_sk_episodes": int(funnel_counts["strict_2leg_sk_episodes"]),
         "market_ended": int(funnel_counts["market_ended"]),
         "right_censored": int(funnel_counts["right_censored"]),
+        "km_excluded": int(funnel_counts["km_excluded"]),
         "feed_gap": int(funnel_counts["feed_gap"]),
         "instant_rejected_or_stale": int(funnel_counts["instant_rejected_or_stale"]),
         "other_ended": int(funnel_counts["other_ended"]),
@@ -1659,17 +1664,14 @@ try:
         if is_end:
             funnel["market_ended"] += 1; bkt["n_mkt"] += 1; sgrp["n_mkt"] += 1; mgrp["n_mkt"] += 1
             if de is not None:
-                bkt["de"].append(de); bkt["da"].append(de); bkt["km"].append((de, True))
-                sgrp["de"].append(de); sgrp["km"].append((de, True)); mgrp["de"].append(de); mgrp["km"].append((de, True))
+                bkt["de"].append(de); bkt["da"].append(de)
+                sgrp["de"].append(de); mgrp["de"].append(de)
             elif dl is not None: bkt["da"].append(dl)
-            if dl is not None: bkt["dl"].append(dl)
             if fp is not None: bkt["rm"].append(fp); sgrp["rm"].append(fp); mgrp["rm"].append(fp)
         elif is_cen:
             funnel["right_censored"] += 1; bkt["n_cen"] += 1
             if cause in CFG["feed_gap"]: funnel["feed_gap"] += 1
-            if dl is not None:
-                bkt["dl"].append(dl); bkt["da"].append(dl); bkt["km"].append((dl, False))
-                sgrp["km"].append((dl, False)); mgrp["km"].append((dl, False))
+            if dl is not None: bkt["da"].append(dl)
             if fp is not None: bkt["rm"].append(fp); sgrp["rm"].append(fp); mgrp["rm"].append(fp)
         elif is_rej:
             funnel["instant_rejected_or_stale"] += 1; bkt["n_rej"] += 1
@@ -1678,6 +1680,13 @@ try:
             funnel["other_ended"] += 1
             if dl is not None: bkt["da"].append(dl)
         if is_end or is_cen:
+            duration = de if is_end else dl
+            if dl is None or duration is None:
+                funnel["km_excluded"] += 1
+            else:
+                bkt["dl"].append(dl)
+                for bucket in (bkt, sgrp, mgrp):
+                    bucket["km"].append((duration, is_end))
             evs = fs["event_start"] if fs["event_start"] is not None else ls["event_start"]
             if evs is not None and since is not None and evs >= since:
                 lk = max(0.0, (evs - since) / 3600.0) + float(SPORT_DUR.get(sp, SPORT_DUR.get("default", 2.0))) + SETTLE_LAG
@@ -1715,13 +1724,8 @@ try:
         out = classify({"mode": r["mode"], "anomaly_code": r["anomaly_code"], "status": r["status"],
                         "reason": r["reason"], "leg1_bookmaker": b1, "leg2_bookmaker": b2}, wf)
         outs.append(out); cat, code = out["category"], out["code"]
-        by_code[code] += 1
-        sr = sanitize(r["reason"])
-        if sr: top_rs[sr] += 1
         pair = (b1, b2) if b1 < b2 else (b2, b1)
-        by_p_cat[pair][cat] += 1
-        if out["bookmaker"] in SK_SET: by_bk_cat[out["bookmaker"]][cat] += 1
-        sp, mf = norm_sport(r["sport"]), norm_market(r["market"])
+        mf = norm_market(r["market"])
         mode = r["mode"] if r["mode"] in ("DRY_RUN", "LIVE") else "unknown"
         if pair in SK_PAIRS:
             bucket = directed.setdefault(pkey((b1, b2)), {}).setdefault(mode, {"by_market": {}})
@@ -1730,7 +1734,14 @@ try:
                 if code != "in_progress":
                     group["finished"] = group.get("finished", 0) + 1
                     if ts and tf and tf >= ts: group.setdefault("times", []).append(tf - ts)
-        if mode == "DRY_RUN" and cat != "running":
+        if mode != "DRY_RUN": continue
+        by_code[code] += 1
+        sr = sanitize(r["reason"])
+        if sr: top_rs[sr] += 1
+        by_p_cat[pair][cat] += 1
+        if out["bookmaker"] in SK_SET: by_bk_cat[out["bookmaker"]][cat] += 1
+        if cat != "running":
+            sp = norm_sport(r["sport"])
             dry_p[pair][cat] += 1
             if code == "odds_dropped": by_p_od[pair] += 1
             for grp in (sb[sp], mb[mf]):
@@ -1899,6 +1910,7 @@ snap = {
         "strict_2leg_sk_episodes": int(funnel["strict_2leg_sk_episodes"]),
         "market_ended": int(funnel["market_ended"]),
         "right_censored": int(funnel["right_censored"]),
+        "km_excluded": int(funnel["km_excluded"]),
         "feed_gap": int(funnel["feed_gap"]),
         "instant_rejected_or_stale": int(funnel["instant_rejected_or_stale"]),
         "other_ended": int(funnel["other_ended"]),

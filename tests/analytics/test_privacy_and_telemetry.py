@@ -247,7 +247,7 @@ class TestTelemetryMath(unittest.TestCase):
         self.assertEqual(sig_lo, 0.10)
 
 
-class TestSQLiteTelemetryExtraction(unittest.TestCase):
+class TelemetryFixtures:
     def _seed_dbs(self, tmpdir: Path) -> tuple[Path, Path, Path]:
         arb_db = tmpdir / "arb_history.sqlite3"
         pilot_db = tmpdir / "pilot_state.sqlite3"
@@ -531,6 +531,129 @@ class TestSQLiteTelemetryExtraction(unittest.TestCase):
         seen_path.write_text("\n".join(seen_lines) + "\n", encoding="utf-8")
         return arb_db, pilot_db, seen_path
 
+    def _waterfall_snapshots(self):
+        with tempfile.TemporaryDirectory() as td:
+            arb, pilot, _ = self._seed_dbs(Path(td))
+            books = ("FortunaSK", "NikeSK")
+
+            def attempt(mode, status, outcomes, ms, reason=""):
+                wf = dict(browser_mode="warm", parallel_prep_wall_ms=ms, detected_to_ready_ms=ms+10,
+                          oldest_odds_to_ready_ms=2*ms, legs={
+                              book: dict(browser_mode="warm", outcome=outcome, total_prep_ms=ms,
+                                         open_match_done_ms=ms//2)
+                              for book, outcome in zip(books, outcomes)
+                          })
+                return mode, status, *books, reason, json.dumps({"latency_waterfall": wf})
+
+            sql = ("INSERT INTO pilot_attempts (mode, status, leg1_bookmaker, leg2_bookmaker, reason, "
+                   "meta_json, started_at, finished_at, market) VALUES (?,?,?,?,?,?,100,102,'h2h')")
+            with closing(sqlite3.connect(pilot)) as db, db:
+                db.execute("DELETE FROM pilot_attempts")
+                db.executemany(sql, [attempt("DRY_RUN", "DRY_RUN_COMPLETE", ("READY", "READY"), 2000)] * 10)
+            dry = extract_from_local_sqlite(arb, pilot)
+            self._assert_parity(arb, pilot, None, dry)
+            with closing(sqlite3.connect(pilot)) as db, db:
+                db.executemany(sql, [attempt("LIVE", "HEDGED", ("ACCEPTED", "ACCEPTED"), 15000)] * 5
+                               + [attempt("LIVE", "ABORTED", ("READY", "ODDS_SHIFTED"), 13000, "odds_dropped")] * 10
+                               + [attempt(None, "ABORTED", ("REJECTED", "UNCERTAIN"), 20000, "timeout")])
+            mixed = extract_from_local_sqlite(arb, pilot)
+            self._assert_parity(arb, pilot, None, mixed)
+            return dry, mixed
+
+    def _assert_parity(self, arb_db, pilot_db, seen_path, snap):
+        # Both extractors run offline on the same local synthetic databases.
+        cfg = _remote_config(
+            arb_history_db=str(arb_db), pilot_state_db=str(pilot_db),
+            seen_jsonl=str(seen_path) if seen_path else None,
+            submit_latency_sec=1.2, recheck_submit_sec=1.5, cancel_latency_sec=1.0,
+            source_mode="local_sqlite_ro",
+        )
+        proc = subprocess.run([sys.executable, "-", json.dumps(cfg)], input=_REMOTE_EXTRACT_SCRIPT,
+                              text=True, capture_output=True, check=True)
+        self.assertEqual(assert_zero_pii_text(proc.stdout), [])
+        remote_snap_dict = json.loads(proc.stdout)
+        local_snap_dict = snap.to_dict()
+        remote_snap_dict["extracted_at_utc"] = local_snap_dict["extracted_at_utc"]
+        self.assertEqual(remote_snap_dict, local_snap_dict)
+
+
+class TestSQLiteTelemetryExtraction(TelemetryFixtures, unittest.TestCase):
+    def test_waterfalls_and_failure_profiles_use_only_dry_attempts(self) -> None:
+        dry, mixed = self._waterfall_snapshots()
+        direction = mixed.failure_breakdown["by_direction"]["FortunaSK__NikeSK"]
+        self.assertEqual(direction["LIVE"]["hedged"], 5)
+        self.assertEqual(direction["LIVE"]["odds_dropped"], 10)
+        self.assertEqual(direction["unknown"]["finished"], 1)
+        self.assertEqual(direction["DRY_RUN"]["finished"], 10)
+        for book in ("FortunaSK", "NikeSK"):
+            ready = mixed.bookmaker_latencies[book].ready_rate
+            self.assertEqual((ready.k, ready.n), (10, 10))
+        self.assertEqual(mixed.bookmaker_latencies, dry.bookmaker_latencies)
+        self.assertEqual(mixed.global_waterfall_ms, dry.global_waterfall_ms)
+        self.assertEqual(mixed.pair_stats, dry.pair_stats)
+        for key in ("by_code", "by_bookmaker", "by_pair", "top_sanitized_reasons"):
+            self.assertEqual(mixed.failure_breakdown[key], dry.failure_breakdown[key], key)
+
+    def test_km_requires_observation_for_price_exits_and_censored_episodes(self) -> None:
+        from surebet.inspector.arb_history import ArbHistory
+
+        for confirmed in (False, True):
+            with self.subTest(confirmed=confirmed), tempfile.TemporaryDirectory() as td:
+                _, pilot, _ = self._seed_dbs(Path(td))
+                arb = Path(td) / "history.sqlite"
+                history = ArbHistory(str(arb), clock=lambda: 500)
+                try:
+                    for i in range(10):
+                        price_exit = i == 0
+                        stamp = 101 if price_exit else 110
+                        legs = [dict(bookmaker=book, fixture="fixture", market_id="m", selection_id=side,
+                                     outcome=side, price="2.10", source="synthetic")
+                                for book, side in (("NikeSK", "home"), ("FortunaSK", "away"))]
+                        rv = {"status": "detected"}
+                        if confirmed:
+                            rv = dict(status="confirmed", quotes_fresh=True, episode_since=100,
+                                      completed_at=stamp+0.5,
+                                      legs=[dict(leg, fixture_id="fixture", selection_confirmed_at=stamp)
+                                            for leg in legs])
+                        rec = dict(key=f"ep-{i}", active_since=100, first_seen=100, last_seen=stamp+0.5,
+                                   sport="soccer", market="h2h", state="active", profit=2,
+                                   legs=legs, revalidation=rv)
+                        closed = dict(rec, state="invalid", invalid_at=102 if price_exit else 120,
+                                      end_kind="ended", censored=not price_exit,
+                                      end_cause="price_changed" if price_exit else "censored_close",
+                                      revalidation={"status": "detected"})
+                        self.assertTrue(history.write([("test", "run", rec, {}), ("test", "run", closed, {})]))
+                finally:
+                    history.close()
+                snap = extract_from_local_sqlite(arb, pilot)
+                self._assert_parity(arb, pilot, None, snap)
+                pair = snap.pair_stats["FortunaSK", "NikeSK"]
+                self.assertEqual((pair.n_market_ended, pair.n_right_censored), (1, 9))
+                self.assertEqual(pair.survival_at_prep_exec.n, 10 if confirmed else 0)
+                self.assertEqual(pair.survival_at_prep_exec.rate, 0.9 if confirmed else None)
+                self.assertEqual(snap.filter_funnel["km_excluded"], 0 if confirmed else 10)
+                self.assertEqual(pair.lifespan_lower_bound_sec.n, 10 if confirmed else 0)
+                if not confirmed:
+                    self.assertIsNone(pair.cond_survive_leg2_gap)
+                for group in (*snap.sport_stats, *snap.market_family_stats):
+                    if group.n_market_ended:
+                        self.assertEqual(group.survival_at_6s, 0.9 if confirmed else None)
+
+    def test_scanner_price_exit_also_counts_in_inspector(self) -> None:
+        from surebet.inspector.arb_history import PRICE_MOVED_CAUSE
+
+        with tempfile.TemporaryDirectory() as td:
+            arb, pilot, _ = self._seed_dbs(Path(td))
+            with closing(sqlite3.connect(arb)) as db, db:
+                db.execute("UPDATE episodes SET end_cause=? WHERE end_kind='ended'", (PRICE_MOVED_CAUSE,))
+            snap = extract_from_local_sqlite(arb, pilot)
+            self._assert_parity(arb, pilot, None, snap)
+            self.assertEqual(snap.scanner_crosscheck["market_ended"], 1)
+            self.assertEqual(snap.scanner_crosscheck["right_censored"], 0)
+            self.assertEqual(snap.filter_funnel["market_ended"], 1)
+            self.assertEqual(snap.filter_funnel["right_censored"], 1)
+            self.assertEqual(snap.pair_stats["FortunaSK", "NikeSK"].survival_at_prep_exec.n, 2)
+
     def test_preparation_and_hedging_are_disjoint_by_direction(self) -> None:
         from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
 
@@ -720,22 +843,6 @@ class TestSQLiteTelemetryExtraction(unittest.TestCase):
             self.assertEqual(loaded.pair_stats[("FortunaSK", "NikeSK")], fn_pair)
 
             self._assert_parity(arb_db, pilot_db, seen_path, snap)
-
-    def _assert_parity(self, arb_db, pilot_db, seen_path, snap):
-        # Both extractors run offline on the same local synthetic databases.
-        cfg = _remote_config(
-            arb_history_db=str(arb_db), pilot_state_db=str(pilot_db),
-            seen_jsonl=str(seen_path) if seen_path else None,
-            submit_latency_sec=1.2, recheck_submit_sec=1.5, cancel_latency_sec=1.0,
-            source_mode="local_sqlite_ro",
-        )
-        proc = subprocess.run([sys.executable, "-", json.dumps(cfg)], input=_REMOTE_EXTRACT_SCRIPT,
-                              text=True, capture_output=True, check=True)
-        self.assertEqual(assert_zero_pii_text(proc.stdout), [])
-        remote_snap_dict = json.loads(proc.stdout)
-        local_snap_dict = snap.to_dict()
-        remote_snap_dict["extracted_at_utc"] = local_snap_dict["extracted_at_utc"]
-        self.assertEqual(remote_snap_dict, local_snap_dict)
 
 
 if __name__ == "__main__":

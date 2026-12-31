@@ -31,6 +31,7 @@ from surebet.analytics.schemas import (
     canonical_pair,
 )
 from surebet.execution.pilot_engine import solve_whole_euro_pilot_stakes
+from tests.analytics.test_privacy_and_telemetry import TelemetryFixtures
 
 
 def _qs(val: float, n: int = 50) -> QuantileSummary:
@@ -308,7 +309,16 @@ class TestEvSimulator(unittest.TestCase):
             self.assertNotEqual(row["leg1"], "Synottip")
 
 
-class TestLegOrder(unittest.TestCase):
+class TestLegOrder(TelemetryFixtures, unittest.TestCase):
+    def test_live_and_unknown_waterfalls_do_not_calibrate_simulation(self) -> None:
+        dry, mixed = self._waterfall_snapshots()
+        for first, second in (("FortunaSK", "NikeSK"), ("NikeSK", "FortunaSK")):
+            with self.subTest(first=first):
+                baseline = build_sim_params_for_direction(first, second, dry)
+                observed = build_sim_params_for_direction(first, second, mixed)
+                self.assertEqual(observed.leg2_hazard_per_sec, baseline.leg2_hazard_per_sec)
+                self.assertEqual(observed, baseline)
+
     def test_only_directed_dry_preparation_calibrates_pre_abort(self) -> None:
         snap = _make_snapshot()
         # A legacy aggregate pools directions and does not establish either rate.
