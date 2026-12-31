@@ -62,7 +62,9 @@ Pri `GET /odds/v1/changes?…&coop_health=1` export `OddsStore` zachová `usable
 Pod rovnakým zámkom vráti prázdne `health.reasons` a obmedzený `health.state`: `ok`, `healthy`, `connected`,
 `degraded`, `syncing`, `stale`, `silent`, `disconnected`, `gap`, `backoff` alebo `stopped`. Po vypršaní `ok` je stav `silent`.
 Niké: známe `recovering`, `reconnecting`, `lost` sú `stale`, adaptívne `paused` je `backoff`.
-`backoff` drží pauzu na oboch uzloch, `stopped` trvalý STOP.
+`backoff` drží pauzu na oboch uzloch, `stopped` trvalý STOP. Pri Fortune stačí pri chýbajúcom dôvode HTTP
+na `backoff` identita pauzy AdaptiveRate, ktorej termín presahuje začiatok zberu aktuálnej dávky.
+Bez dôkazu o rozsahu platí spoločný `hold`.
 Voliteľné prevzatie pridáva `coop_pause=2`: `health.reasons` potom smie niesť `[local|pair, začiatok, koniec]`, pri Fortune
 s identitou pauzy na konci, a tiež `[hold, pauza]` alebo `[clear, začiatok, koniec, pauza]`. Hodnota `1` pozná iba `local|pair`.
 `local` (len Fortuna) vyradí iba svoj uzol, `pair` oba na daný čas. `clear` (len Fortuna) dokladá koniec pauzy,

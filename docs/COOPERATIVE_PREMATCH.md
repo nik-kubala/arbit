@@ -128,7 +128,9 @@ výlučné vlastníctvo, plný výkon aj automatické prevzatie v oboch smeroch.
   úplný reťazec príčin dokladá `ECONNREFUSED` alebo `ENETUNREACH` pri priamom spojení bez HTTP odpovede.
   Pri neurčitej `ConnectionError`, chybe DNS, TLS či proxy, resete, prerušenej odpovedi alebo
   zmiešanej sérii zostanú počas pauzy zablokované oba uzly.
-  HTTP 503 s časom určeným transportom vrátane `Retry-After` blokuje oboch.
+  HTTP 503 s časom určeným transportom vrátane `Retry-After` blokuje oboch. Ak už AdaptiveRate
+  pridelil prvej pauze identitu a HTTP ešte nedoplnilo dôvod, oba uzly čakajú na `clear` cez
+  spoločný `hold`. Výslovný zákaz alebo `ACCESS-STOP` má prednosť aj počas pauzy.
   Oba uzly od prijatia merajú spoločnú pauzu monotónne, najviac 86 400 s;
   dlhšia či neznáma lehota ostáva neurčitá. Ďalšie hlásenie môže čakanie predĺžiť.
   Po reštarte sa z `state/<book>.<node>.pause` znova odčaká celá uložená dĺžka.

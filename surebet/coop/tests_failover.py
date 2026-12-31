@@ -809,6 +809,110 @@ class Failover(PairHarness):
 class FortunaTransport(PairHarness):
     primary = "fortuna"
 
+    def fortuna_adapter(self, http):
+        from ..bookmakers.fortuna.adapter import FortunaAdapter
+
+        adapter = FortunaAdapter(SimpleNamespace(http=http), threads=False, clock=http.clock)
+        adapter.start()
+        self.addCleanup(adapter.stop)
+        return adapter
+
+    def test_first_retry_after_before_sync_holds_both_peers_until_clear(self):
+        self.paired()
+        worker = self.workers[MAC]["fortuna"]
+        http = self.fortuna_transport(MAC, [], rate_initial_rps=2.)
+        adapter = self.fortuna_adapter(http)
+        store = OddsStore(clock=worker.clock)
+        self.connect_store(worker, store)
+        name = infos()["fortuna"].bookmaker
+        marker = self.root / MAC / "fortuna.backoff"
+        sync = http._sync_rate
+
+        def publish(seq, state):
+            health = adapter._prematch_health({"state": state, "http": http.stats()})
+            batch = Batch(name, "prematch", "a", seq, "snapshot", self.now, health)
+            self.assertEqual(store.apply(batch).status, APPLIED)
+            self.assertEqual(worker.pump(), 0)
+            return store.changes(name, "prematch", coop_health=True, coop_pause=2).health
+
+        def read_before_sync(**kwargs):
+            # First ever brake: AdaptiveRate has committed, HTTP has not mirrored it yet.
+            until, pause = http.rate.pause()
+            self.assertEqual(until, self.now + 12.)
+            self.assertIsNotNone(pause)
+            self.assertIsNone(http.pause_reason)
+            health = publish(1, "PAUSED")
+            self.assertFalse(worker._stop.is_set())
+            self.assertEqual((health.usable, health.state, health.reasons), (False, "backoff", ("hold", pause)))
+            self.assertEqual(json.loads(marker.read_text()), [self.now, pause])
+            sync(**kwargs)
+
+        response = SimpleNamespace(status_code=503, headers={"Retry-After": "12"})
+        with patch.object(http, "_sync_rate", read_before_sync):
+            http._handle(response, "sports", self.now, "discovery", False, (0., None))
+        self.assertTrue(marker.exists())
+        self.assertEqual(publish(2, "PAUSED").reasons[0], "pair")
+        for _ in range(49):
+            self.assertNotIn("fortuna", self.step())
+        self.assertTrue(marker.exists())
+        self.assertEqual(publish(3, "ERROR").reasons[0], "clear")
+        self.assertFalse(marker.exists())
+        for node in (MAC, BACK):
+            self.assertFalse((self.root / node / "fortuna.stop").exists())
+        self.assertTrue(any("fortuna" in self.step() for _ in range(20)))
+
+    def test_first_rate_pause_never_masks_a_denial_or_unknown_pause(self):
+        from .health import public_state
+
+        for status in (302, 401, 403, 407, 429, 503):
+            with self.subTest(status=status):
+                http = self.fortuna_transport(BACK, [], rate_initial_rps=2.)
+                adapter = self.fortuna_adapter(http)
+                self.assertEqual(public_state(adapter._prematch_health({"state": "PAUSED"})), "stopped")
+                http.rate.observe(self.now, "transient", "discovery", retry=12.)
+                previous = {"state": "PAUSED", "http": http.stats()}
+                headers = {"cf-mitigated": "challenge"} if status == 503 else {}
+                http._handle(SimpleNamespace(status_code=status, headers=headers), "sports", self.now,
+                             "discovery", False, (0., None))
+                self.assertTrue(http._stop_file.exists())
+                self.assertEqual(public_state(adapter._prematch_health(previous)), "stopped")
+
+    def test_first_brake_with_stale_http_stats_and_concurrent_stop_marker(self):
+        from .health import public_state
+
+        http = self.fortuna_transport(BACK, [], rate_initial_rps=2.)
+        adapter = self.fortuna_adapter(http)
+        status = {"state": "OK", "http": http.stats()}
+        for _ in range(3):
+            http.rate.observe(self.now, "transient", "refresh")
+        self.assertEqual(public_state(adapter._prematch_health(status)), "backoff")
+        denied = {"state": "PAUSED", "http": dict(status["http"], pause_reason="HTTP 403")}
+        self.assertEqual(public_state(adapter._prematch_health(denied)), "stopped")
+        snapshot = http.coop_pause_snapshot
+
+        def stop_during_read(*args, **kwargs):
+            result = snapshot(*args, **kwargs)
+            http._stop_file.touch()
+            return result
+
+        with patch.object(http, "coop_pause_snapshot", stop_during_read):
+            self.assertEqual(public_state(adapter._prematch_health(status)), "stopped")
+
+    def test_first_latency_brake_can_expire_during_collection_but_cannot_explain_a_later_pause(self):
+        from .health import public_state
+
+        http = self.fortuna_transport(MAC, [])
+        adapter = self.fortuna_adapter(http)
+        # Engine reads HTTP stats before it checks paused(); mapping can outlive the brake.
+        started = self.now
+        status = {"state": "PAUSED", "http": http.stats()}
+        http.rate.brake("latency")
+        http._sync_rate()
+        self.now += 6.
+        self.assertFalse(http.paused())
+        self.assertEqual(public_state(adapter._prematch_health(status, started)), "backoff")
+        self.assertEqual(public_state(adapter._prematch_health(status, self.now)), "stopped")
+
     def test_pause_generation_is_captured_before_unlock(self):
         from ..bookmakers.fortuna.adapter import FortunaAdapter
 

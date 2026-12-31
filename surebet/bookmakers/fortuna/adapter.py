@@ -719,22 +719,29 @@ class FortunaAdapter(BaseHttpAdapter):
         raw_state = str(status.get("state") or "").upper()
         if cooperative and (http._access_stopped() or http_stat.get("terminal")):
             return Health(False, "stopped", (), HEALTH_TTL)
+        t = self.clock() if now is None else now
         paused = callable(getattr(http, "paused", None)) and http.paused()
         if paused or (cooperative and raw_state == "PAUSED"):
-            reason = (getattr(http, "pause_reason", None) if paused else http_stat.get("pause_reason")) or "HTTP pauza"
-            if (cooperative and not http._access_stopped()
-                    and reason in ("uložený backoff", "adaptívne spomalenie", "HTTP 503")):
+            reported = http_stat.get("pause_reason")
+            reason = getattr(http, "pause_reason", None) if paused else reported
+            if cooperative:
                 from ...coop.health import TransportPause
-                proof, generation = http.coop_pause_snapshot(http_stat.get("paused_until"))
+                # AdaptiveRate can brake before _sync_rate publishes the first HTTP reason.
+                # An identified pause without a proven scope must hold both peers.
+                proof, generation = http.coop_pause_snapshot(
+                    http_stat.get("paused_until"), observed_at=t if reason is None else None)
+                temporary = (None, "uložený backoff", "adaptívne spomalenie", "HTTP 503")
+                if (http._access_stopped() or reported not in temporary or reason not in temporary
+                        or (reason is None and not generation)):
+                    return Health(False, "stopped", (), HEALTH_TTL)
                 return TransportPause(False, "backoff", (), HEALTH_TTL, *(proof or ("hold", 0., 0.)), generation)
-            return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
+            return Health(False, "paused", (f"blokované: {reason or 'HTTP pauza'}",), HEALTH_TTL)
         if http_stat.get("terminal"):
             reason = http_stat.get("pause_reason") or "HTTP klient je zastavený"
             return Health(False, "paused", (f"blokované: {reason}",), HEALTH_TTL)
         if raw_state == "PAUSED":
             reason = http_stat.get("pause_reason") or "HTTP klient je v pauze"
             return Health(False, "paused", (reason,), HEALTH_TTL)
-        t = self.clock() if now is None else now
 
         def report(usable: bool, state: str, reasons: tuple[str, ...] = ()) -> Health:
             unpaused = getattr(http, "coop_unpaused", None)

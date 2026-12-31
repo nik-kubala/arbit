@@ -11,7 +11,8 @@ Pred zmenou prečítaj [protokol a návrat](../../docs/COOPERATIVE_PREMATCH.md) 
   alebo preukázaná séria miestnych chýb spojenia vylúči daný uzol. Neistý vstup, spoločná pauza
   a zákaz blokujú oba uzly. Neurčitú pauzu nikdy neuvoľní časovač ani samotné `stale`
   (iba výslovný dôkaz `clear` po skončení pauzy Fortuny pri studenom štarte). Dôkaz musí niesť identitu
-  uloženej pauzy alebo jej neskoršieho predĺženia; čas hlásenia nestačí.
+  uloženej pauzy alebo jej neskoršieho predĺženia; čas hlásenia nestačí. Pri Fortune over aj prvú
+  pauzu medzi `rate.observe()` a `_sync_rate()`: vyžaduje spoločný `hold` s identitou, zákaz má prednosť.
   Žiadne automatické schvaľovanie, zásahy do účtov ani exekúcie.
 - `schema.py` a `protocol.py` kontrolujú oba smery. Iba verejné ceny, odtlačky, časy, stav a rozdelenie práce.
   Žiadny voľný text, interné ID kandidátov, `extra`, adresy ani tajomstvá. Význam a pravidlá trhu vždy pochádzajú

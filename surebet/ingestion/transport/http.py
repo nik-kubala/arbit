@@ -436,11 +436,14 @@ class PoliteHTTP:
     def coop_pause(self, reported_until=None):
         return self.coop_pause_snapshot(reported_until)[0]
 
-    def coop_pause_snapshot(self, reported_until=None):
-        """Read scope and generation together, even if AdaptiveRate has yet to be mirrored."""
+    def coop_pause_snapshot(self, reported_until=None, *, observed_at=None):
+        """Read scope and generation together, even if AdaptiveRate has yet to be mirrored.
+
+        For a missing HTTP reason, only a pause overlapping this collection is evidence.
+        """
         with self._lock:
             until, generation = self.rate.pause()
-            if self._terminal or until < self.paused_until:
+            if self._terminal or until < self.paused_until or (observed_at is not None and until <= observed_at):
                 return None, None
             proof = self._pause_proof
             if (generation and proof and self.paused_until == until == proof[2]
