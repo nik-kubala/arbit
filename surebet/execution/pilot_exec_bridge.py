@@ -18,7 +18,6 @@ from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from hashlib import blake2s
-import json
 import logging
 import math
 from pathlib import Path
@@ -32,7 +31,7 @@ from urllib.parse import urlsplit
 
 from ..bookmaker_registry import account_access_stopped, account_destination_stopped
 from .adapter import CancelStatus, DualProofCancellationEvidence, LegRole, PrepareStatus, TicketStatus
-from .journal import BalanceDeltaInsufficientError, StornoConfirmationError, unique_json_object
+from .journal import BalanceDeltaInsufficientError, StornoConfirmationError, UniqueKeyJSON as json
 from .pilot_contracts import (
     NON_LIVE_BOOKMAKERS, LIVE_CAPABILITIES,
     PILOT_BOOKMAKERS,
@@ -437,7 +436,7 @@ class UnixSocketExecClient:
         if not raw:
             raise PilotUnavailableError("exec_broker_empty_reply", "Exec-broker vrátil prázdnu odpoveď.")
         try:
-            data = json.loads(raw, object_pairs_hook=unique_json_object)
+            data = json.loads(raw)
         except ValueError as exc:
             raise PilotUnavailableError("exec_broker_invalid_json", "Exec-broker vrátil neplatný JSON.") from exc
         if not isinstance(data, dict):

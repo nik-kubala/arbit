@@ -1153,7 +1153,9 @@ def pilot_ledger_credit(
 
 def ledger_selector(selectors: Sequence[str]) -> str:
     """A CSS union returns one node once even if multiple selectors match."""
-    return ",".join((*selectors, "[data-ledger-entry-id]", "[data-reversal-of]",
+    return ",".join((*selectors, "[data-ledger-entry-id]", "[data-entry-id]", "[data-reversal-of]",
+                     "[data-credit-status]", "[data-reversed]", "[data-id][data-ledger-source]",
+                     '[data-id][data-status="reversed" i]',
                      "[data-ledger-complete=false]", "[data-has-more=true]", "[data-ledger-status]",
                      '[data-ledger-empty="true"]'))
 
@@ -1165,8 +1167,9 @@ def complete_empty_ledger(panels: Sequence[Any], bookmaker: str, ticket_id: str)
     return (attr("data-ledger-complete") == "true" and attr("data-bookmaker") == bookmaker
             and attr("data-ticket-id") == ticket_id
             and all(attr(k) in (None, "false") for k in ("data-has-more", "aria-busy"))
-            and all(attr(k) is None for k in ("data-ledger-entry-id", "data-reversal-of", "data-refunded-cents",
-                                              "data-ledger-status", "data-status")))
+            and all(attr(k) is None for k in ("data-ledger-entry-id", "data-entry-id", "data-reversal-of",
+                                              "data-refunded-cents", "data-ledger-status", "data-status",
+                                              "data-credit-status", "data-reversed")))
 
 
 def scan_refund_rows(rows: Sequence[Any], *, bookmaker: str, ticket_id: str, observed_at: float,
@@ -1178,6 +1181,8 @@ def scan_refund_rows(rows: Sequence[Any], *, bookmaker: str, ticket_id: str, obs
     match = None
     empty = False
     seen = set()
+    other_entries = set()
+    other_text = []
     try:
         if len(rows) > 100:
             raise StornoConfirmationError("refund_conflict")
@@ -1196,30 +1201,42 @@ def scan_refund_rows(rows: Sequence[Any], *, bookmaker: str, ticket_id: str, obs
             raw = row.inner_text()
             desc = text(row, LEDGER_DESCRIPTION_SUBSELECTORS) or raw
             visible = text(row, LEDGER_TICKET_ID_SUBSELECTORS)
-            if (attr("data-ticket-id") not in (ticket_id, None) and visible != ticket_id
-                    and not re.search(r"(?<![\w-])" + re.escape(ticket_id) + r"(?![\w-])", f"{raw} {desc}")
-                    and attr("data-reversal-of") is None):
-                continue
+            visible_entry = text(row, LEDGER_ENTRY_ID_SUBSELECTORS)
+            other_ticket = (attr("data-ticket-id") not in (ticket_id, None) and visible != ticket_id
+                            and not re.search(r"(?<![\w-])" + re.escape(ticket_id) + r"(?![\w-])", f"{raw} {desc}")
+                            and attr("data-reversal-of") is None)
             # A separately identifiable original wager is not a refund candidate.
-            if (re.fullmatch(r"Podanie tiketu " + re.escape(ticket_id) + r" \d+[.,]\d\d €", raw)
+            wager = (re.fullmatch(r"Podanie tiketu " + re.escape(ticket_id) + r" \d+[.,]\d\d €", raw)
                     and desc == raw and attr("data-ticket-id") == ticket_id
                     and attr("data-tx-type") in (None, "debit")
                     and attr("class") in ("ledger-entry", "ledger-entry tx-debit")
                     and all(attr(k) is None for k in ("data-refunded-cents", "data-status", "data-reversal-of",
-                                                        "data-entry-type", "data-direction", "data-ledger-status"))):
+                                                       "data-entry-type", "data-direction", "data-ledger-status",
+                                                       "data-credit-status", "data-reversed", "data-pending")))
+            if other_ticket or wager:
+                # Ticket labels cannot disown a ledger entry. Keep every alias,
+                # even on a hidden row or a debit encountered before the credit.
+                other_entries.update((attr("data-ledger-entry-id"), attr("data-entry-id"),
+                                      attr("data-id"), visible_entry))
+                other_text.extend((raw, desc))
                 continue
             if empty or match is not None or not row.is_visible():
                 raise StornoConfirmationError("refund_conflict")
             match = pilot_ledger_credit(
                 attr, ticket_id=ticket_id, bookmaker=bookmaker, observed_at=observed_at, description=desc,
                 row_text=raw, amount_text=text(row, LEDGER_AMOUNT_SUBSELECTORS),
-                visible_ticket=visible, visible_entry=text(row, LEDGER_ENTRY_ID_SUBSELECTORS),
+                visible_ticket=visible, visible_entry=visible_entry,
             )
             if match is None:
                 status = credit_finality(bookmaker, attr("data-ledger-source"), attr("data-status"))
                 if status is CreditFinality.REVERSED:
                     raise StornoConfirmationError("refund_reversed")
                 raise StornoConfirmationError("refund_nonfinal" if status is not CreditFinality.FINAL else "refund_conflict")
+        if match is not None:
+            entry = match.ledger_entry_id
+            token = re.compile(r"(?<![\w-])" + re.escape(entry) + r"(?![\w-])")
+            if entry in other_entries or any(token.search(value) for value in other_text):
+                raise StornoConfirmationError("refund_conflict")
         return match
     except StornoConfirmationError:
         if strict:

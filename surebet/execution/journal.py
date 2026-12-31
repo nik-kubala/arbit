@@ -252,11 +252,22 @@ def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return data
 
 
+class UniqueKeyJSON:
+    """Single-argument decoder for broker traffic and stored command evidence."""
+
+    dump = staticmethod(json.dump)
+    dumps = staticmethod(json.dumps)
+
+    @staticmethod
+    def loads(data: str) -> Any:
+        return json.loads(data, object_pairs_hook=unique_json_object)
+
+
 def _stored_payload(raw: Any) -> dict[str, Any]:
     """Recovery and command replay must see the same unambiguous object."""
     try:
         if isinstance(raw, str):
-            payload = json.loads(raw, object_pairs_hook=unique_json_object)
+            payload = UniqueKeyJSON.loads(raw)
             if isinstance(payload, dict):
                 return payload
     except (ValueError, RecursionError):

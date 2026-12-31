@@ -6925,6 +6925,12 @@ class BaseBrowserExecutionAdapter:
         except (ExecutionError, ValueError, TypeError):
             return None
 
+    def _read_ledger_credit_proof(self, ticket_id: str, *, observed_at: float) -> Optional[LedgerCreditProof]:
+        """Only pilot readers distinguish an absent row from a contradictory one."""
+        if uses_pilot_refund_contract(self._bookmaker):
+            return self._extract_ledger_credit_proof(ticket_id, observed_at=observed_at, strict=True)
+        return self._extract_ledger_credit_proof(ticket_id, observed_at=observed_at)
+
     def _extract_ledger_credit_proof(
         self,
         ticket_id: str,
@@ -7858,8 +7864,8 @@ class BaseBrowserExecutionAdapter:
             )
 
             # 9. Verify Proof #2 (ledger_credit_proof): check current page first, then navigate to ledger if needed!
-            ledger_proof = self._extract_ledger_credit_proof(
-                clean_tid, observed_at=self._now(observation_override), strict=True)
+            ledger_proof = self._read_ledger_credit_proof(
+                clean_tid, observed_at=self._now(observation_override))
             ledger_read = False
             if ledger_proof is None and self._navigate_to_ledger_view(ledger_url):
                 ledger_health = self.check_session_health(
@@ -7873,8 +7879,8 @@ class BaseBrowserExecutionAdapter:
                     ledger_read = True
                     ledger_deadline = time.monotonic() + min(3.0, max(0.3, float(confirm_timeout_s) / 3.0))
                     while time.monotonic() < ledger_deadline:
-                        ledger_proof = self._extract_ledger_credit_proof(
-                            clean_tid, observed_at=self._now(observation_override), strict=True)
+                        ledger_proof = self._read_ledger_credit_proof(
+                            clean_tid, observed_at=self._now(observation_override))
                         if ledger_proof is not None or self._complete_empty_ledger(clean_tid):
                             break
                         self._driver.wait_ms(int(self._poll_interval_s * 1000))
@@ -8278,12 +8284,12 @@ class BaseBrowserExecutionAdapter:
         cancelled_proof = self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts))
         invalid = False
         try:
-            ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts), strict=True)
+            ledger_proof = self._read_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
             if cancelled_proof is not None and ledger_proof is None and navigate:
                 if self._navigate_to_ledger_view(ledger_url):
                     if not self.check_session_health(observed_at=self._now(now_ts), record_audit=False).healthy:
                         raise StornoConfirmationError("refund_unbound")
-                    ledger_proof = self._extract_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts), strict=True)
+                    ledger_proof = self._read_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))
         except StornoConfirmationError:
             invalid = True
             ledger_proof = None
@@ -8367,7 +8373,7 @@ class BaseBrowserExecutionAdapter:
             observed_at=self._now(now_ts),
             accepted_stake_cents=row_stake_cents,
             accepted_odds=row_odds,
-            accepted_at=None if pilot and t_status == TicketStatus.CANCELLED else eff_accepted_at_arg,
+            accepted_at=None if pilot and t_status in (TicketStatus.CANCELLED, TicketStatus.UNKNOWN) else eff_accepted_at_arg,
             ticket_id_cancelled_proof=cancelled_proof,
             ledger_credit_proof=ledger_proof,
             dual_proof=validated_ev,

@@ -336,6 +336,30 @@ class TestRealChromiumReaders(unittest.TestCase):
         )
         self.assertIsInstance(ev, DualProofCancellationEvidence)
 
+    def test_reversal_by_entry_alias_invalidates_both_proofs_in_either_order(self) -> None:
+        for book, path, html in (
+            ("FortunaSK", "/fortuna/cancelled-dual-proof", bookmaker_pages.fortuna_cancelled_dual_proof_page()),
+            ("NikeSK", "/nike/cancelled-dual-proof", bookmaker_pages.nike_cancelled_dual_proof_page()),
+        ):
+            meta = _goto_with_response_meta(self.page, self.server.url(path))
+            for position in ("beforebegin", "afterend"):
+                with self.subTest(book=book, position=position):
+                    self.page.set_content(_synthetic_refund_html(html))
+                    self.assertIsNotNone(inspect_ticket_receipt(book, self.page, response_meta=meta).dual_proof_refund)
+                    self.page.locator("[data-ledger-entry-id]").evaluate("""(credit, position) => {
+                        const reversal = document.createElement('div');
+                        reversal.dataset.entryId = credit.dataset.ledgerEntryId;
+                        reversal.dataset.ticketId = 'different-ticket';
+                        reversal.dataset.status = 'reversed';
+                        reversal.textContent = 'Refund reversed';
+                        credit.insertAdjacentElement(position, reversal);
+                    }""", position)
+                    receipt = inspect_ticket_receipt(book, self.page, response_meta=meta)
+                    self.assertIsNone(receipt.dual_proof_refund)
+                    self.assertIsNone(receipt.ticket_id_cancelled_proof)
+                    self.assertIsNone(receipt.ledger_credit_proof)
+                    _assert_zero_unsafe_actions(self, self.page)
+
     # --- 2. NikeSK ---
     def test_nike_active_empty_and_cancelled_dual_proof(self) -> None:
         meta = _goto_with_response_meta(self.page, self.server.url("/nike/active"))
@@ -1306,7 +1330,8 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
             self.assertEqual(payload["betslip"]["current_stake_cents"], 1000)
             self.assertEqual(payload["storno_state"]["remaining_seconds"], 582)
 
-            # 3. Cross-origin MonacoBetSK iframe probe via zero-dep stdlib CDP
+            # 3. Account STOP applies even to the CLI's loopback fixture mode.
+            srv.clear_requests()
             m_report_path = tmp / "monaco-report.json"
             m_profile_dir = tmp / "chrome-profile-monaco"
             m_res = subprocess.run(
@@ -1339,12 +1364,23 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
                 text=True,
                 timeout=45,
             )
-            self.assertEqual(
-                m_res.returncode,
-                0,
-                f"MonacoBet CDP CLI failed (rc={m_res.returncode}): stdout={m_res.stdout!r} stderr={m_res.stderr!r}",
-            )
-            m_payload = json.loads(m_report_path.read_text(encoding="utf-8"))
+            self.assertEqual(m_res.returncode, 2)
+            self.assertIn("access_stop", m_res.stderr)
+            self.assertEqual(m_res.stdout, "")
+            self.assertFalse(m_report_path.exists())
+            self.assertFalse(m_profile_dir.exists())
+            self.assertEqual(srv.all_requests(), [])
+
+            # Exercise the cross-origin parser separately on a synthetic CDP page.
+            with launch_readonly_cdp_browser(
+                chrome_bin=chrome_bin, cdp_port=_pick_free_localhost_port(),
+                extra_args=DEFAULT_CHROMIUM_ARGS, timeout_ms=20000,
+            ) as page:
+                meta = page.goto(srv.url("/monacobet/kurzy"), timeout_ms=15000)
+                m_payload = probe_readonly_page(
+                    "MonacoBetSK", page, response_meta=meta, allowed_frame_origins=(srv.iframe_origin,),
+                ).to_sanitized_dict()
+                self.assertEqual(page.locator("#__unsafe_action_trap_state").get_attribute("data-triggered"), "false")
             self.assertEqual(m_payload["bookmaker"], "MonacoBetSK")
             self.assertFalse(m_payload["gate"]["blocked"])
             self.assertEqual(m_payload["betslip"]["frame_origin"], srv.iframe_origin)

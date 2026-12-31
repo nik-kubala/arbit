@@ -2,6 +2,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import socket
 import unittest
 from dataclasses import replace
 from decimal import Decimal
@@ -11,7 +12,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from .adapter import CancelTicketRequest, DualProofCancellationEvidence, LegRole, TicketStatus, TicketStatusRequest
-from .adapters.base import PilotArmGuard, StornoStatus
+from .adapters.base import AnomalyCode, PilotArmGuard, StornoStatus
 from .adapters.fortuna import FortunaSKAdapter
 from .adapters.nike import NikeSKAdapter
 from .adapters.tests_adapters import FakeElement, _build_storno_driver
@@ -461,6 +462,12 @@ def _synthetic_refund(book, ticket, cents, cancelled_at, case):
     credit = _ReaderElement(text=f"{desc} {ticket}", attrs=attrs,
                             children={'[data-field="amount"]': [FakeElement(text=amount)]} if amount else {})
     drv.elements[".ledger-entry"] = [credit]
+    if case in ("revoked first", "revoked last"):
+        revoked = _ReaderElement(text="Refund reversed", attrs={
+            "data-ticket-id": "different-ticket", "data-ledger-entry-id": attrs["data-ledger-entry-id"],
+            "data-status": "reversed",
+        })
+        drv.elements[".ledger-entry"].insert(int(case == "revoked last"), revoked)
     adapter = (FortunaSKAdapter if book == "FortunaSK" else NikeSKAdapter)(drv, clock=lambda: T0 + 5)
     return adapter, drv, state, _ReaderElement(attrs=row.attrs, children=row.children), _ReaderElement(children=drv.elements)
 
@@ -487,6 +494,50 @@ class NativeRefundEvidence(unittest.TestCase):
         self.assertIsNotNone(get_readonly_reader("FortunaSK")._extract_ledger_credit_proof(
             scope, ticket_id="TT-123456", observed_at=T0+5))
 
+    def test_conflicting_entry_cannot_hide_behind_another_ticket_or_original_debit(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for position in (0, 1):
+                for identity in ("data-ledger-entry-id", "data-entry-id", "data-id", "visible", "text",
+                                 "original debit", "unrelated"):
+                    with self.subTest(book=book, position=position, identity=identity):
+                        tid = "TT-123456"
+                        adapter, drv, state, _, scope = _synthetic_refund(book, tid, 700, T0+3, "full")
+                        rows = drv.elements[".ledger-entry"]
+                        entry = rows[0].attrs["data-ledger-entry-id"]
+                        other = _ReaderElement(text="Refund reversed", attrs={
+                            "data-ticket-id": tid + "0", "data-status": "reversed", "data-ledger-entry-id": entry + "0",
+                        })
+                        if identity == "original debit":
+                            other = _ReaderElement(text=f"Podanie tiketu {tid} 7,00 €", attrs={
+                                "class": "ledger-entry tx-debit", "data-ticket-id": tid, "data-ledger-entry-id": entry,
+                            })
+                        elif identity == "visible":
+                            other.children['[data-field="ledger-entry-id"]'] = [FakeElement(text=entry)]
+                        elif identity == "text":
+                            other.text += " " + entry
+                        elif identity != "unrelated":
+                            other.attrs[identity] = entry
+                        rows.insert(position, other)
+                        q = adapter.query_ticket_status(tid, expected_refund_cents=700, accepted_at=T0, navigate=False)
+                        credit = get_readonly_reader(book)._extract_ledger_credit_proof(
+                            scope, ticket_id=tid, observed_at=T0+5)
+                        self.assertEqual((q.dual_proof_confirmed, credit is not None), (identity == "unrelated",) * 2)
+                        if identity != "unrelated":
+                            self.assertIsNone(q.dual_proof)
+                            self.assertIsNone(q.ticket_id_cancelled_proof)
+                            self.assertIsNone(q.ledger_credit_proof)
+                        self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (0, 0))
+
+    def test_broker_rejects_duplicate_fields_before_dispatch(self):
+        for raw in (b'{"op":"a","op":"b"}', b'{"request":{"ticket_id":"a","ticket_id":"a"}}'):
+            with self.subTest(raw=raw), patch.object(self.broker, "_check_peer_cred", return_value=(True, "")), \
+                    patch.object(self.broker, "_recv_json_line", return_value=(raw, None)), \
+                    patch.object(self.broker, "_sendall_bounded") as send:
+                handler = Mock()
+                self.broker._handle_client_conn(socket.socket(), handler, set())
+                handler.handle.assert_not_called()
+                self.assertEqual(json.loads(send.call_args.args[1])["error"], "invalid_json")
+
     def test_native_ticket_id_is_opaque_and_acceptance_time_is_typed(self):
         adapter, *_ = _synthetic_refund("FortunaSK", "TT-123456", 700, T0+3, "full")
         for ticket in ("idTT-123456", "#TT-123456", "ticket TT-123456"):
@@ -498,7 +549,7 @@ class NativeRefundEvidence(unittest.TestCase):
                 adapter.query_ticket_status("TT-123456", expected_refund_cents=700, accepted_at=at, navigate=False)
 
     def test_native_first_receipt_and_bounded_reads_through_broker_codec(self):
-        for case in ("delayed", "exhausted", "outage", "reversed"):
+        for case in ("delayed", "exhausted", "outage", "reversed", "revoked first", "revoked last"):
             with self.subTest(case=case), _tmp_root() as tmp:
                 now = [T0]
                 first = MockPilotAdapter("FortunaSK")
@@ -528,7 +579,7 @@ class NativeRefundEvidence(unittest.TestCase):
                     now[0] = T0 + 5
                     _, _, native, drv = native_results[0]
                     if case != "exhausted":
-                        _, credit_drv, *_ = _synthetic_refund("FortunaSK", tid, cents, T0, "full")
+                        _, credit_drv, *_ = _synthetic_refund("FortunaSK", tid, cents, T0, case)
                         drv.elements.pop('[data-ledger-empty="true"]')
                         drv.elements[".ledger-entry"] = credit_drv.elements[".ledger-entry"]
                         if case == "reversed":
@@ -678,7 +729,19 @@ class NativeRefundEvidence(unittest.TestCase):
                 adapter, _, state, row, scope = _synthetic_refund(book, "TT-123456", 700, T0 + 3, case)
                 with self.subTest(path="native", book=book, case=case):
                     q = adapter.query_ticket_status("TT-123456", expected_refund_cents=700, accepted_at=T0, navigate=False)
-                    self.assertEqual(q.status, TicketStatus.CANCELLED)
+                    if case == "receipt ticket conflict":
+                        self.assertEqual(q.status, TicketStatus.UNKNOWN)
+                        self.assertEqual(q.anomaly_code, AnomalyCode.UNCERTAIN)
+                        self.assertIsNone(q.accepted_stake_cents)
+                        self.assertIsNone(q.accepted_odds)
+                        self.assertIsNone(q.accepted_at)
+                        self.assertIsNone(q.to_core_result().provider_proof)
+                    else:
+                        self.assertEqual(q.status, TicketStatus.CANCELLED)
+                    if case != "full":
+                        self.assertIsNone(q.dual_proof)
+                        self.assertIsNone(q.ticket_id_cancelled_proof)
+                        self.assertIsNone(q.ledger_credit_proof)
                     self.assertEqual(q.dual_proof_confirmed, case == "full")
                     self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (0, 0))
                 with self.subTest(path="reader", book=book, case=case):
@@ -755,7 +818,7 @@ class NativeRefundEvidence(unittest.TestCase):
         for path in ("socket", "kwargs"):
             for case in ("full", "missing ledger-source", "missing currency", "missing direction", "missing entry-type",
                          "missing confirmed-at", "bonus", "USD", "fraction", "milliseconds", "future", "wrong amount",
-                         "missing evidence-type", "future receipt", "untyped"):
+                         "missing evidence-type", "future receipt", "untyped", "revoked first", "revoked last"):
                 with self.subTest(path=path, case=case), _tmp_root() as tmp:
                     first = MockPilotAdapter("FortunaSK", cancel_mode="split_then_dual_proof")
                     second = MockPilotAdapter("NikeSK", submit_status=PilotSubmitStatus.REJECTED)
@@ -816,6 +879,8 @@ class NativeRefundEvidence(unittest.TestCase):
                         else:
                             self.assertEqual(res.status, PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED)
                             self.assertEqual(engine.get_status(now_ts=T0+5)["mode"], "halted")
+                            self.assertEqual(_credit_times(ledger), [])
+                            self.assertIsNone(journal.get_execution(res.execution_id).runtime["ledger_refund_confirmation"])
                     finally:
                         store.close()
                         journal.close()

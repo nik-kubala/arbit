@@ -32,7 +32,6 @@ import fcntl
 import importlib.machinery
 import importlib.util
 import inspect
-import json
 import math
 import os
 from pathlib import Path
@@ -62,7 +61,7 @@ def _ensure_repo_on_syspath() -> None:
 
 _ensure_repo_on_syspath()
 from surebet.proxy_probe import ERRORS as PROBE_ERRORS, ProbeError
-from surebet.execution.journal import unique_json_object  # noqa: E402
+from surebet.execution.journal import UniqueKeyJSON as json  # noqa: E402
 from surebet.execution.pilot_contracts import (  # noqa: E402
     NON_LIVE_BOOKMAKERS,
     PILOT_BOOKMAKERS as DEFAULT_PILOT_PAIR,
@@ -5008,7 +5007,7 @@ def _handle_client_conn(
             _sendall_bounded(conn, (json.dumps(_json_err(code, err or "bad_request", "Neplatná požiadavka.")) + "\n").encode("utf-8"))
             return
         try:
-            req = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_json_object)
+            req = json.loads(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             if stopping():
                 return
