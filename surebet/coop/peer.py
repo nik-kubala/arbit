@@ -156,9 +156,8 @@ class Peer(Authority):
 
     def _status(self, book):
         status, cap = policy(self.ceiling, book)
-        if status == "stop" or book in self._halted or (self.state / (book + ".stop")).exists():
-            self._stop_book(book)
-            return "stop"
+        if veto := self._stop_veto(book, status):
+            return veto
         if (self._pause_veto(book, include_timer=False) or status not in ("ready", "unapproved")
                 or not number(cap) or not self.limits[book] <= cap <= 100
                 or self._held_by(book, self.node) or (self.state / f"{book}.backoff").exists()):
@@ -207,7 +206,7 @@ class Peer(Authority):
         for book, limit in self.limits.items():
             row = states[book] = dict(status=self._status(book), limit=limit)
             # Never echo the partner's timer back and prolong it indefinitely.
-            if left := self._remaining(book, self.node):
+            if row["status"] != "stop" and (left := self._remaining(book, self.node)):
                 row["pause"] = left
             if self.node == PRIMARY:
                 row["seed"] = self.view.needs_turn(book)
@@ -218,7 +217,7 @@ class Peer(Authority):
         matches = {k: row["limit"] for k, row in states.items()} == self.limits
         for book in self.limits:
             status = states.get(book, {}).get("status")
-            if status == "stop":
+            if status == "stop" or book in self._halted:
                 self._stop_book(book)
                 continue
             if left := states.get(book, {}).get("pause"):

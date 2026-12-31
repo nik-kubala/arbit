@@ -31,7 +31,7 @@ from .peer import Peer
 from .protocol import REQUEST
 from .schema import native, registered
 from .tests import BACK, MAC, fixture as sample
-from .worker import Gate, Producer
+from .worker import Gate, Producer, admit
 
 
 def fixture(at):
@@ -233,6 +233,195 @@ class PairHarness(unittest.TestCase):
             with self.assertRaises(requests.ConnectionError) as caught:
                 session.get("https://offline.invalid/", stream=True)
         return caught.exception
+
+
+class TerminalStop(PairHarness):
+    def deny(self, node, book):
+        self.gates[node].sites.write_text(json.dumps({"version": 1, "sites": {book: {"state": "denied_403"}}}))
+        self.assertEqual(self.gates[node].decision(book), ("stop", None))
+
+    @contextmanager
+    def stop_disk_full(self, book, *nodes):
+        original = Path.touch
+        failed = set()
+
+        def touch(path, *args, **kwargs):
+            if path in targets:
+                node = path.parent.name
+                # The writer must already have cancelled its lease before any failed write.
+                self.assertIn(book, self.peers[node]._halted)
+                lane = self.peers[node]._lanes.get(book)
+                self.assertFalse(lane and lane.fence)
+                failed.add(path)
+                raise OSError(errno.ENOSPC, "full")
+            return original(path, *args, **kwargs)
+
+        targets = {self.root / node / f"{book}.stop" for node in nodes}
+        with patch.object(Path, "touch", touch):
+            yield
+        self.assertEqual(failed, targets)
+        self.assertFalse(any(path.exists() for path in targets))
+
+    def paid_permit(self, node, book):
+        def paid():
+            return sum(p._lanes[book].paid for p in self.peers.values() if book in p._lanes)
+
+        before = paid()
+        client, server = socket.socketpair()
+        with client, server:
+            client.sendall(f"permit {book}\n".encode())
+            admit(server, self.workers[node])
+            server.shutdown(socket.SHUT_WR)
+            reply = client.recv(16)
+        self.assertIn(reply, (b"ok\n", b""))
+        self.assertEqual(paid() - before, int(bool(reply)))
+        return bool(reply)
+
+    def test_denial_fences_paid_partner_with_and_without_stop_disk_full(self):
+        root = self.root
+        for origin, book, full in itertools.product((MAC, BACK), (self.primary, "nike"), (True, False)):
+            with self.subTest(origin=origin, book=book, full=full):
+                self.new_pair(Path(tempfile.mkdtemp(dir=root)))
+                self.guarded_pair()
+                partner = BACK if origin == MAC else MAC
+                owner, = self.owners(book)
+                old = self.workers[owner][book].lease["fence"]
+                self.assertTrue(any(key == book and node == owner for _, node, key in self.starts))
+                self.deny(origin, book)
+                self.assertEqual(self.gates[partner].decision(book)[0], "ready")
+                tasks = (self.peers[MAC].discover, self.workers[MAC][book].heartbeat,
+                         self.workers[BACK][book].heartbeat)
+                retry, grants, errors = {}, [], 0
+                failed_nodes = (origin,) if full else ()
+                with self.stop_disk_full(book, *failed_nodes):
+                    # Independent supervisor retries: a failing task must not hide a solo grant.
+                    for tick in range(64):
+                        self.now += .25
+                        for i, task in enumerate(tasks):
+                            if tick >= retry.get(i, 0):
+                                try:
+                                    task()
+                                except OSError as exc:
+                                    self.assertEqual(exc.errno, errno.ENOSPC)
+                                    errors += 1
+                                    retry[i] = tick + 5
+                        self.assertEqual(self.link, "up")
+                        self.assertFalse(self.paid_permit(origin, book))
+                        if self.paid_permit(partner, book):
+                            grants.append((tick + 1) * .25)
+                            self.workers[partner][book].pump()
+                    self.assertEqual(grants, [])
+                    self.assertEqual(errors, 0)
+                    self.assertTrue((self.root / partner / f"{book}.stop").is_file())
+                    self.assertFalse(self.workers[owner][book].valid(old))
+                    for peer in self.peers.values():
+                        self.assertTrue(peer._session)
+                        self.assertEqual(peer._states()[book]["status"], "stop")
+                self.gates[origin].sites.write_text('{"version":1,"sites":{}}')
+                self.assertNotIn(book, self.step())
+                self.assertTrue((self.root / origin / f"{book}.stop").is_file())
+
+    def test_lease_delivers_stop_between_probes_and_retries_without_gate_or_partner(self):
+        self.guarded_pair()
+        book = "nike"
+        worker = self.workers[BACK][book]
+        old = worker.lease["fence"]
+        self.deny(MAC, book)
+        with self.stop_disk_full(book, MAC, BACK):
+            self.workers[MAC][book].heartbeat()
+            self.assertFalse(worker.valid(old))
+            self.assertFalse(self.paid_permit(BACK, book))
+            self.gates[MAC].sites.write_text('{"version":1,"sites":{}}')
+            self.link = "down"
+            self.now += 25
+            for peer in self.peers.values():
+                self.assertEqual(peer._states()[book]["status"], "stop")
+        # The receiver has never seen a local denial. Only its latch can force this retry.
+        self.assertNotIn(book, self.step((BACK,)))
+        self.assertTrue((self.root / BACK / "nike.stop").is_file())
+
+    def test_restart_in_partition_with_both_stop_writes_still_failing(self):
+        self.guarded_pair()
+        book = "nike"
+        self.peers[MAC].local("pause", dict(book=book, seconds=2))
+        self.deny(BACK, book)
+        with self.stop_disk_full(book, MAC, BACK):
+            self.peers[MAC].discover()
+            for peer in self.peers.values():
+                self.assertEqual(peer._states()[book]["status"], "stop")
+            self.link = "down"
+            self.gates[BACK].sites.write_text('{"version":1,"sites":{}}')
+            for node in (MAC, BACK):
+                self.boot(node)
+            self.now += 25
+            other = set()
+            for _ in range(32):
+                grants = self.step()
+                self.assertNotIn(book, grants)
+                other.update(grants)
+            self.assertIn(self.primary, other)
+            for peer in self.peers.values():
+                self.assertEqual(peer._states()[book]["status"], "stop")
+        self.assertNotIn(book, self.step())
+        for node in (MAC, BACK):
+            self.assertTrue((self.root / node / "nike.stop").is_file())
+            self.boot(node)
+        self.now += 25
+        self.link = "up"
+        for _ in range(12):
+            self.assertNotIn(book, self.step())
+
+    def test_dangling_stop_marker_is_a_veto_without_following_it(self):
+        self.paired()
+        marker = self.root / BACK / "nike.stop"
+        marker.symlink_to("missing")
+        self.boot(BACK)
+        self.now += 25
+        for _ in range(12):
+            self.assertNotIn("nike", self.step())
+        self.assertTrue(marker.is_symlink())
+        self.assertFalse(marker.exists())
+        self.assertTrue((self.root / MAC / "nike.stop").is_file())
+
+    def test_interrupted_fallback_cannot_hide_stop_or_allow_solo_after_restart(self):
+        self.guarded_pair()
+        book = "nike"
+        self.deny(BACK, book)
+        with self.stop_disk_full(book, BACK), patch.object(os, "pwrite", side_effect=OSError(errno.ENOSPC, "full")):
+            self.peers[MAC].discover()
+            self.assertTrue((self.root / MAC / "nike.stop").is_file())
+            self.assertEqual(self.peers[BACK]._states()[book]["status"], "stop")
+        # Neither the original gate nor the peer is available to recover the lost bytes.
+        self.gates[BACK].sites.write_text('{"version":1,"sites":{}}')
+        self.link = "down"
+        self.boot(BACK)
+        self.now += 25
+        for _ in range(16):
+            self.assertNotIn(book, self.step((BACK,)))
+        self.link = "up"
+        for _ in range(4):
+            self.assertNotIn(book, self.step())
+        self.assertTrue((self.root / BACK / "nike.stop").is_file())
+
+    def test_unknown_stop_journal_isolated_and_real_denial_still_wins(self):
+        self.guarded_pair()
+        path = self.root / MAC / "nike.stop.pending"
+        path.write_bytes(b"st")
+        self.boot(MAC)
+        self.now += 25
+        other = set()
+        for _ in range(16):
+            grants = self.step()
+            self.assertNotIn("nike", grants)
+            other.update(grants)
+        self.assertIn(self.primary, other)
+        self.assertEqual(self.peers[MAC]._states()["nike"]["status"], "hold")
+        self.assert_no_stop("nike")
+        self.deny(MAC, "nike")
+        with self.stop_disk_full("nike", MAC):
+            self.peers[MAC].discover()
+            self.assertTrue((self.root / BACK / "nike.stop").is_file())
+        self.assertEqual(path.read_bytes(), b"st")
 
 
 class Failover(PairHarness):

@@ -1,9 +1,11 @@
 """Offline regressions for the two local PREMATCH views."""
+import errno
 import json
 import os
 import socket
 import threading
 from dataclasses import replace
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -365,6 +367,19 @@ class GateBoundary(Harness):
         self.t += 4
         self.assertFalse(self.lease(BACKSTOP)["fence"])
         self.assertTrue((self.root / (BOOK + ".stop")).exists())
+
+    def test_stop_retry_after_single_authority_loses_one_denial_signal(self):
+        lease = self.worker.lease
+        self.t += .5
+        with patch.object(Path, "touch", side_effect=OSError(errno.ENOSPC, "full")):
+            self.assertFalse(self.lease(BACKSTOP, status="stop")["fence"])
+            self.assertFalse(self.permit(lease))
+        self.t += 4
+        self.assertFalse(self.lease()["fence"])
+        self.assertTrue((self.root / (BOOK + ".stop")).is_file())
+        self.auth = self.reset()
+        self.t += 22
+        self.assertFalse(self.lease(BACKSTOP)["fence"])
 
     def test_authority_approval_loss_blocks_both_without_permanent_access_stop(self):
         self.auth = Authority(self.root, self.gate, clock=lambda: self.t, monotonic=lambda: self.t)

@@ -17,6 +17,9 @@ Pred zmenou prečítaj [protokol a návrat](../../docs/COOPERATIVE_PREMATCH.md) 
 - `pause.py`: pri chybe zápisu časovača odvolaj prenájom a hlás `hold` do obnovy zápisu. Chyba disku
   nesmie vytvoriť STOP. Over oba uzly, reštart s dlhším `.pending` než `.pause` a izoláciu poškodenej
   stávkovky. Neznámy záznam nesmie prepísať nová pauza ani uvoľniť `ready`.
+- `stop.py`: skutočný STOP odvolá prenájom pred zápisom. Aj pri ENOSPC musí cez `lease` alebo `hello`
+  doraziť partnerovi. Zachovaj `.stop` aj `.stop.pending`; over oba smery, platené povolenia a reštart
+  bez spojenia cez `surebet.coop.tests_failover.TerminalStop`.
 - `schema.py` a `protocol.py` kontrolujú oba smery. Iba verejné ceny, odtlačky, časy, stav a rozdelenie práce.
   Žiadny voľný text, interné ID kandidátov, `extra`, adresy ani tajomstvá. Význam a pravidlá trhu vždy pochádzajú
   z lokálneho `Catalogue`. `Mirror` nemá právomoc prideliť prenájom ani povoliť požiadavku.

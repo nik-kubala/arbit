@@ -20,7 +20,7 @@ do izolovaného procesu. Cesty, protokoly overenia a surové profily ostávajú 
 | Area | Guide |
 |---|---|
 | Collection, ingestion, matching, odds freshness: `surebet/bookmakers/`, `surebet/ingestion/`, `surebet/cdp_gateway/`, `tools/bet365-cdp/` | `surebet/bookmakers/AGENTS.md` |
-| Kooperatívny PREMATCH, prenájmy a obnova pauzy `coop/3` po chybe zápisu | `surebet/coop/AGENTS.md` |
+| Kooperatívny PREMATCH, prenájmy, pauza a trvalý STOP `coop/3` pri chybe zápisu | `surebet/coop/AGENTS.md` |
 | Bet execution, settlement, Phase B brokers: `surebet/execution/`, `surebet/settlement*.py`, `deploy/phase-b/`, `formal/` | `surebet/execution/AGENTS.md` |
 
 **Precedence:** the owner's explicit task → this file and the subsystem guides → other docs. Verified code and

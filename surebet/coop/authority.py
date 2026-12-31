@@ -16,6 +16,7 @@ from ..ingestion.registry import infos
 from ..ingestion.transport.http import PaidResponse, PaidStart
 from .markets import MAX_AGE, Catalogue, bounds, conflicts, translate
 from .schema import identifier, native, number, registered, require, validate
+from .stop import StopMarker
 from .view import Check, LocalView
 
 PRIMARY, BACKSTOP = "mac-mini", "proxmox2"
@@ -185,6 +186,7 @@ class Authority(LocalView):
         self._mono = monotonic
         self._boot, self._origin = monotonic(), clock()
         self._halted = set()
+        self._stop_markers = {}
         self._holds = set()
         self._clock_fault = False
 
@@ -204,9 +206,7 @@ class Authority(LocalView):
         return self._checked_cap(book, now, *policy(self.ceiling, book))
 
     def _checked_cap(self, book, now, status, cap):
-        if status == "stop":
-            self._stop_book(book)
-        if status != "ready":
+        if self._stop_veto(book, status) or status != "ready":
             cap = None
         elapsed = self._mono() - self._boot
         drift = abs(now - self._origin - elapsed) > .25
@@ -214,9 +214,7 @@ class Authority(LocalView):
             logging.getLogger(__name__).warning("coop: clock_drift")
         self._clock_fault = drift
         # Cold drain covers the smallest supported ceiling (.05/s), lease and replay TTL.
-        if (elapsed < COLD_DRAIN or drift
-                or book in self._halted or (self.state / (book + ".stop")).exists() or self._held(book)
-                or not number(cap) or not .05 <= cap <= 100):
+        if (elapsed < COLD_DRAIN or drift or not number(cap) or not .05 <= cap <= 100 or self._held(book)):
             self._revoke(book)
             return None
         return cap
@@ -230,15 +228,26 @@ class Authority(LocalView):
             lane.fence = ""
             self.feed.clear(book)
 
+    def _stop_marker(self, book):
+        if book not in self._stop_markers:
+            self._stop_markers[book] = StopMarker(self.state, book)
+        return self._stop_markers[book]
+
+    def _stop_veto(self, book, status):
+        if status != "stop" and book not in self._halted:
+            veto = self._stop_marker(book).status()
+            if veto != "stop":
+                return veto
+        self._stop_book(book)
+        return "stop"
+
     def _stop_book(self, book):
         self._halted.add(book)
         self._revoke(book)
-        path = self.state / (book + ".stop")
-        if not path.exists():
-            path.touch(exist_ok=False)
+        self._stop_marker(book).persist(self._mono())
 
     def _veto(self, book, node, status):
-        if status == "stop":
+        if status == "stop" or book in self._halted:
             self._stop_book(book)
         elif status == "hold":
             # A reported veto survives a disconnect and an authority restart.

@@ -145,9 +145,17 @@ výlučné vlastníctvo, plný výkon aj automatické prevzatie v oboch smeroch.
   Nečitateľný či neúplný záznam alebo osamotený `.pause.tmp` bez doloženej dĺžky
   (`pause_record_unknown`) blokuje danú stávkovku do ručného preverenia na oboch uzloch.
   Pred ďalším štartom zachovaj všetky súbory a over posledné hlásenie producenta.
-- Explicitný zákaz, STOP a neznáme zdravie producenta majú prednosť: `stop` odvolá prenájom
-  a autorita uloží `state/<book>.stop`. Bez automatickej obnovy. Pri súčasnom výpadku spojenia
-  a novom zákaze na druhom stroji nemožno garantovať doručenie zákazu. Pred obnovou over oba uzly.
+- Explicitný zákaz, STOP a neznáme zdravie producenta majú prednosť. Autorita okamžite zablokuje
+  stávkovku a odvolá prenájom pred zápisom `state/<book>.stop`. Aj pri chybe zápisu (`stop_write_failed`)
+  zostáva `stop` v pamäti. Pri prevzatí ho Mac hlási aj cez `lease`, oba uzly cez `hello`.
+  Zápis opakujú pri ďalších kontrolách aj po zmiznutí pôvodného dôvodu. Bez automatickej obnovy.
+- Pred prvým povolením pripraví autorita samostatný `state/<book>.stop.pending` (`idle` a nový riadok).
+  Ak zápis `.stop` zlyhá, do pripraveného súboru uloží `stop` a nový riadok. Po reštarte stačí
+  na STOP tento záznam alebo samotná prítomnosť `.stop` vrátane neplatného odkazu.
+  Neúplný či nečitateľný denník (`stop_record_unknown`) blokuje danú stávkovku do ručného preverenia.
+  Zachovaj oba súbory aj pri návrate na staršiu verziu; pred návratom over každý STOP aj v `.stop`.
+  Ak zlyhá aj denník a pred doručením partnerovi sa stratí pamäť, zákaz nemusí byť doložiteľný.
+  Pri výpadku spojenia sa nový zákaz nemusí doručiť. Pred obnovou over oba uzly.
 
 ## Hranica siete
 

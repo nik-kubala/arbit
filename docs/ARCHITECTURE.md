@@ -180,7 +180,8 @@ Produkcia na `proxmox2` dnes **nebeží z jedného commitu**, ale zo skladačky 
 Voliteľný [kooperatívny PREMATCH](COOPERATIVE_PREMATCH.md) pridáva `surebet.coop` medzi lokálny export producenta a Scanner.
 V základnom režime `coop/3` prideľuje výhradné prenájmy a spoločný rozpočet iba proxmox2, Mac mini má prednosť. Voliteľné prevzatie pri výpadku
 delí prednosť po stávkovkách a pri strate spojenia necháva každému uzlu iba jeho podiel rozpočtu.
-`surebet/coop/pause.py` obnovuje spoločné časovače podľa stávkovky a pôvodcu. Každý Scanner číta vlastný lokálny
+`surebet/coop/pause.py` obnovuje spoločné časovače podľa stávkovky a pôvodcu. `surebet/coop/stop.py` uchováva
+trvalé zákazy oddelene. Aj pri chybe zápisu autorita odvolá prenájom a hlási STOP. Každý Scanner číta vlastný lokálny
 OddsStore; význam trhu vyžaduje miestnu šablónu. Predvolene vypnuté, overené offline.
 
 ```mermaid
