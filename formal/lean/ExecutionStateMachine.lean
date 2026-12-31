@@ -4670,11 +4670,230 @@ theorem storno_confirmed_refund_timing (m m' : ExecMachine) (ev : ExecEvent)
     and_assoc] at vc vl
   exact ⟨cp, lr, hc, hl, vc.1, vl.1, distinct, vl.2.2.2.2.1, vc.2.2.2.2.1, vl.2.2.2.2.2.2.1⟩
 
+/-! Physical dispatch refinement (milliseconds). `execStep` authorizes an
+    intent; this second transition consumes it. Native keys and approved cents
+    travel together in execution order. The caller supplies the SQL/RPC proof,
+    current account/STOP state and durable ledger veto. No DOM authenticity,
+    transport delivery or storage durability is inferred from this model. -/
+
+structure PressPlan where
+  reservation : Nat
+  policy : Nat
+  first : NativeSelection
+  second : NativeSelection
+  firstIntent : Nat
+  secondIntent : Nat
+  firstCents : Nat
+  secondCents : Nat
+  deriving DecidableEq
+
+/-- A unique explicit answer and independently observed terms for the pressed
+    order. Overfill is a fact, even though it cannot authorize the next leg. -/
+structure PressReceipt where
+  order : PendingOrder
+  second : Bool
+  presses : Nat
+  answer : ProviderAnswer
+  terms : SubmissionTerms
+  providerAt : Nat
+  activated : Bool
+  ticketUntil : Nat
+
+def receiptBinds (p : PressPlan) (second : Bool) (r : PressReceipt) (now : Nat) : Bool :=
+  decide (r.second = second ∧ r.presses = 1 ∧
+    r.order.selection = some (if second then p.second else p.first) ∧
+    r.answer.selection = r.order.selection ∧ r.answer.intent = r.order.intent ∧
+    r.answer.kind = .fill ∧ r.answer.terms = some r.terms ∧
+    0 < r.terms.ticket ∧ 0 < r.terms.cents ∧ 1 < r.terms.price ∧
+    0 < r.order.submitted ∧ r.order.submitted ≤ r.terms.accepted ∧
+    r.terms.accepted ≤ r.providerAt ∧ r.providerAt ≤ r.answer.observed ∧ r.answer.observed ≤ now ∧
+    r.order.intent = (if second then p.secondIntent else p.firstIntent))
+
+def observedFill (p : PressPlan) (second : Bool) (rows : List PressReceipt) (now : Nat) :
+    Option (Nat × Bool) :=
+  match rows with
+  | [r] =>
+    if receiptBinds p second r now then
+      some (r.terms.cents, decide ((if second then p.secondCents else p.firstCents) < r.terms.cents))
+    else none
+  | _ => none
+
+theorem physical_fill_bound_both_legs (p : PressPlan) (second : Bool)
+    (rows : List PressReceipt) (now actual : Nat) (incident : Bool)
+    (h : observedFill p second rows now = some (actual, incident)) :
+    ∃ r, rows = [r] ∧ receiptBinds p second r now = true ∧
+      r.answer.terms = some r.terms ∧ actual = r.terms.cents ∧
+      incident = decide ((if second then p.secondCents else p.firstCents) < actual) := by
+  cases rows with
+  | nil => simp [observedFill] at h
+  | cons r rest =>
+    cases rest with
+    | cons => simp [observedFill] at h
+    | nil =>
+      simp only [observedFill] at h
+      split at h
+      · rename_i bound
+        have terms := bound
+        simp only [receiptBinds, decide_eq_true_eq] at terms
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        exact ⟨r, rfl, bound, terms.2.2.2.2.2.2.1, h.1.symm, by rw [← h.1]; exact h.2.symm⟩
+      · contradiction
+
+structure PressLimits where
+  plan : Nat
+  preparation : Nat
+  priorStorno : Nat
+  start1 : Nat
+  start2 : Nat
+  other : Nat  -- minimum of publication, prices, identity and other binding limits
+  window : Nat
+  reserve : Nat
+  confirmed2 : Nat
+
+def firstPressEnd (d : PressLimits) : Nat :=
+  min d.plan (min d.preparation (min d.start1 (min d.start2 d.other)))
+
+def protectionEnd (d : PressLimits) (r : PressReceipt) : Nat :=
+  min d.plan (min d.preparation (min d.priorStorno
+    (min r.ticketUntil (min (r.terms.accepted + d.window) d.start1))))
+
+def secondPressEnd (d : PressLimits) (r : PressReceipt) : Nat :=
+  min (protectionEnd d r - d.reserve) (min d.start2 (min (d.confirmed2 + 15000) d.other))
+
+/-- Wall and local elapsed times at binding, authorization, return from proof
+    and final dispatch. Each sample can only shorten the monotonic deadline. -/
+structure PressSample where
+  journalMax : Nat
+  boundWall : Nat
+  boundMono : Nat
+  authWall : Nat
+  authMono : Nat
+  proofWall : Nat
+  proofMono : Nat
+  wall : Nat
+  mono : Nat
+  authorized : Bool
+  stopped : Bool
+  alreadyPressed : Bool
+  generation : Nat
+  resolved : Nat
+  incident : Bool
+  exposureKnown : Bool
+
+def pressOpen (s : PressSample) (limit : Nat) : Bool :=
+  decide (s.authorized = true ∧ s.stopped = false ∧ s.alreadyPressed = false ∧
+    s.generation = s.resolved ∧ s.incident = false ∧ s.exposureKnown = true ∧
+    0 < s.journalMax ∧ s.journalMax ≤ s.authWall ∧
+    s.boundWall ≤ s.authWall ∧ s.authWall ≤ s.proofWall ∧ s.proofWall ≤ s.wall ∧
+    s.boundMono ≤ s.authMono ∧ s.authMono ≤ s.proofMono ∧ s.proofMono ≤ s.mono ∧
+    s.wall < limit ∧ s.mono < s.authMono + 500 ∧
+    s.boundWall + (s.mono - s.boundMono) < limit ∧
+    s.authWall + (s.mono - s.authMono) < limit ∧ s.proofWall + (s.mono - s.proofMono) < limit)
+
+theorem physical_clock_and_stop (s : PressSample) (limit : Nat) (h : pressOpen s limit = true) :
+    s.stopped = false ∧ s.alreadyPressed = false ∧ s.generation = s.resolved ∧
+    s.incident = false ∧ s.exposureKnown = true ∧ s.journalMax ≤ s.wall ∧ s.wall < limit ∧
+    s.mono < s.authMono + 500 ∧ s.boundWall + (s.mono - s.boundMono) < limit ∧
+    s.authWall + (s.mono - s.authMono) < limit ∧ s.proofWall + (s.mono - s.proofMono) < limit := by
+  simp only [pressOpen, decide_eq_true_eq] at h
+  have ⟨_, stop, single, gen, inc, known, _, journal, _, auth, proof, _, _, _,
+    wall, half, initial, started, checked⟩ := h
+  exact ⟨stop, single, gen, inc, known, by omega, wall, half, initial, started, checked⟩
+
+/-- A generic answer cannot mint Leg 1 protection. Only the single bound
+    receipt with the actual journaled terms can enable a second press. -/
+def pressLimit (m : ExecMachine) (p : PressPlan) (d : PressLimits)
+    (rows : List PressReceipt) (now : Nat) : Option Nat :=
+  match m.state, rows with
+  | .leg1Submitting, [] => some (firstPressEnd d)
+  | .leg2Submitting, [r] =>
+    if receiptBinds p false r now = true ∧ r.activated = true ∧
+       r.terms.ticket = m.leg1TicketId ∧ r.terms.accepted = m.leg1AcceptedAt ∧
+       r.terms.cents = m.leg1AcceptedCents ∧ r.terms.cents = p.firstCents ∧
+       p.secondCents = m.leg2RecalcCents ∧ 0 < d.window ∧ 0 < d.reserve ∧
+       r.terms.accepted ≤ d.confirmed2 ∧ d.confirmed2 ≤ now then
+      some (secondPressEnd d r)
+    else none
+  | _, _ => none
+
+def physicalPress (m : ExecMachine) (planned fresh : PressPlan) (d : PressLimits)
+    (rows : List PressReceipt) (s : PressSample) : Option PressSample :=
+  if planned = fresh ∧ planned.firstCents = m.plannedLeg1Cents ∧
+     0 < planned.firstCents ∧ 0 < planned.secondCents then
+    match pressLimit m planned d rows s.wall with
+    | some limit => if pressOpen s limit then some { s with alreadyPressed := true } else none
+    | none => none
+  else none
+
+theorem physical_dispatch_once (m : ExecMachine) (p q : PressPlan) (d : PressLimits)
+    (rows : List PressReceipt) (s t : PressSample)
+    (h : physicalPress m p q d rows s = some t) :
+    p = q ∧ p.firstCents = m.plannedLeg1Cents ∧ t.alreadyPressed = true ∧
+    ∃ limit, pressLimit m p d rows s.wall = some limit ∧ pressOpen s limit = true := by
+  unfold physicalPress at h
+  split at h
+  · rename_i bound
+    cases hl : pressLimit m p d rows s.wall with
+    | none => simp [hl] at h
+    | some limit =>
+      cases ho : pressOpen s limit with
+      | false => simp [hl, ho] at h
+      | true =>
+        simp [hl, ho] at h
+        subst t
+        exact ⟨bound.1, bound.2.1, rfl, limit, by simp [hl], ho⟩
+  · contradiction
+
+theorem first_physical_press_bounds (m : ExecMachine) (p q : PressPlan) (d : PressLimits)
+    (rows : List PressReceipt) (s t : PressSample) (phase : m.state = .leg1Submitting)
+    (h : physicalPress m p q d rows s = some t) :
+    s.wall < d.plan ∧ s.wall < d.preparation ∧ s.wall < d.start1 ∧
+    s.wall < d.start2 ∧ s.wall < d.other := by
+  have ⟨_, _, _, limit, found, clock⟩ := physical_dispatch_once m p q d rows s t h
+  have timely := (physical_clock_and_stop s limit clock).2.2.2.2.2.2.1
+  cases rows with
+  | cons => simp [pressLimit, phase] at found
+  | nil =>
+    simp [pressLimit, phase, firstPressEnd] at found
+    omega
+
+theorem second_physical_press_bounds (m : ExecMachine) (p q : PressPlan) (d : PressLimits)
+    (rows : List PressReceipt) (s t : PressSample) (phase : m.state = .leg2Submitting)
+    (h : physicalPress m p q d rows s = some t) :
+    ∃ r, rows = [r] ∧ receiptBinds p false r s.wall = true ∧ r.activated = true ∧
+      r.terms.cents = m.leg1AcceptedCents ∧ r.terms.cents = p.firstCents ∧
+      p.secondCents = m.leg2RecalcCents ∧ 0 < d.reserve ∧
+      r.terms.accepted ≤ d.confirmed2 ∧ d.confirmed2 ≤ s.wall ∧
+      s.wall + d.reserve < protectionEnd d r ∧ s.wall < d.start2 ∧
+      s.wall < d.confirmed2 + 15000 ∧ s.wall < d.other := by
+  have ⟨_, _, _, limit, found, clock⟩ := physical_dispatch_once m p q d rows s t h
+  have timely := (physical_clock_and_stop s limit clock).2.2.2.2.2.2.1
+  cases rows with
+  | nil => simp [pressLimit, phase] at found
+  | cons r rest =>
+    cases rest with
+    | cons => simp [pressLimit, phase] at found
+    | nil =>
+      simp only [pressLimit, phase] at found
+      split at found
+      · rename_i ok
+        have ⟨bound, active, _, _, actual, full, hedge, _, reserve, fresh, seen⟩ := ok
+        cases found
+        unfold secondPressEnd at timely
+        exact ⟨r, rfl, bound, active, actual, full, hedge, reserve, fresh, seen,
+          by omega, by omega, by omega, by omega⟩
+      · contradiction
+
 end Surebet.ExecutionStateMachine
 
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
 
 #print axioms Surebet.ExecutionStateMachine.state_machine_cardinality
+#print axioms Surebet.ExecutionStateMachine.physical_fill_bound_both_legs
+#print axioms Surebet.ExecutionStateMachine.physical_clock_and_stop
+#print axioms Surebet.ExecutionStateMachine.physical_dispatch_once
+#print axioms Surebet.ExecutionStateMachine.first_physical_press_bounds
+#print axioms Surebet.ExecutionStateMachine.second_physical_press_bounds
 #print axioms Surebet.ExecutionStateMachine.fill_activation_requires_evidence
 #print axioms Surebet.ExecutionStateMachine.conditional_no_ticket_limit
 #print axioms Surebet.ExecutionStateMachine.submit_selection_exact

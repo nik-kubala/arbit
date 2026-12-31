@@ -200,7 +200,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         typeof form.noValidate === 'boolean' && destination() === originalDestination;
     // A SPA can reprice siblings without changing the submit button. Keep this
     // snapshot inside the renderer: only booleans may cross the CDP boundary.
-    let slip, originalSlip, watcher, expires;
+    let slip, originalSlip, watcher, expires, slipWall, slipMono, slipUntil;
     let stornoUntil, stornoWall, stornoMonotonic;
     function invalidateSlip() {
         rejected = true;
@@ -208,6 +208,16 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
     }
     const wager = () => JSON.stringify([slip.innerText, slip.innerHTML,
         Array.from(slip.querySelectorAll('input,textarea,select'), n => [n.value, n.checked])]);
+    // CDP delivery can lag the client check. Use only this renderer's clock,
+    // including at pointerdown, click and native form submission.
+    const timely = () => {
+        const mono = performance.now(), wall = Date.now();
+        if (!(slipWall <= wall && wall < expires && slipMono <= mono && mono < slipUntil)) return false;
+        slipWall = wall;
+        slipMono = mono;
+        slipUntil = Math.min(slipUntil, mono + (expires - wall));
+        return true;
+    };
     const valid = () => {
         if (stornoUntil !== undefined) {
             const wall = Date.now();
@@ -217,7 +227,7 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
             }
             stornoWall = wall;
         }
-        if (slip && (rejected || Date.now() >= expires || watcher.takeRecords().length || !slip.isConnected || wager() !== originalSlip)) {
+        if (slip && (rejected || !timely() || watcher.takeRecords().length || !slip.isConnected || wager() !== originalSlip)) {
             invalidateSlip();
             return false;
         }
@@ -232,8 +242,13 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
                 getComputedStyle(n).opacity === '0') return false;
             n = n.parentElement;
         }
-        return !n && getComputedStyle(el).visibility === 'visible' &&
+        const visible = !n && getComputedStyle(el).visibility === 'visible' &&
             getComputedStyle(el).pointerEvents !== 'none';
+        if (slip && !timely()) {
+            invalidateSlip();
+            return false;
+        }
+        return visible;
     };
     const editable = () => valid() && (parent || (safeField(el) && !el.readOnly));
     const focused = () => !rejected && editable() && document.activeElement === el && document.hasFocus();
@@ -361,7 +376,10 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
             return valid();
         }
         if (Number.isFinite(op?.bindSlip) && !slip && !armed && !parent && node?.isConnected) {
-            expires = op.bindSlip * 1000;
+            expires = Math.floor(op.bindSlip * 1000);
+            slipMono = performance.now();
+            slipWall = Date.now();
+            slipUntil = slipMono + (expires - slipWall);
             slip = node;
             // Reject even transient repaint/revert between asynchronous final reads.
             watcher = new MutationObserver(invalidateSlip);
@@ -386,7 +404,10 @@ _FENCE_JS = r"""(el, [x, y, parent]) => {
         clearTimeout(timer);
         // A suspended CDP client may still send mouseReleased after the timeout.
         // Keep rejecting events until explicit teardown, never detach on timeout.
-        if (slip) expires = Math.min(expires, Date.now() + 500);
+        if (slip) {
+            expires = Math.min(expires, slipWall + 500);
+            slipUntil = Math.min(slipUntil, slipMono + 500);
+        }
         if (stornoUntil !== undefined) timer = setTimeout(() => { rejected = true; }, 6500);
         else timer = slip ? setTimeout(invalidateSlip, 500) : setTimeout(stop, 6500);
         for (const name of watched)
@@ -1776,6 +1797,7 @@ class ActiveCdpElement:
             if node._call_on_remote('function(proof,op){return proof(op,this)}',
                                     [{'objectId': self._proof}, {'value': command}]) is not True:
                 return False
+        self._wager_deadline = deadline
         return True
 
     def bind_storno_deadline(self, deadline: float, remaining_ms: int) -> bool:
@@ -1851,15 +1873,34 @@ class ActiveCdpElement:
                 raise BrowserDriverError("Page changed or access denied before press")
             # The page fence validates the exact target again on each trusted event.
             # Keep all CDP reads before the final synchronous publication proof.
-            trace = getattr(self, 'submit_trace', None)
-            if trace is not None and (not trace.authorize() or (guard is not None and not guard())
-                                      or not trace.before_press()):
-                self._command('cancel')
-                raise ElementClickInterceptedError('Submit proof expired', reason='proof-expired', cx=cx, cy=cy)
             args = {"x": cx, "y": cy, "button": "left", "clickCount": 1}
+            pressed = {"type": "mousePressed", **args}
+            trace = getattr(self, 'submit_trace', None)
+            bound = getattr(self, "_wager_deadline", None)
+            if trace is not None or bound is not None:
+                allowed = False
+                if trace is None or trace.contract is None or bound != trace.contract.press_deadline_at:
+                    if trace is not None:
+                        trace.deny("press_deadline_missing")
+                elif trace.authorize():
+                    # The proof can block on RPC/SQL. Re-read the current guard,
+                    # then let before_press check STOP and sample both clocks last.
+                    current = getattr(self._driver, "_input_guard", None)
+                    try:
+                        allowed = ((current is None and guard is None) or
+                                   (current is not None and current() is True))
+                    except Exception:
+                        allowed = False
+                    if not allowed:
+                        trace.deny("press_stopped")
+                    else:
+                        allowed = trace.before_press()
+                if not allowed:
+                    self._command('cancel')
+                    raise ElementClickInterceptedError('Submit proof expired', reason='proof-expired', cx=cx, cy=cy)
             try:
                 try:
-                    send(method, {"type": "mousePressed", **args})
+                    send(method, pressed)
                 except Exception:
                     with suppress(Exception):
                         self._command("cancel")
