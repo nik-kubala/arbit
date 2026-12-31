@@ -639,6 +639,95 @@ class TestSQLiteTelemetryExtraction(TelemetryFixtures, unittest.TestCase):
                     if group.n_market_ended:
                         self.assertEqual(group.survival_at_6s, 0.9 if confirmed else None)
 
+    def test_legacy_price_exit_survives_writer_timestamp_clamp(self) -> None:
+        # A legacy summary omits the confirmation field. The old writer stored
+        # last=max(last_seen, invalid_at), even when the price ended earlier.
+        with tempfile.TemporaryDirectory() as td:
+            arb, pilot, _ = self._seed_dbs(Path(td))
+            for delay, first_only in ((0, False), (20, False), (0, True)):
+                with self.subTest(delay=delay, first_only=first_only):
+                    with closing(sqlite3.connect(arb)) as db, db:
+                        db.execute("UPDATE episodes SET ended=since+2, last=since+2+?, state='invalid' "
+                                   "WHERE end_kind='ended'", (delay,))
+                        if first_only:
+                            db.execute("UPDATE episodes SET latest_summary=? WHERE end_kind='ended'",
+                                       (_zblob({"legs": []}),))
+                    snap = extract_from_local_sqlite(arb, pilot)
+                    self._assert_parity(arb, pilot, None, snap)
+                    pair = snap.pair_stats["FortunaSK", "NikeSK"]
+                    self.assertEqual((pair.n_market_ended, pair.n_right_censored), (1, 1))
+                    self.assertEqual(snap.scanner_crosscheck["median_dur_ended_sec"], 2)
+                    self.assertEqual(pair.lifespan_ended_sec.p50, 2)
+                    self.assertEqual((pair.lifespan_lower_bound_sec.n, pair.lifespan_lower_bound_sec.p50),
+                                     (1, 20))  # only the active row has an independent last observation
+                    self.assertEqual(pair.survival_at_prep_exec.rate, 0.5)
+                    self.assertEqual(pair.survival_at_prep_exec.n, 2)
+                    self.assertEqual(pair.survival_at_total_horizon.rate, 0.5)
+                    self.assertIsNone(pair.survival_lower_bound_at_prep)
+                    self.assertEqual(snap.filter_funnel["km_excluded"], 0)
+
+    def test_mixed_legacy_and_confirmed_episode_risk_sets(self) -> None:
+        from surebet.inspector.arb_history import ArbHistory
+
+        with tempfile.TemporaryDirectory() as td:
+            _, pilot, _ = self._seed_dbs(Path(td))
+            arb = Path(td) / "mixed.sqlite"
+            history = ArbHistory(str(arb), clock=lambda: 1000)
+            try:
+                # The same key recurs. Keep the two newest closed episodes in
+                # the new format, one with proof and the other explicitly null.
+                for since, cause, end in ((100, "price_changed", 2), (200, "below_threshold", 8),
+                                          (300, "stream_unavailable", 30), (400, "censored_close", 30),
+                                          (500, "native_unavailable", 30), (600, "price_changed", 3),
+                                          (700, None, None)):
+                    legs = [dict(bookmaker=book, outcome=side) for book, side in
+                            (("NikeSK", "home"), ("FortunaSK", "away"))]
+                    if since == 500:
+                        legs = [dict(leg, confirmed_at=since+5+i) for i, leg in enumerate(legs)]
+                    rec = dict(key="same", active_since=since, last_seen=since+(20 if not cause else 1),
+                               sport="soccer", market="h2h", state="active", profit=2, legs=legs)
+                    if since == 500:
+                        rec["last_seen"] = since+7
+                    self.assertTrue(history.record("inspector", "A", "run", rec))
+                    if cause:
+                        closed = dict(rec, state="invalid", invalid_at=since+end, end_kind="ended",
+                                      end_cause=cause, censored=cause == "censored_close",
+                                      legs=[dict(leg, confirmed_at=None) for leg in legs])
+                        self.assertTrue(history.record("inspector", "A", "run", closed))
+            finally:
+                history.close()
+
+            def legacy(blob):
+                summary = json.loads(zlib.decompress(blob))
+                del summary["last_pair_confirmed_at"], summary["censored"]
+                return _zblob(summary)
+
+            with closing(sqlite3.connect(arb)) as db, db:
+                rows = db.execute("SELECT id, since, last, ended, first_summary, latest_summary "
+                                  "FROM episodes ORDER BY since").fetchall()
+                self.assertEqual([(r[1], r[2], r[3]) for r in rows], [
+                    (100, 102, 102), (200, 208, 208), (300, 330, 330), (400, 430, 430),
+                    (500, 530, 530), (600, 603, 603), (700, 720, None)])
+                db.executemany("UPDATE episodes SET first_summary=?, latest_summary=? WHERE id=?",
+                               [(legacy(first), legacy(latest), eid)
+                                for eid, since, _, _, first, latest in rows if since not in (500, 600)])
+            snap = extract_from_local_sqlite(arb, pilot)
+            self._assert_parity(arb, pilot, None, snap)
+            pair = snap.pair_stats["FortunaSK", "NikeSK"]
+            self.assertEqual((pair.n_all_2leg, pair.n_market_ended, pair.n_right_censored), (7, 3, 4))
+            self.assertEqual(snap.filter_funnel["feed_gap"], 2)
+            self.assertEqual((pair.lifespan_lower_bound_sec.n, pair.lifespan_lower_bound_sec.min_val,
+                              pair.lifespan_lower_bound_sec.max_val), (2, 5, 20))
+            # Two old outages censor at entry, not at invalidation. The explicit
+            # null is excluded. Four remain at t=2, then one censors at t=5.
+            self.assertEqual(snap.filter_funnel["km_excluded"], 1)
+            self.assertEqual(pair.survival_at_prep_exec.n, 6)
+            self.assertEqual(pair.survival_at_prep_exec.rate, 0.75)
+            self.assertEqual(pair.survival_at_total_horizon.rate, 0.375)
+            for groups in (snap.sport_stats, snap.market_family_stats):
+                group, = (g for g in groups if g.n_all_2leg)
+                self.assertEqual((group.survival_at_6s, group.survival_at_12s), (0.75, 0.375))
+
     def test_scanner_price_exit_also_counts_in_inspector(self) -> None:
         from surebet.inspector.arb_history import PRICE_MOVED_CAUSE
 

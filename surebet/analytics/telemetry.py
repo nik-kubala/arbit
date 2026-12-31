@@ -553,8 +553,11 @@ def _pair_survival_metrics(
     km = KaplanMeierCurve(km_obs)
     surv_prep = km.survival_ci_at(exec_prep_latency_sec)
     surv_horizon = km.survival_ci_at(exec_total_horizon_sec)
-    km_lb = KaplanMeierCurve([(d, True) for d in lb_durs])
-    surv_lb = km_lb.survival_at(exec_prep_latency_sec) if km_lb.n_total > 0 else None
+    # A bound computed only on rows retaining a confirmation can exceed the
+    # estimate for the full cohort when legacy price exits lack that timestamp.
+    surv_lb = None
+    if lb_durs and len(lb_durs) == km.n_total:
+        surv_lb = KaplanMeierCurve([(d, True) for d in lb_durs]).survival_at(exec_prep_latency_sec)
     if km.n_events > 0:
         t0 = max(0.0, exec_prep_latency_sec - gap_sec)
         s_t0 = km.survival_at(t0)
@@ -822,9 +825,12 @@ def extract_from_local_sqlite(
             if first_profit is not None:
                 pb["roi_all"].append(first_profit)
 
-            # Legacy 'last' can include invalidation. Never use that timestamp
-            # as a confirmation, or sum disconnected verification intervals.
-            observed = ls.get("last_pair_confirmed_at", last if not ended or (last and last < ended) else None)
+            # Only old snapshots omit the field. An explicit null in the new
+            # format means the episode has no proven two-selection observation.
+            legacy = "last_pair_confirmed_at" not in ls and "last_pair_confirmed_at" not in fs
+            observed = ls.get("last_pair_confirmed_at")
+            if legacy and last and (not ended or last < ended):
+                observed = last
             dur_last = (observed - since if since and observed and last and since <= observed <= last
                         and (not ended or observed <= ended) else None)
             dur_end = max(0.0, ended - since) if (since is not None and ended is not None) else None
@@ -871,13 +877,19 @@ def extract_from_local_sqlite(
                     pb["dur_all"].append(dur_last)
 
             if is_market_ended or is_right_censored:
-                # Require the same observation support for events and censoring.
-                # A known exit alone must not select a row into the KM risk set.
-                duration = dur_end if is_market_ended else dur_last
-                if dur_last is None or duration is None:
+                # The old writer clamped last to at least invalid_at. Detection
+                # still establishes entry and a price loss establishes exit.
+                # With no independent last sighting, censor at entry instead of
+                # crediting time through a feed gap or administrative close.
+                follow_up = dur_last
+                if legacy and since and ended and last and since <= ended <= last:
+                    follow_up = 0.0
+                if follow_up is None:
                     funnel_counts["km_excluded"] += 1
                 else:
-                    pb["dur_lb"].append(dur_last)
+                    duration = dur_end if is_market_ended else follow_up
+                    if dur_last is not None:
+                        pb["dur_lb"].append(dur_last)
                     for bucket in (pb, sb, mb):
                         bucket["km_obs"].append((duration, is_market_ended))
 
@@ -1657,7 +1669,10 @@ try:
         s0, s1 = lmap[p[0]]["stake"], lmap[p[1]]["stake"]
         if s0 is not None and s1 is not None and (s0 + s1) > 0.0: bkt["sh"].append(s0 / (s0 + s1))
         if fp is not None: bkt["ra"].append(fp)
-        observed = ls.get("last_pair_confirmed_at", last if not ended or (last and last < ended) else None)
+        legacy = "last_pair_confirmed_at" not in ls and "last_pair_confirmed_at" not in fs
+        observed = ls.get("last_pair_confirmed_at")
+        if legacy and last and (not ended or last < ended):
+            observed = last
         dl = observed - since if since and observed and last and since <= observed <= last and (not ended or observed <= ended) else None
         de = max(0.0, ended - since) if (since and ended) else None
         is_rej = (not is_end) and (not is_cen) and ek in ("rejected", "expired")
@@ -1680,11 +1695,14 @@ try:
             funnel["other_ended"] += 1
             if dl is not None: bkt["da"].append(dl)
         if is_end or is_cen:
-            duration = de if is_end else dl
-            if dl is None or duration is None:
+            follow_up = dl
+            if legacy and since and ended and last and since <= ended <= last:
+                follow_up = 0.0
+            if follow_up is None:
                 funnel["km_excluded"] += 1
             else:
-                bkt["dl"].append(dl)
+                duration = de if is_end else follow_up
+                if dl is not None: bkt["dl"].append(dl)
                 for bucket in (bkt, sgrp, mgrp):
                     bucket["km"].append((duration, is_end))
             evs = fs["event_start"] if fs["event_start"] is not None else ls["event_start"]
@@ -1848,7 +1866,7 @@ for p in SK_PAIRS:
     ep_sec = max(p50_sec(a), p50_sec(b)) + GAP_SEC
     eh_sec = med_qa + ep_sec
     km = KM(bkt["km"]); kmlb = KM([(d, True) for d in bkt["dl"]])
-    slb = kmlb.s_at(ep_sec) if kmlb.n > 0 else None
+    slb = kmlb.s_at(ep_sec) if kmlb.n and kmlb.n == km.n else None
     if km.times:
         t0 = max(0.0, ep_sec - GAP_SEC); s0, s1 = km.s_at(t0), km.s_at(t0 + GAP_SEC)
         cs = clamp01(s1 / s0) if s0 > 0 else 0.0
