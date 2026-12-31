@@ -87,6 +87,35 @@ Pre každý hodnotený pár ponechaj po ručnom posúdení jedinú kombináciu `
 (chýbajúci zdroj je `?`). Zhodné opakovania aj v opačnom poradí sa rátajú raz.
 Pri nejednoznačnosti hodnotenie skončí bez prepísania reportu.
 
+### Offline rozklad podielu overených identít
+
+Analytici a agenti môžu porovnať dve anonymizované snímky príkazom
+`python -m tools.identity_mix pred.json potom.json`. Vstupom je `TelemetrySnapshot`,
+balík s poľom `snapshot` alebo výsledok s `bundle.snapshot`. Stačí aj samotné `sport_stats`.
+Ak je prítomný `filter_funnel`, súčty `n_all_2leg` a `n_identity_verified` za všetky športy
+musia sedieť s `strict_2leg_sk_episodes` a `identity_verified_2leg`. Chybný vstup vráti kód 2.
+
+Menovateľ tvoria epizódy Inspectora s dvoma slovenskými stávkovkami a dvoma zodpovedajúcimi
+nohami. Do čitateľa vstupuje len `identity_verified=1`. Chýbajúci príznak nemení menovateľ,
+chýbajúci šport producent označí ako `unknown`. Scanner, publikácia a overenie pravidiel
+vyhodnotenia majú samostatné počty. Podiel nemeria presnosť ani úplnosť párovania.
+
+`all_group` opisuje celok. Rozklad zahŕňa iba športy s kladnými menovateľmi v oboch
+snímkach (`common_group`). Pokrytie je ich podiel na počte epizód každej snímky.
+Bez spoločných športov je `decomposition` rovné `null`. Na prieniku označme pôvodný podiel P,
+nový N a priemer nových podielov vážený pôvodnými počtami epizód A. Zmena v športoch
+(`within_sport_pp`, A − P) a vplyv skladby (`sport_mix_pp`, N − A) spolu pred zaokrúhlením
+dávajú N − P v percentuálnych bodoch. `sign_reversal` porovnáva znamienka N − P a A − P,
+aj keď sa jednotlivé športy menia rôznym smerom. `sign_reversal_all_group` porovnáva
+zmenu celku s A − P. Pri porovnaní znamienok sa zmeny do 10⁻¹² bodu považujú za nulové.
+V syntetickom príklade P = 82 %, A = 92 % a N = 28 % dáva zmena v športoch +10 bodov
+a zmena skladby −64 bodov, spolu −54 bodov.
+
+Ku každej snímke dolož definíciu kohorty, čas extrakcie, skutočné časové okno a prekryv
+epizód s druhou snímkou. Extrakcia číta históriu bez časového filtra a tá istá epizóda
+môže zmeniť stav overenia. Pokrytie športov neurčuje prekryv epizód. Pri neznámom prekryve
+opisuj iba snímky. Z rozkladu nemožno odvodiť príčinu zmeny.
+
 ## Prevádzka
 
 Produkcia beží na proxmox2 ako systemd jednotky `surebet-server-*` ovládané cez `surebetctl` (root).

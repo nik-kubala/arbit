@@ -1,35 +1,13 @@
-"""Offline decompozícia zmeny podielu overenej identity podľa športu.
+"""Offline rozklad zmeny podielu epizód s overenou identitou podľa športu.
 
-Použitie:
-  python3.13 -B tools/identity_mix.py PRED.json POTOM.json
+Vstupom sú dve anonymizované snímky TelemetrySnapshot alebo balíky analytiky.
+Zo sport_stats stačia group, n_identity_verified a n_all_2leg. Ak snímka obsahuje
+filter_funnel, oba kontrolné súčty musia sedieť za všetky športy v danej snímke.
 
-Vstupom sú dva existujúce sanitizované ``TelemetrySnapshot`` JSON súbory, alebo
-analytics bundle s vnoreným kľúčom ``snapshot``. Čítajú sa iba polia
-``sport_stats[].group``, ``n_identity_verified`` a ``n_all_2leg``; ostatné polia sa
-ignorujú a do výstupu sa nedostanú. Nástroj je stdlib-only, nevolá sieť a nevykonáva
-prihlásenia, stávky ani zmeny konfigurácie.
-
-Význam výstupu:
-  ``all_group``    surový podiel vo všetkých skupinách pred a po;
-  ``common_group`` surový podiel a coverage menovateľov na spoločných skupinách
-                   s nenulovým ``n_all_2leg`` v oboch snapshote;
-  ``decomposition`` adjusted after počítaný baseline váhami (pred ``n_all_2leg``)
-                   na after mierach jednotlivých športov. ``within_sport_pp`` je
-                   zmena pri nezmenenom mixe, ``sport_mix_pp`` je zvyšok zmeny
-                   surového common-group podielu. Obe zložky sú v percentuálnych
-                   bodoch a ich súčet je ``common_change_pp``.
-
-Syntetický príklad: surový podiel 82 % -> 28 %, adjusted after 92 %, within
-+10 pp a mix -64 pp. ``sign_reversal`` označuje opačné znamienko common-group
-surovej zmeny a within-sport zložky; výpočet používa racionálnu aritmetiku a
-malú toleranciu, aby float šum nevytváral falošné otočenie znamienka.
-
-Obmedzenia a caveats: ide o offline deskriptívnu analýzu, nie o overenie publikácie,
-produkčného stavu ani kauzalitu. Snapshoty sa môžu prekrývať a obsahovať rovnaké
-epizódy; coverage preto treba čítať spolu s výsledkom. Skupiny bez spoločného
-nenulového menovateľa sa do decompozície nezapočítavajú. Pri žiadnom prekrytí je
-``decomposition`` null. Výstup obsahuje len agregáty, nie názvy športov, cesty,
-časy extrakcie ani iné vstupné polia. Chyby sú zámerne generické a ohraničené.
+Na spoločných športoch s kladnými menovateľmi sú P a N pôvodný a nový podiel.
+A je priemer nových podielov vážený pôvodnými počtami epizód. Pred zaokrúhlením
+platí (A − P) + (N − A) = N − P. Výstup obsahuje iba agregáty. Prekryv epizód
+sa z nich nedá určiť. Časové okná a definíciu kohorty treba doložiť osobitne.
 """
 from __future__ import annotations
 
@@ -106,6 +84,17 @@ def parse_snapshot(payload: Any) -> dict[str, tuple[int, int]]:
         if verified < 0 or total < 0 or verified > total:
             _invalid()
         result[name] = (verified, total)
+    if "filter_funnel" in snapshot:
+        funnel = snapshot["filter_funnel"]
+        if not isinstance(funnel, Mapping):
+            _invalid()
+        # Inspector totals include sports present in only one snapshot.
+        reported = (
+            _count(funnel.get("identity_verified_2leg")),
+            _count(funnel.get("strict_2leg_sk_episodes")),
+        )
+        if reported != _totals(result):
+            _invalid()
     return result
 
 
@@ -293,11 +282,10 @@ def decompose(before: Any, after: Any) -> dict[str, Any]:
         },
         "decomposition": decomposition,
         "limitations": [
-            "Offline deskriptívna analýza sanitizovaných dát; nie je to overenie publikácie ani produkčného stavu.",
-            "Snapshoty sa môžu prekrývať a obsahovať rovnaké epizódy; výsledok nie je kauzálny dôkaz.",
-            "Decompozícia používa len spoločné skupiny s nenulovým menovateľom v oboch snapshote.",
-            "sign_reversal porovnáva common-group surovú zmenu s within-sport zložkou; all-group flag je doplnkový.",
-            "Bez siete, prihlásení, stávok a zmien konfigurácie; vstupné názvy a cesty sa nevypisujú.",
+            "Podiel opisuje príznak overenia identity v epizódach Inspectora. Nemeria presnosť párovania ani overenie publikácie či vyhodnotenia.",
+            "Doložte kohortu, časové okná a prekryv epizód. Tá istá epizóda môže zmeniť stav. Pri neznámom prekryve ide iba o opis snímok.",
+            "Výsledok nedokazuje príčinu zmeny. Pokrytie udáva podiel epizód v spoločných športoch s kladnými menovateľmi.",
+            "sign_reversal porovnáva zmenu na spoločných športoch so zmenou pri pôvodných váhach. sign_reversal_all_group používa zmenu za všetky športy.",
         ],
     }
 
@@ -317,14 +305,17 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = _ArgumentParser(
         prog="python3.13 -B tools/identity_mix.py",
         usage="%(prog)s PRED.json POTOM.json",
-        description="Offline decompozícia podielu overenej identity do within-sport a sport-mix zložky.",
+        description="Offline rozklad zmeny podielu epizód s overenou identitou podľa športu.",
         epilog=(
-            "Použitie: python3.13 -B tools/identity_mix.py PRED.json POTOM.json\n"
-            "Význam: all_group je surový podiel; common_group a coverage používajú spoločné\n"
-            "nenulové skupiny; decomposition používa baseline váhy na after mierach.\n"
-            "within_sport_pp + sport_mix_pp = common_change_pp; hodnoty sú v percentuálnych bodoch.\n"
-            "Obmedzenia: offline deskriptívny výstup, nie je to overenie publikácie; snapshoty sa môžu\n"
-            "prekrývať. Bez prekrytia je decomposition null. Názvy športov a vstupné cesty sa nevypisujú."
+            "Použitie\n  python3.13 -B tools/identity_mix.py PRED.json POTOM.json\n\n"
+            "Vstupom je sport_stats. Prítomný filter_funnel musí potvrdiť oba súčty.\n"
+            "all_group zahŕňa všetky športy, common_group len spoločné športy s kladnými\n"
+            "menovateľmi. Bez takých športov je decomposition null. within_sport_pp meria\n"
+            "zmenu pri pôvodných váhach, sport_mix_pp vplyv nových váh pri nových podieloch.\n"
+            "Ich súčet pred zaokrúhlením je common_change_pp v percentuálnych bodoch.\n\n"
+            "Snímky sa môžu prekrývať. Doložte kohortu, obdobia a prekryv epizód.\n"
+            "Podiel nie je mierou presnosti párovania ani dôkazom príčiny zmeny.\n"
+            "Názvy športov a vstupné cesty sa nevypisujú."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         add_help=False,
@@ -332,8 +323,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser._positionals.title = "Argumenty"
     parser._optionals.title = "Voľby"
     parser.add_argument("-h", "--help", action="help", help="zobrazí túto nápovedu a skončí")
-    parser.add_argument("before", metavar="PRED.json", help="sanitizovaný baseline snapshot alebo bundle")
-    parser.add_argument("after", metavar="POTOM.json", help="sanitizovaný after snapshot alebo bundle")
+    parser.add_argument("before", metavar="PRED.json", help="pôvodná anonymizovaná snímka alebo balík analytiky")
+    parser.add_argument("after", metavar="POTOM.json", help="nová anonymizovaná snímka alebo balík analytiky")
     return parser
 
 

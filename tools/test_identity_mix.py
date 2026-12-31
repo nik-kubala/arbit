@@ -69,6 +69,74 @@ def _run_cli(arguments: list[str], root: Path) -> subprocess.CompletedProcess[st
 
 
 class IdentityMixTests(unittest.TestCase):
+    def test_full_snapshot_checks_both_totals_before_selecting_common_sports(self) -> None:
+        mix = _load_module()
+        before = _snapshot([_row("common", 1, 2)])
+        after = _snapshot([_row("common", 1, 2), _row("new", 2, 3)])
+        after["scanner_crosscheck"] = {"strict_2leg_sk_episodes": 99}
+        after["filter_funnel"] = {
+            "strict_2leg_sk_episodes": 5,
+            "identity_verified_2leg": 3,
+            "publication_verified_2leg": 0,
+            "settlement_verified_2leg": 1,
+        }
+        for wrap in (lambda s: s, lambda s: {"snapshot": s}, lambda s: {"bundle": {"snapshot": s}}):
+            payload = wrap(after)
+            valid = mix.compare_snapshots(before, payload)
+            self.assertEqual(valid["all_group"]["after"]["share_pct"], 60.0)
+            self.assertEqual(valid["common_group"]["after"]["share_pct"], 50.0)
+            for key, wrong in (("strict_2leg_sk_episodes", 6), ("identity_verified_2leg", 2)):
+                with self.subTest(key=key, wrapper=next(iter(payload))):
+                    invalid = dict(after, filter_funnel={**after["filter_funnel"], key: wrong})
+                    with self.assertRaises(mix.InputError):
+                        mix.compare_snapshots(before, wrap(invalid))
+
+    def test_funnel_requires_integer_totals_even_when_counts_are_zero_or_one(self) -> None:
+        mix = _load_module()
+        snapshot = _snapshot([_row("unknown", 0, 1)])
+        counts = {"strict_2leg_sk_episodes": 1, "identity_verified_2leg": 0}
+        self.assertEqual(mix.parse_snapshot(dict(snapshot, filter_funnel=counts)), {"unknown": (0, 1)})
+        for funnel in (
+            None, [], {}, {"strict_2leg_sk_episodes": 1}, {"identity_verified_2leg": 0},
+            dict(counts, strict_2leg_sk_episodes=True), dict(counts, identity_verified_2leg=False),
+            dict(counts, strict_2leg_sk_episodes=1.0), dict(counts, identity_verified_2leg="0"),
+        ):
+            with self.subTest(funnel=funnel), self.assertRaises(mix.InputError):
+                mix.decompose(dict(snapshot, filter_funnel=funnel), snapshot)
+
+    def test_partial_overlap_can_reverse_only_the_common_change(self) -> None:
+        mix = _load_module()
+        before = _snapshot([_row("a", 6, 10), _row("b", 2, 10), _row("old", 0, 5)])
+        after = _snapshot([_row("b", 1, 8), _row("a", 2, 2), _row("new", 10, 10)])
+        result = mix.compare_snapshots(before, after)
+        self.assertEqual(result["all_group"]["change_pp"], 33.0)
+        common = result["common_group"]
+        self.assertEqual(common["group_count"], 2)
+        self.assertEqual(common["before"]["share_pct"], 40.0)
+        self.assertEqual(common["after"]["share_pct"], 30.0)
+        self.assertEqual(common["denominator_coverage"]["before"]["coverage_pct"], 80.0)
+        self.assertEqual(common["denominator_coverage"]["after"]["coverage_pct"], 50.0)
+        dec = result["decomposition"]
+        self.assertEqual(dec["adjusted_after_pct"], 56.25)
+        self.assertEqual(dec["within_sport_pp"], 16.25)
+        self.assertEqual(dec["sport_mix_pp"], -26.25)
+        self.assertEqual(dec["common_change_pp"], -10.0)
+        self.assertTrue(dec["sign_reversal"])
+        self.assertFalse(dec["sign_reversal_all_group"])
+
+    def test_empty_denominator_has_no_rate_change_or_coverage(self) -> None:
+        mix = _load_module()
+        for rows in ([], [_row("a", 0, 0)]):
+            before = _snapshot(rows)
+            before["filter_funnel"] = {"strict_2leg_sk_episodes": 0, "identity_verified_2leg": 0}
+            result = mix.compare_snapshots(before, _snapshot([_row("a", 1, 2)]))
+            self.assertIsNone(result["all_group"]["before"]["share_pct"])
+            self.assertIsNone(result["all_group"]["change_pp"])
+            coverage = result["common_group"]["denominator_coverage"]
+            self.assertIsNone(coverage["before"]["coverage_pct"])
+            self.assertEqual(coverage["after"]["coverage_pct"], 0.0)
+            self.assertIsNone(result["decomposition"])
+
     def test_simpson_decomposition_and_coverage(self) -> None:
         mix = _load_module()
         result = mix.compare_snapshots(_simpson_before(), _simpson_after())
@@ -160,6 +228,7 @@ class IdentityMixTests(unittest.TestCase):
             [_row("negative-total-private", 0, -1)],
             [_row("too-many-private", 2, 1)],
             [_row("missing-private", None, 1)],
+            [{"group": "unknown", "n_all_2leg": 1}],
             [_row("", 0, 1)],
         ]
         for index, rows in enumerate(cases):
@@ -223,6 +292,20 @@ class IdentityMixTests(unittest.TestCase):
             ):
                 self.assertTrue(marker not in combined, "error leaked input data")
             self.assertLessEqual(len(combined), 500)
+
+    def test_cli_rejects_truncated_bundle_without_emitting_data(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            before = root / "before.json"
+            after = root / "after.json"
+            before.write_text(json.dumps(_simpson_before()), encoding="utf-8")
+            partial = _snapshot([])
+            partial["filter_funnel"] = {"strict_2leg_sk_episodes": 100, "identity_verified_2leg": 28}
+            after.write_text(json.dumps({"snapshot": partial}), encoding="utf-8")
+            proc = _run_cli([str(before), str(after)], root)
+            self.assertEqual(proc.returncode, 2)
+            self.assertEqual(proc.stdout, "")
+            self.assertEqual(proc.stderr, "Chyba: neplatný alebo nečitateľný vstup.\n")
 
     def test_cli_help_documents_usage_meaning_and_caveats(self) -> None:
         with tempfile.TemporaryDirectory() as td:

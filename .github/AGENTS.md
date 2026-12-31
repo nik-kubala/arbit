@@ -26,6 +26,7 @@ export PYTHONPATH="$PWD"
 Testy publikácie majú vlastné `run()`. `unittest` ich samostatné funkcie
 nenájde. Testy epizód sú metódy `unittest.TestCase`.
 Po analytike spusti `python3 -m unittest tools.test_pair_consistency` v novom dočasnom adresári.
+V ďalšom over rozklad podľa športov cez `python3 -m unittest tools.test_identity_mix`.
 Redakciu logov a čakanie po HTTP 429 v Telegrame overuje
 `python3 -m unittest surebet.tests_log_redaction` vo vlastnom dočasnom adresári.
 V skupine `safety` spúšťaj aj `tests_adapter_replay`, `tests_pilot_engine`
