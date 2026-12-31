@@ -470,7 +470,50 @@ def _econ_legs_align(econ: dict | None, legs) -> bool:
     return True
 
 
-def _list_summary(rec: dict) -> dict:
+def _last_pair_confirmation(rec: dict, previous) -> float | None:
+    """Čas oboch výberov v tejto epizóde. `last` môže byť čas zneplatnenia."""
+    legs = rec.get("legs") or ()
+    if len(legs) != 2 or not all(isinstance(leg, dict) for leg in legs):
+        return None
+    identity = [(leg.get("bookmaker"), leg.get("outcome")) for leg in legs]
+    if not all(book and side for book, side in identity) or identity[0][0] == identity[1][0]:
+        return None
+    old = _safe_decode(previous) if previous else {}
+    prior = None
+    if isinstance(old, dict) and identity == [
+        (leg.get("bookmaker"), leg.get("outcome")) for leg in old.get("legs") or () if isinstance(leg, dict)
+    ]:
+        prior = _finite_ts(old.get("last_pair_confirmed_at"))
+    seen = _finite_ts(rec.get("last_seen"))
+    end = _finite_ts(rec.get("invalid_at"))
+    rv = rec.get("revalidation")
+    if isinstance(rv, dict):
+        completed = _finite_ts(rv.get("completed_at"))
+        since = _finite_ts(rec.get("active_since"))
+        proofs = rv.get("legs")
+        if (rv.get("status") != "confirmed" or rv.get("quotes_fresh") is not True
+                or not since or _finite_ts(rv.get("episode_since")) != since
+                or not completed or not seen or not since <= completed <= seen
+                or not isinstance(proofs, (tuple, list)) or len(proofs) != 2):
+            return prior
+        stamps = []
+        for leg in legs:
+            matches = [p for p in proofs if isinstance(p, dict) and leg.get("fixture")
+                       and leg["fixture"] == p.get("fixture_id")
+                       and all(leg.get(k) and leg[k] == p.get(k) for k in (
+                           "bookmaker", "market_id", "selection_id", "source", "price", "outcome"))]
+            if len(matches) != 1:
+                return prior
+            stamps.append(_finite_ts(matches[0].get("selection_confirmed_at")))
+        seen = completed
+    else:
+        stamps = [_finite_ts(leg.get("selection_confirmed_at", leg.get("confirmed_at"))) for leg in legs]
+    if not seen or any(t is None or t > seen or (end and t >= end) for t in stamps):
+        return prior
+    return max(prior or 0, min(stamps))
+
+
+def _list_summary(rec: dict, previous=None) -> dict:
     """Odľahčený list-view snapshot: udalosť + nohy s presným popisom stávky.
 
     Natívne `market_name`/`selection_name` (Inspector) majú prednosť; scanner
@@ -496,7 +539,9 @@ def _list_summary(rec: dict) -> dict:
                      "market_name": mn, "selection_name": sn, "bet_label": bet_label})
     out = {"event": dict(ev), "legs": legs, "market": rec.get("market"), "label": rec.get("label"),
            "live": rec.get("live") if rec.get("live") is not None else ev.get("live"),
-           "settlement": rec.get("settlement") or "unknown"}
+           "settlement": rec.get("settlement") or "unknown",
+           "last_pair_confirmed_at": _last_pair_confirmation(rec, previous),
+           "censored": bool(rec.get("censored"))}
     if rec.get("settlement_tiers"):
         out["settlement_tiers"] = rec["settlement_tiers"]
     if rec.get("identity_verified") is not None:
@@ -1504,8 +1549,8 @@ class ArbHistory:
                             "WHERE lane = ? AND run = ? AND key = ? AND since = ?",
                             (new_state, new_ended, new_reason, blob, lane, run_id, key, since))
                         repaired[(lane, run_id, key, since)] = blob
-                for (eid, lane, run_id, key, since, last, ep_gk, latest_blob) in self._con.execute(
-                        "SELECT id, lane, run, key, since, last, group_key, latest_data FROM episodes "
+                for (eid, lane, run_id, key, since, last, ep_gk, latest_blob, previous_summary) in self._con.execute(
+                        "SELECT id, lane, run, key, since, last, group_key, latest_data, latest_summary FROM episodes "
                         f"WHERE producer = ? AND state = 'active'{run_sql_f}", [self.producer] + run_args).fetchall():
                     blob = repaired.get((lane, run_id, key, since))
                     if blob is None:
@@ -1521,7 +1566,7 @@ class ArbHistory:
                         "UPDATE episodes SET state = 'interrupted', ended = ?, invalid_at = ?, reason = ?, latest_data = ?,"
                         " latest_summary = ?, end_kind = NULL, end_cause = NULL,"
                         " publication_verified = ?, identity_verified = ? WHERE id = ?",
-                        (last, last, reason, blob, _blob(_list_summary(rec)),
+                        (last, last, reason, blob, _blob(_list_summary(rec, previous_summary)),
                          (None if _pub_verified(rec) is None else int(_pub_verified(rec))),
                          int(bool(rec.get("identity_verified"))), eid))
                     self._con.execute(
@@ -1733,10 +1778,11 @@ class ArbHistory:
             raise
 
     def _resolve_episode(self, lane: str, run: str, key: str, since: float, last: float):
-        """Cieľ (id, since, last, best, state): presný riadok; explicitný alias pozorovaný pri adopcii;
+        """Cieľ (id, since, last, best, state, latest_summary): presný riadok; explicitný alias pozorovaný pri adopcii;
         uzavretá epizóda, ktorej interval [since,last] obsahuje prichádzajúci `since`; inak otvorená na adopciu.
         Uzavretý cieľ write() úplne ignoruje — nový výskyt vzniká až z vlastného nového since."""
-        base = "SELECT id, since, last, best, state FROM episodes WHERE producer = ? AND lane = ? AND run = ? AND key = ?"
+        base = ("SELECT id, since, last, best, state, latest_summary FROM episodes"
+                " WHERE producer = ? AND lane = ? AND run = ? AND key = ?")
         row = self._con.execute(base + " AND since = ?",
                                 (self.producer, lane, run, key, since)).fetchone()
         if row is not None:
@@ -1791,7 +1837,7 @@ class ArbHistory:
             self._refresh_episode_verification(eid_new, state, since, last, invalid_at if terminal else None,
                                                _live(rec), profit, rec)
             return
-        eid, ep_since, ep_last, _ep_best, _ep_state = row
+        eid, ep_since, ep_last, _ep_best, _ep_state, previous_summary = row
         if last < ep_last:
             return           # oneskorené/replay: nemení ani epizódu, ani prechody
         prev = self._con.execute(
@@ -1816,7 +1862,7 @@ class ArbHistory:
             " seen_count = seen_count + 1 WHERE id = ?",
             (last, invalid_at if terminal else None, state, profit, best_cand, rec.get("reason"),
              invalid_at, _sport(rec), _live(rec), _books(rec), _search(rec), blob,
-             _blob(_list_summary(rec)), ek if terminal else None, ec, m[11],
+             _blob(_list_summary(rec, previous_summary)), ek if terminal else None, ec, m[11],
              (None if m[12] is None else int(m[12])), int(m[4]),
              ep_since, ver_at, conf_at, eid))
         self._refresh_episode_verification(eid, state, ep_since, last, invalid_at if terminal else None,

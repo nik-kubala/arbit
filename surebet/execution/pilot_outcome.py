@@ -12,9 +12,11 @@ import re
 from typing import Any
 
 SUCCESS, MARKET, GUARD, TECHNICAL, ACCESS, RUNNING = "success", "market", "guard", "technical", "access", "running"
+HEDGED = "hedged"
 
 OUTCOME_CATEGORIES: dict[str, str] = {
-    SUCCESS: "Dokončené",
+    SUCCESS: "Príprava dokončená",
+    HEDGED: "Zaistené",
     MARKET: "Zmena trhu",
     GUARD: "Účet / ochrana",
     TECHNICAL: "Technická chyba",
@@ -91,8 +93,20 @@ def classify_attempt(row: Mapping[str, Any], waterfall: Mapping[str, Any] | None
     status = str(row.get("status") or "").upper()
     reason = str(row.get("reason") or row.get("error_message") or row.get("error") or "")
     category, code, label = TECHNICAL, "unknown_failure", "Neznáma technická chyba"
-    if status in ("DRY_RUN_COMPLETE", "HEDGED"):
-        category, code, label = SUCCESS, status.lower(), "Obe nohy pripravené" if status == "DRY_RUN_COMPLETE" else "Zaistené"
+    mode = row.get("mode")
+    anomaly = row.get("anomaly_code")
+    if mode == "LIVE" and anomaly == "leg2_unhedged_partial":
+        code, label = "leg2_unhedged_partial", "Čiastočné prijatie druhej nohy"
+    elif mode == "LIVE" and anomaly in ("uncertain", "crash_recovery_uncertain"):
+        code, label = "uncertain", "Neistý výsledok podania"
+    elif status in ("DRY_RUN_COMPLETE", "HEDGED"):
+        expected = "LIVE" if status == "HEDGED" else "DRY_RUN"
+        if "mode" in row and mode != expected:
+            category, code, label = TECHNICAL, "mode_mismatch", "Režim nezodpovedá výsledku"
+        elif status == "HEDGED":
+            category, code, label = HEDGED, "hedged", "Zaistené"
+        else:
+            category, code, label = SUCCESS, "dry_run_complete", "Obe nohy pripravené"
     elif status == "IN_PROGRESS":
         category, code, label = RUNNING, "in_progress", "Prebieha"
     elif status == "STORNO_CONFIRMED":
@@ -103,7 +117,7 @@ def classify_attempt(row: Mapping[str, Any], waterfall: Mapping[str, Any] | None
                 category, code, label = cat, rule_code, text
                 break
     leg = book = None
-    if category not in (SUCCESS, RUNNING):
+    if category not in (SUCCESS, HEDGED, RUNNING):
         legs = _legs(row, waterfall if isinstance(waterfall, Mapping) else {})
         prefix = re.match(r"leg([12])_", reason)
         # The engine reports one leg's reason. Prefer that leg, then the one that moved or failed.
@@ -115,20 +129,31 @@ def classify_attempt(row: Mapping[str, Any], waterfall: Mapping[str, Any] | None
         if hit and hit[1]:
             leg, book = hit[0], hit[1]
     return {"category": category, "category_label_sk": OUTCOME_CATEGORIES.get(category, label),
+            "mode": mode if mode in ("DRY_RUN", "LIVE") else "unknown",
             "code": code, "reason_sk": label, "leg": leg, "bookmaker": book}
 
 
 def summarize_outcomes(outcomes: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """Completion over all finished attempts; adapter reliability over those the adapters completed or failed.
+    """Total counts all finished rows. Completion and reliability describe DRY only.
 
-    Market moves, account/host guards and bookmaker gates say nothing about our adapters.
+    Legacy category-only summaries keep their procedural meaning. They cannot
+    establish a live fill. A hedge is not a settlement or realized profit.
     """
-    counts = Counter(o["category"] for o in outcomes if o["category"] != RUNNING)
-    total, done = sum(counts.values()), counts[SUCCESS]
-    eligible = done + counts[TECHNICAL]
+    counts, dry = Counter(), Counter()
+    for row in outcomes:
+        category = row["category"]
+        if category != RUNNING:
+            counts[category] += 1
+            if row.get("mode", "DRY_RUN") == "DRY_RUN" and category != HEDGED:
+                dry[category] += 1
+    total, done = sum(dry.values()), dry[SUCCESS]
+    eligible = done + dry[TECHNICAL]
     return {
-        "total": total,
+        "total": sum(counts.values()),
+        "dry_run_attempts": total,
         "by_category": {c: counts[c] for c in OUTCOME_CATEGORIES},
+        "dry_run_complete": counts[SUCCESS],
+        "hedged": counts[HEDGED],
         "completed": done,
         "completion_pct": round(100 * done / total, 1) if total else None,
         "reliability_eligible": eligible,

@@ -309,6 +309,24 @@ class TestEvSimulator(unittest.TestCase):
 
 
 class TestLegOrder(unittest.TestCase):
+    def test_only_directed_dry_preparation_calibrates_pre_abort(self) -> None:
+        snap = _make_snapshot()
+        # A legacy aggregate pools directions and does not establish either rate.
+        self.assertEqual(build_sim_params_for_direction("FortunaSK", "NikeSK", snap).p_pre_abort, 0.25)
+        directed = {
+            "FortunaSK__NikeSK": {"DRY_RUN": {"finished": 10, "dry_run_complete": 9},
+                                  "LIVE": {"finished": 30, "hedged": 30}},
+            "NikeSK__FortunaSK": {"DRY_RUN": {"finished": 10, "dry_run_complete": 1}},
+        }
+        snap = replace(snap, failure_breakdown={"by_direction": directed})
+        forward = build_sim_params_for_direction("FortunaSK", "NikeSK", snap)
+        reverse = build_sim_params_for_direction("NikeSK", "FortunaSK", snap)
+        self.assertAlmostEqual(forward.p_pre_abort, 2 / 14)
+        self.assertAlmostEqual(reverse.p_pre_abort, 10 / 14)
+        # A waterfall is preparation evidence; its rejection rate is not a submit rate.
+        self.assertEqual(forward.p_leg2_tech_reject, 0.03)
+        self.assertEqual(reverse.p_leg2_tech_reject, 0.03)
+
     def test_synottip_never_leg1_under_extreme_adversarial_snapshot(self) -> None:
         # Make Synottip 10x faster with 0% odds shift/reject and every partner 10x slower with 50% shift!
         prep_ms = {b: 20_000.0 for b in SK_BOOKMAKERS}

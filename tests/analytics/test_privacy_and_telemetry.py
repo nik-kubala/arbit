@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import zlib
+from contextlib import closing
 from pathlib import Path
 
 from surebet.analytics.privacy import (
@@ -306,7 +307,7 @@ class TestSQLiteTelemetryExtraction(unittest.TestCase):
                 "publication_verified, first_summary, latest_summary, first_data, latest_data) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    producer, "live", state, end_kind, "cause", since, last, ended,
+                    producer, "live", state, end_kind, "price_changed" if end_kind == "ended" else "cause", since, last, ended,
                     2, fp, fp, fp, sport, books, id_ver, was_ver, pub_ver,
                     _zblob(fs), _zblob(ls), b"secret_blob", b"secret_blob",
                 ),
@@ -530,6 +531,110 @@ class TestSQLiteTelemetryExtraction(unittest.TestCase):
         seen_path.write_text("\n".join(seen_lines) + "\n", encoding="utf-8")
         return arb_db, pilot_db, seen_path
 
+    def test_preparation_and_hedging_are_disjoint_by_direction(self) -> None:
+        from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
+
+        dry = classify_attempt({"mode": "DRY_RUN", "status": "DRY_RUN_COMPLETE"})
+        hedge = classify_attempt({"mode": "LIVE", "status": "HEDGED"})
+        self.assertNotEqual(dry["category"], hedge["category"])
+        self.assertEqual(classify_attempt({"mode": "DRY_RUN", "status": "HEDGED"})["code"], "mode_mismatch")
+        summary = summarize_outcomes([dry, hedge])
+        self.assertEqual((summary["dry_run_complete"], summary["hedged"]), (1, 1))
+        self.assertEqual(summary["completed"], 1)
+        self.assertEqual(summary["dry_run_attempts"], 1)
+        with tempfile.TemporaryDirectory() as td:
+            arb, pilot, _ = self._seed_dbs(Path(td))
+            with closing(sqlite3.connect(pilot)) as db, db:
+                db.execute("DELETE FROM pilot_attempts")
+                db.executemany("INSERT INTO pilot_attempts (mode, status, leg1_bookmaker, leg2_bookmaker, "
+                               "started_at, finished_at, market) VALUES (?,?,?,?,100,102,'h2h')", [
+                    ("DRY_RUN", "DRY_RUN_COMPLETE", "FortunaSK", "NikeSK"),
+                    ("LIVE", "HEDGED", "NikeSK", "FortunaSK"),
+                    ("LIVE", "ABORTED", "FortunaSK", "NikeSK"),
+                    ("DRY_RUN", "ABORTED", "NikeSK", "FortunaSK"),
+                    ("LIVE", "STORNO_CONFIRMED", "NikeSK", "FortunaSK"),
+                ])
+                db.executemany("INSERT INTO pilot_attempts (mode, status, leg1_bookmaker, leg2_bookmaker, "
+                               "anomaly_code) VALUES ('LIVE','MANUAL_INTERVENTION_REQUIRED','FortunaSK','NikeSK',?)",
+                               [("leg2_unhedged_partial",), ("crash_recovery_uncertain",)])
+            snap = extract_from_local_sqlite(arb, pilot)
+            pair = snap.pair_stats["FortunaSK", "NikeSK"]
+            self.assertEqual((pair.pilot_attempts_n, pair.pilot_completed_n), (2, 1))
+            by_dir = snap.failure_breakdown["by_direction"]
+            ab, ba = by_dir["FortunaSK__NikeSK"], by_dir["NikeSK__FortunaSK"]
+            self.assertEqual(ab["DRY_RUN"]["dry_run_complete"], 1)
+            self.assertEqual(ab["LIVE"].get("hedged", 0), 0)
+            self.assertEqual(ab["LIVE"].get("leg2_unhedged_partial"), 1)
+            self.assertEqual(ab["LIVE"].get("uncertain"), 1)
+            self.assertEqual(ba["LIVE"]["hedged"], 1)
+            self.assertEqual(ba["LIVE"]["storno_confirmed"], 1)
+            self.assertEqual(ba["DRY_RUN"].get("dry_run_complete", 0), 0)
+            self.assertEqual(ba["LIVE"]["finished"], 2)
+            self.assertEqual(ba["LIVE"]["elapsed_sec"]["p99"], 2)
+            self.assertEqual(ba["LIVE"]["by_market"]["h2h"]["hedged"], 1)
+            self._assert_parity(arb, pilot, None, snap)
+
+    def test_confirmed_selection_stamps_bind_both_legs_and_episode(self) -> None:
+        from surebet.inspector.arb_history import _list_summary
+
+        legs = [dict(bookmaker=book, fixture="fixture", market_id="m", selection_id=side,
+                     outcome=side, price="2.10", source="synthetic")
+                for book, side in (("NikeSK", "home"), ("FortunaSK", "away"))]
+        proofs = [dict(leg, fixture_id="fixture", selection_confirmed_at=104+i)
+                  for i, leg in enumerate(legs)]
+        rv = dict(status="confirmed", quotes_fresh=True, episode_since=100, completed_at=109, legs=proofs[::-1])
+        rec = dict(active_since=100, last_seen=110, legs=legs, revalidation=rv)
+        self.assertEqual(_list_summary(rec)["last_pair_confirmed_at"], 104)
+        for bad in (dict(rv, episode_since=99), dict(rv, legs=proofs[:1]),
+                    dict(rv, legs=[proofs[0], proofs[0]]), dict(rv, status="invalid"), dict(rv, quotes_fresh=False),
+                    dict(rv, legs=[proofs[0], dict(proofs[1], selection_id="other")]),
+                    dict(rv, legs=[proofs[0], dict(proofs[1], selection_confirmed_at=110)])):
+            self.assertIsNone(_list_summary(dict(rec, revalidation=bad))["last_pair_confirmed_at"])
+
+    def test_censored_close_and_missing_feed_are_not_price_loss(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            arb, pilot, _ = self._seed_dbs(Path(td))
+            for cause in ("censored_close", "stream_unavailable", "unknown", "closed"):
+                with closing(sqlite3.connect(arb)) as db, db:
+                    db.execute("UPDATE episodes SET end_cause=?, last=ended WHERE end_kind='ended'", (cause,))
+                snap = extract_from_local_sqlite(arb, pilot)
+                self.assertEqual(snap.filter_funnel["market_ended"], 0)
+                self.assertEqual(snap.filter_funnel["right_censored"], 2)
+                self.assertEqual(snap.filter_funnel.get("feed_gap"), int(cause == "stream_unavailable"))
+                self.assertEqual(snap.scanner_crosscheck["market_ended"], 0)
+                self.assertEqual(snap.scanner_crosscheck["right_censored"], 1)
+                pair = snap.pair_stats["FortunaSK", "NikeSK"]
+                self.assertEqual(pair.lifespan_ended_sec.n, 0)
+                self.assertEqual(pair.lifespan_lower_bound_sec.n, 1)  # only active observation
+                self.assertIsNone(pair.cond_survive_leg2_gap)
+                self._assert_parity(arb, pilot, None, snap)
+
+    def test_same_key_distinct_episodes_keep_last_two_selection_confirmation(self) -> None:
+        from surebet.inspector.arb_history import ArbHistory
+
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            _, pilot, _ = self._seed_dbs(tmp)
+            arb = tmp / "history.sqlite"
+            history = ArbHistory(str(arb), clock=lambda: 500)
+            try:
+                for since, offset, cause in ((100, 4, "censored_close"), (200, 8, "quote_price_changed")):
+                    rec = dict(key="same", active_since=since, first_seen=since, last_seen=since+10,
+                               sport="soccer", market="h2h", state="active", profit=2,
+                               legs=[dict(bookmaker="NikeSK", outcome="home", confirmed_at=since+offset),
+                                     dict(bookmaker="FortunaSK", outcome="away", confirmed_at=since+9)])
+                    closed = dict(rec, state="invalid", invalid_at=since+50, end_kind="ended",
+                                  end_cause=cause, legs=[dict(l, confirmed_at=None) for l in rec["legs"]])
+                    self.assertTrue(history.write([("test", "run", rec, {}), ("test", "run", closed, {})]))
+            finally:
+                history.close()
+            snap = extract_from_local_sqlite(arb, pilot)
+            pair = snap.pair_stats["FortunaSK", "NikeSK"]
+            self.assertEqual((pair.n_all_2leg, pair.n_market_ended, pair.n_right_censored), (2, 1, 1))
+            self.assertEqual((pair.lifespan_lower_bound_sec.min_val, pair.lifespan_lower_bound_sec.max_val), (4, 8))
+            self.assertEqual(pair.lifespan_ended_sec.p50, 50)
+            self._assert_parity(arb, pilot, None, snap)
+
     def test_extract_from_local_sqlite_and_roundtrip_and_remote_parity(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             tmpdir = Path(td)
@@ -614,28 +719,23 @@ class TestSQLiteTelemetryExtraction(unittest.TestCase):
             self.assertEqual(loaded.filter_funnel, snap.filter_funnel)
             self.assertEqual(loaded.pair_stats[("FortunaSK", "NikeSK")], fn_pair)
 
-            # Verify remote script parity against extract_from_local_sqlite
-            cfg = _remote_config(
-                arb_history_db=str(arb_db),
-                pilot_state_db=str(pilot_db),
-                seen_jsonl=str(seen_path),
-                submit_latency_sec=1.2,
-                recheck_submit_sec=1.5,
-                cancel_latency_sec=1.0,
-                source_mode="local_sqlite_ro",
-            )
-            proc = subprocess.run(
-                [sys.executable, "-", json.dumps(cfg)],
-                input=_REMOTE_EXTRACT_SCRIPT,
-                text=True,
-                capture_output=True,
-                check=True,
-            )
-            self.assertEqual(assert_zero_pii_text(proc.stdout), [])
-            remote_snap_dict = json.loads(proc.stdout)
-            local_snap_dict = snap.to_dict()
-            remote_snap_dict["extracted_at_utc"] = local_snap_dict["extracted_at_utc"]
-            self.assertEqual(remote_snap_dict, local_snap_dict)
+            self._assert_parity(arb_db, pilot_db, seen_path, snap)
+
+    def _assert_parity(self, arb_db, pilot_db, seen_path, snap):
+        # Both extractors run offline on the same local synthetic databases.
+        cfg = _remote_config(
+            arb_history_db=str(arb_db), pilot_state_db=str(pilot_db),
+            seen_jsonl=str(seen_path) if seen_path else None,
+            submit_latency_sec=1.2, recheck_submit_sec=1.5, cancel_latency_sec=1.0,
+            source_mode="local_sqlite_ro",
+        )
+        proc = subprocess.run([sys.executable, "-", json.dumps(cfg)], input=_REMOTE_EXTRACT_SCRIPT,
+                              text=True, capture_output=True, check=True)
+        self.assertEqual(assert_zero_pii_text(proc.stdout), [])
+        remote_snap_dict = json.loads(proc.stdout)
+        local_snap_dict = snap.to_dict()
+        remote_snap_dict["extracted_at_utc"] = local_snap_dict["extracted_at_utc"]
+        self.assertEqual(remote_snap_dict, local_snap_dict)
 
 
 if __name__ == "__main__":
