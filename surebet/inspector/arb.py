@@ -43,7 +43,7 @@ from ..models import ProvisionalGroup
 from ..publication import native_fields, validate
 from .incorrect_match_journal import IncorrectMatchJournal, IncorrectMatchJournalError
 from ..notifier import market_label
-from . import confidence
+from . import confidence, revalidator
 from .compare import Comparison, ShadowGuard, current_rss_mb, labels, profile_label, sb_sig, summarize
 from .archive_writer import ArchiveMutationBlocked, ArchiveWriter
 from .arb_history import (
@@ -1163,6 +1163,17 @@ class Lane:
                 rec["best_profit"] = max(old.get("best_profit", 0), rec["profit"])
                 rec["changes"] = old.get("changes", 0) + (old["profit"] != rec["profit"])
                 rec["active_since"] = old["active_since"]
+            if not live and rec.get("anomalies", {}).get("reasons"):
+                previous = old if old and old["state"] == "active" else None
+                if self.key == "B":
+                    # Aj po medzere tieňa použijeme prvú detekciu A, iba ak
+                    # teraz obe dráhy prijali rovnakú ponuku a epizódu.
+                    primary = search.opps.get(rec["key"])
+                    if (primary and primary["state"] == "active" and primary["input_seq"] == inp.seq
+                            and primary["active_since"] == rec["active_since"]
+                            and _opp_fingerprint(primary) == _opp_fingerprint(rec)):
+                        previous = primary
+                revalidator._bind_anomalies(rec, previous, inp.seq, _now_from_clock(search) or math.inf)
             # Adopcia až PO priradení epizódy: predchádzajúci genuine výsledok
             # smie prejsť len pri zhodnom fingerprint + episode tagu tejto epizódy.
             if search.revalidator is not None:
@@ -3118,7 +3129,14 @@ class ArbSearch:
                     {"lane": key, "profile": None, "config_revision": None, "input": {"seq": None, "digest": None}}
                 if meta["profile"] is None:
                     meta["profile"] = {"name": None, "version": None, "digest": None}
-                rows.append((key, run, _clone_opp(opp), meta))
+                snapshot = _clone_opp(opp)
+                if key == "A" and opp.get("pending_recheck") and opp.get("state") == "active":
+                    # Starší callback mohol počas výpočtu posunúť SQL za čas vstupu.
+                    # Zadržanie musí prejsť aj vtedy; čas pozorovania v RAM nemeníme.
+                    prior = self._reval_last.get(opp["key"])
+                    if prior and prior[3] == opp["active_since"]:
+                        snapshot["last_seen"] = max(snapshot["last_seen"], _num(prior[2]) or 0)
+                rows.append((key, run, snapshot, meta))
             if write:
                 self._archive_write(rows)
         return rows

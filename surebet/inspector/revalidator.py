@@ -35,6 +35,43 @@ STATE_CONFIRMED = "confirmed"
 STATE_ESTIMATED = "estimated"
 STATE_INVALIDATED = "invalidated"
 
+
+@dataclass(frozen=True, slots=True)
+class _Occurrence:
+    reason: str
+    seq: int
+    detected_at: float
+
+
+class _WithOccurrences(dict):
+    """Väzba správy a výsledku C4 iba v RAM, mimo JSON a cenového odtlačku."""
+    __slots__ = ("occurrences",)
+
+    def __init__(self, data, occurrences):
+        super().__init__(data)
+        self.occurrences = occurrences
+
+
+def _occurrences(row):
+    return getattr(row.get("anomalies"), "occurrences", frozenset())
+
+
+def _bind_anomalies(row, previous, seq, now):
+    # Každý dôvod trvá len cez neprerušenú postupnosť prijatých vstupov.
+    # Pri úbytku ostávajú platné dôkazy ostatných dôvodov.
+    report = row["anomalies"]
+    prior = {o.reason: o for o in _occurrences(previous)} if previous else {}
+    occurrences = frozenset(prior.get(reason) or _Occurrence(reason, seq, now)
+                            for reason in report["reasons"])
+    row["anomalies"] = _WithOccurrences(report, occurrences)
+
+
+@dataclass
+class _SharedRefresh:
+    occurrences: frozenset[_Occurrence]
+    result: refresh_mod.RefreshResult | None = None
+
+
 @dataclass
 class RevalidationRecord:
     opp_key: str
@@ -63,9 +100,10 @@ class RevalidationRecord:
     requested_mono: float | None = None
     dispatched_mono: float | None = None
     dispatched_at: float | None = None
+    occurrences: frozenset[_Occurrence] = frozenset()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data = {
             "opp_key": self.opp_key,
             "key": self.opp_key,
             "status": self.status,
@@ -89,6 +127,7 @@ class RevalidationRecord:
             "allocation": self.allocation,
             "timings": self.timings,
         }
+        return _WithOccurrences(data, self.occurrences) if self.occurrences else data
 
 
 def _opp_fingerprint(opp_rec: dict[str, Any]) -> str:
@@ -143,6 +182,27 @@ def _leg_key(leg: dict, fixture_key: str) -> tuple:
 
 def _proof_matches(row, rv):
     fp = rv.get("fingerprint")
+    if (row.get("anomalies") or {}).get("reasons"):
+        required = _occurrences(row)
+        if not required or not required.issubset(getattr(rv, "occurrences", ())):
+            return False
+        if rv.get("status") in (STATE_CONFIRMED, STATE_ESTIMATED):
+            detected = max(o.detected_at for o in required)
+            requested, completed = _num(rv.get("requested_at")), _num(rv.get("completed_at"))
+            if (rv.get("force_fresh") is not True or requested is None or requested < detected
+                    or completed is None or not rv.get("legs")):
+                return False
+            # Čas trhu je spoločná podmienka. Presný ACK výberu navyše
+            # kontrolujú publikácia a pilot; Telegram má aj cestu celého trhu.
+            for proof in rv["legs"]:
+                market = _num(proof.get("confirmed_at"))
+                if (proof.get("status") != "refreshed" or market is None
+                        or market <= detected or not requested <= market <= completed):
+                    return False
+    return _same_observation(row, rv, fp)
+
+
+def _same_observation(row, rv, fp):
     if fp == _opp_fingerprint(row):
         return True
     # A refresh can reach the next scan before its callback. Accept only the
@@ -200,7 +260,7 @@ class ArbRevalidator:
         self._lock = threading.Condition(threading.RLock())
         self._records: dict[str, RevalidationRecord] = {}
         self._generations: dict[str, int] = {}
-        self._inflight_legs: dict[tuple, tuple[threading.Event, list[refresh_mod.RefreshResult | None]]] = {}
+        self._inflight_legs: dict[tuple, tuple[threading.Event, _SharedRefresh, float]] = {}
         self._inflight_opps: dict[str, int] = {}
         self._transition_hook: Callable[[dict[str, Any]], None] | None = None
         self._stats = {
@@ -384,7 +444,8 @@ class ArbRevalidator:
             return False
         if prev.fingerprint == fp:
             return True
-        if not _proof_matches(row, prev.to_dict()):
+        # Nový signál zadržuje publikáciu, ale neskracuje cooldown tej istej ceny.
+        if not _same_observation(row, prev.to_dict(), prev.fingerprint):
             return False
         profit = prev.confirmed_profit if prev.confirmed_profit is not None else prev.estimated_profit
         limit = self.policy.publish_age_limit(profit)
@@ -418,6 +479,7 @@ class ArbRevalidator:
             rec = RevalidationRecord(
                 opp_key=opp_key,
                 status=STATE_REFRESHING,
+                occurrences=_occurrences(opp_rec),
                 requested_at=t,
                 original_profit=opp_rec.get("profit"),
                 fingerprint=fp,
@@ -473,6 +535,7 @@ class ArbRevalidator:
             rec = RevalidationRecord(
                 opp_key=opp_key,
                 status=STATE_REFRESHING,
+                occurrences=_occurrences(opp_rec),
                 requested_at=t,
                 original_profit=opp_rec.get("profit"),
                 fingerprint=fp,
@@ -489,7 +552,9 @@ class ArbRevalidator:
             self._stats["triggered"] += 1
         return self._run_job(opp_rec, sb, t, force, gen, rec)
 
-    def _call_leg_refresh(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest, started_at: float | None = None) -> refresh_mod.RefreshResult:
+    def _call_leg_refresh(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest,
+                          started_at: float | None = None, *,
+                          record: RevalidationRecord | None = None) -> refresh_mod.RefreshResult:
         """Koaleskuje súbežné refresh požiadavky na tú istú nohu naprieč vláknami/príležitosťami.
 
         Zdieľanie je exaktné: kľúč kryje kompletný dôkazový vstup (zápas, presné trhy aj výbery,
@@ -502,19 +567,20 @@ class ArbRevalidator:
         leader = False
         leader_at = join_cutoff
         with self._lock:
+            occurrences = record.occurrences if record is not None else frozenset()
             existing = self._inflight_legs.get(key)
             if existing is not None:
                 ev, box, leader_at = existing
                 # #4: nesmie sa pripojiť k skoršiemu leaderovi, ktorého dôkaz predchádza náš cutoff
                 if join_cutoff and leader_at < join_cutoff - 1e-9:
-                    box = [None]
+                    box = _SharedRefresh(occurrences)
                     ev = threading.Event()
                     entry = (ev, box, self._clock())
                     self._inflight_legs[key] = entry
                     leader = True
             else:
                 ev = threading.Event()
-                box = [None]
+                box = _SharedRefresh(occurrences)
                 entry = (ev, box, self._clock())
                 self._inflight_legs[key] = entry
                 leader = True
@@ -522,7 +588,7 @@ class ArbRevalidator:
             self._stats["refresh_calls" if leader else "deduped_leg"] += 1
         if not leader:
             ev.wait(timeout=self.deadline_sec + 1.0)
-            shared = box[0]
+            shared = box.result
             if shared is None:
                 return refresh_mod.RefreshResult(
                     request_id=req.request_id,
@@ -532,14 +598,19 @@ class ArbRevalidator:
                     status=refresh_mod.STATUS_TIMEOUT,
                     error="coalesced_wait_timeout",
                 )
+            # Líder môže patriť skoršiemu výskytu aj pri zhodných hodinách.
+            # Výsledok pokrýva len výskyty overené na každej nohe.
+            if record is not None and occurrences:
+                with self._lock:
+                    record.occurrences &= box.occurrences
             return replace(shared, request_id=req.request_id, candidate_id=req.candidate_id,
-                           deduplicated=True)
+                            deduplicated=True)
         try:
             res = self.hub.refresh_market(bookmaker, source, req)
             # Followers replace the leader's request ID. Strip unbound evidence before sharing.
             if res.request_id != req.request_id or res.candidate_id != req.candidate_id:
                 res = replace(res, markets={})
-            box[0] = res
+            box.result = res
             return res
         finally:
             with self._lock:      # #4: najprv odobrať inflight, až potom zobudiť čakateľov
@@ -549,12 +620,13 @@ class ArbRevalidator:
 
 
     def _call_leg_refresh_timed(self, bookmaker: str, source: str, req: refresh_mod.RefreshRequest,
-                                started_at: float | None = None) -> tuple[refresh_mod.RefreshResult, float | None, float]:
+                                started_at: float | None = None, *,
+                                record: RevalidationRecord | None = None) -> tuple[refresh_mod.RefreshResult, float | None, float]:
         """Timed wrapper: returns (result, collector_roundtrip_ms, leg_wait_ms).
         Leader: roundtrip = Inspector-measured hub call. Follower (deduplicated):
         roundtrip=None (upstream counted once on leader), wait = time on leader event."""
         t0 = self._monotonic()
-        res = self._call_leg_refresh(bookmaker, source, req, started_at=started_at)
+        res = self._call_leg_refresh(bookmaker, source, req, started_at=started_at, record=record)
         ms = (self._monotonic() - t0) * 1000.0
         if res.deduplicated:
             return res, None, ms
@@ -781,7 +853,10 @@ class ArbRevalidator:
 
             anom = consistency.evaluate_price_anomalies(sb, now=started_at, policy=self.policy) if sb is not None else self._anom_from_rec(opp_rec)
             review_id = self._enqueue_high_roi_review(opp_rec, anom, started_at)
-            global_force = bool(force or anom.requires_recheck)
+            global_force = bool(force or anom.requires_recheck or rec.occurrences)
+            reasons = tuple(anom.reasons)
+            if rec.occurrences:
+                reasons = tuple(dict.fromkeys((*reasons, *opp_rec["anomalies"]["reasons"])))
             profit_pct = float(opp_rec.get("profit") or 0.0)
             age_limit = self.policy.publish_age_limit(profit_pct)
             fresh_window = min(float(self.policy.publish_fresh_without_reval_sec), age_limit)
@@ -827,9 +902,10 @@ class ArbRevalidator:
                         deadline_ms=int(self.deadline_sec * 1000),
                         max_confirmed_age_sec=fresh_window if mandatory[lkey] else age_limit,
                         force_fresh=True,
-                        anomaly_reasons=tuple(anom.reasons) if anom else (),
+                        anomaly_reasons=reasons,
                     )
-                    _rres, _rt_ms, _wait_ms = self._call_leg_refresh_timed(bk, src, req, started_at=started_at)
+                    _rres, _rt_ms, _wait_ms = self._call_leg_refresh_timed(
+                        bk, src, req, started_at=started_at, record=rec)
                     _pre_wait = max(0.0, (grp_t0 - _dispatch_mono) * 1000.0)
                     local_timing[lkey] = {
                         "queue_wait_ms": round(_pool_wait_ms + _pre_wait + _wait_ms, 3),
