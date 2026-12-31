@@ -219,6 +219,66 @@ class OneShotTests(unittest.TestCase):
             self.bridge.one_shot_risk(store)
         self.assertEqual(denied.exception.code, "exposure_unknown")
 
+    def _legacy_attempt(self, *, overfill):
+        # A pre-v1 writer booked the first leg. Only the old intent records
+        # the second leg's possible fill. No finance table or grant existed.
+        path = self.root / "legacy.db"
+        fill = PilotLegFill(audit_attempt_id="legacy", bookmaker=PAIR[0], ticket_id="first",
+                            stake_cents=100, odds="2.1", accepted_us=self.us(), home="A", away="B")
+        first = self.bridge.record_leg1_placed(fill)
+        with closing(sqlite3.connect(path, isolation_level=None)) as db:
+            for ddl in _PILOT_DDL:
+                db.execute(ddl)
+            db.execute("""INSERT INTO pilot_config(id,live_enabled,dry_run,allow_unverified_pilot,
+                max_stake_eur,daily_limit,halted,updated_at) VALUES(1,0,0,0,2,3,0,?)""", (T0,))
+            db.execute("""INSERT INTO pilot_attempts(attempt_id,execution_id,mode,status,started_at,
+                finished_at,bratislava_date,match_name,sport,market,leg1_bookmaker,leg2_bookmaker,
+                leg1_ticket_id,leg1_bt_op_id,leg1_bt_ticket_id,leg1_stake_cents,unverified_pilot_override,
+                anomaly_code,halt_triggered,counts_toward_daily_cap,reason,meta_json)
+                VALUES('legacy','execution-legacy','LIVE','MANUAL_INTERVENTION_REQUIRED',?,?,
+                '2026-12-16','A - B','soccer','h2h',?,?,'first',?,?,100,0,'uncertain',1,1,'','{}')""",
+                       (T0, T0, *PAIR, first.op_id, first.ticket_id))
+            db.executemany("INSERT INTO pilot_submit_intents VALUES('legacy',?,?,?,?,100,?,?,?)", (
+                ("LEG1", "a" * 64, "intent-1", PAIR[0], T0, 100, "ACCEPTED"),
+                ("LEG2", "a" * 64, "intent-2", PAIR[1], T0, 101 if overfill else None,
+                 "AMBIGUOUS_SUBMIT" if overfill else "REJECTED"),
+            ))
+        return path
+
+    def test_imported_overfill_without_reservation_survives_ack_and_reopen(self):
+        path = self._legacy_attempt(overfill=True)
+        with PilotStore(path, clock=lambda: T0) as store:
+            self.assertTrue(store.get_config().halted)
+            self.assertEqual(self.bridge.financial_risk(), (0, 100))
+            with self.subTest(stage="import"):
+                self._assert_unknown(store)
+            store.update_config({"acknowledge_halt": True})
+            self.assertFalse(store.get_config().halted)
+            with self.subTest(stage="ack"):
+                self._assert_unknown(store)
+        with PilotStore(path, clock=lambda: T0) as store:
+            incident, = store.overfill_incidents()
+            self.assertEqual((incident.leg, incident.exposure_upper_cents), (2, None))
+            self.assertFalse(store._conn.execute("SELECT 1 FROM pilot_finance_v1_reservations").fetchone())
+            self.assertFalse(store.get_config().live_enabled)
+            self.assertEqual(store.submit_block("next", {}, {}), "external_overfill")
+            with self.subTest(stage="reopen"):
+                self._assert_unknown(store)
+
+    def test_legacy_debit_without_incident_is_counted_once(self):
+        path = self._legacy_attempt(overfill=False)
+        with PilotStore(path, clock=lambda: T0) as store:
+            self.assertEqual(store.overfill_incidents(), ())
+            self.assertEqual(self.bridge.one_shot_risk(store), (0, 100))
+
+    def test_finite_incident_without_a_bound_reservation_is_unknown(self):
+        _reserve(self.store)
+        _claim(self.store)
+        self.store.observe_submit("attempt", "LEG1", 101)
+        incident, = self.store.overfill_incidents()
+        self.assertEqual(incident.exposure_upper_cents, 101)
+        self._assert_unknown(self.store)
+
     def test_unknown_incident_overrides_a_booked_debit(self):
         self._overfill_ticket()
         self.store.resolve_submit("attempt", "LEG1",
