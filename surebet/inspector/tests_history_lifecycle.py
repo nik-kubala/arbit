@@ -356,7 +356,7 @@ class HistoryLifecycle(unittest.TestCase):
     def test_inflight_pull_and_push_cannot_commit_after_shutdown(self):
         ep = Endpoint("http://one.test", "synthetic")
         pair = ("BookA", "pre")
-        ep.listed.add(pair)
+        catalogue = [{"bookmaker": pair[0], "source": pair[1]}]
         batch = to_json(Batch(*pair, "e1", 1, SNAPSHOT, 10.0, Health(True, "connected", (), ttl=30)))
         hub = Hub([ep], {}, history_dir=self.directory, clock=lambda: 10.0, min_free_mb=0, http=object())
         lane = hub.lane("BookA")
@@ -367,7 +367,8 @@ class HistoryLifecycle(unittest.TestCase):
             return resume.wait(5)
 
         with closing(hub), patch.object(lane.history, "room", room), \
-                patch.object(hub, "_get", return_value=(batch, 1)), ThreadPoolExecutor(2) as pool:
+                patch.object(hub, "_get", side_effect=[(catalogue, 1), (batch, 1)]), ThreadPoolExecutor(2) as pool:
+            self.assertEqual(hub._list(ep), [pair])
             push = pool.submit(hub.push, *pair, batch)
             pull = pool.submit(hub._read_source, ep, pair)
             try:

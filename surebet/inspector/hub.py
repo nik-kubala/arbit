@@ -68,11 +68,27 @@ class Endpoint:
     last_ok: float | None = None
     listed: set = field(default_factory=set)        # (bookmaker, source) pri poslednom úspešnom čítaní
     removals: dict = field(default_factory=dict, init=False)  # odobratie aj s návratom preruší spojitosť
+    list_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False, compare=False)
     cursor: dict = field(default_factory=dict)      # (bookmaker, source) -> (epoch, seq) | None
     dupes: set = field(default_factory=set)         # zdroje ponúkané aj iným exportom (duplicate_producer; číta prvý vlastník)
     workers: dict = field(default_factory=dict)     # (bookmaker, source) -> vlákno čítania
     pull_locks: dict = field(default_factory=dict)  # (bookmaker, source) -> zámok serializácie _pull
     vectors: dict = field(default_factory=dict)     # (bookmaker, source) -> (url, epoch, seq, token, basis); základ patrí kurzoru
+
+
+@dataclass(slots=True)
+class _Pull:
+    ep: Endpoint
+    pair: tuple[str, str]
+    version: int
+    vectors: dict = field(default_factory=dict)    # read_changes mení základ už počas dekódovania
+
+    def commit(self, b, applied: Applied) -> None:
+        if applied.resync:
+            self.ep.cursor[self.pair] = None
+        elif applied.status != DUPLICATE:          # kurzor nikdy dozadu
+            self.ep.cursor[self.pair] = (b.epoch, b.seq)
+            self.ep.vectors.update(self.vectors)
 
 
 def _ident_header_sig(bookmaker: str, fx: Fixture) -> tuple:
@@ -192,14 +208,15 @@ class Snapshot:
     """Jeden konzistentný lokálny okamih: kópia všetkých dráh + katalógová autorita.
 
     Kópia sa robí pod čítacími zámkami všetkých dráh naraz a hneď ich pustí, takže zápis dávok nikdy nečaká
-    na výpočet. Katalóg (súbor producentov, zrkadlenie, vlastník exportu) sa čítal pred zámkami – súbor
-    producentov sa nesmie otvárať pod zámkou dráhy. Stiahnutie trhu sa číta živé pod zámkom trackera:
+    na výpočet. Súbor producentov sa číta pred zámkami, vlastníctvo exportov spolu so snímkou.
+    Stiahnutie trhu sa číta živé pod zámkom trackera:
     novší dôkaz môže bodovú kontrolu len vyradiť, nikdy schváliť."""
     now: float
     views: dict[str, tuple[SourceView, ...]]                  # stávkovka -> zdroje v okamihu snímky
     owners: dict[tuple[str, str], list[str]]                  # (stávkovka, zdroj) -> exporty, ktoré ho ponúkajú
     avail: dict[tuple[str, str], tuple[str | None, int]]      # push prúd -> (prečo nie, priorita producenta)
     lanes: dict[str, Lane]
+    waiting: frozenset = field(default_factory=frozenset, kw_only=True)
     _index: dict | None = None
     _by_book: dict = field(default_factory=dict)
     _points: dict = field(default_factory=dict)
@@ -210,20 +227,21 @@ class Snapshot:
     def build(cls, hub: "Hub", now: float) -> "Snapshot":
         lanes = hub.lanes()
         pairs = [pair for ln in lanes for pair in ln.store.catalogue()]
-        owners = {pair: hub._mirrored(*pair) for pair in pairs}
         avail = hub._available(pairs, now)
         with ExitStack() as stack:
             for ln in lanes:
                 stack.enter_context(ln.store.read_lock())
             epochs = {ln.bookmaker: ln._cache_epoch for ln in lanes}
             views = {ln.bookmaker: tuple(ln.store.sources(ln.bookmaker, now)) for ln in lanes}
-        snap = cls(now, views, owners, avail, {ln.bookmaker: ln for ln in lanes})
+            owners, waiting = hub._catalogue((bk, v.source) for bk, sources in views.items() for v in sources)
+        snap = cls(now, views, owners, avail, {ln.bookmaker: ln for ln in lanes}, waiting=waiting)
         snap._cache_epochs = epochs
         return snap
 
     def streams(self, bookmaker: str) -> list[resolve.Stream]:
         if bookmaker not in self._by_book:
-            self._by_book[bookmaker] = Hub._streams(bookmaker, self.views.get(bookmaker, ()), self.owners, self.avail)
+            self._by_book[bookmaker] = Hub._streams(bookmaker, self.views.get(bookmaker, ()), self.owners, self.avail,
+                                                   self.waiting)
         return self._by_book[bookmaker]
 
     def _entries(self, bookmaker, fid):
@@ -423,6 +441,7 @@ class Hub:
         self._lanes: dict[str, Lane] = {}
         self._stores_lock = threading.RLock()           # spoločný pre všetky dráhy: snímka cez ne naraz
         self._owner: dict[tuple[str, str], Endpoint] = {}
+        self._waiting: set[tuple[str, str]] = set()     # staré dáta zostávajú len pre diagnostiku a LIVE veto
         self._active: dict[str, int] = {}               # stávkovka -> počet prijatých push prúdov (strop Fleet.max_lanes)
         self._lock = threading.Lock()
         self._http = http
@@ -627,31 +646,35 @@ class Hub:
 
     def _expire_pull(self) -> None:
         now = self._clock()
-        for ep in self.endpoints:
-            for pair in tuple(ep.cursor):
-                if pair[1] not in ("prematch", "prematch-cdp") or (ep.reachable and pair in ep.listed):
+        with self._lock:
+            # Po odobratí už kurzor neexistuje. Staré údaje bez vlastníka tiež treba upratať.
+            stale = []
+            for pair in self._waiting | self._owner.keys():
+                ep, version = self._ownership(pair)
+                if pair[1] in ("prematch", "prematch-cdp") and (ep is None or not ep.reachable):
+                    stale.append((pair, ep, version))
+        for pair, ep, version in stale:
+            lock = self._pull_lock(ep, pair) if ep else None
+            if lock and not lock.acquire(blocking=False):
+                continue                                  # počas sieťového čítania počkáme na ďalšiu údržbu
+            try:
+                ln = self.lane(pair[0], create=False)
+                if ln is None:
                     continue
-                lock = self._pull_lock(ep, pair)
-                if not lock.acquire(blocking=False):
-                    continue                              # počas sieťového čítania počkáme na ďalšiu údržbu
-                try:
-                    if ep.reachable and pair in ep.listed:
+                with ln.tracker.lock:
+                    if now - ln.last_at.get(pair[1], now) < PULL_FORGET_SEC:
                         continue
-                    ln = self.lane(pair[0], create=False)
-                    if ln is None or now - ln.last_at.get(pair[1], now) < PULL_FORGET_SEC:
+                    view = next((v for v in ln.store.sources(pair[0], now, fixtures=False)
+                                 if v.source == pair[1]), None)
+                    if view is None or view.usable:
                         continue
-                    with ln.tracker.lock:
-                        view = next((v for v in ln.store.sources(pair[0], now, fixtures=False)
-                                     if v.source == pair[1]), None)
-                        if view is None or view.usable:
-                            continue
-                        # Uchovaj aj nedostupné LIVE zápasy: môžu vetovať zápas z iného prúdu.
-                        if any(tr.fx.live for (_, source, _), tr in ln.tracker.tracks.items() if source == pair[1]):
-                            continue
-                        self.forget(*pair, f"PREMATCH export bez dát najmenej {PULL_FORGET_SEC} s")
-                    ep.cursor.pop(pair, None)            # aj tá istá epocha musí začať plnou snímkou
-                    ep.vectors.pop(pair, None)           # základ vektorov patrí kurzoru; inak drží trhy aj po src_forgotten
-                finally:
+                    # Uchovaj aj nedostupné LIVE zápasy: môžu vetovať zápas z iného prúdu.
+                    if any(tr.fx.live for (_, source, _), tr in ln.tracker.tracks.items() if source == pair[1]):
+                        continue
+                    why = f"PREMATCH export bez dát najmenej {PULL_FORGET_SEC} s"
+                    self._forget_locked(ln, pair, why, ep, version, offline=True)
+            finally:
+                if lock:
                     lock.release()
 
     def _session(self):
@@ -684,8 +707,8 @@ class Hub:
             except Exception:
                 return None
         with self._lock:
-            if (self._owner.get(pair) is ep and ep.reachable is not False
-                    and pair in ep.listed and len(self._mirrored(*pair)) == 1):
+            if (self._owner.get(pair) is ep and ep.reachable is not False and pair not in self._waiting
+                    and pair in ep.listed and len(self._mirrored_locked(pair)) == 1):
                 return ep.removals.get(pair, 0)
         return None
 
@@ -806,42 +829,105 @@ class Hub:
                         "state": v.state, "reasons": reasons, "age": v.age,
                         "deadline": v.deadline, "epoch": v.epoch, "seq": v.seq,
                         "fleet_available": fleet_ok}
+
+    def _ownership(self, pair):
+        ep = self._owner.get(pair)
+        return ep, ep.removals.get(pair, 0) if ep else None
+
+    def _same_owner(self, pair, ep, version) -> bool:
+        # Identita samotná nestačí: A → B → A môže prebehnúť aj počas jedného čítania.
+        return self._owner.get(pair) is ep and (ep is None or ep.removals.get(pair, 0) == version)
+
+    def _claim_locked(self, pair, ep: Endpoint) -> None:
+        self._owner[pair] = ep
+        ep.cursor.pop(pair, None)
+        ep.vectors.pop(pair, None)
+
+    def _release_locked(self, pair) -> None:
+        """Pod tracker.lock → _lock (ak už dráha existuje). Nečaká na sieťový prenos."""
+        ep = self._owner.pop(pair, None)
+        if ep is None:
+            return
+        ln = self._lanes.get(pair[0])
+        if ln and pair[1] in ln.last_at:
+            self._waiting.add(pair)
+        ep.removals[pair] = ep.removals.get(pair, 0) + 1
+        ep.listed = ep.listed - {pair}
+        ep.cursor.pop(pair, None)
+        ep.vectors.pop(pair, None)
+        # Po zabudnutí už niet poslednej dávky, podľa ktorej by nedostupný nástupca
+        # expiroval. Jeho stará duplicita nesmie blokovať ani návrat iného exportu.
+        new = None
+        for other in self.endpoints:
+            if pair not in other.dupes:
+                continue
+            if not other.reachable:
+                other.dupes = other.dupes - {pair}
+            elif new is None:
+                new = other
+        if new is not None:
+            new.dupes = new.dupes - {pair}
+            new.listed = new.listed | {pair}
+            self._claim_locked(pair, new)
+
     def _list(self, ep: Endpoint) -> list[tuple[str, str]] | None:
         """Zdroje, ktoré číta tento export. Chyba prenosu = zdroje bez dávky po ttl samy prejdú do stale."""
         if self._stop.is_set():
             return None
+        with ep.list_lock:
+            return self._list_locked(ep)
+
+    def _list_locked(self, ep: Endpoint) -> list[tuple[str, str]] | None:
+        if self._stop.is_set():
+            return None
+        attached = any(other is ep for other in self.endpoints)
         try:
-            listed, _n = self._get(ep, "/odds/v1/sources")
+            listed = self._get(ep, "/odds/v1/sources")[0] if attached else []
             if not isinstance(listed, list):
                 raise ValueError("sources: očakávaný zoznam")
         except (requests.RequestException, ValueError) as e:
             self._unreachable(ep, f"{type(e).__name__}: {e}")
             return None
-        if ep.reachable is False:
+        if attached and ep.reachable is False:
             log.info("%s: export znovu dostupný", ep.url)
-            for bk, src in ep.listed:
-                if (ln := self.lane(bk)) is not None:
-                    ln.tracker.source_event(bk, src, "src_reachable", f"export {ep.url} znovu dostupný")
-        ep.reachable, ep.error, ep.last_ok = True, None, self._clock()
-        mine, dupes = [], set()
+            self._catalogue_event(ep, "src_reachable", f"export {ep.url} znovu dostupný")
+        offered = {}
         for s in listed:
             pair = (str(s.get("bookmaker") or ""), str(s.get("source") or "")) if isinstance(s, dict) else ("", "")
             if not all(pair) or pair[0] in self._disabled_books:
                 continue
-            with self._lock:
-                owner = self._owner.setdefault(pair, ep)
-            if owner is not ep:
-                dupes.add(pair)
-                continue
-            mine.append(pair)
-        # zrkadlo sa počíta z aktuálnej ponuky, nie kumulatívne: zdroj, ktorý vypadol, už nie je duplicitný
+            offered[pair] = None
         with self._lock:
-            listed = set(mine)
-            for pair in ep.listed - listed:
-                ep.removals[pair] = ep.removals.get(pair, 0) + 1
-            ep.listed = listed
-            ep.dupes = dupes
-        return mine
+            if self._stop.is_set():                 # katalóg dobehol po stop()
+                return None
+            active = {id(other) for other in self.endpoints}
+            if id(ep) not in active:
+                offered.clear()
+            else:
+                ep.reachable, ep.error, ep.last_ok = True, None, self._clock()
+            mine = set()
+            for pair in offered:
+                if pair not in self._owner:
+                    self._claim_locked(pair, ep)
+                if self._owner[pair] is ep:
+                    mine.add(pair)
+            ep.dupes = offered.keys() - mine
+            ep.listed = ep.listed | mine
+            gone = [(pair, owner, owner.removals.get(pair, 0)) for pair, owner in self._owner.items()
+                    if (owner is ep and pair not in offered) or id(owner) not in active]
+        # Zámok dráhy je spoločný pre oba exporty. Poradie je vždy tracker → Hub;
+        # dobeh starého katalógu nesmie uvoľniť novšiu inkarnáciu toho istého exportu.
+        for pair, old, version in gone:
+            ln = self.lane(pair[0])
+            if ln is None:
+                return None
+            with ln.tracker.lock, self._lock:
+                if self._stop.is_set():
+                    return None
+                if self._same_owner(pair, old, version):
+                    self._release_locked(pair)
+        return [pair for pair in offered if pair in ep.listed]
+
     def _pull_lock(self, ep: Endpoint, pair: tuple[str, str]) -> threading.Lock:
         with self._lock:
             lock = ep.pull_locks.get(pair)
@@ -859,10 +945,21 @@ class Hub:
 
     def _read_source(self, ep, pair) -> tuple[bool, SourceRead | None]:
         with self._pull_lock(ep, pair):
-            return self._pull_locked(ep, pair) if pair in ep.listed else (False, None)
+            return self._pull_locked(ep, pair)
+
+    def _current_pull(self, pull: _Pull) -> bool:
+        ep, pair = pull.ep, pull.pair
+        return (not self._stop.is_set() and self._same_owner(pair, ep, pull.version) and pair in ep.listed
+                and any(other is ep for other in self.endpoints))
 
     def _pull_locked(self, ep: Endpoint, pair: tuple[str, str]) -> tuple[bool, SourceRead | None]:
-        epoch, after = ep.cursor.get(pair) or (None, None)
+        with self._lock:
+            pull = _Pull(ep, pair, ep.removals.get(pair, 0))
+            if not self._current_pull(pull):
+                return False, None
+            epoch, after = ep.cursor.get(pair) or (None, None)
+            if pair in ep.vectors:
+                pull.vectors[pair] = ep.vectors.pop(pair)
         ln = self.lane(pair[0])
         if ln is None:
             return False, None
@@ -875,36 +972,33 @@ class Hub:
             if isinstance(http, requests.Session):
                 headers = {TOKEN_HEADER: ep.token} if ep.token else {}
                 b, size = read_changes(http, ep.url + path, params, headers, self.timeout,
-                                       reader="inspector", cache=ep.vectors)
+                                       reader="inspector", cache=pull.vectors)
             else:
                 data, size = self._get(ep, path, **params)
                 b = from_json(data)
         except requests.HTTPError as e:
             if e.response is not None and e.response.status_code == 404:
                 return False, None                  # zdroj medzi dvoma volaniami zanikol
-            self._source_error(ep, ln, pair, f"{type(e).__name__}: {e}")
+            self._source_error(pull, ln, f"{type(e).__name__}: {e}")
             return False, None
         except (requests.RequestException, ContractError, ValueError, KeyError, TypeError, AttributeError) as e:
-            self._source_error(ep, ln, pair, f"{type(e).__name__}: {e}")
+            self._source_error(pull, ln, f"{type(e).__name__}: {e}")
             return False, None
         if (b.bookmaker, b.source) != pair:
-            self._source_error(ep, ln, pair, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
+            self._source_error(pull, ln, f"export vrátil iný zdroj {b.bookmaker}/{b.source}")
             return False, None
-        applied = self._apply(ln, b, size, sent=sent)
-        if self._stop.is_set():
+        if after is None and b.kind != SNAPSHOT:
+            self._source_error(pull, ln, "bez kurzora sa očakáva snímka")
             return False, None
-        if applied.resync:
-            ep.cursor[pair] = None
-            ep.vectors.pop(pair, None)       # resync začína novú kontinuitu, starý základ vektorov je neplatný
-        elif applied.status != DUPLICATE:
-            ep.cursor[pair] = (b.epoch, b.seq)
-        # duplicate: kurzor nikdy dozadu — novšia dávka už bola aplikovaná skôr
+        applied = self._apply(ln, b, size, sent=sent, pull=pull)
+        if applied is None or self._stop.is_set():
+            return False, None
         changed = bool(b.kind == SNAPSHOT or b.fixtures or b.removed or applied.resync)
         read = SourceRead(*pair, (b.epoch, b.seq)) if applied.status == APPLIED and b.health.usable else None
         return changed, read
 
     def _apply(self, ln: Lane, b, size: int, room_sec: float = 30.0, sent: float | None = None,
-               arrived: float | None = None) -> Applied:
+               arrived: float | None = None, pull: _Pull | None = None) -> Applied | None:
         now = self._clock()
         if arrived is not None:                     # push: rozhoduje čas PRIJATIA obálky; čakanie vo fronte
             skew = clock_skew(b.at, arrived, arrived)   # (spätný tlak histórie) nie je rozídenie hodín
@@ -920,9 +1014,20 @@ class Hub:
             stop = getattr(self, "_stop", None)
             if stop is not None and stop.is_set():
                 return Applied(REJECTED, "Inspector sa zastavuje")
+            if pull is not None and not self._current_pull(pull):
+                return None                         # odobratý aj znovu pridelený export: nič nezapíš
             validated: dict[str, Fixture | None] = {}
             applied = ln.store.apply(b, validated=validated)
+            snapshot = b.kind == SNAPSHOT and applied.status == APPLIED
+            if pull is not None and snapshot and pull.ep.reachable and pull.pair in self._waiting:
+                # Nedostupnosť predchodcu nesmie zastaviť meranie kvality jeho nástupcu.
+                ln.tracker.source_event(*pull.pair, "src_reachable", "prijatá snímka nového exportu")
             ln.tracker.ingest(b, applied.status, validated)
+            if pull is not None:
+                pull.commit(b, applied)
+                if snapshot:
+                    with self._lock:
+                        self._waiting.discard(pull.pair)
             ln.batches += 1
             ln.fixtures_in += len(b.fixtures)
             ln.bytes_in += size
@@ -958,27 +1063,57 @@ class Hub:
                            arrived=arrived)
 
     def forget(self, bookmaker: str, stream: str, why: str) -> None:
-        ln = self.lane(bookmaker, create=False)
-        if ln is None:
-            return
+        pair = bookmaker, stream
+        with self._lock:
+            if self._stop.is_set():
+                return
+            ln = self._lanes.get(bookmaker)
+            if ln is None:                           # pred prvým čítaním ešte nevznikla dráha
+                self._release_locked(pair)
+                return
+            ep, version = self._ownership(pair)
         with ln.tracker.lock:
-            ln.store.drop_source(bookmaker, stream)
-            ln.last_at.pop(stream, None)
-            with ln._ident_lock:
-                # Zložené trhy môžu patriť viacerým prúdom aj v oboch fázach. Odpoj celé
-                # mapy: čitateľ s rlock môže ešte zapisovať a cez _gone čakať na tracker.
-                ln.memo, ln.static = {}, {}
-                ln._cache_epoch += 1
-                ln._ident_cache.pop(stream, None)
-            ln.tracker.drop_source(bookmaker, stream, why)
+            self._forget_locked(ln, pair, why, ep, version)
+
+    def _forget_locked(self, ln, pair, why, ep, version, *, offline=False) -> bool:
+        with self._lock:
+            if self._stop.is_set() or not self._same_owner(pair, ep, version) or (offline and ep and ep.reachable):
+                return False
+            self._release_locked(pair)
+        ln.store.drop_source(*pair)
+        ln.last_at.pop(pair[1], None)
+        with ln._ident_lock:
+            # Zložené trhy môžu patriť viacerým prúdom aj v oboch fázach. Odpoj celé
+            # mapy: čitateľ s rlock môže ešte zapisovať a cez _gone čakať na tracker.
+            ln.memo, ln.static = {}, {}
+            ln._cache_epoch += 1
+            ln._ident_cache.pop(pair[1], None)
+        ln.tracker.drop_source(*pair, why)
+        with self._lock:
+            self._waiting.discard(pair)
+        return True
 
     # ------------------------------------------------------------------ zjednotený pohľad stávkovky
 
     def _mirrored(self, bookmaker: str, source: str) -> list[str]:
         """Exporty, ktoré ponúkajú ten istý (stávkovka, zdroj). Číta sa prvý, ale zdroj je nedôveryhodný:
         dve epochy toho istého zdroja by sa striedali, takže scanner ho vyradí celý – dashboard rovnako."""
-        pair = (bookmaker, source)
-        return [ep.url for ep in self.endpoints if pair in ep.listed or pair in ep.dupes]
+        with self._lock:
+            return self._mirrored_locked((bookmaker, source))
+
+    def _mirrored_locked(self, pair) -> list[str]:
+        offers = [ep for ep in self.endpoints if pair in ep.listed or pair in ep.dupes]
+        # Bodové kontroly mimo Hub.snapshot tiež vyžadujú práve jedného potvrdeného vlastníka.
+        if len(offers) == 1 and (pair in self._waiting or pair not in offers[0].listed):
+            return []
+        return [ep.url for ep in offers]
+
+    def _catalogue(self, pairs):
+        with self._lock:
+            owners = {pair: self._mirrored_locked(pair) for pair in pairs}
+            waiting = frozenset(pair for pair, urls in owners.items()
+                                if not urls and (pair in self._waiting or pair in self._owner))
+            return owners, waiting
 
     def _producer(self, bookmaker: str, source: str) -> str:
         """Identita producenta zdroja: export, ktorý ho ponúka, alebo server/inštancia push prúdu."""
@@ -995,7 +1130,7 @@ class Hub:
         return {pair: self.fleet.available(*pair, now) for pair in pairs}
 
     @staticmethod
-    def _streams(bookmaker: str, views, owners: dict, avail: dict) -> list[resolve.Stream]:
+    def _streams(bookmaker: str, views, owners: dict, avail: dict, waiting=()) -> list[resolve.Stream]:
         out = []
         for v in views:
             pair = (bookmaker, v.source)
@@ -1004,6 +1139,8 @@ class Hub:
             mirrored = owners.get(pair) or ()
             if len(mirrored) > 1:
                 why = f"duplicate_producer: {v.source} ponúka {', '.join(mirrored)}"
+            elif pair in waiting:
+                why = "čaká sa na snímku exportu"
             out.append(resolve.Stream(v, v.usable and why is None, v.reasons + ((why,) if why else ()), prio))
         return out
 
@@ -1016,9 +1153,10 @@ class Hub:
         if ln is None:
             return []
         now = self._clock() if now is None else now
-        pairs = [pair for pair in ln.store.catalogue() if pair[0] == bookmaker]
-        return self._streams(bookmaker, ln.store.sources(bookmaker, now, fixtures=fixtures),
-                             {pair: self._mirrored(*pair) for pair in pairs}, self._available(pairs, now))
+        with ln.store.read_lock():
+            views = ln.store.sources(bookmaker, now, fixtures=fixtures)
+            owners, waiting = self._catalogue((bookmaker, v.source) for v in views)
+        return self._streams(bookmaker, views, owners, self._available(owners, now), waiting)
 
     @contextmanager
     def snapshot(self, now: float | None = None, *, reuse: "Snapshot | None" = None):
@@ -1120,19 +1258,35 @@ class Hub:
             fams.setdefault(f["family"], []).append(bk)
         return fams, excluded
 
-    def _source_error(self, ep: Endpoint, ln: Lane, pair: tuple[str, str], why: str) -> None:
-        ep.cursor[pair] = None                      # ďalšie čítanie začne snímkou
-        ep.vectors.pop(pair, None)                  # základ vektorov viazaný na kurzor zahodíme tiež
-        log.warning("%s %s/%s: %s", ep.url, pair[0], pair[1], why)
-        ln.tracker.source_event(pair[0], pair[1], "src_error", f"čítanie zlyhalo: {why}; ďalšie čítanie = snímka")
+    def _source_error(self, pull: _Pull, ln: Lane, why: str) -> None:
+        with ln.tracker.lock:
+            if not self._current_pull(pull):
+                return
+            pair = pull.pair
+            pull.ep.cursor[pair] = None              # ďalšie čítanie začne snímkou
+            log.warning("%s %s/%s: %s", pull.ep.url, pair[0], pair[1], why)
+            ln.tracker.source_event(*pair, "src_error", f"čítanie zlyhalo: {why}; ďalšie čítanie = snímka")
+
+    def _catalogue_event(self, ep: Endpoint, kind: str, message: str) -> None:
+        with self._lock:
+            sources = [(pair, ep.removals.get(pair, 0)) for pair in ep.listed]
+        for pair, version in sources:
+            ln = self.lane(pair[0])
+            if ln is None:
+                return
+            with ln.tracker.lock:
+                if not self._stop.is_set() and self._same_owner(pair, ep, version):
+                    ln.tracker.source_event(*pair, kind, message)
 
     def _unreachable(self, ep: Endpoint, why: str) -> None:
-        if ep.reachable is not False:
+        with self._lock:
+            if self._stop.is_set():
+                return
+            changed = ep.reachable is not False
+            ep.reachable, ep.error = False, why
+        if changed:
             log.warning("%s: export nedostupný (%s)", ep.url, why)
-            for bk, src in ep.listed:
-                if (ln := self.lane(bk)) is not None:
-                    ln.tracker.source_event(bk, src, "src_unreachable", f"export {ep.url} nedostupný: {why}")
-        ep.reachable, ep.error = False, why
+            self._catalogue_event(ep, "src_unreachable", f"export {ep.url} nedostupný: {why}")
 
     # ------------------------------------------------------------------ záložky
 
@@ -1217,11 +1371,13 @@ class Hub:
         mená stávkoviek v kóde; čítanie drží prvý vlastník (dupes), ostatné len hlásia konflikt."""
         now = self._clock() if now is None else now
         out = []
-        for ep in self.endpoints:
-            for bk, src in sorted(ep.dupes):
-                owner = next((o.url for o in self.endpoints if (bk, src) in o.listed), None)
-                out.append({"kind": "duplicate_producer", "bookmaker": bk, "source": src,
-                            "conflict": f"{bk}/{src}", "duplicate_export": ep.url, "owner_export": owner})
+        with self._lock:
+            for ep in self.endpoints:
+                for bk, src in sorted(ep.dupes):
+                    owner = self._owner.get((bk, src))
+                    if owner is not None and (bk, src) in owner.listed and any(o is owner for o in self.endpoints):
+                        out.append({"kind": "duplicate_producer", "bookmaker": bk, "source": src,
+                                    "conflict": f"{bk}/{src}", "duplicate_export": ep.url, "owner_export": owner.url})
         for bk in sorted({ln.bookmaker for ln in self.lanes()}):
             for mode in ("prematch", "live"):
                 usable = [st.id for st in self.streams(bk, now) if st.available
