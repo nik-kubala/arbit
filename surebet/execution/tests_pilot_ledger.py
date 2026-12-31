@@ -1367,6 +1367,24 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         self.clock.advance_sec(26 * 3600)
         self.assertEqual(self.bridge.financial_risk(), (0, 0))
 
+    def test_recovery_sees_overfill_confirmed_after_an_uncertain_record(self):
+        record = PilotUncertainRecord("later", "FortunaSK", "LEG1", 100, self.clock(), "timeout")
+        hold = self.bridge.record_submit_uncertain(record)
+        now = self.clock.advance_sec(1)
+        self.ledger.apply("owner", dict(
+            request_id=deterministic_pilot_uuid4("later", "accept"), action="accept", confirmed=True,
+            expected=self.bridge._current_expected(ticket_id=hold.ticket_id, op_id=hold.op_id,
+                                                   account_id=hold.account_id),
+            data=dict(op=hold.op_id, ticket=hold.ticket_id, external_id="later-accepted",
+                      accepted_minor=101, accepted_odds="2.1", accepted_us=now,
+                      evidence=dict(type="operator_receipt", reference="later-proof", at_us=now))))
+        claim = dict(attempt_id="later", phase="LEG1", bookmaker="FortunaSK", intent_id="first", cents=100)
+        for _ in range(2):
+            incident = self.bridge.recover_submit(claim)
+            self.assertEqual(getattr(incident, "schema", None), "overfill_incident/v1")
+            self.assertEqual(incident.accepted_cents, 101)
+        self.assertEqual(sum(self.bridge.exposure_cents().values()), 101)
+
     def test_known_upper_bound_takes_maximum_not_sum(self):
         rec = dict(audit_attempt_id="uncertain", phase="LEG1", bookmaker="FortunaSK",
                    stake_cents=100, observed_cents=101, exposure_upper_cents=102,
@@ -1681,6 +1699,8 @@ class PilotPositionTests(unittest.TestCase):
                 with self.assertRaises(PilotLedgerError) as denied:
                     self.bridge.open_positions(self.books)
                 self.assertEqual(denied.exception.code, "invalid_ticket_split")
+                with self.assertRaises((PilotLedgerError, BetError)):
+                    self.bridge.financial_risk()
                 self.assertTrue(db.in_transaction)
                 raise RuntimeError("rollback")
         self.assertEqual(self.bridge.open_positions(self.books), [])

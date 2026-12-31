@@ -199,6 +199,29 @@ class OneShotTests(unittest.TestCase):
         with self.assertRaisesRegex(PilotConflictError, "schema_invalid"):
             self.reserve(approval=dict(self.approval, stakes_cents=(100.0, 100)))
 
+    def test_finalizing_an_unknown_micro_submit_never_confirms_zero(self):
+        self.reserve()
+        _claim(self.store)
+        self.store.resolve_submit("attempt", "LEG1", "AMBIGUOUS_SUBMIT")
+        self.store.finalize_attempt("attempt", status=PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
+                                    execution_state="MANUAL_INTERVENTION_REQUIRED", finished_at=T0,
+                                    counts_toward_daily_cap=True)
+        self.store.update_config({"acknowledge_halt": True})
+        self.assertIn("exposure_unknown", self.store.build_status()["enable_live_blockers"])
+        with self.assertRaises(PilotLedgerError) as denied:
+            self.bridge.one_shot_risk(self.store)
+        self.assertEqual(denied.exception.code, "exposure_unknown")
+
+    def test_previous_day_attempt_rejected_today_still_occupies_book_day(self):
+        _reserve(self.store)
+        _claim(self.store)
+        self.now += 86400
+        self.store.resolve_submit("attempt", "LEG1", "REJECTED")
+        self.store.finalize_attempt("attempt", status=PilotAttemptStatus.ABORTED, execution_state="ABORTED",
+                                    finished_at=self.now, counts_toward_daily_cap=False)
+        with self.assertRaisesRegex(PilotConflictError, "one_shot_consumed"):
+            self.reserve(aid="again", approval=dict(self.approval, expires_at=self.now + 10))
+
     def test_outstanding_replaces_reservation_leg_by_leg_and_refund_does_not_refill(self):
         self.reserve()
         self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 200))

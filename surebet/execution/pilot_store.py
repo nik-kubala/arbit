@@ -2750,7 +2750,17 @@ class PilotStore:
             blockers.append("crash_barrier_open")
         if db.execute("SELECT 1 FROM pilot_finance_v1_incidents LIMIT 1").fetchone():
             blockers.append("external_overfill")
-        if db.execute("SELECT 1 FROM pilot_submit_intents WHERE outcome='AMBIGUOUS_SUBMIT' LIMIT 1").fetchone():
+        # A finished legacy timeout retains its original outcome even after a
+        # manual BT rejection. The engine's exposure_cents(require_active=...)
+        # checks that hold before dispatch. Never extend this to a micro attempt,
+        # a known observation, a crash or a new one-shot reservation.
+        if db.execute("""SELECT 1 FROM pilot_submit_intents i
+                LEFT JOIN pilot_attempts a USING(attempt_id)
+                LEFT JOIN pilot_finance_v1_reservations r ON r.reservation_id=i.attempt_id
+                WHERE i.outcome='AMBIGUOUS_SUBMIT' AND (
+                    a.status IS NOT 'MANUAL_INTERVENTION_REQUIRED' OR a.finished_at IS NULL
+                    OR a.halt_triggered IS NOT 1 OR i.observed_cents IS NOT NULL
+                    OR r.reservation_id IS NOT NULL) LIMIT 1""").fetchone():
             blockers.append("exposure_unknown")
         if db.execute("SELECT 1 FROM pilot_finance_v1_reservations LIMIT 1").fetchone():
             # No issuer, approved market or final press authority in this wave.
@@ -3058,12 +3068,19 @@ class PilotStore:
                     now = self._now()
                     if not ts <= now < approval["expires_at"] or bratislava_day_bounds(ts) != bratislava_day_bounds(now):
                         raise PilotConflictError("approval_expired")
-                    start, end = bratislava_day_bounds(now)
+                    start, _ = bratislava_day_bounds(now)
+                    # A rejection can cross midnight after the reservation.
+                    # Count the actual charge day too, regardless of outcome.
+                    if self._conn.execute("""SELECT 1 FROM pilot_submit_intents WHERE
+                            outcome IS NULL OR outcome='AMBIGUOUS_SUBMIT'
+                            OR (submitted_at>=? AND bookmaker IN (?,?)) LIMIT 1""",
+                            (start, *pair)).fetchone():
+                        raise PilotConflictError("one_shot_consumed")
                     if self._conn.execute("""SELECT 1 FROM pilot_attempts WHERE mode='LIVE' AND attempt_id<>?
                             AND (status IN ('IN_PROGRESS','MANUAL_INTERVENTION_REQUIRED')
-                            OR (started_at>=? AND started_at<? AND
+                            OR (started_at>=? AND
                                 (leg1_bookmaker IN (?,?) OR leg2_bookmaker IN (?,?)))) LIMIT 1""",
-                            (attempt_id, start, end, *pair, *pair)).fetchone() or self.pending_submits():
+                            (attempt_id, start, *pair, *pair)).fetchone():
                         raise PilotConflictError("one_shot_consumed")
                     receipt = OneShotReservation(attempt_id, approval["approval_id"],
                                                  approval["one_shot_token_digest"], now)

@@ -1462,14 +1462,16 @@ class PilotLedgerBridge:
                 if row:
                     if row["book"] != _CANON_TO_BT_BOOK[claim["bookmaker"]]:
                         raise PilotLedgerError("submit_mismatch", "Conflicting recovered submit")
-                    if step.endswith("_submit_uncertain"):
-                        return "AMBIGUOUS_SUBMIT"
-                    if row["accepted_minor"] > claim["cents"]:
+                    # A manual receipt can confirm an overfill on the original
+                    # uncertainty ticket during the gap between the two commits.
+                    if row["accepted_minor"] is not None and row["accepted_minor"] > claim["cents"]:
                         accepted = row["accepted_minor"]
                         return OverfillIncident(aid, claim["intent_id"], 1 if phase == "LEG1" else 2,
                                                 claim["cents"], accepted,
                                                 max(accepted, claim.get("observed_cents") or 0),
                                                 self._now_us() / 1_000_000)
+                    if step.endswith("_submit_uncertain"):
+                        return "AMBIGUOUS_SUBMIT"
                     return "PARTIAL_ACCEPT" if row["accepted_minor"] < claim["cents"] else "ACCEPTED"
         self._record_submit_uncertain(PilotUncertainRecord(
             audit_attempt_id=aid, phase=phase, bookmaker=claim["bookmaker"], stake_cents=claim["cents"],
