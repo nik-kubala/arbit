@@ -105,6 +105,9 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - For offline test isolation and CI evidence, see [offline-verification](.opencode/skills/offline-verification/SKILL.md).
   Pri [offline hodnotení párovania](README.md#offline-kontrola-anotácií-párovania) over jednoznačnosť
   anotácií a rozpis podľa zdroja cez `python -m unittest tools.test_pair_consistency`.
+  Pri [rozklade overených identít](README.md#offline-rozklad-podielu-overených-identít) over súčty
+  aj prienik športov cez `python -m unittest tools.test_identity_mix tests.analytics.test_cli_and_report`.
+  Pri neznámom prekryve epizód opisuj iba snímky.
   For PREMATCH serialization, run `python -m surebet.ingestion.tests` for byte parity, vector references and memory bounds.
   Keep `TMPDIR` short and outside the test cwd. Follow each runner's cwd requirements in an isolated copy.
   `python -m surebet.tests` isolates each suite (default up to 6 workers); use `--jobs 1` for serial

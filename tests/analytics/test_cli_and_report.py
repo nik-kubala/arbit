@@ -10,6 +10,7 @@ from pathlib import Path
 
 from surebet.analytics.cli import main as cli_main
 from surebet.analytics.privacy import assert_zero_pii_text
+from tools.identity_mix import compare_snapshots, parse_snapshot
 
 
 def _zblob(obj: dict) -> bytes:
@@ -40,6 +41,8 @@ def _seed_synthetic_dbs(root: Path) -> tuple[Path, Path, Path]:
         ("FortunaSK", "TipsportSK", "handball", "totals_55.5", 1.6, 40.0, 0, "ended", None),
         ("MonacoBetSK", "NikeSK", "icehockey", "ah_-0.5", 2.9, 14.0, 1, "ended", None),
         ("FortunaSK", "NikeSK", "basketball", "pts_ah_-3.5", 1.5, 0.0, 0, "rejected", "cohort_conflict"),
+        # A missing sport and identity still contribute one strict Inspector episode.
+        ("FortunaSK", "NikeSK", None, "h2h", 1.5, 12.0, None, "ended", None),
     ]
     for i, (b1, b2, sport, mkt, roi, dur, iv, ek, ec) in enumerate(rows):
         books = "|" + "|".join(sorted((b1, b2))) + "|"
@@ -215,8 +218,18 @@ class TestCliAndReport(unittest.TestCase):
             self.assertIn("500 €", md1)
             self.assertIn("1000 €", md1)
             self.assertIn("2000 €", md1)
-            # Confirm Stake is excluded from all SK tables (only mentioned in scope exclusion note)
             bundle = json.loads(js1.read_text(encoding="utf-8"))
+            direct = json.loads(snap_path.read_text(encoding="utf-8"))
+            self.assertEqual(parse_snapshot(direct)["unknown"], (0, 1))
+            mix = compare_snapshots(direct, bundle)
+            self.assertEqual(mix["all_group"]["before"]["n_all_2leg"], 7)
+            self.assertEqual(mix["all_group"]["before"]["n_identity_verified"], 4)
+            self.assertEqual(mix["all_group"]["change_pp"], 0.0)
+            self.assertEqual(mix["decomposition"]["within_sport_pp"], 0.0)
+            self.assertEqual(mix["decomposition"]["sport_mix_pp"], 0.0)
+            self.assertFalse(mix["decomposition"]["sign_reversal"])
+
+            # Confirm Stake is excluded from all SK tables (only mentioned in scope exclusion note)
             self.assertEqual(len(bundle["leg_order_matrix"]), 15)
             for d in bundle["leg_order_matrix"]:
                 self.assertNotIn("Stake", d["pair"])
