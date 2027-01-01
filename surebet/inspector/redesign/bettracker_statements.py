@@ -644,14 +644,24 @@ def _valid_thousands(text: str, sep: str) -> bool:
 def _decimal_to_minor(dec: Decimal, *, scale: int, allow_negative: bool) -> tuple[int | None, str | None]:
     if not dec.is_finite() or (dec != 0 and abs(dec.adjusted()) > 30):
         return None, "amount_overflow"
-    try:
-        factor = Decimal(10) ** scale
-        scaled = dec * factor
-        if scaled != scaled.to_integral_value():
-            return None, "sub_minor_precision"
-        minor = int(scaled)
-    except (DecimalException, ValueError, OverflowError):
+    if type(scale) is not int or not 0 <= scale <= 6:
         return None, "amount_overflow"
+    if dec.is_zero():
+        return 0, None
+    # Multiplication (even by 100) rounds to the caller's Decimal precision.
+    # Inspect the original digits before discarding anything below the scale.
+    sign, digits, exponent = dec.as_tuple()
+    shift = exponent + scale
+    if shift < 0:
+        if any(digits[shift:]):
+            return None, "sub_minor_precision"
+        digits = digits[:shift]
+    minor = 0
+    for digit in digits:
+        minor = minor * 10 + digit
+    minor *= 10 ** max(0, shift)
+    if sign:
+        minor = -minor
     if not allow_negative and minor < 0:
         return None, "negative_amount_not_allowed"
     if abs(minor) > MAX_INT:

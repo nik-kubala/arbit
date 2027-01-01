@@ -27,6 +27,7 @@ from ..inspector.redesign import bettracker_journal as _bt_journal
 from ..inspector.redesign import bettracker_receipts as _bt_receipts
 from ..inspector.redesign.bettracker_schema import migrate
 from ..inspector.redesign.bettracker_store import BetError, Ledger
+from ..inspector.tests_bettracker_history import _cmd
 from ..inspector.tests_bettracker_v2 import configure, request
 from .journal import BalanceDeltaInsufficientError, ExecutionJournal, StornoConfirmationError
 from .pilot_contracts import LIVE_CAPABILITIES, PilotConflictError, PilotPreconditionError
@@ -1336,6 +1337,67 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         self.clock.advance_sec(3_600)
         self.assertEqual(self.bridge.live_blockers(books), [])
 
+    def test_recover_overfill_is_never_an_ordinary_acceptance(self):
+        fill = self._leg1_fill(stake_cents=101)
+        first = self.bridge.record_leg1_placed(fill)
+        claim = dict(attempt_id=fill.audit_attempt_id, phase="LEG1", bookmaker=fill.bookmaker,
+                     intent_id="first", cents=100)
+        for _ in range(2):
+            incident = self.bridge.recover_submit(claim)
+            self.assertEqual(getattr(incident, "schema", None), "overfill_incident/v1")
+            self.assertEqual((incident.leg, incident.accepted_cents), (1, 101))
+        self.assertTrue(self.bridge.record_leg1_placed(fill).duplicate)
+        second = self._leg2_fill(attempt_id=fill.audit_attempt_id, stake_cents=101)
+        self.bridge.record_leg2_unhedged(second, leg1_op_id=first.op_id, reason="external_overfill")
+        incident = self.bridge.recover_submit(dict(claim, phase="LEG2", bookmaker=second.bookmaker,
+                                                   intent_id="second", leg1_bt_op_id=first.op_id))
+        self.assertEqual((incident.leg, incident.accepted_cents), (2, 101))
+        self.assertEqual(sum(self.bridge.exposure_cents().values()), 202)
+
+    def test_fee_is_bound_to_credit_and_counted_only_once(self):
+        fill = self._leg1_fill(stake_cents=100)
+        ticket = self.bridge.record_leg1_placed(fill)
+        self.assertEqual(self.bridge.financial_risk(), (0, 100))
+        proof = dict(ticket_id=ticket.ticket_id, at_us=self.clock.advance_sec(1),
+                     evidence_ref="void", credit_ref="credit", gross_cents=100, fee_cents=1)
+        for _ in range(2):
+            self.bridge.reconcile_ticket("VOID", **proof)
+            self.assertEqual(self.bridge.financial_risk(), (1, 0))
+        with self.assertRaises(BetError):
+            self.bridge.reconcile_ticket("VOID", **dict(proof, fee_cents=0))
+        self.clock.advance_sec(26 * 3600)
+        self.assertEqual(self.bridge.financial_risk(), (0, 0))
+
+    def test_recovery_sees_overfill_confirmed_after_an_uncertain_record(self):
+        record = PilotUncertainRecord("later", "FortunaSK", "LEG1", 100, self.clock(), "timeout")
+        hold = self.bridge.record_submit_uncertain(record)
+        now = self.clock.advance_sec(1)
+        self.ledger.apply("owner", dict(
+            request_id=deterministic_pilot_uuid4("later", "accept"), action="accept", confirmed=True,
+            expected=self.bridge._current_expected(ticket_id=hold.ticket_id, op_id=hold.op_id,
+                                                   account_id=hold.account_id),
+            data=dict(op=hold.op_id, ticket=hold.ticket_id, external_id="later-accepted",
+                      accepted_minor=101, accepted_odds="2.1", accepted_us=now,
+                      evidence=dict(type="operator_receipt", reference="later-proof", at_us=now))))
+        claim = dict(attempt_id="later", phase="LEG1", bookmaker="FortunaSK", intent_id="first", cents=100)
+        for _ in range(2):
+            incident = self.bridge.recover_submit(claim)
+            self.assertEqual(getattr(incident, "schema", None), "overfill_incident/v1")
+            self.assertEqual(incident.accepted_cents, 101)
+        self.assertEqual(sum(self.bridge.exposure_cents().values()), 101)
+
+    def test_known_upper_bound_takes_maximum_not_sum(self):
+        rec = dict(audit_attempt_id="uncertain", phase="LEG1", bookmaker="FortunaSK",
+                   stake_cents=100, observed_cents=101, exposure_upper_cents=102,
+                   effective_us=self.clock(), home="A", away="B")
+        self.bridge.record_submit_uncertain(rec)
+        self.assertEqual(sum(self.bridge.exposure_cents().values()), 102)
+        self.assertTrue(self.bridge.record_submit_uncertain(rec).duplicate)
+        with self.assertRaises(BetError):
+            self.bridge.record_submit_uncertain(dict(rec, exposure_upper_cents=101))
+        with self.assertRaises(PilotLedgerError):
+            self.bridge.financial_risk()
+
     def test_open_positions_expose_real_ids_and_no_balances(self) -> None:
         books = self._configure_all_six()
         self.assertEqual(self.bridge.open_positions(books), [])
@@ -1425,6 +1487,83 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         _assert_conservation(self.ledger, self.acc_ids, "after_six_book_settlement")
 
 
+class LegacyRiskTests(unittest.TestCase):
+    def _import(self, mode):
+        from ..inspector.tests_bettracker_legacy_reopen import LegacyReopen
+
+        fixture = LegacyReopen()
+        self.addCleanup(fixture.doCleanups)
+        fixture.start(mode)
+        return fixture
+
+    def test_original_settled_credit_and_all_other_bases(self):
+        for mode in ("settled", "old", "pending", "loss", "ordinary"):
+            with self.subTest(mode=mode):
+                fixture = self._import(mode)
+                self.assertEqual(fixture.bridge.financial_risk(), (0, 0))
+
+    def test_opening_credit_and_reopened_payment_keep_distinct_costs_after_replay(self):
+        from ..inspector.tests_bettracker_legacy_reopen import NOW, payment, _cmd_correct
+
+        f = self._import("settled")
+        pin = f.book.read("overview")["last_seq"]
+        before = f.days(as_of_seq=pin)
+        refund = f.reopen("void", 800)
+        with self.subTest(stage="pending"):
+            self.assertEqual(f.bridge.financial_risk(), (0, 800))
+        f.post("credit", dict(payment(800, 800, NOW, "refund", decision_seq=refund), fee_minor=20))
+        with self.subTest(stage="credited"):
+            self.assertEqual(f.bridge.financial_risk(), (20, 0))
+        # Replaying the acceptance gives opening and later events the same request ID.
+        original, fields = f.original
+        _cmd_correct(f.book, original, fields["evidence"], fields)
+        f.restart()
+        self.assertEqual(f.days(as_of_seq=pin), before)
+        self.assertEqual(f.bridge.financial_risk(), (20, 0))
+
+    def test_opening_fee_is_charged_once_after_correction(self):
+        from ..inspector.tests_bettracker_legacy_reopen import NOW, payment, _cmd_correct
+
+        f = self._import("old")
+        with f.book.locked() as db:
+            decision, = db.execute("SELECT decision_seq FROM payments WHERE event_seq=?", (f.win_credit,)).fetchone()
+        credit = dict(payment(1200, 2520, NOW, "won", decision_seq=decision), fee_minor=17)
+        _cmd_correct(f.book, f.win_credit, credit["evidence"], credit)
+        f.restart()
+        self.assertEqual(f.bridge.financial_risk(), (17, 0))
+
+    def test_opening_credit_cannot_move_cash_again(self):
+        f = self._import("settled")
+        entry = _bt_journal.Transaction.entry
+
+        def duplicate_cash(tx, *args, **fields):
+            if fields.get("kind") == "credit" and fields.get("pnl", 0) > 0:
+                fields["cash"] = fields["pnl"] + fields["settled_cost"]
+            return entry(tx, *args, **fields)
+
+        with patch.object(_bt_journal.Transaction, "entry", duplicate_cash):
+            f.resize(2000)
+        with self.assertRaises(PilotLedgerError) as denied:
+            f.bridge.financial_risk()
+        self.assertEqual(denied.exception.code, "invalid_ticket_split")
+
+    def test_post_reopen_credit_must_move_cash(self):
+        from ..inspector.tests_bettracker_legacy_reopen import NOW, payment
+
+        f = self._import("loss")
+        refund = f.reopen("void", 800)
+        entry = _bt_journal.Transaction.entry
+
+        def missing_cash(tx, *args, **fields):
+            return entry(tx, *args, **dict(fields, cash=0))
+
+        with patch.object(_bt_journal.Transaction, "entry", missing_cash):
+            f.post("credit", payment(800, 800, NOW, "refund", decision_seq=refund))
+        with self.assertRaises(PilotLedgerError) as denied:
+            f.bridge.financial_risk()
+        self.assertEqual(denied.exception.code, "invalid_ticket_split")
+
+
 class PilotPositionTests(unittest.TestCase):
     """Actual v2 commands and offline policy evaluation. No submit transitions."""
 
@@ -1492,6 +1631,186 @@ class PilotPositionTests(unittest.TestCase):
         self.assertGreater(net, 0)
         self.assertEqual(self.sm.state.value, "PLANNED")
         return result
+
+    def test_partial_loss_and_pending_credit_occupy_different_principal(self):
+        ids = self._accept("mixed")
+        self._command(ids, "decision", result="lost", cost_minor=350)
+        self.assertEqual(self.bridge.financial_risk(), (350, 350))
+        void = self._command(ids, "decision", result="void", cost_minor=350)
+        self.assertEqual(self.bridge.financial_risk(), (350, 350))
+        self._command(ids, "credit", decision_seq=void["seq"], cost_minor=350)
+        self.assertEqual(self.bridge.financial_risk(), (350, 0))
+        with self.bridge.submission_snapshot() as db:
+            db.execute("UPDATE tickets SET accepted_minor=accepted_minor+1 WHERE id=?", (ids[1],))
+            with self.assertRaisesRegex(PilotLedgerError, "split"):
+                self.bridge.financial_risk()
+            self.assertTrue(db.in_transaction)
+
+    def _crash_slot(self, store):
+        store.reserve_attempt(attempt_id="slot", execution_id="next", mode="LIVE", started_at=self.now,
+                              match_name="A - B", sport="tennis", market="h2h",
+                              pair=self.books, unverified_pilot_override=False)
+        store.recover_crashed_in_flight()
+        barrier, = store.crash_barriers()
+        return barrier
+
+    def _assert_still_open(self, store, barrier):
+        with self.assertRaises(PilotConflictError) as denied:
+            self.bridge.resolve_pre_dispatch_crash(store, self.sm.journal, barrier.generation)
+        self.assertEqual(denied.exception.code, "crash_barrier_open")
+        self.assertIn(barrier, store.crash_barriers())
+        self.assertFalse(store.get_config().live_enabled)
+        self.assertFalse(store._conn.in_transaction)
+        self.assertFalse(self.sm.journal.connection.in_transaction)
+        self.assertFalse(store._conn.execute("SELECT 1 FROM pilot_finance_v1_resolutions").fetchone())
+        self.assertFalse(store._conn.execute(
+            "SELECT 1 FROM pilot_config_events WHERE event_type='crash_reconciled'").fetchone())
+
+    def test_pre_dispatch_proof_does_not_cover_unrelated_legacy_claims(self):
+        self.sm.abort("stop", self.now)
+        day = self.now - 86400
+        for outcome, amount in (("ACCEPTED", 100), ("PARTIAL_ACCEPT", 80), ("REJECTED", 80), ("REJECTED", None)):
+            with self.subTest(outcome=outcome, observed=amount):
+                path = Path(self.store.db_path).with_name(f"{outcome}-{amount}.db")
+                now = day
+                with PilotStore(path, clock=lambda: now) as store:
+                    store.reserve_attempt(attempt_id="old", execution_id="before", mode="LIVE", started_at=day,
+                                          match_name="", sport="tennis", market="h2h", pair=self.books,
+                                          unverified_pilot_override=False)
+                    store._conn.execute("INSERT INTO pilot_submit_intents VALUES('old','LEG1',?,'old',?,100,?,NULL,NULL)",
+                                        ("a"*64, self.books[0], day))
+                    if amount is not None:
+                        store.observe_submit("old", "LEG1", amount)
+                    store.resolve_submit("old", "LEG1", outcome)
+                    store.finalize_attempt("old", status=pilot_contracts.PilotAttemptStatus.ABORTED,
+                                           execution_state="ABORTED", finished_at=day, counts_toward_daily_cap=True)
+                    now = self.now
+                    barrier = self._crash_slot(store)
+                    if amount is None:
+                        result = self.bridge.resolve_pre_dispatch_crash(store, self.sm.journal, barrier.generation)
+                        self.assertEqual(result.resolved_at, self.now)
+                        self.assertEqual(self.bridge.one_shot_risk(store), (0, 0))
+                        continue
+                    self._assert_still_open(store, barrier)
+                    store.update_config({"acknowledge_halt": True})
+                with PilotStore(path, clock=lambda: self.now) as peer:
+                    self._assert_still_open(peer, barrier)
+
+    def test_separate_open_generation_blocks_pre_dispatch_resolution(self):
+        self.store.reserve_attempt(attempt_id="other", execution_id="before", mode="LIVE", started_at=self.now,
+                                   match_name="", sport="tennis", market="h2h", unverified_pilot_override=False)
+        self.store.finalize_attempt("other", status=pilot_contracts.PilotAttemptStatus.ABORTED,
+                                    execution_state="ABORTED", finished_at=self.now, counts_toward_daily_cap=True)
+        barrier = self._crash_slot(self.store)
+        self.sm.abort("stop", self.now)
+        self.store._conn.execute("INSERT INTO pilot_finance_v1_crashes(reservation_id,opened_at) VALUES('other',?)",
+                                 (self.now,))
+        self._assert_still_open(self.store, barrier)
+
+    def test_pre_dispatch_proof_does_not_clear_unbound_overfill_or_manual_uncertainty(self):
+        self.store.reserve_attempt(attempt_id="other", execution_id="before", mode="LIVE", started_at=self.now,
+                                   match_name="", sport="tennis", market="h2h", unverified_pilot_override=False)
+        self.store.finalize_attempt("other", status=pilot_contracts.PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
+                                    execution_state="LEG1_UNCERTAIN", finished_at=self.now, counts_toward_daily_cap=True)
+        self.store.update_config({"acknowledge_halt": True})
+        barrier = self._crash_slot(self.store)
+        self.sm.abort("stop", self.now)
+        with self.subTest(case="pre-intent"):
+            self._assert_still_open(self.store, barrier)
+        # A legacy writer recorded a fill after the store was opened.
+        self.store._conn.execute("INSERT INTO pilot_submit_intents VALUES('other','LEG1',?,'old',?,100,?,101,'ACCEPTED')",
+                                 ("a"*64, self.books[0], self.now))
+        with PilotStore(self.store.db_path, clock=lambda: self.now) as peer:
+            self.assertEqual(len(peer.overfill_incidents()), 1)
+            peer.update_config({"acknowledge_halt": True})
+            self._assert_still_open(peer, barrier)
+
+    def test_pre_dispatch_proof_cannot_ignore_settled_ticket_before_metadata(self):
+        barrier = self._crash_slot(self.store)
+        self.sm.abort("stop", self.now)
+        with patch.object(self.bridge, "_append_pilot_event", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._accept("slot")
+        with self.ledger.locked() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM events WHERE json_extract(data,'$.audit_attempt_id')='slot'").fetchone())
+            op, ticket = db.execute("SELECT op,ticket FROM events WHERE kind='record_external'").fetchone()
+        self._command((op, ticket), "decision", result="lost", cost_minor=700)
+        _cmd(self.ledger, "close", {}, op=op)
+        self.assertEqual(self.bridge.financial_risk(), (700, 0))
+        self._assert_still_open(self.store, barrier)
+
+    def test_verified_abort_never_replenishes_a_v1_reservation(self):
+        plan = dict(revision="a"*40, pair=self.books, market_id="h2h", selection_ids=("away", "home"),
+                    stakes_cents=(100, 100))
+        approval = dict(plan, schema="financial_approval/v1", approval_id="synthetic", max_loss_cents=200,
+                        daily_loss_cap_cents=200, issued_at=self.now-1, expires_at=self.now+60, revoked=False,
+                        one_shot_token_digest="b"*64)
+        with self.ledger.locked() as db:
+            balances = tuple(r[0] for r in db.execute(
+                "SELECT SUM(cash) FROM entries JOIN accounts ON entries.account=accounts.id GROUP BY book ORDER BY book"))
+        self.bridge.reserve_one_shot(self.store, approval=approval, **plan, attempt_id="slot", execution_id="next",
+                                     fees_cents=(0, 0), balances_cents=balances)
+        self.store.recover_crashed_in_flight()
+        self.sm.abort("stop", self.now)
+        barrier, = self.store.crash_barriers()
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 200))
+        resolved = self.bridge.resolve_pre_dispatch_crash(self.store, self.sm.journal, barrier.generation)
+        self.store.update_config({"acknowledge_halt": True})
+        with PilotStore(self.store.db_path, clock=lambda: self.now) as peer:
+            self.assertEqual(self.bridge.resolve_pre_dispatch_crash(peer, self.sm.journal, barrier.generation), resolved)
+            self.assertEqual(self.bridge.one_shot_risk(peer), (0, 200))
+            self.assertIn("one_shot_consumed", peer.build_status()["enable_live_blockers"])
+            self.assertFalse(peer.get_config().live_enabled)
+
+    def test_only_pre_dispatch_abort_can_close_without_provider_proofs(self):
+        barrier = self._crash_slot(self.store)
+
+        def resolve(generation=barrier.generation):
+            return self.bridge.resolve_pre_dispatch_crash(self.store, self.sm.journal, generation)
+
+        with self.assertRaises(PilotConflictError):
+            resolve()
+        self.sm.abort("stop", self.now)
+        with self.assertRaises(PilotConflictError):
+            resolve(barrier.generation + 1)
+        check = self.bridge._submit_debit_tx
+
+        def verify(db, *args, **kwargs):
+            self.assertTrue(db.in_transaction)
+            self.assertTrue(self.sm.journal.connection.in_transaction)
+            self.assertTrue(self.store._conn.in_transaction)
+            self.assertFalse(self.store._conn.execute("SELECT 1 FROM pilot_finance_v1_resolutions").fetchone())
+            return check(db, *args, **kwargs)
+
+        with patch.object(self.bridge, "_submit_debit_tx", side_effect=verify) as checked, \
+                patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                resolve()
+            self.assertEqual(checked.call_count, 2)
+        self.assertIsNone(self.store.crash_barriers()[0].resolved_at)
+        self.assertTrue(self.store.get_config().halted)
+        resolved = resolve()
+        self.assertEqual(resolved.resolved_at, self.now)
+        self.assertEqual(resolve(), resolved)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 0))
+        self.assertTrue(self.store.get_config().halted)
+        self.assertFalse(self.store.get_config().live_enabled)
+        self._accept("other")
+        with self.assertRaisesRegex(PilotConflictError, "crash_barrier_open"):
+            resolve()
+        self.assertEqual(self.store.crash_barriers(), (resolved,))
+
+    def test_zero_exposure_includes_pending_credits_of_other_attempts(self):
+        self.store.reserve_attempt(attempt_id="slot", execution_id="next", mode="LIVE", started_at=self.now,
+                                   match_name="A - B", sport="tennis", market="h2h",
+                                   pair=self.books, unverified_pilot_override=False)
+        self.store.recover_crashed_in_flight()
+        self.sm.abort("stop", self.now)
+        ids = self._accept("other")
+        self._command(ids, "decision", result="void", cost_minor=700)
+        with self.assertRaises(PilotConflictError):
+            self.bridge.resolve_pre_dispatch_crash(self.store, self.sm.journal, 1)
+        self.assertIsNone(self.store.crash_barriers()[0].resolved_at)
 
     def test_partial_decision_cannot_admit_opposite_direction_without_pilot_history(self):
         for manual in (True, False):
@@ -1586,6 +1905,8 @@ class PilotPositionTests(unittest.TestCase):
                 with self.assertRaises(PilotLedgerError) as denied:
                     self.bridge.open_positions(self.books)
                 self.assertEqual(denied.exception.code, "invalid_ticket_split")
+                with self.assertRaises((PilotLedgerError, BetError)):
+                    self.bridge.financial_risk()
                 self.assertTrue(db.in_transaction)
                 raise RuntimeError("rollback")
         self.assertEqual(self.bridge.open_positions(self.books), [])
