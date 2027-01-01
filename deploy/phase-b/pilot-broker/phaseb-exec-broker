@@ -67,6 +67,7 @@ _financial_spec.loader.exec_module(financial_preflight)
 from surebet.proxy_probe import ERRORS as PROBE_ERRORS, ProbeError
 from surebet.execution.journal import UniqueKeyJSON as json  # noqa: E402
 from surebet.execution.adapter import LegRole
+from surebet.execution.state_machine import _deadline_after, receipt_window_seconds
 from surebet.execution.adapters.submit_trace import PressClock, PressDeadline, SubmitTrace, storno_reserve
 from surebet.execution.adapters.provider_receipts import (
     ReceiptError, bind_submit_wire, delivered_at, pending_delivery, proof_wire,
@@ -85,7 +86,6 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
     PilotSubmitRequest,
-    LIVE_CAPABILITIES,
     submit_selection_key,
 )
 from surebet.session_balance import read_session_balance, session_denied
@@ -4900,6 +4900,7 @@ class ExecBrokerHandler:
                         if p.get("intent_id") != f"pilot-{attempt_id}:{p['leg']}":
                             raise ValueError("receipt_unbound")
                         if deadline.leg == 1:
+                            window_s = receipt_window_seconds(bookmaker)
                             prepared_until = getattr(prep, "storno_deadline_at", None)
                             if (type(prepared_until) not in (int, float) or not math.isfinite(prepared_until)
                                     or deadline.press_deadline_at > prepared_until):
@@ -5000,9 +5001,9 @@ class ExecBrokerHandler:
                                 bound = bind_submit_wire(result, intent, deadline, received_at=time.time(), receipts=rows)
                                 result["provider_proof"] = proof_wire(bound.provider_proof)
                             if deadline.leg == 1 and result["status"] in ("ACCEPTED", "CAPPED"):
-                                cap = LIVE_CAPABILITIES[bookmaker].cancel_window_sec
-                                self._first_limit = min(bound.ticket_storno_deadline_at, bound.accepted_at + cap,
-                                                        prepared_until)
+                                seconds = min(window_s, receipt_window_seconds(bookmaker))
+                                self._first_limit = min(bound.ticket_storno_deadline_at, prepared_until,
+                                                        _deadline_after(bound.accepted_at, seconds))
                                 self._first_accepted = True
                         except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
                             result.update(status="UNCERTAIN", reason=exc.reason_code if isinstance(exc, ReceiptError)

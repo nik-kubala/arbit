@@ -146,7 +146,9 @@ from .pilot_store import (
     _SyncRead,
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
-from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after, validate_refund_finality
+from .state_machine import (
+    ExecutionStateMachine, _conditional_deadline, _deadline_after, receipt_window_seconds, validate_refund_finality,
+)
 from .readers.models import refund_error_code
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
 from .adapters.submit_trace import PressClock, PressDeadline, storno_reserve
@@ -4445,6 +4447,7 @@ class PilotEngine:
             if press_clock:
                 try:
                     reserve = storno_reserve()
+                    window_s = receipt_window_seconds(book1)
                     bounds = dict(plan_at=leg1_in.ticket_storno_deadline_at,
                                   preparation_at=prep1.ticket_storno_deadline_at,
                                   start1_at=ev_start_l1, start2_at=ev_start_l2,
@@ -5411,7 +5414,7 @@ class PilotEngine:
                                         second_deadline = PressDeadline.second(
                                             **bounds, journal_max_at=clock_now,
                                             ticket_storno_deadline_at=sub1.ticket_storno_deadline_at,
-                                            accepted_at=leg1_acc_at, window_s=LIVE_CAPABILITIES[book1].cancel_window_sec,
+                                            accepted_at=leg1_acc_at, window_s=min(window_s, receipt_window_seconds(book1)),
                                             storno_activated=leg1_storno_activated, reserve_s=reserve,
                                             confirmed2_at=fresh_q2.confirmed_at,
                                             prior_storno_at=(leg1_ticket_deadline_at, sm.runtime["leg1_storno_deadline_at"]))

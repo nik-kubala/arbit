@@ -511,6 +511,15 @@ def _same_future_start(planned: Any, observed: Any, now: float) -> bool:
             and observed == planned and now < observed)
 
 
+def receipt_window_seconds(bookmaker: str) -> int:
+    """Upper bound for a protected receipt. The ticket must separately prove activation and expiry."""
+    rule = get_storno_rule(bookmaker)
+    seconds = rule.min_window_seconds if rule.online_conditional else rule.window_seconds
+    if not rule.is_verified_online_cancellable or type(seconds) is not int or seconds <= 0:
+        raise ValueError("press_deadline_missing")
+    return seconds
+
+
 def _conditional_deadline(bookmaker: str, accepted_at: float) -> float | None:
     seconds = get_storno_rule(bookmaker).min_window_seconds
     if seconds is None:
@@ -1500,8 +1509,8 @@ class ExecutionStateMachine:
         rule = get_storno_rule(leg.bookmaker)
         source = "submit"
         if direct is not None:
-            seconds = rule.window_seconds or rule.min_window_seconds
-            if not seconds or activated is not True:
+            seconds = receipt_window_seconds(leg.bookmaker)
+            if activated is not True:
                 raise ExecutionError("Missing submit protection")
             deadline = min(t for t in (deadline, direct.ticket_storno_deadline_at, leg.event_start_at,
                                        _deadline_after(accepted_at, seconds)) if t is not None)
@@ -1512,7 +1521,8 @@ class ExecutionStateMachine:
                 source = "ticket"
                 activated = reconciliation.storno_activated and activated is not False
                 limits = [reconciliation.ticket_storno_deadline_at, deadline, leg.event_start_at]
-                seconds = rule.window_seconds or rule.min_window_seconds
+                seconds = (receipt_window_seconds(leg.bookmaker) if reconciliation.schema is not None
+                           else rule.window_seconds or rule.min_window_seconds)
                 if seconds is not None:
                     limits.append(_deadline_after(float(accepted_at), seconds))
                 deadline = min(t for t in limits if t is not None)

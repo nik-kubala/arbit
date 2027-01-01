@@ -321,6 +321,16 @@ class BrokerFinancial(unittest.TestCase):
         self.assertEqual([p["schema"] for p in proofs], ["leg1_receipt/v1", "submission_proof/v1"])
         self.assertEqual((proofs[0]["accepted_cents"], proofs[0]["accepted_odds"]), (100, "2.10"))
 
+    def test_socket_requires_current_verified_window_before_first_press(self):
+        from .storno import STORNO_MATRIX
+        rule = STORNO_MATRIX["FortunaSK"]
+        for seconds in (None, 0, True):
+            with self.subTest(seconds=seconds), patch.dict(
+                    STORNO_MATRIX, {"FortunaSK": replace(rule, window_seconds=seconds)}):
+                result, journal, _ = self._socket_attempt()
+                self.assertEqual(self.presses, [])
+                journal.verify_execution_integrity(result.execution_id)
+
     def test_socket_veto_is_at_the_press(self):
         for fault in ("sql", "backwards", "stop", "edge", "rpc_delay", "reserve", "reserve_zero",
                       "reserve_bool", "no_prepare", "no_fresh_time"):
