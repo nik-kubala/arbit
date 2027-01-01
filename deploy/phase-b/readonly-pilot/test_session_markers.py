@@ -137,6 +137,41 @@ def _report(page: _Page, bookmaker: str, url: str, status: int = 200) -> dict:
     return MOD._inspect_live_page_session(page, bookmaker, {"status": status, "url": url})
 
 
+class TestFortunaHeaders(unittest.TestCase):
+    def test_only_headers_with_login_evidence_count_towards_denial_limit(self):
+        url = MOD.DEFAULT_SESSION_URLS["FortunaSK"]
+        login = {"button#my-account-button": [_Node()]}
+        sections = [_Node() for _ in range(MOD.MAX_SESSION_NODES + 1)]
+        denied = _Node(**{"data-logged-in": " FaLSe "})
+        for expected, headers, extra in (
+            ("logged_in", [], login),
+            ("needs_attention", [], {}),
+            ("needs_attention", [denied], login),
+            ("needs_attention", [_Node(**{"data-logged-in": "true"})] * len(sections), login),
+            ("needs_attention", [], {**login, "button#login-btn": [_Node()]}),
+            ("needs_attention", [], {**login, '[data-logged-in="false" i]': [_Node()]}),
+            ("needs_attention", [], {**login, CAPTCHA_SEL: [_Node()]}),
+            ("logged_out", [], {"button#login-btn": [_Node()]}),
+        ):
+            with self.subTest(expected=expected, flags=len(headers), selectors=list(extra)):
+                page = _Page(url, {**extra, "header": sections + headers, "header[data-logged-in]": headers})
+                result = _report(page, "FortunaSK", url)
+                self.assertEqual(result["status"], expected)
+                self.assertIsNone(result["metadata"]["balance_minor"])
+
+    def test_unreadable_login_evidence_still_blocks(self):
+        url = MOD.DEFAULT_SESSION_URLS["FortunaSK"]
+        page = _Page(url, {"button#my-account-button": [_Node()]})
+
+        def query(selector):
+            if selector.startswith("header"):
+                raise RuntimeError("unreadable")
+            return []
+
+        page.session_nodes = query
+        self.assertEqual(_report(page, "FortunaSK", url)["status"], "needs_attention")
+
+
 class TestFiveBookSessionMarkers(unittest.TestCase):
     def test_denial_foreign_origin_and_challenge_never_prove_guest(self):
         for book in ("FortunaSK", "NikeSK", "Tipos"):
