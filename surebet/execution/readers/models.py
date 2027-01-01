@@ -1064,11 +1064,29 @@ class RefundRowsEmpty(StornoConfirmationError):
     """A complete ticket query returned no candidates behind a confirmation."""
 
 
+class _RefundBoxUnavailable(StornoConfirmationError):
+    """Chromium could not compute a box. This alone proves no visibility state."""
+
+
+_DETACHED_NODE_ERRORS = {
+    "DOM.resolveNode": "No node with given id found",
+    "DOM.getOuterHTML": "Could not find node with given id",
+    "DOM.getAttributes": "Could not find node with given id",
+    "DOM.querySelectorAll": "Could not find node with given id",
+    "CSS.getComputedStyleForNode": "Could not find node with given id",
+    "DOM.getBoxModel": "Could not find node with given id",
+    "DOM.describeNode": "Could not find node with given id",
+}
+
+
 def _refund_read_failure(exc: Exception, method: str):
     # Never export driver diagnostics. A timeout, malformed reply or lost
     # session is not evidence that a specific pinned DOM node disappeared.
-    if exc.args == (f"CDP {method} error: Could not find node with given id",):
+    missing = _DETACHED_NODE_ERRORS.get(method)
+    if missing and exc.args == (f"CDP {method} error: {missing}",):
         raise RefundNodeDetached("refund_unbound") from None
+    if method == "DOM.getBoxModel" and exc.args == ("CDP DOM.getBoxModel error: Could not compute box model.",):
+        raise _RefundBoxUnavailable("refund_conflict") from None
     raise StornoConfirmationError("refund_conflict") from None
 
 
@@ -1137,6 +1155,73 @@ def refund_text(row: Any, *, inner: bool = False) -> str:
     return text
 
 
+def _refund_styles(driver, node_id: int) -> dict[str, str]:
+    styles = _refund_dom_read(driver, "CSS.getComputedStyleForNode", nodeId=node_id).get("computedStyle")
+    if type(styles) is not list:
+        raise StornoConfirmationError("refund_conflict")
+    values = {}
+    for item in styles:
+        if not isinstance(item, Mapping) or type(item.get("name")) is not str or type(item.get("value")) is not str:
+            raise StornoConfirmationError("refund_conflict")
+        key = item["name"].lower()
+        if key in ("display", "visibility", "opacity"):
+            if key in values or not item["value"].strip():
+                raise StornoConfirmationError("refund_conflict")
+            values[key] = item["value"].strip().lower()
+    if (len(values) != 3 or values["visibility"] not in ("visible", "hidden", "collapse")
+            or not re.fullmatch(r"(?:0(?:\.\d+)?|1(?:\.0+)?)", values["opacity"])):
+        raise StornoConfirmationError("refund_conflict")
+    return values
+
+
+def _has_hidden_ancestor(row, driver, node_id: int) -> bool:
+    """Prove display:none on the pinned node's current path in the same document."""
+    from .cdp import _SessionNode
+
+    # describeNode on a single element omits parentId. Inspect the existing
+    # document only on the exact no-box error. getDocument would invalidate
+    # the pinned IDs. Never retain or export the returned page contents.
+    root = row._root if isinstance(row, _SessionNode) else driver._cached_root_id
+    if type(root) is not int or root <= 0:
+        raise StornoConfirmationError("refund_conflict")
+    # Bound the path and the number of style lookups. A target outside the
+    # described tree has no provable ancestry and stays a conflict.
+    doc = _refund_dom_read(driver, "DOM.describeNode", nodeId=root, depth=32, pierce=False).get("node")
+    if (not isinstance(doc, Mapping) or type(doc.get("nodeId")) is not int
+            or doc["nodeId"] != root or doc.get("nodeType") != 9):
+        raise StornoConfirmationError("refund_conflict")
+    parents = {}
+    stack = [doc]
+    while stack:
+        parent = stack.pop()
+        children = parent.get("children", [])
+        if type(children) is not list:
+            raise StornoConfirmationError("refund_conflict")
+        for child in children:
+            if not isinstance(child, Mapping) or type(child.get("nodeType")) is not int:
+                raise StornoConfirmationError("refund_conflict")
+            # Blink leaves unrequested branches at nodeId 0. Only previously
+            # pinned elements and their ancestors have positive frontend IDs.
+            cid = child.get("nodeId")
+            if type(cid) is not int or cid < 0 or cid == root or cid in parents:
+                raise StornoConfirmationError("refund_conflict")
+            if cid and child.get("nodeType") == 1:
+                parents[cid] = parent["nodeId"]
+                stack.append(child)
+    ancestor = parents.get(node_id)
+    while ancestor is not None and ancestor != root:
+        if _refund_styles(driver, ancestor)["display"] == "none":
+            # A detached or reparented node cannot inherit an old ancestor's
+            # visibility. Use the same bounded, complete query as other reads.
+            descendants = _refund_dom_read(driver, "DOM.querySelectorAll", nodeId=ancestor, selector="*")
+            # A framework can also reveal the same subtree in place.
+            return (node_id in _refund_node_ids(descendants)
+                    and _refund_styles(driver, ancestor)["display"] == "none"
+                    and _refund_cdp_node(row) == (driver, node_id))
+        ancestor = parents.get(ancestor)
+    return False
+
+
 def refund_visible(row: Any) -> bool:
     """A read failure cannot hide a conflicting dialog or prove visibility."""
     from ..adapters.driver import PlaywrightElement
@@ -1153,34 +1238,39 @@ def refund_visible(row: Any) -> bool:
     attrs = _refund_dom_read(driver, "DOM.getAttributes", nodeId=node_id).get("attributes")
     if type(attrs) is not list or len(attrs) % 2 or not all(type(a) is str for a in attrs):
         raise StornoConfirmationError("refund_conflict")
-    if any(key.lower() == "hidden" for key in attrs[::2]):
-        return False
-    styles = _refund_dom_read(driver, "CSS.getComputedStyleForNode", nodeId=node_id).get("computedStyle")
-    if type(styles) is not list:
-        raise StornoConfirmationError("refund_conflict")
-    values = {}
-    for item in styles:
-        if not isinstance(item, Mapping) or type(item.get("name")) is not str or type(item.get("value")) is not str:
-            raise StornoConfirmationError("refund_conflict")
-        key = item["name"].lower()
-        if key in ("display", "visibility", "opacity"):
-            if key in values or not item["value"].strip():
-                raise StornoConfirmationError("refund_conflict")
-            values[key] = item["value"].strip().lower()
-    if len(values) != 3:
-        raise StornoConfirmationError("refund_conflict")
+    values = _refund_styles(driver, node_id)
     if values["display"] == "none" or values["visibility"] in ("hidden", "collapse"):
         return False
-    if values["visibility"] != "visible" or not re.fullmatch(r"(?:0(?:\.\d+)?|1(?:\.0+)?)", values["opacity"]):
+    # CSS can override the hidden attribute. Conflicting signals cannot
+    # suppress a visible alert or supply affirmative evidence.
+    if any(key.lower() == "hidden" for key in attrs[::2]):
         raise StornoConfirmationError("refund_conflict")
     if float(values["opacity"]) == 0:
         return False
-    box = _refund_dom_read(driver, "DOM.getBoxModel", nodeId=node_id).get("model")
-    quad = (box.get("border") or box.get("content")) if isinstance(box, Mapping) else None
-    if (type(quad) is not list or len(quad) != 8
-            or any(type(n) not in (int, float) or not math.isfinite(n) for n in quad)):
+    try:
+        box = _refund_dom_read(driver, "DOM.getBoxModel", nodeId=node_id).get("model")
+    except _RefundBoxUnavailable:
+        if _has_hidden_ancestor(row, driver, node_id):
+            return False
+        # E.g. display:contents can have visible, actionable children.
+        raise StornoConfirmationError("refund_conflict") from None
+    if not isinstance(box, Mapping) or any(type(box.get(k)) is not int or box[k] <= 0 for k in ("width", "height")):
         raise StornoConfirmationError("refund_conflict")
-    return max(quad[::2]) > min(quad[::2]) and max(quad[1::2]) > min(quad[1::2])
+    quad = box.get("border")
+    if type(quad) is not list or len(quad) != 8 or any(type(n) not in (int, float) for n in quad):
+        raise StornoConfirmationError("refund_conflict")
+    # Positive x/y extents alone also describe a line or crossed edges.
+    # A border quad must turn consistently, in either orientation.
+    try:
+        coords = [float(n) for n in quad]
+    except OverflowError:
+        raise StornoConfirmationError("refund_conflict") from None
+    points = list(zip(coords[::2], coords[1::2]))
+    edges = [(x - u, y - v) for (u, v), (x, y) in zip(points, points[1:] + points[:1])]
+    turns = [a * d - b * c for (a, b), (c, d) in zip(edges, edges[1:] + edges[:1])]
+    if not all(map(math.isfinite, turns)) or not (min(turns) > 0 or max(turns) < 0):
+        raise StornoConfirmationError("refund_conflict")
+    return True
 
 
 def refund_attributes(row: Any) -> Callable[[str], str | None]:

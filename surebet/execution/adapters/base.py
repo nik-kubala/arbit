@@ -7814,13 +7814,15 @@ class BaseBrowserExecutionAdapter:
                     binding_required |= changed
                     attr = refund_attributes(button)
                     tid = attr("data-ticket-id")
+                    # Remember an explicit binding even if a subsequent child
+                    # read detaches while this same control is being updated.
+                    binding_required |= tid is not None
                     if ((binding_required and tid != clean_tid) or tid not in (None, clean_tid)
                             or attr("data-id") not in (None, clean_tid)
                             or attr("data-bookmaker") not in (None, self._bookmaker)
                             or refund_field(button, TICKET_ID_SUBSELECTORS) not in (None, clean_tid)
                             or attr("disabled") is not None or (attr("aria-disabled") or "").strip().lower() == "true"):
                         raise BrowserDriverError("storno_confirm_target_unverified")
-                    binding_required |= tid is not None
                     return _norm_text(refund_text(button, inner=True))
 
                 def read_confirmation():

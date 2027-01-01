@@ -24,7 +24,9 @@ from .pilot_contracts import (
     MockPilotAdapter, PilotAnomalyCode, PilotAttemptStatus, PilotCancelStatus, PilotSubmitStatus, PilotUnavailableError,
 )
 from .pilot_exec_bridge import UnixSocketBookmakerAdapter
-from .readers.models import RefundNodeDetached, TicketReadStatus, refund_selector, refund_ticket_rows
+from .readers.models import (
+    RefundNodeDetached, TicketReadStatus, refund_nodes, refund_selector, refund_text, refund_ticket_rows, refund_visible,
+)
 from .readers.fixtures import bookmaker_pages, launch_headless_chromium
 from .readers.registry import get_readonly_reader
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, credit_finality
@@ -536,14 +538,29 @@ class RefundDOM(unittest.TestCase):
         return (adapter._extract_ledger_credit_proof("TT-123456", observed_at=T0+5) is not None,
                 reader._extract_ledger_credit_proof(self.page, ticket_id="TT-123456", observed_at=T0+5) is not None)
 
-    def _active(self, fault=None):
+    def _active(self, fault=None, *, protocol_errors=None):
+        from playwright.sync_api import Error
+
         session = self.page.context.new_cdp_session(self.page)
         self.addCleanup(session.detach)
 
         def send(method, params=None, **kwargs):
             if fault is not None:
                 fault(method)
-            return session.send(method, params or {})
+            try:
+                return session.send(method, params or {})
+            except Error as exc:
+                # Strip only Playwright's transport prefix. ActiveCdpClient
+                # receives the actual CDP error.message without that prefix.
+                if protocol_errors is None:
+                    raise
+                message = exc.message.removeprefix("CDPSession.send: ")
+                prefix = f"Protocol error ({method}): "
+                if not message.startswith(prefix):
+                    raise
+                raw = message.removeprefix(prefix)
+                protocol_errors.append((method, raw))
+                raise BrowserDriverError(f"CDP {method} error: {raw}") from None
 
         return ActiveCdpPageDriver(SimpleNamespace(send=send), session_id="offline")
 
@@ -706,6 +723,281 @@ class RefundDOM(unittest.TestCase):
 
         return (drv, state, cancel, ",".join((*spec.open_ticket_row, *spec.ticket_receipt)),
                 ",".join(spec.storno_confirm_button), refund_selector(spec))
+
+    def test_native_missing_box_requires_an_attached_hidden_ancestor(self):
+        from .readers.cdp import ALLOWED_READONLY_CDP_METHODS, CdpProtocolError, ReadOnlyCdpFrame
+
+        self.page.set_content(
+            '<style>.gone {display:none}</style><div class="gone"><span><button id="hidden">Confirm</button></span>'
+            '<div role="alert">Storno failed</div></div><button id="direct" style="display:none">A</button>'
+            '<button id="visible">Confirm</button><div id="contents" style="display:contents"><b>Alert</b></div>'
+            '<div id="override" hidden style="display:block">Storno failed</div>')
+        for readonly in (False, True):
+            errors = []
+            driver = self._active(protocol_errors=errors)
+            scope = driver
+            if readonly:
+                def send(method, params=None, **kw):
+                    self.assertIn(method, ALLOWED_READONLY_CDP_METHODS)
+                    try:
+                        return driver._client.send(method, params, **kw)
+                    except BrowserDriverError as exc:
+                        raise CdpProtocolError(*exc.args) from None
+
+                scope = ReadOnlyCdpFrame(SimpleNamespace(send=send), session_id="offline", url="about:blank")
+            for selector in ("#hidden", "[role=alert]", "#direct", "#visible", "#contents", "#override"):
+                with self.subTest(readonly=readonly, selector=selector):
+                    row, = refund_nodes(scope, selector)
+                    errors.clear()
+                    if selector in ("#contents", "#override"):
+                        self.assertTrue(self.page.locator(selector).is_visible())
+                        with self.assertRaises(StornoConfirmationError) as caught:
+                            refund_visible(row)
+                        self.assertNotIsInstance(caught.exception, RefundNodeDetached)
+                    else:
+                        self.assertEqual(self.page.locator(selector).is_visible(), selector == "#visible")
+                        try:
+                            visible = refund_visible(row)
+                        except StornoConfirmationError:
+                            visible = None
+                        self.assertIs(visible, selector == "#visible")
+                    expected = [] if selector in ("#direct", "#visible", "#override") else [
+                        ("DOM.getBoxModel", "Could not compute box model.")]
+                    self.assertEqual(errors, expected)
+
+    def test_real_detach_classification_is_specific_to_each_cdp_method(self):
+        self.page.set_content('<div id="removed">Storno failed</div>')
+        errors = []
+        driver = self._active(protocol_errors=errors)
+        node, = driver.query_all("#removed")
+        self.page.locator("#removed").evaluate("el => el.remove()")
+        for method in ("DOM.getOuterHTML", "DOM.getAttributes", "DOM.querySelectorAll",
+                       "CSS.getComputedStyleForNode", "DOM.getBoxModel", "DOM.describeNode", "DOM.resolveNode"):
+            with self.subTest(method=method):
+                from .readers.models import _refund_dom_read
+                message = ("No node with given id found" if method == "DOM.resolveNode"
+                           else "Could not find node with given id")
+                errors.clear()
+                with self.assertRaises(StornoConfirmationError) as caught:
+                    if method == "DOM.resolveNode":
+                        refund_text(node, inner=True)
+                    else:
+                        params = {"selector": "*"} if method == "DOM.querySelectorAll" else {}
+                        _refund_dom_read(driver, method, nodeId=node._node_id, **params)
+                self.assertEqual(errors, [(method, message)])
+                self.assertIsInstance(caught.exception, RefundNodeDetached)
+                self.assertEqual(caught.exception.args, ("refund_unbound",))
+
+    def test_geometry_and_protocol_failures_cannot_suppress_a_visible_conflict(self):
+        self.page.set_content('<div id="visible">Storno failed</div><div style="display:none"><b>Hidden</b></div>')
+        driver = self._active(protocol_errors=[])
+        node, = driver.query_all("#visible")
+        hidden, = driver.query_all("b")
+        send = driver._client.send
+        for method, reply in (
+            ("DOM.getBoxModel", "Could not compute box model."),
+            ("DOM.getBoxModel", "Could not compute box model. extra"),
+            ("DOM.getBoxModel", "No node with given id found"),
+            ("DOM.getBoxModel", "Session closed"),
+            ("DOM.getBoxModel", {}),
+            ("DOM.getBoxModel", {"model": {"border": [0] * 8, "width": 1, "height": 1}}),
+            ("DOM.getBoxModel", {"model": {"border": [0, 0, 1, 1, 2, 2, 3, 3], "width": 3, "height": 3}}),
+            ("DOM.getBoxModel", {"model": {"border": [0, 0, 3, 3, 0, 2, 3, 0], "width": 3, "height": 3}}),
+            ("DOM.getBoxModel", {"model": {"border": [0, 0, 2, 0, 2, 2, 0, 2]}}),
+            ("DOM.getBoxModel", {"model": {"border": [], "content": [0, 0, 2, 0, 2, 2, 0, 2]}}),
+            ("DOM.getBoxModel", {"model": {"border": [1, 2, 3]}}),
+            ("DOM.resolveNode", "Could not find node with given id"),
+            ("DOM.resolveNode", "No node with given id found."),
+            ("DOM.resolveNode", "Session closed"),
+            ("DOM.resolveNode", {"object": {}}),
+            ("DOM.describeNode", {}),
+            ("DOM.describeNode", {"node": {"nodeId": driver._cached_root_id, "nodeType": 9, "children": None}}),
+            ("DOM.describeNode", "untrusted diagnostic"),
+        ):
+            with self.subTest(method=method, reply=reply):
+                def intercept(name, params=None, **kw):
+                    if name == method:
+                        if isinstance(reply, str):
+                            raise BrowserDriverError(f"CDP {name} error: {reply}")
+                        return reply
+                    return send(name, params, **kw)
+
+                with patch.object(driver._client, "send", intercept):
+                    with self.assertRaises(StornoConfirmationError) as caught:
+                        if method == "DOM.resolveNode":
+                            refund_text(node, inner=True)
+                        else:
+                            refund_visible(hidden if method == "DOM.describeNode" else node)
+                self.assertNotIsInstance(caught.exception, RefundNodeDetached)
+                self.assertEqual(caught.exception.args, ("refund_conflict",))
+        driver._invalidate_doc_cache()
+        with self.assertRaises(BrowserDriverError):
+            refund_visible(node)
+
+    def test_hidden_credit_field_and_moved_target_cannot_use_an_old_ancestor(self):
+        for case in ("visible", "credit", "field"):
+            with self.subTest(case=case):
+                extra = '<span style="display:none"><span class="status">cancelled</span></span>' if case == "field" else ""
+                self._render("FortunaSK", receipt_extra=extra)
+                if case == "credit":
+                    self.page.locator(".ledger-entry").evaluate(
+                        """el => { const p = document.createElement('div'); p.style.display='none';
+                                   el.before(p); p.append(el); }""")
+                errors = []
+                driver = self._active(protocol_errors=errors)
+                native = FortunaSKAdapter(driver, clock=lambda: T0+5)
+                with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)):
+                    result = native.query_ticket_status("TT-123456", expected_stake_cents=700,
+                                                        accepted_at=T0, navigate=False)
+                self.assertEqual(result.dual_proof_confirmed, case == "visible")
+                self.assertEqual(result.dual_proof is not None, case == "visible")
+                if case != "visible":
+                    self.assertIn(("DOM.getBoxModel", "Could not compute box model."), errors)
+        for case in ("moved", "shown", "oversized"):
+            with self.subTest(case=case):
+                extra = "<i></i>" * 100 if case == "oversized" else ""
+                self.page.set_content(f'<div id="hidden" style="display:none"><button>Confirm</button>{extra}</div>')
+                driver = self._active(protocol_errors=[])
+                parent, button = driver.query_all("#hidden,button")
+                send, changed = driver._client.send, []
+
+                def mutate(name, params=None, **kw):
+                    reply = send(name, params, **kw)
+                    if (not changed and name == "CSS.getComputedStyleForNode"
+                            and params.get("nodeId") == parent._node_id):
+                        if case == "moved":
+                            self.page.locator("button").evaluate("el => document.body.append(el)")
+                        elif case == "shown":
+                            self.page.locator("#hidden").evaluate("el => el.style.display = 'block'")
+                        changed.append(True)
+                    return reply
+
+                with patch.object(driver._client, "send", mutate), self.assertRaises(StornoConfirmationError):
+                    refund_visible(button)
+                self.assertEqual(changed, [True])
+                self.assertEqual(self.page.locator("button").is_visible(), case != "oversized")
+
+    def test_hidden_dialog_and_alert_do_not_block_but_visible_conflicts_do(self):
+        self.page.set_content(
+            '<div style="display:none"><button id="hidden">Confirm</button><div role="alert">Storno failed</div>'
+            '<div class="open-ticket-row" data-ticket-id="TT-123456" data-status="open">Ticket</div></div>'
+            '<button id="visible">Confirm</button><div id="error">Storno failed</div>')
+        errors = []
+        driver = self._active(protocol_errors=errors)
+        hidden, alert, ticket, visible, error = driver.query_all("#hidden,[role=alert],.open-ticket-row,#visible,#error")
+        for case in ("hidden", "second", "error", "after error", "hidden ticket"):
+            with self.subTest(case=case):
+                errors.clear()
+                drv, state, cancel, union, modal, _ = self._cancel_fixture()
+                query = drv.query_all
+                checked = set()
+
+                def resolve(sel):
+                    if state["storno_clicks"]:
+                        if sel == modal:
+                            return [hidden, *query(sel), *([visible] if case == "second" else [])]
+                        if sel == '[data-test="storno-error"]':
+                            checked.add(state["confirm_clicks"])
+                            if case == "error" or (case == "after error" and state["confirm_clicks"]):
+                                return [alert, error]
+                            return [alert]
+                        if sel == union and case == "hidden ticket":
+                            return [ticket]
+                    return query(sel)
+
+                drv.query_all = resolve
+                result = cancel()
+                self.assertIn(("DOM.getBoxModel", "Could not compute box model."), errors)
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]),
+                                 (1, int(case in ("hidden", "after error"))))
+                self.assertEqual(result.verified, case == "hidden")
+                self.assertEqual(result.dual_proof is not None, case == "hidden")
+                if case == "hidden":
+                    self.assertEqual(checked, {0, 1})
+
+    def test_native_resolve_detach_reacquires_observation_never_replays_input(self):
+        for stage in ("modal", "banner", "receipt", "ledger", "prepared", "expired"):
+            with self.subTest(stage=stage):
+                self.page.set_content('<div id="old">Storno failed</div>')
+                errors = []
+                driver = self._active(protocol_errors=errors)
+                old, = driver.query_all("#old")
+                drv, state, cancel, _, modal, ledger = self._cancel_fixture()
+                query = drv.query_all
+                send = driver._client.send
+                reads = []
+
+                def detach(name, params=None, **kw):
+                    if name == "DOM.resolveNode" and not errors:
+                        self.page.locator("#old").evaluate("el => el.remove()")
+                        if stage == "expired":
+                            state["elapsed"] += 3.
+                    return send(name, params, **kw)
+
+                def resolve(sel):
+                    if state["storno_clicks"] and not errors:
+                        if sel == modal and stage in ("modal", "prepared"):
+                            button, = query(sel)
+                            original = button.inner_text
+
+                            def label():
+                                reads.append(True)
+                                if len(reads) == (2 if stage == "prepared" else 1):
+                                    button.inner_text = original
+                                    return refund_text(old, inner=True)
+                                return original()
+
+                            button.inner_text = label
+                            return [button]
+                        if sel == '[data-test="storno-error"]' and stage in ("banner", "expired", "receipt"):
+                            if state["confirm_clicks"] == int(stage == "receipt"):
+                                return [old]
+                        if sel == ledger and state["confirm_clicks"] and stage == "ledger":
+                            return [old]
+                    return query(sel)
+
+                drv.query_all = resolve
+                with patch.object(driver._client, "send", detach):
+                    result = cancel()
+                self.assertEqual(errors, [("DOM.resolveNode", "No node with given id found")])
+                allowed = stage not in ("prepared", "expired")
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, int(allowed)))
+                self.assertEqual(result.verified, allowed)
+                self.assertEqual(result.dual_proof is not None, allowed)
+                self.assertNotIn("No node", result.reason)
+
+    def test_confirmation_id_latches_before_a_detached_child_read(self):
+        for case in ("retained", "lost", "changed"):
+            with self.subTest(case=case):
+                drv, state, cancel, _, modal, _ = self._cancel_fixture()
+                query, detached = drv.query_all, []
+
+                def resolve(sel):
+                    candidates = query(sel)
+                    if sel == modal and candidates and not detached:
+                        button, = candidates
+                        button.attrs["data-ticket-id"] = "TT-123456"
+                        children = button.query_all
+
+                        def disappear(selector):
+                            if ".ticket-id" in selector and not detached:
+                                detached.append(True)
+                                if case == "lost":
+                                    button.attrs.pop("data-ticket-id")
+                                if case == "changed":
+                                    button.attrs["data-ticket-id"] = "other"
+                                raise RefundNodeDetached("refund_unbound")
+                            return children(selector)
+
+                        button.query_all = disappear
+                    return candidates
+
+                drv.query_all = resolve
+                result = cancel()
+                self.assertEqual(len(detached), 1)
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, int(case == "retained")))
+                self.assertEqual(result.verified, case == "retained")
+                self.assertEqual(result.dual_proof is not None, case == "retained")
 
     def test_strict_cdp_reads_keep_the_reason_at_every_observation_depth(self):
         # Only read from local Chromium. Never route a trigger or confirmation to it.
