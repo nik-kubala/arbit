@@ -1,5 +1,11 @@
 """Read-only empirical telemetry extraction, survival analysis, and latency profiling.
 
+The KM endpoint is loss of the original usable offer. The subset counted in
+``native_price_offer_lost`` includes missing or invalid prices on a matched
+selection. It does not establish a numeric move or any replacement price.
+An unknown gap survival is reported as None. Its numeric hazard uses the
+simulator's stress ceiling and is counted in ``hazard_stress_pairs``.
+
 Pure Python stdlib + ``surebet.analytics.{schemas,privacy}`` +
 ``surebet.execution.pilot_outcome``. Strict 6-bookmaker Slovak scope (``Stake`` excluded).
 Opens SQLite databases strictly with ``?mode=ro`` and never queries ``pilot_sessions``,
@@ -51,19 +57,66 @@ from surebet.analytics.schemas import (
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
 
 _Z_95: float = 1.959963984540054
-_DEFAULT_HAZARD_PER_SEC: float = 0.012
+_STRESS_HAZARD_PER_SEC: float = 0.25
 _AUDIT_DIR_WORD_RE = re.compile(r"(?i)\baudit_dir\b")
 _VNC_URL_PRE_RE = re.compile(r"(?i)\bvnc://[^\s\"'<>]+")
 _NON_EXECUTED_LEG_OUTCOMES: frozenset[str] = frozenset(
     {"", "NOT_RUN", "SKIPPED", "DRY_RUN_HALT"}
 )
+_PRICE_LOSS = ("price_changed", "quote_price_changed", "below_threshold", "price_moved_unprofitable")
+_FEED_GAP = ("stream_unavailable", "native_unavailable", "confirmation_time_unavailable",
+             "fixture_not_observed", "market_not_observed", "selection_not_observed")
 
 _EPISODE_SELECT_SQL = (
     "SELECT producer, origin, state, end_kind, end_cause, since, last, ended, "
     "seen_count, first_profit, profit, best, sport, books, identity_verified, "
-    "was_verified, publication_verified, first_summary, latest_summary "
+    "was_verified, publication_verified, first_summary, latest_summary, {native_exit} AS native_exit "
     "FROM episodes"
 )
+# The producer uses the same rejection code before admission and during
+# revalidation. Verified active admission precedes asynchronous publication
+# proof. Requiring the latter would systematically exclude short episodes.
+# Transition ids order ties. A callback can advance last beyond the actual
+# end, so the stop can be written at last but prior admission must predate
+# (or tie) ended. Duration always uses ended.
+# Read only a verdict, never transition payloads or free-form reason text.
+_NATIVE_EPISODE_COLUMNS = ("id", "lane", "key", "group_key", "reason")
+_TRANSITION_COLUMNS = (
+    "id", "episode_id", "producer", "lane", "key", "group_key", "at", "kind", "state",
+    "reason", "censored", "provisional",
+    "identity_verified", "publication_verified", "end_kind", "end_cause",
+)
+_NATIVE_EXIT_SQL = """
+CASE WHEN producer='inspector' AND state='invalid'
+          AND end_kind='rejected' AND end_cause='native_price' THEN (
+    SELECT CASE WHEN stop.censored=1 THEN 'censored'
+                WHEN episodes.identity_verified=1 AND COALESCE(episodes.publication_verified, 0)=0
+                     AND COALESCE(episodes.reason, '') NOT LIKE 'blocked:%'
+                     AND stop.censored=0 AND stop.identity_verified=1 AND stop.provisional=0
+                     AND COALESCE(stop.publication_verified, 0)=0
+                     AND COALESCE(stop.reason, '') NOT LIKE 'blocked:%'
+                     AND EXISTS (
+                         SELECT 1 FROM transitions AS prior
+                         WHERE prior.episode_id=episodes.id AND prior.id<stop.id
+                           AND prior.producer=stop.producer AND prior.lane=stop.lane AND prior.key=stop.key
+                           AND prior.group_key=stop.group_key AND prior.state='active'
+                           AND prior.kind IN ('appeared', 'revalidated', 'profit_changed', 'state_changed')
+                           AND prior.end_kind IS NULL AND prior.end_cause IS NULL
+                           AND prior.at BETWEEN episodes.since AND episodes.ended
+                           AND prior.identity_verified=1 AND prior.provisional=0 AND prior.censored=0
+                           AND COALESCE(prior.publication_verified, 0) IN (0,1)
+                           AND COALESCE(prior.reason, '') NOT LIKE 'blocked:%'
+                     ) THEN 'lost' END
+    FROM transitions AS stop
+    WHERE stop.episode_id=episodes.id
+      AND stop.id=(SELECT MAX(t.id) FROM transitions AS t WHERE t.episode_id=episodes.id)
+      AND stop.producer=episodes.producer AND stop.lane=episodes.lane AND stop.key=episodes.key
+      AND stop.group_key=episodes.group_key AND stop.group_key<>''
+      AND (stop.at=episodes.ended OR (stop.at=episodes.last AND episodes.last>=episodes.ended))
+      AND stop.kind='invalidated' AND stop.state='invalid'
+      AND stop.end_kind='rejected' AND stop.end_cause='native_price'
+) END
+"""
 _PILOT_ATTEMPT_SELECT_SQL = (
     "SELECT mode, status, started_at, finished_at, bratislava_date, sport, market, "
     "leg1_bookmaker, leg2_bookmaker, reason, anomaly_code, meta_json "
@@ -270,12 +323,13 @@ class KaplanMeierCurve:
         cleaned: list[tuple[float, bool]] = []
         for dur, observed in observations:
             d = _opt_float(dur)
-            if d is None:
+            if d is None or d < 0 or (d == 0 and not observed):
                 continue
-            cleaned.append((max(0.0, d), bool(observed)))
+            cleaned.append((d, bool(observed)))
         cleaned.sort(key=lambda item: item[0])
 
         self._all_durs: list[float] = [d for d, _ in cleaned]
+        self._censor_durs = [d for d, event in cleaned if not event]
         self.n_total: int = len(cleaned)
         self.n_events: int = sum(1 for _, obs in cleaned if obs)
         self.n_censored: int = self.n_total - self.n_events
@@ -322,43 +376,43 @@ class KaplanMeierCurve:
             return 1.0
         return self.survival[idx]
 
+    def supported_survival_at(self, t: float) -> float | None:
+        """A positive plateau after the last censor has no support at this horizon."""
+        s = self.survival_at(t)
+        return s if s == 0.0 or self.n_at_risk_at(t) else None
+
     def survival_ci_at(self, t: float, z: float = _Z_95) -> ProportionCI:
-        """Return survival probability with Greenwood CI (Wilson fallback at 0/1 edges)."""
+        """Greenwood in the interior, Wilson on known outcomes at the edges.
+
+        Earlier censors contribute to risk sets up to their censor time but
+        cannot increase the number of known outcomes at this horizon.
+        """
         if self.n_total == 0:
             return wilson_ci(0, 0, z=z)
         t_val = max(0.0, float(t))
-        s = self.survival_at(t_val)
-        k_est = int(round(s * self.n_total))
+        s = self.supported_survival_at(t_val)
+        if s is None:
+            return wilson_ci(0, 0, z=z)
+        if s == 0.0:
+            return wilson_ci(0, self.n_events, z=z)
+        if s == 1.0:
+            risk = self.n_at_risk_at(t_val)
+            return wilson_ci(risk, risk, z=z)
+        supported = self.n_total - bisect_left(self._censor_durs, t_val)
+        k_est = int(round(s * supported))
         idx = bisect_right(self.times, t_val) - 1
 
-        if 0.0 < s < 1.0 and idx >= 0:
-            gw = self.gw_sums[idx]
-            if gw > 0.0 and math.isfinite(gw):
-                se = s * math.sqrt(gw)
-                ci_low = _clamp01(s - z * se)
-                ci_high = _clamp01(s + z * se)
-            else:
-                n_eff = max(1, self.n_at_risk_at(t_val) or self.n_total)
-                w = wilson_ci(int(round(s * n_eff)), n_eff, z=z)
-                ci_low = min(s, w.ci_low if w.ci_low is not None else 0.0)
-                ci_high = max(s, w.ci_high if w.ci_high is not None else 1.0)
-        elif s >= 1.0:
-            n_eff = max(1, self.n_at_risk_at(t_val))
-            w = wilson_ci(n_eff, n_eff, z=z)
-            ci_low = w.ci_low if w.ci_low is not None else 0.0
-            ci_high = 1.0
-        else:
-            w = wilson_ci(0, max(1, self.n_total), z=z)
-            ci_low = 0.0
-            ci_high = w.ci_high if w.ci_high is not None else 1.0
+        se = s * math.sqrt(self.gw_sums[idx])
+        ci_low = _clamp01(s - z * se)
+        ci_high = _clamp01(s + z * se)
 
         return ProportionCI(
-            k=max(0, min(self.n_total, k_est)),
-            n=self.n_total,
+            k=max(0, min(supported, k_est)),
+            n=supported,
             rate=s,
             ci_low=ci_low,
             ci_high=ci_high,
-            low_sample=(self.n_total < LOW_SAMPLE_THRESHOLD),
+            low_sample=(supported < LOW_SAMPLE_THRESHOLD),
         )
 
     def expected_survival_against_samples(self, exec_times: Sequence[float]) -> float | None:
@@ -372,7 +426,8 @@ class KaplanMeierCurve:
         ]
         if not valid:
             return None
-        return sum(self.survival_at(t) for t in valid) / len(valid)
+        rates = [self.supported_survival_at(t) for t in valid]
+        return None if None in rates else sum(rates) / len(rates)
 
 
 def fit_lognormal_sec(ms_values: Sequence[float]) -> tuple[float, float]:
@@ -434,6 +489,7 @@ def _decode_summary_blob(blob: Any) -> dict[str, Any]:
         return {"market": "", "event_start": None, "settlement": "unknown", "legs": []}
 
     ev = data.get("event") if isinstance(data.get("event"), Mapping) else {}
+    stamp = data.get("last_pair_confirmed_at")
     legs_out: list[dict[str, Any]] = []
     raw_legs = data.get("legs")
     if isinstance(raw_legs, list):
@@ -450,6 +506,8 @@ def _decode_summary_blob(blob: Any) -> dict[str, Any]:
             )
     return {
         "market": str(data.get("market") or "").strip(),
+        "censored": bool(data.get("censored")),
+        "last_pair_confirmed_at": _opt_pos_float(stamp) if isinstance(stamp, (int, float)) else None,
         "event_start": _parse_epoch_ts(ev.get("start")),
         "settlement": str(data.get("settlement") or "unknown").strip(),
         "legs": legs_out,
@@ -547,21 +605,49 @@ def _pair_survival_metrics(
     km = KaplanMeierCurve(km_obs)
     surv_prep = km.survival_ci_at(exec_prep_latency_sec)
     surv_horizon = km.survival_ci_at(exec_total_horizon_sec)
-    km_lb = KaplanMeierCurve([(d, True) for d in lb_durs])
-    surv_lb = km_lb.survival_at(exec_prep_latency_sec) if km_lb.n_total > 0 else None
-    if km.n_total > 0:
-        t0 = max(0.0, exec_prep_latency_sec - gap_sec)
-        s_t0 = km.survival_at(t0)
-        s_t1 = km.survival_at(t0 + gap_sec)
-        cond_surv = _clamp01(s_t1 / s_t0) if s_t0 > 0.0 else 0.0
+    # A bound computed only on rows retaining a confirmation can exceed the
+    # estimate for the full cohort when legacy price exits lack that timestamp.
+    surv_lb = None
+    if surv_prep.rate is not None and lb_durs and len(lb_durs) == km.n_total:
+        surv_lb = KaplanMeierCurve([(d, True) for d in lb_durs]).survival_at(exec_prep_latency_sec)
+    s_t0 = km.supported_survival_at(max(0.0, exec_prep_latency_sec - gap_sec))
+    if km.n_events and s_t0 and surv_prep.rate is not None:
+        cond_surv = _clamp01(surv_prep.rate / s_t0)
         hazard = max(
             0.001,
             min(0.25, -math.log(max(0.01, cond_surv)) / max(0.5, gap_sec)),
         )
     else:
         cond_surv = None
-        hazard = _DEFAULT_HAZARD_PER_SEC
+        hazard = _STRESS_HAZARD_PER_SEC
     return surv_prep, surv_horizon, surv_lb, cond_surv, hazard
+
+
+def _record_direction(buckets, direction, mode, family, code, start, finish):
+    """Keep ordered attempts separate from undirected market episodes. No IDs leave SQLite."""
+    mode = mode if mode in ("DRY_RUN", "LIVE") else "unknown"
+    bucket = buckets.setdefault(direction, {}).setdefault(mode, {"by_market": {}})
+    for group in (bucket, bucket["by_market"].setdefault(family, {})):
+        group[code] = group.get(code, 0) + 1
+        if code != "in_progress":
+            group["finished"] = group.get("finished", 0) + 1
+            if start is not None and finish is not None and finish >= start:
+                group.setdefault("times", []).append(finish - start)
+
+
+def _direction_summary(buckets):
+    for modes in buckets.values():
+        for mode, bucket in modes.items():
+            for group in (bucket, *bucket["by_market"].values()):
+                values = sorted(group.pop("times", []))
+                group["elapsed_sec"] = {"n": len(values), **{
+                    f"p{q}": _linear_quantile(values, q / 100) if values else None for q in (50, 95, 99)
+                }}
+                if mode == "DRY_RUN":
+                    group["prep_completion"] = wilson_ci(
+                        group.get("dry_run_complete", 0), group.get("finished", 0)
+                    ).to_dict()
+    return buckets
 
 
 # ---------------------------------------------------------------------------
@@ -658,12 +744,17 @@ def extract_from_local_sqlite(
 
     arb_con = _connect_sqlite_ro(Path(arb_history_db))
     try:
-        cur = arb_con.execute(_EPISODE_SELECT_SQL)
+        columns = {r[1] for r in arb_con.execute("PRAGMA table_info(transitions)")}
+        episode_columns = {r[1] for r in arb_con.execute("PRAGMA table_info(episodes)")}
+        native_sql = (_NATIVE_EXIT_SQL if columns.issuperset(_TRANSITION_COLUMNS)
+                      and episode_columns.issuperset(_NATIVE_EPISODE_COLUMNS) else "NULL")
+        cur = arb_con.execute(_EPISODE_SELECT_SQL.format(native_exit=native_sql))
         for row in cur:
             producer = str(row["producer"] or "").strip().lower()
             origin = str(row["origin"] or "").strip().lower()
             state = str(row["state"] or "").strip().lower()
             end_kind = str(row["end_kind"] or "").strip().lower() if row["end_kind"] is not None else ""
+            cause = str(row["end_cause"] or "").strip().lower()
             since = _opt_pos_float(row["since"])
             last = _opt_pos_float(row["last"])
             ended = _opt_pos_float(row["ended"])
@@ -676,6 +767,15 @@ def extract_from_local_sqlite(
             id_verified = bool(int(row["identity_verified"] or 0) == 1)
             was_verified = bool(int(row["was_verified"] or 0) == 1)
             pub_verified = bool(int(row["publication_verified"] or 0) == 1)
+            ls = _decode_summary_blob(row["latest_summary"]) if is_two_book_sk else {}
+            # An administrative close, feed gap or unknown cause is not a price observation.
+            is_right_censored = (state in ("active", "interrupted") or ls.get("censored")
+                                 or row["native_exit"] == "censored"
+                                 or cause == "censored_close" or (end_kind == "ended" and
+                                 (cause not in _PRICE_LOSS or not since or not ended or ended < since)))
+            native_loss = (row["native_exit"] == "lost" and since is not None
+                           and ended is not None and ended >= since)
+            is_market_ended = (end_kind == "ended" or native_loss) and not is_right_censored
 
             if producer == "scanner":
                 scanner_total += 1
@@ -683,7 +783,6 @@ def extract_from_local_sqlite(
                     continue
                 scanner_two_book += 1
                 fs = _decode_summary_blob(row["first_summary"])
-                ls = _decode_summary_blob(row["latest_summary"])
                 legs = fs["legs"] if fs["legs"] else ls["legs"]
                 leg_bks = {l["bookmaker"] for l in legs if l["bookmaker"]}
                 if len(legs) != 2 or leg_bks != set(books):
@@ -691,11 +790,11 @@ def extract_from_local_sqlite(
                 scanner_strict_2leg += 1
                 if first_profit is not None:
                     scanner_first_profit.append(first_profit)
-                if end_kind == "ended":
+                if is_market_ended:
                     scanner_ended += 1
                     if since is not None and ended is not None:
                         scanner_dur_ended.append(max(0.0, ended - since))
-                elif state in ("active", "interrupted"):
+                elif is_right_censored:
                     scanner_censored += 1
                 continue
 
@@ -725,7 +824,6 @@ def extract_from_local_sqlite(
             funnel_counts["two_book_sk_episodes"] += 1
 
             fs = _decode_summary_blob(row["first_summary"])
-            ls = _decode_summary_blob(row["latest_summary"])
             legs = fs["legs"] if fs["legs"] else ls["legs"]
             leg_bks = {l["bookmaker"] for l in legs if l["bookmaker"]}
             if len(legs) != 2 or leg_bks != set(books):
@@ -756,8 +854,9 @@ def extract_from_local_sqlite(
             if settlement == "verified":
                 funnel_counts["settlement_verified_2leg"] += 1
 
-            # Compare first vs latest odds for identical unique (bookmaker, outcome)
-            if fs["legs"] and ls["legs"]:
+            # A native_price stop carries the old legs. It does not supply
+            # a second price, even when both summaries contain the same odds.
+            if cause != "native_price" and fs["legs"] and ls["legs"]:
                 f_idx: dict[tuple[str, str], list[float]] = defaultdict(list)
                 l_idx: dict[tuple[str, str], list[float]] = defaultdict(list)
                 for l in fs["legs"]:
@@ -784,45 +883,46 @@ def extract_from_local_sqlite(
             if first_profit is not None:
                 pb["roi_all"].append(first_profit)
 
-            dur_last = max(0.0, last - since) if (since is not None and last is not None) else None
+            # Scans, callbacks and administrative closes can all advance last
+            # without observing a selection. Only a bound source stamp counts.
+            observed = ls.get("last_pair_confirmed_at")
+            if observed and (len(ls["legs"]) != 2 or not all(l["outcome"] for l in legs) or
+                             {(l["bookmaker"], l["outcome"]) for l in ls["legs"]} !=
+                             {(l["bookmaker"], l["outcome"]) for l in legs}):
+                observed = None
+            dur_last = (observed - since if since and observed and last and since < observed <= last
+                        and (not ended or observed <= ended) else None)
             dur_end = max(0.0, ended - since) if (since is not None and ended is not None) else None
 
-            is_market_ended = (end_kind == "ended")
-            is_right_censored = (not is_market_ended) and (state in ("active", "interrupted"))
             is_instant_rej_exp = (not is_market_ended) and (not is_right_censored) and (
                 end_kind in ("rejected", "expired")
             )
 
             if is_market_ended:
                 funnel_counts["market_ended"] += 1
+                if native_loss:
+                    funnel_counts["native_price_offer_lost"] += 1
                 pb["n_market_ended"] += 1
                 sb["n_market_ended"] += 1
                 mb["n_market_ended"] += 1
                 if dur_end is not None:
                     pb["dur_ended"].append(dur_end)
                     pb["dur_all"].append(dur_end)
-                    pb["km_obs"].append((dur_end, True))
                     sb["dur_ended"].append(dur_end)
-                    sb["km_obs"].append((dur_end, True))
                     mb["dur_ended"].append(dur_end)
-                    mb["km_obs"].append((dur_end, True))
                 elif dur_last is not None:
                     pb["dur_all"].append(dur_last)
-                if dur_last is not None:
-                    pb["dur_lb"].append(dur_last)
                 if first_profit is not None:
                     pb["roi_market"].append(first_profit)
                     sb["roi_market"].append(first_profit)
                     mb["roi_market"].append(first_profit)
             elif is_right_censored:
                 funnel_counts["right_censored"] += 1
+                if cause in _FEED_GAP:
+                    funnel_counts["feed_gap"] += 1
                 pb["n_right_censored"] += 1
                 if dur_last is not None:
-                    pb["dur_lb"].append(dur_last)
                     pb["dur_all"].append(dur_last)
-                    pb["km_obs"].append((dur_last, False))
-                    sb["km_obs"].append((dur_last, False))
-                    mb["km_obs"].append((dur_last, False))
                 if first_profit is not None:
                     pb["roi_market"].append(first_profit)
                     sb["roi_market"].append(first_profit)
@@ -838,6 +938,17 @@ def extract_from_local_sqlite(
                     pb["dur_all"].append(dur_last)
 
             if is_market_ended or is_right_censored:
+                # Detection establishes entry. A proved price loss establishes
+                # exit even at t=0. Only censors require positive follow-up.
+                duration = dur_end if is_market_ended else dur_last
+                if duration is None:
+                    funnel_counts["km_excluded"] += 1
+                else:
+                    if dur_last is not None:
+                        pb["dur_lb"].append(dur_last)
+                    for bucket in (pb, sb, mb):
+                        bucket["km_obs"].append((duration, is_market_ended))
+
                 ev_start = fs["event_start"] if fs["event_start"] is not None else ls["event_start"]
                 if ev_start is not None and since is not None and ev_start >= since:
                     match_h = SPORT_MATCH_DURATION_HOURS.get(
@@ -873,6 +984,8 @@ def extract_from_local_sqlite(
     sanitized_reason_counts: Counter[str] = Counter()
     by_bookmaker_cat: dict[str, Counter[str]] = {b: Counter() for b in SK_BOOKMAKERS}
     by_pair_cat: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    dry_by_pair: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
+    by_direction = {}
     by_pair_odds_dropped: Counter[tuple[str, str]] = Counter()
     pilot_min_ts: float | None = None
     pilot_max_ts: float | None = None
@@ -902,6 +1015,8 @@ def extract_from_local_sqlite(
 
             wf = _extract_waterfall(row["meta_json"])
             row_for_cls = {
+                "mode": row["mode"],
+                "anomaly_code": row["anomaly_code"],
                 "status": row["status"],
                 "reason": row["reason"],
                 "leg1_bookmaker": b1,
@@ -910,22 +1025,29 @@ def extract_from_local_sqlite(
             outcome = classify_attempt(row_for_cls, wf)
             cat = str(outcome["category"])
             code = str(outcome["code"])
-            san_reason = _sanitize_reason(row["reason"])
             classified_outcomes.append(outcome)
+            pair = canonical_pair(b1, b2)
+            m_fam = normalize_market_family(row["market"])
+            if pair in SK_PAIRS_15:
+                _record_direction(by_direction, f"{b1}__{b2}", row["mode"], m_fam, code, t_start, t_fin)
+
+            # Only DRY attempts feed preparation profiles and failure breakdowns.
+            if row["mode"] != "DRY_RUN":
+                continue
             by_code[code] += 1
+            san_reason = _sanitize_reason(row["reason"])
             if san_reason:
                 sanitized_reason_counts[san_reason] += 1
 
-            pair = canonical_pair(b1, b2)
             by_pair_cat[pair][cat] += 1
-            if cat != "running" and code == "odds_dropped":
-                by_pair_odds_dropped[pair] += 1
             if outcome.get("bookmaker") in SK_BOOKMAKERS_SET:
                 by_bookmaker_cat[str(outcome["bookmaker"])][cat] += 1
 
-            sport = _normalize_sport(row["sport"])
-            m_fam = normalize_market_family(row["market"])
             if cat != "running":
+                sport = _normalize_sport(row["sport"])
+                dry_by_pair[pair][cat] += 1
+                if code == "odds_dropped":
+                    by_pair_odds_dropped[pair] += 1
                 for grp in (sport_buckets[sport], market_buckets[m_fam]):
                     grp["pilot_attempts_n"] += 1
                     if cat == "success":
@@ -1087,7 +1209,7 @@ def extract_from_local_sqlite(
             pb["km_obs"], pb["dur_lb"], exec_prep_sec, exec_total_sec, gap_sec
         )
 
-        pc = by_pair_cat[pair]
+        pc = dry_by_pair[pair]
         p_attempts = sum(v for k, v in pc.items() if k != "running")
         shares = pb["leg1_shares"]
         avg_share = (sum(shares) / len(shares)) if shares else 0.5
@@ -1136,8 +1258,8 @@ def extract_from_local_sqlite(
         out: list[GroupEmpiricalStats] = []
         for grp, b in buckets.items():
             km = KaplanMeierCurve(b["km_obs"])
-            s6 = km.survival_at(6.0) if km.n_total > 0 else None
-            s12 = km.survival_at(12.0) if km.n_total > 0 else None
+            s6 = km.supported_survival_at(6.0)
+            s12 = km.supported_survival_at(12.0)
             n_mkt = int(b["n_market_ended"])
             out.append(
                 GroupEmpiricalStats(
@@ -1167,6 +1289,7 @@ def extract_from_local_sqlite(
     outcome_summary = summarize_outcomes(classified_outcomes)
     failure_breakdown = {
         "summary": outcome_summary,
+        "by_direction": _direction_summary(by_direction),
         "excluded_non_sk_attempts": excluded_non_sk_attempts,
         "by_code": dict(by_code.most_common()),
         "top_sanitized_reasons": [
@@ -1197,7 +1320,11 @@ def extract_from_local_sqlite(
         "two_book_sk_episodes": int(funnel_counts["two_book_sk_episodes"]),
         "strict_2leg_sk_episodes": int(funnel_counts["strict_2leg_sk_episodes"]),
         "market_ended": int(funnel_counts["market_ended"]),
+        "native_price_offer_lost": int(funnel_counts["native_price_offer_lost"]),
+        "hazard_stress_pairs": sum(p.cond_survive_leg2_gap is None for p in pair_stats.values()),
         "right_censored": int(funnel_counts["right_censored"]),
+        "km_excluded": int(funnel_counts["km_excluded"]),
+        "feed_gap": int(funnel_counts["feed_gap"]),
         "instant_rejected_or_stale": int(funnel_counts["instant_rejected_or_stale"]),
         "other_ended": int(funnel_counts["other_ended"]),
         "identity_verified_2leg": int(funnel_counts["identity_verified_2leg"]),
@@ -1423,9 +1550,11 @@ def fit_ln(ms_vals):
 
 class KM:
     def __init__(self, obs):
-        cl = sorted((max(0.0, d), bool(o)) for d, o in obs if opt_float(d) is not None)
+        cl = sorted((d, bool(o)) for d, o in obs if opt_nonneg(d) is not None and (d > 0 or o))
         self.durs = [d for d, _ in cl]
+        self.censor_durs = [d for d, event in cl if not event]
         self.n = len(cl)
+        self.n_events = sum(1 for _, event in cl if event)
         self.times, self.surv, self.gws = [], [], []
         risk, s, gw, i = self.n, 1.0, 0.0, 0
         while i < self.n:
@@ -1444,20 +1573,25 @@ class KM:
         if not self.n or not self.times: return 1.0
         idx = bisect_right(self.times, max(0.0, t)) - 1
         return 1.0 if idx < 0 else self.surv[idx]
+    def supported_at(self, t):
+        s = self.s_at(t)
+        return s if s == 0.0 or (self.n and self.durs[-1] >= t) else None
     def ci_at(self, t):
         if not self.n: return wilson(0, 0)
         tv = max(0.0, t)
-        s = self.s_at(tv)
+        s = self.supported_at(tv)
+        if s is None:
+            return wilson(0, 0)
+        if s == 0.0:
+            return wilson(0, self.n_events)
+        if s == 1.0:
+            ne = self.n - bisect_left(self.durs, tv)
+            return wilson(ne, ne)
         idx = bisect_right(self.times, tv) - 1
-        if 0.0 < s < 1.0 and idx >= 0 and self.gws[idx] > 0.0:
-            se = s * math.sqrt(self.gws[idx])
-            lo, hi = clamp01(s - Z95 * se), clamp01(s + Z95 * se)
-        elif s >= 1.0:
-            ne = max(1, self.n - bisect_left(self.durs, tv))
-            lo, hi = wilson(ne, ne)["ci_low"], 1.0
-        else:
-            lo, hi = 0.0, wilson(0, max(1, self.n))["ci_high"]
-        return {"k": max(0, min(self.n, int(round(s * self.n)))), "n": self.n, "rate": s, "ci_low": lo, "ci_high": hi, "low_sample": self.n < LOW_N}
+        se = s * math.sqrt(self.gws[idx])
+        lo, hi = clamp01(s - Z95 * se), clamp01(s + Z95 * se)
+        n = self.n - bisect_left(self.censor_durs, tv)
+        return {"k": max(0, min(n, int(round(s * n)))), "n": n, "rate": s, "ci_low": lo, "ci_high": hi, "low_sample": n < LOW_N}
 
 def conn_ro(path):
     uri = "file:" + urllib.parse.quote(os.path.abspath(path), safe="/") + "?mode=ro"
@@ -1468,7 +1602,7 @@ def conn_ro(path):
 def decode_sum(blob):
     if not blob: return {"market": "", "event_start": None, "settlement": "unknown", "legs": []}
     try:
-        raw = bytes(blob)
+        raw = blob.encode() if isinstance(blob, str) else bytes(blob)
         try: raw = zlib.decompress(raw)
         except zlib.error: pass
         d = json.loads(raw.decode("utf-8"))
@@ -1476,24 +1610,36 @@ def decode_sum(blob):
         return {"market": "", "event_start": None, "settlement": "unknown", "legs": []}
     if not isinstance(d, dict): return {"market": "", "event_start": None, "settlement": "unknown", "legs": []}
     ev = d.get("event") if isinstance(d.get("event"), dict) else {}
+    stamp = d.get("last_pair_confirmed_at")
+    raw_legs = d.get("legs") if isinstance(d.get("legs"), list) else []
     legs = [{"bookmaker": str(l.get("bookmaker") or "").strip(), "outcome": str(l.get("outcome") or "").strip(),
              "price": opt_pos(l.get("price")), "stake": opt_pos(l.get("stake"))}
-            for l in (d.get("legs") or []) if isinstance(l, dict)]
+            for l in raw_legs if isinstance(l, dict)]
     return {"market": str(d.get("market") or "").strip(), "event_start": parse_ts(ev.get("start")),
+            "censored": bool(d.get("censored")),
+            "last_pair_confirmed_at": opt_pos(stamp) if isinstance(stamp, (int, float)) else None,
             "settlement": str(d.get("settlement") or "unknown").strip(), "legs": legs}
 
 def classify(row, wf):
     st = str(row.get("status") or "").upper()
     rs = str(row.get("reason") or "")
     cat, code = "technical", "unknown_failure"
-    if st in ("DRY_RUN_COMPLETE", "HEDGED"): cat, code = "success", st.lower()
+    if row["mode"] == "LIVE" and row["anomaly_code"] == "leg2_unhedged_partial":
+        code = "leg2_unhedged_partial"
+    elif row["mode"] == "LIVE" and row["anomaly_code"] in ("uncertain", "crash_recovery_uncertain"):
+        code = "uncertain"
+    elif st in ("DRY_RUN_COMPLETE", "HEDGED"):
+        if row.get("mode") != ("LIVE" if st == "HEDGED" else "DRY_RUN"):
+            cat, code = "technical", "mode_mismatch"
+        else:
+            cat, code = ("hedged" if st == "HEDGED" else "success"), st.lower()
     elif st == "IN_PROGRESS": cat, code = "running", "in_progress"
     elif st == "STORNO_CONFIRMED": cat, code = "guard", "storno_confirmed"
     else:
         for rx, rc, rcode in _RULES:
             if rx.search(rs): cat, code = rc, rcode; break
     bk = None
-    if cat not in ("success", "running"):
+    if cat not in ("success", "hedged", "running"):
         det = wf.get("legs") if (isinstance(wf, dict) and isinstance(wf.get("legs"), dict)) else {}
         legs = []
         for n in (1, 2):
@@ -1507,7 +1653,7 @@ def classify(row, wf):
         named = [x for x in legs if pfx and x[0] == int(pfx[1])]
         hit = next(iter(exact or (moved if code == "odds_dropped" else failed) or named or failed), None)
         if hit and hit[1]: bk = hit[1]
-    return {"category": cat, "code": code, "bookmaker": bk}
+    return {"category": cat, "code": code, "bookmaker": bk, "mode": row.get("mode")}
 
 def pkey(p): return f"{p[0]}__{p[1]}"
 
@@ -1521,28 +1667,39 @@ mb = defaultdict(lambda: {"n_all": 0, "n_mkt": 0, "n_ver": 0, "rm": [], "de": []
 
 c = conn_ro(CFG["arb_history_db"])
 try:
-    for r in c.execute("SELECT producer, origin, state, end_kind, end_cause, since, last, ended, seen_count, first_profit, profit, best, sport, books, identity_verified, was_verified, publication_verified, first_summary, latest_summary FROM episodes"):
+    columns = {r[1] for r in c.execute("PRAGMA table_info(transitions)")}
+    episode_columns = {r[1] for r in c.execute("PRAGMA table_info(episodes)")}
+    native_sql = (__NATIVE_EXIT_SQL__ if columns.issuperset(__TRANSITION_COLUMNS__)
+                  and episode_columns.issuperset(__NATIVE_EPISODE_COLUMNS__) else "NULL")
+    for r in c.execute(__EPISODE_SELECT_SQL__.format(native_exit=native_sql)):
         prod = str(r["producer"] or "").strip().lower()
         orig = str(r["origin"] or "").strip().lower()
         st = str(r["state"] or "").strip().lower()
         ek = str(r["end_kind"] or "").strip().lower() if r["end_kind"] is not None else ""
+        cause = str(r["end_cause"] or "").strip().lower()
         since, last, ended = opt_pos(r["since"]), opt_pos(r["last"]), opt_pos(r["ended"])
         fp = opt_float(r["first_profit"]); sp = norm_sport(r["sport"])
         bks = sorted({t.strip() for t in str(r["books"] or "").split("|") if t.strip()})
         two_sk = len(bks) == 2 and bks[0] in SK_SET and bks[1] in SK_SET
+        ls = decode_sum(r["latest_summary"]) if two_sk else {}
+        is_cen = (st in ("active", "interrupted") or ls.get("censored") or cause == "censored_close"
+                  or r["native_exit"] == "censored"
+                  or (ek == "ended" and (cause not in CFG["price_loss"] or not since or not ended or ended < since)))
+        native_loss = (r["native_exit"] == "lost" and since is not None and ended is not None and ended >= since)
+        is_end = (ek == "ended" or native_loss) and not is_cen
         if prod == "scanner":
             sc_tot += 1
             if not two_sk: continue
             sc_tb += 1
-            fs, ls = decode_sum(r["first_summary"]), decode_sum(r["latest_summary"])
+            fs = decode_sum(r["first_summary"])
             legs = fs["legs"] or ls["legs"]
             if len(legs) != 2 or {l["bookmaker"] for l in legs if l["bookmaker"]} != set(bks): continue
             sc_2l += 1
             if fp is not None: sc_rois.append(fp)
-            if ek == "ended":
+            if is_end:
                 sc_end += 1
                 if since and ended: sc_durs.append(max(0.0, ended - since))
-            elif st in ("active", "interrupted"): sc_cen += 1
+            elif is_cen: sc_cen += 1
             continue
         if prod != "inspector": continue
         funnel["total_inspector_episodes"] += 1
@@ -1557,7 +1714,7 @@ try:
                     bk_max[bk] = last if bk not in bk_max else max(bk_max[bk], last)
         if not two_sk: continue
         funnel["two_book_sk_episodes"] += 1
-        fs, ls = decode_sum(r["first_summary"]), decode_sum(r["latest_summary"])
+        fs = decode_sum(r["first_summary"])
         legs = fs["legs"] or ls["legs"]
         if len(legs) != 2 or {l["bookmaker"] for l in legs if l["bookmaker"]} != set(bks): continue
         funnel["strict_2leg_sk_episodes"] += 1
@@ -1570,7 +1727,7 @@ try:
         if int(r["publication_verified"] or 0) == 1: funnel["publication_verified_2leg"] += 1
         sett = fs["settlement"] if fs["settlement"] != "unknown" else ls["settlement"]
         if sett == "verified": funnel["settlement_verified_2leg"] += 1
-        if fs["legs"] and ls["legs"]:
+        if cause != "native_price" and fs["legs"] and ls["legs"]:
             fi = defaultdict(list); li = defaultdict(list)
             for l in fs["legs"]:
                 if l["bookmaker"] in SK_SET and l["outcome"] and l["price"] is not None: fi[(l["bookmaker"], l["outcome"])].append(l["price"])
@@ -1585,24 +1742,26 @@ try:
         s0, s1 = lmap[p[0]]["stake"], lmap[p[1]]["stake"]
         if s0 is not None and s1 is not None and (s0 + s1) > 0.0: bkt["sh"].append(s0 / (s0 + s1))
         if fp is not None: bkt["ra"].append(fp)
-        dl = max(0.0, last - since) if (since and last) else None
+        observed = ls.get("last_pair_confirmed_at")
+        if observed and (len(ls["legs"]) != 2 or not all(l["outcome"] for l in legs) or
+                         {(l["bookmaker"], l["outcome"]) for l in ls["legs"]} !=
+                         {(l["bookmaker"], l["outcome"]) for l in legs}):
+            observed = None
+        dl = observed - since if since and observed and last and since < observed <= last and (not ended or observed <= ended) else None
         de = max(0.0, ended - since) if (since and ended) else None
-        is_end = ek == "ended"
-        is_cen = (not is_end) and st in ("active", "interrupted")
         is_rej = (not is_end) and (not is_cen) and ek in ("rejected", "expired")
         if is_end:
             funnel["market_ended"] += 1; bkt["n_mkt"] += 1; sgrp["n_mkt"] += 1; mgrp["n_mkt"] += 1
+            if native_loss: funnel["native_price_offer_lost"] += 1
             if de is not None:
-                bkt["de"].append(de); bkt["da"].append(de); bkt["km"].append((de, True))
-                sgrp["de"].append(de); sgrp["km"].append((de, True)); mgrp["de"].append(de); mgrp["km"].append((de, True))
+                bkt["de"].append(de); bkt["da"].append(de)
+                sgrp["de"].append(de); mgrp["de"].append(de)
             elif dl is not None: bkt["da"].append(dl)
-            if dl is not None: bkt["dl"].append(dl)
             if fp is not None: bkt["rm"].append(fp); sgrp["rm"].append(fp); mgrp["rm"].append(fp)
         elif is_cen:
             funnel["right_censored"] += 1; bkt["n_cen"] += 1
-            if dl is not None:
-                bkt["dl"].append(dl); bkt["da"].append(dl); bkt["km"].append((dl, False))
-                sgrp["km"].append((dl, False)); mgrp["km"].append((dl, False))
+            if cause in CFG["feed_gap"]: funnel["feed_gap"] += 1
+            if dl is not None: bkt["da"].append(dl)
             if fp is not None: bkt["rm"].append(fp); sgrp["rm"].append(fp); mgrp["rm"].append(fp)
         elif is_rej:
             funnel["instant_rejected_or_stale"] += 1; bkt["n_rej"] += 1
@@ -1611,6 +1770,13 @@ try:
             funnel["other_ended"] += 1
             if dl is not None: bkt["da"].append(dl)
         if is_end or is_cen:
+            duration = de if is_end else dl
+            if duration is None:
+                funnel["km_excluded"] += 1
+            else:
+                if dl is not None: bkt["dl"].append(dl)
+                for bucket in (bkt, sgrp, mgrp):
+                    bucket["km"].append((duration, is_end))
             evs = fs["event_start"] if fs["event_start"] is not None else ls["event_start"]
             if evs is not None and since is not None and evs >= since:
                 lk = max(0.0, (evs - since) / 3600.0) + float(SPORT_DUR.get(sp, SPORT_DUR.get("default", 2.0))) + SETTLE_LAG
@@ -1624,6 +1790,7 @@ wtot = Counter(); wready = Counter(); wshift = Counter(); wrej = Counter(); wunc
 gpw, gdr, goor, gqad = [], [], [], []
 outs = []; excl = 0; by_code = Counter(); top_rs = Counter()
 by_bk_cat = {b: Counter() for b in SK_BOOKS}; by_p_cat = defaultdict(Counter); by_p_od = Counter()
+dry_p = defaultdict(Counter); directed = {}
 pmin = pmax = None
 sk_tot = 0; sk_rs = Counter(); sk_sp = Counter(); sk_mf = Counter(); sk_md = Counter(); sk_rois = []
 
@@ -1644,17 +1811,29 @@ try:
                 m = json.loads(r["meta_json"])
                 if isinstance(m, dict) and isinstance(m.get("latency_waterfall"), dict): wf = m["latency_waterfall"]
             except Exception: pass
-        out = classify({"status": r["status"], "reason": r["reason"], "leg1_bookmaker": b1, "leg2_bookmaker": b2}, wf)
+        out = classify({"mode": r["mode"], "anomaly_code": r["anomaly_code"], "status": r["status"],
+                        "reason": r["reason"], "leg1_bookmaker": b1, "leg2_bookmaker": b2}, wf)
         outs.append(out); cat, code = out["category"], out["code"]
+        pair = (b1, b2) if b1 < b2 else (b2, b1)
+        mf = norm_market(r["market"])
+        mode = r["mode"] if r["mode"] in ("DRY_RUN", "LIVE") else "unknown"
+        if pair in SK_PAIRS:
+            bucket = directed.setdefault(pkey((b1, b2)), {}).setdefault(mode, {"by_market": {}})
+            for group in (bucket, bucket["by_market"].setdefault(mf, {})):
+                group[code] = group.get(code, 0) + 1
+                if code != "in_progress":
+                    group["finished"] = group.get("finished", 0) + 1
+                    if ts and tf and tf >= ts: group.setdefault("times", []).append(tf - ts)
+        if mode != "DRY_RUN": continue
         by_code[code] += 1
         sr = sanitize(r["reason"])
         if sr: top_rs[sr] += 1
-        pair = (b1, b2) if b1 < b2 else (b2, b1)
         by_p_cat[pair][cat] += 1
-        if cat != "running" and code == "odds_dropped": by_p_od[pair] += 1
         if out["bookmaker"] in SK_SET: by_bk_cat[out["bookmaker"]][cat] += 1
-        sp, mf = norm_sport(r["sport"]), norm_market(r["market"])
         if cat != "running":
+            sp = norm_sport(r["sport"])
+            dry_p[pair][cat] += 1
+            if code == "odds_dropped": by_p_od[pair] += 1
             for grp in (sb[sp], mb[mf]):
                 grp["pa"] += 1
                 if cat == "success": grp["pc"] += 1
@@ -1759,14 +1938,15 @@ for p in SK_PAIRS:
     ep_sec = max(p50_sec(a), p50_sec(b)) + GAP_SEC
     eh_sec = med_qa + ep_sec
     km = KM(bkt["km"]); kmlb = KM([(d, True) for d in bkt["dl"]])
-    slb = kmlb.s_at(ep_sec) if kmlb.n > 0 else None
-    if km.n > 0:
-        t0 = max(0.0, ep_sec - GAP_SEC); s0, s1 = km.s_at(t0), km.s_at(t0 + GAP_SEC)
-        cs = clamp01(s1 / s0) if s0 > 0 else 0.0
+    prep = km.ci_at(ep_sec)
+    slb = kmlb.s_at(ep_sec) if prep["rate"] is not None and kmlb.n and kmlb.n == km.n else None
+    s0 = km.supported_at(max(0.0, ep_sec - GAP_SEC))
+    if km.n_events and s0 and prep["rate"] is not None:
+        cs = clamp01(prep["rate"] / s0)
         hz = max(0.001, min(0.25, -math.log(max(0.01, cs)) / max(0.5, GAP_SEC)))
     else:
-        cs = None; hz = 0.012
-    pc = by_p_cat[p]; sh = bkt["sh"]
+        cs = None; hz = __STRESS_HAZARD__
+    pc = dry_p[p]; sh = bkt["sh"]
     pstats[pkey(p)] = {
         "pair": [a, b], "overlap_days": ov,
         "n_all_2leg": bkt["n_all"], "n_market_ended": bkt["n_mkt"], "n_right_censored": bkt["n_cen"],
@@ -1779,7 +1959,7 @@ for p in SK_PAIRS:
         "lifespan_ended_sec": qsum(bkt["de"]), "lifespan_lower_bound_sec": qsum(bkt["dl"]),
         "lifespan_all_sec": qsum(bkt["da"]), "lockup_hours": qsum(bkt["lk"]),
         "exec_prep_latency_sec": ep_sec, "exec_total_horizon_sec": eh_sec,
-        "survival_at_prep_exec": km.ci_at(ep_sec), "survival_at_total_horizon": km.ci_at(eh_sec),
+        "survival_at_prep_exec": prep, "survival_at_total_horizon": km.ci_at(eh_sec),
         "survival_lower_bound_at_prep": slb, "cond_survive_leg2_gap": cs, "hazard_per_sec": hz,
         "pilot_attempts_n": sum(v for k, v in pc.items() if k != "running"),
         "pilot_completed_n": int(pc["success"]), "pilot_odds_dropped_n": int(by_p_od[p]),
@@ -1794,15 +1974,23 @@ def grp_list(bkts):
         out.append({"group": g, "n_all_2leg": b["n_all"], "n_market_ended": b["n_mkt"], "n_identity_verified": b["n_ver"],
                     "freq_per_day_market": (b["n_mkt"] / arb_span) if arb_span > 0 else 0.0,
                     "roi_pct_market": qsum(b["rm"]), "lifespan_ended_sec": qsum(b["de"]), "lockup_hours": qsum(b["lk"]),
-                    "survival_at_6s": km.s_at(6.0) if km.n > 0 else None,
-                    "survival_at_12s": km.s_at(12.0) if km.n > 0 else None,
+                    "survival_at_6s": km.supported_at(6.0),
+                    "survival_at_12s": km.supported_at(12.0),
                     "pilot_attempts_n": b["pa"], "pilot_completed_n": b["pc"],
                     "pilot_odds_dropped_n": b["po"], "pilot_technical_n": b["pt"], "pilot_guard_n": b["pg"]})
     out.sort(key=lambda x: (-x["n_all_2leg"], x["group"]))
     return out
 
+for modes in directed.values():
+    for mode, bucket in modes.items():
+        for group in (bucket, *bucket["by_market"].values()):
+            vals = sorted(group.pop("times", []))
+            group["elapsed_sec"] = {"n": len(vals), **{f"p{q}": linq(vals, q / 100) if vals else None for q in (50, 95, 99)}}
+            if mode == "DRY_RUN":
+                group["prep_completion"] = wilson(group.get("dry_run_complete", 0), group.get("finished", 0))
 cnt = Counter(o["category"] for o in outs if o["category"] != "running")
-tot_o = sum(cnt.values()); done_o = cnt["success"]; elig_o = done_o + cnt["technical"]
+dry = Counter(o["category"] for o in outs if o["mode"] == "DRY_RUN" and o["category"] != "running")
+tot_o = sum(dry.values()); done_o = dry["success"]; elig_o = done_o + dry["technical"]
 snap = {
     "extracted_at_utc": datetime.now(timezone.utc).isoformat(),
     "source_mode": CFG.get("source_mode", "proxmox2_ssh_ro"),
@@ -1812,7 +2000,11 @@ snap = {
         "two_book_sk_episodes": int(funnel["two_book_sk_episodes"]),
         "strict_2leg_sk_episodes": int(funnel["strict_2leg_sk_episodes"]),
         "market_ended": int(funnel["market_ended"]),
+        "native_price_offer_lost": int(funnel["native_price_offer_lost"]),
+        "hazard_stress_pairs": sum(p["cond_survive_leg2_gap"] is None for p in pstats.values()),
         "right_censored": int(funnel["right_censored"]),
+        "km_excluded": int(funnel["km_excluded"]),
+        "feed_gap": int(funnel["feed_gap"]),
         "instant_rejected_or_stale": int(funnel["instant_rejected_or_stale"]),
         "other_ended": int(funnel["other_ended"]),
         "identity_verified_2leg": int(funnel["identity_verified_2leg"]),
@@ -1828,7 +2020,10 @@ snap = {
     "bookmaker_windows": bw, "bookmaker_latencies": blat, "pair_stats": pstats,
     "sport_stats": grp_list(sb), "market_family_stats": grp_list(mb),
     "failure_breakdown": {
-        "summary": {"total": tot_o, "by_category": {k: cnt[k] for k in ("success", "market", "guard", "technical", "access")},
+        "by_direction": directed,
+        "summary": {"total": sum(cnt.values()), "dry_run_attempts": tot_o,
+                    "by_category": {k: cnt[k] for k in ("success", "hedged", "market", "guard", "technical", "access")},
+                    "dry_run_complete": cnt["success"], "hedged": cnt["hedged"],
                     "completed": done_o, "completion_pct": round(100.0 * done_o / tot_o, 1) if tot_o else None,
                     "reliability_eligible": elig_o, "technical_reliability_pct": round(100.0 * done_o / elig_o, 1) if elig_o else None},
         "excluded_non_sk_attempts": excl,
@@ -1843,6 +2038,14 @@ snap = {
 }
 print(json.dumps(snap, ensure_ascii=False))
 '''
+# Embed only fixed local constants. No SQL comes from the caller or database.
+_REMOTE_EXTRACT_SCRIPT = (
+    _REMOTE_EXTRACT_SCRIPT.replace("__EPISODE_SELECT_SQL__", repr(_EPISODE_SELECT_SQL))
+    .replace("__NATIVE_EXIT_SQL__", repr(_NATIVE_EXIT_SQL))
+    .replace("__NATIVE_EPISODE_COLUMNS__", repr(_NATIVE_EPISODE_COLUMNS))
+    .replace("__TRANSITION_COLUMNS__", repr(_TRANSITION_COLUMNS))
+    .replace("__STRESS_HAZARD__", repr(_STRESS_HAZARD_PER_SEC))
+)
 
 
 def _remote_config(
@@ -1861,6 +2064,8 @@ def _remote_config(
         "seen_jsonl": str(seen_jsonl) if seen_jsonl else None,
         "sk_bookmakers": list(SK_BOOKMAKERS),
         "sk_pairs": [list(pair) for pair in SK_PAIRS_15],
+        "price_loss": list(_PRICE_LOSS),
+        "feed_gap": list(_FEED_GAP),
         "sport_match_duration_hours": dict(SPORT_MATCH_DURATION_HOURS),
         "settlement_lag_hours": float(DEFAULT_SETTLEMENT_LAG_HOURS),
         "low_sample_threshold": int(LOW_SAMPLE_THRESHOLD),

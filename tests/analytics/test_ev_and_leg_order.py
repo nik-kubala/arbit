@@ -31,6 +31,7 @@ from surebet.analytics.schemas import (
     canonical_pair,
 )
 from surebet.execution.pilot_engine import solve_whole_euro_pilot_stakes
+from tests.analytics.test_privacy_and_telemetry import TelemetryFixtures
 
 
 def _qs(val: float, n: int = 50) -> QuantileSummary:
@@ -308,7 +309,34 @@ class TestEvSimulator(unittest.TestCase):
             self.assertNotEqual(row["leg1"], "Synottip")
 
 
-class TestLegOrder(unittest.TestCase):
+class TestLegOrder(TelemetryFixtures, unittest.TestCase):
+    def test_live_and_unknown_waterfalls_do_not_calibrate_simulation(self) -> None:
+        dry, mixed = self._waterfall_snapshots()
+        for first, second in (("FortunaSK", "NikeSK"), ("NikeSK", "FortunaSK")):
+            with self.subTest(first=first):
+                baseline = build_sim_params_for_direction(first, second, dry)
+                observed = build_sim_params_for_direction(first, second, mixed)
+                self.assertEqual(observed.leg2_hazard_per_sec, baseline.leg2_hazard_per_sec)
+                self.assertEqual(observed, baseline)
+
+    def test_only_directed_dry_preparation_calibrates_pre_abort(self) -> None:
+        snap = _make_snapshot()
+        # A legacy aggregate pools directions and does not establish either rate.
+        self.assertEqual(build_sim_params_for_direction("FortunaSK", "NikeSK", snap).p_pre_abort, 0.25)
+        directed = {
+            "FortunaSK__NikeSK": {"DRY_RUN": {"finished": 10, "dry_run_complete": 9},
+                                  "LIVE": {"finished": 30, "hedged": 30}},
+            "NikeSK__FortunaSK": {"DRY_RUN": {"finished": 10, "dry_run_complete": 1}},
+        }
+        snap = replace(snap, failure_breakdown={"by_direction": directed})
+        forward = build_sim_params_for_direction("FortunaSK", "NikeSK", snap)
+        reverse = build_sim_params_for_direction("NikeSK", "FortunaSK", snap)
+        self.assertAlmostEqual(forward.p_pre_abort, 2 / 14)
+        self.assertAlmostEqual(reverse.p_pre_abort, 10 / 14)
+        # A waterfall is preparation evidence; its rejection rate is not a submit rate.
+        self.assertEqual(forward.p_leg2_tech_reject, 0.03)
+        self.assertEqual(reverse.p_leg2_tech_reject, 0.03)
+
     def test_synottip_never_leg1_under_extreme_adversarial_snapshot(self) -> None:
         # Make Synottip 10x faster with 0% odds shift/reject and every partner 10x slower with 50% shift!
         prep_ms = {b: 20_000.0 for b in SK_BOOKMAKERS}

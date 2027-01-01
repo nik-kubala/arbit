@@ -1268,6 +1268,103 @@ theorem pilot_floor_vs_minimax :
     minimaxEuro 200 a b 4 = 4 ∧ worstFloorNet 200 a b 3 = 7 ∧ worstFloorNet 200 a b 4 = 8 := by
   decide
 
+/-! L7: credit and refund are disjoint. Fees are total costs still to
+    deduct in this outcome. The historical 15-euro and gross results above
+    remain independent of this certificate. -/
+def liveNet (credit refund fee total : Nat) : Int :=
+  (credit : Int) + ↑refund - ↑fee - ↑total
+
+def liveFloor (net : Int) (total bp : Nat) : Prop :=
+  0 < net ∧ (↑(bp * total) : Int) ≤ net * 10000
+
+theorem live_worst_iff (x y : Int) (total bp : Nat) :
+    liveFloor (worst2 x y) total bp ↔ liveFloor x total bp ∧ liveFloor y total bp := by
+  unfold liveFloor worst2
+  split <;> omega
+
+theorem live_refund_veto (refund fee total bp : Nat) (h : refund ≤ total) :
+    ¬ liveFloor (liveNet 0 refund fee total) total bp := by
+  unfold liveFloor liveNet
+  omega
+
+def livePairNet (a b : ValidOdds) (i j f g : Nat) : Int :=
+  let total := 100 * i + 100 * j
+  worst2 (liveNet (floorPayout a (100 * i)) 0 f total)
+         (liveNet (floorPayout b (100 * j)) 0 g total)
+
+def liveKnownFloor (a b : ValidOdds) (i j bp : Nat) (costs : Option (Nat × Nat)) : Bool :=
+  match costs with
+  | none => false
+  | some (f, g) =>
+    let net := livePairNet a b i j f g
+    decide (0 < net ∧ (↑(bp * (100 * i + 100 * j)) : Int) ≤ net * 10000)
+
+theorem live_missing_cost_veto (a b : ValidOdds) (i j bp : Nat) :
+    liveKnownFloor a b i j bp none = false := by rfl
+
+theorem live_pair_iff (a b : ValidOdds) (i j bp f g : Nat) :
+    liveKnownFloor a b i j bp (some (f, g)) = true ↔
+      liveFloor (liveNet (floorPayout a (100 * i)) 0 f (100 * i + 100 * j)) (100 * i + 100 * j) bp ∧
+      liveFloor (liveNet (floorPayout b (100 * j)) 0 g (100 * i + 100 * j)) (100 * i + 100 * j) bp := by
+  rw [← live_worst_iff]
+  simp [liveKnownFloor, livePairNet, liveFloor]
+
+def liveEuros : Nat → List Nat
+  | 0 => []
+  | n + 1 => (n + 1) :: liveEuros n
+
+private theorem mem_liveEuros (i cap : Nat) :
+    i ∈ liveEuros cap ↔ 0 < i ∧ i ≤ cap := by
+  induction cap with
+  | zero =>
+    change i ∈ ([] : List Nat) ↔ 0 < i ∧ i ≤ 0
+    constructor
+    · intro h; cases h
+    · intro h
+      exact False.elim (Nat.lt_irrefl 0 (Nat.lt_of_lt_of_le h.1 h.2))
+  | succ n ih =>
+    rw [liveEuros, List.mem_cons, ih]
+    omega
+
+/-- Whole-euro domain. The gate can also reject additional settlement
+    outcomes. Set both left bounds to the accepted stake for repricing. -/
+def liveGrid (cap lo hi ro rh : Nat) (gate : Nat → Nat → Bool) : List (Nat × Nat) :=
+  ((liveEuros cap).flatMap fun i => (liveEuros cap).map fun j => (i, j)).filter fun p =>
+    decide (cap ≤ 45 ∧ p.1 + p.2 ≤ cap ∧ lo ≤ p.1 ∧ p.1 ≤ hi ∧
+            ro ≤ p.2 ∧ p.2 ≤ rh ∧ gate p.1 p.2 = true)
+
+/-- No skipped candidate, including ties and nonuniform tariffs; an empty
+    grid therefore rules out every permissible pair, also for a fixed fill. -/
+theorem live_grid_complete (cap lo hi ro rh i j : Nat) (gate : Nat → Nat → Bool) :
+    (i, j) ∈ liveGrid cap lo hi ro rh gate ↔
+    0 < i ∧ 0 < j ∧ cap ≤ 45 ∧ i + j ≤ cap ∧ lo ≤ i ∧ i ≤ hi ∧
+    ro ≤ j ∧ j ≤ rh ∧ gate i j = true := by
+  unfold liveGrid
+  rw [List.mem_filter, decide_eq_true_eq]
+  constructor
+  · intro h
+    cases List.mem_flatMap.mp h.1 with
+    | intro u hu =>
+      cases List.mem_map.mp hu.2 with
+      | intro v hv =>
+        have eq : (u, v) = (i, j) := hv.2
+        have hi := ((mem_liveEuros _ _).mp hu.1).1
+        have hj := ((mem_liveEuros _ _).mp hv.1).1
+        cases eq
+        exact ⟨hi, hj, h.2⟩
+  · intro h
+    have bound : i + j ≤ cap := h.2.2.2.1
+    have hi := (mem_liveEuros i cap).mpr ⟨h.1, by omega⟩
+    have hj := (mem_liveEuros j cap).mpr ⟨h.2.1, by omega⟩
+    exact ⟨List.mem_flatMap.mpr ⟨i, hi, List.mem_map.mpr ⟨j, hj, rfl⟩⟩, h.2.2⟩
+
+theorem live_cent_cliff :
+    let a : ValidOdds := ⟨202, 100, by decide, by decide⟩
+    liveKnownFloor a a 1 1 100 (some (0, 0)) = true ∧
+    liveKnownFloor a a 1 1 100 (some (1, 0)) = false ∧
+    livePairNet a a 1 1 0 2 = 0 := by
+  decide
+
 end WholeEuroAlloc
 
 -- ============================================================================
@@ -1302,3 +1399,9 @@ end WholeEuroAlloc
 #print axioms WholeEuroAlloc.pilot_hedge_bounds
 #print axioms WholeEuroAlloc.pilot_hedge_stable
 #print axioms WholeEuroAlloc.pilot_floor_vs_minimax
+#print axioms WholeEuroAlloc.live_worst_iff
+#print axioms WholeEuroAlloc.live_refund_veto
+#print axioms WholeEuroAlloc.live_missing_cost_veto
+#print axioms WholeEuroAlloc.live_pair_iff
+#print axioms WholeEuroAlloc.live_grid_complete
+#print axioms WholeEuroAlloc.live_cent_cliff

@@ -1122,6 +1122,80 @@ def verify_owner_stake_and_arb(rep: Report):
     rep.record(suite, cases)
 
 
+def verify_live_net_grid(rep: Report):
+    """Independent cent oracle: all caps, both directions, every possible first fill."""
+    from surebet.execution import live_policy as live
+    from surebet.execution.calculator import CapSpec, NetVeto
+
+    suite = "6A_live_net_grid_and_fixed_fill"
+    # Odds in millionths. Include exact equality, sub-cent cliffs, equal ROI,
+    # a tariff with a discontinuity away from equal payout and asymmetric limits.
+    cases = (
+        (2020000, 2020000, 100, 0, 0, 1, 1, 45, 45),
+        (2039999, 2100000, 101, 1, 0, 1, 1, 45, 45),
+        (3040000, 1690000, 140, 0, 1, 1, 1, 45, 45),
+        (4100000, 4100000, 100, 0, 0, 1, 1, 45, 45),
+        (1520001, 3100000, 115, 3, 5, 2, 1, 17, 7),
+    )
+    for (a, b, bp, fa, fb, lo, ro, hi, rh), reverse in itertools.product(cases, (False, True)):
+        if reverse:
+            a, b, fa, fb, lo, ro, hi, rh = b, a, fb, fa, ro, lo, rh, hi
+        x, y = (f"{v // 1000000}.{v % 1000000:06d}" for v in (a, b))
+
+        def tariff(i, j):
+            if a == 4100000 and {i, j} != {100, 300}:
+                return {"leg1": 20000, "leg2": 20000}
+            return {"leg1": fa, "leg2": fb}
+
+        terms = dict(outcomes=("leg1", "leg2"), fees=tariff)
+        for limit in range(2, 46):
+            best = None
+            for i in range(100 * lo, min(hi, limit - 1) * 100 + 1, 100):
+                fixed = None
+                for j in range(100 * ro, min(rh * 100, 100 * limit - i) + 1, 100):
+                    cost = tariff(i, j)
+                    total = i + j
+                    net = min(i * a // 1000000 - cost["leg1"], j * b // 1000000 - cost["leg2"]) - total
+                    valid = net > 0 and net * 10000 >= bp * total
+                    try:
+                        got = live.check_net(i, x, j, y, bp, **terms).net_cents
+                    except NetVeto as veto:
+                        got = veto.reason_code
+                    expected = net if valid else ("net_nonpositive" if net <= 0 else "net_roi_below_floor")
+                    rep.record(suite, 1)
+                    if got != expected:
+                        rep.fail(suite, "check_net", "cent_floor", "wrong gate or net", (i, j, x, y))
+                    if valid:
+                        rank = (Fraction(net, total), net, -i, j)
+                        fixed = max(fixed, rank) if fixed else rank
+                        best = max(best, rank) if best else rank
+                cap = CapSpec(leg_cap_euros=rh, total_cap_cents=limit * 100)
+                try:
+                    hedge = live.net_fixed_hedge_cents(i, x, y, cap, bp, min_right=ro, **terms)
+                except NetVeto:
+                    hedge = None
+                rep.record(suite, 1)
+                if hedge != (fixed[3] if fixed else None):
+                    rep.fail(suite, "net_fixed_hedge_cents", "fixed_fill", "wrong hedge", (i, limit, x, y))
+            try:
+                plan = live.net_allocation(x, y, limit, bp, hi, rh, min_left=lo, min_right=ro, **terms)
+            except NetVeto:
+                plan = None
+            rep.record(suite, 1)
+            if (plan and plan[:3]) != ((-best[2], best[3], best[1]) if best else None):
+                rep.fail(suite, "net_allocation", "live_rank", "wrong optimum", (limit, x, y))
+
+    for fees, reason in ((None, "fees_unknown"), (1, "net_roi_below_floor"), (2, "net_nonpositive")):
+        rep.record(suite, 1)
+        try:
+            live.net_allocation("2.02", "2.02", 2, 100, outcomes=("leg1", "leg2"),
+                                fees={"leg1": fees, "leg2": 0})
+        except NetVeto as veto:
+            if veto.reason_code == reason:
+                continue
+        rep.fail(suite, "net_allocation", "fee_veto", "missing cost veto", reason)
+
+
 def main() -> int:
     t0 = time.monotonic()
     rng = random.Random(20261215)
@@ -1135,6 +1209,7 @@ def main() -> int:
     verify_js_modules(rep)
     verify_telegram_calc(rep, rng)
     verify_owner_stake_and_arb(rep)
+    verify_live_net_grid(rep)
 
     dt = time.monotonic() - t0
     print("=" * 78)

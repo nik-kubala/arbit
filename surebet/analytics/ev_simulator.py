@@ -624,7 +624,12 @@ def build_sim_params_for_direction(
     use_whole_euro_alloc: bool = False,
     leg2_hazard_multiplier: float = 1.0,
 ) -> SimParams:
-    """Calibrate ``SimParams`` for directed pair ``(leg1 -> leg2)`` from a ``TelemetrySnapshot``."""
+    """Scenario only. Preparation is directional; submit rates and costs are assumptions.
+
+    Neither a DRY completion nor a waterfall rejection is a provider receipt.
+    Legacy pooled observations cannot calibrate either direction. A simulated
+    profit (including default zero slippage) is never an L7 net certificate.
+    """
     pair = planning_pair(leg1, leg2)
     caps = get_bookmaker_capabilities()
     cap1 = caps[leg1]
@@ -659,26 +664,25 @@ def build_sim_params_for_direction(
     recheck2_sig = 0.25
     cancel1_sig = 0.30
 
-    pair_hazard = pstats.hazard_per_sec if (pstats is not None and pstats.hazard_per_sec > 0.0) else 0.012
-    base_h2 = _bookmaker_hazard_per_sec(snapshot, leg2, pair_hazard)
+    # No supported survival ratio means a stress scenario, including for
+    # legacy snapshots whose numeric field held a silent prior of 0.012.
+    if pstats is None or pstats.cond_survive_leg2_gap is None or not pstats.hazard_per_sec > 0.0:
+        base_h2 = 0.25
+    else:
+        base_h2 = _bookmaker_hazard_per_sec(snapshot, leg2, pstats.hazard_per_sec)
     leg2_hazard = _clamp(base_h2 * max(0.0, leg2_hazard_multiplier), 0.001, 0.25)
 
+    directed = snapshot.failure_breakdown.get("by_direction", {}).get(f"{leg1}__{leg2}", {})
+    dry = directed.get("DRY_RUN", {})
+    n_att, done = dry.get("finished"), dry.get("dry_run_complete", 0)
+    p_pre_abort = 0.25
+    if type(n_att) is int and type(done) is int and 0 <= done <= n_att:
+        p_pre_abort = _clamp((1.0 + n_att - done) / (4.0 + n_att), 0.02, 0.85)
     if pstats is not None:
-        n_att = max(0, pstats.pilot_attempts_n)
-        k_fail = max(0, min(n_att, n_att - pstats.pilot_completed_n))
-        p_pre_abort = _clamp((1.0 + k_fail) / (4.0 + n_att), 0.02, 0.85)
         raw_w1 = pstats.avg_leg1_stake_share if leg1 == pair[0] else (1.0 - pstats.avg_leg1_stake_share)
         w1 = _clamp(raw_w1, 0.05, 0.95)
     else:
-        p_pre_abort = 0.25
         w1 = 0.5
-
-    if prof2 is not None:
-        n_rej = max(0, prof2.rejected_rate.n)
-        k_rej = _clamp(float(prof2.rejected_rate.k), 0.0, float(n_rej))
-        p_leg2_tech_reject = _clamp((1.0 + k_rej) / (33.0 + n_rej), 0.01, 0.25)
-    else:
-        p_leg2_tech_reject = 0.03
 
     odds1 = max(1.01, (1.0 + roi_pct / 100.0) / w1)
 
@@ -701,7 +705,7 @@ def build_sim_params_for_direction(
         leg1_cancel_sigma_sec=cancel1_sig,
         p_pre_abort=p_pre_abort,
         p_leg1_reject=0.05,
-        p_leg2_tech_reject=p_leg2_tech_reject,
+        p_leg2_tech_reject=0.03,
         leg2_hazard_per_sec=leg2_hazard,
         leg1_online_cancel_supported=cap1.online_cancel_supported,
         leg1_cancel_window_sec=(
