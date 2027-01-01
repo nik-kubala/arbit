@@ -73,6 +73,9 @@ def lab_rules(pair=("FortunaSK", "NikeSK"), sides=("over", "under")):
 
 class SimulatedEngine(PilotEngine):
     """Model the broker boundary for legacy mock transports, never real adapters."""
+    def _micro_grant(self):
+        return None
+
     def _broker_bound(self, first, second):
         return True
 

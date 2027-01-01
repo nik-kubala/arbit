@@ -3739,6 +3739,25 @@ theorem crash_generation_witness :
     resolveCrash after { proof with generation := 1 } = after := by
   decide
 
+/-- An unmatched upper bound is additional risk only above this leg's
+    original debit, even after settlement. Conflicting observations veto. -/
+def residualExposure (debit observed : Nat) (upper : Option Nat) : Option Nat :=
+  if observed = debit then upper.map (fun n => n - debit) else none
+
+theorem residual_exposure_counts_once (debit observed upper : Nat) :
+    debit + (residualExposure debit debit (some upper)).getD 0 = max debit upper ∧
+    residualExposure debit observed none = none ∧
+    (observed ≠ debit → residualExposure debit observed (some upper) = none) := by
+  simp [residualExposure]
+  omega
+
+theorem micro_completion_consumed_after_ack (s : CrashFence) (a b : ExternalPosition)
+    (phase : SubmitPhase) (n : Nat) (spent : s.consumed = true) :
+    let done := acknowledgeAlert (restartOff { s with held := false })
+    done.live = false ∧ done.consumed = true ∧
+    riskPermit done a b .reserve phase n = false ∧ riskPermit done a b .press phase n = false := by
+  simp [acknowledgeAlert, restartOff, spent, riskPermit]
+
 end Surebet.LedgerInvariants
 
 /-! ## Axiom Verification (`#print axioms` for every theorem) -/
@@ -3746,6 +3765,8 @@ end Surebet.LedgerInvariants
 #print axioms Surebet.LedgerInvariants.init_valid
 #print axioms Surebet.LedgerInvariants.external_upper_conservative
 #print axioms Surebet.LedgerInvariants.external_fill_exact_once
+#print axioms Surebet.LedgerInvariants.residual_exposure_counts_once
+#print axioms Surebet.LedgerInvariants.micro_completion_consumed_after_ack
 #print axioms Surebet.LedgerInvariants.external_incident_latched
 #print axioms Surebet.LedgerInvariants.risk_permit_never_exceeds_approval
 #print axioms Surebet.LedgerInvariants.external_incident_or_unknown_blocks_after_restart

@@ -13,6 +13,7 @@ from typing import Any
 
 SUCCESS, MARKET, GUARD, TECHNICAL, ACCESS, RUNNING = "success", "market", "guard", "technical", "access", "running"
 HEDGED = "hedged"
+PRICE_LOSS_CAUSES = ("price_changed", "quote_price_changed", "below_threshold", "price_moved_unprofitable")
 
 OUTCOME_CATEGORIES: dict[str, str] = {
     SUCCESS: "Príprava dokončená",

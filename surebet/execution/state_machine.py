@@ -642,6 +642,7 @@ def _event_to_dict(event: EventIdentity | Mapping[str, Any] | None) -> dict[str,
             **({"pilot_plan": None if ambiguous else event["pilot_plan"]}
                if ambiguous or "pilot_plan" in event else {}),
             **({"receipt_schema": event["receipt_schema"]} if "receipt_schema" in event else {}),
+            **{k: event[k] for k in ("net_terms", "reservation_binding") if k in event},
             "event_id": event.get("event_id", ""),
             "canonical_id": event.get("canonical_id", ""),
             "sport": event.get("sport", ""),
@@ -651,6 +652,18 @@ def _event_to_dict(event: EventIdentity | Mapping[str, Any] | None) -> dict[str,
             "legs": [dict(l) for l in (event.get("legs") or ())],
         }
     raise TypeError("Invalid event specification")
+
+
+def _execution_net(snapshot, first, left, second, right):
+    from . import live_policy as live
+    event = snapshot.get("event") or {}
+    if "net_terms" not in event and "reservation_binding" not in event:
+        return worst_net_cents(first, left, second, right)
+    try:
+        return live.check_net(first, left, second, right, snapshot["pilot_min_roi_bp"],
+                              **event["net_terms"]).net_cents
+    except (KeyError, TypeError, live.NetVeto):
+        return None
 
 
 def _select_initial_anchor_euros(price1: Any, price2: Any, cap: CapSpec, explicit_anchor: int | None) -> int:
@@ -904,17 +917,20 @@ class ExecutionStateMachine:
                     or is_over_cap_fixed(pilot_stakes_cents, cap)):
                 raise ValueError("Invalid pilot stakes")
             s1_cents, s2_cents = (pilot_stakes_cents[item.original_index] for item in ordered)
-        w_cents = worst_net_cents(s1_cents, leg1_q.price, s2_cents, leg2_q.price)
+        ev_dict = _event_to_dict(event)
+        w_cents = _execution_net(dict(event=ev_dict, pilot_min_roi_bp=pilot_min_roi_bp),
+                                 s1_cents, leg1_q.price, s2_cents, leg2_q.price)
         if pilot_min_roi_bp is not None:
-            from .live_policy import fixed_hedge_cents
-
+            from . import live_policy as live
             # Detect any disagreement with full-fill sizing BEFORE opening exposure.
-            if fixed_hedge_cents(s1_cents, leg1_q.price, leg2_q.price, cap, pilot_min_roi_bp) != s2_cents:
+            args = s1_cents, leg1_q.price, leg2_q.price, cap, pilot_min_roi_bp
+            fixed = (live.net_fixed_hedge_cents(*args, **ev_dict["net_terms"])
+                     if "net_terms" in (ev_dict or {}) else live.fixed_hedge_cents(*args))
+            if fixed != s2_cents or w_cents is None:
                 raise ValueError("Invalid pilot ROI floor or allocation")
 
         leg1_dict = _leg_to_dict(leg1_q)
         leg2_dict = _leg_to_dict(leg2_q)
-        ev_dict = _event_to_dict(event)
 
         roi_stored = None
         if roi_pct is not None:
@@ -1123,7 +1139,7 @@ class ExecutionStateMachine:
             review_approved=review_approved,
             kill_switch_active=kill_switch_active,
         )
-        w = worst_net_cents(s1, l1.price, s2, l2.price)
+        w = _execution_net(snap, s1, l1.price, s2, l2.price)
         issues = list(eval_res.blocks)
         if snap.get("invalid_storno_flags"):
             issues.append(PolicyIssue("invalid_storno_flags", "Storno evidence must use boolean flags"))
@@ -1361,7 +1377,8 @@ class ExecutionStateMachine:
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
-    def _submit_evidence(self, leg, proof, pressed_at, deadline, now, *, fill=None, direct=True, command_id=None):
+    def _submit_evidence(self, leg, proof, pressed_at, deadline, now, *, fill=None, direct=True, command_id=None,
+                         external_overfill=False):
         """Check evidence against the persisted intent, never a repeated RPC request."""
         from .adapters.provider_receipts import proof_receipt, proof_wire
         from .adapters.submit_trace import PressDeadline
@@ -1399,7 +1416,8 @@ class ExecutionStateMachine:
             if (row.ticket_id != ticket or row.accepted_cents != cents or not _is_strict_int(cents)
                     or parse_price_fraction(row.accepted_odds) != parse_price_fraction(odds)
                     or _parse_stored_price(intent.price) is None
-                    or parse_price_fraction(row.accepted_odds) < _parse_stored_price(intent.price)
+                    or (external_overfill and (direct or cents <= intent.stake_cents))
+                    or (not external_overfill and parse_price_fraction(row.accepted_odds) < _parse_stored_price(intent.price))
                     or not pressed_at <= row.accepted_at == at
                     or leg == 1 and row.ticket_storno_deadline_at <= now):
                 raise ExecutionError("Unbound fill")
@@ -1448,8 +1466,14 @@ class ExecutionStateMachine:
                 press = payload
             deadline = PressDeadline.from_wire(press["press_deadline"], leg=leg)
             self._submit_evidence(leg, proof, press["pressed_at"], deadline, entry.recorded_at,
-                                  fill=fill, direct=not history)
+                                  fill=fill, direct=not history,
+                                  external_overfill=history and payload["outcome"] == "external_overfill")
             if fill:
+                if history and payload["outcome"] == "external_overfill":
+                    if (fill[1] <= intent.stake_cents or self.state != ExecutionState.MANUAL_INTERVENTION_REQUIRED
+                            or self.runtime.get(f"leg{leg}_accepted_at") is not None):
+                        raise ExecutionError("Invalid overfill escalation")
+                    continue
                 seen.add(leg)
                 if any(self.runtime[f"leg{leg}_{k}"] != payload[k] for k in (
                         "ticket_id", "accepted_cents", "accepted_odds", "accepted_at")):
@@ -1495,9 +1519,31 @@ class ExecutionStateMachine:
         pending = previous.payload.get("pending_delivery")
         limit = self._pending_press(leg, pending, previous.recorded_at)
         fill = None if outcome == "rejected" else (ticket, cents, odds, accepted_at)
-        self._submit_evidence(leg, proof, pending["pressed_at"], limit, now, fill=fill, direct=False)
+        self._submit_evidence(leg, proof, pending["pressed_at"], limit, now, fill=fill, direct=False,
+                              external_overfill=outcome == "external_overfill")
         if proof.observed_at < previous.recorded_at or (fill and pending["ticket_id"] != ticket):
             raise ExecutionError("Unbound ticket history")
+
+    def escalate_overfill(self, command_id, now, leg, proof):
+        """Preserve a bound excess as evidence without granting protection or a hedge."""
+        from .adapters.provider_receipts import proof_wire
+        phase = f"LEG{leg}"
+        intent = next(i for i in self.journal.list_intents(self.execution_id) if i.phase == phase)
+        if not _is_strict_int(proof.accepted_cents) or proof.accepted_cents <= intent.stake_cents:
+            raise ExecutionError("Expected external overfill")
+        payload = dict(outcome="external_overfill", proof=proof_wire(proof), ticket_id=proof.ticket_id,
+                       accepted_cents=proof.accepted_cents, accepted_odds=proof.accepted_odds,
+                       accepted_at=proof.accepted_at)
+        kind = f"RECONCILE_{phase}"
+        if self.journal.replay_if_committed(command_id, {kind}, self.execution_id, payload) is None:
+            self._history_evidence(leg, proof, now, "external_overfill", proof.ticket_id, proof.accepted_cents,
+                                   proof.accepted_odds, proof.accepted_at)
+            self.journal.record_transition(command_id, self.execution_id, command_kind=kind,
+                allowed_from={ExecutionState[f"{phase}_UNCERTAIN"]},
+                to_state=ExecutionState.MANUAL_INTERVENTION_REQUIRED, event_type="EXTERNAL_OVERFILL",
+                payload=payload, runtime_updater=lambda r: dict(r, terminal_reason="external_overfill"),
+                intent_status_update=(phase, "MANUAL"), recorded_at=now)
+        self.refresh()
 
     def _record_leg1_acceptance(
         self, runtime: dict[str, Any], ticket_id: str, cents: int, odds: str, accepted_at: float,
@@ -2016,14 +2062,20 @@ class ExecutionStateMachine:
 
     def pilot_hedge_cents(self, price: Any, remaining_cents: int | None = None) -> int:
         """Size against the journaled fill. This calculation never authorizes a submit."""
-        from .live_policy import fixed_hedge_cents
-
+        from . import live_policy as live
         first = self.runtime.get("leg1_accepted_cents")
         odds = _parse_stored_price(self.runtime.get("leg1_accepted_odds"))
         if first != self.snapshot["planned_leg1_cents"] or odds is None:
             return 0
         cap = _cap_for_leg2(self.policy, remaining_cents)
-        return fixed_hedge_cents(first, odds, price, cap, self.snapshot.get("pilot_min_roi_bp"))
+        args = first, odds, price, cap, self.snapshot.get("pilot_min_roi_bp")
+        event = self.snapshot.get("event") or {}
+        if "net_terms" in event or "reservation_binding" in event:
+            try:
+                return live.net_fixed_hedge_cents(*args, **event["net_terms"])
+            except (KeyError, TypeError, live.NetVeto):
+                return 0
+        return live.fixed_hedge_cents(*args)
 
     def enter_leg2_recalc(
         self,
@@ -2122,7 +2174,7 @@ class ExecutionStateMachine:
         else:
             cap = _cap_for_leg2(self.policy, daily_turnover_remaining_cents)
             s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
-        w = worst_net_cents(s1, leg1_odds_frac, s2, f_l2)
+        w = _execution_net(self.snapshot, s1, leg1_odds_frac, s2, f_l2)
         l2_price_str = _format_exact_price(l2_q.price)
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
@@ -2297,15 +2349,13 @@ class ExecutionStateMachine:
             reasons.append("invalid_leg2_price")
         else:
             if "pilot_min_roi_bp" in snap:
-                from .live_policy import fixed_hedge_cents
-
                 s1 = leg1_cents
-                s2 = fixed_hedge_cents(s1, leg1_odds_frac, f_l2, cap, snap["pilot_min_roi_bp"])
+                s2 = self.pilot_hedge_cents(f_l2, daily_turnover_remaining_cents)
                 if s1 != snap["planned_leg1_cents"] or s2 != rt["leg2_recalc_cents"]:
                     reasons.append("leg2_recalc_stake_changed")
             else:
                 s1, s2 = fit_fixed(0, leg1_cents, (leg1_odds_frac, f_l2), cap)
-            w = worst_net_cents(s1, leg1_odds_frac, s2, f_l2)
+            w = _execution_net(snap, s1, leg1_odds_frac, s2, f_l2)
             if s2 <= 0 or s2 % 100 != 0:
                 reasons.append("no_valid_whole_euro_leg2")
             if _is_leg2_over_cap(s1, s2, pol, daily_turnover_remaining_cents):
@@ -2471,7 +2521,7 @@ class ExecutionStateMachine:
         leg1_cents = int(rt["leg1_accepted_cents"])
         leg1_odds_frac = _parse_stored_price(rt["leg1_accepted_odds"])
         assert leg1_odds_frac is not None
-        w = worst_net_cents(leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
+        w = _execution_net(self.snapshot, leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
         planned2 = int(rt["leg2_recalc_cents"])
         hedged_ok = (
             accepted_cents == planned2
@@ -2703,7 +2753,7 @@ class ExecutionStateMachine:
         leg1_cents = int(rt["leg1_accepted_cents"])
         leg1_odds_frac = _parse_stored_price(rt["leg1_accepted_odds"])
         assert leg1_odds_frac is not None
-        w = worst_net_cents(leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
+        w = _execution_net(self.snapshot, leg1_cents, leg1_odds_frac, accepted_cents, f_odds)
         planned2 = int(rt["leg2_recalc_cents"])
         hedged_ok = (
             accepted_cents == planned2

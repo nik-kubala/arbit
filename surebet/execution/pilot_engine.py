@@ -76,6 +76,7 @@ from .journal import (
 from .pilot_audit import AuditAttemptSession, PilotAuditStore, format_utc_iso, generate_attempt_id
 from . import live_policy as live
 from . import pilot_settlement
+from .pilot_micro import MicroGrant
 from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
     NON_LIVE_BOOKMAKERS,
@@ -1265,6 +1266,7 @@ class PilotGate:
         dry_run_telegram_parity: bool = False,
         dry_run_all_matched: bool = False,
         live_bp: int | None = None,
+        net_terms: dict | None = None,
     ) -> PilotGateDecision:
         if dry_run_telegram_parity and not dry_run:
             raise ValueError("dry_run_telegram_parity requires dry_run=True")
@@ -1616,11 +1618,17 @@ class PilotGate:
                 inv_sum = Fraction(1, 1) / f1 + Fraction(1, 1) / f2
                 if inv_sum > 0:
                     implied_roi_frac = (Fraction(1, 1) / inv_sum - Fraction(1, 1)) * 100
-            solved = live.allocation(leg1.price, leg2.price, max_stake_eur, live_bp) if live_bp is not None else solve_whole_euro_pilot_stakes(
-                leg1.price,
-                leg2.price,
-                max_stake_eur=min(int(max_stake_eur), PILOT_HARD_MAX_STAKE_EUR),
-            )
+            if net_terms is not None:
+                try:
+                    solved = live.net_allocation(leg1.price, leg2.price, max_stake_eur, live_bp, **net_terms)
+                except live.NetVeto as exc:
+                    blocks.append(exc.reason_code)
+                    solved = None
+            elif live_bp is not None:
+                solved = live.allocation(leg1.price, leg2.price, max_stake_eur, live_bp)
+            else:
+                solved = solve_whole_euro_pilot_stakes(leg1.price, leg2.price,
+                    max_stake_eur=min(int(max_stake_eur), PILOT_HARD_MAX_STAKE_EUR))
             if solved is None:
                 if dry_run_all_matched:
                     rehearsal = solve_dry_run_diagnostic_floor_stakes(
@@ -1966,6 +1974,11 @@ class PilotEngine:
                 and all(isinstance(a, UnixSocketBookmakerAdapter) and a.exec_client is self._exec_client
                         for a in (first, second)))
 
+    def _micro_grant(self):
+        if self._exec_client is None:
+            raise PilotConflictError("financial_broker_required")
+        return MicroGrant.read(self._exec_client)
+
     def _now(self, now_ts: float | None = None) -> float:
         return require_finite_ts(self._clock() if now_ts is None else now_ts, "now_ts")
 
@@ -1983,7 +1996,10 @@ class PilotEngine:
                 )
                 halted_any = True
             try:
-                outcome = self.ledger_bridge.recover_submit(claim)
+                if claim.get("binding"):
+                    outcome = self.ledger_bridge.recover_submit(claim, journal=self.journal)
+                else:
+                    outcome = self.ledger_bridge.recover_submit(claim)
                 self.store.resolve_submit(claim["attempt_id"], claim["phase"], outcome)
             except Exception as exc:
                 # The durable pending amount blocks all further dispatch until BT is reconciled.
@@ -2186,18 +2202,32 @@ class PilotEngine:
         """Validate & apply ``POST /api/pilot/config`` with double-auth hook."""
         now = self._now(now_ts)
         audit_cnt = self.audit_store.count_attempts()
+        grant = None
         if (patch.get('mode') == 'live' or patch.get('live_enabled') is True) and is_pilot_env_live_allowed(self._env):
             blockers = self.ledger_blockers()
             if blockers:
                 raise PilotPreconditionError('precondition_failed', 'Ledger nie je pripravený', reasons=blockers)
-        status = self.store.update_config(
-            patch,
-            authorize=authorize,
-            now_ts=now,
-            env=self._env,
-            recent_audit_count=audit_cnt,
-            access_check=getattr(self.session_keeper, "access_stopped", None),
-        )
+            try:
+                grant = self._micro_grant()
+            except PilotConflictError as exc:
+                raise PilotPreconditionError("precondition_failed", reasons=[exc.code]) from None
+        from contextlib import nullcontext
+        with (self.ledger_bridge.submission_snapshot() if grant else nullcontext()) as db:
+            def check_finance():
+                try:
+                    self.ledger_bridge.check_enable_tx(db, self.store, grant)
+                except Exception as exc:
+                    code = exc.code if isinstance(exc, PilotConflictError) else "account_unverified"
+                    raise PilotPreconditionError("precondition_failed", reasons=[code]) from None
+            status = self.store.update_config(
+                patch,
+                authorize=authorize,
+                now_ts=now,
+                env=self._env,
+                recent_audit_count=audit_cnt,
+                access_check=getattr(self.session_keeper, "access_stopped", None),
+                check_finance=check_finance if grant else None,
+            )
         desired, reason = compute_desired_warm(status)
         logged_in_bks = _logged_in_warm_bookmakers(status, self.session_keeper)
         self._trigger_warm_sync_async(
@@ -2316,6 +2346,7 @@ class PilotEngine:
                     "logged_in": True,
                     "healthy": True,
                     "balance_minor": raw_sh.get("balance_minor"),
+                    "currency": raw_sh.get("currency"),
                     "last_checked_at": observed,
                     "detail": "prepare_leg_verified",
                 },
@@ -2333,10 +2364,10 @@ class PilotEngine:
         except Exception as exc:  # noqa: BLE001
             log.warning("Pilot Telegram %s failed: %s", method, type(exc).__name__)
 
-    def _risk_block(self, opportunity_id, stakes, phase):
+    def _risk_block(self, opportunity_id, stakes, phase, grant=None):
         try:
             exposure = self.ledger_bridge.exposure_cents(require_active=tuple(stakes))
-            return self.store.submit_block(opportunity_id, exposure, stakes, phase=phase)
+            return self.store.submit_block(opportunity_id, exposure, stakes, phase=phase, grant=grant)
         except Exception as exc:
             if getattr(exc, "code", None) == "unresolved_submit":
                 return "unresolved_submit"
@@ -2352,8 +2383,8 @@ class PilotEngine:
             if result is not None:
                 if method == "record_submit_uncertain":
                     self.store.resolve_submit(payload["audit_attempt_id"], payload["phase"], "AMBIGUOUS_SUBMIT")
-                elif method in ("record_leg1_placed", "record_arb_complete", "record_leg2_unhedged"):
-                    phase = "LEG1" if method == "record_leg1_placed" else "LEG2"
+                elif method in ("record_leg1_placed", "record_leg1_overfill", "record_arb_complete", "record_leg2_unhedged"):
+                    phase = "LEG1" if method.startswith("record_leg1_") else "LEG2"
                     outcome = "PARTIAL_ACCEPT" if payload.get("capped") else "ACCEPTED"
                     self.store.resolve_submit(payload["audit_attempt_id"], phase, outcome)
             return result
@@ -2840,6 +2871,20 @@ class PilotEngine:
         bp = policy['min_roi_bp'] if policy else None
         eff_max_stake_eur = (live.cap(policy, [canonical_bookmaker(l.bookmaker) for l in opportunity.legs])
                              if policy else min(cfg.max_stake_eur, PILOT_HARD_MAX_STAKE_EUR))
+        def micro_veto(code):
+            self.store.force_pilot_off(code)
+            return PilotAttemptResult(attempt_id="", execution_id="", mode="LIVE", allowed=False,
+                status=PilotAttemptStatus.ABORTED, execution_state=None, blocks=(code,), reason=code)
+
+        grant_error = None
+        try:
+            grant = self._micro_grant() if policy else None
+        except PilotConflictError as exc:
+            # Preserve independent identity and partition refusals for diagnostics.
+            grant, grant_error = None, exc.code
+            self.store.force_pilot_off(grant_error)
+        if grant:
+            eff_max_stake_eur = min(2, eff_max_stake_eur)
         eff_dry_only = (
             is_dry_run
             and not is_pilot_env_live_allowed(self._env)
@@ -2856,6 +2901,7 @@ class PilotEngine:
             dry_run_telegram_parity=dry_run_telegram_parity,
             dry_run_all_matched=dry_run_all_matched,
             live_bp=bp,
+            net_terms=grant.terms if grant else None,
             now_ts=now,
         )
         if outside_active_hours_bypassed:
@@ -2865,7 +2911,11 @@ class PilotEngine:
                     dict.fromkeys((*gate.live_would_skip_reasons, PILOT_ACTIVE_HOURS_SKIP_REASON))
                 ),
             )
+        if grant_error:
+            gate = replace(gate, allowed=False, blocks=(*gate.blocks, grant_error))
         if not gate.allowed:
+            if grant:
+                self.store.force_pilot_off("gate_refused")
             return PilotAttemptResult(
                 attempt_id="",
                 execution_id="",
@@ -2892,6 +2942,8 @@ class PilotEngine:
                     or any(account_destination_stopped(leg.match_url) for leg in (leg1_in, leg2_in)))
 
         if access_stopped():
+            if grant:
+                return micro_veto("access_stop")
             return PilotAttemptResult(
                 attempt_id="", execution_id="", mode=run_mode, status=PilotAttemptStatus.ABORTED,
                 execution_state=None, allowed=False, blocks=("access_stop",), reason="access_stop",
@@ -2902,6 +2954,8 @@ class PilotEngine:
             is_dry_run and isinstance(first, UnixSocketBookmakerAdapter)
             and isinstance(second, UnixSocketBookmakerAdapter) and first.exec_client is second.exec_client
         )):
+            if grant:
+                return micro_veto("adapters_not_configured")
             return PilotAttemptResult(
                 attempt_id="",
                 execution_id="",
@@ -2923,17 +2977,25 @@ class PilotEngine:
             refusals = pilot_settlement.risks(pilot_plan)
             if not self._broker_bound(first, second):
                 refusals += ("financial_broker_required",)
+            if grant and grant.plan != pilot_plan:
+                return micro_veto("approval_mismatch")
             if refusals:
+                if grant:
+                    self.store.force_pilot_off("admission_refused")
                 return PilotAttemptResult(attempt_id="", execution_id="", mode="LIVE",
                                           status=PilotAttemptStatus.ABORTED, execution_state=None,
                                           allowed=False, blocks=refusals, reason=",".join(refusals))
 
         # 3. Live preflight session health & known balance pre-check before reserving slot
+        if grant and not self.check_session_before_live:
+            return micro_veto("availability_unknown")
         if not is_dry_run and self.check_session_before_live:
             self._preflight_alert_sent_ts = None
             try:
                 ok_sess, sess_anom, sess_bm, sess_msg, live_balances = self._preflight_live_sessions(now, pair)
             except PilotDeferError as exc:
+                if grant:
+                    return micro_veto(exc.code)
                 return PilotAttemptResult(
                     attempt_id="",
                     execution_id="",
@@ -2980,6 +3042,9 @@ class PilotEngine:
             # P2: pre-check known balance_minor < planned_leg_stake_cents before Leg 1 submit
             bal_l1 = live_balances.get(book1)
             bal_l2 = live_balances.get(book2)
+            balances = (bal_l1, bal_l2)
+            if grant and any(type(v) is not int or v < 100 for v in balances):
+                return micro_veto("availability_unknown")
             bal_blocks: list[str] = []
             bal_msgs: list[str] = []
             if bal_l1 is not None and bal_l1 < gate.leg1_stake_cents:
@@ -3019,17 +3084,19 @@ class PilotEngine:
             block = self._risk_block(opportunity.opportunity_id, {
                 leg1_in.bookmaker: gate.leg1_stake_cents, leg2_in.bookmaker: gate.leg2_stake_cents}, 'LEG1')
             if block:
+                if grant:
+                    return micro_veto(block)
                 return PilotAttemptResult(attempt_id='', execution_id='', mode=run_mode, allowed=False,
                     status=PilotAttemptStatus.ABORTED, execution_state=None, blocks=(block,), reason=block)
 
         # 4. Reserve before creating the audit directory.
-        attempt_id = generate_attempt_id(now)
+        attempt_id = grant.attempt_id if grant else generate_attempt_id(now)
         execution_id = f"pilot-{attempt_id}"
         planned_audit_dir = str(self.audit_store.audit_root / attempt_id)
         try:
             if access_stopped():
                 raise PilotConflictError("access_stop", "access_stop")
-            self.store.reserve_attempt(
+            admission = dict(
                 attempt_id=attempt_id,
                 execution_id=execution_id,
                 mode=run_mode,
@@ -3043,12 +3110,26 @@ class PilotEngine:
                 enforce_active_hours=not dry_24x7_bypass,
                 pair=pair,
                 decision=(opportunity.opportunity_id, opportunity.extra.get('active_since'), [
-                    dict(bookmaker=l.bookmaker, expected_odds=str(l.price), planned_cents=cents)
+                    dict(bookmaker=l.bookmaker, expected_odds=str(l.price), planned_cents=cents,
+                         **live.observation(l.outcome, l.confirmed_at, opportunity.extra.get("active_since")))
                     for l, cents in ((leg1_in, gate.leg1_stake_cents), (leg2_in, gate.leg2_stake_cents))]),
                 position=live.match_record(opportunity) if policy else None, expected_policy=policy,
                 allow_single_dry_run_when_off=single_dry_when_off,
             )
+            if grant:
+                grant.current(self._exec_client)
+                try:
+                    reservation = grant.reserve(self.ledger_bridge, self.store, balances, admission)
+                except (PilotConflictError, PilotPreconditionError):
+                    raise
+                except Exception as exc:
+                    return micro_veto(exc.code if getattr(exc, "code", None) in (
+                        "account_unverified", "availability_unknown", "exposure_unknown") else "ledger_unavailable")
+            else:
+                self.store.reserve_attempt(**admission)
         except (PilotConflictError, PilotPreconditionError) as exc:
+            if grant:
+                self.store.force_pilot_off("reservation_refused")
             if exc.code == PILOT_ACTIVE_HOURS_SKIP_REASON:
                 _record_outside_hours_skip(run_mode, exc.detail or exc.code)
             # No attempt row exists on reserve rejection: return empty ids so callers
@@ -3134,13 +3215,15 @@ class PilotEngine:
             cmd_seq += 1
             return f"{execution_id}:c{cmd_seq:04d}:{tag}"
 
-        clock_now = now
+        clock_now = reservation.reserved_at if grant else now
+        claimed_phases = set()
         sm: ExecutionStateMachine | None = None
         planned_s1: int = gate.leg1_stake_cents
         planned_s2: int = gate.leg2_stake_cents
         s2_sub: int = gate.leg2_stake_cents
         leg1_submit_dispatched: bool = False
-        leg_details = [{}, {}]
+        leg_details = [live.observation(l.outcome, l.confirmed_at, opportunity.extra.get("active_since"))
+                       for l in (leg1_in, leg2_in)]
         observed_s1 = observed_s2 = None
         leg1_submitted_at: float = now
         leg2_submitted_at: float = now
@@ -3452,7 +3535,9 @@ class PilotEngine:
             tot_c = (l1_stake_c or 0) + (l2_stake_c or 0)
             net_eur_str = format_eur_exact(guar_net_c)[0] if guar_net_c is not None else None
             roi_val: float | None = None
-            if l1_acc_c and l2_acc_c and l1_acc_o and l2_acc_o:
+            if grant:
+                roi_val = float(Fraction(100 * guar_net_c, tot_c)) if guar_net_c is not None and tot_c else None
+            elif l1_acc_c and l2_acc_c and l1_acc_o and l2_acc_o:
                 r = actual_roi_pct(l1_acc_c, l1_acc_o, l2_acc_c, l2_acc_o)
                 roi_val = float(r) if r is not None else None
             elif (status_val == PilotAttemptStatus.DRY_RUN_COMPLETE and leg1_obs_odds and leg2_obs_odds
@@ -3524,8 +3609,19 @@ class PilotEngine:
                 ('leg1', gate.leg1_stake_cents, observed_s1), ('leg2', gate.leg2_stake_cents, observed_s2)
             )):
                 leg = summary[name]
-                leg.update(leg_details[i], planned_cents=planned, observed_cents=observed if observed is not None else leg_details[i].get('prepared_cents'))
-                history_legs.append({k:v for k,v in leg.items() if k not in ('ticket_id','selection')})
+                leg.update(leg_details[i], planned_cents=planned,
+                           observed_cents=observed if observed is not None else leg_details[i].get(
+                               "history_cents" if grant else "prepared_cents"))
+                record = {k: leg[k] for k in ("bookmaker", "direction", "expected_odds", "observed_odds",
+                          "planned_cents", "prepared_cents", "observed_cents", "outcome", "submit", "prepare",
+                          "confirmed_at", "episode_since", "prepared_at", "accepted_at", "pressed_at",
+                          "hedge_confirmed_at", "history_status") if k in leg}
+                if i == 0:
+                    record.update(storno_triggered=st_trig, storno_confirmed=st_conf)
+                    if sm is not None and st_conf:
+                        record.update(cancelled_at=sm.runtime["cancellation_proof"]["cancelled_at"],
+                                      credit_at=sm.runtime["ledger_refund_confirmation"]["confirmed_at"])
+                history_legs.append(record)
             self.store.finish_decision(attempt_id, history_legs, leg1_bt_op_id, reason_val or '')
             try:
                 audit.write_summary(summary)
@@ -3621,6 +3717,13 @@ class PilotEngine:
             ordered = select_leg_order((q1, q2))
             if policy and ordered[0].original_index == 1:
                 raise ValueError('unsafe_leg_order')
+            if grant:
+                # Admission and the broker call can outlive the original scan.
+                # Never backdate the journal relative to the committed slot.
+                sampled = self._now()
+                if sampled < max(now, reservation.reserved_at):
+                    raise ExecutionError("press_clock_regressed")
+                clock_now = sampled
             sm = ExecutionStateMachine.plan(
                 self.journal,
                 next_cmd("plan"),
@@ -3631,6 +3734,7 @@ class PilotEngine:
                 pilot_stakes_cents=(planned_s1, planned_s2),
                 pilot_min_roi_bp=bp,
                 event=ev_meta if is_dry_run else dict(asdict(ev_meta), pilot_plan=pilot_plan,
+                    **({"net_terms": grant.terms, "reservation_binding": grant.binding} if grant else {}),
                     **({"receipt_schema": "provider_receipt/v1"} if press_clock else {})),
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
@@ -3917,7 +4021,8 @@ class PilotEngine:
             self._refresh_session_from_prepare_meta(book1, prep1, clock_now)
             self._refresh_session_from_prepare_meta(book2, prep2, clock_now)
             for detail, prep in zip(leg_details, (prep1, prep2)):
-                detail.update(prepare=prep.status.value, diagnostic=prep.metadata.get('diagnostic', {}),
+                detail.update(prepare=prep.status.value, prepared_at=prep.observed_at,
+                              diagnostic=prep.metadata.get('diagnostic', {}),
                               prepared_cents=prep.metadata.get('prepared_stake_cents'),
                               error=sanitize_pilot_text(prep.reason or '') if prep.status != PrepareStatus.READY else '')
             leg1_obs_odds = prep1.live_odds
@@ -3949,6 +4054,10 @@ class PilotEngine:
                         unchanged = (saved["event"]["pilot_plan"] == pilot_plan
                                      == pilot_settlement.build_plan(opportunity, (leg1_in, leg2_in),
                                                                     (planned_s1, planned_s2)))
+                        if grant:
+                            unchanged &= (saved["event"]["net_terms"] == grant.terms
+                                          and saved["event"]["reservation_binding"] == grant.binding
+                                          and saved["pilot_min_roi_bp"] == bp)
                     except (JournalIntegrityError, KeyError, TypeError, ValueError):
                         unchanged = False
                     if (not unchanged or pilot_settlement.risks(pilot_plan, quotes=(q1, q2))
@@ -4169,15 +4278,20 @@ class PilotEngine:
             # Barrier check 4: Re-verify combined odds within the active pair cap.
             l1_cap_eur = (prep1.max_stake_cents // 100) if prep1.max_stake_cents is not None else None
             l2_cap_eur = (prep2.max_stake_cents // 100) if prep2.max_stake_cents is not None else None
-            solved_barrier = live.allocation(eff_l1_odds, eff_l2_odds, eff_max_stake_eur, bp,
-                                             l1_cap_eur, l2_cap_eur) if policy else solve_whole_euro_pilot_stakes(
-                eff_l1_odds,
-                eff_l2_odds,
-                max_stake_eur=eff_max_stake_eur,
-                leg1_max_eur=l1_cap_eur,
-                leg2_max_eur=l2_cap_eur,
-            )
-            w_after_barrier = worst_net_cents(planned_s1, eff_l1_odds, planned_s2, eff_l2_odds)
+            if grant:
+                try:
+                    solved_barrier = live.net_allocation(eff_l1_odds, eff_l2_odds, eff_max_stake_eur, bp,
+                                                         l1_cap_eur, l2_cap_eur, **grant.terms)
+                    w_after_barrier = live.check_net(planned_s1, eff_l1_odds, planned_s2, eff_l2_odds,
+                                                     bp, **grant.terms).net_cents
+                except live.NetVeto:
+                    solved_barrier = w_after_barrier = None
+            else:
+                solved_barrier = live.allocation(eff_l1_odds, eff_l2_odds, eff_max_stake_eur, bp,
+                    l1_cap_eur, l2_cap_eur) if policy else solve_whole_euro_pilot_stakes(
+                    eff_l1_odds, eff_l2_odds, max_stake_eur=eff_max_stake_eur,
+                    leg1_max_eur=l1_cap_eur, leg2_max_eur=l2_cap_eur)
+                w_after_barrier = worst_net_cents(planned_s1, eff_l1_odds, planned_s2, eff_l2_odds)
             dry_rehearsal_barrier = False
             barrier_odds_ok = solved_barrier is not None and w_after_barrier is not None and w_after_barrier > 0
             if policy:
@@ -4470,7 +4584,7 @@ class PilotEngine:
             # Do not open a new exposure under yesterday's reservation.
             # Never interrupt an existing exposure merely due to midnight.
             if not pre_abort_reasons and not ks_now and env_live_now and not cfg_now.halted and cfg_now.live_enabled:
-                block = self._risk_block(opportunity.opportunity_id, {book1: planned_s1, book2: planned_s2}, "LEG1")
+                block = self._risk_block(opportunity.opportunity_id, {book1: planned_s1, book2: planned_s2}, "LEG1", grant)
                 if block:
                     pre_abort_reasons.append(block)
             decision_ts = clock_now = max(clock_now, self._now())
@@ -4525,10 +4639,24 @@ class PilotEngine:
                     audit_dir=str(audit.attempt_dir),
                 )
 
+            def claim(phase, intent, amount):
+                args = (attempt_id, opportunity.opportunity_id, phase, intent, amount, clock_now)
+                if not grant:
+                    return self.store.claim_submit(*args)
+                grant.current(self._exec_client)
+                with self.ledger_bridge.submission_snapshot() as db:
+                    self.store.claim_submit(*args, grant=grant, check_finance=lambda:
+                        self.ledger_bridge.check_micro_tx(db, self.store, grant, balances, policy, phase))
+                    claimed_phases.add(phase)
+
             def within_exposure(stakes, lease):
                 from contextlib import ExitStack
                 with ExitStack() as preflight:
-                    (lease if lease is not None else preflight).enter_context(self.ledger_bridge.submission_snapshot())
+                    db = (lease if lease is not None else preflight).enter_context(self.ledger_bridge.submission_snapshot())
+                    if grant:
+                        with self.store._sync_transaction(guard=True):
+                            self.ledger_bridge.check_micro_tx(db, self.store, grant, balances, policy,
+                                "LEG1" if book1 in stakes else "LEG2", claimed=lease is not None)
                     if self.ledger_blockers():
                         return False
                     # A manual ticket can appear after state-machine admission.
@@ -4541,11 +4669,19 @@ class PilotEngine:
                     if live.risk_reason(live.match_record(opportunity), prior):
                         return False
                     exposure = self.ledger_bridge.exposure_cents(require_active=tuple(stakes))
-                    return not self.store.exposure_block(exposure, stakes)
+                    return not self.store.exposure_block(exposure, stakes, grant=grant)
 
             def positions():
                 tickets = self.ledger_bridge.open_positions(pair)
                 return live.exposures(self.store.positions(attempt_id, tickets), live.match_record(opportunity))
+
+            def direct_overfill(mark, index, sub, deadline):
+                proof = sub.provider_proof
+                delivered = dict(ticket_id=sub.ticket_id, intent_id=proof.intent_id,
+                    pressed_at=sub.pressed_at, observed_at=proof.observed_at, press_deadline=asdict(deadline))
+                mark(next_cmd("overfill_delivery"), proof.observed_at, reason="external_overfill",
+                     pending_delivery=delivered)
+                sm.escalate_overfill(next_cmd("overfill"), clock_now, index, proof)
 
             def reconcile_pending(adapter, request, sub):
                 """HALT is already durable. One read may prove the outcome, never resume dispatch."""
@@ -4573,20 +4709,61 @@ class PilotEngine:
                                 or res.status not in (TicketStatus.CONFIRMED, TicketStatus.CAPPED, TicketStatus.REJECTED)):
                             raise ExecutionError("receipt_unbound")
                         if res.status != TicketStatus.REJECTED and (
-                                res.ticket_id != pending["ticket_id"] or res.accepted_odds < request.expected_odds
+                                res.ticket_id != pending["ticket_id"]
                                 or (res.status == TicketStatus.CAPPED) != (res.accepted_cents < request.stake_cents)):
                             raise ExecutionError("receipt_terms_invalid")
                         clock_now = received
+                        if grant and res.status != TicketStatus.REJECTED and res.accepted_cents > request.stake_cents:
+                            proof = res.provider_proof
+                            if (proof.accepted_cents != res.accepted_cents or proof.ticket_id != res.ticket_id
+                                    or Decimal(proof.accepted_odds) != res.accepted_odds
+                                    or proof.accepted_at != res.accepted_at):
+                                raise ExecutionError("receipt_terms_invalid")
+                            sm.escalate_overfill(next_cmd("history_overfill"), received, 1 if leg1 else 2, proof)
+                            return res
+                        if res.status != TicketStatus.REJECTED and res.accepted_odds < request.expected_odds:
+                            raise ExecutionError("receipt_terms_invalid")
                         outcome = "confirmed" if not leg1 and res.status == TicketStatus.CAPPED else res.status.value.lower()
                         reconcile(next_cmd("history_" + phase), clock_now, outcome=outcome, proof=res.provider_proof,
                                   ticket_id=res.ticket_id, accepted_cents=res.accepted_cents,
                                   accepted_odds=res.accepted_odds, accepted_at=res.accepted_at)
-                        return
+                        return res
                     except (PilotError, ExecutionError, ValueError, TypeError, ArithmeticError):
                         # Even a failed connection to the history socket must leave the
                         # original unresolved ticket visible to BetTracker below.
                         pass
                 reconcile(next_cmd("escalate_" + phase + "_unc"), clock_now, outcome="manual", reason=final_reason)
+
+            def record_pending(res, payload):
+                if not grant or res is None:
+                    return self._safe_ledger("record_submit_uncertain", payload)
+                phase = payload["phase"]
+                leg_details[0 if phase == "LEG1" else 1].update(history_status=res.status.value,
+                                                               accepted_at=res.accepted_at)
+                if res.status == TicketStatus.REJECTED:
+                    self.store.resolve_submit(attempt_id, phase, "REJECTED")
+                    return None
+                first_leg = phase == "LEG1"
+                leg_details[0 if first_leg else 1].update(history_cents=res.accepted_cents,
+                                                          observed_odds=str(res.accepted_odds))
+                self.store.observe_submit(attempt_id, phase, res.accepted_cents)
+                fill = _build_leg_fill_payload(attempt_id=attempt_id, bookmaker=res.bookmaker,
+                    ticket_id=res.ticket_id, stake_cents=res.accepted_cents, odds=res.accepted_odds,
+                    accepted_at=res.accepted_at, submitted_at=leg1_submitted_at if first_leg else leg2_submitted_at,
+                    max_ts=self._now(), opp=opportunity, leg=leg1_in if first_leg else leg2_in,
+                    unverified_override=False, override_reasons=(), capped=res.status == TicketStatus.CAPPED)
+                if not first_leg:
+                    return self._safe_ledger("record_leg2_unhedged", dict(fill, leg1_op_id=leg1_bt_op_id,
+                        reason="history_after_halt", storno_deadline_at=leg1_ticket_deadline_at))
+                if res.accepted_cents > planned_s1:
+                    return self._safe_ledger("record_leg1_overfill", fill)
+                debit = self._safe_ledger("record_leg1_placed", fill)
+                if debit:
+                    self._safe_ledger("record_needs_manual", dict(audit_attempt_id=attempt_id,
+                        leg1_op_id=_bt_field(debit, "op_id"), leg1_bt_ticket_id=_bt_field(debit, "ticket_id"),
+                        leg1_ticket_id=res.ticket_id, bookmaker=book1, status="NEEDS_MANUAL",
+                        reason="history_after_halt", effective_us=payload["effective_us"]))
+                return debit
 
             def dispatcher_stopped():
                 try:
@@ -4692,7 +4869,7 @@ class PilotEngine:
 
             leg1_submitted_at = clock_now
             intent1_id = str(out_b1.details.get("intent_id") or f"{execution_id}:LEG1")
-            self.store.claim_submit(attempt_id, opportunity.opportunity_id, "LEG1", intent1_id, planned_s1, clock_now)
+            claim("LEG1", intent1_id, planned_s1)
             leg1_submit_dispatched = True
             l1_sub_start_wf = _wf_now()
             l1_submit_mono_t0 = time.monotonic()
@@ -4737,7 +4914,8 @@ class PilotEngine:
                              press_deadline=first_deadline) if press_clock else {}
             if sub1.status == PilotSubmitStatus.UNCERTAIN:
                 leg_details[0]["submit_identity"] = sub1.audit_identity(leg1_in)
-            leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value)
+            leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value,
+                                  pressed_at=sub1.pressed_at, accepted_at=sub1.accepted_at)
             observed_s1 = sub1.accepted_cents
             self.store.observe_submit(attempt_id, "LEG1", observed_s1, leg_details[0]['timeline'])
             if sub1.bookmaker != book1:
@@ -4835,9 +5013,9 @@ class PilotEngine:
                     else (sub1.reason or "leg1_submit_uncertain")
                 )
                 _stop_before_io()
-                reconcile_pending(fortuna, request1, sub1)
-                self._safe_ledger(
-                    "record_submit_uncertain",
+                history = reconcile_pending(fortuna, request1, sub1)
+                record_pending(
+                    history,
                     {
                         "audit_attempt_id": attempt_id,
                         "bookmaker": book1,
@@ -4914,10 +5092,13 @@ class PilotEngine:
                 final_anomaly = PilotAnomalyCode.UNCERTAIN
                 final_reason = f"leg1_accepted_exceeds_planned:{leg1_acc_cents}>{planned_s1}"
                 _stop_before_io()
-                sm.mark_leg1_uncertain(next_cmd("unc_leg1_over"), clock_now, reason=final_reason)
-                sm.reconcile_leg1(next_cmd("man_leg1_over"), clock_now, outcome="manual", reason=final_reason)
+                if grant:
+                    direct_overfill(sm.mark_leg1_uncertain, 1, sub1, first_deadline)
+                else:
+                    sm.mark_leg1_uncertain(next_cmd("unc_leg1_over"), clock_now, reason=final_reason)
+                    sm.reconcile_leg1(next_cmd("man_leg1_over"), clock_now, outcome="manual", reason=final_reason)
                 bt1_over = self._safe_ledger(
-                    "record_leg1_placed",
+                    "record_leg1_overfill" if grant else "record_leg1_placed",
                     _build_leg_fill_payload(
                         attempt_id=attempt_id,
                         bookmaker=book1,
@@ -4944,7 +5125,7 @@ class PilotEngine:
                     ticket_deadline_at=leg1_ticket_deadline_at,
                     storno_activated=leg1_storno_activated,
                 )
-                if leg1_bt_op_id and leg1_bt_ticket_id:
+                if not grant and leg1_bt_op_id and leg1_bt_ticket_id:
                     self._safe_ledger(
                         "record_needs_manual",
                         {
@@ -5377,7 +5558,15 @@ class PilotEngine:
                                                 re_eff_rem = min((c for c in (eff_rem_cents, prep2_re.max_stake_cents)
                                                                   if c is not None), default=None)
                                                 s2_after_re = sm.pilot_hedge_cents(prep2_re.live_odds, re_eff_rem)
-                                                w_after_re = worst_net_cents(leg1_acc_cents, leg1_acc_odds, s2_after_re, prep2_re.live_odds)
+                                                if grant:
+                                                    try:
+                                                        w_after_re = live.check_net(leg1_acc_cents, leg1_acc_odds,
+                                                            s2_after_re, prep2_re.live_odds, bp, **grant.terms).net_cents
+                                                    except live.NetVeto:
+                                                        w_after_re = None
+                                                else:
+                                                    w_after_re = worst_net_cents(leg1_acc_cents, leg1_acc_odds,
+                                                                                s2_after_re, prep2_re.live_odds)
                                                 if s2_after_re != recalc_s2 or w_after_re is None or w_after_re <= 0:
                                                     leg2_outcome_label = "REPREP_ODDS_DRIFT"
                                                     sm.fail_leg2_prepare(
@@ -5422,9 +5611,19 @@ class PilotEngine:
                             # Re-prepare can take time. Re-read STOP and the
                             # reservation immediately before the final intent.
                             if sm.state == ExecutionState.LEG2_RECALC:
-                                risk_block = self._risk_block(opportunity.opportunity_id, {book2: prepared_s2_cents}, "LEG2")
+                                leg_details[1]["hedge_confirmed_at"] = fresh_q2.confirmed_at
+                                risk_block = self._risk_block(opportunity.opportunity_id, {book2: prepared_s2_cents}, "LEG2", grant)
                                 if not risk_block and dispatcher_stopped():
                                     risk_block = "dispatcher_stopped"
+                                if grant and not risk_block:
+                                    # While still in RECALC, a veto permits safe cancellation.
+                                    # Claim and PROOF independently repeat the checks.
+                                    try:
+                                        grant.current(self._exec_client)
+                                        if not within_exposure({book2: prepared_s2_cents}, None):
+                                            risk_block = "exposure_unknown"
+                                    except Exception:
+                                        risk_block = "financial_preflight_failed"
                                 ks_final, _ = self.kill_switch.is_engaged(env=self._env)
                                 clock_now = max(clock_now, self._now())
                                 cfg_final = self.store.get_config()
@@ -5440,8 +5639,14 @@ class PilotEngine:
                                         press_clock.check(second_deadline.press_deadline_at, clock_now)
                                     except ValueError:
                                         risk_block = "press_deadline_expired"
-                                if not live.eligible(worst_net_cents(leg1_acc_cents, leg1_acc_odds, prepared_s2_cents,
-                                                                       fresh_q2.price), leg1_acc_cents + prepared_s2_cents, bp):
+                                if grant:
+                                    try:
+                                        live.check_net(leg1_acc_cents, leg1_acc_odds, prepared_s2_cents,
+                                                       fresh_q2.price, bp, **grant.terms)
+                                    except live.NetVeto as exc:
+                                        risk_block = exc.reason_code
+                                elif not live.eligible(worst_net_cents(leg1_acc_cents, leg1_acc_odds, prepared_s2_cents,
+                                                                      fresh_q2.price), leg1_acc_cents + prepared_s2_cents, bp):
                                     risk_block = 'post_rounding_roi_below_floor'
                                 if (
                                     risk_block or not _remaining_storno_sec(
@@ -5485,8 +5690,7 @@ class PilotEngine:
                                     intent2_id = str(out_b2.details.get("intent_id") or f"{execution_id}:LEG2")
                                     if s2_sub != prepared_s2_cents:
                                         raise ValueError("leg2_stake_mismatch")
-                                    self.store.claim_submit(attempt_id, opportunity.opportunity_id, "LEG2",
-                                                            intent2_id, s2_sub, clock_now)
+                                    claim("LEG2", intent2_id, s2_sub)
                                     l2_submit_mono_t0 = time.monotonic()
                                     if wf_live_submit is not None:
                                         wf_live_submit["leg2_submit_started_at"] = _wf_now()
@@ -5541,7 +5745,8 @@ class PilotEngine:
                                                      press_deadline=second_deadline) if press_clock else {}
                                     if sub2.status == PilotSubmitStatus.UNCERTAIN:
                                         leg_details[1]["submit_identity"] = sub2.audit_identity(leg2_in)
-                                    leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value)
+                                    leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value,
+                                                          pressed_at=sub2.pressed_at, accepted_at=sub2.accepted_at)
                                     observed_s2 = sub2.accepted_cents
                                     self.store.observe_submit(attempt_id, "LEG2", observed_s2, leg_details[1]['timeline'])
                                     if sub2.bookmaker != book2:
@@ -5566,7 +5771,10 @@ class PilotEngine:
                                         is_leg2_capped = (sub2.status == PilotSubmitStatus.CAPPED) or (leg2_acc_cents < s2_sub)
                                         leg2_outcome_label = "PARTIAL_ACCEPT" if is_leg2_capped else "ACCEPTED"
 
-                                        if (is_leg2_capped or leg2_acc_cents > s2_sub or leg2_acc_odds < odds2_sub
+                                        if grant and leg2_acc_cents > s2_sub:
+                                            direct_overfill(sm.mark_leg2_uncertain, 2, sub2, second_deadline)
+                                            guaranteed_net_cents = None
+                                        elif (is_leg2_capped or leg2_acc_cents > s2_sub or leg2_acc_odds < odds2_sub
                                                 or sub2.anomaly_code in CRITICAL_HALT_ANOMALIES):
                                             sm.mark_leg2_uncertain(
                                                 next_cmd("unc_leg2_over"),
@@ -5597,7 +5805,15 @@ class PilotEngine:
                                             final_status = PilotAttemptStatus.HEDGED
                                             final_reason = "hedged"
                                             today_cnt = self.store.get_today_live_count(now_ts=now)
-                                            roi2_dec = actual_roi_pct(leg1_acc_cents, leg1_acc_odds, leg2_acc_cents, leg2_acc_odds)
+                                            payout = guaranteed_net_cents + leg1_acc_cents + leg2_acc_cents
+                                            if grant:
+                                                net = live.check_net(leg1_acc_cents, leg1_acc_odds, leg2_acc_cents,
+                                                                     leg2_acc_odds, bp, **grant.terms)
+                                                payout = net.credited_cents + net.refund_cents
+                                                roi2_dec = Decimal(net.net_cents * 100) / net.total_stake_cents
+                                            else:
+                                                roi2_dec = actual_roi_pct(leg1_acc_cents, leg1_acc_odds,
+                                                                          leg2_acc_cents, leg2_acc_odds)
                                             roi2_str = f"{roi2_dec:.2f}" if roi2_dec is not None else None
                                             leg2_fill_dict = _build_leg_fill_payload(
                                                 attempt_id=attempt_id,
@@ -5626,7 +5842,8 @@ class PilotEngine:
                                                         "leg1_odds": leg1_acc_odds,
                                                         "leg2_fill": leg2_fill_dict,
                                                         "guaranteed_net_profit_cents": int(guaranteed_net_cents or 0),
-                                                        "worst_payout_cents": int((guaranteed_net_cents or 0) + leg1_acc_cents + leg2_acc_cents),
+                                                        **({"net_terms": grant.terms, "min_roi_bp": bp} if grant else {}),
+                                                        "worst_payout_cents": payout,
                                                         "roi_pct_str": roi2_str,
                                                         "unverified_pilot_override": gate.unverified_pilot_override,
                                                         "daily_count": today_cnt,
@@ -5788,7 +6005,7 @@ class PilotEngine:
                                         )
                                         final_reason = sub2.reason or "leg2_submit_uncertain"
                                         _stop_before_io()
-                                        reconcile_pending(nike, request2, sub2)
+                                        history = reconcile_pending(nike, request2, sub2)
                                         rem_s = _remaining_storno_sec(
                                             book1,
                                             leg1_acc_at,
@@ -5797,8 +6014,8 @@ class PilotEngine:
                                             ticket_deadline_at=leg1_ticket_deadline_at,
                                             storno_activated=leg1_storno_activated,
                                         )
-                                        bt_unc2 = self._safe_ledger(
-                                            "record_submit_uncertain",
+                                        bt_unc2 = record_pending(
+                                            history,
                                             {
                                                 "audit_attempt_id": attempt_id,
                                                 "bookmaker": book2,
@@ -6395,7 +6612,8 @@ class PilotEngine:
                 storno_activated=leg1_storno_activated,
             )
             bt_unc_leg2: Any = None
-            if was_leg1_submitting and not is_dry_run and leg1_bt_op_id is None:
+            if (was_leg1_submitting and not is_dry_run and leg1_bt_op_id is None
+                    and (not grant or "LEG1" in claimed_phases)):
                 self._safe_ledger(
                     "record_submit_uncertain",
                     {
@@ -6417,7 +6635,7 @@ class PilotEngine:
                         "observed_ticket_id": leg1_ticket_id,
                     },
                 )
-            elif was_leg2_submitting and not is_dry_run:
+            elif was_leg2_submitting and not is_dry_run and (not grant or "LEG2" in claimed_phases):
                 bt_unc_leg2 = self._safe_ledger(
                     "record_submit_uncertain",
                     {

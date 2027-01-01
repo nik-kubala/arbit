@@ -3808,6 +3808,41 @@ def verify_press_receipts(stats: VerifierStats) -> None:
     stats.record_suite(suite, sequences, 0, stats.assertions - start, divs)
 
 
+def verify_external_escalation(stats: VerifierStats) -> None:
+    """Replay the actual socket and journal on the externalEscalation traces."""
+    from surebet.execution.tests_broker_financial import BrokerFinancial
+    from surebet.execution.journal import ExecutionJournal, recover_execution
+    suite = "micro_external_escalation"
+    start, divs = stats.assertions, len(stats.divergences)
+    sequences = transitions = 0
+    for leg, prefix in itertools.product((1, 2), ("", "history_", "history_low_")):
+        case = BrokerFinancial()
+        name = prefix + f"over{leg}"
+        try:
+            case.setUp()
+            result, journal, _ = case._socket_attempt(name)
+            rows = journal.list_entries(result.execution_id)
+            last = rows[-1]
+            stats.check(rows[-2].command_kind == f"LEG{leg}_UNCERTAIN"
+                        and last.command_kind == f"RECONCILE_LEG{leg}", suite, name, "wrong phase")
+            stats.check(last.payload["outcome"] == "external_overfill"
+                        and last.payload["accepted_cents"] == last.payload["proof"]["accepted_cents"] == 101,
+                        suite, name, "lost external amount")
+            with ExecutionJournal(case.journal_path) as reopened:
+                recovered = recover_execution(reopened, result.execution_id, now_ts=case.now + 60)
+                stats.check(recovered.state.value == "MANUAL_INTERVENTION_REQUIRED"
+                            and recovered.record.runtime.get(f"leg{leg}_accepted_at") is None,
+                            suite, name, "excess authorized protection")
+                stats.check(len(reopened.list_entries(result.execution_id)) == len(rows)
+                            and len(case.presses) == leg and not result.storno_triggered,
+                            suite, name, "repeated action")
+            sequences += 1
+            transitions += len(rows)
+        finally:
+            case.doCleanups()
+    stats.record_suite(suite, sequences, transitions, stats.assertions - start, divs)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Adversarial verifier for the Phase B 16-State Execution State Machine (Domain 6 / R19)."
@@ -3850,6 +3885,7 @@ def main(argv: list[str] | None = None) -> int:
                 verify_physical_press(stats)
                 verify_press_binding(stats)
                 verify_press_receipts(stats)
+                verify_external_escalation(stats)
                 r35_path = Path(__file__).resolve().parent / "verify_pilot_r35.py"
                 if r35_path.is_file():
                     _load_r35_verifier().run_execution_r35_suites(stats)

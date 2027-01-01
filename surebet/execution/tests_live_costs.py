@@ -11,6 +11,25 @@ ZERO = {"leg1": 0, "leg2": 0}
 
 
 class LiveCosts(unittest.TestCase):
+    def test_journal_and_gate_use_the_same_cent_and_fresh_price(self):
+        from .state_machine import _execution_net
+        from .pilot_engine import PilotGate
+        from .tests_pilot_engine import T0, _make_opp
+        from .tests_live_settlement import lab_rules, lab_opp
+        terms = dict(outcomes=list(PAIR), fees=dict(leg1=1, leg2=1))
+        snap = dict(event={"net_terms": terms}, pilot_min_roi_bp=100)
+        opp = lab_opp(_make_opp())
+        with lab_rules():
+            for price, expected in (("2.039", 2), ("2.029", None)):
+                quote = replace(opp, legs=tuple(replace(l, price=Decimal(price)) for l in opp.legs))
+                gate = PilotGate.evaluate(quote, now_ts=T0, allow_unverified_pilot=False,
+                                          max_stake_eur=2, live_bp=100, net_terms=terms)
+                self.assertEqual(gate.allowed, expected is not None, gate.blocks)
+                self.assertEqual(gate.worst_net_cents, expected)
+                self.assertEqual(_execution_net(snap, 100, "2.04", 100, price), expected)
+        del terms["fees"]["leg2"]
+        self.assertIsNone(_execution_net(snap, 100, "2.04", 100, "2.04"))
+
     def test_strict_positive_exact_floor(self):
         self.assertFalse(live.eligible(0, 200, 0))
         self.assertFalse(live.eligible(True, 100, 100))

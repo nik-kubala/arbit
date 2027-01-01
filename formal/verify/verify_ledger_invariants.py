@@ -1169,7 +1169,7 @@ class _Recovery:
 
 
 def suite_external_fill_and_barrier(stats: VerifierStats) -> None:
-    """Compare actual durable entries to the model. Incident/ACK policy awaits L5/L8."""
+    """Compare actual durable entries to the external-position and crash models."""
     from itertools import product
     from formal.verify.verify_pilot_r35 import _setup_6_sk_ledger
     from surebet.execution.pilot_ledger import PilotLedgerBridge, PilotLegFill
@@ -1260,6 +1260,64 @@ def suite_external_fill_and_barrier(stats: VerifierStats) -> None:
     stats.record_suite("crash_generation_model", sequences, transitions, checks)
 
 
+def suite_micro_residual_and_ack(stats: VerifierStats) -> None:
+    """Mirror residualExposure and micro_completion_consumed_after_ack on real v2 histories."""
+    from itertools import product
+    from surebet.execution.tests_pilot_one_shot import OneShotTests
+    from surebet.execution.pilot_ledger import PilotLedgerError
+    from surebet.execution.pilot_store import PilotStore
+
+    sequences = checks = 0
+    for observed, upper in product((99, 100, 101), (100, 101, 160)):
+        case = OneShotTests()
+        try:
+            case.setUp()
+            case._manual_verdict("accept", submitted_us=case.us(), intermediate=(
+                dict(observed={"accepted_minor": observed}), dict(upper_minor=upper)))
+            case.store.update_config({"acknowledge_halt": True})
+            with PilotStore(case.path, clock=lambda: case.now) as peer:
+                try:
+                    loss, remaining = case.bridge.one_shot_risk(peer)
+                except PilotLedgerError as exc:
+                    assert exc.code == "exposure_unknown" and observed != 100
+                else:
+                    assert observed == 100 and loss == 0 and remaining == 100 + max(upper - 100, 0)
+                assert not peer.get_config().live_enabled
+                checks += 2
+                sequences += 1
+        finally:
+            case.doCleanups()
+    stats.record_suite("micro_residual", sequences, sequences * 3, checks)
+    sequences = checks = 0
+    for leg, actual in product((1, 2), (100, 101)):
+        from surebet.execution.tests_broker_financial import BrokerFinancial
+        case = BrokerFinancial()
+        try:
+            case.setUp()
+            result, _, _ = case._socket_attempt(f"over{leg}" if actual > 100 else None)
+            expected = _Position(100, 100).confirm(actual)
+            assert result.halt_triggered == expected.incident
+            with case.bridge.ledger.locked() as db:
+                J.verify(db)
+                assert db.execute("SELECT SUM(open_cost) FROM entries").fetchone()[0] == (
+                    100 * (leg - 1) + expected.accepted if expected.incident else 200)
+            if expected.incident:
+                case.store.update_config({"acknowledge_halt": True})
+            with PilotStore(case.store.db_path, clock=lambda: case.now) as peer:
+                model = _Recovery(held=False, live=False, consumed=True).ack()
+                assert model.live == peer.get_config().live_enabled
+                blockers = peer.build_status()["enable_live_blockers"]
+                assert model.consumed == ("one_shot_consumed" in blockers)
+                assert expected.incident == ("external_overfill" in blockers)
+                assert [i.accepted_cents for i in peer.overfill_incidents()] == (
+                    [expected.accepted] if expected.incident else [])
+                checks += 6
+                sequences += 1
+        finally:
+            case.doCleanups()
+    stats.record_suite("micro_debit_and_ack", sequences, sequences * 3, checks)
+
+
 def main() -> int:
     stats = VerifierStats()
     for fn in (
@@ -1271,6 +1329,7 @@ def main() -> int:
         suite_5_match_exposure_symmetry,
         suite_6_v1_betstore_and_migration,
         suite_external_fill_and_barrier,
+        suite_micro_residual_and_ack,
     ):
         fn(stats)
 

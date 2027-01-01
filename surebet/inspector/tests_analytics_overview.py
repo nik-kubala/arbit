@@ -74,11 +74,13 @@ class AnalyticsTests(unittest.TestCase):
                 INSERT INTO pilot_decisions VALUES ('old','a',1,'ATTEMPT',''),
                     ('tested','d',119999,'ATTEMPT',''), ('tested','',120001,'ENDED',''),
                     ('old','',120000,'ENDED',''), ('new','',120000,'ENDED',''),
+                    ('paused','',120000,'INTERRUPTED',''), ('administrative','',120000,'CENSORED',''),
+                    ('tested','',120001,'INTERRUPTED',''), ('new','',120001,'CENSORED',''),
                     ('new','',120001,'ENDED',''), ('other','',120002,'SKIP','PRIVATE_DETAIL');
                 INSERT INTO pilot_submit_intents VALUES ('a');
             """)
         data = analytics.automation(self.path, '24h', 120002)
-        self.assertEqual((data['completed'], data['skipped'], data['ended_before_submit']), (2, 1, 1))
+        self.assertEqual((data['completed'], data['skipped'], data['ended_before_submit']), (2, 1, 3))
         self.assertNotIn('PRIVATE', json.dumps(data))
 
     def test_origin_and_preview_allowlists(self):

@@ -1334,6 +1334,7 @@ class PilotStore:
         env: Mapping[str, str] | None = None,
         recent_audit_count: int | None = None,
         access_check: Callable[[str], bool] | None = None,
+        check_finance: Callable[[], None] | None = None,
     ) -> dict[str, Any]:
         """Validate & atomically persist ``POST /api/pilot/config`` updates (R21 locks #1-#4)."""
         if not isinstance(patch, Mapping) or len(patch) == 0:
@@ -1620,6 +1621,8 @@ class PilotStore:
                 )
                 # The filesystem veto can change independently of the SQLite lock.
                 if arming_live:
+                    if check_finance is not None:
+                        check_finance()
                     self._require_live_pair_tx(access_check)
                 self._conn.execute("COMMIT")
             except BaseException:
@@ -2512,6 +2515,24 @@ class PilotStore:
             'SELECT dry_run,live_enabled,halted,allow_unverified_pilot,max_stake_eur,active_hours_enabled FROM pilot_config').fetchone())
         digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
         episode = live.episode_id(key, since)
+        if status in ("DETECTED", "SKIP") and len(legs) == 2:
+            # Confirmation times advance independently. A different price,
+            # order, direction or policy is still a separate observation.
+            previous = self._conn.execute("""SELECT decision_id,legs FROM pilot_decisions
+                WHERE episode_id=? AND attempt_id='' AND mode=? AND status=?
+                AND reason=? AND config_hash=?
+                AND json_remove(legs,'$[0].confirmed_at','$[1].confirmed_at')
+                  = json_remove(?,'$[0].confirmed_at','$[1].confirmed_at')""",
+                (episode, mode, status, sanitize_pilot_text(reason), digest, json.dumps(legs))).fetchone()
+            if previous:
+                merged = json.loads(previous["legs"])
+                for old, new in zip(merged, legs, strict=True):
+                    if (new.get("confirmed_at") or 0) > (old.get("confirmed_at") or 0):
+                        old["confirmed_at"] = new["confirmed_at"]
+                self._conn.execute("""UPDATE pilot_decisions SET legs=?,first_at=min(first_at,?),
+                    last_at=max(last_at,?),repeats=repeats+1 WHERE decision_id=?""",
+                    (json.dumps(merged), now, now, previous["decision_id"]))
+                return
         self._conn.execute("""INSERT INTO pilot_decisions
           (episode_id,attempt_id,mode,status,reason,config_hash,first_at,last_at,repeats,match_name,market,books,legs)
           VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?) ON CONFLICT DO UPDATE SET
@@ -2533,8 +2554,9 @@ class PilotStore:
     def decision(self, *args):
         with self._lock:
             try:
-                self._decision_tx(*args)
-            except (sqlite3.Error, TypeError, ValueError, KeyError):
+                with self._sync_transaction():
+                    self._decision_tx(*args)
+            except (sqlite3.Error, PilotUnavailableError, TypeError, ValueError, KeyError):
                 self._history_error()
 
     def record_revalidation(self, rv: Mapping[str, Any]) -> None:
@@ -2716,7 +2738,8 @@ class PilotStore:
     def pending_submits(self):
         with self._lock:
             return [dict(row) for row in self._conn.execute(
-                "SELECT i.*, a.leg1_bt_op_id FROM pilot_submit_intents i JOIN pilot_attempts a USING(attempt_id) "
+                "SELECT i.*, a.leg1_bt_op_id,r.binding FROM pilot_submit_intents i JOIN pilot_attempts a USING(attempt_id) "
+                "LEFT JOIN pilot_finance_v1_reservations r ON r.reservation_id=a.attempt_id "
                 "WHERE i.outcome IS NULL"
             )]
 
@@ -2751,7 +2774,7 @@ class PilotStore:
                 f"SELECT * FROM ({_INCIDENT_HISTORY}) ORDER BY observed_at,leg,accepted_cents,"
                 "exposure_upper_cents IS NULL,exposure_upper_cents"))
 
-    def _finance_blockers_tx(self):
+    def _finance_blockers_tx(self, grant=None):
         db = self._conn
         blockers = []
         if db.execute("SELECT 1 FROM pilot_finance_v1_crashes LEFT JOIN pilot_finance_v1_resolutions "
@@ -2771,9 +2794,23 @@ class PilotStore:
                     OR a.halt_triggered IS NOT 1 OR i.observed_cents IS NOT NULL
                     OR r.reservation_id IS NOT NULL) LIMIT 1""").fetchone():
             blockers.append("exposure_unknown")
-        if db.execute("SELECT 1 FROM pilot_finance_v1_reservations LIMIT 1").fetchone():
-            # No issuer, approved market or final press authority in this wave.
-            # Even a successfully consumed reservation conveys no dispatch right.
+        if grant is not None:
+            p = grant.approval
+            row = db.execute("""SELECT r.*,a.leg1_bookmaker,a.leg2_bookmaker FROM pilot_finance_v1_reservations r
+                JOIN pilot_attempts a ON a.attempt_id=r.reservation_id
+                JOIN pilot_config c ON c.active_attempt_id=r.reservation_id
+                WHERE a.mode='LIVE' AND a.status='IN_PROGRESS' AND a.execution_id=?
+                AND c.live_enabled=1 AND c.dry_run=0 AND c.halted=0 AND c.allow_unverified_pilot=0""",
+                ("pilot-" + grant.attempt_id,)).fetchone()
+            if (not row or row["reservation_id"] != grant.attempt_id or row["binding"] != grant.binding
+                    or row["approval_id"] != p["approval_id"]
+                    or row["one_shot_token_digest"] != p["one_shot_token_digest"]
+                    or (row["leg1_bookmaker"], row["leg2_bookmaker"]) != p["pair"]
+                    or not p["issued_at"] <= row["reserved_at"] <= self._now() < p["expires_at"]
+                    or db.execute("SELECT 1 FROM pilot_finance_v1_reservations WHERE reservation_id<>?",
+                                  (grant.attempt_id,)).fetchone()):
+                blockers.append("approval_mismatch")
+        elif db.execute("SELECT 1 FROM pilot_finance_v1_reservations LIMIT 1").fetchone():
             blockers.append("one_shot_consumed")
         if is_pilot_env_live_allowed():
             # The deployed process must not reach the legacy simulator path
@@ -2803,24 +2840,24 @@ class PilotStore:
         if not self._read_config_tx().halted:
             self._write_halt_tx(PilotAnomalyCode.UNCERTAIN.value, "external_overfill", now, aid)
 
-    def submit_block(self, opportunity_id, exposure, stakes, *, phase="LEG1"):
+    def submit_block(self, opportunity_id, exposure, stakes, *, phase="LEG1", grant=None):
         if not isinstance(opportunity_id, str) or not opportunity_id.strip():
             return "missing_opportunity_id"
         key = hashlib.sha256(opportunity_id.strip().encode()).hexdigest()
         with self._lock:
-            if blockers := self._finance_blockers_tx():
+            if blockers := self._finance_blockers_tx(grant):
                 return blockers[0]
             if self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE opportunity_hash=? AND phase=?",
                                   (key, phase)).fetchone():
                 return "duplicate_submit"
             if self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE outcome IS NULL").fetchone():
                 return "pending_submit"
-            return self.exposure_block(exposure, stakes)
+            return self.exposure_block(exposure, stakes, grant=grant)
 
-    def exposure_block(self, exposure, stakes):
+    def exposure_block(self, exposure, stakes, *, grant=None):
         # Also used after claim: the active attempt's own intent is not a duplicate.
         with self._lock:
-            if blockers := self._finance_blockers_tx():
+            if blockers := self._finance_blockers_tx(grant):
                 return blockers[0]
         policy = self.live_policy()
         limits = {b: r['exposure_eur'] * 100 for b, r in policy['books'].items()}
@@ -2837,14 +2874,20 @@ class PilotStore:
                 return "exposure_limit:" + scope
         return ""
 
-    def claim_submit(self, attempt_id, opportunity_id, phase, intent_id, cents, submitted_at):
+    def claim_submit(self, attempt_id, opportunity_id, phase, intent_id, cents, submitted_at,
+                     *, grant=None, check_finance=None):
         """One irrevocable dispatch claim. Only the single active pilot can acquire it."""
         key = hashlib.sha256(opportunity_id.strip().encode()).hexdigest()
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
-                if blockers := self._finance_blockers_tx():
+                if blockers := self._finance_blockers_tx(grant):
                     raise PilotConflictError(blockers[0])
+                if grant is not None:
+                    if (attempt_id != grant.attempt_id or cents != 100
+                            or intent_id != f"pilot-{attempt_id}:{phase}" or check_finance is None):
+                        raise PilotConflictError("approval_mismatch")
+                    check_finance()
                 cfg = self._read_config_tx()
                 attempt = self._conn.execute(
                     "SELECT * FROM pilot_attempts WHERE attempt_id=? AND mode='LIVE' AND status='IN_PROGRESS'",
@@ -2958,12 +3001,13 @@ class PilotStore:
                 self._conn.rollback()
                 raise
 
-    def _require_one_shot_tx(self, pair, ts):
+    def _require_one_shot_tx(self, pair, ts, *, armed=False):
         """Preserve OFF and quota vetoes before examining the old financial facts."""
         cfg = self._read_config_tx()
         if blockers := self._finance_blockers_tx():
             raise PilotConflictError(blockers[0])
-        if is_pilot_env_live_allowed(self._env) or cfg.live_enabled or cfg.dry_run or cfg.allow_unverified_pilot:
+        if (is_pilot_env_live_allowed(self._env) != armed or cfg.live_enabled != armed
+                or cfg.dry_run or cfg.allow_unverified_pilot):
             raise PilotConflictError("approval_invalid")
         if cfg.halted:
             raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])

@@ -14,8 +14,30 @@
   a `preflight=financial_approval/v1`. `submit_leg` opakuje plán bez poverenia. Súhlas, revíziu,
   obe účtové trasy, STOP, metriky a čas overuje broker lokálne. Bez nezávislého zdroja, schválenej
   dvojice a trhu je podanie uzavreté. DRY tieto oprávnenia nezískava.
+- Interné RPC `financial_projection` vracia overený plán, ID pokusu, projekciu súhlasu s názvami
+  kancelárií pilota, prípustné výsledky a zostávajúce náklady na obe nohy. Tajomstvo ostáva u brokera.
+  `one_shot_reservation/v1` sa spotrebuje v tej istej transakcii ako pokus. PLAN vzniká až po
+  potvrdení rezervácie a nesmie mať skorší čas. Uchová odtlačok
+  `event.reservation_binding` a `event.net_terms`. Na obe nohy platí jediná rezervácia 100 + 100 centov;
+  odmietnutie, polnoc, vratka, reštart ani ACK ju neobnovia. Ukončenie pokusu vždy vypne LIVE.
+  Pred stiskom broker nezávisle číta aj aktuálny zámer, STOP, incidenty a generáciu pádu.
+- Pri zapnutí, rezervácii, oboch zámeroch a povolení stisku musí byť doložená disponibilita oboch
+  účtov. Samotné `adjust`, neznámy údaj či otvorený spor nestačí. Denný limit v Bratislave zahŕňa
+  realizované straty, náklady a zvyšné riziko. Odpis nahradí vlastnú rezervu iba raz. Čakajúci kredit
+  zostáva otvorený. Vyššia hranica tej istej nohy pridá iba prebytok; rozpor znamená `exposure_unknown`.
+- `overfill_incident/v1` uchová celé externé plnenie a vynúti HALT aj pri prekročení o cent.
+  Viazaný doklad z histórie s vyšším vkladom aj horším kurzom dokladá odpis a nutnosť ručnej
+  kontroly. Neprizná ochranu ani nepovolí ďalší stisk. Prijatie pred stiskom je neplatný dôkaz.
+  `crash_barrier/v1` vzniká pri obnove pred uvoľnením pokusu. ACK nerieši generáciu. Výslovná
+  kontrola žurnálu, oboch nôh, dokladov a uzavretej knihy s nulovou expozíciou ju môže uzavrieť
+  bez zapnutia režimu. Ak ostal len PLAN, operátor po overení absencie zámerov a pohybov
+  výslovne zaznamená `ExecutionStateMachine.abort` a až potom volá `resolve_pre_dispatch_crash`.
+  Reštart ho nenahradí. Pochybnosti, otvorená operácia alebo chýbajúci doklad blokujú ďalší pokus.
 
-- Brána pilota viaže oba celoeurové vklady na výbery aj pri zmene poradia. Rezervácia, plán a príprava používajú tú istú dvojicu. DRY uprednostňuje čisté minimum, potom ROI. Nový plán LIVE uchová `pilot_min_roi_bp`; po plnom prijatí zostáva prvá suma aj kurz pevný. Pri čerstvom druhom kurze sa spomedzi prípustných súm vyberá najvyššie ROI, potom čisté minimum. Platí `čisté minimum v centoch × 10000 ≥ prah v bp × súčet centov`. Zmena sumy vyžaduje overenú prípravu v existujúcom limite pokusov. Audit odlišuje plán, pozorovanú prípravu a prijatie.
+- Brána pilota viaže oba celoeurové vklady na výbery aj pri zmene poradia. DRY uprednostňuje čisté minimum,
+  potom ROI. LIVE uchová `pilot_min_roi_bp`. Dispečer, brána, prepočet s pevnou prijatou prvou nohou
+  a čerstvou cenou druhej aj kniha vyžadujú pre každý `net_outcome/v1` po odpočítaní nákladov
+  `net > 0` a `net × 10000 ≥ prah v bp × súčet vkladov`. Neznámy náklad alebo výsledok blokuje.
 - Pri [znovuotvorení vyrovnaného importu](redesign-bettracker-api.md#kontá-a-účtovanie) musí pôvodné vyrovnanie pokrývať celú prijatú istinu aj po `correct`. Nová časť nesmie doplniť chýbajúce krytie (`409`). Plný reverz aj následné rozdelenie zachovávajú `open_cost + settled_cost = accepted_minor`. Nesúlad v staršej knihe blokuje pilot cez `invalid_ticket_split`; čítanie ani reštart nevytvárajú účtovné položky.
 - Smerová kontrola pilota: `PilotLedgerBridge.open_positions()` zachováva neisté podania, rezervácie aj každý nerozhodnutý zvyšok prijatého tiketu. `open_minor` je `open_cost_cents` po odpočítaní účinných rozhodnutí čakajúcich na kredit. Tie zostávajú vo finančnom limite. Samotné `result` nedokazuje uzavretie. Pri nejasnom párovaní sa podanie blokuje. Historická ochrana zostáva aj po uzavretí; druhá noha vyžaduje celú otvorenú prvú nohu.
 - BetTracker v2 pri [novom `close`](redesign-bettracker-api.md#kontá-a-účtovanie) overuje v transakcii zápisu každý prijatý tiket zvlášť: kladná `tickets.accepted_minor` sa musí rovnať `SUM(entries.settled_cost)` vrátane záporných položiek storna. Aktívny `reopen_pending` blokuje uzavretie aj po administratívnom vyriešení kontroly. Rovnaké podmienky platia pre `allowed_actions` a atribúciu. Opakovanie úspešného príkazu vracia uložený výsledok.

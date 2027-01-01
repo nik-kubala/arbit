@@ -529,7 +529,7 @@ class OneShotTests(unittest.TestCase):
             with self.subTest(stage="multiple"):
                 self._assert_unknown(store)
 
-    def _manual_verdict(self, action="reject", attempted=None, **observed):
+    def _manual_verdict(self, action="reject", attempted=None, intermediate=(), **observed):
         _reserve(self.store)
         _claim(self.store)
         fact = self.bridge.record_submit_uncertain(PilotUncertainRecord(
@@ -550,6 +550,9 @@ class OneShotTests(unittest.TestCase):
                 expected=expected, data=dict(data,
                     evidence=dict(type="operator_receipt", reference=ref, at_us=self.us()))))
 
+        for i, observation in enumerate(intermediate):
+            apply("unknown", f"intermediate-{i}", op=fact.op_id, ticket=fact.ticket_id,
+                  reason="pending", effective_us=self.us(), **observation)
         verdict = (dict(reason="refused", effective_us=self.us()) if action == "reject" else
                    dict(external_id="first", accepted_minor=100, accepted_odds="2.1", accepted_us=self.us()))
         if attempted is not None:
@@ -563,6 +566,25 @@ class OneShotTests(unittest.TestCase):
             apply("resolve_review", f"review-{i}", review=review, reason="checked")
         self.assertEqual(self.bridge.financial_risk(), (0, 0 if action == "reject" else 100))
         return fact
+
+    def test_intermediate_observations_survive_manual_acceptance_and_ack(self):
+        for middle, expected in (
+            (dict(observed={"accepted_minor": 135}), None),
+            (dict(observed={"external_id": "different"}), None),
+            (dict(attempted_minor=150), None),
+            (dict(upper_minor=160), (0, 160)),
+            (dict(observed={"accepted_minor": 100}), (0, 100)),
+        ):
+            with self.subTest(middle=middle):
+                self._fresh_files()
+                self._manual_verdict("accept", submitted_us=self.us(),
+                                     intermediate=(middle, dict(upper_minor=100)))
+                self.store.update_config({"acknowledge_halt": True})
+                with PilotStore(self.path, clock=lambda: self.now) as peer:
+                    if expected is None:
+                        self._assert_unknown(peer)
+                    else:
+                        self.assertEqual(self.bridge.one_shot_risk(peer), expected)
 
     def test_manual_verdict_cannot_change_attempted_amount(self):
         for action in ("accept", "reject"):

@@ -618,6 +618,7 @@ def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
                 "logged_in": True,
                 "healthy": True,
                 "checked_at": now_ts,
+                "currency": "EUR",
                 "balance_minor": 10_000,
                 "detail": "ok",
             },
@@ -634,6 +635,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         self.enterContext(lab_rules())
         self.enterContext(patch("surebet.execution.adapters.submit_trace.APPROVED_STORNO_RESERVE_S", 2))
         self.enterContext(patch.object(EXEC_BROKER.ExecBrokerHandler, "_financial_check", return_value=None))
+        self.enterContext(patch.object(PilotEngine, "_micro_grant", return_value=None))
 
     def test_unverified_receipt_never_publishes_live_readiness(self):
         from types import SimpleNamespace

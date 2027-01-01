@@ -265,6 +265,58 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(decisions, [("AUTO", "ENDED", "price_changed", NOW)])
         self.assertFalse(self.engine.executed)
 
+    def test_terminal_class_and_order_keep_original_confirmation(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        store = self.engine.store = self.enterContext(PilotStore(root + "/pilot.db"))
+        for n, (cause, state) in enumerate((("price_changed", "ENDED"), ("censored_close", "CENSORED"),
+                                             ("stream_unavailable", "INTERRUPTED"))):
+            row = candidate(str(n))
+            for i, leg in enumerate(row["legs"]):
+                leg.update(confirmed_at=NOW-3+i, outcome=("over", "under")[i], extra="private-marker")
+            self.disp.enqueue_ended(dict(row, invalid_at=NOW, end_cause=cause))
+            self.disp._record_ended(self.disp._ended)
+            self.disp._ended.clear()
+            record, = store.history(status=state)["rows"]
+            self.assertEqual([x["confirmed_at"] for x in record["legs"]], [NOW-3, NOW-2])
+            self.assertEqual([x["direction"] for x in record["legs"]], ["over", "under"])
+            self.assertNotIn("private-marker", str(record))
+
+    def test_repeated_detections_keep_latest_real_observation(self):
+        store = self.engine.store = self._history_store()
+        row = candidate()
+        for at in (NOW-4, NOW-2, NOW-3):
+            for leg in row["legs"]:
+                leg.update(confirmed_at=at)
+            self.disp._decision(row, "AUTO", "DETECTED", "", at)
+        saved, = store.history()["rows"]
+        self.assertEqual((saved["first_at"], saved["last_at"], saved["repeats"]), (NOW-4, NOW-2, 3))
+        self.assertEqual([x["confirmed_at"] for x in saved["legs"]], [NOW-2, NOW-2])
+        row["legs"][0].update(confirmed_at=None)
+        row["legs"][1].update(confirmed_at=NOW-1)
+        self.disp._decision(row, "AUTO", "DETECTED", "", NOW)
+        saved, = store.history()["rows"]
+        self.assertEqual([x["confirmed_at"] for x in saved["legs"]], [NOW-2, NOW-1])
+        row["legs"][0].update(price=3.25)
+        self.disp._decision(row, "AUTO", "DETECTED", "", NOW+1)
+        changed, original = store.history()["rows"]
+        self.assertEqual((changed["repeats"], original["repeats"]), (1, 4))
+        self.assertEqual(changed["episode_id"], original["episode_id"])
+        self.assertIsNone(changed["legs"][0]["confirmed_at"])
+
+    def test_skip_counts_and_price_loss_taxonomy(self):
+        store = self._history_store()
+        row = candidate()
+        for confirmed in (NOW-2, NOW-1):
+            row["legs"][0]["confirmed_at"] = confirmed
+            self.disp._decision(row, "AUTO", "SKIP", "inactive", NOW)
+        skip, = store.history()["rows"]
+        self.assertEqual(skip["repeats"], 2)
+        for cause in ("below_threshold", "price_moved_unprofitable"):
+            self.disp.enqueue_ended(dict(row, invalid_at=NOW, end_cause=cause))
+        self.disp._record_ended(self.disp._ended)
+        self.disp._ended.clear()
+        self.assertEqual(len(store.history(status="ENDED")["rows"]), 2)
+
     def test_live_cannot_use_unpublished_or_disabled_books(self):
         self.engine.mode = "live"
         for field in ("publication_verified", "actionable_until", "actionable", "revalidation"):
@@ -364,6 +416,15 @@ class DispatchTests(unittest.TestCase):
         self.disp.process_batch([row('lower',2.04,12), row('higher',2.08,1)],
                                 now_ts=NOW, is_current=lambda k: True)
         self.assertEqual(self.engine.executed, [('higher',NOW)])
+
+    def test_live_dispatch_uses_net_terms_before_ranking(self):
+        from types import SimpleNamespace
+        self.engine.mode = "live"
+        self.engine._micro_grant = lambda: SimpleNamespace(
+            terms={"outcomes": ["leg1", "leg2"], "fees": None})
+        self.disp.process_batch([published()], now_ts=NOW, is_current=lambda _: True)
+        self.assertFalse(self.engine.executed)
+        self.assertIn("fees_unknown", self.reasons().values())
 
     def test_reserved_live_defer_no_global_cooldown(self):
         self.engine.mode = "live"

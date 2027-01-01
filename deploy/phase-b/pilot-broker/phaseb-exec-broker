@@ -114,6 +114,7 @@ SPA_PARK_TIMEOUT_S: float = 2.0
 ALLOWED_OPS: frozenset[str] = frozenset(
     (
         "health",
+        "financial_projection",
         "warm_status",
         "warm_sync",
         "warm_teardown",
@@ -4113,6 +4114,14 @@ class ExecBrokerHandler:
                 if (self._starting_attempt or self._cleanup_in_flight) and op not in ("health", "warm_status"):
                     if op != "warm_sync" or self._active_attempt_id is None:
                         return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
+
+        if op == "financial_projection":
+            if set(req) != {"op"} or self._financial is None or not self._financial_clear():
+                return _json_err(409, self._financial_error, "Finančná kontrola odmietla pokus.")
+            try:
+                return self._financial.check()
+            except financial_preflight.PreflightDenied as exc:
+                return _json_err(409, exc.reason_code, "Finančná kontrola odmietla pokus.")
 
         if op == "health":
             return {
