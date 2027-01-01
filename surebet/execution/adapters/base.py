@@ -5806,12 +5806,14 @@ class BaseBrowserExecutionAdapter:
         *,
         pre_click_alerts: Optional[frozenset[str]] = None,
         strict_refund: bool = False,
+        check_budget: Callable[[], None] | None = None,
     ) -> Optional[tuple[str, str]]:
         """Detect explicit rejection/error banners ONLY (NEVER scan unconstrained betslip text!)."""
         def visible_texts(selector):
             nodes = refund_nodes(self._driver, selector) if strict_refund else self._driver.query_all(selector)
             for el in nodes:
-                visible = refund_visible(el, error_scan=(selector, nodes)) if strict_refund else el.is_visible()
+                visible = (refund_visible(el, error_scan=(selector, nodes), check_budget=check_budget)
+                           if strict_refund else el.is_visible())
                 if visible:
                     yield _norm_text(refund_text(el, inner=True) if strict_refund else el.inner_text())
 
@@ -5820,7 +5822,7 @@ class BaseBrowserExecutionAdapter:
                 if not txt:
                     continue
                 low = txt.casefold()
-                if any(phrase in low for phrase in _BENIGN_ODDS_ACCEPT_PHRASES):
+                if not strict_refund and any(phrase in low for phrase in _BENIGN_ODDS_ACCEPT_PHRASES):
                     continue
                 return sel, sanitize_text(txt)
 
@@ -5833,6 +5835,14 @@ class BaseBrowserExecutionAdapter:
                 if not txt:
                     continue
                 low = txt.casefold()
+                if strict_refund:
+                    # A generic alert can conflict with a refund without being
+                    # a known rejection. Never infer a refusal from such text.
+                    if pre_click_alerts is not None and low in pre_click_alerts:
+                        raise StornoConfirmationError("refund_conflict")
+                    if any(pat.lower() in low for pat in patterns):
+                        return sel, sanitize_text(txt)
+                    raise StornoConfirmationError("refund_conflict")
                 if pre_click_alerts is not None and low in pre_click_alerts:
                     continue
                 if any(phrase in low for phrase in _BENIGN_ODDS_ACCEPT_PHRASES):
@@ -7756,10 +7766,11 @@ class BaseBrowserExecutionAdapter:
                     check_budget=check_row,
                 )
 
-            def rejection():
+            def rejection(until: float):
                 return self._inspect_error_banner(
                     self._selectors.storno_error_banner, self._selectors.storno_reject_patterns,
                     pre_click_alerts=pre_storno_alerts, strict_refund=pilot,
+                    check_budget=(lambda: check_observation_budget(until)) if pilot and deadline is not None else None,
                 )
 
             def check_session():
@@ -7834,7 +7845,7 @@ class BaseBrowserExecutionAdapter:
                         check_session()
                         recheck_arm()
                         check_observation_budget(conf_deadline)
-                    error = rejection()
+                    error = rejection(conf_deadline)
                     if error and candidates:
                         raise StornoConfirmationError("refund_conflict")
                     if error:
@@ -7927,8 +7938,12 @@ class BaseBrowserExecutionAdapter:
                         # detachment here is terminal; never re-prepare it.
                         if refreshes:
                             check_session()
-                            if read_ticket(conf_deadline, require_present=True) is not None or rejection():
+                            if read_ticket(conf_deadline, require_present=True) is not None:
                                 raise BrowserDriverError("storno_confirm_target_unverified")
+                        # The slot may have filled during the ticket read or target preparation.
+                        if pilot and rejection(conf_deadline):
+                            raise BrowserDriverError("storno_confirm_target_unverified")
+                        if refreshes:
                             recheck_arm()
                         current = visible_confirmations()
                         if len(current) != 1:
@@ -8026,7 +8041,7 @@ class BaseBrowserExecutionAdapter:
                 nonlocal observed_rejection
                 if refreshes:
                     check_session()
-                error = rejection()
+                error = rejection(proof_deadline)
                 if observed_rejection and error != observed_rejection:
                     raise StornoConfirmationError("refund_conflict")
                 observed_rejection = error
@@ -8101,7 +8116,7 @@ class BaseBrowserExecutionAdapter:
             def read_ledger():
                 if refreshes > ledger_start:
                     check_session()
-                    if rejection() or cancelled_proof is None:
+                    if rejection(ledger_deadline) or cancelled_proof is None:
                         raise StornoConfirmationError("refund_conflict")
                     # Before navigation the receipt is part of the same view.
                     # After navigation never go back to reconstruct a proof.
@@ -8110,6 +8125,8 @@ class BaseBrowserExecutionAdapter:
                     check_observation_budget(ledger_deadline)
                 credit = self._read_ledger_credit_proof(clean_tid, observed_at=self._now(observation_override))
                 empty = ledger_read and credit is None and self._complete_empty_ledger(clean_tid)
+                if pilot and cancelled_proof is not None and rejection(ledger_deadline):
+                    raise StornoConfirmationError("refund_conflict")
                 return credit, empty
 
             if cancelled_proof is None:

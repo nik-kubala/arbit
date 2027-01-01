@@ -1158,7 +1158,9 @@ def refund_text(row: Any, *, inner: bool = False) -> str:
 _EMPTY_BANNER_STYLES = {
     "content": "normal", "background-image": "none", "border-image-source": "none",
     "box-shadow": "none", "transform": "none", "list-style-image": "none",
+    "outline-style": "none", "filter": "none", "animation-name": "none",
 }
+_BANNER_SPACING = ("padding-left", "padding-right", "margin-left", "margin-right", "margin-top", "margin-bottom")
 
 
 def _refund_styles(driver, node_id: int, *, banner: bool = False) -> dict[str, str]:
@@ -1170,7 +1172,8 @@ def _refund_styles(driver, node_id: int, *, banner: bool = False) -> dict[str, s
         if not isinstance(item, Mapping) or type(item.get("name")) is not str or type(item.get("value")) is not str:
             raise StornoConfirmationError("refund_conflict")
         key = item["name"].lower()
-        if key in ("display", "visibility", "opacity") or (banner and key in _EMPTY_BANNER_STYLES):
+        if key in ("display", "visibility", "opacity") or (banner and (
+                key in _EMPTY_BANNER_STYLES or key in _BANNER_SPACING)):
             if key in values or not item["value"].strip():
                 raise StornoConfirmationError("refund_conflict")
             values[key] = item["value"].strip().lower()
@@ -1228,44 +1231,76 @@ def _has_hidden_ancestor(row, driver, node_id: int) -> bool:
     return False
 
 
-def _flat_banner_box(box: Mapping) -> bool:
-    """A rounded CDP width/height of zero alone does not imply zero area."""
+def _flat_banner_box(box: Mapping, styles: Mapping) -> bool:
+    """Prove zero painted area. Spacing must agree with the computed CSS."""
     width, height = box.get("width"), box.get("height")
     if type(width) is not int or type(height) is not int or min(width, height) != 0:
         return False
     for key in ("border", "padding", "content", "margin"):
         quad = box.get(key)
-        if type(quad) is not list or len(quad) != 8 or quad != box["border"]:
+        if type(quad) is not list or len(quad) != 8:
             return False
         try:
             if any(type(n) not in (int, float) or not math.isfinite(n) for n in quad):
                 return False
         except OverflowError:
             return False
+    spacing = [styles.get(k, "") for k in _BANNER_SPACING]
+    if not all(re.fullmatch(r"-?[0-9]+(?:\.[0-9]+)?px", v) for v in spacing):
+        return False
+    pl, pr, ml, mr, mt, mb = (float(v[:-2]) for v in spacing)
+    if min(pl, pr) < 0 or pl + pr > width:
+        return False
+
+    def rect(left, top, right, bottom):
+        return [left, top, right, top, right, bottom, left, bottom]
+
     x, y, right, _, _, bottom, _, _ = box["border"]
     return (right - x == width and bottom - y == height
-            and box["border"] == [x, y, right, y, right, bottom, x, bottom])
+            and box["border"] == box["padding"] == rect(x, y, right, bottom)
+            and box["content"] == rect(x + pl, y, right - pr, bottom)
+            and box["margin"] == rect(x - ml, y - mt, right + mr, bottom + mb))
 
 
-def _empty_refund_banner(row, error_scan, attrs, styles, box) -> bool:
+def _passive_banner_attributes(pairs: list[tuple[str, str]]) -> bool:
+    """Allow presentation and live-region metadata, never labels, actions or status fields."""
+    if not pairs or len(dict(pairs)) != len(pairs):
+        return False
+    for key, value in pairs:
+        if key in ("class", "id", "data-test", "data-atid"):
+            if key.startswith("data-") and "error" not in value:
+                return False
+            # A class or identifier can itself carry a state or control marker.
+            words = re.split(r"[\W_]+", re.sub(r"(?<=[a-z])(?=[A-Z])", " ", value).casefold())
+            if set(words).intersection(
+                    REVERSED_CREDIT_STATUSES | PENDING_CREDIT_STATUSES |
+                    {"refused", "rejected", "failed", "denied", "cancelled", "status", "button", "btn",
+                     "confirm", "submit", "receipt", "ledger", "debit"}):
+                return False
+        elif key == "aria-relevant":
+            tokens = value.split()
+            if not tokens or (tokens != ["all"] and set(tokens) - {"additions", "removals", "text"}):
+                return False
+        elif key != "style" and (key, value) not in {
+                ("role", "alert"), ("aria-live", "assertive"), ("aria-live", "polite"),
+                ("aria-atomic", "true"), ("aria-atomic", "false")}:
+            return False
+    return True
+
+
+def _empty_refund_banner(row, error_scan, attrs, styles, box, check_budget) -> bool:
     """Prove a collapsed passive error slot, never a control or receipt."""
     from .cdp import _SessionNode
 
     selector, candidates = error_scan
     driver, node_id = _refund_cdp_node(row)
     root = row._root if isinstance(row, _SessionNode) else driver._cached_root_id
-    if (type(root) is not int or root <= 0 or not _flat_banner_box(box)
-            or styles["display"] not in ("block", "inline")
+    if (type(root) is not int or root <= 0 or not _flat_banner_box(box, styles)
+            or styles["display"] not in ("block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid")
             or any(styles.get(k) != v for k, v in _EMPTY_BANNER_STYLES.items())):
         return False
-    # No extra labels, status, action or identity fields. CSS class markers
-    # must be the exact class selected by the rejection scan.
-    markers = {("role", "alert"), ("aria-live", "assertive"),
-               ("data-test", "storno-error"), ("data-atid", "storno-error")}
-    if selector.startswith("."):
-        markers.add(("class", selector[1:]))
     pairs = list(zip(attrs[::2], attrs[1::2]))
-    if not pairs or len(set(attrs[::2])) != len(pairs) or not set(pairs) <= markers:
+    if not _passive_banner_attributes(pairs):
         return False
 
     def describe():
@@ -1287,23 +1322,37 @@ def _empty_refund_banner(row, error_scan, attrs, styles, box) -> bool:
     first = describe()
     tag = first["localName"]
     attributes = "".join(f' {k}="{v}"' for k, v in pairs)
-    # The description can omit whitespace. Check the exact serialization,
-    # then membership in the original document and stability across reads.
-    if _refund_html((driver, node_id)) != f"<{tag}{attributes}></{tag}>":
+    # Blink omits whitespace from describeNode. Only a bounded storno
+    # observation may corroborate literal HTML whitespace on the pinned node.
+    html = _refund_html((driver, node_id))
+    start, end = f"<{tag}{attributes}>", f"</{tag}>"
+    if not html.startswith(start) or not html.endswith(end):
         return False
+    content = html[len(start):-len(end)]
+    if content and (check_budget is None or content.strip(" \t\r\n")):
+        return False
+    if check_budget is not None:
+        check_budget()
     if _refund_styles(driver, node_id, banner=True) != styles:
         return False
     current = _refund_dom_read(driver, "DOM.getBoxModel", nodeId=node_id).get("model")
-    if current != box or not _flat_banner_box(current):
+    if current != box or not _flat_banner_box(current, styles):
+        return False
+    if _refund_html((driver, node_id)) != html:
         return False
     # A new nonempty sibling must not disappear behind the original scan.
     members = _refund_dom_read(driver, "DOM.querySelectorAll", nodeId=root, selector=selector)
     pinned = [_refund_cdp_node(candidate) for candidate in candidates]
-    return ((driver, node_id) in pinned and pinned == [(driver, n) for n in _refund_node_ids(members)]
-            and describe() == first and _refund_cdp_node(row) == (driver, node_id))
+    if ((driver, node_id) not in pinned or pinned != [(driver, n) for n in _refund_node_ids(members)]
+            or describe() != first or _refund_cdp_node(row) != (driver, node_id)):
+        return False
+    if check_budget is not None:
+        check_budget()
+    return True
 
 
-def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = None) -> bool:
+def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = None,
+                   check_budget: Callable[[], None] | None = None) -> bool:
     """A read failure cannot hide a conflicting dialog or prove visibility."""
     from ..adapters.driver import PlaywrightElement
 
@@ -1338,7 +1387,7 @@ def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = N
     if not isinstance(box, Mapping) or any(type(box.get(k)) is not int or box[k] < 0 for k in ("width", "height")):
         raise StornoConfirmationError("refund_conflict")
     if not box["width"] or not box["height"]:
-        if error_scan is not None and _empty_refund_banner(row, error_scan, attrs, values, box):
+        if error_scan is not None and _empty_refund_banner(row, error_scan, attrs, values, box, check_budget):
             return False
         raise StornoConfirmationError("refund_conflict")
     quad = box.get("border")

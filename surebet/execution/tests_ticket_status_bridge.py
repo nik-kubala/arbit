@@ -3,6 +3,7 @@ import importlib.machinery
 import importlib.util
 import json
 import socket
+import time
 import unittest
 from dataclasses import replace
 from decimal import Decimal
@@ -504,7 +505,7 @@ def _synthetic_refund(book, ticket, cents, cancelled_at, case):
 
 
 class RefundDOM(unittest.TestCase):
-    """Run both real selector unions against local HTML. No routes, profiles or actions."""
+    """Run both real selector unions and synthetic storno on offline local HTML only."""
 
     @classmethod
     def setUpClass(cls):
@@ -749,6 +750,163 @@ class RefundDOM(unittest.TestCase):
                     except StornoConfirmationError:
                         self.fail("An empty placeholder blocked inspection of the rest of the banners")
                     self.assertEqual(result, (selector, "refused") if refused else None)
+
+    def _cancel_cdp(self, book, html, *, after_confirm=""):
+        """Real CDP gestures and proof reads on about:blank; no account or navigation."""
+        self._render(book, html)
+        now = int(time.time())
+        self.page.evaluate("""([at, late]) => {
+            const receipt = document.querySelector('.ticket-receipt');
+            const credit = document.querySelector('.ledger-entry');
+            receipt.remove();
+            credit.remove();
+            receipt.dataset.cancelledAt = at - 2;
+            credit.dataset.confirmedAt = at - 1;
+            const ticket = document.createElement('div');
+            ticket.className = 'open-ticket-row';
+            Object.assign(ticket.dataset, {ticketId:'TT-123456', status:'open', stakeCents:'700'});
+            ticket.innerHTML = '<span data-storno-countdown>00:20</span>' +
+                               '<button type="button" data-storno-button>Storno</button>';
+            document.body.append(ticket);
+            window.presses = [0, 0];
+            ticket.querySelector('button').onclick = () => {
+                window.presses[0]++;
+                const confirm = document.createElement('button');
+                confirm.setAttribute('data-confirm-storno', '');
+                confirm.textContent = 'Potvrdiť storno';
+                document.body.append(confirm);
+                confirm.onclick = () => {
+                    window.presses[1]++;
+                    confirm.remove();
+                    ticket.replaceWith(receipt, credit);
+                    document.body.insertAdjacentHTML('beforeend', late);
+                };
+            };
+        }""", [now, after_confirm])
+        guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"},
+                                    kill_switch=KillSwitch(check_fn=lambda: False))
+        cls = FortunaSKAdapter if book == "FortunaSK" else NikeSKAdapter
+        native = cls(self._active(protocol_errors=[]), pilot_guard=guard)
+        health = SimpleNamespace(healthy=True, balance_minor=None)
+        with patch.object(native, "_navigate_to_tickets_view", return_value=(None, None)), \
+                patch.object(native, "_navigate_to_ledger_view", return_value=False), \
+                patch.object(native, "check_session_health", return_value=health):
+            result = native.cancel_leg_online("TT-123456", accepted_at=now-5, expected_refund_cents=700,
+                                             ticket_storno_deadline_at=now+20, dry_run=False, confirm_timeout_s=3.)
+        return self.page.evaluate("window.presses"), result
+
+    def test_passive_cdp_slots_allow_both_storno_presses_and_independent_proofs(self):
+        for book, html in (
+            ("FortunaSK", '<div role="alert"></div>'),
+            ("NikeSK", '<div role="alert"></div>'),
+            ("FortunaSK", '<div class="error-message" role="alert"></div>'),
+            ("FortunaSK", '<div class="error-message" role="alert" style="height:5px"></div>'),
+            ("FortunaSK", '<div role="alert" class="layout-X7 notice"></div>'),
+            ("FortunaSK", '<div id="err" role="alert"></div>'),
+            ("FortunaSK", '<div aria-atomic="true" role="alert"></div>'),
+            ("FortunaSK", '<div role="alert" aria-relevant="additions text"></div>'),
+            ("FortunaSK", '<div data-test="login-error"></div>'),
+            ("NikeSK", '<div data-atid="inline-error-slot"></div>'),
+            ("FortunaSK", '<style>div{display:flex}</style><div role="alert"></div>'),
+            ("FortunaSK", '<style>div{display:grid}</style><div role="alert"></div>'),
+            ("FortunaSK", '<style>div{margin:2px}</style><div role="alert"></div>'),
+            ("FortunaSK", '<style>div{padding-inline:4px}</style><div role="alert"></div>'),
+            ("FortunaSK", '<div role="alert"> </div>'),
+            ("NikeSK", '<div data-atid="storno-error" class="storno-error">\n\t</div>'),
+            ("FortunaSK", '<div role="alert" data-test="storno-error" class="alert-error slot" '
+                          'style="display:grid;margin:3px;padding-left:4px"> \t\n</div>'),
+        ):
+            with self.subTest(book=book, html=html):
+                presses, result = self._cancel_cdp(book, html)
+                self.assertEqual(presses, [1, 1], result.reason)
+                self.assertTrue(result.verified, result.reason)
+                self.assertEqual(result.status, StornoStatus.STORNO_CONFIRMED)
+                self.assertEqual(result.dual_proof.cancellation_proof.cancellation_ref, "CREF-TT")
+                self.assertEqual(result.dual_proof.ledger_refund.ledger_entry_id, "credit-A")
+
+    def test_cdp_storno_never_credits_meaningful_or_late_alerts(self):
+        for book, alert, late in (
+            ("FortunaSK", '<div role="alert">Storno failed</div>', False),
+            ("FortunaSK", '<div data-test="login-error">Error</div>', False),
+            ("NikeSK", '<div data-atid="storno-error">Refused</div>', True),
+            ("FortunaSK", '<div role="alert">Refund reversed</div>', True),
+            ("NikeSK", '<div class="error-message">Refund pending</div>', True),
+            ("FortunaSK", '<div role="alert" aria-label="refused"> </div>', False),
+            ("FortunaSK", '<div role="alert" title="refused"></div>', False),
+            ("FortunaSK", '<div role="alert" class="notice pending"></div>', False),
+            ("FortunaSK", '<div role="alert" data-status="reversed"></div>', False),
+            ("FortunaSK", '<div class="error-message" role="alert" style="height:0">refused</div>', False),
+            ("FortunaSK", '<div class="error-message" role="alert">refused</div>', False),
+        ):
+            with self.subTest(book=book, alert=alert, late=late):
+                slot = '<div role="alert"></div>'
+                presses, result = self._cancel_cdp(book, slot if late else slot + alert,
+                                                   after_confirm=alert if late else "")
+                self.assertEqual(presses, [1, int(late)])
+                self.assertFalse(result.verified)
+                self.assertIsNone(result.dual_proof)
+                self.assertIsNone(result.ledger_credit_proof)
+
+    def test_whitespace_corroboration_rejects_changes_and_expiry_before_either_decision(self):
+        for phase in (0, 1):
+            for change in ("whitespace", "text", "sibling", "expired"):
+                with self.subTest(phase=phase, change=change):
+                    self.page.set_content('<div role="alert"> </div>')
+                    driver = self._active(protocol_errors=[])
+                    slot, = refund_nodes(driver, '[role="alert"]')
+                    drv, state, cancel, *_ = self._cancel_fixture()
+                    query, send, changed = drv.query_all, driver._client.send, []
+
+                    def resolve(sel):
+                        if sel == '[role="alert"]' and state["storno_clicks"] and state["confirm_clicks"] == phase:
+                            return refund_nodes(driver, sel)
+                        return query(sel)
+
+                    def mutate(method, params=None, **kw):
+                        reply = send(method, params, **kw)
+                        if not changed and method == "DOM.getOuterHTML" and params["nodeId"] == slot._node_id:
+                            changed.append(True)
+                            if change == "expired":
+                                state["elapsed"] += 6.
+                            elif change == "sibling":
+                                self.page.evaluate("""document.body.insertAdjacentHTML('beforeend',
+                                                      '<div role="alert">Refused</div>')""")
+                            else:
+                                self.page.locator("div").evaluate("(el, text) => el.textContent = text",
+                                                                  "\t" if change == "whitespace" else "Refused")
+                        return reply
+
+                    drv.query_all = resolve
+                    with patch.object(driver._client, "send", mutate):
+                        result = cancel()
+                    self.assertTrue(changed)
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, phase))
+                    self.assertFalse(result.verified)
+                    self.assertIsNone(result.dual_proof)
+
+    def test_cdp_slot_filled_during_ticket_or_credit_read_blocks_the_decision(self):
+        for phase in (0, 1):
+            with self.subTest(phase=phase):
+                self.page.set_content('<div role="alert"></div>')
+                driver = self._active(protocol_errors=[])
+                drv, state, cancel, union, _, ledger = self._cancel_fixture()
+                query, filled = drv.query_all, []
+
+                def resolve(sel):
+                    if state["storno_clicks"]:
+                        if sel == '[role="alert"]':
+                            return refund_nodes(driver, sel)
+                        if not filled and state["confirm_clicks"] == phase and sel == (ledger if phase else union):
+                            self.page.locator("div").evaluate("el => el.textContent = 'Storno failed'")
+                            filled.append(True)
+                    return query(sel)
+
+                drv.query_all = resolve
+                result = cancel()
+                self.assertTrue(filled)
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, phase))
+                self.assertFalse(result.verified)
+                self.assertIsNone(result.dual_proof)
 
     def test_zero_area_cdp_banner_does_not_hide_content_or_controls(self):
         driver = self._active(protocol_errors=[])
