@@ -50,11 +50,12 @@ from typing import Any
 from ..bookmaker_registry import BOOK_KEYS, SK_BOOKS, account_access_stopped
 from ..inspector.redesign import bettracker_commands as _bt_cmd
 from ..inspector.redesign import bettracker_journal as _bt_journal
+from ..inspector.redesign import bettracker_receipts as _bt_receipts
 from ..inspector.redesign.bettracker_receipts import effective_decisions, has_pending_reopen
 from ..inspector.redesign.bettracker_views import submission_conflict, submission_rows
 from ..inspector.redesign.bettracker_store import BetError, _BOOK_ALIASES, _json
 from .journal import BalanceDeltaInsufficientError, ExecutionJournal, ExecutionState, StornoConfirmationError
-from .pilot_contracts import LIVE_CAPABILITIES, PilotConflictError, permits_leg
+from .pilot_contracts import LIVE_CAPABILITIES, PilotAnomalyCode, PilotConflictError, permits_leg
 from .pilot_store import OneShotReservation, OverfillIncident, PilotStore, SyncProof
 from .policy import bratislava_day_bounds
 from .storno import STORNO_MATRIX, canonical_bookmaker, get_storno_rule
@@ -1101,6 +1102,81 @@ class PilotLedgerBridge:
                 if journal.connection.in_transaction:
                     journal.connection.rollback()
 
+    @staticmethod
+    def _submit_debit_tx(db, attempt, phase, claim, *, reserved, parent):
+        """Bind one submit to its original external record and current receipt.
+
+        BT can commit before pilot metadata or ticket IDs. Match by the original
+        request, then require agreement with every identity already persisted.
+        No amount is added here: the ledger accounts for the debit and settlement.
+        """
+        leg = phase.lower()
+        requests = tuple(deterministic_pilot_uuid4(attempt["attempt_id"], leg + suffix)
+                         for suffix in ("_placed", "_unhedged", "_submit_uncertain"))
+        facts = db.execute("""SELECT e.seq,e.request_id,e.data,t.id,t.op,t.account,o.parent,a.book,
+                t.submission,t.accepted_minor,t.external_id,b.provider_state,b.decided_us,b.attempted_minor
+            FROM events e JOIN tickets t ON e.ticket=t.id JOIN accounts a ON t.account=a.id
+            JOIN operations o ON t.op=o.id LEFT JOIN attempts b ON b.ticket=t.id
+            WHERE e.request_id IN (?,?,?) AND e.kind='record_external'""", requests).fetchall()
+        external = attempt[leg + "_ticket_id"]
+        stake = attempt[leg + "_stake_cents"]
+        op = attempt["leg1_bt_op_id"] if phase == "LEG1" else None
+        ticket = attempt["leg1_bt_ticket_id"] if phase == "LEG1" else None
+        if not facts:
+            if (any(v is not None for v in (external, stake, op, ticket))
+                    or (claim and (claim["outcome"] != "REJECTED" or claim["observed_cents"] is not None))):
+                raise PilotLedgerError("exposure_unknown", "Missing ticket")
+            return None
+        if len(facts) != 1 or not claim:
+            raise PilotLedgerError("exposure_unknown", "Unbound ticket")
+        fact, = facts
+        if (fact["book"] != _CANON_TO_BT_BOOK.get(claim["bookmaker"])
+                or op not in (None, fact["op"]) or ticket not in (None, fact["id"])
+                or external not in (None, fact["external_id"]) or stake not in (None, fact["accepted_minor"])
+                or fact["parent"] != parent or fact["submission"] != fact["provider_state"]):
+            raise PilotLedgerError("exposure_unknown", "Conflicting ticket")
+        events = _bt_receipts._load_events(db, fact["id"])
+        verdicts = [e for e in events if e["_active"] and _bt_receipts._replay_kind(e)
+                    in ("accept", "reject", "not_submitted")]
+        if len(verdicts) != 1:
+            raise PilotLedgerError("exposure_unknown", "Missing or conflicting verdict")
+        verdict, = verdicts
+        proof = _bt_receipts._dep_evidence(verdict) or {}
+        original = json.loads(fact["data"])
+        observed = original.get("observed") or {}
+        uncertain = fact["request_id"] == requests[-1]
+        if (verdict["op"] != fact["op"] or verdict["account"] != fact["account"]
+                or verdict["effective_us"] != fact["decided_us"]
+                or proof.get("type") not in _STRONG_EVIDENCE_TYPES or not proof.get("reference")
+                or original.get("op") != fact["op"] or original.get("ticket") != fact["id"]
+                or original.get("submission") != ("unknown" if uncertain else "accepted")
+                or (uncertain and original.get("attempted_minor") != claim["cents"])):
+            raise PilotLedgerError("exposure_unknown", "Conflicting receipt")
+        if fact["submission"] == "rejected":
+            # Only a final receipt for an originally unobserved legacy timeout.
+            # The engine includes submission time even when no fill was seen.
+            unknown = [e["seq"] for e in events if e["_active"] and _bt_receipts._replay_kind(e) == "unknown"]
+            if (reserved or not uncertain or claim["outcome"] != "AMBIGUOUS_SUBMIT"
+                    or claim["observed_cents"] is not None or set(observed) - {"submitted_us"}
+                    or attempt["status"] != "MANUAL_INTERVENTION_REQUIRED" or not attempt["halt_triggered"]
+                    or attempt["finished_at"] is None or fact["attempted_minor"] != claim["cents"]
+                    or fact["external_id"] is not None or fact["accepted_minor"] is not None
+                    or unknown != [fact["seq"]] or verdict["kind"] != "reject" or verdict["seq"] <= fact["seq"]
+                    or verdict["effective_us"] < original["effective_us"]):
+                raise PilotLedgerError("exposure_unknown", "Unverified rejection")
+            return None
+        amount = fact["accepted_minor"]
+        if (fact["submission"] != "accepted" or claim["outcome"] == "REJECTED"
+                or _bt_receipts._replay_kind(verdict) != "accept"
+                or verdict["_data"].get("accepted_minor") != amount
+                or verdict["_data"].get("external_id") != fact["external_id"]
+                or observed.get("external_id", fact["external_id"]) != fact["external_id"]
+                or type(amount) is not int or amount <= 0
+                or amount < max(claim["observed_cents"] or 0, observed.get("accepted_minor") or 0)
+                or (not reserved and amount > claim["cents"])):
+            raise PilotLedgerError("exposure_unknown", "Conflicting debit")
+        return fact
+
     def one_shot_risk(self, store: PilotStore) -> tuple[int, int]:
         """Current gross loss and worst remaining cost across both durable files.
 
@@ -1117,42 +1193,48 @@ class PilotLedgerBridge:
             unbound: dict[tuple[str, int], list[OverfillIncident]] = {}
             for incident in store.overfill_incidents():
                 unbound.setdefault((incident.reservation_id, incident.leg), []).append(incident)
+            barriers = store.crash_barriers()
+            crashed = {b.reservation_id for b in barriers if b.resolved_at is None}
+            resolved = {b.reservation_id for b in barriers if b.resolved_at is not None}
+            if store._conn.execute("PRAGMA foreign_key_check(pilot_submit_intents)").fetchone():
+                raise PilotLedgerError("exposure_unknown", "Orphan submit intent")
             unbooked = 0
             for attempt in store._conn.execute(
-                    "SELECT a.* FROM pilot_finance_v1_reservations r "
-                    "JOIN pilot_attempts a ON a.attempt_id=r.reservation_id"):
+                    "SELECT a.*,r.reservation_id FROM pilot_attempts a "
+                    "LEFT JOIN pilot_finance_v1_reservations r ON a.attempt_id=r.reservation_id "
+                    "WHERE a.mode='LIVE' OR r.reservation_id IS NOT NULL OR EXISTS "
+                    "(SELECT 1 FROM pilot_submit_intents i WHERE i.attempt_id=a.attempt_id)"):
                 aid = attempt["attempt_id"]
+                reserved = attempt["reservation_id"] is not None
+                # An older writer can record a crash after this store imported barriers.
+                old_crash = attempt["anomaly_code"] == PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value
+                if attempt["mode"] != "LIVE" or (not reserved and (
+                        aid in crashed or (old_crash and aid not in resolved)
+                        or attempt["status"] == "IN_PROGRESS" or attempt["finished_at"] is None)):
+                    raise PilotLedgerError("exposure_unknown", "Unresolved attempt")
+                parent = None
                 for leg, phase in enumerate(("LEG1", "LEG2"), 1):
                     book = attempt[phase.lower() + "_bookmaker"]
                     claim = store._conn.execute(
                         "SELECT * FROM pilot_submit_intents WHERE attempt_id=? AND phase=?", (aid, phase)).fetchone()
-                    if claim and (claim["bookmaker"] != book or claim["cents"] != 100):
+                    if claim and (claim["bookmaker"] != book or (reserved and claim["cents"] != 100)
+                                  or (not reserved and claim["outcome"] is None)):
                         raise PilotLedgerError("exposure_unknown", "Conflicting claim")
                     upper = None
                     for incident in unbound.pop((aid, leg), ()):
-                        if (not claim or incident.intent_id != claim["intent_id"]
+                        if (not reserved or not claim or incident.intent_id != claim["intent_id"]
                                 or incident.approved_cents != claim["cents"]
                                 or incident.exposure_upper_cents is None):
                             raise PilotLedgerError("exposure_unknown", "Unbound or unbounded incident")
                         upper = max(upper or 0, incident.exposure_upper_cents)
-                    facts = db.execute("""SELECT a.book,t.submission,t.accepted_minor
-                        FROM events e JOIN tickets t ON e.ticket=t.id JOIN accounts a ON t.account=a.id
-                        WHERE e.request_id IN (?,?,?) AND e.kind='record_external'""", tuple(
-                            deterministic_pilot_uuid4(aid, phase.lower() + suffix)
-                            for suffix in ("_placed", "_unhedged", "_submit_uncertain"))).fetchall()
-                    if facts:
-                        if (not claim or len(facts) != 1 or facts[0]["submission"] != "accepted"
-                                or type(facts[0]["accepted_minor"]) is not int or facts[0]["accepted_minor"] <= 0
-                                or facts[0]["book"] != _CANON_TO_BT_BOOK[book]
-                                or claim["outcome"] == "REJECTED"
-                                or (claim["observed_cents"] or 0) > facts[0]["accepted_minor"]):
-                            raise PilotLedgerError("exposure_unknown", "Conflicting ticket")
+                    debit = self._submit_debit_tx(db, attempt, phase, claim, reserved=reserved, parent=parent)
+                    if debit:
+                        parent = debit["op"]
                         if upper is not None:
-                            unbooked += max(0, upper - facts[0]["accepted_minor"])
-                    elif claim:
-                        if upper is not None or claim["outcome"] != "REJECTED" or claim["observed_cents"] is not None:
-                            raise PilotLedgerError("exposure_unknown", "Missing ticket")
-                    elif attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
+                            unbooked += max(0, upper - debit["accepted_minor"])
+                    elif upper is not None:
+                        raise PilotLedgerError("exposure_unknown", "Missing incident debit")
+                    elif reserved and not claim and attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
                         unbooked += 100
             if unbound:
                 raise PilotLedgerError("exposure_unknown", "Incident without a matching reservation")
@@ -1175,6 +1257,43 @@ class PilotLedgerBridge:
             return self._financial_risk_tx(db, self._now_us())
 
     @staticmethod
+    def _opening_parts_tx(db, ticket, events):
+        """Only payments from a proven settled import were already in opening cash."""
+        accepts = [e for e in events if e["_active"] and _bt_receipts._replay_kind(e)
+                   in ("accept", "legacy_confirm") and not e["_data"].get("incomplete")]
+        if len(accepts) != 1:
+            raise PilotLedgerError("invalid_ticket_split", "Ambiguous acceptance split")
+        accept, = accepts
+        amount = ticket["accepted_minor"]
+        settled = accept["_data"].get("basis") == "settled"
+        debit = 0 if settled else amount
+        entries = db.execute("""SELECT cash,open_cost,turnover FROM entries
+            WHERE seq=? AND ticket=? AND account=? AND kind='accept'""",
+                             (accept["seq"], ticket["id"], ticket["account"])).fetchall()
+        if (len(entries) != 1 or tuple(entries[0]) != (-debit, debit, amount)
+                or accept["_data"].get("accepted_minor") != amount or accept["account"] != ticket["account"]):
+            raise PilotLedgerError("invalid_ticket_split", "Inconsistent acceptance split")
+        if not settled:
+            return set()
+        imports = [e for e in events if e["_active"] and e["kind"] == "legacy_import"]
+        if (accept["kind"] != "legacy_confirm" or len(imports) != 1
+                or imports[0]["_data"].get("legacy_status") != "settled"
+                or imports[0]["account"] != ticket["account"] or imports[0]["seq"] >= accept["seq"]
+                or not db.execute("""SELECT 1 FROM legacy_map WHERE ticket=? AND status='confirmed'
+                    AND bet_id=? AND ordinal=?""", (ticket["id"], imports[0]["_data"].get("bet_id"),
+                                                  imports[0]["_data"].get("ordinal"))).fetchone()):
+            raise PilotLedgerError("invalid_ticket_split", "Unverified opening split")
+        # Follow corrections through inactive ancestors. A full reopen removes
+        # the old payment link, but the original credit still proves coverage.
+        opening = {seq for seq, e in _bt_receipts._opening_parts(events).items() if e["_active"]}
+        covered = sum(x["settled_cost"] for x in db.execute(
+            "SELECT seq,settled_cost FROM entries WHERE ticket=? AND kind='credit' AND open_cost=0 AND cash=0",
+            (ticket["id"],)) if x["seq"] in opening)
+        if covered != amount:
+            raise PilotLedgerError("invalid_ticket_split", "Incomplete opening split")
+        return opening
+
+    @staticmethod
     def _financial_risk_tx(db, now_us):
         _bt_journal.verify(db)
         if (db.execute("SELECT stopped OR restore_pending FROM control WHERE id=1").fetchone()[0]
@@ -1185,7 +1304,7 @@ class PilotLedgerBridge:
         start, end = (int(t) * 1_000_000 for t in bratislava_day_bounds(now_us // 1_000_000))
         loss = outstanding = 0
         rows = db.execute("""
-            SELECT t.id,t.submission,t.accepted_minor,a.currency,a.scale,
+            SELECT t.id,t.account,t.submission,t.accepted_minor,a.currency,a.scale,
                    SUM(x.open_cost) AS principal,SUM(x.settled_cost) AS settled,
                    SUM(x.turnover) AS turnover,SUM(x.held) AS held
             FROM tickets t JOIN accounts a ON a.id=t.account
@@ -1201,7 +1320,9 @@ class PilotLedgerBridge:
             if row["currency"] != "EUR" or row["scale"] != 2:
                 raise PilotLedgerError("account_unverified", "Unsupported financial scope")
             pending = settled = 0
-            for decision in effective_decisions(db, row["id"]):
+            events = _bt_receipts._load_events(db, row["id"])
+            opening = PilotLedgerBridge._opening_parts_tx(db, row, events)
+            for decision in _bt_receipts._decisions(db, events, row["id"]):
                 cost = decision["cost_minor"]
                 if type(cost) is not int or cost <= 0:
                     raise PilotLedgerError("invalid_ticket_split", "Invalid decision split")
@@ -1210,14 +1331,15 @@ class PilotLedgerBridge:
                     continue
                 settled += cost
                 payment = db.execute("""
-                    SELECT e.effective_us,e.kind,e.data,e.evidence,x.cash,x.pnl,x.settled_cost,p.reference
+                    SELECT e.effective_us,e.kind,e.data,e.evidence,x.cash,x.open_cost,x.pnl,x.settled_cost,p.reference
                     FROM events e JOIN entries x USING(seq)
                     JOIN payments p ON p.event_seq=e.seq AND p.account=x.account
                     WHERE e.seq=? AND p.decision_seq=? AND e.ticket=? AND x.ticket=e.ticket
-                    AND x.kind='credit'""", (decision["credit_seq"], decision["seq"], row["id"])).fetchall()
+                    AND x.kind='credit' AND e.account=x.account""",
+                                     (decision["credit_seq"], decision["seq"], row["id"])).fetchall()
                 if len(payment) != 1:
                     raise PilotLedgerError("account_unverified", "Missing payment")
-                at, kind, data, evidence, cash, pnl, paid_cost, ref = payment[0]
+                at, kind, data, evidence, cash, principal, pnl, paid_cost, ref = payment[0]
                 if decision["result"] == "lost" and kind == "decision":
                     gross = fee = 0
                 else:
@@ -1228,7 +1350,11 @@ class PilotLedgerBridge:
                             or type(gross) is not int or type(fee) is not int or not 0 <= fee <= gross
                             or not ref or json.loads(evidence or "{}").get("reference") != ref):
                         raise PilotLedgerError("account_unverified", "Conflicting credit")
-                if cash != gross - fee or paid_cost != cost or pnl != cash - cost:
+                in_opening = decision["seq"] in opening
+                if (in_opening != (decision["credit_seq"] in opening)
+                        or cash != (0 if in_opening else gross - fee)
+                        or principal != (0 if in_opening else -cost)
+                        or paid_cost != cost or pnl != gross - fee - cost):
                     raise PilotLedgerError("invalid_ticket_split", "Inconsistent payment split")
                 if start <= at < end:
                     loss += max(0, cost - gross) + fee

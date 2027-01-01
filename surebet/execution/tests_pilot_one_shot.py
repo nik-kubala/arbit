@@ -14,7 +14,8 @@ from ..inspector.redesign.bettracker_schema import migrate
 from ..inspector.redesign.bettracker_store import Ledger
 from ..inspector.tests_bettracker_v2 import configure
 from .pilot_contracts import PilotAttemptStatus, PilotConflictError, PilotUnavailableError
-from .pilot_ledger import PilotArbComplete, PilotLedgerBridge, PilotLedgerError, PilotLegFill
+from .pilot_ledger import (PilotArbComplete, PilotLedgerBridge, PilotLedgerError, PilotLegFill,
+                           PilotUncertainRecord, deterministic_pilot_uuid4)
 from .pilot_store import OverfillIncident, PilotStore, _PILOT_DDL
 from .policy import bratislava_day_bounds
 from .tests_r46_sync import verified_check
@@ -270,6 +271,175 @@ class OneShotTests(unittest.TestCase):
         with PilotStore(path, clock=lambda: T0) as store:
             self.assertEqual(store.overfill_incidents(), ())
             self.assertEqual(self.bridge.one_shot_risk(store), (0, 100))
+
+    def test_imported_unbooked_second_intent_survives_ack_and_reopen(self):
+        path = self._legacy_attempt(overfill=False)
+        for outcome, observed in ((None, None), (None, 80), ("AMBIGUOUS_SUBMIT", None), ("AMBIGUOUS_SUBMIT", 80),
+                                  ("ACCEPTED", 100), ("PARTIAL_ACCEPT", 80), ("REJECTED", 80)):
+            with closing(sqlite3.connect(path, isolation_level=None)) as db:
+                db.execute("UPDATE pilot_submit_intents SET outcome=?,observed_cents=? WHERE phase='LEG2'",
+                           (outcome, observed))
+                db.execute("UPDATE pilot_config SET halted=1")
+            with PilotStore(path, clock=lambda: T0) as store:
+                self.assertEqual(store.overfill_incidents(), ())
+                with self.subTest(outcome=outcome, observed=observed, stage="open"):
+                    self._assert_unknown(store)
+                store.update_config({"acknowledge_halt": True})
+                with self.subTest(outcome=outcome, observed=observed, stage="ack"):
+                    self._assert_unknown(store)
+            with PilotStore(path, clock=lambda: T0) as store:
+                self.assertFalse(store.get_config().live_enabled)
+                with self.subTest(outcome=outcome, observed=observed, stage="reopen"):
+                    self._assert_unknown(store)
+
+    def test_legacy_first_intent_requires_its_own_debit(self):
+        _reserve(self.store)
+        _claim(self.store)
+        other = PilotLegFill("other", PAIR[0], "other-ticket", 100, "2.1", self.us(), home="A", away="B")
+        self.bridge.record_leg1_placed(other)
+        with self.subTest(stage="pending"):
+            self._assert_unknown(self.store)
+        self.store.resolve_submit("attempt", "LEG1", "AMBIGUOUS_SUBMIT")
+        self.store.finalize_attempt("attempt", status=PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
+                                    execution_state="LEG1_UNCERTAIN", finished_at=T0,
+                                    halt_triggered=True, counts_toward_daily_cap=True)
+        self.store.update_config({"acknowledge_halt": True})
+        with PilotStore(self.path, clock=lambda: T0) as peer:
+            with self.subTest(stage="ambiguous"):
+                self._assert_unknown(peer)
+
+    def test_legacy_crash_without_intent_is_not_proof_of_zero(self):
+        _reserve(self.store)
+        with self.subTest(stage="in-flight"):
+            self._assert_unknown(self.store)
+        self.store.recover_crashed_in_flight()
+        self.store.update_config({"acknowledge_halt": True})
+        with PilotStore(self.path, clock=lambda: T0) as peer:
+            self.assertIsNone(peer.crash_barriers()[0].resolved_at)
+            self._assert_unknown(peer)
+
+    def test_old_writer_crash_before_barrier_import(self):
+        _reserve(self.store)
+        # Older code may finish recovery while the new reader is still open.
+        with closing(sqlite3.connect(self.path, isolation_level=None)) as db:
+            db.execute("UPDATE pilot_attempts SET status='MANUAL_INTERVENTION_REQUIRED',finished_at=?,"
+                       "anomaly_code='crash_recovery_uncertain',halt_triggered=1", (T0,))
+            db.execute("UPDATE pilot_config SET active_attempt_id=NULL")
+        self.assertEqual(self.store.crash_barriers(), ())
+        self._assert_unknown(self.store)
+
+    def test_legacy_pending_claim_and_conflicting_ticket_bindings(self):
+        path = self._legacy_attempt(overfill=False)
+        with PilotStore(path, clock=lambda: T0) as store:
+            db = store._conn
+            ticket_id, op_id = db.execute("SELECT leg1_bt_ticket_id,leg1_bt_op_id FROM pilot_attempts").fetchone()
+            db.execute("UPDATE pilot_submit_intents SET outcome=NULL,cents=250 WHERE phase='LEG1'")
+            with self.subTest(stage="pending"):
+                self._assert_unknown(store)
+            db.execute("UPDATE pilot_submit_intents SET outcome='PARTIAL_ACCEPT' WHERE phase='LEG1'")
+            self.assertEqual(self.bridge.one_shot_risk(store), (0, 100))
+            for table, assignment in (
+                ("pilot_submit_intents", "bookmaker='NikeSK'"),
+                ("pilot_submit_intents", "observed_cents=110"),
+                ("pilot_submit_intents", "outcome='REJECTED',observed_cents=NULL"),
+                ("pilot_attempts", "leg1_ticket_id='different'"),
+                ("pilot_attempts", "leg1_bt_ticket_id='different'"),
+                ("pilot_attempts", "leg1_bt_op_id='different'"),
+                ("pilot_attempts", "leg2_ticket_id='unexpected'"),
+                ("pilot_attempts", "leg1_bookmaker='Tipos'"),
+                ("pilot_attempts", "leg1_stake_cents=110"),
+            ):
+                with self.subTest(conflict=assignment):
+                    where = " WHERE phase='LEG1'" if table == "pilot_submit_intents" else ""
+                    db.execute(f"UPDATE {table} SET {assignment}{where}")
+                    try:
+                        self._assert_unknown(store)
+                    finally:
+                        # Restore the legacy fixture between independent conflicts.
+                        db.execute("UPDATE pilot_submit_intents SET bookmaker=?,observed_cents=100,"
+                                   "outcome='PARTIAL_ACCEPT' WHERE phase='LEG1'", (PAIR[0],))
+                        db.execute("UPDATE pilot_attempts SET leg1_ticket_id='first',leg1_bt_ticket_id=?,"
+                                   "leg1_bt_op_id=?,leg2_ticket_id=NULL,leg1_bookmaker=?,leg1_stake_cents=100",
+                                   (ticket_id, op_id, PAIR[0]))
+            db.execute("UPDATE pilot_submit_intents SET bookmaker='Tipos' WHERE phase='LEG1'")
+            db.execute("UPDATE pilot_attempts SET leg1_bookmaker='Tipos'")
+            with self.subTest(stage="foreign-book"):
+                self._assert_unknown(store)
+
+    def test_legacy_rejected_claim_with_second_debit_and_multiple_facts(self):
+        path = self._legacy_attempt(overfill=False)
+        with PilotStore(path, clock=lambda: T0) as store:
+            op, ticket = store._conn.execute("SELECT leg1_bt_op_id,leg1_bt_ticket_id FROM pilot_attempts").fetchone()
+            second = PilotLegFill("legacy", PAIR[1], "second", 100, "2.1", self.us(),
+                                  home="A", away="B", outcome="away")
+            self.bridge.record_arb_complete(PilotArbComplete("legacy", op, ticket, "first", 100, "2.1", second, 10))
+            with self.subTest(stage="rejected"):
+                self._assert_unknown(store)
+            store._conn.execute("UPDATE pilot_submit_intents SET outcome='ACCEPTED' WHERE phase='LEG2'")
+            self.assertEqual(self.bridge.one_shot_risk(store), (0, 200))
+            store._conn.execute("UPDATE pilot_submit_intents SET cents=150,observed_cents=110 WHERE phase='LEG2'")
+            with self.subTest(stage="understated"):
+                self._assert_unknown(store)
+            store._conn.execute("UPDATE pilot_submit_intents SET cents=100,observed_cents=100 WHERE phase='LEG2'")
+            self.bridge.record_submit_uncertain(PilotUncertainRecord(
+                "legacy", PAIR[1], "LEG2", 100, self.us(), "timeout", leg1_op_id=op))
+            with self.subTest(stage="multiple"):
+                self._assert_unknown(store)
+
+    def _manual_rejection(self, **observed):
+        _reserve(self.store)
+        _claim(self.store)
+        fact = self.bridge.record_submit_uncertain(PilotUncertainRecord(
+            "attempt", PAIR[0], "LEG1", 100, self.us(), "timeout", **observed))
+        self.store.resolve_submit("attempt", "LEG1", "AMBIGUOUS_SUBMIT")
+        self.store.finalize_attempt("attempt", status=PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
+                                    execution_state="LEG1_UNCERTAIN", finished_at=T0,
+                                    halt_triggered=True, counts_toward_daily_cap=True)
+        self.store.update_config({"acknowledge_halt": True})
+        with self.subTest(stage="before-proof"):
+            self._assert_unknown(self.store)
+        self.now += 1
+
+        def apply(action, ref, **data):
+            expected = self.bridge._current_expected(ticket_id=fact.ticket_id, op_id=fact.op_id,
+                                                     account_id=fact.account_id)
+            self.ledger.apply("owner", dict(
+                request_id=deterministic_pilot_uuid4("manual", ref), action=action, confirmed=True,
+                expected=expected, data=dict(data, reason="refused",
+                    evidence=dict(type="operator_receipt", reference=ref, at_us=self.us()))))
+
+        apply("reject", "receipt", op=fact.op_id, ticket=fact.ticket_id, effective_us=self.us())
+        with self.ledger.locked() as db:
+            reviews = db.execute("SELECT id FROM reviews WHERE ticket=? AND resolved_seq IS NULL",
+                                 (fact.ticket_id,)).fetchall()
+        self.assertTrue(reviews)
+        for i, (review,) in enumerate(reviews):
+            apply("resolve_review", f"review-{i}", review=review)
+        self.assertEqual(self.bridge.financial_risk(), (0, 0))
+        return fact
+
+    def test_legacy_manual_rejection_needs_active_proof_without_observation(self):
+        fact = self._manual_rejection(submitted_us=self.us())
+        pinned = self.ledger.read("tickets", {"as_of_seq": 1})
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            self.assertEqual(self.bridge.one_shot_risk(peer), (0, 0))
+            self.assertEqual(self.ledger.read("tickets", {"as_of_seq": 1}), pinned)
+            with self.bridge.submission_snapshot() as db:
+                db.execute("UPDATE attempts SET provider_state='unknown' WHERE ticket=?", (fact.ticket_id,))
+            with self.subTest(stage="conflicting-verdict"):
+                self._assert_unknown(peer)
+            with self.bridge.submission_snapshot() as db:
+                db.execute("UPDATE attempts SET provider_state='rejected' WHERE ticket=?", (fact.ticket_id,))
+            peer._conn.execute("UPDATE pilot_attempts SET halt_triggered=0")
+            with self.subTest(stage="no-halt"):
+                self._assert_unknown(peer)
+            peer._conn.execute("UPDATE pilot_attempts SET halt_triggered=1")
+            peer._conn.execute("UPDATE pilot_submit_intents SET observed_cents=80")
+            self._assert_unknown(peer)
+
+    def test_legacy_manual_rejection_cannot_erase_bt_observation(self):
+        self._manual_rejection(observed_cents=80)
+        self._assert_unknown(self.store)
 
     def test_finite_incident_without_a_bound_reservation_is_unknown(self):
         _reserve(self.store)

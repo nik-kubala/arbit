@@ -1486,6 +1486,83 @@ class PilotLedgerBridgeTests(unittest.TestCase):
         _assert_conservation(self.ledger, self.acc_ids, "after_six_book_settlement")
 
 
+class LegacyRiskTests(unittest.TestCase):
+    def _import(self, mode):
+        from ..inspector.tests_bettracker_legacy_reopen import LegacyReopen
+
+        fixture = LegacyReopen()
+        self.addCleanup(fixture.doCleanups)
+        fixture.start(mode)
+        return fixture
+
+    def test_original_settled_credit_and_all_other_bases(self):
+        for mode in ("settled", "old", "pending", "loss", "ordinary"):
+            with self.subTest(mode=mode):
+                fixture = self._import(mode)
+                self.assertEqual(fixture.bridge.financial_risk(), (0, 0))
+
+    def test_opening_credit_and_reopened_payment_keep_distinct_costs_after_replay(self):
+        from ..inspector.tests_bettracker_legacy_reopen import NOW, payment, _cmd_correct
+
+        f = self._import("settled")
+        pin = f.book.read("overview")["last_seq"]
+        before = f.days(as_of_seq=pin)
+        refund = f.reopen("void", 800)
+        with self.subTest(stage="pending"):
+            self.assertEqual(f.bridge.financial_risk(), (0, 800))
+        f.post("credit", dict(payment(800, 800, NOW, "refund", decision_seq=refund), fee_minor=20))
+        with self.subTest(stage="credited"):
+            self.assertEqual(f.bridge.financial_risk(), (20, 0))
+        # Replaying the acceptance gives opening and later events the same request ID.
+        original, fields = f.original
+        _cmd_correct(f.book, original, fields["evidence"], fields)
+        f.restart()
+        self.assertEqual(f.days(as_of_seq=pin), before)
+        self.assertEqual(f.bridge.financial_risk(), (20, 0))
+
+    def test_opening_fee_is_charged_once_after_correction(self):
+        from ..inspector.tests_bettracker_legacy_reopen import NOW, payment, _cmd_correct
+
+        f = self._import("old")
+        with f.book.locked() as db:
+            decision, = db.execute("SELECT decision_seq FROM payments WHERE event_seq=?", (f.win_credit,)).fetchone()
+        credit = dict(payment(1200, 2520, NOW, "won", decision_seq=decision), fee_minor=17)
+        _cmd_correct(f.book, f.win_credit, credit["evidence"], credit)
+        f.restart()
+        self.assertEqual(f.bridge.financial_risk(), (17, 0))
+
+    def test_opening_credit_cannot_move_cash_again(self):
+        f = self._import("settled")
+        entry = _bt_journal.Transaction.entry
+
+        def duplicate_cash(tx, *args, **fields):
+            if fields.get("kind") == "credit" and fields.get("pnl", 0) > 0:
+                fields["cash"] = fields["pnl"] + fields["settled_cost"]
+            return entry(tx, *args, **fields)
+
+        with patch.object(_bt_journal.Transaction, "entry", duplicate_cash):
+            f.resize(2000)
+        with self.assertRaises(PilotLedgerError) as denied:
+            f.bridge.financial_risk()
+        self.assertEqual(denied.exception.code, "invalid_ticket_split")
+
+    def test_post_reopen_credit_must_move_cash(self):
+        from ..inspector.tests_bettracker_legacy_reopen import NOW, payment
+
+        f = self._import("loss")
+        refund = f.reopen("void", 800)
+        entry = _bt_journal.Transaction.entry
+
+        def missing_cash(tx, *args, **fields):
+            return entry(tx, *args, **dict(fields, cash=0))
+
+        with patch.object(_bt_journal.Transaction, "entry", missing_cash):
+            f.post("credit", payment(800, 800, NOW, "refund", decision_seq=refund))
+        with self.assertRaises(PilotLedgerError) as denied:
+            f.bridge.financial_risk()
+        self.assertEqual(denied.exception.code, "invalid_ticket_split")
+
+
 class PilotPositionTests(unittest.TestCase):
     """Actual v2 commands and offline policy evaluation. No submit transitions."""
 
