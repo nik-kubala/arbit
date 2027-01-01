@@ -23,11 +23,13 @@ deterministically – this proves compatibility, not the correctness of the book
 from __future__ import annotations
 
 import argparse
+import http.client
 import importlib
 import json
 import os
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -35,19 +37,44 @@ import threading
 import time
 import traceback
 import urllib.parse
-import urllib.request
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from pathlib import Path
 
 CONTROL = "InspectorCheckControl"           # independent bookmaker in the same export (isolation check)
 WAIT_SEC = 20.0
-BOOT = """import sys
+BOOT = """import os, socket, sys, threading
+channel = socket.socket(fileno=int(sys.argv.pop(1)))
+
+# The checker keeps its end open through normal shutdown. If killed, it cannot
+# reap us; exit this offline child only, without looking up or signalling any PID.
+def watch_owner():
+    try:
+        channel.recv(1)
+    finally:
+        os._exit(1)
+
+threading.Thread(target=watch_owner, daemon=True).start()
 extra = sys.argv.pop(1)
 import surebet.bookmakers as b
 if extra:
     b.__path__.insert(0, extra)   # the adapter under test, before anything reads the registry
-from surebet.inspector.__main__ import main
-sys.exit(main(sys.argv[1:]))
+from surebet.inspector import __main__ as inspector
+
+# Report the two real listeners only after both factories have succeeded.
+listeners = {}
+def report(name, factory):
+    def bind(*args, **kwargs):
+        server = factory(*args, **kwargs)
+        listeners[name] = server.fileno()
+        if len(listeners) == 2:
+            socket.send_fds(channel, [b"R"], [listeners["api"], listeners["ingest"]])
+        return server
+    return bind
+
+inspector.make_server = report("api", inspector.make_server)
+inspector.make_ingest_server = report("ingest", inspector.make_ingest_server)
+sys.exit(inspector.main(sys.argv[1:]))
 """
 
 
@@ -284,73 +311,126 @@ def contract_checks(key: str, info, state, notes: list[str]) -> None:
 
 # ---------------------------------------------------------------- inspector E2E
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+LOOPBACK = "127.0.0.1"
 
 
-class Trap:
+class Trap(socketserver.TCPServer):
     """Proxy that only counts connections: the inspector runs with HTTP(S)_PROXY pointing here and NO_PROXY for
     localhost, so any outbound HTTP attempt shows up as a hit."""
 
     def __init__(self):
-        self.sock = socket.socket()
-        self.sock.bind(("127.0.0.1", 0))
-        self.sock.listen()
+        super().__init__((LOOPBACK, 0), socketserver.BaseRequestHandler)
         self.hits = 0
-        threading.Thread(target=self._run, daemon=True).start()
+        threading.Thread(target=self.serve_forever, daemon=True).start()
 
-    def _run(self):
-        while True:
-            try:
-                c, _ = self.sock.accept()
-            except OSError:
-                return
-            self.hits += 1
-            c.close()
+    def verify_request(self, request, client_address):
+        self.hits += 1
+        return False
+
+    def close(self):
+        self.shutdown()
+        self.server_close()
 
     @property
     def url(self) -> str:
-        return f"http://127.0.0.1:{self.sock.getsockname()[1]}"
+        return f"http://{LOOPBACK}:{self.server_address[1]}"
 
 
 class Inspector:
     def __init__(self, inspector_root: Path, extra_path: str, export_url: str, workdir: str, trap: Trap):
-        self.port = _free_port()
-        self.args = [sys.executable, "-c", BOOT, extra_path, "--only-export", "--export", export_url,
-                     "--port", str(self.port), "--history-dir", os.path.join(workdir, "history")]
-        self.env = {**os.environ, "PYTHONPATH": str(inspector_root), "BOOKMAKERS": "", "INGEST_REMOTE": "",
+        self.listeners = []
+        self.owner = None
+        self.args = [extra_path, "--only-export", "--export", export_url, "--host", LOOPBACK, "--port", "0",
+                     "--ingest-host", LOOPBACK, "--ingest-port", "0", "--history-dir", os.path.join(workdir, "history")]
+        self.env = {"HOME": workdir, "TMPDIR": tempfile.gettempdir(), "PATH": os.defpath, "PYTHONDONTWRITEBYTECODE": "1",
+                    "PHASE_B_LIVE_EXECUTION": "0", "live_enabled": "0",
+                    "PYTHONPATH": str(inspector_root), "BOOKMAKERS": "", "INGEST_REMOTE": "",
                     "HTTP_PROXY": trap.url, "HTTPS_PROXY": trap.url, "ALL_PROXY": trap.url,
-                    "http_proxy": trap.url, "https_proxy": trap.url, "NO_PROXY": "127.0.0.1,localhost",
-                    "no_proxy": "127.0.0.1,localhost"}
+                    "http_proxy": trap.url, "https_proxy": trap.url, "NO_PROXY": f"{LOOPBACK},localhost",
+                    "no_proxy": f"{LOOPBACK},localhost"}
         self.workdir, self.proc = workdir, None
-        self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def start(self):
-        self.proc = subprocess.Popen(self.args, cwd=self.workdir, env=self.env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        until(lambda: self.get("/api/books"), "inspector HTTP API", 30)
-
-    def stop(self):
-        if self.proc and self.proc.poll() is None:
-            self.proc.send_signal(signal.SIGTERM)
-            try:
-                self.proc.wait(15)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait()
-        self.proc = None
-
-    def get(self, path: str, **params):
-        url = f"http://127.0.0.1:{self.port}{path}?{urllib.parse.urlencode(params)}"
+        if self.proc is not None:
+            raise Fail("inspector already started")
+        # Pin the child's actual sockets until stop(): even a crash cannot redirect a request
+        # to an unrelated process that acquired a previously advertised port.
+        deadline = time.monotonic() + 30
+        self.owner, child = socket.socketpair()
         try:
-            with self.opener.open(url, timeout=5) as r:
+            with child:
+                cmd = [sys.executable, "-c", BOOT, str(child.fileno()), *self.args]
+                self.proc = subprocess.Popen(cmd, cwd=self.workdir, env=self.env, pass_fds=(child.fileno(),),
+                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                child.close()
+                self.owner.settimeout(max(0.001, deadline - time.monotonic()))
+                ready, self.listeners, _, _ = socket.recv_fds(self.owner, 1, 2)
+            if ready != b"R" or len(self.listeners) != 2:
+                raise Fail("inspector did not start both listeners")
+            self.port, self.ingest_port = map(self._port, self.listeners)
+
+            def ready_api():
+                remaining = deadline - time.monotonic()
+                return remaining > 0 and self.get("/api/books", timeout=min(5, remaining))
+
+            until(ready_api, "inspector HTTP API", deadline - time.monotonic())
+        except BaseException:
+            self.stop(check=False)
+            raise
+
+    @staticmethod
+    def _port(fd):
+        with socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM) as listener:
+            host, port = listener.getsockname()
+            if (host != LOOPBACK or not port
+                    or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM):
+                raise Fail("invalid inspector listener")
+            return port
+
+    def stop(self, *, check=True):
+        try:
+            if self.proc:
+                try:
+                    self.proc.terminate()
+                    rc = self.proc.wait(15)
+                except subprocess.TimeoutExpired:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+                    if check:
+                        raise Fail("inspector shutdown timed out") from None
+                    return
+                except BaseException:
+                    self.proc.kill()
+                    self.proc.wait(timeout=5)
+                    raise
+                if check and rc:
+                    raise Fail(f"inspector exited (rc {rc})")
+        finally:
+            self.proc = None
+            if self.owner is not None:
+                self.owner.close()
+                self.owner = None
+            while self.listeners:
+                os.close(self.listeners.pop())
+
+    def get(self, path: str, *, timeout=5, **params):
+        if not self.listeners:
+            raise Fail("inspector is not running")
+        if self.proc.poll() is not None:
+            raise Fail(f"inspector exited (rc {self.proc.returncode})")
+        conn = http.client.HTTPConnection(LOOPBACK, self.port, timeout=timeout)
+        try:
+            conn.request("GET", f"{path}?{urllib.parse.urlencode(params)}")
+            with conn.getresponse() as r:
+                if r.status != 200:
+                    raise Fail(f"inspector HTTP {r.status}")
                 return json.loads(r.read())
-        except OSError:
-            if self.proc is not None and self.proc.poll() is not None:
-                raise Fail(f"inspector exited (rc {self.proc.returncode})")
-            return None
+        except OSError as exc:
+            if self.proc.poll() is not None:
+                raise Fail(f"inspector exited (rc {self.proc.returncode})") from exc
+            raise
+        finally:
+            conn.close()
 
     def book(self, bk: str):
         d = self.get("/api/books") or {}
@@ -362,12 +442,16 @@ class Inspector:
 
 def until(fn, what: str, timeout: float = WAIT_SEC):
     end = time.monotonic() + timeout
+    last_error = None
     while time.monotonic() < end:
-        v = fn()
-        if v:
-            return v
-        time.sleep(0.2)
-    raise Fail(f"inspector: timed out waiting for {what}")
+        try:
+            v = fn()
+            if v:
+                return v
+        except OSError as exc:
+            last_error = exc
+        time.sleep(max(0, min(0.2, end - time.monotonic())))
+    raise Fail(f"inspector: timed out waiting for {what}") from last_error
 
 
 def control_fixture():
@@ -395,7 +479,6 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
     col, ctl = Collector(bk), Collector(CONTROL)
     col.state = {s: dict(f) for s, f in state.items()}
     ctl.state = {"prematch": {"ctl-1": control_fixture()}}
-    port = _free_port()
 
     class Both:                                                  # one export serving both collectors
         def __init__(self):
@@ -408,10 +491,13 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
             return (ctl.store if bookmaker == CONTROL else self.cur.store).changes(bookmaker, *a, **k)
 
     both = Both()
-    export = wire.serve(both, port=port)
-    trap = Trap()
-    insp = Inspector(inspector_root, extra, f"http://127.0.0.1:{port}", work, trap)
-    try:
+    with ExitStack() as stack:
+        export = stack.enter_context(wire.serve(both, port=0))
+        stack.callback(export.shutdown)
+        trap = Trap()
+        stack.callback(trap.close)
+        insp = Inspector(inspector_root, extra, f"http://{LOOPBACK}:{export.server_port}", work, trap)
+        stack.push(lambda exc_type, *_: insp.stop(check=exc_type is None))
         declared = {src: len(f) for src, f in col.state.items()}
         for src in col.state:
             col.publish(src, coverage=Coverage(declared={"fixtures": declared[src]}, complete=True))
@@ -527,10 +613,11 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
             raise Fail("control bookmaker's history changed while only the adapter's data changed (lanes not isolated)")
 
         # export outage, collector restart, inspector restart
-        export.shutdown()
-        export.server_close()
+        # Reject TCP connections during the outage without releasing the export port.
+        accept = export.verify_request
+        export.verify_request = lambda *_: False
         until(lambda: insp.feed(bk, kinds="src_unreachable"), "src_unreachable after export outage")
-        export = wire.serve(both, port=port)
+        export.verify_request = accept
         until(lambda: insp.feed(bk, kinds="src_reachable"), "src_reachable after export is back")
         moves = len(insp.feed(bk, kinds="price_up,price_down"))
         restarted = Collector(bk)
@@ -556,11 +643,6 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
         notes.append(f"inspector E2E: tab/family/sources/tree/event ({len(fx.markets)} markets, {unclassified} "
                      f"unclassified) ok; price move, suspend, reopen, redefine, stale, removal, unusable, burst, "
                      f"outage, collector restart, inspector restart with history, 0 outbound connections")
-    finally:
-        insp.stop()
-        export.shutdown()
-        export.server_close()
-        trap.sock.close()
 
 
 def main() -> int:
@@ -603,4 +685,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, lambda sig, _: sys.exit(128 + sig))
+    signal.signal(signal.SIGHUP, lambda sig, _: sys.exit(128 + sig))
     sys.exit(main())

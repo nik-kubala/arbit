@@ -16,9 +16,13 @@ import gzip
 import importlib
 import os
 import re
+import select
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -82,6 +86,121 @@ def fixture_problem(path):
                 return "credential-like content"
             tail = chunk[-4096:]
     return None
+
+
+CHILD_GRACE = 20  # Includes the Inspector's 15 s history flush.
+WORKER_GRACE = 30  # --all must allow the per-key worker to finish its own escalation and reap.
+
+
+class _Cancelled(BaseException):
+    """KeyboardInterrupt makes Popen.communicate reap a leader before we can clean up its group."""
+
+
+class _Cancellation:
+    """Defer signals across spawn and final reap, including gaps between cleanup steps."""
+
+    def __init__(self, stack):
+        self.pending = self.armed = False
+        self.cancelled = False
+        self.command_timeout = None
+        if threading.current_thread() is threading.main_thread():
+            stack.push(self._finish)  # Runs after the streams close and handlers are restored.
+            for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                previous = signal.signal(sig, self)
+                stack.callback(signal.signal, sig, previous)
+
+    def __call__(self, sig, frame):
+        self.cancelled = True
+        self.pending = True
+        if self.armed:
+            self.armed = False
+            raise _Cancelled
+
+    @contextmanager
+    def interruptible(self):
+        try:
+            self.armed = True
+            if self.pending:
+                raise _Cancelled
+            yield
+        finally:
+            self.armed = False
+            self.pending = False
+
+    def _finish(self, exc_type, exc, tb):
+        # A late signal overrides success or the original command timeout, never a cleanup failure.
+        if self.cancelled and (exc is None or exc is self.command_timeout):
+            raise KeyboardInterrupt from exc
+
+
+def _signal_group(proc, sig):
+    if proc.returncode is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can return EPERM just before the exiting leader becomes waitable.
+        # Only a confirmed exit permits treating this as an empty group.
+        if sys.platform == "darwin":
+            try:
+                proc.wait(timeout=0.25)
+                return
+            except subprocess.TimeoutExpired:
+                pass
+        raise
+
+
+def _stop_group(proc, lifetime, cancellation, *, worker):
+    if proc.returncode is not None:
+        return
+    # The leader keeps the pipe open until exit. Wait for EOF without reaping it:
+    # its PID cannot be reused as another group's ID before our final signal.
+    try:
+        _signal_group(proc, signal.SIGTERM)
+        if worker:
+            # A second Ctrl-C must not cut off the worker while it owns a nested session.
+            select.select([lifetime], [], [], WORKER_GRACE)
+        else:
+            with cancellation.interruptible():
+                select.select([lifetime], [], [], CHILD_GRACE)
+    except (_Cancelled, KeyboardInterrupt):
+        pass  # Repeated cancellation of a leaf escalates immediately.
+    finally:
+        # Even a cooperative leader may have left a TERM-ignoring descendant.
+        try:
+            _signal_group(proc, signal.SIGKILL)
+        finally:
+            proc.wait(timeout=5)
+
+
+def run_child(cmd, *, capture_output=False, timeout=None, worker=False):
+    """One owned session per key and per bounded check. Only the key owns nested sessions."""
+    pipe = subprocess.PIPE if capture_output else None
+    with ExitStack() as stack:
+        cancellation = _Cancellation(stack)
+        lifetime, writer = os.pipe()
+        stack.callback(os.close, lifetime)
+        try:
+            proc = subprocess.Popen(cmd, stdout=pipe, stderr=pipe, text=True, start_new_session=True,
+                                    pass_fds=(writer,))
+        finally:
+            os.close(writer)
+        if capture_output:
+            stack.callback(proc.stdout.close)
+            stack.callback(proc.stderr.close)
+        try:
+            with cancellation.interruptible():
+                out, err = proc.communicate(timeout=timeout)
+        except BaseException as exc:
+            if isinstance(exc, subprocess.TimeoutExpired):
+                cancellation.command_timeout = exc
+            _stop_group(proc, lifetime, cancellation, worker=worker)
+            if isinstance(exc, _Cancelled):
+                raise KeyboardInterrupt from None
+            raise
+        return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 def check(root, key, inspector):
@@ -193,8 +312,8 @@ def check(root, key, inspector):
     # 5. COVERAGE.md numbers match the current recorded data
     cov = docs / "COVERAGE.md"
     if cov.exists() and rows:
-        res = subprocess.run([sys.executable, "-m", "surebet.ingestion", "evidence", key],
-                             capture_output=True, text=True, timeout=600)
+        res = run_child([sys.executable, "-m", "surebet.ingestion", "evidence", key],
+                        capture_output=True, timeout=600)
         table = [line for line in res.stdout.splitlines() if line.startswith("| ") and not line.startswith("| Záznam")]
         if res.returncode != 0 or not table:
             fail(f"`python -m surebet.ingestion evidence {key}` failed (rc {res.returncode})")
@@ -216,7 +335,7 @@ def check(root, key, inspector):
     cmd = [sys.executable, str(SKILL / "scripts" / "check_inspector.py"), key, "--root", str(root)]
     if inspector:
         cmd += ["--inspector", str(inspector)]
-    res = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    res = run_child(cmd, capture_output=True, timeout=900)
     out = (res.stdout + res.stderr).strip()
     if res.returncode != 0:
         site = re.search(r"^FAIL: \w+ in \w+ at line \d+$", res.stdout, re.M)
@@ -266,15 +385,16 @@ def main() -> int:
             cmd = [sys.executable, __file__, key, "--root", str(root)]
             if inspector:
                 cmd.extend(["--inspector", str(inspector)])
-            result = subprocess.run(cmd)
+            result = run_child(cmd, worker=True)
             passed += result.returncode == 0
         print(f"TOTAL {passed}/{len(keys)} passed")
         return int(not keys or passed != len(keys))
     if not re.fullmatch(r"[a-z][a-z0-9_]*", args.key):
         ap.error("invalid package key")
-    with tempfile.TemporaryDirectory() as work:
+    # Keep the checker's temporary history under the key worker's cleanup even on SIGKILL.
+    with tempfile.TemporaryDirectory() as work, tempfile.TemporaryDirectory() as scratch:
         os.environ.clear()
-        os.environ.update(HOME=work, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
+        os.environ.update(HOME=work, TMPDIR=scratch, PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
                           PHASE_B_LIVE_EXECUTION="0", live_enabled="0", PATH=os.defpath)
         os.chdir(work)
         try:
@@ -285,4 +405,10 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    # SystemExit is caught by the package checks; interruption must unwind the whole chain.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    signal.signal(signal.SIGHUP, signal.default_int_handler)
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

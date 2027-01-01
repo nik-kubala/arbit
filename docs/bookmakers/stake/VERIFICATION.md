@@ -18,8 +18,9 @@ Python 3.13, izolovaný pracovný adresár, `PYTHONPATH` nastavený na koreň re
 
 - `python -m surebet.ingestion evidence stake`: úspech (kód 0), [tabuľka výsledkov](COVERAGE.md).
 - `check_integration.py stake`: kód 0 vrátane Inspectora E2E, 1 riadok dôkazov pre Stake.
-  `check_integration.py --all`: `TOTAL 10/10 passed`, kód 0. Pred opravou 9/10; adaptér čítal
-  prostredie priamo. Kontrola aj vzorky ostali nezmenené.
+  `check_integration.py --all` v izolovanom behu: `TOTAL 10/10 passed`, kód 0. Pred opravou 9/10;
+  adaptér čítal prostredie priamo. Skoršie výpadky pri súbehu kontrol spôsobila samostatná
+  kolízia na pevnom porte príjmu Inspectora (`EADDRINUSE`).
 - `python -m surebet.bookmakers.stake.tests`: `Stake adaptér: OK – 63 testov`, kód 0 na Pythone 3.11, 3.13 a 3.15.
   Nový test overuje, že relatívna cesta nepovolí kooperatívne potvrdenia.
 - `python -m unittest surebet.coop.tests surebet.coop.tests_pair surebet.coop.tests_remediation`:
