@@ -156,25 +156,30 @@ class BrokerFinancial(unittest.TestCase):
             def submit_leg(self, *args, **kw):
                 trace = self._submit_trace
                 lab.contracts.append(trace.contract)
-                if self.bookmaker == "NikeSK":
+                first = self.bookmaker == "FortunaSK"
+                if first == bool(fault and fault.startswith("first_")):
+                    delay = fault.removeprefix("first_") if fault else None
                     before = trace.before_press
                     def delayed():
                         lab.reached.append("before_press")
-                        if fault == "stop":
+                        if delay == "stop":
                             lab.clear = False
-                        elif fault == "backwards":
+                        elif delay == "backwards":
                             lab.now -= 1
-                        elif fault == "edge":
-                            lab.now = T0+5
-                        elif fault == "rpc_delay":
+                        elif delay == "edge":
+                            lab.now = T0 + (8 if first else 5)
+                        elif delay == "rpc_delay":
                             # The local monotonic budget was consumed while UTC was frozen.
-                            trace.authorized_until = submit_trace.time.monotonic()
+                            with patch.object(submit_trace, "time", SimpleNamespace(
+                                    time=lambda: lab.now, monotonic=lambda: trace.authorized_until)):
+                                return before()
                         return before()
                     trace.before_press = delayed
                 sub = super().submit_leg(*args, **kw)
                 lab.presses.append(self.bookmaker)
                 index = len(lab.presses)
-                if fault in (f"reject{index}", f"history_reject{index}", f"history_accept{index}"):
+                if fault in (f"reject{index}", f"history_reject{index}", f"history_accept{index}",
+                             f"history_offline{index}"):
                     row = sub.provider_receipts[0].copy()
                     if "reject" in fault:
                         row.update(status="rejected", ticket_id=None, accepted_cents=None, accepted_odds=None,
@@ -279,9 +284,9 @@ class BrokerFinancial(unittest.TestCase):
         original = bridge.exposure_cents
         def exposure(*args, **kwargs):
             result = original(*args, **kwargs)
-            if fault == "sql" and len(self.contracts) == 2:
+            if (fault == "sql" and len(self.contracts) == 2) or (fault == "first_sql" and len(self.contracts) == 1):
                 self.reached.append("sql")
-                self.now = T0+5
+                self.now = T0 + (8 if fault == "first_sql" else 5)
             return result
         bridge.exposure_cents = exposure
         sock = self.enterContext(warm._ExecBrokerThread(root / "broker.sock", h))
@@ -302,8 +307,83 @@ class BrokerFinancial(unittest.TestCase):
                 engine.execute_opportunity(opp, now_ts=T0, dispatch_claim=lambda _: True)
             journal.close()
             return
-        result = engine.execute_opportunity(opp, now_ts=T0, dispatch_claim=lambda _: True)
+        self.uncertain = []
+        if fault in ("history_offline1", "history_offline2"):
+            record = bridge.record_submit_uncertain
+            def remember(payload):
+                result = record(payload)
+                self.uncertain.append((payload["phase"], payload["observed_ticket_id"]))
+                return result
+            bridge.record_submit_uncertain = remember
+            call = client.call
+            def disconnect(payload, **kwargs):
+                if payload["op"] == "query_ticket_status":
+                    self.reached.append("offline")
+                    with patch.object(client, "socket_path", str(root / "absent.sock")):
+                        return call(payload, **kwargs)
+                return call(payload, **kwargs)
+            client.call = disconnect
+
+        def claim(_):
+            if fault == "withdraw_before_rpc":
+                return not journal.list_intents(f"pilot-{A}")
+            if fault == "withdraw_after_fill" and self.presses:
+                return False
+            if fault == "publication_error" and self.presses:
+                raise RuntimeError("publication unavailable")
+            return True
+
+        def stopped():
+            return (fault == "dispatch_stop" and bool(self.presses)
+                    or fault == "stop_at_proof" and len(self.contracts) == 2)
+
+        kwargs = {"dispatch_stopped": stopped} if fault in ("dispatch_stop", "stop_at_proof") else {}
+        result = engine.execute_opportunity(opp, now_ts=T0, dispatch_claim=claim, **kwargs)
+        self.pending = store.pending_submits()
         return result, journal, adapters
+
+    def test_fresh_hedge_does_not_depend_on_the_already_filled_scanner_price(self):
+        for fault in ("withdraw_after_fill", "publication_error"):
+            with self.subTest(fault=fault):
+                result, journal, _ = self._socket_attempt(fault)
+                self.assertEqual(self.presses, self.pair)
+                self.assertEqual(result.status.value, "HEDGED")
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_dispatch_stop_between_legs_routes_to_storno_before_intent(self):
+        result, journal, _ = self._socket_attempt("dispatch_stop")
+        self.assertEqual(self.presses, ["FortunaSK"])
+        kinds = [e.command_kind for e in journal.list_entries(result.execution_id)]
+        self.assertNotIn("LEG2_PRE_SUBMIT_INTENT", kinds)
+        self.assertIn("LEG2_PREPARE_FAIL", kinds)
+        self.assertTrue(result.storno_triggered)
+        journal.verify_execution_integrity(result.execution_id)
+
+    def test_late_veto_never_invents_provider_refusal(self):
+        for phase, fault in enumerate(("withdraw_before_rpc", "stop_at_proof"), 1):
+            with self.subTest(fault=fault):
+                result, journal, _ = self._socket_attempt(fault)
+                self.assertEqual(self.presses, self.pair[:phase-1])
+                self.assertTrue(result.halt_triggered)
+                self.assertFalse(result.storno_triggered)
+                kinds = [e.command_kind for e in journal.list_entries(result.execution_id)]
+                self.assertIn(f"LEG{phase}_UNCERTAIN", kinds)
+                self.assertNotIn(f"LEG{phase}_REJECT", kinds)
+                journal.verify_execution_integrity(result.execution_id)
+                if phase == 2:
+                    self.assertEqual(result.reason, "pre_press_refused:press_stopped")
+
+    def test_history_socket_lost_records_unresolved_ticket_for_each_leg(self):
+        for i in (1, 2):
+            with self.subTest(leg=i):
+                result, journal, _ = self._socket_attempt(f"history_offline{i}")
+                self.assertEqual(self.presses, self.pair[:i])
+                self.assertEqual(self.reached.count("offline"), 1)
+                self.assertTrue(result.halt_triggered)
+                self.assertFalse(result.storno_triggered)
+                self.assertEqual(self.uncertain, [(f"LEG{i}", f"TKT-{self.pair[i-1]}-001")])
+                self.assertFalse(self.pending)
+                journal.verify_execution_integrity(result.execution_id)
 
     def test_micro_plan_through_warm_socket_and_both_intents(self):
         from . import tests_pilot_warm_parallel as warm
@@ -315,7 +395,7 @@ class BrokerFinancial(unittest.TestCase):
         journal.verify_execution_integrity(result.execution_id)
         self.assertTrue(all(self.contracts), "both physical presses must use v1")
         first, second = self.contracts
-        self.assertEqual((first.press_deadline_at, second.d1_at, second.d2_at), (T0+10, T0+7, T0+5))
+        self.assertEqual((first.press_deadline_at, second.d1_at, second.d2_at), (T0+8, T0+7, T0+5))
         proofs = [e.payload["provider_proof"] for e in journal.list_entries(result.execution_id)
                   if "provider_proof" in e.payload]
         self.assertEqual([p["schema"] for p in proofs], ["leg1_receipt/v1", "submission_proof/v1"])
@@ -332,14 +412,15 @@ class BrokerFinancial(unittest.TestCase):
                 journal.verify_execution_integrity(result.execution_id)
 
     def test_socket_veto_is_at_the_press(self):
-        for fault in ("sql", "backwards", "stop", "edge", "rpc_delay", "reserve", "reserve_zero",
+        for fault in ("sql", "backwards", "stop", "edge", "rpc_delay", "first_sql", "first_backwards",
+                      "first_stop", "first_edge", "first_rpc_delay", "reserve", "reserve_zero",
                       "reserve_bool", "no_prepare", "no_fresh_time"):
             with self.subTest(fault=fault):
                 result, journal, _ = self._socket_attempt(fault)
-                blocked_first = fault.startswith("reserve") or fault == "no_prepare"
+                blocked_first = fault.startswith(("first_", "reserve")) or fault == "no_prepare"
                 self.assertEqual(self.presses, [] if blocked_first else ["FortunaSK"])
-                if not blocked_first and fault != "no_fresh_time":
-                    self.assertIn("sql" if fault == "sql" else "before_press", self.reached)
+                if fault.startswith("first_") or not blocked_first and fault != "no_fresh_time":
+                    self.assertIn("sql" if fault.endswith("sql") else "before_press", self.reached)
                 journal.verify_execution_integrity(result.execution_id)
 
     def test_socket_history_requires_durable_press_and_original_ticket_after_restart(self):

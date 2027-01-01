@@ -301,11 +301,11 @@ class _RecordingEngine(_StubEngine):
         return status
 
     def execute_opportunity(self, opp, *, now_ts=None, record_active_hours_skip=True,
-                            expected_mode=None, dispatch_claim=None):
+                            expected_mode=None, dispatch_claim=None, dispatch_stopped=None):
         self.opportunities.append(opp)
         return super().execute_opportunity(
             opp, now_ts=now_ts, record_active_hours_skip=record_active_hours_skip,
-            expected_mode=expected_mode, dispatch_claim=dispatch_claim)
+            expected_mode=expected_mode, dispatch_claim=dispatch_claim, dispatch_stopped=dispatch_stopped)
 
 
 class NativePilotTests(unittest.TestCase):

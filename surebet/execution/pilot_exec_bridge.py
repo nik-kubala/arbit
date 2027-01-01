@@ -2111,6 +2111,10 @@ class PilotArbDispatcher:
                     defer_remaining(index, "mode_changed")
                     return None
 
+            def dispatch_stopped() -> bool:
+                with self._lock:
+                    return self._stop
+
             def claim(at: float) -> bool:
                 if run_mode == 'LIVE' and (not at < opp.extra['actionable_until'] or not all(
                         type(l.confirmed_at) in (float,int) and 0 < l.confirmed_at <= at for l in opp.legs)):
@@ -2135,7 +2139,8 @@ class PilotArbDispatcher:
                 continue
             try:
                 res = self._engine.execute_opportunity(opp, now_ts=now_ts, record_active_hours_skip=False,
-                                                       expected_mode=mode, dispatch_claim=claim)
+                                                       expected_mode=mode, dispatch_claim=claim,
+                                                       dispatch_stopped=dispatch_stopped)
             except Exception:
                 defer_remaining(index, "dispatch_error")
                 raise

@@ -823,8 +823,9 @@ class _StubEngine:
 
     def execute_opportunity(self, opp: PilotOpportunity, *, now_ts: float | None = None,
                             record_active_hours_skip: bool = True, expected_mode=None,
-                            dispatch_claim=None) -> PilotAttemptResult:
+                            dispatch_claim=None, dispatch_stopped=None) -> PilotAttemptResult:
         assert expected_mode == self.mode
+        assert dispatch_stopped() is False
         assert dispatch_claim is None or dispatch_claim(now_ts)
         self.executed.append((opp.opportunity_id, float(now_ts or 0.0)))
         return PilotAttemptResult(

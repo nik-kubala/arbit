@@ -118,6 +118,7 @@ from .pilot_contracts import (
     PilotSubmitRequest,
     PilotSubmitResult,
     PilotSubmitStatus,
+    PilotError,
     PilotUnavailableError,
     SessionHealthResult,
     _session_verdict,
@@ -2628,6 +2629,7 @@ class PilotEngine:
         allow_single_dry_run_when_off: bool = False,
         expected_mode: str | None = None,
         dispatch_claim: Callable[[float], bool] | None = None,
+        dispatch_stopped: Callable[[], bool] | None = None,
     ) -> PilotAttemptResult:
         """Evaluate and execute one candidate opportunity in current pilot mode (DRY_RUN or LIVE)."""
         now = self._now(now_ts)
@@ -4454,9 +4456,14 @@ class PilotEngine:
                                   publication_at=opportunity.extra.get("actionable_until"),
                                   price_at=price_until, identity_at=opportunity.identity_valid_until)
                     first_deadline = PressDeadline.first(**bounds, journal_max_at=clock_now)
+                    if window_s <= reserve:
+                        raise ValueError("press_deadline_expired")
+                    # Preserve the cancellation budget through the physical press, even if
+                    # the journal or proof handshake consumes the remaining preparation time.
+                    first_deadline = replace(first_deadline, press_deadline_at=min(
+                        first_deadline.press_deadline_at,
+                        min(bounds["plan_at"], bounds["preparation_at"], ev_start_l1) - reserve))
                     press_clock.check(first_deadline.press_deadline_at, clock_now)
-                    press_clock.check(min(bounds["plan_at"], bounds["preparation_at"], ev_start_l1) - reserve,
-                                      clock_now)
                 except ValueError as exc:
                     pre_abort_reasons.append(str(exc))
             # The reserved slot belongs to started_at's Bratislava day.
@@ -4575,13 +4582,23 @@ class PilotEngine:
                                   ticket_id=res.ticket_id, accepted_cents=res.accepted_cents,
                                   accepted_odds=res.accepted_odds, accepted_at=res.accepted_at)
                         return
-                    except (PilotUnavailableError, ExecutionError, ValueError, TypeError, ArithmeticError):
+                    except (PilotError, ExecutionError, ValueError, TypeError, ArithmeticError):
+                        # Even a failed connection to the history socket must leave the
+                        # original unresolved ticket visible to BetTracker below.
                         pass
                 reconcile(next_cmd("escalate_" + phase + "_unc"), clock_now, outcome="manual", reason=final_reason)
 
+            def dispatcher_stopped():
+                try:
+                    return dispatch_stopped is not None and dispatch_stopped() is not False
+                except Exception:
+                    return True
+
             def press_current(deadline, book, phase, amount):
                 """The snapshot lease is still held here. Sample both clocks after all slow checks."""
-                if dispatch_claim is None or dispatch_claim(self._now()) is not True:
+                # The entry claim includes BOTH original prices. After a fill the fresh
+                # hedge, reservation and D2 govern; a dispatcher STOP still vetoes either leg.
+                if phase == "LEG1" and (dispatch_claim is None or dispatch_claim(self._now()) is not True):
                     return False
                 floor = self.journal.max_recorded_at(execution_id)
                 claims = self.store.pending_submits()
@@ -4591,7 +4608,7 @@ class PilotEngine:
                         ("intent_id", f"{execution_id}:{phase}"), ("cents", amount))):
                     return False
                 cfg = self.store.get_config()
-                if (not cfg.live_enabled or cfg.halted or _policy_blocks(cfg)
+                if (not cfg.live_enabled or cfg.halted or _policy_blocks(cfg) or dispatcher_stopped()
                         or not is_pilot_env_live_allowed(self._env)
                         or self.kill_switch.is_engaged(env=self._env)[0]):
                     return False
@@ -4613,7 +4630,7 @@ class PilotEngine:
                 clock_now = max(clock_now, self._now())
                 try:
                     if press_clock:
-                        first_deadline = PressDeadline.first(**bounds, journal_max_at=self.journal.max_recorded_at(execution_id))
+                        first_deadline = replace(first_deadline, journal_max_at=self.journal.max_recorded_at(execution_id))
                     validity = first_deadline.press_deadline_at if press_clock else min(
                         price_until, opportunity.extra.get("actionable_until", price_until),
                         opportunity.identity_valid_until or price_until)
@@ -5405,8 +5422,10 @@ class PilotEngine:
                             # Re-prepare can take time. Re-read STOP and the
                             # reservation immediately before the final intent.
                             if sm.state == ExecutionState.LEG2_RECALC:
-                                ks_final, _ = self.kill_switch.is_engaged(env=self._env)
                                 risk_block = self._risk_block(opportunity.opportunity_id, {book2: prepared_s2_cents}, "LEG2")
+                                if not risk_block and dispatcher_stopped():
+                                    risk_block = "dispatcher_stopped"
+                                ks_final, _ = self.kill_switch.is_engaged(env=self._env)
                                 clock_now = max(clock_now, self._now())
                                 cfg_final = self.store.get_config()
                                 if press_clock:

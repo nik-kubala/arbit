@@ -4903,7 +4903,7 @@ class ExecBrokerHandler:
                             window_s = receipt_window_seconds(bookmaker)
                             prepared_until = getattr(prep, "storno_deadline_at", None)
                             if (type(prepared_until) not in (int, float) or not math.isfinite(prepared_until)
-                                    or deadline.press_deadline_at > prepared_until):
+                                    or window_s <= reserve or deadline.press_deadline_at > prepared_until - reserve):
                                 raise ValueError("press_deadline_missing")
                         if deadline.leg == 2 and (self._first_limit is None or deadline.d1_at > self._first_limit
                                                   or deadline.d2_at > deadline.d1_at - reserve):
@@ -4969,11 +4969,16 @@ class ExecBrokerHandler:
                 else:
                     extra_evidence = result.get("metadata")
                     result['metadata'] = {'timeline': timeline}
-                    if trace.press is None and result['status'] == 'ABORTED':
-                        result.update(status='UNCERTAIN', reason='pre_press_refused')
+                    veto = trace.press is None and (result['status'] == 'ABORTED' or trace.reason_code is not None)
+                    if veto:
+                        code = trace.reason_code
+                        if type(code) is not str or code not in ("press_deadline_missing", "press_deadline_expired",
+                                                                "press_clock_regressed", "press_stopped"):
+                            code = "press_stopped"
+                        result.update(status='UNCERTAIN', reason=f'pre_press_refused:{code}')
                     else:
                         result['reason'] = 'submit_' + result['status'].lower()
-                    if result["status"] in ("ACCEPTED", "CAPPED", "REJECTED", "UNCERTAIN"):
+                    if not veto and result["status"] in ("ACCEPTED", "CAPPED", "REJECTED", "UNCERTAIN"):
                         try:
                             if (sub is None or extra_evidence or trace.press is None or trace.reason_code
                                     or trace.contract is not deadline
