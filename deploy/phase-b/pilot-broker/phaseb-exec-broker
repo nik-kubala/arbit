@@ -66,6 +66,12 @@ financial_preflight = importlib.util.module_from_spec(_financial_spec)
 _financial_spec.loader.exec_module(financial_preflight)
 from surebet.proxy_probe import ERRORS as PROBE_ERRORS, ProbeError
 from surebet.execution.journal import UniqueKeyJSON as json  # noqa: E402
+from surebet.execution.adapter import LegRole
+from surebet.execution.state_machine import _deadline_after, receipt_window_seconds
+from surebet.execution.adapters.submit_trace import PressClock, PressDeadline, SubmitTrace, storno_reserve
+from surebet.execution.adapters.provider_receipts import (
+    ReceiptError, bind_submit_wire, delivered_at, pending_delivery, proof_wire,
+)
 from surebet.execution.pilot_contracts import (  # noqa: E402
     NON_LIVE_BOOKMAKERS,
     PILOT_BOOKMAKERS as DEFAULT_PILOT_PAIR,
@@ -79,9 +85,7 @@ from surebet.execution.pilot_contracts import (  # noqa: E402
     session_blocking_reason,
     session_reason_code,
     is_dry_only_pair as _is_dry_only_pair,
-    submit_refusal_matches,
-    submit_fill_intent_matches,
-    submit_selection_matches,
+    PilotSubmitRequest,
     submit_selection_key,
 )
 from surebet.session_balance import read_session_balance, session_denied
@@ -3120,7 +3124,7 @@ def _serialize_prepare_result(
         "ready": bool(getattr(res, "ready", False)),
         "status": _enum_str(getattr(res, "status", "ERROR")),
         "bookmaker": str(getattr(res, "bookmaker", "")),
-        "observed_at": getattr(res, "observed_at", getattr(res, "prepared_at", time.time())),
+        "observed_at": getattr(res, "observed_at", getattr(res, "prepared_at", None)),
         "observed_odds": str(obs_odds) if obs_odds is not None else None,
         "live_odds": str(obs_odds) if obs_odds is not None else None,
         "expected_odds": str(exp_odds) if exp_odds is not None else None,
@@ -4325,6 +4329,8 @@ class ExecBrokerHandler:
                         "attempt_id": attempt_id, "pair": list(pair), "pilot_plan": req.get("pilot_plan")}
                     self._pair = tuple(pair)
                     self._first_accepted = False
+                    self._first_limit = None
+                    self._press_clock = PressClock(time.time)
                     self._pair_prepared = False
                     self._prepared_cache.clear()
                     self._owned_cleanup_cache.clear()
@@ -4879,7 +4885,6 @@ class ExecBrokerHandler:
                 adapter, drv, _bmode, _rms = self._acquire_bookmaker(bookmaker, pilot_guard=guard)
                 trace = None
                 if not eff_dry:
-                    from surebet.execution.adapters.submit_trace import SubmitTrace
                     if (getattr(adapter,'_last_owned_prepared', None) is not prep
                             or getattr(adapter, "receipt_binding_verified", False) is not True
                             or getattr(prep, "bookmaker", None) != bookmaker
@@ -4889,8 +4894,27 @@ class ExecBrokerHandler:
                             or p.get('stake_eur') != prep.stake_eur
                             or _dec_or_none(p.get('expected_odds')) != prep.observed_odds):
                         return _json_err(409, 'submit_mismatch', 'Nezodpovedá príprave.')
-                    deadline = p.get('press_deadline')
-                    if type(deadline) not in (int,float) or not math.isfinite(deadline) or deadline <= time.time():
+                    try:
+                        reserve = storno_reserve()
+                        deadline = PressDeadline.from_wire(p.get("press_deadline"), leg=1 + int(self._first_accepted))
+                        if p.get("intent_id") != f"pilot-{attempt_id}:{p['leg']}":
+                            raise ValueError("receipt_unbound")
+                        if deadline.leg == 1:
+                            window_s = receipt_window_seconds(bookmaker)
+                            prepared_until = getattr(prep, "storno_deadline_at", None)
+                            if (type(prepared_until) not in (int, float) or not math.isfinite(prepared_until)
+                                    or window_s <= reserve or deadline.press_deadline_at > prepared_until - reserve):
+                                raise ValueError("press_deadline_missing")
+                        if deadline.leg == 2 and (self._first_limit is None or deadline.d1_at > self._first_limit
+                                                  or deadline.d2_at > deadline.d1_at - reserve):
+                            raise ValueError("press_deadline_missing")
+                        self._press_clock.check(deadline.press_deadline_at, deadline.journal_max_at)
+                        intent = PilotSubmitRequest(
+                            attempt_id, f"pilot-{attempt_id}", p["intent_id"], p["command_id"],
+                            LegRole(p["leg"]), bookmaker, p["stake_eur"] * 100, p["expected_odds"],
+                            deadline.journal_max_at, fixture=p["fixture"], market_id=p["market_id"],
+                            selection_id=p["selection_id"], outcome=p["outcome"])
+                    except (KeyError, ValueError, TypeError):
                         return _json_err(409, 'expired_press_proof', 'Platnosť potvrdenia vypršala.')
                 target = getattr(prep, "match_url", None)
                 if self._pair_stopped(target):
@@ -4907,13 +4931,27 @@ class ExecBrokerHandler:
                     if denied := refused():
                         return _json_err(409, denied, "Finančná kontrola odmietla podanie.")
 
+                    # The owner mandate is broker-local. It can only shorten the UTC and
+                    # monotonic budgets calculated by the engine.
+                    if self._financial is not None:
+                        from dataclasses import replace
+                        cutoff = min(deadline.press_deadline_at, self._financial.approval_expires_at)
+                        deadline = replace(deadline, press_deadline_at=cutoff,
+                                           d2_at=cutoff if deadline.leg == 2 else None)
+
                     def proof():
                         return req["_proof"]() is True and not self._pair_stopped(target)
 
                     def stopped():
-                        return refused() is not None or self._pair_stopped(target)
+                        if refused() is not None or self._pair_stopped(target):
+                            return True
+                        self._press_clock.check(deadline.press_deadline_at, deadline.journal_max_at)
+                        return (getattr(adapter, "receipt_binding_verified", False) is not True
+                                or getattr(adapter, "_last_owned_prepared", None) is not prep
+                                or self._financial is not None and self._financial.expired())
 
                     trace = adapter._submit_trace = SubmitTrace(proof, deadline, stopped=stopped)
+                sub = None
                 try:
                     sub = adapter.submit_leg(prep, dry_run=eff_dry, pilot_guard=guard,
                                              audit=self._active_audit_session, leg=p.get('leg'))
@@ -4929,26 +4967,52 @@ class ExecBrokerHandler:
                 if eff_dry:
                     self._clear_leg_after_dry_run(bookmaker, adapter, prep)
                 else:
+                    extra_evidence = result.get("metadata")
                     result['metadata'] = {'timeline': timeline}
-                    if trace.press is None and result['status'] == 'ABORTED':
-                        result.update(status='UNCERTAIN', reason='pre_press_refused')
+                    veto = trace.press is None and (result['status'] == 'ABORTED' or trace.reason_code is not None)
+                    if veto:
+                        code = trace.reason_code
+                        if type(code) is not str or code not in ("press_deadline_missing", "press_deadline_expired",
+                                                                "press_clock_regressed", "press_stopped"):
+                            code = "press_stopped"
+                        result.update(status='UNCERTAIN', reason=f'pre_press_refused:{code}')
                     else:
                         result['reason'] = 'submit_' + result['status'].lower()
-                    if result["status"] == "REJECTED":
-                        presses = [event["at"] for event in timeline if event["kind"] == "submit_press"]
-                        received = time.time()
-                        if (trace.press is None or len(presses) != 1
-                                or not all(submit_refusal_matches(r, p.get("intent_id"), presses[0], received=received)
-                                           for r in (sub, result))):
-                            result.update(status="UNCERTAIN", reason="unbound_refusal")
-                    if result['status'] in ('ACCEPTED', 'CAPPED', 'REJECTED') and not submit_selection_matches(planned, result):
-                        result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_identity_mismatch")
-                    if result["status"] in ("ACCEPTED", "CAPPED") and not all(
-                            submit_fill_intent_matches(planned, r) for r in (sub, result)):
-                        result.update(status="UNCERTAIN", reason=p["leg"].lower() + "_submit_intent_mismatch")
-                    if (p['leg'] == 'LEG1' and result['status'] in ('ACCEPTED','CAPPED') and result.get('ticket_id')
-                            and result.get('accepted_cents') and result.get('accepted_odds') and trace.press is not None):
-                        self._first_accepted = True
+                    if not veto and result["status"] in ("ACCEPTED", "CAPPED", "REJECTED", "UNCERTAIN"):
+                        try:
+                            if (sub is None or extra_evidence or trace.press is None or trace.reason_code
+                                    or trace.contract is not deadline
+                                    or delivered_at(timeline, deadline) != trace._wall
+                                    or getattr(sub, "dry_run", None) is not False
+                                    or getattr(sub, "provider_proof", None) is not None
+                                    or getattr(sub, "accepted_stake_eur", None) is not None and (
+                                        result["accepted_cents"] is None or
+                                        sub.accepted_stake_eur != Decimal(result["accepted_cents"]) / 100)
+                                    or any(getattr(sub, k, None) is not None for k in (
+                                        "dual_proof", "evidence", "cancellation_proof", "ledger_refund"))
+                                    or getattr(sub, "accepted_cents", result["accepted_cents"]) != result["accepted_cents"]
+                                    or type(getattr(sub, "accepted_cents", result["accepted_cents"]))
+                                    is not type(result["accepted_cents"])
+                                    or getattr(sub, "ticket_storno_deadline_at", result["storno_deadline_at"])
+                                    != result["storno_deadline_at"]):
+                                raise ReceiptError("receipt_unbound")
+                            rows = getattr(sub, "provider_receipts", ())
+                            if result["status"] == "UNCERTAIN":
+                                if rows not in ((), []):
+                                    raise ReceiptError("receipt_ambiguous")
+                                pending_delivery(dict(result, reason="submit_pending"), intent, deadline, time.time())
+                                result["reason"] = "submit_pending"
+                            else:
+                                bound = bind_submit_wire(result, intent, deadline, received_at=time.time(), receipts=rows)
+                                result["provider_proof"] = proof_wire(bound.provider_proof)
+                            if deadline.leg == 1 and result["status"] in ("ACCEPTED", "CAPPED"):
+                                seconds = min(window_s, receipt_window_seconds(bookmaker))
+                                self._first_limit = min(bound.ticket_storno_deadline_at, prepared_until,
+                                                        _deadline_after(bound.accepted_at, seconds))
+                                self._first_accepted = True
+                        except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
+                            result.update(status="UNCERTAIN", reason=exc.reason_code if isinstance(exc, ReceiptError)
+                                          else "receipt_unbound")
                     session.record_step(bookmaker=bookmaker, leg=p['leg'], state='SUBMIT', action='submit_trace',
                                         outcome=result['status'], meta=result['metadata'], ts=time.time())
                 return {'ok':True, 'result':result}
@@ -5030,6 +5094,17 @@ class ExecBrokerHandler:
                         "cancellation_proof", "ledger_refund",
                     )
                 )
+                proof = getattr(res, "provider_proof", None)
+                if proof is not None and (
+                        getattr(res, "metadata", None) or getattr(res, "provider_receipts", None)
+                        or getattr(res, "anomaly_code", None) is None
+                        or evidence is not None or invalid_proof or getattr(res, "dual_proof_confirmed", False) is not False
+                        or getattr(res, "balance_delta_only", None) is not False
+                        or getattr(res, "balance_delta_cents", None) is not None
+                        or getattr(res, "accepted_cents", None) != getattr(res, "accepted_stake_cents", None)
+                        or any(getattr(res, key, None) is not None for key in (
+                            "storno_window_seconds", "storno_deadline_at", "ticket_storno_deadline_at", "storno_activated"))):
+                    raise ReceiptError("receipt_ambiguous")
                 return {
                     "ok": True,
                     "result": {
@@ -5040,6 +5115,7 @@ class ExecBrokerHandler:
                         "accepted_stake_cents": getattr(res, "accepted_stake_cents", None),
                         "accepted_odds": str(acc_odds) if acc_odds is not None else None,
                         "accepted_at": getattr(res, "accepted_at", None),
+                        **({"provider_proof": proof_wire(proof)} if proof is not None else {}),
                         "dual_proof_confirmed": evidence is not None and getattr(res, "dual_proof_confirmed", None) is True,
                         "balance_delta_only": bool(getattr(res, "balance_delta_only", False)),
                         "evidence": evidence,

@@ -551,6 +551,7 @@ class SubmitLegResult:
     ticket_storno_deadline_at: float | None = None
     reason: str = ""
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_METADATA)
+    provider_proof: ProviderOutcomeProof | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, SubmitStatus):
@@ -589,8 +590,10 @@ class SubmitLegResult:
                 raise ValueError(f"SubmitStatus.{self.status.value} requires accepted_odds")
             if self.accepted_at is None:
                 raise ValueError(f"SubmitStatus.{self.status.value} requires accepted_at")
-        if self.status == SubmitStatus.REJECTED and self.accepted_cents is not None:
-            raise ValueError("SubmitStatus.REJECTED must not report accepted_cents")
+        if self.status == SubmitStatus.REJECTED and any(value is not None for value in (
+                self.ticket_id, self.accepted_cents, self.accepted_odds, self.accepted_at,
+                self.storno_activated, self.ticket_storno_deadline_at)):
+            raise ValueError("SubmitStatus.REJECTED must not report ticket terms")
         object.__setattr__(self, "metadata", _freeze_metadata(self.metadata))
 
     @property

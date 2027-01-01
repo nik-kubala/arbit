@@ -24,16 +24,32 @@ class LegIdentityTest(unittest.TestCase):
         from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
         from ..policy import LegQuote
         from ..tests_live_settlement import lab_plan, reviewed
+        from .submit_trace import PressDeadline
+        from .provider_receipts import ProviderReceipt, proof_wire, provider_proof
 
         other = LegQuote("FortunaSK", "2.20", "over", fixture="f", market_id="m", selection_id="s")
         ordered = (request, other) if request.leg_role == LegRole.LEG1 else (other, request)
         plan = lab_plan(ordered, stakes=(500, 500))
         client = Mock()
-        client.call.return_value = {"ok": True, "result": payload}
-        bridge = UnixSocketBookmakerAdapter("NikeSK", client)
+        accepted = payload.get("status") == "ACCEPTED"
+        row = ProviderReceipt(bookmaker="NikeSK", leg=2, fixture="42", market_id="555", selection_id="777",
+            outcome="under", intent_id="intent", proof_ref="synthetic", provider_at=1001., observed_at=1001.,
+            status="accepted" if accepted else "rejected", ticket_id="NK-1" if accepted else None,
+            accepted_cents=500 if accepted else None, accepted_odds="1.95" if accepted else None,
+            accepted_at=1001. if accepted else None, storno_activated=None, ticket_storno_deadline_at=None)
+        payload.update(provider_proof=proof_wire(provider_proof(row)),
+                       metadata={"timeline": [{"kind": "submit_press", "at": 1000.5}, {"kind": "click_delivered"}]})
+        payload.setdefault("dry_run", False)
+        payload.setdefault("anomaly_code", "NONE")
+        def response(*args, proof, **kwargs):
+            self.assertTrue(proof(object()))
+            return {"ok": True, "result": payload}
+        client.call.side_effect = response
+        bridge = UnixSocketBookmakerAdapter("NikeSK", client, clock=lambda: 1002.)
         bridge.pilot_plan = plan
         bridge.browser_proof = lambda _: True
-        bridge.press_deadline = request.submitted_at + 10
+        bridge.press_deadline = (PressDeadline(2, 1012., 1010., 1010., 1000.) if request.leg_role == LegRole.LEG2
+                                 else PressDeadline(1, None, None, 1010., 1000.))
         with reviewed(plan):
             observed = bridge.submit_leg(request, dry_run=False)
         self.assertEqual(client.call.call_count, 1)
@@ -123,7 +139,8 @@ class LegIdentityTest(unittest.TestCase):
                     result = adapter.submit_leg(prep, dry_run=False, leg=role.value, now_ts=1001.)
                     payload = EXEC_BROKER._serialize_submit_result(result)
                     observed = self._submit_receipt(request, payload)
-                    expected = PilotSubmitStatus.REJECTED if kind == "bound" else PilotSubmitStatus.UNCERTAIN
+                    expected = (PilotSubmitStatus.REJECTED if kind == "bound" and role == LegRole.LEG2
+                                else PilotSubmitStatus.UNCERTAIN)
                     self.assertEqual(observed.status, expected)
                     if kind in ("foreign", "bound", "missing_intent"):
                         self.assertEqual(observed.selection_id, "888" if kind == "foreign" else "777")
@@ -254,14 +271,16 @@ class LegIdentityTest(unittest.TestCase):
                         driver.elements['.ticket-receipt'] = [FakeElement(attrs={"data-ticket-id": "NK-2"})]
 
                 state["submit_btn"].on_click = receipt_after_click
-                result = adapter.submit_leg(prep, dry_run=False)
+                result = adapter.submit_leg(prep, dry_run=False, now_ts=1001.)
                 ambiguous = kind in ("multiple", "second_modal")
                 self.assertEqual(result.status, AdapterSubmitStatus.UNCERTAIN if ambiguous else AdapterSubmitStatus.ACCEPTED)
                 payload = EXEC_BROKER._serialize_submit_result(result)
+                self.assertIsNone(payload["accepted_at"])
+                payload["accepted_at"] = 1001. if not ambiguous else None
                 if kind == "no_book":
                     del payload["bookmaker"]
                 observed = self._submit_receipt(request, payload)
-                expected = PilotSubmitStatus.ACCEPTED if kind in ("match", "bound_intent") else PilotSubmitStatus.UNCERTAIN
+                expected = PilotSubmitStatus.ACCEPTED if kind == "bound_intent" else PilotSubmitStatus.UNCERTAIN
                 self.assertEqual(observed.status, expected)
                 if kind == "bound_intent":
                     self.assertEqual(observed.intent_id, "intent")

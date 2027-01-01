@@ -880,6 +880,7 @@ class PrepareLegResult:
     _leg_identity: Optional[_LegIdentity] = field(default=None, repr=False, compare=False)
     _leg_mark: Optional["_LegMark"] = field(default=None, repr=False, compare=False)
     storno_available: Optional[bool] = None
+    storno_deadline_at: Optional[float] = None
 
     def __post_init__(self) -> None:
         if type(self.ready) is not bool:
@@ -1033,6 +1034,9 @@ class SubmitLegResult:
     selection_id: Optional[str] = None
     outcome: Optional[str] = None
     intent_id: Optional[str] = None
+    storno_activated: Optional[bool] = None
+    # Complete native response set. Never take this from RPC, preparation or a DOM flag.
+    provider_receipts: object = field(default=(), repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, AdapterSubmitStatus):
@@ -1070,11 +1074,13 @@ class SubmitLegResult:
 
     def to_core_result(self) -> CoreSubmitLegResult:
         """Bridge cleanly to ``surebet.execution.adapter.SubmitLegResult``."""
-        rule = get_storno_rule(self.bookmaker)
         meta = dict(self.metadata)
         meta["adapter_submit_status"] = self.status.value
         meta["anomaly_code"] = self.anomaly_code.value
         meta["dry_run"] = self.dry_run
+        if self.status in (AdapterSubmitStatus.ACCEPTED, AdapterSubmitStatus.CAPPED) and self.accepted_at is None:
+            return CoreSubmitLegResult(status=SubmitStatus.UNCERTAIN, bookmaker=self.bookmaker,
+                                       observed_at=self.observed_at, reason="receipt_time_invalid")
         if self.status == AdapterSubmitStatus.ACCEPTED:
             return CoreSubmitLegResult(
                 status=SubmitStatus.ACCEPTED,
@@ -1083,8 +1089,8 @@ class SubmitLegResult:
                 ticket_id=self.ticket_id,
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
-                accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
+                accepted_at=self.accepted_at,
+                storno_activated=self.storno_activated,
                 ticket_storno_deadline_at=self.storno_deadline_at,
                 reason=self.reason or "accepted",
                 metadata=meta,
@@ -1097,8 +1103,8 @@ class SubmitLegResult:
                 ticket_id=self.ticket_id,
                 accepted_cents=self.accepted_stake_cents,
                 accepted_odds=self.accepted_odds,
-                accepted_at=self.accepted_at or self.observed_at,
-                storno_activated=None if rule.online_conditional else rule.is_verified_online_cancellable,
+                accepted_at=self.accepted_at,
+                storno_activated=self.storno_activated,
                 ticket_storno_deadline_at=self.storno_deadline_at,
                 reason=self.reason or "capped",
                 metadata=meta,
@@ -1239,6 +1245,7 @@ class TicketQueryResult:
     session_health: Optional[SessionHealthResult] = None
     audit_step_seq: Optional[int] = None
     metadata: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    provider_proof: Optional[ProviderOutcomeProof] = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.status, TicketStatus):
@@ -1263,15 +1270,9 @@ class TicketQueryResult:
         meta["balance_delta_only"] = self.balance_delta_only
         eff_tid = self.ticket_id or None
         provider_proof: Optional[ProviderOutcomeProof] = None
-        if self.status != TicketStatus.UNKNOWN and eff_tid is not None and self.anomaly_code == AnomalyCode.NONE:
-            provider_proof = ProviderOutcomeProof(
-                bookmaker=self.bookmaker,
-                proof_ref=f"ticket-query:{self.bookmaker}:{eff_tid}:{self.status.value}",
-                observed_at=self.observed_at,
-                ticket_id=eff_tid,
-                evidence_type="account_history_ticket",
-                metadata={"status": self.status.value},
-            )
+        if self.status in (TicketStatus.CONFIRMED, TicketStatus.CAPPED, TicketStatus.REJECTED) and (
+                self.anomaly_code == AnomalyCode.NONE and not self.balance_delta_only):
+            provider_proof = self.provider_proof
         if self.status in (TicketStatus.CONFIRMED, TicketStatus.CAPPED):
             if eff_tid and self.accepted_stake_cents and self.accepted_odds is not None and self.accepted_at is not None:
                 return TicketStatusResult(
@@ -6587,6 +6588,13 @@ class BaseBrowserExecutionAdapter:
             acc_odds = receipt["accepted_odds"]
             rec_status: TicketReadStatus = receipt["status"]
             rec_dom = receipt["outer_html"]
+            if receipt.get("provider_receipts") and "observed_at" not in receipt:
+                # The local observation can date an incident, never a provider decision.
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.UNCERTAIN, bookmaker=self._bookmaker, dry_run=False,
+                    observed_at=self._now(now_ts), ticket_id=tid, accepted_stake_cents=acc_stake_cents,
+                    provider_receipts=receipt["provider_receipts"], anomaly_code=AnomalyCode.UNCERTAIN,
+                    reason="receipt_time_invalid")
 
             self._record_audit(
                 audit=eff_audit,
@@ -6628,15 +6636,15 @@ class BaseBrowserExecutionAdapter:
                     status=AdapterSubmitStatus.REJECTED,
                     bookmaker=self._bookmaker,
                     dry_run=False,
-                    observed_at=self._now(now_ts),
+                    observed_at=receipt.get("observed_at", self._now(now_ts)),
                     ticket_id=tid,
+                    provider_receipts=receipt.get("provider_receipts", ()),
                     fixture=receipt.get("fixture"),
                     market_id=receipt.get("market_id"),
                     selection_id=receipt.get("selection_id"),
                     outcome=receipt.get("outcome"),
                     intent_id=receipt.get("intent_id"),
                     observed_odds=live_odds,
-                    storno_window_seconds=self.storno_window_seconds,
                     submit_selector=sub_sel,
                     submit_xy=submit_xy,
                     anomaly_code=AnomalyCode.NONE,
@@ -6690,12 +6698,6 @@ class BaseBrowserExecutionAdapter:
                     audit_step_seq=rec_seq,
                 )
 
-            accepted_ts = self._now(now_ts)
-            storno_deadline = (
-                accepted_ts + float(self.storno_window_seconds)
-                if self.storno_window_seconds is not None
-                else None
-            )
             final_status = (
                 AdapterSubmitStatus.CAPPED
                 if acc_stake_cents < prepared_leg.stake_cents
@@ -6726,19 +6728,21 @@ class BaseBrowserExecutionAdapter:
                 status=final_status,
                 bookmaker=self._bookmaker,
                 dry_run=False,
-                observed_at=accepted_ts,
+                observed_at=receipt.get("observed_at", self._now(now_ts)),
                 ticket_id=tid,
                 accepted_stake_cents=acc_stake_cents,
                 accepted_odds=acc_odds,
                 observed_odds=live_odds,
-                accepted_at=accepted_ts,
+                accepted_at=receipt.get("accepted_at"),
+                provider_receipts=receipt.get("provider_receipts", ()),
+                storno_activated=receipt.get("storno_activated"),
                 fixture=receipt.get("fixture"),
                 market_id=receipt.get("market_id"),
                 selection_id=receipt.get("selection_id"),
                 outcome=receipt.get("outcome"),
                 intent_id=receipt.get("intent_id"),
                 storno_window_seconds=self.storno_window_seconds,
-                storno_deadline_at=storno_deadline,
+                storno_deadline_at=receipt.get("ticket_storno_deadline_at"),
                 submit_selector=sub_sel,
                 submit_xy=submit_xy,
                 anomaly_code=AnomalyCode.NONE,

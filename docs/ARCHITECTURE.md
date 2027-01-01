@@ -57,8 +57,10 @@ Základy jednotlivých čitateľov spravuje `ingestion.vectors`.
   sa pár vyradí. Ledger po sprísnení roly odmietne nové podanie, zachová však
   kontrolu zhody pri opakovaní zápisu, vyrovnanie, refundáciu a obnovu neistého
   podania po páde bez opätovného podania. Broker a pilot vyžadujú pred LIVE overenú
-  väzbu potvrdenia aj zamietnutia na výber pri oboch nohách. Pred každým podaním
-  a stornom sa overí aj najvyšší čas v žurnáli. Termín storna z automatu platí až po potvrdenie
+  väzbu dokladu na výber, pokyn a jediný doručený stisk. Po HALT smie pilot prečítať
+  históriu pôvodného tiketu. Žurnál pri obnove overí uložený stisk aj podmienky dokladu.
+  Broker pred stiskom znova kontroluje STOP, UTC aj monotónny limit. Chýbajúca
+  schválená rezerva blokuje už prvú nohu. Termín storna platí až po potvrdenie
   v prehliadači podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 
 Kontrola `check_integration.py --all` prejde fyzické balíky aj zdroje

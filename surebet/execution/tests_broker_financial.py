@@ -119,24 +119,144 @@ class BrokerFinancial(unittest.TestCase):
                 self.assertEqual(out["ok"], change == {})
                 self.assertEqual(h._run_bookmaker_op.called, change == {})
 
-    def test_micro_plan_through_warm_socket_and_both_intents(self):
+    def _socket_attempt(self, fault=None, *, interrupt=None):
         from . import tests_pilot_warm_parallel as warm
         from .tests_pilot_engine import T0, _test_ledger
+        from .adapters import submit_trace
+        from .adapters.base import AdapterSubmitStatus
 
         self.local()
+        self.enterContext(patch.object(submit_trace, "APPROVED_STORNO_RESERVE_S",
+                                       {"reserve": None, "reserve_zero": 0, "reserve_bool": True}.get(fault, 2)))
         self.now = T0
         opp = warm._warm_request(T0)
+        opp = replace(opp, legs=(replace(opp.legs[0], ticket_storno_deadline_at=T0+12), opp.legs[1]),
+                      identity_valid_until=T0+14)
         self.plan = lab_plan(opp.legs)
         self.owner = self.approval = replace(self.owner, issued_at=T0-5, expires_at=T0+30,
             selection_ids=("fortuna-sel-1", "nike-sel-1"))
         self.enterContext(patch("surebet.execution.pilot_engine.generate_attempt_id", return_value=A))
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
+        lab = self
+        self.contracts = []
+        self.presses = []
+        self.reached = []
+        self.queries = []
+
         class Observed(warm._FakeWarmAdapter):
             def observed(self, result):
                 native = "fortuna-fix-1" if self.bookmaker == "FortunaSK" else "nike-fix-1"
-                self._last_owned_prepared = replace(result, _leg_identity=SimpleNamespace(event_id=native))
+                self._last_owned_prepared = replace(result, _leg_identity=SimpleNamespace(event_id=native),
+                    storno_deadline_at=None if fault == "no_prepare" else T0+10)
+                if fault == "no_fresh_time" and self.bookmaker == "NikeSK" and lab.presses:
+                    self._last_owned_prepared = replace(self._last_owned_prepared, prepared_at=None)
                 return self._last_owned_prepared
+
+            def submit_leg(self, *args, **kw):
+                trace = self._submit_trace
+                lab.contracts.append(trace.contract)
+                first = self.bookmaker == "FortunaSK"
+                if first == bool(fault and fault.startswith("first_")):
+                    delay = fault.removeprefix("first_") if fault else None
+                    before = trace.before_press
+                    def delayed():
+                        lab.reached.append("before_press")
+                        if delay == "stop":
+                            lab.clear = False
+                        elif delay == "backwards":
+                            lab.now -= 1
+                        elif delay == "edge":
+                            lab.now = T0 + (8 if first else 5)
+                        elif delay == "rpc_delay":
+                            # The local monotonic budget was consumed while UTC was frozen.
+                            with patch.object(submit_trace, "time", SimpleNamespace(
+                                    time=lambda: lab.now, monotonic=lambda: trace.authorized_until)):
+                                return before()
+                        return before()
+                    trace.before_press = delayed
+                sub = super().submit_leg(*args, **kw)
+                lab.presses.append(self.bookmaker)
+                index = len(lab.presses)
+                if fault in (f"reject{index}", f"history_reject{index}", f"history_accept{index}",
+                             f"history_offline{index}"):
+                    row = sub.provider_receipts[0].copy()
+                    if "reject" in fault:
+                        row.update(status="rejected", ticket_id=None, accepted_cents=None, accepted_odds=None,
+                                   accepted_at=None, storno_activated=None, ticket_storno_deadline_at=None)
+                    pending = fault.startswith("history")
+                    self.history = row
+                    return replace(sub, status=AdapterSubmitStatus.UNCERTAIN if pending else AdapterSubmitStatus.REJECTED,
+                                   provider_receipts=() if pending else [row], ticket_id=sub.ticket_id if pending else None,
+                                   accepted_stake_cents=None, accepted_odds=None, accepted_at=None,
+                                   storno_deadline_at=None, storno_activated=None, storno_window_seconds=None)
+                if self.bookmaker == "NikeSK":
+                    return sub
+                row = dict(schema="provider_receipt/v1", bookmaker="FortunaSK", leg=1, fixture="fortuna-fix-1",
+                           market_id="fortuna-mkt-1", selection_id="fortuna-sel-1", outcome="over",
+                           intent_id=f"pilot-{A}:LEG1", status="accepted", proof_ref="lab-confirmation",
+                           provider_at=T0, observed_at=T0, ticket_id="TKT-FortunaSK-001",
+                           accepted_cents=100, accepted_odds="2.10", accepted_at=T0,
+                           storno_activated=True, ticket_storno_deadline_at=T0+7)
+                if fault and fault.startswith("history") and not fault.endswith("2"):
+                    self.history = row
+                    return replace(sub, status=AdapterSubmitStatus.UNCERTAIN, provider_receipts=(),
+                                   ticket_id=None if fault == "history_missing" else sub.ticket_id,
+                                   accepted_stake_cents=None, accepted_odds=None, accepted_at=None,
+                                   storno_deadline_at=None, storno_activated=None, storno_window_seconds=None)
+                if fault == "foreign":
+                    row.update(intent_id="other")
+                if fault == "local":
+                    row.pop("accepted_at")
+                if fault == "skew":
+                    row.update(accepted_at=T0-2.5)
+                    sub = replace(sub, accepted_at=T0-2.5)
+                if fault == "double":
+                    trace.mark("submit_press", at=T0)
+                    trace.mark("click_delivered")
+                if fault == "missing_intent":
+                    row.pop("intent_id")
+                    sub = replace(sub, intent_id=None)
+                if fault == "hidden_evidence":
+                    sub = replace(sub, metadata={"provider_receipts": [row, row]})
+                if fault == "rejection_fill":
+                    row.update(status="rejected")
+                    sub = replace(sub, status=AdapterSubmitStatus.REJECTED, ticket_id=None,
+                                  accepted_stake_cents=None, accepted_odds=None, accepted_at=None,
+                                  storno_deadline_at=None)
+                if fault == "delivery":
+                    trace.events[:] = [e for e in trace.events if e["kind"] != "click_delivered"]
+                rows = [row, row] if fault == "dual" else [row]
+                if fault == "echo":
+                    rows = [dict(lab.plan["legs"][0])]
+                rejected = fault == "rejection_fill"
+                return replace(sub, provider_receipts=rows, storno_window_seconds=None,
+                               storno_activated=None if rejected else True,
+                               storno_deadline_at=None if rejected else T0+7)
+
+            def query_ticket_status(self, ticket_id, **kwargs):
+                from .adapter import TicketStatus
+                from .adapters.base import TicketQueryResult
+                from .state_machine import ProviderOutcomeProof
+                lab.queries.append(ticket_id)
+                data = self.history.copy()
+                if fault == "history_foreign":
+                    data.update(intent_id="foreign")
+                if fault == "history_other_ticket":
+                    data.update(ticket_id="other-ticket")
+                if fault == "history_expired":
+                    lab.now = T0 + 8
+                if fault == "history_generic":
+                    proof = ProviderOutcomeProof("FortunaSK", "generic", T0, ticket_id=ticket_id)
+                else:
+                    from .adapters.provider_receipts import ProviderReceipt, provider_proof
+                    proof = provider_proof(ProviderReceipt(**data))
+                if data["status"] == "rejected":
+                    return TicketQueryResult(TicketStatus.REJECTED, self.bookmaker, None, T0, provider_proof=proof)
+                return TicketQueryResult(TicketStatus.CONFIRMED, self.bookmaker, data["ticket_id"], T0,
+                                         accepted_stake_cents=101 if fault == "history_amount" else 100,
+                                         accepted_odds=Decimal("2.10" if self.bookmaker == "FortunaSK" else "2.15"),
+                                         accepted_at=T0, provider_proof=proof)
 
             def prepare_leg(self, *args, **kwargs):
                 return self.observed(super().prepare_leg(*args, **kwargs))
@@ -159,18 +279,259 @@ class BrokerFinancial(unittest.TestCase):
             policy["books"][book]["max_eur"] = 2
         store.set_live_policy(policy)
         store.update_config({"mode": "live"}, now_ts=T0, env=env)
-        ledger, bridge = _test_ledger(root, lambda: T0)
+        ledger, bridge = _test_ledger(root, lambda: self.now)
         self.addCleanup(ledger.close)
+        original = bridge.exposure_cents
+        def exposure(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if (fault == "sql" and len(self.contracts) == 2) or (fault == "first_sql" and len(self.contracts) == 1):
+                self.reached.append("sql")
+                self.now = T0 + (8 if fault == "first_sql" else 5)
+            return result
+        bridge.exposure_cents = exposure
         sock = self.enterContext(warm._ExecBrokerThread(root / "broker.sock", h))
         client = warm.UnixSocketExecClient(sock)
         client.warm_sync(True, reason="mode_live", blocking=True)
         engine = warm.PilotEngine(store, journal, warm.UnixSocketExecAuditStore(client),
-                                  exec_client=client, ledger_bridge=bridge, clock=lambda: T0, env=env)
-        result = engine.execute_opportunity(opp, now_ts=T0, dispatch_claim=lambda _: True)
+                                  exec_client=client, ledger_bridge=bridge, clock=lambda: self.now, env=env)
+        self.journal_path = root / "journal"
+        if interrupt:
+            class Cut(BaseException):
+                pass
+            write = journal.record_transition
+            def interrupted(*args, **kwargs):
+                if kwargs["command_kind"] == interrupt:
+                    raise Cut
+                return write(*args, **kwargs)
+            with patch.object(journal, "record_transition", side_effect=interrupted), self.assertRaises(Cut):
+                engine.execute_opportunity(opp, now_ts=T0, dispatch_claim=lambda _: True)
+            journal.close()
+            return
+        self.uncertain = []
+        if fault in ("history_offline1", "history_offline2"):
+            record = bridge.record_submit_uncertain
+            def remember(payload):
+                result = record(payload)
+                self.uncertain.append((payload["phase"], payload["observed_ticket_id"]))
+                return result
+            bridge.record_submit_uncertain = remember
+            call = client.call
+            def disconnect(payload, **kwargs):
+                if payload["op"] == "query_ticket_status":
+                    self.reached.append("offline")
+                    with patch.object(client, "socket_path", str(root / "absent.sock")):
+                        return call(payload, **kwargs)
+                return call(payload, **kwargs)
+            client.call = disconnect
+
+        def claim(_):
+            if fault == "withdraw_before_rpc":
+                return not journal.list_intents(f"pilot-{A}")
+            if fault == "withdraw_after_fill" and self.presses:
+                return False
+            if fault == "publication_error" and self.presses:
+                raise RuntimeError("publication unavailable")
+            return True
+
+        def stopped():
+            return (fault == "dispatch_stop" and bool(self.presses)
+                    or fault == "stop_at_proof" and len(self.contracts) == 2)
+
+        kwargs = {"dispatch_stopped": stopped} if fault in ("dispatch_stop", "stop_at_proof") else {}
+        result = engine.execute_opportunity(opp, now_ts=T0, dispatch_claim=claim, **kwargs)
+        self.pending = store.pending_submits()
+        return result, journal, adapters
+
+    def test_fresh_hedge_does_not_depend_on_the_already_filled_scanner_price(self):
+        for fault in ("withdraw_after_fill", "publication_error"):
+            with self.subTest(fault=fault):
+                result, journal, _ = self._socket_attempt(fault)
+                self.assertEqual(self.presses, self.pair)
+                self.assertEqual(result.status.value, "HEDGED")
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_dispatch_stop_between_legs_routes_to_storno_before_intent(self):
+        result, journal, _ = self._socket_attempt("dispatch_stop")
+        self.assertEqual(self.presses, ["FortunaSK"])
+        kinds = [e.command_kind for e in journal.list_entries(result.execution_id)]
+        self.assertNotIn("LEG2_PRE_SUBMIT_INTENT", kinds)
+        self.assertIn("LEG2_PREPARE_FAIL", kinds)
+        self.assertTrue(result.storno_triggered)
+        journal.verify_execution_integrity(result.execution_id)
+
+    def test_late_veto_never_invents_provider_refusal(self):
+        for phase, fault in enumerate(("withdraw_before_rpc", "stop_at_proof"), 1):
+            with self.subTest(fault=fault):
+                result, journal, _ = self._socket_attempt(fault)
+                self.assertEqual(self.presses, self.pair[:phase-1])
+                self.assertTrue(result.halt_triggered)
+                self.assertFalse(result.storno_triggered)
+                kinds = [e.command_kind for e in journal.list_entries(result.execution_id)]
+                self.assertIn(f"LEG{phase}_UNCERTAIN", kinds)
+                self.assertNotIn(f"LEG{phase}_REJECT", kinds)
+                journal.verify_execution_integrity(result.execution_id)
+                if phase == 2:
+                    self.assertEqual(result.reason, "pre_press_refused:press_stopped")
+
+    def test_history_socket_lost_records_unresolved_ticket_for_each_leg(self):
+        for i in (1, 2):
+            with self.subTest(leg=i):
+                result, journal, _ = self._socket_attempt(f"history_offline{i}")
+                self.assertEqual(self.presses, self.pair[:i])
+                self.assertEqual(self.reached.count("offline"), 1)
+                self.assertTrue(result.halt_triggered)
+                self.assertFalse(result.storno_triggered)
+                self.assertEqual(self.uncertain, [(f"LEG{i}", f"TKT-{self.pair[i-1]}-001")])
+                self.assertFalse(self.pending)
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_micro_plan_through_warm_socket_and_both_intents(self):
+        from . import tests_pilot_warm_parallel as warm
+        from .tests_pilot_engine import T0
+        result, journal, adapters = self._socket_attempt()
         self.assertEqual(result.status, warm.PilotAttemptStatus.HEDGED, result.reason)
         self.assertEqual(journal.get_execution(result.execution_id).snapshot["event"]["pilot_plan"], self.plan)
         self.assertEqual([len(a.submit_calls) for a in adapters.values()], [1, 1])
         journal.verify_execution_integrity(result.execution_id)
+        self.assertTrue(all(self.contracts), "both physical presses must use v1")
+        first, second = self.contracts
+        self.assertEqual((first.press_deadline_at, second.d1_at, second.d2_at), (T0+8, T0+7, T0+5))
+        proofs = [e.payload["provider_proof"] for e in journal.list_entries(result.execution_id)
+                  if "provider_proof" in e.payload]
+        self.assertEqual([p["schema"] for p in proofs], ["leg1_receipt/v1", "submission_proof/v1"])
+        self.assertEqual((proofs[0]["accepted_cents"], proofs[0]["accepted_odds"]), (100, "2.10"))
+
+    def test_socket_requires_current_verified_window_before_first_press(self):
+        from .storno import STORNO_MATRIX
+        rule = STORNO_MATRIX["FortunaSK"]
+        for seconds in (None, 0, True):
+            with self.subTest(seconds=seconds), patch.dict(
+                    STORNO_MATRIX, {"FortunaSK": replace(rule, window_seconds=seconds)}):
+                result, journal, _ = self._socket_attempt()
+                self.assertEqual(self.presses, [])
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_socket_veto_is_at_the_press(self):
+        for fault in ("sql", "backwards", "stop", "edge", "rpc_delay", "first_sql", "first_backwards",
+                      "first_stop", "first_edge", "first_rpc_delay", "reserve", "reserve_zero",
+                      "reserve_bool", "no_prepare", "no_fresh_time"):
+            with self.subTest(fault=fault):
+                result, journal, _ = self._socket_attempt(fault)
+                blocked_first = fault.startswith(("first_", "reserve")) or fault == "no_prepare"
+                self.assertEqual(self.presses, [] if blocked_first else ["FortunaSK"])
+                if fault.startswith("first_") or not blocked_first and fault != "no_fresh_time":
+                    self.assertIn("sql" if fault.endswith("sql") else "before_press", self.reached)
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_socket_history_requires_durable_press_and_original_ticket_after_restart(self):
+        from .journal import ExecutionJournal, recover_execution
+        from .tests_pilot_engine import T0
+        for fault in ("history", "history_missing", "history_generic", "history_foreign",
+                      "history_amount", "history_expired", "history_other_ticket"):
+            with self.subTest(fault=fault):
+                result, journal, _ = self._socket_attempt(fault)
+                self.assertEqual(self.presses, ["FortunaSK"])
+                self.assertTrue(result.halt_triggered)
+                self.assertEqual(self.queries, [] if fault == "history_missing" else ["TKT-FortunaSK-001"])
+                with ExecutionJournal(self.journal_path) as reopened:
+                    recover_execution(reopened, result.execution_id, now_ts=T0+3)
+                    reopened.verify_execution_integrity(result.execution_id)
+                    runtime = reopened.get_execution(result.execution_id).runtime
+                    if fault == "history":
+                        self.assertEqual(runtime["leg1_storno_deadline_at"], T0+7)
+                        self.assertEqual(runtime["leg1_protection_source"], "ticket")
+                        evidence = reopened.list_entries(result.execution_id)[-1].payload
+                        self.assertEqual(evidence["proof"]["schema"], "leg1_receipt/v1")
+                        self.assertEqual(evidence["proof"]["accepted_cents"], 100)
+                    else:
+                        self.assertIsNone(runtime.get("leg1_protection_source"))
+
+    def test_socket_ambiguous_evidence_stops_after_one_press(self):
+        for fault in ("foreign", "dual", "echo", "local", "rejection_fill", "delivery", "double",
+                      "missing_intent", "skew", "hidden_evidence"):
+            with self.subTest(fault=fault):
+                result, journal, _ = self._socket_attempt(fault)
+                self.assertEqual(self.presses, ["FortunaSK"])
+                self.assertTrue(result.halt_triggered)
+                self.assertFalse(result.storno_triggered)
+                self.assertFalse(self.queries)
+                self.assertFalse(journal.get_execution(result.execution_id).runtime.get("leg1_storno_deadline_at"))
+
+    def test_explicit_rejections_and_bound_history_on_both_legs(self):
+        for i in (1, 2):
+            for kind in ("reject", "history_reject", "history_accept"):
+                with self.subTest(leg=i, kind=kind):
+                    result, journal, _ = self._socket_attempt(f"{kind}{i}")
+                    self.assertEqual(self.presses, self.pair[:i])
+                    self.assertEqual(len(self.queries), int(kind.startswith("history")))
+                    journal.verify_execution_integrity(result.execution_id)
+                    command = f"LEG{i}_REJECT" if kind == "reject" else f"RECONCILE_LEG{i}"
+                    payload, = [e.payload for e in journal.list_entries(result.execution_id)
+                                if e.command_kind == command]
+                    proof = payload["provider_proof" if kind == "reject" else "proof"]
+                    self.assertEqual(proof["leg"], i)
+                    self.assertEqual(proof["status"], "accepted" if kind == "history_accept" else "rejected")
+                    if kind.startswith("history"):
+                        self.assertTrue(result.halt_triggered)
+                        self.assertFalse(result.storno_triggered)
+
+    def test_interruption_after_delivery_before_journal_does_not_invent_press_or_retry(self):
+        from .journal import ExecutionJournal, recover_execution, ExecutionError
+        from .state_machine import ExecutionStateMachine
+        from .adapters.provider_receipts import ProviderReceipt, provider_proof
+        from .tests_pilot_engine import T0
+        for i in (1, 2):
+            with self.subTest(leg=i):
+                self._socket_attempt(interrupt=f"LEG{i}_CONFIRM")
+                execution = f"pilot-{A}"
+                with ExecutionJournal(self.journal_path) as reopened:
+                    rec = recover_execution(reopened, execution, now_ts=T0+1)
+                    self.assertEqual(rec.state.value, f"LEG{i}_UNCERTAIN")
+                    self.assertTrue(rec.recovered_from_inflight)
+                    self.assertFalse(recover_execution(reopened, execution, now_ts=T0+2).recovered_from_inflight)
+                    original = rec.record.snapshot["ordered_legs"][i-1]
+                    proof = provider_proof(ProviderReceipt(
+                        **{k: original[k] for k in ("bookmaker", "fixture", "market_id", "selection_id", "outcome")},
+                        leg=i, intent_id=f"{execution}:LEG{i}", proof_ref="synthetic", status="rejected",
+                        provider_at=T0+1, observed_at=T0+1, ticket_id=None, accepted_cents=None,
+                        accepted_odds=None, accepted_at=None, storno_activated=None, ticket_storno_deadline_at=None))
+                    sm = ExecutionStateMachine(reopened, execution)
+                    reconcile = sm.reconcile_leg1 if i == 1 else sm.reconcile_leg2
+                    with self.assertRaises(ExecutionError):
+                        reconcile("unproven", T0+2, outcome="rejected", proof=proof)
+                    self.assertEqual(self.presses, self.pair[:i])
+                    self.assertFalse(self.queries)
+
+    def test_interruption_after_pending_commit_requires_same_history_and_is_idempotent(self):
+        from .journal import ExecutionJournal, recover_execution, ExecutionError, JournalIntegrityError
+        from .state_machine import ExecutionStateMachine
+        from .adapters.provider_receipts import ProviderReceipt, provider_proof
+        from .tests_pilot_engine import T0
+        self._socket_attempt("history", interrupt="RECONCILE_LEG1")
+        execution = f"pilot-{A}"
+        with ExecutionJournal(self.journal_path) as reopened:
+            rec = recover_execution(reopened, execution, now_ts=T0+1)
+            self.assertEqual(rec.state.value, "LEG1_UNCERTAIN")
+            sm = ExecutionStateMachine(reopened, execution)
+            proof = provider_proof(ProviderReceipt(
+                bookmaker="FortunaSK", leg=1, fixture="fortuna-fix-1", market_id="fortuna-mkt-1",
+                selection_id="fortuna-sel-1", outcome="over", intent_id=f"{execution}:LEG1",
+                status="accepted", proof_ref="synthetic", provider_at=T0, observed_at=T0+1,
+                ticket_id="TKT-FortunaSK-001", accepted_cents=100, accepted_odds="2.10", accepted_at=T0,
+                storno_activated=True, ticket_storno_deadline_at=T0+30))
+            terms = dict(outcome="confirmed", accepted_cents=100, accepted_odds="2.10", accepted_at=T0)
+            with self.assertRaises(ExecutionError):
+                sm.reconcile_leg1("lookup", T0+2, proof=replace(proof, ticket_id="other"), ticket_id="other", **terms)
+            for now, replay in ((T0+2, False), (T0+60, True)):
+                change = sm.reconcile_leg1("lookup", now, proof=proof, ticket_id=proof.ticket_id, **terms)
+                self.assertEqual(change.replayed, replay)
+                self.assertEqual(sm.runtime["leg1_storno_deadline_at"], T0+10)
+                reopened.verify_execution_integrity(execution)
+            self.assertEqual(self.presses, ["FortunaSK"])
+            reopened._conn.execute("UPDATE executions SET runtime_json=json_set(runtime_json,"
+                                   "'$.leg1_storno_deadline_at',?)", (T0+30,))
+            with self.assertRaises(JournalIntegrityError):
+                recover_execution(reopened, execution, now_ts=T0+11)
 
     def test_during_slow_work_recheck_clock_authority_stop_and_binding(self):
         self.local()
@@ -220,21 +581,26 @@ class BrokerFinancial(unittest.TestCase):
                 self.assertFalse(h._submit_ready)
 
     def test_pre_press_veto_on_both_legs_including_cached_ready(self):
+        from .adapters.submit_trace import PressDeadline
+        from dataclasses import asdict
+        self.enterContext(patch("surebet.execution.adapters.submit_trace.APPROVED_STORNO_RESERVE_S", 2))
         self.local()
         for index in (0, 1):
             for fault in ("none", "revoked", "time", "regressed", "stop", "halt", "route",
                           "metrics", "old", "swapped", "stale", "wrong_prepared",
-                          "other_prepared", "other_changed", "legacy_field", "shutdown", "no_intent", "no_command"):
+                          "other_prepared", "other_changed", "legacy_field", "shutdown", "no_intent", "no_command",
+                          "foreign_intent", "extended_deadline"):
                 with self.subTest(leg=index + 1, fault=fault), patch.multiple(
                         self, now=110., mem=self.mem, routes=set(self.routes), clear=True, owner=self.owner):
                     h = self.handler()
                     self.assertTrue(h.handle(self.req)["ok"])
                     h._first_accepted = bool(index)
+                    h._first_limit = 125.
                     book = self.pair[index]
                     leg = self.plan["legs"][index]
                     preps = {l["bookmaker"]: SimpleNamespace(
                         ready=True, bookmaker=l["bookmaker"], market_id=l["market_id"],
-                        selection_id=l["selection_id"], observed_odds=Decimal("2.10"), stake_eur=1,
+                        selection_id=l["selection_id"], observed_odds=Decimal("2.10"), stake_eur=1, storno_deadline_at=125.,
                         _leg_identity=SimpleNamespace(event_id=l["fixture"]))
                              for l in self.plan["legs"]}
                     prep = preps[book]
@@ -269,8 +635,10 @@ class BrokerFinancial(unittest.TestCase):
                         raise RuntimeError("offline end")
 
                     adapter.submit_leg.side_effect = attempt
-                    p = dict(leg=f"LEG{index+1}", intent_id="intent", command_id="cmd", stake_eur=1, expected_odds="2.10",
-                             press_deadline=118., **{k: leg[k] for k in ("fixture", "market_id", "selection_id", "outcome")})
+                    p = dict(leg=f"LEG{index+1}", intent_id=f"pilot-{A}:LEG{index+1}", command_id="cmd", stake_eur=1, expected_odds="2.10",
+                             press_deadline=asdict(PressDeadline(index+1, 125. if index else None,
+                                 118. if index else None, 118., 110.)),
+                             **{k: leg[k] for k in ("fixture", "market_id", "selection_id", "outcome")})
                     req = dict(op="submit_leg", bookmaker=book, attempt_id=A, dry_run=False,
                                request=p, _proof=lambda: True, pilot_plan=deepcopy(self.plan))
                     if fault == "old":
@@ -285,6 +653,13 @@ class BrokerFinancial(unittest.TestCase):
                         p["armed_token"] = True
                     if fault == "no_intent":
                         p.pop("intent_id")
+                    if fault == "foreign_intent":
+                        p["intent_id"] = "foreign"
+                    if fault == "extended_deadline":
+                        if index:
+                            p["press_deadline"]["d1_at"] = 126.
+                        else:
+                            p["press_deadline"]["press_deadline_at"] = 126.
                     if fault == "no_command":
                         p["command_id"] = ""
                     if fault == "stale":

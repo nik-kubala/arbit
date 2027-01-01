@@ -277,6 +277,22 @@ def _stored_payload(raw: Any) -> dict[str, Any]:
 
 def _command_payload(command_kind: str, payload: Any, stored: Mapping[str, Any] | None = None) -> Any:
     """Encode normalized refund DTOs without changing explicit JSON or provider evidence."""
+    if command_kind in ("RECONCILE_LEG1", "RECONCILE_LEG2") and isinstance(payload, Mapping):
+        proof = payload.get("proof")
+        if is_dataclass(proof):
+            from .state_machine import Leg1ReceiptProof, SubmissionProof
+            if type(proof) in (Leg1ReceiptProof, SubmissionProof):
+                if proof.schema is not None:
+                    from .adapters.provider_receipts import proof_wire
+                    return {**payload, "proof": proof_wire(proof)}
+                # Preserve the exact historic digest, never drop supplied terms.
+                data = asdict(proof)
+                extra = (("accepted_cents", "accepted_odds") if type(proof) is Leg1ReceiptProof
+                         else ("storno_activated", "ticket_storno_deadline_at"))
+                for key in ("schema", "status", "leg", "provider_at", *extra):
+                    if data[key] is None:
+                        del data[key]
+                return {**payload, "proof": data}
     slot = _REFUND_SLOTS.get(command_kind)
     if slot is None or not isinstance(payload, Mapping):
         return payload
@@ -861,6 +877,14 @@ class ExecutionJournal:
             runtime=json.loads(row["runtime_json"]),
         )
 
+    def max_recorded_at(self, execution_id: str) -> float:
+        value = self._conn.execute(
+            "SELECT max(recorded_at) FROM journal_entries WHERE execution_id=?", (execution_id,)
+        ).fetchone()[0]
+        if type(value) not in (int, float) or not 0 < value < float("inf"):
+            raise JournalIntegrityError("Missing execution clock")
+        return value
+
     def submit_plan(self, execution_id: str, snapshot: Mapping[str, Any]) -> dict[str, Any]:
         """Only for new exposure. A bad or legacy plan never blocks protective actions."""
         row = self._conn.execute(
@@ -1032,6 +1056,13 @@ class ExecutionJournal:
 
         intents = self.list_intents(execution_id)
         by_phase = {i.phase: i for i in intents}
+        if any("receipt_schema" in (s.get("event") or {}) for s in (entries[0].payload, rec.snapshot)):
+            from .state_machine import ExecutionStateMachine
+            try:
+                self.submit_plan(execution_id, rec.snapshot)
+                ExecutionStateMachine(self, execution_id).verify_receipts(entries, by_phase)
+            except (ExecutionError, KeyError, TypeError, ValueError, ArithmeticError, AttributeError):
+                raise JournalIntegrityError("Invalid persisted submit evidence") from None
         for intent in intents:
             if intent.created_seq not in entry_seqs:
                 raise JournalIntegrityError(

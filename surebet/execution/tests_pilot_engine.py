@@ -2267,6 +2267,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
             observed_at: Any = None
             accepted_at: Any = None
             ticket_id: str | None = "FT-STR-1"
+            intent_id: str | None = None
 
         @dataclass
         class _CoreStornoWrap:
@@ -2351,7 +2352,8 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 assert pilot_guard is not None and pilot_guard["armed"]
                 if advancing:
                     elapsed[0] = 2
-                return _ShadowSubmitResp(status=_AgSubmit.ACCEPTED, accepted_at=T0 + 2, observed_at=T0 + 2)
+                return _ShadowSubmitResp(status=_AgSubmit.ACCEPTED, accepted_at=T0 + 2, observed_at=T0 + 2,
+                                         intent_id=f"pilot-{audit.attempt_id}:LEG1")
 
             def cancel_leg_online(
                 self,
@@ -2685,9 +2687,10 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                         bookmaker=self._bookmaker,
                         observed_at=request.submitted_at + 0.1,
                         ticket_id=f"{'FT' if self._bookmaker == PILOT_LEG1_BOOKMAKER else 'NK'}-SKEW-1",
+                        intent_id=request.intent_id,
                         accepted_cents=request.stake_cents,  # == planned!
                         accepted_odds=request.expected_odds,
-                        accepted_at=request.submitted_at - 2.5,  # Bookmaker clock 2.5s behind!
+                        accepted_at=request.submitted_at + 0.1,
                         fixture=request.fixture, market_id=request.market_id,
                         selection_id=request.selection_id, outcome=request.outcome,
                         storno_activated=True,
@@ -3694,6 +3697,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                         bookmaker=self._bookmaker,
                         observed_at=obs,
                         ticket_id=f"{'FT' if self._bookmaker == PILOT_LEG1_BOOKMAKER else 'NK'}-MID-1",
+                        intent_id=request.intent_id,
                         accepted_cents=request.stake_cents,
                         accepted_odds=request.expected_odds,
                         accepted_at=obs,
@@ -3784,12 +3788,13 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                     return {
                         "status": "ACCEPTED",
                         "ticket_id": "NK-REPREP-1",
+                        "intent_id": f"pilot-{audit.attempt_id}:LEG2",
                         "bookmaker": "NikeSK", "fixture": "fx-n-202", "market_id": "mkt-n-1",
                         "selection_id": "sel-n-2", "outcome": "under",
                         "accepted_stake_cents": stake_eur * 100,
                         "accepted_odds": "2.50",
-                        "accepted_at": T0 + 0.5,
-                        "observed_at": T0 + 0.5,
+                        "accepted_at": T0 + 0.7,
+                        "observed_at": T0 + 0.7,
                     }
 
             na_kw = _KwargNikeBetslipAdapter()
