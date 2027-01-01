@@ -280,6 +280,26 @@ class FakeDriver:
     def readonly_page_view(self) -> Any:
         return ReadOnlyDriverPageView(self)
 
+    def refund_banner_frame(self):
+        """Structural CDP view of the in-memory fixture's flat, CSS-free document."""
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from ..readers.cdp import ReadOnlyCdpFrame
+
+        def send(method, params, **kwargs):
+            if method == "DOM.querySelectorAll":
+                ids = dict.fromkeys(id(el) for key in params["selector"].split(",")
+                                    for el in self.elements.get(key, ()))
+                return {"nodeIds": list(ids)}
+            if method == "DOM.describeNode":
+                ids = dict.fromkeys(id(el) for group in self.elements.values() for el in group)
+                children = [{"nodeId": nid, "nodeType": 1, "localName": "div",
+                             "children": [], "childNodeCount": 0} for nid in ids]
+                return {"node": {"nodeId": 1, "nodeType": 9, "children": children, "childNodeCount": len(children)}}
+            raise AssertionError(method)
+
+        return nullcontext(ReadOnlyCdpFrame(SimpleNamespace(send=send), session_id="", url=self.url, root_node_id=1))
+
 
 # ---------------------------------------------------------------------------
 # Builders for FortunaSK & NikeSK realistic fake pages

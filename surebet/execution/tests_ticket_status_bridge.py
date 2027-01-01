@@ -50,6 +50,17 @@ def _credit_times(ledger):
         return [r[0] for r in db.execute("SELECT effective_us FROM events WHERE kind='credit'")]
 
 
+def _offline_broker():
+    path = Path(__file__).resolve().parents[2] / "deploy/phase-b/pilot-broker/phaseb-exec-broker"
+    loader = importlib.machinery.SourceFileLoader("refund_broker", str(path))
+    broker = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(broker)
+    # Keep the broker's clock independent of the adapter and the host's calendar.
+    broker.time = Mock(wraps=broker.time)
+    broker.time.time.return_value = T0 + 5
+    return broker
+
+
 class ProductionFinality(unittest.TestCase):
     def test_no_production_or_wire_simulator_status_is_trusted(self):
         from .state_machine import _FINAL_CREDIT_STATUSES
@@ -538,6 +549,384 @@ class RefundDOM(unittest.TestCase):
     def _credit(self, adapter, reader):
         return (adapter._extract_ledger_credit_proof("TT-123456", observed_at=T0+5) is not None,
                 reader._extract_ledger_credit_proof(self.page, ticket_id="TT-123456", observed_at=T0+5) is not None)
+
+    def _query_driver(self, book, html, playwright, **kwargs):
+        native, reader = self._render(book, html, **kwargs)
+        if not playwright:
+            native = type(native)(self._active(protocol_errors=[]), clock=lambda: T0+5)
+        self.enterContext(patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)))
+        return native, reader
+
+    def _assert_refund_blocked(self, result):
+        self.assertIsNone(result.dual_proof)
+        self.assertIsNone(result.ledger_credit_proof)
+        self.assertIsNone(result.ticket_id_cancelled_proof)
+
+    def test_final_delayed_and_typographic_matrix(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for playwright in (False, True):
+                for case, html in (
+                    ("control", ""),
+                    ("alert", '<div role="alert">Refund reversed</div>'),
+                    ("storno", '<div class="storno-error">Refund pending</div>'),
+                    ("ledger", '<style>.ledger-entry::after{content:"Refund reversed"}</style>'),
+                    ("receipt", '<style>.ticket-receipt::before{content:"Refund reversed"}</style>'),
+                ):
+                    with self.subTest(book=book, playwright=playwright, case=case):
+                        native, _ = self._query_driver(book, html, playwright)
+                        q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700,
+                                                       navigate=False)
+                        self.assertEqual(q.dual_proof_confirmed, case == "control")
+                        if case == "control":
+                            self.assertEqual(q.dual_proof.ledger_refund.ledger_entry_id, "credit-A")
+                        else:
+                            self._assert_refund_blocked(q)
+                            self.assertEqual(q.reason, "refund_conflict")
+                            self.assertIsNone(q.to_core_result().provider_proof)
+                for pseudo in ("first-line", "first-letter"):
+                    html = (f'<style>[role=alert]::{pseudo}{{visibility:visible}}</style>'
+                            '<div role="alert" style="visibility:hidden">Refund reversed</div>')
+                    for late in (False, True):
+                        with self.subTest(book=book, playwright=playwright, pseudo=pseudo, late=late):
+                            driver = PlaywrightPageDriver(self.page) if playwright else None
+                            presses, res = self._cancel_cdp(book, "" if late else html,
+                                                            after_confirm=html if late else "", driver=driver)
+                            self.assertEqual((presses, res.verified), ([1, int(late)], False))
+                            self._assert_refund_blocked(res)
+
+    def test_final_selected_alert_cannot_disappear_into_a_retry(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for late in (False, True):
+                for kind, body in (("visible", "Refund reversed"), ("passive", ""), ("hidden", "Error")):
+                    with self.subTest(book=book, late=late, kind=kind):
+                        driver = self._active(protocol_errors=[])
+                        send, removed = driver._client.send, []
+                        style = "visibility:hidden" if kind == "hidden" else ""
+                        html = f'<div role="alert" id="toast" style="{style}">{body}</div>'
+
+                        def dismiss(method, params=None, **kw):
+                            reply = send(method, params, **kw)
+                            if (not removed and method == "DOM.querySelectorAll" and 'role="alert"' in params["selector"]
+                                    and reply["nodeIds"] and self.page.evaluate("window.presses[0]") == 1):
+                                self.page.locator("#toast").evaluate("el => el.remove()")
+                                removed.append(True)
+                            return reply
+
+                        with patch.object(driver._client, "send", dismiss):
+                            presses, res = self._cancel_cdp(book, "" if late else html,
+                                                            after_confirm=html if late else "", driver=driver)
+                        self.assertEqual(removed, [True])
+                        self.assertEqual((presses, res.verified), ([1, int(late)], False))
+                        self._assert_refund_blocked(res)
+                        self.assertEqual(res.reason, "refund_conflict")
+
+    def test_final_stale_document_before_alert_selection_can_refresh(self):
+        driver = self._active(protocol_errors=[])
+        send, faults = driver._client.send, []
+
+        def stale(method, params=None, **kw):
+            # After both presses there is no unbound modal to invalidate on document refresh.
+            if (not faults and method == "DOM.querySelectorAll" and params["selector"] == '[role="alert"]'
+                    and self.page.evaluate("window.presses[1]") == 1):
+                faults.append(True)
+                raise BrowserDriverError(f"CDP {method} error: Could not find node with given id")
+            return send(method, params, **kw)
+
+        with patch.object(driver._client, "send", stale):
+            presses, res = self._cancel_cdp("FortunaSK", "", driver=driver)
+        self.assertEqual(faults, [True])
+        self.assertEqual((presses, res.verified), ([1, 1], True), res.reason)
+
+    def test_final_selected_native_alert_survives_driver_wrapping(self):
+        self.page.set_content('<div data-test="storno-error">Refund reversed</div>')
+        driver = self._active(protocol_errors=[])
+        drv, state, cancel, *_ = self._cancel_fixture()
+        query, send, lost = drv.query_all, driver._client.send, []
+
+        def resolve(selector):
+            if state["storno_clicks"] and selector == '[data-test="storno-error"]':
+                return refund_nodes(driver, selector)
+            return query(selector)
+
+        def dismiss(method, params=None, **kw):
+            if method == "DOM.getAttributes" and not lost:
+                lost.append(True)
+                self.page.locator("div").evaluate("el => el.remove()")
+            return send(method, params, **kw)
+
+        drv.query_all = resolve
+        with patch.object(driver._client, "send", dismiss):
+            result = cancel()
+        self.assertEqual(lost, [True])
+        self.assertEqual((state["storno_clicks"], state["confirm_clicks"], result.verified), (1, 0, False))
+        self._assert_refund_blocked(result)
+
+    def test_final_recheck_ancestor_and_typography_across_budget(self):
+        for playwright in (False, True):
+            for case, rule in (
+                ("ancestor", "section{display:block!important}"),
+                ("nested", "p::first-line{visibility:visible}"),
+                ("letter", "p::first-letter{visibility:visible}"),
+                ("parent", "section::first-line{visibility:visible}"),
+                ("membership", ""),
+            ):
+                with self.subTest(playwright=playwright, case=case):
+                    hidden = case in ("ancestor", "membership")
+                    html = ('<section style="display:none"><div role="alert">' if hidden else
+                            '<section><div role="alert" style="visibility:hidden">')
+                    self.page.set_content(html + "<p>Refund reversed</p></div></section>")
+                    driver = PlaywrightPageDriver(self.page) if playwright else self._active(protocol_errors=[])
+                    changed = []
+
+                    def reveal():
+                        if not changed:
+                            changed.append(True)
+                            if rule:
+                                self.page.add_style_tag(content=rule)
+                            else:
+                                self.page.locator("section").evaluate("el => el.after(el.cloneNode(true))")
+
+                    with self.assertRaises(StornoConfirmationError) as caught:
+                        FortunaSKAdapter(driver)._inspect_error_banner((), (), strict_refund=True, check_budget=reveal)
+                    self.assertTrue(changed)
+                    self.assertEqual(caught.exception.args, ("refund_conflict",))
+
+    def test_final_matched_styles_require_complete_bounded_evidence(self):
+        self.page.set_content('<div role="alert" style="visibility:hidden"><p>Refund reversed</p></div>')
+        driver = self._active(protocol_errors=[])
+        send = driver._client.send
+        child, = refund_nodes(driver, "p")
+        for fault in ("unavailable", "missing", "incomplete", "malformed", "oversize"):
+            with self.subTest(fault=fault):
+                def corrupt(method, params=None, **kw):
+                    reply = send(method, params, **kw)
+                    if method == "CSS.getMatchedStylesForNode" and params["nodeId"] == child._node_id:
+                        if fault == "unavailable":
+                            raise BrowserDriverError("untrusted style diagnostic")
+                        if fault == "missing":
+                            reply.pop("pseudoElements")
+                        if fault == "incomplete":
+                            reply["inheritedPseudoElements"].pop()
+                        if fault == "malformed":
+                            reply["inheritedPseudoElements"][0] = {}
+                        if fault == "oversize":
+                            reply["pseudoElements"] = [{"pseudoType": "before", "matches": []}] * 101
+                    return reply
+
+                with patch.object(driver._client, "send", corrupt), self.assertRaises(StornoConfirmationError) as caught:
+                    FortunaSKAdapter(driver)._inspect_error_banner((), (), strict_refund=True)
+                self.assertEqual(caught.exception.args, ("refund_conflict",))
+
+    def test_final_proof_view_on_both_drivers_and_readonly(self):
+        for playwright in (False, True):
+            for case, html, valid in (
+                ("hidden", '<div role="alert" style="visibility:hidden"><p>Refund reversed</p></div>', True),
+                ("suppressed", '<style>p::first-line{visibility:visible}</style>'
+                 '<section hidden><div role="alert"><p>Error</p></div></section>', True),
+                ("passive", '<div role="alert"> \t</div>', True),
+                ("provider", '<div data-test="storno-error">Refused</div>', False),
+                ("storno", '<div class="storno-error">Refused</div>', False),
+                ("alert", '<div role="alert">Refund pending</div>', False),
+                ("nested", '<style>p::first-line{visibility:visible}</style>'
+                 '<div role="alert" style="visibility:hidden"><p>Refund reversed</p></div>', False),
+                ("child", '<style>.ticket-receipt i::after{content:"Refund reversed"}</style>', False),
+                ("ledger", '<style>.ledger-entry::before{content:"Refund pending"}</style>', False),
+                ("frame", '<iframe srcdoc="<div role=alert>Refund reversed</div>"></iframe>', False),
+                ("shadow", '<aside></aside><script>document.querySelector("aside").attachShadow({mode:"closed"})'
+                 '.innerHTML="<div role=alert>Refund reversed</div>"</script>', False),
+                ("depth", '<section>' * 35 + 'x' + '</section>' * 35, False),
+            ):
+                with self.subTest(playwright=playwright, case=case):
+                    native, reader = self._query_driver("FortunaSK", html, playwright, receipt_extra="<i></i>")
+                    q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+                    page = self.page if playwright else native._driver.readonly_page_view()
+                    snap = reader.inspect_ticket_receipt(page, ticket_id="TT-123456", observed_at=T0+5)
+                    self.assertEqual((q.dual_proof_confirmed, snap.dual_proof_refund is not None), (valid, valid))
+                    if not valid:
+                        self._assert_refund_blocked(q)
+                        self.assertIsNone(snap.ticket_id_cancelled_proof)
+                        self.assertIsNone(snap.ledger_credit_proof)
+                        self.assertIsNone(snap.to_provider_outcome_proof())
+
+    def test_final_online_proof_blocks_generated_text_and_embedded_contexts(self):
+        for playwright in (False, True):
+            for html in (
+                '<style>.ticket-receipt::after{content:"Refund reversed"}</style>',
+                '<style>.ledger-entry::before{content:"Refund reversed"}</style>',
+                '<iframe srcdoc="<div role=alert>Refund pending</div>"></iframe>',
+                '<aside></aside><script>document.querySelector("aside").attachShadow({mode:"closed"})'
+                '.innerHTML="<div role=alert>Refund reversed</div>"</script>',
+            ):
+                with self.subTest(playwright=playwright, html=html):
+                    driver = PlaywrightPageDriver(self.page) if playwright else None
+                    presses, res = self._cancel_cdp("NikeSK", html, driver=driver)
+                    self.assertEqual(presses[0], 1)
+                    self.assertLessEqual(presses[1], 1)
+                    self.assertFalse(res.verified)
+                    self._assert_refund_blocked(res)
+
+    def test_final_conflict_before_navigation_after_ledger_or_before_release(self):
+        for playwright in (False, True):
+            for stage in ("initial", "ticket", "before ledger", "ledger", "release", "partial"):
+                with self.subTest(playwright=playwright, stage=stage):
+                    native, _ = self._query_driver("FortunaSK", "", playwright, empty=stage in ("before ledger", "partial"))
+                    banner = '<div role="alert">Refund reversed</div>'
+                    visits = []
+
+                    def show():
+                        self.page.locator("body").evaluate("(el, html) => el.insertAdjacentHTML('beforeend', html)", banner)
+
+                    def navigate(url):
+                        visits.append(url)
+                        self.page.locator('[role="alert"]').evaluate_all("els => els.forEach(el => el.remove())")
+                        return None, None
+
+                    def ledger(url):
+                        visits.append("ledger")
+                        self._render("FortunaSK")
+                        return True
+
+                    if stage == "initial":
+                        show()
+                    method = {"ticket": "_pilot_cancelled_proof", "release": "_capture_dom_html",
+                              "partial": "_complete_empty_ledger"}.get(stage, "_read_ledger_credit_proof")
+                    original = getattr(native, method)
+
+                    def with_reversal(*args, **kw):
+                        value = original(*args, **kw)
+                        if stage != "initial":
+                            show()
+                        return value
+
+                    with patch.object(native, "_navigate_to_tickets_view", navigate), \
+                            patch.object(native, "_navigate_to_ledger_view", ledger), patch.object(native, method, with_reversal):
+                        q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700,
+                                                       navigate=stage in ("initial", "before ledger"))
+                    self.assertNotIn("ledger", visits)
+                    if stage == "initial":
+                        self.assertFalse(visits)
+                    self.assertFalse(q.dual_proof_confirmed)
+                    self._assert_refund_blocked(q)
+                    self.assertEqual(q.reason, "refund_conflict")
+
+    def test_final_stored_receipt_blocks_delayed_conflict_through_engine(self):
+        broker = _offline_broker()
+        for playwright in (False, True):
+            for socket_path in (False, True):
+                for conflict in (False, True):
+                    with self.subTest(playwright=playwright, socket=socket_path, conflict=conflict), _tmp_root() as tmp:
+                        now, polls = [T0], []
+                        first = MockPilotAdapter("FortunaSK", cancel_mode="split_then_dual_proof")
+                        second = MockPilotAdapter("NikeSK", submit_status=PilotSubmitStatus.REJECTED)
+                        cancel = first.cancel_leg_online
+
+                        def initial(request, *, dry_run, audit):
+                            res = cancel(request, dry_run=dry_run, audit=audit)
+                            native, _ = self._query_driver("FortunaSK", "", playwright)
+                            self.page.evaluate("""([tid, cents, at]) => {
+                                for (const el of document.querySelectorAll('[data-ticket-id]')) el.dataset.ticketId = tid;
+                                Object.assign(document.querySelector('.ticket-receipt').dataset,
+                                              {stakeCents:cents, cancelledAt:at});
+                                document.querySelector('.ledger-entry').dataset.refundedCents = cents;
+                                window.presses = 0; document.onclick = () => window.presses++;
+                            }""", [request.ticket_id, request.expected_refund_cents, res.observed_at])
+                            cp = native._extract_ticket_id_cancelled_proof(
+                                request.ticket_id, observed_at=res.observed_at).to_cancellation_proof()
+                            self.enterContext(patch.object(native, "_navigate_to_tickets_view", return_value=(None, None)))
+                            if socket_path:
+                                cp = replace(cp, metadata={})
+                                handler = broker.ExecBrokerHandler(
+                                    audit_dir=Path(tmp)/"broker", lock_file="", env={"PHASE_B_LIVE_EXECUTION": "0"},
+                                    browser_manager=SimpleNamespace(ensure_adapter=lambda *a, **k: (native, native._driver)))
+
+                                def call(payload, *, timeout_sec):
+                                    reply = handler._run_bookmaker_op("query_ticket_status", payload, ("FortunaSK",),
+                                                                      payload["attempt_id"], None)
+                                    return json.loads(json.dumps(reply, allow_nan=False))
+
+                                bridge = UnixSocketBookmakerAdapter("FortunaSK", SimpleNamespace(call=call),
+                                                                   clock=lambda: T0+5)
+                            else:
+                                bridge = KwargPilotAdapterWrapper(native, bookmaker="FortunaSK", clock=lambda: T0+5)
+
+                            def poll(req, *, audit):
+                                now[0] = T0+5
+                                if conflict:
+                                    self.page.evaluate("""document.body.insertAdjacentHTML('beforeend',
+                                                        '<div role="alert">Refund reversed</div>')""")
+                                answer = bridge.query_ticket_status(req, audit=audit)
+                                polls.append(answer)
+                                return answer
+
+                            first.query_ticket_status = poll
+                            return replace(res, evidence=DualProofCancellationEvidence(cancellation_proof=cp))
+
+                        first.cancel_leg_online = initial
+                        engine, store, journal, _, _, ledger = _setup_live_engine(tmp, fortuna=first, nike=second, now_ref=now)
+                        try:
+                            res = engine.execute_opportunity(_make_opp(), now_ts=T0)
+                            self.assertEqual((len(first.cancel_calls), len(polls), self.page.evaluate("window.presses")),
+                                             (1, 1, 0))
+                            self.assertEqual((res.storno_confirmed, res.halt_triggered), (not conflict, conflict), res.reason)
+                            rt = journal.get_execution(res.execution_id).runtime
+                            self.assertIsNotNone(rt["cancellation_proof"])
+                            if conflict:
+                                self.assertIsNone(polls[0].dual_proof)
+                                self.assertIsNone(rt["ledger_refund_confirmation"])
+                                self.assertEqual(engine.get_status(now_ts=T0+5)["mode"], "halted")
+                                self.assertEqual(_credit_times(ledger), [])
+                                self.assertEqual(ledger.read("operations", {})["items"][0]["state"], "recovery_required")
+                                self.assertEqual(store.get_today_live_count(now_ts=T0+5), 1)
+                            else:
+                                self.assertEqual(len(_credit_times(ledger)), 1)
+                        finally:
+                            store.close()
+                            journal.close()
+                            ledger.close()
+
+    def test_final_readonly_query_never_presses_navigation_controls(self):
+        for playwright in (False, True):
+            for view, marker in (("tickets", "my-tickets-link"), ("ledger", "ledger-link")):
+                with self.subTest(playwright=playwright, view=view):
+                    native, _ = self._query_driver("FortunaSK", f'<button data-test="{marker}">Open</button>',
+                                                   playwright, empty=view == "ledger")
+                    self.page.evaluate("() => {window.presses = 0; document.onclick = () => window.presses++}")
+                    self.assertEqual(self.page.evaluate("window.presses"), 0)
+                    with patch.object(native._driver, "goto", side_effect=AssertionError("unexpected navigation")):
+                        q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700)
+                    self.assertEqual(self.page.evaluate("window.presses"), 0)
+                    self._assert_refund_blocked(q)
+
+    def test_final_missing_document_evidence_and_unavailable_session_block_both_proofs(self):
+        for fault in ("session", "missing", "incomplete", "invalid", "oversize"):
+            with self.subTest(fault=fault):
+                native, _ = self._query_driver("FortunaSK", "", fault == "session")
+                if fault == "session":
+                    broken = patch.object(self.page.context, "new_cdp_session", side_effect=RuntimeError("unsupported"))
+                else:
+                    send = native._driver._client.send
+
+                    def corrupt(method, params=None, **kw):
+                        reply = send(method, params, **kw)
+                        if method == "DOM.describeNode" and reply["node"]["nodeType"] == 9:
+                            root = reply["node"]
+                            if fault == "missing":
+                                root.pop("children")
+                            elif fault == "invalid":
+                                root["nodeId"] = False
+                            elif fault == "incomplete":
+                                root["children"].clear()
+                            else:
+                                root["children"] += [{"nodeType": 8}] * 4097
+                                root["childNodeCount"] = len(root["children"])
+                        return reply
+
+                    broken = patch.object(native._driver._client, "send", corrupt)
+                with broken:
+                    q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+                self.assertFalse(q.dual_proof_confirmed)
+                self._assert_refund_blocked(q)
+                self.assertEqual(q.reason, "refund_conflict")
 
     def _active(self, fault=None, *, protocol_errors=None):
         from playwright.sync_api import Error
@@ -2010,13 +2399,7 @@ class NativeRefundEvidence(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        path = Path(__file__).resolve().parents[2] / "deploy/phase-b/pilot-broker/phaseb-exec-broker"
-        loader = importlib.machinery.SourceFileLoader("refund_broker", str(path))
-        cls.broker = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
-        loader.exec_module(cls.broker)
-        # Keep the broker's clock independent of the adapter and the host's calendar.
-        cls.broker.time = Mock(wraps=cls.broker.time)
-        cls.broker.time.time.return_value = T0 + 5
+        cls.broker = _offline_broker()
 
     def test_prior_acceptance_survives_core_bridge_without_redating_observation(self):
         for book in ("FortunaSK", "NikeSK"):

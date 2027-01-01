@@ -66,6 +66,7 @@ ALLOWED_READONLY_CDP_METHODS: frozenset[str] = frozenset(
         "DOMSnapshot.captureSnapshot",
         "CSS.enable",
         "CSS.getComputedStyleForNode",
+        "CSS.getMatchedStylesForNode",
     }
 )
 
