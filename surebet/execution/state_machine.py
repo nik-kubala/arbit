@@ -41,6 +41,7 @@ from .journal import (
     IntentSpec,
     InvalidStateTransitionError,
     JournalCommitResult,
+    JournalIntegrityError,
     LiveExecutionForbiddenError,
     RecoveredExecution,
     StornoConfirmationError,
@@ -60,7 +61,9 @@ from .policy import (
     PolicyEvaluation,
     PolicyIssue,
     evaluate_policy,
+    evaluate_pilot_policy,
 )
+from . import pilot_settlement
 from .storno import OrderedLeg, canonical_bookmaker, evaluate_storno_window, get_storno_rule, select_leg_order
 
 OFFLINE_ONLY_PHASE_B: bool = True
@@ -608,7 +611,15 @@ def _event_to_dict(event: EventIdentity | Mapping[str, Any] | None) -> dict[str,
             "legs": [dict(l) for l in event.legs],
         }
     if isinstance(event, Mapping):
+        # A partial or mixed pilot event must survive projection as a veto.
+        revalidation = event.get("revalidation")
+        ambiguous = (any(k in event for k in ("settlement_proof", "settlement_risk_codes", "pilot"))
+                     or isinstance(revalidation, Mapping) and "pilot" in revalidation)
+        if "pilot_plan" in event:
+            ambiguous |= pilot_settlement.publication_conflict({k: v for k, v in event.items() if k != "pilot_plan"})
         return {
+            **({"pilot_plan": None if ambiguous else event["pilot_plan"]}
+               if ambiguous or "pilot_plan" in event else {}),
             "event_id": event.get("event_id", ""),
             "canonical_id": event.get("canonical_id", ""),
             "sport": event.get("sport", ""),
@@ -1015,6 +1026,28 @@ class ExecutionStateMachine:
                 f"Cannot {op_name} from state {self.state.value}"
             )
 
+    def _submit_policy(self, policy, quotes, now_ts, **kwargs):
+        """Recognize LIVE by the durable pilot sizing rule, never the in-play flag."""
+        snap = self.snapshot
+        try:
+            plan = self.journal.submit_plan(self.execution_id, snap)
+        except JournalIntegrityError:
+            plan = None
+        event = kwargs["event"] or {}
+        if (plan is not None and "pilot_min_roi_bp" not in plan
+                and "refund_schema" not in snap and "pilot_plan" not in event):
+            return evaluate_policy(policy, quotes, now_ts, **kwargs)
+        evidence = event.get("pilot_plan")
+        if (plan is not None and "pilot_min_roi_bp" in plan
+                and not pilot_settlement.risks(evidence, quotes=quotes,
+                     stakes=(snap["planned_leg1_cents"], snap["planned_leg2_cents"]))
+                and event["sport"] == evidence["sport"]):
+            kwargs["event"] = {**event, **pilot_settlement.policy_fields(evidence)}
+        else:
+            # Explicitly enter the strict policy even for a missing legacy event.
+            kwargs["settlement_proof"] = None
+        return evaluate_pilot_policy(policy, quotes, now_ts, **kwargs)
+
     def evaluate_pre_submit(
         self,
         now_ts: float,
@@ -1048,7 +1081,7 @@ class ExecutionStateMachine:
             if active_holds is None
             else active_holds
         )
-        eval_res = evaluate_policy(
+        eval_res = self._submit_policy(
             pol,
             (l1, l2),
             now_ts,
@@ -2100,7 +2133,7 @@ class ExecutionStateMachine:
             if s2 > 0:
                 eff_detected = snap["detected_at"] if detected_at is None else detected_at
                 # When evaluating fresh Leg 2 odds, recompute exact ROI from (leg1_odds, f_l2) unless overridden.
-                eval_res = evaluate_policy(
+                eval_res = self._submit_policy(
                     pol,
                     (l1, l2_q),
                     float(now_ts),

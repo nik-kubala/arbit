@@ -198,7 +198,8 @@ def _make_pair_engine(
         prepare_odds=Decimal(prep_odds2),
         submit_accepted_odds=Decimal(prep_odds2),
     )
-    engine = PilotEngine(
+    from .tests_live_settlement import SimulatedEngine
+    engine = SimulatedEngine(
         store,
         journal,
         audit_store,
@@ -291,6 +292,11 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
         self.assertGreaterEqual(capped[1], 100)
 
     def test_unlimited_dry_run_after_five_live_attempts_while_live_stays_capped(self) -> None:
+        from .tests_live_settlement import lab_opp, lab_semantics
+
+        def candidate(**kwargs):
+            return lab_opp(_make_opp(leg1_semantics=lab_semantics(), leg2_semantics=lab_semantics(), **kwargs))
+
         with _tmp_root() as td:
             root = Path(td)
             store, engine, _f, _n = _make_pair_engine(root, live_mode=True)
@@ -299,12 +305,12 @@ class TestR31cUncapDryRunAndEligibility(unittest.TestCase):
             self.addCleanup(ledger.close)
             try:
                 for i in range(5):
-                    res = engine.execute_opportunity(_make_opp(opp_id=f"live-{i}", home=f"Club {i}"), now_ts=T0 + i,
+                    res = engine.execute_opportunity(candidate(opp_id=f"live-{i}", home=f"Club {i}"), now_ts=T0 + i,
                                                       dispatch_claim=lambda at: True)
                     self.assertTrue(res.allowed, res.blocks)
                     self.assertEqual(res.status, PilotAttemptStatus.HEDGED, res.reason)
 
-                live_blocked = engine.execute_opportunity(_make_opp(opp_id="live-6"), now_ts=T0 + 5, dispatch_claim=lambda at: True)
+                live_blocked = engine.execute_opportunity(candidate(opp_id="live-6"), now_ts=T0 + 5, dispatch_claim=lambda at: True)
                 self.assertFalse(live_blocked.allowed)
                 self.assertTrue(any(b.startswith("daily_limit_reached") for b in live_blocked.blocks), live_blocked.blocks)
 

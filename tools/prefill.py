@@ -21,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from surebet.chrome_flags import chrome_keychain_args
 from surebet.inspector.betproof import BetproofError, FIELDS, checked_row
 from surebet.execution_policy import BOOKMAKER_STORNO, evaluate_pair_risk
 try:
@@ -1737,6 +1738,7 @@ def _guest_browser(pw, book, args):
             sock.bind(('127.0.0.1', 0))
             port = sock.getsockname()[1]
         chrome = subprocess.Popen([exe, '--user-data-dir=' + profile, f'--remote-debugging-port={port}',
+                                   *chrome_keychain_args(),
                                    '--remote-debugging-address=127.0.0.1',
                                    '--no-first-run', '--window-size=1200,940', *args, 'about:blank'],
                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

@@ -23,7 +23,8 @@ def candidate(key="a", profit=3.0):
 
 
 def published():
-    return dict(candidate(), actionable=True, actionable_until=NOW + 5)
+    from .tests_live_settlement import lab_row
+    return lab_row(dict(candidate(), actionable=True, actionable_until=NOW + 5))
 
 
 class DispatchTests(unittest.TestCase):

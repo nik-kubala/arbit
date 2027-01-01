@@ -1441,7 +1441,8 @@ class TestBrokerHaltedFlag(unittest.TestCase):
 
     def test_active_live_attempt_keeps_recovery_operations_allowed(self):
         self.handler._env = {"PHASE_B_LIVE_EXECUTION": "1"}
-        started = self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": False})
+        with patch.object(self.handler, "_financial_check", return_value=None):
+            started = self.handler.handle({"op": "start_attempt", "attempt_id": A, "dry_run": False})
         self.assertTrue(started["ok"], started)
         self.assertTrue(self._sync(False, halted=True)["ok"])
         prepared = self._prepare()

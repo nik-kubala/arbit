@@ -98,6 +98,7 @@ function parseFrame(b) {
 async function startChrome(tmp) {
   const profile = fs.mkdtempSync(path.join(tmp, 'prof-'));
   const proc = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=0',
+    ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
     '--user-data-dir=' + profile, '--no-first-run', '--no-default-browser-check', '--no-proxy-server',
     // Bezpečnostná poistka: okrem localhostu Chrome nič nerozrieši – žiadny únik na internet.
     '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost, EXCLUDE 127.0.0.1',

@@ -250,6 +250,7 @@ class TestPrepareVeto(unittest.TestCase):
                     foreign()
                 self.open()
                 self.handler._active_dry_run = not live  # The broker refuses a real LIVE start here; submit is mocked shut.
+                self.enterContext(patch.object(self.handler, "_financial_check", return_value=None))
                 request = {**self.fixture._prepare_payload(book), **fields}
                 result = self.call("prepare_leg", bookmaker=book, request=request)["result"]
                 if scene == "foreign_before":
@@ -285,6 +286,7 @@ class TestPrepareVeto(unittest.TestCase):
                                            else (warm._FakeWarmAdapter(NIKE), adapter))
                 self.open()
                 self.handler._active_dry_run = not live
+                self.enterContext(patch.object(self.handler, "_financial_check", return_value=None))
                 request = {**self.fixture._prepare_payload(book), **fields}
                 self.assertTrue(self.call("prepare_leg", bookmaker=book, request=request)["result"]["ready"])
                 if foreign_pick:

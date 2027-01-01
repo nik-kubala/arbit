@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Optional
 from urllib.parse import urlsplit
 
+from ...chrome_flags import chrome_keychain_args
 from ...session_balance import MAX_SESSION_NODES, cdp_session_attributes
 from .models import ReadOnlyLockViolationError, sanitize_text
 
@@ -1583,6 +1584,8 @@ def launch_readonly_cdp_browser(
     if headless:
         cmd.append("--headless=new")
     cmd.extend(str(a) for a in extra_args)
+    if temp_profile is not None:
+        cmd.extend(flag for flag in chrome_keychain_args() if flag not in cmd)
     cmd.append("about:blank")
 
     assert_safe_chrome_args(cmd[1:])

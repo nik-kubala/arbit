@@ -15,6 +15,7 @@ Pure Python stdlib only. Zero secret leakage.
 from __future__ import annotations
 
 from collections import deque
+from copy import deepcopy
 from collections.abc import Callable, Mapping, Sequence
 from decimal import Decimal, InvalidOperation
 from hashlib import blake2s
@@ -79,6 +80,7 @@ from .pilot_contracts import (
 from .readers.models import refund_error_code
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, validate_refund_finality
 from .storno import canonical_bookmaker
+from . import pilot_settlement
 
 log = logging.getLogger("surebet.pilot_exec_bridge")
 
@@ -749,6 +751,7 @@ class UnixSocketExecAuditStore:
         started_at: float | None = None,
         dry_run: bool = True,
         pair: tuple[str, str] = PILOT_BOOKMAKERS,
+        pilot_plan: dict | None = None,
     ) -> RemoteExecAuditSession:
         from .pilot_audit import generate_attempt_id, validate_attempt_id
 
@@ -756,9 +759,12 @@ class UnixSocketExecAuditStore:
             raise PilotDeferError("exec_broker_unavailable", "Exec-broker nie je nakonfigurovaný.")
         ts = time.time() if started_at is None else float(started_at)
         aid = generate_attempt_id(ts) if attempt_id is None else validate_attempt_id(attempt_id)
+        if not dry_run and pilot_settlement.risks(pilot_plan):
+            raise PilotDeferError("settlement_proof_missing")
         resp = self._client.call(
             {"op": "start_attempt", "attempt_id": aid, "started_at": ts, "dry_run": dry_run,
-             **({"pair": list(pair)} if pair != PILOT_BOOKMAKERS else {})},
+             **({"pair": list(pair)} if pair != PILOT_BOOKMAKERS or not dry_run else {}),
+             **({"pilot_plan": pilot_plan} if not dry_run else {})},
             timeout_sec=15.0,
         )
         if not resp.get("ok"):
@@ -768,6 +774,10 @@ class UnixSocketExecAuditStore:
             if err == "access_stop" or err in DEFER_BROKER_ERROR_CODES:
                 raise PilotDeferError(err, detail)
             raise PilotUnavailableError(err, detail)
+        if not dry_run and (resp.get("ok") is not True or resp.get("attempt_id") != aid
+                            or resp.get("dry_run") is not False
+                            or resp.get("preflight") != "financial_approval/v1"):
+            raise PilotUnavailableError("approval_invalid", "Chýba potvrdenie finančnej kontroly.")
         adir = Path(str(resp.get("audit_dir") or (self.audit_root / aid)))
         recv_at = _finite_float_or_none(resp.get("exec_broker_received_at"))
         session = RemoteExecAuditSession(self._client, aid, adir, exec_broker_received_at=recv_at)
@@ -1015,6 +1025,17 @@ class UnixSocketBookmakerAdapter:
             raise PilotUnavailableError("invalid_bookmaker", "Submit mimo pilotného páru")
         if not dry_run and submit_selection_key(request) is None:
             raise PilotUnavailableError("invalid_submit_identity", "Chýba presná identita výberu.")
+        if not dry_run:
+            plan = getattr(self, "pilot_plan", None)
+            if pilot_settlement.risks(plan) or not callable(getattr(self, "browser_proof", None)):
+                raise PilotUnavailableError("approval_invalid", "Chýba platný plán.")
+            leg = plan["legs"][0 if request.leg_role == LegRole.LEG1 else 1]
+            if (request.armed_token is not None or request.stake_cents != leg["stake_cents"]
+                    or any(type(v) is not str or not v or v != v.strip() or not v.isprintable()
+                           for v in (request.command_id, request.intent_id))
+                    or any(getattr(request, k) != leg[k] for k in (
+                        "bookmaker", "fixture", "market_id", "selection_id", "outcome"))):
+                raise PilotUnavailableError("approval_mismatch", "Výber je mimo plánu.")
         resp = self._client.call(
             {
                 "op": "submit_leg",
@@ -1030,10 +1051,10 @@ class UnixSocketBookmakerAdapter:
                     "outcome": request.outcome,
                     "stake_eur": request.stake_eur,
                     "expected_odds": str(request.expected_odds),
-                    "armed_token": request.armed_token,
                     **({"press_deadline": getattr(self, "press_deadline", None)} if not dry_run else {}),
                     "leg": request.leg_role.value,
                 },
+                **({"pilot_plan": getattr(self, "pilot_plan", None)} if not dry_run else {}),
             },
             timeout_sec=60.0,
             **({'proof': getattr(self, 'browser_proof', None)} if not dry_run else {}),
@@ -1522,7 +1543,7 @@ def arb_opp_to_pilot_opportunity(
         lg_event_name = str(lg.get("event_name") or "").strip() or (
             f"{lg_home} - {lg_away}" if (lg_home and lg_away) else ""
         )
-        sem = dict(lg["semantics"]) if isinstance(lg.get("semantics"), Mapping) else None
+        sem = deepcopy(dict(lg["semantics"])) if isinstance(lg.get("semantics"), Mapping) else None
         legs_out.append(
             PilotLegInput(
                 bookmaker=cbm,
@@ -1548,6 +1569,8 @@ def arb_opp_to_pilot_opportunity(
                 market_name=str(lg.get("market_name") or "").strip(),
                 selection_name=str(lg.get("selection_name") or "").strip(),
                 type_id=str(lg.get("type_id") or "").strip(),
+                rules_version=lg.get("rules_version"),
+                native_role=lg.get("native_role"),
                 observed_at=obs_at,
             )
         )
@@ -1561,7 +1584,7 @@ def arb_opp_to_pilot_opportunity(
         away=away,
         match_name=match_name,
         competition=league,
-        event=dict(ev) if ev else None,
+        event=deepcopy(dict(ev)) if ev else None,
         detected_at=detected_at,
         pilot_dispatched_at=_finite_float_or_none(raw_opp.get("pilot_dispatched_at")),
         event_start_at=ev_start,
@@ -1570,6 +1593,22 @@ def arb_opp_to_pilot_opportunity(
         settlement_status=str(sett_status).strip() if isinstance(sett_status, str) else None,
         settlement_completed=str(sett_completed).strip() if isinstance(sett_completed, str) else None,
         settlement_tiers=dict(sett_tiers) if sett_tiers else None,
+        settlement_proof=deepcopy(raw_opp.get("settlement_proof")),
+        settlement_risk_codes=deepcopy(raw_opp.get("settlement_risk_codes")),
+        settlement_conflict=(
+            pilot_settlement.publication_conflict(raw_opp)
+            or proof_times is None
+            or any(pilot_settlement.confirmation_conflict(leg, proof)
+                   for leg in raw_legs for proof in raw_opp["revalidation"]["legs"]
+                   if proof["bookmaker"] == leg["bookmaker"])
+            or raw_opp.get("market") != market or raw_opp.get("sport", sport) != sport
+            or raw_opp.get("competition", league) != league
+            or any(any(raw.get(k) != getattr(leg, k) for k in (
+                "bookmaker", "type_id", "market_id", "fixture", "selection_id", "outcome", "sport"))
+                or raw.get("native_competition", raw.get("league")) != leg.league
+                or raw.get("league", leg.league) != leg.league
+                for raw, leg in zip(raw_legs, legs_out))
+        ),
         identity_verified=id_verified,
         identity_status=id_status,
         identity_conflict=raw_id_conflict,
@@ -1600,6 +1639,8 @@ def _dispatch_identity(row):
     rv = row.get("revalidation") or {}
     return (row.get("active_since"), rv.get("generation"), rv.get("fingerprint"), rv.get("status"),
             rv.get("completed_at"), row.get("publication_verified"), row.get("actionable_until"),
+            deepcopy(pilot_settlement.publication_scope(row)),
+            deepcopy(pilot_settlement.selection_scope(rv.get("legs"))),
             tuple(tuple(l.get(k) for k in ("bookmaker", "source", "fixture", "market_id", "selection_id",
                                            "native_role", "outcome", "price", "confirmed_at")) for l in row["legs"]))
 
@@ -1787,7 +1828,7 @@ class PilotArbDispatcher:
                     continue  # still deliver the full withdrawal, without waking an execution worker
                 if opp.get("pilot_dispatched_at") is None:
                     opp = dict(opp, pilot_dispatched_at=float(self._clock()))
-                fn_candidates.append(opp)
+                fn_candidates.append(deepcopy(opp))
             else:
                 decisions.append((opp, "SKIP", "unsupported_pair"))
         with self._cond:

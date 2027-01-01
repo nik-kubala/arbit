@@ -201,7 +201,8 @@ class SubmitTrace:
         try:
             # Scalar deadlines survive for historical trace consumers only.
             # The physical driver requires v1, even for the first leg.
-            if self.contract and (not callable(self.stopped) or self.stopped() is not False):
+            if (self.contract or self.stopped is not None) and (
+                    not callable(self.stopped) or self.stopped() is not False):
                 return self.deny("press_stopped")
             if self.reason_code or not self._sample():
                 return False

@@ -27,12 +27,11 @@ Pure Python stdlib + frozen ``surebet.execution`` modules. 100% offline-testable
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import asdict, replace
 import inspect
 import logging
 import math
 import re
-import secrets
 import threading
 import time
 import unicodedata
@@ -68,12 +67,14 @@ from .journal import (
     BalanceDeltaInsufficientError,
     ExecutionError,
     ExecutionJournal,
+    JournalIntegrityError,
     ExecutionState,
     StornoConfirmationError,
     recover_all_inflight,
 )
 from .pilot_audit import AuditAttemptSession, PilotAuditStore, format_utc_iso, generate_attempt_id
 from . import live_policy as live
+from . import pilot_settlement
 from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES,
     NON_LIVE_BOOKMAKERS,
@@ -134,6 +135,7 @@ from .pilot_contracts import (
 )
 from .pilot_exec_bridge import (
     DEFER_BROKER_ERROR_CODES, PILOT_BROKER_MAX_CPU_PSI_AVG10, PilotDeferError, UnixSocketBookmakerAdapter,
+    UnixSocketExecAuditStore,
 )
 from .pilot_store import (
     DRIVER_CONNECTION_LOST_CODE,
@@ -1687,6 +1689,9 @@ class PilotGate:
             if needs_post_detect and (d_det is None or d_conf <= d_det):
                 blocks.append("freshness_reconfirmation_required")
 
+        if not dry_run:
+            plan = pilot_settlement.build_plan(opportunity, (leg1, leg2), (s1_c, s2_c))
+            blocks.extend(pilot_settlement.risks(plan))
         uniq_blocks = tuple(dict.fromkeys(blocks))
         return PilotGateDecision(
             allowed=len(uniq_blocks) == 0,
@@ -1948,6 +1953,13 @@ class PilotEngine:
 
         if recover_on_init:
             self.recover_on_startup()
+
+    def _broker_bound(self, first, second) -> bool:
+        """A direct adapter or a mixed audit/submit transport cannot attest local preflight."""
+        return (self._exec_client is not None and isinstance(self.audit_store, UnixSocketExecAuditStore)
+                and self.audit_store._client is self._exec_client
+                and all(isinstance(a, UnixSocketBookmakerAdapter) and a.exec_client is self._exec_client
+                        for a in (first, second)))
 
     def _now(self, now_ts: float | None = None) -> float:
         return require_finite_ts(self._clock() if now_ts is None else now_ts, "now_ts")
@@ -2816,6 +2828,9 @@ class PilotEngine:
         if policy and any(l.bookmaker not in live.enabled(policy) for l in opportunity.legs):
             return PilotAttemptResult(attempt_id='', execution_id='', mode='LIVE', status=PilotAttemptStatus.ABORTED,
                                       execution_state=None, allowed=False, blocks=('book_disabled',), reason='book_disabled')
+        if not is_dry_run and any(account_access_stopped(l.bookmaker) for l in opportunity.legs):
+            return PilotAttemptResult(attempt_id="", execution_id="", mode="LIVE", status=PilotAttemptStatus.ABORTED,
+                                      execution_state=None, allowed=False, blocks=("access_stop",), reason="access_stop")
         bp = policy['min_roi_bp'] if policy else None
         eff_max_stake_eur = (live.cap(policy, [canonical_bookmaker(l.bookmaker) for l in opportunity.legs])
                              if policy else min(cfg.max_stake_eur, PILOT_HARD_MAX_STAKE_EUR))
@@ -2892,6 +2907,18 @@ class PilotEngine:
                 reason=f"Required adapters: {book1}, {book2}",
                 live_would_skip_reasons=gate.live_would_skip_reasons,
             )
+
+        pilot_plan = None
+        if not is_dry_run:
+            pilot_plan = pilot_settlement.build_plan(
+                opportunity, (leg1_in, leg2_in), (gate.leg1_stake_cents, gate.leg2_stake_cents))
+            refusals = pilot_settlement.risks(pilot_plan)
+            if not self._broker_bound(first, second):
+                refusals += ("financial_broker_required",)
+            if refusals:
+                return PilotAttemptResult(attempt_id="", execution_id="", mode="LIVE",
+                                          status=PilotAttemptStatus.ABORTED, execution_state=None,
+                                          allowed=False, blocks=refusals, reason=",".join(refusals))
 
         # 3. Live preflight session health & known balance pre-check before reserving slot
         if not is_dry_run and self.check_session_before_live:
@@ -3035,7 +3062,9 @@ class PilotEngine:
             if access_stopped():
                 raise PilotDeferError("access_stop")
             audit = self.audit_store.start_attempt(
-                attempt_id=attempt_id, started_at=now, dry_run=is_dry_run, **({"pair": pair} if pair != PILOT_BOOKMAKERS and self._exec_client is not None else {})
+                attempt_id=attempt_id, started_at=now, dry_run=is_dry_run,
+                **({"pair": pair} if pair != PILOT_BOOKMAKERS and self._exec_client is not None else {}),
+                **({"pilot_plan": pilot_plan} if not is_dry_run and self._exec_client is not None else {}),
             )
             if getattr(audit, 'proxy_revision', None):
                 try:
@@ -3522,7 +3551,7 @@ class PilotEngine:
                     if not is_dry_run
                     else "settlement_unverified" not in gate.unverified_override_reasons
                 ),
-                require_verified_postponement_settlement=False,
+                require_verified_postponement_settlement=not is_dry_run,
                 require_verified_identity=True if not is_dry_run else not gate.diagnostic_identity_override,
                 require_online_cancellable_leg1=not dry_only_pair,
                 block_jurisdiction_blocked=not dry_only_pair,
@@ -3593,7 +3622,7 @@ class PilotEngine:
                 now_ts=clock_now,
                 pilot_stakes_cents=(planned_s1, planned_s2),
                 pilot_min_roi_bp=bp,
-                event=ev_meta,
+                event=ev_meta if is_dry_run else dict(asdict(ev_meta), pilot_plan=pilot_plan),
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
                 settlement_status=opportunity.settlement_status,
@@ -3905,6 +3934,17 @@ class PilotEngine:
                 if not is_dry_run and snapshot.dry_run:
                     reasons.append("dry_run_enabled")
                 if not is_dry_run:
+                    try:
+                        saved = self.journal.get_execution(execution_id).snapshot
+                        self.journal.submit_plan(execution_id, saved)
+                        unchanged = (saved["event"]["pilot_plan"] == pilot_plan
+                                     == pilot_settlement.build_plan(opportunity, (leg1_in, leg2_in),
+                                                                    (planned_s1, planned_s2)))
+                    except (JournalIntegrityError, KeyError, TypeError, ValueError):
+                        unchanged = False
+                    if (not unchanged or pilot_settlement.risks(pilot_plan, quotes=(q1, q2))
+                            or not self._broker_bound(first, second)):
+                        reasons.append("settlement_scope_mismatch")
                     for adapter, prepared in ((first, prep1), (second, prep2)):
                         verified = (prepared.metadata.get("receipt_binding_verified")
                                     if isinstance(adapter, UnixSocketBookmakerAdapter)
@@ -4546,7 +4586,6 @@ class PilotEngine:
             intent1_id = str(out_b1.details.get("intent_id") or f"{execution_id}:LEG1")
             self.store.claim_submit(attempt_id, opportunity.opportunity_id, "LEG1", intent1_id, planned_s1, clock_now)
             leg1_submit_dispatched = True
-            armed1 = f"armed:{attempt_id}:LEG1:{secrets.token_hex(8)}"
             l1_sub_start_wf = _wf_now()
             l1_submit_mono_t0 = time.monotonic()
             wf_live_submit = {
@@ -4562,6 +4601,7 @@ class PilotEngine:
             if isinstance(first, UnixSocketBookmakerAdapter):
                 first.browser_proof = browser_proof
                 first.press_deadline = validity
+                first.pilot_plan = pilot_plan
             request1 = PilotSubmitRequest(
                 attempt_id=attempt_id,
                 execution_id=execution_id,
@@ -4574,7 +4614,6 @@ class PilotEngine:
                 min_acceptable_odds=eff_l1_odds,
                 submitted_at=leg1_submitted_at,
                 prepare_token=prep1.prepare_token,
-                armed_token=armed1,
                 match_url=leg1_in.match_url,
                 match_name=match_name,
                 market=opportunity.market,
@@ -5323,7 +5362,6 @@ class PilotEngine:
                                         raise ValueError("leg2_stake_mismatch")
                                     self.store.claim_submit(attempt_id, opportunity.opportunity_id, "LEG2",
                                                             intent2_id, s2_sub, clock_now)
-                                    armed2 = f"armed:{attempt_id}:LEG2:{secrets.token_hex(8)}"
                                     l2_submit_mono_t0 = time.monotonic()
                                     if wf_live_submit is not None:
                                         wf_live_submit["leg2_submit_started_at"] = _wf_now()
@@ -5347,6 +5385,7 @@ class PilotEngine:
                                                     and is_pilot_env_live_allowed(self._env))
                                         nike.browser_proof = hedge_proof
                                         nike.press_deadline = min(fresh_q2.confirmed_at + 15, ev_start_l2)
+                                        nike.pilot_plan = pilot_plan
                                     request2 = PilotSubmitRequest(
                                         attempt_id=attempt_id,
                                         execution_id=execution_id,
@@ -5359,7 +5398,6 @@ class PilotEngine:
                                         min_acceptable_odds=odds2_sub,
                                         submitted_at=leg2_submitted_at,
                                         prepare_token=prep2.prepare_token,
-                                        armed_token=armed2,
                                         match_url=leg2_in.match_url,
                                         match_name=match_name,
                                         market=opportunity.market,

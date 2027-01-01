@@ -1864,6 +1864,7 @@ def main(argv: list[str] | None = None) -> int:
                 )
 
         _ensure_repo_on_syspath()
+        from surebet.chrome_flags import chrome_keychain_args
         from surebet.execution.readers.cdp import launch_readonly_cdp_browser
         from tools.prefill_proxy import relay as prefill_relay
 
@@ -1887,6 +1888,7 @@ def main(argv: list[str] | None = None) -> int:
                 stack.enter_context(_ephemeral_xvfb_display())
 
             extra_args: list[str] = [
+                *(chrome_keychain_args() if args.offline_fixture else ()),
                 "--num-raster-threads=1",
                 "--disable-dev-shm-usage",
                 "--disable-component-update",

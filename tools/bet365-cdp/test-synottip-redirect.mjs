@@ -53,6 +53,7 @@ try {
   });
   for (const server of [site, api]) await once(server.listen(0,'127.0.0.1'), 'listening');
   browser = spawn(chrome, ['--headless=new','--remote-debugging-port=0','--user-data-dir='+profile,
+    ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
     '--host-resolver-rules=MAP * 127.0.0.1:'+site.address().port+', EXCLUDE 127.0.0.1',
     '--ignore-certificate-errors','--no-first-run','--no-proxy-server','--disable-background-networking','about:blank'], {stdio:'ignore'});
   await until(() => fs.existsSync(profile+'/DevToolsActivePort'));

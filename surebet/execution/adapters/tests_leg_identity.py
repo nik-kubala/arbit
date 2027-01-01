@@ -17,6 +17,28 @@ FIELD = 'input[data-test="betslip-payin-input"]'
 
 
 class LegIdentityTest(unittest.TestCase):
+    def _submit_receipt(self, request, payload):
+        """Only the external RPC response is simulated; the bridge binds the observed receipt."""
+        from unittest.mock import Mock
+        from ..adapter import LegRole
+        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
+        from ..policy import LegQuote
+        from ..tests_live_settlement import lab_plan, reviewed
+
+        other = LegQuote("FortunaSK", "2.20", "over", fixture="f", market_id="m", selection_id="s")
+        ordered = (request, other) if request.leg_role == LegRole.LEG1 else (other, request)
+        plan = lab_plan(ordered, stakes=(500, 500))
+        client = Mock()
+        client.call.return_value = {"ok": True, "result": payload}
+        bridge = UnixSocketBookmakerAdapter("NikeSK", client)
+        bridge.pilot_plan = plan
+        bridge.browser_proof = lambda _: True
+        bridge.press_deadline = request.submitted_at + 10
+        with reviewed(plan):
+            observed = bridge.submit_leg(request, dry_run=False)
+        self.assertEqual(client.call.call_count, 1)
+        return observed
+
     def test_receipt_must_match_the_reserved_leg_even_for_the_same_price(self):
         from .provider_receipts import ReceiptError, bind_provider_receipt
         from .tests_provider_receipts import _case
@@ -71,23 +93,21 @@ class LegIdentityTest(unittest.TestCase):
             self.assertEqual(result.to_core_result().status, SubmitStatus.UNCERTAIN)
 
     def test_refusal_keeps_receipt_identity_through_broker_and_bridge(self):
-        from unittest.mock import Mock
         from .tests_r36_submit import leg
         from ..tests_pilot_warm_parallel import EXEC_BROKER
-        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
         from ..pilot_contracts import PilotSubmitRequest, PilotSubmitStatus
         from ..adapter import LegRole
 
         for role in (LegRole.LEG1, LegRole.LEG2):
             request = PilotSubmitRequest("a", "e", "intent", "cmd", role, "NikeSK",
-                500, Decimal("1.95"), 1000., fixture="42", market_id="555", selection_id="777", outcome="away")
+                500, Decimal("1.95"), 1000., fixture="42", market_id="555", selection_id="777", outcome="under")
             for kind in ("foreign", "missing", "conflict", "ticket", "stake", "bad_stake", "odds",
                          "missing_intent", "other_intent", "mixed", "bound"):
                 with self.subTest(role=role, kind=kind):
                     driver, state, adapter, prep = leg("NikeSK")
                     adapter.receipt_binding_verified = True
                     attrs = {"data-ticket-status": "rejected", "data-event-id": "42", "data-market-id": "555",
-                             "data-selection-id": "888" if kind == "foreign" else "777", "data-outcome": "away",
+                             "data-selection-id": "888" if kind == "foreign" else "777", "data-outcome": "under",
                              "data-intent-id": "old" if kind == "other_intent" else "intent"}
                     if kind == "missing":
                         del attrs["data-market-id"]
@@ -102,9 +122,7 @@ class LegIdentityTest(unittest.TestCase):
                     state["submit_btn"].on_click = lambda _: driver.elements.update({'[data-atid="ticket-receipt"]': [row]})
                     result = adapter.submit_leg(prep, dry_run=False, leg=role.value, now_ts=1001.)
                     payload = EXEC_BROKER._serialize_submit_result(result)
-                    client = Mock()
-                    client.call.return_value = {"ok": True, "result": payload}
-                    observed = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(request, dry_run=False)
+                    observed = self._submit_receipt(request, payload)
                     expected = PilotSubmitStatus.REJECTED if kind == "bound" else PilotSubmitStatus.UNCERTAIN
                     self.assertEqual(observed.status, expected)
                     if kind in ("foreign", "bound", "missing_intent"):
@@ -112,19 +130,15 @@ class LegIdentityTest(unittest.TestCase):
                     self.assertEqual(state["submit_btn"].click_count, 1)
 
     def test_rpc_refusal_cannot_substitute_missing_or_malformed_observation_time(self):
-        from unittest.mock import Mock
         from ..adapter import LegRole
         from ..pilot_contracts import PilotSubmitRequest, PilotSubmitStatus
-        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
         req = PilotSubmitRequest("a", "e", "intent", "cmd", LegRole.LEG2, "NikeSK",
-            500, Decimal("1.95"), 1000., fixture="42", market_id="555", selection_id="777", outcome="away")
+            500, Decimal("1.95"), 1000., fixture="42", market_id="555", selection_id="777", outcome="under")
         for ts in (None, False, "1001", 0, 999, 1015, float("nan"), float("inf")):
             with self.subTest(ts=ts):
-                client = Mock()
-                client.call.return_value = dict(ok=True, result=dict(status="REJECTED", bookmaker="NikeSK",
-                    fixture="42", market_id="555", selection_id="777", outcome="away", intent_id="intent",
-                    observed_at=ts))
-                result = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(req, dry_run=False)
+                payload = dict(status="REJECTED", bookmaker="NikeSK", fixture="42", market_id="555",
+                               selection_id="777", outcome="under", intent_id="intent", observed_at=ts)
+                result = self._submit_receipt(req, payload)
                 self.assertEqual(result.status, PilotSubmitStatus.UNCERTAIN)
 
     def test_wire_cannot_replace_conflicting_typed_refusal_evidence(self):
@@ -206,14 +220,12 @@ class LegIdentityTest(unittest.TestCase):
     def test_submit_identity_comes_from_one_receipt_not_the_prepared_slip(self):
         from .tests_r36_submit import leg
         from ..tests_pilot_warm_parallel import EXEC_BROKER
-        from ..pilot_exec_bridge import UnixSocketBookmakerAdapter
         from ..pilot_contracts import PilotSubmitRequest, PilotSubmitStatus
         from ..adapter import LegRole
-        from unittest.mock import Mock
 
         request = PilotSubmitRequest("a", "e", "intent", "cmd", LegRole.LEG2, "NikeSK",
                                      500, Decimal("1.95"), 1000., fixture="42", market_id="555",
-                                     selection_id="777", outcome="away")
+                                     selection_id="777", outcome="under")
         # A foreign receipt must not inherit the requested selection from the RPC.
         for kind in ("missing", "foreign", "conflict", "outcome_conflict", "multiple",
                      "second_modal", "no_book", "match", "bound_intent", "old_intent", "mixed_intent"):
@@ -224,7 +236,7 @@ class LegIdentityTest(unittest.TestCase):
                                          "data-stake-cents": "500", "data-odds": "1.95",
                                          "data-event-id": "42", "data-market-id": "555",
                                          "data-selection-id": "888" if kind == "foreign" else "777",
-                                         "data-outcome": "away"})
+                                         "data-outcome": "under"})
                 if kind == "missing":
                     del row.attrs["data-selection-id"]
                 if kind == "conflict":
@@ -248,9 +260,7 @@ class LegIdentityTest(unittest.TestCase):
                 payload = EXEC_BROKER._serialize_submit_result(result)
                 if kind == "no_book":
                     del payload["bookmaker"]
-                client = Mock()
-                client.call.return_value = {"ok": True, "result": payload}
-                observed = UnixSocketBookmakerAdapter("NikeSK", client).submit_leg(request, dry_run=False)
+                observed = self._submit_receipt(request, payload)
                 expected = PilotSubmitStatus.ACCEPTED if kind in ("match", "bound_intent") else PilotSubmitStatus.UNCERTAIN
                 self.assertEqual(observed.status, expected)
                 if kind == "bound_intent":

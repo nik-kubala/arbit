@@ -2,8 +2,6 @@
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
-import shlex
-import sys
 import tempfile
 import threading
 import unittest
@@ -144,13 +142,6 @@ class TestBlockedForm(unittest.TestCase):
         meminfo = root / 'meminfo'
         psi.write_text('some avg10=12.40 avg60=10.00 avg300=9.00 total=1\n')
         meminfo.write_text('MemTotal: 32768000 kB\nMemAvailable: 16777216 kB\n')
-        if sys.platform == 'darwin':
-            # A fresh profile alone does not isolate Chrome from the macOS Keychain.
-            launcher = root / 'chrome'
-            launcher.write_text(f'#!/bin/sh\nexec {shlex.quote(fixture.chrome_bin)} --use-mock-keychain "$@"\n')
-            launcher.chmod(0o700)
-            fixture.chrome_bin = str(launcher)
-
         button = '<button type="submit" data-atid="login-submit-btn">Prihlásiť</button>'
         fields = ('<input autocomplete="username"><input type="password" autocomplete="current-password">'
                   '<script>for(const i of document.querySelectorAll("input")) i.value="x";</script>')

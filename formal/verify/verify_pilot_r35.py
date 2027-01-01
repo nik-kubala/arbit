@@ -722,13 +722,23 @@ def _suite_r35_1_capability(sa: _StatsAdapter) -> None:
                 storno_activated=sb_lbl != "inactive",
                 ticket_storno_deadline_at=now if sb_lbl == "expired" else now + 30.0,
             )
-            dec = PilotGate.evaluate(replace(base_opp, legs=(l1, l2)), allow_unverified_pilot=False, max_stake_eur=15, now_ts=now, dry_run=False)
             expected = lean_plan_live_legs(*(
                 LeanLegCandidate(l.bookmaker, False, l.storno_verified, l.storno_activated,
                                  l.event_start_at, l.ticket_storno_deadline_at) for l in (l1, l2)), now)
+            # Hold the newer rules premise true independently of Python's
+            # planner. Even a denied direction gets a complete lab reference.
+            order = expected or (a, b)
+            opp = eng.lab_opp(replace(base_opp, legs=(replace(l1, type_id=""), replace(l2, type_id=""))), order)
+            l1, l2 = opp.legs
+            with eng.lab_rules(order, ("over", "under") if order == (a, b) else ("under", "over")):
+                dec = PilotGate.evaluate(opp, allow_unverified_pilot=False, max_stake_eur=15, now_ts=now, dry_run=False)
             actual = (dec.leg1.bookmaker, dec.leg2.bookmaker) if dec.allowed else None
             sa.check(actual == expected, suite, f"gate_pair:{a}/{b}:{sa_lbl}/{sb_lbl}",
                      f"py={actual} lean={expected} blocks={dec.blocks}")
+            if expected is None:
+                sa.check(bool({"pilot_pair_not_allowed", "leg1_storno_unavailable"}.intersection(dec.blocks)),
+                         suite, f"gate_pair:{a}/{b}:{sa_lbl}/{sb_lbl}:protection",
+                         "the settlement veto must never mask missing cancellation protection")
             if dec.allowed and dec.leg1 is not None:
                 sa.check(dec.leg1.bookmaker != "Synottip", suite, f"gate_syn:{a}/{b}", "Synottip allowed as leg1")
             # Independent of the Lean mirror: both permutations must preserve
@@ -1216,7 +1226,6 @@ def _suite_r35_2_ledger(sa: _StatsAdapter) -> None:
         PilotAttemptStatus,
         PilotSubmitStatus,
     )
-    from surebet.execution.pilot_engine import PilotEngine
     from surebet.execution.pilot_ledger import (
         PilotLedgerBridge,
         PilotLedgerError,
@@ -1385,7 +1394,7 @@ def _suite_r35_2_ledger(sa: _StatsAdapter) -> None:
         st = PilotStore(root / "pilot_state.sqlite3", env=env, clock=clk)
         jr = ExecutionJournal(root / "pilot_journal.sqlite3")
         ld = Ledger(root / "bettracker.sqlite3", now=lambda: int(clk() * 1_000_000))
-        eng_obj = PilotEngine(
+        eng_obj = eng.SimulatedEngine(
             st, jr, PilotAuditStore(root / "audit"),
             fortuna_adapter=fa, nike_adapter=na,
             ledger_bridge=PilotLedgerBridge(ld),
@@ -1676,7 +1685,8 @@ def _suite_r35_3_isolation(sa: _StatsAdapter) -> None:
         sa.check(env_live == lean_env_live_allowed(env_val), suite, f"env:{env_val}", f"py={env_live}")
         eff_dry = (mode == "DRY_RUN") and not env_live
         opp = _opp_for_verdicts(eng, id_v, set_v, now)
-        dec = PilotGate.evaluate(opp, allow_unverified_pilot=allow_unv, max_stake_eur=15, now_ts=now, dry_run=eff_dry)
+        with eng.lab_rules():
+            dec = PilotGate.evaluate(opp, allow_unverified_pilot=allow_unv, max_stake_eur=15, now_ts=now, dry_run=eff_dry)
         exp_allowed, exp_override = lean_pilot_gate_accepts(mode, env_val, allow_unv, id_v, set_v)
         # execute_opportunity rejects OFF/HALTED before PilotGate; the real
         # entry-gate counterexamples below pin that production boundary.
@@ -1714,9 +1724,10 @@ def _suite_r35_3_isolation(sa: _StatsAdapter) -> None:
         )
         try:
             opp = _opp_for_verdicts(eng, "verified", "verified", now)
-            direct = PilotGate.evaluate(
-                opp, allow_unverified_pilot=True, max_stake_eur=15, now_ts=now, dry_run=False,
-            )
+            with eng.lab_rules():
+                direct = PilotGate.evaluate(
+                    opp, allow_unverified_pilot=True, max_stake_eur=15, now_ts=now, dry_run=False,
+                )
             sa.check(direct.allowed is True, suite, "entry:counterexample_premise", "verified gate-local counterexample must pass PilotGate")
 
             engine.update_config({"mode": "off", "allow_unverified_pilot": True}, now_ts=now)
@@ -1909,6 +1920,9 @@ def _suite_r35_4_clear(sa: _StatsAdapter) -> None:
             ad.receipt_binding_verified = True  # Isolate cleanup on synthetic slips; no submit allowed.
             ad.submit_leg = Mock(side_effect=AssertionError("submit boundary reached"))
         pool, handler = fixture._make_clear_pool_and_handler(root, adapters)
+        # Model an already admitted attempt in this ownership-only matrix.
+        # Both adapter submit methods above remain unconditional failures.
+        handler._financial_check = Mock(return_value=None)
         pool.warm_sync(True, reason="mode_dry_run", blocking=True)
         return pool, handler
 

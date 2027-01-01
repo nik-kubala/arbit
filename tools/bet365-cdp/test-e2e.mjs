@@ -59,6 +59,7 @@ const api = http.createServer((q, s) => {
 await new Promise(r => setTimeout(r, 200));
 const sitePort = site.address().port, apiPort = api.address().port, cdpPort = 9300 + Math.floor(Math.random() * 500);
 const browser = spawn(chrome, ['--headless=new', '--no-sandbox', '--disable-gpu', '--remote-debugging-port=' + cdpPort, '--user-data-dir=' + tmp + '/profile',
+  ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
   '--host-resolver-rules=MAP * 127.0.0.1:' + sitePort + ', EXCLUDE 127.0.0.1', '--ignore-certificate-errors',
   '--no-first-run', '--no-proxy-server', '--disable-background-networking', 'about:blank'], {stdio: 'ignore'});
 let prog, out = '';
