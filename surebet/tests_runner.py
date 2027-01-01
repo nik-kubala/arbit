@@ -123,14 +123,14 @@ def block():
     hold()
 """, encoding="utf-8")
 
-    def command(self, jobs, *entries):
+    def command(self, jobs, *entries, extra=()):
         names = ["sample:" + name for name in entries]
         # Replace just discovery; the real CLI launches the real worker processes.
         code = f"from surebet import tests; tests._manifest = lambda: {names!r}; tests.main()"
-        return [sys.executable, "-B", "-c", code, "--jobs", str(jobs)]
+        return [sys.executable, "-B", "-c", code, "--jobs", str(jobs), *extra]
 
-    def invoke(self, jobs, *entries):
-        return subprocess.run(self.command(jobs, *entries), cwd=self.root, env=self.env,
+    def invoke(self, jobs, *entries, extra=()):
+        return subprocess.run(self.command(jobs, *entries, extra=extra), cwd=self.root, env=self.env,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30)
 
     def test_release_stage_keeps_legacy_arguments_and_propagates_failure(self):
@@ -268,17 +268,39 @@ tests._manifest = lambda: ['sample:remember', 'sample:check_cleanup']
                 self.assertNotIn("Všetky testy prešli", result.stdout)
 
     def test_invalid_concurrency_fails_before_execution(self):
-        for jobs in (0, -1, 9, 999):
+        for jobs in (0, -1, 13, 999):
             self.assertEqual(self.invoke(jobs, "record").returncode, 2)
-        p = self.invoke(8, "record")
+        p = self.invoke(12, "record")
         self.assertEqual(p.returncode, 0, p.stdout)
-        self.assertIn("limit procesov: 8", p.stdout)
+        self.assertIn("limit procesov: 12", p.stdout)
 
     def test_programmatic_run_cannot_report_success_with_zero_workers(self):
-        for jobs in (0, 9, True, 1.0, 1.5):
+        for jobs in (0, 13, True, 1.0, 1.5):
             with self.subTest(jobs=jobs), self.assertRaises(ValueError):
                 with patch.object(tests, "_manifest", return_value=[]):
                     tests.run(jobs)
+
+    def test_match_selects_suites_and_rejects_empty_selection(self):
+        p = self.invoke(1, "record", "cache", extra=("--match", "cache"))
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("sample:cache", p.stdout)
+        self.assertNotIn("sample:record", p.stdout)
+        p = self.invoke(1, "record", "cache", extra=("--match", "sample:c*"))
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("sample:cache", p.stdout)
+        self.assertNotIn("sample:record", p.stdout)
+        p = self.invoke(1, "record", extra=("--match", "no-such-suite"))
+        self.assertNotEqual(p.returncode, 0, p.stdout)
+        self.assertNotIn("Všetky testy prešli", p.stdout)
+        with patch.object(tests, "_manifest", return_value=["sample:record"]), \
+             self.assertRaises(RuntimeError):
+            tests.run(1, match=["missing"])
+
+    def test_fail_fast_stops_scheduling_remaining_suites(self):
+        p = self.invoke(1, "fail", "record", extra=("--fail-fast",))
+        self.assertEqual(p.returncode, 1, p.stdout)
+        self.assertIn("sample:fail", p.stdout)
+        self.assertNotIn("sample:record", p.stdout)
 
     def test_empty_discovery_fails_closed(self):
         with patch.object(tests, "_manifest", return_value=[]), self.assertRaises(RuntimeError):

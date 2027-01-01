@@ -559,6 +559,13 @@ def test_locked_review_queue_survives_tick_prune_and_restart():
                 return db.execute("SELECT end_kind,end_cause FROM transitions "
                                   "WHERE key=? AND end_kind IS NOT NULL", (key,)).fetchall()
 
+        real_connect = ReviewQueue._connect
+
+        def fast_connect(self):
+            con = real_connect(self)
+            con.execute("PRAGMA busy_timeout=200")
+            return con
+
         with inspector() as (arb, post):
             arb.run_once()
             key, row = next(iter(arb.lanes["A"].opps.items()))
@@ -570,7 +577,10 @@ def test_locked_review_queue_survives_tick_prune_and_restart():
             assert code == 400 and mismatch["error"] == "episode_mismatch", (code, mismatch)
             assert row["state"] == "active" and not terminal(key)
             assert arb._imj_read_attempt("previous-episode") is None
-            with closing(sqlite3.connect(root / "review.db")) as lock:
+            # Pod cudzím BEGIN IMMEDIATE test overuje fail-closed partial 503; produkčný
+            # 5 s busy timeout by ho len zdržal (rovnaký výsledok s 200 ms).
+            with patch.object(ReviewQueue, "_connect", fast_connect), \
+                    closing(sqlite3.connect(root / "review.db")) as lock:
                 lock.execute("BEGIN IMMEDIATE")
                 code, partial = post({"key": key, "reason": "wrong participants", "author": "local-test"})
                 assert code == 503 and partial["status"] == "partial" and not partial["ok"], (code, partial)

@@ -199,7 +199,10 @@ def _interrupt_sql(h, operation, *, site="handoff", code=sqlite3.SQLITE_TOOBIG):
         sys.settrace(trace)
         operation()
     except _TestInterrupt as exc:
-        assert seen == [(code, True, 1)], seen
+        # SQLite 3.55 už pri SQLITE_TOOBIG počas kroku automaticky vráti transakciu
+        # (staršie verzie ju nechajú otvorenú). V oboch prípadoch nesmie ostať
+        # nepotvrdený receipt: otvorená transakcia = 1 replay, vrátená = 0.
+        assert len(seen) == 1 and seen[0] in ((code, True, 1), (code, False, 0)), seen
         return exc
     finally:
         sys.settrace(previous)
@@ -319,12 +322,15 @@ def test_failed_rollback_cannot_ack_run_in_stranded_transaction() -> None:
         with (closing(ArbHistory(path, defer_recovery=True)) as h,
               closing(ArchiveWriter(h, outbox)) as writer):
             assert writer.recover()
-            h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+            # SQLITE_TOOBIG už na SQLite 3.55 transakciu sám vráti; na vytvorenie
+            # zaseknutej transakcie použijeme constraint trigger (rovnaký rollback gate).
+            h._con.execute("CREATE TEMP TRIGGER fail_episode_insert BEFORE INSERT ON episodes "
+                           "BEGIN SELECT RAISE(ABORT, 'fail'); END")
             h._con.set_authorizer(deny_rollback)
             try:
                 h.write(_oversized_rows("A"), batch_id="failed")
-            except sqlite3.DataError as exc:
-                assert exc.sqlite_errorcode == sqlite3.SQLITE_TOOBIG
+            except sqlite3.DatabaseError as exc:
+                assert exc.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_TRIGGER, exc
             finally:
                 h._con.set_authorizer(None)
             assert h._con.in_transaction and not h._txn_depth

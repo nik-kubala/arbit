@@ -12,6 +12,7 @@ market semantics are right – it catches the mechanical ways an integration end
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import gzip
 import importlib
 import os
@@ -19,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parent.parent
@@ -251,22 +253,40 @@ def main() -> int:
     target.add_argument("--all", action="store_true")
     ap.add_argument("--root", type=Path, default=SKILL.parents[2])
     ap.add_argument("--inspector", type=Path)
+    ap.add_argument("--jobs", "-j", type=int, default=min(4, os.cpu_count() or 1),
+                    help="počet súbežných kľúčov pri --all (predvolene min(4, CPU))")
+    ap.add_argument("--timings", action="store_true", help="vypíše trvanie každého kľúča na stderr")
     args = ap.parse_args()
     root = args.root.resolve()
     inspector = args.inspector.resolve() if args.inspector else None
     if not (root / "surebet/bookmakers/__init__.py").is_file():
         ap.error("invalid repository root")
+    if args.jobs < 1:
+        ap.error("--jobs musí byť aspoň 1")
     sys.path.insert(0, str(root))
     if args.all:
         from surebet.bookmaker_config import load_source_budgets
         required = {key for key, budget in load_source_budgets().items() if not budget.active_restriction}
         keys = all_keys(root, required)
-        passed = 0
-        for key in keys:
+
+        def run_key(key):
             cmd = [sys.executable, __file__, key, "--root", str(root)]
             if inspector:
                 cmd.extend(["--inspector", str(inspector)])
-            result = subprocess.run(cmd)
+            started = time.monotonic()
+            result = subprocess.run(cmd, capture_output=True, text=True)
+            return key, result, time.monotonic() - started
+
+        with ThreadPoolExecutor(max_workers=min(args.jobs, max(1, len(keys)))) as pool:
+            results = list(pool.map(run_key, keys))
+        passed = 0
+        for key, result, elapsed in results:
+            if result.stdout:
+                print(result.stdout, end="" if result.stdout.endswith("\n") else "\n")
+            if result.stderr:
+                print(result.stderr, end="" if result.stderr.endswith("\n") else "\n", file=sys.stderr)
+            if args.timings:
+                print(f"timing {key}: {elapsed:.2f}s", file=sys.stderr)
             passed += result.returncode == 0
         print(f"TOTAL {passed}/{len(keys)} passed")
         return int(not keys or passed != len(keys))

@@ -69,28 +69,33 @@ def decoded(name: str) -> dict:
     return copy.deepcopy(_decoded(name))
 
 
-def recorded() -> list[tuple[str, list[Fixture]]]:
-    """[(názov záznamu, [contract.Fixture])] pre KAŽDÝ záznam so zápasmi a trhmi – bez siete a hodín.
-    Číta to `python -m surebet.ingestion evidence tipos` (tabuľky do COVERAGE.md). Sondy `probes` (Top 1 bez
-    GameIds) adaptér používa len na zistenie typov trhov, nie ako zápasy – preto tu nie sú."""
-    rows: list[tuple[str, list[Fixture]]] = []
+@functools.lru_cache(maxsize=1)
+def _recorded_cached() -> tuple[tuple[str, tuple[Fixture, ...]], ...]:
+    rows: list[tuple[str, tuple[Fixture, ...]]] = []
     for name in LISTS + (f"event_{HOCKEY_MATCH}",):
         t = _load(name)["t"]
         tree = decoded(name)
         tree = tree["Event"]["EventTree"] if name.startswith("event_") else tree["EventTree"]
-        rows.append((f"{name}.json.gz", [
+        rows.append((f"{name}.json.gz", tuple(
             mapping.prematch(str(path[0]["Id"]), path, event, confirmed_at=t, max_age=CAPTURE_MAX_AGE, observed_at=t,
                              transport="rest:event" if name.startswith("event_") else "rest:events")
-            for path, event in api.walk(tree)]))
+            for path, event in api.walk(tree))))
     for name in LIVES:
         rec = load(name)
-        rows.append((f"{name}.json.gz", [
+        rows.append((f"{name}.json.gz", tuple(
             mapping.live(str(sport["ID"]), event, confirmed_at=rec["t"], max_age=CAPTURE_MAX_AGE, observed_at=rec["t"])
-            for sport in rec["response"]["ReturnValue"] for event in sport["Events"]]))
-    rows.append((f"{HUB}.json.gz", [
+            for sport in rec["response"]["ReturnValue"] for event in sport["Events"])))
+    rows.append((f"{HUB}.json.gz", tuple(
         mapping.live(str(event["DisciplineID"]), event, confirmed_at=t, max_age=CAPTURE_MAX_AGE, observed_at=t,
-                     detail=True) for t, event in hub_snapshots()]))
-    return rows
+                     detail=True) for t, event in hub_snapshots())))
+    return tuple(rows)
+
+
+def recorded() -> list[tuple[str, list[Fixture]]]:
+    """[(názov záznamu, [contract.Fixture])] pre KAŽDÝ záznam so zápasmi a trhmi – bez siete a hodín.
+    Číta to `python -m surebet.ingestion evidence tipos` (tabuľky do COVERAGE.md). Sondy `probes` (Top 1 bez
+    GameIds) adaptér používa len na zistenie typov trhov, nie ako zápasy – preto tu nie sú."""
+    return [(label, list(fixtures)) for label, fixtures in _recorded_cached()]
 
 
 def hub_frames() -> list[tuple[float, list[tuple]]]:
