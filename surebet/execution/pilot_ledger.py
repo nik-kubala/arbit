@@ -403,6 +403,8 @@ class PilotArbComplete:
     unverified_pilot_override: bool = False
     daily_count: int | None = None
     daily_limit: int = 3
+    net_terms: dict | None = None
+    min_roi_bp: int | None = None
 
 
 @dataclass(frozen=True)
@@ -657,6 +659,8 @@ def _coerce_arb_complete(raw: PilotArbComplete | Mapping[str, Any], *, now_us: i
         unverified_pilot_override=bool(raw.get("unverified_pilot_override", False)),
         daily_count=raw.get("daily_count"),
         daily_limit=int(raw.get("daily_limit", 3)),
+        net_terms=raw.get("net_terms"),
+        min_roi_bp=raw.get("min_roi_bp"),
     )
 
 
@@ -971,8 +975,9 @@ class PilotLedgerBridge:
         return self._ledger.locked(write=True)
 
     def reserve_one_shot(self, store: PilotStore, *, approval, revision, pair, market_id, selection_ids,
-                         stakes_cents, fees_cents, balances_cents, attempt_id, execution_id) -> OneShotReservation:
-        """Consume once, OFF only. This is not an issuer, authenticator or press authorization.
+                         stakes_cents, fees_cents, balances_cents, attempt_id, execution_id,
+                         grant=None, admission=None) -> OneShotReservation:
+        """Consume once. Only the broker projection permits armed admission.
 
         L8 must pass an independently verified L6 financial_approval/v1 projection
         (ordered tuples), the exact plan and fresh independent balances. No API
@@ -1022,12 +1027,19 @@ class PilotLedgerBridge:
         if not two(balances_cents, lambda v: type(v) is int and 0 <= v <= _bt_cmd.MAX_INT):
             raise PilotLedgerError("availability_unknown", "availability_unknown")
         binding = hashlib.sha256(_json([proof, fees_cents]).encode()).hexdigest()
+        if grant is not None:
+            if (grant.approval != proof or grant.attempt_id != attempt_id or execution_id != "pilot-" + attempt_id
+                    or fees_cents != grant.costs or admission["pair"] != pair or admission["mode"] != "LIVE"
+                    or admission["attempt_id"] != attempt_id or admission["execution_id"] != execution_id
+                    or admission["unverified_pilot_override"] or not admission["require_mode_armed"]):
+                raise PilotConflictError("approval_mismatch")
+            binding = grant.binding
         with self.submission_snapshot() as db, store._sync_transaction():
             now_us = self._now_us()
             now = now_us / 1_000_000
             if not proof["issued_at"] <= now < proof["expires_at"]:
                 raise PilotConflictError("approval_expired")
-            store._require_one_shot_tx(pair, now)
+            store._require_one_shot_tx(pair, now, armed=grant is not None)
             loss, outstanding = self._one_shot_risk_tx(db, store, now_us).amounts()
             worst = sum(stakes_cents) + sum(fees_cents)
             if (worst > proof["max_loss_cents"]
@@ -1039,9 +1051,13 @@ class PilotLedgerBridge:
             block = store.exposure_block(dict.fromkeys(LIVE_CAPABILITIES, 0), dict(zip(pair, stakes_cents, strict=True)))
             if block:
                 raise PilotConflictError(block)
-            store._reserve_attempt_tx(attempt_id=attempt_id, execution_id=execution_id, mode="LIVE",
-                                      started_at=now, match_name="", sport="", market=market_id,
-                                      unverified_pilot_override=False, pair=pair)
+            if grant is None:
+                store._reserve_attempt_tx(attempt_id=attempt_id, execution_id=execution_id, mode="LIVE",
+                                          started_at=now, match_name="", sport="", market=market_id,
+                                          unverified_pilot_override=False, pair=pair)
+            else:
+                self._check_sessions_tx(store, pair, now, balances_cents)
+                store._reserve_attempt_tx(**dict(admission, started_at=now))
             reserved_at = store._now()
             if (not now <= reserved_at < proof["expires_at"]
                     or bratislava_day_bounds(now) != bratislava_day_bounds(reserved_at)):
@@ -1051,6 +1067,74 @@ class PilotLedgerBridge:
                                 (attempt_id, receipt.approval_id, receipt.one_shot_token_digest, reserved_at, binding))
             store._append_event_tx("one_shot_consumed", reserved_at, {})
             return receipt
+
+    @staticmethod
+    def _check_sessions_tx(store, pair, now, balances):
+        if store._session_action_active_tx():
+            raise PilotConflictError("execution_in_progress")
+        for book, amount in zip(pair, balances, strict=True):
+            s = store._read_session_tx(book)
+            if (not s.logged_in or s.status.value != "logged_in" or s.needs_attention or s.login_active
+                    or s.auto_login_hold or s.currency != "EUR" or s.checked_at is None
+                    or not 0 <= now - s.checked_at <= store.max_session_age_sec
+                    or type(amount) is not int or s.balance_minor != amount):
+                raise PilotConflictError("availability_unknown")
+
+    def check_enable_tx(self, db, store, grant):
+        """Check the same financial cut as admission, without burning a reservation."""
+        p = grant.approval
+        pair = p["pair"]
+        now_us = self._now_us()
+        now = now_us / 1_000_000
+        store._require_one_shot_tx(pair, now, armed=True)
+        if not p["issued_at"] <= now < p["expires_at"] or p["revoked"] is not False:
+            raise PilotConflictError("approval_invalid")
+        if any(account_access_stopped(b) or not store.live_policy()["books"][b]["enabled"] for b in pair):
+            raise PilotConflictError("approval_mismatch")
+        balances = tuple(store._read_session_tx(b).balance_minor for b in pair)
+        self._check_sessions_tx(store, pair, now, balances)
+        self._require_capacity_tx(db, now_us, pair, p["stakes_cents"], balances)
+        loss, exposure = self._one_shot_risk_tx(db, store, now_us).amounts()
+        if exposure or db.execute("SELECT 1 FROM operations WHERE closed_us IS NULL").fetchone():
+            raise PilotConflictError("account_unverified")
+        if (loss + 200 + sum(grant.costs) > p["daily_loss_cap_cents"]
+                or 200 + sum(grant.costs) > p["max_loss_cents"]):
+            raise PilotConflictError("daily_loss_limit")
+
+    def check_micro_tx(self, db, store, grant, balances, policy, phase, *, claimed=False):
+        """Under the BT lease and pilot writer, at intent and again at PROOF."""
+        p, aid = grant.approval, grant.attempt_id
+        now_us = self._now_us()
+        pair = p["pair"]
+        if blockers := store._finance_blockers_tx(grant):
+            raise PilotConflictError(blockers[0])
+        self._check_sessions_tx(store, pair, now_us / 1_000_000, balances)
+        if (phase not in ("LEG1", "LEG2") or store.live_policy() != policy
+                or any(account_access_stopped(b) for b in pair)):
+            raise PilotConflictError("approval_mismatch")
+        second = phase == "LEG2"
+        rows = store._conn.execute("SELECT * FROM pilot_submit_intents WHERE attempt_id=? ORDER BY phase",
+                                   (aid,)).fetchall()
+        if len(rows) != int(second) + int(claimed):
+            raise PilotConflictError("approval_mismatch")
+        pending = None
+        for i, row in enumerate(rows):
+            prior = second and i == 0
+            if (row["bookmaker"] != pair[i] or row["cents"] != 100
+                    or row["intent_id"] != f"pilot-{aid}:LEG{i+1}" or row["phase"] != f"LEG{i+1}"
+                    or row["outcome"] != ("ACCEPTED" if prior else None)
+                    or row["observed_cents"] != (100 if prior else None)):
+                raise PilotConflictError("approval_mismatch")
+            if not prior:
+                pending = row["intent_id"]
+        loss, exposure = self._one_shot_risk_tx(db, store, now_us, pending=pending).amounts()
+        if (exposure != 200 or loss + exposure + sum(grant.costs) > p["daily_loss_cap_cents"]
+                or exposure + sum(grant.costs) > p["max_loss_cents"]):
+            raise PilotConflictError("daily_loss_limit")
+        # A first debit replaces the reservation exactly once. Compare to the
+        # preflight observation less that bound debit, never to a guessed balance.
+        self._require_capacity_tx(db, now_us, pair, (0 if second else 100, 100),
+                                  (balances[0] - (100 if second else 0), balances[1]))
 
     @staticmethod
     def _verified_opening_tx(db, aid):
@@ -1091,16 +1175,19 @@ class PilotLedgerBridge:
                 raise PilotLedgerError("account_unverified", "account_unverified")
             if (type(row.get("available")) is not int or type(row.get("max_minor")) is not int
                     or row["cash"] != balance or min(row["available"], row["max_minor"], balance) < stake
-                    or stake < row["rules"]["stake_min"] or stake % row["rules"]["step"]):
+                    or (stake and (stake < row["rules"]["stake_min"] or stake % row["rules"]["step"]))):
                 raise PilotLedgerError("availability_unknown", "availability_unknown")
 
     def resolve_pre_dispatch_crash(self, store: PilotStore, journal: ExecutionJournal, generation: int):
-        """Only PLAN → ABORT, with both legs provably untouched. Never ACK or arm.
+        """Only PLAN → ABORT, with both legs provably untouched. Never ACK or arm."""
+        return self._resolve_crash(store, journal, generation, dispatched=False)
 
-        Use a dedicated journal handle. After any intent, legacy journal entries
-        cannot demonstrate provider finality: leave that generation blocked for L8.
-        No cross-file financial mutation. Lock order: BT → execution → pilot.
-        """
+    def resolve_dispatch_crash(self, store: PilotStore, journal: ExecutionJournal, generation: int):
+        """Explicit reconciliation of a terminal micro execution. No new credit, ACK or retry."""
+        return self._resolve_crash(store, journal, generation, dispatched=True)
+
+    def _resolve_crash(self, store, journal, generation, *, dispatched):
+        """Dedicated journal handle; hold BT → execution → pilot until the resolution commits."""
         with self.submission_snapshot() as db:
             if journal.connection.in_transaction:
                 raise PilotConflictError("crash_barrier_open")
@@ -1122,10 +1209,11 @@ class PilotLedgerBridge:
                     if barrier.resolved_at is not None:
                         return barrier
                     now = store._now()
-                    row = store._pre_dispatch_attempt_tx(barrier, now)
-                    seq = self._verify_abort_tx(db, journal, row, now)
-                    # The verified abort covers exactly this one empty slot.
-                    # Reconciliation has checked both legs, even without metadata.
+                    if dispatched:
+                        seq = self._verify_dispatch_tx(db, store, journal, barrier, now)
+                    else:
+                        row = store._pre_dispatch_attempt_tx(barrier, now)
+                        seq = self._verify_abort_tx(db, journal, row, now)
                     if risk.crash_holds.keys() != {barrier.reservation_id} or risk.unbooked:
                         raise PilotConflictError("crash_barrier_open")
                     ledger_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
@@ -1136,6 +1224,93 @@ class PilotLedgerBridge:
             finally:
                 if journal.connection.in_transaction:
                     journal.connection.rollback()
+
+    @classmethod
+    def _verify_dispatch_tx(cls, db, store, journal, barrier, now):
+        # A journaled intent alone never proves that the bookmaker refused it.
+        cfg = store._read_config_tx()
+        store._require_idle_tx(cfg)
+        aid = barrier.reservation_id
+        eid = "pilot-" + aid
+        row = store._conn.execute("""SELECT a.*,r.binding FROM pilot_attempts a
+            JOIN pilot_finance_v1_reservations r ON r.reservation_id=a.attempt_id
+            WHERE a.attempt_id=? AND a.execution_id=? AND a.mode='LIVE' AND a.halt_triggered=1
+            AND a.status='MANUAL_INTERVENTION_REQUIRED' AND a.anomaly_code=?""",
+            (aid, eid, PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value)).fetchone()
+        if (not row or cfg.live_enabled or cfg.dry_run or store.overfill_incidents()
+                or not row["started_at"] <= row["finished_at"] <= barrier.opened_at <= now
+                or store._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE outcome IS NULL "
+                                       "OR outcome='AMBIGUOUS_SUBMIT'").fetchone()):
+            raise PilotConflictError("crash_barrier_open")
+        journal.verify_execution_integrity(eid)
+        rec = journal.get_execution(eid)
+        entries = journal.list_entries(eid)
+        event = rec.snapshot["event"]
+        phases = {i.phase: i for i in journal.list_intents(eid)}
+        claims = {r["phase"]: r for r in store._conn.execute(
+            "SELECT * FROM pilot_submit_intents WHERE attempt_id=?", (aid,))}
+        expected = {
+            ExecutionState.ABORTED: {"LEG1": "REJECTED"},
+            ExecutionState.HEDGED: {"LEG1": "CONFIRMED", "LEG2": "CONFIRMED"},
+            ExecutionState.STORNO_CONFIRMED: {"LEG1": "CONFIRMED", "LEG2": "REJECTED", "STORNO": "CONFIRMED"},
+        }.get(rec.state)
+        if (not expected or {k: i.status for k, i in phases.items()} != expected
+                or claims.keys() != expected.keys() - {"STORNO"}
+                or event.get("receipt_schema") != "provider_receipt/v1"
+                or event.get("reservation_binding") != row["binding"]
+                or rec.snapshot.get("execution_id") != eid
+                or any(not row["started_at"] <= e.recorded_at <= now for e in entries)
+                or any(row[f"leg{i}_bookmaker"] != rec.runtime[f"leg{i}_bookmaker"] for i in (1, 2))):
+            raise PilotConflictError("crash_barrier_open")
+        parent = None
+        for phase in ("LEG1", "LEG2"):
+            claim = claims.get(phase)
+            if not claim:
+                continue
+            intent = phases[phase]
+            accepted = intent.status == "CONFIRMED"
+            kind = phase + ("_CONFIRM" if accepted else "_REJECT")
+            proof = [e for e in entries if e.command_kind == kind]
+            if (len(proof) != 1 or proof[0].seq != intent.resolved_seq
+                    or not claim["intent_id"] == intent.intent_id == f"{eid}:{phase}"
+                    or not claim["bookmaker"] == intent.bookmaker == row[phase.lower()+"_bookmaker"]
+                    or not claim["cents"] == intent.stake_cents == 100
+                    or claim["outcome"] != ("ACCEPTED" if accepted else "REJECTED")
+                    or claim["observed_cents"] != (100 if accepted else None)):
+                raise PilotConflictError("crash_barrier_open")
+            debit = cls._submit_debit_tx(db, row, phase, claim, reserved=True, parent=parent)
+            if accepted:
+                if (not debit or debit["external_id"] != proof[0].payload["ticket_id"]
+                        or debit["accepted_minor"] != proof[0].payload["accepted_cents"]):
+                    raise PilotConflictError("crash_barrier_open")
+                parent = debit["op"]
+            elif debit:
+                raise PilotConflictError("crash_barrier_open")
+        if "STORNO" in phases:
+            cls._verify_refund_tx(db, aid, parent, rec, entries[-1])
+        return entries[-1].seq
+
+    @staticmethod
+    def _verify_refund_tx(db, aid, op, rec, entry):
+        refund = rec.runtime["ledger_refund_confirmation"]
+        cancellation = rec.runtime["cancellation_proof"]
+        if (entry.command_kind != "STORNO_CONFIRM" or entry.payload["ledger_refund"] != refund
+                or entry.payload["cancellation_proof"] != cancellation):
+            raise PilotConflictError("crash_barrier_open")
+        meta = db.execute("""SELECT data,ticket FROM events WHERE kind='pilot_storno_confirmed'
+            AND op=? AND request_id=?""", (op, deterministic_pilot_uuid4(aid, "leg1_storno_meta"))).fetchone()
+        data = json.loads(meta["data"]) if meta else {}
+        if (data.get("external_id") != refund["ticket_id"] or data.get("refunded_cents") != 100
+                or data.get("cancellation_ref") != cancellation["cancellation_ref"]
+                or data.get("ledger_refund_ref") != refund["ledger_entry_id"]):
+            raise PilotConflictError("crash_barrier_open")
+        active = {e["seq"]: e for e in _bt_receipts._load_events(db, meta["ticket"]) if e["_active"]}
+        for key, kind, ref in (("decision_seq", "decision", "cancellation_ref"),
+                               ("credit_seq", "credit", "ledger_refund_ref")):
+            e = active.get(data[key])
+            if (not e or e["kind"] != kind or e["op"] != op
+                    or (_bt_receipts._dep_evidence(e) or {}).get("reference") != data[ref]):
+                raise PilotConflictError("crash_barrier_open")
 
     @staticmethod
     def _verify_abort_tx(db, journal, row, now):
@@ -1267,7 +1442,7 @@ class PilotLedgerBridge:
         with self.submission_snapshot() as db, store._sync_transaction(guard=True):
             return self._one_shot_risk_tx(db, store, self._now_us()).amounts()
 
-    def _one_shot_risk_tx(self, db, store, now_us) -> _ReconciledRisk:
+    def _one_shot_risk_tx(self, db, store, now_us, *, pending=None) -> _ReconciledRisk:
         """Reconcile every attempt under BT → (execution) → pilot writer locks, before any write."""
         unbound: dict[tuple[str, int], list[OverfillIncident]] = {}
         for incident in store.overfill_incidents():
@@ -1299,6 +1474,10 @@ class PilotLedgerBridge:
             for leg, phase in enumerate(("LEG1", "LEG2"), 1):
                 book = attempt[phase.lower() + "_bookmaker"]
                 claim = claims.get(phase)
+                # Only the unobserved, exact in-process intent under the PROOF
+                # lease is still a reservation. Recovery never passes pending.
+                if pending is not None and claim and claim["intent_id"] == pending:
+                    claim = None
                 if claim and (claim["bookmaker"] != book or (reserved and claim["cents"] != 100)
                               or (not reserved and claim["outcome"] is None)):
                     raise PilotLedgerError("exposure_unknown", "Conflicting claim")
@@ -1319,7 +1498,7 @@ class PilotLedgerBridge:
                     hold += 100
             if reserved and aid in crash_holds:
                 crash_holds[aid] = hold
-            else:
+            elif aid not in resolved or not claims:
                 unbooked += hold
         if unbound:
             raise PilotLedgerError("exposure_unknown", "Incident without a matching reservation")
@@ -2290,6 +2469,15 @@ class PilotLedgerBridge:
         leg2_ext_id = _require_strict_bt_id(fill.ticket_id, "leg2_ticket_id")
         leg2_stake = _require_pos_cents(fill.stake_cents, "leg2_stake_cents")
         leg2_odds_str = canonical_bt_odds(fill.odds)
+        if arb.min_roi_bp is not None or arb.net_terms is not None:
+            from .live_policy import check_net, NetVeto
+            try:
+                net = check_net(leg1_stake, leg1_odds_str, leg2_stake, leg2_odds_str,
+                                arb.min_roi_bp, **arb.net_terms)
+            except (TypeError, NetVeto):
+                raise PilotLedgerError("net_unverified", "Invalid completion terms") from None
+            if net.net_cents != net_profit_cents or net.credited_cents + net.refund_cents != worst_payout:
+                raise PilotLedgerError("net_mismatch", "Conflicting completion terms")
         accepted_us = _require_us(fill.accepted_us, "accepted_us")
         submitted_us = _require_us(fill.submitted_us, "submitted_us") if fill.submitted_us is not None else accepted_us
         if submitted_us > accepted_us:

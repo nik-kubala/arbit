@@ -6,7 +6,7 @@ value only proves these prerequisites. L5 must durably consume both unique
 keys before any financial action; L8 must also enforce the reservation, live
 policy, verified adapters, deadlines and HALT. No issuer or activation here.
 """
-from dataclasses import dataclass, fields
+from dataclasses import asdict, dataclass, fields
 from decimal import Decimal
 import hashlib
 import hmac
@@ -358,7 +358,18 @@ class BrokerPreflight:
                         or type(local.worst_loss_cents) is not int
                         or local.worst_loss_cents < sum(approval.stakes_cents)):
                     raise PreflightDenied("approval_mismatch")
-                binding = (local.attempt_id, local.revision, local.worst_loss_cents,
+                from surebet.execution import live_policy as live
+                from surebet.execution.pilot_micro import net_terms, claim_current
+                outcomes, costs = self._source.costs(local)
+                try:
+                    net_terms(outcomes, costs)
+                except live.NetVeto as exc:
+                    raise PreflightDenied(exc.reason_code) from None
+                if type(outcomes) is not tuple or type(costs) is not tuple:
+                    raise PreflightDenied("schema_invalid")
+                if sum(approval.stakes_cents) + sum(costs) > local.worst_loss_cents:
+                    raise PreflightDenied("daily_loss_limit")
+                binding = (local.attempt_id, local.revision, local.worst_loss_cents, approval, outcomes, costs,
                            json.dumps(plan, sort_keys=True, allow_nan=False))
                 if self._bound is not None and binding != self._bound:
                     raise PreflightDenied("approval_mismatch")
@@ -391,14 +402,22 @@ class BrokerPreflight:
                 self._gate.check(approval, one_shot_token=local.one_shot_token, worst_loss_cents=local.worst_loss_cents)
                 # The local revision, authority and pinned selections must
                 # survive even a slow route probe or master check.
-                if (local != self._source.read() or json.dumps(plan, sort_keys=True, allow_nan=False) != binding[-1]):
+                if (local != self._source.read() or self._source.costs(local) != (outcomes, costs)
+                        or json.dumps(plan, sort_keys=True, allow_nan=False) != binding[-1]):
                     raise PreflightDenied("approval_mismatch")
+                # Never serialize LocalMandate: the one-shot secret stays here.
+                projection = dict(ok=True, attempt_id=local.attempt_id, plan=json.loads(binding[-1]),
+                                  approval=dict(asdict(approval), pair=books), outcomes=outcomes, costs=costs)
+                if submit is not None and not claim_current(self._source.pilot_path, projection,
+                                                            submit["leg"], submit["intent_id"], time.time()):
+                    raise PreflightDenied("one_shot_consumed")
                 self._gate._current(approval)
                 self._mono = time.monotonic()
                 if not started <= self._mono < self._expires:
                     raise PreflightDenied("approval_expired")
                 self._bound = binding
                 self._closed = False
+                return projection
             except PreflightDenied:
                 raise
             except Exception:

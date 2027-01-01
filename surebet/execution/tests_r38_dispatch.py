@@ -265,6 +265,22 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(decisions, [("AUTO", "ENDED", "price_changed", NOW)])
         self.assertFalse(self.engine.executed)
 
+    def test_terminal_class_and_order_keep_original_confirmation(self):
+        root = self.enterContext(tempfile.TemporaryDirectory())
+        store = self.engine.store = self.enterContext(PilotStore(root + "/pilot.db"))
+        for n, (cause, state) in enumerate((("price_changed", "ENDED"), ("censored_close", "CENSORED"),
+                                             ("stream_unavailable", "INTERRUPTED"))):
+            row = candidate(str(n))
+            for i, leg in enumerate(row["legs"]):
+                leg.update(confirmed_at=NOW-3+i, outcome=("over", "under")[i], extra="private-marker")
+            self.disp.enqueue_ended(dict(row, invalid_at=NOW, end_cause=cause))
+            self.disp._record_ended(self.disp._ended)
+            self.disp._ended.clear()
+            record, = store.history(status=state)["rows"]
+            self.assertEqual([x["confirmed_at"] for x in record["legs"]], [NOW-3, NOW-2])
+            self.assertEqual([x["direction"] for x in record["legs"]], ["over", "under"])
+            self.assertNotIn("private-marker", str(record))
+
     def test_live_cannot_use_unpublished_or_disabled_books(self):
         self.engine.mode = "live"
         for field in ("publication_verified", "actionable_until", "actionable", "revalidation"):
@@ -364,6 +380,15 @@ class DispatchTests(unittest.TestCase):
         self.disp.process_batch([row('lower',2.04,12), row('higher',2.08,1)],
                                 now_ts=NOW, is_current=lambda k: True)
         self.assertEqual(self.engine.executed, [('higher',NOW)])
+
+    def test_live_dispatch_uses_net_terms_before_ranking(self):
+        from types import SimpleNamespace
+        self.engine.mode = "live"
+        self.engine._micro_grant = lambda: SimpleNamespace(
+            terms={"outcomes": ["leg1", "leg2"], "fees": None})
+        self.disp.process_batch([published()], now_ts=NOW, is_current=lambda _: True)
+        self.assertFalse(self.engine.executed)
+        self.assertIn("fees_unknown", self.reasons().values())
 
     def test_reserved_live_defer_no_global_cooldown(self):
         self.engine.mode = "live"

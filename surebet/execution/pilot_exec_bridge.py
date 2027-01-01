@@ -1777,17 +1777,20 @@ class PilotArbDispatcher:
             th.join(timeout=timeout)
 
     def _decision(self, row, mode, status, reason, now):
+        from .live_policy import observation
         store = getattr(self._engine,'store',None)
         if not hasattr(store,'decision'):
             return
         if isinstance(row, PilotOpportunity):
-            legs = [dict(bookmaker=l.bookmaker,expected_odds=str(l.price)) for l in row.legs]
             key, since, match, market = row.opportunity_id,row.extra.get('active_since'),row.resolved_match_name(),row.market
+            legs = [dict(bookmaker=l.bookmaker, expected_odds=str(l.price),
+                         **observation(l.outcome, l.confirmed_at, since)) for l in row.legs]
         else:
-            legs = [dict(bookmaker=l.get('bookmaker') if l.get('bookmaker') in SESSION_BOOKMAKERS_SET else 'unknown',
-                         expected_odds=_finite_float_or_none(l.get('price')))
-                    for l in (row.get('legs') or ()) if isinstance(l,Mapping)]
             key, since = str(row.get('key') or ''), _finite_float_or_none(row.get('active_since'))
+            legs = [dict(bookmaker=l.get('bookmaker') if l.get('bookmaker') in SESSION_BOOKMAKERS_SET else 'unknown',
+                         expected_odds=_finite_float_or_none(l.get('price')),
+                         **observation(l.get("outcome"), l.get("confirmed_at"), since))
+                    for l in (row.get('legs') or ()) if isinstance(l,Mapping)]
             event = row.get('event') if isinstance(row.get('event'),Mapping) else {}
             match = ' – '.join(str(event.get(side) or row.get(side) or '') for side in ('home','away'))
             market = str(row.get('market') or '')
@@ -1795,9 +1798,10 @@ class PilotArbDispatcher:
 
     def enqueue_ended(self, row: Mapping[str, Any]) -> None:
         """May run under ArbSearch._lock. No SQLite here or dependence on a later scan."""
-        snapshot = {k: row.get(k) for k in ("key", "active_since", "invalid_at", "end_cause", "market")}
+        snapshot = {k: row.get(k) for k in ("key", "active_since", "invalid_at", "end_cause", "market", "censored")}
         snapshot["event"] = dict(row.get("event") or {})
-        snapshot["legs"] = [dict(bookmaker=l.get("bookmaker"), price=l.get("price")) for l in (row.get("legs") or ()) if isinstance(l, Mapping)]
+        snapshot["legs"] = [{k: l.get(k) for k in ("bookmaker", "price", "confirmed_at", "outcome")}
+                            for l in (row.get("legs") or ()) if isinstance(l, Mapping)]
         with self._cond:
             if not self._stop:
                 self._ended.append(snapshot)
@@ -1806,7 +1810,14 @@ class PilotArbDispatcher:
     def _record_ended(self, ended: deque[dict[str, Any]]) -> None:
         for row in ended:
             try:
-                self._decision(row, "AUTO", "ENDED", row.get("end_cause") or "closed", row["invalid_at"])
+                cause = row.get("end_cause") or "closed"
+                if row.get("censored") or cause == "censored_close":
+                    status = "CENSORED"
+                elif cause in ("price_changed", "quote_price_changed", "native_price"):
+                    status = "ENDED"
+                else:
+                    status = "INTERRUPTED"
+                self._decision(row, "AUTO", status, cause, row["invalid_at"])
             except Exception as exc:
                 log.warning("Pilot episode history unavailable: %s", type(exc).__name__)
 
@@ -1976,6 +1987,8 @@ class PilotArbDispatcher:
         # Sort eligible/verified & highest ROI candidates first so we execute the best opportunity first.
         parsed: list[tuple[tuple[int, float], PilotOpportunity]] = []
         policy = self._engine.store.live_policy() if run_mode == 'LIVE' else None
+        grant = None
+        grant_error = None
         for raw in candidates:
             opp = arb_opp_to_pilot_opportunity(raw, now_ts=now, live_mode=run_mode == "LIVE")
             if opp is None:
@@ -2017,8 +2030,24 @@ class PilotArbDispatcher:
             roi = _finite_float_or_none(opp.extra.get("profit")) or 0.0
             if run_mode == 'LIVE':
                 from . import live_policy as live
+                from .pilot_contracts import PilotConflictError
                 a,b = opp.legs
-                sizing = live.allocation(a.price, b.price, live.cap(policy, (a.bookmaker,b.bookmaker)), policy['min_roi_bp'])
+                if grant is None and grant_error is None:
+                    try:
+                        grant = self._engine._micro_grant()
+                    except PilotConflictError as exc:
+                        grant_error = exc.code
+                        self._engine.force_pilot_off(grant_error)
+                if grant_error:
+                    self._record_skip_dedup(opp=opp, mode=run_mode, blocks=(grant_error,), detail='', now=now)
+                    continue
+                limit = live.cap(policy, (a.bookmaker,b.bookmaker))
+                try:
+                    sizing = (live.net_allocation(a.price, b.price, min(2, limit), policy['min_roi_bp'], **grant.terms)
+                              if grant else live.allocation(a.price, b.price, limit, policy['min_roi_bp']))
+                except live.NetVeto as exc:
+                    self._record_skip_dedup(opp=opp, mode=run_mode, blocks=(exc.reason_code,), detail='', now=now)
+                    continue
                 if not sizing:
                     self._record_skip_dedup(opp=opp, mode=run_mode, blocks=('rounded_roi_floor',), detail='', now=now)
                     continue

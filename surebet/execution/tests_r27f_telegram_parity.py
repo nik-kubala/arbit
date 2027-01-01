@@ -809,6 +809,9 @@ class TestTelegramParityDryRunAndLiveIsolation(unittest.TestCase):
 
 
 class _StubEngine:
+    def _micro_grant(self):
+        return None  # historical dispatcher snapshots without a broker
+
     def __init__(self, mode: str = "dry_run") -> None:
         from .live_policy import default_policy
         from types import SimpleNamespace

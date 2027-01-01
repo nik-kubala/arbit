@@ -27,6 +27,16 @@ def episode_id(key, since):
     return blake2s(f"{key}|{stamp}".encode(), digest_size=16).hexdigest()
 
 
+def observation(outcome, confirmed_at, since):
+    """Keep ordered direction and source times; never copy native labels."""
+    def stamp(value):
+        return value if type(value) in (float, int) and 0 < value < float("inf") else None
+    direction = outcome.lower() if type(outcome) is str else ""
+    if direction not in ("over", "under", "home", "away", "draw", "yes", "no", "1", "2", "x", "1x", "x2", "12"):
+        direction = "unknown"
+    return dict(direction=direction, confirmed_at=stamp(confirmed_at), episode_since=stamp(since))
+
+
 def valid_pair(pair, mode):
     from .pilot_contracts import PILOT_DRY_PAIRS
     return (len(pair) == 2 and pair[0] != pair[1]
