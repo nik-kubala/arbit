@@ -16,7 +16,9 @@ from .tests_settlement_gate import _wire
 
 
 def lab_semantics():
-    return dict(family="totals", line="2.5", period="match", unit="goals", ot=False)
+    from ..ingestion.contract import Semantics
+    from ..inspector.arb import _sem_dict
+    return _sem_dict(Semantics("totals", 2, unit="goals", line=2.5))
 
 
 def lab_plan(legs, stakes=(100, 100)):
@@ -55,6 +57,7 @@ def lab_opp(opp, order=None):
     plan = lab_plan([by_book[b] for b in order])
     fields = {l["bookmaker"]: l for l in plan["legs"]}
     legs = tuple(replace(l, sport=l.sport or "soccer", league=l.league or "Lab Cup",
+                         native_role=l.outcome if l.native_role is None else l.native_role,
                          type_id=l.type_id or fields[l.bookmaker]["type_id"],
                          rules_version=fields[l.bookmaker]["rules_version"],
                          semantics=l.semantics if l.semantics is not None else lab_semantics())
@@ -92,8 +95,11 @@ def lab_row(row):
     row["event"].update(sport="soccer", league="Lab Cup")
     for leg, fields in zip(row["legs"], plan["legs"]):
         leg.update(type_id=fields["type_id"], rules_version=fields["rules_version"],
-                   sport="soccer", native_competition="Lab Cup",
+                   sport="soccer", native_competition="Lab Cup", native_role=leg["outcome"],
                    semantics=lab_semantics())
+    for proof in row["revalidation"]["legs"]:
+        proof["native_role"] = proof["outcome"]
+        proof.pop("semantics", None)  # Actual selection confirmations carry the role, not the market.
     return row
 
 
@@ -132,6 +138,98 @@ class Publication(unittest.TestCase):
         self.assertNotEqual(before, _dispatch_identity(self.row))
         self.assertEqual(opp.settlement_proof["exception_status"]["correction"], "verified")
         self.assertFalse(self.gate(self.row).allowed)
+
+    def test_native_regulation_totals_survive_reordering_and_json_as_canonical_v1(self):
+        from ..ingestion.contract import Semantics
+        from ..inspector.arb import _sem_dict
+        from .pilot_settlement import build_plan, risks
+        for reverse in (False, True):
+            row = deepcopy(self.row)
+            for entry in row["legs"]:
+                entry["semantics"] = _sem_dict(Semantics("totals", 2, unit="goals", line=2.5))
+            if reverse:
+                row["legs"].reverse()
+                row = json.loads(json.dumps(row))
+            with self.subTest(reverse=reverse):
+                self.assertTrue(self.gate(row).allowed)
+                opp = arb_opp_to_pilot_opportunity(row, now_ts=self.now, live_mode=True)
+                legs = sorted(opp.legs, key=lambda leg: leg.bookmaker)
+                plan = build_plan(opp, legs, (100, 100))
+                self.assertEqual([leg["line"] for leg in plan["legs"]], ["2.5", "2.5"])
+                self.assertEqual([leg["outcome"] for leg in plan["legs"]], ["over", "under"])
+                self.assertEqual(risks(plan, quotes=legs), ())
+
+    def test_native_role_must_agree_even_if_revalidation_repeats_the_error(self):
+        from .pilot_settlement import publication_scope
+        for i in (0, 1):
+            for role in (None, "", self.row["legs"][1-i]["outcome"]):
+                row = deepcopy(self.row)
+                leg = row["legs"][i]
+                proof = next(p for p in row["revalidation"]["legs"] if p["bookmaker"] == leg["bookmaker"])
+                for entry in (leg, proof):
+                    if role is None:
+                        entry.pop("native_role", None)
+                    else:
+                        entry["native_role"] = role
+                with self.subTest(leg=i, role=role):
+                    self.assertFalse(self.gate(row).allowed)
+                    self.assertNotEqual(publication_scope(row), publication_scope(self.row))
+                    self.assertNotEqual(_dispatch_identity(row), _dispatch_identity(self.row))
+
+    def test_conflict_in_revalidation_alone_revokes_a_queued_claim(self):
+        for i in (0, 1):
+            for change in (dict(native_role=None), dict(settlement_warning="unverified"),
+                           dict(semantics=dict(lab_semantics(), way=3))):
+                row = deepcopy(self.row)
+                row["revalidation"]["legs"][i].update(change)
+                with self.subTest(leg=i, fields=tuple(change)):
+                    self.assertFalse(self.gate(row).allowed)
+                    self.assertNotEqual(_dispatch_identity(row), _dispatch_identity(self.row))
+
+    def test_leg_conflicts_and_incomplete_semantics_revoke_either_selection(self):
+        from .pilot_settlement import publication_scope
+        for i in (0, 1):
+            for field, value in (
+                ("settlement_postponement", "different"), ("settlement_warning", "unverified"),
+                ("settlement_completed", "different"), ("settlement_verified", False),
+                ("settlement_warning_reason", "unknown"), ("postponement_tier", "unverified"),
+                ("settlement_status", "incompatible"), ("settlement_risk_codes", ["unknown"]),
+            ):
+                row = deepcopy(self.row)
+                row["legs"][i][field] = value
+                with self.subTest(leg=i, field=field):
+                    self.assertFalse(self.gate(row).allowed)
+                    self.assertNotEqual(publication_scope(row), publication_scope(self.row))
+                    self.assertNotEqual(_dispatch_identity(row), _dispatch_identity(self.row))
+            for field, value in (
+                ("way", 3), ("way", 2.0), ("parts", [{"family": "winner", "way": 3}]),
+                ("parts", None), ("side", "home"), ("scope", "overtime"), ("scope", "na"),
+                ("ot", True), ("line", 2.5000000000000004), ("line", 2.4999999999999996),
+                ("line", "2.50"), ("line", True), ("spread", 3.5), ("postponement", "different"),
+            ):
+                row = deepcopy(self.row)
+                row["legs"][i]["semantics"][field] = value
+                with self.subTest(leg=i, field=field, value=value):
+                    self.assertFalse(self.gate(row).allowed)
+                    self.assertNotEqual(publication_scope(row), publication_scope(self.row))
+            for field in ("family", "way", "line", "scope", "unit", "period", "side", "parts"):
+                row = deepcopy(self.row)
+                row["legs"][i]["semantics"].pop(field, None)
+                with self.subTest(leg=i, missing=field):
+                    self.assertFalse(self.gate(row).allowed)
+
+    def test_fresh_quote_cannot_change_native_scope_at_either_barrier(self):
+        from .pilot_settlement import build_plan, risks
+        opp = arb_opp_to_pilot_opportunity(self.row, now_ts=self.now, live_mode=True)
+        plan = build_plan(opp, opp.legs, (100, 100))
+        self.assertEqual(risks(plan, quotes=opp.legs), ())
+        for i in (0, 1):
+            for change in (dict(way=3), dict(parts=[{}]), dict(scope="overtime"),
+                           dict(line=2.5000000000000004), dict(ot=True)):
+                quotes = list(opp.legs)
+                quotes[i] = replace(quotes[i], semantics={**quotes[i].semantics, **change})
+                with self.subTest(leg=i, change=change):
+                    self.assertIn("settlement_scope_mismatch", risks(plan, quotes=quotes))
 
     def test_lane_publishes_an_independent_copy_of_proof_and_scope(self):
         from ..inspector.tests import _Clock

@@ -1570,6 +1570,7 @@ def arb_opp_to_pilot_opportunity(
                 selection_name=str(lg.get("selection_name") or "").strip(),
                 type_id=str(lg.get("type_id") or "").strip(),
                 rules_version=lg.get("rules_version"),
+                native_role=lg.get("native_role"),
                 observed_at=obs_at,
             )
         )
@@ -1596,6 +1597,10 @@ def arb_opp_to_pilot_opportunity(
         settlement_risk_codes=deepcopy(raw_opp.get("settlement_risk_codes")),
         settlement_conflict=(
             pilot_settlement.publication_conflict(raw_opp)
+            or proof_times is None
+            or any(pilot_settlement.confirmation_conflict(leg, proof)
+                   for leg in raw_legs for proof in raw_opp["revalidation"]["legs"]
+                   if proof["bookmaker"] == leg["bookmaker"])
             or raw_opp.get("market") != market or raw_opp.get("sport", sport) != sport
             or raw_opp.get("competition", league) != league
             or any(any(raw.get(k) != getattr(leg, k) for k in (
@@ -1635,6 +1640,7 @@ def _dispatch_identity(row):
     return (row.get("active_since"), rv.get("generation"), rv.get("fingerprint"), rv.get("status"),
             rv.get("completed_at"), row.get("publication_verified"), row.get("actionable_until"),
             deepcopy(pilot_settlement.publication_scope(row)),
+            deepcopy(pilot_settlement.selection_scope(rv.get("legs"))),
             tuple(tuple(l.get(k) for k in ("bookmaker", "source", "fixture", "market_id", "selection_id",
                                            "native_role", "outcome", "price", "confirmed_at")) for l in row["legs"]))
 

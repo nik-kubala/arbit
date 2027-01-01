@@ -6,7 +6,10 @@
   `risk_codes` aj publikačné `settlement_risk_codes`. `event.pilot_plan` v PLAN a snímke uchováva
   rovnaký dôkaz, vrstvy a nezávislé natívne údaje oboch výberov v poradí podania vrátane verzií
   pravidiel, typu trhu, obdobia, jednotky, čiary a vkladov. Obe kontroly porovnajú PLAN aj čerstvé
-  výbery. Staré údaje nestačia na nový pokus; obnova a storno ostávajú dostupné.
+  výbery. Natívna rola každej nohy sa musí zhodovať s výsledkom aj opätovným potvrdením.
+  `Semantics` vyžaduje dvojcestný súčet gólov v riadnom čase celého zápasu, bez tímovej
+  strany a častí. Iba presné číslo 2,5 sa prenáša do v1 ako `"2.5"`. Rozpor alebo varovanie
+  na ktorejkoľvek nohe ruší publikáciu pre LIVE. Obnova a storno ostávajú dostupné.
 - RPC `start_attempt` pri LIVE vyžaduje `pair` a `pilot_plan`, odpoveď rovnaký pokus, `dry_run=false`
   a `preflight=financial_approval/v1`. `submit_leg` opakuje plán bez poverenia. Súhlas, revíziu,
   obe účtové trasy, STOP, metriky a čas overuje broker lokálne. Bez nezávislého zdroja, schválenej

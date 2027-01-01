@@ -1489,6 +1489,7 @@ class PilotLegInput:
     observed_at: float | None = None
     extra: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
     rules_version: str | None = None
+    native_role: str | None = None
 
 
 @dataclass(frozen=True)
