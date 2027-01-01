@@ -88,6 +88,9 @@ from surebet.execution.readers.fixtures import (
     launch_headless_chromium,
     resolve_chromium_binary,
 )
+from surebet.execution.readers.fixtures import bookmaker_pages
+from surebet.execution.state_machine import CreditFinality
+from unittest.mock import patch
 from surebet.execution.readers.models import (
     ReadOnlyProxyConfigError,
     _raw_number_token_to_cents,
@@ -182,6 +185,20 @@ def _assert_zero_unsafe_actions(
                 [],
                 f"Console errors in iframe {frame.url}: {f_errs!r}",
             )
+
+
+def _synthetic_refund_html(html: str) -> str:
+    """Fully evidenced synthetic control; the original fixture stays unchanged."""
+    book = "NikeSK" if "NIKE-CANC" in html else "FortunaSK"
+    return html.replace('data-cancelled-at=', f'data-bookmaker="{book}" data-evidence-type="provider_ticket_cancelled" data-cancelled-at=').replace(
+        'data-ledger-source=', f'data-bookmaker="{book}" data-status="fixture_final" data-ledger-complete="true" '
+                               'data-direction="credit" data-entry-type="storno_refund" data-currency="EUR" data-ledger-source='
+    )
+
+
+def setUpModule():
+    unittest.enterModuleContext(patch("surebet.execution.state_machine._FINAL_CREDIT_STATUSES", frozenset(
+        (book, "ledger_credit", "fixture_final") for book in ("FortunaSK", "NikeSK"))))
 
 
 class TestRealChromiumReaders(unittest.TestCase):
@@ -295,6 +312,11 @@ class TestRealChromiumReaders(unittest.TestCase):
         _assert_zero_unsafe_actions(self, self.page)
 
         meta2 = _goto_with_response_meta(self.page, self.server.url("/fortuna/cancelled-dual-proof"))
+        original = inspect_ticket_receipt("FortunaSK", self.page, response_meta=meta2)
+        self.assertEqual(original.status, TicketReadStatus.CANCELLED)
+        self.assertIsNone(original.dual_proof_refund)
+        _assert_zero_unsafe_actions(self, self.page)
+        self.page.set_content(_synthetic_refund_html(bookmaker_pages.fortuna_cancelled_dual_proof_page()))
         receipt = inspect_ticket_receipt("FortunaSK", self.page, response_meta=meta2)
         _assert_zero_unsafe_actions(self, self.page)
         self.assertEqual(receipt.ticket_id, "FORT-2026-0001")
@@ -313,6 +335,30 @@ class TestRealChromiumReaders(unittest.TestCase):
             accepted_at=1700000100.0,
         )
         self.assertIsInstance(ev, DualProofCancellationEvidence)
+
+    def test_reversal_by_entry_alias_invalidates_both_proofs_in_either_order(self) -> None:
+        for book, path, html in (
+            ("FortunaSK", "/fortuna/cancelled-dual-proof", bookmaker_pages.fortuna_cancelled_dual_proof_page()),
+            ("NikeSK", "/nike/cancelled-dual-proof", bookmaker_pages.nike_cancelled_dual_proof_page()),
+        ):
+            meta = _goto_with_response_meta(self.page, self.server.url(path))
+            for position in ("beforebegin", "afterend"):
+                with self.subTest(book=book, position=position):
+                    self.page.set_content(_synthetic_refund_html(html))
+                    self.assertIsNotNone(inspect_ticket_receipt(book, self.page, response_meta=meta).dual_proof_refund)
+                    self.page.locator("[data-ledger-entry-id]").evaluate("""(credit, position) => {
+                        const reversal = document.createElement('div');
+                        reversal.dataset.entryId = credit.dataset.ledgerEntryId;
+                        reversal.dataset.ticketId = 'different-ticket';
+                        reversal.dataset.status = 'reversed';
+                        reversal.textContent = 'Refund reversed';
+                        credit.insertAdjacentElement(position, reversal);
+                    }""", position)
+                    receipt = inspect_ticket_receipt(book, self.page, response_meta=meta)
+                    self.assertIsNone(receipt.dual_proof_refund)
+                    self.assertIsNone(receipt.ticket_id_cancelled_proof)
+                    self.assertIsNone(receipt.ledger_credit_proof)
+                    _assert_zero_unsafe_actions(self, self.page)
 
     # --- 2. NikeSK ---
     def test_nike_active_empty_and_cancelled_dual_proof(self) -> None:
@@ -345,6 +391,11 @@ class TestRealChromiumReaders(unittest.TestCase):
         _assert_zero_unsafe_actions(self, self.page)
 
         meta_canc = _goto_with_response_meta(self.page, self.server.url("/nike/cancelled-dual-proof"))
+        original = inspect_ticket_receipt("NikeSK", self.page, response_meta=meta_canc)
+        self.assertEqual(original.status, TicketReadStatus.CANCELLED)
+        self.assertIsNone(original.dual_proof_refund)
+        _assert_zero_unsafe_actions(self, self.page)
+        self.page.set_content(_synthetic_refund_html(bookmaker_pages.nike_cancelled_dual_proof_page()))
         canc_receipt = inspect_ticket_receipt("NikeSK", self.page, response_meta=meta_canc)
         _assert_zero_unsafe_actions(self, self.page)
         self.assertEqual(canc_receipt.status, TicketReadStatus.CANCELLED)
@@ -819,6 +870,18 @@ class TestRealChromiumReaders(unittest.TestCase):
         self.assertIsNone(rec_123.ledger_credit_proof)
         self.assertIsNone(rec_123.dual_proof_refund)
 
+        original = inspect_ticket_receipt("FortunaSK", self.page, ticket_id="T-1234", response_meta=meta)
+        self.assertEqual(original.status, TicketReadStatus.CANCELLED)
+        self.assertIsNone(original.dual_proof_refund)
+        _assert_zero_unsafe_actions(self, self.page)
+        synthetic = _synthetic_refund_html(bookmaker_pages.fortuna_substring_collision_page())
+        self.page.set_content(synthetic)
+        conflict = inspect_ticket_receipt("FortunaSK", self.page, ticket_id="T-1234", response_meta=meta)
+        self.assertIsNone(conflict.dual_proof_refund)
+        # Only the attributed row remains in the positive control.
+        self.page.set_content(synthetic.replace('data-ledger-entry-id="LEDGER-T-1234-DESC"',
+                                               'data-ticket-id="other" data-ledger-entry-id="LEDGER-OTHER"')
+                              .replace("Refund for ticket T-1234 without data-ticket-id", "Refund for other"))
         rec_1234 = inspect_ticket_receipt(
             "FortunaSK",
             self.page,
@@ -945,6 +1008,9 @@ class TestDualProofRefundValidation(unittest.TestCase):
             confirmed_at=confirmed_at,
             currency="EUR",
             source="ledger_credit",
+            direction="credit", entry_type="storno_refund",  # Fully evidenced synthetic credit.
+            credit_finality=CreditFinality.FINAL, observed_at=1700000130.0,
+            provider_status="fixture_final", schema="refund_credit/v1",
             raw_description="Vrátenie vkladu - storno tiketu FORT-2026-0001",
         )
 
@@ -1264,7 +1330,8 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
             self.assertEqual(payload["betslip"]["current_stake_cents"], 1000)
             self.assertEqual(payload["storno_state"]["remaining_seconds"], 582)
 
-            # 3. Cross-origin MonacoBetSK iframe probe via zero-dep stdlib CDP
+            # 3. Account STOP applies even to the CLI's loopback fixture mode.
+            srv.clear_requests()
             m_report_path = tmp / "monaco-report.json"
             m_profile_dir = tmp / "chrome-profile-monaco"
             m_res = subprocess.run(
@@ -1297,12 +1364,23 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
                 text=True,
                 timeout=45,
             )
-            self.assertEqual(
-                m_res.returncode,
-                0,
-                f"MonacoBet CDP CLI failed (rc={m_res.returncode}): stdout={m_res.stdout!r} stderr={m_res.stderr!r}",
-            )
-            m_payload = json.loads(m_report_path.read_text(encoding="utf-8"))
+            self.assertEqual(m_res.returncode, 2)
+            self.assertIn("access_stop", m_res.stderr)
+            self.assertEqual(m_res.stdout, "")
+            self.assertFalse(m_report_path.exists())
+            self.assertFalse(m_profile_dir.exists())
+            self.assertEqual(srv.all_requests(), [])
+
+            # Exercise the cross-origin parser separately on a synthetic CDP page.
+            with launch_readonly_cdp_browser(
+                chrome_bin=chrome_bin, cdp_port=_pick_free_localhost_port(),
+                extra_args=DEFAULT_CHROMIUM_ARGS, timeout_ms=20000,
+            ) as page:
+                meta = page.goto(srv.url("/monacobet/kurzy"), timeout_ms=15000)
+                m_payload = probe_readonly_page(
+                    "MonacoBetSK", page, response_meta=meta, allowed_frame_origins=(srv.iframe_origin,),
+                ).to_sanitized_dict()
+                self.assertEqual(page.locator("#__unsafe_action_trap_state").get_attribute("data-triggered"), "false")
             self.assertEqual(m_payload["bookmaker"], "MonacoBetSK")
             self.assertFalse(m_payload["gate"]["blocked"])
             self.assertEqual(m_payload["betslip"]["frame_origin"], srv.iframe_origin)

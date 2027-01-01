@@ -237,13 +237,87 @@ def canonical_json(value: Any) -> str:
     return json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
+_REFUND_SLOTS = {
+    "RECORD_LEDGER_REFUND": "refund",
+    "STORNO_CONFIRM": "ledger_refund",
+    "RECONCILE_STORNO": "ledger_refund",
+}
+
+
+def unique_json_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate keys at every depth, including proof and alias fields."""
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("schema_invalid")
+    return data
+
+
+class UniqueKeyJSON:
+    """Single-argument decoder for broker traffic and stored command evidence."""
+
+    dump = staticmethod(json.dump)
+    dumps = staticmethod(json.dumps)
+
+    @staticmethod
+    def loads(data: str) -> Any:
+        return json.loads(data, object_pairs_hook=unique_json_object)
+
+
+def _stored_payload(raw: Any) -> dict[str, Any]:
+    """Recovery and command replay must see the same unambiguous object."""
+    try:
+        if isinstance(raw, str):
+            payload = UniqueKeyJSON.loads(raw)
+            if isinstance(payload, dict):
+                return payload
+    except (ValueError, RecursionError):
+        pass
+    raise JournalIntegrityError("Invalid stored command payload")
+
+
+def _command_payload(command_kind: str, payload: Any, stored: Mapping[str, Any] | None = None) -> Any:
+    """Encode normalized refund DTOs without changing explicit JSON or provider evidence."""
+    slot = _REFUND_SLOTS.get(command_kind)
+    if slot is None or not isinstance(payload, Mapping):
+        return payload
+    refund = payload.get(slot)
+    if not is_dataclass(refund):
+        return payload
+
+    # Local import: state_machine imports the journal and owns the proof type.
+    from .state_machine import LedgerRefundConfirmation
+
+    if type(refund) is not LedgerRefundConfirmation:
+        return payload
+    if any(v is not None for v in (refund.schema, refund.credit_finality, refund.provider_status, refund.observed_at)):
+        return payload
+
+    fields = asdict(refund)
+    for key in ("schema", "credit_finality", "provider_status", "observed_at"):
+        del fields[key]
+    if refund.direction is not None or refund.entry_type is not None:
+        return {**payload, slot: fields}
+    if stored is not None:
+        # A short-lived writer persisted both nulls. Select its encoding from
+        # the stored shape only; every value in the digest comes from the caller.
+        proof = stored["payload"].get(slot)
+        if (
+            isinstance(proof, dict) and proof.keys() == fields.keys()
+            and proof["direction"] is None and proof["entry_type"] is None
+        ):
+            return {**payload, slot: fields}
+
+    del fields["direction"], fields["entry_type"]
+    return {**payload, slot: fields}
+
+
 def payload_sha256(command_kind: str, execution_id: str, payload: Any) -> str:
     """Compute canonical SHA-256 digest binding command_kind, execution_id, and payload."""
     body = canonical_json(
         {
             "command_kind": command_kind,
             "execution_id": execution_id,
-            "payload": payload,
+            "payload": _command_payload(command_kind, payload),
         }
     )
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
@@ -463,8 +537,31 @@ class ExecutionJournal:
             raise ValueError(f"Invalid recorded_at timestamp: {recorded_at!r}")
         return 0.0 if f == 0.0 else f
 
+    def _command_row(self, command_id: str) -> dict[str, Any] | None:
+        row = self._conn.execute(
+            "SELECT seq, execution_id, command_kind, payload_sha256, payload_json, to_state, result_json "
+            "FROM journal_entries WHERE command_id = ?",
+            (command_id,),
+        ).fetchone()
+        if row is None:
+            return None
+
+        # Verify the stored command independently of the caller, before using
+        # its shape for replay. Use the same canonical digest as recovery.
+        try:
+            stored = dict(row)
+            payload = _stored_payload(stored.pop("payload_json"))
+            digest = payload_sha256(stored["command_kind"], stored["execution_id"], payload)
+            if stored["payload_sha256"] != digest:
+                raise JournalIntegrityError("Stored command payload digest mismatch")
+        except (KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            raise JournalIntegrityError("Invalid stored command payload") from None
+        stored["payload"] = payload
+        return stored
+
+    @staticmethod
     def _lookup_idempotency(
-        self,
+        row: Mapping[str, Any] | None,
         command_id: str,
         command_kind: str,
         execution_id: str,
@@ -473,11 +570,6 @@ class ExecutionJournal:
         expected_kinds: set[str] | frozenset[str] | None = None,
         raw_payload: Any = None,
     ) -> JournalCommitResult | None:
-        row = self._conn.execute(
-            "SELECT seq, execution_id, command_kind, payload_sha256, to_state, result_json "
-            "FROM journal_entries WHERE command_id = ?",
-            (command_id,),
-        ).fetchone()
         if row is None:
             return None
         row_kind = row["command_kind"]
@@ -486,7 +578,9 @@ class ExecutionJournal:
                 raise IdempotencyConflictError(
                     f"command_id {command_id!r} already committed for {row['execution_id']!r}/{row_kind!r}"
                 )
-            expected_digest = digest if row_kind == command_kind else payload_sha256(row_kind, execution_id, raw_payload)
+            expected_digest = digest if row_kind == command_kind else payload_sha256(
+                row_kind, execution_id, _command_payload(row_kind, raw_payload, row)
+            )
             if row["payload_sha256"] != expected_digest:
                 raise IdempotencyConflictError(
                     f"command_id {command_id!r} already committed with a different payload/command"
@@ -533,7 +627,9 @@ class ExecutionJournal:
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
-            replay = self._lookup_idempotency(command_id, command_kind, execution_id, digest)
+            replay = self._lookup_idempotency(
+                self._command_row(command_id), command_id, command_kind, execution_id, digest
+            )
             if replay is not None:
                 self._conn.execute("ROLLBACK")
                 return replay
@@ -576,8 +672,9 @@ class ExecutionJournal:
     ) -> JournalCommitResult | None:
         """Read-only check for command_id replay or payload conflict."""
         self._validate_command_id(command_id)
-        digest = payload_sha256(command_kind, execution_id, payload)
-        return self._lookup_idempotency(command_id, command_kind, execution_id, digest)
+        row = self._command_row(command_id)
+        digest = payload_sha256(command_kind, execution_id, _command_payload(command_kind, payload, row))
+        return self._lookup_idempotency(row, command_id, command_kind, execution_id, digest)
 
     def replay_if_committed(
         self,
@@ -592,11 +689,7 @@ class ExecutionJournal:
         kind, execution_id, or canonical payload digest.
         """
         self._validate_command_id(command_id)
-        row = self._conn.execute(
-            "SELECT seq, execution_id, command_kind, payload_sha256, to_state, result_json "
-            "FROM journal_entries WHERE command_id = ?",
-            (command_id,),
-        ).fetchone()
+        row = self._command_row(command_id)
         if row is None:
             return None
         kind = row["command_kind"]
@@ -604,7 +697,7 @@ class ExecutionJournal:
             raise IdempotencyConflictError(
                 f"command_id {command_id!r} already committed for {row['execution_id']!r}/{kind!r}"
             )
-        digest = payload_sha256(kind, execution_id, payload)
+        digest = payload_sha256(kind, execution_id, _command_payload(kind, payload, row))
         if row["payload_sha256"] != digest:
             raise IdempotencyConflictError(
                 f"command_id {command_id!r} already committed with a different payload"
@@ -637,12 +730,21 @@ class ExecutionJournal:
         """Atomically validate state, persist optional pre-submit intent, update state, and append journal entry."""
         self._validate_command_id(command_id)
         ts = self._validate_recorded_at(recorded_at)
-        digest = payload_sha256(command_kind, execution_id, payload)
-        payload_str = canonical_json(payload)
+        # Serialize before taking the write lock. Only a projected refund needs
+        # the transactional lookup to decide which encoding to hash.
+        encoded = _command_payload(command_kind, payload)
+        digest = payload_sha256(command_kind, execution_id, payload) if encoded is payload else None
+        payload_str = canonical_json(encoded)
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            row = self._command_row(command_id)
+            if digest is None:
+                if row is not None:
+                    encoded = _command_payload(command_kind, payload, row)
+                digest = payload_sha256(command_kind, execution_id, encoded)
             replay = self._lookup_idempotency(
+                row,
                 command_id,
                 command_kind,
                 execution_id,
@@ -811,7 +913,7 @@ class ExecutionJournal:
                 from_state=ExecutionState(r["from_state"]) if r["from_state"] is not None else None,
                 to_state=ExecutionState(r["to_state"]),
                 event_type=r["event_type"],
-                payload=json.loads(r["payload_json"]),
+                payload=_stored_payload(r["payload_json"]),
                 result=json.loads(r["result_json"]),
                 recorded_at=float(r["recorded_at"]),
             )

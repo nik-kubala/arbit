@@ -101,6 +101,8 @@ from .pilot_contracts import (
     PilotBookmakerAdapter,
     PilotCancelResult,
     PilotCancelStatus,
+    PilotTicketStatusResult,
+    provider_refund_evidence,
     PilotConflictError,
     PilotGateDecision,
     LIVE_CAPABILITIES,
@@ -141,7 +143,8 @@ from .pilot_store import (
     _SyncRead,
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
-from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after
+from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after, validate_refund_finality
+from .readers.models import refund_error_code
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
 
 log = logging.getLogger("surebet.execution.pilot_engine")
@@ -5834,8 +5837,7 @@ class PilotEngine:
                     dry_run=False,
                     audit=audit,
                 )
-                clock_now = max(clock_now, cres.observed_at)
-                storno_confirmed, storno_status_label, st_anom, st_reason = self._handle_storno_result(
+                storno_confirmed, storno_status_label, st_anom, st_reason, clock_now = self._handle_storno_result(
                     sm=sm,
                     fortuna=fortuna,
                     cres=cres,
@@ -5862,8 +5864,8 @@ class PilotEngine:
                                 "leg1_ticket_id": leg1_ticket_id,
                                 "bookmaker": book1,
                                 "refunded_cents": int(lr_dict["refunded_cents"]),
-                                "cancelled_us": _sec_to_us(float(cp_dict["cancelled_at"]), max_ts=self._now()),
-                                "refunded_us": _sec_to_us(float(lr_dict["confirmed_at"]), max_ts=self._now()),
+                                "cancelled_us": _sec_to_us(cp_dict["cancelled_at"]),
+                                "refunded_us": _sec_to_us(clock_now),
                                 "cancellation_ref": str(cp_dict["cancellation_ref"]),
                                 "ledger_refund_ref": str(lr_dict["ledger_entry_id"]),
                                 "reason": storno_reason_in,
@@ -6373,9 +6375,25 @@ class PilotEngine:
         next_cmd: Callable[[str], str],
         clock_now: float,
         audit: AuditAttemptSession,
-    ) -> tuple[bool, str, PilotAnomalyCode, str]:
+    ) -> tuple[bool, str, PilotAnomalyCode, str, float]:
         """Validate storno response + strict dual-proof confirmation (0 retries on UNCERTAIN)."""
         book1 = sm.leg1.bookmaker
+        received = self._now()
+        if type(cres) is not PilotCancelResult:
+            raise StornoConfirmationError("schema_invalid")
+        if cres.status == PilotCancelStatus.CANCELLED:
+            try:
+                if cres.anomaly_code != PilotAnomalyCode.NONE or not clock_now <= cres.observed_at <= received:
+                    raise StornoConfirmationError("refund_time_invalid")
+                provider_refund_evidence(
+                    cres, bookmaker=book1, ticket_id=leg1_ticket_id, observed_at=cres.observed_at,
+                    completed_at=received, expected_refund_cents=leg1_acc_cents, accepted_at=leg1_acc_at,
+                )
+            except (ExecutionError, TypeError, ValueError, OverflowError):
+                cres = replace(cres, status=PilotCancelStatus.STORNO_UNVERIFIED,
+                               evidence=DualProofCancellationEvidence(), reason="refund_conflict")
+        if clock_now <= cres.observed_at <= received:
+            clock_now = cres.observed_at
         if cres.status in (
             PilotCancelStatus.REJECTED_WINDOW_EXPIRED,
             PilotCancelStatus.REJECTED_UNAVAILABLE,
@@ -6388,7 +6406,7 @@ class PilotEngine:
                 else PilotAnomalyCode.STORNO_FAILED
             )
             sm.escalate_to_manual(next_cmd("esc_storno_rej"), clock_now, reason=reason)
-            return (False, "STORNO_FAILED", anom, reason)
+            return (False, "STORNO_FAILED", anom, reason, clock_now)
 
         if cres.status in (PilotCancelStatus.UNCERTAIN, PilotCancelStatus.STORNO_UNVERIFIED, PilotCancelStatus.DRY_RUN_STOPPED):
             reason = cres.reason or cres.status.value.lower()
@@ -6404,7 +6422,7 @@ class PilotEngine:
             sm.mark_storno_uncertain(next_cmd("unc_storno"), clock_now, reason=reason)
             sm.reconcile_storno(next_cmd("esc_storno_unc"), clock_now, escalate_reason=reason)
             label = "STORNO_UNVERIFIED" if cres.status == PilotCancelStatus.STORNO_UNVERIFIED else "STORNO_UNCERTAIN"
-            return (False, label, anom, reason)
+            return (False, label, anom, reason, clock_now)
 
         # PilotCancelStatus.CANCELLED -> strictly require BOTH independent proofs!
         ev: DualProofCancellationEvidence = cres.evidence
@@ -6415,6 +6433,7 @@ class PilotEngine:
                     bookmaker=book1,
                     expected_refund_cents=leg1_acc_cents,
                     accepted_at=leg1_acc_at,
+                    received_at=received,
                 )
                 sm.confirm_storno(
                     next_cmd("confirm_storno"),
@@ -6423,11 +6442,11 @@ class PilotEngine:
                     ledger_refund=ev.ledger_refund,
                     balance_delta=ev.balance_delta,
                 )
-                return (True, "CONFIRMED", PilotAnomalyCode.NONE, "storno_confirmed_dual_proof")
+                return (True, "CONFIRMED", PilotAnomalyCode.NONE, "storno_confirmed_dual_proof", clock_now)
             except (BalanceDeltaInsufficientError, StornoConfirmationError) as exc:
                 reason = f"dual_proof_invalid:{exc}"
                 sm.escalate_to_manual(next_cmd("esc_storno_bad_proof"), clock_now, reason=reason)
-                return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason)
+                return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason, clock_now)
 
         if ev.has_cancellation_proof and not ev.has_ledger_refund:
             # Durably record CancellationProof, transition to STORNO_UNCERTAIN, and perform bounded
@@ -6438,45 +6457,58 @@ class PilotEngine:
             except (BalanceDeltaInsufficientError, StornoConfirmationError) as exc:
                 reason = f"invalid_cancellation_proof:{exc}"
                 sm.escalate_to_manual(next_cmd("esc_bad_cancel_proof"), clock_now, reason=reason)
-                return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason)
+                return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason, clock_now)
 
             sm.mark_storno_uncertain(next_cmd("storno_await_ledger"), clock_now, reason="awaiting_ledger_refund")
-            for poll_idx in range(self.max_storno_proof_polls):
-                qres = fortuna.query_ticket_status(
-                    TicketStatusRequest(
-                        execution_id=execution_id,
-                        intent_id=f"{execution_id}:STORNO",
-                        bookmaker=book1,
-                        queried_at=clock_now,
-                        ticket_id=leg1_ticket_id,
-                        expected_stake_cents=leg1_acc_cents,
-                        for_cancellation=True,
-                    ),
-                    audit=audit,
-                )
-                clock_now = max(clock_now, qres.observed_at)
-                if qres.anomaly_code in CRITICAL_HALT_ANOMALIES:
-                    reason = qres.reason or qres.anomaly_code.value
-                    sm.reconcile_storno(next_cmd("esc_poll_anomaly"), clock_now, escalate_reason=reason)
-                    return (False, "STORNO_UNCERTAIN", qres.anomaly_code, reason)
-                if qres.status == TicketStatus.CANCELLED and qres.dual_proof is not None and qres.dual_proof.has_ledger_refund:
-                    try:
-                        sm.reconcile_storno(
-                            next_cmd(f"reconcile_storno_{poll_idx}"),
-                            clock_now,
-                            cancellation_proof=qres.dual_proof.cancellation_proof,
-                            ledger_refund=qres.dual_proof.ledger_refund,
-                            balance_delta=qres.dual_proof.balance_delta,
-                        )
-                        return (True, "CONFIRMED", PilotAnomalyCode.NONE, "storno_reconciled_dual_proof")
-                    except (BalanceDeltaInsufficientError, StornoConfirmationError) as exc:
-                        reason = f"delayed_ledger_proof_invalid:{exc}"
-                        sm.reconcile_storno(next_cmd("esc_delayed_proof"), clock_now, escalate_reason=reason)
-                        return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason)
-
             reason = "missing_independent_ledger_refund_confirmation"
+            deadline = time.monotonic() + 15.0
+            for poll_idx in range(min(2, self.max_storno_proof_polls)):
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    qres = fortuna.query_ticket_status(
+                        TicketStatusRequest(
+                            execution_id=execution_id, intent_id=f"{execution_id}:STORNO", bookmaker=book1,
+                            queried_at=clock_now, ticket_id=leg1_ticket_id, expected_stake_cents=leg1_acc_cents,
+                            accepted_at=leg1_acc_at, for_cancellation=True,
+                        ),
+                        audit=audit,
+                    )
+                    completed = self._now()
+                    if time.monotonic() >= deadline or completed < received or completed - received >= 15:
+                        raise StornoConfirmationError("refund_time_invalid")
+                    if type(qres) is not PilotTicketStatusResult:
+                        raise StornoConfirmationError("schema_invalid")
+                    if qres.status != TicketStatus.CANCELLED or qres.anomaly_code != PilotAnomalyCode.NONE:
+                        reason = refund_error_code(qres.reason, fallback="delayed_ledger_proof_invalid")
+                        break
+                    if not clock_now <= qres.observed_at <= completed:
+                        raise StornoConfirmationError("refund_time_invalid")
+                    dp = provider_refund_evidence(
+                        qres, bookmaker=book1, ticket_id=leg1_ticket_id, observed_at=qres.observed_at,
+                        completed_at=completed, expected_refund_cents=leg1_acc_cents, accepted_at=leg1_acc_at,
+                    )
+                    if dp is None or (dp.cancellation_proof is not None and dp.cancellation_proof != ev.cancellation_proof):
+                        raise StornoConfirmationError("refund_conflict")
+                    clock_now = qres.observed_at
+                    if not dp.has_ledger_refund:
+                        continue
+                    validate_refund_finality(
+                        ev.cancellation_proof, dp.ledger_refund, bookmaker=book1, ticket_id=leg1_ticket_id,
+                        observed_at=clock_now, received_at=completed, expected_refund_cents=leg1_acc_cents,
+                        accepted_at=leg1_acc_at, complete=True,
+                    )
+                except Exception as exc:
+                    reason = refund_error_code(exc, fallback="delayed_ledger_proof_invalid")
+                    break
+                sm.reconcile_storno(
+                    next_cmd(f"reconcile_storno_{poll_idx}"), clock_now,
+                    cancellation_proof=dp.cancellation_proof, ledger_refund=dp.ledger_refund,
+                    balance_delta=dp.balance_delta,
+                )
+                return (True, "CONFIRMED", PilotAnomalyCode.NONE, "storno_reconciled_dual_proof", clock_now)
             sm.reconcile_storno(next_cmd("esc_no_ledger_proof"), clock_now, escalate_reason=reason)
-            return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason)
+            return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason, clock_now)
 
         # Balance-delta-only OR ledger-only without ticket proof OR empty evidence -> REJECT & HALT!
         reason = (
@@ -6485,7 +6517,7 @@ class PilotEngine:
             else "missing_explicit_ticket_cancellation_proof"
         )
         sm.escalate_to_manual(next_cmd("esc_storno_no_dual"), clock_now, reason=reason)
-        return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason)
+        return (False, "STORNO_UNVERIFIED", PilotAnomalyCode.STORNO_UNVERIFIED, reason, clock_now)
 
     def _finish(
         self,

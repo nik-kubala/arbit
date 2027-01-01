@@ -34,6 +34,13 @@ jobs:
           node-version: "22"
       # Len klient Playwright. Testy používajú lokálny Chrome z obrazu runnera.
       - run: python3 -m pip install --disable-pip-version-check -r requirements.txt playwright==1.66.1
+      - name: Overenie identity tiketu a dôkazov storna cez brokera
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+          PHASE_B_LIVE_EXECUTION: "0"
+        run: |
+          cd "$(mktemp -d)"
+          python3 -m unittest surebet.execution.tests_ticket_status_bridge
       - name: Settlement a analytika súbežne s registrom, exekúciou a nasadením
         shell: bash
         env:

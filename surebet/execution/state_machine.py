@@ -13,6 +13,7 @@ import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from decimal import Decimal
+from enum import Enum
 from fractions import Fraction
 from typing import Any
 
@@ -143,6 +144,46 @@ def _parse_stored_price(value: Any) -> Fraction | None:
     return parse_price_fraction(value)
 
 
+class _ImplicitProofLabel(str):
+    """Keep historical normalized defaults distinguishable at provider ingress."""
+
+
+class CreditFinality(str, Enum):
+    FINAL = "final"
+    PENDING = "pending"
+    REVERSED = "reversed"
+    UNKNOWN = "unknown"
+
+
+REFUND_SCHEMA = "refund_credit/v1"
+# (canonical bookmaker, independent ledger source, exact native status).
+# No real provider has demonstrated an irrevocable principal credit yet.
+_FINAL_CREDIT_STATUSES: frozenset[tuple[str, str, str]] = frozenset()
+# The DOM scan must also see a counter-entry carrying only a status and text.
+REVERSED_CREDIT_STATUSES = frozenset({"reversed", "reversal", "revoked"})
+PENDING_CREDIT_STATUSES = frozenset({"pending"})
+
+
+class _SimulatorStatus(str, Enum):
+    """In-process MockPilotAdapter only. The string on a wire is never trusted."""
+
+    REFUNDED = "simulated_refund"
+
+
+def credit_finality(bookmaker: str, source: str, status: str | None) -> CreditFinality:
+    if status is _SimulatorStatus.REFUNDED and source in ("ledger_refund", "ledger_credit"):
+        return CreditFinality.FINAL
+    if type(status) is not str or type(source) is not str or type(bookmaker) is not str:
+        return CreditFinality.UNKNOWN
+    if status.casefold() in REVERSED_CREDIT_STATUSES:
+        return CreditFinality.REVERSED
+    if status.casefold() in PENDING_CREDIT_STATUSES:
+        return CreditFinality.PENDING
+    if (bookmaker, source, status) in _FINAL_CREDIT_STATUSES:
+        return CreditFinality.FINAL
+    return CreditFinality.UNKNOWN
+
+
 @dataclass(frozen=True)
 class CancellationProof:
     """Explicit provider-level proof that the Leg 1 ticket was cancelled."""
@@ -151,7 +192,7 @@ class CancellationProof:
     bookmaker: str
     cancellation_ref: str
     cancelled_at: float
-    evidence_type: str = "provider_cancellation_receipt"
+    evidence_type: str = _ImplicitProofLabel("provider_cancellation_receipt")
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -183,9 +224,22 @@ class LedgerRefundConfirmation:
     ledger_entry_id: str
     refunded_cents: int
     confirmed_at: float
-    currency: str = "EUR"
-    source: str = "ledger_payment"
+    currency: str = _ImplicitProofLabel("EUR")
+    source: str = _ImplicitProofLabel("ledger_payment")
     metadata: dict[str, Any] = field(default_factory=dict)
+    # Provider ingress only. Replayed normalized journal records are not provider observations.
+    direction: str | None = None
+    entry_type: str | None = None
+    credit_finality: CreditFinality | None = None
+    provider_status: str | None = None
+    observed_at: float | None = None
+    schema: str | None = None
+
+    @property
+    def legacy_normalized(self) -> bool:
+        """Only for the original offline model, never a provider ingress."""
+        return all(v is None for v in (self.direction, self.entry_type, self.schema,
+                                       self.credit_finality, self.provider_status, self.observed_at))
 
     def __post_init__(self) -> None:
         if not isinstance(self.ticket_id, str) or not self.ticket_id.strip():
@@ -209,6 +263,78 @@ class LedgerRefundConfirmation:
             )
         if not _is_finite_num(self.confirmed_at):
             raise StornoConfirmationError("LedgerRefundConfirmation.confirmed_at must be a finite timestamp")
+
+
+def validate_refund_finality(
+    cancellation_proof: CancellationProof | None, ledger_refund: LedgerRefundConfirmation | None, *,
+    bookmaker: str, ticket_id: str, observed_at: float, received_at: float,
+    expected_refund_cents: int | None = None, accepted_at: float | None = None,
+    complete: bool = False,
+) -> None:
+    """Validate every supplied half atomically, before storing or joining it.
+
+    Parsers can inspect incomplete evidence without an acceptance record. Only
+    complete=True, with the original fill and an independent receipt clock, can
+    authorize a terminal transition. Neither a balance nor a wire enum proves
+    provider finality. Failures contain stable, non-identifying codes only.
+    """
+    def identifier(value: Any) -> bool:
+        return type(value) is str and bool(value) and value == value.strip()
+
+    def timestamp(value: Any) -> bool:
+        return type(value) in (float, int) and _is_finite_num(value) and value > 0
+
+    cp, lr = cancellation_proof, ledger_refund
+    if not identifier(bookmaker) or not identifier(ticket_id) or canonical_bookmaker(bookmaker) != bookmaker:
+        raise StornoConfirmationError("refund_unbound")
+    if (not timestamp(observed_at) or not timestamp(received_at) or observed_at > received_at
+            or (accepted_at is not None and (not timestamp(accepted_at) or accepted_at > observed_at))):
+        raise StornoConfirmationError("refund_time_invalid")
+    if complete and (cp is None or lr is None or accepted_at is None or expected_refund_cents is None):
+        raise StornoConfirmationError("refund_unbound")
+    if expected_refund_cents is not None and (type(expected_refund_cents) is not int or expected_refund_cents <= 0):
+        raise StornoConfirmationError("refund_unbound")
+    for proof, cls in ((cp, CancellationProof), (lr, LedgerRefundConfirmation)):
+        if proof is not None and (
+            type(proof) is not cls or type(proof.metadata) is not dict or vars(proof).keys() != cls.__dataclass_fields__.keys()
+            or not identifier(proof.bookmaker) or not identifier(proof.ticket_id)
+            or proof.bookmaker != bookmaker or proof.ticket_id != ticket_id
+        ):
+            raise StornoConfirmationError("refund_unbound")
+    if cp is not None:
+        if (not identifier(cp.cancellation_ref) or not identifier(cp.evidence_type)
+                or cp.evidence_type not in ALLOWED_CANCELLATION_EVIDENCE_TYPES):
+            raise StornoConfirmationError("refund_unbound")
+        if (not timestamp(cp.cancelled_at) or cp.cancelled_at > observed_at
+                or accepted_at is not None and cp.cancelled_at < accepted_at):
+            raise StornoConfirmationError("refund_time_invalid")
+    if lr is not None:
+        if type(lr.schema) is not str or lr.schema != REFUND_SCHEMA:
+            raise StornoConfirmationError("schema_invalid")
+        if (not identifier(lr.ledger_entry_id) or not identifier(lr.source)
+                or lr.source not in ALLOWED_LEDGER_REFUND_SOURCES
+                or not identifier(lr.currency) or lr.currency != "EUR"
+                or not identifier(lr.direction) or lr.direction != "credit"
+                or not identifier(lr.entry_type) or lr.entry_type != "storno_refund"
+                or type(lr.refunded_cents) is not int or lr.refunded_cents <= 0
+                or expected_refund_cents is not None and (
+                    type(expected_refund_cents) is not int or lr.refunded_cents != expected_refund_cents)
+                or cp is not None and cp.cancellation_ref.casefold() == lr.ledger_entry_id.casefold()):
+            raise StornoConfirmationError("refund_conflict")
+        status = credit_finality(bookmaker, lr.source, lr.provider_status)
+        if status is CreditFinality.REVERSED or lr.credit_finality is CreditFinality.REVERSED:
+            raise StornoConfirmationError("refund_reversed")
+        if status is not CreditFinality.FINAL or lr.credit_finality is not status:
+            raise StornoConfirmationError("refund_nonfinal")
+        if (not timestamp(lr.confirmed_at) or not timestamp(lr.observed_at)
+                or not lr.confirmed_at <= lr.observed_at <= observed_at
+                or cp is not None and cp.cancelled_at > lr.confirmed_at
+                or accepted_at is not None and accepted_at > lr.confirmed_at):
+            raise StornoConfirmationError("refund_time_invalid")
+    if (cp and cp.metadata) or (lr and lr.metadata):
+        from .readers.models import consistent_refund_metadata
+        if not consistent_refund_metadata(cp, lr):
+            raise StornoConfirmationError("refund_conflict")
 
 
 @dataclass(frozen=True)
@@ -829,6 +955,9 @@ class ExecutionStateMachine:
             "is_live": bool(is_live),
             "event": ev_dict,
         }
+        if pilot_stakes_cents is not None:
+            # Snapshot only: do not change the digest of historical PLAN commands.
+            snapshot["refund_schema"] = REFUND_SCHEMA
         if pilot_min_roi_bp is not None:
             # Bind the sizing rule to the new command and retain it across recovery.
             snapshot["pilot_min_roi_bp"] = payload["pilot_min_roi_bp"] = pilot_min_roi_bp
@@ -2513,6 +2642,39 @@ class ExecutionStateMachine:
         self.refresh()
         return TransitionOutcome(self.execution_id, res.state, res.seq, res.replayed, not res.replayed, res.result)
 
+    def _check_refund_input(
+        self, cp: CancellationProof | None, lr: LedgerRefundConfirmation | None,
+        now_ts: float, *, complete: bool = False,
+    ) -> None:
+        """Only committed commands can replay without re-authorizing pilot proofs."""
+        rt = self.runtime
+        stored_lr = rt.get("ledger_refund_confirmation")
+        # The generic offline minimax model still uses pre-provider, normalized
+        # records. Pilot plans and all new evidence use the strict contract.
+        if ("pilot_min_roi_bp" not in self.snapshot and "refund_schema" not in self.snapshot
+                and (lr is None or type(lr) is LedgerRefundConfirmation and lr.legacy_normalized)
+                and not (stored_lr and set(stored_lr) & {"direction", "entry_type", "schema",
+                                                         "credit_finality", "provider_status", "observed_at"})):
+            return
+        if self._clock_rolled_back(now_ts):
+            raise StornoConfirmationError("refund_time_invalid")
+        if (self.snapshot.get("refund_schema") != REFUND_SCHEMA
+                and (rt.get("cancellation_proof") is not None or stored_lr is not None)):
+            # No provenance for a pre-v1 half: replay the old command, never promote it.
+            raise StornoConfirmationError("refund_unbound")
+        try:
+            if cp is None and rt.get("cancellation_proof") is not None:
+                cp = CancellationProof(**rt["cancellation_proof"])
+            if lr is None and stored_lr is not None:
+                lr = LedgerRefundConfirmation(**{**stored_lr, "credit_finality": CreditFinality(stored_lr["credit_finality"])})
+        except (TypeError, ValueError, KeyError):
+            raise StornoConfirmationError("schema_invalid") from None
+        validate_refund_finality(
+            cp, lr, bookmaker=rt["leg1_bookmaker"], ticket_id=rt["leg1_ticket_id"],
+            expected_refund_cents=rt["leg1_accepted_cents"], accepted_at=rt["leg1_accepted_at"],
+            observed_at=now_ts, received_at=now_ts, complete=complete,
+        )
+
     def _validate_cancellation_proof(self, proof: CancellationProof) -> dict[str, Any]:
         rt = self.runtime
         if proof.ticket_id.strip() != rt.get("leg1_ticket_id"):
@@ -2564,6 +2726,8 @@ class ExecutionStateMachine:
         leg1_acc = rt.get("leg1_accepted_at")
         if leg1_acc is not None and float(refund.confirmed_at) < float(leg1_acc):
             raise StornoConfirmationError("LedgerRefundConfirmation.confirmed_at cannot precede leg1_accepted_at")
+        if not refund.legacy_normalized:
+            return asdict(refund)
         return {
             "ticket_id": refund.ticket_id.strip(),
             "bookmaker": canonical_bookmaker(refund.bookmaker),
@@ -2576,6 +2740,8 @@ class ExecutionStateMachine:
         }
 
     def _validate_ledger_refund_dict(self, raw: Mapping[str, Any]) -> dict[str, Any]:
+        if "schema" in raw:
+            return self._validate_ledger_refund(LedgerRefundConfirmation(**raw))
         refund = LedgerRefundConfirmation(
             ticket_id=raw.get("ticket_id", ""),  # type: ignore[arg-type]
             bookmaker=raw.get("bookmaker", ""),  # type: ignore[arg-type]
@@ -2615,6 +2781,7 @@ class ExecutionStateMachine:
             "record_cancellation_proof",
         )
         current_state = self.state
+        self._check_refund_input(proof, None, now_ts)
         proof_dict = self._validate_cancellation_proof(proof)
 
         existing = self.runtime.get("cancellation_proof")
@@ -2675,6 +2842,7 @@ class ExecutionStateMachine:
             "record_ledger_refund_confirmation",
         )
         current_state = self.state
+        self._check_refund_input(None, refund, now_ts)
         refund_dict = self._validate_ledger_refund(refund)
 
         existing = self.runtime.get("ledger_refund_confirmation")
@@ -2713,6 +2881,7 @@ class ExecutionStateMachine:
         cancellation_proof: CancellationProof | None,
         ledger_refund: LedgerRefundConfirmation | None,
         balance_delta: BalanceDeltaObservation | int | None,
+        now_ts: float,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         rt = self.runtime
         if isinstance(cancellation_proof, BalanceDeltaObservation) or isinstance(ledger_refund, BalanceDeltaObservation):
@@ -2736,6 +2905,7 @@ class ExecutionStateMachine:
         if not has_ledger:
             raise StornoConfirmationError("Missing LedgerRefundConfirmation; cannot confirm storno from cancellation proof alone")
 
+        self._check_refund_input(cancellation_proof, ledger_refund, now_ts, complete=True)
         if cancellation_proof is not None:
             if not isinstance(cancellation_proof, CancellationProof):
                 raise StornoConfirmationError("cancellation_proof must be a CancellationProof")
@@ -2792,7 +2962,7 @@ class ExecutionStateMachine:
         self._assert_state_in({ExecutionState.STORNO_SUBMITTING}, "confirm_storno")
 
         cancel_dict, refund_dict = self._resolve_dual_storno_proofs(
-            cancellation_proof, ledger_refund, balance_delta
+            cancellation_proof, ledger_refund, balance_delta, now_ts
         )
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
@@ -2917,7 +3087,7 @@ class ExecutionStateMachine:
             return TransitionOutcome(self.execution_id, res.state, res.seq, False, False, res.result)
 
         cancel_dict, refund_dict = self._resolve_dual_storno_proofs(
-            cancellation_proof, ledger_refund, balance_delta
+            cancellation_proof, ledger_refund, balance_delta, now_ts
         )
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:

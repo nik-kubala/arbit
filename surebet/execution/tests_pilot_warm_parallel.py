@@ -56,6 +56,7 @@ from surebet.execution.pilot_exec_bridge import (
 from surebet.execution.pilot_session_keeper import PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
 from surebet.execution.state_machine import (
+    CreditFinality,
     BalanceDeltaObservation,
     CancellationProof,
     LedgerRefundConfirmation,
@@ -427,6 +428,11 @@ class _FakeWarmAdapter:
                 confirmed_at=now,
                 currency="EUR",
                 source="ledger_payment",
+                # Synthetic refund; test clock is advanced separately from the result.
+                direction="credit",
+                entry_type="storno_refund",
+                schema="refund_credit/v1", provider_status="fixture_final",
+                credit_finality=CreditFinality.FINAL, observed_at=now,
             ),
             balance_delta=BalanceDeltaObservation(
                 bookmaker=self.bookmaker,
@@ -1623,6 +1629,8 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
             t_live = [now_ts]
             from unittest.mock import patch
+            self.enterContext(patch("surebet.execution.state_machine._FINAL_CREDIT_STATUSES",
+                                    frozenset({("FortunaSK", "ledger_payment", "fixture_final")})))
             wall = patch('time.time', new=lambda: t_live[0])
             wall.start()
             self.addCleanup(wall.stop)
@@ -1690,7 +1698,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     nike_adapter=UnixSocketBookmakerAdapter("NikeSK", ec),
                     exec_client=ec,
                     env=live_env,
-                    clock=lambda: now_ts,
+                    clock=lambda: t_live[0],
                 )
                 opp = _warm_request(now_ts)
                 assert opp is not None

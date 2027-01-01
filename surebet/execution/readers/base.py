@@ -14,6 +14,7 @@ from decimal import Decimal
 from typing import Any, Optional, Protocol, runtime_checkable
 from urllib.parse import urlsplit
 
+from ..journal import StornoConfirmationError
 from ..storno import canonical_bookmaker
 from .models import (
     AccessGateKind,
@@ -37,7 +38,15 @@ from .models import (
     parse_odds_decimal,
     parse_stake_cap_text,
     parse_ticket_status,
+    pilot_cancelled_proof,
+    complete_empty_ledger,
+    refund_attributes,
+    refund_error_code,
+    refund_field,
+    refund_ticket_rows,
+    scan_refund_rows,
     sanitize_text,
+    uses_pilot_refund_contract,
 )
 from .selectors import (
     BALANCE_DELTA_SELECTORS,
@@ -826,7 +835,7 @@ class BaseReadOnlyReader:
             or _safe_attr(container, "data-id")
             or _first_text(container, TICKET_ID_SUBSELECTORS)
         )
-        if tid:
+        if tid and not (uses_pilot_refund_contract(self._bookmaker) and _safe_attr(container, "data-ticket-id")):
             tid = re.sub(r"^(?:ticket|tiket|id|#)\s*[:#]?\s*", "", tid, flags=re.IGNORECASE).strip()
 
         raw_status = (
@@ -954,6 +963,14 @@ class BaseReadOnlyReader:
     ) -> Optional[TicketIdCancelledProof]:
         if status != TicketReadStatus.CANCELLED:
             return None
+        if uses_pilot_refund_contract(self._bookmaker):
+            return pilot_cancelled_proof(
+                refund_attributes(receipt_el), ticket_id=ticket_id, bookmaker=self._bookmaker,
+                observed_at=observed_at, raw_status=raw_status, page_url=page_url,
+                visible_ticket=refund_field(receipt_el, TICKET_ID_SUBSELECTORS),
+                visible_ref=refund_field(receipt_el, CANCELLATION_REF_SUBSELECTORS),
+                visible_status=refund_field(receipt_el, TICKET_STATUS_SUBSELECTORS),
+            )
         cancel_ref = (
             _safe_attr(receipt_el, "data-cancellation-ref")
             or _safe_attr(receipt_el, "data-storno-ref")
@@ -991,7 +1008,13 @@ class BaseReadOnlyReader:
         *,
         ticket_id: str,
         observed_at: float,
+        strict: bool = False,
     ) -> Optional[LedgerCreditProof]:
+        if uses_pilot_refund_contract(self._bookmaker):
+            return scan_refund_rows(
+                scope, self._spec, bookmaker=self._bookmaker,
+                ticket_id=ticket_id, observed_at=observed_at, strict=strict,
+            )
         for row_sel in self._spec.ledger_credit_row:
             cnt = _safe_count(scope, row_sel)
             if cnt <= 0:
@@ -1117,7 +1140,21 @@ class BaseReadOnlyReader:
 
         receipt_el: Optional[Any] = None
         explicit_tid = ticket_id.strip() if ticket_id is not None else None
-        if ticket_id is None or explicit_tid:
+        if uses_pilot_refund_contract(self._bookmaker):
+            # A selector union visits each DOM receipt once. Do not select a
+            # convenient first match when another receipt contradicts it.
+            loc = scope.locator(",".join(self._spec.ticket_receipt))
+            count = loc.count()
+            if count <= 100:
+                for i in range(count):
+                    cand = loc.nth(i)
+                    if ticket_id is not None and self._extract_ticket_fields(cand)["ticket_id"] != ticket_id:
+                        continue
+                    if receipt_el is not None or not cand.is_visible():
+                        receipt_el = None
+                        break
+                    receipt_el = cand
+        elif ticket_id is None or explicit_tid:
             for sel in self._spec.ticket_receipt:
                 cnt = _safe_count(scope, sel)
                 if cnt <= 0:
@@ -1211,21 +1248,43 @@ class BaseReadOnlyReader:
         cancelled_proof: Optional[TicketIdCancelledProof] = None
         ledger_proof: Optional[LedgerCreditProof] = None
         dual_proof: Optional[DualProofRefundObservation] = None
+        warnings = ()
         if resolved_tid:
-            cancelled_proof = self._extract_cancelled_proof(
-                receipt_el,
-                ticket_id=resolved_tid,
-                status=fields["status"],
-                raw_status=fields["raw_status"],
-                page_url=page_url,
-                observed_at=now,
-            )
-            ledger_proof = self._extract_ledger_credit_proof(
-                scope,
-                ticket_id=resolved_tid,
-                observed_at=now,
-            )
-            balance_delta = self._extract_balance_delta_cents(scope)
+            try:
+                proof_row = receipt_el
+                pilot = uses_pilot_refund_contract(self._bookmaker)
+                if pilot and fields["status"] == TicketReadStatus.CANCELLED:
+                    selector = ",".join((*self._spec.open_ticket_row, *self._spec.ticket_receipt))
+                    rows = refund_ticket_rows(scope, selector, self._bookmaker, resolved_tid)
+                    if len(rows) != 1:
+                        raise StornoConfirmationError("refund_conflict")
+                    proof_row = rows[0]
+                cancelled_proof = self._extract_cancelled_proof(
+                    proof_row, ticket_id=resolved_tid, status=fields["status"], raw_status=fields["raw_status"],
+                    page_url=page_url, observed_at=now,
+                )
+                balance_delta = self._extract_balance_delta_cents(scope)
+                ledger_proof = self._extract_ledger_credit_proof(
+                    scope, ticket_id=resolved_tid, observed_at=now, strict=True,
+                )
+                if pilot:
+                    if (cancelled_proof is None or not fields["ticket_id"]
+                            or ticket_id is not None and ticket_id != resolved_tid):
+                        cancelled_proof = ledger_proof = balance_delta = None
+                    elif ledger_proof is None:
+                        if not complete_empty_ledger(scope, self._spec, self._bookmaker, resolved_tid):
+                            cancelled_proof = balance_delta = None
+                    elif ledger_proof is not None:
+                        from ..state_machine import validate_refund_finality
+                        validate_refund_finality(
+                            cancelled_proof.to_cancellation_proof(), ledger_proof.to_ledger_refund_confirmation(),
+                            bookmaker=self._bookmaker, ticket_id=resolved_tid, observed_at=now, received_at=now,
+                            expected_refund_cents=fields["stake_cents"],
+                        )
+            except Exception as exc:
+                # A partially read page cannot yield even a reusable receipt.
+                cancelled_proof = ledger_proof = balance_delta = None
+                warnings = (refund_error_code(exc),)
             if (
                 cancelled_proof is not None
                 or ledger_proof is not None
@@ -1259,6 +1318,7 @@ class BaseReadOnlyReader:
             page_url=page_url,
             frame_origin=origin,
             selector_status=self._spec.provisional_selector_status,
+            warnings=warnings,
         )
 
     # ------------------------------------------------------------------

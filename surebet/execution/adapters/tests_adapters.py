@@ -39,6 +39,7 @@ import urllib.request
 import zlib
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+from html import escape
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
@@ -96,6 +97,8 @@ from surebet.execution.readers.models import AccessGateKind
 
 
 def setUpModule() -> None:
+    unittest.enterModuleContext(patch("surebet.execution.state_machine._FINAL_CREDIT_STATUSES", frozenset(
+        (book, "ledger_credit", "fixture_final") for book in ("FortunaSK", "NikeSK"))))
     # These cases are about the rest of the LIVE path; tests_r36_submit covers the odds-change stop.
     unittest.enterModuleContext(patch.object(FortunaSKAdapter, "_odds_policy", lambda self: None))
 
@@ -140,7 +143,7 @@ class FakeElement:
         self.visible = visible
         self.enabled = enabled
         self.value = value
-        self.html = html if html is not None else f"<div>{text}</div>"
+        self.html = html
         self.bbox = bbox if bbox is not None else BoundingBox(10.0, 10.0, 40.0, 20.0)
         self.children: dict[str, list[FakeElement]] = dict(children or {})
         self.on_click = on_click
@@ -169,7 +172,11 @@ class FakeElement:
         return self.attrs.get(name)
 
     def outer_html(self) -> str:
-        return self.html
+        if self.html is not None:
+            return self.html
+        # Match the browser's current attributes, including changes after confirmation.
+        attrs = "".join(f' {name}="{escape(value)}"' for name, value in self.attrs.items())
+        return f"<div{attrs}>{escape(self.text)}</div>"
 
     def bounding_box(self) -> Optional[BoundingBox]:
         return self.bbox
@@ -568,11 +575,20 @@ def _build_nike_match_driver(
     return driver, state
 
 
+def _synthetic_credit_fields(bookmaker="FortunaSK", at="1050") -> dict[str, str]:
+    """Fully evidenced test control; no claim about the bookmaker's DOM."""
+    return {"data-currency": "EUR", "data-entry-type": "storno_refund",
+            "data-direction": "credit", "data-confirmed-at": at, "data-status": "fixture_final",
+            "data-bookmaker": bookmaker, "data-ledger-complete": "true"}
+
+
 def _build_storno_driver(
     *,
     bookmaker: str = "FortunaSK",
     ticket_id: str = "FT-9001",
     stake_cents: int = 500,
+    synthetic_proof: bool = False,
+    proof_at: str = "1050",
     mode: str = "dual_proof",  # dual_proof | balance_delta_only | cancel_only | ledger_only | wrong_amount | same_ref | rejected | disabled | click_error | expired_countdown
 ) -> tuple[FakeDriver, dict[str, Any]]:
     is_fortuna = bookmaker == "FortunaSK"
@@ -668,6 +684,11 @@ def _build_storno_driver(
         state["confirm_clicks"] += 1
         driver.elements[confirm_btn_sel] = []
         _apply_storno_result()
+        if synthetic_proof:
+            ticket_row.attrs.update({"data-cancelled-at": proof_at, "data-evidence-type": "provider_ticket_cancelled",
+                                     "data-bookmaker": bookmaker})
+            for entry in state["ledger_rows"]:
+                entry.attrs.update(_synthetic_credit_fields(bookmaker, proof_at))
 
     confirm_btn = FakeElement(
         text="Potvrdiť storno",
@@ -1363,7 +1384,8 @@ class TestCancelLegOnlineAndDualProof(unittest.TestCase):
                                           ("rollback_confirm", StornoStatus.UNCERTAIN, 1),
                                           ("open", StornoStatus.STORNO_CONFIRMED, 1)):
             with self.subTest(stage=stage):
-                drv, state = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001")
+                drv, state = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001",
+                                                  synthetic_proof=stage == "open", proof_at="1001")
 
                 def clock():
                     if stage == "rollback":
@@ -1384,13 +1406,25 @@ class TestCancelLegOnlineAndDualProof(unittest.TestCase):
                     self.assertIn("storno_window_expired", result.reason)
                 self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (triggers, int(stage == "open")))
 
+    def test_original_incomplete_native_rows_never_verify_storno(self) -> None:
+        for bm, tid in (("FortunaSK", "FT-9001"), ("NikeSK", "NK-2002")):
+            with self.subTest(bookmaker=bm):
+                drv, state = _build_storno_driver(bookmaker=bm, ticket_id=tid, stake_cents=500, mode="dual_proof")
+                guard = PilotArmGuard.armed(arm_token="arm-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                adapter = get_execution_adapter(bm, drv, pilot_guard=guard, poll_interval_s=0.01)
+                res = adapter.cancel_leg_online(tid, accepted_at=1000.0, expected_stake_eur=5, dry_run=False,
+                                                now_ts=1050.0, confirm_timeout_s=0.05)
+                self.assertEqual(res.status, StornoStatus.STORNO_UNVERIFIED)
+                self.assertFalse(res.verified)
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, 1))
+
     def test_storno_dry_run_zero_clicks_and_armed_dual_proof_confirmed(self) -> None:
         for bm, tid, win_sec in (
             ("FortunaSK", "FT-9001", FORTUNA_STORNO_WINDOW_SECONDS),
             ("NikeSK", "NK-2002", NIKE_STORNO_WINDOW_SECONDS),
         ):
             with self.subTest(bookmaker=bm):
-                drv, state = _build_storno_driver(bookmaker=bm, ticket_id=tid, stake_cents=500, mode="dual_proof")
+                drv, state = _build_storno_driver(bookmaker=bm, ticket_id=tid, stake_cents=500, mode="dual_proof", synthetic_proof=True)
                 guard = PilotArmGuard.armed(arm_token="arm-storno", env={"PHASE_B_LIVE_EXECUTION": "1"})
                 adapter = get_execution_adapter(bm, drv, pilot_guard=guard, poll_interval_s=0.01)
 
@@ -1439,7 +1473,7 @@ class TestCancelLegOnlineAndDualProof(unittest.TestCase):
             ("same_ref", False),
         ):
             with self.subTest(mode=mode):
-                drv, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500, mode=mode)
+                drv, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500, mode=mode, synthetic_proof=True)
                 adapter = FortunaSKAdapter(drv, pilot_guard=guard, poll_interval_s=0.01)
                 res = adapter.cancel_leg_online(
                     "FT-9001",
@@ -1553,6 +1587,11 @@ class TestQueryTicketStatusAndCoreBridge(unittest.TestCase):
                 },
             )
         ]
+        incomplete = adapter.query_ticket_status("FT-9001", accepted_at=1000.0, expected_stake_eur=5, navigate=False, now_ts=1060.0)
+        self.assertFalse(incomplete.dual_proof_confirmed)
+        row.attrs.update({"data-cancelled-at": "1050", "data-evidence-type": "provider_ticket_cancelled",
+                          "data-bookmaker": "FortunaSK"})
+        drv.elements['[data-test="ledger-credit-row"]'][0].attrs.update(_synthetic_credit_fields())
         q2 = adapter.query_ticket_status("FT-9001", accepted_at=1000.0, expected_stake_eur=5, navigate=False, now_ts=1060.0)
         self.assertEqual(q2.status, TicketStatus.CANCELLED)
         self.assertTrue(q2.dual_proof_confirmed)
@@ -1809,7 +1848,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         # 400c refund on a 500c ticket, caller omits expected_stake_cents/expected_refund_cents,
         # AND ticket row has NO data-stake-cents / data-stake -> MUST fail closed STORNO_UNVERIFIED!
         guard = PilotArmGuard.armed(arm_token="arm-p02", env={"PHASE_B_LIVE_EXECUTION": "1"})
-        drv, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-500", stake_cents=500, mode="wrong_amount")
+        drv, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-500", stake_cents=500, mode="wrong_amount", synthetic_proof=True)
         # Strip stake metadata/text from the ticket row so row_stake_cents is None.
         row = drv.elements['[data-test="open-ticket-row"]'][1]
         row.attrs.pop("data-stake-cents", None)
@@ -1821,10 +1860,14 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertEqual(res.status, StornoStatus.STORNO_UNVERIFIED)
         self.assertFalse(res.verified)
         self.assertEqual(res.anomaly_code, AnomalyCode.STORNO_UNVERIFIED)
-        self.assertIsNotNone(res.ticket_id_cancelled_proof)
-        self.assertIsNotNone(res.ledger_credit_proof)
-        assert res.ledger_credit_proof is not None
-        self.assertEqual(res.ledger_credit_proof.refunded_cents, 400)
+        # Both rows exist and the amount is short. Neither half may leave that response.
+        self.assertIsNotNone(adapter._extract_ticket_id_cancelled_proof("FT-500", observed_at=1050.0))
+        credit = adapter._extract_ledger_credit_proof("FT-500", observed_at=1050.0)
+        self.assertIsNotNone(credit)
+        self.assertEqual(credit.refunded_cents, 400)
+        self.assertIsNone(res.ticket_id_cancelled_proof)
+        self.assertIsNone(res.ledger_credit_proof)
+        self.assertIsNone(res.dual_proof)
 
         # query_ticket_status MUST also refuse self-validating ledger_proof.refunded_cents when expected is absent.
         q_unv = adapter.query_ticket_status("FT-500", navigate=False, now_ts=1060.0)
@@ -1833,7 +1876,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertEqual(q_unv.anomaly_code, AnomalyCode.STORNO_UNVERIFIED)
 
         # Explicit conflicting expected_refund_cents vs expected_stake_cents fails closed before clicking.
-        drv2, state2 = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-501", stake_cents=500, mode="dual_proof")
+        drv2, state2 = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-501", stake_cents=500, mode="dual_proof", synthetic_proof=True)
         ad2 = FortunaSKAdapter(drv2, pilot_guard=guard, poll_interval_s=0.01)
         with self.assertRaises(ValueError):
             ad2.cancel_leg_online(
@@ -2168,7 +2211,7 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
         self.assertEqual(sub.accepted_cents, sub.accepted_stake_cents)
 
         # 3. query_ticket_status positional TicketStatusRequest + accepted_cents alias
-        drv_q, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500, mode="dual_proof")
+        drv_q, _ = _build_storno_driver(bookmaker="FortunaSK", ticket_id="FT-9001", stake_cents=500, mode="dual_proof", synthetic_proof=True)
         ad_q = FortunaSKAdapter(drv_q, pilot_guard=guard, poll_interval_s=0.01, clock=lambda: 1050.)
         ts_req = TicketStatusRequest(
             execution_id="exec-q",
@@ -2398,6 +2441,9 @@ class TestAgReviewHardeningRegressions(unittest.TestCase):
                 children={".ledger-amount": [FakeElement(text="5,00 €")]},
             )
         )
+        self.assertIsNone(ad_deb._extract_ledger_credit_proof("FT-9001", observed_at=1060.0))
+        drv_deb.elements['[data-test="ledger-entry"]'][-1].attrs.update(_synthetic_credit_fields())
+        drv_deb.elements['[data-test="ledger-entry"]'][-1].attrs["data-refunded-cents"] = "500"
         credit_proof = ad_deb._extract_ledger_credit_proof("FT-9001", observed_at=1060.0)
         self.assertIsNotNone(credit_proof)
         assert credit_proof is not None
