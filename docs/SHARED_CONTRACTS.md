@@ -2,6 +2,16 @@
 
 ## Exekúcia – potvrdenie tiketu a obnova
 
+- LIVE pilot: `settlement_proof/v1` vyžaduje všetkých 13 stavov `exception_status`, explicitné prázdne
+  `risk_codes` aj publikačné `settlement_risk_codes`. `event.pilot_plan` v PLAN a snímke uchováva
+  rovnaký dôkaz, vrstvy a nezávislé natívne údaje oboch výberov v poradí podania vrátane verzií
+  pravidiel, typu trhu, obdobia, jednotky, čiary a vkladov. Obe kontroly porovnajú PLAN aj čerstvé
+  výbery. Staré údaje nestačia na nový pokus; obnova a storno ostávajú dostupné.
+- RPC `start_attempt` pri LIVE vyžaduje `pair` a `pilot_plan`, odpoveď rovnaký pokus, `dry_run=false`
+  a `preflight=financial_approval/v1`. `submit_leg` opakuje plán bez poverenia. Súhlas, revíziu,
+  obe účtové trasy, STOP, metriky a čas overuje broker lokálne. Bez nezávislého zdroja, schválenej
+  dvojice a trhu je podanie uzavreté. DRY tieto oprávnenia nezískava.
+
 - Brána pilota viaže oba celoeurové vklady na výbery aj pri zmene poradia. Rezervácia, plán a príprava používajú tú istú dvojicu. DRY uprednostňuje čisté minimum, potom ROI. Nový plán LIVE uchová `pilot_min_roi_bp`; po plnom prijatí zostáva prvá suma aj kurz pevný. Pri čerstvom druhom kurze sa spomedzi prípustných súm vyberá najvyššie ROI, potom čisté minimum. Platí `čisté minimum v centoch × 10000 ≥ prah v bp × súčet centov`. Zmena sumy vyžaduje overenú prípravu v existujúcom limite pokusov. Audit odlišuje plán, pozorovanú prípravu a prijatie.
 - Pri [znovuotvorení vyrovnaného importu](redesign-bettracker-api.md#kontá-a-účtovanie) musí pôvodné vyrovnanie pokrývať celú prijatú istinu aj po `correct`. Nová časť nesmie doplniť chýbajúce krytie (`409`). Plný reverz aj následné rozdelenie zachovávajú `open_cost + settled_cost = accepted_minor`. Nesúlad v staršej knihe blokuje pilot cez `invalid_ticket_split`; čítanie ani reštart nevytvárajú účtovné položky.
 - Smerová kontrola pilota: `PilotLedgerBridge.open_positions()` zachováva neisté podania, rezervácie aj každý nerozhodnutý zvyšok prijatého tiketu. `open_minor` je `open_cost_cents` po odpočítaní účinných rozhodnutí čakajúcich na kredit. Tie zostávajú vo finančnom limite. Samotné `result` nedokazuje uzavretie. Pri nejasnom párovaní sa podanie blokuje. Historická ochrana zostáva aj po uzavretí; druhá noha vyžaduje celú otvorenú prvú nohu.

@@ -77,6 +77,7 @@ from surebet.inspector.redesign import bettracker_journal as bt_journal
 from surebet.inspector.redesign.bettracker_schema import migrate as bt_migrate
 from surebet.inspector.redesign.bettracker_store import Ledger
 from surebet.inspector.tests_bettracker_v2 import configure as bt_configure
+from .tests_live_settlement import SimulatedEngine, lab_opp, lab_rules
 
 
 def _tmp_root() -> tempfile.TemporaryDirectory[str]:
@@ -177,7 +178,7 @@ def _make_opp(
         selection_name=leg2_outcome,
     )
     legs = (l1, l2, extra_leg) if extra_leg is not None else (l1, l2)
-    return PilotOpportunity(
+    return lab_opp(PilotOpportunity(
         opportunity_id=opp_id,
         sport=sport,
         market=market,
@@ -197,7 +198,7 @@ def _make_opp(
         identity_conflict=identity_conflict,
         identity_valid_until=identity_valid_until,
         extra=dict(extra) if extra else {},
-    )
+    ))
 
 
 def _test_ledger(tmp, clock):
@@ -263,7 +264,7 @@ def _setup_live_engine(
     if with_real_ledger_and_telegram:
         telegram_notifier = PilotTelegramNotifier(transport=lambda text: (sent_msgs.append(text) or ("successes", True)), clock=clock)
 
-    engine = PilotEngine(
+    engine = SimulatedEngine(
         store,
         journal,
         audit_store,
@@ -361,7 +362,8 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
     def test_allowed_pair_gate_and_storno_ordering(self) -> None:
         # Reversed input order [NikeSK, FortunaSK] deterministically selects FortunaSK Leg 1, NikeSK Leg 2
         opp_rev = _make_opp(book1=PILOT_LEG2_BOOKMAKER, book2=PILOT_LEG1_BOOKMAKER)
-        dec = PilotGate.evaluate(opp_rev, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+        with lab_rules(sides=("under", "over")):
+            dec = PilotGate.evaluate(opp_rev, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
         self.assertTrue(dec.allowed)
         assert dec.leg1 is not None and dec.leg2 is not None
         self.assertEqual(dec.leg1.bookmaker, PILOT_LEG1_BOOKMAKER)
@@ -483,7 +485,8 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
             identity_verified=True,
             identity_status="verified",
         )
-        d_swap_totals = PilotGate.evaluate(opp_swap_totals, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
+        with lab_rules():
+            d_swap_totals = PilotGate.evaluate(opp_swap_totals, allow_unverified_pilot=True, max_stake_eur=15, now_ts=T0)
         self.assertTrue(d_swap_totals.allowed)
 
         # Swapped home/away orientation on side-oriented 2-way tennis h2h: home + home = opposite players (ALLOWED),
@@ -502,7 +505,9 @@ class TestWholeEuroAllocAndGate(unittest.TestCase):
             identity_verified=True,
             identity_status="verified",
         )
-        self.assertTrue(PilotGate.evaluate(opp_swap_tennis_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+        self.assertTrue(PilotGate.evaluate(opp_swap_tennis_ok, dry_run=True, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+        self.assertEqual(PilotGate.evaluate(opp_swap_tennis_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).blocks,
+                         ("settlement_proof_missing",))
 
         opp_swap_tennis_bad = _make_opp(
             sport="tennis",
@@ -2456,7 +2461,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                 self.addCleanup(ledger.close)
                 # Verify PilotEngine forwards pilot_guard_factory AND wraps kwarg-style adapter even though it defines bookmaker & query_ticket_status!
                 na = MockPilotAdapter(PILOT_LEG2_BOOKMAKER, submit_status=PilotSubmitStatus.REJECTED)
-                eng = PilotEngine(
+                eng = SimulatedEngine(
                     store,
                     journal,
                     audit_store,
@@ -2627,7 +2632,7 @@ class TestAgAdaptersFnCompatAndAuditSecurity(unittest.TestCase):
                         SessionHealthResult(bookmaker=bm, status=PilotSessionStatus.LOGGED_IN, logged_in=True, checked_at=T0, balance_minor=20000),
                         now_ts=T0,
                     )
-                eng = PilotEngine(
+                eng = SimulatedEngine(
                     store, journal, audit_store,
                     fortuna_adapter=fa, nike_adapter=na, kill_switch=ks,
                     ledger_bridge=_test_ledger(tmp, lambda: T0)[1],
@@ -2889,8 +2894,12 @@ class TestRound2ReviewRegressions(unittest.TestCase):
                 leg1_semantics=s1,
                 leg2_semantics=s2,
             )
-            dec = PilotGate.evaluate(opp, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+            dec = PilotGate.evaluate(opp, allow_unverified_pilot=False, dry_run=True, max_stake_eur=15, now_ts=T0)
             self.assertTrue(dec.allowed, f"Expected valid 2-way {(sport, market)} allowed, got blocks={dec.blocks}")
+            live = PilotGate.evaluate(opp, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0)
+            self.assertFalse(live.allowed)
+            if market != "totals_2.5":
+                self.assertEqual(live.blocks, ("settlement_proof_missing",))
 
     def test_p0_2_direct_semantics_comparison_with_and_without_type_id_and_crossot_and_postponement(self) -> None:
         # 1) icehockey crossot_home -> hard-blocked settlement_incompatible (with & without type_id)
@@ -3006,7 +3015,9 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             leg1_outcome="1",
             leg2_outcome="1x",
         )
-        self.assertTrue(PilotGate.evaluate(opp_swap_cross_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+        self.assertTrue(PilotGate.evaluate(opp_swap_cross_ok, dry_run=True, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+        self.assertEqual(PilotGate.evaluate(opp_swap_cross_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).blocks,
+                         ("settlement_proof_missing",))
 
         # 4) #48 AH sign/swapped edge cases:
         # 4a) Swapped AH double-loss (-1.5 & -1.5 on opposing teams) -> HARD-BLOCKED!
@@ -3068,7 +3079,9 @@ class TestRound2ReviewRegressions(unittest.TestCase):
             leg1_semantics={"family": "ah", "handicap": -1.5},
             leg2_semantics={"family": "ah", "handicap": 1.5},
         )
-        self.assertTrue(PilotGate.evaluate(opp_ah_swap_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+        self.assertTrue(PilotGate.evaluate(opp_ah_swap_ok, dry_run=True, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).allowed)
+        self.assertEqual(PilotGate.evaluate(opp_ah_swap_ok, allow_unverified_pilot=False, max_stake_eur=15, now_ts=T0).blocks,
+                         ("settlement_proof_missing",))
 
     def test_p0_4_identity_mandatory_and_team_collision_and_blank_teams_hard_blocked(self) -> None:
         # 1a) identity_verified=False MUST remain blocked when allow_unverified_pilot=False (0 adapter calls)
@@ -3314,6 +3327,7 @@ class TestRound2ReviewRegressions(unittest.TestCase):
         self.assertEqual(len(inner_submits), 0)
 
     def test_p1_1_freshness_policy_enforced_in_pilot_gate_before_dry_run_or_adapters(self) -> None:
+        self.enterContext(lab_rules())
         # 1) 600s-stale odds fail directly in PilotGate BEFORE dry-run / check_session_health / prepare_leg!
         with _tmp_root() as tmp:
             health_called = [0]

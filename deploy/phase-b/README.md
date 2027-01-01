@@ -213,12 +213,15 @@ Pre povolenie `--mode=live` musia platiť **všetky 4 faktory súčasne**:
 
 > **Poznámka:** V tomto offline blueprinte `bin/phase-b-exec-entrypoint.sh` aj po prejdení kill-switchu zlyhá fail-closed s kódom `20`, pretože živý produkčný adaptér nie je v Phase B povolený.
 
-### Finančný preflight pilota (L6, výlučne offline)
+### Finančný preflight pilota (L6/L8a, výlučne offline)
 
 Pre operátora a vývojárov: súhlas so zberom ani štart socketu neoprávňujú finančný pokus.
 `pilot-broker/financial_preflight.py` nemá vydavateľa súhlasu, povolený pár ani trh.
-Broker ho zatiaľ nevolá. L8 musí kontrolovať tú istú inštanciu `FinancialPreflight` pri prijatí
-plánu a tesne pred každým stiskom pod zámkom akcie. Každé zamietnutie ju trvalo uzavrie.
+Pri štarte s príznakom LIVE broker vyžaduje nezávislý lokálny zdroj revízie, plánu, poverenia,
+rizika a overenia oboch trás. Zdroj zatiaľ chýba, preto zostáva podanie zatvorené aj po odistení
+štartovacieho HALT. Kontrola `BrokerPreflight` viaže jediný pokus a opakuje `FinancialPreflight`
+pri prijatí, príprave, stave READY a pred každým stiskom. Zlyhanie zablokuje ďalšie podanie.
+Kontrola nevydáva poverenie, neozbrojí ovládač a nebráni ochrannému stornu ani čítaniu tiketu.
 
 - `check(plan, one_shot_token=…, worst_loss_cents=…)` porovná nezávisle zostavený plán s aktuálnym
   súborom vlastníka `/etc/surebet-phase-b/kill-switch/financial-approval.json` (root, chránený adresár,

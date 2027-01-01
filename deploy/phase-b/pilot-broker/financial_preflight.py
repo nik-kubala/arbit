@@ -23,6 +23,7 @@ from typing import Callable
 
 from surebet.bookmaker_registry import BOOK_KEYS, account_access_stopped
 from surebet.execution.pilot_contracts import permits_leg
+from surebet.execution import pilot_settlement
 
 
 OWNER_FILE = Path("/etc/surebet-phase-b/kill-switch/financial-approval.json")
@@ -51,6 +52,17 @@ class FinancialApproval:
     revoked: bool
     one_shot_token_digest: str
     schema: str = "financial_approval/v1"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class LocalMandate:
+    """Broker-private inputs from an independent local authority, never a wire DTO."""
+    attempt_id: str
+    revision: str
+    approval: FinancialApproval
+    plan: dict
+    worst_loss_cents: int
+    one_shot_token: bytes
 
 
 class PreflightDenied(Exception):
@@ -247,3 +259,142 @@ class FinancialPreflight:
             self._bound = plan
             self._stopped = False
             return plan
+
+
+class BrokerPreflight:
+    """Pin one local authorization at boot. RPC can only narrow it."""
+
+    def __init__(self, source, safety_clear):
+        if source is None:
+            raise PreflightDenied("approval_invalid")
+        self._source = source
+        self._gate = FinancialPreflight(safety_clear=lambda: source.safety_clear() is True and safety_clear(),
+                                        verified_route=source.verified_route)
+        self._action = threading.Lock()
+        self._bound = None
+        self._closed = False
+        self._mono = time.monotonic()
+        self._expires = math.inf
+
+    @staticmethod
+    def _check_prepared(leg, prepared):
+        if (getattr(prepared, "ready", None) is not True
+                or any(getattr(prepared, k, None) != leg[k] for k in ("bookmaker", "market_id", "selection_id"))
+                or getattr(getattr(prepared, "_leg_identity", None), "event_id", None) != leg["fixture"]
+                or type(prepared.stake_eur) is not int or prepared.stake_eur * 100 != leg["stake_cents"]):
+            raise PreflightDenied("approval_mismatch")
+
+    @staticmethod
+    def _check_prepare(operation, local):
+        if operation.get("attempt_id") != local.attempt_id:
+            raise PreflightDenied("approval_mismatch")
+        op = operation["op"]
+        legs = local.plan["legs"]
+        if op == "prepare_parallel":
+            if set(operation) != {"op", "attempt_id", "legs"}:
+                raise PreflightDenied("schema_invalid")
+            requests = operation["legs"]
+            if set(requests) != {leg["bookmaker"] for leg in legs}:
+                raise PreflightDenied("approval_mismatch")
+        else:
+            if (set(operation) != {"op", "attempt_id", "bookmaker", "request"}
+                    or operation["bookmaker"] not in (legs[0]["bookmaker"], legs[1]["bookmaker"])):
+                raise PreflightDenied("schema_invalid")
+            requests = {operation["bookmaker"]: operation["request"]}
+        for i, leg in enumerate(legs, 1):
+            if leg["bookmaker"] not in requests:
+                continue
+            p = requests[leg["bookmaker"]]
+            if p.get("leg") != f"LEG{i}":
+                raise PreflightDenied("approval_mismatch")
+            if op == "recheck_prepared_leg":
+                if set(p) - {"leg", "new_stake_eur", "min_acceptable_odds"}:
+                    raise PreflightDenied("schema_invalid")
+                if "new_stake_eur" not in p:
+                    continue
+                amount = p["new_stake_eur"]
+            else:
+                if set(p) - {"leg", "fixture", "market_id", "selection_id", "stake_eur", "market", "selection",
+                             "match_url", "event_name", "min_acceptable_odds", "expected_odds"}:
+                    raise PreflightDenied("schema_invalid")
+                if any(p.get(k) != leg[k] for k in ("fixture", "market_id", "selection_id")):
+                    raise PreflightDenied("approval_mismatch")
+                amount = p.get("stake_eur")
+            if type(amount) is not int or amount * 100 != leg["stake_cents"]:
+                raise PreflightDenied("approval_mismatch")
+
+    def check(self, request=None, *, book=None, prepared=None, submit=None, cached=None, operation=None):
+        # Never acquire this lock while holding the broker state lock. STOP must
+        # remain observable while the slower master, route and owner probes run.
+        with self._action:
+            if self._closed:
+                raise PreflightDenied("approval_invalid")
+            self._closed = True
+            try:
+                started = time.monotonic()
+                now = time.time()
+                if (not math.isfinite(started) or not self._mono <= started
+                        or not _epoch(now) or now < self._gate._last_at):
+                    raise PreflightDenied("approval_invalid")
+                local = self._source.read()
+                if type(local) is not LocalMandate or not _identifier(local.attempt_id):
+                    raise PreflightDenied("approval_invalid")
+                approval = _validate(local.approval)
+                plan = local.plan
+                if pilot_settlement.risks(plan):
+                    raise PreflightDenied("approval_mismatch")
+                legs = plan["legs"]
+                books = [leg["bookmaker"] for leg in legs]
+                market = ":".join((plan["sport"], legs[0]["period"], legs[0]["unit"], plan["market_id"]))
+                if (not _identifier(local.revision) or local.revision != approval.revision
+                        or tuple(BOOK_KEYS[b] for b in books) != approval.pair
+                        or market != approval.market_id
+                        or tuple(l["selection_id"] for l in legs) != approval.selection_ids
+                        or tuple(l["stake_cents"] for l in legs) != approval.stakes_cents
+                        or type(local.worst_loss_cents) is not int
+                        or local.worst_loss_cents < sum(approval.stakes_cents)):
+                    raise PreflightDenied("approval_mismatch")
+                binding = (local.attempt_id, local.revision, local.worst_loss_cents,
+                           json.dumps(plan, sort_keys=True, allow_nan=False))
+                if self._bound is not None and binding != self._bound:
+                    raise PreflightDenied("approval_mismatch")
+                if request is not None:
+                    if (self._bound is None or request.get("attempt_id") != local.attempt_id
+                            or request.get("pair") != books or request.get("pilot_plan") != plan
+                            or pilot_settlement.risks(request.get("pilot_plan"))):
+                        raise PreflightDenied("approval_mismatch")
+                if operation is not None:
+                    self._check_prepare(operation, local)
+                if book is not None:
+                    i = books.index(book)
+                    leg = legs[i]
+                    self._check_prepared(leg, prepared)
+                    if submit is not None and (
+                            set(submit) != {"intent_id", "command_id", "leg", "stake_eur", "expected_odds",
+                                            "press_deadline", "fixture", "market_id", "selection_id", "outcome"}
+                            or not _identifier(submit["intent_id"]) or not _identifier(submit["command_id"])
+                            or submit.get("leg") != f"LEG{i+1}" or type(submit.get("stake_eur")) is not int
+                            or submit["stake_eur"] != prepared.stake_eur
+                            or any(submit.get(k) != leg[k] for k in ("fixture", "market_id", "selection_id", "outcome"))):
+                        raise PreflightDenied("approval_mismatch")
+                    if submit is not None:
+                        if cached.get(book) is not prepared:
+                            raise PreflightDenied("approval_mismatch")
+                        self._check_prepared(legs[1-i], cached.get(books[1-i]))
+                self._expires = min(self._expires, started + (approval.expires_at - now))
+                self._gate._last_at = now
+                self._gate.check(approval, one_shot_token=local.one_shot_token, worst_loss_cents=local.worst_loss_cents)
+                # The local revision, authority and pinned selections must
+                # survive even a slow route probe or master check.
+                if (local != self._source.read() or json.dumps(plan, sort_keys=True, allow_nan=False) != binding[-1]):
+                    raise PreflightDenied("approval_mismatch")
+                self._gate._current(approval)
+                self._mono = time.monotonic()
+                if not started <= self._mono < self._expires:
+                    raise PreflightDenied("approval_expired")
+                self._bound = binding
+                self._closed = False
+            except PreflightDenied:
+                raise
+            except Exception:
+                raise PreflightDenied("approval_invalid") from None

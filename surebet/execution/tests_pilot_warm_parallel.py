@@ -588,7 +588,8 @@ def _make_arb_opp(
 
 def _warm_request(now):
     from .tests_r38_receipts import dispatch_row
-    return arb_opp_to_pilot_opportunity(dict(dispatch_row(now), actionable_until=now+15), now_ts=now)
+    from .tests_live_settlement import lab_row
+    return arb_opp_to_pilot_opportunity(lab_row(dict(dispatch_row(now), actionable_until=now+15)), now_ts=now)
 
 
 def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
@@ -609,6 +610,14 @@ def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
 
 
 class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
+    def _historical_terms(self):
+        # R24 simulates larger, adjustable stakes. Its broker cannot obtain
+        # the fixed micro mandate; test that independent boundary separately.
+        from unittest.mock import patch
+        from .tests_live_settlement import lab_rules
+        self.enterContext(lab_rules())
+        self.enterContext(patch.object(EXEC_BROKER.ExecBrokerHandler, "_financial_check", return_value=None))
+
     def test_unverified_receipt_never_publishes_live_readiness(self):
         from types import SimpleNamespace
         from .adapters.fortuna import FortunaSKAdapter
@@ -673,6 +682,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     req["_proof"].assert_not_called()
 
     def test_submit_refusal_binds_to_one_observed_press_and_the_requested_native_selection(self):
+        self._historical_terms()
         from types import SimpleNamespace
         from unittest.mock import Mock
 
@@ -1447,6 +1457,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(attempt_json["latency_waterfall"]["browser_mode"], "warm")
 
     def test_barrier_abort_on_leg2_odds_drop_zero_leg1_submits(self) -> None:
+        self._historical_terms()
         """If NikeSK odds drop <= 0 EUR during parallel prep, synchronized barrier aborts with 0 Leg 1 submits!"""
         with tempfile.TemporaryDirectory(prefix="r24_bar_drop_") as td:
             root = Path(td)
@@ -1528,6 +1539,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertIsNone(res.latency_waterfall["live_submit"])
 
     def test_emergency_stop_during_parallel_prep_zero_submits_and_teardown(self) -> None:
+        self._historical_terms()
         """If emergency_stop fires mid-parallel-prep, barrier aborts with 0 submits & tears down warm pool."""
         with tempfile.TemporaryDirectory(prefix="r24_estop_prep_") as td:
             root = Path(td)
@@ -1616,6 +1628,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
 
     def test_live_sequential_submit_sub_second_in_place_adjust_and_post_leg1_storno(self) -> None:
         """LIVE: parallel prep -> STRICTLY SEQUENTIAL submit (<1s), in-place Nike adjust, and post-Leg-1 storno."""
+        self._historical_terms()
         with tempfile.TemporaryDirectory(prefix="r24_live_seq_") as td:
             root = Path(td)
             profiles_dir = root / "profiles"
@@ -1946,6 +1959,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
             self.assertNotIn(forbidden, raw_wp)
 
     def test_p0_1_recheck_reads_live_dom_stake_never_corrupts_prepared_cache_and_submit_fails_closed(self) -> None:
+        self._historical_terms()
         """P0-1 regression: recheck_prepared_leg always reads live DOM stake, never corrupts _prepared_cache, submit_leg fails closed."""
         from surebet.execution.adapters.base import AnomalyCode
         from surebet.execution.adapters.nike import NikeSKAdapter

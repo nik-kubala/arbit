@@ -202,7 +202,9 @@ class TestR32PreKickoffGuard(unittest.TestCase):
         self.assertEqual(dec_parity.blocks.count("kickoff_too_close"), 1)
 
     def test_15_0_allowed_and_0_or_past_still_event_already_started(self) -> None:
-        opp_ok = _make_opp(ev_start=T0 + 15.0)
+        from .tests_live_settlement import lab_opp, lab_rules
+        self.enterContext(lab_rules())
+        opp_ok = lab_opp(_make_opp(ev_start=T0 + 15.0))
         for dry_run, all_matched in ((False, False), (True, True)):
             with self.subTest(dry_run=dry_run, all_matched=all_matched):
                 dec = PilotGate.evaluate(

@@ -1955,6 +1955,9 @@ class Lane:
                 actionable and self._publication_proof(row, reval, alloc, now=row_now))
             if pilot_only:
                 # The dispatcher needs the same proof as the UI, not history, feasibility or UX metrics.
+                for field in ("settlement_proof", "event", "legs"):
+                    if field in view:
+                        view[field] = copy.deepcopy(view[field])
                 view["group_key"] = _history_group_key(row)
                 if _use_reval_legs:
                     self._pilot_projection(view, _reval_by_key, row_now)
@@ -2278,6 +2281,7 @@ class ArbSearch:
 
             def is_current(key):
                 # Read native offers outside the search lock, then fence manual replacements.
+                from ..execution.pilot_settlement import publication_scope
                 if (key not in present or
                         not revalidator.pilot_still_current(owners[key][0]["revalidation"]["legs"], self._clock())):
                     return False
@@ -2293,9 +2297,9 @@ class ArbSearch:
                     if (not row or row["state"] != "active"
                             or row.get("active_since") != view.get("active_since") or row.get("live")
                             or _opp_fingerprint(row) != fingerprint
+                            or publication_scope(row) != publication_scope(view)
                             or any(row.get(k) != view.get(k) for k in (
-                                "identity_verified", "identity_valid_until", "settlement", "settlement_status",
-                                "settlement_tiers", "settlement_risk_codes",
+                                "identity_verified", "identity_valid_until",
                                 "klass", "pending_recheck", "identity_provisional"))):
                         return False
                     # A forced revalidation can revoke a proof without publishing a new snapshot.
@@ -3908,6 +3912,7 @@ class ArbSearch:
 
     def _record(self, sb, live: bool, max_age, now: float, family: dict[str, str], rating, diagnostic: bool) -> dict:
         legs = []
+        proof = None if live else getattr(sb, "settlement_proof", None)
         is_verified = (not diagnostic) and bool(sb.identity_verified)
         for leg in sb.legs:
             fields = native_fields(leg)
@@ -3959,6 +3964,8 @@ class ArbSearch:
                          "native_start": fx.start if fx else None, "native_competition": fx.competition if fx else None,
                          "event_name": fx.name if fx else None, "market_name": m.name if m else None,
                          "selection_name": s.name if s else None, "type_id": m.type_id if m else None,
+                         **({"sport": getattr(fx, "sport", None), "rules_version": getattr(m, "rules_version", None)}
+                            if proof is not None else {}),
                          "semantics": _sem_dict(m.semantics) if m is not None and m.semantics else None})
             if (not live and leg.bookmaker == "TipsportSK" and sb.event.sport == "soccer"
                     and m and m.type_id == "ASIAN_TOTAL-1/1"):
@@ -3988,13 +3995,33 @@ class ArbSearch:
             settlement_warning = "Potentially incompatible settlement rules"
             settlement_warning_reason = risk_text or "kompatibilita vyhodnotenia medzi stávkovkami zatiaľ nie je overená"
         reval_state = {"status": "detected"}
+        evidence = {}
+        if tiers is not None:
+            codes = settlement.publication_risks(verdict, tiers, st_risks)
+            if proof is not None:
+                # There is no approved producer today. Never synthesize a
+                # version, exception, or empty list from the two legacy tiers.
+                from ..execution import settlement_gate
+                published = getattr(sb, "settlement_risk_codes", None)
+                try:
+                    proof = settlement_gate.SettlementProof.from_wire(proof).to_wire()
+                except ValueError:
+                    proof = None
+                    codes.append("schema_invalid")
+                if type(published) is list:
+                    offered = settlement_gate.published_risks(published)
+                    checked = settlement_gate.evaluate_settlement(proof)
+                    if checked.allowed and not st_risks and not sb.risks and tiers == {
+                            "completed": "verified", "postponement": "verified"} and verdict == "verified":
+                        codes = []
+                    codes = list(dict.fromkeys((*codes, *offered, *checked.risk_codes)))
+            evidence = {"settlement_proof": proof, "settlement_risk_codes": codes}
 
         return {"key": sb.key, "live": live, "market": sb.market, "label": market_label(sb.market),
                 "identity_verified": sb.identity_verified, "publication_verified": False,
                 "settlement": verdict, "settlement_verified": verdict == settlement.VERIFIED, "klass": sb.klass,
                 "settlement_tiers": tiers,
-                **({"settlement_risk_codes": settlement.publication_risks(verdict, tiers, st_risks)}
-                   if tiers is not None else {}),
+                **evidence,
                 "settlement_status": settlement_status,
                 "settlement_warning": settlement_warning,
                 "settlement_warning_reason": settlement_warning_reason,

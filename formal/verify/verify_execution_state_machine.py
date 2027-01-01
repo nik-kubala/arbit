@@ -3542,6 +3542,7 @@ def verify_pilot_stakes(ex: Any, stats: VerifierStats) -> None:
     """WholeEuroAlloc.pilotHedge and the pilot refinement of beginLeg2Submit."""
     from fractions import Fraction
     from surebet.execution.live_policy import fixed_hedge_cents
+    from surebet.execution.tests_live_settlement import lab_plan, lab_rules, lab_semantics
 
     suite = "pilot_stakes"
     start, divs = stats.assertions, len(stats.divergences)
@@ -3574,11 +3575,13 @@ def verify_pilot_stakes(ex: Any, stats: VerifierStats) -> None:
     ), ("valid", "stale", "early", "lower_cap", "wrong_selection", "drift", "partial")):
         sequences += 1
         eid = f"pilot-{sequences}-{case}"
-        legs = _make_arb_legs(ex, price1=a, price2=b)
-        with _tmp_dir() as tmp:
+        legs = _make_arb_legs(ex, price1=a, price2=b, l1_kwargs={"outcome": "over", "semantics": lab_semantics()},
+                               l2_kwargs={"outcome": "under", "semantics": lab_semantics()})
+        with _tmp_dir() as tmp, lab_rules(("FortunaSK", "Synottip")):
             path = Path(tmp) / "pilot.db"
             with ex.ExecutionJournal(path) as journal:
                 sm = ex.ExecutionStateMachine.plan(journal, "plan", eid, now_ts=T0, legs=legs,
+                    event={"pilot_plan": lab_plan(legs, (first, planned)), "sport": "soccer"},
                     policy=_make_policy(ex, per_arb_cap_cents=limit, per_leg_cap_cents=limit),
                     pilot_stakes_cents=(first, planned), pilot_min_roi_bp=bp)
                 out = sm.begin_leg1_submit("begin", T0+1)
@@ -3588,7 +3591,7 @@ def verify_pilot_stakes(ex: Any, stats: VerifierStats) -> None:
                 (sm.cap_leg1 if case == "partial" else sm.confirm_leg1)(
                     "fill", T0+2, ticket_id="t", accepted_cents=first - int(case == "partial"),
                     accepted_odds=accepted, accepted_at=T0+2, storno_activated=True)
-                quote = _fresh_leg2_quote(ex, sm, T0+4, price=fresh)
+                quote = replace(_fresh_leg2_quote(ex, sm, T0+4, price=fresh), semantics=lab_semantics())
                 sm.enter_leg2_recalc("recalc", T0+4, leg2_quote=quote)
                 if case != "partial":
                     holds = [(h.bookmaker, h.stake_cents) for h in ex.active_holds_from_journal(journal)]

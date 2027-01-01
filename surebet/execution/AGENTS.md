@@ -47,6 +47,9 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   keep generic minimax and legacy replay independent.
 - Settlement: require the exact signed handicap (TIPOS 182: never round). Verified completion must retain warnings
   for unverified retirement, non-start and minimum duration in tennis and table tennis.
+- LIVE requires ordered `settlement_proof/v1` through `pilot_settlement.py`, PLAN and both policy checks.
+  Keep broker-local `financial_approval/v1` independent of RPC and WARM. Neither admission nor readiness
+  replaces the final veto. Missing evidence must never prevent safe cancellation or reconciliation.
 - Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
 - Recheck `bookmaker_registry.account_access_stopped()` before dispatch, broker handoff, direct navigation,
   WARM reuse, DRY preparation and route reopening. A keeper, prior login or validated route cannot lift an account
@@ -94,6 +97,7 @@ python3 "$REPO/formal/verify/run_all.py"
 | Changed | Run |
 |---|---|
 | LIVE policy, submit path | `python3 -m unittest surebet.execution.tests_r45_live surebet.execution.adapters.tests_r36_submit` |
+| Pilot proof and financial preflight | `python3 -m unittest surebet.execution.tests_settlement_gate surebet.execution.tests_live_settlement surebet.execution.tests_broker_financial` and broker discovery below |
 | Execution routes / proxy | `python3 -m unittest surebet.execution.tests_r46_routes` |
 | One adapter | `python3 -m unittest surebet.execution.adapters.tests_<book>` where it exists, plus its `tests_r*` files |
 | Phase B brokers | `python3 -m unittest discover -s "$REPO/deploy/phase-b/pilot-broker" -p 'test_*.py'` and `python3 -m unittest surebet.execution.tests_r31c_exec_broker_resilience` |

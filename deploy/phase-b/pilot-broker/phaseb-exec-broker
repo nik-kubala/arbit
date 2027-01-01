@@ -60,6 +60,10 @@ def _ensure_repo_on_syspath() -> None:
 
 
 _ensure_repo_on_syspath()
+_financial_spec = importlib.util.spec_from_file_location(
+    "financial_preflight", Path(__file__).resolve().with_name("financial_preflight.py"))
+financial_preflight = importlib.util.module_from_spec(_financial_spec)
+_financial_spec.loader.exec_module(financial_preflight)
 from surebet.proxy_probe import ERRORS as PROBE_ERRORS, ProbeError
 from surebet.execution.journal import UniqueKeyJSON as json  # noqa: E402
 from surebet.execution.pilot_contracts import (  # noqa: E402
@@ -316,7 +320,14 @@ def _read_mem_avail_gib(meminfo_path: str | None = None) -> float | None:
 
 def _is_broker_live_allowed(env: Mapping[str, str] | None = None) -> bool:
     src = os.environ if env is None else env
-    return str(src.get("PHASE_B_LIVE_EXECUTION", "0")).strip() == "1"
+    return src.get("PHASE_B_LIVE_EXECUTION") == "1"
+
+
+def _local_authority():
+    # No issuer, independent build/plan attestation or assigned-account
+    # route verifier is provisioned. Neither the owner file by itself nor
+    # Inspector, the collection guard or a warm browser can supply them.
+    return None
 
 
 def _should_block_nonfunctional_assets(env: Mapping[str, str] | None = None) -> bool:
@@ -3343,6 +3354,58 @@ class ExecBrokerHandler:
         self._pending_warm_teardown_reason: str | None = None
         if hasattr(self._browsers, "_busy_bookmakers_fn"):
             self._browsers._busy_bookmakers_fn = self._busy_warm_bookmakers
+        self._financial = self._live_plan = None
+        self._submitting = False
+        self._financial_error = "approval_invalid"
+        self._stopping = lambda: False
+        self._financial_stopped = False
+        if _is_broker_live_allowed(self._env):
+            try:
+                # Boot HALT remains latched. This only pins prerequisites; a
+                # separate, fresh admission after HALT clearance is mandatory.
+                gate = financial_preflight.BrokerPreflight(_local_authority(), self._financial_clear)
+                gate.check()
+                self._financial = gate
+            except financial_preflight.PreflightDenied as exc:
+                self._financial_error = exc.reason_code
+            except Exception:
+                pass
+
+    def _financial_clear(self):
+        if self._stopping() or not _is_broker_live_allowed(self._env):
+            return False
+        with self._state_lock:
+            return (not self._financial_stopped and not self._pending_warm_teardown_reason
+                    and not self._cleanup_in_flight and not self._teardown_in_flight
+                    and not self._close_blocked() and (self._financial is None or not self._halted))
+
+    def _financial_check(self, request=None, *, book=None, prepared=None, submit=None, operation=None):
+        try:
+            if self._financial is None:
+                return self._financial_error
+            if request is None:
+                request = self._live_plan
+            if request is None or not self._financial_clear():
+                return "approval_invalid"
+            cached = None
+            if submit is not None:
+                with self._state_lock:
+                    if (self._live_plan != request or self._active_dry_run
+                            or request["attempt_id"] != self._active_attempt_id
+                            or self._bookmaker_op_in_flight - {book}
+                            or not self._first_accepted and
+                            self._submit_ready.get(self._pair[1]) is not self._prepared_cache.get(self._pair[1])):
+                        return "approval_mismatch"
+                    cached = self._prepared_cache.copy()
+            self._financial.check(request, book=book, prepared=prepared, submit=submit,
+                                  cached=cached, operation=operation)
+            if self._financial_clear():
+                return None
+        except financial_preflight.PreflightDenied as exc:
+            return exc.reason_code
+        except Exception:
+            pass
+        return "approval_invalid"
 
     def _busy_warm_bookmakers(self) -> frozenset[str]:
         with self._state_lock:
@@ -3534,6 +3597,7 @@ class ExecBrokerHandler:
             self._owned_cleanup_cache.clear()
             self._prepare_blocked.clear()
             self._submit_ready.clear()
+            self._live_plan = None
             touched = self._touched_slots
             self._touched_slots = set()
             pending = self._pending_warm_teardown_reason
@@ -3754,6 +3818,9 @@ class ExecBrokerHandler:
                 result['storno_available'] = False
             else:
                 result['storno_available'] = adapter.supervised_storno_evidence(prep)
+        if not self._active_dry_run and result["ready"]:
+            if denied := self._financial_check(book=bookmaker, prepared=prep):
+                result.update(status="UNCERTAIN", ready=False, selection_open=False, reason=denied)
         status = result["status"]
         odds = _dec_or_none(result["observed_odds"])
         cap = result["max_stake_cents"]
@@ -3770,6 +3837,10 @@ class ExecBrokerHandler:
         with self._state_lock:
             if self._active_audit_session is not session:
                 return _json_err(409, "no_active_attempt", "Pokus už nie je aktívny.")
+            if (not self._active_dry_run and clean and ready
+                    and (self._halted or self._financial_stopped or self._stopping())):
+                result.update(status="UNCERTAIN", ready=False, selection_open=False, reason="approval_invalid")
+                clean = False
             if clean:
                 # A price/cap recheck keeps the original proof for another
                 # correction, never for submission at the now stale terms.
@@ -4014,6 +4085,7 @@ class ExecBrokerHandler:
                     timed = type(read_at) is float and 0.0 <= read_at <= now_m
                     if raw_halted:
                         self._halted = True
+                        self._financial_stopped = True
                         self._halted_as_of = max(self._halted_as_of, read_at if timed else now_m)
                     elif timed and read_at > self._halted_as_of:
                         self._halted = False
@@ -4042,7 +4114,8 @@ class ExecBrokerHandler:
             return {
                 "ok": True,
                 "halted": self._halted_snapshot(),
-                "exec_broker_live_allowed": _is_broker_live_allowed(self._env),
+                # Health is read-only. No submit guard is provisioned in this wave.
+                "exec_broker_live_allowed": False,
                 "active_attempt_id": self._active_attempt_id,
                 "active_bookmaker": self._browsers.active_bookmaker,
                 "cpu_psi_avg10": _read_cpu_psi_avg10(self._cpu_psi_path),
@@ -4190,6 +4263,11 @@ class ExecBrokerHandler:
                     "live_locked_by_exec_broker_env",
                     "Exec-broker má PHASE_B_LIVE_EXECUTION=0 — živé pokusy sú zablokované.",
                 )
+            if not dry_run:
+                if set(req) - {"op", "attempt_id", "dry_run", "pair", "started_at", "pilot_plan"}:
+                    return _json_err(409, "schema_invalid", "Neplatný finančný plán.")
+                if denied := self._financial_check(req):
+                    return _json_err(409, denied, "Finančná kontrola odmietla pokus.")
             with self._state_lock:
                 if conflict := self._start_conflict(attempt_id):
                     return conflict
@@ -4216,6 +4294,9 @@ class ExecBrokerHandler:
                 if any(account_access_stopped(b) for b in pair):
                     self._release_lock()
                     return _access_stop_error()
+                if not dry_run and (denied := self._financial_check(req)):
+                    self._release_lock()
+                    return _json_err(409, denied, "Finančná kontrola odmietla pokus.")
                 try:
                     revision = self._routes.revision(pair) if self._routes else None
                     sess = self._audit_store.start_attempt(
@@ -4227,15 +4308,21 @@ class ExecBrokerHandler:
                 except Exception as exc:
                     self._release_lock()
                     return _json_err(503, "audit_init_failed", f"Audit start zlyhal: {type(exc).__name__}")
+                denied = None if dry_run else self._financial_check(req)
                 with self._state_lock:
-                    if self._pending_warm_teardown_reason or self._close_blocked():
+                    if (denied or self._pending_warm_teardown_reason or self._close_blocked()
+                            or not dry_run and (self._halted or self._financial_stopped or self._stopping())):
                         self._pending_warm_teardown_reason = self._pending_warm_teardown_reason or CLOSE_UNCONFIRMED
                         self._active_audit_session = sess
+                        if denied:
+                            return _json_err(409, denied, "Finančná kontrola odmietla pokus.")
                         return _json_err(409, "single_flight_busy", "Prebieha ukončenie pokusu.")
                     self._used_attempt_ids.add(attempt_id)
                     self._active_attempt_id = attempt_id
                     self._active_audit_session = sess
                     self._active_dry_run = dry_run
+                    self._live_plan = None if dry_run else {
+                        "attempt_id": attempt_id, "pair": list(pair), "pilot_plan": req.get("pilot_plan")}
                     self._pair = tuple(pair)
                     self._first_accepted = False
                     self._pair_prepared = False
@@ -4264,6 +4351,7 @@ class ExecBrokerHandler:
                     "audit_dir": audit_dir,
                     "proxy_revision": revision,
                     "dry_run": dry_run,
+                    **({"preflight": "financial_approval/v1"} if not dry_run else {}),
                     "exec_broker_received_at": round(time.time(), 6),
                 }
 
@@ -4409,7 +4497,9 @@ class ExecBrokerHandler:
                 attempt_id is None and op not in ("clear_betslips_and_park", "check_session_health")
             ):
                 return _json_err(409, "no_active_attempt", f"{op} vyžaduje aktívny attempt.")
-            if (not self._bookmaker_op_in_flight.isdisjoint(books)
+            if (self._submitting
+                    or (not self._active_dry_run and op == "submit_leg" and self._bookmaker_op_in_flight)
+                    or not self._bookmaker_op_in_flight.isdisjoint(books)
                     or (attempt_id is None and self._bookmaker_op_in_flight)):
                 return _json_err(409, "bookmaker_operation_busy", "Prebieha operácia pre túto kanceláriu.")
             if (op in ("prepare_leg", "prepare_parallel", "recheck_prepared_leg", "submit_leg")
@@ -4419,16 +4509,23 @@ class ExecBrokerHandler:
             if _is_dry_only_pair(self._pair) and op == "prepare_parallel":
                 self._pair_prepared = True
             self._bookmaker_op_in_flight.update(books)
+            if op == "submit_leg" and not self._active_dry_run:
+                self._submitting = True
             self._last_activity_ts = time.monotonic()
             if op == "clear_betslips_and_park":
                 for bk in books:
                     self._submit_ready.pop(bk, None)
 
         try:
+            if not self._active_dry_run and op in ("prepare_leg", "prepare_parallel", "recheck_prepared_leg"):
+                if denied := self._financial_check(operation=req):
+                    return _json_err(409, denied, "Finančná kontrola odmietla prípravu.")
             return self._run_bookmaker_op(op, req, books, attempt_id, session)
         finally:
             with self._state_lock:
                 self._bookmaker_op_in_flight.difference_update(books)
+                if op == "submit_leg":
+                    self._submitting = False
                 self._last_activity_ts = time.monotonic()
                 self._ops_done.notify_all()
                 pending = self._pending_warm_teardown_reason if attempt_id is None else None
@@ -4760,7 +4857,7 @@ class ExecBrokerHandler:
                     planned = {**p, "bookmaker": bookmaker}
                     if (req.get('dry_run') is not False or req.get('attempt_id') != self._active_attempt_id
                             or p.get('leg') != expected or bookmaker != self._pair[int(self._first_accepted)]
-                            or not callable(req.get('_proof')) or not p.get('armed_token')):
+                            or not callable(req.get('_proof'))):
                         return _json_err(409, 'submit_order', 'Chýba dôkaz alebo nesprávne poradie nôh.')
                     if submit_selection_key(planned) is None:
                         return _json_err(409, "invalid_submit_identity", "Chýba presná identita výberu.")
@@ -4776,12 +4873,9 @@ class ExecBrokerHandler:
             if prep is None or not getattr(prep, "ready", False) or not self._bookmaker_slot_ready_for_submit(bookmaker):
                 return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
             try:
-                guard = self._make_live_guard_if_authorized(
-                    bookmaker,
-                    attempt_id,
-                    dry_run=eff_dry,
-                    arm_token=p.get("armed_token"),
-                )
+                # L6 is only a veto. No new submit credential is issued here.
+                from surebet.execution.adapters.base import PilotArmGuard
+                guard = None if eff_dry else PilotArmGuard.disarmed()
                 adapter, drv, _bmode, _rms = self._acquire_bookmaker(bookmaker, pilot_guard=guard)
                 trace = None
                 if not eff_dry:
@@ -4802,10 +4896,24 @@ class ExecBrokerHandler:
                 if self._pair_stopped(target):
                     return _access_stop_error()
                 if not eff_dry:
+                    if set(req) - {"op", "attempt_id", "bookmaker", "dry_run", "request", "pilot_plan", "_proof"}:
+                        return _json_err(409, "schema_invalid", "Neplatné podanie.")
+                    assertion = {"attempt_id": req.get("attempt_id"), "pair": list(self._pair),
+                                 "pilot_plan": req.get("pilot_plan")}
+
+                    def refused():
+                        return self._financial_check(assertion, book=bookmaker, prepared=prep, submit=p)
+
+                    if denied := refused():
+                        return _json_err(409, denied, "Finančná kontrola odmietla podanie.")
+
                     def proof():
                         return req["_proof"]() is True and not self._pair_stopped(target)
 
-                    trace = adapter._submit_trace = SubmitTrace(proof, deadline)
+                    def stopped():
+                        return refused() is not None or self._pair_stopped(target)
+
+                    trace = adapter._submit_trace = SubmitTrace(proof, deadline, stopped=stopped)
                 try:
                     sub = adapter.submit_leg(prep, dry_run=eff_dry, pilot_guard=guard,
                                              audit=self._active_audit_session, leg=p.get('leg'))
@@ -5052,6 +5160,7 @@ def serve_forever(
                 stop = True
         return stop
 
+    handler._stopping = stopping
     failure: BaseException | None = None
 
     def finish_step(name: str, action: Callable[[], None]) -> None:

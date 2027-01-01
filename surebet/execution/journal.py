@@ -857,9 +857,27 @@ class ExecutionJournal:
             version=int(row["version"]),
             created_at=float(row["created_at"]),
             updated_at=float(row["updated_at"]),
-            snapshot=json.loads(row["snapshot_json"]),
+            snapshot=_stored_payload(row["snapshot_json"]),
             runtime=json.loads(row["runtime_json"]),
         )
+
+    def submit_plan(self, execution_id: str, snapshot: Mapping[str, Any]) -> dict[str, Any]:
+        """Only for new exposure. A bad or legacy plan never blocks protective actions."""
+        row = self._conn.execute(
+            "SELECT command_kind, payload_json, payload_sha256 FROM journal_entries "
+            "WHERE execution_id=? ORDER BY seq LIMIT 1", (execution_id,)
+        ).fetchone()
+        if not row or row["command_kind"] != "PLAN":
+            raise JournalIntegrityError("Missing PLAN")
+        plan = _stored_payload(row["payload_json"])
+        if (payload_sha256("PLAN", execution_id, plan) != row["payload_sha256"]
+                or any(canonical_json(plan.get(k)) != canonical_json(snapshot.get(k))
+                       for k in ("event", "ordered_legs", "policy", "pilot_min_roi_bp",
+                                 "settlement_completed", "settlement_status", "identity_verified", "is_live",
+                                 "detected_at", "roi_pct", "invalid_storno_flags",
+                                 "planned_leg1_cents", "planned_leg2_cents"))):
+            raise JournalIntegrityError("Invalid submit plan")
+        return plan
 
     def get_execution(self, execution_id: str) -> ExecutionRecord:
         """Load persisted execution record."""

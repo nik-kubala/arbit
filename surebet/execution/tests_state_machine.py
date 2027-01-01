@@ -1327,8 +1327,12 @@ class ReceiptProtectionTests(unittest.TestCase):
 
     def test_pilot_rejects_nonfinal_input_before_mutating_either_half(self):
         from unittest.mock import patch
-        with ExecutionJournal(":memory:") as journal:
-            sm = ExecutionStateMachine.plan(journal, "plan", "pair", legs=self.legs, now_ts=self.now,
+        from .tests_live_settlement import lab_plan, lab_semantics, reviewed
+        legs = tuple(replace(l, outcome=s, semantics=lab_semantics()) for l, s in zip(self.legs, ("over", "under")))
+        plan = lab_plan(legs, (1000, 1000))
+        with ExecutionJournal(":memory:") as journal, reviewed(plan):
+            sm = ExecutionStateMachine.plan(journal, "plan", "pair", legs=legs, now_ts=self.now,
+                                            event={"pilot_plan": plan, "sport": "soccer"},
                                             pilot_stakes_cents=(1000, 1000), pilot_min_roi_bp=100)
             self.assertTrue(sm.begin_leg1_submit("submit", self.now).external_submit_allowed)
             self._accept(sm, "confirm", storno_activated=True)

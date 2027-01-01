@@ -1488,6 +1488,7 @@ class PilotLegInput:
     type_id: str = ""
     observed_at: float | None = None
     extra: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    rules_version: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1521,6 +1522,9 @@ class PilotOpportunity:
     identity_conflict: bool = False
     identity_valid_until: float | None = None
     extra: Mapping[str, Any] = field(default_factory=lambda: _EMPTY_META)
+    settlement_proof: Mapping[str, Any] | None = None
+    settlement_risk_codes: list[str] | None = None
+    settlement_conflict: bool = False
 
     def resolved_match_name(self) -> str:
         if self.match_name.strip():
