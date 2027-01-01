@@ -57,7 +57,6 @@ from surebet.execution.pilot_contracts import (
     PilotValidationError,
     SessionHealthResult,
 )
-from surebet.execution.pilot_engine import PilotEngine
 from surebet.execution.pilot_session_keeper import PilotSessionKeeper
 from surebet.execution.pilot_store import PilotStore
 from surebet.execution.pilot_telegram import PilotTelegramNotifier
@@ -688,6 +687,8 @@ class TestPilotSessionKeeper(unittest.TestCase):
 
 class TestPilotEnginePreExecReloginHook(unittest.TestCase):
     def test_preexec_hook_recovers_logged_out_or_halts_once_with_single_alert(self) -> None:
+        from .tests_live_settlement import SimulatedEngine, lab_opp
+
         now = 1765940000.0
         env_live = {"PHASE_B_LIVE_EXECUTION": "1"}
         with tempfile.TemporaryDirectory(prefix="pilot_r22_preexec_") as td:
@@ -747,7 +748,7 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                 self.addCleanup(ledger.close)
                 f_ad = _FlakyAuthAdapter("FortunaSK", logged_out_first=False)
                 n_ad = _FlakyAuthAdapter("NikeSK", logged_out_first=True)
-                engine = PilotEngine(
+                engine = SimulatedEngine(
                     store=store,
                     journal=journal,
                     audit_store=audit_store,
@@ -774,7 +775,7 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                         "auto_relogin_reason": "autofill_empty",
                     }
                 ]
-                res_fail = engine.execute_opportunity(_make_live_opp(now), now_ts=now)
+                res_fail = engine.execute_opportunity(lab_opp(_make_live_opp(now)), now_ts=now)
                 self.assertFalse(res_fail.allowed)
                 self.assertTrue(res_fail.halt_triggered)
                 self.assertEqual(len(tg_cap.sent), 1)  # Strictly 1 alert (NO duplicate from _trigger_halt!)
@@ -805,7 +806,7 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                     }
                 ]
                 # Case 2: Pre-exec relogin SUCCEEDS -> seamless live execution (HEDGED, zero halt!)
-                res_ok = engine.execute_opportunity(_make_live_opp(now + 25), now_ts=now + 25,
+                res_ok = engine.execute_opportunity(lab_opp(_make_live_opp(now + 25)), now_ts=now + 25,
                                                      dispatch_claim=lambda at: True)
                 self.assertTrue(res_ok.allowed)
                 self.assertEqual(res_ok.status, PilotAttemptStatus.HEDGED)
@@ -819,7 +820,7 @@ class TestPilotEnginePreExecReloginHook(unittest.TestCase):
                 bridge.relogin_replies["NikeSK"] = [
                     {"ok": True, "deferred": True, "defer_reason": "cpu_psi_high", "keepalive_status": "deferred_cpu_psi", "submit_started": False}
                 ]
-                res_def = engine.execute_opportunity(_make_live_opp(now + 40), now_ts=now + 40)
+                res_def = engine.execute_opportunity(lab_opp(_make_live_opp(now + 40)), now_ts=now + 40)
                 self.assertFalse(res_def.allowed)
                 self.assertFalse(res_def.halt_triggered)
                 self.assertIn("cpu_psi_guard", res_def.blocks)
