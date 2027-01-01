@@ -24,7 +24,7 @@ from .pilot_contracts import (
     MockPilotAdapter, PilotAnomalyCode, PilotAttemptStatus, PilotCancelStatus, PilotSubmitStatus, PilotUnavailableError,
 )
 from .pilot_exec_bridge import UnixSocketBookmakerAdapter
-from .readers.models import TicketReadStatus, refund_ticket_rows
+from .readers.models import RefundNodeDetached, TicketReadStatus, refund_selector, refund_ticket_rows
 from .readers.fixtures import bookmaker_pages, launch_headless_chromium
 from .readers.registry import get_readonly_reader
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, credit_finality
@@ -516,15 +516,18 @@ class RefundDOM(unittest.TestCase):
         cls.page.set_default_timeout(1000)
         cls.enterClassContext(_fixture_statuses())
 
-    def _render(self, book, extra="", *, before=False, credit_extra="", receipt_extra=""):
+    def _render(self, book, extra="", *, before=False, credit_extra="", receipt_extra="", empty=False):
         receipt = (f'<div class="ticket-receipt" data-bookmaker="{book}" data-ticket-id="TT-123456" '
                    f'data-cancelled-at="{T0+3}" data-cancellation-ref="CREF-TT" data-status="cancelled" '
                    f'data-stake-cents="700" data-evidence-type="provider_storno_receipt">Storno{receipt_extra}</div>')
         credit = (f'<div class="ledger-entry" data-bookmaker="{book}" data-ticket-id="TT-123456" '
                   f'data-ledger-entry-id="credit-A" data-confirmed-at="{T0+4}" data-ledger-source="ledger_credit" '
                   'data-currency="EUR" data-direction="credit" data-entry-type="storno_refund" '
-                  'data-status="fixture_final" data-refunded-cents="700" data-ledger-complete="true" '
-                  f'{credit_extra}>Refund</div>')
+                   'data-status="fixture_final" data-refunded-cents="700" data-ledger-complete="true" '
+                   f'{credit_extra}>Refund</div>')
+        if empty:
+            credit = (f'<div data-bookmaker="{book}" data-ticket-id="TT-123456" data-ledger-empty="true" '
+                      'data-ledger-complete="true">Empty</div>')
         self.page.set_content(receipt + (extra + credit if before else credit + extra))
         cls = FortunaSKAdapter if book == "FortunaSK" else NikeSKAdapter
         return cls(PlaywrightPageDriver(self.page), clock=lambda: T0+5), get_readonly_reader(book)
@@ -685,6 +688,350 @@ class RefundDOM(unittest.TestCase):
                 with self.subTest(phase=phase, fault=fault):
                     self._observe_after_detachment(phase, fault)
         self._observe_after_detachment("before", "stop")
+
+    def _cancel_fixture(self, *, stop=lambda: False):
+        drv, state = _build_storno_driver(ticket_id="TT-123456", stake_cents=700,
+                                          synthetic_proof=True, proof_at=str(T0+3))
+        guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"},
+                                    kill_switch=KillSwitch(check_fn=stop))
+        native = FortunaSKAdapter(drv, pilot_guard=guard, clock=lambda: T0+5, poll_interval_s=.01)
+        spec = native.selectors
+        state["elapsed"] = 0.
+        drv.wait_ms = lambda ms: state.update(elapsed=state["elapsed"] + ms / 1000)
+
+        def cancel():
+            with patch("surebet.execution.adapters.base.time.monotonic", lambda: state["elapsed"]):
+                return native.cancel_leg_online("TT-123456", accepted_at=T0, expected_refund_cents=700,
+                    ticket_storno_deadline_at=T0+20, dry_run=False, confirm_timeout_s=5.)
+
+        return (drv, state, cancel, ",".join((*spec.open_ticket_row, *spec.ticket_receipt)),
+                ",".join(spec.storno_confirm_button), refund_selector(spec))
+
+    def test_strict_cdp_reads_keep_the_reason_at_every_observation_depth(self):
+        # Only read from local Chromium. Never route a trigger or confirmation to it.
+        self.page.set_content(
+            '<div class="open-ticket-row" data-ticket-id="other">other</div>'
+            '<div class="open-ticket-row" data-ticket-id="TT-123456" data-ticket-status="open">'
+            '<span class="ticket-id">TT-123456</span> <span class="status">open</span></div>')
+        cdp = self._active()
+        foreign, target = cdp.query_all(".open-ticket-row")
+        child, status = cdp.query_all(".ticket-id, .status")
+        send = cdp._client.send
+        for node, method, nth in (
+            (foreign, "DOM.getOuterHTML", 1), (foreign, "DOM.getOuterHTML", 2),
+            (target, "DOM.getOuterHTML", 1), (target, "DOM.querySelectorAll", 2),
+            (child, "DOM.getOuterHTML", 1), (child, "DOM.getOuterHTML", 2),
+            (status, "DOM.getOuterHTML", 1), (status, "DOM.getBoxModel", 1),
+            (child, "CSS.getComputedStyleForNode", 1), (target, "DOM.getAttributes", 1),
+            (target, "CSS.getComputedStyleForNode", 1), (target, "DOM.getBoxModel", 1),
+        ):
+            for detached in (True, False):
+                with self.subTest(node=node._node_id, method=method, nth=nth, detached=detached):
+                    drv, state, cancel, union, _, _ = self._cancel_fixture()
+                    query, hits, observed = drv.query_all, [], []
+
+                    def intercept(name, params=None, **kw):
+                        if name == method and params.get("nodeId") == node._node_id:
+                            hits.append(name)
+                            if len(hits) == nth:
+                                msg = "Could not find node with given id" if detached else "untrusted diagnostic"
+                                raise BrowserDriverError(f"CDP {name} error: {msg}")
+                        return send(name, params, **kw)
+
+                    def resolve(sel):
+                        if sel == union and state["storno_clicks"] and not state["confirm_clicks"]:
+                            observed.append(sel)
+                            if len(observed) == 1:
+                                return cdp.query_all(".open-ticket-row")
+                        return query(sel)
+
+                    drv.query_all = resolve
+                    with patch.object(cdp._client, "send", intercept):
+                        result = cancel()
+                    self.assertGreaterEqual(len(hits), nth)
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, int(detached)))
+                    self.assertEqual(result.verified, detached)
+                    self.assertEqual(result.dual_proof is not None, detached)
+                    self.assertEqual(len(observed) > 1, detached)
+                    self.assertNotIn("untrusted", result.reason)
+
+    def test_modal_recovery_rechecks_identity_health_banners_and_original_phase(self):
+        for case in ("empty", "empty twice", "empty always", "foreign only", "detached", "bound swap",
+                     "unbound swap", "wrong swap", "wrong id", "ambiguous", "expired", "logout", "stop",
+                     "banner", "late banner", "late conflict", "late swap", "uncertain press", "shared budget",
+                     "rejected before detach", "wrong child", "contradictory child", "early swap"):
+            with self.subTest(case=case):
+                reads, pressed, dialogs = [], [], []
+                drv, state, cancel, union, modal, _ = self._cancel_fixture(
+                    stop=lambda: case == "stop" and bool(reads))
+                query = drv.query_all
+                modal_key = '[data-test="confirm-storno"]'
+                error = '[data-test="storno-error"]'
+                row = drv.elements['[data-test="open-ticket-row"]'][-1]
+
+                def resolve(sel):
+                    if not state["storno_clicks"]:
+                        return query(sel)
+                    if state["confirm_clicks"]:
+                        if sel == union and case == "shared budget":
+                            reads.append("proof")
+                            raise RefundNodeDetached("refund_unbound")
+                        return query(sel)
+                    if sel == modal:
+                        dialogs.append(len(reads))
+                        if case == "rejected before detach" and not reads:
+                            drv.elements[error] = [FakeElement(text="Storno failed")]
+                            return []
+                        if case == "early swap" and len(dialogs) == 1:
+                            old = drv.elements[modal_key][0]
+                            def removed():
+                                drv.elements[modal_key] = [FakeElement(text=old.text, on_click=old.on_click)]
+                                raise RefundNodeDetached("refund_unbound")
+                            old.is_visible = removed
+                    if sel != union:
+                        return query(sel)
+                    reads.append("ticket")
+                    if len(reads) == 1:
+                        old = drv.elements[modal_key][0]
+                        confirm = old.on_click
+
+                        def press(btn):
+                            pressed.append("old" if btn is old else "new")
+                            confirm(btn)
+                            if case == "uncertain press":
+                                raise RefundNodeDetached("refund_unbound")
+
+                        old.on_click = press
+                        attrs = {"data-ticket-id": "TT-123456"}
+                        if case == "unbound swap":
+                            attrs.clear()
+                        if case == "wrong swap":
+                            attrs["data-ticket-id"] = "other"
+                        new = FakeElement(text=old.text, attrs=attrs, on_click=press)
+                        if case in ("bound swap", "unbound swap", "wrong swap"):
+                            drv.elements[modal_key] = [new]
+                        elif case == "ambiguous":
+                            drv.elements[modal_key].append(new)
+                        elif case == "wrong id":
+                            old.attrs["data-ticket-id"] = "other"
+                        elif case == "wrong child":
+                            old.children['.ticket-id'] = [FakeElement(text="other", visible=False)]
+                        elif case == "contradictory child":
+                            old.children['.ticket-id'] = [FakeElement(text="TT-123456", attrs={"data-ticket-id": "other"})]
+                        elif case == "rejected before detach":
+                            drv.elements.pop(error, None)
+                        elif case == "logout":
+                            drv.elements['[data-test="user-menu"]'] = []
+                            drv.elements['[data-test="user-balance"]'] = []
+                        elif case == "banner":
+                            drv.elements[error] = [FakeElement(text="Storno failed")]
+                        elif case.startswith("late "):
+                            def change():
+                                if case == "late banner":
+                                    drv.elements[error] = [FakeElement(text="Storno failed")]
+                                elif case == "late swap":
+                                    drv.elements[modal_key] = [new]
+                                else:
+                                    row.attrs["data-status"] = "rejected"
+                            old.scroll_into_view = change
+                        if case == "foreign only":
+                            return query(sel)[:1]
+                        if not case.startswith("empty"):
+                            raise RefundNodeDetached("refund_unbound")
+                    if case == "empty always" or len(reads) <= (2 if case in ("empty twice", "shared budget") else 1):
+                        return []
+                    if case == "expired":
+                        state["elapsed"] += 3.
+                    return query(sel)
+
+                drv.query_all = resolve
+                result = cancel()
+                ok = case in ("empty", "empty twice", "detached", "bound swap")
+                dispatch = ok or case in ("uncertain press", "shared budget")
+                self.assertEqual(state["storno_clicks"], 1)
+                self.assertEqual(pressed, ["new" if case == "bound swap" else "old"] if dispatch else [])
+                self.assertEqual(state["confirm_clicks"], int(dispatch))
+                self.assertEqual(result.verified, ok)
+                self.assertEqual(result.dual_proof is not None, ok)
+                if case == "empty always":
+                    self.assertEqual((len(reads), result.status), (3, StornoStatus.UNCERTAIN))
+                if case == "foreign only":
+                    self.assertEqual(reads, ["ticket"])
+                if case == "shared budget":
+                    # The final pre-press identity check is not a recovery.
+                    # Both refreshes were used before the first receipt read.
+                    self.assertEqual(reads.count("proof"), 1)
+                    self.assertEqual(result.status, StornoStatus.UNCERTAIN)
+                if dispatch:
+                    self.assertIn(1, dialogs)
+                if case == "uncertain press":
+                    self.assertEqual(result.status, StornoStatus.UNCERTAIN)
+
+    def test_detached_ledger_reenumerates_once_without_renavigation_or_stale_credit(self):
+        self._render("FortunaSK")
+        cdp = self._active()
+        entry = cdp.query_all(".ledger-entry")[0]
+        send = cdp._client.send
+        for stage in ("tickets", "ledger"):
+            for fault in ("once", "permanent", "unknown", "conflict", "expired", "banner"):
+                with self.subTest(stage=stage, fault=fault):
+                    drv, state, cancel, _, _, ledger = self._cancel_fixture()
+                    reads, navigations = [], []
+                    query, goto = drv.query_all, drv.goto
+
+                    def navigate(url, **kw):
+                        if state["confirm_clicks"]:
+                            navigations.append(True)
+                        return goto(url, **kw)
+
+                    def resolve(sel):
+                        if sel == ledger and state["confirm_clicks"] and (stage == "tickets" or navigations):
+                            reads.append(sel)
+                            if len(reads) == 1 or fault == "permanent":
+                                return [entry]
+                            if fault == "conflict":
+                                return state["ledger_rows"] + [FakeElement(attrs={"data-status": "reversed"})]
+                            return state["ledger_rows"]
+                        return query(sel)
+
+                    def intercept(name, params=None, **kw):
+                        if name == "DOM.getOuterHTML" and params.get("nodeId") == entry._node_id:
+                            if fault == "expired":
+                                state["elapsed"] += 6.
+                            if fault == "banner":
+                                drv.elements['[data-test="storno-error"]'] = [FakeElement(text="Storno failed")]
+                            if fault == "unknown":
+                                raise BrowserDriverError("untrusted diagnostic")
+                            raise BrowserDriverError("CDP DOM.getOuterHTML error: Could not find node with given id")
+                        return send(name, params, **kw)
+
+                    drv.query_all, drv.goto = resolve, navigate
+                    with patch.object(cdp._client, "send", intercept):
+                        result = cancel()
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, 1))
+                    self.assertEqual(len(navigations), int(stage == "ledger"))
+                    self.assertGreater(len(reads), 0)
+                    self.assertLessEqual(len(reads), 3)
+                    if fault in ("unknown", "expired", "permanent"):
+                        self.assertEqual(len(reads), 3 if fault == "permanent" else 1)
+                    self.assertEqual(result.verified, fault == "once")
+                    self.assertEqual(result.dual_proof is not None, fault == "once")
+                    self.assertNotIn("untrusted", result.reason)
+
+    def test_status_display_spaces_never_repair_identifiers_or_pending(self):
+        for status, tid, valid in ((" \nopen\u00a0", "TT-123456", True), (" pending ", "TT-123456", False),
+                                   ("open", " TT-123456", False), ("open rejected", "TT-123456", False)):
+            with self.subTest(status=status, tid=tid):
+                self.page.set_content('<div class="open-ticket-row" data-ticket-id="TT-123456" data-status="open">'
+                                      f'<span class="ticket-id">{tid}</span><span class="status">{status}</span></div>')
+                native = FortunaSKAdapter(PlaywrightPageDriver(self.page))
+                self.assertEqual(bool(native._find_exact_ticket_rows("TT-123456", active_only=True)[1]), valid)
+        for text, valid in ((" \ncancelled\u00a0", True), ("cancelled pending", False)):
+            native, reader = self._render("FortunaSK", receipt_extra=f'<span class="status">{text}</span>')
+            with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)):
+                q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+                snap = reader.inspect_ticket_receipt(self.page, ticket_id="TT-123456", observed_at=T0+5)
+            self.assertEqual((q.dual_proof_confirmed, snap.dual_proof_refund is not None), (valid, valid))
+
+    def test_hidden_child_alone_never_authorizes_a_press_or_proves_a_cancellation(self):
+        self.page.set_content('<div class="open-ticket-row" data-ticket-id="TT-123456">Ticket'
+                              '<span class="status" hidden>open</span></div>')
+        for driver in (self._active(), PlaywrightPageDriver(self.page)):
+            with self.subTest(driver=type(driver).__name__):
+                self.assertFalse(FortunaSKAdapter(driver)._find_exact_ticket_rows("TT-123456", active_only=True)[1])
+        native, reader = self._render("FortunaSK", receipt_extra='<span class="status" hidden>cancelled</span>')
+        with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)):
+            q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+            snap = reader.inspect_ticket_receipt(self.page, ticket_id="TT-123456", observed_at=T0+5)
+        self.assertEqual((q.dual_proof, snap.dual_proof_refund), (None, None))
+
+    def test_navigation_anchor_cannot_hide_credit_or_ticket_collisions(self):
+        for attrs, text, valid in (
+            ('data-id="settings"', "Menu", True), ('data-id=" CREDIT-A " hidden', "Menu", False),
+            ('data-id="tt-123456"', "Menu", False), ('data-id="menu" hidden', "Reversed CREDIT-A", False),
+            ('data-id="menu"', '<span hidden>TT-123456</span>', False),
+            ('data-id="menu" data-direction="debit"', "Menu", False),
+            ('data-id="menu" aria-label="Reversed CREDIT-A"', "Menu", False),
+            ('data-id="menu" data-state="pending"', "Menu", False),
+            ('data-id="menu"', "Reversed", False),
+        ):
+            with self.subTest(attrs=attrs, text=text):
+                extra = f'<a href="#settings" {attrs}>{text}</a>'
+                self.assertEqual(self._credit(*self._render("FortunaSK", extra)), (valid, valid))
+
+    def test_inconsistent_child_cannot_be_reread_as_cancelled_in_the_same_observation(self):
+        for value in ("pending", "rejected", "cancelled"):
+            with self.subTest(value=value):
+                drv, state, cancel, _, _, _ = self._cancel_fixture()
+                row = drv.elements['[data-test="open-ticket-row"]'][-1]
+                query = row.query_all
+                statuses = []
+
+                def children(selector):
+                    if ".ticket-status" in selector and state["confirm_clicks"]:
+                        statuses.append("cancelled" if statuses else value)
+                        return [FakeElement(text=statuses[-1])]
+                    return query(selector)
+
+                row.query_all = children
+                result = cancel()
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, 1))
+                self.assertEqual(result.verified, value == "cancelled")
+                self.assertEqual(result.dual_proof is not None, value == "cancelled")
+                self.assertEqual(statuses, [value])
+
+    def test_standalone_negative_status_vetoes_credit_and_complete_empty_ledger(self):
+        for empty in (False, True):
+            for tag, attr in (("div", "data-status"), ("div", "data-state"), ("button", "data-state")):
+                for value in (" revoked ", "\tReVersAL ", " REVERSED\n", "\u00a0Pending ", None):
+                    with self.subTest(empty=empty, tag=tag, attr=attr, value=value):
+                        # No ticket, entry, class or identifying text on the counter-entry.
+                        extra = "" if value is None else f'<{tag} hidden {attr}="{value}"></{tag}>'
+                        native, reader = self._render("NikeSK", extra, empty=empty)
+                        with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)):
+                            q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700,
+                                                           navigate=False)
+                            snap = reader.inspect_ticket_receipt(self.page, ticket_id="TT-123456", observed_at=T0+5)
+                        valid = value is None
+                        self.assertEqual((q.dual_proof is not None, snap.dual_proof_refund is not None), (valid, valid))
+                        self.assertEqual((q.ticket_id_cancelled_proof is not None, snap.ticket_id_cancelled_proof is not None),
+                                         (valid, valid))
+                        self.assertEqual((q.dual_proof_confirmed, snap.ledger_credit_proof is not None),
+                                         (valid and not empty, valid and not empty))
+
+    def test_fault_in_another_dialog_or_banner_never_makes_it_invisible(self):
+        self.page.set_content("<div>Storno failed</div>")
+        cdp = self._active()
+        other = cdp.query_all("div")[0]
+        send = cdp._client.send
+        for source in ("modal", "banner"):
+            for detached in (True, False):
+                with self.subTest(source=source, detached=detached):
+                    drv, state, cancel, _, modal, _ = self._cancel_fixture()
+                    query, hits = drv.query_all, []
+
+                    def resolve(sel):
+                        if state["storno_clicks"] and not hits:
+                            if source == "modal" and sel == modal:
+                                return [*query(sel), other]
+                            if source == "banner" and sel == '[data-test="storno-error"]':
+                                return [other]
+                        return query(sel)
+
+                    def intercept(name, params=None, **kw):
+                        if name == "DOM.getBoxModel" and params.get("nodeId") == other._node_id:
+                            hits.append(name)
+                            msg = "Could not find node with given id" if detached else "untrusted diagnostic"
+                            raise BrowserDriverError(f"CDP {name} error: {msg}")
+                        return send(name, params, **kw)
+
+                    drv.query_all = resolve
+                    with patch.object(cdp._client, "send", intercept):
+                        result = cancel()
+                    self.assertTrue(hits)
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, int(detached)))
+                    self.assertEqual(result.verified, detached)
+                    self.assertNotIn("untrusted", result.reason)
 
     def _observe_after_detachment(self, phase, fault):
         # All presses stay on the in-memory driver. The stale observation is

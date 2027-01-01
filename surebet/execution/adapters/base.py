@@ -32,7 +32,7 @@ import stat
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -84,6 +84,7 @@ from ..readers.models import (
     LedgerCreditProof,
     PHASE_B_READONLY_ONLY_ENV,
     RefundNodeDetached,
+    RefundRowsEmpty,
     StakeCapBanner,
     TicketIdCancelledProof,
     TicketReadStatus,
@@ -98,7 +99,10 @@ from ..readers.models import (
     refund_attributes,
     refund_error_code,
     refund_field,
+    refund_nodes,
+    refund_text,
     refund_ticket_snapshots,
+    refund_visible,
     scan_refund_rows,
     sanitize_payload,
     sanitize_text,
@@ -328,6 +332,38 @@ _LEDGER_CREDIT_DESC_MARKERS: tuple[str, ...] = (
 
 class _IncompleteCancellation(StornoConfirmationError):
     """Cancellation label without a complete provider receipt. Stop polling."""
+
+
+class _StornoWindowExpired(BrowserDriverError):
+    """The original ticket deadline elapsed during a passive observation."""
+
+
+class _ConfirmationTarget:
+    """Track DOM identity independently of a selector's current first match."""
+
+    def __init__(self, button: BrowserElement):
+        self.button = button
+        self.handle = None
+        if isinstance(button, PlaywrightElement) and hasattr(button, "_locator"):
+            self.handle = button._locator.element_handle(timeout=1000)
+            scope = _hit_proofs.get()
+            if self.handle is None or scope is None:
+                raise BrowserDriverError("storno_confirm_target_unverified")
+            scope[0].callback(self._dispose)
+
+    def _dispose(self):
+        with suppress(Exception):
+            self.handle.dispose()
+
+    def matches(self, candidate: BrowserElement) -> bool:
+        if self.handle is not None:
+            return (isinstance(candidate, PlaywrightElement)
+                    and candidate._locator.evaluate("(el, observed) => el === observed",
+                                                    self.handle, timeout=1000) is True)
+        if isinstance(self.button, ActiveCdpElement):
+            return (isinstance(candidate, ActiveCdpElement)
+                    and candidate.session_identity() == self.button.session_identity())
+        return candidate is self.button
 
 
 class PilotLockError(LiveExecutionDisabledError):
@@ -5769,14 +5805,18 @@ class BaseBrowserExecutionAdapter:
         patterns: Sequence[str],
         *,
         pre_click_alerts: Optional[frozenset[str]] = None,
+        strict_refund: bool = False,
     ) -> Optional[tuple[str, str]]:
         """Detect explicit rejection/error banners ONLY (NEVER scan unconstrained betslip text!)."""
+        def visible_texts(selector):
+            nodes = refund_nodes(self._driver, selector) if strict_refund else self._driver.query_all(selector)
+            for el in nodes:
+                visible = refund_visible(el) if strict_refund else el.is_visible()
+                if visible:
+                    yield _norm_text(refund_text(el, inner=True) if strict_refund else el.inner_text())
+
         for sel in banner_selectors:
-            els = self._driver.query_all(sel)
-            for el in els:
-                if not el.is_visible():
-                    continue
-                txt = _norm_text(el.inner_text())
+            for txt in visible_texts(sel):
                 if not txt:
                     continue
                 low = txt.casefold()
@@ -5789,11 +5829,7 @@ class BaseBrowserExecutionAdapter:
         for sel in _GENERIC_ALERT_SELECTORS:
             if sel in banner_selectors:
                 continue
-            els = self._driver.query_all(sel)
-            for el in els:
-                if not el.is_visible():
-                    continue
-                txt = _norm_text(el.inner_text())
+            for txt in visible_texts(sel):
                 if not txt:
                     continue
                 low = txt.casefold()
@@ -6875,18 +6911,23 @@ class BaseBrowserExecutionAdapter:
         *,
         observed_at: float,
         require_present: bool = False,
+        check_budget: Callable[[], None] | None = None,
     ) -> Optional[TicketIdCancelledProof]:
         if uses_pilot_refund_contract(self._bookmaker):
             union = ",".join((*self._selectors.open_ticket_row, *self._selectors.ticket_receipt))
-            snapshots = refund_ticket_snapshots(self._driver, union, self._bookmaker, ticket_id)
+            snapshots = refund_ticket_snapshots(self._driver, union, self._bookmaker, ticket_id,
+                                                require_present=require_present, check_budget=check_budget)
             if not snapshots and not require_present:
                 return None
             if len(snapshots) != 1:
                 raise StornoConfirmationError("refund_conflict")
             row, attr = snapshots[0]
-            if active_refund_ticket(row, attr):
+            # A pending or contradictory child must not be re-read as a
+            # cancellation during the very same observation.
+            visible_status = refund_field(row, TICKET_STATUS_SUBSELECTORS)
+            if active_refund_ticket(row, attr, visible_status=visible_status):
                 return None
-            proof = self._pilot_cancelled_proof(row, attr, ticket_id, observed_at)
+            proof = self._pilot_cancelled_proof(row, attr, ticket_id, observed_at, visible_status)
             if proof is None:
                 status = attr("data-ticket-status") or attr("data-status")
                 if (parse_ticket_status(status) == TicketReadStatus.CANCELLED
@@ -6943,8 +6984,7 @@ class BaseBrowserExecutionAdapter:
         except (ExecutionError, ValueError, TypeError):
             return None
 
-    def _pilot_cancelled_proof(self, row, attr, ticket_id, observed_at):
-        visible_status = refund_field(row, TICKET_STATUS_SUBSELECTORS)
+    def _pilot_cancelled_proof(self, row, attr, ticket_id, observed_at, visible_status):
         raw_status = attr("data-ticket-status") or attr("data-status") or visible_status or ""
         if parse_ticket_status(raw_status) != TicketReadStatus.CANCELLED:
             return None
@@ -7520,13 +7560,16 @@ class BaseBrowserExecutionAdapter:
         last_wall = now
 
         def click_budget(button: BrowserElement, *, confirm: bool, selector: Optional[str],
-                         before: Optional[bytes]) -> int | StornoResult:
+                         before: Optional[bytes], phase_until: float | None = None) -> int | StornoResult:
             """Check after the screenshot. Only a blocked first press proves zero clicks."""
             nonlocal last_wall
             if deadline is None:
                 return click_timeout_ms
             current = self._now(now_ts)
-            remaining = max(0., min(deadline - max(last_wall, current), deadline - now - (time.monotonic() - entered)))
+            mono = time.monotonic()
+            remaining = max(0., min(deadline - max(last_wall, current), deadline - now - (mono - entered)))
+            if phase_until is not None:
+                remaining = min(remaining, max(0., phase_until - mono))
             budget = min(click_timeout_ms, int(remaining * 1000))
             if not math.isfinite(current) or current < last_wall:
                 reason = "storno_clock_rollback"
@@ -7660,30 +7703,7 @@ class BaseBrowserExecutionAdapter:
                 mark_click=True,
             )
 
-            detached_reads = 0
-
-            def read_ticket(until: float, *, require_present: bool = False) -> Optional[TicketIdCancelledProof]:
-                """Only re-enumerate a detached DOM read. Never retry an action."""
-                nonlocal detached_reads
-                if not pilot:
-                    return self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(observation_override))
-                while True:
-                    if detached_reads:
-                        check_observation_budget(until)
-                    try:
-                        proof = self._extract_ticket_id_cancelled_proof(
-                            clean_tid, observed_at=self._now(observation_override), require_present=require_present,
-                        )
-                    except RefundNodeDetached:
-                        detached_reads += 1
-                        if detached_reads > 2 or deadline is None:
-                            raise BrowserDriverError("storno_observation_unresolved") from None
-                        remaining = check_observation_budget(until)
-                        self._driver.wait_ms(int(min(self._poll_interval_s, remaining) * 1000))
-                    else:
-                        if detached_reads:
-                            check_observation_budget(until)
-                        return proof
+            refreshes = 0
 
             def check_observation_budget(until: float) -> float:
                 nonlocal last_wall
@@ -7691,51 +7711,146 @@ class BaseBrowserExecutionAdapter:
                 mono = time.monotonic()
                 if deadline is None or not math.isfinite(current) or current < last_wall:
                     raise BrowserDriverError("storno_observation_unresolved")
-                remaining = min(until - mono, deadline - current, deadline - now - (mono - entered))
+                ticket_remaining = min(deadline - current, deadline - now - (mono - entered))
+                if ticket_remaining <= 0:
+                    raise _StornoWindowExpired()
+                remaining = min(until - mono, ticket_remaining)
                 if remaining <= 0:
                     raise BrowserDriverError("storno_observation_unresolved")
                 last_wall = current
                 return remaining
 
+            def observe(until: float, read: Callable):
+                """Discard an entire incomplete observation. No actions in read()."""
+                nonlocal refreshes
+                if not pilot:
+                    return read()
+                while True:
+                    if refreshes:
+                        check_observation_budget(until)
+                    try:
+                        result = read()
+                    except (RefundNodeDetached, RefundRowsEmpty):
+                        if refreshes >= 2 or deadline is None:
+                            raise BrowserDriverError("storno_observation_unresolved") from None
+                        refreshes += 1
+                        remaining = check_observation_budget(until)
+                        self._driver.wait_ms(int(min(self._poll_interval_s, remaining) * 1000))
+                        continue
+                    if refreshes:
+                        check_observation_budget(until)
+                    return result
+
+            def read_ticket(until: float, *, require_present: bool = False):
+                if not pilot:
+                    return self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(observation_override))
+
+                def check_row():
+                    if deadline is not None:
+                        check_observation_budget(until)
+                    elif time.monotonic() >= until:
+                        raise BrowserDriverError("storno_observation_unresolved")
+
+                return self._extract_ticket_id_cancelled_proof(
+                    clean_tid, observed_at=self._now(observation_override), require_present=require_present,
+                    check_budget=check_row,
+                )
+
+            def rejection():
+                return self._inspect_error_banner(
+                    self._selectors.storno_error_banner, self._selectors.storno_reject_patterns,
+                    pre_click_alerts=pre_storno_alerts, strict_refund=pilot,
+                )
+
+            def check_session():
+                fresh = self.check_session_health(observed_at=self._now(now_ts), record_audit=False)
+                if not fresh.healthy:
+                    raise BrowserDriverError("storno_session_unverified")
+
+            def recheck_arm():
+                guard.assert_armed(
+                    bookmaker=self._bookmaker, operation="cancel_leg_online",
+                    stake_eur=exp_refund_cents // 100 if exp_refund_cents and exp_refund_cents % 100 == 0 else None,
+                    now_ts=self._now(now_ts),
+                )
+
             # 7. Handle confirmation modal if present (click confirmation ONCE; ZERO retry!).
+            observed_rejection = None
             if self._selectors.storno_confirm_button:
                 conf_deadline = time.monotonic() + min(3.0, float(confirm_timeout_s))
                 conf_sel = ",".join(self._selectors.storno_confirm_button)
+                target: _ConfirmationTarget | None = None
+                binding_required = False
 
                 def visible_confirmations() -> list[BrowserElement]:
+                    nonlocal target
                     # CSS union deduplicates DOM nodes; in-memory drivers can repeat the same wrapper.
                     visible = []
-                    for el in self._driver.query_all(conf_sel):
-                        if el.is_visible() and not any(el is prior for prior in visible):
+                    nodes = refund_nodes(self._driver, conf_sel) if pilot else self._driver.query_all(conf_sel)
+                    for el in nodes:
+                        try:
+                            shown = refund_visible(el) if pilot else el.is_visible()
+                        except RefundNodeDetached:
+                            # Keep only identity for comparison. An unreadable
+                            # first candidate cannot authorize its replacement.
+                            if target is None:
+                                target = _ConfirmationTarget(visible[0] if visible else el)
+                            raise
+                        if shown and not any(el is prior for prior in visible):
                             visible.append(el)
                             if len(visible) == 2:
                                 break
                     return visible
 
+                def bind_confirmation(button, *, final=False):
+                    nonlocal target, binding_required
+                    changed = target is not None and not target.matches(button)
+                    if changed and (final or not refreshes):
+                        raise BrowserDriverError("storno_confirm_target_changed")
+                    if target is None or changed:
+                        target = _ConfirmationTarget(button)
+                    # A different control cannot inherit the original trigger's
+                    # authority. It needs its own explicit, exact ticket binding.
+                    binding_required |= changed
+                    attr = refund_attributes(button)
+                    tid = attr("data-ticket-id")
+                    if ((binding_required and tid != clean_tid) or tid not in (None, clean_tid)
+                            or attr("data-id") not in (None, clean_tid)
+                            or attr("data-bookmaker") not in (None, self._bookmaker)
+                            or refund_field(button, TICKET_ID_SUBSELECTORS) not in (None, clean_tid)
+                            or attr("disabled") is not None or (attr("aria-disabled") or "").strip().lower() == "true"):
+                        raise BrowserDriverError("storno_confirm_target_unverified")
+                    binding_required |= tid is not None
+                    return _norm_text(refund_text(button, inner=True))
+
+                def read_confirmation():
+                    candidates = visible_confirmations()
+                    if len(candidates) > 1 or (candidates and not pilot):
+                        return candidates, "", True, None
+                    label = bind_confirmation(candidates[0]) if candidates else ""
+                    if refreshes:
+                        check_session()
+                        recheck_arm()
+                        check_observation_budget(conf_deadline)
+                    error = rejection()
+                    if error and candidates:
+                        raise StornoConfirmationError("refund_conflict")
+                    if error:
+                        return [], "", True, error
+                    proof = read_ticket(conf_deadline, require_present=bool(candidates))
+                    if proof is not None and candidates:
+                        raise StornoConfirmationError("refund_conflict")
+                    return candidates, label, bool(candidates or proof), None
+
                 conf_els: list[BrowserElement] = []
                 while time.monotonic() < conf_deadline:
-                    conf_els = visible_confirmations()
-                    if len(conf_els) > 1 or (conf_els and not pilot):
-                        break
-                    proof = read_ticket(conf_deadline, require_present=bool(conf_els))
-                    if proof is not None:
-                        if conf_els:
-                            raise StornoConfirmationError("refund_conflict")
-                        break
-                    if (
-                        self._inspect_error_banner(
-                            self._selectors.storno_error_banner,
-                            self._selectors.storno_reject_patterns,
-                            pre_click_alerts=pre_storno_alerts,
-                        )
-                        is not None
-                    ):
-                        if conf_els:
-                            raise StornoConfirmationError("refund_conflict")
-                        break
-                    if conf_els:
+                    conf_els, conf_label, done, observed_rejection = observe(conf_deadline, read_confirmation)
+                    if done:
                         break
                     self._driver.wait_ms(int(self._poll_interval_s * 1000))
+                else:
+                    if refreshes:
+                        raise BrowserDriverError("storno_observation_unresolved")
 
                 if len(conf_els) > 1:
                     unc_seq = self._record_audit(
@@ -7767,17 +7882,7 @@ class BaseBrowserExecutionAdapter:
                         audit_step_seq=unc_seq,
                     )
                 if len(conf_els) == 1:
-                    if detached_reads:
-                        # The modal survived a re-render. Recheck session and
-                        # the original arm guard before touching its target.
-                        fresh = self.check_session_health(observed_at=self._now(now_ts), record_audit=False)
-                        if not fresh.healthy:
-                            raise BrowserDriverError("storno_session_unverified")
-                        guard.assert_armed(
-                            bookmaker=self._bookmaker, operation="cancel_leg_online",
-                            stake_eur=exp_refund_cents // 100 if exp_refund_cents and exp_refund_cents % 100 == 0 else None,
-                            now_ts=self._now(now_ts),
-                        )
+                    if pilot and deadline is not None:
                         check_observation_budget(conf_deadline)
                     conf_btn = conf_els[0]
                     conf_xy, conf_xy_err = self._prepare_click_target(conf_btn)
@@ -7810,17 +7915,27 @@ class BaseBrowserExecutionAdapter:
                             session_health=health,
                             audit_step_seq=unc_seq,
                         )
-                    conf_label = _norm_text(conf_btn.inner_text())
+                    if not pilot:
+                        conf_label = _norm_text(conf_btn.inner_text())
                     before_conf_png = self._safe_screenshot()
                     dispatching = False
                     late_hit = None
                     try:
+                        # The prepared target is now fixed. Even a typed
+                        # detachment here is terminal; never re-prepare it.
+                        if refreshes:
+                            check_session()
+                            if read_ticket(conf_deadline, require_present=True) is not None or rejection():
+                                raise BrowserDriverError("storno_confirm_target_unverified")
+                            recheck_arm()
                         current = visible_confirmations()
                         if len(current) != 1:
                             raise BrowserDriverError(f"storno_confirm_changed:{len(current)}")
                         # Never adopt the new wrapper. PW revalidates the original union locator
                         # against its pinned node; CDP additionally needs membership by node ID.
-                        if isinstance(conf_btn, ActiveCdpElement):
+                        if pilot:
+                            same = bind_confirmation(current[0], final=True) == conf_label
+                        elif isinstance(conf_btn, ActiveCdpElement):
                             same = isinstance(current[0], ActiveCdpElement) and current[0]._node_id == conf_btn._node_id
                         else:
                             same = isinstance(conf_btn, PlaywrightElement) or current[0] is conf_btn
@@ -7830,7 +7945,8 @@ class BaseBrowserExecutionAdapter:
                             # Only this check resets and captures the post-screenshot interception.
                             late_hit = self._last_hit_error
                             raise BrowserDriverError("storno_confirm_target_changed")
-                        confirm_ms = click_budget(conf_btn, confirm=True, selector=conf_sel, before=before_conf_png)
+                        confirm_ms = click_budget(conf_btn, confirm=True, selector=conf_sel, before=before_conf_png,
+                                                  phase_until=conf_deadline if pilot else None)
                         if isinstance(confirm_ms, StornoResult):
                             return confirm_ms
                         if pilot and time.monotonic() >= conf_deadline:
@@ -7903,24 +8019,34 @@ class BaseBrowserExecutionAdapter:
             cancelled_proof: Optional[TicketIdCancelledProof] = None
             storno_rejection: Optional[tuple[str, str]] = None
             incomplete_receipt = False
+
+            def read_receipt():
+                nonlocal observed_rejection
+                if refreshes:
+                    check_session()
+                error = rejection()
+                if observed_rejection and error != observed_rejection:
+                    raise StornoConfirmationError("refund_conflict")
+                observed_rejection = error
+                proof = read_ticket(proof_deadline)
+                if error and proof is not None:
+                    raise StornoConfirmationError("refund_conflict")
+                return proof, error
+
             while time.monotonic() < proof_deadline:
                 try:
-                    cancelled_proof = read_ticket(proof_deadline)
+                    cancelled_proof, storno_rejection = observe(proof_deadline, read_receipt)
                 except _IncompleteCancellation:
                     # Preserve post-press health and balance diagnostics, but
                     # never resume polling, navigate or release either proof.
                     incomplete_receipt = True
                     break
-                storno_rejection = self._inspect_error_banner(
-                    self._selectors.storno_error_banner,
-                    self._selectors.storno_reject_patterns,
-                    pre_click_alerts=pre_storno_alerts,
-                )
-                if storno_rejection is not None and cancelled_proof is not None:
-                    raise StornoConfirmationError("refund_conflict")
                 if storno_rejection is not None or cancelled_proof is not None:
                     break
                 self._driver.wait_ms(int(self._poll_interval_s * 1000))
+            else:
+                if refreshes:
+                    raise BrowserDriverError("storno_observation_unresolved")
 
             if storno_rejection is not None and cancelled_proof is None:
                 rej_sel, rej_text = storno_rejection
@@ -7966,9 +8092,30 @@ class BaseBrowserExecutionAdapter:
             )
 
             # 9. Verify Proof #2 (ledger_credit_proof): check current page first, then navigate to ledger if needed!
-            ledger_proof = self._read_ledger_credit_proof(
-                clean_tid, observed_at=self._now(observation_override))
             ledger_read = False
+            ledger_deadline = proof_deadline
+            ledger_start = refreshes
+
+            def read_ledger():
+                if refreshes > ledger_start:
+                    check_session()
+                    if rejection() or cancelled_proof is None:
+                        raise StornoConfirmationError("refund_conflict")
+                    # Before navigation the receipt is part of the same view.
+                    # After navigation never go back to reconstruct a proof.
+                    if not ledger_read and read_ticket(proof_deadline) != cancelled_proof:
+                        raise StornoConfirmationError("refund_conflict")
+                    check_observation_budget(ledger_deadline)
+                credit = self._read_ledger_credit_proof(clean_tid, observed_at=self._now(observation_override))
+                empty = ledger_read and credit is None and self._complete_empty_ledger(clean_tid)
+                return credit, empty
+
+            if cancelled_proof is None:
+                # Preserve diagnostics only. A missing or malformed receipt
+                # cannot be repaired by refreshing the ledger.
+                ledger_proof, _ = read_ledger()
+            else:
+                ledger_proof, _ = observe(ledger_deadline, read_ledger)
             if not incomplete_receipt and ledger_proof is None and self._navigate_to_ledger_view(ledger_url):
                 ledger_health = self.check_session_health(
                     observed_at=self._now(now_ts),
@@ -7979,11 +8126,11 @@ class BaseBrowserExecutionAdapter:
                 )
                 if ledger_health.healthy:
                     ledger_read = True
+                    ledger_start = refreshes
                     ledger_deadline = time.monotonic() + min(3.0, max(0.3, float(confirm_timeout_s) / 3.0))
                     while time.monotonic() < ledger_deadline:
-                        ledger_proof = self._read_ledger_credit_proof(
-                            clean_tid, observed_at=self._now(observation_override))
-                        if ledger_proof is not None or self._complete_empty_ledger(clean_tid):
+                        ledger_proof, empty = observe(ledger_deadline, read_ledger)
+                        if ledger_proof is not None or empty:
                             break
                         self._driver.wait_ms(int(self._poll_interval_s * 1000))
 
@@ -8201,6 +8348,8 @@ class BaseBrowserExecutionAdapter:
         except Exception as exc:
             pilot = uses_pilot_refund_contract(self._bookmaker)
             reason = "refund_unbound" if pilot else f"post_storno_poll_exception:{sanitize_text(str(exc))}"
+            if isinstance(exc, _StornoWindowExpired):
+                reason = "storno_window_expired"
             after_exc_png = None if pilot else self._safe_screenshot()
             exc_dom = None if pilot else self._capture_dom_html((*self._selectors.open_ticket_row, *self._selectors.ledger_credit_row))
             unc_seq = None
@@ -8393,8 +8542,9 @@ class BaseBrowserExecutionAdapter:
             if len(rows) == 1:
                 row = rows[0]
                 attr = refund_attributes(row) if pilot else row.get_attribute
+                visible_status = refund_field(row, TICKET_STATUS_SUBSELECTORS) if pilot else None
                 raw_status = (attr("data-ticket-status") or attr("data-status")
-                              or _first_element_text(row, TICKET_STATUS_SUBSELECTORS) or "")
+                              or (visible_status if pilot else _first_element_text(row, TICKET_STATUS_SUBSELECTORS)) or "")
                 row_status = parse_ticket_status(raw_status)
                 row_stake_cents = _parse_int_attr(attr("data-stake-cents"))
                 if row_stake_cents is None:
@@ -8403,7 +8553,7 @@ class BaseBrowserExecutionAdapter:
                 raw_o = attr("data-odds") or _first_element_text(row, TICKET_ODDS_SUBSELECTORS)
                 row_odds = parse_odds_decimal(raw_o) if raw_o else None
                 if pilot and row_status == TicketReadStatus.CANCELLED:
-                    cancelled_proof = self._pilot_cancelled_proof(row, attr, clean_tid, self._now(now_ts))
+                    cancelled_proof = self._pilot_cancelled_proof(row, attr, clean_tid, self._now(now_ts), visible_status)
             if not pilot:
                 cancelled_proof = self._extract_ticket_id_cancelled_proof(clean_tid, observed_at=self._now(now_ts))
             ledger_proof = self._read_ledger_credit_proof(clean_tid, observed_at=self._now(now_ts))

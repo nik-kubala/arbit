@@ -1060,22 +1060,130 @@ class RefundNodeDetached(StornoConfirmationError):
     """A pinned node disappeared before a read; no evidence was obtained."""
 
 
+class RefundRowsEmpty(StornoConfirmationError):
+    """A complete ticket query returned no candidates behind a confirmation."""
+
+
+def _refund_read_failure(exc: Exception, method: str):
+    # Never export driver diagnostics. A timeout, malformed reply or lost
+    # session is not evidence that a specific pinned DOM node disappeared.
+    if exc.args == (f"CDP {method} error: Could not find node with given id",):
+        raise RefundNodeDetached("refund_unbound") from None
+    raise StornoConfirmationError("refund_conflict") from None
+
+
 def _refund_dom_read(driver, method, **params):
     from ..adapters.driver import BrowserDriverError
+    from .cdp import CdpProtocolError
 
     try:
-        return driver._send(method, params)
-    except BrowserDriverError as exc:
-        # A failed serialization, a timeout and a lost session are NOT proof
-        # of detachment. Never propagate the driver's diagnostic.
-        if exc.args == (f"CDP {method} error: Could not find node with given id",):
-            raise RefundNodeDetached("refund_unbound") from None
-        raise StornoConfirmationError("refund_conflict") from None
+        reply = driver._send(method, params)
+    except (BrowserDriverError, CdpProtocolError) as exc:
+        _refund_read_failure(exc, method)
+    if not isinstance(reply, Mapping):
+        raise StornoConfirmationError("refund_conflict")
+    return reply
+
+
+def _refund_cdp_node(row: Any):
+    from ..adapters.driver import ActiveCdpElement
+    from .cdp import _SessionNode
+
+    if isinstance(row, ActiveCdpElement):
+        return row._driver, row._node_id
+    if isinstance(row, _SessionNode):
+        return row._scope, row._resolve_single_node_id()
+    return None
+
+
+def _refund_html(node) -> str:
+    driver, node_id = node
+    html = _refund_dom_read(driver, "DOM.getOuterHTML", nodeId=node_id).get("outerHTML")
+    if type(html) is not str or not html or len(html) > 65536:
+        raise StornoConfirmationError("refund_conflict")
+    return html
+
+
+def refund_text(row: Any, *, inner: bool = False) -> str:
+    """Read without the drivers' empty-string and alternate-text fallbacks."""
+    from ..adapters.driver import ActiveCdpElement, BrowserDriverError, PlaywrightElement, _html_to_text
+    from .cdp import _HtmlTextExtractor
+
+    node = _refund_cdp_node(row)
+    if node and isinstance(row, ActiveCdpElement):
+        if inner:
+            try:
+                text = row.inner_text()
+            except BrowserDriverError as exc:
+                _refund_read_failure(exc, "DOM.resolveNode")
+            # The active driver also returns "" for a non-string reply.
+            if not text and _html_to_text(_refund_html(node), inner_mode=False).strip():
+                raise StornoConfirmationError("refund_conflict")
+        else:
+            text = _html_to_text(_refund_html(node), inner_mode=False)
+    elif node:
+        parser = _HtmlTextExtractor(preserve_block_newlines=inner)
+        parser.feed(_refund_html(node))
+        parser.close()
+        # Match _SessionNode: preserve controls that splitlines() would erase.
+        text = "".join(parser._parts).strip(" \r\n") if inner else parser.get_text()
+    elif isinstance(row, PlaywrightElement) and hasattr(row, "_locator"):
+        loc = row._locator
+        text = loc.inner_text(timeout=2000) if inner else loc.text_content(timeout=2000)
+    else:
+        text = row.inner_text() if inner else row.text_content()
+    if type(text) is not str:
+        raise StornoConfirmationError("refund_conflict")
+    return text
+
+
+def refund_visible(row: Any) -> bool:
+    """A read failure cannot hide a conflicting dialog or prove visibility."""
+    from ..adapters.driver import PlaywrightElement
+
+    node = _refund_cdp_node(row)
+    if not node:
+        if isinstance(row, PlaywrightElement) and hasattr(row, "_locator"):
+            row = row._locator
+        visible = row.is_visible()
+        if type(visible) is not bool:
+            raise StornoConfirmationError("refund_conflict")
+        return visible
+    driver, node_id = node
+    attrs = _refund_dom_read(driver, "DOM.getAttributes", nodeId=node_id).get("attributes")
+    if type(attrs) is not list or len(attrs) % 2 or not all(type(a) is str for a in attrs):
+        raise StornoConfirmationError("refund_conflict")
+    if any(key.lower() == "hidden" for key in attrs[::2]):
+        return False
+    styles = _refund_dom_read(driver, "CSS.getComputedStyleForNode", nodeId=node_id).get("computedStyle")
+    if type(styles) is not list:
+        raise StornoConfirmationError("refund_conflict")
+    values = {}
+    for item in styles:
+        if not isinstance(item, Mapping) or type(item.get("name")) is not str or type(item.get("value")) is not str:
+            raise StornoConfirmationError("refund_conflict")
+        key = item["name"].lower()
+        if key in ("display", "visibility", "opacity"):
+            if key in values or not item["value"].strip():
+                raise StornoConfirmationError("refund_conflict")
+            values[key] = item["value"].strip().lower()
+    if len(values) != 3:
+        raise StornoConfirmationError("refund_conflict")
+    if values["display"] == "none" or values["visibility"] in ("hidden", "collapse"):
+        return False
+    if values["visibility"] != "visible" or not re.fullmatch(r"(?:0(?:\.\d+)?|1(?:\.0+)?)", values["opacity"]):
+        raise StornoConfirmationError("refund_conflict")
+    if float(values["opacity"]) == 0:
+        return False
+    box = _refund_dom_read(driver, "DOM.getBoxModel", nodeId=node_id).get("model")
+    quad = (box.get("border") or box.get("content")) if isinstance(box, Mapping) else None
+    if (type(quad) is not list or len(quad) != 8
+            or any(type(n) not in (int, float) or not math.isfinite(n) for n in quad)):
+        raise StornoConfirmationError("refund_conflict")
+    return max(quad[::2]) > min(quad[::2]) and max(quad[1::2]) > min(quad[1::2])
 
 
 def refund_attributes(row: Any) -> Callable[[str], str | None]:
-    from ..adapters.driver import ActiveCdpElement
-
     # Driver wrappers and CDP normally conflate a failed get_attribute with
     # an absent field. Never retry a failed snapshot one attribute at a time.
     if hasattr(row, "_first_element"):  # ReadOnlyDriverPageView
@@ -1084,11 +1192,8 @@ def refund_attributes(row: Any) -> Callable[[str], str | None]:
     if serialize is None:
         # A native Playwright locator raises on read failure.
         return row.get_attribute
-    if isinstance(row, ActiveCdpElement):
-        # ActiveCdpElement.outer_html() maps all protocol errors to "".
-        html = _refund_dom_read(row._driver, "DOM.getOuterHTML", nodeId=row._node_id).get("outerHTML")
-    else:
-        html = serialize()
+    node = _refund_cdp_node(row)
+    html = _refund_html(node) if node else serialize()
     if type(html) is not str or not html or len(html) > 65536:
         raise StornoConfirmationError("refund_conflict")
     parser = _RowAttributes()
@@ -1119,7 +1224,15 @@ def refund_nodes(scope: Any, selector: str) -> list[Any]:
     if isinstance(scope, ReadOnlyDriverPageView):
         scope = scope._driver
     if isinstance(scope, ActiveCdpPageDriver):
-        reply = scope._read_document("DOM.querySelectorAll", selector=selector)
+        # _read_document can silently refresh a stale root mid-observation.
+        root = scope._root_node_id()
+        if type(root) is not int or root <= 0:
+            raise StornoConfirmationError("refund_conflict")
+        try:
+            reply = _refund_dom_read(scope, "DOM.querySelectorAll", nodeId=root, selector=selector)
+        except RefundNodeDetached:
+            scope._invalidate_doc_cache()
+            raise
         return [ActiveCdpElement(scope, n) for n in _refund_node_ids(reply)]
     if isinstance(scope, ActiveCdpElement):
         reply = _refund_dom_read(scope._driver, "DOM.querySelectorAll", nodeId=scope._node_id, selector=selector)
@@ -1130,11 +1243,11 @@ def refund_nodes(scope: Any, selector: str) -> list[Any]:
         if type(root) is not int or root <= 0:
             raise StornoConfirmationError("refund_conflict")
         parent = scope._resolve_single_node_id() if isinstance(scope, _SessionNode) else root
-        reply = frame._send("DOM.querySelectorAll", {"nodeId": parent, "selector": selector})
+        reply = _refund_dom_read(frame, "DOM.querySelectorAll", nodeId=parent, selector=selector)
         return [_SessionNode(frame, root, n) for n in _refund_node_ids(reply)]
     # Playwright driver query_all() treats count errors as an empty result,
     # including failures while looking for contradictory child fields.
-    wrapped = isinstance(scope, (PlaywrightPageDriver, PlaywrightElement))
+    wrapped = isinstance(scope, PlaywrightPageDriver) or (isinstance(scope, PlaywrightElement) and hasattr(scope, "_locator"))
     if wrapped:
         scope = scope._page if isinstance(scope, PlaywrightPageDriver) else scope._locator
     elif hasattr(scope, "session_nodes") or hasattr(scope, "query_all"):
@@ -1150,6 +1263,8 @@ def refund_nodes(scope: Any, selector: str) -> list[Any]:
 
 
 def refund_field(row: Any, selectors: Sequence[str]) -> str | None:
+    from .selectors import TICKET_ID_SUBSELECTORS, TICKET_STATUS_SUBSELECTORS
+
     # Never choose the first of several different DOM fields. A selector
     # union returns a single node once, even when it matches several aliases.
     fields = refund_nodes(row, ",".join(selectors))
@@ -1157,9 +1272,17 @@ def refund_field(row: Any, selectors: Sequence[str]) -> str | None:
         return None
     if len(fields) != 1:
         raise StornoConfirmationError("refund_conflict")
-    value = fields[0].text_content()
-    if type(value) is not str or not value.strip():
+    value = refund_text(fields[0])
+    if not value.strip() or not refund_visible(fields[0]):
         raise StornoConfirmationError("refund_conflict")
+    if selectors == TICKET_ID_SUBSELECTORS:
+        attr = refund_attributes(fields[0])
+        if any(attr(k) not in (None, value) for k in ("data-ticket-id", "data-id")):
+            raise StornoConfirmationError("refund_conflict")
+    if selectors == TICKET_STATUS_SUBSELECTORS:
+        # Only display spacing is cosmetic. Identifiers, native attributes,
+        # times and other evidence retain their exact representation.
+        return re.sub(r"[ \t\r\n\u00a0\u202f\u2009]+", " ", value).strip(" ")
     return value
 
 
@@ -1169,14 +1292,19 @@ def refund_collision(identifier: str, *aliases: str | None) -> bool:
 
 
 def refund_ticket_snapshots(
-    scope: Any, selector: str, bookmaker: str, ticket_id: str,
+    scope: Any, selector: str, bookmaker: str, ticket_id: str, *, require_present: bool = False,
+    check_budget: Callable[[], None] | None = None,
 ) -> list[tuple[Any, Callable[[str], str | None]]]:
     """Retain the exact attributes checked during enumeration, including status."""
     from .selectors import TICKET_ID_SUBSELECTORS
 
     candidates = refund_nodes(scope, selector)
+    if require_present and not candidates:
+        raise RefundRowsEmpty("refund_unbound")
     matched = []
     for row in candidates:
+        if check_budget is not None:
+            check_budget()
         if any(row is prior for prior, _ in matched):
             continue
         attr = refund_attributes(row)
@@ -1188,22 +1316,21 @@ def refund_ticket_snapshots(
             # Duplicated/empty child labels on a demonstrably different
             # ticket need not block cancellation. Still inspect every child,
             # including hidden aliases and text; a failed read is terminal.
-            content = row.text_content()
-            if (refund_collision(ticket_id, tid) or type(content) is not str
-                    or _mentions(ticket_id, content)):
+            if refund_collision(ticket_id, tid) or _mentions(ticket_id, refund_text(row)):
                 raise StornoConfirmationError("refund_conflict")
         fields = refund_nodes(row, ",".join(TICKET_ID_SUBSELECTORS))
         if not foreign and (matched or len(fields) > 1):
             raise StornoConfirmationError("refund_conflict")
         for child in fields:
-            text = child.text_content()
+            text = refund_text(child)
             alias = refund_attributes(child)
-            if (type(text) is not str or (text.strip() not in ("", tid) if foreign else text != tid)
-                    or any(alias(k) not in (None, tid) for k in ("data-ticket-id", "data-id"))):
+            if ((text.strip() not in ("", tid) if foreign else text != tid)
+                    or any(alias(k) not in (None, tid) for k in ("data-ticket-id", "data-id"))
+                    or (not foreign and not refund_visible(child))):
                 raise StornoConfirmationError("refund_conflict")
         if foreign:
             continue
-        if not row.is_visible() or attr("data-bookmaker") not in (None, bookmaker):
+        if attr("data-bookmaker") not in (None, bookmaker) or not refund_visible(row):
             raise StornoConfirmationError("refund_conflict")
         matched.append((row, attr))
     return matched
@@ -1213,12 +1340,13 @@ def refund_ticket_rows(scope: Any, selector: str, bookmaker: str, ticket_id: str
     return [row for row, _ in refund_ticket_snapshots(scope, selector, bookmaker, ticket_id)]
 
 
-def active_refund_ticket(row: Any, attr: Callable) -> bool:
+def active_refund_ticket(row: Any, attr: Callable, *, visible_status=...) -> bool:
     """Only consistent, explicit active labels can authorize either storno press."""
     from .selectors import CANCELLATION_REF_SUBSELECTORS, TICKET_STATUS_SUBSELECTORS
 
-    labels = [v for v in (attr("data-ticket-status"), attr("data-status"),
-                          refund_field(row, TICKET_STATUS_SUBSELECTORS)) if v is not None]
+    if visible_status is ...:
+        visible_status = refund_field(row, TICKET_STATUS_SUBSELECTORS)
+    labels = [v for v in (attr("data-ticket-status"), attr("data-status"), visible_status) if v is not None]
     # The display parser groups pending tickets with open tickets. A pending
     # status cannot authorize a press.
     if not labels or any(re.match(r"pending|[čc]ak", v, re.I) for v in labels):
@@ -1366,12 +1494,15 @@ def ledger_selector(selectors: Sequence[str], ticket_rows: Sequence[str] = ()) -
     # Also inspect text on otherwise unclassified ticket rows. Ticket selectors
     # exclude only this catch-all, never explicit ledger or reversal signals.
     unclassified = "[data-ticket-id]" + "".join(f":not({s})" for s in ticket_rows)
-    # A standalone UI button can also have data-id / data-state. Keep it
-    # in the collision scan below; any accounting marker still takes priority.
-    generic_button = ("button:not([data-ticket-id],[data-bookmaker],[data-status],[data-direction],"
-                      "[data-entry-type],[data-tx-type],[data-amount],[data-amount-cents],[data-currency])")
+    # Keep navigation controls in the collision scan. An accounting marker
+    # always wins, even on a hidden control.
+    generic_control = (":is(button,a[href]:not([hidden],[aria-label],[title],[data-state],[class],"
+                       "[data-kind],[data-type],[data-confirmed-at],[data-cancellation-ref],[data-storno-ref],"
+                       "[data-evidence-type],[aria-busy],[data-has-more],[data-ledger-empty]))"
+                       ":not([data-ticket-id],[data-bookmaker],[data-status],[data-direction],"
+                       "[data-entry-type],[data-tx-type],[data-amount],[data-amount-cents],[data-currency])")
     candidates = (*selectors, ".ledger-row", unclassified, *(f"[{k}]" for k in identifiers),
-                  f"[data-id]:not({generic_button})", f"[data-state]:not({generic_button})",
+                  f"[data-id]:not({generic_control})", f"[data-state]:not({generic_control})",
                   *(f'[data-status="{s}" i]' for s in statuses),
                   "[data-has-more=true]", '[data-ledger-empty="true"]')
     return ",".join(dict.fromkeys(candidates))
@@ -1395,7 +1526,10 @@ def complete_empty_ledger(scope: Any, spec: Any, bookmaker: str, ticket_id: str)
     # Re-check the whole union. A successful empty-panel lookup cannot repair
     # a failed or incomplete read of the other rows.
     rows = refund_nodes(scope, refund_selector(spec))
-    return len(rows) == 1 and rows[0].is_visible() and _empty_panel(refund_attributes(rows[0]), bookmaker, ticket_id)
+    if len(rows) != 1 or not refund_visible(rows[0]) or not _empty_panel(refund_attributes(rows[0]), bookmaker, ticket_id):
+        return False
+    _check_credit_mentions(scope, spec, None, ticket_id, rows)
+    return True
 
 
 def _mentions(identifier: str, text: str) -> bool:
@@ -1403,7 +1537,7 @@ def _mentions(identifier: str, text: str) -> bool:
     return re.search(token, text.casefold()) is not None
 
 
-def _check_credit_mentions(scope: Any, spec: Any, entry: str, ticket_id: str, scanned: Sequence[Any]) -> None:
+def _check_credit_mentions(scope: Any, spec: Any, entry: str | None, ticket_id: str, scanned: Sequence[Any]) -> None:
     from .selectors import LEDGER_ENTRY_ID_SUBSELECTORS
 
     # Ticket summaries and arbitrary status labels are never proof. They can
@@ -1416,13 +1550,25 @@ def _check_credit_mentions(scope: Any, spec: Any, entry: str, ticket_id: str, sc
         if any(row is prior for prior in scanned):
             continue
         attr = refund_attributes(row)
-        texts = (row.inner_text(), row.text_content(), attr("data-status") or "", attr("data-state") or "")
-        if (refund_collision(entry, attr("data-id"), attr("data-ticket-id"),
-                             refund_field(row, LEDGER_ENTRY_ID_SUBSELECTORS))
-                or any(type(text) is not str or _mentions(entry, text) for text in texts)
-                or (attr("data-state") or "").strip().casefold() in REVERSED_CREDIT_STATUSES | PENDING_CREDIT_STATUSES
+        # CSS equality cannot see padded statuses. Folding is a veto only;
+        # neither a complete empty panel nor a credit can override it.
+        statuses = (attr("data-status") or "", attr("data-state") or "")
+        if any(s.strip().casefold() in REVERSED_CREDIT_STATUSES | PENDING_CREDIT_STATUSES for s in statuses):
+            raise StornoConfirmationError("refund_conflict")
+        texts = (refund_text(row, inner=True), refund_text(row), *statuses)
+        if attr("href") is not None and attr("data-id") is not None:
+            # Only plain navigation labels are known to be unrelated. No
+            # descendants (including hidden ones), amount or status prose.
+            if (refund_nodes(row, "*") or texts[1].strip().casefold() not in
+                    {"menu", "home", "settings", "help", "domov", "nastavenia", "pomoc"}):
+                raise StornoConfirmationError("refund_conflict")
+            texts += (attr("href"), attr("data-id"))
+        child_entry = refund_field(row, LEDGER_ENTRY_ID_SUBSELECTORS)
+        if ((entry is None and child_entry is not None)
+                or (entry is not None and (refund_collision(entry, attr("data-id"), attr("data-ticket-id"), child_entry)
+                                           or any(_mentions(entry, text) for text in texts)))
                 or (attr("data-ticket-id") != ticket_id and
-                    (refund_collision(ticket_id, attr("data-id")) or any(_mentions(ticket_id, t) for t in texts)))):
+                    (refund_collision(ticket_id, attr("data-id"), child_entry) or any(_mentions(ticket_id, t) for t in texts)))):
             raise StornoConfirmationError("refund_conflict")
 
 
@@ -1445,17 +1591,15 @@ def scan_refund_rows(scope: Any, spec: Any, *, bookmaker: str, ticket_id: str, o
             seen.add(id(row))
             attr = refund_attributes(row)
             if attr("data-ledger-empty") == "true":
-                if empty or match is not None or not row.is_visible() or not _empty_panel(attr, bookmaker, ticket_id):
+                if empty or match is not None or not refund_visible(row) or not _empty_panel(attr, bookmaker, ticket_id):
                     raise StornoConfirmationError("refund_conflict")
                 empty = True
                 continue
             if (attr("data-ledger-complete") not in (None, "true")
                     or any(attr(k) not in (None, "false") for k in ("data-has-more", "aria-busy"))):
                 raise StornoConfirmationError("refund_conflict")
-            raw = row.inner_text()
-            content = row.text_content()
-            if type(raw) is not str or type(content) is not str:
-                raise StornoConfirmationError("refund_conflict")
+            raw = refund_text(row, inner=True)
+            content = refund_text(row)
             desc = refund_field(row, LEDGER_DESCRIPTION_SUBSELECTORS) or raw
             visible = refund_field(row, LEDGER_TICKET_ID_SUBSELECTORS)
             visible_entry = refund_field(row, LEDGER_ENTRY_ID_SUBSELECTORS)
@@ -1477,7 +1621,7 @@ def scan_refund_rows(scope: Any, spec: Any, *, bookmaker: str, ticket_id: str, o
                 other_entries.add(visible_entry)
                 other_text.extend((raw, desc, content))
                 continue
-            if empty or match is not None or not row.is_visible():
+            if empty or match is not None or not refund_visible(row):
                 raise StornoConfirmationError("refund_conflict")
             match = pilot_ledger_credit(
                 attr, ticket_id=ticket_id, bookmaker=bookmaker, observed_at=observed_at, description=desc,
