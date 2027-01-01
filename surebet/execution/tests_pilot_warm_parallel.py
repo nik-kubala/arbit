@@ -243,6 +243,7 @@ class _FakeWarmAdapter:
 
         self._last_owned_prepared = PrepareLegResult(
             storno_available=status == AdapterPrepareStatus.READY,
+            storno_deadline_at=now + 240,
             market_id=market_id, selection_id=selection_id,
             ready=(status == AdapterPrepareStatus.READY),
             status=status,
@@ -330,6 +331,8 @@ class _FakeWarmAdapter:
         del pilot_guard
         if not dry_run and not (self._submit_trace.authorize() and self._submit_trace.before_press()):
             raise AssertionError('missing final proof')
+        if not dry_run:
+            self._submit_trace.mark("click_delivered")
         t0 = time.monotonic()
         self.event_log.append(("submit_start" if not dry_run else "dry_submit", self.bookmaker, t0))
         if not dry_run and self.on_submit_start is not None:
@@ -374,8 +377,19 @@ class _FakeWarmAdapter:
             self.on_submit_end(self.bookmaker)
         self.ticket_seq += 1
         prefix = "fortuna" if self.bookmaker == "FortunaSK" else "nike"
+        # Synthetic native response, independent of the broker's submit request.
+        index = 1 if prefix == "fortuna" else 2
+        intent = f"pilot-{audit.attempt_id}:LEG{index}"
+        row = dict(schema="provider_receipt/v1", bookmaker=self.bookmaker, leg=index,
+                   fixture=f"{prefix}-fix-1{self.receipt_suffix}", market_id=f"{prefix}-mkt-1",
+                   selection_id=f"{prefix}-sel-1", outcome="over" if index == 1 else "under",
+                   intent_id=intent, status="accepted", proof_ref=f"offline-{index}",
+                   provider_at=now, observed_at=now, ticket_id=f"TKT-{self.bookmaker}-{self.ticket_seq:03d}",
+                   accepted_cents=prepared.stake_eur * 100, accepted_odds=str(prepared.observed_odds),
+                   accepted_at=now, storno_activated=True, ticket_storno_deadline_at=now+300.)
         return SubmitLegResult(
             status=AdapterSubmitStatus.ACCEPTED,
+            intent_id=intent, provider_receipts=[row], storno_activated=True,
             bookmaker=self.bookmaker,
             dry_run=False,
             observed_at=now,
@@ -589,7 +603,9 @@ def _make_arb_opp(
 def _warm_request(now):
     from .tests_r38_receipts import dispatch_row
     from .tests_live_settlement import lab_row
-    return arb_opp_to_pilot_opportunity(lab_row(dict(dispatch_row(now), actionable_until=now+15)), now_ts=now)
+    opp = arb_opp_to_pilot_opportunity(lab_row(dict(dispatch_row(now), actionable_until=now+15)), now_ts=now)
+    return replace(opp, legs=tuple(replace(l, ticket_storno_deadline_at=now+280) for l in opp.legs),
+                   identity_valid_until=now+20)
 
 
 def _seed_logged_in_sessions(store: PilotStore, now_ts: float) -> None:
@@ -616,6 +632,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
         from unittest.mock import patch
         from .tests_live_settlement import lab_rules
         self.enterContext(lab_rules())
+        self.enterContext(patch("surebet.execution.adapters.submit_trace.APPROVED_STORNO_RESERVE_S", 2))
         self.enterContext(patch.object(EXEC_BROKER.ExecBrokerHandler, "_financial_check", return_value=None))
 
     def test_unverified_receipt_never_publishes_live_readiness(self):
@@ -697,7 +714,9 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                     h._first_accepted = bool(index)
                     h._state_lock = threading.RLock()
                     h._active_audit_session = Mock()
+                    intent = f"pilot-offline:LEG{index+1}"
                     prep = SimpleNamespace(ready=True, bookmaker=book, stake_eur=5, observed_odds=Decimal("2.10"),
+                                           storno_deadline_at=time.time()+30,
                                            market_id="m", selection_id="s")
                     adapter = Mock(_last_owned_prepared=prep, receipt_binding_verified=True)
                     h._prepared_cache = {book: prep}
@@ -711,22 +730,32 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                         trace = adapter._submit_trace
                         if fault != "missing_press":
                             self.assertTrue(trace.authorize() and trace.before_press())
+                            trace.mark("click_delivered")
                         if fault == "old_fill":
                             return SubmitLegResult(AdapterSubmitStatus.ACCEPTED, book, False, time.time(),
                                 ticket_id="ticket", accepted_stake_cents=500, accepted_odds=Decimal("2.10"),
                                 accepted_at=time.time(), fixture="f", market_id="m", selection_id="s",
                                 outcome="home", intent_id="other")
+                        observed = time.time() + {"late": 60, "stale": -1}.get(fault, 0)
+                        row = dict(schema="provider_receipt/v1", bookmaker=book, leg=index+1, fixture="f",
+                                   market_id="m", selection_id="s", outcome="home", intent_id=intent,
+                                   status="rejected", proof_ref="refusal", provider_at=observed, observed_at=observed)
                         return SimpleNamespace(status=AdapterSubmitStatus.REJECTED, bookmaker=book, dry_run=False,
-                            observed_at=time.time() + {"late": 60, "stale": -1}.get(fault, 0),
+                            observed_at=observed, provider_receipts=[row],
                             fixture="f", market_id="m", outcome="home",
                             selection_id={"foreign": "other", "absent": None}.get(fault, "s"),
-                            intent_id="other" if fault == "intent" else "intent",
+                            intent_id="other" if fault == "intent" else intent,
                             ticket_id="ticket" if fault == "ticket" else None)
 
                     adapter.submit_leg.side_effect = refuse
-                    request = dict(leg=f"LEG{index+1}", armed_token=object(), stake_eur=5, expected_odds="2.10",
+                    from .adapters.submit_trace import PressClock, PressDeadline
+                    from dataclasses import asdict
+                    h._press_clock, h._first_limit, h._financial = PressClock(time.time), time.time()+30, None
+                    now = time.time()
+                    limit = PressDeadline(index+1, now+20 if index else None, now+10 if index else None, now+10, now)
+                    request = dict(leg=f"LEG{index+1}", command_id="cmd", stake_eur=5, expected_odds="2.10",
                                    fixture="f", market_id="m", selection_id="s", outcome="home",
-                                   intent_id="intent", press_deadline=time.time() + 10)
+                                   intent_id=intent, press_deadline=asdict(limit))
                     req = dict(attempt_id="offline", dry_run=False, request=request, _proof=lambda: True)
                     out = h._run_bookmaker_op("submit_leg", req, (book,), "offline", h._active_audit_session)
                     self.assertEqual(adapter.submit_leg.call_count, 1)
@@ -1785,7 +1814,7 @@ class TestPilotWarmParallelAndWaterfall(unittest.TestCase):
                 self.assertEqual(len(adapters_a["FortunaSK"].submit_calls), 1)
                 self.assertEqual(len(adapters_a["NikeSK"].submit_calls), 0)
                 self.assertEqual(len(adapters_a["FortunaSK"].cancel_calls), 1)
-                self.assertEqual(adapters_a["FortunaSK"].cancel_calls[0]["deadline"], t_live[0] + 300)
+                self.assertEqual(adapters_a["FortunaSK"].cancel_calls[0]["deadline"], t_live[0] + 240)
                 self.assertEqual(adapters_a["FortunaSK"].cancel_calls[0]["requested_at"], t_live[0])
                 self.assertTrue(res_b.storno_triggered)
                 self.assertTrue(res_b.storno_confirmed)

@@ -330,7 +330,8 @@ class Transport(unittest.TestCase):
         req = PilotSubmitRequest(aid, "execution", "intent", "cmd", LegRole.LEG1, "FortunaSK", 100, "2.10", T0,
                                  **{k: leg[k] for k in ("fixture", "selection_id", "market_id", "outcome")})
         a.browser_proof = lambda _: True
-        a.press_deadline = T0 + 1
+        from .adapters.submit_trace import PressDeadline
+        a.press_deadline = PressDeadline(1, None, None, T0+1, T0)
         for bad in (None, {}, dict(plan, settlement_risk_codes=None)):
             a.pilot_plan = bad
             with self.assertRaises(PilotError):

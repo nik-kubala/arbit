@@ -391,6 +391,12 @@ class SubmissionProof(ProviderOutcomeProof):
     accepted_at: float | None = None
     accepted_cents: int | None = None
     accepted_odds: Any = None
+    schema: str | None = None
+    leg: int | None = None
+    status: str | None = None
+    provider_at: float | None = None
+    storno_activated: bool | None = None
+    ticket_storno_deadline_at: float | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -409,6 +415,12 @@ class Leg1ReceiptProof(ProviderOutcomeProof):
     accepted_at: float
     storno_activated: bool
     ticket_storno_deadline_at: float
+    accepted_cents: int | None = None
+    accepted_odds: str | None = None
+    schema: str | None = None
+    leg: int | None = None
+    status: str | None = None
+    provider_at: float | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -620,6 +632,7 @@ def _event_to_dict(event: EventIdentity | Mapping[str, Any] | None) -> dict[str,
         return {
             **({"pilot_plan": None if ambiguous else event["pilot_plan"]}
                if ambiguous or "pilot_plan" in event else {}),
+            **({"receipt_schema": event["receipt_schema"]} if "receipt_schema" in event else {}),
             "event_id": event.get("event_id", ""),
             "canonical_id": event.get("canonical_id", ""),
             "sport": event.get("sport", ""),
@@ -1339,14 +1352,159 @@ class ExecutionStateMachine:
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
+    def _submit_evidence(self, leg, proof, pressed_at, deadline, now, *, fill=None, direct=True, command_id=None):
+        """Check evidence against the persisted intent, never a repeated RPC request."""
+        from .adapters.provider_receipts import proof_receipt, proof_wire
+        from .adapters.submit_trace import PressDeadline
+
+        schema = (self.snapshot.get("event") or {}).get("receipt_schema")
+        if schema is None and proof is None and pressed_at is None and deadline is None:
+            return {}
+        if schema != "provider_receipt/v1" or type(deadline) is not PressDeadline:
+            raise ExecutionError("Missing submit evidence")
+        self.journal.submit_plan(self.execution_id, self.snapshot)
+        try:
+            wire = proof_wire(proof)
+            row = proof_receipt(wire)
+        except ValueError:
+            raise ExecutionError("Invalid submit proof") from None
+        planned = self.ordered_legs[leg - 1]
+        submitted = self.runtime.get(f"leg{leg}_submitted_at")
+        # A late idempotent ACK is checked at the original commit time. The
+        # journal still compares the entire command digest before replay.
+        if command_id is not None and self.state.value != f"LEG{leg}_SUBMITTING":
+            now = next((e.recorded_at for e in self.journal.list_entries(self.execution_id)
+                        if e.command_id == command_id), now)
+        intent = next((i for i in self.journal.list_intents(self.execution_id) if i.phase == f"LEG{leg}"), None)
+        if (intent is None or intent.intent_id != row.intent_id or intent.bookmaker != row.bookmaker
+                or row.leg != leg or deadline.leg != leg or row.bookmaker != planned.bookmaker
+                or not _same_selection(planned, proof) or row.intent_id != f"{self.execution_id}:LEG{leg}"
+                or not _is_finite_num(submitted) or not _is_finite_num(pressed_at)
+                or not submitted == deadline.journal_max_at <= pressed_at < deadline.press_deadline_at
+                or not pressed_at <= row.provider_at <= row.observed_at <= now
+                or direct and now >= submitted + 15
+                or (fill is None) != (row.status == "rejected")):
+            raise ExecutionError("Unbound submit proof")
+        if fill is not None:
+            ticket, cents, odds, at = fill
+            if (row.ticket_id != ticket or row.accepted_cents != cents or not _is_strict_int(cents)
+                    or parse_price_fraction(row.accepted_odds) != parse_price_fraction(odds)
+                    or _parse_stored_price(intent.price) is None
+                    or parse_price_fraction(row.accepted_odds) < _parse_stored_price(intent.price)
+                    or not pressed_at <= row.accepted_at == at
+                    or leg == 1 and row.ticket_storno_deadline_at <= now):
+                raise ExecutionError("Unbound fill")
+        return {"provider_proof": wire, "pressed_at": pressed_at, "press_deadline": asdict(deadline)}
+
+    def verify_receipts(self, entries, intents):
+        """Rebind persisted decisions to their intent, press and original protection on restart."""
+        from .adapters.provider_receipts import provider_proof, proof_receipt
+        from .adapters.submit_trace import PressDeadline
+        if self.snapshot["event"]["receipt_schema"] != "provider_receipt/v1":
+            raise ExecutionError("Unknown receipt schema")
+        seen = set()
+        for index, entry in enumerate(entries):
+            payload = entry.payload
+            kind = entry.command_kind
+            if kind not in {"LEG1_CONFIRM", "LEG1_CAP", "LEG1_REJECT", "LEG2_CONFIRM", "LEG2_REJECT",
+                            "RECONCILE_LEG1", "RECONCILE_LEG2", "LEG1_UNCERTAIN", "LEG2_UNCERTAIN"}:
+                continue
+            history = kind.startswith("RECONCILE_")
+            phase = kind[-4:] if history else kind[:4]
+            leg = int(phase[-1])
+            intent = intents[phase]
+            original = next(e for e in entries if e.seq == intent.created_seq)
+            if (original.command_kind != f"{phase}_PRE_SUBMIT_INTENT"
+                    or original.payload_sha256 != intent.payload_sha256
+                    or original.recorded_at != self.runtime[f"leg{leg}_submitted_at"]):
+                raise ExecutionError("Invalid submit intent")
+            if kind.endswith("_UNCERTAIN"):
+                if "pending_delivery" in payload:
+                    self._pending_press(leg, payload["pending_delivery"], entry.recorded_at)
+                continue
+            if history and payload["outcome"] == "manual":
+                continue
+            proof = provider_proof(proof_receipt(payload["proof" if history else "provider_proof"]))
+            rejection = payload["outcome"] == "rejected" if history else kind.endswith("_REJECT")
+            fill = None if rejection else tuple(payload[k] for k in (
+                "ticket_id", "accepted_cents", "accepted_odds", "accepted_at"))
+            if history:
+                previous = entries[index-1]
+                pending = previous.payload["pending_delivery"]
+                if (previous.command_kind != f"{phase}_UNCERTAIN" or proof.observed_at < previous.recorded_at
+                        or fill and proof.ticket_id != pending["ticket_id"]):
+                    raise ExecutionError("Unbound history proof")
+                press = pending
+            else:
+                press = payload
+            deadline = PressDeadline.from_wire(press["press_deadline"], leg=leg)
+            self._submit_evidence(leg, proof, press["pressed_at"], deadline, entry.recorded_at,
+                                  fill=fill, direct=not history)
+            if fill:
+                seen.add(leg)
+                if any(self.runtime[f"leg{leg}_{k}"] != payload[k] for k in (
+                        "ticket_id", "accepted_cents", "accepted_odds", "accepted_at")):
+                    raise ExecutionError("Unbound recorded fill")
+                if leg == 1:
+                    prepared = original.payload["prepared_deadline_at"]
+                    check = self._record_leg1_acceptance(
+                        {"leg1_prepared_deadline_at": prepared}, *fill, payload.get("storno_activated"),
+                        payload.get("ticket_storno_deadline_at"), reconciliation=proof if history else None,
+                        direct=None if history else proof)
+                    if (self.runtime["leg1_prepared_deadline_at"] != prepared
+                            or self.runtime["leg1_protection_source"] != check["leg1_protection_source"]
+                            or self.runtime["leg1_storno_deadline_at"] > check["leg1_storno_deadline_at"]
+                            or self.runtime["leg1_storno_activated"] and not check["leg1_storno_activated"]):
+                        raise ExecutionError("Unbound recorded protection")
+        if seen != {leg for leg in (1, 2) if self.runtime.get(f"leg{leg}_accepted_at") is not None}:
+            raise ExecutionError("Missing submit decision")
+
+    def _pending_press(self, leg, pending, now):
+        from .adapters.submit_trace import PressDeadline
+        if (type(pending) is not dict or pending.keys() != {
+                "ticket_id", "intent_id", "pressed_at", "observed_at", "press_deadline"}
+                or pending["intent_id"] != f"{self.execution_id}:LEG{leg}"
+                or type(pending["ticket_id"]) is not str or not pending["ticket_id"].isprintable()
+                or not pending["ticket_id"] or pending["ticket_id"] != pending["ticket_id"].strip()
+                or any(type(pending[k]) not in (int, float) for k in ("observed_at", "pressed_at"))):
+            raise ExecutionError("Invalid pending delivery")
+        limit = PressDeadline.from_wire(pending["press_deadline"], leg=leg)
+        if (not self.runtime.get(f"leg{leg}_submitted_at") == limit.journal_max_at
+                <= pending["pressed_at"] < limit.press_deadline_at
+                or not pending["pressed_at"] <= pending["observed_at"] <= now):
+            raise ExecutionError("Stale pending delivery")
+        return limit
+
+    def _history_evidence(self, leg, proof, now, outcome, ticket, cents, odds, accepted_at):
+        if (self.snapshot.get("event") or {}).get("receipt_schema") is None:
+            if getattr(proof, "schema", None) is not None:
+                raise ExecutionError("Missing original delivery")
+            return
+        previous = self.journal.list_entries(self.execution_id)[-1]
+        if previous.command_kind != f"LEG{leg}_UNCERTAIN" or self._clock_rolled_back(now):
+            raise ExecutionError("Missing original delivery")
+        pending = previous.payload.get("pending_delivery")
+        limit = self._pending_press(leg, pending, previous.recorded_at)
+        fill = None if outcome == "rejected" else (ticket, cents, odds, accepted_at)
+        self._submit_evidence(leg, proof, pending["pressed_at"], limit, now, fill=fill, direct=False)
+        if proof.observed_at < previous.recorded_at or (fill and pending["ticket_id"] != ticket):
+            raise ExecutionError("Unbound ticket history")
+
     def _record_leg1_acceptance(
         self, runtime: dict[str, Any], ticket_id: str, cents: int, odds: str, accepted_at: float,
         activated: bool | None, deadline: float | None, *, reconciliation: ProviderOutcomeProof | None = None,
+        direct: Leg1ReceiptProof | None = None,
     ) -> dict[str, Any]:
         # A failed Leg 2 prepare can lead straight to cancellation, bypassing the hedge gate.
         leg = self.leg1
         rule = get_storno_rule(leg.bookmaker)
         source = "submit"
+        if direct is not None:
+            seconds = rule.window_seconds or rule.min_window_seconds
+            if not seconds or activated is not True:
+                raise ExecutionError("Missing submit protection")
+            deadline = min(t for t in (deadline, direct.ticket_storno_deadline_at, leg.event_start_at,
+                                       _deadline_after(accepted_at, seconds)) if t is not None)
         if reconciliation is not None:
             # Hints can revoke or shorten the provider terms, never establish
             # protection. In particular, never restart a window at query time.
@@ -1388,6 +1546,7 @@ class ExecutionStateMachine:
         accepted_at: float,
         storno_activated: bool | None = None,
         ticket_storno_deadline_at: float | None = None,
+        provider_proof=None, pressed_at=None, press_deadline=None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record full Leg 1 acceptance: LEG1_SUBMITTING -> LEG1_CONFIRMED."""
@@ -1406,6 +1565,8 @@ class ExecutionStateMachine:
         odds_str = _format_exact_price(accepted_odds)
         payload = {
             "action": "confirm_leg1",
+            **self._submit_evidence(1, provider_proof, pressed_at, press_deadline, now_ts,
+                                    command_id=command_id, fill=(ticket_id, accepted_cents, accepted_odds, accepted_at)),
             "ticket_id": ticket_id.strip(),
             "accepted_cents": accepted_cents,
             "accepted_odds": odds_str,
@@ -1431,7 +1592,8 @@ class ExecutionStateMachine:
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             return self._record_leg1_acceptance(r, ticket_id, accepted_cents, odds_str, accepted_at,
-                                                storno_activated, ticket_storno_deadline_at)
+                                                storno_activated, ticket_storno_deadline_at,
+                                                direct=provider_proof)
 
         res = self.journal.record_transition(
             command_id,
@@ -1466,6 +1628,7 @@ class ExecutionStateMachine:
         accepted_at: float,
         storno_activated: bool | None = None,
         ticket_storno_deadline_at: float | None = None,
+        provider_proof=None, pressed_at=None, press_deadline=None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record partial/capped Leg 1 acceptance, preserving exact reduced cents."""
@@ -1484,6 +1647,8 @@ class ExecutionStateMachine:
         odds_str = _format_exact_price(accepted_odds)
         payload = {
             "action": "cap_leg1",
+            **self._submit_evidence(1, provider_proof, pressed_at, press_deadline, now_ts,
+                                    command_id=command_id, fill=(ticket_id, accepted_cents, accepted_odds, accepted_at)),
             "ticket_id": ticket_id.strip(),
             "accepted_cents": accepted_cents,
             "accepted_odds": odds_str,
@@ -1507,7 +1672,8 @@ class ExecutionStateMachine:
 
         def _upd(r: dict[str, Any]) -> dict[str, Any]:
             return self._record_leg1_acceptance(r, ticket_id, accepted_cents, odds_str, accepted_at,
-                                                storno_activated, ticket_storno_deadline_at)
+                                                storno_activated, ticket_storno_deadline_at,
+                                                direct=provider_proof)
 
         res = self.journal.record_transition(
             command_id,
@@ -1538,12 +1704,14 @@ class ExecutionStateMachine:
         *,
         reason: str = "provider_rejected",
         auto_abort: bool = False,
+        provider_proof=None, pressed_at=None, press_deadline=None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record clean Leg 1 rejection: LEG1_SUBMITTING -> LEG1_REJECTED (optionally -> ABORTED)."""
         if not _is_finite_num(now_ts):
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "reject_leg1", "reason": reason, "auto_abort": bool(auto_abort)}
+        payload.update(self._submit_evidence(1, provider_proof, pressed_at, press_deadline, now_ts, command_id=command_id))
         replay = self.journal.replay_if_committed(command_id, {"LEG1_REJECT"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
@@ -1594,12 +1762,16 @@ class ExecutionStateMachine:
         now_ts: float,
         *,
         reason: str = "timeout",
+        pending_delivery: dict | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record uncertain Leg 1 outcome: LEG1_SUBMITTING -> LEG1_UNCERTAIN."""
         if not _is_finite_num(now_ts):
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "mark_leg1_uncertain", "reason": reason}
+        if pending_delivery is not None:
+            self._pending_press(1, pending_delivery, now_ts)
+            payload["pending_delivery"] = pending_delivery
         replay = self.journal.replay_if_committed(command_id, {"LEG1_UNCERTAIN"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
@@ -1700,6 +1872,7 @@ class ExecutionStateMachine:
             raise ExecutionError("reconcile_leg1 requires definitive ProviderOutcomeProof")
         if canonical_bookmaker(proof.bookmaker) != self.runtime["leg1_bookmaker"]:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 1")
+        self._history_evidence(1, proof, now_ts, outcome, ticket_id, accepted_cents, accepted_odds, accepted_at)
 
         if outcome == "rejected":
             _require_submission_proof(proof, self.leg1, f"{self.execution_id}:LEG1",
@@ -2247,6 +2420,7 @@ class ExecutionStateMachine:
         accepted_cents: int,
         accepted_odds: Any,
         accepted_at: float,
+        provider_proof=None, pressed_at=None, press_deadline=None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record Leg 2 acceptance -> HEDGED (or MANUAL_INTERVENTION_REQUIRED if partial/non-positive)."""
@@ -2265,6 +2439,8 @@ class ExecutionStateMachine:
         odds_str = _format_exact_price(accepted_odds)
         payload = {
             "action": "confirm_leg2",
+            **self._submit_evidence(2, provider_proof, pressed_at, press_deadline, now_ts,
+                                    command_id=command_id, fill=(ticket_id, accepted_cents, accepted_odds, accepted_at)),
             "ticket_id": ticket_id.strip(),
             "accepted_cents": accepted_cents,
             "accepted_odds": odds_str,
@@ -2333,12 +2509,14 @@ class ExecutionStateMachine:
         now_ts: float,
         *,
         reason: str = "provider_rejected",
+        provider_proof=None, pressed_at=None, press_deadline=None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record clean Leg 2 rejection -> LEG2_REJECTED_STORNO_NEEDED."""
         if not _is_finite_num(now_ts):
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "reject_leg2", "reason": reason}
+        payload.update(self._submit_evidence(2, provider_proof, pressed_at, press_deadline, now_ts, command_id=command_id))
         replay = self.journal.replay_if_committed(command_id, {"LEG2_REJECT"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
@@ -2374,12 +2552,16 @@ class ExecutionStateMachine:
         now_ts: float,
         *,
         reason: str = "timeout",
+        pending_delivery: dict | None = None,
         crash_hook: Callable[[str], None] | None = None,
     ) -> TransitionOutcome:
         """Record uncertain Leg 2 outcome: LEG2_SUBMITTING -> LEG2_UNCERTAIN."""
         if not _is_finite_num(now_ts):
             raise ValueError(f"Invalid now_ts: {now_ts!r}")
         payload = {"action": "mark_leg2_uncertain", "reason": reason}
+        if pending_delivery is not None:
+            self._pending_press(2, pending_delivery, now_ts)
+            payload["pending_delivery"] = pending_delivery
         replay = self.journal.replay_if_committed(command_id, {"LEG2_UNCERTAIN"}, self.execution_id, payload)
         if replay is not None:
             self.refresh()
@@ -2475,6 +2657,7 @@ class ExecutionStateMachine:
             raise ExecutionError("reconcile_leg2 requires definitive ProviderOutcomeProof")
         if canonical_bookmaker(proof.bookmaker) != self.runtime["leg2_bookmaker"]:
             raise ExecutionError("ProviderOutcomeProof.bookmaker does not match Leg 2")
+        self._history_evidence(2, proof, now_ts, outcome, ticket_id, accepted_cents, accepted_odds, accepted_at)
 
         _require_submission_proof(proof, self.leg2, f"{self.execution_id}:LEG2",
                                   self.runtime.get("leg2_submitted_at"), now_ts, rejected=outcome == "rejected",

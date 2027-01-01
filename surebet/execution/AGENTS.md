@@ -31,11 +31,13 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   Missing provider records and legacy unbound rejections require manual handling.
 - **Submit identity:** both pilot legs require the receipt's exact bookmaker, fixture, market, selection and outcome.
   Verify `receipt_binding_verified` on both legs before LIVE and recheck prepared native IDs at submit.
-  Multiple receipts, a conflicting fill intent or an unbound fill or refusal are uncertain. A direct refusal requires the observed intent,
-  timely observation and no ticket, fill or storno terms. Never infer receipt fields from the prepared slip or request.
+  Require one delivered press, one `provider_receipt/v1` and explicit matching intent on both decisions.
+  No ticket, fill or storno terms on refusal. Never synthesize provider times or infer identity from the request.
+  A pending ticket permits one read after HALT. Replay requires the journaled delivery and typed proof.
 - **Ownership-verified clearing:** remove a betslip leg only when it is the single leg and proven ours, re-checked
   right before the click. Otherwise leave the slip intact and quarantine the slot. LIVE never accepts a DRY-RUN mark.
 - **Fresh barrier before submit:** re-check HALT, kill switch, policy, reservation, identity, odds and limits.
+  `press_deadline/v1` binds both clocks after SQL/RPC. An unset `APPROVED_STORNO_RESERVE_S` blocks even Leg 1.
   Keep partially decided tickets in direction checks; pending credits still count toward financial exposure.
   See the [ticket contract](../../docs/SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 - **Proxy fails closed:** a missing or broken route never falls back silently to `DIRECT`. `DIRECT` is valid only as an
@@ -97,7 +99,7 @@ python3 "$REPO/formal/verify/run_all.py"
 | Changed | Run |
 |---|---|
 | LIVE policy, submit path | `python3 -m unittest surebet.execution.tests_r45_live surebet.execution.adapters.tests_r36_submit` |
-| Pilot proof and financial preflight | `python3 -m unittest surebet.execution.tests_settlement_gate surebet.execution.tests_live_settlement surebet.execution.tests_broker_financial` and broker discovery below |
+| Pilot proof and financial preflight | `python3 -m unittest surebet.execution.tests_settlement_gate surebet.execution.tests_live_settlement surebet.execution.tests_broker_financial surebet.execution.adapters.tests_provider_receipts surebet.execution.tests_press_deadline` and broker discovery below |
 | Execution routes / proxy | `python3 -m unittest surebet.execution.tests_r46_routes` |
 | One adapter | `python3 -m unittest surebet.execution.adapters.tests_<book>` where it exists, plus its `tests_r*` files |
 | Phase B brokers | `python3 -m unittest discover -s "$REPO/deploy/phase-b/pilot-broker" -p 'test_*.py'` and `python3 -m unittest surebet.execution.tests_r31c_exec_broker_resilience` |

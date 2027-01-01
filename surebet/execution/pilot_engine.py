@@ -28,6 +28,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
+import hashlib
 import inspect
 import logging
 import math
@@ -148,6 +149,7 @@ from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_d
 from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after, validate_refund_finality
 from .readers.models import refund_error_code
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
+from .adapters.submit_trace import PressClock, PressDeadline, storno_reserve
 
 log = logging.getLogger("surebet.execution.pilot_engine")
 
@@ -2909,6 +2911,8 @@ class PilotEngine:
             )
 
         pilot_plan = None
+        # LIVE admission below requires this exact socket transport for both legs.
+        press_clock = PressClock(self._now) if not is_dry_run and self._exec_client is not None else None
         if not is_dry_run:
             pilot_plan = pilot_settlement.build_plan(
                 opportunity, (leg1_in, leg2_in), (gate.leg1_stake_cents, gate.leg2_stake_cents))
@@ -3622,7 +3626,8 @@ class PilotEngine:
                 now_ts=clock_now,
                 pilot_stakes_cents=(planned_s1, planned_s2),
                 pilot_min_roi_bp=bp,
-                event=ev_meta if is_dry_run else dict(asdict(ev_meta), pilot_plan=pilot_plan),
+                event=ev_meta if is_dry_run else dict(asdict(ev_meta), pilot_plan=pilot_plan,
+                    **({"receipt_schema": "provider_receipt/v1"} if press_clock else {})),
                 detected_at=opportunity.detected_at,
                 settlement_completed=raw_sett_completed,
                 settlement_status=opportunity.settlement_status,
@@ -4434,6 +4439,23 @@ class PilotEngine:
             env_live_now = is_pilot_env_live_allowed(self._env)
             cfg_now = self.store.get_config()
             pre_abort_reasons = _policy_blocks(cfg_now)
+            price_until = min(float(l.confirmed_at) + (15 if gate.actual_roi_pct >= 10 else 30)
+                              for l in opportunity.legs)
+            first_deadline = second_deadline = None
+            if press_clock:
+                try:
+                    reserve = storno_reserve()
+                    bounds = dict(plan_at=leg1_in.ticket_storno_deadline_at,
+                                  preparation_at=prep1.ticket_storno_deadline_at,
+                                  start1_at=ev_start_l1, start2_at=ev_start_l2,
+                                  publication_at=opportunity.extra.get("actionable_until"),
+                                  price_at=price_until, identity_at=opportunity.identity_valid_until)
+                    first_deadline = PressDeadline.first(**bounds, journal_max_at=clock_now)
+                    press_clock.check(first_deadline.press_deadline_at, clock_now)
+                    press_clock.check(min(bounds["plan_at"], bounds["preparation_at"], ev_start_l1) - reserve,
+                                      clock_now)
+                except ValueError as exc:
+                    pre_abort_reasons.append(str(exc))
             # The reserved slot belongs to started_at's Bratislava day.
             # Do not open a new exposure under yesterday's reservation.
             # Never interrupt an existing exposure merely due to midnight.
@@ -4515,6 +4537,65 @@ class PilotEngine:
                 tickets = self.ledger_bridge.open_positions(pair)
                 return live.exposures(self.store.positions(attempt_id, tickets), live.match_record(opportunity))
 
+            def reconcile_pending(adapter, request, sub):
+                """HALT is already durable. One read may prove the outcome, never resume dispatch."""
+                nonlocal clock_now
+                leg1 = request.leg_role is LegRole.LEG1
+                mark = sm.mark_leg1_uncertain if leg1 else sm.mark_leg2_uncertain
+                reconcile = sm.reconcile_leg1 if leg1 else sm.reconcile_leg2
+                phase = request.leg_role.value.lower()
+                pending = sub.pending_delivery if press_clock else None
+                mark(next_cmd("uncertain_" + phase), clock_now, reason=final_reason, pending_delivery=pending)
+                if pending and not access_stopped() and self.store.get_config().halted:
+                    try:
+                        queried = self._now()
+                        if queried < self.journal.max_recorded_at(execution_id):
+                            raise ExecutionError("press_clock_regressed")
+                        res = adapter.query_ticket_status(TicketStatusRequest(
+                            execution_id, request.intent_id, request.bookmaker, queried,
+                            ticket_id=pending["ticket_id"], leg_role=request.leg_role,
+                            expected_stake_cents=request.stake_cents), audit=audit)
+                        received = self._now()
+                        if (type(res) is not PilotTicketStatusResult or res.provider_proof is None
+                                or res.anomaly_code != PilotAnomalyCode.NONE or res.dual_proof is not None
+                                or not queried <= res.observed_at <= received
+                                or res.bookmaker != request.bookmaker
+                                or res.status not in (TicketStatus.CONFIRMED, TicketStatus.CAPPED, TicketStatus.REJECTED)):
+                            raise ExecutionError("receipt_unbound")
+                        if res.status != TicketStatus.REJECTED and (
+                                res.ticket_id != pending["ticket_id"] or res.accepted_odds < request.expected_odds
+                                or (res.status == TicketStatus.CAPPED) != (res.accepted_cents < request.stake_cents)):
+                            raise ExecutionError("receipt_terms_invalid")
+                        clock_now = received
+                        outcome = "confirmed" if not leg1 and res.status == TicketStatus.CAPPED else res.status.value.lower()
+                        reconcile(next_cmd("history_" + phase), clock_now, outcome=outcome, proof=res.provider_proof,
+                                  ticket_id=res.ticket_id, accepted_cents=res.accepted_cents,
+                                  accepted_odds=res.accepted_odds, accepted_at=res.accepted_at)
+                        return
+                    except (PilotUnavailableError, ExecutionError, ValueError, TypeError, ArithmeticError):
+                        pass
+                reconcile(next_cmd("escalate_" + phase + "_unc"), clock_now, outcome="manual", reason=final_reason)
+
+            def press_current(deadline, book, phase, amount):
+                """The snapshot lease is still held here. Sample both clocks after all slow checks."""
+                if dispatch_claim is None or dispatch_claim(self._now()) is not True:
+                    return False
+                floor = self.journal.max_recorded_at(execution_id)
+                claims = self.store.pending_submits()
+                if len(claims) != 1 or any(claims[0][k] != v for k, v in (
+                        ("attempt_id", attempt_id), ("phase", phase), ("bookmaker", book),
+                        ("opportunity_hash", hashlib.sha256(opportunity.opportunity_id.strip().encode()).hexdigest()),
+                        ("intent_id", f"{execution_id}:{phase}"), ("cents", amount))):
+                    return False
+                cfg = self.store.get_config()
+                if (not cfg.live_enabled or cfg.halted or _policy_blocks(cfg)
+                        or not is_pilot_env_live_allowed(self._env)
+                        or self.kill_switch.is_engaged(env=self._env)[0]):
+                    return False
+                at = press_clock.check(deadline.press_deadline_at, floor)
+                return (floor == deadline.journal_max_at and (phase == "LEG2" or
+                        bratislava_local_dt(at).date() == bratislava_local_dt(now).date()))
+
             out_b1 = sm.begin_leg1_submit(
                 next_cmd("begin_leg1"),
                 clock_now,
@@ -4528,12 +4609,13 @@ class PilotEngine:
             if out_b1.external_submit_allowed:
                 clock_now = max(clock_now, self._now())
                 try:
-                    validity = min(float(l.confirmed_at) + (15 if gate.actual_roi_pct >= 10 else 30)
-                                   for l in opportunity.legs)
-                    validity = min(validity, opportunity.extra.get('actionable_until', validity),
-                                   opportunity.identity_valid_until or validity)
+                    if press_clock:
+                        first_deadline = PressDeadline.first(**bounds, journal_max_at=self.journal.max_recorded_at(execution_id))
+                    validity = first_deadline.press_deadline_at if press_clock else min(
+                        price_until, opportunity.extra.get("actionable_until", price_until),
+                        opportunity.identity_valid_until or price_until)
                     def browser_proof(lease=None):
-                        at = max(clock_now, self._now())
+                        at = self._now() if press_clock else max(clock_now, self._now())
                         cfg_click = self.store.get_config()
                         return (at < validity and dispatch_claim is not None
                                 and cfg_click.active_attempt_id == attempt_id and cfg_click.live_enabled
@@ -4544,11 +4626,17 @@ class PilotEngine:
                                 and not self.kill_switch.is_engaged(env=self._env)[0]
                                 and (proof_at := max(at, self._now())) < validity
                                 and bratislava_local_dt(proof_at).date() == bratislava_local_dt(now).date()
-                                and dispatch_claim(proof_at) is True and self._now() < validity)
+                                and (press_current(first_deadline, book1, "LEG1", planned_s1)
+                                     if press_clock and lease is not None else
+                                     dispatch_claim(proof_at) is True and self._now() < validity
+                                     and (not press_clock or press_clock.check(validity, clock_now) >= clock_now)))
                     current = browser_proof()
                 except Exception:
                     log.warning("Pilot: pre-submit snapshot unavailable")
                 if not current:
+                    if press_clock:
+                        # The journal already holds an intent. No provider refusal was observed.
+                        raise ExecutionError("snapshot_superseded")
                     sm.reject_leg1(next_cmd("abort_stale_leg1"), clock_now,
                                    reason="snapshot_superseded", auto_abort=True)
             if not current:
@@ -4600,7 +4688,7 @@ class PilotEngine:
             _require_access_after_claim(access_stopped)
             if isinstance(first, UnixSocketBookmakerAdapter):
                 first.browser_proof = browser_proof
-                first.press_deadline = validity
+                first.press_deadline = first_deadline
                 first.pilot_plan = pilot_plan
             request1 = PilotSubmitRequest(
                 attempt_id=attempt_id,
@@ -4625,6 +4713,8 @@ class PilotEngine:
             )
             sub1: PilotSubmitResult = fortuna.submit_leg(request1, dry_run=False, audit=audit)
             sub1 = sub1.bind(request1, LegRole.LEG1)
+            evidence1 = dict(provider_proof=sub1.provider_proof, pressed_at=sub1.pressed_at,
+                             press_deadline=first_deadline) if press_clock else {}
             if sub1.status == PilotSubmitStatus.UNCERTAIN:
                 leg_details[0]["submit_identity"] = sub1.audit_identity(leg1_in)
             leg_details[0].update(timeline=sub1.metadata.get('timeline', []), submit=sub1.status.value)
@@ -4641,11 +4731,12 @@ class PilotEngine:
                 leg1_storno_activated = leg1_storno_activated is True and sub1.storno_activated is True
 
             if sub1.status == PilotSubmitStatus.REJECTED:
+                sm.reject_leg1(next_cmd("reject_leg1"), clock_now, reason=sub1.reason or "leg1_rejected",
+                               auto_abort=True, **evidence1)
                 self.store.resolve_submit(attempt_id, "LEG1", "REJECTED")
                 _clear_both_betslips_and_park(park=True)
                 leg1_outcome_label = "REJECTED"
                 final_reason = sub1.reason or "leg1_rejected"
-                sm.reject_leg1(next_cmd("reject_leg1"), clock_now, reason=final_reason, auto_abort=True)
                 if sub1.anomaly_code in CRITICAL_HALT_ANOMALIES:
                     halt_triggered = True
                     final_anomaly = sub1.anomaly_code
@@ -4724,8 +4815,7 @@ class PilotEngine:
                     else (sub1.reason or "leg1_submit_uncertain")
                 )
                 _stop_before_io()
-                sm.mark_leg1_uncertain(next_cmd("uncertain_leg1"), clock_now, reason=final_reason)
-                sm.reconcile_leg1(next_cmd("escalate_leg1_unc"), clock_now, outcome="manual", reason=final_reason)
+                reconcile_pending(fortuna, request1, sub1)
                 self._safe_ledger(
                     "record_submit_uncertain",
                     {
@@ -4787,8 +4877,7 @@ class PilotEngine:
             leg1_ticket_id = str(sub1.ticket_id)
             leg1_acc_cents = int(sub1.accepted_cents)
             leg1_acc_odds = sub1.accepted_odds
-            # Guard against slight bookmaker clock skew behind local submitted_at
-            leg1_acc_at = max(float(sub1.accepted_at), float(leg1_submitted_at))
+            leg1_acc_at = float(sub1.accepted_at)
             leg1_ticket_deadline_at = _resolve_leg1_storno_deadline(
                 book1,
                 float(sub1.accepted_at),
@@ -4897,6 +4986,7 @@ class PilotEngine:
                 sm.cap_leg1(
                     next_cmd("cap_leg1"),
                     clock_now,
+                    **evidence1,
                     ticket_id=leg1_ticket_id,
                     accepted_cents=leg1_acc_cents,
                     accepted_odds=leg1_acc_odds,
@@ -4908,6 +4998,7 @@ class PilotEngine:
                 sm.confirm_leg1(
                     next_cmd("confirm_leg1"),
                     clock_now,
+                    **evidence1,
                     ticket_id=leg1_ticket_id,
                     accepted_cents=leg1_acc_cents,
                     accepted_odds=leg1_acc_odds,
@@ -5315,6 +5406,18 @@ class PilotEngine:
                                 risk_block = self._risk_block(opportunity.opportunity_id, {book2: prepared_s2_cents}, "LEG2")
                                 clock_now = max(clock_now, self._now())
                                 cfg_final = self.store.get_config()
+                                if press_clock:
+                                    try:
+                                        second_deadline = PressDeadline.second(
+                                            **bounds, journal_max_at=clock_now,
+                                            ticket_storno_deadline_at=sub1.ticket_storno_deadline_at,
+                                            accepted_at=leg1_acc_at, window_s=LIVE_CAPABILITIES[book1].cancel_window_sec,
+                                            storno_activated=leg1_storno_activated, reserve_s=reserve,
+                                            confirmed2_at=fresh_q2.confirmed_at,
+                                            prior_storno_at=(leg1_ticket_deadline_at, sm.runtime["leg1_storno_deadline_at"]))
+                                        press_clock.check(second_deadline.press_deadline_at, clock_now)
+                                    except ValueError:
+                                        risk_block = "press_deadline_expired"
                                 if not live.eligible(worst_net_cents(leg1_acc_cents, leg1_acc_odds, prepared_s2_cents,
                                                                        fresh_q2.price), leg1_acc_cents + prepared_s2_cents, bp):
                                     risk_block = 'post_rounding_roi_below_floor'
@@ -5371,20 +5474,23 @@ class PilotEngine:
                                             )
                                     _require_access_after_claim(access_stopped)
                                     if isinstance(nike, UnixSocketBookmakerAdapter):
+                                        second_deadline = replace(second_deadline,
+                                            journal_max_at=self.journal.max_recorded_at(execution_id))
                                         def hedge_proof(lease):
                                             cfg = self.store.get_config()
-                                            at = max(clock_now, self._now())
                                             return (not _policy_blocks(cfg) and cfg.live_enabled and not cfg.halted
                                                     and within_exposure({book2: s2_sub}, lease)
+                                                    and press_current(second_deadline, book2, "LEG2", s2_sub)
                                                     and live.fresh_hedge(leg1_acc_at, fresh_q2.confirmed_at,
-                                                                         max(at, self._now()), ev_start_l2)
+                                                                         (at := self._now()), ev_start_l2)
                                                     and bool(_remaining_storno_sec(book1,leg1_acc_at,at,
                                                         event_start_at=ev_start_l1, ticket_deadline_at=leg1_ticket_deadline_at,
                                                         storno_activated=leg1_storno_activated))
                                                     and not self.kill_switch.is_engaged(env=self._env)[0]
-                                                    and is_pilot_env_live_allowed(self._env))
+                                                    and is_pilot_env_live_allowed(self._env)
+                                                    and press_clock.check(second_deadline.press_deadline_at, at) >= at)
                                         nike.browser_proof = hedge_proof
-                                        nike.press_deadline = min(fresh_q2.confirmed_at + 15, ev_start_l2)
+                                        nike.press_deadline = second_deadline
                                         nike.pilot_plan = pilot_plan
                                     request2 = PilotSubmitRequest(
                                         attempt_id=attempt_id,
@@ -5409,6 +5515,8 @@ class PilotEngine:
                                     )
                                     sub2: PilotSubmitResult = nike.submit_leg(request2, dry_run=False, audit=audit)
                                     sub2 = sub2.bind(request2, LegRole.LEG2)
+                                    evidence2 = dict(provider_proof=sub2.provider_proof, pressed_at=sub2.pressed_at,
+                                                     press_deadline=second_deadline) if press_clock else {}
                                     if sub2.status == PilotSubmitStatus.UNCERTAIN:
                                         leg_details[1]["submit_identity"] = sub2.audit_identity(leg2_in)
                                     leg_details[1].update(timeline=sub2.metadata.get('timeline', []), submit=sub2.status.value)
@@ -5431,8 +5539,7 @@ class PilotEngine:
                                         leg2_ticket_id = str(sub2.ticket_id)
                                         leg2_acc_cents = int(sub2.accepted_cents)
                                         leg2_acc_odds = sub2.accepted_odds
-                                        # Guard against slight bookmaker clock skew behind local submitted_at
-                                        leg2_acc_at = max(float(sub2.accepted_at), float(leg2_submitted_at))
+                                        leg2_acc_at = float(sub2.accepted_at)
                                         clock_now = max(clock_now, leg2_acc_at)
                                         is_leg2_capped = (sub2.status == PilotSubmitStatus.CAPPED) or (leg2_acc_cents < s2_sub)
                                         leg2_outcome_label = "PARTIAL_ACCEPT" if is_leg2_capped else "ACCEPTED"
@@ -5455,6 +5562,7 @@ class PilotEngine:
                                             sm.confirm_leg2(
                                                 next_cmd("confirm_leg2"),
                                                 clock_now,
+                                                **evidence2,
                                                 ticket_id=leg2_ticket_id,
                                                 accepted_cents=leg2_acc_cents,
                                                 accepted_odds=leg2_acc_odds,
@@ -5642,13 +5750,14 @@ class PilotEngine:
                                             )
 
                                     elif sub2.status == PilotSubmitStatus.REJECTED:
+                                        sm.reject_leg2(next_cmd("reject_leg2"), clock_now,
+                                                       reason=sub2.reason or "leg2_rejected", **evidence2)
                                         self.store.resolve_submit(attempt_id, "LEG2", "REJECTED")
                                         leg2_outcome_label = "REJECTED"
                                         if sub2.anomaly_code in CRITICAL_HALT_ANOMALIES:
                                             deferred_halt_anomaly = sub2.anomaly_code
                                             deferred_halt_reason = sub2.reason or sub2.anomaly_code.value
                                             deferred_halt_bm = book2
-                                        sm.reject_leg2(next_cmd("reject_leg2"), clock_now, reason=sub2.reason or "leg2_rejected")
                                     else:
                                         # Leg 2 UNCERTAIN -> ZERO retries, DO NOT storno Leg 1 blindly (Leg 2 may have landed!), IMMEDIATE STOP LATCH!
                                         leg2_outcome_label = "UNCERTAIN"
@@ -5657,8 +5766,7 @@ class PilotEngine:
                                         )
                                         final_reason = sub2.reason or "leg2_submit_uncertain"
                                         _stop_before_io()
-                                        sm.mark_leg2_uncertain(next_cmd("uncertain_leg2"), clock_now, reason=final_reason)
-                                        sm.reconcile_leg2(next_cmd("escalate_leg2_unc"), clock_now, outcome="manual", reason=final_reason)
+                                        reconcile_pending(nike, request2, sub2)
                                         rem_s = _remaining_storno_sec(
                                             book1,
                                             leg1_acc_at,

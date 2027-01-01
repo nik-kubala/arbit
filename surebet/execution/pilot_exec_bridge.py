@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import deque
 from copy import deepcopy
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict
 from decimal import Decimal, InvalidOperation
 from hashlib import blake2s
 import logging
@@ -81,6 +82,8 @@ from .readers.models import refund_error_code
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, validate_refund_finality
 from .storno import canonical_bookmaker
 from . import pilot_settlement
+from .adapters.submit_trace import PressDeadline
+from .adapters.provider_receipts import ReceiptError, bind_submit_wire, history_proof, pending_delivery
 
 log = logging.getLogger("surebet.pilot_exec_bridge")
 
@@ -913,8 +916,14 @@ class UnixSocketBookmakerAdapter:
         if status == PrepareStatus.CAPPED and max_cents is None:
             status = PrepareStatus.UNCERTAIN
             sel_open = False
-        obs_at = _finite_float_or_none(raw.get("observed_at")) or request.requested_at
+        observed = raw.get("observed_at")
+        if (status in (PrepareStatus.READY, PrepareStatus.ODDS_SHIFTED, PrepareStatus.CAPPED)
+                and (type(observed) not in (int, float) or not 0 < observed < math.inf)):
+            status, sel_open = PrepareStatus.UNCERTAIN, False
+        obs_at = _finite_float_or_none(observed) or request.requested_at
         dl = raw.get("ticket_storno_deadline_at", raw.get("storno_deadline_at"))
+        if "storno_deadline_at" in raw and raw["storno_deadline_at"] != dl:
+            raise ValueError("press_deadline_missing")
         if raw.get("max_stake_cents") is not None and max_cents is None:
             raise ValueError("Invalid stake limit")
         meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {}
@@ -1036,6 +1045,22 @@ class UnixSocketBookmakerAdapter:
                     or any(getattr(request, k) != leg[k] for k in (
                         "bookmaker", "fixture", "market_id", "selection_id", "outcome"))):
                 raise PilotUnavailableError("approval_mismatch", "Výber je mimo plánu.")
+            deadline = getattr(self, "press_deadline", None)
+            if (type(deadline) is not PressDeadline or deadline.leg != (1 if request.leg_role == LegRole.LEG1 else 2)
+                    or deadline.journal_max_at > request.submitted_at):
+                raise PilotUnavailableError("press_deadline_missing", "Chýba platná lehota stisku.")
+            authorized = False
+            attempted = False
+
+            def authorize(lease):
+                nonlocal attempted, authorized
+                if attempted:
+                    authorized = False
+                    return False
+                attempted = True
+                authorized = self.browser_proof(lease) is True
+                return authorized
+
         resp = self._client.call(
             {
                 "op": "submit_leg",
@@ -1051,13 +1076,13 @@ class UnixSocketBookmakerAdapter:
                     "outcome": request.outcome,
                     "stake_eur": request.stake_eur,
                     "expected_odds": str(request.expected_odds),
-                    **({"press_deadline": getattr(self, "press_deadline", None)} if not dry_run else {}),
+                    **({"press_deadline": asdict(deadline)} if not dry_run else {}),
                     "leg": request.leg_role.value,
                 },
                 **({"pilot_plan": getattr(self, "pilot_plan", None)} if not dry_run else {}),
             },
             timeout_sec=60.0,
-            **({'proof': getattr(self, 'browser_proof', None)} if not dry_run else {}),
+            **({"proof": authorize} if not dry_run else {}),
         )
         self._raise_if_broker_error(resp, defer_allowed=(dry_run and request.leg_role == LegRole.LEG1))
         raw = resp.get("result")
@@ -1065,6 +1090,16 @@ class UnixSocketBookmakerAdapter:
             raise PilotUnavailableError("invalid_broker_reply", "Chýba submit_leg result.")
         obs = _finite_float_or_none(raw.get("observed_at")) or request.submitted_at
         status = _coerce_submit_status(raw.get("status") or PilotSubmitStatus.UNCERTAIN)
+        if not dry_run and status in (PilotSubmitStatus.ACCEPTED, PilotSubmitStatus.CAPPED, PilotSubmitStatus.REJECTED):
+            try:
+                if not authorized:
+                    raise ReceiptError("receipt_press_count")
+                return bind_submit_wire(raw, request, deadline, received_at=self._clock())
+            except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
+                # Preserve observed spend for manual reconciliation. Never downgrade a
+                # malformed refusal to an authoritative negative result.
+                status = PilotSubmitStatus.UNCERTAIN
+                raw = dict(raw, reason=exc.reason_code if isinstance(exc, ReceiptError) else "receipt_unbound")
         acc_cents = _submit_amount(raw, status, request)
         acc_odds = _dec_or_none(raw.get("accepted_odds"))
         acc_at = _finite_float_or_none(raw.get("accepted_at"))
@@ -1072,15 +1107,19 @@ class UnixSocketBookmakerAdapter:
         if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
             anom = PilotAnomalyCode.UNCERTAIN
         dl = raw.get("ticket_storno_deadline_at", raw.get("storno_deadline_at"))
-        if dl is None and acc_at is not None:
-            win = raw.get("storno_window_seconds")
-            if isinstance(win, (int, float)) and not isinstance(win, bool) and win > 0:
-                dl = acc_at + float(win)
+        pending = None
+        if not dry_run and authorized and status == PilotSubmitStatus.UNCERTAIN:
+            try:
+                pending = pending_delivery(raw, request, deadline, self._clock())
+            except ReceiptError:
+                pass
         return PilotSubmitResult(
             status=status,
             bookmaker=self._bookmaker,
             observed_at=obs,
             ticket_id=raw.get("ticket_id") if isinstance(raw.get("ticket_id"), str) else None,
+            intent_id=raw.get("intent_id"),
+            pending_delivery=pending,
             fixture=raw.get("fixture"),
             market_id=raw.get("market_id"),
             selection_id=raw.get("selection_id"),
@@ -1199,8 +1238,17 @@ class UnixSocketBookmakerAdapter:
             st = TicketStatus(str(raw.get("status") or "UNKNOWN").strip().upper())
         except ValueError:
             st = TicketStatus.UNKNOWN
-        # The broker echoes both identifiers. Only a non-final status without
-        # acceptance data or evidence can safely omit them in older replies.
+        if "provider_proof" in raw:
+            try:
+                proof = history_proof(raw, request, self._clock())
+                return PilotTicketStatusResult(
+                    status=st, bookmaker=proof.bookmaker, observed_at=proof.observed_at,
+                    ticket_id=proof.ticket_id, accepted_cents=proof.accepted_cents,
+                    accepted_odds=proof.accepted_odds, accepted_at=proof.accepted_at, provider_proof=proof)
+            except (TypeError, KeyError, ValueError, ArithmeticError):
+                return PilotTicketStatusResult(status=TicketStatus.UNKNOWN, bookmaker=self._bookmaker,
+                    observed_at=request.queried_at, anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                    reason="receipt_unbound")
         needs_identity = st not in (TicketStatus.PENDING, TicketStatus.UNKNOWN) or any(
             raw.get(key) is not None for key in ("accepted_stake_cents", "accepted_odds", "accepted_at", "evidence")
         )

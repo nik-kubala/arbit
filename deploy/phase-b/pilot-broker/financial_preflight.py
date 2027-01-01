@@ -275,6 +275,10 @@ class BrokerPreflight:
         self._closed = False
         self._mono = time.monotonic()
         self._expires = math.inf
+        self.approval_expires_at = math.inf
+
+    def expired(self):
+        return self._closed or time.monotonic() >= self._expires
 
     @staticmethod
     def _check_prepared(leg, prepared):
@@ -382,6 +386,7 @@ class BrokerPreflight:
                             raise PreflightDenied("approval_mismatch")
                         self._check_prepared(legs[1-i], cached.get(books[1-i]))
                 self._expires = min(self._expires, started + (approval.expires_at - now))
+                self.approval_expires_at = min(self.approval_expires_at, approval.expires_at)
                 self._gate._last_at = now
                 self._gate.check(approval, one_shot_token=local.one_shot_token, worst_loss_cents=local.worst_loss_cents)
                 # The local revision, authority and pinned selections must

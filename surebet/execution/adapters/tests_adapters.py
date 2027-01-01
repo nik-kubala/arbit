@@ -1661,8 +1661,14 @@ class TestQueryTicketStatusAndCoreBridge(unittest.TestCase):
             submitted_at=1001.0,
             prepare_token=p_res.prepare_token,
         )
-        s_res = bridge.submit_leg(s_req)
+        inspect = adapter._inspect_receipt_modal
+        def native_receipt():
+            row = inspect()
+            return None if row is None else dict(row, accepted_at=1001.5, observed_at=1002.)
+        with patch.object(adapter, "_inspect_receipt_modal", side_effect=native_receipt):
+            s_res = bridge.submit_leg(s_req)
         self.assertEqual(s_res.status, SubmitStatus.ACCEPTED)
+        self.assertEqual(s_res.accepted_at, 1001.5)
         self.assertEqual(s_res.ticket_id, "FT-9001")
         self.assertEqual(state["submit_clicks"], 1)
 

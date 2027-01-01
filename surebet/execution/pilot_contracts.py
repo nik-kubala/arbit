@@ -1314,6 +1314,9 @@ class PilotSubmitResult:
     outcome: str | None = None
     missing_receipt_bookmaker: bool = False
     intent_id: str | None = None
+    provider_proof: ProviderOutcomeProof | None = field(default=None, repr=False)
+    pressed_at: float | None = None
+    pending_delivery: dict | None = field(default=None, repr=False)
 
     def bind(self, expected: PilotSubmitRequest | PilotLegInput, role: LegRole, *, raw: Any = None) -> PilotSubmitResult:
         """Preserve possible exposure, but never book or cancel an unbound ticket."""
@@ -2042,10 +2045,10 @@ def submit_selection_matches(expected: Any, receipt: Any) -> bool:
 
 
 def submit_fill_intent_matches(expected: Any, receipt: Any) -> bool:
-    """A ticket may omit the intent; an explicit foreign intent rules out this fill."""
+    """A fill needs its own explicit intent, even for an identical selection."""
     observed = _first_attr(receipt, "intent_id")
-    return observed is None or (type(observed) is str and bool(observed.strip())
-                                and observed == _first_attr(expected, "intent_id"))
+    return (type(observed) is str and bool(observed.strip())
+            and observed == _first_attr(expected, "intent_id"))
 
 
 def submit_refusal_matches(receipt: Any, intent: Any, submitted: Any, *, received: float | None = None) -> bool:
@@ -2434,7 +2437,7 @@ class KwargPilotAdapterWrapper:
             max_stake_cents=max_cents,
             selection_open=sel_open,
             storno_available=_first_attr(raw, "storno_available", default=None),
-            ticket_storno_deadline_at=_safe_ts(raw_dl, request.requested_at) if raw_dl is not None else None,
+            ticket_storno_deadline_at=raw_dl,
             prepare_token=str(token),
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=raw_status_str.lower()), ""),
@@ -2498,10 +2501,6 @@ class KwargPilotAdapterWrapper:
         if status == PilotSubmitStatus.UNCERTAIN and anom == PilotAnomalyCode.NONE:
             anom = PilotAnomalyCode.UNCERTAIN
         deadline_at = _first_attr(raw, "ticket_storno_deadline_at", "storno_deadline_at", default=None)
-        if deadline_at is None and acc_at is not None:
-            win_s = _first_attr(raw, "storno_window_seconds", default=None)
-            if isinstance(win_s, (int, float)) and not isinstance(win_s, bool) and win_s > 0:
-                deadline_at = float(acc_at) + float(win_s)
         return PilotSubmitResult(
             status=status,
             bookmaker=self._bookmaker,
@@ -2515,7 +2514,8 @@ class KwargPilotAdapterWrapper:
             accepted_odds=acc_odds,
             accepted_at=acc_at,
             storno_activated=_first_attr(raw, "storno_activated", default=None),
-            ticket_storno_deadline_at=_safe_ts(deadline_at, obs) if deadline_at is not None else None,
+            ticket_storno_deadline_at=deadline_at,
+            provider_proof=_first_attr(raw, "provider_proof"),
             anomaly_code=anom,
             reason=_enum_str(_first_attr(raw, "reason", default=""), ""),
             metadata=_first_attr(raw, "metadata", default=None) or {},
@@ -3075,6 +3075,7 @@ class MockPilotAdapter:
                 bookmaker=self._bookmaker,
                 observed_at=obs,
                 ticket_id=tid,
+                intent_id=request.intent_id,
                 fixture=request.fixture,
                 market_id=request.market_id,
                 selection_id=request.selection_id,

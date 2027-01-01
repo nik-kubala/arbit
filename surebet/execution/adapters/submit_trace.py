@@ -5,6 +5,38 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, fields
 
+# No approved measurement for response, decision and both cancellation
+# presses yet. Never accept this value from a request, a page or a quote.
+APPROVED_STORNO_RESERVE_S: float | None = None
+
+
+def storno_reserve():
+    if not _positive(APPROVED_STORNO_RESERVE_S):
+        raise ValueError("press_deadline_missing")
+    return APPROVED_STORNO_RESERVE_S
+
+
+class PressClock:
+    """Local budget across preparation, journal writes, SQL, RPC and both legs."""
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.mono = time.monotonic()
+        self.wall = self.effective = clock()
+
+    def check(self, deadline, floor):
+        started = time.monotonic()
+        now = self.clock()
+        end = time.monotonic()
+        if (not _positive(now, self.wall, floor, deadline) or now < max(self.wall, floor)
+                or not self.mono <= started <= end):
+            raise ValueError("press_clock_regressed")
+        self.effective = max(now, self.effective + (started - self.mono))
+        self.mono, self.wall = started, now
+        if self.effective + (end - started) >= deadline:
+            raise ValueError("press_deadline_expired")
+        return now
+
 
 _DOM = r"""(() => {
  const visible = e => !!e.getClientRects().length && getComputedStyle(e).visibility==='visible';
@@ -38,8 +70,8 @@ def _positive(*values):
 class PressDeadline:
     """press_deadline/v1, UTC seconds. Only the producer knows all binding limits.
 
-    L8 must compute these from the original reservation in execution order,
-    validate schema/leg and exact fields across RPC, and supply a fresh proof
+    The engine computes these from the original reservation in execution order.
+    Validate schema/leg and exact fields across RPC, and supply a fresh proof
     (both selections, policy, amounts, accounts, approval, journal and barrier)
     and an independent local STOP check. Never transfer monotonic timestamps.
     """
@@ -64,7 +96,7 @@ class PressDeadline:
 
     @classmethod
     def from_wire(cls, row, *, leg):
-        """L8 must reject duplicate JSON keys at decode time, before constructing a dict."""
+        """The RPC decoder must reject duplicate keys before constructing a dict."""
         if (type(row) is not dict or row.keys() != {f.name for f in fields(cls)}
                 or type(leg) is not int or row["leg"] != leg):
             raise ValueError("schema_invalid")
@@ -261,6 +293,6 @@ class SubmitTrace:
                             self.client._unawaited.pop(req, None)
             finally:
                 self.client.observer = self.previous
-        else:
+        elif self.press is None:
             self.mark('no_press')
         return self.events
