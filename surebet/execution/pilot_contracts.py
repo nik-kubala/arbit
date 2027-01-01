@@ -38,7 +38,7 @@ from ..session_evidence import http_problem, is_session_gate_code, valid_http_st
 from .journal import ExecutionError, ExecutionState
 from .storno import CANONICAL_BOOKMAKERS, STORNO_MATRIX
 from .policy import BRATISLAVA_TZ, EventIdentity
-from .readers.models import AccessGateKind, LedgerCreditProof, TicketIdCancelledProof
+from .readers.models import AccessGateKind, LedgerCreditProof, TicketIdCancelledProof, refund_error_code
 from .state_machine import (
     BalanceDeltaObservation,
     CancellationProof,
@@ -2671,7 +2671,8 @@ class KwargPilotAdapterWrapper:
         except (ExecutionError, AttributeError, ValueError, TypeError, OverflowError):
             return PilotTicketStatusResult(
                 status=TicketStatus.UNKNOWN, bookmaker=self._bookmaker, observed_at=request.queried_at,
-                anomaly_code=PilotAnomalyCode.UNCERTAIN, reason="invalid_ticket_status_evidence",
+                anomaly_code=PilotAnomalyCode.UNCERTAIN,
+                reason=refund_error_code(_first_attr(raw, "reason"), fallback="invalid_ticket_status_evidence"),
             )
         acc_at_raw = _first_attr(raw, "accepted_at", default=None)
         return PilotTicketStatusResult(

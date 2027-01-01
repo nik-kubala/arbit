@@ -12,7 +12,8 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from .adapter import CancelTicketRequest, DualProofCancellationEvidence, LegRole, TicketStatus, TicketStatusRequest
-from .adapters.base import AnomalyCode, PilotArmGuard, StornoStatus
+from .adapters.base import AnomalyCode, CoreExecutionAdapterBridge, PilotArmGuard, StornoStatus
+from .adapters.driver import PlaywrightPageDriver
 from .adapters.fortuna import FortunaSKAdapter
 from .adapters.nike import NikeSKAdapter
 from .adapters.tests_adapters import FakeElement, _build_storno_driver
@@ -23,7 +24,7 @@ from .pilot_contracts import (
 )
 from .pilot_exec_bridge import UnixSocketBookmakerAdapter
 from .readers.models import TicketReadStatus
-from .readers.fixtures import bookmaker_pages
+from .readers.fixtures import bookmaker_pages, launch_headless_chromium
 from .readers.registry import get_readonly_reader
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, credit_finality
 from .tests_pilot_engine import T0, _make_opp, _setup_live_engine, _tmp_root
@@ -100,6 +101,23 @@ class TicketStatusBridge(unittest.TestCase):
         self.assertEqual(result.status, TicketStatus.CONFIRMED)
         self.assertEqual((result.bookmaker, result.ticket_id), ("FortunaSK", "ticket"))
         self.assertEqual((result.accepted_cents, result.accepted_odds, result.accepted_at), (175, Decimal("2.10"), 2.0))
+
+    def test_refund_failure_codes_survive_both_bridges_without_untrusted_details(self):
+        for reason in ("refund_conflict", "refund_nonfinal", "refund_reversed", "refund_time_invalid",
+                       "refund_unbound", "refund_conflict untrusted detail"):
+            raw = {**self.identity, "status": "CANCELLED", "observed_at": 5.0,
+                   "anomaly_code": "STORNO_UNVERIFIED", "reason": reason}
+            local = KwargPilotAdapterWrapper(
+                SimpleNamespace(query_ticket_status=lambda request: raw), bookmaker="FortunaSK", clock=lambda: 5.0)
+            for path, query in (("typed", lambda: local.query_ticket_status(self.request)),
+                                ("socket", lambda: self.query(raw))):
+                with self.subTest(path=path, reason=reason):
+                    result = query()
+                    self.assertIs(result.status, TicketStatus.UNKNOWN)
+                    self.assertIsNone(result.dual_proof)
+                    self.assertIs(result.anomaly_code, PilotAnomalyCode.UNCERTAIN)
+                    expected = "invalid_ticket_status_evidence" if " " in reason else reason
+                    self.assertEqual(result.reason, expected)
 
     def test_final_status_alone_cannot_identify_a_ticket(self):
         for status in ("CONFIRMED", "CAPPED", "CANCELLED", "REJECTED"):
@@ -472,6 +490,109 @@ def _synthetic_refund(book, ticket, cents, cancelled_at, case):
     return adapter, drv, state, _ReaderElement(attrs=row.attrs, children=row.children), _ReaderElement(children=drv.elements)
 
 
+class RefundDOM(unittest.TestCase):
+    """Run both real selector unions against local HTML. No routes, profiles or actions."""
+
+    @classmethod
+    def setUpClass(cls):
+        from playwright.sync_api import sync_playwright
+        pw = cls.enterClassContext(sync_playwright())
+        browser = launch_headless_chromium(pw)
+        cls.addClassCleanup(browser.close)
+        context = browser.new_context(offline=True)
+        cls.addClassCleanup(context.close)
+        cls.page = context.new_page()
+        cls.page.set_default_timeout(1000)
+        cls.enterClassContext(_fixture_statuses())
+
+    def _render(self, book, extra="", *, before=False, credit_extra=""):
+        receipt = (f'<div class="ticket-receipt" data-bookmaker="{book}" data-ticket-id="TT-123456" '
+                   f'data-cancelled-at="{T0+3}" data-cancellation-ref="CREF-TT" data-status="cancelled" '
+                   'data-stake-cents="700" data-evidence-type="provider_storno_receipt">Storno</div>')
+        credit = (f'<div class="ledger-entry" data-bookmaker="{book}" data-ticket-id="TT-123456" '
+                  f'data-ledger-entry-id="credit-A" data-confirmed-at="{T0+4}" data-ledger-source="ledger_credit" '
+                  'data-currency="EUR" data-direction="credit" data-entry-type="storno_refund" '
+                  'data-status="fixture_final" data-refunded-cents="700" data-ledger-complete="true" '
+                  f'{credit_extra}>Refund</div>')
+        self.page.set_content(receipt + (extra + credit if before else credit + extra))
+        cls = FortunaSKAdapter if book == "FortunaSK" else NikeSKAdapter
+        return cls(PlaywrightPageDriver(self.page), clock=lambda: T0+5), get_readonly_reader(book)
+
+    def _credit(self, adapter, reader):
+        return (adapter._extract_ledger_credit_proof("TT-123456", observed_at=T0+5) is not None,
+                reader._extract_ledger_credit_proof(self.page, ticket_id="TT-123456", observed_at=T0+5) is not None)
+
+    def test_css_aliases_and_veto_only_collisions(self):
+        for book in ("FortunaSK", "NikeSK"):
+            self.assertEqual(self._credit(*self._render(book)), (True, True))
+            for before in (False, True):
+                for alias in ('data-status="reversed"', 'data-status="reversal"', 'data-status="revoked"',
+                              'data-status="pending"', 'data-state="PENDING"', 'data-pending="true"',
+                              'data-reversed="true"', 'data-ledger-status="revoked"', 'data-credit-status="reversal"',
+                              'data-status="unrecognized"', 'data-status="fixture_final" data-state="pending"',
+                              'hidden data-state="revoked"', 'hidden data-status="pending"', ''):
+                    with self.subTest(book=book, before=before, alias=alias):
+                        other = f'<div data-id="credit-A" data-ticket-id="other" {alias}>Refund</div>'
+                        self.assertEqual(self._credit(*self._render(book, other, before=before)), (False, False))
+                for attrs, text in (
+                    ('data-ledger-entry-id="CREDIT-A"', 'Reversed'),
+                    ('data-entry-id=" credit-A "', 'Reversed'),
+                    ('data-id=" CREDIT-a " data-status="reversed"', 'Reversed'),
+                    ('class="ledger-entry" hidden', 'Reversed CREDIT-A'),
+                    ('class="ledger-entry"', '<span data-field="ledger-entry-id"> CREDIT-A </span>'),
+                    ('data-status="revoked"', 'Reversed CREDIT-A'),
+                    ('', 'Reversed CREDIT-A'),
+                    ('data-ledger-entry-id="other"', 'Reversed tt-123456'),
+                ):
+                    with self.subTest(book=book, before=before, attrs=attrs, text=text):
+                        other = f'<div data-ticket-id="other" {attrs}>{text}</div>'
+                        self.assertEqual(self._credit(*self._render(book, other, before=before)), (False, False))
+                with self.subTest(book=book, before=before, case="wager"):
+                    wager = ('<div class="ledger-entry tx-debit" data-ticket-id="TT-123456" '
+                             'data-entry-id=" CREDIT-A ">Podanie tiketu TT-123456 7,00 €</div>')
+                    self.assertEqual(self._credit(*self._render(book, wager, before=before)), (False, False))
+                with self.subTest(book=book, before=before, case="distinct identifiers"):
+                    unrelated = ('<div data-ticket-id="TT-1234560" data-id="credit-A0" '
+                                 'data-status="revoked">Reversed CREDIT-A0</div>')
+                    self.assertEqual(self._credit(*self._render(book, unrelated, before=before)), (True, True))
+            for attrs in ('data-id="CREDIT-A"', 'data-entry-id=" credit-A "', 'data-state="unknown"',
+                          'data-pending="true"', 'hidden'):
+                with self.subTest(book=book, attrs=attrs):
+                    self.assertEqual(self._credit(*self._render(book, credit_extra=attrs)), (False, False))
+
+    def test_both_halves_discarded_on_reversal_duplicate_or_failed_read(self):
+        from playwright.sync_api import Locator
+
+        get_attribute = Locator.get_attribute
+
+        def partial_read(loc, name, **kwargs):
+            if name in ("data-state", "data-storno-ref"):
+                raise RuntimeError("untrusted DOM diagnostic")
+            return get_attribute(loc, name, **kwargs)
+
+        for book in ("FortunaSK", "NikeSK"):
+            for case, extra in (
+                ("valid", ""),
+                ("duplicate", '<div class="open-ticket-row" data-ticket-id="TT-123456">Overview</div>'),
+                ("revoked", '<div data-id="credit-A" data-ticket-id="other" data-status="revoked"></div>'),
+                ("read error", ""),
+            ):
+                with self.subTest(book=book, case=case):
+                    native, reader = self._render(book, extra, credit_extra='data-state="revoked"' if case == "read error" else "")
+                    with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)), \
+                            patch.object(Locator, "get_attribute", partial_read if case == "read error" else get_attribute):
+                        q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+                        snap = reader.inspect_ticket_receipt(self.page, ticket_id="TT-123456", observed_at=T0+5)
+                    for result in (q, snap):
+                        self.assertEqual(result.ticket_id_cancelled_proof is not None, case == "valid")
+                        self.assertEqual(result.ledger_credit_proof is not None, case == "valid")
+                    self.assertEqual(q.dual_proof_confirmed, case == "valid")
+                    self.assertEqual(snap.dual_proof_refund is not None, case == "valid")
+                    if case != "valid":
+                        self.assertIsNone(q.to_core_result().provider_proof)
+                        self.assertIsNone(snap.to_provider_outcome_proof())
+
+
 class NativeRefundEvidence(unittest.TestCase):
     def setUp(self):
         self.enterContext(_fixture_statuses())
@@ -485,6 +606,64 @@ class NativeRefundEvidence(unittest.TestCase):
         # Keep the broker's clock independent of the adapter and the host's calendar.
         cls.broker.time = Mock(wraps=cls.broker.time)
         cls.broker.time.time.return_value = T0 + 5
+
+    def test_prior_acceptance_survives_core_bridge_without_redating_observation(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for prior, valid in ((T0, True), (T0+4, False), (None, False)):
+                with self.subTest(book=book, prior=prior):
+                    native, *_ = _synthetic_refund(book, "TT-123456", 700, T0+3, "full")
+                    result = CoreExecutionAdapterBridge(native).query_ticket_status(TicketStatusRequest(
+                        execution_id="e", intent_id="i", bookmaker=book, ticket_id="TT-123456",
+                        queried_at=T0+1, for_cancellation=True, expected_stake_cents=700, accepted_at=prior,
+                    ))
+                    self.assertEqual(result.observed_at, T0+5)
+                    self.assertEqual(result.dual_proof is not None, valid)
+                    self.assertEqual(result.metadata["dual_proof_confirmed"], valid)
+
+    def test_redacted_failure_codes_survive_status_and_simulated_cancellation(self):
+        guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        for status, reason in (("pending", "refund_nonfinal"), ("revoked", "refund_reversed"),
+                               ("reversal", "refund_reversed"), ("unknown", "refund_nonfinal"),
+                               ("alias", "refund_conflict")):
+            for operation in ("query", "cancel"):
+                with self.subTest(status=status, operation=operation):
+                    native, drv, state, *_ = _synthetic_refund("FortunaSK", "TT-123456", 700, T0+3, "full")
+                    entry = drv.elements[".ledger-entry"][0]
+                    if status == "alias":
+                        entry.attrs["data-id"] = "untrusted-label"
+                    else:
+                        entry.attrs["data-status"] = status
+                    steps = []
+
+                    def record_step(**fields):
+                        steps.append(fields)
+                        return len(steps)
+
+                    audit = SimpleNamespace(record_step=record_step)
+                    if operation == "query":
+                        result = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700,
+                                                           navigate=False, audit=audit)
+                        self.assertFalse(result.dual_proof_confirmed)
+                        self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (0, 0))
+                    else:
+                        drv, state = _build_storno_driver(ticket_id="TT-123456", stake_cents=700, mode="cancel_only",
+                                                         synthetic_proof=True, proof_at=str(T0+3))
+                        drv.elements[".ledger-entry"] = [entry]
+                        adapter = FortunaSKAdapter(drv, pilot_guard=guard, clock=lambda: T0+5)
+                        result = adapter.cancel_leg_online("TT-123456", accepted_at=T0, expected_refund_cents=700,
+                                                           dry_run=False, confirm_timeout_s=0.05, audit=audit)
+                        self.assertEqual(result.status, StornoStatus.STORNO_UNVERIFIED)
+                        self.assertFalse(result.verified)
+                        self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, 1))
+                    self.assertIsNone(result.dual_proof)
+                    self.assertIsNone(result.ticket_id_cancelled_proof)
+                    self.assertIsNone(result.ledger_credit_proof)
+                    self.assertEqual(result.reason, reason)
+                    self.assertEqual(result.audit_step_seq, len(steps))
+                    self.assertEqual(steps[-1]["error"], reason)
+                    for field in ("before_png", "after_png", "dom_html", "frame_url", "element_text", "ticket_id"):
+                        self.assertIsNone(steps[-1].get(field))
+                    self.assertNotIn("untrusted-label", repr(steps[-1]))
 
     def test_same_node_matching_two_selectors_counts_once(self):
         adapter, drv, _, _, scope = _synthetic_refund("FortunaSK", "TT-123456", 700, T0+3, "full")

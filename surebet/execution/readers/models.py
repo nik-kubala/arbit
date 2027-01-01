@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass, field, is_dataclass
 from decimal import Decimal
 from enum import Enum
 from fractions import Fraction
+from html.parser import HTMLParser
 from typing import Any, Optional
 
 from ..adapter import (
@@ -32,7 +33,9 @@ from ..journal import (
 )
 from ..state_machine import (
     CreditFinality,
+    PENDING_CREDIT_STATUSES,
     REFUND_SCHEMA,
+    REVERSED_CREDIT_STATUSES,
     credit_finality,
     validate_refund_finality,
     BalanceDeltaObservation,
@@ -1028,6 +1031,103 @@ def uses_pilot_refund_contract(bookmaker: str) -> bool:
     return bookmaker in PILOT_BOOKMAKERS_SET
 
 
+_REFUND_ERRORS = frozenset({
+    "refund_alias_mismatch", "refund_nonfinal", "refund_reversed", "refund_conflict",
+    "refund_unbound", "refund_time_invalid", "schema_invalid",
+})
+
+
+def refund_error_code(error: Any, *, fallback: str = "refund_conflict") -> str:
+    """Only known validation codes may leave a failed observation."""
+    if isinstance(error, StornoConfirmationError) and len(error.args) == 1:
+        error = error.args[0]
+    return error if type(error) is str and error in _REFUND_ERRORS else fallback
+
+
+class _RowAttributes(HTMLParser):
+    """Take only the root element's attributes from one serialized DOM read."""
+
+    attributes: dict[str, str] | None = None
+
+    def handle_starttag(self, tag, attrs):
+        if self.attributes is None:
+            self.attributes = {k: v if v is not None else "" for k, v in attrs}
+            if len(self.attributes) != len(attrs):
+                raise StornoConfirmationError("refund_conflict")
+
+
+def refund_attributes(row: Any) -> Callable[[str], str | None]:
+    # Driver wrappers and CDP normally conflate a failed get_attribute with
+    # an absent field. Never retry a failed snapshot one attribute at a time.
+    if hasattr(row, "_first_element"):  # ReadOnlyDriverPageView
+        row = row._first_element()
+    serialize = getattr(row, "outer_html", None) or getattr(row, "_outer_html", None)
+    if serialize is None:
+        # A native Playwright locator raises on read failure.
+        return row.get_attribute
+    html = serialize()
+    if type(html) is not str or not html or len(html) > 65536:
+        raise StornoConfirmationError("refund_conflict")
+    parser = _RowAttributes()
+    parser.feed(html)
+    parser.close()
+    if parser.attributes is None:
+        raise StornoConfirmationError("refund_conflict")
+    return parser.attributes.get
+
+
+def refund_nodes(scope: Any, selector: str) -> list[Any]:
+    """Prefer the strict, pinned CDP node query over best-effort locator reads."""
+    if hasattr(scope, "session_nodes"):
+        return scope.session_nodes(selector)
+    if hasattr(scope, "query_all"):
+        return scope.query_all(selector)
+    loc = scope.locator(selector)
+    return [loc.nth(i) for i in range(min(loc.count(), 101))]
+
+
+def refund_field(row: Any, selectors: Sequence[str]) -> str | None:
+    # Never choose the first of several different DOM fields. A selector
+    # union returns a single node once, even when it matches several aliases.
+    fields = refund_nodes(row, ",".join(selectors))
+    if not fields:
+        return None
+    if len(fields) != 1:
+        raise StornoConfirmationError("refund_conflict")
+    value = fields[0].text_content()
+    if type(value) is not str or not value.strip():
+        raise StornoConfirmationError("refund_conflict")
+    return value
+
+
+def refund_collision(identifier: str, *aliases: str | None) -> bool:
+    """Veto only. Never use a folded or trimmed identifier to bind a proof."""
+    return any(alias is not None and alias.strip().casefold() == identifier.casefold() for alias in aliases)
+
+
+def refund_ticket_rows(scope: Any, selector: str, bookmaker: str, ticket_id: str) -> list[Any]:
+    """Overview and detail may overlap. Only one exact, visible DOM node is binding."""
+    from .selectors import TICKET_ID_SUBSELECTORS
+
+    candidates = refund_nodes(scope, selector)
+    if len(candidates) > 100:
+        raise StornoConfirmationError("refund_conflict")
+    matched = []
+    for row in candidates:
+        if any(row is prior for prior in matched):
+            continue
+        attr = refund_attributes(row)
+        tid, other = attr("data-ticket-id"), attr("data-id")
+        visible = refund_field(row, TICKET_ID_SUBSELECTORS)
+        if not refund_collision(ticket_id, tid, other, visible):
+            continue
+        if (not row.is_visible() or tid != ticket_id or other not in (None, ticket_id)
+                or visible not in (None, ticket_id) or attr("data-bookmaker") not in (None, bookmaker)):
+            raise StornoConfirmationError("refund_conflict")
+        matched.append(row)
+    return matched
+
+
 def _proof_time(raw: str | None, observed_at: float) -> float | None:
     """Only explicit epoch seconds. Never convert milliseconds or redate a row."""
     if (type(raw) is not str or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", raw)
@@ -1106,6 +1206,11 @@ def consistent_refund_metadata(cp: CancellationProof | None, lr: LedgerRefundCon
     return True
 
 
+_STATUS_ALIASES = ("data-credit-status", "data-ledger-status", "data-state")
+_CREDIT_FLAGS = ("data-reversed", "data-pending")
+_ENTRY_ALIASES = ("data-ledger-entry-id", "data-entry-id", "data-id")
+
+
 def pilot_ledger_credit(
     attr: Callable[[str], str | None], *, ticket_id: str, bookmaker: str, observed_at: float,
     description: str, row_text: str, amount_text: str | None, visible_ticket: str | None,
@@ -1121,8 +1226,9 @@ def pilot_ledger_credit(
     if (attr("data-bookmaker") != bookmaker or attr("data-ticket-id") != ticket_id
             or not status or attr("data-ledger-complete") != "true" or visible_ticket not in (None, ticket_id)
             or attr("data-id") not in (None, entry) or attr("data-reversal-of") is not None
-            or any(attr(k) not in (None, status) for k in ("data-credit-status", "data-ledger-status", "data-state"))
-            or any(attr(k) not in (None, "false") for k in ("data-reversed", "data-pending", "data-has-more", "aria-busy"))
+            or any(attr(k) not in (None, status) for k in _STATUS_ALIASES)
+            or any(attr(k) not in (None, "false") for k in (*_CREDIT_FLAGS, "data-has-more", "aria-busy"))
+            or attr("data-ledger-empty") not in (None, "false")
             or not entry or visible_entry not in (None, entry) or attr("data-entry-id") not in (None, entry)
             or at is None or not source or not currency or type(raw) is not str
             or not re.fullmatch(r"[1-9][0-9]*", raw) or attr("data-amount-cents") not in (None, raw)
@@ -1151,29 +1257,48 @@ def pilot_ledger_credit(
         return None
 
 
-def ledger_selector(selectors: Sequence[str]) -> str:
-    """A CSS union returns one node once even if multiple selectors match."""
-    return ",".join((*selectors, "[data-ledger-entry-id]", "[data-entry-id]", "[data-reversal-of]",
-                     "[data-credit-status]", "[data-reversed]", "[data-id][data-ledger-source]",
-                     '[data-id][data-status="reversed" i]',
-                     "[data-ledger-complete=false]", "[data-has-more=true]", "[data-ledger-status]",
-                     '[data-ledger-empty="true"]'))
+def ledger_selector(selectors: Sequence[str], ticket_rows: Sequence[str] = ()) -> str:
+    """Include unknown statuses on entry aliases and status-only counter-entries."""
+    identifiers = (*_ENTRY_ALIASES, *_STATUS_ALIASES, *_CREDIT_FLAGS, "data-reversal-of",
+                   "data-ledger-source", "data-ledger-complete", "data-refunded-cents")
+    statuses = sorted(REVERSED_CREDIT_STATUSES | PENDING_CREDIT_STATUSES)
+    # Also inspect text on otherwise unclassified ticket rows. Ticket selectors
+    # exclude only this catch-all, never explicit ledger or reversal signals.
+    unclassified = "[data-ticket-id]" + "".join(f":not({s})" for s in ticket_rows)
+    candidates = (*selectors, ".ledger-row", unclassified, *(f"[{k}]" for k in identifiers),
+                  *(f'[data-status="{s}" i]' for s in statuses),
+                  "[data-has-more=true]", '[data-ledger-empty="true"]')
+    return ",".join(dict.fromkeys(candidates))
 
 
-def complete_empty_ledger(panels: Sequence[Any], bookmaker: str, ticket_id: str) -> bool:
-    if len(panels) != 1 or not panels[0].is_visible():
-        return False
-    attr = panels[0].get_attribute
-    return (attr("data-ledger-complete") == "true" and attr("data-bookmaker") == bookmaker
+def refund_selector(spec: Any) -> str:
+    return ledger_selector(spec.ledger_credit_row, (*spec.open_ticket_row, *spec.ticket_receipt))
+
+
+def _empty_panel(attr: Callable, bookmaker: str, ticket_id: str) -> bool:
+    return (attr("data-ledger-empty") == "true" and attr("data-ledger-complete") == "true"
+            and attr("data-bookmaker") == bookmaker
             and attr("data-ticket-id") == ticket_id
             and all(attr(k) in (None, "false") for k in ("data-has-more", "aria-busy"))
-            and all(attr(k) is None for k in ("data-ledger-entry-id", "data-entry-id", "data-reversal-of",
-                                              "data-refunded-cents", "data-ledger-status", "data-status",
-                                              "data-credit-status", "data-reversed")))
+            and all(attr(k) is None for k in (*_ENTRY_ALIASES, *_STATUS_ALIASES, *_CREDIT_FLAGS,
+                                              "data-reversal-of", "data-refunded-cents", "data-status",
+                                              "data-ledger-source", "data-entry-type", "data-direction")))
+
+
+def complete_empty_ledger(scope: Any, spec: Any, bookmaker: str, ticket_id: str) -> bool:
+    # Re-check the whole union. A successful empty-panel lookup cannot repair
+    # a failed or incomplete read of the other rows.
+    rows = refund_nodes(scope, refund_selector(spec))
+    return len(rows) == 1 and rows[0].is_visible() and _empty_panel(refund_attributes(rows[0]), bookmaker, ticket_id)
+
+
+def _mentions(identifier: str, text: str) -> bool:
+    token = r"(?<![\w-])" + re.escape(identifier.casefold()) + r"(?![\w-])"
+    return re.search(token, text.casefold()) is not None
 
 
 def scan_refund_rows(rows: Sequence[Any], *, bookmaker: str, ticket_id: str, observed_at: float,
-                     text: Callable, strict: bool) -> LedgerCreditProof | None:
+                     strict: bool) -> LedgerCreditProof | None:
     """None means absent. At an ingestion boundary any invalid row aborts the pair."""
     from .selectors import (LEDGER_AMOUNT_SUBSELECTORS, LEDGER_DESCRIPTION_SUBSELECTORS,
                             LEDGER_ENTRY_ID_SUBSELECTORS, LEDGER_TICKET_ID_SUBSELECTORS)
@@ -1190,20 +1315,25 @@ def scan_refund_rows(rows: Sequence[Any], *, bookmaker: str, ticket_id: str, obs
             if id(row) in seen:
                 continue
             seen.add(id(row))
-            attr = row.get_attribute
+            attr = refund_attributes(row)
             if attr("data-ledger-empty") == "true":
-                if empty or match is not None or not complete_empty_ledger([row], bookmaker, ticket_id):
+                if empty or match is not None or not row.is_visible() or not _empty_panel(attr, bookmaker, ticket_id):
                     raise StornoConfirmationError("refund_conflict")
                 empty = True
                 continue
-            if attr("data-ledger-complete") == "false" or attr("data-has-more") == "true":
+            if (attr("data-ledger-complete") not in (None, "true")
+                    or any(attr(k) not in (None, "false") for k in ("data-has-more", "aria-busy"))):
                 raise StornoConfirmationError("refund_conflict")
             raw = row.inner_text()
-            desc = text(row, LEDGER_DESCRIPTION_SUBSELECTORS) or raw
-            visible = text(row, LEDGER_TICKET_ID_SUBSELECTORS)
-            visible_entry = text(row, LEDGER_ENTRY_ID_SUBSELECTORS)
-            other_ticket = (attr("data-ticket-id") not in (ticket_id, None) and visible != ticket_id
-                            and not re.search(r"(?<![\w-])" + re.escape(ticket_id) + r"(?![\w-])", f"{raw} {desc}")
+            content = row.text_content()
+            if type(raw) is not str or type(content) is not str:
+                raise StornoConfirmationError("refund_conflict")
+            desc = refund_field(row, LEDGER_DESCRIPTION_SUBSELECTORS) or raw
+            visible = refund_field(row, LEDGER_TICKET_ID_SUBSELECTORS)
+            visible_entry = refund_field(row, LEDGER_ENTRY_ID_SUBSELECTORS)
+            tid = attr("data-ticket-id")
+            other_ticket = (tid and tid.strip() and not refund_collision(ticket_id, tid, visible)
+                            and not any(_mentions(ticket_id, value) for value in (raw, desc, content))
                             and attr("data-reversal-of") is None)
             # A separately identifiable original wager is not a refund candidate.
             wager = (re.fullmatch(r"Podanie tiketu " + re.escape(ticket_id) + r" \d+[.,]\d\d €", raw)
@@ -1211,20 +1341,19 @@ def scan_refund_rows(rows: Sequence[Any], *, bookmaker: str, ticket_id: str, obs
                     and attr("data-tx-type") in (None, "debit")
                     and attr("class") in ("ledger-entry", "ledger-entry tx-debit")
                     and all(attr(k) is None for k in ("data-refunded-cents", "data-status", "data-reversal-of",
-                                                       "data-entry-type", "data-direction", "data-ledger-status",
-                                                       "data-credit-status", "data-reversed", "data-pending")))
+                                                       "data-entry-type", "data-direction", *_STATUS_ALIASES, *_CREDIT_FLAGS)))
             if other_ticket or wager:
                 # Ticket labels cannot disown a ledger entry. Keep every alias,
                 # even on a hidden row or a debit encountered before the credit.
-                other_entries.update((attr("data-ledger-entry-id"), attr("data-entry-id"),
-                                      attr("data-id"), visible_entry))
-                other_text.extend((raw, desc))
+                other_entries.update(attr(k) for k in _ENTRY_ALIASES)
+                other_entries.add(visible_entry)
+                other_text.extend((raw, desc, content))
                 continue
             if empty or match is not None or not row.is_visible():
                 raise StornoConfirmationError("refund_conflict")
             match = pilot_ledger_credit(
                 attr, ticket_id=ticket_id, bookmaker=bookmaker, observed_at=observed_at, description=desc,
-                row_text=raw, amount_text=text(row, LEDGER_AMOUNT_SUBSELECTORS),
+                row_text=raw, amount_text=refund_field(row, LEDGER_AMOUNT_SUBSELECTORS),
                 visible_ticket=visible, visible_entry=visible_entry,
             )
             if match is None:
@@ -1234,13 +1363,16 @@ def scan_refund_rows(rows: Sequence[Any], *, bookmaker: str, ticket_id: str, obs
                 raise StornoConfirmationError("refund_nonfinal" if status is not CreditFinality.FINAL else "refund_conflict")
         if match is not None:
             entry = match.ledger_entry_id
-            token = re.compile(r"(?<![\w-])" + re.escape(entry) + r"(?![\w-])")
-            if entry in other_entries or any(token.search(value) for value in other_text):
+            if refund_collision(entry, *other_entries) or any(_mentions(entry, value) for value in other_text):
                 raise StornoConfirmationError("refund_conflict")
         return match
     except StornoConfirmationError:
         if strict:
             raise
+        return None
+    except Exception:
+        if strict:
+            raise StornoConfirmationError("refund_conflict") from None
         return None
 
 
@@ -1395,7 +1527,7 @@ class TicketReceiptSnapshot:
         evidence_type: str = "provider_receipt",
     ) -> Optional[ProviderOutcomeProof]:
         """Build a ``ProviderOutcomeProof`` if the receipt was read cleanly without an access gate."""
-        if self.gate.blocked:
+        if self.gate.blocked or any(w in _REFUND_ERRORS for w in self.warnings):
             return None
         ref = proof_ref or (
             f"ro-receipt:{self.bookmaker}:{self.ticket_id}" if self.ticket_id else None

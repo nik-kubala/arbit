@@ -159,6 +159,9 @@ REFUND_SCHEMA = "refund_credit/v1"
 # (canonical bookmaker, independent ledger source, exact native status).
 # No real provider has demonstrated an irrevocable principal credit yet.
 _FINAL_CREDIT_STATUSES: frozenset[tuple[str, str, str]] = frozenset()
+# The DOM scan must also see a counter-entry carrying only a status and text.
+REVERSED_CREDIT_STATUSES = frozenset({"reversed", "reversal", "revoked"})
+PENDING_CREDIT_STATUSES = frozenset({"pending"})
 
 
 class _SimulatorStatus(str, Enum):
@@ -172,9 +175,9 @@ def credit_finality(bookmaker: str, source: str, status: str | None) -> CreditFi
         return CreditFinality.FINAL
     if type(status) is not str or type(source) is not str or type(bookmaker) is not str:
         return CreditFinality.UNKNOWN
-    if status.casefold() in ("reversed", "reversal", "revoked"):
+    if status.casefold() in REVERSED_CREDIT_STATUSES:
         return CreditFinality.REVERSED
-    if status.casefold() == "pending":
+    if status.casefold() in PENDING_CREDIT_STATUSES:
         return CreditFinality.PENDING
     if (bookmaker, source, status) in _FINAL_CREDIT_STATUSES:
         return CreditFinality.FINAL

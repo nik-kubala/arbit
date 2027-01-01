@@ -76,6 +76,7 @@ from .pilot_contracts import (
     sanitize_pilot_payload,
     sanitize_pilot_text,
 )
+from .readers.models import refund_error_code
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, validate_refund_finality
 from .storno import canonical_bookmaker
 
@@ -1219,7 +1220,7 @@ class UnixSocketBookmakerAdapter:
                 bookmaker=self._bookmaker,
                 observed_at=request.queried_at,
                 anomaly_code=PilotAnomalyCode.UNCERTAIN,
-                reason="invalid_ticket_status_evidence",
+                reason=refund_error_code(raw.get("reason"), fallback="invalid_ticket_status_evidence"),
             )
         return PilotTicketStatusResult(
             status=st,

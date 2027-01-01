@@ -39,6 +39,7 @@ import urllib.request
 import zlib
 from collections.abc import Callable, Mapping
 from decimal import Decimal
+from html import escape
 from pathlib import Path
 from typing import Any, Optional
 from unittest.mock import patch
@@ -142,7 +143,7 @@ class FakeElement:
         self.visible = visible
         self.enabled = enabled
         self.value = value
-        self.html = html if html is not None else f"<div>{text}</div>"
+        self.html = html
         self.bbox = bbox if bbox is not None else BoundingBox(10.0, 10.0, 40.0, 20.0)
         self.children: dict[str, list[FakeElement]] = dict(children or {})
         self.on_click = on_click
@@ -171,7 +172,11 @@ class FakeElement:
         return self.attrs.get(name)
 
     def outer_html(self) -> str:
-        return self.html
+        if self.html is not None:
+            return self.html
+        # Match the browser's current attributes, including changes after confirmation.
+        attrs = "".join(f' {name}="{escape(value)}"' for name, value in self.attrs.items())
+        return f"<div{attrs}>{escape(self.text)}</div>"
 
     def bounding_box(self) -> Optional[BoundingBox]:
         return self.bbox
