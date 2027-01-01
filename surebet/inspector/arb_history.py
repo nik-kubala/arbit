@@ -615,6 +615,36 @@ def _blob(obj) -> bytes:
     return zlib.compress(json.dumps(obj, ensure_ascii=False, separators=(",", ":"), default=str).encode(), LEVEL)
 
 
+def _interrupted_summary(previous, active_blob, key, since, last, ep_gk):
+    """Pri prerušení obnov iba doložený čas výberov zo starej aktívnej snímky."""
+    summary = _safe_decode(previous)
+    if not isinstance(summary, dict) or not summary or "last_pair_confirmed_at" in summary:
+        return previous
+    active = _safe_decode(active_blob)
+    if (not isinstance(active, dict) or active.get("state") != "active" or active.get("invalid_at")
+            or active.get("identity_provisional") or active.get("key") != key
+            or _finite_ts(active.get("active_since")) != since or _finite_ts(active.get("last_seen")) != last):
+        return previous
+    legs = active.get("legs")
+    if (not isinstance(legs, list) or len(legs) != 2 or
+            not all(isinstance(leg, dict) and all(leg.get(k) for k in _LEG_FIELDS) for leg in legs)
+            or group_key(active) != ep_gk):
+        return previous
+    # A legacy callback time alone is insufficient. Require the complete
+    # per-selection proof, or explicit source stamps on both native legs.
+    rv = active.get("revalidation")
+    if rv is None:
+        if not all(_finite_ts(leg.get("selection_confirmed_at")) for leg in legs):
+            return previous
+    elif (not isinstance(rv, dict) or not isinstance(rv.get("legs"), list)
+          or not all(isinstance(p, dict) and "status" in p for p in rv["legs"])):
+        return previous
+    observed = _last_pair_confirmation(active, None)
+    if observed is None or not since < observed <= last:
+        return previous
+    return _blob({**summary, "last_pair_confirmed_at": observed})
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, started REAL NOT NULL, ended REAL, updated REAL NOT NULL,
                                  data TEXT NOT NULL);
@@ -1617,10 +1647,10 @@ class ArbHistory:
                         blob = zlib.compress(json.dumps(rec, ensure_ascii=False, separators=(",", ":"),
                                                          default=str).encode(), LEVEL)
                     m = _meaningful(rec)
-                    # Interruption changes state/reason only. Preserve the active
-                    # summary, including legacy absence of the confirmation key:
-                    # ended=last is a real observation here, not a clamped close.
+                    # Preserve explicit nulls. A recovery clock is never a quote.
                     summary = previous_summary or _blob(_list_summary(rec))
+                    if self.producer == "inspector" and previous_summary:
+                        summary = _interrupted_summary(previous_summary, latest_blob, key, since, last, ep_gk)
                     self._con.execute(
                         "UPDATE episodes SET state = 'interrupted', ended = ?, invalid_at = ?, reason = ?, latest_data = ?,"
                         " latest_summary = ?, end_kind = NULL, end_cause = NULL,"
