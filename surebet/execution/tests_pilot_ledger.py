@@ -27,6 +27,7 @@ from ..inspector.redesign import bettracker_journal as _bt_journal
 from ..inspector.redesign import bettracker_receipts as _bt_receipts
 from ..inspector.redesign.bettracker_schema import migrate
 from ..inspector.redesign.bettracker_store import BetError, Ledger
+from ..inspector.tests_bettracker_history import _cmd
 from ..inspector.tests_bettracker_v2 import configure, request
 from .journal import BalanceDeltaInsufficientError, ExecutionJournal, StornoConfirmationError
 from .pilot_contracts import LIVE_CAPABILITIES, PilotConflictError, PilotPreconditionError
@@ -1645,12 +1646,124 @@ class PilotPositionTests(unittest.TestCase):
                 self.bridge.financial_risk()
             self.assertTrue(db.in_transaction)
 
-    def test_only_pre_dispatch_abort_can_close_without_provider_proofs(self):
-        self.store.reserve_attempt(attempt_id="slot", execution_id="next", mode="LIVE", started_at=self.now,
-                                   match_name="A - B", sport="tennis", market="h2h",
-                                   pair=self.books, unverified_pilot_override=False)
+    def _crash_slot(self, store):
+        store.reserve_attempt(attempt_id="slot", execution_id="next", mode="LIVE", started_at=self.now,
+                              match_name="A - B", sport="tennis", market="h2h",
+                              pair=self.books, unverified_pilot_override=False)
+        store.recover_crashed_in_flight()
+        barrier, = store.crash_barriers()
+        return barrier
+
+    def _assert_still_open(self, store, barrier):
+        with self.assertRaises(PilotConflictError) as denied:
+            self.bridge.resolve_pre_dispatch_crash(store, self.sm.journal, barrier.generation)
+        self.assertEqual(denied.exception.code, "crash_barrier_open")
+        self.assertIn(barrier, store.crash_barriers())
+        self.assertFalse(store.get_config().live_enabled)
+        self.assertFalse(store._conn.in_transaction)
+        self.assertFalse(self.sm.journal.connection.in_transaction)
+        self.assertFalse(store._conn.execute("SELECT 1 FROM pilot_finance_v1_resolutions").fetchone())
+        self.assertFalse(store._conn.execute(
+            "SELECT 1 FROM pilot_config_events WHERE event_type='crash_reconciled'").fetchone())
+
+    def test_pre_dispatch_proof_does_not_cover_unrelated_legacy_claims(self):
+        self.sm.abort("stop", self.now)
+        day = self.now - 86400
+        for outcome, amount in (("ACCEPTED", 100), ("PARTIAL_ACCEPT", 80), ("REJECTED", 80), ("REJECTED", None)):
+            with self.subTest(outcome=outcome, observed=amount):
+                path = Path(self.store.db_path).with_name(f"{outcome}-{amount}.db")
+                now = day
+                with PilotStore(path, clock=lambda: now) as store:
+                    store.reserve_attempt(attempt_id="old", execution_id="before", mode="LIVE", started_at=day,
+                                          match_name="", sport="tennis", market="h2h", pair=self.books,
+                                          unverified_pilot_override=False)
+                    store._conn.execute("INSERT INTO pilot_submit_intents VALUES('old','LEG1',?,'old',?,100,?,NULL,NULL)",
+                                        ("a"*64, self.books[0], day))
+                    if amount is not None:
+                        store.observe_submit("old", "LEG1", amount)
+                    store.resolve_submit("old", "LEG1", outcome)
+                    store.finalize_attempt("old", status=pilot_contracts.PilotAttemptStatus.ABORTED,
+                                           execution_state="ABORTED", finished_at=day, counts_toward_daily_cap=True)
+                    now = self.now
+                    barrier = self._crash_slot(store)
+                    if amount is None:
+                        result = self.bridge.resolve_pre_dispatch_crash(store, self.sm.journal, barrier.generation)
+                        self.assertEqual(result.resolved_at, self.now)
+                        self.assertEqual(self.bridge.one_shot_risk(store), (0, 0))
+                        continue
+                    self._assert_still_open(store, barrier)
+                    store.update_config({"acknowledge_halt": True})
+                with PilotStore(path, clock=lambda: self.now) as peer:
+                    self._assert_still_open(peer, barrier)
+
+    def test_separate_open_generation_blocks_pre_dispatch_resolution(self):
+        self.store.reserve_attempt(attempt_id="other", execution_id="before", mode="LIVE", started_at=self.now,
+                                   match_name="", sport="tennis", market="h2h", unverified_pilot_override=False)
+        self.store.finalize_attempt("other", status=pilot_contracts.PilotAttemptStatus.ABORTED,
+                                    execution_state="ABORTED", finished_at=self.now, counts_toward_daily_cap=True)
+        barrier = self._crash_slot(self.store)
+        self.sm.abort("stop", self.now)
+        self.store._conn.execute("INSERT INTO pilot_finance_v1_crashes(reservation_id,opened_at) VALUES('other',?)",
+                                 (self.now,))
+        self._assert_still_open(self.store, barrier)
+
+    def test_pre_dispatch_proof_does_not_clear_unbound_overfill_or_manual_uncertainty(self):
+        self.store.reserve_attempt(attempt_id="other", execution_id="before", mode="LIVE", started_at=self.now,
+                                   match_name="", sport="tennis", market="h2h", unverified_pilot_override=False)
+        self.store.finalize_attempt("other", status=pilot_contracts.PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
+                                    execution_state="LEG1_UNCERTAIN", finished_at=self.now, counts_toward_daily_cap=True)
+        self.store.update_config({"acknowledge_halt": True})
+        barrier = self._crash_slot(self.store)
+        self.sm.abort("stop", self.now)
+        with self.subTest(case="pre-intent"):
+            self._assert_still_open(self.store, barrier)
+        # A legacy writer recorded a fill after the store was opened.
+        self.store._conn.execute("INSERT INTO pilot_submit_intents VALUES('other','LEG1',?,'old',?,100,?,101,'ACCEPTED')",
+                                 ("a"*64, self.books[0], self.now))
+        with PilotStore(self.store.db_path, clock=lambda: self.now) as peer:
+            self.assertEqual(len(peer.overfill_incidents()), 1)
+            peer.update_config({"acknowledge_halt": True})
+            self._assert_still_open(peer, barrier)
+
+    def test_pre_dispatch_proof_cannot_ignore_settled_ticket_before_metadata(self):
+        barrier = self._crash_slot(self.store)
+        self.sm.abort("stop", self.now)
+        with patch.object(self.bridge, "_append_pilot_event", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self._accept("slot")
+        with self.ledger.locked() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM events WHERE json_extract(data,'$.audit_attempt_id')='slot'").fetchone())
+            op, ticket = db.execute("SELECT op,ticket FROM events WHERE kind='record_external'").fetchone()
+        self._command((op, ticket), "decision", result="lost", cost_minor=700)
+        _cmd(self.ledger, "close", {}, op=op)
+        self.assertEqual(self.bridge.financial_risk(), (700, 0))
+        self._assert_still_open(self.store, barrier)
+
+    def test_verified_abort_never_replenishes_a_v1_reservation(self):
+        plan = dict(revision="a"*40, pair=self.books, market_id="h2h", selection_ids=("away", "home"),
+                    stakes_cents=(100, 100))
+        approval = dict(plan, schema="financial_approval/v1", approval_id="synthetic", max_loss_cents=200,
+                        daily_loss_cap_cents=200, issued_at=self.now-1, expires_at=self.now+60, revoked=False,
+                        one_shot_token_digest="b"*64)
+        with self.ledger.locked() as db:
+            balances = tuple(r[0] for r in db.execute(
+                "SELECT SUM(cash) FROM entries JOIN accounts ON entries.account=accounts.id GROUP BY book ORDER BY book"))
+        self.bridge.reserve_one_shot(self.store, approval=approval, **plan, attempt_id="slot", execution_id="next",
+                                     fees_cents=(0, 0), balances_cents=balances)
         self.store.recover_crashed_in_flight()
+        self.sm.abort("stop", self.now)
         barrier, = self.store.crash_barriers()
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 200))
+        resolved = self.bridge.resolve_pre_dispatch_crash(self.store, self.sm.journal, barrier.generation)
+        self.store.update_config({"acknowledge_halt": True})
+        with PilotStore(self.store.db_path, clock=lambda: self.now) as peer:
+            self.assertEqual(self.bridge.resolve_pre_dispatch_crash(peer, self.sm.journal, barrier.generation), resolved)
+            self.assertEqual(self.bridge.one_shot_risk(peer), (0, 200))
+            self.assertIn("one_shot_consumed", peer.build_status()["enable_live_blockers"])
+            self.assertFalse(peer.get_config().live_enabled)
+
+    def test_only_pre_dispatch_abort_can_close_without_provider_proofs(self):
+        barrier = self._crash_slot(self.store)
 
         def resolve(generation=barrier.generation):
             return self.bridge.resolve_pre_dispatch_crash(self.store, self.sm.journal, generation)
@@ -1660,16 +1773,32 @@ class PilotPositionTests(unittest.TestCase):
         self.sm.abort("stop", self.now)
         with self.assertRaises(PilotConflictError):
             resolve(barrier.generation + 1)
-        with patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
+        check = self.bridge._submit_debit_tx
+
+        def verify(db, *args, **kwargs):
+            self.assertTrue(db.in_transaction)
+            self.assertTrue(self.sm.journal.connection.in_transaction)
+            self.assertTrue(self.store._conn.in_transaction)
+            self.assertFalse(self.store._conn.execute("SELECT 1 FROM pilot_finance_v1_resolutions").fetchone())
+            return check(db, *args, **kwargs)
+
+        with patch.object(self.bridge, "_submit_debit_tx", side_effect=verify) as checked, \
+                patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
             with self.assertRaises(KeyboardInterrupt):
                 resolve()
+            self.assertEqual(checked.call_count, 2)
         self.assertIsNone(self.store.crash_barriers()[0].resolved_at)
         self.assertTrue(self.store.get_config().halted)
         resolved = resolve()
         self.assertEqual(resolved.resolved_at, self.now)
         self.assertEqual(resolve(), resolved)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 0))
         self.assertTrue(self.store.get_config().halted)
         self.assertFalse(self.store.get_config().live_enabled)
+        self._accept("other")
+        with self.assertRaisesRegex(PilotConflictError, "crash_barrier_open"):
+            resolve()
+        self.assertEqual(self.store.crash_barriers(), (resolved,))
 
     def test_zero_exposure_includes_pending_credits_of_other_attempts(self):
         self.store.reserve_attempt(attempt_id="slot", execution_id="next", mode="LIVE", started_at=self.now,

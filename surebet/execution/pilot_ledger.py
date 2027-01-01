@@ -41,7 +41,7 @@ import unicodedata
 import uuid
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from enum import Enum
@@ -881,6 +881,24 @@ def _coerce_leg2_unhedged(
 # ---------------------------------------------------------------------------
 
 
+@dataclass(frozen=True)
+class _ReconciledRisk:
+    loss: int
+    booked: int
+    unbooked: int
+    # Only untouched legs of open crashed reservations go here. A legacy
+    # crash has no proven bound until its independent resolution commits.
+    crash_holds: dict[str, int | None]
+
+    def amounts(self) -> tuple[int, int]:
+        total = self.booked + self.unbooked
+        for hold in self.crash_holds.values():
+            if hold is None:
+                raise PilotLedgerError("exposure_unknown", "Unresolved attempt")
+            total += hold
+        return self.loss, total
+
+
 class PilotLedgerBridge:
     """Real-time bridge from micro-pilot execution outcomes to BetTracker v2 `Ledger`."""
 
@@ -1004,12 +1022,13 @@ class PilotLedgerBridge:
         if not two(balances_cents, lambda v: type(v) is int and 0 <= v <= _bt_cmd.MAX_INT):
             raise PilotLedgerError("availability_unknown", "availability_unknown")
         binding = hashlib.sha256(_json([proof, fees_cents]).encode()).hexdigest()
-        with self.submission_snapshot() as db:
+        with self.submission_snapshot() as db, store._sync_transaction():
             now_us = self._now_us()
             now = now_us / 1_000_000
             if not proof["issued_at"] <= now < proof["expires_at"]:
                 raise PilotConflictError("approval_expired")
-            loss, outstanding = self._financial_risk_tx(db, now_us)
+            store._require_one_shot_tx(pair, now)
+            loss, outstanding = self._one_shot_risk_tx(db, store, now_us).amounts()
             worst = sum(stakes_cents) + sum(fees_cents)
             if (worst > proof["max_loss_cents"]
                     or loss + outstanding + worst > proof["daily_loss_cap_cents"]):
@@ -1017,9 +1036,21 @@ class PilotLedgerBridge:
             if outstanding or db.execute("SELECT 1 FROM operations WHERE closed_us IS NULL LIMIT 1").fetchone():
                 raise PilotConflictError("account_unverified")
             self._require_capacity_tx(db, now_us, pair, stakes_cents, balances_cents)
-            return store.reserve_attempt(attempt_id=attempt_id, execution_id=execution_id,
-                                         mode="LIVE", started_at=now, match_name="", sport="", market=market_id,
-                                         unverified_pilot_override=False, pair=pair, _one_shot=(proof, binding))
+            block = store.exposure_block(dict.fromkeys(LIVE_CAPABILITIES, 0), dict(zip(pair, stakes_cents, strict=True)))
+            if block:
+                raise PilotConflictError(block)
+            store._reserve_attempt_tx(attempt_id=attempt_id, execution_id=execution_id, mode="LIVE",
+                                      started_at=now, match_name="", sport="", market=market_id,
+                                      unverified_pilot_override=False, pair=pair)
+            reserved_at = store._now()
+            if (not now <= reserved_at < proof["expires_at"]
+                    or bratislava_day_bounds(now) != bratislava_day_bounds(reserved_at)):
+                raise PilotConflictError("approval_expired")
+            receipt = OneShotReservation(attempt_id, proof["approval_id"], proof["one_shot_token_digest"], reserved_at)
+            store._conn.execute("INSERT INTO pilot_finance_v1_reservations VALUES(?,?,?,?,?)",
+                                (attempt_id, receipt.approval_id, receipt.one_shot_token_digest, reserved_at, binding))
+            store._append_event_tx("one_shot_consumed", reserved_at, {})
+            return receipt
 
     @staticmethod
     def _verified_opening_tx(db, aid):
@@ -1071,36 +1102,59 @@ class PilotLedgerBridge:
         No cross-file financial mutation. Lock order: BT → execution → pilot.
         """
         with self.submission_snapshot() as db:
-            _, outstanding = self._financial_risk_tx(db, self._now_us())
-            if (outstanding or db.execute("SELECT 1 FROM operations WHERE closed_us IS NULL").fetchone()
-                    or journal.connection.in_transaction):
+            if journal.connection.in_transaction:
                 raise PilotConflictError("crash_barrier_open")
-            ledger_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
-
-            def verify_abort(row, now):
-                eid = row["execution_id"]
-                journal.verify_execution_integrity(eid)
-                record = journal.get_execution(eid)
-                entries = journal.list_entries(eid)
-                if (record.state != ExecutionState.ABORTED or journal.list_intents(eid)
-                        or [e.command_kind for e in entries] != ["PLAN", "ABORT"]
-                        or not row["started_at"] <= entries[0].recorded_at <= entries[1].recorded_at <= now
-                        or record.snapshot.get("execution_id") != eid
-                        or any(record.runtime.get(f"{leg}_bookmaker") != row[f"{leg}_bookmaker"]
-                               for leg in ("leg1", "leg2"))
-                        or any(record.runtime.get(f"{leg}_{key}", "missing") is not None
-                               for leg in ("leg1", "leg2") for key in ("submitted_at", "accepted_cents", "ticket_id"))
-                        or db.execute("SELECT 1 FROM events WHERE json_extract(data,'$.audit_attempt_id')=?",
-                                      (row["attempt_id"],)).fetchone()):
-                    raise PilotConflictError("crash_barrier_open")
-                return entries[-1].seq
-
             try:
                 journal.connection.execute("BEGIN IMMEDIATE")
-                return store._resolve_pre_dispatch_tx(generation, verify_abort, ledger_seq)
+                with store._sync_transaction():
+                    barriers = {b.generation: b for b in store.crash_barriers()}
+                    if type(generation) is not int or generation not in barriers:
+                        raise PilotConflictError("crash_barrier_open")
+                    barrier = barriers[generation]
+                    try:
+                        risk = self._one_shot_risk_tx(db, store, self._now_us())
+                    except PilotLedgerError as exc:
+                        if exc.code != "exposure_unknown":
+                            raise
+                        raise PilotConflictError("crash_barrier_open") from exc
+                    if risk.booked or db.execute("SELECT 1 FROM operations WHERE closed_us IS NULL").fetchone():
+                        raise PilotConflictError("crash_barrier_open")
+                    if barrier.resolved_at is not None:
+                        return barrier
+                    now = store._now()
+                    row = store._pre_dispatch_attempt_tx(barrier, now)
+                    seq = self._verify_abort_tx(db, journal, row, now)
+                    # The verified abort covers exactly this one empty slot.
+                    # Reconciliation has checked both legs, even without metadata.
+                    if risk.crash_holds.keys() != {barrier.reservation_id} or risk.unbooked:
+                        raise PilotConflictError("crash_barrier_open")
+                    ledger_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
+                    store._conn.execute("INSERT INTO pilot_finance_v1_resolutions VALUES(?,?,?,?)",
+                                        (generation, now, seq, ledger_seq))
+                    store._append_event_tx("crash_reconciled", now, {"generation": generation})
+                    return replace(barrier, resolved_at=now)
             finally:
                 if journal.connection.in_transaction:
                     journal.connection.rollback()
+
+    @staticmethod
+    def _verify_abort_tx(db, journal, row, now):
+        eid = row["execution_id"]
+        journal.verify_execution_integrity(eid)
+        record = journal.get_execution(eid)
+        entries = journal.list_entries(eid)
+        if (record.state != ExecutionState.ABORTED or journal.list_intents(eid)
+                or [e.command_kind for e in entries] != ["PLAN", "ABORT"]
+                or not row["started_at"] <= entries[0].recorded_at <= entries[1].recorded_at <= now
+                or record.snapshot.get("execution_id") != eid
+                or any(record.runtime.get(f"{leg}_bookmaker") != row[f"{leg}_bookmaker"]
+                       for leg in ("leg1", "leg2"))
+                or any(record.runtime.get(f"{leg}_{key}", "missing") is not None
+                       for leg in ("leg1", "leg2") for key in ("submitted_at", "accepted_cents", "ticket_id"))
+                or db.execute("SELECT 1 FROM events WHERE json_extract(data,'$.audit_attempt_id')=?",
+                              (row["attempt_id"],)).fetchone()):
+            raise PilotConflictError("crash_barrier_open")
+        return entries[-1].seq
 
     @staticmethod
     def _submit_debit_tx(db, attempt, phase, claim, *, reserved, parent):
@@ -1115,8 +1169,8 @@ class PilotLedgerBridge:
                          for suffix in ("_placed", "_unhedged", "_submit_uncertain"))
         facts = db.execute("""SELECT e.seq,e.request_id,e.data,t.id,t.op,t.account,o.parent,a.book,
                 t.submission,t.accepted_minor,t.external_id,b.provider_state,b.decided_us,b.attempted_minor
-            FROM events e JOIN tickets t ON e.ticket=t.id JOIN accounts a ON t.account=a.id
-            JOIN operations o ON t.op=o.id LEFT JOIN attempts b ON b.ticket=t.id
+            FROM events e LEFT JOIN tickets t ON e.ticket=t.id LEFT JOIN accounts a ON t.account=a.id
+            LEFT JOIN operations o ON t.op=o.id LEFT JOIN attempts b ON b.ticket=t.id
             WHERE e.request_id IN (?,?,?) AND e.kind='record_external'""", requests).fetchall()
         external = attempt[leg + "_ticket_id"]
         stake = attempt[leg + "_stake_cents"]
@@ -1150,7 +1204,10 @@ class PilotLedgerBridge:
                 or proof.get("type") not in _STRONG_EVIDENCE_TYPES or not proof.get("reference")
                 or original.get("op") != fact["op"] or original.get("ticket") != fact["id"]
                 or original.get("submission") != ("unknown" if uncertain else "accepted")
-                or (uncertain and original.get("attempted_minor") != claim["cents"])):
+                or verdict["_data"].get("attempted_minor", claim["cents"]) != claim["cents"]
+                or fact["attempted_minor"] not in (None, claim["cents"])
+                or (uncertain and (original.get("attempted_minor") != claim["cents"]
+                                   or fact["attempted_minor"] != claim["cents"]))):
             raise PilotLedgerError("exposure_unknown", "Conflicting receipt")
         if fact["submission"] == "rejected":
             # Only a final receipt for an originally unobserved legacy timeout.
@@ -1159,7 +1216,7 @@ class PilotLedgerBridge:
             if (reserved or not uncertain or claim["outcome"] != "AMBIGUOUS_SUBMIT"
                     or claim["observed_cents"] is not None or set(observed) - {"submitted_us"}
                     or attempt["status"] != "MANUAL_INTERVENTION_REQUIRED" or not attempt["halt_triggered"]
-                    or attempt["finished_at"] is None or fact["attempted_minor"] != claim["cents"]
+                    or attempt["finished_at"] is None
                     or fact["external_id"] is not None or fact["accepted_minor"] is not None
                     or unknown != [fact["seq"]] or verdict["kind"] != "reject" or verdict["seq"] <= fact["seq"]
                     or verdict["effective_us"] < original["effective_us"]):
@@ -1188,60 +1245,67 @@ class PilotLedgerBridge:
         No result authorizes a press; missing upper bounds are not numeric.
         """
         with self.submission_snapshot() as db, store._sync_transaction(guard=True):
-            # Imported attempts have no v1 grant. Never discard their evidence
-            # just because the reservation scan cannot bind it to a debit.
-            unbound: dict[tuple[str, int], list[OverfillIncident]] = {}
-            for incident in store.overfill_incidents():
-                unbound.setdefault((incident.reservation_id, incident.leg), []).append(incident)
-            barriers = store.crash_barriers()
-            crashed = {b.reservation_id for b in barriers if b.resolved_at is None}
-            resolved = {b.reservation_id for b in barriers if b.resolved_at is not None}
-            if store._conn.execute("PRAGMA foreign_key_check(pilot_submit_intents)").fetchone():
-                raise PilotLedgerError("exposure_unknown", "Orphan submit intent")
-            unbooked = 0
-            for attempt in store._conn.execute(
-                    "SELECT a.*,r.reservation_id FROM pilot_attempts a "
-                    "LEFT JOIN pilot_finance_v1_reservations r ON a.attempt_id=r.reservation_id "
-                    "WHERE a.mode='LIVE' OR r.reservation_id IS NOT NULL OR EXISTS "
-                    "(SELECT 1 FROM pilot_submit_intents i WHERE i.attempt_id=a.attempt_id)"):
-                aid = attempt["attempt_id"]
-                reserved = attempt["reservation_id"] is not None
-                # An older writer can record a crash after this store imported barriers.
-                old_crash = attempt["anomaly_code"] == PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value
-                if attempt["mode"] != "LIVE" or (not reserved and (
-                        aid in crashed or (old_crash and aid not in resolved)
-                        or attempt["status"] == "IN_PROGRESS" or attempt["finished_at"] is None)):
-                    raise PilotLedgerError("exposure_unknown", "Unresolved attempt")
-                parent = None
-                for leg, phase in enumerate(("LEG1", "LEG2"), 1):
-                    book = attempt[phase.lower() + "_bookmaker"]
-                    claim = store._conn.execute(
-                        "SELECT * FROM pilot_submit_intents WHERE attempt_id=? AND phase=?", (aid, phase)).fetchone()
-                    if claim and (claim["bookmaker"] != book or (reserved and claim["cents"] != 100)
-                                  or (not reserved and claim["outcome"] is None)):
-                        raise PilotLedgerError("exposure_unknown", "Conflicting claim")
-                    upper = None
-                    for incident in unbound.pop((aid, leg), ()):
-                        if (not reserved or not claim or incident.intent_id != claim["intent_id"]
-                                or incident.approved_cents != claim["cents"]
-                                or incident.exposure_upper_cents is None):
-                            raise PilotLedgerError("exposure_unknown", "Unbound or unbounded incident")
-                        upper = max(upper or 0, incident.exposure_upper_cents)
-                    debit = self._submit_debit_tx(db, attempt, phase, claim, reserved=reserved, parent=parent)
-                    if debit:
-                        parent = debit["op"]
-                        if upper is not None:
-                            unbooked += max(0, upper - debit["accepted_minor"])
-                    elif upper is not None:
-                        raise PilotLedgerError("exposure_unknown", "Missing incident debit")
-                    elif reserved and not claim and attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
-                        unbooked += 100
-            if unbound:
-                raise PilotLedgerError("exposure_unknown", "Incident without a matching reservation")
-            # Report a missing bound even when the same ticket has a BT review.
-            # Still require full reconciliation checks before returning numbers.
-            loss, outstanding = self._financial_risk_tx(db, self._now_us())
-            return loss, outstanding + unbooked
+            return self._one_shot_risk_tx(db, store, self._now_us()).amounts()
+
+    def _one_shot_risk_tx(self, db, store, now_us) -> _ReconciledRisk:
+        """Reconcile every attempt under BT → (execution) → pilot writer locks, before any write."""
+        unbound: dict[tuple[str, int], list[OverfillIncident]] = {}
+        for incident in store.overfill_incidents():
+            unbound.setdefault((incident.reservation_id, incident.leg), []).append(incident)
+        barriers = store.crash_barriers()
+        crash_holds: dict[str, int | None] = {b.reservation_id: None for b in barriers if b.resolved_at is None}
+        resolved = {b.reservation_id for b in barriers if b.resolved_at is not None}
+        if store._conn.execute("PRAGMA foreign_key_check").fetchone():
+            raise PilotLedgerError("exposure_unknown", "Orphan financial evidence")
+        unbooked = 0
+        for attempt in store._conn.execute(
+                "SELECT a.*,r.reservation_id FROM pilot_attempts a "
+                "LEFT JOIN pilot_finance_v1_reservations r ON a.attempt_id=r.reservation_id "
+                "WHERE a.mode='LIVE' OR r.reservation_id IS NOT NULL OR EXISTS "
+                "(SELECT 1 FROM pilot_submit_intents i WHERE i.attempt_id=a.attempt_id)"):
+            aid = attempt["attempt_id"]
+            reserved = attempt["reservation_id"] is not None
+            # A legacy writer can record a crash after the reader imported barriers.
+            crash = attempt["anomaly_code"] == PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value
+            if (attempt["mode"] != "LIVE" or (crash and aid not in crash_holds and aid not in resolved)
+                    or (not reserved and (attempt["status"] == "IN_PROGRESS" or attempt["finished_at"] is None))):
+                raise PilotLedgerError("exposure_unknown", "Unresolved attempt")
+            claims = {r["phase"]: r for r in store._conn.execute(
+                "SELECT * FROM pilot_submit_intents WHERE attempt_id=?", (aid,))}
+            if not reserved and not claims and not crash and attempt["status"] == "MANUAL_INTERVENTION_REQUIRED":
+                raise PilotLedgerError("exposure_unknown", "Unverified manual intervention")
+            parent = None
+            hold = 0
+            for leg, phase in enumerate(("LEG1", "LEG2"), 1):
+                book = attempt[phase.lower() + "_bookmaker"]
+                claim = claims.get(phase)
+                if claim and (claim["bookmaker"] != book or (reserved and claim["cents"] != 100)
+                              or (not reserved and claim["outcome"] is None)):
+                    raise PilotLedgerError("exposure_unknown", "Conflicting claim")
+                upper = None
+                for incident in unbound.pop((aid, leg), ()):
+                    if (not reserved or not claim or incident.intent_id != claim["intent_id"]
+                            or incident.approved_cents != claim["cents"]
+                            or incident.exposure_upper_cents is None):
+                        raise PilotLedgerError("exposure_unknown", "Unbound or unbounded incident")
+                    upper = max(upper or 0, incident.exposure_upper_cents)
+                debit = self._submit_debit_tx(db, attempt, phase, claim, reserved=reserved, parent=parent)
+                if debit:
+                    parent = debit["op"]
+                    if upper is not None:
+                        unbooked += max(0, upper - debit["accepted_minor"])
+                elif upper is not None:
+                    raise PilotLedgerError("exposure_unknown", "Missing incident debit")
+                elif reserved and not claim and attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
+                    hold += 100
+            if reserved and aid in crash_holds:
+                crash_holds[aid] = hold
+            else:
+                unbooked += hold
+        if unbound:
+            raise PilotLedgerError("exposure_unknown", "Incident without a matching reservation")
+        loss, outstanding = self._financial_risk_tx(db, now_us)
+        return _ReconciledRisk(loss, outstanding, unbooked, crash_holds)
 
     def financial_risk(self) -> tuple[int, int]:
         """Internal EUR cents: today's losses including fees, then outstanding principal.

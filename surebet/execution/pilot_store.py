@@ -2726,34 +2726,24 @@ class PilotStore:
                 "SELECT generation,reservation_id,opened_at,resolved_at FROM pilot_finance_v1_crashes "
                 "LEFT JOIN pilot_finance_v1_resolutions USING(generation) ORDER BY generation"))
 
-    def _resolve_pre_dispatch_tx(self, generation, verify_abort, ledger_seq):
-        """Caller holds both independent journals until our resolution commits."""
-        with self._sync_transaction():
-            barriers = {b.generation: b for b in self.crash_barriers()}
-            if type(generation) is not int or generation not in barriers:
-                raise PilotConflictError("crash_barrier_open")
-            barrier = barriers[generation]
-            if barrier.resolved_at is not None:
-                return barrier
-            now = self._now()
-            cfg = self._read_config_tx()
-            self._require_idle_tx(cfg)
-            row = self._conn.execute("SELECT * FROM pilot_attempts WHERE attempt_id=?",
-                                     (barrier.reservation_id,)).fetchone()
-            if (not row or now < barrier.opened_at or cfg.live_enabled or cfg.dry_run
-                    or row["status"] != "MANUAL_INTERVENTION_REQUIRED" or row["execution_state"] != "PLANNED"
-                    or row["anomaly_code"] != PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value
-                    or any(row[k] is not None for k in ("leg1_ticket_id", "leg2_ticket_id", "leg1_bt_ticket_id",
-                                                       "leg1_bt_op_id", "leg1_stake_cents", "leg2_stake_cents"))
-                    or self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE attempt_id=? "
-                                          "OR outcome IS NULL OR outcome='AMBIGUOUS_SUBMIT'",
-                                          (barrier.reservation_id,)).fetchone()):
-                raise PilotConflictError("crash_barrier_open")
-            seq = verify_abort(row, now)
-            self._conn.execute("INSERT INTO pilot_finance_v1_resolutions VALUES(?,?,?,?)",
-                               (generation, now, seq, ledger_seq))
-            self._append_event_tx("crash_reconciled", now, {"generation": generation})
-            return replace(barrier, resolved_at=now)
+    def _pre_dispatch_attempt_tx(self, barrier, now):
+        """Local prerequisites only. The ledger bridge owns the three locked snapshots."""
+        cfg = self._read_config_tx()
+        self._require_idle_tx(cfg)
+        row = self._conn.execute("SELECT * FROM pilot_attempts WHERE attempt_id=?",
+                                 (barrier.reservation_id,)).fetchone()
+        if (not row or now < barrier.opened_at or cfg.live_enabled or cfg.dry_run
+                or row["mode"] != "LIVE" or row["finished_at"] is None or not row["halt_triggered"]
+                or row["status"] != "MANUAL_INTERVENTION_REQUIRED" or row["execution_state"] != "PLANNED"
+                or row["anomaly_code"] != PilotAnomalyCode.CRASH_RECOVERY_UNCERTAIN.value
+                or any(row[k] is not None for k in ("leg1_ticket_id", "leg2_ticket_id", "leg1_bt_ticket_id",
+                                                   "leg1_bt_op_id", "leg1_stake_cents", "leg2_stake_cents",
+                                                   "total_stake_cents", "guaranteed_net_cents"))
+                or self._conn.execute("SELECT 1 FROM pilot_submit_intents WHERE attempt_id=? "
+                                      "OR outcome IS NULL OR outcome='AMBIGUOUS_SUBMIT'",
+                                      (barrier.reservation_id,)).fetchone()):
+            raise PilotConflictError("crash_barrier_open")
+        return row
 
     def overfill_incidents(self) -> tuple[OverfillIncident, ...]:
         with self._lock:
@@ -2968,6 +2958,30 @@ class PilotStore:
                 self._conn.rollback()
                 raise
 
+    def _require_one_shot_tx(self, pair, ts):
+        """Preserve OFF and quota vetoes before examining the old financial facts."""
+        cfg = self._read_config_tx()
+        if blockers := self._finance_blockers_tx():
+            raise PilotConflictError(blockers[0])
+        if is_pilot_env_live_allowed(self._env) or cfg.live_enabled or cfg.dry_run or cfg.allow_unverified_pilot:
+            raise PilotConflictError("approval_invalid")
+        if cfg.halted:
+            raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
+        self._require_idle_tx(cfg)
+        start, _ = bratislava_day_bounds(ts)
+        # A rejection can cross midnight after the reservation. Count the
+        # actual charge day too, regardless of outcome.
+        if self._conn.execute("""SELECT 1 FROM pilot_submit_intents WHERE
+                outcome IS NULL OR outcome='AMBIGUOUS_SUBMIT'
+                OR (submitted_at>=? AND bookmaker IN (?,?)) LIMIT 1""", (start, *pair)).fetchone():
+            raise PilotConflictError("one_shot_consumed")
+        if self._conn.execute("""SELECT 1 FROM pilot_attempts WHERE mode='LIVE'
+                AND (status IN ('IN_PROGRESS','MANUAL_INTERVENTION_REQUIRED')
+                OR (started_at>=? AND
+                    (leg1_bookmaker IN (?,?) OR leg2_bookmaker IN (?,?)))) LIMIT 1""",
+                (start, *pair, *pair)).fetchone():
+            raise PilotConflictError("one_shot_consumed")
+
     def reserve_attempt(
         self,
         *,
@@ -2985,9 +2999,21 @@ class PilotStore:
         pair: tuple[str, str] = PILOT_BOOKMAKERS,
         position=None, expected_policy=None, decision=None,
         allow_single_dry_run_when_off: bool = False,
-        _one_shot=None,
-    ) -> OneShotReservation | None:
+    ) -> None:
         """Atomically acquire single-attempt lock and enforce DST-safe bookmaker limits for LIVE mode."""
+        with self._sync_transaction():
+            self._reserve_attempt_tx(attempt_id=attempt_id, execution_id=execution_id, mode=mode,
+                                     started_at=started_at, match_name=match_name, sport=sport, market=market,
+                                     unverified_pilot_override=unverified_pilot_override, audit_dir=audit_dir,
+                                     require_mode_armed=require_mode_armed, enforce_active_hours=enforce_active_hours,
+                                     pair=pair, position=position, expected_policy=expected_policy, decision=decision,
+                                     allow_single_dry_run_when_off=allow_single_dry_run_when_off)
+
+    def _reserve_attempt_tx(self, *, attempt_id, execution_id, mode, started_at, match_name, sport, market,
+                            unverified_pilot_override, pair, audit_dir=None, require_mode_armed=False,
+                            enforce_active_hours=False, position=None, expected_policy=None, decision=None,
+                            allow_single_dry_run_when_off=False):
+        """Shared attempt admission. Only the ledger bridge can consume a one-shot approval."""
         if not live.valid_pair(pair, mode):
             raise PilotValidationError("invalid_pair", "Unsupported pilot pair for this mode")
         if mode not in ("LIVE", "DRY_RUN"):
@@ -2996,132 +3022,89 @@ class PilotStore:
         ts = require_finite_ts(started_at, "started_at")
         bdate = bratislava_local_dt(ts).strftime("%Y-%m-%d")
 
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                cfg = self._read_config_tx()
-                if mode == "LIVE" and (blockers := self._finance_blockers_tx()):
-                    raise PilotConflictError(blockers[0])
-                if _one_shot is not None and (mode != "LIVE" or is_pilot_env_live_allowed(self._env)
-                                              or cfg.live_enabled or cfg.dry_run
-                                              or unverified_pilot_override or cfg.allow_unverified_pilot):
-                    raise PilotConflictError("approval_invalid")
-                if cfg.halted:
-                    raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
-                self._require_idle_tx(cfg)
-                if single_dry:
-                    if mode != "DRY_RUN":
-                        raise PilotConflictError("single_dry_run_requires_dry_mode", "Single dry-run requires mode=DRY_RUN")
-                    if is_pilot_env_live_allowed(self._env):
-                        raise PilotConflictError("single_dry_run_requires_hard_dry", "Single dry-run requires PHASE_B_LIVE_EXECUTION=0")
-                    if cfg.live_enabled:
-                        raise PilotConflictError("single_dry_run_blocked_in_live", "Single dry-run is blocked when live_enabled=1")
-                if mode == "DRY_RUN" and is_dry_only_pair(pair):
-                    if (not single_dry and not cfg.dry_run) or cfg.live_enabled or is_pilot_env_live_allowed(self._env):
-                        raise PilotConflictError("pilot_not_dry_run", f"{pair[0]} x {pair[1]} requires dry-only mode")
-                if single_dry or is_dry_only_pair(pair):
-                    for bk in pair:
-                        session = self._read_session_tx(bk)
-                        if (not session.logged_in or session.status != PilotSessionStatus.LOGGED_IN
-                                or session.needs_attention or session.auto_login_hold or session.checked_at is None
-                                or not -60 <= ts - session.checked_at <= self.max_session_age_sec):
-                            raise PilotConflictError("session_not_logged_in", f"Unconfirmed session: {bk}")
-                must_enforce_active_hours = (
-                    enforce_active_hours
-                    or mode == "LIVE"
-                    or is_pilot_env_live_allowed(self._env)
-                    or cfg.live_enabled
+        cfg = self._read_config_tx()
+        if mode == "LIVE" and (blockers := self._finance_blockers_tx()):
+            raise PilotConflictError(blockers[0])
+        if cfg.halted:
+            raise PilotConflictError("pilot_halted", "Pilot is halted", reasons=["halted"])
+        self._require_idle_tx(cfg)
+        if single_dry:
+            if mode != "DRY_RUN":
+                raise PilotConflictError("single_dry_run_requires_dry_mode", "Single dry-run requires mode=DRY_RUN")
+            if is_pilot_env_live_allowed(self._env):
+                raise PilotConflictError("single_dry_run_requires_hard_dry", "Single dry-run requires PHASE_B_LIVE_EXECUTION=0")
+            if cfg.live_enabled:
+                raise PilotConflictError("single_dry_run_blocked_in_live", "Single dry-run is blocked when live_enabled=1")
+        if mode == "DRY_RUN" and is_dry_only_pair(pair):
+            if (not single_dry and not cfg.dry_run) or cfg.live_enabled or is_pilot_env_live_allowed(self._env):
+                raise PilotConflictError("pilot_not_dry_run", f"{pair[0]} x {pair[1]} requires dry-only mode")
+        if single_dry or is_dry_only_pair(pair):
+            for bk in pair:
+                session = self._read_session_tx(bk)
+                if (not session.logged_in or session.status != PilotSessionStatus.LOGGED_IN
+                        or session.needs_attention or session.auto_login_hold or session.checked_at is None
+                        or not -60 <= ts - session.checked_at <= self.max_session_age_sec):
+                    raise PilotConflictError("session_not_logged_in", f"Unconfirmed session: {bk}")
+        must_enforce_active_hours = (
+            enforce_active_hours
+            or mode == "LIVE"
+            or is_pilot_env_live_allowed(self._env)
+            or cfg.live_enabled
+        )
+        if must_enforce_active_hours and cfg.active_hours_enabled:
+            ah = self._active_hours_state_tx(cfg, ts)
+            if not ah["in_window"]:
+                raise PilotPreconditionError(
+                    PILOT_ACTIVE_HOURS_SKIP_REASON,
+                    f"Mimo aktívnych hodín ({ah['window_label']} {PILOT_TIMEZONE})",
+                    reasons=[PILOT_ACTIVE_HOURS_SKIP_REASON],
+                    extra={"active_hours": ah},
                 )
-                if must_enforce_active_hours and cfg.active_hours_enabled:
-                    ah = self._active_hours_state_tx(cfg, ts)
-                    if not ah["in_window"]:
-                        raise PilotPreconditionError(
-                            PILOT_ACTIVE_HOURS_SKIP_REASON,
-                            f"Mimo aktívnych hodín ({ah['window_label']} {PILOT_TIMEZONE})",
-                            reasons=[PILOT_ACTIVE_HOURS_SKIP_REASON],
-                            extra={"active_hours": ah},
-                        )
-                if mode == "LIVE":
-                    if require_mode_armed and not cfg.live_enabled:
-                        raise PilotConflictError("pilot_not_live", "Pilot live mode is not enabled")
-                    policy = self.live_policy()
-                    reason = self._daily_block(pair, ts, policy)
-                    if not live.cap(policy, pair) or (expected_policy is not None and policy != expected_policy):
-                        reason = 'live_policy_changed_or_disabled'
-                    if position is not None:
-                        reason = reason or live.risk_reason(position, self.positions())
-                    if reason:
-                        raise PilotPreconditionError(reason, reason, reasons=[reason])
-                    if position is not None:
-                        self._conn.execute('INSERT INTO pilot_positions VALUES(?,?)', (attempt_id,json.dumps(position)))
-                elif require_mode_armed and not cfg.dry_run and not single_dry:
-                    raise PilotConflictError("pilot_not_dry_run", "Pilot dry_run mode is not enabled")
+        if mode == "LIVE":
+            if require_mode_armed and not cfg.live_enabled:
+                raise PilotConflictError("pilot_not_live", "Pilot live mode is not enabled")
+            policy = self.live_policy()
+            reason = self._daily_block(pair, ts, policy)
+            if not live.cap(policy, pair) or (expected_policy is not None and policy != expected_policy):
+                reason = 'live_policy_changed_or_disabled'
+            if position is not None:
+                reason = reason or live.risk_reason(position, self.positions())
+            if reason:
+                raise PilotPreconditionError(reason, reason, reasons=[reason])
+            if position is not None:
+                self._conn.execute('INSERT INTO pilot_positions VALUES(?,?)', (attempt_id,json.dumps(position)))
+        elif require_mode_armed and not cfg.dry_run and not single_dry:
+            raise PilotConflictError("pilot_not_dry_run", "Pilot dry_run mode is not enabled")
 
-                self._conn.execute(
-                    "INSERT INTO pilot_attempts("
-                    "attempt_id, execution_id, mode, status, execution_state, started_at, finished_at, "
-                    "bratislava_date, match_name, sport, market, leg1_bookmaker, leg2_bookmaker, "
-                    "unverified_pilot_override, anomaly_code, halt_triggered, counts_toward_daily_cap, "
-                    "reason, audit_dir, meta_json"
-                    ") VALUES (?, ?, ?, 'IN_PROGRESS', 'PLANNED', ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'none', 0, ?, '', ?, '{}')",
-                    (
-                        attempt_id,
-                        execution_id,
-                        mode,
-                        ts,
-                        bdate,
-                        sanitize_pilot_text(match_name),
-                        sanitize_pilot_text(sport),
-                        sanitize_pilot_text(market),
-                        *pair,
-                        int(bool(unverified_pilot_override)),
-                        1 if mode == "LIVE" else 0,
-                        audit_dir,
-                    ),
-                )
-                if decision:
-                    key, since, legs = decision
-                    self._decision_tx(key, since, mode, 'ATTEMPT', '', ts, match_name, market, legs, attempt_id)
-                self._conn.execute(
-                    "UPDATE pilot_config SET active_attempt_id = ?, updated_at = ? WHERE id = 1",
-                    (attempt_id, ts),
-                )
-                receipt = None
-                if _one_shot is not None:
-                    approval, binding = _one_shot
-                    # The locked ledger snapshot proved zero previous exposure.
-                    block = self.exposure_block(dict.fromkeys(LIVE_CAPABILITIES, 0),
-                                                dict(zip(pair, approval["stakes_cents"], strict=True)))
-                    if block:
-                        raise PilotConflictError(block)
-                    now = self._now()
-                    if not ts <= now < approval["expires_at"] or bratislava_day_bounds(ts) != bratislava_day_bounds(now):
-                        raise PilotConflictError("approval_expired")
-                    start, _ = bratislava_day_bounds(now)
-                    # A rejection can cross midnight after the reservation.
-                    # Count the actual charge day too, regardless of outcome.
-                    if self._conn.execute("""SELECT 1 FROM pilot_submit_intents WHERE
-                            outcome IS NULL OR outcome='AMBIGUOUS_SUBMIT'
-                            OR (submitted_at>=? AND bookmaker IN (?,?)) LIMIT 1""",
-                            (start, *pair)).fetchone():
-                        raise PilotConflictError("one_shot_consumed")
-                    if self._conn.execute("""SELECT 1 FROM pilot_attempts WHERE mode='LIVE' AND attempt_id<>?
-                            AND (status IN ('IN_PROGRESS','MANUAL_INTERVENTION_REQUIRED')
-                            OR (started_at>=? AND
-                                (leg1_bookmaker IN (?,?) OR leg2_bookmaker IN (?,?)))) LIMIT 1""",
-                            (attempt_id, start, *pair, *pair)).fetchone():
-                        raise PilotConflictError("one_shot_consumed")
-                    receipt = OneShotReservation(attempt_id, approval["approval_id"],
-                                                 approval["one_shot_token_digest"], now)
-                    self._conn.execute("INSERT INTO pilot_finance_v1_reservations VALUES(?,?,?,?,?)",
-                                       (attempt_id, receipt.approval_id, receipt.one_shot_token_digest, now, binding))
-                    self._append_event_tx("one_shot_consumed", now, {})
-                self._conn.execute("COMMIT")
-                return receipt
-            except BaseException:
-                if self._conn.in_transaction:
-                    self._conn.execute("ROLLBACK")
-                raise
+        self._conn.execute(
+            "INSERT INTO pilot_attempts("
+            "attempt_id, execution_id, mode, status, execution_state, started_at, finished_at, "
+            "bratislava_date, match_name, sport, market, leg1_bookmaker, leg2_bookmaker, "
+            "unverified_pilot_override, anomaly_code, halt_triggered, counts_toward_daily_cap, "
+            "reason, audit_dir, meta_json"
+            ") VALUES (?, ?, ?, 'IN_PROGRESS', 'PLANNED', ?, NULL, ?, ?, ?, ?, ?, ?, ?, 'none', 0, ?, '', ?, '{}')",
+            (
+                attempt_id,
+                execution_id,
+                mode,
+                ts,
+                bdate,
+                sanitize_pilot_text(match_name),
+                sanitize_pilot_text(sport),
+                sanitize_pilot_text(market),
+                *pair,
+                int(bool(unverified_pilot_override)),
+                1 if mode == "LIVE" else 0,
+                audit_dir,
+            ),
+        )
+        if decision:
+            key, since, legs = decision
+            self._decision_tx(key, since, mode, 'ATTEMPT', '', ts, match_name, market, legs, attempt_id)
+        self._conn.execute(
+            "UPDATE pilot_config SET active_attempt_id = ?, updated_at = ? WHERE id = 1",
+            (attempt_id, ts),
+        )
 
     def _active_attempt_tx(self, attempt_id: str) -> sqlite3.Row:
         """Only the current IN_PROGRESS reservation may change its evidence.

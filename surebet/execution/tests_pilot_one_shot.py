@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 
 from ..inspector.redesign.bettracker_schema import migrate
 from ..inspector.redesign.bettracker_store import Ledger
+from ..inspector.tests_bettracker_history import _cmd
 from ..inspector.tests_bettracker_v2 import configure
 from .pilot_contracts import PilotAttemptStatus, PilotConflictError, PilotUnavailableError
 from .pilot_ledger import (PilotArbComplete, PilotLedgerBridge, PilotLedgerError, PilotLegFill,
@@ -116,7 +117,7 @@ class BarrierTests(unittest.TestCase):
 
 
 class OneShotTests(unittest.TestCase):
-    def setUp(self):
+    def _fresh_files(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.now = T0
         self.path = self.root / "pilot.db"
@@ -126,6 +127,9 @@ class OneShotTests(unittest.TestCase):
         self.ledger = self.enterContext(Ledger(ledger_path, now=self.us))
         self.accounts = tuple(configure(self.ledger, key, self.us()) for key in ("fortuna", "nike"))
         self.bridge = PilotLedgerBridge(self.ledger)
+
+    def setUp(self):
+        self._fresh_files()
         self.plan = dict(revision="a" * 40, pair=PAIR, market_id="soccer:full:totals:2.5",
                          selection_ids=("over", "under"), stakes_cents=(100, 100))
         self.approval = dict(self.plan, schema="financial_approval/v1", approval_id="synthetic",
@@ -219,6 +223,145 @@ class OneShotTests(unittest.TestCase):
         with self.assertRaises(PilotLedgerError) as denied:
             self.bridge.one_shot_risk(store)
         self.assertEqual(denied.exception.code, "exposure_unknown")
+
+    def _assert_unused(self, store):
+        self.assertFalse(store.get_config().live_enabled)
+        self.assertIsNone(store.get_config().active_attempt_id)
+        self.assertFalse(store._conn.in_transaction)
+        for table, where in (("pilot_attempts", "attempt_id='next'"),
+                             ("pilot_finance_v1_reservations", "1"),
+                             ("pilot_config_events", "event_type='one_shot_consumed'")):
+            self.assertIsNone(store._conn.execute(f"SELECT 1 FROM {table} WHERE {where}").fetchone())
+
+    def _deny_new_slot(self, store):
+        self._assert_unknown(store)
+        with self.assertRaises(PilotLedgerError) as denied:
+            self.reserve(store, aid="next", approval=dict(self.approval, issued_at=self.now-1, expires_at=self.now+60))
+        self.assertEqual(denied.exception.code, "exposure_unknown")
+        self._assert_unused(store)
+
+    def _finished_claim(self, store, outcome, observed):
+        _reserve(store)
+        _claim(store)
+        if observed is not None:
+            store.observe_submit("attempt", "LEG1", observed)
+        store.resolve_submit("attempt", "LEG1", outcome)
+        store.finalize_attempt("attempt", status=PilotAttemptStatus.ABORTED, execution_state="ABORTED",
+                               finished_at=T0, counts_toward_daily_cap=True)
+
+    def test_new_reservation_requires_all_legacy_debits_even_after_midnight(self):
+        for outcome, amount in (("ACCEPTED", 100), ("PARTIAL_ACCEPT", 80), ("REJECTED", 80), ("REJECTED", None)):
+            with self.subTest(outcome=outcome, observed=amount):
+                path = self.root / f"{outcome}-{amount}.db"
+                self.now = T0
+                with PilotStore(path, clock=lambda: self.now) as store:
+                    self._finished_claim(store, outcome, amount)
+                self.now += 86400
+                with PilotStore(path, clock=lambda: self.now) as peer:
+                    if amount is None:
+                        self.assertEqual(self.bridge.one_shot_risk(peer), (0, 0))
+                        approval = dict(self.approval, issued_at=self.now-1, expires_at=self.now+60)
+                        self.assertEqual(self.reserve(peer, aid="next", approval=approval).reservation_id, "next")
+                        self.assertFalse(peer.get_config().live_enabled)
+                        continue
+                    self._deny_new_slot(peer)
+                    peer.update_config({"acknowledge_halt": True})
+                with PilotStore(path, clock=lambda: self.now) as peer:
+                    self._deny_new_slot(peer)
+
+    def test_unrelated_pair_conflict_and_orphan_do_not_grant_a_slot(self):
+        for case in ("disjoint", "conflict", "orphan"):
+            path = self.root / f"{case}.db"
+            with self.subTest(case=case), PilotStore(path, clock=lambda: self.now) as store:
+                self._finished_claim(store, "ACCEPTED", 100)
+                db = store._conn
+                db.execute("UPDATE pilot_attempts SET leg1_bookmaker='Tipos',leg2_bookmaker='TipsportSK'")
+                db.execute("UPDATE pilot_submit_intents SET bookmaker='Tipos'")
+                if case != "disjoint":
+                    db.execute("UPDATE pilot_submit_intents SET bookmaker='TipsportSK',outcome='REJECTED',observed_cents=NULL")
+                if case == "orphan":
+                    with closing(sqlite3.connect(path, isolation_level=None)) as legacy:
+                        legacy.execute("PRAGMA foreign_keys=OFF")
+                        legacy.execute("UPDATE pilot_submit_intents SET attempt_id='missing'")
+                self._deny_new_slot(store)
+
+    def test_settled_smaller_debit_does_not_grant_a_slot(self):
+        self._finished_claim(self.store, "ACCEPTED", 100)
+        fill = PilotLegFill("attempt", PAIR[0], "first", 80, "2.1", self.us(), home="A", away="B")
+        ticket = self.bridge.record_leg1_placed(fill)
+        self.bridge.reconcile_ticket("REFUND", ticket_id=ticket.ticket_id, at_us=self.us(),
+                                     evidence_ref="void", credit_ref="credit", gross_cents=80)
+        _cmd(self.ledger, "close", {}, op=ticket.op_id)
+        self.now += 86400
+        for account in self.accounts:
+            with self.ledger.locked() as db:
+                cash, = db.execute("SELECT SUM(cash) FROM entries WHERE account=?", (account,)).fetchone()
+            reply = _cmd(self.ledger, "reconcile", dict(account=account, statement_minor=cash, observed_us=self.us(),
+                         evidence=dict(type="account_statement", reference="day-two", at_us=self.us()), reason="checked"))
+            self.assertTrue(reply["detail"]["matched"])
+        with self.ledger.locked() as db:
+            self.assertFalse(db.execute("SELECT 1 FROM operations WHERE closed_us IS NULL").fetchone())
+        self.assertEqual(self.bridge.financial_risk(), (0, 0))
+        self._deny_new_slot(self.store)
+        self.store._conn.execute("UPDATE pilot_submit_intents SET observed_cents=80,outcome='PARTIAL_ACCEPT'")
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 0))
+
+    def test_wrong_ledger_cannot_replace_the_original_debit(self):
+        self._finished_claim(self.store, "ACCEPTED", 100)
+        fill = PilotLegFill("attempt", PAIR[0], "first", 100, "2.1", self.us(), home="A", away="B")
+        self.bridge.record_leg1_placed(fill)
+        self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 100))
+        self.now += 86400
+        other = self.root / "other.db"
+        migrate(None, other, now=self.us())
+        self.ledger = self.enterContext(Ledger(other, now=self.us))
+        self.accounts = tuple(configure(self.ledger, key, self.us()) for key in ("fortuna", "nike"))
+        self.bridge = PilotLedgerBridge(self.ledger)
+        self._deny_new_slot(self.store)
+
+    def test_reservation_reconciles_before_any_write_and_rolls_back_both_locks(self):
+        self._finished_claim(self.store, "REJECTED", None)
+        self.now += 86400
+        approval = dict(self.approval, issued_at=self.now-1, expires_at=self.now+60)
+        check = self.bridge._submit_debit_tx
+
+        def verify(db, *args, **kwargs):
+            self.assertTrue(db.in_transaction)
+            self.assertTrue(self.store._conn.in_transaction)
+            self.assertEqual(self.store._conn.total_changes, before)
+            for path in (self.path, self.root / "ledger.db"):
+                with closing(sqlite3.connect(path, timeout=0)) as writer:
+                    with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
+                        writer.execute("BEGIN IMMEDIATE")
+            return check(db, *args, **kwargs)
+
+        before = self.store._conn.total_changes
+        with patch.object(self.bridge, "_submit_debit_tx", side_effect=verify) as checked, \
+                patch.object(self.store, "_append_event_tx", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.reserve(aid="next", approval=approval)
+            self.assertEqual(checked.call_count, 2)
+        self._assert_unused(self.store)
+        self.assertEqual(self.reserve(aid="next", approval=approval).reservation_id, "next")
+
+    def test_raw_one_shot_tuple_cannot_create_a_receipt(self):
+        with self.assertRaises((TypeError, PilotConflictError)):
+            self.store.reserve_attempt(attempt_id="next", execution_id="next", mode="LIVE", started_at=T0,
+                                       match_name="", sport="", market="h2h", unverified_pilot_override=False,
+                                       _one_shot=(self.approval, "a" * 64))
+        self._assert_unused(self.store)
+
+    def test_pre_intent_manual_intervention_is_not_a_verified_abort(self):
+        _reserve(self.store)
+        self.store.finalize_attempt("attempt", status=PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
+                                    execution_state="MANUAL_INTERVENTION_REQUIRED", finished_at=T0,
+                                    halt_triggered=True, counts_toward_daily_cap=True)
+        self.assertFalse(self.store.crash_barriers())
+        self._assert_unknown(self.store)
+        self.store.update_config({"acknowledge_halt": True})
+        with PilotStore(self.path, clock=lambda: self.now) as peer:
+            self._assert_unknown(peer)
+            self._assert_unused(peer)
 
     def _legacy_attempt(self, *, overfill):
         # A pre-v1 writer booked the first leg. Only the old intent records
@@ -386,7 +529,7 @@ class OneShotTests(unittest.TestCase):
             with self.subTest(stage="multiple"):
                 self._assert_unknown(store)
 
-    def _manual_rejection(self, **observed):
+    def _manual_verdict(self, action="reject", attempted=None, **observed):
         _reserve(self.store)
         _claim(self.store)
         fact = self.bridge.record_submit_uncertain(PilotUncertainRecord(
@@ -395,7 +538,6 @@ class OneShotTests(unittest.TestCase):
         self.store.finalize_attempt("attempt", status=PilotAttemptStatus.MANUAL_INTERVENTION_REQUIRED,
                                     execution_state="LEG1_UNCERTAIN", finished_at=T0,
                                     halt_triggered=True, counts_toward_daily_cap=True)
-        self.store.update_config({"acknowledge_halt": True})
         with self.subTest(stage="before-proof"):
             self._assert_unknown(self.store)
         self.now += 1
@@ -405,21 +547,46 @@ class OneShotTests(unittest.TestCase):
                                                      account_id=fact.account_id)
             self.ledger.apply("owner", dict(
                 request_id=deterministic_pilot_uuid4("manual", ref), action=action, confirmed=True,
-                expected=expected, data=dict(data, reason="refused",
+                expected=expected, data=dict(data,
                     evidence=dict(type="operator_receipt", reference=ref, at_us=self.us()))))
 
-        apply("reject", "receipt", op=fact.op_id, ticket=fact.ticket_id, effective_us=self.us())
+        verdict = (dict(reason="refused", effective_us=self.us()) if action == "reject" else
+                   dict(external_id="first", accepted_minor=100, accepted_odds="2.1", accepted_us=self.us()))
+        if attempted is not None:
+            verdict["attempted_minor"] = attempted
+        apply(action, "receipt", op=fact.op_id, ticket=fact.ticket_id, **verdict)
         with self.ledger.locked() as db:
             reviews = db.execute("SELECT id FROM reviews WHERE ticket=? AND resolved_seq IS NULL",
                                  (fact.ticket_id,)).fetchall()
         self.assertTrue(reviews)
         for i, (review,) in enumerate(reviews):
-            apply("resolve_review", f"review-{i}", review=review)
-        self.assertEqual(self.bridge.financial_risk(), (0, 0))
+            apply("resolve_review", f"review-{i}", review=review, reason="checked")
+        self.assertEqual(self.bridge.financial_risk(), (0, 0 if action == "reject" else 100))
         return fact
 
+    def test_manual_verdict_cannot_change_attempted_amount(self):
+        for action in ("accept", "reject"):
+            for attempted in (None, 100, 150):
+                with self.subTest(action=action, attempted=attempted):
+                    self._fresh_files()
+                    self._manual_verdict(action, attempted, submitted_us=self.us())
+                    for stage in ("before", "ack", "reopen"):
+                        if stage == "ack":
+                            self.store.update_config({"acknowledge_halt": True})
+                        if stage == "reopen":
+                            self.store.close()
+                            self.ledger.close()
+                            self.store = self.enterContext(PilotStore(self.path, clock=lambda: self.now))
+                            self.ledger = self.enterContext(Ledger(self.root / "ledger.db", now=self.us))
+                            self.bridge = PilotLedgerBridge(self.ledger)
+                        if attempted == 150:
+                            self._assert_unknown(self.store)
+                        else:
+                            self.assertEqual(self.bridge.one_shot_risk(self.store), self.bridge.financial_risk())
+
     def test_legacy_manual_rejection_needs_active_proof_without_observation(self):
-        fact = self._manual_rejection(submitted_us=self.us())
+        fact = self._manual_verdict(submitted_us=self.us())
+        self.store.update_config({"acknowledge_halt": True})
         pinned = self.ledger.read("tickets", {"as_of_seq": 1})
         with PilotStore(self.path, clock=lambda: self.now) as peer:
             self.assertEqual(self.bridge.one_shot_risk(peer), (0, 0))
@@ -438,7 +605,8 @@ class OneShotTests(unittest.TestCase):
             self._assert_unknown(peer)
 
     def test_legacy_manual_rejection_cannot_erase_bt_observation(self):
-        self._manual_rejection(observed_cents=80)
+        self._manual_verdict(observed_cents=80)
+        self.store.update_config({"acknowledge_halt": True})
         self._assert_unknown(self.store)
 
     def test_finite_incident_without_a_bound_reservation_is_unknown(self):
