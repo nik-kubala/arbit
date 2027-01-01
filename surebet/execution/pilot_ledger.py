@@ -1232,7 +1232,27 @@ class PilotLedgerBridge:
                 or amount < max(claim["observed_cents"] or 0, observed.get("accepted_minor") or 0)
                 or (not reserved and amount > claim["cents"])):
             raise PilotLedgerError("exposure_unknown", "Conflicting debit")
-        return fact
+        # A manual verdict releases BT's hold. It cannot erase an intervening
+        # observation or change which intent was charged. Read the effective
+        # history, not the last upper_minor cached on the mutable attempt.
+        upper = amount
+        for event in events:
+            if not event["_active"] or _bt_receipts._replay_kind(event) != "unknown":
+                continue
+            data = event["_data"]
+            hint = data.get("observed", {})
+            attempted = data.get("attempted_minor", claim["cents"])
+            bound = data.get("upper_minor", amount)
+            if (event["account"] != fact["account"] or event["op"] != fact["op"]
+                    or event["seq"] >= verdict["seq"]
+                    or type(attempted) is not int or attempted != claim["cents"]
+                    or type(bound) is not int or bound <= 0 or type(hint) is not dict
+                    or hint.get("external_id", fact["external_id"]) != fact["external_id"]
+                    or type(hint.get("accepted_minor", amount)) is not int
+                    or hint.get("accepted_minor", amount) != amount):
+                raise PilotLedgerError("exposure_unknown", "Conflicting submit observation")
+            upper = max(upper, bound)
+        return dict(fact, observed_upper=upper)
 
     def one_shot_risk(self, store: PilotStore) -> tuple[int, int]:
         """Current gross loss and worst remaining cost across both durable files.
@@ -1292,8 +1312,7 @@ class PilotLedgerBridge:
                 debit = self._submit_debit_tx(db, attempt, phase, claim, reserved=reserved, parent=parent)
                 if debit:
                     parent = debit["op"]
-                    if upper is not None:
-                        unbooked += max(0, upper - debit["accepted_minor"])
+                    unbooked += max(upper or 0, debit["observed_upper"]) - debit["accepted_minor"]
                 elif upper is not None:
                     raise PilotLedgerError("exposure_unknown", "Missing incident debit")
                 elif reserved and not claim and attempt["status"] in ("IN_PROGRESS", "MANUAL_INTERVENTION_REQUIRED"):
