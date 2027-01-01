@@ -5815,7 +5815,12 @@ class BaseBrowserExecutionAdapter:
                 visible = (refund_visible(el, error_scan=(selector, nodes), check_budget=check_budget)
                            if strict_refund else el.is_visible())
                 if visible:
-                    yield _norm_text(refund_text(el, inner=True) if strict_refund else el.inner_text())
+                    text = _norm_text(refund_text(el, inner=True) if strict_refund else el.inner_text())
+                    # The CDP scan already excluded proven passive slots.
+                    # innerText alone cannot exclude labels, pseudo-elements or controls.
+                    if strict_refund and not text:
+                        raise StornoConfirmationError("refund_conflict")
+                    yield text
 
         for sel in banner_selectors:
             for txt in visible_texts(sel):

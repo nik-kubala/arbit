@@ -18,7 +18,8 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   or blindly cancel. Leave the state only with definitive provider proof or manual intervention.
 - **Balance delta alone proves nothing.** A cancellation needs both `CancellationProof` and an independent
   `LedgerRefundConfirmation` ([`refund_credit/v1`](../../docs/SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova)).
-  Only the rejection scan may ignore a proven empty CDP alert. Verify both presses and proofs offline with
+  Only the rejection scan may ignore a proven empty CDP alert of any size. Recheck hidden templates;
+  zero opacity alone cannot suppress a conflict. Verify both presses and proofs offline with
   `python3 -m unittest surebet.execution.tests_ticket_status_bridge`.
 - **Crash recovery:** a submit in flight at restart becomes uncertain, never retried. Only a bound `Leg1ReceiptProof`
   can establish reconciled protection. Check the maximum journal timestamp before either submit or storno;

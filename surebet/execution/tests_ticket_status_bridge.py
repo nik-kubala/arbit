@@ -751,7 +751,7 @@ class RefundDOM(unittest.TestCase):
                         self.fail("An empty placeholder blocked inspection of the rest of the banners")
                     self.assertEqual(result, (selector, "refused") if refused else None)
 
-    def _cancel_cdp(self, book, html, *, after_confirm=""):
+    def _cancel_cdp(self, book, html, *, after_confirm="", driver=None):
         """Real CDP gestures and proof reads on about:blank; no account or navigation."""
         self._render(book, html)
         now = int(time.time())
@@ -786,7 +786,7 @@ class RefundDOM(unittest.TestCase):
         guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"},
                                     kill_switch=KillSwitch(check_fn=lambda: False))
         cls = FortunaSKAdapter if book == "FortunaSK" else NikeSKAdapter
-        native = cls(self._active(protocol_errors=[]), pilot_guard=guard)
+        native = cls(driver or self._active(protocol_errors=[]), pilot_guard=guard)
         health = SimpleNamespace(healthy=True, balance_minor=None)
         with patch.object(native, "_navigate_to_tickets_view", return_value=(None, None)), \
                 patch.object(native, "_navigate_to_ledger_view", return_value=False), \
@@ -846,6 +846,79 @@ class RefundDOM(unittest.TestCase):
                 self.assertFalse(result.verified)
                 self.assertIsNone(result.dual_proof)
                 self.assertIsNone(result.ledger_credit_proof)
+
+    def test_cdp_storno_keeps_passive_layout_and_stable_hidden_templates(self):
+        for html in (
+            '<div role="alert" style="height:5px"></div>',
+            '<div data-test="storno-error" style="height:5px"> \t\n</div>',
+            '<div role="alert" style="height:5px;opacity:0"></div>',
+            '<div role="alert" hidden>Storno failed</div>',
+            '<div role="alert" style="display:none"><b>Refund reversed</b></div>',
+            '<div role="alert" style="visibility:hidden">Refund pending</div>',
+        ):
+            with self.subTest(html=html):
+                presses, result = self._cancel_cdp("FortunaSK", html)
+                self.assertEqual((presses, result.verified), ([1, 1], True), result.reason)
+                self.assertEqual(result.dual_proof.cancellation_proof.cancellation_ref, "CREF-TT")
+                self.assertEqual(result.dual_proof.ledger_refund.ledger_entry_id, "credit-A")
+
+    def test_cdp_storno_blocks_nontext_and_transparent_alerts_at_both_stages(self):
+        for late in (False, True):
+            message = "Refund reversed" if late else "Storno failed"
+            for book, html in (
+                ("FortunaSK", f'<div role="alert" style="height:5px" aria-label="{message}"></div>'),
+                ("NikeSK", f'<div data-atid="storno-error" style="height:5px" title="{message}"></div>'),
+                ("FortunaSK", f'<style>[role=alert]::before{{content:"{message}"}}</style><div role="alert"></div>'),
+                ("NikeSK", '<style>.storno-error::after{content:"Refund pending"}</style><div class="storno-error"></div>'),
+                ("FortunaSK", f'<img role="alert" width="30" height="10" alt="{message}">'),
+                ("NikeSK", f'<input role="alert" value="{message}">'),
+                ("FortunaSK", '<div data-test="storno-error"><input value="Refund pending"></div>'),
+                ("NikeSK", '<div role="alert" style="height:5px" data-status="pending"></div>'),
+                ("FortunaSK", f'<div role="alert" style="opacity:0">{message}</div>'),
+                ("NikeSK", '<div class="storno-error" style="opacity:0" aria-label="Refund pending"></div>'),
+            ):
+                with self.subTest(late=late, html=html):
+                    presses, result = self._cancel_cdp(book, "" if late else html, after_confirm=html if late else "")
+                    self.assertEqual((presses, result.verified), ([1, int(late)], False))
+                    self.assertIsNone(result.dual_proof)
+                    self.assertIsNone(result.ledger_credit_proof)
+
+    def test_cdp_storno_rejects_visibility_changes_during_either_scan(self):
+        for late in (False, True):
+            for style in ("display:none", "visibility:hidden", "opacity:0", "opacity:0.5"):
+                with self.subTest(late=late, style=style):
+                    html = f'<div role="alert" style="height:5px;{style}"></div>'
+                    driver = self._active(protocol_errors=[])
+                    send, changed = driver._client.send, []
+                    alert_id = None
+
+                    def reveal(method, params=None, **kw):
+                        nonlocal alert_id
+                        reply = send(method, params, **kw)
+                        if method == "DOM.querySelectorAll" and params["selector"] == '[role="alert"]':
+                            if reply["nodeIds"] and self.page.evaluate("window.presses[0]"):
+                                alert_id, = reply["nodeIds"]
+                        if not changed and method == "CSS.getComputedStyleForNode" and params["nodeId"] == alert_id:
+                            # Leave the pinned node and its attributes intact. Only the computed style changes.
+                            self.page.add_style_tag(content="[role=alert]{display:block!important;"
+                                                     "visibility:visible!important;opacity:1!important}")
+                            changed.append(True)
+                        return reply
+
+                    with patch.object(driver._client, "send", reveal):
+                        presses, result = self._cancel_cdp("FortunaSK", "" if late else html,
+                                                           after_confirm=html if late else "", driver=driver)
+                    self.assertTrue(changed)
+                    self.assertEqual((presses, result.verified), ([1, int(late)], False))
+                    self.assertIsNone(result.dual_proof)
+                    self.assertIsNone(result.ledger_credit_proof)
+
+    def test_strict_refund_never_assumes_empty_visible_text_is_passive(self):
+        for selector in ('role="alert"', 'data-test="storno-error"'):
+            with self.subTest(selector=selector):
+                native, _ = self._render("FortunaSK", f'<div {selector} style="height:5px" title="Refused"></div>')
+                with self.assertRaises(StornoConfirmationError):
+                    native._inspect_error_banner(native.selectors.storno_error_banner, ("refused",), strict_refund=True)
 
     def test_whitespace_corroboration_rejects_changes_and_expiry_before_either_decision(self):
         for phase in (0, 1):
