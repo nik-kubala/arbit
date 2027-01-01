@@ -1363,6 +1363,90 @@ def _empty_refund_banner(row, error_scan, attrs, styles, box, check_budget) -> b
     return True
 
 
+def _hidden_banner_content(row, node, styles, check_budget):
+    """Prove that no descendant or generated content overrides inherited visibility."""
+    if styles["display"] == "none":
+        return None
+    driver, node_id = node
+    try:
+        box = _refund_dom_read(driver, "DOM.getBoxModel", nodeId=node_id).get("model")
+        if not isinstance(box, Mapping) or any(type(box.get(k)) is not int or box[k] < 0 for k in ("width", "height")):
+            raise StornoConfirmationError("refund_conflict")
+    except _RefundBoxUnavailable:
+        if _has_hidden_ancestor(row, driver, node_id):
+            return None
+        if styles["display"] != "contents":
+            raise StornoConfirmationError("refund_conflict") from None
+        box = None  # The wrapper has no box, but its children can still render.
+
+    # Pin the descendants first. describeNode alone may leave frontend IDs at
+    # zero, and truncates children at the depth limit. Require both views to agree.
+    descendants = _refund_node_ids(_refund_dom_read(driver, "DOM.querySelectorAll", nodeId=node_id, selector="*"))
+    tree = _refund_dom_read(driver, "DOM.describeNode", nodeId=node_id, depth=16, pierce=False).get("node")
+    elements, observed = [], {}
+
+    def visit(desc, *, pseudo=False, suppressed=False):
+        if (not isinstance(desc, Mapping) or type(desc.get("nodeId")) is not int or desc["nodeId"] <= 0
+                or type(desc.get("backendNodeId")) is not int or desc["backendNodeId"] <= 0
+                or type(desc.get("nodeType")) is not int or desc["nodeType"] != 1
+                or type(desc.get("childNodeCount")) is not int or desc["childNodeCount"] < 0
+                or desc["nodeId"] in observed or len(observed) >= _MAX_REFUND_ROWS):
+            raise StornoConfirmationError("refund_conflict")
+        nid = desc["nodeId"]
+        if check_budget is not None and len(observed) % 8 == 7:
+            check_budget()
+        current = None
+        if not suppressed:
+            current = styles if nid == node_id else _refund_styles(driver, nid, banner=True)
+            suppressed = current["display"] == "none"
+            if not suppressed and current["visibility"] not in ("hidden", "collapse"):
+                raise StornoConfirmationError("refund_conflict")
+        observed[nid] = current
+        if not suppressed and any(k in desc for k in ("shadowRoots", "contentDocument", "templateContent",
+                                                       "distributedNodes", "assignedSlot")):
+            raise StornoConfirmationError("refund_conflict")
+        if pseudo:
+            if (desc.get("pseudoType") not in ("before", "after", "marker") or desc["childNodeCount"]
+                    or desc.get("children", []) != [] or desc.get("pseudoElements", []) != []):
+                raise StornoConfirmationError("refund_conflict")
+            return
+        elements.append(nid)
+        children, generated = desc.get("children"), desc.get("pseudoElements", [])
+        if (type(children) is not list or len(children) != desc["childNodeCount"]
+                or type(generated) is not list or "pseudoType" in desc
+                or len(children) + len(generated) > _MAX_REFUND_ROWS):
+            raise StornoConfirmationError("refund_conflict")
+        for item in generated:
+            visit(item, pseudo=True, suppressed=suppressed)
+        for child in children:
+            if not isinstance(child, Mapping) or type(child.get("nodeType")) is not int:
+                raise StornoConfirmationError("refund_conflict")
+            if child["nodeType"] == 1:
+                visit(child, suppressed=suppressed)
+            elif child["nodeType"] not in (3, 8):  # Text inherits its parent's style; comments never render.
+                raise StornoConfirmationError("refund_conflict")
+
+    visit(tree)
+    if elements != [node_id, *descendants]:
+        raise StornoConfirmationError("refund_conflict")
+    return box, tree, observed
+
+
+def _check_hidden_banner(row, node, error_scan, attrs, styles, check_budget):
+    driver, node_id = node
+    html = _refund_html(node)
+    content = _hidden_banner_content(row, node, styles, check_budget)
+    if check_budget is not None:
+        check_budget()
+    if (_hidden_banner_content(row, node, styles, check_budget) != content
+            or not _same_banner_members(row, error_scan, driver, node_id)
+            or _refund_dom_read(driver, "DOM.getAttributes", nodeId=node_id).get("attributes") != attrs
+            or _refund_html(node) != html or _refund_styles(driver, node_id, banner=True) != styles):
+        raise StornoConfirmationError("refund_conflict")
+    if check_budget is not None:
+        check_budget()
+
+
 def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = None,
                    check_budget: Callable[[], None] | None = None) -> bool:
     """A read failure cannot hide a conflicting dialog or prove visibility."""
@@ -1371,9 +1455,11 @@ def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = N
     node = _refund_cdp_node(row)
     if not node:
         if isinstance(row, PlaywrightElement) and hasattr(row, "_locator"):
+            if error_scan is not None:  # Alert scans require the pinned Chromium view below.
+                raise StornoConfirmationError("refund_conflict")
             row = row._locator
         visible = row.is_visible()
-        if type(visible) is not bool:
+        if type(visible) is not bool or (error_scan is not None and not visible):
             raise StornoConfirmationError("refund_conflict")
         return visible
     driver, node_id = node
@@ -1383,17 +1469,12 @@ def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = N
     values = _refund_styles(driver, node_id, banner=error_scan is not None)
     if values["display"] == "none" or values["visibility"] in ("hidden", "collapse"):
         if error_scan is not None:
-            # A hidden template can contain refusal text. Only ignore it
-            # while the same node, markup and hiding style remain stable.
-            html = _refund_html(node)
-            if check_budget is not None:
-                check_budget()
-            if (not _same_banner_members(row, error_scan, driver, node_id)
-                    or _refund_dom_read(driver, "DOM.getAttributes", nodeId=node_id).get("attributes") != attrs
-                    or _refund_html(node) != html or _refund_styles(driver, node_id, banner=True) != values):
-                raise StornoConfirmationError("refund_conflict")
-            if check_budget is not None:
-                check_budget()
+            try:
+                _check_hidden_banner(row, node, error_scan, attrs, values, check_budget)
+            except RefundNodeDetached:
+                # We already observed the wrapper. Losing part of its content
+                # cannot be repaired by observing a different, empty template.
+                raise StornoConfirmationError("refund_conflict") from None
         return False
     # CSS can override the hidden attribute. Conflicting signals cannot
     # suppress a visible alert or supply affirmative evidence.
@@ -1431,6 +1512,38 @@ def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = N
     if not all(map(math.isfinite, turns)) or not (min(turns) > 0 or max(turns) < 0):
         raise StornoConfirmationError("refund_conflict")
     return True
+
+
+def refund_banner_text(scope, selector, check_budget) -> str | None:
+    """Read the first refusal or conflict. Only a proven inactive slot may be skipped."""
+    from ..adapters.driver import PlaywrightPageDriver
+
+    rows = refund_nodes(scope, selector)
+
+    def inspect(pinned):
+        if len(pinned) != len(rows):
+            raise StornoConfirmationError("refund_conflict")
+        for row, candidate in zip(rows, pinned):
+            if refund_visible(candidate, error_scan=(selector, pinned), check_budget=check_budget):
+                text = refund_text(row, inner=True)
+                if not text.strip():
+                    raise StornoConfirmationError("refund_conflict")
+                return text
+        return None
+
+    if not rows or not isinstance(scope, PlaywrightPageDriver):
+        return inspect(rows)
+    # Playwright's is_visible() loses both zero-area semantics and children
+    # overriding visibility. Pin the whole selection in one read-only session.
+    with scope.refund_banner_frame() as frame:
+        pinned = refund_nodes(frame, selector)
+        text = inspect(pinned)
+        if (len(refund_nodes(scope, selector)) != len(rows)
+                or [_refund_cdp_node(r) for r in refund_nodes(frame, selector)] != [_refund_cdp_node(r) for r in pinned]):
+            raise StornoConfirmationError("refund_conflict")
+    if check_budget is not None:
+        check_budget()
+    return text
 
 
 def refund_attributes(row: Any) -> Callable[[str], str | None]:

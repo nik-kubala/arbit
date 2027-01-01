@@ -920,6 +920,127 @@ class RefundDOM(unittest.TestCase):
                 with self.assertRaises(StornoConfirmationError):
                     native._inspect_error_banner(native.selectors.storno_error_banner, ("refused",), strict_refund=True)
 
+    def test_visible_reversal_blocks_storno_regardless_of_alert_visibility(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for late in (False, True):
+                for visibility in ("visible", "hidden"):
+                    with self.subTest(book=book, late=late, visibility=visibility):
+                        html = (f'<div role="alert" style="visibility:{visibility}">'
+                                '<b style="visibility:visible">Refund reversed</b></div>')
+                        presses, result = self._cancel_cdp(book, "" if late else html, after_confirm=html if late else "")
+                        self.assertTrue(self.page.locator('[role="alert"] b').is_visible())
+                        self.assertEqual((presses, result.verified), ([1, int(late)], False))
+                        self.assertIsNone(result.dual_proof)
+                        self.assertIsNone(result.ledger_credit_proof)
+
+    def test_storno_scans_content_inside_hidden_alerts_on_both_drivers(self):
+        for playwright in (False, True):
+            for late in (False, True):
+                for html in (
+                    '<div role="alert" style="visibility:collapse"><i><b style="visibility:visible">'
+                    'Refund pending</b></i></div>',
+                    '<div data-test="storno-error" style="visibility:hidden"><span style="visibility:visible">'
+                    'Storno failed</span></div>',
+                    '<style>.storno-error::before{content:"Refund reversed";visibility:visible}</style>'
+                    '<div class="storno-error" style="visibility:hidden"></div>',
+                    '<style>[role=alert] i::after{content:"Refund pending";visibility:visible}</style>'
+                    '<div role="alert" style="visibility:hidden"><i></i></div>',
+                    '<div role="alert" aria-label="Refund reversed"></div>',
+                    '<div data-test="storno-error" title="Storno failed"></div>',
+                    '<div role="alert" style="visibility:hidden"><i style="visibility:visible" '
+                    'aria-label="Refund reversed"></i></div>',
+                ):
+                    with self.subTest(playwright=playwright, late=late, html=html):
+                        driver = PlaywrightPageDriver(self.page) if playwright else None
+                        presses, result = self._cancel_cdp("FortunaSK", "" if late else html,
+                                                           after_confirm=html if late else "", driver=driver)
+                        self.assertEqual((presses, result.verified), ([1, int(late)], False))
+                        self.assertIsNone(result.dual_proof)
+                        self.assertIsNone(result.ledger_credit_proof)
+
+    def test_both_drivers_keep_nonrendered_templates_and_passive_slots(self):
+        for playwright in (False, True):
+            for html in (
+                '<div role="alert" style="display:none"><b style="visibility:visible">Refund reversed</b></div>',
+                '<section hidden><div role="alert" style="visibility:hidden">'
+                '<b style="visibility:visible">Refund reversed</b></div></section>',
+                '<div role="alert" style="visibility:hidden"><span>Refund pending</span>'
+                '<i style="display:none"><b style="visibility:visible">Error</b></i></div>',
+                '<style>.storno-error i::after{content:"Refund pending"}</style>'
+                '<div class="storno-error" style="visibility:collapse"><i></i></div>',
+                '<div role="alert"></div><div role="alert" style="height:5px"></div>',
+            ):
+                with self.subTest(playwright=playwright, html=html):
+                    driver = PlaywrightPageDriver(self.page) if playwright else None
+                    presses, result = self._cancel_cdp("FortunaSK", html, driver=driver)
+                    self.assertEqual((presses, result.verified), ([1, 1], True), result.reason)
+                    self.assertEqual(result.dual_proof.cancellation_proof.cancellation_ref, "CREF-TT")
+                    self.assertEqual(result.dual_proof.ledger_refund.ledger_entry_id, "credit-A")
+
+    def test_hidden_alert_rechecks_descendant_and_pseudo_styles_without_markup_changes(self):
+        for playwright in (False, True):
+            for target in ("i", "i::before", "[role=alert]::after"):
+                with self.subTest(playwright=playwright, target=target):
+                    self.page.set_content('<style>i::before,[role=alert]::after{content:"Refund reversed"}</style>'
+                                          '<div role="alert" style="visibility:hidden"><i>Refund pending</i></div>')
+                    driver = PlaywrightPageDriver(self.page) if playwright else self._active(protocol_errors=[])
+                    native = FortunaSKAdapter(driver)
+                    changed = []
+
+                    def reveal():
+                        if not changed:
+                            self.page.add_style_tag(content=f"{target}{{visibility:visible}}")
+                            changed.append(True)
+
+                    with self.assertRaises(StornoConfirmationError) as caught:
+                        native._inspect_error_banner((), (), strict_refund=True, check_budget=reveal)
+                    self.assertTrue(changed)
+                    self.assertEqual(caught.exception.args, ("refund_conflict",))
+
+    def test_hidden_alert_requires_complete_bounded_evidence(self):
+        for html in (
+            '<div role="alert" style="visibility:hidden">' + '<i></i>' * 101 + '</div>',
+            '<div role="alert" style="visibility:hidden"></div><script>'
+            'document.querySelector("div").attachShadow({mode:"closed"}).innerHTML='
+            '\'<b style="visibility:visible">Refund reversed</b>\'</script>',
+        ):
+            for playwright in (False, True):
+                with self.subTest(playwright=playwright, shadow="attachShadow" in html):
+                    self.page.set_content(html)
+                    driver = PlaywrightPageDriver(self.page) if playwright else self._active(protocol_errors=[])
+                    with self.assertRaises(StornoConfirmationError) as caught:
+                        FortunaSKAdapter(driver)._inspect_error_banner((), (), strict_refund=True)
+                    self.assertEqual(caught.exception.args, ("refund_conflict",))
+
+    def test_incomplete_hidden_alert_reads_are_conflicts(self):
+        self.page.set_content('<div role="alert" style="visibility:hidden"><i>Refund reversed</i></div>')
+        driver = self._active(protocol_errors=[])
+        child, = refund_nodes(driver, "i")
+        send = driver._client.send
+        for fault in ("style", "stale", "box", "subtree", "membership", "unsupported"):
+            with self.subTest(fault=fault):
+                def corrupt(method, params=None, **kw):
+                    reply = send(method, params, **kw)
+                    if method == "CSS.getComputedStyleForNode" and params["nodeId"] == child._node_id:
+                        if fault == "style":
+                            return {"computedStyle": []}
+                        if fault == "stale":
+                            raise BrowserDriverError(f"CDP {method} error: Could not find node with given id")
+                    if fault == "box" and method == "DOM.getBoxModel":
+                        return {}
+                    if fault == "subtree" and method == "DOM.describeNode":
+                        reply["node"].pop("children", None)
+                    if fault == "membership" and method == "DOM.querySelectorAll" and params["selector"] == "*":
+                        return {"nodeIds": []}
+                    return reply
+
+                with patch.object(driver._client, "send", corrupt), \
+                        patch.object(self.page.context, "new_cdp_session", side_effect=RuntimeError("unavailable")), \
+                        self.assertRaises(StornoConfirmationError) as caught:
+                    scope = PlaywrightPageDriver(self.page) if fault == "unsupported" else driver
+                    FortunaSKAdapter(scope)._inspect_error_banner((), (), strict_refund=True)
+                self.assertEqual(caught.exception.args, ("refund_conflict",))
+
     def test_whitespace_corroboration_rejects_changes_and_expiry_before_either_decision(self):
         for phase in (0, 1):
             for change in ("whitespace", "text", "sibling", "expired"):

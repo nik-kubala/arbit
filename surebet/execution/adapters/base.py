@@ -97,6 +97,7 @@ from ..readers.models import (
     pilot_cancelled_proof,
     complete_empty_ledger,
     refund_attributes,
+    refund_banner_text,
     refund_error_code,
     refund_field,
     refund_nodes,
@@ -5810,17 +5811,14 @@ class BaseBrowserExecutionAdapter:
     ) -> Optional[tuple[str, str]]:
         """Detect explicit rejection/error banners ONLY (NEVER scan unconstrained betslip text!)."""
         def visible_texts(selector):
-            nodes = refund_nodes(self._driver, selector) if strict_refund else self._driver.query_all(selector)
-            for el in nodes:
-                visible = (refund_visible(el, error_scan=(selector, nodes), check_budget=check_budget)
-                           if strict_refund else el.is_visible())
-                if visible:
-                    text = _norm_text(refund_text(el, inner=True) if strict_refund else el.inner_text())
-                    # The CDP scan already excluded proven passive slots.
-                    # innerText alone cannot exclude labels, pseudo-elements or controls.
-                    if strict_refund and not text:
-                        raise StornoConfirmationError("refund_conflict")
-                    yield text
+            if strict_refund:
+                text = refund_banner_text(self._driver, selector, check_budget)
+                if text is not None:
+                    yield _norm_text(text)
+                return
+            for el in self._driver.query_all(selector):
+                if el.is_visible():
+                    yield _norm_text(el.inner_text())
 
         for sel in banner_selectors:
             for txt in visible_texts(sel):

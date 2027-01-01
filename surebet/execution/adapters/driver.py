@@ -1071,6 +1071,45 @@ class PlaywrightPageDriver:
     def raw_page(self) -> Any:
         return self._page
 
+    @contextmanager
+    def refund_banner_frame(self):
+        """A temporary DOM/CSS-only view of this page, with no navigation or input."""
+        from ..journal import StornoConfirmationError
+        from ..readers.cdp import ALLOWED_READONLY_CDP_METHODS, CdpProtocolError, ReadOnlyCdpFrame
+
+        try:
+            session = self._page.context.new_cdp_session(self._page)
+        except Exception:
+            raise StornoConfirmationError("refund_conflict") from None
+
+        class Client:
+            def send(self, method, params=None, **_):
+                if method not in ALLOWED_READONLY_CDP_METHODS or not method.startswith(("DOM.", "CSS.")):
+                    raise StornoConfirmationError("refund_conflict")
+                try:
+                    return session.send(method, params or {})
+                except Exception as exc:
+                    if (method == "DOM.getBoxModel" and getattr(exc, "message", "") ==
+                            "CDPSession.send: Protocol error (DOM.getBoxModel): Could not compute box model."):
+                        raise CdpProtocolError("CDP DOM.getBoxModel error: Could not compute box model.") from None
+                    raise StornoConfirmationError("refund_conflict") from None
+
+        try:
+            client = Client()
+            client.send("DOM.enable")
+            client.send("CSS.enable")
+            document = client.send("DOM.getDocument", {"depth": 0, "pierce": False})
+            root = document.get("root") if isinstance(document, Mapping) else None
+            if (not isinstance(root, Mapping) or root.get("nodeType") != 9
+                    or type(root.get("nodeId")) is not int or root["nodeId"] <= 0):
+                raise StornoConfirmationError("refund_conflict")
+            yield ReadOnlyCdpFrame(client, session_id="", url="", root_node_id=root["nodeId"])
+        finally:
+            try:
+                session.detach()
+            except Exception:
+                raise StornoConfirmationError("refund_conflict") from None
+
     @property
     def url(self) -> str:
         try:
