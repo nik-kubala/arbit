@@ -57,7 +57,9 @@ real-money bets. Root rules in `AGENTS.md` also apply.
   aj po ACK, celé externé plnenie a OFF. Skutočná autorita a sadzby zostávajú nenastavené.
   Pred zámerom druhej nohy znovu over súhlas a knihu, aby bolo pri zamietnutí ešte možné
   bezpečné storno. Po zámere a pri stisku zachovaj ďalšie kontroly. Over pády od zapnutia
-  cez každý trvalý zápis a stisk až po výslovné zosúladenie cez
+  cez každý trvalý zápis a stisk až po výslovné zosúladenie. Pred PLAN vyžaduj pôvodný
+  záznam `admission_witnesses`; pri storne bez zámeru LEG2 aj dôkaz zákazu pred podaním.
+  Over cez
   `python3 -m unittest surebet.execution.tests_pilot_crash_injection` (krátky `TMPDIR`).
 - Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
 - Recheck `bookmaker_registry.account_access_stopped()` before dispatch, broker handoff, direct navigation,

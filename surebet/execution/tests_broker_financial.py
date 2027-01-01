@@ -540,6 +540,130 @@ class BrokerFinancial(unittest.TestCase):
             self.assertIsNotNone(self.bridge.resolve_dispatch_crash(*args).resolved_at)
             self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 0))
 
+    def test_reservation_before_plan_needs_the_original_journal_and_no_claim(self):
+        from .journal import ExecutionJournal
+        from .pilot_contracts import PilotConflictError
+        class Cut(BaseException):
+            pass
+
+        def stop(lab, adapters):
+            lab.engine.journal.create_execution = Mock(side_effect=Cut)
+
+        with self.assertRaises(Cut):
+            self._socket_attempt(instrument=stop)
+        self.engine.recover_on_startup()
+        store, journal = self.store, self.engine.journal
+        barrier, = store.crash_barriers()
+        self.assertFalse(self.presses)
+        self.assertFalse(journal.connection.execute("SELECT 1 FROM executions").fetchone())
+        resolve = self.bridge.resolve_pre_dispatch_crash
+        with ExecutionJournal(":memory:") as other, self.assertRaises(PilotConflictError):
+            resolve(store, other, barrier.generation)
+        with ExecutionJournal(":memory:") as other:
+            journal.connection.backup(other.connection)
+            other.connection.execute("DROP TRIGGER admission_witnesses_no_update")
+            other.connection.execute("UPDATE admission_witnesses SET witness_id='stale'")
+            with self.assertRaises(PilotConflictError):
+                resolve(store, other, barrier.generation)
+        db = store._conn
+        db.execute("INSERT INTO pilot_submit_intents VALUES(?, 'LEG1', ?, ?, ?, 100, 1, NULL, 'REJECTED')",
+                   (A, 'a'*64, 'pilot-' + A + ':LEG1', self.pair[0]))
+        with self.assertRaises(PilotConflictError):
+            resolve(store, journal, barrier.generation)
+        db.execute("DELETE FROM pilot_submit_intents WHERE attempt_id=?", (A,))
+        self.assertEqual(store.crash_barriers(), (barrier,))
+        self.assertTrue(store.get_config().halted)
+        closed = resolve(store, journal, barrier.generation)
+        self.assertIsNotNone(closed.resolved_at)
+        self.assertEqual(resolve(store, journal, barrier.generation), closed)
+        self.assertTrue(store.get_config().halted)
+        self.assertFalse(store.get_config().live_enabled)
+        self.assertIn("one_shot_consumed", store.build_status()["enable_live_blockers"])
+        self.assertFalse(journal.connection.execute("SELECT 1 FROM executions").fetchone())
+
+    def test_submit_audit_without_claim_blocks_both_crash_closures(self):
+        from .tests_ticket_status_bridge import _fixture_statuses
+        from ..inspector.tests_bettracker_history import _cmd
+        from .pilot_contracts import PilotConflictError
+
+        class Cut(BaseException):
+            pass
+
+        for before_plan in (True, False):
+            def stop(lab, adapters):
+                if before_plan:
+                    lab.engine.journal.create_execution = Mock(side_effect=Cut)
+                else:
+                    lab.store.finalize_attempt = Mock(side_effect=Cut)
+
+            with self.subTest(before_plan=before_plan), _fixture_statuses():
+                with self.assertRaises(Cut):
+                    self._socket_attempt("dispatch_stop", instrument=stop)
+                self.engine.recover_on_startup()
+                store, journal = self.store, self.engine.journal
+                barrier, = store.crash_barriers()
+                resolve = self.bridge.resolve_pre_dispatch_crash
+                if not before_plan:
+                    with self.bridge.ledger.locked() as db:
+                        op = db.execute("SELECT id FROM operations").fetchone()[0]
+                    _cmd(self.bridge.ledger, "close", {}, op=op)
+                    resolve = self.bridge.resolve_dispatch_crash
+                store._append_event_tx("submit_claimed", barrier.opened_at,
+                                       {"attempt_id": A, "phase": "LEG1" if before_plan else "LEG2"})
+                with self.assertRaises(PilotConflictError):
+                    resolve(store, journal, barrier.generation)
+                self.assertEqual(store.crash_barriers(), (barrier,))
+                self.assertTrue(store.get_config().halted)
+                self.assertFalse(store.get_config().live_enabled)
+
+    def test_no_second_intent_requires_positive_veto_and_complete_storno(self):
+        from .tests_ticket_status_bridge import _fixture_statuses
+        from ..inspector.tests_bettracker_history import _cmd
+        from .pilot_contracts import PilotConflictError
+        from .journal import JournalIntegrityError
+        class Cut(BaseException):
+            pass
+
+        def stop(lab, adapters):
+            lab.store.finalize_attempt = Mock(side_effect=Cut)
+
+        with _fixture_statuses():
+            with self.assertRaises(Cut):
+                self._socket_attempt("dispatch_stop", instrument=stop)
+            self.engine.recover_on_startup()
+            store, journal = self.store, self.engine.journal
+            barrier, = store.crash_barriers()
+            resolve = self.bridge.resolve_dispatch_crash
+            args = store, journal, barrier.generation
+            self.assertEqual(self.presses, self.pair[:1])
+            self.assertEqual({i.phase for i in journal.list_intents("pilot-" + A)}, {"LEG1", "STORNO"})
+            with self.assertRaises(PilotConflictError):
+                resolve(*args)
+            with self.bridge.ledger.locked() as db:
+                op = db.execute("SELECT id FROM operations").fetchone()[0]
+            _cmd(self.bridge.ledger, "close", {}, op=op)
+            db = journal.connection
+            runtime, = db.execute("SELECT runtime_json FROM executions").fetchone()
+            for key, value in (("leg2_submitted_at", 1), ("ledger_refund_confirmation", None),
+                               ("cancellation_proof", None)):
+                with self.subTest(key=key):
+                    db.execute("UPDATE executions SET runtime_json=json_set(?, ?, ?)", (runtime, "$." + key, value))
+                    with self.assertRaises((PilotConflictError, JournalIntegrityError)):
+                        resolve(*args)
+                    db.execute("UPDATE executions SET runtime_json=?", (runtime,))
+            db.execute("UPDATE intents SET intent_id='foreign' WHERE phase='STORNO'")
+            with self.assertRaises(PilotConflictError):
+                resolve(*args)
+            db.execute("UPDATE intents SET intent_id=? WHERE phase='STORNO'", ("pilot-" + A + ":STORNO",))
+            self.assertEqual(store.crash_barriers(), (barrier,))
+            self.assertTrue(store.get_config().halted)
+            closed = resolve(*args)
+            self.assertIsNotNone(closed.resolved_at)
+            self.assertEqual(resolve(*args), closed)
+            self.assertEqual(self.bridge.one_shot_risk(store), (0, 0))
+            self.assertTrue(store.get_config().halted)
+            self.assertFalse(store.get_config().live_enabled)
+
     def test_micro_overfill_keeps_exact_debit_and_halt_after_ack(self):
         from .pilot_ledger import PilotLedgerError
         for fault in ("over1", "over2", "history_over1", "history_over2", "history_low_over1", "history_low_over2"):

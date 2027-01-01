@@ -144,12 +144,15 @@ def _worker(root, fault, target):
             if fault.startswith("resolve"):
                 barrier, = engine.store.crash_barriers()
                 bridge = engine.ledger_bridge
-                if fault == "resolve_plan":
-                    ExecutionStateMachine(engine.journal, _EID).abort("operator-stop", T0+60)
+                if fault in ("resolve_plan", "resolve_reservation"):
+                    if fault == "resolve_plan":
+                        ExecutionStateMachine(engine.journal, _EID).abort("operator-stop", T0+60)
+                    else:
+                        assert not engine.journal.connection.execute("SELECT 1 FROM executions").fetchone()
                     close = bridge.resolve_pre_dispatch_crash
                 else:
                     close = bridge.resolve_dispatch_crash
-                if fault in ("resolve_storno", "resolve_hedge"):
+                if fault in ("resolve_storno", "resolve_veto", "resolve_hedge"):
                     from ..inspector.tests_bettracker_history import _cmd
                     with bridge.ledger.locked() as db:
                         rows = db.execute("SELECT id,op FROM tickets ORDER BY rowid").fetchall()
@@ -187,9 +190,14 @@ class ProcessCrash(unittest.TestCase):
     def _verify(self, root, fault, *, resolving=None, completed=False):
         delivered = _lines(root, "provider")
         self.assertEqual(len(delivered), len(set(delivered)))
-        self.assertEqual(delivered, ["leg1", "leg2", "storno"][:len(delivered)])
+        expected = ["leg1", "storno"] if fault == "dispatch_stop" else ["leg1", "leg2", "storno"]
+        self.assertEqual(delivered, expected[:len(delivered)])
         if "storno" in delivered:
-            self.assertEqual(fault, "reject2")
+            self.assertIn(fault, ("reject2", "dispatch_stop"))
+        if resolving == "resolve_veto":
+            self.assertEqual(delivered, ["leg1", "storno"])
+        if resolving == "resolve_reservation":
+            self.assertEqual(delivered, [])
         prior = None
         for now in (T0 + 60, T0 - 1):
             with ExitStack() as stack, _fixture_statuses():
@@ -202,6 +210,8 @@ class ProcessCrash(unittest.TestCase):
                 if delivered:
                     self.assertEqual(consumed, 1)
                 barriers = store.crash_barriers()
+                if resolving:
+                    self.assertEqual(len(barriers), 1)
                 if consumed:
                     self.assertIn("one_shot_consumed", store.build_status()["enable_live_blockers"])
                     attempt = store._conn.execute("SELECT * FROM pilot_attempts").fetchone()
@@ -323,21 +333,27 @@ class ProcessCrash(unittest.TestCase):
             root = Path(tmp)
             trace = self._trial(root, "reject2")
             for name in ("leg1", "leg2", "storno", "history_over1", "history_over2",
-                         "resolve", "resolve_plan", "resolve_storno", "resolve_hedge"):
+                         "resolve", "resolve_plan", "resolve_storno", "resolve_hedge",
+                         "resolve_reservation", "resolve_veto"):
                 with tempfile.TemporaryDirectory() as seed:
                     source = Path(seed)
                     fault = "reject2"
                     resolving = name if name.startswith("resolve") else None
                     if name.startswith("history") or resolving:
-                        fault = {"resolve": "reject1", "resolve_plan": "reject1",
+                        fault = {"resolve": "reject1", "resolve_plan": "reject1", "resolve_reservation": "reject1",
+                                 "resolve_veto": "dispatch_stop",
                                  "resolve_storno": "reject2", "resolve_hedge": "hedge"}.get(name, name)
                         with tempfile.TemporaryDirectory() as baseline:
                             full = self._trial(Path(baseline), fault)
                         point = len(full) - full[::-1].index("after:journal")
                         if name == "resolve":
                             point = full.index("after:state", point) + 1
-                        elif name == "resolve_plan":
-                            point = full.index("after:journal") + 1
+                        elif name in ("resolve_plan", "resolve_reservation"):
+                            # The PLAN commit is the last journal write before the LEG1 intent.
+                            prior = [n for n, edge in enumerate(full[:full.index("before:leg1")], 1)
+                                     if edge == "after:journal"]
+                            point = prior[-2] - int(name == "resolve_reservation")
+                            self.assertEqual(full[point-1], "after:journal" if name == "resolve_plan" else "before:journal")
                         elif resolving:
                             # After both receipts and debits, immediately before finalize_attempt.
                             point = len(full) - 3

@@ -976,7 +976,7 @@ class PilotLedgerBridge:
 
     def reserve_one_shot(self, store: PilotStore, *, approval, revision, pair, market_id, selection_ids,
                          stakes_cents, fees_cents, balances_cents, attempt_id, execution_id,
-                         grant=None, admission=None) -> OneShotReservation:
+                         grant=None, admission=None, journal=None) -> OneShotReservation:
         """Consume once. Only the broker projection permits armed admission.
 
         L8 must pass an independently verified L6 financial_approval/v1 projection
@@ -1028,13 +1028,27 @@ class PilotLedgerBridge:
             raise PilotLedgerError("availability_unknown", "availability_unknown")
         binding = hashlib.sha256(_json([proof, fees_cents]).encode()).hexdigest()
         if grant is not None:
-            if (grant.approval != proof or grant.attempt_id != attempt_id or execution_id != "pilot-" + attempt_id
+            if (journal is None or grant.approval != proof or grant.attempt_id != attempt_id or execution_id != "pilot-" + attempt_id
                     or fees_cents != grant.costs or admission["pair"] != pair or admission["mode"] != "LIVE"
                     or admission["attempt_id"] != attempt_id or admission["execution_id"] != execution_id
                     or admission["unverified_pilot_override"] or not admission["require_mode_armed"]):
                 raise PilotConflictError("approval_mismatch")
             binding = grant.binding
-        with self.submission_snapshot() as db, store._sync_transaction():
+        with self.submission_snapshot() as db, ExitStack() as locks:
+            evidence = {}
+            if grant is not None:
+                # Autocommit BEFORE taking the pilot writer. An empty replacement
+                # journal or a witness from an earlier failed admission cannot match.
+                conn = journal.connection
+                head = db.execute("SELECT seq,event_id FROM events ORDER BY seq DESC LIMIT 1").fetchone()
+                if conn.in_transaction or not head or conn.execute(
+                        "SELECT 1 FROM executions WHERE execution_id=?", (execution_id,)).fetchone():
+                    raise PilotConflictError("approval_mismatch")
+                witness = str(uuid.uuid4())
+                seq = conn.execute("INSERT INTO admission_witnesses VALUES(NULL,?,?,?,?,?,?,?)",
+                                   (execution_id, witness, binding, *pair, *head)).lastrowid
+                evidence = {"witness_id": witness, "witness_seq": seq}
+            locks.enter_context(store._sync_transaction())
             now_us = self._now_us()
             now = now_us / 1_000_000
             if not proof["issued_at"] <= now < proof["expires_at"]:
@@ -1065,7 +1079,7 @@ class PilotLedgerBridge:
             receipt = OneShotReservation(attempt_id, proof["approval_id"], proof["one_shot_token_digest"], reserved_at)
             store._conn.execute("INSERT INTO pilot_finance_v1_reservations VALUES(?,?,?,?,?)",
                                 (attempt_id, receipt.approval_id, receipt.one_shot_token_digest, reserved_at, binding))
-            store._append_event_tx("one_shot_consumed", reserved_at, {})
+            store._append_event_tx("one_shot_consumed", reserved_at, evidence)
             return receipt
 
     @staticmethod
@@ -1179,7 +1193,7 @@ class PilotLedgerBridge:
                 raise PilotLedgerError("availability_unknown", "availability_unknown")
 
     def resolve_pre_dispatch_crash(self, store: PilotStore, journal: ExecutionJournal, generation: int):
-        """Only PLAN → ABORT, with both legs provably untouched. Never ACK or arm."""
+        """Bound admission before PLAN, or PLAN → ABORT. Never ACK or arm."""
         return self._resolve_crash(store, journal, generation, dispatched=False)
 
     def resolve_dispatch_crash(self, store: PilotStore, journal: ExecutionJournal, generation: int):
@@ -1209,21 +1223,103 @@ class PilotLedgerBridge:
                     if barrier.resolved_at is not None:
                         return barrier
                     now = store._now()
+                    details = {"generation": generation}
                     if dispatched:
                         seq = self._verify_dispatch_tx(db, store, journal, barrier, now)
                     else:
                         row = store._pre_dispatch_attempt_tx(barrier, now)
-                        seq = self._verify_abort_tx(db, journal, row, now)
+                        if journal.connection.execute("SELECT 1 FROM executions WHERE execution_id=?",
+                                                      (row["execution_id"],)).fetchone():
+                            seq = self._verify_abort_tx(db, journal, row, now)
+                        else:
+                            seq = self._verify_before_plan_tx(db, store, journal, row, barrier, now)
+                            details["journal_source"] = "admission_witnesses"
                     if risk.crash_holds.keys() != {barrier.reservation_id} or risk.unbooked:
                         raise PilotConflictError("crash_barrier_open")
                     ledger_seq = db.execute("SELECT COALESCE(MAX(seq),0) FROM events").fetchone()[0]
                     store._conn.execute("INSERT INTO pilot_finance_v1_resolutions VALUES(?,?,?,?)",
                                         (generation, now, seq, ledger_seq))
-                    store._append_event_tx("crash_reconciled", now, {"generation": generation})
+                    store._append_event_tx("crash_reconciled", now, details)
                     return replace(barrier, resolved_at=now)
             finally:
                 if journal.connection.in_transaction:
                     journal.connection.rollback()
+
+    @staticmethod
+    def _submit_audit_tx(store, aid):
+        # A missing claim cannot erase a durable submit audit entry.
+        return [tuple(r) for r in store._conn.execute("""
+            SELECT event_type,json_extract(details_json,'$.phase'),json_extract(details_json,'$.outcome')
+            FROM pilot_config_events WHERE event_type IN ('submit_claimed','submit_resolved')
+            AND json_extract(details_json,'$.attempt_id')=? ORDER BY rowid""", (aid,))]
+
+    @classmethod
+    def _verify_before_plan_tx(cls, db, store, journal, row, barrier, now):
+        aid, eid = row["attempt_id"], row["execution_id"]
+        consumed = store._conn.execute("""SELECT r.binding,r.reserved_at,e.details_json
+            FROM pilot_finance_v1_reservations r JOIN pilot_config_events e ON e.recorded_at=r.reserved_at
+            WHERE r.reservation_id=? AND e.event_type='one_shot_consumed'""", (aid,)).fetchall()
+        if (len(consumed) != 1 or eid != "pilot-" + aid or row["unverified_pilot_override"]
+                or not row["started_at"] <= consumed[0]["reserved_at"] <= row["finished_at"] <= barrier.opened_at <= now
+                or store.overfill_incidents() or cls._submit_audit_tx(store, aid)
+                or db.execute("SELECT 1 FROM events WHERE json_extract(data,'$.audit_attempt_id')=?", (aid,)).fetchone()):
+            raise PilotConflictError("crash_barrier_open")
+        binding, _, raw = consumed[0]
+        evidence = json.loads(raw)
+        conn = journal.connection
+        if (not isinstance(evidence, dict) or evidence.keys() != {"witness_seq", "witness_id"}
+                or type(evidence["witness_seq"]) is not int or evidence["witness_seq"] <= 0
+                or type(evidence["witness_id"]) is not str or not evidence["witness_id"]
+                or conn.execute("PRAGMA quick_check").fetchone()[0] != "ok"
+                or conn.execute("PRAGMA foreign_key_check").fetchone()
+                or conn.execute("SELECT 1 FROM intents WHERE execution_id=? OR intent_id IN (?,?,?)",
+                                (eid, eid+":LEG1", eid+":LEG2", eid+":STORNO")).fetchone()
+                or conn.execute("""SELECT 1 FROM journal_entries WHERE execution_id=? OR
+                    json_extract(payload_json,'$.event.reservation_binding')=?""", (eid, binding)).fetchone()):
+            raise PilotConflictError("crash_barrier_open")
+        anchor = conn.execute("""SELECT ledger_seq,ledger_event FROM admission_witnesses
+            WHERE seq=? AND witness_id=? AND execution_id=? AND binding=? AND first_book=? AND second_book=?""",
+            (evidence["witness_seq"], evidence["witness_id"], eid, binding,
+             row["leg1_bookmaker"], row["leg2_bookmaker"])).fetchone()
+        if not anchor or not db.execute("SELECT 1 FROM events WHERE seq=? AND event_id=?", tuple(anchor)).fetchone():
+            raise PilotConflictError("crash_barrier_open")
+        return evidence["witness_seq"]
+
+    @classmethod
+    def _verify_veto_storno_tx(cls, store, row, rec, entries, cancel):
+        # A missing LEG2 intent is insufficient. Verify the transition that
+        # prohibited dispatch and the immediately following cancellation intent.
+        eid = row["execution_id"]
+        vetoes = [e for e in entries if e.to_state == ExecutionState.LEG2_REJECTED_STORNO_NEEDED]
+        starts = [e for e in entries if e.command_kind == "STORNO_PRE_SUBMIT_INTENT"]
+        if len(vetoes) != 1 or len(starts) != 1 or not cancel:
+            raise PilotConflictError("crash_barrier_open")
+        veto, start = vetoes[0], starts[0]
+        edges = {
+            "LEG2_PREPARE_FAIL": ("LEG2_PREPARE_FAILED_STORNO_NEEDED",
+                                  (ExecutionState.LEG1_CONFIRMED, ExecutionState.LEG2_RECALC)),
+            "LEG2_RECALC_REJECT": ("LEG2_RECALC_REJECTED_STORNO_NEEDED", (ExecutionState.LEG2_RECALC,)),
+        }
+        event, origins = edges.get(veto.command_kind, (None, ()))
+        reasons = rec.runtime.get("leg2_reject_reasons")
+        if (veto.event_type != event or veto.from_state not in origins
+                or not isinstance(reasons, list) or not reasons or not all(type(r) is str and r.strip() for r in reasons)
+                or veto.result.get("reasons", [veto.result.get("reason")]) != reasons
+                or start.from_state != veto.to_state or start.to_state != ExecutionState.STORNO_SUBMITTING
+                or entries.index(start) != entries.index(veto) + 1
+                or any(e.to_state == ExecutionState.LEG2_SUBMITTING or e.command_kind == "LEG2_PRE_SUBMIT_INTENT"
+                       for e in entries)
+                or cls._submit_audit_tx(store, row["attempt_id"]) != [
+                    ("submit_claimed", "LEG1", None), ("submit_resolved", "LEG1", "ACCEPTED")]
+                or any(rec.runtime.get("leg2_" + k, "missing") is not None for k in
+                       ("submitted_at", "accepted_at", "accepted_cents", "accepted_odds", "ticket_id"))
+                or cancel.intent_id != eid + ":STORNO" or cancel.stake_cents != 100
+                or cancel.bookmaker != row["leg1_bookmaker"] or cancel.created_seq != start.seq
+                or cancel.command_id != start.command_id or cancel.payload_sha256 != start.payload_sha256
+                or cancel.resolved_seq != entries[-1].seq
+                or start.payload.get("leg1_ticket_id") != rec.runtime.get("leg1_ticket_id")
+                or start.payload.get("leg1_bookmaker") != cancel.bookmaker):
+            raise PilotConflictError("crash_barrier_open")
 
     @classmethod
     def _verify_dispatch_tx(cls, db, store, journal, barrier, now):
@@ -1254,6 +1350,9 @@ class PilotLedgerBridge:
             ExecutionState.HEDGED: {"LEG1": "CONFIRMED", "LEG2": "CONFIRMED"},
             ExecutionState.STORNO_CONFIRMED: {"LEG1": "CONFIRMED", "LEG2": "REJECTED", "STORNO": "CONFIRMED"},
         }.get(rec.state)
+        if rec.state == ExecutionState.STORNO_CONFIRMED and "LEG2" not in phases:
+            cls._verify_veto_storno_tx(store, row, rec, entries, phases.get("STORNO"))
+            expected = {"LEG1": "CONFIRMED", "STORNO": "CONFIRMED"}
         if (not expected or {k: i.status for k, i in phases.items()} != expected
                 or claims.keys() != expected.keys() - {"STORNO"}
                 or event.get("receipt_schema") != "provider_receipt/v1"

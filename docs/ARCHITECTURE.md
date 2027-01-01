@@ -61,7 +61,8 @@ Základy jednotlivých čitateľov spravuje `ingestion.vectors`.
   históriu pôvodného tiketu. Žurnál pri obnove overí uložený stisk aj podmienky dokladu.
   `pilot_micro.py` viaže lokálny súhlas brokera a čisté výsledky na jednu rezerváciu.
   Pri kontrole po páde je poradie zámkov BetTracker → žurnál → PilotStore. Pokus a spotreba
-  kvóty sú atómové; do zosúladenia samostatných zápisov trvá zákaz. ACK neobnoví kvótu.
+  kvóty sú atómové. Pred ich zápisom pilot uloží do žurnálu dôkaz pre prípad pádu pred PLAN.
+  Samotný dôkaz nepovoľuje podanie. Do zosúladenia trvá zákaz. ACK neobnoví kvótu.
   Broker pred stiskom znova kontroluje zámer, generáciu, STOP, UTC aj monotónny limit. Chýbajúca
   schválená rezerva blokuje už prvú nohu. Termín storna platí až po potvrdenie
   v prehliadači podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).

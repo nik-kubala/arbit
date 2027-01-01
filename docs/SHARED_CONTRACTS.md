@@ -30,9 +30,15 @@
   kontroly. Neprizná ochranu ani nepovolí ďalší stisk. Prijatie pred stiskom je neplatný dôkaz.
   `crash_barrier/v1` vzniká pri obnove pred uvoľnením pokusu. ACK nerieši generáciu. Výslovná
   kontrola žurnálu, oboch nôh, dokladov a uzavretej knihy s nulovou expozíciou ju môže uzavrieť
-  bez zapnutia režimu. Ak ostal len PLAN, operátor po overení absencie zámerov a pohybov
+  bez zapnutia režimu. Pri páde pred PLAN vyžaduje `resolve_pre_dispatch_crash` záznam
+  `admission_witnesses` z pôvodného žurnálu. Jeho UUID a poradové číslo viaže `one_shot_consumed`
+  na rezerváciu; musí sedieť aj pokus, odtlačok, dvojica a udalosť knihy. Staré rezervácie bez
+  tohto záznamu nemožno uzavrieť iba na základe prázdneho žurnálu.
+  Ak ostal len PLAN, operátor po overení absencie zámerov a pohybov
   výslovne zaznamená `ExecutionStateMachine.abort` a až potom volá `resolve_pre_dispatch_crash`.
-  Reštart ho nenahradí. Pochybnosti, otvorená operácia alebo chýbajúci doklad blokujú ďalší pokus.
+  Pri potvrdenom storne bez zámeru druhej nohy musí `resolve_dispatch_crash` overiť aj
+  zamietnutie prípravy alebo prepočtu pred podaním, nadväzujúci zámer storna, oba doklady
+  a účinný kredit. Rozpor s auditom podaní, otvorená operácia alebo chýbajúci doklad blokuje uzavretie.
 
 - Brána pilota viaže oba celoeurové vklady na výbery aj pri zmene poradia. DRY uprednostňuje čisté minimum,
   potom ROI. LIVE uchová `pilot_min_roi_bp`. Dispečer, brána, prepočet s pevnou prijatou prvou nohou

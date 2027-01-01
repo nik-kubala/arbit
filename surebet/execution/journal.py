@@ -423,6 +423,21 @@ class RecoveredExecution:
 _ALL_STATES_SQL = ",".join(repr(s.value) for s in ExecutionState)
 
 _DDL: tuple[str, ...] = (
+    # Admission witnesses have their own sequence. A witness is neither a PLAN
+    # nor permission to dispatch. A crash before reservation can leave one orphan.
+    """CREATE TABLE IF NOT EXISTS admission_witnesses (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        execution_id TEXT NOT NULL,
+        witness_id TEXT NOT NULL UNIQUE,
+        binding TEXT NOT NULL CHECK(length(binding)=64),
+        first_book TEXT NOT NULL, second_book TEXT NOT NULL,
+        ledger_seq INTEGER NOT NULL CHECK(ledger_seq>0),
+        ledger_event TEXT NOT NULL
+    ) STRICT""",
+    """CREATE TRIGGER IF NOT EXISTS admission_witnesses_no_update BEFORE UPDATE ON admission_witnesses
+        BEGIN SELECT RAISE(ABORT, 'admission witnesses are append-only'); END""",
+    """CREATE TRIGGER IF NOT EXISTS admission_witnesses_no_delete BEFORE DELETE ON admission_witnesses
+        BEGIN SELECT RAISE(ABORT, 'admission witnesses are append-only'); END""",
     f"""CREATE TABLE IF NOT EXISTS executions (
         execution_id TEXT PRIMARY KEY CHECK (length(execution_id) > 0),
         state TEXT NOT NULL CHECK (state IN ({_ALL_STATES_SQL})),

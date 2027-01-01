@@ -104,6 +104,8 @@ Before implementing any feature, log, metric or UI panel, state its audience in 
 - For bugs, preserve evidence and find the root cause before fixing or restarting. Trace every path that can cause
   the state; separate proof from hypothesis.
 - Run proportionate targeted tests first; required safety and formal checks are in `surebet/execution/AGENTS.md`.
+- Pri [obnove po páde](docs/SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova) over aj pád
+  pred PLAN a storno bez zámeru druhej nohy cez `surebet.execution.tests_broker_financial` a `surebet.execution.tests_pilot_crash_injection`.
 - Pri zmenách vyhodnotenia over výnimky tenisu a stolného tenisu v Inspectore aj v texte Telegramu (`surebet.settlement_tests`, `test_format_settlement_exceptions`, `preview_arb`, `arbitrage_model` a `proof_badges` v Node).
 - Test runtimes: Python 3.11, 3.13 (production) and 3.15 (MacBook default). Tests write runtime JSON into the current
   directory: run them from a temp directory with `PYTHONPATH` set (see `README.md`), never against production state.
