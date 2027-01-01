@@ -44,14 +44,20 @@ class _Resp:
 
 
 class _FakeHTTP:
-    def __init__(self, fail=False, delay=0.0):
+    def __init__(self, fail=False, delay=0.0, *, gate=None, entered=None):
         self.calls = []
         self.fail = fail
         self.delay = delay
+        self.gate = gate
+        self.entered = entered
 
     def __call__(self, req, timeout=None):
         self.calls.append((req.full_url, json.loads(req.data.decode())))
-        if self.delay:
+        if self.entered is not None:
+            self.entered.set()
+        if self.gate is not None:
+            assert self.gate.wait(5)
+        elif self.delay:
             time.sleep(self.delay)
         if self.fail:
             raise RuntimeError(f"falošný transport {TOKEN}")
@@ -232,24 +238,38 @@ def test_dedup_identity_only_and_episode_recheck() -> None:
 
 def test_worker_recheck_and_backlog_reject() -> None:
     """Worker tesne pred HTTP refreshne pohľad; backlog odmieta namiesto rastu fronty."""
-    clock, http = [NOW], _FakeHTTP(delay=0.5)
+    gate, entered = threading.Event(), threading.Event()
+    clock, http = [NOW], _FakeHTTP(gate=gate, entered=entered)
     a = TelegramAlerter(TOKEN, "42", clock=lambda: clock[0], opener=http, background=True)
     try:
         def row_i(i):
             r = _row(key=f"opp{i}")
             r["event"] = {**r["event"], "home": f"Domáci {i}"}
             return r
+
+        def wait_for(pred, what):
+            deadline = time.monotonic() + 5
+            while not pred() and time.monotonic() < deadline:
+                time.sleep(0.002)
+            assert pred(), what
+
         # obsadí jediný worker; ďalšie 3 vstúpia do fronty (semafór 4), 5. je odmietnutá
         results = [a.notify(row_i(i), row_i(i)) for i in range(6)]
         assert results.count(True) <= 4, results
         assert results[-1] is False, results
+        assert entered.wait(5), "worker nevstúpil do HTTP"
         rejected = row_i(5)
-        time.sleep(2.5)
+        gate.set()
+        wait_for(lambda: len(http.calls) == 4 and a.stats_snapshot()["successes"] == 4,
+                 "worker nedoručil všetky 4 požiadavky")
         assert 1 <= len(http.calls) <= 4, len(http.calls)
+        wait_for(lambda: a._inflight._value == 4, "backlog sa neuvoľnil")
         # odmietnutý backlog: žiadny 1h claim → po uvoľnení fronty smie prejsť
         assert a.notify(rejected, rejected) is True
-        time.sleep(1.0)
+        wait_for(lambda: len(http.calls) == 5 and a.stats_snapshot()["successes"] == 5,
+                 "odmietnutý alert sa nedoručil")
     finally:
+        gate.set()
         a.close()
     # finálny recheck: refresh vracia stale pohľad → worker nič nepošle
     http2 = _FakeHTTP()

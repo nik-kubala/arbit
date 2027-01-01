@@ -2626,7 +2626,9 @@ def test_refresh_concurrent_callers_are_independent() -> None:
             ta = threading.Thread(target=call, args=("a", req_a), daemon=True)
             tb = threading.Thread(target=call, args=("b", req_b), daemon=True)
             ta.start(); tb.start()
-            time.sleep(0.8)                       # termín A vyprší (zberač ho neobslúžil), B ešte čaká
+            deadline = time.monotonic() + 2.0
+            while "a" not in results and time.monotonic() < deadline:
+                time.sleep(0.005)                 # termín A vyprší (zberač ho neobslúžil), B ešte čaká
             assert "a" in results and results["a"].status == "timeout", results.get("a")
             assert "b" not in results, "timeout iného volajúceho ukončil aj požiadavku B"
 
@@ -3323,17 +3325,37 @@ def test_concurrent_claim_and_reload_for_verify_no_generation_revert() -> None:
             # Operátor mimo brány zapíše cudziu stránku -> sites.json má nový mtime, nike má stále gen=1
             mod.SiteStates(gw.states.path, clock).set("tipsport", "disabled", "op", "operator")
             read_entered = threading.Event()
-            claim_done = threading.Event()
+            claim_waiting = threading.Event()
             orig_read_text = Path.read_text
             target_path = gw.states.path
             hooked = {"done": False}
+            main_thread = threading.current_thread()
+            real_control_lock = gw._control_lock
+
+            class ObservedControlLock:
+                contended = False
+
+                def __enter__(self):
+                    if threading.current_thread() is main_thread:
+                        if real_control_lock.acquire(blocking=False):
+                            real_control_lock.release()
+                        else:
+                            self.contended = True
+                            claim_waiting.set()
+                    return real_control_lock.__enter__()
+
+                def __exit__(self, *exc):
+                    return real_control_lock.__exit__(*exc)
+
+            observed_lock = ObservedControlLock()
+            gw._control_lock = observed_lock
 
             def delayed_read(self_path, *args, **kwargs):
                 text = orig_read_text(self_path, *args, **kwargs)
                 if self_path == target_path and threading.current_thread().name == "verify-racer" and not hooked["done"]:
                     hooked["done"] = True
                     read_entered.set()
-                    claim_done.wait(timeout=3.0)
+                    assert claim_waiting.wait(5.0), "claim nečakal na control lock"
                 return text
 
             err: list = []
@@ -3349,7 +3371,7 @@ def test_concurrent_claim_and_reload_for_verify_no_generation_revert() -> None:
                 th.start()
                 assert read_entered.wait(2.0), "reload nezačal čítanie súboru"
                 res = gw.claim_nike_generation(1, CLAIM2)
-                claim_done.set()
+                assert observed_lock.contended, "_reload_for_verify nedržal _control_lock"
                 th.join(timeout=3.0)
             assert not err, err
             assert res["ok"] and res["generation"] == 2, res
@@ -3846,6 +3868,10 @@ def test_http_upload_admission_isolation_and_ram_guard() -> None:
         gw = Gateway(["synottip", "nike", "stake", "tipsport"], tmp, clock=clock, lock_dir="", modules=mods)
         gw.plan()  # predohrejeme počiatočný plán všetkých 4 stránok (ako v živej prevádzke)
         srv = make_server(gw, "127.0.0.1", 0, TOKEN)
+        # Test overuje 503 busy pri zaplnených slotoch, nie dĺžku produkčného 2 s čakania.
+        admission = gw._admission
+        original_wait = admission._wait_for
+        admission._wait_for = lambda pred, timeout: original_wait(pred, min(timeout, 0.05))
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         hdr_base = {"X-Ingest-Token": TOKEN, "X-Surebet-Automat": "prematch"}

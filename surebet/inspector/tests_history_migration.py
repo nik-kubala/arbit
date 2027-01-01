@@ -20,6 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from . import arb_history as _arb_history_mod
 from .arb_history import ArbHistory, _fingerprint
 
 
@@ -361,32 +362,35 @@ def test_current_db_opens_under_writer_lock_and_pending_still_raises() -> None:
         h.write([("A", "run1", _rec(), META)])
         h.close()
         holder = sqlite3.connect(path, timeout=5)
-        holder.execute("BEGIN IMMEDIATE")
-        try:
-            d = ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)   # nesmie raise
+        # Test overuje fail-closed správanie pod cudzím lockom; 5 s produkčný init
+        # timeout len zdržuje test (timeout=0.3 volajúceho je inak zdvihnutý na 5 s).
+        with patch.object(_arb_history_mod, "_INIT_MIN_TIMEOUT", 0.3):
+            holder.execute("BEGIN IMMEDIATE")
             try:
-                d.write([("A", "run1", _rec(last=110.0), META)])
-                raise AssertionError("zápis pod cudzím lockom mal zlyhať")
-            except sqlite3.OperationalError:
-                pass
-            d.close()
-        finally:
-            holder.execute("ROLLBACK")
-        # pending: diera + chýbajúci marker (skutočný upgrade) — init musí skúsiť migráciu a pod lockom padnúť
-        con = sqlite3.connect(path)
-        con.execute("UPDATE episodes SET identity_verified = NULL")
-        con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")
-        con.commit(); con.close()
-        holder.execute("BEGIN IMMEDIATE")
-        try:
+                d = ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)   # nesmie raise
+                try:
+                    d.write([("A", "run1", _rec(last=110.0), META)])
+                    raise AssertionError("zápis pod cudzím lockom mal zlyhať")
+                except sqlite3.OperationalError:
+                    pass
+                d.close()
+            finally:
+                holder.execute("ROLLBACK")
+            # pending: diera + chýbajúci marker (skutočný upgrade) — init musí skúsiť migráciu a pod lockom padnúť
+            con = sqlite3.connect(path)
+            con.execute("UPDATE episodes SET identity_verified = NULL")
+            con.execute("DELETE FROM history_meta WHERE key = 'backfill_v1'")
+            con.commit(); con.close()
+            holder.execute("BEGIN IMMEDIATE")
             try:
-                ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)
-                raise AssertionError("pending migrácia pod lockom mala zlyhať")
-            except sqlite3.OperationalError:
-                pass
-        finally:
-            holder.execute("ROLLBACK")
-            holder.close()
+                try:
+                    ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)
+                    raise AssertionError("pending migrácia pod lockom mala zlyhať")
+                except sqlite3.OperationalError:
+                    pass
+            finally:
+                holder.execute("ROLLBACK")
+                holder.close()
         h2 = ArbHistory(path, clock=_Clock(), timeout=5.0, defer_recovery=True)
         assert h2.episodes()["rows"][0]["episodes"][0]["identity_verified"] is True
         h2.close()
@@ -495,11 +499,12 @@ def test_failed_init_closes_connection() -> None:
 
         sqlite3.connect = tracking
         try:
-            try:
-                ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)
-                raise AssertionError("init pod lockom s pending migráciou mal zlyhať")
-            except sqlite3.OperationalError:
-                pass
+            with patch.object(_arb_history_mod, "_INIT_MIN_TIMEOUT", 0.3):
+                try:
+                    ArbHistory(path, clock=_Clock(), timeout=0.3, defer_recovery=True)
+                    raise AssertionError("init pod lockom s pending migráciou mal zlyhať")
+                except sqlite3.OperationalError:
+                    pass
         finally:
             sqlite3.connect = real_connect
             holder.execute("ROLLBACK")

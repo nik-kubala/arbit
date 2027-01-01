@@ -28,6 +28,7 @@ import json
 import os
 import signal
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -317,9 +318,10 @@ class Trap:
 
 class Inspector:
     def __init__(self, inspector_root: Path, extra_path: str, export_url: str, workdir: str, trap: Trap):
+        self._extra_path, self._export_url = extra_path, export_url
+        self._workdir = workdir
         self.port = _free_port()
-        self.args = [sys.executable, "-c", BOOT, extra_path, "--only-export", "--export", export_url,
-                     "--port", str(self.port), "--history-dir", os.path.join(workdir, "history")]
+        self.args = self._make_args()
         self.env = {**os.environ, "PYTHONPATH": str(inspector_root), "BOOKMAKERS": "", "INGEST_REMOTE": "",
                     "HTTP_PROXY": trap.url, "HTTPS_PROXY": trap.url, "ALL_PROXY": trap.url,
                     "http_proxy": trap.url, "https_proxy": trap.url, "NO_PROXY": "127.0.0.1,localhost",
@@ -327,10 +329,28 @@ class Inspector:
         self.workdir, self.proc = workdir, None
         self.opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
+    def _make_args(self) -> list[str]:
+        return [sys.executable, "-c", BOOT, self._extra_path, "--only-export", "--export", self._export_url,
+                "--no-ingest", "--port", str(self.port),
+                "--history-dir", os.path.join(self._workdir, "history")]
+
     def start(self):
-        self.proc = subprocess.Popen(self.args, cwd=self.workdir, env=self.env,
-                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        until(lambda: self.get("/api/books"), "inspector HTTP API", 30)
+        last: Exception | None = None
+        for _ in range(5):
+            self.args = self._make_args()
+            self.proc = subprocess.Popen(self.args, cwd=self.workdir, env=self.env,
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                until(lambda: self.get("/api/books"), "inspector HTTP API", 30)
+                return
+            except Fail as exc:
+                last = exc
+                self.stop()
+                if "exited" not in str(exc):
+                    raise
+                self.port = _free_port()       # súbežný beh môže medzitým obsadiť port
+                time.sleep(0.05)
+        raise last or Fail("inspector sa nespustil")
 
     def stop(self):
         if self.proc and self.proc.poll() is None:
@@ -344,9 +364,14 @@ class Inspector:
 
     def get(self, path: str, **params):
         url = f"http://127.0.0.1:{self.port}{path}?{urllib.parse.urlencode(params)}"
+        if self.proc is not None and self.proc.poll() is not None:
+            raise Fail(f"inspector exited (rc {self.proc.returncode})")
         try:
             with self.opener.open(url, timeout=5) as r:
-                return json.loads(r.read())
+                data = json.loads(r.read())
+            if self.proc is not None and self.proc.poll() is not None:
+                raise Fail(f"inspector exited (rc {self.proc.returncode})")
+            return data
         except OSError:
             if self.proc is not None and self.proc.poll() is not None:
                 raise Fail(f"inspector exited (rc {self.proc.returncode})")
@@ -366,7 +391,7 @@ def until(fn, what: str, timeout: float = WAIT_SEC):
         v = fn()
         if v:
             return v
-        time.sleep(0.2)
+        time.sleep(0.05)
     raise Fail(f"inspector: timed out waiting for {what}")
 
 
@@ -395,7 +420,6 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
     col, ctl = Collector(bk), Collector(CONTROL)
     col.state = {s: dict(f) for s, f in state.items()}
     ctl.state = {"prematch": {"ctl-1": control_fixture()}}
-    port = _free_port()
 
     class Both:                                                  # one export serving both collectors
         def __init__(self):
@@ -408,7 +432,8 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
             return (ctl.store if bookmaker == CONTROL else self.cur.store).changes(bookmaker, *a, **k)
 
     both = Both()
-    export = wire.serve(both, port=port)
+    export = wire.serve(both, port=0)                           # kernel-assigned port: no cross-key race
+    port = export.server_address[1]
     trap = Trap()
     insp = Inspector(inspector_root, extra, f"http://127.0.0.1:{port}", work, trap)
     try:
@@ -564,6 +589,8 @@ def _run_inspector(key, info, state, inspector_root, root, notes, work):
 
 
 def main() -> int:
+    if socketserver.BaseServer.serve_forever.__defaults__ == (0.5,):
+        socketserver.BaseServer.serve_forever.__defaults__ = (0.02,)
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("key")
     ap.add_argument("--root", type=Path, default=Path.cwd())

@@ -51,13 +51,16 @@ node "$PYTHONPATH/tools/bet365-cdp/test-tipos.mjs"
 ```
 
 `python -m surebet.tests --list` vypíše vstupné body vrátane adaptérov z registra.
-`--jobs 1` ich spustí sériovo v uvedenom poradí, `--jobs 2` až `--jobs 8` súbežne.
+`--jobs 1` ich spustí sériovo v uvedenom poradí, `--jobs 2` až `--jobs 12` súbežne.
+`--match PATTERN` (`-k`, možno opakovať) vyberie cielené sady podreťazcom alebo
+vzorom (`*`, `?`, `[]`), `--fail-fast` po prvom zlyhaní už nezačína nové sady.
 Na macOS a Linuxe dostane každá sada vlastný proces, pracovný adresár, `HOME` a krátky
 súrodenecký `TMPDIR`. Spúšťač použije bezpečný absolútny `TMPDIR` do 40 bajtov,
 inak `/tmp`. Po ukončení skupiny procesov vypíše výstup a zmaže dáta sady. Cache `.pyc`
 sa zdieľa iba počas jedného behu. Neúplný register, chyba, predčasný koniec alebo
 ponechaný podproces znamenajú neúspech. `surebet-release` testuje balík vždy sériovo;
 platí to aj pri staršom skripte vďaka rozpoznaniu adresára `releases/.build-REV`.
+`check_integration.py --all` spúšťa kľúče súbežne (`--jobs`, predvolene min(4, CPU)).
 
 CI na každom PR spúšťa aj `surebet.arbitrage_calc_tests`, `surebet.arbitrage_alt_tests` a testy v `tests/analytics/`.
 Pri zmene výpočtov spusti tieto moduly aj lokálne z dočasného adresára.

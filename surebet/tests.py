@@ -1,5 +1,6 @@
-"""Offline testy: python -m surebet.tests [--jobs 1..8] [--list]."""
+"""Offline testy: python -m surebet.tests [--jobs 1..12] [--match PATTERN] [--fail-fast] [--list]."""
 import argparse
+import fnmatch
 from importlib import import_module
 import json
 import os
@@ -1474,7 +1475,7 @@ _LONG = ("surebet.inspector.tests", "surebet.tests:_formal", "surebet.tests_scan
          "surebet.cdp_gateway.tests", "surebet.bookmakers.tipos.tests",
          "surebet.bookmakers.tipsport.tests_cdp_source", "surebet.ingestion.tests",
          "surebet.incremental_tests")
-_JOBS = range(1, 9)
+_JOBS = range(1, 13)
 _DEFAULT_JOBS = min(6, getattr(os, "process_cpu_count", os.cpu_count)() or 1)
 
 
@@ -1501,6 +1502,11 @@ def _scratch_parent() -> str:
 def _worker():
     name, done = sys.argv[1:]
     del sys.argv[1:]
+    # Test-only: zrýchli shutdown HTTP serverov v testoch (predvolený poll_interval=0.5 s
+    # zdrží každý `shutdown()` až o pol sekundy). Explicitné poll_interval zostávajú nedotknuté.
+    import socketserver
+    if socketserver.BaseServer.serve_forever.__defaults__ == (0.5,):
+        socketserver.BaseServer.serve_forever.__defaults__ = (0.02,)
     if name != "surebet.tests:_core":
         _setup()
     module, _, function = name.partition(":")
@@ -1633,9 +1639,28 @@ def _stop(proc: subprocess.Popen, *, cancel: bool) -> bool | None:
         time.sleep(0.01)
 
 
-def run(jobs: int = _DEFAULT_JOBS):
+def _select(names: list[str], patterns: list[str] | None) -> list[str]:
+    """Cielený výber sád: podreťazec alebo shell vzor (`*`, `?`, `[...]`)."""
+    if not patterns:
+        return list(names)
+    selected = []
+    for name in names:
+        for pattern in patterns:
+            if any(ch in pattern for ch in "*?["):
+                matched = fnmatch.fnmatchcase(name, pattern)
+            else:
+                matched = pattern in name
+            if matched:
+                selected.append(name)
+                break
+    if not selected:
+        raise RuntimeError("Filtru --match nezodpovedá žiadna sada: " + ", ".join(patterns))
+    return selected
+
+
+def run(jobs: int = _DEFAULT_JOBS, *, match: list[str] | None = None, fail_fast: bool = False):
     if type(jobs) is not int or jobs not in _JOBS:
-        raise ValueError("Počet procesov musí byť 1 až 8")
+        raise ValueError("Počet procesov musí byť 1 až 12")
     if signal.getsignal(signal.SIGCHLD) != signal.SIG_DFL:
         raise RuntimeError("Spúšťač musí byť jediný, kto čaká na potomkov (SIGCHLD)")
     if _can_waitid():
@@ -1650,7 +1675,7 @@ def run(jobs: int = _DEFAULT_JOBS):
         raise RuntimeError("Spúšťač potrebuje waitid s WNOWAIT")
     if _release_self_test():
         jobs = 1
-    names = _manifest()
+    names = _select(_manifest(), match)
     if not names:
         raise RuntimeError("Nenašli sa žiadne testy")
     if jobs > 1:
@@ -1660,6 +1685,7 @@ def run(jobs: int = _DEFAULT_JOBS):
     failed = []
     undrained = []
     interrupted = 0
+    stop_scheduling = False
 
     def interrupt(signum, frame):
         nonlocal interrupted
@@ -1683,7 +1709,7 @@ def run(jobs: int = _DEFAULT_JOBS):
         directory = Path(tempfile.mkdtemp(prefix="sb", dir=_scratch_parent()))
         try:
             while not interrupted and not undrained:
-                while len(active) < jobs and not interrupted:
+                while len(active) < jobs and not interrupted and not stop_scheduling:
                     item = next(pending, None)
                     if item is None:
                         break
@@ -1707,6 +1733,8 @@ def run(jobs: int = _DEFAULT_JOBS):
                         if leaked:
                             reason = "zostal proces"
                         failed.append(f"{name}: rc={proc.returncode} ({reason})")
+                        if fail_fast:
+                            stop_scheduling = True
                     shutil.rmtree(root)
                 if active and not interrupted:
                     time.sleep(0.02)
@@ -1731,12 +1759,16 @@ def run(jobs: int = _DEFAULT_JOBS):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jobs", "-j", type=int, choices=_JOBS, default=_DEFAULT_JOBS)
+    parser.add_argument("--match", "-k", action="append", metavar="PATTERN",
+                        help="cielený výber sád (podreťazec alebo vzor s * ? []); možno opakovať")
+    parser.add_argument("--fail-fast", action="store_true",
+                        help="po prvom zlyhaní už nezačínať nové sady")
     parser.add_argument("--list", action="store_true", help="vypíše sady bez spustenia")
     args = parser.parse_args()
     if args.list:
-        print(*_manifest(), sep="\n")
+        print(*_select(_manifest(), args.match), sep="\n")
     else:
-        run(args.jobs)
+        run(args.jobs, match=args.match, fail_fast=args.fail_fast)
 
 
 if __name__ == "__main__":

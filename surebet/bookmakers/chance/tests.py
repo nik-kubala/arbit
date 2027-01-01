@@ -8,6 +8,7 @@ Spúšťa ich `python -m surebet.tests` (registry nájde tests.py aj tests_*.py)
 from __future__ import annotations
 
 import copy
+import functools
 import gzip
 import json
 import time
@@ -28,6 +29,7 @@ DETAIL_PATH = "/rest/offer/v3/matches/8834443?fromResults=false"
 DETAIL_PATH_45 = "/rest/offer/v3/matches/8834445?fromResults=false"
 
 
+@functools.lru_cache(maxsize=None)
 def _load(name: str):
     with gzip.open(FIX / f"{name}.json.gz") as f:
         return json.loads(f.read())
@@ -37,13 +39,18 @@ def load(name: str):
     return copy.deepcopy(_load(name))
 
 
+@functools.lru_cache(maxsize=1)
+def _recorded_cached() -> tuple[tuple[str, tuple[Fixture, ...]], ...]:
+    return (
+        ("overview-prematch", tuple(mapping.overview(load("overview-prematch"), AT, MAX_AGE))),
+        ("detail-8834443", (mapping.detail(load("detail-8834443"), AT, MAX_AGE),)),
+        ("detail-8834445", (mapping.detail(load("detail-8834445"), AT, MAX_AGE),)),
+    )
+
+
 def recorded() -> list[tuple[str, list[Fixture]]]:
     """[(názov záznamu, [contract.Fixture])] pre každý záznam – vstup `evidence` do COVERAGE.md."""
-    return [
-        ("overview-prematch", mapping.overview(load("overview-prematch"), AT, MAX_AGE)),
-        ("detail-8834443", [mapping.detail(load("detail-8834443"), AT, MAX_AGE)]),
-        ("detail-8834445", [mapping.detail(load("detail-8834445"), AT, MAX_AGE)]),
-    ]
+    return [(label, list(fixtures)) for label, fixtures in _recorded_cached()]
 
 
 def _item(url_path: str, data, host: str = "www.chance.sk", at: float = AT, via=None,
@@ -73,7 +80,7 @@ def _walk_matches(raw: dict):
 
 
 def _overview_one():
-    match = next(m for m in _walk_matches(_load("overview-prematch")) if m["id"] == 8834443)
+    match = copy.deepcopy(next(m for m in _walk_matches(_load("overview-prematch")) if m["id"] == 8834443))
     tab = {"offerCompetitionAnnuals": [{"matches": [match]}]}
     return {"offerSuperSports": [{"id": 23, "tabs": [tab]}]}, match
 
@@ -132,7 +139,7 @@ def test_cell_rejects_placeholder_and_invalid_ids():
 
 
 def test_cell_detail_excludes_zero_and_does_not_confirm_completeness():
-    raw = _load("detail-8834443")
+    raw = load("detail-8834443")
     for t in raw["match"]["eventTables"]:
         t["boxes"] = [b for b in t["boxes"] if b.get("cells")]
     cells = raw["match"]["eventTables"][0]["boxes"][0]["cells"]
@@ -378,7 +385,7 @@ def test_merge_structural_evidence_and_note_both_orders():
 def test_url_preserved_both_orders_and_complete_detail():
     data, match = _overview_one()
     url = mapping.ORIGIN + match["url"]
-    detail = _load("detail-8834443")
+    detail = load("detail-8834443")
     for complete in (False, True):
         if complete:
             for t in detail["match"]["eventTables"]:

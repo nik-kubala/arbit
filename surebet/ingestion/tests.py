@@ -2892,11 +2892,13 @@ def test_ingest_fetch_does_not_wait_for_stalled_stream() -> None:
     def hook(source: str) -> None:
         if source == "later":
             assert gate.wait(30)
+    from unittest.mock import patch
     near, runner = _two_streams(clock, hook)
     provider = runtime.IngestProvider(runner, live=True)
-    started = time.monotonic()
-    provider.fetch()                                    # visiaci prúd beží na pozadí
-    assert time.monotonic() - started < 2.0, "fetch() čakal na visiaci prúd"
+    with patch.object(runtime, "LIVE_SETTLE_SEC", 0.05):
+        started = time.monotonic()
+        provider.fetch()                                # visiaci prúd beží na pozadí
+        assert time.monotonic() - started < 2.0, "fetch() čakal na visiaci prúd"
     assert _until(lambda: {f.id for v in near.sources("BookA") if v.source == "prematch" for f in v.fixtures}
                   == {"pm"}), "zdravý prúd sa neaplikoval popri visiacom"
     gate.set()
@@ -2911,9 +2913,11 @@ def test_prematch_fetch_waits_for_healthy_round() -> None:
 
     def hook(source: str) -> None:
         if source == "later":
-            time.sleep(runtime.LIVE_SETTLE_SEC + 0.3)   # pomalší, ale zdravý prúd (napr. veľká snímka)
+            time.sleep(runtime.LIVE_SETTLE_SEC + 0.05)  # pomalší, ale zdravý prúd (napr. veľká snímka)
+    from unittest.mock import patch
     near, runner = _two_streams(clock, hook)
-    runtime.IngestProvider(runner, live=False).fetch()
+    with patch.object(runtime, "LIVE_SETTLE_SEC", 0.05):
+        runtime.IngestProvider(runner, live=False).fetch()
     assert {v.source for v in near.sources("BookA")} == {"prematch", "later"}, "PREMATCH sken nepočkal na kolo"
     assert _until(lambda: runner._worker is None)
 

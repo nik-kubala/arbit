@@ -1834,6 +1834,10 @@ def test_sigint_during_inflight_scan_never_parks_or_acks():
             # explicitný default_int_handler, inak by signál ignoroval.
             "if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:",
             "    signal.signal(signal.SIGINT, signal.default_int_handler)",
+            # Test drží DB zámerne zamknutú; skráť init busy timeout, aby pomalý SQLite
+            # lock wait (5 s) nezdržiaval štart/atexit dieťaťa (rovnaký fail-closed stav).
+            "import surebet.inspector.arb_history as _ah",
+            "_ah._INIT_MIN_TIMEOUT = 0.05",
             "import surebet.main as mp",
             "def _blocking_fetch_all(self):",
             "    open(os.environ['SIGINT_SCAN_FLAG'], 'w').close()",
@@ -1862,12 +1866,12 @@ def test_sigint_during_inflight_scan_never_parks_or_acks():
             # (1) Najprv scan flag: hlavné vlákno už visí vnútri scan_once.
             # ControlServer.listen je synchrónny pred slučkou, takže keď
             # scan flag svieti, socket už počúva — probe netreba.
-            for _ in range(480):
+            for _ in range(12000):
                 if proc.poll() is not None:
                     raise AssertionError(f"demo skončil skôr rc={proc.returncode}\n{''.join(out[-40:])}")
                 if os.path.exists(scan_flag):
                     break
-                time.sleep(0.25)
+                time.sleep(0.01)
             else:
                 raise AssertionError(f"scan flag sa neobjavil\n{''.join(out[-40:])}")
             # (2) Až teraz handshake cez skutočné connect+send (vo vlákne klienta).
@@ -1881,12 +1885,12 @@ def test_sigint_during_inflight_scan_never_parks_or_acks():
             t = threading.Thread(target=_pending, daemon=True)
             t.start()
             # (3) Prijať-proof: flag na vstupe do _PREMATCH_QUIESCED.wait().
-            for _ in range(480):
+            for _ in range(12000):
                 if proc.poll() is not None:
                     raise AssertionError(f"demo skončil skôr rc={proc.returncode}\n{''.join(out[-40:])}")
                 if os.path.exists(quiesce_flag):
                     break
-                time.sleep(0.25)
+                time.sleep(0.01)
             else:
                 raise AssertionError(f"quiesce flag sa neobjavil\n{''.join(out[-40:])}")
             # Bezprostredne pred signálom: handshake pending, žiadna odpoveď, proces živý.
@@ -1898,11 +1902,11 @@ def test_sigint_during_inflight_scan_never_parks_or_acks():
             # prerušiteľné aj na macOS; rc cez KeyboardInterrupt exit je
             # -SIGINT (signálom zabitý) alebo 130 (shell-style).
             rc = None
-            for _ in range(150):
+            for _ in range(1500):
                 rc = proc.poll()
                 if rc is not None:
                     break
-                time.sleep(0.1)
+                time.sleep(0.01)
             assert rc is not None, f"dieťa po SIGINT do 15 s neskončilo\n{''.join(out[-40:])}"
             assert rc in (-_sig.SIGINT, 130), f"SIGINT počas skenu: rc={rc}, očakával sa -{_sig.SIGINT}/130\n{''.join(out[-40:])}"
             assert not os.path.exists(sock), "socket po exit-e musí zmiznúť (atexit close)"
