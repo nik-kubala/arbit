@@ -364,9 +364,14 @@ class Inspector:
 
     def get(self, path: str, **params):
         url = f"http://127.0.0.1:{self.port}{path}?{urllib.parse.urlencode(params)}"
+        if self.proc is not None and self.proc.poll() is not None:
+            raise Fail(f"inspector exited (rc {self.proc.returncode})")
         try:
             with self.opener.open(url, timeout=5) as r:
-                return json.loads(r.read())
+                data = json.loads(r.read())
+            if self.proc is not None and self.proc.poll() is not None:
+                raise Fail(f"inspector exited (rc {self.proc.returncode})")
+            return data
         except OSError:
             if self.proc is not None and self.proc.poll() is not None:
                 raise Fail(f"inspector exited (rc {self.proc.returncode})")

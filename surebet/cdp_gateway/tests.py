@@ -3333,15 +3333,22 @@ def test_concurrent_claim_and_reload_for_verify_no_generation_revert() -> None:
             real_control_lock = gw._control_lock
 
             class ObservedControlLock:
+                contended = False
+
                 def __enter__(self):
                     if threading.current_thread() is main_thread:
-                        claim_waiting.set()
+                        if real_control_lock.acquire(blocking=False):
+                            real_control_lock.release()
+                        else:
+                            self.contended = True
+                            claim_waiting.set()
                     return real_control_lock.__enter__()
 
                 def __exit__(self, *exc):
                     return real_control_lock.__exit__(*exc)
 
-            gw._control_lock = ObservedControlLock()
+            observed_lock = ObservedControlLock()
+            gw._control_lock = observed_lock
 
             def delayed_read(self_path, *args, **kwargs):
                 text = orig_read_text(self_path, *args, **kwargs)
@@ -3364,6 +3371,7 @@ def test_concurrent_claim_and_reload_for_verify_no_generation_revert() -> None:
                 th.start()
                 assert read_entered.wait(2.0), "reload nezačal čítanie súboru"
                 res = gw.claim_nike_generation(1, CLAIM2)
+                assert observed_lock.contended, "_reload_for_verify nedržal _control_lock"
                 th.join(timeout=3.0)
             assert not err, err
             assert res["ok"] and res["generation"] == 2, res

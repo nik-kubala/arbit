@@ -269,6 +269,7 @@ def test_worker_recheck_and_backlog_reject() -> None:
         wait_for(lambda: len(http.calls) == 5 and a.stats_snapshot()["successes"] == 5,
                  "odmietnutý alert sa nedoručil")
     finally:
+        gate.set()
         a.close()
     # finálny recheck: refresh vracia stale pohľad → worker nič nepošle
     http2 = _FakeHTTP()

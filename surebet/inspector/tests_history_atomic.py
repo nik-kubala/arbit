@@ -169,11 +169,21 @@ def test_inspector_interrupted_body_replays_before_next_writer() -> None:
 
 
 def _oversized_rows(lane):
-    # Platný JSON. Až druhá epizóda s kľúčom aj fallback group_key prekročí 4096 B.
+    # Platný JSON. Druhá epizóda má dlhý kľúč; trigger na ňu zlyhá uprostred transakcie.
     return [(lane, "run", _rec(key, legs=[]), {}) for key in ("first", "x" * 2500)]
 
 
-def _interrupt_sql(h, operation, *, site="handoff", code=sqlite3.SQLITE_TOOBIG):
+def _fail_second_row_trigger(h):
+    h._con.execute(
+        "CREATE TEMP TRIGGER fail_second_episode BEFORE INSERT ON episodes "
+        "WHEN length(NEW.key) > 100 BEGIN SELECT RAISE(ABORT, 'fail'); END")
+
+
+def _drop_fail_second_row_trigger(h):
+    h._con.execute("DROP TRIGGER temp.fail_second_episode")
+
+
+def _interrupt_sql(h, operation, *, site="handoff", code=sqlite3.SQLITE_CONSTRAINT_TRIGGER):
     """Preruš prvé Python volanie po chybe SQL (predtým contextlib.__exit__)
     alebo návrat chyby po rollbacku, ak už žiadne volanie nepredchádza.
     Osobitne skús okamih chyby a prvý riadok upratovania. Drž traceback cez replay."""
@@ -199,10 +209,7 @@ def _interrupt_sql(h, operation, *, site="handoff", code=sqlite3.SQLITE_TOOBIG):
         sys.settrace(trace)
         operation()
     except _TestInterrupt as exc:
-        # SQLite 3.55 už pri SQLITE_TOOBIG počas kroku automaticky vráti transakciu
-        # (staršie verzie ju nechajú otvorenú). V oboch prípadoch nesmie ostať
-        # nepotvrdený receipt: otvorená transakcia = 1 replay, vrátená = 0.
-        assert len(seen) == 1 and seen[0] in ((code, True, 1), (code, False, 0)), seen
+        assert seen == [(code, True, 1)], seen
         return exc
     finally:
         sys.settrace(previous)
@@ -224,13 +231,13 @@ def test_scanner_sql_error_interrupted_at_first_call_then_force_close() -> None:
         sink = HistorySink(path, spool, "run", min_free_mb=0)
         assert sink.can_admit_scan()
         h = sink.db
-        old = h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+        _fail_second_row_trigger(h)
         try:
             interrupted = _interrupt_sql(h, lambda: sink.write(_oversized_rows("scanner")))
             assert sink.volatile_count == 1 and not os.path.exists(spool)
             assert not _raw(path, "SELECT batch_id FROM history_replays")
         finally:
-            h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, old)
+            _drop_fail_second_row_trigger(h)
             sink.close(force=True)
         assert interrupted.__traceback__ and not sink.volatile_count and not sink.lost_batches
         _assert_batch(path)
@@ -243,7 +250,7 @@ def test_scanner_sql_error_during_spool_replay_keeps_pending_until_commit() -> N
         with closing(HistorySink(path, spool, "run", min_free_mb=0)) as sink:
             assert sink.can_admit_scan()
             h = sink.db
-            old = h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+            _fail_second_row_trigger(h)
             sink.write(rows)
             [(batch,)] = _raw(spool, "SELECT batch FROM pending")
             generation = h.write_generation
@@ -252,7 +259,7 @@ def test_scanner_sql_error_during_spool_replay_keeps_pending_until_commit() -> N
             assert _raw(spool, "SELECT batch FROM pending") == [(batch,)]
             assert not _raw(path, "SELECT batch_id FROM history_replays")
             assert h._txn_depth == 0 and not h._con.in_transaction and h.write_generation == generation
-            h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, old)
+            _drop_fail_second_row_trigger(h)
             assert sink.drain() and sink.drain() and sink.health()["durable"]
             assert h.write_generation == generation + 1 and not h.write(rows, batch_id=batch)
             _assert_batch(path)
@@ -274,14 +281,14 @@ def test_inspector_sql_error_interrupted_before_early_flush() -> None:
                   closing(ArchiveWriter(h, outbox)) as writer):
                 assert writer.recover() and h._use_reader
                 generation = h.write_generation
-                old = h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 4096)
+                _fail_second_row_trigger(h)
                 interrupted = _interrupt_sql(h, lambda: writer.write(rows, batch_id="one"), site=site)
                 assert writer.pending == 1 and writer.ram_pending == 0
                 if site == "cleanup":
                     # Pri zabudnutej hĺbke by sa receipt a prvá epizóda uložili v autocommite.
                     assert not writer.flush() and writer.pending == 1
                 assert not _raw(path, "SELECT batch_id FROM history_replays")
-                h._con.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, old)
+                _drop_fail_second_row_trigger(h)
                 assert writer.flush() and writer.pending == 0
                 _assert_batch(path)
                 assert h._txn_depth == 0 and not h._con.in_transaction and h.write_generation == generation + 1
