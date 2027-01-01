@@ -664,8 +664,12 @@ def build_sim_params_for_direction(
     recheck2_sig = 0.25
     cancel1_sig = 0.30
 
-    pair_hazard = pstats.hazard_per_sec if (pstats is not None and pstats.hazard_per_sec > 0.0) else 0.012
-    base_h2 = _bookmaker_hazard_per_sec(snapshot, leg2, pair_hazard)
+    # No supported survival ratio means a stress scenario, including for
+    # legacy snapshots whose numeric field held a silent prior of 0.012.
+    if pstats is None or pstats.cond_survive_leg2_gap is None or not pstats.hazard_per_sec > 0.0:
+        base_h2 = 0.25
+    else:
+        base_h2 = _bookmaker_hazard_per_sec(snapshot, leg2, pstats.hazard_per_sec)
     leg2_hazard = _clamp(base_h2 * max(0.0, leg2_hazard_multiplier), 0.001, 0.25)
 
     directed = snapshot.failure_breakdown.get("by_direction", {}).get(f"{leg1}__{leg2}", {})

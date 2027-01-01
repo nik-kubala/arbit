@@ -471,7 +471,7 @@ def _econ_legs_align(econ: dict | None, legs) -> bool:
 
 
 def _fresh_pair_proof(rec, rv, matched, since, completed) -> bool:
-    """Čerstvá dvojica v čase kontroly, aj keď zdroj potvrdil výber tesne pred detekciou."""
+    """Čerstvosť pri kontrole je podmienka platnosti, čas pozorovania určuje zdroj."""
     from ..ingestion.contract import valid_price
     from ..ingestion.freshness import DEFAULT_PREMATCH_POLICY as policy
     from .revalidator import _proof_matches
@@ -486,7 +486,9 @@ def _fresh_pair_proof(rec, rv, matched, since, completed) -> bool:
                 return False
         except (KeyError, TypeError, AttributeError):
             return False
-    profit = rv.get("confirmed_profit", rec.get("profit"))
+    profit = rv.get("confirmed_profit")
+    if profit is None:
+        profit = _profit(rec)
     forced = rv.get("force_fresh") or rec.get("pending_recheck") or policy.requires_high_roi_review(profit)
     for leg, proof, stamp in matched:
         cat = _finite_ts(proof.get("confirmed_at"))
@@ -554,15 +556,11 @@ def _last_pair_confirmation(rec: dict, previous) -> float | None:
                 return prior
             matched.append((leg, proof, stamp))
         observed = min(stamp for _, _, stamp in matched)
-        # Older summaries can supply only the two exact selection timestamps.
-        # They cannot justify extending an observation to completion.
-        if observed < since or any("status" in proof for _, proof, _ in matched):
-            if not _fresh_pair_proof(rec, rv, matched, since, completed):
-                return prior
-        if observed < since:
-            # Only the observation of the pair moves to completion. The native
-            # timestamps in the revalidation and the two legs remain unchanged.
-            observed = completed
+        # A cache hit can pass freshness without observing either selection
+        # again. Even a mixed refresh supports only the earlier source stamp.
+        if observed < since or (any("status" in proof for _, proof, _ in matched)
+                                and not _fresh_pair_proof(rec, rv, matched, since, completed)):
+            return prior
         return max(prior or 0, observed)
     stamps = [_finite_ts(leg.get("selection_confirmed_at", leg.get("confirmed_at"))) for leg in legs]
     if not seen or any(t is None or t > seen or (end and t >= end) for t in stamps):

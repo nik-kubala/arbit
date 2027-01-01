@@ -1,5 +1,11 @@
 """Read-only empirical telemetry extraction, survival analysis, and latency profiling.
 
+The KM endpoint is loss of the original usable offer. The subset counted in
+``native_price_offer_lost`` includes missing or invalid prices on a matched
+selection. It does not establish a numeric move or any replacement price.
+An unknown gap survival is reported as None. Its numeric hazard uses the
+simulator's stress ceiling and is counted in ``hazard_stress_pairs``.
+
 Pure Python stdlib + ``surebet.analytics.{schemas,privacy}`` +
 ``surebet.execution.pilot_outcome``. Strict 6-bookmaker Slovak scope (``Stake`` excluded).
 Opens SQLite databases strictly with ``?mode=ro`` and never queries ``pilot_sessions``,
@@ -51,7 +57,7 @@ from surebet.analytics.schemas import (
 from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
 
 _Z_95: float = 1.959963984540054
-_DEFAULT_HAZARD_PER_SEC: float = 0.012
+_STRESS_HAZARD_PER_SEC: float = 0.25
 _AUDIT_DIR_WORD_RE = re.compile(r"(?i)\baudit_dir\b")
 _VNC_URL_PRE_RE = re.compile(r"(?i)\bvnc://[^\s\"'<>]+")
 _NON_EXECUTED_LEG_OUTCOMES: frozenset[str] = frozenset(
@@ -64,9 +70,38 @@ _FEED_GAP = ("stream_unavailable", "native_unavailable", "confirmation_time_unav
 _EPISODE_SELECT_SQL = (
     "SELECT producer, origin, state, end_kind, end_cause, since, last, ended, "
     "seen_count, first_profit, profit, best, sport, books, identity_verified, "
-    "was_verified, publication_verified, first_summary, latest_summary "
+    "was_verified, publication_verified, first_summary, latest_summary, {native_exit} AS native_exit "
     "FROM episodes"
 )
+# The producer uses the same rejection code before admission and during
+# revalidation. Only an earlier verified active transition for these same
+# selections proves admission. The transition id orders ties at detection.
+# Read only a verdict, never transition payloads or free-form reason text.
+_TRANSITION_COLUMNS = (
+    "id", "episode_id", "group_key", "at", "kind", "state", "reason", "censored",
+    "identity_verified", "publication_verified", "end_kind", "end_cause",
+)
+_NATIVE_EXIT_SQL = """
+CASE WHEN producer='inspector' AND state='invalid'
+          AND end_kind='rejected' AND end_cause='native_price' THEN (
+    SELECT CASE WHEN stop.censored=1 THEN 'censored'
+                WHEN stop.censored=0 AND stop.identity_verified=1 AND stop.publication_verified=0
+                     AND COALESCE(stop.reason, '') NOT LIKE 'blocked:%'
+                     AND EXISTS (
+                         SELECT 1 FROM transitions AS prior
+                         WHERE prior.episode_id=episodes.id AND prior.id<stop.id
+                           AND prior.group_key=stop.group_key AND prior.state='active'
+                           AND prior.at BETWEEN episodes.since AND episodes.ended
+                           AND prior.identity_verified=1 AND prior.publication_verified=1
+                           AND prior.censored=0
+                     ) THEN 'lost' END
+    FROM transitions AS stop
+    WHERE stop.episode_id=episodes.id AND stop.at=episodes.ended
+      AND stop.kind='invalidated' AND stop.state='invalid'
+      AND stop.end_kind='rejected' AND stop.end_cause='native_price'
+    ORDER BY stop.id DESC LIMIT 1
+) END
+"""
 _PILOT_ATTEMPT_SELECT_SQL = (
     "SELECT mode, status, started_at, finished_at, bratislava_date, sport, market, "
     "leg1_bookmaker, leg2_bookmaker, reason, anomaly_code, meta_json "
@@ -331,37 +366,29 @@ class KaplanMeierCurve:
         return s if s == 0.0 or self.n_at_risk_at(t) else None
 
     def survival_ci_at(self, t: float, z: float = _Z_95) -> ProportionCI:
-        """Return survival probability with Greenwood CI (Wilson fallback at 0/1 edges)."""
+        """Greenwood in the interior, Wilson on known outcomes at the edges.
+
+        When survival reaches zero, every event has occurred by this horizon.
+        Earlier censors supply no binary outcome. At one, only subjects still
+        under observation can support a success.
+        """
         if self.n_total == 0:
             return wilson_ci(0, 0, z=z)
         t_val = max(0.0, float(t))
         s = self.supported_survival_at(t_val)
         if s is None:
-            return ProportionCI(k=0, n=self.n_total, rate=None, ci_low=None, ci_high=None,
-                                low_sample=self.n_total < LOW_SAMPLE_THRESHOLD)
+            return ProportionCI(k=0, n=self.n_total, rate=None, ci_low=None, ci_high=None, low_sample=True)
+        if s == 0.0:
+            return wilson_ci(0, self.n_events, z=z)
+        if s == 1.0:
+            risk = self.n_at_risk_at(t_val)
+            return wilson_ci(risk, risk, z=z)
         k_est = int(round(s * self.n_total))
         idx = bisect_right(self.times, t_val) - 1
 
-        if 0.0 < s < 1.0 and idx >= 0:
-            gw = self.gw_sums[idx]
-            if gw > 0.0 and math.isfinite(gw):
-                se = s * math.sqrt(gw)
-                ci_low = _clamp01(s - z * se)
-                ci_high = _clamp01(s + z * se)
-            else:
-                n_eff = max(1, self.n_at_risk_at(t_val) or self.n_total)
-                w = wilson_ci(int(round(s * n_eff)), n_eff, z=z)
-                ci_low = min(s, w.ci_low if w.ci_low is not None else 0.0)
-                ci_high = max(s, w.ci_high if w.ci_high is not None else 1.0)
-        elif s >= 1.0:
-            n_eff = max(1, self.n_at_risk_at(t_val))
-            w = wilson_ci(n_eff, n_eff, z=z)
-            ci_low = w.ci_low if w.ci_low is not None else 0.0
-            ci_high = 1.0
-        else:
-            w = wilson_ci(0, max(1, self.n_total), z=z)
-            ci_low = 0.0
-            ci_high = w.ci_high if w.ci_high is not None else 1.0
+        se = s * math.sqrt(self.gw_sums[idx])
+        ci_low = _clamp01(s - z * se)
+        ci_high = _clamp01(s + z * se)
 
         return ProportionCI(
             k=max(0, min(self.n_total, k_est)),
@@ -446,6 +473,7 @@ def _decode_summary_blob(blob: Any) -> dict[str, Any]:
         return {"market": "", "event_start": None, "settlement": "unknown", "legs": []}
 
     ev = data.get("event") if isinstance(data.get("event"), Mapping) else {}
+    rv = data.get("revalidation") if isinstance(data.get("revalidation"), Mapping) else {}
     legs_out: list[dict[str, Any]] = []
     raw_legs = data.get("legs")
     if isinstance(raw_legs, list):
@@ -463,6 +491,7 @@ def _decode_summary_blob(blob: Any) -> dict[str, Any]:
     return {
         "market": str(data.get("market") or "").strip(),
         "censored": bool(data.get("censored")),
+        "completed_at": _opt_pos_float(rv.get("completed_at")),
         **({"last_pair_confirmed_at": _opt_pos_float(data["last_pair_confirmed_at"])}
            if "last_pair_confirmed_at" in data else {}),
         "event_start": _parse_epoch_ts(ev.get("start")),
@@ -567,18 +596,16 @@ def _pair_survival_metrics(
     surv_lb = None
     if surv_prep.rate is not None and lb_durs and len(lb_durs) == km.n_total:
         surv_lb = KaplanMeierCurve([(d, True) for d in lb_durs]).survival_at(exec_prep_latency_sec)
-    if km.n_events > 0 and surv_prep.rate is not None:
-        t0 = max(0.0, exec_prep_latency_sec - gap_sec)
-        s_t0 = km.survival_at(t0)
-        s_t1 = km.survival_at(t0 + gap_sec)
-        cond_surv = _clamp01(s_t1 / s_t0) if s_t0 > 0.0 else 0.0
+    s_t0 = km.supported_survival_at(max(0.0, exec_prep_latency_sec - gap_sec))
+    if km.n_events and s_t0 and surv_prep.rate is not None:
+        cond_surv = _clamp01(surv_prep.rate / s_t0)
         hazard = max(
             0.001,
             min(0.25, -math.log(max(0.01, cond_surv)) / max(0.5, gap_sec)),
         )
     else:
         cond_surv = None
-        hazard = _DEFAULT_HAZARD_PER_SEC
+        hazard = _STRESS_HAZARD_PER_SEC
     return surv_prep, surv_horizon, surv_lb, cond_surv, hazard
 
 
@@ -703,7 +730,9 @@ def extract_from_local_sqlite(
 
     arb_con = _connect_sqlite_ro(Path(arb_history_db))
     try:
-        cur = arb_con.execute(_EPISODE_SELECT_SQL)
+        columns = {r[1] for r in arb_con.execute("PRAGMA table_info(transitions)")}
+        native_sql = _NATIVE_EXIT_SQL if columns.issuperset(_TRANSITION_COLUMNS) else "NULL"
+        cur = arb_con.execute(_EPISODE_SELECT_SQL.format(native_exit=native_sql))
         for row in cur:
             producer = str(row["producer"] or "").strip().lower()
             origin = str(row["origin"] or "").strip().lower()
@@ -725,9 +754,12 @@ def extract_from_local_sqlite(
             ls = _decode_summary_blob(row["latest_summary"]) if is_two_book_sk else {}
             # An administrative close, feed gap or unknown cause is not a price observation.
             is_right_censored = (state in ("active", "interrupted") or ls.get("censored")
+                                 or row["native_exit"] == "censored"
                                  or cause == "censored_close" or (end_kind == "ended" and
                                  (cause not in _PRICE_LOSS or not since or not ended or ended < since)))
-            is_market_ended = end_kind == "ended" and not is_right_censored
+            native_loss = (row["native_exit"] == "lost" and id_verified and row["publication_verified"] == 0
+                           and since is not None and ended is not None and ended >= since)
+            is_market_ended = (end_kind == "ended" or native_loss) and not is_right_censored
 
             if producer == "scanner":
                 scanner_total += 1
@@ -806,8 +838,9 @@ def extract_from_local_sqlite(
             if settlement == "verified":
                 funnel_counts["settlement_verified_2leg"] += 1
 
-            # Compare first vs latest odds for identical unique (bookmaker, outcome)
-            if fs["legs"] and ls["legs"]:
+            # A native_price stop carries the old legs. It does not supply
+            # a second price, even when both summaries contain the same odds.
+            if cause != "native_price" and fs["legs"] and ls["legs"]:
                 f_idx: dict[tuple[str, str], list[float]] = defaultdict(list)
                 l_idx: dict[tuple[str, str], list[float]] = defaultdict(list)
                 for l in fs["legs"]:
@@ -840,8 +873,11 @@ def extract_from_local_sqlite(
             observed = ls.get("last_pair_confirmed_at")
             # Only recovery closes an active row *at* its last real sighting.
             # For price/feed closes last may have been clamped to invalid_at.
-            if legacy and last and ((state == "active" and not ended) or
-                                    (ended and (last < ended or (state == "interrupted" and last == ended)))):
+            # The revalidation callback can itself advance last to completed_at.
+            # An old summary without selection stamps cannot disambiguate that tie.
+            if legacy and last and last != ls.get("completed_at") and (
+                    (state == "active" and not ended) or
+                    (ended and (last < ended or (state == "interrupted" and last == ended)))):
                 observed = last
             dur_last = (observed - since if since and observed and last and since < observed <= last
                         and (not ended or observed <= ended) else None)
@@ -853,6 +889,8 @@ def extract_from_local_sqlite(
 
             if is_market_ended:
                 funnel_counts["market_ended"] += 1
+                if native_loss:
+                    funnel_counts["native_price_offer_lost"] += 1
                 pb["n_market_ended"] += 1
                 sb["n_market_ended"] += 1
                 mb["n_market_ended"] += 1
@@ -1271,6 +1309,8 @@ def extract_from_local_sqlite(
         "two_book_sk_episodes": int(funnel_counts["two_book_sk_episodes"]),
         "strict_2leg_sk_episodes": int(funnel_counts["strict_2leg_sk_episodes"]),
         "market_ended": int(funnel_counts["market_ended"]),
+        "native_price_offer_lost": int(funnel_counts["native_price_offer_lost"]),
+        "hazard_stress_pairs": sum(p.cond_survive_leg2_gap is None for p in pair_stats.values()),
         "right_censored": int(funnel_counts["right_censored"]),
         "km_excluded": int(funnel_counts["km_excluded"]),
         "feed_gap": int(funnel_counts["feed_gap"]),
@@ -1502,6 +1542,7 @@ class KM:
         cl = sorted((d, bool(o)) for d, o in obs if opt_nonneg(d) is not None and (d > 0 or o))
         self.durs = [d for d, _ in cl]
         self.n = len(cl)
+        self.n_events = sum(1 for _, event in cl if event)
         self.times, self.surv, self.gws = [], [], []
         risk, s, gw, i = self.n, 1.0, 0.0, 0
         while i < self.n:
@@ -1528,16 +1569,15 @@ class KM:
         tv = max(0.0, t)
         s = self.supported_at(tv)
         if s is None:
-            return {"k": 0, "n": self.n, "rate": None, "ci_low": None, "ci_high": None, "low_sample": self.n < LOW_N}
+            return {"k": 0, "n": self.n, "rate": None, "ci_low": None, "ci_high": None, "low_sample": True}
+        if s == 0.0:
+            return wilson(0, self.n_events)
+        if s == 1.0:
+            ne = self.n - bisect_left(self.durs, tv)
+            return wilson(ne, ne)
         idx = bisect_right(self.times, tv) - 1
-        if 0.0 < s < 1.0 and idx >= 0 and self.gws[idx] > 0.0:
-            se = s * math.sqrt(self.gws[idx])
-            lo, hi = clamp01(s - Z95 * se), clamp01(s + Z95 * se)
-        elif s >= 1.0:
-            ne = max(1, self.n - bisect_left(self.durs, tv))
-            lo, hi = wilson(ne, ne)["ci_low"], 1.0
-        else:
-            lo, hi = 0.0, wilson(0, max(1, self.n))["ci_high"]
+        se = s * math.sqrt(self.gws[idx])
+        lo, hi = clamp01(s - Z95 * se), clamp01(s + Z95 * se)
         return {"k": max(0, min(self.n, int(round(s * self.n)))), "n": self.n, "rate": s, "ci_low": lo, "ci_high": hi, "low_sample": self.n < LOW_N}
 
 def conn_ro(path):
@@ -1557,11 +1597,13 @@ def decode_sum(blob):
         return {"market": "", "event_start": None, "settlement": "unknown", "legs": []}
     if not isinstance(d, dict): return {"market": "", "event_start": None, "settlement": "unknown", "legs": []}
     ev = d.get("event") if isinstance(d.get("event"), dict) else {}
+    rv = d.get("revalidation") if isinstance(d.get("revalidation"), dict) else {}
     legs = [{"bookmaker": str(l.get("bookmaker") or "").strip(), "outcome": str(l.get("outcome") or "").strip(),
              "price": opt_pos(l.get("price")), "stake": opt_pos(l.get("stake"))}
             for l in (d.get("legs") or []) if isinstance(l, dict)]
     return {"market": str(d.get("market") or "").strip(), "event_start": parse_ts(ev.get("start")),
             "censored": bool(d.get("censored")),
+            "completed_at": opt_pos(rv.get("completed_at")),
             **({"last_pair_confirmed_at": opt_pos(d["last_pair_confirmed_at"])} if "last_pair_confirmed_at" in d else {}),
             "settlement": str(d.get("settlement") or "unknown").strip(), "legs": legs}
 
@@ -1612,7 +1654,9 @@ mb = defaultdict(lambda: {"n_all": 0, "n_mkt": 0, "n_ver": 0, "rm": [], "de": []
 
 c = conn_ro(CFG["arb_history_db"])
 try:
-    for r in c.execute("SELECT producer, origin, state, end_kind, end_cause, since, last, ended, seen_count, first_profit, profit, best, sport, books, identity_verified, was_verified, publication_verified, first_summary, latest_summary FROM episodes"):
+    columns = {r[1] for r in c.execute("PRAGMA table_info(transitions)")}
+    native_sql = __NATIVE_EXIT_SQL__ if columns.issuperset(__TRANSITION_COLUMNS__) else "NULL"
+    for r in c.execute(__EPISODE_SELECT_SQL__.format(native_exit=native_sql)):
         prod = str(r["producer"] or "").strip().lower()
         orig = str(r["origin"] or "").strip().lower()
         st = str(r["state"] or "").strip().lower()
@@ -1624,8 +1668,11 @@ try:
         two_sk = len(bks) == 2 and bks[0] in SK_SET and bks[1] in SK_SET
         ls = decode_sum(r["latest_summary"]) if two_sk else {}
         is_cen = (st in ("active", "interrupted") or ls.get("censored") or cause == "censored_close"
+                  or r["native_exit"] == "censored"
                   or (ek == "ended" and (cause not in CFG["price_loss"] or not since or not ended or ended < since)))
-        is_end = ek == "ended" and not is_cen
+        native_loss = (r["native_exit"] == "lost" and r["identity_verified"] == 1 and r["publication_verified"] == 0
+                       and since is not None and ended is not None and ended >= since)
+        is_end = (ek == "ended" or native_loss) and not is_cen
         if prod == "scanner":
             sc_tot += 1
             if not two_sk: continue
@@ -1666,7 +1713,7 @@ try:
         if int(r["publication_verified"] or 0) == 1: funnel["publication_verified_2leg"] += 1
         sett = fs["settlement"] if fs["settlement"] != "unknown" else ls["settlement"]
         if sett == "verified": funnel["settlement_verified_2leg"] += 1
-        if fs["legs"] and ls["legs"]:
+        if cause != "native_price" and fs["legs"] and ls["legs"]:
             fi = defaultdict(list); li = defaultdict(list)
             for l in fs["legs"]:
                 if l["bookmaker"] in SK_SET and l["outcome"] and l["price"] is not None: fi[(l["bookmaker"], l["outcome"])].append(l["price"])
@@ -1683,14 +1730,16 @@ try:
         if fp is not None: bkt["ra"].append(fp)
         legacy = "last_pair_confirmed_at" not in ls and "last_pair_confirmed_at" not in fs
         observed = ls.get("last_pair_confirmed_at")
-        if legacy and last and ((st == "active" and not ended) or
-                                (ended and (last < ended or (st == "interrupted" and last == ended)))):
+        if legacy and last and last != ls.get("completed_at") and (
+                (st == "active" and not ended) or
+                (ended and (last < ended or (st == "interrupted" and last == ended)))):
             observed = last
         dl = observed - since if since and observed and last and since < observed <= last and (not ended or observed <= ended) else None
         de = max(0.0, ended - since) if (since and ended) else None
         is_rej = (not is_end) and (not is_cen) and ek in ("rejected", "expired")
         if is_end:
             funnel["market_ended"] += 1; bkt["n_mkt"] += 1; sgrp["n_mkt"] += 1; mgrp["n_mkt"] += 1
+            if native_loss: funnel["native_price_offer_lost"] += 1
             if de is not None:
                 bkt["de"].append(de); bkt["da"].append(de)
                 sgrp["de"].append(de); mgrp["de"].append(de)
@@ -1878,12 +1927,12 @@ for p in SK_PAIRS:
     km = KM(bkt["km"]); kmlb = KM([(d, True) for d in bkt["dl"]])
     prep = km.ci_at(ep_sec)
     slb = kmlb.s_at(ep_sec) if prep["rate"] is not None and kmlb.n and kmlb.n == km.n else None
-    if km.times and prep["rate"] is not None:
-        t0 = max(0.0, ep_sec - GAP_SEC); s0, s1 = km.s_at(t0), km.s_at(t0 + GAP_SEC)
-        cs = clamp01(s1 / s0) if s0 > 0 else 0.0
+    s0 = km.supported_at(max(0.0, ep_sec - GAP_SEC))
+    if km.n_events and s0 and prep["rate"] is not None:
+        cs = clamp01(prep["rate"] / s0)
         hz = max(0.001, min(0.25, -math.log(max(0.01, cs)) / max(0.5, GAP_SEC)))
     else:
-        cs = None; hz = 0.012
+        cs = None; hz = __STRESS_HAZARD__
     pc = dry_p[p]; sh = bkt["sh"]
     pstats[pkey(p)] = {
         "pair": [a, b], "overlap_days": ov,
@@ -1938,6 +1987,8 @@ snap = {
         "two_book_sk_episodes": int(funnel["two_book_sk_episodes"]),
         "strict_2leg_sk_episodes": int(funnel["strict_2leg_sk_episodes"]),
         "market_ended": int(funnel["market_ended"]),
+        "native_price_offer_lost": int(funnel["native_price_offer_lost"]),
+        "hazard_stress_pairs": sum(p["cond_survive_leg2_gap"] is None for p in pstats.values()),
         "right_censored": int(funnel["right_censored"]),
         "km_excluded": int(funnel["km_excluded"]),
         "feed_gap": int(funnel["feed_gap"]),
@@ -1974,6 +2025,13 @@ snap = {
 }
 print(json.dumps(snap, ensure_ascii=False))
 '''
+# Embed only fixed local constants. No SQL comes from the caller or database.
+_REMOTE_EXTRACT_SCRIPT = (
+    _REMOTE_EXTRACT_SCRIPT.replace("__EPISODE_SELECT_SQL__", repr(_EPISODE_SELECT_SQL))
+    .replace("__NATIVE_EXIT_SQL__", repr(_NATIVE_EXIT_SQL))
+    .replace("__TRANSITION_COLUMNS__", repr(_TRANSITION_COLUMNS))
+    .replace("__STRESS_HAZARD__", repr(_STRESS_HAZARD_PER_SEC))
+)
 
 
 def _remote_config(

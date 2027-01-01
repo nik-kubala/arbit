@@ -240,6 +240,15 @@ class TestTelemetryMath(unittest.TestCase):
         self.assertIsNone(km.expected_survival_against_samples([1, 3]))
         self.assertEqual(KaplanMeierCurve([(0, True)]).survival_ci_at(3).rate, 0)
 
+    def test_wilson_edges_exclude_earlier_censors(self) -> None:
+        for n in (1, 5):
+            with self.subTest(losses=n):
+                km = KaplanMeierCurve([(1, False)] * (100 - n) + [(3, True)] * n)
+                self.assertEqual(km.survival_ci_at(1), wilson_ci(100, 100))
+                self.assertEqual(km.survival_ci_at(2), wilson_ci(n, n))
+                self.assertEqual(km.survival_ci_at(3), wilson_ci(0, n))
+                self.assertEqual(km.survival_ci_at(12), wilson_ci(0, n))
+
     def test_fit_lognormal_sec(self) -> None:
         self.assertEqual(fit_lognormal_sec([]), (0.85, 0.35))
         self.assertEqual(fit_lognormal_sec([-5.0, 0.0]), (0.85, 0.35))
@@ -704,7 +713,9 @@ class TestSQLiteTelemetryExtraction(TelemetryFixtures, unittest.TestCase):
                     if i % 3 == 1:
                         closed["revalidation"] = {"status": "invalidated", "quotes_fresh": False}
                     self.assertTrue(history.write([("A", "run", rec, {}), ("A", "run", closed, {})]))
-                self.assertTrue(history.record("inspector", "A", "run", self._episode("open", 120, (120, 120))))
+                # An independent sighting after completion remains usable in legacy history.
+                opened = dict(self._episode("open", 119, (119, 119)), last_seen=120)
+                self.assertTrue(history.record("inspector", "A", "run", opened))
             for legacy in (False, True):
                 with self.subTest(legacy=legacy):
                     if legacy:
@@ -712,8 +723,131 @@ class TestSQLiteTelemetryExtraction(TelemetryFixtures, unittest.TestCase):
                     pair = self._check_survival(arb, pilot, 10, 0.1, 0)
                     self.assertEqual((pair.n_market_ended, pair.n_right_censored), (9, 1))
                     self.assertEqual((pair.lifespan_ended_sec.n, pair.lifespan_ended_sec.p50), (9, 2))
-                    self.assertEqual(pair.lifespan_lower_bound_sec.n, 1 if legacy else 4)
+                    self.assertEqual(pair.lifespan_lower_bound_sec.n, 1)
                     self.assertIsNone(pair.survival_lower_bound_at_prep)
+
+    def test_native_price_proves_offer_loss_but_not_numeric_movement(self) -> None:
+        from dataclasses import replace
+        from surebet import publication
+        from surebet.inspector.arb import _end_kind_for_cause
+        from surebet.inspector.arb_history import ArbHistory
+        from surebet.publication_tests import NOW, TOKEN, _case, _duo
+
+        fixtures, evidence, _, _, sb = _case(_duo(), tokens=dict.fromkeys(_duo(), TOKEN))
+        fx = fixtures["AlphaSK"]
+        market, = fx.markets
+        selected, other = market.selections
+
+        def verify(current_fx):
+            def current(book, *args, **kwargs):
+                return (current_fx if book == "AlphaSK" else fixtures[book]), NOW + 400, TOKEN
+            return publication.validate(sb, evidence, NOW, current=current)
+
+        self.assertIsNone(verify(fx))
+        causes = []
+        for price in (2.05, None, 1.0):
+            changed = replace(market, selections=(replace(selected, price=price), other))
+            causes.append(verify(replace(fx, markets=(changed,))))
+        self.assertEqual(causes, ["native_price"] * 3)
+        self.assertEqual(verify(replace(fx, markets=())), "native_missing")
+        self.assertEqual(publication.validate(sb, evidence, NOW, current=lambda *a, **k: None),
+                         "native_unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            _, pilot, _ = self._seed_dbs(Path(td))
+            arb = Path(td) / "native.sqlite"
+            with closing(ArbHistory(str(arb), clock=lambda: 500)) as history:
+                for i, cause in enumerate(causes * 3):
+                    rec = dict(self._episode(str(i), 100, (100, 100)),
+                               identity_verified=True, publication_verified=True)
+                    closed = dict(rec, state="invalid", last_seen=102, invalid_at=102,
+                                  publication_verified=False, reason=cause, end_cause=cause,
+                                  end_kind=_end_kind_for_cause(cause))
+                    self.assertTrue(history.write([("A", "run", rec, {}), ("A", "run", closed, {})]))
+                opened = dict(self._episode("open", 119, (119, 119)), last_seen=120)
+                self.assertTrue(history.record("inspector", "A", "run", opened))
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    if legacy:
+                        self._remove_observation_fields(arb)
+                    pair = self._check_survival(arb, pilot, 10, 0.1, 0)
+                    self.assertEqual((pair.n_market_ended, pair.n_instant_rejected_or_stale), (9, 0))
+                    self.assertEqual(pair.lifespan_ended_sec.p50, 2)
+                    snap = extract_from_local_sqlite(arb, pilot)
+                    self.assertEqual(snap.filter_funnel["native_price_offer_lost"], 9)
+                    self.assertEqual(snap.filter_funnel["by_end_kind"]["rejected"], 9)
+                    moves = snap.bookmaker_latencies["NikeSK"].arb_history_odds_down_rate
+                    self.assertEqual((moves.k, moves.n), (0, 1))  # only the independent open observation
+
+    def test_native_exit_requires_same_verified_active_episode_even_at_zero(self) -> None:
+        from surebet.inspector.arb import _end_kind_for_cause
+        from surebet.inspector.arb_history import ArbHistory
+
+        with tempfile.TemporaryDirectory() as td:
+            _, pilot, _ = self._seed_dbs(Path(td))
+            arb = Path(td) / "rejected.sqlite"
+            rows = []
+            for key, cause in (("loss", "native_price"), ("blocked", "native_price"),
+                               ("unpublished", "native_price"), ("unverified", "native_price"),
+                               ("alone", "native_price"), ("unrelated", "native_header"),
+                               ("missing", "native_missing"), ("invalid", "native_invalid"),
+                               ("gap", "native_unavailable"), ("explicit", "native_price"),
+                               ("wrong_selection", "native_price"), ("blocked_reason", "native_price")):
+                rec = dict(self._episode(key, 100, (100, 100)), identity_verified=key != "unverified",
+                           publication_verified=key != "unpublished")
+                if key not in ("blocked", "alone"):
+                    rows.append(("A", "run", rec, {}))
+                closed = dict(rec, state="invalid", invalid_at=100, publication_verified=False,
+                              reason=cause, end_cause=cause, end_kind=_end_kind_for_cause(cause),
+                              censored=key == "explicit")
+                if key == "blocked":
+                    closed.update(preliminary=True, reason="blocked:native_price", identity_verified=False,
+                                  revalidation={"status": "invalidated", "reason": "blocked:native_price"})
+                if key == "blocked_reason":
+                    closed["reason"] = "blocked:native_price"
+                if key == "wrong_selection":
+                    closed["legs"] = [dict(leg, selection_id="other") for leg in rec["legs"]]
+                rows.append(("A", "run", closed, {}))
+            with closing(ArbHistory(str(arb), clock=lambda: 500)) as history:
+                self.assertTrue(history.write(rows))
+            for legacy in (False, True):
+                with self.subTest(legacy=legacy):
+                    if legacy:
+                        self._remove_observation_fields(arb)
+                    snap = extract_from_local_sqlite(arb, pilot)
+                    self._assert_parity(arb, pilot, None, snap)
+                    pair = snap.pair_stats["FortunaSK", "NikeSK"]
+                    self.assertEqual((pair.n_market_ended, pair.lifespan_ended_sec.p50), (1, 0))
+                    self.assertEqual((pair.survival_at_prep_exec.n, pair.survival_at_prep_exec.rate), (1, 0))
+                    self.assertEqual(snap.filter_funnel["feed_gap"], 1)
+                    self.assertEqual(snap.filter_funnel["native_price_offer_lost"], 1)
+                    self.assertEqual(pair.n_right_censored, 2)
+                    self.assertEqual(pair.n_instant_rejected_or_stale, 9)
+            # Old exports without transition evidence cannot prove prior publication.
+            with closing(sqlite3.connect(arb)) as db, db:
+                db.execute("DROP TABLE transitions")
+            snap = extract_from_local_sqlite(arb, pilot)
+            self._assert_parity(arb, pilot, None, snap)
+            self.assertEqual(snap.filter_funnel["market_ended"], 0)
+
+    def test_positive_early_censors_do_not_tighten_zero_survival(self) -> None:
+        from surebet.inspector.arb_history import ArbHistory
+
+        with tempfile.TemporaryDirectory() as td:
+            _, pilot, _ = self._seed_dbs(Path(td))
+            arb = Path(td) / "risk.sqlite"
+            rows = []
+            for i in range(100):
+                rec = self._episode(str(i), 101, (101, 101))
+                if i < 5:
+                    rec.update(state="invalid", invalid_at=102, end_kind="ended", end_cause="price_changed")
+                rows.append(("A", "run", rec, {}))
+            with closing(ArbHistory(str(arb), clock=lambda: 500)) as history:
+                self.assertTrue(history.write(rows))
+            pair = self._check_survival(arb, pilot, 5, 0, 0)
+            self.assertEqual(pair.n_right_censored, 95)
+            self.assertEqual(pair.survival_at_prep_exec, wilson_ci(0, 5))
+            self.assertIsNone(pair.cond_survive_leg2_gap)
+            self.assertEqual(pair.hazard_per_sec, 0.25)
 
     def test_unsupported_censors_never_dilute_immediate_losses_or_confidence(self) -> None:
         from surebet.inspector.arb_history import ArbHistory
@@ -750,13 +884,14 @@ class TestSQLiteTelemetryExtraction(TelemetryFixtures, unittest.TestCase):
                             self.assertIsNone(pair.survival_at_prep_exec.ci_high)
                             self.assertIsNone(pair.cond_survive_leg2_gap)
 
-    def test_gap_censors_at_supported_completion_without_extrapolation(self) -> None:
+    def test_gap_censors_at_minimum_selection_stamp_without_extrapolation(self) -> None:
+        from surebet.analytics.ev_simulator import build_sim_params_for_direction
         from surebet.inspector.arb_history import ArbHistory
 
         with tempfile.TemporaryDirectory() as td:
             _, pilot, _ = self._seed_dbs(Path(td))
             arb = Path(td) / "short.sqlite"
-            rec = self._episode("short", 102, (99, 101))
+            rec = self._episode("short", 105, (102, 104))
             gap = dict(rec, state="invalid", invalid_at=140, last_seen=140, end_kind="ended",
                        end_cause="stream_unavailable", revalidation={"status": "invalidated"})
             with closing(ArbHistory(str(arb), clock=lambda: 500)) as history:
@@ -766,30 +901,80 @@ class TestSQLiteTelemetryExtraction(TelemetryFixtures, unittest.TestCase):
             self.assertEqual(pair.lifespan_all_sec.p50, 2)
             self.assertIsNone(pair.survival_lower_bound_at_prep)
             self.assertIsNone(pair.survival_at_prep_exec.ci_high)
+            self.assertIsNone(pair.cond_survive_leg2_gap)
+            self.assertEqual(pair.hazard_per_sec, 0.25)
+            snap = extract_from_local_sqlite(arb, pilot)
+            self.assertEqual(snap.filter_funnel["hazard_stress_pairs"], len(SK_PAIRS_15))
+            self.assertEqual(build_sim_params_for_direction("FortunaSK", "NikeSK", snap).leg2_hazard_per_sec, 0.25)
 
-    def test_presince_selection_needs_a_bound_fresh_pair_at_completion(self) -> None:
+    def test_gap_hazard_needs_a_supported_denominator_and_endpoint(self) -> None:
+        from surebet.analytics.telemetry import _pair_survival_metrics
+
+        for observations, expected in (
+            ([(1, True), (3, False)], (None, 0.25)),  # positive plateau without support
+            ([(1, True)], (None, 0.25)),              # no survivors at gap entry
+            ([(4, True)], (0.0, 0.25)),              # observed loss within the gap
+            ([(4, True), (6, False)], (0.5, math.log(2) / 3)),
+        ):
+            with self.subTest(observations=observations):
+                result = _pair_survival_metrics(observations, [], 5, 6, 3)
+                self.assertEqual(result[-2:], expected)
+
+    def test_cached_selection_cannot_move_to_job_completion(self) -> None:
+        from surebet.inspector.arb_history import ArbHistory, _list_summary
+
+        with tempfile.TemporaryDirectory() as td:
+            _, pilot, _ = self._seed_dbs(Path(td))
+            arb = Path(td) / "cache.sqlite"
+            with closing(ArbHistory(str(arb), clock=lambda: 500)) as history:
+                for i, (stamps, completed, want) in enumerate((
+                    ((96, 96), 125, None), ((99.9, 108), 120, None),
+                    ((100, 108), 120, 100), ((100.1, 108), 120, 100.1),
+                )):
+                    rec = self._episode(str(i), completed, stamps)
+                    first, second = rec["revalidation"]["legs"]
+                    first["native_valid_until"] = second["native_valid_until"] = 150
+                    if i:
+                        second["status"] = "refreshed"
+                    with self.subTest(stamps=stamps):
+                        self.assertEqual(_list_summary(rec)["last_pair_confirmed_at"], want)
+                    self.assertTrue(history.record("inspector", "A", "run", rec))
+            pair = self._check_survival(arb, pilot, 1, None, 3)
+            self.assertAlmostEqual(pair.lifespan_lower_bound_sec.p50, 0.1)
+            self._remove_observation_fields(arb)
+            # Legacy summaries lack selection stamps and last was advanced by
+            # the callback itself. Recovery must not turn it into an observation.
+            self._check_survival(arb, pilot, 0, None, 4)
+            with closing(ArbHistory(str(arb), clock=lambda: 600)):
+                pass
+            self._check_survival(arb, pilot, 0, None, 4)
+
+    def test_current_selection_needs_a_bound_fresh_pair(self) -> None:
         from surebet.inspector.arb_history import _list_summary
         from surebet.inspector.revalidator import _opp_fingerprint
 
-        rec = self._episode("fresh", 102, (99, 101))
+        rec = self._episode("fresh", 103, (101, 102))
         rv = rec["revalidation"]
         first, second = rv["legs"]
         rv["fingerprint"] = _opp_fingerprint(rec)
-        self.assertEqual(_list_summary(rec)["last_pair_confirmed_at"], 102)
+        self.assertEqual(_list_summary(rec)["last_pair_confirmed_at"], 101)
         mixed = dict(rv, legs=[first, dict(second, status="refreshed")])
-        self.assertEqual(_list_summary(dict(rec, revalidation=mixed))["last_pair_confirmed_at"], 102)
-        self.assertEqual([p["selection_confirmed_at"] for p in rv["legs"]], [99, 101])
-        self.assertEqual([leg["updated"] for leg in rec["legs"]], [99, 101])
+        self.assertEqual(_list_summary(dict(rec, revalidation=mixed))["last_pair_confirmed_at"], 101)
+        self.assertEqual([p["selection_confirmed_at"] for p in rv["legs"]], [101, 102])
+        self.assertEqual([leg["updated"] for leg in rec["legs"]], [101, 102])
+        null_profit = dict(rv, confirmed_profit=None)
+        self.assertIsNone(_list_summary(dict(rec, profit=21, revalidation=null_profit))["last_pair_confirmed_at"])
+        self.assertEqual(_list_summary(dict(rec, revalidation=null_profit))["last_pair_confirmed_at"], 101)
         for change in (dict(status="invalidated"), dict(episode_since=99), dict(opp_key="other"),
-                       dict(quotes_fresh=False), dict(completed_at=103), dict(requested_at=103),
+                       dict(quotes_fresh=False), dict(completed_at=104), dict(requested_at=104),
                        dict(completed_at=99), dict(force_fresh=True), dict(legs=[first, first]),
                        dict(fingerprint="other"), dict(requested_at=99), dict(confirmed_profit=21)):
             with self.subTest(fields=tuple(change)):
                 self.assertIsNone(_list_summary(dict(rec, revalidation=dict(rv, **change)))["last_pair_confirmed_at"])
         for change in (dict(price=2.2), dict(selection_id="other"), dict(source="other"),
-                       dict(fixture_id="other"), dict(native_role="other"), dict(status="refreshed"),
-                       dict(status="stale_after_refresh"), dict(selection_confirmed_at=103),
-                       dict(selection_confirmed_at=None), dict(quote_updated_at=100), dict(confirmed_at=100),
+                       dict(fixture_id="other"), dict(native_role="other"), dict(status="invalidated"),
+                       dict(status="stale_after_refresh"), dict(selection_confirmed_at=104),
+                       dict(selection_confirmed_at=None), dict(quote_updated_at=100), dict(confirmed_at=102),
                        dict(native_valid_until=101), dict(selection_confirmed_at=50, confirmed_at=50,
                                                            quote_updated_at=50, native_valid_until=120)):
             with self.subTest(fields=tuple(change)):
