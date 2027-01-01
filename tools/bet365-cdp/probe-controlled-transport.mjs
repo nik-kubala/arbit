@@ -27,7 +27,9 @@ const server = http.createServer((req, res) => {
 server.on('upgrade',(req,s) => { received.push('upgrade:'+req.url);s.destroy(); });
 const origin = `http://127.0.0.1:${await listen(server)}`;
 const profile = await fs.mkdtemp(path.join(os.tmpdir(),'controlled-browser-'));
-const chrome = spawn(process.argv[2] || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--headless=new','--disable-background-networking','--no-first-run','--no-default-browser-check','--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'], {stdio:'ignore'});
+const chrome = spawn(process.argv[2] || '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', ['--headless=new','--disable-background-networking','--no-first-run','--no-default-browser-check',
+  ...(process.platform === 'darwin' ? ['--use-mock-keychain'] : []),
+  '--remote-debugging-port=0',`--user-data-dir=${profile}`,'about:blank'], {stdio:'ignore'});
 const exited=once(chrome,'exit');
 try {
   let port;

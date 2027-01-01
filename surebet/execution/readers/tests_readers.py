@@ -1713,8 +1713,9 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
             os.chmod(proxy_cfg, 0o600)
 
             report_path = tmp / "report-407.json"
-            profile_dir = tmp / "profile-407"
             env = os.environ.copy()
+            # Use an isolated ephemeral CDP profile even though this exercises proxy mode.
+            env.pop(PHASE_B_RO_PROFILES_DIR_ENV, None)
             env[PHASE_B_LIVE_EXECUTION_ENV] = "0"
             env[PHASE_B_READONLY_ONLY_ENV] = "1"
             env["SUREBET_PHASE_B_ALLOW_DIRECT"] = "0"
@@ -1774,8 +1775,6 @@ class TestZeroDepCdpCliEndToEnd(unittest.TestCase):
                     "--allow-loopback-proxy-for-test",
                     "--chrome-bin",
                     chrome_bin,
-                    "--user-data-dir",
-                    str(profile_dir),
                     "--report-out",
                     str(report_path),
                     "--timeout-ms",

@@ -610,6 +610,7 @@ def main(argv: list[str] | None = None) -> int:
 
         _ensure_repo_on_syspath()
         from surebet.bookmaker_registry import account_navigation_stopped
+        from surebet.chrome_flags import chrome_keychain_args
         from surebet.execution.adapters.driver import (
             ActiveCdpClient,
             ActiveCdpPageDriver,
@@ -695,6 +696,7 @@ def main(argv: list[str] | None = None) -> int:
 
             cmd: list[str] = [
                 chrome_bin,
+                *(chrome_keychain_args() if args.offline_fixture else ()),
                 "--remote-debugging-address=127.0.0.1",
                 f"--remote-debugging-port={cdp_port}",
                 f"--user-data-dir={profile_dir}",

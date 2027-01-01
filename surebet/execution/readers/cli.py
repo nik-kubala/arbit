@@ -36,6 +36,7 @@ from typing import Any, Optional
 from urllib.parse import unquote, urljoin, urlsplit
 
 from ... import bookmaker_registry
+from ...chrome_flags import chrome_keychain_args
 from ...proxy_probe import preflight_tcp
 from ..storno import canonical_bookmaker
 from .cdp import (
@@ -485,9 +486,10 @@ def build_chrome_proxy_args(relay_port: int) -> tuple[str, ...]:
     )
 
 
-def build_offline_fixture_chrome_args() -> tuple[str, ...]:
-    """Restrict hostname resolution for local fixture pages."""
+def build_offline_fixture_chrome_args(*, playwright: bool = False) -> tuple[str, ...]:
+    """Isolate local fixtures, including reused profiles. Playwright supplies its own defaults."""
     return (
+        *(() if playwright else chrome_keychain_args()),
         "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1",
         "--disable-quic",
         "--force-webrtc-ip-handling-policy=disable_non_proxied_udp",
@@ -943,7 +945,7 @@ def main(argv: Optional[Sequence[str]] = None, *, env: Optional[Mapping[str, str
                 )
                 extra_args: tuple[str, ...] = build_chrome_proxy_args(relay_handle.port)
             else:
-                extra_args = build_offline_fixture_chrome_args()
+                extra_args = build_offline_fixture_chrome_args(playwright=args.backend == "playwright")
 
             # Page pixels cannot be sanitized like JSON. In particular a relay failure may
             # invalidate the apparent page verdict after the backend has already returned.

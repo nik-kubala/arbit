@@ -37,6 +37,7 @@ from typing import Any
 import unittest
 import urllib.parse
 
+from surebet.chrome_flags import chrome_keychain_args
 from surebet.execution.adapters.base import (
     SessionHealthResult as AdapterSessionHealth,
     SessionHealthStatus,
@@ -1377,6 +1378,7 @@ class TestOfflineChromiumSessionResilienceE2E(unittest.TestCase):
         proc = subprocess.Popen(
             [
                 self.chrome_bin,
+                *chrome_keychain_args(),
                 "--headless=new",
                 "--remote-debugging-address=127.0.0.1",
                 f"--remote-debugging-port={port}",

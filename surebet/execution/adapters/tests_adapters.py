@@ -47,6 +47,7 @@ from unittest.mock import patch
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
 
+from surebet.chrome_flags import chrome_keychain_args
 from surebet.execution.adapter import (
     BookmakerExecutionAdapter,
     CancelStatus,
@@ -3386,6 +3387,7 @@ class TestRealChromiumHitTarget(unittest.TestCase):
         proc = subprocess.Popen(
             [
                 chrome,
+                *chrome_keychain_args(),
                 "--headless=new",
                 "--remote-debugging-address=127.0.0.1",
                 f"--remote-debugging-port={port}",
