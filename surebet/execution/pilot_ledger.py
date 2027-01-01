@@ -1860,7 +1860,39 @@ class PilotLedgerBridge:
             for row, open_minor in positions
         ]
 
-    def recover_submit(self, claim):
+    def _recover_overfill(self, journal, claim):
+        """Only replay an already committed, fully bound receipt as a debit. Never replay a press."""
+        aid, phase = claim["attempt_id"], claim["phase"]
+        eid = "pilot-" + aid
+        journal.verify_execution_integrity(eid)
+        entry = journal.list_entries(eid)[-1]
+        if entry.command_kind != "RECONCILE_" + phase or entry.payload.get("outcome") != "external_overfill":
+            return None
+        rec = journal.get_execution(eid)
+        event = rec.snapshot["event"]
+        proof = entry.payload["proof"]
+        amount = proof["accepted_cents"]
+        if (rec.state != ExecutionState.MANUAL_INTERVENTION_REQUIRED
+                or event.get("receipt_schema") != "provider_receipt/v1"
+                or event.get("reservation_binding") != claim["binding"]
+                or not proof["intent_id"] == claim["intent_id"] == f"{eid}:{phase}"
+                or proof["bookmaker"] != claim["bookmaker"] or claim["cents"] != 100
+                or claim["observed_cents"] not in (None, amount) or amount <= claim["cents"]
+                or entry.recorded_at > self._now_us() / 1_000_000):
+            raise PilotLedgerError("exposure_unknown", "Conflicting overfill recovery")
+        fill = PilotLegFill(aid, proof["bookmaker"], proof["ticket_id"], amount, proof["accepted_odds"],
+            int(proof["accepted_at"] * 1_000_000), int(rec.runtime[phase.lower()+"_submitted_at"] * 1_000_000),
+            sport=event["pilot_plan"]["sport"], home=event.get("home") or "Home", away=event.get("away") or "Away",
+            canonical_market=event["pilot_plan"]["market_id"], outcome=proof["outcome"], fixture=proof["fixture"],
+            market_id=proof["market_id"], selection_id=proof["selection_id"])
+        if phase == "LEG1":
+            self.record_leg1_placed(fill)
+        else:
+            self.record_leg2_unhedged(fill, leg1_op_id=claim["leg1_bt_op_id"], reason="external_overfill")
+        return OverfillIncident(aid, claim["intent_id"], 1 if phase == "LEG1" else 2,
+                                claim["cents"], amount, amount, entry.recorded_at)
+
+    def recover_submit(self, claim, *, journal=None):
         """Close the crash gap between the dispatch claim and the independently committed BT fact."""
         aid = claim["attempt_id"]
         phase = claim["phase"]
@@ -1886,6 +1918,10 @@ class PilotLedgerBridge:
                     if step.endswith("_submit_uncertain"):
                         return "AMBIGUOUS_SUBMIT"
                     return "PARTIAL_ACCEPT" if row["accepted_minor"] < claim["cents"] else "ACCEPTED"
+        if journal is not None and claim.get("binding"):
+            incident = self._recover_overfill(journal, claim)
+            if incident is not None:
+                return incident
         self._record_submit_uncertain(PilotUncertainRecord(
             audit_attempt_id=aid, phase=phase, bookmaker=claim["bookmaker"], stake_cents=claim["cents"],
             observed_cents=claim.get("observed_cents"),

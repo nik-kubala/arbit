@@ -431,6 +431,23 @@ class BrokerFinancial(unittest.TestCase):
                     self.assertEqual(result.guaranteed_net_cents, 10)
                     self.assertIn("net_terms", journal.get_execution(result.execution_id).snapshot["event"])
 
+    def test_micro_history_records_only_observed_fill_and_refund(self):
+        from .tests_ticket_status_bridge import _fixture_statuses
+        from .tests_pilot_engine import T0
+        with _fixture_statuses():
+            result, _, _ = self._socket_attempt("reject2")
+        self.assertTrue(result.storno_confirmed)
+        row, = self.store.history()["rows"]
+        first, second = row["legs"]
+        self.assertEqual(row["result"], "STORNO_CONFIRMED")
+        self.assertEqual((first["direction"], second["direction"]), ("over", "under"))
+        self.assertEqual((first["pressed_at"], second["pressed_at"]), (T0, T0))
+        self.assertEqual((first["cancelled_at"], first["credit_at"]), (T0, T0))
+        self.assertEqual(first["observed_cents"], 100)
+        self.assertIsNone(second["observed_cents"])
+        self.assertFalse({"diagnostic", "selection", "timeline", "ticket_id", "proof_ref"} &
+                         (first.keys() | second.keys()))
+
     def test_micro_veto_before_reservation_and_at_each_press(self):
         for fault in ("unknown", "fee", "fees_missing", "refund", "first_fees", "fees", "first_claim", "claim"):
             with self.subTest(fault=fault):

@@ -4891,12 +4891,44 @@ theorem second_physical_press_bounds (m : ExecMachine) (p q : PressPlan) (d : Pr
           by omega, by omega, by omega, by omega⟩
       · contradiction
 
+/-- A bound excess moves the uncertain intent to manual handling on either
+    leg. The amount is evidence; the receipt grants no new protection. -/
+def externalEscalation (m : ExecMachine) (p : PressPlan) (second : Bool)
+    (rows : List PressReceipt) (now : Nat) : Option (ExecMachine × Nat) :=
+  if m.state = (if second then .leg2Uncertain else .leg1Uncertain) then
+    match observedFill p second rows now with
+    | some (actual, true) => some ({ m with state := .manualInterventionRequired }, actual)
+    | _ => none
+  else none
+
+theorem external_escalation_exact_and_terminal (m t : ExecMachine) (p : PressPlan) (second : Bool)
+    (rows : List PressReceipt) (now actual : Nat) (d : PressLimits) (s : PressSample)
+    (h : externalEscalation m p second rows now = some (t, actual)) :
+    observedFill p second rows now = some (actual, true) ∧
+    t.state = .manualInterventionRequired ∧ physicalPress t p p d rows s = none := by
+  unfold externalEscalation at h
+  by_cases phase : m.state = (if second then .leg2Uncertain else .leg1Uncertain)
+  · rw [if_pos phase] at h
+    cases e : observedFill p second rows now with
+    | none => simp [e] at h
+    | some value =>
+      rcases value with ⟨amount, flag⟩
+      cases flag with
+      | false => simp [e] at h
+      | true =>
+        simp only [e, Option.some.injEq, Prod.mk.injEq] at h
+        rcases h with ⟨rfl, rfl⟩
+        simp [physicalPress, pressLimit]
+  · rw [if_neg phase] at h
+    contradiction
+
 end Surebet.ExecutionStateMachine
 
 /-! ## Axiom Verification (`#print axioms` for every public theorem) -/
 
 #print axioms Surebet.ExecutionStateMachine.state_machine_cardinality
 #print axioms Surebet.ExecutionStateMachine.physical_fill_bound_both_legs
+#print axioms Surebet.ExecutionStateMachine.external_escalation_exact_and_terminal
 #print axioms Surebet.ExecutionStateMachine.physical_binding_journal
 #print axioms Surebet.ExecutionStateMachine.physical_clock_and_stop
 #print axioms Surebet.ExecutionStateMachine.physical_dispatch_once

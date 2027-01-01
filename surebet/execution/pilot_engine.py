@@ -1996,7 +1996,10 @@ class PilotEngine:
                 )
                 halted_any = True
             try:
-                outcome = self.ledger_bridge.recover_submit(claim)
+                if claim.get("binding"):
+                    outcome = self.ledger_bridge.recover_submit(claim, journal=self.journal)
+                else:
+                    outcome = self.ledger_bridge.recover_submit(claim)
                 self.store.resolve_submit(claim["attempt_id"], claim["phase"], outcome)
             except Exception as exc:
                 # The durable pending amount blocks all further dispatch until BT is reconciled.
@@ -2873,10 +2876,13 @@ class PilotEngine:
             return PilotAttemptResult(attempt_id="", execution_id="", mode="LIVE", allowed=False,
                 status=PilotAttemptStatus.ABORTED, execution_state=None, blocks=(code,), reason=code)
 
+        grant_error = None
         try:
             grant = self._micro_grant() if policy else None
         except PilotConflictError as exc:
-            return micro_veto(exc.code)
+            # Preserve independent identity and partition refusals for diagnostics.
+            grant, grant_error = None, exc.code
+            self.store.force_pilot_off(grant_error)
         if grant:
             eff_max_stake_eur = min(2, eff_max_stake_eur)
         eff_dry_only = (
@@ -2905,6 +2911,8 @@ class PilotEngine:
                     dict.fromkeys((*gate.live_would_skip_reasons, PILOT_ACTIVE_HOURS_SKIP_REASON))
                 ),
             )
+        if grant_error:
+            gate = replace(gate, allowed=False, blocks=(*gate.blocks, grant_error))
         if not gate.allowed:
             if grant:
                 self.store.force_pilot_off("gate_refused")
@@ -3524,7 +3532,9 @@ class PilotEngine:
             tot_c = (l1_stake_c or 0) + (l2_stake_c or 0)
             net_eur_str = format_eur_exact(guar_net_c)[0] if guar_net_c is not None else None
             roi_val: float | None = None
-            if l1_acc_c and l2_acc_c and l1_acc_o and l2_acc_o:
+            if grant:
+                roi_val = float(Fraction(100 * guar_net_c, tot_c)) if guar_net_c is not None and tot_c else None
+            elif l1_acc_c and l2_acc_c and l1_acc_o and l2_acc_o:
                 r = actual_roi_pct(l1_acc_c, l1_acc_o, l2_acc_c, l2_acc_o)
                 roi_val = float(r) if r is not None else None
             elif (status_val == PilotAttemptStatus.DRY_RUN_COMPLETE and leg1_obs_odds and leg2_obs_odds
@@ -3596,7 +3606,9 @@ class PilotEngine:
                 ('leg1', gate.leg1_stake_cents, observed_s1), ('leg2', gate.leg2_stake_cents, observed_s2)
             )):
                 leg = summary[name]
-                leg.update(leg_details[i], planned_cents=planned, observed_cents=observed if observed is not None else leg_details[i].get('prepared_cents'))
+                leg.update(leg_details[i], planned_cents=planned,
+                           observed_cents=observed if observed is not None else leg_details[i].get(
+                               "history_cents" if grant else "prepared_cents"))
                 record = {k: leg[k] for k in ("bookmaker", "direction", "expected_odds", "observed_odds",
                           "planned_cents", "prepared_cents", "observed_cents", "outcome", "submit", "prepare",
                           "confirmed_at", "episode_since", "prepared_at", "accepted_at", "pressed_at",
@@ -4719,6 +4731,8 @@ class PilotEngine:
                     self.store.resolve_submit(attempt_id, phase, "REJECTED")
                     return None
                 first_leg = phase == "LEG1"
+                leg_details[0 if first_leg else 1].update(history_cents=res.accepted_cents,
+                                                          observed_odds=str(res.accepted_odds))
                 self.store.observe_submit(attempt_id, phase, res.accepted_cents)
                 fill = _build_leg_fill_payload(attempt_id=attempt_id, bookmaker=res.bookmaker,
                     ticket_id=res.ticket_id, stake_cents=res.accepted_cents, odds=res.accepted_odds,
@@ -5759,7 +5773,15 @@ class PilotEngine:
                                             final_status = PilotAttemptStatus.HEDGED
                                             final_reason = "hedged"
                                             today_cnt = self.store.get_today_live_count(now_ts=now)
-                                            roi2_dec = actual_roi_pct(leg1_acc_cents, leg1_acc_odds, leg2_acc_cents, leg2_acc_odds)
+                                            payout = guaranteed_net_cents + leg1_acc_cents + leg2_acc_cents
+                                            if grant:
+                                                net = live.check_net(leg1_acc_cents, leg1_acc_odds, leg2_acc_cents,
+                                                                     leg2_acc_odds, bp, **grant.terms)
+                                                payout = net.credited_cents + net.refund_cents
+                                                roi2_dec = Decimal(net.net_cents * 100) / net.total_stake_cents
+                                            else:
+                                                roi2_dec = actual_roi_pct(leg1_acc_cents, leg1_acc_odds,
+                                                                          leg2_acc_cents, leg2_acc_odds)
                                             roi2_str = f"{roi2_dec:.2f}" if roi2_dec is not None else None
                                             leg2_fill_dict = _build_leg_fill_payload(
                                                 attempt_id=attempt_id,
@@ -5789,7 +5811,7 @@ class PilotEngine:
                                                         "leg2_fill": leg2_fill_dict,
                                                         "guaranteed_net_profit_cents": int(guaranteed_net_cents or 0),
                                                         **({"net_terms": grant.terms, "min_roi_bp": bp} if grant else {}),
-                                                        "worst_payout_cents": int((guaranteed_net_cents or 0) + leg1_acc_cents + leg2_acc_cents),
+                                                        "worst_payout_cents": payout,
                                                         "roi_pct_str": roi2_str,
                                                         "unverified_pilot_override": gate.unverified_pilot_override,
                                                         "daily_count": today_cnt,

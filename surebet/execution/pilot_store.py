@@ -2719,7 +2719,8 @@ class PilotStore:
     def pending_submits(self):
         with self._lock:
             return [dict(row) for row in self._conn.execute(
-                "SELECT i.*, a.leg1_bt_op_id FROM pilot_submit_intents i JOIN pilot_attempts a USING(attempt_id) "
+                "SELECT i.*, a.leg1_bt_op_id,r.binding FROM pilot_submit_intents i JOIN pilot_attempts a USING(attempt_id) "
+                "LEFT JOIN pilot_finance_v1_reservations r ON r.reservation_id=a.attempt_id "
                 "WHERE i.outcome IS NULL"
             )]
 

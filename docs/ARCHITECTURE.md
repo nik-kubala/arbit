@@ -59,7 +59,10 @@ Základy jednotlivých čitateľov spravuje `ingestion.vectors`.
   podania po páde bez opätovného podania. Broker a pilot vyžadujú pred LIVE overenú
   väzbu dokladu na výber, pokyn a jediný doručený stisk. Po HALT smie pilot prečítať
   históriu pôvodného tiketu. Žurnál pri obnove overí uložený stisk aj podmienky dokladu.
-  Broker pred stiskom znova kontroluje STOP, UTC aj monotónny limit. Chýbajúca
+  `pilot_micro.py` viaže lokálny súhlas brokera a čisté výsledky na jednu rezerváciu.
+  Pri kontrole po páde je poradie zámkov BetTracker → žurnál → PilotStore. Pokus a spotreba
+  kvóty sú atómové; do zosúladenia samostatných zápisov trvá zákaz. ACK neobnoví kvótu.
+  Broker pred stiskom znova kontroluje zámer, generáciu, STOP, UTC aj monotónny limit. Chýbajúca
   schválená rezerva blokuje už prvú nohu. Termín storna platí až po potvrdenie
   v prehliadači podľa [kontraktu tiketu](SHARED_CONTRACTS.md#exekúcia--potvrdenie-tiketu-a-obnova).
 
@@ -431,8 +434,10 @@ Alternatíva s rôznymi stávkovkami musí prejsť vlastným overením. Poradie 
 `GET /api/pilot/history?status=DETECTED` zobrazuje detekcie dráhy A. `repeats` počíta
 snímky, `first_at` a `last_at` ohraničujú ich interval. Počas `refreshing` dispečer
 stiahne predchádzajúci dôkaz. Až nový platný dôkaz pre oba výbery umožní vyhodnotiť
-pokus. Po skončení epizódy je v histórii `AUTO · ENDED` s príčinou z Inspectora
-(napr. `price_changed`). Výsledok pokusu a jeho čas ukončenia určuje `result` a
+pokus. História zachová poradie, smer a čas posledného potvrdenia každého výberu.
+`AUTO · ENDED` označuje zmenu ceny, `CENSORED` administratívny koniec a `INTERRUPTED`
+prerušenie bez preukázanej zmeny ceny. `DRY_RUN_COMPLETE` a `HEDGED` sa vyhodnocujú
+oddelene. Výsledok pokusu a jeho čas ukončenia určuje `result` a
 `finished_at`; ďalšia obnova kurzov ho nemení.
 
 Diagnostiku sprístupní iba parameter `include_revalidations=1`. Každých 256 zápisov

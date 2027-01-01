@@ -281,6 +281,18 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual([x["direction"] for x in record["legs"]], ["over", "under"])
             self.assertNotIn("private-marker", str(record))
 
+    def test_repeated_detections_keep_latest_real_observation(self):
+        store = self.engine.store = self._history_store()
+        row = candidate()
+        for at in (NOW-4, NOW-2, NOW-3):
+            for leg in row["legs"]:
+                leg.update(confirmed_at=at)
+            self.disp._decision(row, "AUTO", "DETECTED", "", at)
+        saved, *previous = store.history()["rows"]
+        self.assertEqual(len(previous), 2)
+        self.assertTrue(all(r["episode_id"] == saved["episode_id"] for r in previous))
+        self.assertEqual([x["confirmed_at"] for x in saved["legs"]], [NOW-2, NOW-2])
+
     def test_live_cannot_use_unpublished_or_disabled_books(self):
         self.engine.mode = "live"
         for field in ("publication_verified", "actionable_until", "actionable", "revalidation"):

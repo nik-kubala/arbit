@@ -207,7 +207,7 @@ class Dispatch(unittest.TestCase):
         self.ledger = bt.Ledger(self.root / 'bettracker.sqlite3', now=lambda: int(clock() * 1_000_000))
         for obj in (self.store, self.journal, self.ledger):
             self.addCleanup(obj.close)
-        self.engine = eng.PilotEngine(self.store, self.journal, eng.PilotAuditStore(self.root / 'audit'),
+        self.engine = eng.SimulatedEngine(self.store, self.journal, eng.PilotAuditStore(self.root / 'audit'),
             fortuna_adapter=self.fa, nike_adapter=self.na, ledger_bridge=PilotLedgerBridge(self.ledger),
             env=env, clock=clock)
         self.engine.recover_on_startup()
@@ -267,11 +267,24 @@ class Dispatch(unittest.TestCase):
             self.assertTrue(bool(self.msgs))
 
     def test_conflicting_broker_rejection_is_ambiguous(self):
+        from .adapters.submit_trace import PressDeadline
+        from .tests_live_settlement import lab_plan
         self.setup_pair()
         client = Mock()
-        client.call.return_value = {'ok': True, 'result': {'status': 'REJECTED', 'accepted_cents': 'invalid'}}
+        def malformed(payload, *, proof, **kwargs):
+            self.assertTrue(proof(None))
+            return {'ok': True, 'result': {'status': 'REJECTED', 'accepted_cents': 'invalid'}}
+        client.call.side_effect = malformed
         adapter = UnixSocketBookmakerAdapter('NikeSK', client)
-        with patch.object(self.na, 'submit_leg', adapter.submit_leg):
+        def submit(request, **kwargs):
+            # The historical simulator has a local guard marker. The socket
+            # checks the ordered plan and deadline and must never receive it.
+            adapter.browser_proof = lambda lease: True
+            adapter.pilot_plan = lab_plan(self.opp.legs, (self.fa.submit_calls[0][0].stake_cents, request.stake_cents))
+            t = request.submitted_at
+            adapter.press_deadline = PressDeadline(2, t + 10, t + 5, t + 5, t)
+            return adapter.submit_leg(replace(request, armed_token=None), **kwargs)
+        with patch.object(self.na, 'submit_leg', submit):
             result = self.run_pair()
         self.assertTrue(result.halt_triggered)
         self.assertEqual(client.call.call_count, 1)
