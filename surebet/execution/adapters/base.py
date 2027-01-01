@@ -7568,20 +7568,21 @@ class BaseBrowserExecutionAdapter:
         last_wall = now
 
         def click_budget(button: BrowserElement, *, confirm: bool, selector: Optional[str],
-                         before: Optional[bytes], phase_until: float | None = None) -> int | StornoResult:
+                         before: Optional[bytes], phase_until: float | None = None,
+                         failed_at: tuple[float, float] | None = None) -> int | StornoResult:
             """Check after the screenshot. Only a blocked first press proves zero clicks."""
             nonlocal last_wall
             if deadline is None:
                 return click_timeout_ms
-            current = self._now(now_ts)
-            mono = time.monotonic()
+            # A captured failure is for audit only; it must never bind a button.
+            current, mono = failed_at or (self._now(now_ts), time.monotonic())
             remaining = max(0., min(deadline - max(last_wall, current), deadline - now - (mono - entered)))
             if phase_until is not None:
                 remaining = min(remaining, max(0., phase_until - mono))
             budget = min(click_timeout_ms, int(remaining * 1000))
             if not math.isfinite(current) or current < last_wall:
                 reason = "storno_clock_rollback"
-            elif budget <= 0:
+            elif failed_at is not None or budget <= 0:
                 reason = "storno_window_expired"
             else:
                 last_wall = current
@@ -7712,18 +7713,23 @@ class BaseBrowserExecutionAdapter:
             )
 
             refreshes = 0
+            failed_observation: tuple[float, float] | None = None
 
             def check_observation_budget(until: float) -> float:
-                nonlocal last_wall
+                nonlocal last_wall, failed_observation
                 current = self._now(now_ts)
                 mono = time.monotonic()
-                if deadline is None or not math.isfinite(current) or current < last_wall:
+                if deadline is None:
                     raise BrowserDriverError("storno_observation_unresolved")
                 ticket_remaining = min(deadline - current, deadline - now - (mono - entered))
-                if ticket_remaining <= 0:
-                    raise _StornoWindowExpired()
                 remaining = min(until - mono, ticket_remaining)
-                if remaining <= 0:
+                rollback = not math.isfinite(current) or current < last_wall
+                if rollback or ticket_remaining <= 0 or remaining <= 0:
+                    # Nested readers sanitize exceptions. Preserve the failing
+                    # clocks locally; a later wall reading may already recover.
+                    failed_observation = failed_observation or (current, mono)
+                    if not rollback and ticket_remaining <= 0:
+                        raise _StornoWindowExpired()
                     raise BrowserDriverError("storno_observation_unresolved")
                 last_wall = current
                 return remaining
@@ -7980,6 +7986,11 @@ class BaseBrowserExecutionAdapter:
                         conf_btn.click(timeout_ms=confirm_ms)
                     except Exception as exc:
                         # The trigger was already pressed, even if confirmation was intercepted before dispatch.
+                        if not dispatching and failed_observation is not None:
+                            failure = click_budget(conf_btn, confirm=True, selector=conf_sel, before=before_conf_png,
+                                                   phase_until=conf_deadline, failed_at=failed_observation)
+                            if isinstance(failure, StornoResult):
+                                return failure
                         intercepted = isinstance(exc, ElementClickInterceptedError)
                         if not dispatching:
                             exc = BrowserDriverError("storno_confirm_target_unverified")

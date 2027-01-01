@@ -365,6 +365,50 @@ class TestHitTargetObstruction(unittest.TestCase):
                     if fault == "slow_png":
                         self.assertEqual(step["meta"]["remaining_sec"], 0.)
 
+    def test_storno_confirmation_preserves_timing_failure_during_refund_scan(self):
+        for fault, wall, reason, remaining in (
+            ("rollback", 1000.5, "storno_clock_rollback", .25),
+            ("ticket", 1005., "storno_window_expired", 0.),
+            ("phase", 1001., "storno_window_expired", 0.),
+            ("driver", 1000.5, None, None),
+        ):
+            with self.subTest(fault=fault), tempfile.TemporaryDirectory() as tmp, AuditRecorder(
+                    audit_root=Path(tmp), bookmaker="FortunaSK", dry_run=False) as rec:
+                drv, state = _build_storno_driver()
+                frame, elapsed, samples = drv.refund_banner_frame, 0., []
+
+                def during_scan():
+                    nonlocal elapsed
+                    elapsed = .5 if fault == "phase" else .25
+                    # The next wall reading recovers. A fresh sample in the
+                    # exception handler would lose the original timing fault.
+                    samples.append(wall)
+                    if fault == "driver":
+                        raise BrowserDriverError("storno_clock_rollback")
+                    return frame()
+
+                drv.refund_banner_frame = during_scan
+                guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"})
+                adapter = FortunaSKAdapter(drv, pilot_guard=guard, audit=rec,
+                                           clock=lambda: samples.pop() if samples else 1001.)
+                with patch("surebet.execution.adapters.base.time.monotonic", new=lambda: elapsed):
+                    res = adapter.cancel_leg_online("FT-9001", accepted_at=1000., ticket_storno_deadline_at=1005.,
+                                                    confirm_timeout_s=.5, expected_stake_eur=5, dry_run=False)
+                step = read_attempt(rec.attempt_dir).steps[-1]
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, 0))
+                self.assertEqual((res.status, res.anomaly_code), (StornoStatus.UNCERTAIN, AnomalyCode.UNCERTAIN))
+                self.assertEqual((step["step_seq"], step["action"]), (res.audit_step_seq, "storno_confirm"))
+                self.assertTrue(step["meta"]["zero_retry"])
+                self.assertFalse(step["meta"]["dual_proof_confirmed"])
+                self.assertIsNone(step["marked_screenshot"])
+                if reason is None:
+                    self.assertIn("storno_confirm_target_unverified", res.reason)
+                    self.assertNotIn("storno_clock_rollback", step["error"])
+                else:
+                    self.assertEqual((res.reason, step["error"]), (reason, reason))
+                    self.assertEqual(res.observed_at, wall)
+                    self.assertEqual(step["meta"]["remaining_sec"], remaining)
+
     def test_storno_trigger_obstructed_before_first_press_is_audited_failure(self) -> None:
         for blocked_at in ("assert_hit_target", "click"):
             with self.subTest(blocked_at=blocked_at), tempfile.TemporaryDirectory() as tmp:
