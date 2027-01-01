@@ -724,6 +724,165 @@ class RefundDOM(unittest.TestCase):
         return (drv, state, cancel, ",".join((*spec.open_ticket_row, *spec.ticket_receipt)),
                 ",".join(spec.storno_confirm_button), refund_selector(spec))
 
+    def test_empty_cdp_placeholders_clear_only_the_rejection_scan(self):
+        for html, selector, adapter in (
+            ('<div role="alert"></div>', '[role="alert"]', FortunaSKAdapter),
+            ('<div aria-live="assertive"></div>', '[aria-live="assertive"]', FortunaSKAdapter),
+            ('<div role="alert" aria-live="assertive"></div>', '[role="alert"]', FortunaSKAdapter),
+            ('<span class="error-message"></span>', '.error-message', FortunaSKAdapter),
+            ('Text<span class="error-message"></span>', '.error-message', FortunaSKAdapter),
+            ('<div data-test="storno-error"></div>', '[data-test="storno-error"]', FortunaSKAdapter),
+            ('<div data-atid="storno-error"></div>', '[data-atid="storno-error"]', NikeSKAdapter),
+            ('<div class="storno-error"></div>', '.storno-error', NikeSKAdapter),
+        ):
+            for refused in (False, True):
+                with self.subTest(html=html, refused=refused):
+                    self.page.set_content(html + (html.replace("></", ">refused</") if refused else ""))
+                    driver = self._active(protocol_errors=[])
+                    native = adapter(driver, clock=lambda: T0+5)
+                    selectors = native.selectors.storno_error_banner if "storno-error" in selector else ()
+                    row = refund_nodes(driver, selector)[0]
+                    with self.assertRaises(StornoConfirmationError):
+                        refund_visible(row)
+                    try:
+                        result = native._inspect_error_banner(selectors, ("refused",), strict_refund=True)
+                    except StornoConfirmationError:
+                        self.fail("An empty placeholder blocked inspection of the rest of the banners")
+                    self.assertEqual(result, (selector, "refused") if refused else None)
+
+    def test_zero_area_cdp_banner_does_not_hide_content_or_controls(self):
+        driver = self._active(protocol_errors=[])
+        native = FortunaSKAdapter(driver)
+        for html in (
+            '<div role="alert" style="height:0">refused</div>',
+            '<div role="alert" style="height:0"><b>refused</b></div>',
+            '<style>div{height:0}</style><div role="alert">refused</div>',
+            '<style>div{height:0}</style><div data-test="storno-error"><b>refused</b></div>',
+            '<div role="alert"><b style="position:absolute">refused</b></div>',
+            '<div role="alert"><span hidden>refused</span></div>',
+            '<div role="alert"> </div>',
+            '<div role="alert" aria-label="refused"></div>',
+            '<div role="alert" data-status="refused"></div>',
+            '<div role="alert" tabindex="0"></div>',
+            '<div role="alert" data-confirm-storno></div>',
+            '<button role="alert" style="padding:0;border:0;height:0"></button>',
+            '<img role="alert" alt="refused" style="height:0;width:0">',
+            '<style>div::before{content:"refused";position:absolute}</style><div role="alert"></div>',
+            '<style>div::after{content:"refused";position:absolute}</style><div role="alert"></div>',
+            '<style>div{content:url(data:,);height:0}</style><div role="alert"></div>',
+            '<style>div{height:0.25px}</style><div role="alert"></div>',
+            '<div role="alert"></div><script>document.querySelector("div").attachShadow({mode:"closed"})'
+            '.innerHTML = "<b style=position:absolute>refused</b>"</script>',
+        ):
+            with self.subTest(html=html):
+                self.page.set_content(html)
+                driver._invalidate_doc_cache()
+                with self.assertRaises(StornoConfirmationError) as caught:
+                    native._inspect_error_banner(native.selectors.storno_error_banner, ("refused",), strict_refund=True)
+                self.assertEqual(caught.exception.args, ("refund_conflict",))
+
+    def test_cdp_placeholder_rejects_malformed_or_inconsistent_proof(self):
+        self.page.set_content('<div role="alert"></div>')
+        driver = self._active(protocol_errors=[])
+        native, send = FortunaSKAdapter(driver), driver._client.send
+        for method, change in (
+            ("DOM.getBoxModel", {"height": -1}), ("DOM.getBoxModel", {"height": False}),
+            ("DOM.getBoxModel", {"width": 0}), ("DOM.getBoxModel", {"height": 1}),
+            ("DOM.getBoxModel", {"border": [8, 8, 1272, 8, 1272, 8.25, 8, 8.25]}),
+            ("DOM.getBoxModel", {"content": [0] * 8}), ("DOM.getBoxModel", {"padding": None}),
+            ("DOM.getBoxModel", {"margin": [float("nan")] * 8}),
+            ("DOM.getBoxModel", {"border": [float("inf")] * 8}),
+            ("DOM.getBoxModel", {"content": [8, 8, 1272, 8, 1272, 8, 8, True]}),
+            ("DOM.describeNode", {"childNodeCount": False}), ("DOM.describeNode", {"children": None}),
+            ("DOM.describeNode", {"nodeId": -1}), ("DOM.describeNode", {"backendNodeId": None}),
+            ("DOM.describeNode", {"attributes": []}), ("DOM.describeNode", {"shadowRoots": None}),
+            ("DOM.getOuterHTML", {"outerHTML": ""}), ("DOM.getOuterHTML", {"outerHTML": "<div>refused</div>"}),
+            ("CSS.getComputedStyleForNode", None), ("DOM.describeNode", None),
+        ):
+            with self.subTest(method=method, change=change):
+                seen = []
+
+                def corrupt(name, params=None, **kw):
+                    reply = send(name, params, **kw)
+                    if name == method:
+                        seen.append(True)
+                        if change is None:
+                            raise BrowserDriverError(f"CDP {name} error: untrusted diagnostic")
+                        key = {"DOM.getBoxModel": "model", "DOM.describeNode": "node"}.get(name)
+                        (reply[key] if key else reply).update(change)
+                    return reply
+
+                with patch.object(driver._client, "send", corrupt), self.assertRaises(StornoConfirmationError) as caught:
+                    native._inspect_error_banner((), ("refused",), strict_refund=True)
+                self.assertTrue(seen)
+                self.assertEqual(caught.exception.args, ("refund_conflict",))
+
+    def test_cdp_placeholder_cannot_survive_a_changed_or_detached_node(self):
+        for change in ("text", "pseudo", "attributes", "sibling", "reparent", "detached", "document"):
+            with self.subTest(change=change):
+                self.page.set_content('<main><div role="alert"></div></main>')
+                driver = self._active(protocol_errors=[])
+                native, send, changed = FortunaSKAdapter(driver), driver._client.send, []
+
+                def mutate(name, params=None, **kw):
+                    reply = send(name, params, **kw)
+                    if not changed and name == "DOM.describeNode":
+                        changed.append(True)
+                        if change == "document":
+                            driver._invalidate_doc_cache()
+                        elif change == "pseudo":
+                            self.page.add_style_tag(content='div::after{content:"refused";position:absolute}')
+                        else:
+                            self.page.locator("div").evaluate({
+                                "text": "el => el.textContent = 'refused'",
+                                "attributes": "el => el.setAttribute('aria-label','refused')",
+                                "sibling": """el => el.insertAdjacentHTML('afterend', '<div role="alert">refused</div>')""",
+                                "reparent": "el => document.body.append(el)",
+                                "detached": "el => el.remove()",
+                            }[change])
+                    return reply
+
+                with patch.object(driver._client, "send", mutate), self.assertRaises(
+                        (StornoConfirmationError, BrowserDriverError)) as caught:
+                    native._inspect_error_banner((), ("refused",), strict_refund=True)
+                self.assertEqual(changed, [True])
+                if change == "detached":
+                    self.assertIsInstance(caught.exception, RefundNodeDetached)
+
+    def test_cdp_empty_alerts_never_supply_confirmation_or_dual_proof(self):
+        self.page.set_content('<div role="alert"></div><div data-test="storno-error"></div>')
+        driver = self._active(protocol_errors=[])
+        alert, banner = driver.query_all('[role="alert"],[data-test="storno-error"]')
+        for case in ("empty", "modal", "ticket", "credit", "rejection", "late rejection"):
+            with self.subTest(case=case):
+                self.page.locator('[data-test="storno-error"]').evaluate("el => el.textContent = ''")
+                drv, state, cancel, union, modal, ledger = self._cancel_fixture()
+                query, checked = drv.query_all, set()
+
+                def resolve(sel):
+                    if state["storno_clicks"]:
+                        if sel == '[data-test="storno-error"]':
+                            checked.add(state["confirm_clicks"])
+                            if case == "rejection" or (case == "late rejection" and state["confirm_clicks"]):
+                                self.page.locator(sel).evaluate("el => el.textContent = 'refused'")
+                            return [banner]
+                        if sel == '[role="alert"]':
+                            return [alert]
+                        if case == "modal" and sel == modal:
+                            return [*query(sel), alert]
+                        if (case == "ticket" and sel == union) or (case == "credit" and sel == ledger):
+                            return [alert]
+                    return query(sel)
+
+                drv.query_all = resolve
+                result = cancel()
+                self.assertEqual((state["storno_clicks"], state["confirm_clicks"]),
+                                 (1, int(case in ("empty", "late rejection", "credit"))))
+                self.assertEqual(result.verified, case == "empty")
+                self.assertEqual(result.dual_proof is not None, case == "empty")
+                if case == "empty":
+                    self.assertEqual(checked, {0, 1})
+
     def test_native_missing_box_requires_an_attached_hidden_ancestor(self):
         from .readers.cdp import ALLOWED_READONLY_CDP_METHODS, CdpProtocolError, ReadOnlyCdpFrame
 

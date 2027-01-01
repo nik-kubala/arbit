@@ -1155,7 +1155,13 @@ def refund_text(row: Any, *, inner: bool = False) -> str:
     return text
 
 
-def _refund_styles(driver, node_id: int) -> dict[str, str]:
+_EMPTY_BANNER_STYLES = {
+    "content": "normal", "background-image": "none", "border-image-source": "none",
+    "box-shadow": "none", "transform": "none", "list-style-image": "none",
+}
+
+
+def _refund_styles(driver, node_id: int, *, banner: bool = False) -> dict[str, str]:
     styles = _refund_dom_read(driver, "CSS.getComputedStyleForNode", nodeId=node_id).get("computedStyle")
     if type(styles) is not list:
         raise StornoConfirmationError("refund_conflict")
@@ -1164,12 +1170,12 @@ def _refund_styles(driver, node_id: int) -> dict[str, str]:
         if not isinstance(item, Mapping) or type(item.get("name")) is not str or type(item.get("value")) is not str:
             raise StornoConfirmationError("refund_conflict")
         key = item["name"].lower()
-        if key in ("display", "visibility", "opacity"):
+        if key in ("display", "visibility", "opacity") or (banner and key in _EMPTY_BANNER_STYLES):
             if key in values or not item["value"].strip():
                 raise StornoConfirmationError("refund_conflict")
             values[key] = item["value"].strip().lower()
-    if (len(values) != 3 or values["visibility"] not in ("visible", "hidden", "collapse")
-            or not re.fullmatch(r"(?:0(?:\.\d+)?|1(?:\.0+)?)", values["opacity"])):
+    if (not values.get("display") or values.get("visibility") not in ("visible", "hidden", "collapse")
+            or not re.fullmatch(r"(?:0(?:\.\d+)?|1(?:\.0+)?)", values.get("opacity", ""))):
         raise StornoConfirmationError("refund_conflict")
     return values
 
@@ -1222,7 +1228,82 @@ def _has_hidden_ancestor(row, driver, node_id: int) -> bool:
     return False
 
 
-def refund_visible(row: Any) -> bool:
+def _flat_banner_box(box: Mapping) -> bool:
+    """A rounded CDP width/height of zero alone does not imply zero area."""
+    width, height = box.get("width"), box.get("height")
+    if type(width) is not int or type(height) is not int or min(width, height) != 0:
+        return False
+    for key in ("border", "padding", "content", "margin"):
+        quad = box.get(key)
+        if type(quad) is not list or len(quad) != 8 or quad != box["border"]:
+            return False
+        try:
+            if any(type(n) not in (int, float) or not math.isfinite(n) for n in quad):
+                return False
+        except OverflowError:
+            return False
+    x, y, right, _, _, bottom, _, _ = box["border"]
+    return (right - x == width and bottom - y == height
+            and box["border"] == [x, y, right, y, right, bottom, x, bottom])
+
+
+def _empty_refund_banner(row, error_scan, attrs, styles, box) -> bool:
+    """Prove a collapsed passive error slot, never a control or receipt."""
+    from .cdp import _SessionNode
+
+    selector, candidates = error_scan
+    driver, node_id = _refund_cdp_node(row)
+    root = row._root if isinstance(row, _SessionNode) else driver._cached_root_id
+    if (type(root) is not int or root <= 0 or not _flat_banner_box(box)
+            or styles["display"] not in ("block", "inline")
+            or any(styles.get(k) != v for k, v in _EMPTY_BANNER_STYLES.items())):
+        return False
+    # No extra labels, status, action or identity fields. CSS class markers
+    # must be the exact class selected by the rejection scan.
+    markers = {("role", "alert"), ("aria-live", "assertive"),
+               ("data-test", "storno-error"), ("data-atid", "storno-error")}
+    if selector.startswith("."):
+        markers.add(("class", selector[1:]))
+    pairs = list(zip(attrs[::2], attrs[1::2]))
+    if not pairs or len(set(attrs[::2])) != len(pairs) or not set(pairs) <= markers:
+        return False
+
+    def describe():
+        # Blink reports pseudo-elements and even closed shadow roots on the
+        # host. Reject extra fields as well as replaced elements and children.
+        desc = _refund_dom_read(driver, "DOM.describeNode", nodeId=node_id, depth=1, pierce=False).get("node")
+        if (not isinstance(desc, Mapping) or set(desc) != {
+                "nodeId", "backendNodeId", "nodeType", "nodeName", "localName", "nodeValue",
+                "childNodeCount", "children", "attributes"}
+                or type(desc["nodeId"]) is not int or desc["nodeId"] != node_id
+                or type(desc["backendNodeId"]) is not int or desc["backendNodeId"] <= 0
+                or type(desc["nodeType"]) is not int or desc["nodeType"] != 1
+                or desc["localName"] not in ("div", "span") or desc["nodeName"] != desc["localName"].upper()
+                or desc["attributes"] != attrs or desc["nodeValue"] != ""
+                or type(desc["childNodeCount"]) is not int or desc["childNodeCount"] != 0 or desc["children"] != []):
+            raise StornoConfirmationError("refund_conflict")
+        return desc
+
+    first = describe()
+    tag = first["localName"]
+    attributes = "".join(f' {k}="{v}"' for k, v in pairs)
+    # The description can omit whitespace. Check the exact serialization,
+    # then membership in the original document and stability across reads.
+    if _refund_html((driver, node_id)) != f"<{tag}{attributes}></{tag}>":
+        return False
+    if _refund_styles(driver, node_id, banner=True) != styles:
+        return False
+    current = _refund_dom_read(driver, "DOM.getBoxModel", nodeId=node_id).get("model")
+    if current != box or not _flat_banner_box(current):
+        return False
+    # A new nonempty sibling must not disappear behind the original scan.
+    members = _refund_dom_read(driver, "DOM.querySelectorAll", nodeId=root, selector=selector)
+    pinned = [_refund_cdp_node(candidate) for candidate in candidates]
+    return ((driver, node_id) in pinned and pinned == [(driver, n) for n in _refund_node_ids(members)]
+            and describe() == first and _refund_cdp_node(row) == (driver, node_id))
+
+
+def refund_visible(row: Any, *, error_scan: tuple[str, Sequence[Any]] | None = None) -> bool:
     """A read failure cannot hide a conflicting dialog or prove visibility."""
     from ..adapters.driver import PlaywrightElement
 
@@ -1238,7 +1319,7 @@ def refund_visible(row: Any) -> bool:
     attrs = _refund_dom_read(driver, "DOM.getAttributes", nodeId=node_id).get("attributes")
     if type(attrs) is not list or len(attrs) % 2 or not all(type(a) is str for a in attrs):
         raise StornoConfirmationError("refund_conflict")
-    values = _refund_styles(driver, node_id)
+    values = _refund_styles(driver, node_id, banner=error_scan is not None)
     if values["display"] == "none" or values["visibility"] in ("hidden", "collapse"):
         return False
     # CSS can override the hidden attribute. Conflicting signals cannot
@@ -1254,7 +1335,11 @@ def refund_visible(row: Any) -> bool:
             return False
         # E.g. display:contents can have visible, actionable children.
         raise StornoConfirmationError("refund_conflict") from None
-    if not isinstance(box, Mapping) or any(type(box.get(k)) is not int or box[k] <= 0 for k in ("width", "height")):
+    if not isinstance(box, Mapping) or any(type(box.get(k)) is not int or box[k] < 0 for k in ("width", "height")):
+        raise StornoConfirmationError("refund_conflict")
+    if not box["width"] or not box["height"]:
+        if error_scan is not None and _empty_refund_banner(row, error_scan, attrs, values, box):
+            return False
         raise StornoConfirmationError("refund_conflict")
     quad = box.get("border")
     if type(quad) is not list or len(quad) != 8 or any(type(n) not in (int, float) for n in quad):

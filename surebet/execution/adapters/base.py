@@ -5811,7 +5811,7 @@ class BaseBrowserExecutionAdapter:
         def visible_texts(selector):
             nodes = refund_nodes(self._driver, selector) if strict_refund else self._driver.query_all(selector)
             for el in nodes:
-                visible = refund_visible(el) if strict_refund else el.is_visible()
+                visible = refund_visible(el, error_scan=(selector, nodes)) if strict_refund else el.is_visible()
                 if visible:
                     yield _norm_text(refund_text(el, inner=True) if strict_refund else el.inner_text())
 
