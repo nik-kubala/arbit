@@ -11,19 +11,20 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from .adapter import CancelTicketRequest, DualProofCancellationEvidence, LegRole, TicketStatus, TicketStatusRequest
+from .adapter import CancelTicketRequest, DualProofCancellationEvidence, KillSwitch, LegRole, TicketStatus, TicketStatusRequest
 from .adapters.base import AnomalyCode, CoreExecutionAdapterBridge, PilotArmGuard, StornoStatus
-from .adapters.driver import PlaywrightPageDriver
+from .adapters.driver import ActiveCdpPageDriver, BrowserDriverError, PlaywrightPageDriver
 from .adapters.fortuna import FortunaSKAdapter
 from .adapters.nike import NikeSKAdapter
 from .adapters.tests_adapters import FakeElement, _build_storno_driver
+from .journal import StornoConfirmationError
 from .pilot_contracts import (
     CRITICAL_HALT_ANOMALIES, PILOT_LEG1_BOOKMAKER, PILOT_LEG2_BOOKMAKER,
     KwargPilotAdapterWrapper,
     MockPilotAdapter, PilotAnomalyCode, PilotAttemptStatus, PilotCancelStatus, PilotSubmitStatus, PilotUnavailableError,
 )
 from .pilot_exec_bridge import UnixSocketBookmakerAdapter
-from .readers.models import TicketReadStatus
+from .readers.models import TicketReadStatus, refund_ticket_rows
 from .readers.fixtures import bookmaker_pages, launch_headless_chromium
 from .readers.registry import get_readonly_reader
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, credit_finality
@@ -393,6 +394,16 @@ class TicketStatusEngine(unittest.TestCase):
         self.assertTrue(result.storno_confirmed)
         self.assertFalse(result.halt_triggered)
 
+    def test_delayed_failure_keeps_only_bounded_refund_codes(self):
+        for reason in ("refund_conflict", "refund_nonfinal", "refund_reversed", "refund_time_invalid",
+                       "refund_unbound", "refund_conflict untrusted detail"):
+            with self.subTest(reason=reason):
+                result, status = self._after_receipt(envelope={"anomaly_code": "UNCERTAIN", "reason": reason})
+                self.assertFalse(result.storno_confirmed)
+                self.assertTrue(result.halt_triggered)
+                self.assertEqual(status["mode"], "halted")
+                self.assertEqual(result.reason, reason if " " not in reason else "delayed_ledger_proof_invalid")
+
     def test_bad_refund_or_identity_latches_halt_without_retry(self):
         for case, options in (
             ("read failed", {"outage": True}), ("deadline", {"elapsed": 15}),
@@ -505,10 +516,10 @@ class RefundDOM(unittest.TestCase):
         cls.page.set_default_timeout(1000)
         cls.enterClassContext(_fixture_statuses())
 
-    def _render(self, book, extra="", *, before=False, credit_extra=""):
+    def _render(self, book, extra="", *, before=False, credit_extra="", receipt_extra=""):
         receipt = (f'<div class="ticket-receipt" data-bookmaker="{book}" data-ticket-id="TT-123456" '
                    f'data-cancelled-at="{T0+3}" data-cancellation-ref="CREF-TT" data-status="cancelled" '
-                   'data-stake-cents="700" data-evidence-type="provider_storno_receipt">Storno</div>')
+                   f'data-stake-cents="700" data-evidence-type="provider_storno_receipt">Storno{receipt_extra}</div>')
         credit = (f'<div class="ledger-entry" data-bookmaker="{book}" data-ticket-id="TT-123456" '
                   f'data-ledger-entry-id="credit-A" data-confirmed-at="{T0+4}" data-ledger-source="ledger_credit" '
                   'data-currency="EUR" data-direction="credit" data-entry-type="storno_refund" '
@@ -521,6 +532,256 @@ class RefundDOM(unittest.TestCase):
     def _credit(self, adapter, reader):
         return (adapter._extract_ledger_credit_proof("TT-123456", observed_at=T0+5) is not None,
                 reader._extract_ledger_credit_proof(self.page, ticket_id="TT-123456", observed_at=T0+5) is not None)
+
+    def _active(self, fault=None):
+        session = self.page.context.new_cdp_session(self.page)
+        self.addCleanup(session.detach)
+
+        def send(method, params=None, **kwargs):
+            if fault is not None:
+                fault(method)
+            return session.send(method, params or {})
+
+        return ActiveCdpPageDriver(SimpleNamespace(send=send), session_id="offline")
+
+    def test_strict_cdp_ticket_limit_is_independent_of_session_limit(self):
+        from .readers.cdp import ReadOnlyCdpFrame
+
+        for count in (33, 100, 101):
+            with self.subTest(count=count):
+                self.page.set_content("".join(
+                    f'<div class="open-ticket-row" data-ticket-id="other-{i}">Open</div>'
+                    for i in range(count - 1)) + '<div class="open-ticket-row" data-ticket-id="TT-123456">Open</div>')
+                driver = self._active()
+                selector = ".open-ticket-row"
+                with self.assertRaises(BrowserDriverError):
+                    driver.session_nodes(selector)
+                for adapter in (FortunaSKAdapter, NikeSKAdapter):
+                    _, tickets = adapter(driver)._find_exact_ticket_rows("TT-123456")
+                    self.assertEqual(len(tickets), int(count <= 100))
+                readonly = ReadOnlyCdpFrame(driver._client, session_id="offline", url="about:blank")
+                for scope in (driver, driver.readonly_page_view(), readonly):
+                    with self.subTest(scope=type(scope).__name__):
+                        if count > 100:
+                            with self.assertRaises(StornoConfirmationError):
+                                refund_ticket_rows(scope, selector, "FortunaSK", "TT-123456")
+                        else:
+                            rows = refund_ticket_rows(scope, selector, "FortunaSK", "TT-123456")
+                            self.assertEqual(len(rows), 1)
+                            self.assertEqual(rows[0].get_attribute("data-ticket-id"), "TT-123456")
+
+    def test_cdp_incomplete_query_cannot_drop_a_row(self):
+        self.page.set_content('<div class="open-ticket-row" data-ticket-id="TT-123456">Open</div>')
+        driver = self._active()
+        send = driver._client.send
+        for bad in (None, False, -1, "bad", "duplicate", "absent"):
+            with self.subTest(bad=bad):
+                def broken(method, params=None, **kwargs):
+                    reply = send(method, params, **kwargs)
+                    if method == "DOM.querySelectorAll" and reply.get("nodeIds"):
+                        if bad == "absent":
+                            return {}
+                        reply["nodeIds"].append(reply["nodeIds"][0] if bad == "duplicate" else bad)
+                    return reply
+                with patch.object(driver._client, "send", broken):
+                    for scope in (driver, driver.readonly_page_view()):
+                        with self.assertRaises(StornoConfirmationError):
+                            refund_ticket_rows(scope, ".open-ticket-row", "FortunaSK", "TT-123456")
+
+    def test_only_proven_foreign_malformed_fields_can_be_ignored(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for identity, child, text, valid in (
+                ('data-ticket-id="other"', "other", "", True),
+                ('data-ticket-id="other"', "", "", True),
+                ('data-ticket-id="other"', " TT-123456 ", "", False),
+                ('data-ticket-id="other"', '<i data-ticket-id="TT-123456"></i>', "", False),
+                ('data-ticket-id="other"', "other", "tt-123456", False),
+                ('data-ticket-id="other" data-id="TT-123456"', "other", "", False),
+                ('data-ticket-id="other" data-id="different"', "other", "", False),
+                ('data-ticket-id="other"', "different", "", False),
+                ('', "other", "", False),
+            ):
+                with self.subTest(book=book, identity=identity, child=child, text=text):
+                    extra = (f'<div class="open-ticket-row" {identity}>{text} '
+                             f'<span class="ticket-id">other</span> <span class="ticket-id">{child}</span></div>')
+                    native, reader = self._render(book, extra)
+                    with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)):
+                        q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+                        snap = reader.inspect_ticket_receipt(self.page, ticket_id="TT-123456", observed_at=T0+5)
+                    self.assertEqual((q.dual_proof_confirmed, snap.dual_proof_refund is not None), (valid, valid))
+
+    def test_child_alias_cannot_contradict_its_ticket_or_hide_credit(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for case in ("target", "foreign", "button"):
+                with self.subTest(book=book, case=case):
+                    extra = {
+                        "target": "",
+                        "foreign": ('<div class="open-ticket-row" data-ticket-id="other">'
+                                    'Reversed<span class="ledger-entry-id">CREDIT-A</span></div>'),
+                        "button": '<button data-id="menu" data-state="revoked">Menu</button>',
+                    }[case]
+                    child = '<i class="ticket-id" data-ticket-id="other">TT-123456</i>' if case == "target" else ""
+                    native, reader = self._render(book, extra, receipt_extra=child)
+                    if case == "target":
+                        with self.assertRaises(StornoConfirmationError):
+                            refund_ticket_rows(self.page, ".ticket-receipt", book, "TT-123456")
+                    with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)):
+                        q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+                        snap = reader.inspect_ticket_receipt(self.page, ticket_id="TT-123456", observed_at=T0+5)
+                    self.assertIsNone(q.dual_proof)
+                    self.assertIsNone(snap.dual_proof_refund)
+
+    def test_status_and_ticket_text_can_only_veto_a_credit(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for before in (False, True):
+                for attrs in ('data-status=" revoked "', 'data-status="unexpected"',
+                              'class="open-ticket-row" data-ticket-id="other"',
+                              'class="ticket-receipt" data-ticket-id="other" data-status="unknown" hidden'):
+                    with self.subTest(book=book, before=before, attrs=attrs):
+                        extra = f'<div {attrs}>Reversed CREDIT-A</div>'
+                        self.assertEqual(self._credit(*self._render(book, extra, before=before)), (False, False))
+                for ui, valid in (('data-id="settings" data-state="expanded"', True),
+                                  ('data-id=" CREDIT-A " data-state="expanded"', False)):
+                    with self.subTest(book=book, before=before, ui=ui):
+                        extra = f'<button {ui}>Menu</button>'
+                        self.assertEqual(self._credit(*self._render(book, extra, before=before)), (valid, valid))
+
+    def test_clean_native_rows_lose_both_proofs_on_serialization_or_child_count_error(self):
+        from playwright.sync_api import Locator
+
+        count, evaluate = Locator.count, Locator.evaluate
+        for book in ("FortunaSK", "NikeSK"):
+            for fault in ("serialization", "child count"):
+                with self.subTest(book=book, fault=fault):
+                    native, _ = self._render(book)
+                    failed = []
+
+                    def read_count(loc):
+                        if fault == "child count" and "ledger-entry-id" in str(loc) and "data-field" in str(loc):
+                            failed.append(fault)
+                            raise RuntimeError("untrusted child diagnostic")
+                        return count(loc)
+
+                    def serialize(loc, expression, *args, **kwargs):
+                        if fault == "serialization" and "outerHTML" in expression and "ledger-entry" in str(loc):
+                            failed.append(fault)
+                            raise RuntimeError("untrusted serialization diagnostic")
+                        return evaluate(loc, expression, *args, **kwargs)
+
+                    with patch.object(native, "check_session_health", return_value=SimpleNamespace(healthy=True)), \
+                            patch.object(Locator, "evaluate", serialize), patch.object(Locator, "count", read_count):
+                        q = native.query_ticket_status("TT-123456", accepted_at=T0, expected_stake_cents=700, navigate=False)
+                    self.assertTrue(failed)
+                    self.assertFalse(q.dual_proof_confirmed)
+                    self.assertIsNone(q.dual_proof)
+                    self.assertIsNone(q.ticket_id_cancelled_proof)
+                    self.assertIsNone(q.ledger_credit_proof)
+                    self.assertIsNone(q.to_core_result().provider_proof)
+                    self.assertEqual(q.reason, "refund_conflict")
+
+    def test_detachment_allows_only_bounded_fresh_reads_never_a_second_press(self):
+        for phase in ("before", "after"):
+            for fault in ("once", "permanent", "unknown", "wall", "rollback", "monotonic", "poll limit", "conflict"):
+                with self.subTest(phase=phase, fault=fault):
+                    self._observe_after_detachment(phase, fault)
+        self._observe_after_detachment("before", "stop")
+
+    def _observe_after_detachment(self, phase, fault):
+        # All presses stay on the in-memory driver. The stale observation is
+        # read through ActiveCdpElement on a local document, with a CDP failure.
+        self.page.set_content('<div class="open-ticket-row" data-ticket-id="TT-123456">Open</div>')
+        drv, state = _build_storno_driver(ticket_id="TT-123456", stake_cents=700, synthetic_proof=True,
+                                          proof_at=str(T0+3))
+        wall, elapsed, failed = [T0+5], [0.], []
+
+        def detach(method):
+            if method == "DOM.getOuterHTML":
+                failed.append(method)
+                if fault == "wall":
+                    wall[0] += 1
+                if fault == "rollback":
+                    wall[0] -= 1
+                if fault == "monotonic":
+                    elapsed[0] += 1
+                if fault == "poll limit":
+                    elapsed[0] += 0.3
+                if fault == "unknown":
+                    raise BrowserDriverError("untrusted CDP diagnostic")
+                raise BrowserDriverError("CDP DOM.getOuterHTML error: Could not find node with given id")
+
+        cdp = self._active(detach)
+        guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"},
+            kill_switch=KillSwitch(check_fn=lambda: fault == "stop" and bool(failed)))
+        native = FortunaSKAdapter(drv, pilot_guard=guard, clock=lambda: wall[0], poll_interval_s=0.01)
+        union = ",".join((*native._selectors.open_ticket_row, *native._selectors.ticket_receipt))
+        modal = ",".join(native._selectors.storno_confirm_button)
+        query = drv.query_all
+
+        def resolve(selector):
+            if state["storno_clicks"] and state["confirm_clicks"] == int(phase == "after"):
+                if selector == modal and not failed:
+                    return []
+                if selector == union:
+                    if not failed or fault == "permanent":
+                        return cdp.query_all(".open-ticket-row")
+                    if fault == "conflict":
+                        return query(selector) + [FakeElement(attrs={"data-ticket-id": "TT-123456"})]
+            return query(selector)
+
+        def advance(ms):
+            elapsed[0] += ms / 1000
+
+        drv.query_all = resolve
+        drv.wait_ms = advance
+        with patch("surebet.execution.adapters.base.time.monotonic", lambda: elapsed[0]):
+            result = native.cancel_leg_online("TT-123456", accepted_at=T0, expected_refund_cents=700,
+                ticket_storno_deadline_at=T0+6, dry_run=False, confirm_timeout_s=0.25)
+        self.assertTrue(failed)
+        self.assertLessEqual(len(failed), 3)
+        self.assertEqual((state["storno_clicks"], state["confirm_clicks"]), (1, int(phase == "after" or fault == "once")))
+        self.assertEqual(result.verified, fault == "once")
+        if fault != "once":
+            self.assertIsNone(result.dual_proof)
+            self.assertNotIn("untrusted", result.reason)
+
+    def test_invalid_ticket_status_blocks_each_press_and_conflict_is_terminal(self):
+        guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        for phase in ("trigger", "confirm", "proof"):
+            for fault in ("missing", "unknown", "pending", "conflict", "incomplete"):
+                with self.subTest(phase=phase, fault=fault):
+                    drv, state = _build_storno_driver(ticket_id="TT-123456", synthetic_proof=True, proof_at=str(T0+3))
+                    row = drv.elements['[data-test="open-ticket-row"]'][-1]
+                    original = row.outer_html
+                    failures = []
+
+                    def snapshot():
+                        if (not failures and state["storno_clicks"] == int(phase != "trigger")
+                                and state["confirm_clicks"] == int(phase == "proof")):
+                            failures.append(fault)
+                            attrs = dict(row.attrs)
+                            if fault == "missing":
+                                attrs.pop("data-ticket-status")
+                            elif fault == "unknown":
+                                attrs["data-ticket-status"] = "open unknown"
+                            elif fault == "pending":
+                                attrs["data-ticket-status"] = "pending"
+                            elif fault == "conflict":
+                                attrs["data-status"] = "rejected"
+                            else:
+                                attrs["data-ticket-status"] = "cancelled"
+                                attrs.pop("data-cancellation-ref", None)
+                            return FakeElement(attrs=attrs).outer_html()
+                        return original()
+
+                    row.outer_html = snapshot
+                    native = FortunaSKAdapter(drv, pilot_guard=guard, clock=lambda: T0+5, poll_interval_s=0.01)
+                    result = native.cancel_leg_online("TT-123456", accepted_at=T0, expected_refund_cents=500,
+                                                       dry_run=False, confirm_timeout_s=0.05)
+                    self.assertTrue(failures)
+                    self.assertEqual((state["storno_clicks"], state["confirm_clicks"]),
+                                     (int(phase != "trigger"), int(phase == "proof")))
+                    self.assertFalse(result.verified)
+                    self.assertIsNone(result.dual_proof)
 
     def test_css_aliases_and_veto_only_collisions(self):
         for book in ("FortunaSK", "NikeSK"):
@@ -619,6 +880,33 @@ class NativeRefundEvidence(unittest.TestCase):
                     self.assertEqual(result.observed_at, T0+5)
                     self.assertEqual(result.dual_proof is not None, valid)
                     self.assertEqual(result.metadata["dual_proof_confirmed"], valid)
+
+    def test_partial_cancellation_requires_valid_prior_acceptance_at_adapter_boundary(self):
+        for book in ("FortunaSK", "NikeSK"):
+            for prior, reason in ((T0, None), (T0+3, None), (T0+4, "refund_time_invalid"), (None, "refund_unbound")):
+                for bridge in (False, True):
+                    with self.subTest(book=book, prior=prior, bridge=bridge):
+                        native, drv, *_ = _synthetic_refund(book, "TT-123456", 700, T0+3, "full")
+                        drv.elements.pop(".ledger-entry")
+                        drv.elements['[data-ledger-empty="true"]'] = [FakeElement(attrs={
+                            "data-ledger-empty": "true", "data-ledger-complete": "true",
+                            "data-bookmaker": book, "data-ticket-id": "TT-123456"})]
+                        request = TicketStatusRequest(execution_id="e", intent_id="i", bookmaker=book,
+                            ticket_id="TT-123456", queried_at=T0+1, for_cancellation=True,
+                            expected_stake_cents=700, accepted_at=prior)
+                        if bridge:
+                            result = CoreExecutionAdapterBridge(native).query_ticket_status(request)
+                        else:
+                            raw = native.query_ticket_status(request, navigate=False)
+                            self.assertEqual(raw.ticket_id_cancelled_proof is not None, reason is None)
+                            result = raw.to_core_result()
+                        self.assertFalse(result.metadata["dual_proof_confirmed"])
+                        self.assertEqual(result.dual_proof is not None, reason is None)
+                        if reason:
+                            self.assertIsNone(result.provider_proof)
+                            self.assertEqual(result.reason, reason)
+                        else:
+                            self.assertFalse(result.dual_proof.has_ledger_refund)
 
     def test_redacted_failure_codes_survive_status_and_simulated_cancellation(self):
         guard = PilotArmGuard.armed(arm_token="offline", env={"PHASE_B_LIVE_EXECUTION": "1"})
@@ -787,6 +1075,8 @@ class NativeRefundEvidence(unittest.TestCase):
                     self.assertEqual((len(first.submit_calls), len(second.submit_calls)), (1, 1))
                     self.assertEqual(result.storno_confirmed, case == "delayed")
                     self.assertEqual(result.halt_triggered, case != "delayed")
+                    if case in ("reversed", "revoked first", "revoked last"):
+                        self.assertEqual(result.reason, "refund_reversed" if case == "reversed" else "refund_conflict")
                     self.assertEqual(_credit_times(ledger), [int((T0 + 5) * 1_000_000)] if case == "delayed" else [])
                     self.assertEqual(store.get_today_live_count(now_ts=now[0]), int(case != "delayed"))
                     if case != "delayed":

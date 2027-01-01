@@ -43,8 +43,6 @@ from .models import (
     refund_attributes,
     refund_error_code,
     refund_field,
-    refund_nodes,
-    refund_selector,
     refund_ticket_rows,
     scan_refund_rows,
     sanitize_text,
@@ -1014,7 +1012,7 @@ class BaseReadOnlyReader:
     ) -> Optional[LedgerCreditProof]:
         if uses_pilot_refund_contract(self._bookmaker):
             return scan_refund_rows(
-                refund_nodes(scope, refund_selector(self._spec)), bookmaker=self._bookmaker,
+                scope, self._spec, bookmaker=self._bookmaker,
                 ticket_id=ticket_id, observed_at=observed_at, strict=strict,
             )
         for row_sel in self._spec.ledger_credit_row:

@@ -144,6 +144,7 @@ from .pilot_store import (
 )
 from .policy import EventIdentity, ExecutionPolicy, LegQuote, bratislava_local_dt
 from .state_machine import ExecutionStateMachine, _conditional_deadline, _deadline_after, validate_refund_finality
+from .readers.models import refund_error_code
 from .storno import canonical_bookmaker, evaluate_storno_window, select_leg_order
 
 log = logging.getLogger("surebet.execution.pilot_engine")
@@ -6474,10 +6475,14 @@ class PilotEngine:
                         audit=audit,
                     )
                     completed = self._now()
-                    if (time.monotonic() >= deadline or completed < received or completed - received >= 15
-                            or type(qres) is not PilotTicketStatusResult or qres.status != TicketStatus.CANCELLED
-                            or qres.anomaly_code != PilotAnomalyCode.NONE
-                            or not clock_now <= qres.observed_at <= completed):
+                    if time.monotonic() >= deadline or completed < received or completed - received >= 15:
+                        raise StornoConfirmationError("refund_time_invalid")
+                    if type(qres) is not PilotTicketStatusResult:
+                        raise StornoConfirmationError("schema_invalid")
+                    if qres.status != TicketStatus.CANCELLED or qres.anomaly_code != PilotAnomalyCode.NONE:
+                        reason = refund_error_code(qres.reason, fallback="delayed_ledger_proof_invalid")
+                        break
+                    if not clock_now <= qres.observed_at <= completed:
                         raise StornoConfirmationError("refund_time_invalid")
                     dp = provider_refund_evidence(
                         qres, bookmaker=book1, ticket_id=leg1_ticket_id, observed_at=qres.observed_at,
@@ -6493,8 +6498,8 @@ class PilotEngine:
                         observed_at=clock_now, received_at=completed, expected_refund_cents=leg1_acc_cents,
                         accepted_at=leg1_acc_at, complete=True,
                     )
-                except Exception:
-                    reason = "delayed_ledger_proof_invalid"
+                except Exception as exc:
+                    reason = refund_error_code(exc, fallback="delayed_ledger_proof_invalid")
                     break
                 sm.reconcile_storno(
                     next_cmd(f"reconcile_storno_{poll_idx}"), clock_now,
