@@ -137,18 +137,36 @@ def _restart(root, stack, now):
 def _worker(root, fault, target):
     boundaries = Boundaries(root, target)
     with boundaries.connect(), _fixture_statuses(), ExitStack() as stack:
-        if fault in ("restart", "resolve"):
+        if fault == "restart" or fault.startswith("resolve"):
             boundaries.active = True
             engine = _restart(root, stack, T0 + 60)
             engine.store.update_config({"acknowledge_halt": True})
-            if fault == "resolve":
+            if fault.startswith("resolve"):
                 barrier, = engine.store.crash_barriers()
-                engine.ledger_bridge.resolve_dispatch_crash(engine.store, engine.journal, barrier.generation)
+                bridge = engine.ledger_bridge
+                if fault == "resolve_plan":
+                    ExecutionStateMachine(engine.journal, _EID).abort("operator-stop", T0+60)
+                    close = bridge.resolve_pre_dispatch_crash
+                else:
+                    close = bridge.resolve_dispatch_crash
+                if fault in ("resolve_storno", "resolve_hedge"):
+                    from ..inspector.tests_bettracker_history import _cmd
+                    with bridge.ledger.locked() as db:
+                        rows = db.execute("SELECT id,op FROM tickets ORDER BY rowid").fetchall()
+                    if fault == "resolve_hedge":
+                        for i, (ticket, _) in enumerate(rows):
+                            bridge.reconcile_ticket("LOSS" if i else "WIN", ticket_id=ticket,
+                                at_us=int((T0+30)*1e6), evidence_ref=f"decision-{i}",
+                                credit_ref=None if i else "win-credit", gross_cents=0 if i else 210)
+                    for _, op in reversed(rows):
+                        _cmd(bridge.ledger, "close", {}, op=op)
+                close(engine.store, engine.journal, barrier.generation)
         else:
             case = lab.BrokerFinancial()
             stack.callback(case.doCleanups)
             case.setUp()
-            case._socket_attempt(None if fault == "hedge" else fault, root=root, instrument=boundaries.instrument)
+            case._socket_attempt(None if fault == "hedge" else fault, root=root, instrument=boundaries.instrument,
+                                 admission_delay=0.25, arm_with_engine=True)
 
 
 def _lines(root, name):
@@ -166,7 +184,7 @@ class ProcessCrash(unittest.TestCase):
         self.assertEqual(run.returncode, _KILLED if target else 0, (fault, target, run.returncode))
         return _lines(root, "trace")
 
-    def _verify(self, root, fault, *, may_resolve=False):
+    def _verify(self, root, fault, *, resolving=None, completed=False):
         delivered = _lines(root, "provider")
         self.assertEqual(len(delivered), len(set(delivered)))
         self.assertEqual(delivered, ["leg1", "leg2", "storno"][:len(delivered)])
@@ -190,8 +208,10 @@ class ProcessCrash(unittest.TestCase):
                     self.assertEqual(bool(barriers), attempt["anomaly_code"] == "crash_recovery_uncertain")
                 if barriers:
                     self.assertEqual(len(barriers), 1)
-                    if not may_resolve:
+                    if not resolving:
                         self.assertIsNone(barriers[0].resolved_at)
+                    elif completed:
+                        self.assertIsNotNone(barriers[0].resolved_at)
                     if store.get_config().halted:
                         store.update_config({"acknowledge_halt": True})
                     self.assertEqual(store.crash_barriers(), barriers)
@@ -219,10 +239,30 @@ class ProcessCrash(unittest.TestCase):
                             i.accepted_cents == claim["observed_cents"] for i in store.overfill_incidents()))
                 with bridge.ledger.locked() as db:
                     credits = db.execute("SELECT count(*) FROM events WHERE kind='credit'").fetchone()[0]
-                    self.assertLessEqual(credits, int("storno" in delivered))
+                    if resolving == "resolve_hedge":
+                        self.assertEqual(delivered, ["leg1", "leg2"])
+                        self.assertLessEqual(credits, 1)
+                        if credits:
+                            ref, = db.execute("SELECT json_extract(evidence,'$.reference') FROM events "
+                                              "WHERE kind='credit'").fetchone()
+                            self.assertEqual(ref, "win-credit")
+                    else:
+                        self.assertLessEqual(credits, int("storno" in delivered))
+                        if credits:
+                            self.assertEqual(sm.state, ExecutionState.STORNO_CONFIRMED)
+                            self.assertTrue(sm.runtime["ledger_refund_confirmation"])
+                            self.assertTrue(sm.runtime["cancellation_proof"])
                     booked = db.execute("SELECT coalesce(sum(open_cost),0) FROM entries").fetchone()[0]
                     accepted = db.execute("SELECT coalesce(sum(accepted_minor),0) FROM tickets").fetchone()[0]
-                    self.assertEqual(booked, accepted - 100 * credits)
+                    settled = db.execute("SELECT coalesce(sum(settled_cost),0) FROM entries").fetchone()[0]
+                    if resolving != "resolve_hedge":
+                        self.assertEqual(settled, 100 * credits)
+                    self.assertEqual(booked, accepted - settled)
+                    if bound_overfill:
+                        self.assertEqual(db.execute(
+                            "SELECT count(*) FROM reviews r JOIN tickets t ON r.ticket=t.id "
+                            "WHERE r.reason='recovery_required' AND t.accepted_minor=101"
+                        ).fetchone()[0], 1)
                 actual = sum(101 if fault.endswith("over" + leg[-1]) else 100
                              for leg in delivered if leg.startswith("leg") and fault != "reject" + leg[-1])
                 self.assertLessEqual(accepted, actual)
@@ -238,7 +278,7 @@ class ProcessCrash(unittest.TestCase):
                     else:
                         self.assertTrue(barriers or store.get_config().halted)
                 else:
-                    self.assertGreaterEqual(upper, actual - credits * 100)
+                    self.assertGreaterEqual(upper, actual - settled)
                 state = (consumed, barriers, store.overfill_incidents(), accepted, credits)
                 if prior is not None:
                     self.assertEqual(state, prior)
@@ -282,17 +322,26 @@ class ProcessCrash(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             trace = self._trial(root, "reject2")
-            for name in ("leg1", "leg2", "storno", "history_over1", "history_over2", "resolve"):
+            for name in ("leg1", "leg2", "storno", "history_over1", "history_over2",
+                         "resolve", "resolve_plan", "resolve_storno", "resolve_hedge"):
                 with tempfile.TemporaryDirectory() as seed:
                     source = Path(seed)
                     fault = "reject2"
-                    if name.startswith("history") or name == "resolve":
-                        fault = "reject1" if name == "resolve" else name
+                    resolving = name if name.startswith("resolve") else None
+                    if name.startswith("history") or resolving:
+                        fault = {"resolve": "reject1", "resolve_plan": "reject1",
+                                 "resolve_storno": "reject2", "resolve_hedge": "hedge"}.get(name, name)
                         with tempfile.TemporaryDirectory() as baseline:
                             full = self._trial(Path(baseline), fault)
                         point = len(full) - full[::-1].index("after:journal")
                         if name == "resolve":
                             point = full.index("after:state", point) + 1
+                        elif name == "resolve_plan":
+                            point = full.index("after:journal") + 1
+                        elif resolving:
+                            # After both receipts and debits, immediately before finalize_attempt.
+                            point = len(full) - 3
+                            self.assertEqual(full[point-1], "before:state")
                     else:
                         point = trace.index("after:" + name) + 1
                     self._trial(source, fault, point)
@@ -301,8 +350,8 @@ class ProcessCrash(unittest.TestCase):
                         with tempfile.TemporaryDirectory() as dest:
                             copy = Path(dest)
                             shutil.copytree(source, copy, dirs_exist_ok=True)
-                            edges = self._trial(copy, "resolve" if name == "resolve" else "restart", target)
-                            self._verify(copy, fault, may_resolve=name == "resolve")
+                            edges = self._trial(copy, resolving or "restart", target)
+                            self._verify(copy, fault, resolving=resolving, completed=not target)
                             return edges
                     edges = restart(0)
                     if name in ("leg1", "leg2", "storno"):

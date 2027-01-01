@@ -3815,9 +3815,9 @@ def verify_external_escalation(stats: VerifierStats) -> None:
     suite = "micro_external_escalation"
     start, divs = stats.assertions, len(stats.divergences)
     sequences = transitions = 0
-    for leg, history in itertools.product((1, 2), (False, True)):
+    for leg, prefix in itertools.product((1, 2), ("", "history_", "history_low_")):
         case = BrokerFinancial()
-        name = ("history_" if history else "") + f"over{leg}"
+        name = prefix + f"over{leg}"
         try:
             case.setUp()
             result, journal, _ = case._socket_attempt(name)

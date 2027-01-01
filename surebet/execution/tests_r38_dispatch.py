@@ -288,10 +288,34 @@ class DispatchTests(unittest.TestCase):
             for leg in row["legs"]:
                 leg.update(confirmed_at=at)
             self.disp._decision(row, "AUTO", "DETECTED", "", at)
-        saved, *previous = store.history()["rows"]
-        self.assertEqual(len(previous), 2)
-        self.assertTrue(all(r["episode_id"] == saved["episode_id"] for r in previous))
+        saved, = store.history()["rows"]
+        self.assertEqual((saved["first_at"], saved["last_at"], saved["repeats"]), (NOW-4, NOW-2, 3))
         self.assertEqual([x["confirmed_at"] for x in saved["legs"]], [NOW-2, NOW-2])
+        row["legs"][0].update(confirmed_at=None)
+        row["legs"][1].update(confirmed_at=NOW-1)
+        self.disp._decision(row, "AUTO", "DETECTED", "", NOW)
+        saved, = store.history()["rows"]
+        self.assertEqual([x["confirmed_at"] for x in saved["legs"]], [NOW-2, NOW-1])
+        row["legs"][0].update(price=3.25)
+        self.disp._decision(row, "AUTO", "DETECTED", "", NOW+1)
+        changed, original = store.history()["rows"]
+        self.assertEqual((changed["repeats"], original["repeats"]), (1, 4))
+        self.assertEqual(changed["episode_id"], original["episode_id"])
+        self.assertIsNone(changed["legs"][0]["confirmed_at"])
+
+    def test_skip_counts_and_price_loss_taxonomy(self):
+        store = self._history_store()
+        row = candidate()
+        for confirmed in (NOW-2, NOW-1):
+            row["legs"][0]["confirmed_at"] = confirmed
+            self.disp._decision(row, "AUTO", "SKIP", "inactive", NOW)
+        skip, = store.history()["rows"]
+        self.assertEqual(skip["repeats"], 2)
+        for cause in ("below_threshold", "price_moved_unprofitable"):
+            self.disp.enqueue_ended(dict(row, invalid_at=NOW, end_cause=cause))
+        self.disp._record_ended(self.disp._ended)
+        self.disp._ended.clear()
+        self.assertEqual(len(store.history(status="ENDED")["rows"]), 2)
 
     def test_live_cannot_use_unpublished_or_disabled_books(self):
         self.engine.mode = "live"

@@ -218,7 +218,7 @@ def automation(path, window, now):
                 SELECT attempt_id FROM pilot_submit_intents
                 UNION SELECT attempt_id FROM pilot_attempts WHERE status IN ('HEDGED','DRY_RUN_COMPLETE'))
                 SELECT count(DISTINCT episode_id) FROM pilot_decisions
-                WHERE status='ENDED' AND last_at BETWEEN ? AND ?
+                WHERE status IN ('ENDED','CENSORED','INTERRUPTED') AND last_at BETWEEN ? AND ?
                 AND episode_id NOT IN (SELECT d.episode_id FROM pilot_decisions d
                                        JOIN reached r ON r.attempt_id=d.attempt_id)""", bounds).fetchone()
             reasons = Counter()

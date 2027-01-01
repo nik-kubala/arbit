@@ -2515,6 +2515,24 @@ class PilotStore:
             'SELECT dry_run,live_enabled,halted,allow_unverified_pilot,max_stake_eur,active_hours_enabled FROM pilot_config').fetchone())
         digest = hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest()
         episode = live.episode_id(key, since)
+        if status in ("DETECTED", "SKIP") and len(legs) == 2:
+            # Confirmation times advance independently. A different price,
+            # order, direction or policy is still a separate observation.
+            previous = self._conn.execute("""SELECT decision_id,legs FROM pilot_decisions
+                WHERE episode_id=? AND attempt_id='' AND mode=? AND status=?
+                AND reason=? AND config_hash=?
+                AND json_remove(legs,'$[0].confirmed_at','$[1].confirmed_at')
+                  = json_remove(?,'$[0].confirmed_at','$[1].confirmed_at')""",
+                (episode, mode, status, sanitize_pilot_text(reason), digest, json.dumps(legs))).fetchone()
+            if previous:
+                merged = json.loads(previous["legs"])
+                for old, new in zip(merged, legs, strict=True):
+                    if (new.get("confirmed_at") or 0) > (old.get("confirmed_at") or 0):
+                        old["confirmed_at"] = new["confirmed_at"]
+                self._conn.execute("""UPDATE pilot_decisions SET legs=?,first_at=min(first_at,?),
+                    last_at=max(last_at,?),repeats=repeats+1 WHERE decision_id=?""",
+                    (json.dumps(merged), now, now, previous["decision_id"]))
+                return
         self._conn.execute("""INSERT INTO pilot_decisions
           (episode_id,attempt_id,mode,status,reason,config_hash,first_at,last_at,repeats,match_name,market,books,legs)
           VALUES(?,?,?,?,?,?,?,?,1,?,?,?,?) ON CONFLICT DO UPDATE SET
@@ -2536,8 +2554,9 @@ class PilotStore:
     def decision(self, *args):
         with self._lock:
             try:
-                self._decision_tx(*args)
-            except (sqlite3.Error, TypeError, ValueError, KeyError):
+                with self._sync_transaction():
+                    self._decision_tx(*args)
+            except (sqlite3.Error, PilotUnavailableError, TypeError, ValueError, KeyError):
                 self._history_error()
 
     def record_revalidation(self, rv: Mapping[str, Any]) -> None:

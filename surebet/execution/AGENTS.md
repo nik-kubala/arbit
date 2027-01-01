@@ -55,7 +55,9 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 - Mikrorežim: `pilot_micro.py` viaže plán a náklady na jedinú rezerváciu. Kontroluj disponibilitu
   a čisté centy až po stisk. Zachovaj poradie BetTracker → žurnál → PilotStore, trvalú generáciu
   aj po ACK, celé externé plnenie a OFF. Skutočná autorita a sadzby zostávajú nenastavené.
-  Pri zmene over pády okolo každého trvalého zápisu a stisku cez
+  Pred zámerom druhej nohy znovu over súhlas a knihu, aby bolo pri zamietnutí ešte možné
+  bezpečné storno. Po zámere a pri stisku zachovaj ďalšie kontroly. Over pády od zapnutia
+  cez každý trvalý zápis a stisk až po výslovné zosúladenie cez
   `python3 -m unittest surebet.execution.tests_pilot_crash_injection` (krátky `TMPDIR`).
 - Logout, 2FA, CAPTCHA, WAF or proxy failure stops the flow. Never automate around them.
 - Recheck `bookmaker_registry.account_access_stopped()` before dispatch, broker handoff, direct navigation,

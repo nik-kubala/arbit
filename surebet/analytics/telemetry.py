@@ -54,7 +54,7 @@ from surebet.analytics.schemas import (
     canonical_pair,
     pair_key_str,
 )
-from surebet.execution.pilot_outcome import classify_attempt, summarize_outcomes
+from surebet.execution.pilot_outcome import PRICE_LOSS_CAUSES as _PRICE_LOSS, classify_attempt, summarize_outcomes
 
 _Z_95: float = 1.959963984540054
 _STRESS_HAZARD_PER_SEC: float = 0.25
@@ -63,7 +63,6 @@ _VNC_URL_PRE_RE = re.compile(r"(?i)\bvnc://[^\s\"'<>]+")
 _NON_EXECUTED_LEG_OUTCOMES: frozenset[str] = frozenset(
     {"", "NOT_RUN", "SKIPPED", "DRY_RUN_HALT"}
 )
-_PRICE_LOSS = ("price_changed", "quote_price_changed", "below_threshold", "price_moved_unprofitable")
 _FEED_GAP = ("stream_unavailable", "native_unavailable", "confirmation_time_unavailable",
              "fixture_not_observed", "market_not_observed", "selection_not_observed")
 

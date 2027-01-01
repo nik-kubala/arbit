@@ -123,7 +123,8 @@ class BrokerFinancial(unittest.TestCase):
                 self.assertEqual(out["ok"], change == {})
                 self.assertEqual(h._run_bookmaker_op.called, change == {})
 
-    def _socket_attempt(self, fault=None, *, interrupt=None, root=None, instrument=None):
+    def _socket_attempt(self, fault=None, *, interrupt=None, root=None, instrument=None, admission_delay=0,
+                        arm_with_engine=False):
         from . import tests_pilot_warm_parallel as warm
         from .tests_pilot_engine import T0, _test_ledger
         from .adapters import submit_trace
@@ -133,7 +134,8 @@ class BrokerFinancial(unittest.TestCase):
         self.enterContext(patch.object(submit_trace, "APPROVED_STORNO_RESERVE_S",
                                        {"reserve": None, "reserve_zero": 0, "reserve_bool": True}.get(fault, 2)))
         self.now = T0
-        opp = warm._warm_request(T0)
+        entry = T0 - admission_delay
+        opp = warm._warm_request(entry)
         opp = replace(opp, legs=(replace(opp.legs[0], ticket_storno_deadline_at=T0+12), opp.legs[1]),
                       identity_valid_until=T0+14)
         self.plan = lab_plan(opp.legs)
@@ -199,12 +201,17 @@ class BrokerFinancial(unittest.TestCase):
                 sub = super().submit_leg(*args, **kw)
                 lab.presses.append(self.bookmaker)
                 index = len(lab.presses)
-                if fault in (f"over{index}", f"history_over{index}"):
+                if fault in (f"over{index}", f"history_over{index}", f"history_low_over{index}", f"history_skew_over{index}"):
                     sub = replace(sub, accepted_stake_cents=101,
                                   provider_receipts=[dict(sub.provider_receipts[0], accepted_cents=101)])
                 if fault in (f"reject{index}", f"history_reject{index}", f"history_accept{index}",
-                             f"history_offline{index}", f"history_over{index}"):
+                             f"history_offline{index}", f"history_over{index}", f"history_low_over{index}",
+                             f"history_skew_over{index}"):
                     row = sub.provider_receipts[0].copy()
+                    if "low_over" in fault:
+                        row.update(accepted_odds="1.50")
+                    if "skew_over" in fault:
+                        row.update(accepted_at=T0-0.25)
                     if "reject" in fault:
                         row.update(status="rejected", ticket_id=None, accepted_cents=None, accepted_odds=None,
                                    accepted_at=None, storno_activated=None, ticket_storno_deadline_at=None)
@@ -279,8 +286,8 @@ class BrokerFinancial(unittest.TestCase):
                     return TicketQueryResult(TicketStatus.REJECTED, self.bookmaker, None, T0, provider_proof=proof)
                 return TicketQueryResult(TicketStatus.CONFIRMED, self.bookmaker, data["ticket_id"], T0,
                                          accepted_stake_cents=101 if fault == "history_amount" else data["accepted_cents"],
-                                         accepted_odds=Decimal("2.10" if self.bookmaker == "FortunaSK" else "2.15"),
-                                         accepted_at=T0, provider_proof=proof)
+                                          accepted_odds=Decimal(data["accepted_odds"]),
+                                          accepted_at=data["accepted_at"], provider_proof=proof)
 
             def prepare_leg(self, *args, **kwargs):
                 return self.observed(super().prepare_leg(*args, **kwargs))
@@ -299,12 +306,12 @@ class BrokerFinancial(unittest.TestCase):
         self.addCleanup(h.cleanup_all)
         store = self.enterContext(warm.PilotStore(root / "state", env=env, clock=lambda: T0))
         journal = self.enterContext(warm.ExecutionJournal(root / "journal"))
-        warm._seed_logged_in_sessions(store, T0)
+        warm._seed_logged_in_sessions(store, entry)
         policy = store.live_policy()
         for book in self.pair:
             policy["books"][book]["max_eur"] = 2
         store.set_live_policy(policy)
-        if fault not in ("enable_missing", "enable_ok", "enable_offline"):
+        if not arm_with_engine and fault not in ("enable_missing", "enable_ok", "enable_offline"):
             store.update_config({"mode": "live"}, now_ts=T0, env=env)
         ledger, bridge = _test_ledger(root, lambda: self.now)
         self.addCleanup(ledger.close)
@@ -324,6 +331,9 @@ class BrokerFinancial(unittest.TestCase):
         self.store, self.bridge, self.engine = store, bridge, engine
         if instrument:
             instrument(self, adapters)
+        if arm_with_engine:
+            with patch.object(engine, "_trigger_warm_sync_async"):
+                self.assertTrue(engine.update_config({"mode": "live"}, now_ts=entry)["live_enabled"])
         if fault in ("enable_missing", "enable_ok", "enable_offline"):
             if fault == "enable_missing":
                 store.update_session_state(self.pair[1], replace(store.get_session(self.pair[1]),
@@ -376,7 +386,7 @@ class BrokerFinancial(unittest.TestCase):
                     or fault == "stop_at_proof" and len(self.contracts) == 2)
 
         kwargs = {"dispatch_stopped": stopped} if fault in ("dispatch_stop", "stop_at_proof") else {}
-        result = engine.execute_opportunity(opp, now_ts=T0, dispatch_claim=claim, **kwargs)
+        result = engine.execute_opportunity(opp, now_ts=entry, dispatch_claim=claim, **kwargs)
         self.pending = store.pending_submits()
         return result, journal, adapters
 
@@ -415,6 +425,46 @@ class BrokerFinancial(unittest.TestCase):
         self.assertFalse(self.store.get_config().live_enabled)
         self.assertEqual(self.bridge.one_shot_risk(self.store), (0, 0))
         self.assertIn("one_shot_consumed", self.store.build_status()["enable_live_blockers"])
+
+    def test_advancing_clock_keeps_plan_after_the_reservation(self):
+        from .tests_ticket_status_bridge import _fixture_statuses
+        class Cut(BaseException):
+            pass
+        def stop(lab, adapters):
+            lab.store.finalize_attempt = Mock(side_effect=Cut)
+        for fault in ("reject1", "reject2", None):
+            with self.subTest(fault=fault), _fixture_statuses():
+                with self.assertRaises(Cut):
+                    self._socket_attempt(fault, admission_delay=0.25, instrument=stop)
+                self.engine.recover_on_startup()
+                barrier, = self.store.crash_barriers()
+                plan = self.engine.journal.list_entries("pilot-" + A)[0]
+                reserved, = self.store._conn.execute("SELECT reserved_at FROM pilot_finance_v1_reservations").fetchone()
+                self.assertGreaterEqual(plan.recorded_at, reserved)
+                if fault == "reject1":
+                    self.assertIsNotNone(self.bridge.resolve_dispatch_crash(
+                        self.store, self.engine.journal, barrier.generation).resolved_at)
+
+    def test_second_grant_veto_before_intent_allows_storno_late_veto_never_books_a_nonpress(self):
+        from .pilot_micro import MicroGrant
+        from .pilot_contracts import PilotConflictError
+        from .tests_ticket_status_bridge import _fixture_statuses
+        current = MicroGrant.current
+        def refuse(grant, client):
+            if self.presses and (not late or len(self.engine.journal.list_intents("pilot-" + A)) == 2):
+                raise PilotConflictError("approval_revoked")
+            return current(grant, client)
+        for late in (False, True):
+            with self.subTest(late=late), _fixture_statuses(), patch.object(MicroGrant, "current", refuse):
+                result, journal, _ = self._socket_attempt()
+                self.assertEqual(self.presses, self.pair[:1])
+                self.assertEqual(result.storno_confirmed, not late)
+                self.assertEqual(result.halt_triggered, late)
+                self.assertEqual(self.store.pending_submits(), [])
+                self.assertEqual(self.store._conn.execute("SELECT count(*) FROM pilot_submit_intents").fetchone()[0], 1)
+                with self.bridge.ledger.locked() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM tickets").fetchone()[0], 1)
+                journal.verify_execution_integrity(result.execution_id)
 
     def test_micro_consumes_once_and_switches_off_even_on_refusal(self):
         for fault in (None, "reject1", "reject2"):
@@ -492,7 +542,7 @@ class BrokerFinancial(unittest.TestCase):
 
     def test_micro_overfill_keeps_exact_debit_and_halt_after_ack(self):
         from .pilot_ledger import PilotLedgerError
-        for fault in ("over1", "over2", "history_over1", "history_over2"):
+        for fault in ("over1", "over2", "history_over1", "history_over2", "history_low_over1", "history_low_over2"):
             i = int(fault[-1])
             with self.subTest(fault=fault):
                 result, journal, _ = self._socket_attempt(fault)
@@ -508,6 +558,8 @@ class BrokerFinancial(unittest.TestCase):
                 entry = journal.list_entries(result.execution_id)[-1]
                 self.assertEqual(entry.payload["proof"]["accepted_cents"], 101)
                 self.assertEqual(entry.payload["outcome"], "external_overfill")
+                if "low_over" in fault:
+                    self.assertEqual(entry.payload["proof"]["accepted_odds"], "1.50")
                 # The unresolved manual review itself must veto any capacity claim.
                 with self.assertRaises(PilotLedgerError) as err:
                     self.bridge.one_shot_risk(self.store)
@@ -516,6 +568,28 @@ class BrokerFinancial(unittest.TestCase):
                 self.assertIn("external_overfill", self.store.build_status()["enable_live_blockers"])
                 self.assertFalse(self.store.get_config().live_enabled)
                 journal.verify_execution_integrity(result.execution_id)
+
+    def test_pre_press_acceptance_is_not_bound_overfill_evidence(self):
+        for index in (1, 2):
+            with self.subTest(leg=index):
+                result, journal, _ = self._socket_attempt(f"history_skew_over{index}")
+                self.assertTrue(result.halt_triggered)
+                self.assertFalse(self.store.get_config().live_enabled)
+                self.assertEqual(self.presses, self.pair[:index])
+                self.assertEqual(journal.list_entries(result.execution_id)[-1].payload["outcome"], "manual")
+                self.assertFalse(self.store.overfill_incidents())
+                with self.bridge.ledger.locked() as db:
+                    self.assertEqual(db.execute("SELECT count(*) FROM tickets WHERE accepted_minor IS NOT NULL"
+                                               ).fetchone()[0], index-1)
+                journal.verify_execution_integrity(result.execution_id)
+
+    def test_disabled_session_check_never_supplies_a_micro_balance(self):
+        def disable(lab, adapters):
+            lab.engine.check_session_before_live = False
+        result, _, _ = self._socket_attempt(instrument=disable)
+        self.assertIn("availability_unknown", result.blocks)
+        self.assertFalse(self.presses)
+        self.assertFalse(self.store.get_config().live_enabled)
 
     def test_fresh_hedge_does_not_depend_on_the_already_filled_scanner_price(self):
         for fault in ("withdraw_after_fill", "publication_error"):

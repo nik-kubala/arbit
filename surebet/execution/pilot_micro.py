@@ -109,7 +109,7 @@ class MicroGrant:
 
     def reserve(self, bridge, store, balances, admission):
         p = self.approval
-        bridge.reserve_one_shot(store, approval=p, revision=p["revision"], pair=p["pair"],
+        return bridge.reserve_one_shot(store, approval=p, revision=p["revision"], pair=p["pair"],
             market_id=p["market_id"], selection_ids=p["selection_ids"], stakes_cents=p["stakes_cents"],
             fees_cents=self.costs, balances_cents=balances, attempt_id=self.attempt_id,
             execution_id="pilot-" + self.attempt_id, grant=self, admission=admission)

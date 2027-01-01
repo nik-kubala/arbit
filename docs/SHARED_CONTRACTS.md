@@ -16,7 +16,8 @@
   dvojice a trhu je podanie uzavreté. DRY tieto oprávnenia nezískava.
 - Interné RPC `financial_projection` vracia overený plán, ID pokusu, projekciu súhlasu s názvami
   kancelárií pilota, prípustné výsledky a zostávajúce náklady na obe nohy. Tajomstvo ostáva u brokera.
-  `one_shot_reservation/v1` sa spotrebuje v tej istej transakcii ako pokus. PLAN uchová odtlačok
+  `one_shot_reservation/v1` sa spotrebuje v tej istej transakcii ako pokus. PLAN vzniká až po
+  potvrdení rezervácie a nesmie mať skorší čas. Uchová odtlačok
   `event.reservation_binding` a `event.net_terms`. Na obe nohy platí jediná rezervácia 100 + 100 centov;
   odmietnutie, polnoc, vratka, reštart ani ACK ju neobnovia. Ukončenie pokusu vždy vypne LIVE.
   Pred stiskom broker nezávisle číta aj aktuálny zámer, STOP, incidenty a generáciu pádu.
@@ -25,9 +26,13 @@
   realizované straty, náklady a zvyšné riziko. Odpis nahradí vlastnú rezervu iba raz. Čakajúci kredit
   zostáva otvorený. Vyššia hranica tej istej nohy pridá iba prebytok; rozpor znamená `exposure_unknown`.
 - `overfill_incident/v1` uchová celé externé plnenie a vynúti HALT aj pri prekročení o cent.
+  Viazaný doklad z histórie s vyšším vkladom aj horším kurzom dokladá odpis a nutnosť ručnej
+  kontroly. Neprizná ochranu ani nepovolí ďalší stisk. Prijatie pred stiskom je neplatný dôkaz.
   `crash_barrier/v1` vzniká pri obnove pred uvoľnením pokusu. ACK nerieši generáciu. Výslovná
   kontrola žurnálu, oboch nôh, dokladov a uzavretej knihy s nulovou expozíciou ju môže uzavrieť
-  bez zapnutia režimu. Pochybnosti, otvorená operácia alebo chýbajúci doklad blokujú ďalší pokus.
+  bez zapnutia režimu. Ak ostal len PLAN, operátor po overení absencie zámerov a pohybov
+  výslovne zaznamená `ExecutionStateMachine.abort` a až potom volá `resolve_pre_dispatch_crash`.
+  Reštart ho nenahradí. Pochybnosti, otvorená operácia alebo chýbajúci doklad blokujú ďalší pokus.
 
 - Brána pilota viaže oba celoeurové vklady na výbery aj pri zmene poradia. DRY uprednostňuje čisté minimum,
   potom ROI. LIVE uchová `pilot_min_roi_bp`. Dispečer, brána, prepočet s pevnou prijatou prvou nohou

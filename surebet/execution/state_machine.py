@@ -1377,7 +1377,8 @@ class ExecutionStateMachine:
         self._assert_not_uncertain_for_submit()
         raise InvalidStateTransitionError(f"Retry not allowed in state {self.state.value}")
 
-    def _submit_evidence(self, leg, proof, pressed_at, deadline, now, *, fill=None, direct=True, command_id=None):
+    def _submit_evidence(self, leg, proof, pressed_at, deadline, now, *, fill=None, direct=True, command_id=None,
+                         external_overfill=False):
         """Check evidence against the persisted intent, never a repeated RPC request."""
         from .adapters.provider_receipts import proof_receipt, proof_wire
         from .adapters.submit_trace import PressDeadline
@@ -1415,7 +1416,8 @@ class ExecutionStateMachine:
             if (row.ticket_id != ticket or row.accepted_cents != cents or not _is_strict_int(cents)
                     or parse_price_fraction(row.accepted_odds) != parse_price_fraction(odds)
                     or _parse_stored_price(intent.price) is None
-                    or parse_price_fraction(row.accepted_odds) < _parse_stored_price(intent.price)
+                    or (external_overfill and (direct or cents <= intent.stake_cents))
+                    or (not external_overfill and parse_price_fraction(row.accepted_odds) < _parse_stored_price(intent.price))
                     or not pressed_at <= row.accepted_at == at
                     or leg == 1 and row.ticket_storno_deadline_at <= now):
                 raise ExecutionError("Unbound fill")
@@ -1464,7 +1466,8 @@ class ExecutionStateMachine:
                 press = payload
             deadline = PressDeadline.from_wire(press["press_deadline"], leg=leg)
             self._submit_evidence(leg, proof, press["pressed_at"], deadline, entry.recorded_at,
-                                  fill=fill, direct=not history)
+                                  fill=fill, direct=not history,
+                                  external_overfill=history and payload["outcome"] == "external_overfill")
             if fill:
                 if history and payload["outcome"] == "external_overfill":
                     if (fill[1] <= intent.stake_cents or self.state != ExecutionState.MANUAL_INTERVENTION_REQUIRED
@@ -1516,7 +1519,8 @@ class ExecutionStateMachine:
         pending = previous.payload.get("pending_delivery")
         limit = self._pending_press(leg, pending, previous.recorded_at)
         fill = None if outcome == "rejected" else (ticket, cents, odds, accepted_at)
-        self._submit_evidence(leg, proof, pending["pressed_at"], limit, now, fill=fill, direct=False)
+        self._submit_evidence(leg, proof, pending["pressed_at"], limit, now, fill=fill, direct=False,
+                              external_overfill=outcome == "external_overfill")
         if proof.observed_at < previous.recorded_at or (fill and pending["ticket_id"] != ticket):
             raise ExecutionError("Unbound ticket history")
 
@@ -1532,7 +1536,7 @@ class ExecutionStateMachine:
                        accepted_at=proof.accepted_at)
         kind = f"RECONCILE_{phase}"
         if self.journal.replay_if_committed(command_id, {kind}, self.execution_id, payload) is None:
-            self._history_evidence(leg, proof, now, "confirmed", proof.ticket_id, proof.accepted_cents,
+            self._history_evidence(leg, proof, now, "external_overfill", proof.ticket_id, proof.accepted_cents,
                                    proof.accepted_odds, proof.accepted_at)
             self.journal.record_transition(command_id, self.execution_id, command_kind=kind,
                 allowed_from={ExecutionState[f"{phase}_UNCERTAIN"]},

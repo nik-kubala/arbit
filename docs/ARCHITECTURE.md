@@ -434,10 +434,12 @@ Alternatíva s rôznymi stávkovkami musí prejsť vlastným overením. Poradie 
 `GET /api/pilot/history?status=DETECTED` zobrazuje detekcie dráhy A. `repeats` počíta
 snímky, `first_at` a `last_at` ohraničujú ich interval. Počas `refreshing` dispečer
 stiahne predchádzajúci dôkaz. Až nový platný dôkaz pre oba výbery umožní vyhodnotiť
-pokus. História zachová poradie, smer a čas posledného potvrdenia každého výberu.
+pokus. V `DETECTED` a `SKIP` sa pri rovnakej cene, poradí, smere a konfigurácii za každú
+nohu zachová najnovšie skutočné potvrdenie. Oneskorená snímka ho neprepíše.
 `AUTO · ENDED` označuje zmenu ceny, `CENSORED` administratívny koniec a `INTERRUPTED`
 prerušenie bez preukázanej zmeny ceny. `DRY_RUN_COMPLETE` a `HEDGED` sa vyhodnocujú
-oddelene. Výsledok pokusu a jeho čas ukončenia určuje `result` a
+oddelene. `ended_before_submit` počíta všetky tri druhy ukončenia raz za epizódu
+bez podania alebo dokončeného DRY. Výsledok pokusu a jeho čas ukončenia určuje `result` a
 `finished_at`; ďalšia obnova kurzov ho nemení.
 
 Diagnostiku sprístupní iba parameter `include_revalidations=1`. Každých 256 zápisov

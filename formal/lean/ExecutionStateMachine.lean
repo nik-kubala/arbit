@@ -4912,13 +4912,14 @@ theorem external_escalation_exact_and_terminal (m t : ExecMachine) (p : PressPla
     cases e : observedFill p second rows now with
     | none => simp [e] at h
     | some value =>
-      rcases value with ⟨amount, flag⟩
-      cases flag with
-      | false => simp [e] at h
-      | true =>
-        simp only [e, Option.some.injEq, Prod.mk.injEq] at h
-        rcases h with ⟨rfl, rfl⟩
-        simp [physicalPress, pressLimit]
+      cases value with
+      | mk amount flag =>
+        cases flag with
+        | false => simp [e] at h
+        | true =>
+          simp only [e, Option.some.injEq, Prod.mk.injEq] at h
+          rw [← h.1, ← h.2]
+          simp [physicalPress, pressLimit]
   · rw [if_neg phase] at h
     contradiction
 

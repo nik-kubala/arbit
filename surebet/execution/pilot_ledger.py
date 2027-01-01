@@ -1880,13 +1880,18 @@ class PilotLedgerBridge:
                 or claim["observed_cents"] not in (None, amount) or amount <= claim["cents"]
                 or entry.recorded_at > self._now_us() / 1_000_000):
             raise PilotLedgerError("exposure_unknown", "Conflicting overfill recovery")
+        # As in the original press proof and Lean receiptBinds, a receipt
+        # predating the intent cannot be repaired by changing either clock.
+        submitted_at = rec.runtime[phase.lower()+"_submitted_at"]
+        if not submitted_at <= proof["accepted_at"] <= entry.recorded_at:
+            raise PilotLedgerError("exposure_unknown", "Unbound overfill time")
         fill = PilotLegFill(aid, proof["bookmaker"], proof["ticket_id"], amount, proof["accepted_odds"],
-            int(proof["accepted_at"] * 1_000_000), int(rec.runtime[phase.lower()+"_submitted_at"] * 1_000_000),
+            int(proof["accepted_at"] * 1_000_000), int(submitted_at * 1_000_000),
             sport=event["pilot_plan"]["sport"], home=event.get("home") or "Home", away=event.get("away") or "Away",
             canonical_market=event["pilot_plan"]["market_id"], outcome=proof["outcome"], fixture=proof["fixture"],
             market_id=proof["market_id"], selection_id=proof["selection_id"])
         if phase == "LEG1":
-            self.record_leg1_placed(fill)
+            self.record_leg1_overfill(fill)
         else:
             self.record_leg2_unhedged(fill, leg1_op_id=claim["leg1_bt_op_id"], reason="external_overfill")
         return OverfillIncident(aid, claim["intent_id"], 1 if phase == "LEG1" else 2,
@@ -1897,6 +1902,22 @@ class PilotLedgerBridge:
         aid = claim["attempt_id"]
         phase = claim["phase"]
         prefix = phase.lower()
+        # A debit and its review are independent commits on either leg. Do
+        # not resolve the claim in between or overwrite an existing review.
+        if journal is not None and claim.get("binding"):
+            step = "leg1_placed" if phase == "LEG1" else "leg2_unhedged"
+            with self._ledger.locked() as db:
+                missing_review = db.execute(
+                    "SELECT 1 FROM events e JOIN tickets t ON e.ticket=t.id "
+                    "WHERE e.request_id=? AND e.kind='record_external' AND t.accepted_minor>? "
+                    "AND NOT EXISTS (SELECT 1 FROM reviews r WHERE r.ticket=t.id AND r.reason='recovery_required')",
+                    (deterministic_pilot_uuid4(aid, step), claim["cents"]),
+                ).fetchone()
+            if missing_review:
+                incident = self._recover_overfill(journal, claim)
+                if incident is None:
+                    raise PilotLedgerError("exposure_unknown", "Missing overfill evidence")
+                return incident
         with self._ledger.locked() as db:
             for step in (prefix + "_placed", prefix + "_unhedged", prefix + "_submit_uncertain"):
                 row = db.execute(
@@ -2356,6 +2377,15 @@ class PilotLedgerBridge:
             return reply_payload
 
     # -- public recording API ------------------------------------------------
+
+    def record_leg1_overfill(self, fill: PilotLegFill | Mapping[str, Any]) -> LedgerWriteResult:
+        """One idempotent debit and review, including a restart between writes."""
+        fill = _coerce_leg_fill(fill, now_us=self._now_us())
+        debit = self.record_leg1_placed(fill)
+        self.record_needs_manual(PilotManualRequired(
+            fill.audit_attempt_id, debit.op_id, debit.ticket_id, fill.ticket_id,
+            fill.bookmaker, "NEEDS_MANUAL", "external_overfill", fill.accepted_us))
+        return debit
 
     def record_leg1_placed(self, fill: PilotLegFill | Mapping[str, Any]) -> LedgerWriteResult:
         """Record Leg 1 (`FortunaSK`) immediately after submit as `accepted` / `open`."""

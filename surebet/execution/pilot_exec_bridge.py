@@ -82,6 +82,7 @@ from .readers.models import refund_error_code
 from .state_machine import CancellationProof, CreditFinality, LedgerRefundConfirmation, validate_refund_finality
 from .storno import canonical_bookmaker
 from . import pilot_settlement
+from .pilot_outcome import PRICE_LOSS_CAUSES
 from .adapters.submit_trace import PressDeadline
 from .adapters.provider_receipts import ReceiptError, bind_submit_wire, history_proof, pending_delivery
 
@@ -1813,7 +1814,7 @@ class PilotArbDispatcher:
                 cause = row.get("end_cause") or "closed"
                 if row.get("censored") or cause == "censored_close":
                     status = "CENSORED"
-                elif cause in ("price_changed", "quote_price_changed", "native_price"):
+                elif cause in PRICE_LOSS_CAUSES or cause == "native_price":
                     status = "ENDED"
                 else:
                     status = "INTERRUPTED"
