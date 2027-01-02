@@ -580,12 +580,14 @@ class PilotPreflight:
     def _check_costs(self, grant, now):
         old = grant.tariff.wire
         new = pilot_costs(old["pair"], old["market_id"], now).wire
-        if any(new[k] != v for k, v in old.items() if k not in _MOVING):
+        if (any(new[k] != v for k, v in old.items() if k not in _MOVING)
+                or any(new[k] < old[k] for k in _MOVING)):
             raise PreflightDenied("approval_mismatch")
 
     def _check_prices(self, grant, books, book, prepared, cached):
-        """Net ROI of the fixed stakes at the prices now in the browser."""
-        prices = [Fraction(leg["price"]) for leg in grant.plan["legs"]]
+        """Check net ROI and bind every unfilled selection to its exact planned price."""
+        planned = [Fraction(leg["price"]) for leg in grant.plan["legs"]]
+        prices = planned.copy()
         for i, name in enumerate(books):
             seen = prepared if name == book else cached.get(name)
             if seen is not None:
@@ -593,6 +595,9 @@ class PilotPreflight:
         if self._first_odds is not None:
             prices[0] = str(self._first_odds)
         grant.check_net(*prices)
+        pending = (0, 1) if self._first_odds is None else (1,)
+        if any(Fraction(prices[i]) != planned[i] for i in pending):
+            raise PreflightDenied("approval_mismatch")
 
     def check(self, request, *, book=None, prepared=None, submit=None, cached=None, operation=None):
         from surebet.execution.live_policy import NetVeto

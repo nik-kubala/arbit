@@ -825,6 +825,24 @@ class DispatchRecovery(unittest.TestCase):
         self.assertFalse(lab.store.pending_submits())
         self.assertIsNone(lab.store.pilot_reservation(A))
 
+    def test_any_hedge_price_change_cancels_the_first_ticket_once_before_second_intent(self):
+        for price in ("2.14", "2.16"):
+            with self.subTest(second=price), _fixture_statuses():
+                lab = self.lab()
+
+                def change(_, adapters):
+                    adapters[PAIR[1]].recheck_odds = Decimal(price)
+
+                result, journal, adapters = lab._socket_attempt(
+                    arm_with_engine=True, pilot_costs=evidence(ENGINE_T0), instrument=change)
+                self.assertEqual(lab.presses, [PAIR[0]])
+                self.assertEqual(lab.rereads, lab.presses)
+                self.assertEqual(len(adapters[PAIR[0]].cancel_calls), 1)
+                self.assertEqual(result.status, PilotAttemptStatus.STORNO_CONFIRMED)
+                self.assertNotIn("LEG2_PRE_SUBMIT_INTENT",
+                                 [e.command_kind for e in journal.list_entries(result.execution_id)])
+                journal.verify_execution_integrity(result.execution_id)
+
     def test_new_ticket_reread_is_required_before_each_confirmation(self):
         for fault in (None, "no_reread_capability", "reread_mismatch1", "reread_mismatch2",
                       "reread_replay1", "reread_fails2", "lost_reread_wire"):

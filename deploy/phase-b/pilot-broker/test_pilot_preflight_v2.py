@@ -321,6 +321,16 @@ class PilotV2(unittest.TestCase):
         h = self.started()
         self.assertEqual(h._financial.approval_expires_at, 200.)
 
+    def test_broker_cannot_use_older_cost_evidence_than_the_reservation(self):
+        for change in (dict(observed_at=49), dict(expires_at=499)):
+            with self.subTest(change=change):
+                self.write_costs(self.row)
+                h = self.started()
+                self.write_costs(evidence(**change))
+                self.assertEqual(h._financial_check(), "approval_mismatch")
+        self.write_costs(evidence(observed_at=51, expires_at=501))
+        self.assertIsNone(self.started()._financial_check())
+
     def test_stop_during_a_check_or_start_is_never_missed(self):
         def lose_guard():
             self.guard = False
@@ -397,6 +407,14 @@ class PilotV2(unittest.TestCase):
         self.changed_at = 2
         self.assertEqual(self.publish(h, self.prep(0))["reason"], "account_route_missing")
 
+    def test_improved_odds_are_not_the_authorized_price(self):
+        for i in (0, 1):
+            with self.subTest(leg=i + 1):
+                h = self.started()
+                out = self.publish(h, self.prep(i, observed_odds=Decimal("2.30")))
+                self.assertFalse(out["ready"])
+                self.assertFalse(h._submit_ready)
+
     def test_page_balance_is_only_this_preparations_own_reading(self):
         out = self.publish(self.started(), self.prep(0))
         self.assertEqual(out["page_balance"], dict(bookmaker=PAIR[0], balance_minor=4321, currency="EUR", observed_at=110.))
@@ -444,6 +462,10 @@ class PilotV2(unittest.TestCase):
                     self.now = 200.
                 elif fault == "costs":
                     self.write_costs(evidence(costs=[[0] * 24, [1] * 24]))
+                elif fault == "improved":
+                    prepared.observed_odds += Decimal("0.01")
+                elif fault == "improved_hedge":
+                    preps[PAIR[1]].observed_odds += Decimal("0.01")
                 elif fault == "route":
                     h._browsers._slots[PAIR[1 - index]].relay_cm = None
                 for _ in range(2):
@@ -482,6 +504,7 @@ class PilotV2(unittest.TestCase):
     def test_each_late_change_vetoes_the_press(self):
         for index in (0, 1):
             for fault in ("halt", "master", "guard", "claim", "expired", "costs", "route", "other_odds", "reserve",
+                          "improved", *(("improved_hedge",) if not index else ()),
                           *(("unknown_first", "bad_first") if index else ())):
                 # Once the first ticket is accepted, its actual price replaces the prepared one.
                 if index and fault == "other_odds":
