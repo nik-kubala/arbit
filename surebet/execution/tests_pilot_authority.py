@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import socket
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from .tests_pilot_limits_v2 import Lab, PilotGrant, PilotConflictError, broker
@@ -30,6 +31,32 @@ class Authority(Lab):
             self.assertIsNone(broker._pilot_store_path({key: bad}))
         with patch.dict(os.environ, {key: str(self.path)}):
             self.assertIsNone(broker._pilot_store_path())
+
+    def test_production_history_uses_the_authority_store_and_refuses_a_split(self):
+        from . import pilot_authority as auth
+        from ..inspector import __main__ as inspector
+
+        args = SimpleNamespace(history_dir=str(self.root / "history"), pilot_state_db=None)
+        store = self.root / "pilot" / "pilot_state.sqlite3"
+        shadow = self.root / "history" / "pilot" / "pilot_state.sqlite3"
+        with patch.object(auth, "STORE", store), patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(inspector._pilot_state_path(args), store)
+            os.environ["SUREBET_PILOT_STATE_DB"] = str(store)
+            self.assertEqual(inspector._pilot_state_path(args), store)
+            args.pilot_state_db = str(shadow)
+            with self.assertRaises(ValueError):
+                inspector._pilot_state_path(args)
+            args.pilot_state_db = None
+            os.environ["SUREBET_PILOT_STATE_DB"] = str(shadow)
+            with self.assertRaises(ValueError):
+                inspector._pilot_state_path(args)
+            del os.environ["SUREBET_PILOT_STATE_DB"]
+            shadow.parent.mkdir(parents=True)
+            shadow.touch()
+            with self.assertRaises(ValueError):
+                inspector._pilot_state_path(args)
+            args.history_dir = str(self.root / "other")
+            self.assertEqual(inspector._pilot_state_path(args), self.root / "other/pilot/pilot_state.sqlite3")
 
     def rpc(self, fn, *, allowed=None, local_time=None):
         from . import pilot_authority as auth

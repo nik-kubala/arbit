@@ -225,7 +225,10 @@ schémou bez overenia kompatibility. Pri otvorenej expozícii zastav návrat a z
   `MemAvailable ≥ 9 GiB`, CPU PSI `some avg10 < 35 %`, aktívny guard a žiadny STOP.
 - `PHASE_B_PILOT_DB=unix:/run/surebet-phase-b-pilot-authorization.sock` je jediná produkčná
   adresa. Socket vytvorí systemd (`root:surebet-exec`, `0660`). Čítač pod `surebet-server`
-  overí UID klienta a číta pôvodnú DB Inspectora iba na čítanie. Broker overí UID poslucháča,
+  overí UID klienta a číta pôvodnú DB Inspectora iba na čítanie. Inspector pri produkčnom
+  `--history-dir` aj čítač používajú `pilot_authority.STORE` v `inspector/pilot/`.
+  Ak je iná cesta v nastavení alebo druhá DB či jej sidecary v `inspector/history/pilot/`,
+  zastav nasadenie a over pôvod oboch stavov. Nič nepresúvaj. Broker overí UID poslucháča,
   zhodu pokusu, plán, náklady a čas. Chyba čítača uzavrie podanie. Nezdieľaj adresár DB.
 - Náklady: `/etc/surebet-phase-b/kill-switch/pilot-costs.json` vo vlastníctve roota,
   čitateľné brokerom, bez symlinkov. `pilot_cost_table/v2.entries` obsahuje po jednom
