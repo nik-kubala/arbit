@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import importlib.machinery
 import importlib.util
 import json
@@ -316,6 +317,74 @@ class TestR31cExecBrokerResilience(unittest.TestCase):
                 return True
             time.sleep(0.01)
         return bool(predicate())
+
+    def test_deferred_warm_unlock_after_confirmed_ram_shed(self) -> None:
+        closing, release = threading.Event(), threading.Event()
+
+        def closing_tipos(book):
+            if book == "Tipos":
+                closing.set()
+                release.wait(5)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pool, handler, mem, *_ = self._make_handler_env(root, on_close=closing_tipos)
+            handler._lock_file = root / "broker.lock"
+            try:
+                pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK", "Tipos"])
+                pool._slots["Tipos"].proc = MagicMock()
+                pool._slots["Tipos"].proc.poll.return_value = 0
+                self.assertTrue(handler._acquire_warm_lock("warm-NikeSK"))
+                self._set_mem(mem, 9.4)
+                handler.handle({"op": "health"})
+                self.assertTrue(closing.wait(2))
+                worker = pool._maint_thread
+                handler._release_warm_lock()
+                with handler._lock_file.open("r+") as other:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    release.set()
+                    worker.join(3)
+                    self.assertFalse(worker.is_alive())
+                    self.assertFalse(pool.has_unconfirmed_close)
+                    started = handler.handle({"op": "start_attempt", "attempt_id": "att_after_shed", "dry_run": True})
+                    self.assertTrue(started["ok"], started.get("error"))
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                release.set()
+                handler.cleanup_all(reason="test_end")
+
+    def test_listener_serves_health_during_idle_expiry(self) -> None:
+        closing, release = threading.Event(), threading.Event()
+
+        def slow_close(_):
+            closing.set()
+            release.wait(5)
+
+        with tempfile.TemporaryDirectory() as td, socket.socket(socket.AF_UNIX) as listener:
+            root = Path(td)
+            pool, handler, *_ = self._make_handler_env(root, on_close=slow_close)
+            pool.warm_sync(True, blocking=True, logged_in_bookmakers=["FortunaSK", "NikeSK"])
+            self.assertTrue(handler.handle({"op": "start_attempt", "attempt_id": "att_socket_idle", "dry_run": True})["ok"])
+            handler._last_activity_ts -= self.mod.DEFAULT_ATTEMPT_IDLE_SEC + 1
+            path = root / "exec.sock"
+            listener.bind(str(path))
+            listener.listen(4)
+            signals = {}
+            with patch.object(self.mod.signal, "signal", side_effect=signals.__setitem__), \
+                    ThreadPoolExecutor(max_workers=1) as server:
+                serving = server.submit(self.mod.serve_forever, listener, handler, {os.geteuid()})
+                try:
+                    self.assertTrue(closing.wait(2))
+                    reply = UnixSocketExecClient(path).health(timeout_sec=0.8)
+                    self.assertTrue(reply["ok"], reply.get("error"))
+                    self.assertFalse(handler.handle({"op": "start_attempt", "attempt_id": "att_too_early", "dry_run": True})["ok"])
+                finally:
+                    release.set()
+                    signals[signal.SIGTERM](signal.SIGTERM, None)
+                    self.assertEqual(serving.result(timeout=5), 0)
+            self.assertIsNone(handler._active_attempt_id)
 
     def test_health_handler_does_not_block_on_slow_ram_shed_and_preserves_protection(self) -> None:
         close_started = threading.Event()
