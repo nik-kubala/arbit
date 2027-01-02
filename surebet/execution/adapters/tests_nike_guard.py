@@ -100,6 +100,82 @@ class NikeGuardTest(unittest.TestCase):
         self.assertEqual(result.session_health.attention_reason, 'unexpected_origin')
         self.assertEqual(self.page.evaluate('clicks'), [])
 
+    def test_tennis_surface_after_bet_id_binds_the_detail_row(self):
+        from .tests_fortuna_guard import FortunaChromiumTests
+
+        url = 'https://www.nike.sk/tipovanie/zapas/87'
+        title = ('Číslo zápasu: 21 | ID: 87 | Tenis - štvorhra | Alfa A./Beta B. vs Gama G./Delta D.\n'
+                 'Víťaz zápasu | 18.12.2026 20:00 | Bet ID: 555\ntvrdý povrch')
+        req = dict(market='Víťaz zápasu', selection='Alfa A./Beta B.', market_id='555',
+                   selection_id='777', event_name='Alfa A./Beta B. - Gama G./Delta D.')
+        row = ROW.replace('Zápas | Bet ID: 555', title).replace(' data-selection-id="777"', '').replace(
+            '>Trnava<', '>Alfa A./Beta B.<')
+        # The compact top copy contains another titled node. Only the detail has .bet-left.
+        compact = row.replace('class="bet-left"', f'title="{title}"')
+        slip = SLIP.replace('Slovan vs Trnava', 'Alfa A./Beta B. vs Gama G./Delta D.').replace(
+            '>Trnava<', '>Víťaz zápasuAlfa A./Beta B.<')
+        self.page.route(url, lambda route: route.fulfill(content_type='text/html; charset=utf-8', body=self.html))
+        self.document(HEADER + compact + row + slip)
+        self.page.goto(url)
+        for driver in (self.adapter.driver, FortunaChromiumTests._cdp_adapter(self).driver):
+            with self.subTest(driver=type(driver).__name__):
+                adapter = NikeSKAdapter(driver)
+                adapter._requested_match_url = url
+                _, boxes = adapter._find_selection_candidates(**req)
+                self.assertEqual(len(boxes), 1, adapter._selection_miss_reason())
+                self.assertTrue(adapter._pick_matches_request(boxes[0], **req))
+                self.page.locator('section').last.evaluate("e => e.title=e.title.replace('ID: 87','ID: 88')")
+                self.assertFalse(adapter._pick_matches_request(boxes[0], **req))
+                self.page.locator('section').last.evaluate('(e,t)=>e.title=t', title)
+        for bad in (row.replace('555', '5550'), row.replace('ID: 87', 'ID: 88'),
+                    row.replace('tvrdý povrch', 'Bet ID: 556'), row.replace('tvrdý povrch', 'iný tip'),
+                    row.replace('Tenis', 'Futbal'), row.replace('PREMATCH', 'LIVE'),
+                    row.replace('Víťaz zápasu', 'Víťaz setu'), row.replace('Gama G.', 'Delta D.'),
+                    row.replace('>Alfa A.', '>Gama G.'), row + row):
+            with self.subTest(invalid=True):
+                self.document(HEADER + bad + slip)
+                result = self.adapter.prepare_leg(url, stake_eur=5, min_acceptable_odds='1.90', **req)
+                self.assertFalse(result.ready)
+                self.assertEqual(self.page.evaluate('clicks'), [])
+        self.document(HEADER + compact + row + slip)
+        audit = Mock(spec=['record_step'])
+        audit.record_step.return_value = None
+        result = self.adapter.prepare_leg(url, stake_eur=5, min_acceptable_odds='1.90', audit=audit, **req)
+        self.assertTrue(result.ready, result.reason)
+        self.assertEqual(self.page.evaluate('clicks'), ['Alfa A./Beta B. 1.95'])
+        dom = next(c.kwargs['dom_html'] for c in audit.record_step.call_args_list if c.kwargs['action'] == 'open_match')
+        self.assertIn('tvrdý povrch', dom)
+        self.assertIn('bet-left', dom)
+        self.assertEqual(self.adapter.submit_leg(result).status, AdapterSubmitStatus.DRY_RUN_HALT)
+
+    def test_compact_copy_does_not_end_the_wait_for_a_visible_detail(self):
+        from .tests_fortuna_guard import FortunaChromiumTests
+
+        compact = ROW.replace('class="bet-left"', 'title="Zápas | Bet ID: 555"')
+        self.document(HEADER + compact + SLIP)
+        self.page.goto(URL)
+        adapter = NikeSKAdapter(FortunaChromiumTests._cdp_adapter(self).driver)
+        adapter._audit_market = adapter._audit_market_selectors('Zápas', '555', '777')
+        snapshot = adapter._capture_dom_html(adapter.selectors.market_container_selectors)
+        with self.subTest(stage='audit'):
+            self.assertIn('Bet ID: 555', snapshot)
+            self.assertNotIn('bet-left', snapshot)
+
+        def hydrate(ms):
+            self.assertEqual(ms, 50)
+            if wait.call_count == 1:
+                self.page.evaluate("row => document.body.insertAdjacentHTML('beforeend', row)",
+                                   ROW.replace('<section ', '<section hidden '))
+            elif wait.call_count == 2:
+                self.page.locator('section').last.evaluate('row => row.hidden=false')
+
+        with patch.object(adapter.driver, 'wait_ms', side_effect=hydrate) as wait:
+            _, boxes = adapter._find_selection_candidates(
+                market='Zápas', selection='Trnava', market_id='555', selection_id='777')
+            self.assertEqual(wait.call_count, 2)
+            self.assertEqual(len(boxes), 1)
+        self.assertEqual(self.page.evaluate('clicks'), [])
+
     def test_six_field_title_binds_event_market_and_tip(self):
         event = 'Slovan – Trnava'
         market = 'Slovan - Trnava: Obaja dajú gól 1.pol.'

@@ -670,6 +670,78 @@ class FortunaChromiumTests(unittest.TestCase):
 
         return FortunaSKAdapter(ActiveCdpPageDriver(Client(), session_id='offline'))
 
+    def test_stake_moves_during_initial_hit_or_before_sticky_scroll(self):
+        from .fortuna import _dismiss_context
+
+        self.page.set_viewport_size({"width": 1279, "height": 776})
+        for case in ("precheck", "after_hit", "returned", "replaced", "still_moving", "dialog"):
+            with self.subTest(case=case):
+                self.page.set_content("""
+                    <style>body{margin:0} input,button{box-sizing:border-box;display:block;
+                    width:220px;height:40px} button{height:100px}</style>
+                    <div class="betslip-container-root"><div class="betslip">
+                    <div style="height:705px"></div><div data-test="betslip-payin-input">
+                    <input data-test="betslip-payin-input"></div><div style="height:900px"></div>
+                    <div class="betslip__placement-btn" style="position:sticky;bottom:0;z-index:9">
+                    <button data-test="betslip-placement-button">Cover</button></div></div></div>
+                    <script>window.scrollTo(0,0);window.presses=[];window.scrolls=0;
+                    document.onmousedown=e=>presses.push(e.target.tagName);</script>""")
+                adapter = self._cdp_adapter()
+                _, field, error = adapter._locate_stake_input()
+                self.assertIsNone(error)
+                self.page.evaluate("""mode => {
+                    const el = document.querySelector('input'), rect = el.getBoundingClientRect.bind(el);
+                    const hit = document.elementFromPoint.bind(document);
+                    const scroll = el.scrollIntoView.bind(el);
+                    el.scrollIntoView = opts => { window.scrolls++; scroll(opts); };
+                    if (mode === 'dialog') document.querySelector('button').parentElement.role = 'dialog';
+                    if (mode === 'after_hit') {
+                        document.elementFromPoint = (x,y) => {
+                            const result = hit(x,y);
+                            document.elementFromPoint = hit;
+                            el.style.transform = 'translateY(8px)';
+                            return result;
+                        };
+                    } else {
+                        el.getBoundingClientRect = () => {
+                            if (mode === 'replaced') el.replaceWith(el.cloneNode());
+                            el.style.transform = 'translateY(' + (rect().top === 705 ? 8 : 0) + 'px)';
+                            if (mode !== 'still_moving') el.getBoundingClientRect = rect;
+                            return rect();
+                        };
+                    }
+                }""", case)
+                waits = []
+
+                def move_between_measurements(ms):
+                    waits.append(ms)
+                    if case == "returned" or case == "still_moving":
+                        offset = 0 if case == "returned" else len(waits) + 8
+                        self.page.locator("input").evaluate(
+                            "(el, offset) => el.style.transform = 'translateY(' + offset + 'px)'", offset)
+
+                token = _dismiss_context.set((adapter, None, "LEG1", "PREPARE", []))
+                try:
+                    with patch.object(adapter.driver, "wait_ms", side_effect=move_between_measurements):
+                        xy, error = adapter._prepare_click_target(field)
+                    if case == "still_moving":
+                        self.assertEqual(waits, [40] * 6)
+                        self.assertIn("Unstable pay-in", error)
+                    if case in ("precheck", "after_hit", "returned"):
+                        self.assertIsNone(error)
+                        self.assertEqual(self.page.evaluate("p=>document.elementFromPoint(...p).tagName", xy), "INPUT")
+                        self.assertEqual(self.page.evaluate("scrolls"), 1)
+                        field.fill("0")
+                        self.assertEqual(field.input_value(), "0")
+                    else:
+                        self.assertTrue(error)
+                        self.assertIsNone(xy)
+                        self.assertEqual(self.page.locator("input").input_value(), "")
+                    self.assertNotIn("BUTTON", self.page.evaluate("presses"))
+                finally:
+                    _dismiss_context.reset(token)
+                    field.dispose_hit_proof()
+
     def test_sticky_footer_over_stake_may_scroll_once_but_never_receive_an_input(self):
         from .fortuna import _dismiss_context
 
