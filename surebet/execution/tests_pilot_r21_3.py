@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from typing import Any
 
 from surebet.execution.adapters.base import (
@@ -81,7 +82,7 @@ class _FakeAdapter:
             logged_in=True,
             checked_at=time.time(),
             balance_minor=self.balance_minor,
-            detail="fake_logged_in",
+            detail="ok",
         )
 
     def prepare_leg(
@@ -147,7 +148,10 @@ class _FakeAdapter:
         )
 
     def clear_prepared_leg(self, prepared, *, audit=None) -> bool:
-        return prepared is not None and self.clear_betslip(audit=audit)
+        if prepared is None:
+            return False
+        # A second check of an empty slip delivers no clearance click.
+        return self.betslip is None or self.clear_betslip(audit=audit)
 
     def clear_betslip(self, *, audit=None, leg=None) -> bool:
         self.clear_calls += 1
@@ -229,8 +233,8 @@ class _FakeBrowserManager(EXEC_BROKER._WarmBrowserPoolManager):
     def _launch_fake(self, bookmaker: str, *, pilot_guard=None):
         return {"adapter": self.adapters[bookmaker], "driver": _FakeDriver()}
 
-    def close_browser(self):
-        super().close_browser()
+    def close_browser(self, *, reason=""):
+        super().close_browser(reason=reason)
         self.close_calls += 1
 
 
@@ -405,7 +409,8 @@ class TestPilotR213Integration(unittest.TestCase):
                     now_ts=now,
                 )
 
-                disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0)
+                disp = PilotArbDispatcher(engine, attempt_cooldown_sec=0.0, skip_dedup_sec=0.0,
+                                          dry_run_match_spacing_sec=0.0)
 
                 # 1a. Diagnostic/provisional identity with allow_unverified_pilot=False -> BLOCKED as diagnostic_identity!
                 gks_diag = _make_skjern_opp(now, identity_verified=False, identity_provisional=True, settlement="unverified")
@@ -422,7 +427,10 @@ class TestPilotR213Integration(unittest.TestCase):
                 self.assertEqual(store.build_status(now_ts=now)["last_skip"]["reason_code"], "selection_proof_missing")
                 self.assertFalse(store.list_attempts())
                 gks_diag = synthetic_pair(gks_diag, now - 1)
-                res_v = disp.process_batch([gks_diag], now_ts=now)
+                # Strict legacy gates apply on a LIVE-capable deployment. The broker
+                # and the saved mode stay DRY; hard-DRY alone rehearses all matches.
+                with patch.object(engine, "_env", {"PHASE_B_LIVE_EXECUTION": "1"}):
+                    res_v = disp.process_batch([gks_diag], now_ts=now)
                 self.assertIsNone(res_v)
                 st_v = store.build_status(now_ts=now)
                 self.assertIsNotNone(st_v["last_skip"])
@@ -462,7 +470,8 @@ class TestPilotR213Integration(unittest.TestCase):
 
                 # 2. INCOMPATIBLE settlement -> HARD-BLOCKED & recorded as incompatible_settlement!
                 incompat = _make_skjern_opp(now, identity_verified=True, settlement="incompatible")
-                res_i = disp.process_batch([synthetic_pair(incompat, now - 1)], now_ts=now)
+                with patch.object(engine, "_env", {"PHASE_B_LIVE_EXECUTION": "1"}):
+                    res_i = disp.process_batch([synthetic_pair(incompat, now - 1)], now_ts=now)
                 self.assertIsNone(res_i)
                 st_i = store.build_status(now_ts=now)
                 self.assertEqual(st_i["last_skip"]["reason_code"], "incompatible_settlement")
@@ -474,7 +483,7 @@ class TestPilotR213Integration(unittest.TestCase):
                 self.assertEqual(store.build_status(now_ts=now)["last_skip"]["reason_code"], "missing_match_url")
 
                 # 4. Eligible Skjern-like unverified arb -> executes FULL DRY-RUN through exec-broker!
-                self.assertTrue(client.warm_sync(True, blocking=True)["ok"])
+                self.assertTrue(client.warm_sync(True, blocking=True, logged_in_bookmakers=list(bm_mgr.adapters))["ok"])
                 skjern = _make_skjern_opp(now, identity_verified=True, settlement="unverified")
                 skjern = synthetic_pair(skjern, now - 1)
                 res_ok = disp.process_batch([skjern], now_ts=now)

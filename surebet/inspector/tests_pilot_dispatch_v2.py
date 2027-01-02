@@ -94,6 +94,65 @@ class PilotDispatchV2(unittest.TestCase):
         self.row["legs"][0]["sport"] = "basketball"
         self.assertFalse(current(view["key"]))
 
+    def test_points_handicap_reaches_parallel_dry_preparation_before_revalidation(self):
+        """A missing rule or stale confirmation must not lose a current Fortuna × Tipos handicap."""
+        from pathlib import Path
+        import tempfile
+        import threading
+        from ..execution import tests_pilot_warm_parallel as warm
+        from ..execution.pilot_exec_bridge import PilotArbDispatcher
+        from ..execution.tests_pilot_exit import broker
+
+        now = self.clock()
+        books = ("FortunaSK", "Tipos")
+        for i, book in enumerate(books):
+            picks = tuple(contract.Selection(str(100 + n), label, 2.10 if n == i else 1.8, contract.OPEN, role)
+                          for n, (role, label) in enumerate((("home", "Alfa −9.5"), ("away", "Beta +9.5"))))
+            market = contract.Market("73", "Handicap", picks, "unknown", contract.OPEN,
+                                     contract.Semantics("handicap", 2, scope=contract.OVERTIME,
+                                                        unit="points", line=-9.5),
+                                     observed_at=now - 65, confirmed_at=now - 3)
+            self.push(i, contract.Fixture(str(50000 + i), "Alfa - Beta", "basketball", now, 300.0, (market,),
+                                          sport="basketball", home="Alfa", away="Beta", start=now + 400,
+                                          competition="Liga", refs={"sportradar": "999"},
+                                          url=None if i else "https://www.ifortuna.sk/zapas/50000"))
+        self.search._lane_run(self.lane, self.search._input(), None, self.search.compare.run["id"])
+        (view,), _, current = self.snapshots[0]
+        self.assertEqual(view["market"], "pts_ah_-9.5")
+        self.clock.t += 65
+        now = self.clock()
+        self.assertTrue(current(view["key"]))
+        self.assertEqual(self.order, ["snapshot", "trigger"])
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        env = {"PHASE_B_LIVE_EXECUTION": "0"}
+        self.enterContext(patch("time.time", self.clock))
+        store = self.enterContext(warm.PilotStore(root / "state", env=env, clock=self.clock))
+        journal = self.enterContext(warm.ExecutionJournal(root / "journal"))
+        barrier = threading.Barrier(2, timeout=2)
+        adapters = {b: warm._FakeWarmAdapter(b, prep_barrier=barrier, clock=self.clock) for b in books}
+        for book in books:
+            store.update_session_state(book, dict(bookmaker=book, status="logged_in", logged_in=True,
+                                                  healthy=True, checked_at=now), now_ts=now)
+        store.update_config({"pilot_policy": "pilot_policy/v2", "mode": "dry_run"})
+        launch = warm.TestPilotWarmParallelAndWaterfall()._make_slot_launcher(root, adapters)
+        pool = broker._WarmBrowserPoolManager(profiles_dir=root, proxy_config="", slot_launcher=launch, warm_stagger_sec=0)
+        pool.check_host_guard = lambda *, for_warm=False: (True, "", "")
+        handler = broker.ExecBrokerHandler(browser_manager=pool, lock_file="", audit_dir=root / "audit", env=env)
+        self.addCleanup(handler.cleanup_all)
+        sock = self.enterContext(warm._ExecBrokerThread(root / "broker.sock", handler))
+        client = warm.UnixSocketExecClient(sock)
+        client.warm_sync(True, reason="mode_dry_run", blocking=True)
+        engine = warm.PilotEngine(store, journal, warm.UnixSocketExecAuditStore(client),
+                                  exec_client=client, clock=self.clock, env=env)
+        dispatcher = PilotArbDispatcher(engine, clock=self.clock)
+        self.addCleanup(dispatcher.stop)
+        result = dispatcher.process_batch([view], now_ts=now, is_current=current)
+        self.assertIsNotNone(result, [skip["reason_code"] for skip in store.get_recent_skips()])
+        self.assertEqual(result.status.value, "DRY_RUN_COMPLETE", result.reason)
+        self.assertEqual([len(a.prepare_calls) for a in adapters.values()], [1, 1])
+        self.assertTrue(all(a.slip_empty and not a.submit_calls for a in adapters.values()))
+        self.assertFalse(store.pending_submits())
+
     def test_initial_handoff_before_trigger_without_publication(self):
         self.scan(provisional=True)
         self.assertEqual(self.order, ["snapshot", "trigger"])
