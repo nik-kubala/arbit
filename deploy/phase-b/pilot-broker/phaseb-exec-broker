@@ -116,6 +116,7 @@ ALLOWED_OPS: frozenset[str] = frozenset(
     (
         "health",
         "financial_projection",
+        "pilot_costs",
         "warm_status",
         "warm_sync",
         "warm_teardown",
@@ -144,6 +145,7 @@ MAX_REQUEST_BYTES: int = 128 * 1024
 DEFAULT_READ_DEADLINE_SEC: float = 5.0
 DEFAULT_WRITE_DEADLINE_SEC: float = 10.0
 DEFAULT_ATTEMPT_IDLE_SEC: float = 150.0
+PILOT_ROUTE_SETTLE_SEC: float = 120.0
 CLOSE_UNCONFIRMED = "browser_close_unconfirmed"
 HARD_MIN_MEM_GIB: int = 9
 HARD_MAX_CPU_PSI_AVG10: float = 35.0
@@ -324,6 +326,12 @@ def _local_authority():
     # route verifier is provisioned. Neither the owner file by itself nor
     # Inspector, the collection guard or a warm browser can supply them.
     return None
+
+
+def _pilot_store_path(env: Mapping[str, str] | None = None) -> str | None:
+    """Locally configured path of the pilot store. Unset means pilot_policy/v2 is unavailable."""
+    path = (os.environ if env is None else env).get(financial_preflight.PILOT_DB_ENV, "")
+    return path if os.path.isabs(path) else None
 
 
 def _should_block_nonfunctional_assets(env: Mapping[str, str] | None = None) -> bool:
@@ -3160,6 +3168,20 @@ def _serialize_prepare_result(
     }
 
 
+def _page_balance(bookmaker: str, res: Any, since: float | None) -> dict[str, Any] | None:
+    """Cash read from the page during this preparation. Never log, audit or reuse it."""
+    health = getattr(res, "session_health", None)
+    if health is None or since is None:
+        return None
+    row = _serialize_session_health(health)
+    cents, at = row["balance_minor"], row["checked_at"]
+    if (row["bookmaker"] != bookmaker or not row["healthy"] or row["needs_attention"] or row["gate"] != "none"
+            or row["currency"] != "EUR" or type(cents) is not int or cents < 0
+            or type(at) not in (int, float) or not since <= at <= time.time()):
+        return None
+    return {"bookmaker": bookmaker, "balance_minor": cents, "currency": "EUR", "observed_at": at}
+
+
 def _serialize_submit_result(res: Any) -> dict[str, Any]:
     obs_odds = getattr(res, "observed_odds", getattr(res, "accepted_odds", None))
     acc_odds = getattr(res, "accepted_odds", None)
@@ -3377,6 +3399,8 @@ class ExecBrokerHandler:
         if hasattr(self._browsers, "_busy_bookmakers_fn"):
             self._browsers._busy_bookmakers_fn = self._busy_warm_bookmakers
         self._financial = self._live_plan = None
+        self._pilot_path: str | None = None
+        self._prepare_began: dict[str, float] = {}
         self._submitting = False
         self._financial_error = "approval_invalid"
         if isinstance(self._browsers, _WarmBrowserPoolManager):
@@ -3386,7 +3410,11 @@ class ExecBrokerHandler:
             try:
                 # Boot HALT remains latched. This only pins prerequisites; a
                 # separate, fresh admission after HALT clearance is mandatory.
-                gate = financial_preflight.BrokerPreflight(_local_authority(), self._financial_clear)
+                authority = _local_authority()
+                if authority is None:
+                    # No one-shot mandate: each LIVE attempt needs its own v2 reservation.
+                    self._pilot_path = _pilot_store_path(self._env)
+                gate = financial_preflight.BrokerPreflight(authority, self._financial_clear)
                 gate.check()
                 self._financial = gate
             except financial_preflight.PreflightDenied as exc:
@@ -3410,16 +3438,15 @@ class ExecBrokerHandler:
                 request = self._live_plan
             if request is None or not self._financial_clear():
                 return "approval_invalid"
-            cached = None
-            if submit is not None:
-                with self._state_lock:
-                    if (self._live_plan != request or self._active_dry_run
-                            or request["attempt_id"] != self._active_attempt_id
-                            or self._bookmaker_op_in_flight - {book}
-                            or not self._first_accepted and
-                            self._submit_ready.get(self._pair[1]) is not self._prepared_cache.get(self._pair[1])):
-                        return "approval_mismatch"
-                    cached = self._prepared_cache.copy()
+            with self._state_lock:
+                if submit is not None and (
+                        self._live_plan != request or self._active_dry_run
+                        or request["attempt_id"] != self._active_attempt_id
+                        or self._bookmaker_op_in_flight - {book}
+                        or not self._first_accepted and
+                        self._submit_ready.get(self._pair[1]) is not self._prepared_cache.get(self._pair[1])):
+                    return "approval_mismatch"
+                cached = self._prepared_cache.copy()
             self._financial.check(request, book=book, prepared=prepared, submit=submit,
                                   cached=cached, operation=operation)
             if self._financial_clear():
@@ -3429,6 +3456,28 @@ class ExecBrokerHandler:
         except Exception:
             pass
         return "approval_invalid"
+
+    def _open_pilot(self, attempt_id):
+        """A fresh gate per attempt. A HALT during an attempt never lifts for that attempt."""
+        with self._state_lock:
+            if self._halted:
+                return False
+            self._financial_stopped = False
+            self._financial = financial_preflight.PilotPreflight(
+                attempt_id, self._pilot_path, safety_clear=self._financial_clear, route_clear=self._pilot_route_clear)
+            return True
+
+    def _pilot_route_clear(self, bookmaker, browser):
+        """The assigned route is an approved proxy and the browser was launched well after its last change."""
+        revision, (_, changed_ns), routes, _ = self._routes._snapshot()
+        if routes[bookmaker].get("mode") == "direct" or self._routes.revision([bookmaker]) != revision:
+            return False
+        if not browser:
+            return True
+        slot = self._browsers._slots[bookmaker]
+        # A launch reads the route first and is stamped last, so leave room for the whole launch.
+        return (slot.adapter is not None and slot.relay_cm is not None and type(slot.warmed_at) is float
+                and changed_ns / 1e9 + PILOT_ROUTE_SETTLE_SEC < slot.warmed_at)
 
     def _busy_warm_bookmakers(self) -> frozenset[str]:
         with self._state_lock:
@@ -3621,6 +3670,8 @@ class ExecBrokerHandler:
             self._prepare_blocked.clear()
             self._submit_ready.clear()
             self._live_plan = None
+            if self._pilot_path:
+                self._financial = None
             touched = self._touched_slots
             self._touched_slots = set()
             pending = self._pending_warm_teardown_reason
@@ -3808,6 +3859,7 @@ class ExecBrokerHandler:
             self._owned_cleanup_cache.pop(bookmaker, None)
             self._submit_ready.pop(bookmaker, None)
             self._prepare_blocked.add(bookmaker)
+            self._prepare_began[bookmaker] = time.time()
 
     @staticmethod
     def _has_prepare_cleanup_proof(prep: Any) -> bool:
@@ -3828,6 +3880,10 @@ class ExecBrokerHandler:
             prep, tab_count=self._slot_tab_count(bookmaker),
             browser_mode=browser_mode, browser_ready_ms=ready_ms,
         )
+        if self._pilot_path and not self._active_dry_run:
+            result["page_balance"] = _page_balance(bookmaker, prep, self._prepare_began.get(bookmaker))
+            if result["session_health"]:
+                result["session_health"]["balance_minor"] = None  # Clients copy the health into metadata.
         # Never accept a capability asserted by a page or a prepare response.
         binding = getattr(adapter, "receipt_binding_verified", False) is True
         result["metadata"]["receipt_binding_verified"] = binding
@@ -4170,12 +4226,25 @@ class ExecBrokerHandler:
                         return _json_err(409, "single_flight_busy", "Prebieha štart alebo ukončenie pokusu.")
 
         if op == "financial_projection":
-            if set(req) != {"op"} or self._financial is None or not self._financial_clear():
+            if (set(req) != {"op"} or self._pilot_path or self._financial is None
+                    or not self._financial_clear()):
                 return _json_err(409, self._financial_error, "Finančná kontrola odmietla pokus.")
             try:
                 return self._financial.check()
             except financial_preflight.PreflightDenied as exc:
                 return _json_err(409, exc.reason_code, "Finančná kontrola odmietla pokus.")
+
+        if op == "pilot_costs":
+            from surebet.execution.live_policy import valid_pair
+            pair, market = req.get("pair"), req.get("market_id")
+            if (set(req) != {"op", "pair", "market_id"} or type(pair) is not list
+                    or not all(type(b) is str for b in pair) or not valid_pair(tuple(pair), "LIVE")
+                    or type(market) is not str or not 0 < len(market) <= 512):
+                return _json_err(400, "schema_invalid", "Neplatná požiadavka na náklady.")
+            try:
+                return {"ok": True, "evidence": financial_preflight.pilot_costs(pair, market, time.time()).wire}
+            except financial_preflight.PreflightDenied as exc:
+                return _json_err(409, exc.reason_code, "Náklady pre túto dvojicu a trh nie sú doložené.")
 
         if op == "health":
             return {
@@ -4333,7 +4402,7 @@ class ExecBrokerHandler:
             if not dry_run:
                 if set(req) - {"op", "attempt_id", "dry_run", "pair", "started_at", "pilot_plan"}:
                     return _json_err(409, "schema_invalid", "Neplatný finančný plán.")
-                if denied := self._financial_check(req):
+                if not self._pilot_path and (denied := self._financial_check(req)):
                     return _json_err(409, denied, "Finančná kontrola odmietla pokus.")
             with self._state_lock:
                 if conflict := self._start_conflict(attempt_id):
@@ -4347,6 +4416,11 @@ class ExecBrokerHandler:
                 self._starting_attempt = True
             committed = False
             try:
+                if not dry_run and self._pilot_path:
+                    # Only the exclusive start may replace the gate of the previous attempt.
+                    denied = self._financial_check(req) if self._open_pilot(attempt_id) else "pilot_halted"
+                    if denied:
+                        return _json_err(409, denied, "Finančná kontrola odmietla pokus.")
                 ok_g, g_code, g_msg = self._browsers.check_host_guard()
                 if not ok_g:
                     return _json_err(503, g_code, g_msg)
@@ -4409,6 +4483,8 @@ class ExecBrokerHandler:
                 if not committed:
                     with self._state_lock:
                         self._starting_attempt = False
+                        if self._pilot_path:
+                            self._financial = None
                         cancel = self._pending_warm_teardown_reason
                         if cancel:
                             self._cleanup_in_flight = True
@@ -4424,7 +4500,8 @@ class ExecBrokerHandler:
                     "audit_dir": audit_dir,
                     "proxy_revision": revision,
                     "dry_run": dry_run,
-                    **({"preflight": "financial_approval/v1"} if not dry_run else {}),
+                    **({"preflight": "pilot_authorization/v2" if self._pilot_path else "financial_approval/v1"}
+                       if not dry_run else {}),
                     "exec_broker_received_at": round(time.time(), 6),
                 }
 
@@ -4985,7 +5062,7 @@ class ExecBrokerHandler:
             if prep is None or not getattr(prep, "ready", False) or not self._bookmaker_slot_ready_for_submit(bookmaker):
                 return _json_err(409, "not_prepared", f"Noha {bookmaker} nie je pripravená v aktívnom prehliadači.")
             try:
-                # L6 is only a veto. No new submit credential is issued here.
+                # L6 is only a veto. Only a checked v2 reservation replaces this credential below.
                 from surebet.execution.adapters.base import PilotArmGuard
                 guard = None if eff_dry else PilotArmGuard.disarmed()
                 adapter, drv, _bmode, _rms = self._acquire_bookmaker(bookmaker, pilot_guard=guard)
@@ -5001,7 +5078,7 @@ class ExecBrokerHandler:
                             or _dec_or_none(p.get('expected_odds')) != prep.observed_odds):
                         return _json_err(409, 'submit_mismatch', 'Nezodpovedá príprave.')
                     try:
-                        reserve = storno_reserve()
+                        reserve = storno_reserve(pilot_v2=True) if self._pilot_path else storno_reserve()
                         deadline = PressDeadline.from_wire(p.get("press_deadline"), leg=1 + int(self._first_accepted))
                         if p.get("intent_id") != f"pilot-{attempt_id}:{p['leg']}":
                             raise ValueError("receipt_unbound")
@@ -5044,6 +5121,11 @@ class ExecBrokerHandler:
                         cutoff = min(deadline.press_deadline_at, self._financial.approval_expires_at)
                         deadline = replace(deadline, press_deadline_at=cutoff,
                                            d2_at=cutoff if deadline.leg == 2 else None)
+                        if self._pilot_path:
+                            guard = PilotArmGuard.armed(
+                                arm_token=p["intent_id"], armed_by="exec-broker", reason="pilot_policy/v2",
+                                allowed_bookmakers=(bookmaker,), max_stake_eur=prep.stake_eur, expires_at=cutoff,
+                                env=dict(os.environ if self._env is None else self._env))
 
                     def proof():
                         return req["_proof"]() is True and not self._pair_stopped(target)
@@ -5116,6 +5198,8 @@ class ExecBrokerHandler:
                                 self._first_limit = min(bound.ticket_storno_deadline_at, prepared_until,
                                                         _deadline_after(bound.accepted_at, seconds))
                                 self._first_accepted = True
+                                if self._pilot_path and self._financial is not None:
+                                    self._financial.first_filled(bound.accepted_odds)
                         except (TypeError, KeyError, ValueError, ArithmeticError) as exc:
                             result.update(status="UNCERTAIN", reason=exc.reason_code if isinstance(exc, ReceiptError)
                                           else "receipt_unbound")
