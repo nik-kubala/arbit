@@ -881,6 +881,7 @@ class PrepareLegResult:
     _leg_mark: Optional["_LegMark"] = field(default=None, repr=False, compare=False)
     storno_available: Optional[bool] = None
     storno_deadline_at: Optional[float] = None
+    _dry_run_only: bool = field(default=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         if type(self.ready) is not bool:
@@ -2316,6 +2317,7 @@ class BaseBrowserExecutionAdapter:
     _payout_may_blur = False
     _safe_odds_policies: frozenset[str] = frozenset()
     _submit_label_shows_stake = False  # True: the button reads "Staviť 5,00 €" and that amount must be our stake.
+    _dry_submit_amount_re: Optional[re.Pattern[str]] = None
     # Set by the exec-broker for DRY-RUN only: durable ownership of the leg a click leaves behind.
     _pick_journal: Any = None
 
@@ -3818,18 +3820,23 @@ class BaseBrowserExecutionAdapter:
                 and self._still_valid(identity, odds, observed_odds=odds)
                 and (not self._payout_may_blur or self.check_session_health(record_audit=False).healthy))
 
-    def _submit_label_matches(self, label: str, stake_cents: int) -> bool:
+    def _submit_label_matches(self, label: str, stake_cents: int, *, dry_run_only: bool = False) -> bool:
         if not self._submit_label_shows_stake:
             return True
-        amount = _SUBMIT_AMOUNT_RE.fullmatch(_norm_text(label))
+        text = _norm_text(label)
+        amount = _SUBMIT_AMOUNT_RE.fullmatch(text)
+        if (amount is None and dry_run_only is True and self._dry_submit_amount_re is not None
+                and os.environ.get(PHASE_B_LIVE_EXECUTION_ENV) == "0"
+                and self._pilot_guard.allow_live_submit is False):
+            amount = self._dry_submit_amount_re.fullmatch(text)
         return amount is not None and parse_eur_cents(amount[1]) == stake_cents
 
-    def _submit_amount_shown(self, button: BrowserElement, stake_cents: int) -> bool:
+    def _submit_amount_shown(self, button: BrowserElement, stake_cents: int, *, dry_run_only: bool) -> bool:
         """The button repaints shortly after the stake is filled. Checked on both legs before the first submit."""
         if not self._submit_label_shows_stake:
             return True
         for attempt in range(6):
-            if self._submit_label_matches(button.inner_text(), stake_cents):
+            if self._submit_label_matches(button.inner_text(), stake_cents, dry_run_only=dry_run_only):
                 return True
             if attempt < 5:
                 self._driver.wait_ms(50)
@@ -4980,7 +4987,10 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=fill_seq,
                 leg_identity=identity,
             )
-        if not self._submit_amount_shown(sub_btn, stake_cents):
+        # The broker supplies this override only for a rehearsal. Bind it to this
+        # result, never to the adapter (the same tab can serve another attempt).
+        dry_run_only = allow_balance_below_stake is True and self._dry_submit_amount_re is not None
+        if not self._submit_amount_shown(sub_btn, stake_cents, dry_run_only=dry_run_only):
             return _fail(
                 AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                 "submit_amount_mismatch",
@@ -5099,6 +5109,7 @@ class BaseBrowserExecutionAdapter:
             audit_step_seq=fill_seq,
             _leg_identity=identity,
             _leg_mark=leg_mark,
+            _dry_run_only=dry_run_only,
             metadata={
                 "selector_status": self._selectors.selector_status,
                 "stake_selector": stake_sel,
@@ -5595,7 +5606,7 @@ class BaseBrowserExecutionAdapter:
                 audit_seq=fill_seq,
                 reported_stake_eur=dom_stake_eur,
             )
-        if not self._submit_amount_shown(sub_btn, stake_cents):
+        if not self._submit_amount_shown(sub_btn, stake_cents, dry_run_only=prepared._dry_run_only):
             return _fail(
                 AdapterPrepareStatus.SUBMIT_UNAVAILABLE,
                 "recheck_submit_amount_mismatch",
@@ -5663,6 +5674,7 @@ class BaseBrowserExecutionAdapter:
             reason="ok",
             audit_step_seq=fill_seq,
             _leg_identity=identity,
+            _dry_run_only=prepared._dry_run_only,
             metadata={
                 "selector_status": self._selectors.selector_status,
                 "rechecked_in_place": True,
@@ -5934,6 +5946,11 @@ class BaseBrowserExecutionAdapter:
                 )
                 raise
 
+            if prepared_leg._dry_run_only:
+                return SubmitLegResult(
+                    status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker, dry_run=False,
+                    observed_at=now, reason="dry_run_only_preparation",
+                )
             if self.receipt_binding_verified is not True:
                 return SubmitLegResult(
                     status=AdapterSubmitStatus.ABORTED, bookmaker=self._bookmaker, dry_run=False,
@@ -6233,7 +6250,9 @@ class BaseBrowserExecutionAdapter:
         # The amount the bookmaker itself is about to take, read again after the last slip check.
         if self._submit_label_shows_stake:
             submit_label = _norm_text(sub_btn.inner_text())
-        if not self._submit_label_matches(submit_label, prepared_leg.stake_cents):
+        dry_run_only = (dry_run and prepared_leg._dry_run_only
+                        and (pilot_guard is None or pilot_guard.allow_live_submit is False))
+        if not self._submit_label_matches(submit_label, prepared_leg.stake_cents, dry_run_only=dry_run_only):
             seq = self._record_audit(
                 audit=eff_audit, leg=leg, state="PRE_SUBMIT", action="pre_submit_check",
                 selector=sub_sel, element_text=submit_label, stake_eur=prepared_leg.stake_eur,

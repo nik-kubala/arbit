@@ -37,6 +37,61 @@ def leg(book, label=None):
     return drv, state, adapter, adapter.prepare_leg(url, "Zápas", selection, 5, odds, **ids)
 
 
+@patch.dict("os.environ", PHASE_B_LIVE_EXECUTION="0")
+class DryPaymentTests(unittest.TestCase):
+    label = "ZAPLATIŤ A STAVIŤ\n9,00\u00a0€"
+
+    def prepare(self, label, *, dry=True, book="FortunaSK", guard=None):
+        build, cls, url, selection, odds, ids = BOOKS[book]
+        driver, state = build()
+        adapter = cls(driver, pilot_guard=guard)
+        state["submit_btn"].inner_text = lambda: label
+        prepared = adapter.prepare_leg(url, "Zápas", selection, 9, odds, **ids, allow_balance_below_stake=dry)
+        self.addCleanup(lambda: self.assertEqual(state["submit_clicks"], 0))
+        return adapter, state["submit_btn"], prepared
+
+    def test_dry_payment_stops_before_press_and_cannot_be_reused_live(self):
+        adapter, button, prepared = self.prepare(self.label)
+        self.assertTrue(prepared.ready, prepared.reason)
+        again = adapter.recheck_prepared_leg(prepared)
+        self.assertTrue(again.ready, again.reason)
+        self.assertEqual(adapter.submit_leg(again, dry_run=True).status, S.DRY_RUN_HALT)
+        # A later repaint to the normal label must not turn a rehearsal into a live ticket.
+        button.inner_text = lambda: "STAVIŤ 9,00 €"
+        guard = PilotArmGuard.armed(arm_token="arm-r36", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        adapter.receipt_binding_verified = True
+        with patch.object(adapter, "_odds_policy", return_value=None):
+            for result in (prepared, again):
+                sub = adapter.submit_leg(result, dry_run=False, pilot_guard=guard)
+                self.assertEqual((sub.status, sub.reason), (S.ABORTED, "dry_run_only_preparation"))
+
+    def test_payment_still_requires_exact_amount_at_every_read(self):
+        for label in ("ZAPLATIŤ A STAVIŤ 90,00 €", "ZAPLATIŤ A STAVIŤ 9,00 € 9 €",
+                      "ZAPLATIŤ A STAVIŤ 9,00 CZK", "ZAPLATIŤ A STAVIŤ 9,000 €", "ZAPLATIŤ 9 €"):
+            with self.subTest(label=label):
+                self.assertEqual(self.prepare(label)[2].reason, "submit_amount_mismatch")
+        adapter, button, prepared = self.prepare(self.label)
+        self.assertTrue(prepared.ready, prepared.reason)
+        labels = deque([self.label])
+        button.inner_text = lambda: labels.popleft() if labels else "ZAPLATIŤ A STAVIŤ 5,00 €"
+        self.assertEqual(adapter.submit_leg(prepared).reason, "pre_submit_stake_amount_mismatch")
+        self.assertEqual(adapter.recheck_prepared_leg(prepared).reason, "recheck_submit_amount_mismatch")
+
+    def test_payment_requires_disarmed_fortuna_rehearsal(self):
+        guard = PilotArmGuard.armed(arm_token="arm-r36", env={"PHASE_B_LIVE_EXECUTION": "1"})
+        for options in ({"dry": False}, {"book": "NikeSK"}, {"guard": guard}):
+            with self.subTest(keys=list(options)):
+                self.assertEqual(self.prepare(self.label, **options)[2].reason, "submit_amount_mismatch")
+        with patch.dict("os.environ", PHASE_B_LIVE_EXECUTION="1"):
+            self.assertEqual(self.prepare(self.label)[2].reason, "submit_amount_mismatch")
+        adapter, _, prepared = self.prepare(self.label)
+        self.assertTrue(prepared.ready, prepared.reason)
+        self.assertEqual(adapter.submit_leg(prepared, dry_run=True, pilot_guard=guard).status, S.ABORTED)
+        with patch.dict("os.environ", PHASE_B_LIVE_EXECUTION="1"):
+            self.assertEqual(adapter.recheck_prepared_leg(prepared).reason, "recheck_submit_amount_mismatch")
+            self.assertEqual(adapter.submit_leg(prepared, dry_run=True).status, S.ABORTED)
+
+
 class AmountTests(unittest.TestCase):
     def test_prepare_refuses_any_other_amount(self):
         for book in BOOKS:

@@ -8,7 +8,8 @@ real-money bets. Root rules in `AGENTS.md` also apply.
 - **LIVE off by default:** `PHASE_B_LIVE_EXECUTION=0` and `live_enabled=0`. `PilotStore` resets `live_enabled` on boot
   (`reset_live_on_boot=True`); a deploy or restart must never arm LIVE. Only the owner enables it.
 - **DRY-RUN never submits.** Its overrides (`allow_unverified_pilot`, diagnostic identity, durable marks) must never
-  reach LIVE. Legacy requires verified identity and settlement. For `pilot_policy/v2` check identity ≥60%,
+  reach LIVE. Fortuna's `ZAPLATIŤ A STAVIŤ` requires a disarmed rehearsal and an exact stake through the last read.
+  Never reuse that preparation for LIVE. Legacy requires verified identity and settlement. For `pilot_policy/v2` check identity ≥60%,
   both native selections and complete market coverage; keep missing rules and postponement warnings advisory.
 - **`SYNOTtip` is Leg 2 only:** no online cancellation. `pilot_contracts.permits_leg()` requires both `EITHER`
   and verified online cancellation for Leg 1. Apply the ceiling to new DRY/LIVE plans, submits and ledger entries;

@@ -747,12 +747,17 @@ class FortunaChromiumTests(unittest.TestCase):
 
         self.page.set_viewport_size({"width": 1280, "height": 800})
         for driver in ("cdp", "playwright"):
-            for case in ("scrollable", "still_covered", "dialog", "fixed", "outside_slip", "submit", "replaced"):
+            for case in ("scrollable", "label", "other_span", "still_covered", "dialog", "fixed", "outside_slip",
+                         "submit", "replaced"):
                 with self.subTest(driver=driver, case=case):
                     target = "betslip-submit" if case == "submit" else "betslip-payin-input"
                     section = 'role="dialog"' if case == "dialog" else ""
                     pos = "fixed" if case == "fixed" else "sticky"
                     layout = 'style="position:fixed;inset:0;overflow:clip"' if case == "still_covered" else ""
+                    cover = "<button>Cover</button>"
+                    if case in ("label", "other_span"):
+                        marker = 'data-test="betslip-placement-button"' if case == "label" else ""
+                        cover = f'<button {marker}><div><span style="display:block;line-height:80px">STAVIŤ</span></div></button>'
                     self.page.set_content(f"""
                         <style>body{{margin:0}} input,button{{box-sizing:border-box;display:block;width:220px;
                           height:40px}} button{{height:100px}} </style>
@@ -760,7 +765,7 @@ class FortunaChromiumTests(unittest.TestCase):
                         <div style="height:702px"></div><input data-test="{target}">
                         <div style="height:900px"></div>
                         {'</div></div>' if case == 'outside_slip' else ''}
-                        <div {section} style="position:{pos};bottom:0"><button>Cover</button></div>
+                        <div {section} style="position:{pos};bottom:0">{cover}</div>
                         {'' if case == 'outside_slip' else '</div></div>'}
                         <script>window.scrollTo(0,0);window.presses=0;
                         document.onmousedown=()=>window.presses++;</script>""")
@@ -774,11 +779,12 @@ class FortunaChromiumTests(unittest.TestCase):
                               this.replaceWith(this.cloneNode());
                             };
                         }""")
-                    self.assertEqual(self.page.evaluate("document.elementFromPoint(110,722).tagName"), "BUTTON")
+                    expected = "SPAN" if case in ("label", "other_span") else "BUTTON"
+                    self.assertEqual(self.page.evaluate("document.elementFromPoint(110,722).tagName"), expected)
                     token = _dismiss_context.set((adapter, None, "LEG1", "PREPARE", []))
                     try:
                         xy, err = adapter._prepare_click_target(field)
-                        if case == "scrollable":
+                        if case in ("scrollable", "label"):
                             self.assertIsNone(err)
                             self.assertEqual(self.page.evaluate("p=>document.elementFromPoint(...p).tagName", xy), "INPUT")
                         else:
